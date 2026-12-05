@@ -40,7 +40,7 @@ import {
   enclosingSymbolPath,
   formatSymbolSiteKey,
 } from "./guards/ast-symbol-key";
-import { assertRatchetCounts } from "./guards/ratchet-helper";
+import { assertRatchetCount } from "./guards/ratchet-helper";
 
 const packageRoot = path.resolve(import.meta.dirname, "..");
 
@@ -64,6 +64,8 @@ type ExemptSite = Readonly<{
   kind: "spread" | "rest-omission";
   /** 1-based ordinal within `(file, symbol, kind)` in source order. */
   ordinal: number;
+  /** Normalized source text fingerprint. */
+  fingerprint: string;
   derivationClass: BackendDerivationClass;
 }>;
 
@@ -84,6 +86,8 @@ const EXEMPT_SITES: readonly ExemptSite[] = [
       'describe("portable runtime capability boundaries")/it("preserves the absence of optional members in backend projections")',
     kind: "rest-omission",
     ordinal: 1,
+    fingerprint:
+      "{ executeRaw: omittedExecuteRaw, ...backendWithoutExecuteRaw } = createTestBackend()",
     derivationClass: "audit-relevant",
   },
   {
@@ -91,6 +95,7 @@ const EXEMPT_SITES: readonly ExemptSite[] = [
     symbol: "disableTransactions",
     kind: "spread",
     ordinal: 1,
+    fingerprint: "...backend",
     derivationClass: "audit-relevant",
   },
   {
@@ -99,6 +104,7 @@ const EXEMPT_SITES: readonly ExemptSite[] = [
       'describe("KT-5 session boundaries")/it("(s) accepts a registered projection but refuses a spread copy")/copy',
     kind: "spread",
     ordinal: 1,
+    fingerprint: "...run.fake.backend",
     derivationClass: "transaction-scoped",
   },
 ];
@@ -213,28 +219,22 @@ describe("backend derivation population", () => {
   const transactionScoped = sitesOfClass(scan, "transaction-scoped");
 
   it("has no more audit-relevant derivations than the recorded baseline", () => {
-    assertRatchetCounts(
-      { "population:audit-relevant": auditRelevant.length },
-      {
-        detailsByFamily: {
-          "population:audit-relevant": auditRelevant.map(
-            (site) => `${site.file}:${site.line}  ${site.text}`,
-          ),
-        },
-      },
-    );
+    assertRatchetCount("population:audit-relevant", auditRelevant.length, {
+      details: auditRelevant.map(
+        (site) => `${site.file}:${site.line}  ${site.text}`,
+      ),
+    });
     expect(auditRelevant.length).toBeGreaterThanOrEqual(0);
   });
 
   it("has no more transaction-scoped derivations than the recorded baseline", () => {
-    assertRatchetCounts(
-      { "population:transaction-scoped": transactionScoped.length },
+    assertRatchetCount(
+      "population:transaction-scoped",
+      transactionScoped.length,
       {
-        detailsByFamily: {
-          "population:transaction-scoped": transactionScoped.map(
-            (site) => `${site.file}:${site.line}  ${site.text}`,
-          ),
-        },
+        details: transactionScoped.map(
+          (site) => `${site.file}:${site.line}  ${site.text}`,
+        ),
       },
     );
     expect(transactionScoped.length).toBeGreaterThanOrEqual(0);

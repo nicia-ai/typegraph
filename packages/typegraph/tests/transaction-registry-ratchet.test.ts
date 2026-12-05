@@ -27,7 +27,7 @@ import path from "node:path";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
-import { assertRatchetCounts } from "./guards/ratchet-helper";
+import { assertRatchetCount } from "./guards/ratchet-helper";
 import {
   createScanProgram,
   PACKAGE_ROOT,
@@ -453,14 +453,14 @@ describe("transaction registry ratchet", () => {
             OBJECT_KEYED_COLLECTIONS[label]?.keyedBy === "transaction-binding",
         )
         .reduce((total, [, sites]) => total + sites, 0);
-      assertRatchetCounts({ "registry:transaction-binding-keyed": count });
+      assertRatchetCount("registry:transaction-binding-keyed", count);
       expect(count).toBeGreaterThanOrEqual(0);
     },
   );
 
   it('"transaction" in probes only decrease', { timeout: 180_000 }, () => {
     const probes = scanned().transactionProbes;
-    assertRatchetCounts({ "registry:transaction-member-probes": probes });
+    assertRatchetCount("registry:transaction-member-probes", probes);
     expect(probes).toBeGreaterThanOrEqual(0);
   });
 });

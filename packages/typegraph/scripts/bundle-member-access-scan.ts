@@ -110,6 +110,7 @@ import {
 import {
   assignSymbolOrdinals,
   enclosingSymbolPath,
+  normalizeAstNodeText,
 } from "../tests/guards/ast-symbol-key";
 
 /** How one live access classifies, per §Classification above. */
@@ -130,6 +131,8 @@ export type BundleMemberAccessRow = Readonly<{
   symbol: string;
   /** 1-based ordinal within `(file, symbol, member)` in source order. */
   ordinal: number;
+  /** Normalized source text fingerprint of the access node. */
+  fingerprint: string;
   /** 1-based line of the access node. */
   line: number;
   member: OptionalGraphBackendMember;
@@ -852,10 +855,20 @@ export function scanBundleMemberAccesses(): BundleMemberAccessScan {
                 typesSourceFile,
               );
           if (arm !== undefined) {
+            const fingerprintNode =
+              (
+                (ts.isPropertyAccessExpression(node) ||
+                  ts.isElementAccessExpression(node)) &&
+                (ts.isBinaryExpression(node.parent) ||
+                  ts.isReturnStatement(node.parent))
+              ) ?
+                node.parent
+              : node;
             rawRows.push({
               file,
               symbol: enclosingSymbolPath(node, sourceFile),
               kind: candidate.member,
+              fingerprint: normalizeAstNodeText(fingerprintNode, sourceFile),
               line: candidate.line,
               member: candidate.member as OptionalGraphBackendMember,
               class: classifyAccess(

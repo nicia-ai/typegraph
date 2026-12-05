@@ -206,7 +206,7 @@ export default defineConfig({
         test: {
           name: "graph-merge",
           include: GRAPH_MERGE_GLOBS,
-          exclude: SHARED_EXCLUDE,
+          exclude: [...SHARED_EXCLUDE, ...GUARDS_GLOBS],
           // PGlite boots an in-process Postgres per fixture. Serialize files and
           // use generous budgets so normal PGlite startup/cleanup latency does
           // not masquerade as a correctness failure. Scoped to this project so

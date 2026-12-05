@@ -17,7 +17,16 @@
  *        order (LIFO — newest row first), deleting rows whose count hits 0.
  *     2. Apply any remaining decrease to the family's floor.
  *     3. Recompute baseline = floor + sum(remaining row counts) === measured.
+ *
+ * Note on `family-at-or-below-floor` removal checks:
+ * Because `baseline === floor + sum(row.count)` is enforced and every counted
+ * row (`family !== "none"`) must have `count > 0`, a `family-at-or-below-floor`
+ * row cannot go stale while it is still counted in `transitional-ledger.yaml`
+ * (`ledgerTotal > 0` implies `baseline > floor`). Removal of such rows happens
+ * through the decrease path above (`guards:update` shrinks and deletes rows
+ * once the measured count falls back toward the floor).
  */
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -65,6 +74,10 @@ type RemovalCheck =
   | Readonly<{
       kind: "family-at-or-below-floor";
       family: string;
+    }>
+  | Readonly<{
+      kind: "typecheck";
+      tsconfig?: string;
     }>
   | Readonly<{
       kind: "all";
@@ -117,6 +130,8 @@ type RemovalCheckContext = Readonly<{
   repoRoot: string;
   families: ReadonlyMap<string, RatchetEntry>;
   ledger: TransitionalLedger;
+  stage?: LedgerStage;
+  typecheckCache: Map<string, readonly string[]>;
 }>;
 
 type LedgerRowFailure = Readonly<{
@@ -192,6 +207,12 @@ function parseRemovalCheck(raw: unknown, label: string): RemovalCheck {
       const family = assertNonEmptyString(raw["family"], `${label}.family`);
       return { kind, family };
     }
+    case "typecheck": {
+      const rawTsconfig = raw["tsconfig"];
+      if (rawTsconfig === undefined) return { kind };
+      const tsconfig = assertNonEmptyString(rawTsconfig, `${label}.tsconfig`);
+      return { kind, tsconfig };
+    }
     case "all": {
       const rawChecks = raw["checks"];
       if (!Array.isArray(rawChecks) || rawChecks.length === 0) {
@@ -204,7 +225,7 @@ function parseRemovalCheck(raw: unknown, label: string): RemovalCheck {
     }
     default: {
       throw new Error(
-        `${label}.kind must be one of "pattern-absent", "pattern-present", "family-at-or-below-floor", "all"`,
+        `${label}.kind must be one of "pattern-absent", "pattern-present", "family-at-or-below-floor", "typecheck", "all"`,
       );
     }
   }
@@ -496,7 +517,8 @@ function collectCheckedFamilies(check: RemovalCheck): readonly string[] {
       return check.checks.flatMap((child) => collectCheckedFamilies(child));
     }
     case "pattern-absent":
-    case "pattern-present": {
+    case "pattern-present":
+    case "typecheck": {
       return [];
     }
   }
@@ -599,6 +621,96 @@ function findPatternHits(
   return hits;
 }
 
+function resolveTscBinary(): string {
+  const candidates = [
+    path.join(PACKAGE_ROOT, "node_modules", ".bin", "tsc"),
+    path.join(REPO_ROOT, "node_modules", ".bin", "tsc"),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return "tsc";
+}
+
+function runPackageTypecheck(
+  packageRoot: string,
+  tsconfig: string,
+): readonly string[] {
+  const tscBinary = resolveTscBinary();
+  const existingNodeOptions = process.env["NODE_OPTIONS"] ?? "";
+  const nodeOptions =
+    existingNodeOptions.includes("--max-old-space-size") ? existingNodeOptions
+    : existingNodeOptions.length > 0 ?
+      `${existingNodeOptions} --max-old-space-size=12288`
+    : "--max-old-space-size=12288";
+  try {
+    execFileSync(tscBinary, ["-p", tsconfig, "--noEmit"], {
+      cwd: packageRoot,
+      encoding: "utf8",
+      env: { ...process.env, NODE_OPTIONS: nodeOptions },
+      maxBuffer: 16 * 1024 * 1024,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    return [];
+  } catch (error: unknown) {
+    const stdout =
+      isRecord(error) && typeof error["stdout"] === "string" ?
+        error["stdout"]
+      : "";
+    const stderr =
+      isRecord(error) && typeof error["stderr"] === "string" ?
+        error["stderr"]
+      : "";
+    const combined = `${stdout}\n${stderr}`;
+    const tsErrors = combined
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.includes("error TS"));
+    if (tsErrors.length > 0) {
+      return [
+        `tsc -p ${tsconfig} --noEmit: ${tsErrors.length} error(s) (first: ${tsErrors[0]})`,
+      ];
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    return [`tsc -p ${tsconfig} --noEmit failed: ${message}`];
+  }
+}
+
+export function validateRawFloorsWithinBase(
+  baselines: RatchetBaselinesFile,
+  frozenBase: Readonly<Record<string, number>>,
+): readonly string[] {
+  const errors: string[] = [];
+  const rawFamilies = Object.keys(baselines.families)
+    .filter((family) => family.startsWith("raw:"))
+    .toSorted();
+  const baseFamilies = Object.keys(frozenBase).toSorted();
+
+  for (const family of rawFamilies) {
+    if (!(family in frozenBase)) {
+      errors.push(
+        `RAW family "${family}" in ratchet-baselines.json is absent from the frozen Phase 0 BASE`,
+      );
+    }
+  }
+  for (const family of baseFamilies) {
+    const entry = baselines.families[family];
+    const ceiling = frozenBase[family];
+    if (entry === undefined || ceiling === undefined) {
+      errors.push(
+        `Frozen Phase 0 BASE family "${family}" is missing from ratchet-baselines.json`,
+      );
+      continue;
+    }
+    if (entry.floor > ceiling) {
+      errors.push(
+        `RAW family "${family}": floor (${entry.floor}) > frozen Phase 0 BASE (${ceiling}); changing BASE is a design decision, not a ratchet update`,
+      );
+    }
+  }
+  return errors;
+}
+
 function evaluateRemovalCheck(
   check: RemovalCheck,
   context: RemovalCheckContext,
@@ -629,6 +741,10 @@ function evaluateRemovalCheck(
         : [`\`${check.pattern}\` not found in ${check.paths.join(", ")}`];
     }
     case "family-at-or-below-floor": {
+      // Because `baseline === floor + sum(row.count)` is enforced and every
+      // counted row has `count > 0`, a `family-at-or-below-floor` row cannot
+      // go stale in default mode while it is still counted in the ledger;
+      // removal happens through the decrease path (`guards:update`).
       const entry = context.families.get(check.family);
       if (entry === undefined) {
         return [`Unknown family "${check.family}"`];
@@ -640,6 +756,19 @@ function evaluateRemovalCheck(
         ];
       }
       return [];
+    }
+    case "typecheck": {
+      // Runs only at stage L/C7; default mode skips spawning `tsc` so routine
+      // guard runs stay fast and stale detection is decided by the row's
+      // pattern checks.
+      if (context.stage === undefined) return [];
+      const tsconfig = check.tsconfig ?? "tsconfig.json";
+      const cacheKey = `${context.packageRoot}\u0000${tsconfig}`;
+      const cached = context.typecheckCache.get(cacheKey);
+      if (cached !== undefined) return cached;
+      const result = runPackageTypecheck(context.packageRoot, tsconfig);
+      context.typecheckCache.set(cacheKey, result);
+      return result;
     }
     case "all": {
       return check.checks.flatMap((child) =>
@@ -677,6 +806,8 @@ export function evaluateTransitionalLedger(
     repoRoot,
     families,
     ledger,
+    ...(options.stage === undefined ? {} : { stage: options.stage }),
+    typecheckCache: new Map<string, readonly string[]>(),
   };
 
   const staleRows: string[] = [];
@@ -686,6 +817,7 @@ export function evaluateTransitionalLedger(
 
   if (options.stage === undefined) {
     for (const row of ledger.rows) {
+      if (row.removal.kind === "typecheck") continue;
       const failures = evaluateRemovalCheck(row.removal, context);
       if (failures.length === 0) {
         staleRows.push(
@@ -844,15 +976,39 @@ function shrinkFamilyLedgerAndFloor(
   };
 }
 
+function familyPrefixOf(family: string): string {
+  const lastColon = family.lastIndexOf(":");
+  return lastColon === -1 ? "" : family.slice(0, lastColon + 1);
+}
+
+export type RatchetCountAssertOptions = Readonly<{
+  paths?: RatchetPaths;
+  updateMode?: boolean;
+  details?: readonly string[];
+}>;
+
 export type RatchetAssertOptions = Readonly<{
   paths?: RatchetPaths;
   updateMode?: boolean;
   detailsByFamily?: Readonly<Record<string, readonly string[]>>;
+  /**
+   * Optional explicit family prefixes (e.g. `["raw:"]`) whose complete set of
+   * committed baseline families must be present in `measuredByFamily`. Even
+   * when omitted, every prefix appearing in `measuredByFamily` is checked for
+   * exact family-set equality against `ratchet-baselines.json`.
+   */
+  prefixes?: readonly string[];
 }>;
 
-export function assertRatchetCounts(
+function assertRatchetEntriesInternal(
   measuredByFamily: Readonly<Record<string, number>>,
-  options: RatchetAssertOptions = {},
+  options: Readonly<{
+    paths?: RatchetPaths;
+    updateMode?: boolean;
+    detailsByFamily?: Readonly<Record<string, readonly string[]>>;
+    enforcePrefixCompleteness: boolean;
+    prefixes?: readonly string[];
+  }>,
 ): void {
   const paths = options.paths ?? {};
   const updateMode = options.updateMode ?? isRatchetUpdateMode();
@@ -865,6 +1021,27 @@ export function assertRatchetCounts(
   const failures: string[] = [];
   let baselinesDirty = false;
   let ledgerDirty = false;
+
+  if (options.enforcePrefixCompleteness) {
+    const prefixes = new Set<string>(options.prefixes);
+    for (const family of Object.keys(measuredByFamily)) {
+      const prefix = familyPrefixOf(family);
+      if (prefix !== "") prefixes.add(prefix);
+    }
+    for (const prefix of [...prefixes].toSorted()) {
+      const missing = Object.keys(baselines.families)
+        .filter(
+          (family) =>
+            familyPrefixOf(family) === prefix && !(family in measuredByFamily),
+        )
+        .toSorted();
+      if (missing.length > 0) {
+        failures.push(
+          `Ratchet prefix "${prefix}": measured families omitted committed baseline families: ${missing.join(", ")}. Every family under "${prefix}" must be measured.`,
+        );
+      }
+    }
+  }
 
   for (const [family, measured] of Object.entries(measuredByFamily)) {
     const entry = nextFamilies[family];
@@ -926,6 +1103,52 @@ export function assertRatchetCounts(
   if (ledgerDirty) {
     writeTransitionalLedger(ledger, paths.ledgerPath);
   }
+}
+
+/**
+ * Asserts a single scalar ratchet family (for tests that measure one named
+ * count per `it()` rather than a prefix family map).
+ */
+export function assertRatchetCount(
+  family: string,
+  measured: number,
+  options: RatchetCountAssertOptions = {},
+): void {
+  assertRatchetEntriesInternal(
+    { [family]: measured },
+    {
+      ...(options.paths === undefined ? {} : { paths: options.paths }),
+      ...(options.updateMode === undefined ?
+        {}
+      : { updateMode: options.updateMode }),
+      ...(options.details === undefined ?
+        {}
+      : { detailsByFamily: { [family]: options.details } }),
+      enforcePrefixCompleteness: false,
+    },
+  );
+}
+
+/**
+ * Asserts a map of ratchet families and enforces exact family-set equality for
+ * every prefix present in `measuredByFamily` (plus any explicit `prefixes`):
+ * dropping a family from a scanner's family table fails immediately.
+ */
+export function assertRatchetCounts(
+  measuredByFamily: Readonly<Record<string, number>>,
+  options: RatchetAssertOptions = {},
+): void {
+  assertRatchetEntriesInternal(measuredByFamily, {
+    ...(options.paths === undefined ? {} : { paths: options.paths }),
+    ...(options.updateMode === undefined ?
+      {}
+    : { updateMode: options.updateMode }),
+    ...(options.detailsByFamily === undefined ?
+      {}
+    : { detailsByFamily: options.detailsByFamily }),
+    ...(options.prefixes === undefined ? {} : { prefixes: options.prefixes }),
+    enforcePrefixCompleteness: true,
+  });
 }
 
 export type StatementSiteAssertOptions = Readonly<{

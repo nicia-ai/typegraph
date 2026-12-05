@@ -20,9 +20,31 @@ import { describe, expect, it } from "vitest";
 
 import {
   evaluateTransitionalLedger,
+  loadRatchetBaselines,
   loadTransitionalLedger,
   resolveLedgerStageFromEnv,
+  validateRawFloorsWithinBase,
 } from "./ratchet-helper";
+
+/**
+ * Frozen Phase 0 RAW_STATEMENT_TARGET_BASELINE ceilings (M0 / batch 8, before
+ * any C6b lane).
+ *
+ * Changing PHASE0_RAW_BASE is a design decision, not a routine ratchet update:
+ * committed `raw:*` floors in `ratchet-baselines.json` must stay at or below
+ * these ceilings so C7 floors cannot be raised silently alongside baselines.
+ */
+const PHASE0_RAW_BASE: Readonly<Record<string, number>> = {
+  "raw:operations/edge": 9,
+  "raw:operations/node": 7,
+  "raw:operations/composition": 15,
+  "raw:operations/write": 2,
+  "raw:recorded-capture": 22,
+  "raw:claims": 16,
+  "raw:search-sync": 0,
+  "raw:collections": 0,
+  "raw:store": 16,
+};
 
 describe("transitional ledger", () => {
   it("parses cleanly with valid structure and row accounting", () => {
@@ -33,22 +55,44 @@ describe("transitional ledger", () => {
     expect(evaluation.accountingErrors).toEqual([]);
   });
 
+  it("pins every raw:* floor at or below the frozen Phase 0 BASE", () => {
+    const baselines = loadRatchetBaselines();
+    expect(validateRawFloorsWithinBase(baselines, PHASE0_RAW_BASE)).toEqual([]);
+  });
+
+  it("requires a typecheck removal check on the c6b-carries row when present", () => {
+    const ledger = loadTransitionalLedger();
+    const carryRow = ledger.rows.find(
+      (row) => row.id === "c6b-carries-and-legacy-arm",
+    );
+    if (carryRow === undefined) return;
+    const checks =
+      carryRow.removal.kind === "all" ?
+        carryRow.removal.checks
+      : [carryRow.removal];
+    expect(checks.some((check) => check.kind === "typecheck")).toBe(true);
+  });
+
   it("contains no stale rows whose removal check already passes", () => {
     const evaluation = evaluateTransitionalLedger();
     expect(evaluation.staleRows).toEqual([]);
   });
 
-  it("honors TYPEGRAPH_LEDGER_STAGE=L|C7 final-stage semantics when set", () => {
-    const stage = resolveLedgerStageFromEnv();
-    if (stage === undefined) return;
+  it(
+    "honors TYPEGRAPH_LEDGER_STAGE=L|C7 final-stage semantics when set",
+    { timeout: 300_000 },
+    () => {
+      const stage = resolveLedgerStageFromEnv();
+      if (stage === undefined) return;
 
-    const evaluation = evaluateTransitionalLedger({ stage });
-    expect(evaluation.accountingErrors).toEqual([]);
-    const formattedRowFailures = evaluation.stageFailures.map(
-      (failure) =>
-        `[${failure.id}] (owner ${failure.owner}, stage ${failure.stage}): ${failure.failures.join("; ")}`,
-    );
-    expect(formattedRowFailures).toEqual([]);
-    expect(evaluation.floorFailures).toEqual([]);
-  });
+      const evaluation = evaluateTransitionalLedger({ stage });
+      expect(evaluation.accountingErrors).toEqual([]);
+      const formattedRowFailures = evaluation.stageFailures.map(
+        (failure) =>
+          `[${failure.id}] (owner ${failure.owner}, stage ${failure.stage}): ${failure.failures.join("; ")}`,
+      );
+      expect(formattedRowFailures).toEqual([]);
+      expect(evaluation.floorFailures).toEqual([]);
+    },
+  );
 });

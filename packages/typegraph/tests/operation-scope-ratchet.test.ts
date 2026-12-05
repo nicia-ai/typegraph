@@ -1489,7 +1489,7 @@ describe("operation-scope ratchet", () => {
         const key = `boundary-mint:${call.mint}`;
         counts[key] = (counts[key] ?? 0) + 1;
       }
-      assertRatchetCounts(counts);
+      assertRatchetCounts(counts, { prefixes: ["boundary-mint:"] });
     },
   );
 
@@ -1544,7 +1544,10 @@ describe("operation-scope ratchet", () => {
         list.push(`${target.file}#${target.function}`);
         detailsByFamily[key] = list;
       }
-      assertRatchetCounts(measuredByFamily, { detailsByFamily });
+      assertRatchetCounts(measuredByFamily, {
+        detailsByFamily,
+        prefixes: ["raw:"],
+      });
 
       const rawFunctions = new Set(targets.map((target) => target.function));
       expect(

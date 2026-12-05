@@ -48,6 +48,7 @@ import {
   diffSymbolInventory,
   enclosingSymbolPath,
   formatSymbolSiteKey,
+  normalizeCallHeaderText,
 } from "./guards/ast-symbol-key";
 
 const SOURCE_ROOT = path.resolve(
@@ -90,6 +91,8 @@ type InventoryEntry = Readonly<{
   kind: SeamConstructor;
   /** 1-based ordinal within `(file, symbol, kind)` in source order. */
   ordinal: number;
+  /** Normalized call-header fingerprint (callee, type arguments, arguments/keys). */
+  fingerprint: string;
   /** What this wrapper is for. Mandatory. */
   reason: string;
 }>;
@@ -100,6 +103,7 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "holdBindingMembers",
     kind: "deriveTransactionSessionBackend",
     ordinal: 1,
+    fingerprint: "deriveTransactionSessionBackend(backend, overlay as Backend)",
     reason:
       "The transaction backend an adapter's adoptTransaction returns, with each member held as running at its bound handle from its call until it settles; deriving keeps its session, resource and native-transaction records.",
   },
@@ -108,6 +112,8 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "deriveTransactionGateway",
     kind: "deriveTransactionSessionBackendByMember",
     ordinal: 1,
+    fingerprint:
+      "deriveTransactionSessionBackendByMember(base, (key, value) => { ... })",
     reason:
       "The write gateway's session layer: every member, nested port function and atomic executor of a transaction session is classified (read, control, effect) at one wrapper; deriving per member keeps the session declaration, the atomic-session evidence and every resource proof without wrapping members no call reaches.",
   },
@@ -116,6 +122,8 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "bindGatewayCharge",
     kind: "deriveTransactionSessionBackendByMember",
     ordinal: 1,
+    fingerprint:
+      "deriveTransactionSessionBackendByMember(session.base as T, (key, value) => { ... }, gateway)",
     reason:
       "The write gateway's call layer, minted lazily per root call over the session layer: the same session, each settled effect-bearing dispatch charged to the root call's own counter rather than to the session its sibling calls share.",
   },
@@ -124,6 +132,8 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "overlayStatementOperation",
     kind: "deriveBackend",
     ordinal: 1,
+    fingerprint:
+      "deriveBackend(operation, overrideTableMembers(operation, table, restates))",
     reason:
       "A root call's operation with an override table in front of the root (the statement facade's withOverrides): deriving keeps the root's connection, resource and audit records, and attenuates capabilities for the overridden keys unless the table restates them.",
   },
@@ -132,6 +142,8 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "overlayOperation",
     kind: "deriveBackend",
     ordinal: 1,
+    fingerprint:
+      "deriveBackend(base, overrideTableMembers(base, table, restates))",
     reason:
       "A transaction operation with an override table in front of its handle (the statement facade's withOverrides): a derivation of the call's own handle whose statements stay charged to the call.",
   },
@@ -140,6 +152,7 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "installSessionCaptureOverrides",
     kind: "deriveBackend",
     ordinal: 1,
+    fingerprint: "deriveBackend(held, overrideTableMembers(held, table, true))",
     reason:
       "A session capture table installed on the session's surface (recorded capture, the mutation witness): the derivation remains on the session, which openBoundTransactionSession never reassigns, restating capabilities.",
   },
@@ -148,6 +161,7 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "scopeBackendExecution",
     kind: "deriveBackend",
     ordinal: 1,
+    fingerprint: "deriveBackend(sourceBackend, guardedMembers as T)",
     reason:
       "The evolved callback guards every execution member while preserving its transaction/resource provenance, and its session's recorded binding takes the same lifetime.",
   },
@@ -156,6 +170,8 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "buildCallerSerializedBackend",
     kind: "deriveBackend",
     ordinal: 1,
+    fingerprint:
+      "deriveBackend(backend, buildQueuedWriteUnits(backend, queue))",
     reason:
       "A caller-serialized root decorates its own write members and transaction openers with the per-backend serialized queue; deriving keeps every mark and proof the assembled root already carries.",
   },
@@ -164,6 +180,8 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "createSqlBackend",
     kind: "deriveBackend",
     ordinal: 1,
+    fingerprint:
+      "deriveBackend(serializedBackend, buildRootCallAdmissionOverlay(serializedBackend, transactionRoot))",
     reason:
       "An engine built over a caller's transaction admits every member as a call of that transaction; deriving keeps every mark and proof the assembled root already carries, the native-transaction record among them.",
   },
@@ -172,6 +190,7 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "decorateBackend",
     kind: "deriveBackend",
     ordinal: 1,
+    fingerprint: "deriveBackend(base, overrides)",
     reason:
       "The public custom-backend decorator delegates to the same internal construction seam so provenance lineage and every carried backend proof have one owner.",
   },
@@ -180,6 +199,7 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "projectBackendWithout",
     kind: "projectBackend",
     ordinal: 1,
+    fingerprint: "projectBackend(base, retained)",
     reason:
       "The seam composing itself: narrowing by omission is a projection of every retained key, so it inherits the carry rather than repeating it.",
   },
@@ -188,6 +208,8 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "projectGraphBackend",
     kind: "projectBackend",
     ordinal: 1,
+    fingerprint:
+      "projectBackend<GraphBackend, ProjectedGraphBackendKey>(base, GRAPH_BACKEND_PROJECTION_KEYS)",
     reason:
       "The seam composing itself: the portable port projection is the key allowlist applied through the one copying constructor.",
   },
@@ -196,6 +218,7 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "wrapWithManagedClose",
     kind: "deriveBackend",
     ordinal: 1,
+    fingerprint: "deriveBackend(backend, closeOverlay)",
     reason:
       "The seam composing itself: managed close is an overlay of one member, so the idempotent `close` decorates rather than copies.",
   },
@@ -204,6 +227,8 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "sessionSurface",
     kind: "deriveTransactionSessionBackend",
     ordinal: 1,
+    fingerprint:
+      "deriveTransactionSessionBackend<TransactionBackend>(generation.backend, members)",
     reason:
       "the kernel's session surface, built once per session; §15 ruling 2 / N15",
   },
@@ -213,6 +238,7 @@ const INVENTORY: readonly InventoryEntry[] = [
       "buildPostgresEngineProfileInternal/lateMembers/runSchemaWriteTransaction/attempt",
     kind: "deriveBackend",
     ordinal: 1,
+    fingerprint: "deriveBackend(txBackend, { executeSchemaDdl })",
     reason:
       "The control-releasing view of a schema-write transaction, handed to a preflight and to a public schemaWriteTransaction callback: executeSchemaDdl is overridden to release control of the transaction first (that port forwards arbitrary SQL); every other member, and the transaction's connection, stays the same.",
   },
@@ -221,6 +247,7 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "buildPostgresEngineProfileInternal/lateMembers/trustedImport",
     kind: "deriveBackend",
     ordinal: 1,
+    fingerprint: "deriveBackend(tx, { executeRaw })",
     reason:
       "Trusted import runs its bulk path against the caller's transaction with the temporary-write members overridden; the rest of the transaction backend must stay reachable.",
   },
@@ -229,6 +256,8 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "fixedSchemaBackend",
     kind: "deriveBackend",
     ordinal: 1,
+    fingerprint:
+      "deriveBackend(backend, { commitSchemaVersion, setActiveVersion, ...(backend.commitSchemaVersionIfKindsEmpty === undefined ? {} : { commitSchemaVersionIfKindsEmpty }), ...(backend.commitSchemaVersionWithPreflight === undefined ? {} : { commitSchemaVersionWithPreflight }), ...(backend.setActiveVersionWithPreflight === undefined ? {} : { setActiveVersionWithPreflight }), ...(backend.instantiateGraphTemplate === undefined ? {} : { instantiateGraphTemplate }), ...(backend.registerGraphTemplate === undefined ? {} : { registerGraphTemplate }), ...(backend.schemaWriteTransaction === undefined ? {} : { schemaWriteTransaction }) })",
     reason:
       "A table-backed working copy guards its exact allocated backend before exposing it as a Store while retaining the backend's transaction and resource identity.",
   },
@@ -237,6 +266,7 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "withoutBootstrapDdl",
     kind: "deriveBackend",
     ordinal: 1,
+    fingerprint: "deriveBackend(backend, { bootstrapTables })",
     reason:
       "The allocator installs owned tables before Store bootstrap; this derived backend suppresses only repeat bootstrap while retaining the allocated connection and its backend proofs.",
   },
@@ -245,6 +275,8 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "createPostgresWorkingCopyManager/makeBackend",
     kind: "wrapWithManagedClose",
     ordinal: 1,
+    fingerprint:
+      "wrapWithManagedClose(withoutBootstrapDdl(connected), () => { ... })",
     reason:
       "A makeBackend allocation closes its derived connection and then discards the empty, schema-mutable table set it owns, including vector tables created after allocation.",
   },
@@ -253,6 +285,7 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "createPostgresWorkingCopyManager/ephemeral/create",
     kind: "wrapWithManagedClose",
     ordinal: 1,
+    fingerprint: "wrapWithManagedClose(created.backend, () => { ... })",
     reason:
       "An ephemeral working copy closes its derived connection and then discards only the tables owned by its allocation.",
   },
@@ -261,6 +294,7 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "createLocalPgliteBackend",
     kind: "wrapWithManagedClose",
     ordinal: 1,
+    fingerprint: "wrapWithManagedClose(backend, async () => { ... })",
     reason:
       "The batteries-included PGlite factory owns the instance it created, so closing the backend must also close it — once, however many times close is called.",
   },
@@ -269,6 +303,7 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "createLocalSqliteBackend",
     kind: "wrapWithManagedClose",
     ordinal: 1,
+    fingerprint: "wrapWithManagedClose(backend, () => { ... })",
     reason:
       "The batteries-included better-sqlite3 factory owns the handle it opened, so closing the backend must also close it.",
   },
@@ -277,6 +312,7 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "forkedWorkingCopyStrategy/create",
     kind: "wrapWithManagedClose",
     ordinal: 1,
+    fingerprint: "wrapWithManagedClose(connectedBackend, async () => { ... })",
     reason:
       "A forked working copy owns both the connection `connect()` opened and the host-level fork it opened it on, so closing the working copy's backend must release both — once, however many times close is called.",
   },
@@ -285,6 +321,7 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "createHistoryStoreBackendProjection",
     kind: "projectBackend",
     ordinal: 1,
+    fingerprint: "projectBackend(backend, HISTORY_STORE_BACKEND_KEYS)",
     reason:
       "A history store exposes a deliberately narrower port than a live one; the allowlist is what makes the narrowing a decision rather than an omission.",
   },
@@ -293,6 +330,8 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "createEdgeBatchValidationBackend",
     kind: "deriveBackend",
     ordinal: 1,
+    fingerprint:
+      "deriveBackend(backend, { lockNodes, countEdgesAtEndpoint, edgeExistsBetween } satisfies Partial<WriteTarget>)",
     reason:
       "In-batch cardinality accounting reads through the caller's write target, so the reads it issues must see that target's uncommitted rows.",
   },
@@ -301,6 +340,8 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "createRetiringEdgeValidationBackend",
     kind: "deriveBackend",
     ordinal: 1,
+    fingerprint:
+      "deriveBackend(target, { countEdgesAtEndpoint } satisfies Partial<WriteTarget>)",
     reason:
       "A reparent prepares its replacement edge before retiring the incumbent, so its cardinality reads go through the frame's own target with the retiring row already subtracted from the counts it holds.",
   },
@@ -309,6 +350,8 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "createEdgeTransitionValidationBackend",
     kind: "deriveBackend",
     ordinal: 1,
+    fingerprint:
+      "deriveBackend(target, { countEdgesAtEndpoint, edgeExistsBetween } satisfies Partial<WriteTarget>)",
     reason:
       "A batch decides every update, resurrection and window reopen before its first write, so each later item's cardinality and existence reads go through the frame's own target with the earlier items' transitions already applied to the counts.",
   },
@@ -317,6 +360,7 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "createNodeBatchValidationSeams",
     kind: "deriveBackend",
     ordinal: 1,
+    fingerprint: "deriveBackend(backend, reads)",
     reason:
       "Node constraint validation reads through the caller's write target, so the reads it issues must see that target's uncommitted rows. The same read spec is ALSO handed to the write executor, which decorates its own frame target with it; both applications are the one overlay this seam publishes.",
   },
@@ -325,6 +369,7 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "planFrame/mintOverlaidSession",
     kind: "deriveBackend",
     ordinal: 1,
+    fingerprint: "deriveBackend(target, reads)",
     reason:
       "The write frame owns the ONE decoration row work may ask for: a second session over a read overlay of THIS frame's target, so a fused step's uniqueness pre-check sees the pending state its own slice created while the write still lands on the real backend.",
   },
@@ -333,6 +378,7 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "createRecordedBackend",
     kind: "projectGraphBackend",
     ordinal: 1,
+    fingerprint: "projectGraphBackend(backend)",
     reason:
       "The capture decorator overrides members on a projection rather than on the source, because a store backend may be frozen and a Proxy cannot answer for a frozen own property.",
   },
@@ -341,6 +387,8 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "createRecordedBackend",
     kind: "deriveBackend",
     ordinal: 1,
+    fingerprint:
+      'deriveBackend(projectedBackend, { capabilities, ...overrideTableMembers(backend, rawWriteGuardOverrides("backend"), false), insertNode, ...(backend.insertNodeIfAbsent === undefined ? {} : { insertNodeIfAbsent }), ...(backend.insertNodeIfAbsentWithSchemaFence === undefined ? {} : { insertNodeIfAbsentWithSchemaFence }), ...(backend.insertNodeWithSchemaFence === undefined ? {} : { insertNodeWithSchemaFence }), commands, ...(backend.insertNodeNoReturn === undefined ? {} : { insertNodeNoReturn }), ...(backend.insertNodesBatch === undefined ? {} : { insertNodesBatch }), ...(backend.insertNodesBatchReturning === undefined ? {} : { insertNodesBatchReturning }), updateNode, ...(backend.upsertHeterogeneousNodes === undefined ? {} : { upsertHeterogeneousNodes }), ...(backend.updateResolvedNodesBatch === undefined ? {} : { updateResolvedNodesBatch }), ...(backend.updateNodeSet === undefined ? {} : { updateNodeSet }), ...(backend.compareAndSetNode === undefined ? {} : { compareAndSetNode }), deleteNode, hardDeleteNode, ...(backend.hardDeleteNodesBatch === undefined ? {} : { hardDeleteNodesBatch }), insertEdge, ...(backend.insertEdgeNoReturn === undefined ? {} : { insertEdgeNoReturn }), ...(backend.insertEdgesBatch === undefined ? {} : { insertEdgesBatch }), ...(backend.insertEdgesBatchReturning === undefined ? {} : { insertEdgesBatchReturning }), ...(backend.insertEdgesDurableBatchReturning === undefined ? {} : { insertEdgesDurableBatchReturning }), updateEdge, deleteEdge, hardDeleteEdge, ...(backend.deleteEdgesBatch === undefined ? {} : { deleteEdgesBatch }), ...(backend.hardDeleteEdgesBatch === undefined ? {} : { hardDeleteEdgesBatch }), transaction })',
     reason:
       "The capture backend itself: write members forward through the recorded-write path, every other member through the projection.",
   },
@@ -349,6 +397,7 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "createRecordedReadBackend",
     kind: "projectGraphBackend",
     ordinal: 1,
+    fingerprint: "projectGraphBackend(backend)",
     reason:
       "Same re-boxing as recorded capture: the recorded-read binding decorates a fresh projection so a frozen source stays decoratable.",
   },
@@ -357,6 +406,8 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "createRecordedReadBackend/runRecordedReadTransaction",
     kind: "deriveBackend",
     ordinal: 1,
+    fingerprint:
+      "deriveBackend(target, recordedReadExecutionMembers(target, surface, pinned ? undefined : assertOrigin))",
     reason:
       "Recorded algorithms inherit the actual transaction resource while checking allocation ownership around every session read.",
   },
@@ -365,6 +416,8 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "createRecordedReadBackend",
     kind: "deriveBackend",
     ordinal: 1,
+    fingerprint:
+      "deriveBackend(projectedBackend, { ...recordedReadExecutionMembers(backend, surface, assertOrigin), transaction })",
     reason:
       "Recorded reads rewrite the read members to target the recorded relation at a coordinate; the write members forward untouched.",
   },
@@ -373,6 +426,7 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "StoreImplementation/#createHookedQueryBackend",
     kind: "projectGraphBackend",
     ordinal: 1,
+    fingerprint: "projectGraphBackend(backend as GraphBackend)",
     reason:
       "The hooked query backend decorates a projection because store backends are frozen — and this is the site whose spread construction dropped the mark in #435.",
   },
@@ -381,6 +435,8 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "StoreImplementation/#createHookedQueryBackend",
     kind: "deriveBackend",
     ordinal: 1,
+    fingerprint:
+      "deriveBackend(projected, { execute, ...(executeRaw === undefined ? {} : { executeRaw }) })",
     reason:
       "The hooked query backend: `execute`/`executeRaw` are wrapped in the query hooks, and the object must still answer the serialized-connection question its source answers.",
   },
@@ -389,6 +445,7 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "AdapterStoreImplementation/constructor",
     kind: "projectGraphBackend",
     ordinal: 1,
+    fingerprint: "projectGraphBackend(storeRuntime(this).backend)",
     reason:
       "`store.backend` is the portable port a caller may hold, frozen so a consumer cannot decorate the store's own backend in place.",
   },
@@ -400,6 +457,7 @@ type FoundSite = Readonly<{
   symbol: string;
   kind: SeamConstructor;
   ordinal: number;
+  fingerprint: string;
   lineNumber: number;
   line: string;
   constructor: SeamConstructor;
@@ -447,6 +505,7 @@ function scanForSeamCalls(file: string, source: string): readonly FoundSite[] {
           file,
           symbol: enclosingSymbolPath(node, parsed),
           kind: name,
+          fingerprint: normalizeCallHeaderText(node, parsed),
           lineNumber: line + 1,
           line: (lines[line] ?? "").trim(),
           constructor: name,

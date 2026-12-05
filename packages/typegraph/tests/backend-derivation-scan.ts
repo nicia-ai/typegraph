@@ -27,6 +27,7 @@ import { BACKEND_CONSTRUCTION_RESTRICTIONS } from "../eslint.config.mjs";
 import {
   assignSymbolOrdinals,
   enclosingSymbolPath,
+  normalizeAstNodeText,
 } from "./guards/ast-symbol-key";
 
 /** The three members every whole-backend type in this tree carries. */
@@ -54,6 +55,8 @@ export type BackendDerivationSite = Readonly<{
   symbol: string;
   /** 1-based ordinal within `(file, symbol, kind)` in source order. */
   ordinal: number;
+  /** Normalized source text fingerprint of the derivation node. */
+  fingerprint: string;
   /** 1-indexed line of the spread element or rest element. */
   line: number;
   /** The offending source line, trimmed (for diagnostics). */
@@ -188,6 +191,9 @@ export function scanTestBackendDerivations(): BackendDerivationScan {
           sourceFile.getLineAndCharacterOfPosition(node.getStart()).line + 1;
         const text = (sourceFile.text.split("\n")[line - 1] ?? "").trim();
         const symbol = enclosingSymbolPath(node, sourceFile);
+        const fingerprintNode =
+          candidate.kind === "rest-omission" ? node.parent.parent : node;
+        const fingerprint = normalizeAstNodeText(fingerprintNode, sourceFile);
         // Marker test, UNIVERSAL: a union with one non-backend arm is not a
         // backend derivation.
         const isBackend = constituents.every((constituent) =>
@@ -207,6 +213,7 @@ export function scanTestBackendDerivations(): BackendDerivationScan {
           rawSites.push({
             file,
             symbol,
+            fingerprint,
             line,
             text,
             kind: candidate.kind,
@@ -221,6 +228,7 @@ export function scanTestBackendDerivations(): BackendDerivationScan {
           rawNearMisses.push({
             file,
             symbol,
+            fingerprint,
             line,
             text,
             kind: candidate.kind,

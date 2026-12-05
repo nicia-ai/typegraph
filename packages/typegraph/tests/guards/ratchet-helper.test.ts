@@ -13,6 +13,7 @@
  * - stale rows fail in default mode; stage L defers only `later_than_L`
  *   owners; stage C7 fails if any row remains or any family exceeds its floor
  */
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -20,6 +21,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
+  assertRatchetCount,
   assertRatchetCounts,
   assertStatementSiteRatchet,
   evaluateTransitionalLedger,
@@ -29,6 +31,7 @@ import {
   serializeTransitionalLedger,
   type TransitionalLedger,
   UPDATE_COMMAND,
+  validateRawFloorsWithinBase,
   writeRatchetBaselines,
   writeStatementSiteLedger,
   writeTransitionalLedger,
@@ -400,5 +403,232 @@ describe("shared ratchet helper", () => {
     expect(() => {
       assertStatementSiteRatchet(decreased, { paths });
     }).not.toThrow();
+  });
+
+  it("pins exact family-set equality per prefix in assertRatchetCounts while allowing single-key assertRatchetCount", () => {
+    const dir = createFixtureDir();
+    const paths = createFixturePaths(dir);
+    writeRatchetBaselines(
+      {
+        families: {
+          "raw:claims": { floor: 16, baseline: 16 },
+          "raw:collections": { floor: 0, baseline: 0 },
+          "raw:store": { floor: 16, baseline: 16 },
+        },
+      },
+      paths.baselinesPath,
+    );
+    writeTransitionalLedger(
+      { version: 1, later_than_L: ["K2b-2"], rows: [] },
+      paths.ledgerPath,
+    );
+    emptyStatementSiteLedger(paths.statementSiteLedgerPath);
+
+    // Dropping a family from a prefix fails immediately.
+    expect(() => {
+      assertRatchetCounts({ "raw:claims": 16, "raw:store": 16 }, { paths });
+    }).toThrow(/raw:.*raw:collections/);
+
+    // Explicit prefixes also catch an empty measured map.
+    expect(() => {
+      assertRatchetCounts({}, { paths, prefixes: ["raw:"] });
+    }).toThrow(/raw:claims/);
+
+    // Full prefix passes; singular assertRatchetCount checks one scalar family.
+    expect(() => {
+      assertRatchetCounts(
+        { "raw:claims": 16, "raw:collections": 0, "raw:store": 16 },
+        { paths, prefixes: ["raw:"] },
+      );
+      assertRatchetCount("raw:claims", 16, { paths });
+    }).not.toThrow();
+  });
+
+  it("refuses raised raw:* floors above the frozen Phase 0 BASE even when floor === baseline", () => {
+    const frozenBase = { "raw:claims": 16, "raw:store": 16 };
+    expect(
+      validateRawFloorsWithinBase(
+        {
+          families: {
+            "raw:claims": { floor: 16, baseline: 16 },
+            "raw:store": { floor: 16, baseline: 16 },
+          },
+        },
+        frozenBase,
+      ),
+    ).toEqual([]);
+
+    // Editing both floor and baseline to 17 passes row accounting but fails BASE.
+    const violations = validateRawFloorsWithinBase(
+      {
+        families: {
+          "raw:claims": { floor: 17, baseline: 17 },
+          "raw:store": { floor: 16, baseline: 16 },
+        },
+      },
+      frozenBase,
+    );
+    expect(violations).toHaveLength(1);
+    expect(violations[0]).toContain("raw:claims");
+    expect(violations[0]).toContain("17");
+    expect(violations[0]).toContain("16");
+  });
+
+  it("runs typecheck removal checks only at stage L/C7 and fails on tsc --noEmit errors", () => {
+    const dir = createFixtureDir();
+    fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, "tsconfig.json"),
+      JSON.stringify({
+        compilerOptions: {
+          strict: true,
+          noEmit: true,
+          target: "ES2022",
+          module: "ESNext",
+        },
+        include: ["src"],
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(dir, "src", "broken.ts"),
+      'export const badValue: number = "not-a-number";\nexport const carryMarker = true;\n',
+      "utf8",
+    );
+
+    const paths = createFixturePaths(dir);
+    writeRatchetBaselines({ families: {} }, paths.baselinesPath);
+    emptyStatementSiteLedger(paths.statementSiteLedgerPath);
+    writeTransitionalLedger(
+      {
+        version: 1,
+        later_than_L: ["K2b-2"],
+        rows: [
+          {
+            id: "carry-with-typecheck",
+            family: "none",
+            count: 0,
+            owner: "C6b",
+            stage: "L",
+            reason: "Carry row guarded by tsc --noEmit at stage L/C7",
+            removal: {
+              kind: "all",
+              checks: [
+                { kind: "typecheck" },
+                {
+                  kind: "pattern-absent",
+                  pattern: "carryMarker",
+                  paths: ["src"],
+                },
+              ],
+            },
+          },
+        ],
+      },
+      paths.ledgerPath,
+    );
+
+    // Default mode does not spawn tsc and sees the row as live via pattern check.
+    const defaultEval = evaluateTransitionalLedger({
+      paths,
+      packageRoot: dir,
+      repoRoot: dir,
+    });
+    expect(defaultEval.accountingErrors).toEqual([]);
+    expect(defaultEval.staleRows).toEqual([]);
+
+    // Stage L runs tsc --noEmit and reports the TS error even if pattern check passes.
+    fs.writeFileSync(
+      path.join(dir, "src", "broken.ts"),
+      'export const badValue: number = "not-a-number";\n',
+      "utf8",
+    );
+    const stageLEval = evaluateTransitionalLedger({
+      stage: "L",
+      paths,
+      packageRoot: dir,
+      repoRoot: dir,
+    });
+    expect(stageLEval.stageFailures).toHaveLength(1);
+    expect(
+      stageLEval.stageFailures[0]?.failures.some((message) =>
+        message.includes("error TS"),
+      ),
+    ).toBe(true);
+
+    // Fixing the type error clears the typecheck check (only the unremoved row notice remains).
+    fs.writeFileSync(
+      path.join(dir, "src", "broken.ts"),
+      "export const goodValue: number = 42;\n",
+      "utf8",
+    );
+    const fixedEval = evaluateTransitionalLedger({
+      stage: "C7",
+      paths,
+      packageRoot: dir,
+      repoRoot: dir,
+    });
+    expect(fixedEval.stageFailures).toHaveLength(1);
+    expect(
+      fixedEval.stageFailures[0]?.failures.some((message) =>
+        message.includes("error TS"),
+      ),
+    ).toBe(false);
+  });
+
+  it("enforces verify.sh fail-closed explicit VERIFY_BASE and no-write astro check", () => {
+    const repoRoot = path.resolve(import.meta.dirname, "../../../..");
+    const verifyScriptPath = path.join(repoRoot, ".agents", "verify.sh");
+    const scriptSource = fs.readFileSync(verifyScriptPath, "utf8");
+
+    // verify.sh must never execute `astro sync` (must only check and instruct).
+    expect(scriptSource).not.toMatch(/^\s*pnpm\b.*\bastro sync\b/m);
+    expect(scriptSource).toContain("require_docs_types");
+
+    // Extract and run resolve_verify_base directly so explicit empty or
+    // nonexistent VERIFY_BASE fails loudly without falling back to origin/main.
+    const resolveFunctionMatch = /resolve_verify_base\(\) \{[\s\S]*?\n\}/u.exec(
+      scriptSource,
+    );
+    expect(resolveFunctionMatch).not.toBeNull();
+    const resolveFunction = resolveFunctionMatch?.[0] ?? "";
+
+    for (const badBase of ["", "refs/heads/does-not-exist-g0-verify-base"]) {
+      let exitCode = 0;
+      let stderr = "";
+      try {
+        execFileSync(
+          "bash",
+          ["-c", `${resolveFunction}\nresolve_verify_base`],
+          {
+            cwd: repoRoot,
+            env: { ...process.env, VERIFY_BASE: badBase },
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+      } catch (error: unknown) {
+        exitCode =
+          (
+            typeof error === "object" &&
+            error !== null &&
+            "status" in error &&
+            typeof error.status === "number"
+          ) ?
+            error.status
+          : 1;
+        stderr =
+          (
+            typeof error === "object" &&
+            error !== null &&
+            "stderr" in error &&
+            typeof error.stderr === "string"
+          ) ?
+            error.stderr
+          : "";
+      }
+      expect(exitCode).not.toBe(0);
+      expect(stderr).toContain("VERIFY_BASE");
+    }
   });
 });

@@ -50,6 +50,7 @@ import {
   diffSymbolInventory,
   enclosingSymbolPath,
   formatSymbolSiteKey,
+  normalizeAstNodeText,
 } from "./guards/ast-symbol-key";
 
 const SOURCE_ROOT = path.resolve(
@@ -59,8 +60,9 @@ const SOURCE_ROOT = path.resolve(
 
 /**
  * A site the sweep classified as STATICALLY-KEYED (or otherwise not an
- * accumulator), keyed by AST symbol identity `(file, symbol, kind, ordinal)`
- * so moving or reformatting code inside the symbol does not invalidate it.
+ * accumulator), keyed by AST symbol identity `(file, symbol, kind, ordinal,
+ * fingerprint)` so moving or reformatting code inside the symbol does not
+ * invalidate it, while changing the binding or initializer does.
  */
 type AllowedSite = Readonly<{
   /** Path relative to `packages/typegraph/src`. */
@@ -70,6 +72,8 @@ type AllowedSite = Readonly<{
   kind: "empty-object-literal";
   /** 1-based ordinal within `(file, symbol, kind)` in source order. */
   ordinal: number;
+  /** Normalized source text fingerprint (comments stripped, whitespace collapsed). */
+  fingerprint: string;
   /** Why a `{}` literal is correct here. Mandatory. */
   reason: string;
 }>;
@@ -80,6 +84,7 @@ const ALLOWLIST: readonly AllowedSite[] = [
     symbol: "decideInsideDriverScope",
     kind: "empty-object-literal",
     ordinal: 1,
+    fingerprint: "decided: { release?: ReleaseDecision<T> } = {}",
     reason:
       "A one-slot holder with the single static key `release`, set from inside the driver scope; never keyed by data.",
   },
@@ -88,6 +93,8 @@ const ALLOWLIST: readonly AllowedSite[] = [
     symbol: "gateFulltextMethods",
     kind: "empty-object-literal",
     ordinal: 1,
+    fingerprint:
+      "gated: { -readonly [K in keyof GatableFulltextBackend]?: GatableFulltextBackend[K]; } = {}",
     reason:
       "`gated` is keyed by `keyof GatableFulltextBackend` — a closed set of method names written in this file, not data.",
   },
@@ -96,6 +103,7 @@ const ALLOWLIST: readonly AllowedSite[] = [
     symbol: "createSerializedExecutionQueue",
     kind: "empty-object-literal",
     ordinal: 1,
+    fingerprint: "taskMarker: object = {}",
     reason:
       "An identity sentinel compared by reference; no key is ever assigned to it.",
   },
@@ -104,6 +112,8 @@ const ALLOWLIST: readonly AllowedSite[] = [
     symbol: "<module>",
     kind: "empty-object-literal",
     ordinal: 1,
+    fingerprint:
+      "MISSING_GRAPH_BACKEND_PROJECTION_KEYS: Record<Exclude<keyof GraphBackend, ProjectedGraphBackendKey>, never> = {}",
     reason:
       "A compile-time exhaustiveness witness (`Record<Exclude<keyof GraphBackend, …>, never>`); never read, never assigned.",
   },
@@ -112,6 +122,7 @@ const ALLOWLIST: readonly AllowedSite[] = [
     symbol: "validatePropertyModifiers",
     kind: "empty-object-literal",
     ordinal: 1,
+    fingerprint: "searchable = {}",
     reason:
       "The `{ language?: string }` modifier struct in its default form — a fixed shape, not a bag.",
   },
@@ -120,6 +131,7 @@ const ALLOWLIST: readonly AllowedSite[] = [
     symbol: "createRendezvousChannel/finish",
     kind: "empty-object-literal",
     ordinal: 1,
+    fingerprint: "terminal = {}",
     reason:
       "A `{ error?: unknown }` discriminator marking the channel closed; its one key is written by name in this file.",
   },
@@ -128,6 +140,7 @@ const ALLOWLIST: readonly AllowedSite[] = [
     symbol: "compactUndefined",
     kind: "empty-object-literal",
     ordinal: 1,
+    fingerprint: "result: Record<string, unknown> = {}",
     reason:
       "`compactUndefined` rebuilds an OPTION/STRUCT literal whose keys the caller writes out by name (every call site passes a literal). Its result is a public struct compared with `toStrictEqual`, so it must keep `Object.prototype`.",
   },
@@ -136,6 +149,7 @@ const ALLOWLIST: readonly AllowedSite[] = [
     symbol: "buildBackendMembers",
     kind: "empty-object-literal",
     ordinal: 1,
+    fingerprint: "members: Record<PropertyKey, unknown> = {}",
     reason:
       "`buildBackendMembers` assembles a backend from its groups; every key is a backend member name a group returns, written by name in the backend files, not data. The backend keeps `Object.prototype`, as a lazily built one does.",
   },
@@ -146,34 +160,54 @@ type FoundSite = Readonly<{
   symbol: string;
   kind: "empty-object-literal";
   ordinal: number;
+  fingerprint: string;
   lineNumber: number;
   line: string;
 }>;
 
-function isEmptyObjectLiteralExpression(expression: ts.Expression): boolean {
+const ASSIGNMENT_OPERATORS: ReadonlySet<ts.SyntaxKind> = new Set([
+  ts.SyntaxKind.EqualsToken,
+  ts.SyntaxKind.QuestionQuestionEqualsToken,
+  ts.SyntaxKind.BarBarEqualsToken,
+  ts.SyntaxKind.AmpersandAmpersandEqualsToken,
+]);
+
+function inspectEmptyObjectLiteral(
+  expression: ts.Expression,
+): Readonly<{ isEmptyObject: boolean; hasCast: boolean }> {
   let unwrapped: ts.Expression = expression;
+  let hasCast = false;
   while (
     ts.isParenthesizedExpression(unwrapped) ||
     ts.isAsExpression(unwrapped) ||
-    ts.isSatisfiesExpression(unwrapped)
+    ts.isSatisfiesExpression(unwrapped) ||
+    ts.isTypeAssertionExpression(unwrapped)
   ) {
+    if (
+      ts.isAsExpression(unwrapped) ||
+      ts.isSatisfiesExpression(unwrapped) ||
+      ts.isTypeAssertionExpression(unwrapped)
+    ) {
+      hasCast = true;
+    }
     unwrapped = unwrapped.expression;
   }
-  return (
-    ts.isObjectLiteralExpression(unwrapped) && unwrapped.properties.length === 0
-  );
+  return {
+    isEmptyObject:
+      ts.isObjectLiteralExpression(unwrapped) &&
+      unwrapped.properties.length === 0,
+    hasCast,
+  };
 }
 
 /**
- * Sound pre-filter: a statement-position assignment or variable initializer
- * whose RHS unwraps to an empty `ObjectLiteralExpression` (`= {};`,
- * `= {} as ...`, `= {} satisfies ...`, or ASI end-of-line `= {}`) must match
- * this pattern, whereas default parameter values (`options = {},` / `= {})`)
- * do not. Skipping non-matching files avoids parsing large files that only
- * have default-parameter `{}` while preserving exact AST semantics.
+ * Sound pre-filter: a statement-position assignment, variable or class property
+ * initializer, or cast default parameter (`= {} as ...`) whose RHS unwraps to
+ * an empty `ObjectLiteralExpression` must match this pattern, whereas plain
+ * default parameter values (`options = {},` / `= {})`) do not.
  */
 const POSSIBLE_EMPTY_OBJECT_ASSIGNMENT_PATTERN =
-  /=\s*\(*\s*\{(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)*\}\s*\)*\s*(?:;|as\b|satisfies\b|\r?$)/m;
+  /=\s*\(*\s*(?:<[^>]+>\s*)?\{(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)*\}\s*\)*\s*(?:;|as\b|satisfies\b|\}|\r?$)/m;
 
 function scanSourceForEmptyObjectAccumulators(
   file: string,
@@ -198,6 +232,7 @@ function scanSourceForEmptyObjectAccumulators(
       file,
       symbol: enclosingSymbolPath(node, parsed),
       kind: "empty-object-literal",
+      fingerprint: normalizeAstNodeText(node, parsed),
       lineNumber: line + 1,
       line: (lines[line] ?? "").trim(),
     });
@@ -205,18 +240,30 @@ function scanSourceForEmptyObjectAccumulators(
 
   function visit(node: ts.Node): void {
     if (
-      ts.isVariableDeclaration(node) &&
+      (ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node)) &&
       node.initializer !== undefined &&
-      isEmptyObjectLiteralExpression(node.initializer)
+      inspectEmptyObjectLiteral(node.initializer).isEmptyObject
     ) {
       recordAt(node, node.initializer);
     } else if (
       ts.isBinaryExpression(node) &&
-      node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-      ts.isExpressionStatement(node.parent) &&
-      isEmptyObjectLiteralExpression(node.right)
+      ASSIGNMENT_OPERATORS.has(node.operatorToken.kind)
     ) {
-      recordAt(node, node.right);
+      const inspected = inspectEmptyObjectLiteral(node.right);
+      if (
+        inspected.isEmptyObject &&
+        (ts.isExpressionStatement(node.parent) || inspected.hasCast)
+      ) {
+        recordAt(node, node.right);
+      }
+    } else if (
+      (ts.isParameter(node) || ts.isBindingElement(node)) &&
+      node.initializer !== undefined
+    ) {
+      const inspected = inspectEmptyObjectLiteral(node.initializer);
+      if (inspected.isEmptyObject && inspected.hasCast) {
+        recordAt(node, node.initializer);
+      }
     }
     ts.forEachChild(node, visit);
   }
@@ -309,6 +356,30 @@ describe("data-keyed bag ratchet", () => {
     expect(
       scanSourceForEmptyObjectAccumulators("fixture.ts", defaultParams),
     ).toEqual([]);
+  });
+
+  it("catches class property initializers, compound assignments, and cast parameter defaults", () => {
+    const classProperty =
+      "class Registry { readonly entries: Record<string, number> = {}; }";
+    expect(
+      scanSourceForEmptyObjectAccumulators("fixture.ts", classProperty),
+    ).toHaveLength(1);
+
+    const compoundAssignments = [
+      "function init(a?: Record<string, number>, b?: Record<string, number>) {",
+      "  a ??= {};",
+      "  b ||= {};",
+      "}",
+    ].join("\n");
+    expect(
+      scanSourceForEmptyObjectAccumulators("fixture.ts", compoundAssignments),
+    ).toHaveLength(2);
+
+    const castParameterDefault =
+      "function accumulate(bag = {} as Record<string, number>) { return bag; }";
+    expect(
+      scanSourceForEmptyObjectAccumulators("fixture.ts", castParameterDefault),
+    ).toHaveLength(1);
   });
 
   it("scans the tree cheaply enough to stay in the unit suite", () => {

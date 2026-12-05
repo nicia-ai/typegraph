@@ -113,6 +113,8 @@ import {
   diffSymbolInventory,
   enclosingSymbolPath,
   formatSymbolSiteKey,
+  normalizeAstNodeText,
+  normalizeTextFragment,
 } from "./guards/ast-symbol-key";
 
 const RECURSION_PHRASE = "WITH RECURSIVE";
@@ -149,6 +151,8 @@ type FoundSite = Readonly<{
   kind: string;
   /** 1-based ordinal within `(file, symbol, kind)` in source order. */
   ordinal: number;
+  /** Normalized source text fingerprint. */
+  fingerprint: string;
   lineNumber: number;
   /** The site's own source line, trimmed (for diagnostics and fixtures). */
   line: string;
@@ -164,6 +168,8 @@ type InventoryEntry = Readonly<{
   kind: string;
   /** 1-based ordinal within `(file, symbol, kind)` in source order. */
   ordinal: number;
+  /** Normalized source text fingerprint. */
+  fingerprint: string;
   /** "A".."J" for an emission site, "compileQuery default" for the assume call. */
   site: string;
   /** What emits here, or why the assumption is sound here. Mandatory. */
@@ -176,6 +182,7 @@ const EMISSION_SITES: readonly InventoryEntry[] = [
     symbol: "emitRecursiveQuerySql",
     kind: "with-recursive",
     ordinal: 1,
+    fingerprint: "sql`WITH RECURSIVE`,",
     site: "A",
     reason:
       "emitRecursiveQuerySql assembles the top-level SELECT over the compiled recursive CTE list.",
@@ -185,6 +192,8 @@ const EMISSION_SITES: readonly InventoryEntry[] = [
     symbol: "buildReachableCte",
     kind: "with-recursive",
     ordinal: 1,
+    fingerprint:
+      "return sql`WITH RECURSIVE reachable AS (${prepared.baseCase} UNION ALL ${recursiveCase})`;",
     site: "B",
     reason:
       "buildReachableCte compiles a fixed/variable-length traversal into a bounded reachable set.",
@@ -194,6 +203,8 @@ const EMISSION_SITES: readonly InventoryEntry[] = [
     symbol: "buildExhaustiveDirectedReachableCte",
     kind: "with-recursive",
     ordinal: 1,
+    fingerprint:
+      "return sql`WITH RECURSIVE reachable(id, kind) AS (${prepared.baseCase} UNION ${recursiveCase})`;",
     site: "H",
     reason:
       "buildExhaustiveDirectedReachableCte compiles the composition closure subgraph({ composition: true }) reads as a SET-SEMANTICS walk: `UNION` over an (id, kind) frontier, bounded by its visited set with no hop ceiling, because a truncated prefix of a part tree is not an owned unit. Shares its node and kind filters with the hop-bounded builders via prepareReachableFilters, and reads its edge rows by composition membership rather than the read's validity window.",
@@ -203,6 +214,7 @@ const EMISSION_SITES: readonly InventoryEntry[] = [
     symbol: "loadHistoricalClasses",
     kind: "with-recursive",
     ordinal: 1,
+    fingerprint: "WITH RECURSIVE",
     site: "C",
     reason:
       "loadHistoricalClasses reconstructs identity classes as of a historical read coordinate.",
@@ -212,6 +224,7 @@ const EMISSION_SITES: readonly InventoryEntry[] = [
     symbol: "historicalIdentityPeerClassQuery",
     kind: "with-recursive",
     ordinal: 1,
+    fingerprint: "WITH RECURSIVE",
     site: "D",
     reason:
       "historicalIdentityPeerClassQuery expands one seed's peer class for a historical identity read.",
@@ -221,6 +234,7 @@ const EMISSION_SITES: readonly InventoryEntry[] = [
     symbol: "extractPathFromWorkingTable",
     kind: "with-recursive",
     ordinal: 1,
+    fingerprint: "WITH RECURSIVE chain AS (",
     site: "E",
     reason:
       "extractPathFromWorkingTable walks predecessor pointers back to the source through a bounded chain.",
@@ -230,6 +244,7 @@ const EMISSION_SITES: readonly InventoryEntry[] = [
     symbol: "loadIdentityWindowLedger",
     kind: "with-recursive",
     ordinal: 1,
+    fingerprint: "WITH RECURSIVE",
     site: "F",
     reason:
       "loadIdentityWindowLedger reconstructs the identity component ledger across a mutation's window.",
@@ -239,6 +254,8 @@ const EMISSION_SITES: readonly InventoryEntry[] = [
     symbol: "buildReachableCte",
     kind: "with-recursive",
     ordinal: 2,
+    fingerprint:
+      "return sql`WITH RECURSIVE ${sql.raw(WINDOWED_EDGES_CTE)} AS (${windowedEdges}), reachable AS (${prepared.baseCase} UNION ALL ${recursiveCase})`;",
     site: "G",
     reason:
       "buildReachableCte ranks each requested edge kind before expanding the bounded reachable set.",
@@ -248,6 +265,7 @@ const EMISSION_SITES: readonly InventoryEntry[] = [
     symbol: "buildEdgeAcyclicityProbe",
     kind: "with-recursive",
     ordinal: 1,
+    fingerprint: "return sql`WITH RECURSIVE ${body}`;",
     site: "I",
     reason:
       "buildEdgeAcyclicityProbe runs the exhaustive, set-semantics reachability walk an acyclic edge kind's write path, audit, and merge plan-time preview all probe.",
@@ -257,6 +275,7 @@ const EMISSION_SITES: readonly InventoryEntry[] = [
     symbol: "distinctGraphIds",
     kind: "with-recursive",
     ordinal: 1,
+    fingerprint: "WITH RECURSIVE graph_ids(${graphId}, ${step}) AS (",
     site: "J",
     reason:
       "distinctGraphIds walks the distinct graph ids of the anchor tables by index seek (bounded to the page where the dialect keeps text indexes in byte order), and selects a de-duplicating scan instead when the verdict says the engine cannot recurse.",
@@ -270,6 +289,8 @@ const ASSUME_CALL_SITES: readonly InventoryEntry[] = [
     symbol: "COMPILER_DEFAULT_RECURSIVE_TRAVERSAL",
     kind: "assume-call",
     ordinal: 1,
+    fingerprint:
+      'assumeRecursiveTraversalSupported("compileQuery called without a backend")',
     site: "compileQuery default",
     reason:
       "compileQuery's public entry point takes no backend, so it has no capabilities to resolve a verdict from.",
@@ -317,10 +338,16 @@ function scanForRecursionEmissions(
         const { line } = parsed.getLineAndCharacterOfPosition(
           start + foundIndex,
         );
+        const endLine = parsed.getLineAndCharacterOfPosition(
+          start + foundIndex + match[0].length,
+        ).line;
         rawSites.push({
           file,
           symbol: enclosingSymbolPath(node, parsed),
           kind: "with-recursive",
+          fingerprint: normalizeTextFragment(
+            lines.slice(line, endLine + 1).join(" "),
+          ),
           lineNumber: line + 1,
           line: (lines[line] ?? "").trim(),
         });
@@ -368,6 +395,7 @@ function scanForAssumeCalls(
         file,
         symbol: enclosingSymbolPath(node, parsed),
         kind: "assume-call",
+        fingerprint: normalizeAstNodeText(node, parsed),
         lineNumber: line + 1,
         line: (lines[line] ?? "").trim(),
       });
@@ -627,6 +655,7 @@ describe("recursion inventory ratchet", () => {
         symbol: "emitDuplicate",
         kind: "with-recursive",
         ordinal: 1,
+        fingerprint: duplicateLine,
         lineNumber: 10,
         line: duplicateLine,
       },
@@ -635,6 +664,7 @@ describe("recursion inventory ratchet", () => {
         symbol: "emitDuplicate",
         kind: "with-recursive",
         ordinal: 2,
+        fingerprint: duplicateLine,
         lineNumber: 25,
         line: duplicateLine,
       },
@@ -645,6 +675,7 @@ describe("recursion inventory ratchet", () => {
         symbol: "emitDuplicate",
         kind: "with-recursive",
         ordinal: 1,
+        fingerprint: duplicateLine,
         site: "scratch",
         reason:
           "A synthetic single-entry inventory used only to exercise the symbol-keyed diff.",

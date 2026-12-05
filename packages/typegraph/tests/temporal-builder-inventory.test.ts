@@ -42,6 +42,9 @@ import {
   diffSymbolInventory,
   enclosingSymbolPath,
   formatSymbolSiteKey,
+  normalizeAstNodeText,
+  normalizeCallHeaderText,
+  normalizeTextFragment,
   type SymbolSiteSpec,
 } from "./guards/ast-symbol-key";
 
@@ -98,6 +101,8 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "createPostgresOperationGroups/build/upsertHeterogeneousNodes",
     kind: "sql:valid_from",
     ordinal: 1,
+    fingerprint:
+      "(graph_id, kind, id, props, version, valid_from, valid_to, created_at, updated_at)",
     reason: "Heterogeneous CTE column list naming valid_from positionally.",
   },
   {
@@ -105,6 +110,8 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "createPostgresOperationGroups/build/upsertHeterogeneousNodes",
     kind: "sql:valid_from",
     ordinal: 2,
+    fingerprint:
+      'valid_from = CASE WHEN "target".deleted_at IS NULL THEN "target".valid_from ELSE EXCLUDED.valid_from END,',
     reason: "Heterogeneous CTE ON CONFLICT target column assignment.",
   },
   {
@@ -112,6 +119,8 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "createPostgresOperationGroups/build/upsertHeterogeneousNodes",
     kind: "sql:valid_from",
     ordinal: 3,
+    fingerprint:
+      'valid_from = CASE WHEN "target".deleted_at IS NULL THEN "target".valid_from ELSE EXCLUDED.valid_from END,',
     reason: "Heterogeneous CTE live-row valid_from preservation branch.",
   },
   {
@@ -119,6 +128,8 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "createPostgresOperationGroups/build/upsertHeterogeneousNodes",
     kind: "sql:valid_from",
     ordinal: 4,
+    fingerprint:
+      'valid_from = CASE WHEN "target".deleted_at IS NULL THEN "target".valid_from ELSE EXCLUDED.valid_from END,',
     reason: "Heterogeneous CTE resurrected-row EXCLUDED.valid_from forwarding.",
   },
   // drizzle/operations/nodes.ts
@@ -127,6 +138,8 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "atomicNodeCreatePostimage",
     kind: "ident:validFrom",
     ordinal: 1,
+    fingerprint:
+      "validFrom: resolveStampedValidityLowerBound(params.validFrom, params.validTo, timestamp)",
     reason:
       "Postimage property name receiving resolveStampedValidityLowerBound.",
   },
@@ -135,6 +148,7 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "buildInsertNodesBatchWithSchemaFence",
     kind: "ident:validFrom",
     ordinal: 1,
+    fingerprint: "nodes.validFrom",
     reason: "Compare-and-set column list argument (nodes.validFrom).",
   },
   {
@@ -142,6 +156,8 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "buildInsertNodesBatchWithSchemaFence",
     kind: "ident:validFrom",
     ordinal: 2,
+    fingerprint:
+      "castBoundValueForColumn(nodes.validFrom, sqlNull(resolveStampedValidityLowerBound(nodeParams.validFrom, nodeParams.validTo, timestamp)))",
     reason: "castBoundValueForColumn column reference paired with owner call.",
   },
   {
@@ -149,6 +165,7 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "buildAtomicNodeWriteBatchWithSchemaFence",
     kind: "ident:validFrom",
     ordinal: 1,
+    fingerprint: "nodes.validFrom",
     reason: "Compare-and-set column list argument (nodes.validFrom).",
   },
   {
@@ -156,6 +173,8 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "buildAtomicNodeWriteBatchWithSchemaFence",
     kind: "ident:validFrom",
     ordinal: 2,
+    fingerprint:
+      "castBoundValueForColumn(nodes.validFrom, sqlNull(postimage.validFrom))",
     reason: "castBoundValueForColumn column reference forwarding postimage.",
   },
   {
@@ -163,6 +182,7 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "buildAtomicNodeWriteBatchWithSchemaFence",
     kind: "ident:validFrom",
     ordinal: 3,
+    fingerprint: "sqlNull(postimage.validFrom)",
     reason: "Forwards postimage.validFrom already stamped by owner.",
   },
   {
@@ -170,6 +190,7 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "buildAtomicNodeWriteBatchWithSchemaFence",
     kind: "ident:validFrom",
     ordinal: 4,
+    fingerprint: "qualifiedColumn(targetAlias, nodes.validFrom)",
     reason:
       "Atomic upsert incumbent read (qualifiedColumn(targetAlias, nodes.validFrom)).",
   },
@@ -178,6 +199,7 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "buildAtomicNodeWriteBatchWithSchemaFence",
     kind: "ident:validFrom",
     ordinal: 5,
+    fingerprint: "quotedColumn(nodes.validFrom)",
     reason: "Atomic upsert assignment target (quotedColumn(nodes.validFrom)).",
   },
   {
@@ -185,6 +207,7 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "buildAtomicNodeWriteBatchWithSchemaFence",
     kind: "ident:validFrom",
     ordinal: 6,
+    fingerprint: "excluded(nodes.validFrom)",
     reason:
       "Atomic upsert excluded-row forwarding (excluded(nodes.validFrom)).",
   },
@@ -193,6 +216,7 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "buildAtomicNodeWriteBatchWithSchemaFence",
     kind: "ident:validFrom",
     ordinal: 7,
+    fingerprint: "quotedColumn(nodes.validFrom)",
     reason:
       "Second atomic upsert assignment target (quotedColumn(nodes.validFrom)).",
   },
@@ -201,6 +225,7 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "buildAtomicNodeWriteBatchWithSchemaFence",
     kind: "ident:validFrom",
     ordinal: 8,
+    fingerprint: "excluded(nodes.validFrom)",
     reason:
       "Second atomic upsert excluded-row forwarding (excluded(nodes.validFrom)).",
   },
@@ -209,6 +234,7 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "buildUpdateNode",
     kind: "ident:validFrom",
     ordinal: 1,
+    fingerprint: "quotedColumn(nodes.validFrom)",
     reason: "Update SET target column reference paired with owner call.",
   },
   {
@@ -216,6 +242,8 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "buildUpdateNode",
     kind: "ident:validFrom",
     ordinal: 2,
+    fingerprint:
+      "expectedValidFromPredicate(nodes.validFrom, params.expectedValidFrom)",
     reason: "Compare-and-set fence column argument (nodes.validFrom).",
   },
   // drizzle/operations/edges.ts
@@ -224,6 +252,7 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "atomicEdgeUpdatePostimage",
     kind: "ident:valid_from",
     ordinal: 1,
+    fingerprint: "existing.valid_from",
     reason: "Forwards existing.valid_from from the guarded update preimage.",
   },
   {
@@ -231,6 +260,7 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "buildAtomicConvergeEdges",
     kind: "ident:validFrom",
     ordinal: 1,
+    fingerprint: "edges.validFrom",
     reason: "Column list reference (edges.validFrom).",
   },
   {
@@ -238,6 +268,8 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "buildAtomicConvergeEdges",
     kind: "ident:validFrom",
     ordinal: 2,
+    fingerprint:
+      "castBoundValueForColumn(edges.validFrom, sqlNull(resolveStampedValidityLowerBound(params.validFrom, params.validTo, timestamp)))",
     reason: "castBoundValueForColumn column reference paired with owner call.",
   },
   {
@@ -245,6 +277,7 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "buildInsertEdgesBatchWithSchemaFenceStatement",
     kind: "ident:validFrom",
     ordinal: 1,
+    fingerprint: "edges.validFrom",
     reason: "Column list reference (edges.validFrom).",
   },
   {
@@ -252,6 +285,8 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "buildInsertEdgesBatchWithSchemaFenceStatement",
     kind: "ident:validFrom",
     ordinal: 2,
+    fingerprint:
+      "castBoundValueForColumn(edges.validFrom, sqlNull(postimage.storedLowerBound))",
     reason: "castBoundValueForColumn column reference forwarding postimage.",
   },
   {
@@ -259,6 +294,7 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "buildUpdateEdge",
     kind: "ident:validFrom",
     ordinal: 1,
+    fingerprint: "params.validFrom !== undefined",
     reason:
       "Gate checking params.validFrom !== undefined before pass-through owner.",
   },
@@ -267,6 +303,7 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "buildUpdateEdge",
     kind: "ident:validFrom",
     ordinal: 2,
+    fingerprint: "quotedColumn(edges.validFrom)",
     reason: "Update SET target column reference paired with stated owner call.",
   },
   {
@@ -274,6 +311,8 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "buildUpdateEdge",
     kind: "ident:validFrom",
     ordinal: 3,
+    fingerprint:
+      "expectedValidFromPredicate(edges.validFrom, params.expectedValidFrom)",
     reason: "Compare-and-set fence column argument (edges.validFrom).",
   },
   {
@@ -281,6 +320,8 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "buildAtomicEdgeResolvedUpdateBatch",
     kind: "ident:validFrom",
     ordinal: 1,
+    fingerprint:
+      "expectedValidFromPredicate(edges.validFrom, existing.valid_from ?? EXPECTED_SQL_NULL)",
     reason: "expectedValidFromPredicate column reference comparing preimage.",
   },
   {
@@ -288,6 +329,7 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "buildAtomicEdgeResolvedUpdateBatch",
     kind: "ident:valid_from",
     ordinal: 1,
+    fingerprint: "existing.valid_from ?? EXPECTED_SQL_NULL",
     reason: "expectedValidFromPredicate existing.valid_from preimage read.",
   },
   {
@@ -295,6 +337,8 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "buildAssertAtomicEdgeMutationPostimages",
     kind: "ident:validFrom",
     ordinal: 1,
+    fingerprint:
+      "castBoundValueForColumn(edges.validFrom, sqlNull(first.storedLowerBound))",
     reason: "castBoundValueForColumn column reference forwarding preimage.",
   },
   // drizzle/trusted-import.ts
@@ -303,6 +347,8 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "createSqliteTrustedImportSession",
     kind: "sql:valid_from",
     ordinal: 1,
+    fingerprint:
+      "(graph_id, kind, id, props, version, valid_from, valid_to, created_at, updated_at)",
     reason: "SQLite node INSERT column list.",
   },
   {
@@ -310,6 +356,8 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "createSqliteTrustedImportSession",
     kind: "sql:valid_from",
     ordinal: 2,
+    fingerprint:
+      "(graph_id, id, kind, from_kind, from_id, to_kind, to_id, props, match_identity_name, match_identity_key, valid_from, valid_to, created_at, updated_at)",
     reason: "SQLite edge INSERT column list.",
   },
   {
@@ -317,6 +365,8 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "createPostgresTrustedImportSession",
     kind: "sql:valid_from",
     ordinal: 1,
+    fingerprint:
+      "(graph_id, kind, id, props, version, valid_from, valid_to, created_at, updated_at)",
     reason: "Postgres node INSERT column list.",
   },
   {
@@ -324,6 +374,8 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "createPostgresTrustedImportSession",
     kind: "sql:valid_from",
     ordinal: 2,
+    fingerprint:
+      "SELECT graph_id, kind, id, props::jsonb, 1, valid_from, valid_to, created_at, created_at",
     reason: "Postgres node SELECT projection naming valid_from.",
   },
   {
@@ -331,6 +383,8 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "createPostgresTrustedImportSession",
     kind: "sql:valid_from",
     ordinal: 3,
+    fingerprint:
+      ") AS imported(graph_id, kind, id, props, valid_from, valid_to, created_at)`;",
     reason: "Postgres node UNNEST alias column list.",
   },
   {
@@ -338,6 +392,8 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "createPostgresTrustedImportSession",
     kind: "sql:valid_from",
     ordinal: 4,
+    fingerprint:
+      "(graph_id, id, kind, from_kind, from_id, to_kind, to_id, props, match_identity_name, match_identity_key, valid_from, valid_to, created_at, updated_at)",
     reason: "Postgres edge INSERT column list.",
   },
   {
@@ -345,6 +401,8 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "createPostgresTrustedImportSession",
     kind: "sql:valid_from",
     ordinal: 5,
+    fingerprint:
+      "match_identity_name, match_identity_key, valid_from, valid_to, created_at, created_at",
     reason: "Postgres edge SELECT projection naming valid_from.",
   },
   {
@@ -352,6 +410,8 @@ const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
     symbol: "createPostgresTrustedImportSession",
     kind: "sql:valid_from",
     ordinal: 6,
+    fingerprint:
+      "match_identity_name, match_identity_key, valid_from, valid_to, created_at",
     reason: "Postgres edge UNNEST alias column list.",
   },
 ];
@@ -406,12 +466,13 @@ function countCalls(source: string, owner: string): number {
 }
 
 const OWNER_CALLEES = new Set([STAMPING_OWNER, STATED_OWNER]);
-const COLUMN_TOKEN_PATTERN = /\b(?:validFrom|valid_from)\b/g;
+const COLUMN_TOKEN_PATTERN = /validFrom|valid_from/g;
 
 function isInsideOwnerCall(node: ts.Node): boolean {
   let current: ts.Node = node;
   while (!ts.isSourceFile(current)) {
     current = current.parent;
+    if (ts.isFunctionLike(current)) return false;
     if (
       ts.isCallExpression(current) &&
       ts.isIdentifier(current.expression) &&
@@ -421,6 +482,27 @@ function isInsideOwnerCall(node: ts.Node): boolean {
     }
   }
   return false;
+}
+
+function identifierMentionFingerprint(
+  node: ts.Node,
+  sourceFile: ts.SourceFile,
+): string {
+  let target: ts.Node = node;
+  if (ts.isPropertyAccessExpression(node.parent) && node.parent.name === node) {
+    target = node.parent;
+    if (ts.isBinaryExpression(target.parent)) {
+      target = target.parent;
+    } else if (ts.isCallExpression(target.parent)) {
+      return normalizeCallHeaderText(target.parent, sourceFile);
+    }
+  } else if (
+    ts.isPropertyAssignment(node.parent) &&
+    node.parent.name === node
+  ) {
+    target = node.parent;
+  }
+  return normalizeAstNodeText(target, sourceFile);
 }
 
 function scanNonOwnerColumnMentions(
@@ -434,13 +516,14 @@ function scanNonOwnerColumnMentions(
     /* setParentNodes */ true,
     ts.ScriptKind.TS,
   );
+  const lines = source.split("\n");
   const rawSites: (Omit<SymbolSiteSpec, "ordinal"> &
     Readonly<{ lineNumber: number }>)[] = [];
 
   function visit(node: ts.Node): void {
     if (
-      ts.isIdentifier(node) &&
-      (node.text === "validFrom" || node.text === "valid_from")
+      (ts.isIdentifier(node) || ts.isPrivateIdentifier(node)) &&
+      COLUMN_MENTION.test(node.text)
     ) {
       if (!isInsideOwnerCall(node)) {
         const lineNumber =
@@ -450,6 +533,7 @@ function scanNonOwnerColumnMentions(
           file: relativePath,
           symbol: enclosingSymbolPath(node, sourceFile),
           kind: `ident:${node.text}`,
+          fingerprint: identifierMentionFingerprint(node, sourceFile),
           lineNumber,
         });
       }
@@ -463,14 +547,15 @@ function scanNonOwnerColumnMentions(
       const start = node.getStart(sourceFile);
       const slice = source.slice(start, node.end);
       for (const match of slice.matchAll(COLUMN_TOKEN_PATTERN)) {
-        const lineNumber =
-          sourceFile.getLineAndCharacterOfPosition(start + match.index).line +
-          1;
+        const { line } = sourceFile.getLineAndCharacterOfPosition(
+          start + match.index,
+        );
         rawSites.push({
           file: relativePath,
           symbol: enclosingSymbolPath(node, sourceFile),
           kind: `sql:${match[0]}`,
-          lineNumber,
+          fingerprint: normalizeTextFragment(lines[line] ?? ""),
+          lineNumber: line + 1,
         });
       }
     }
@@ -542,5 +627,17 @@ describe("the stamping-site inventory (I5)", () => {
       expect(role.length).toBeGreaterThan(0);
     }
     expect(Object.keys(BACKEND_COLUMN_FILES)).toHaveLength(16);
+  });
+
+  it("catches substring column identifiers and closures nested inside owner calls", () => {
+    const fixture = [
+      "function sneaky(validFromFallback: string, row: { valid_from_copy: string }) {",
+      "  const copy = row.valid_from_copy;",
+      "  resolveStampedValidityLowerBound(undefined, undefined, () => validFromFallback);",
+      "  return copy;",
+      "}",
+    ].join("\n");
+    const found = scanNonOwnerColumnMentions("drizzle/fixture.ts", fixture);
+    expect(found.length).toBeGreaterThanOrEqual(4);
   });
 });

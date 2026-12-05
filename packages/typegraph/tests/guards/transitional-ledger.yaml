@@ -49,6 +49,7 @@ rows:
     removal:
       kind: all
       checks:
+        - kind: typecheck
         - kind: pattern-absent
           pattern: "[L]egacyStatementSource|[L]egacyBundlePort|[l]egacyBundleSource|[b]undleStatementSource"
           paths:

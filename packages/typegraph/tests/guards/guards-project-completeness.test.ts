@@ -15,6 +15,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -62,11 +63,133 @@ const GUARD_SIGNALS: readonly GuardSignal[] = [
     pattern: /\bSOURCE_ROOT\b/u,
   },
   {
-    name: "pinned key/export/surface/lane inventory",
+    name: "pinned key/export/surface/lane/spec inventory",
     pattern:
-      /\b(?:DERIVABLE_KEY_REASONS|NON_DERIVABLE_KEY_REASONS|MISSING_PEER_LEDGER|BASE_SCHEMA_RELEASES|GRAPH_RELATIONS|NOT_GRAPH_SCOPED|ROOT_VALUE_EXPORTS|PENDING_BACKEND_CONTRACT_LEAKS|PUBLISHED_HANDLES|PRE_SR_DEBT_CEILINGS|ALLOWED_MODEL_IMPORTS|MODULE_ALLOWLIST|EXPECTED_LANES|RECORDED_CLASSIFICATIONS|LANE_SCRIPT_RELATIVE_PATH|ALIAS_PREFIX)\b/u,
+      /\b(?:DERIVABLE_KEY_REASONS|NON_DERIVABLE_KEY_REASONS|MISSING_PEER_LEDGER|BASE_SCHEMA_RELEASES|GRAPH_RELATIONS|NOT_GRAPH_SCOPED|ROOT_VALUE_EXPORTS|PENDING_BACKEND_CONTRACT_LEAKS|PUBLISHED_HANDLES|PRE_SR_DEBT_CEILINGS|ALLOWED_MODEL_IMPORTS|MODULE_ALLOWLIST|EXPECTED_LANES|RECORDED_CLASSIFICATIONS|LANE_SCRIPT_RELATIVE_PATH|ALIAS_PREFIX|ENGINE_PINS)\b/u,
   },
 ];
+
+const SRC_SEGMENT_PATTERN = /(?:^|[/\\])src(?:[/\\]|$)/u;
+const READ_FILE_PREFILTER = /\breadFile(?:Sync)?\b/u;
+
+function expressionMentionsSourcePath(
+  node: ts.Node,
+  sourcePathIdentifiers: ReadonlySet<string>,
+): boolean {
+  if (
+    ts.isStringLiteral(node) ||
+    ts.isNoSubstitutionTemplateLiteral(node) ||
+    ts.isTemplateHead(node) ||
+    ts.isTemplateMiddleOrTemplateTail(node)
+  ) {
+    return SRC_SEGMENT_PATTERN.test(node.text);
+  }
+  if (ts.isIdentifier(node)) {
+    return sourcePathIdentifiers.has(node.text);
+  }
+  let matched = false;
+  ts.forEachChild(node, (child) => {
+    if (
+      !matched &&
+      expressionMentionsSourcePath(child, sourcePathIdentifiers)
+    ) {
+      matched = true;
+    }
+  });
+  return matched;
+}
+
+function isReadFileCall(node: ts.CallExpression): boolean {
+  const callee = node.expression;
+  if (
+    ts.isIdentifier(callee) &&
+    (callee.text === "readFileSync" || callee.text === "readFile")
+  ) {
+    return true;
+  }
+  if (
+    ts.isPropertyAccessExpression(callee) &&
+    (callee.name.text === "readFileSync" || callee.name.text === "readFile")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Detects `readFileSync` / `readFile` calls reading a path built with a `"src"`
+ * segment (directly or via local path constants/helpers), without tripping on
+ * ordinary `import ... from "../src/..."` statements or temp-dir fixtures.
+ */
+function readsSourcePathByPlainPath(source: string): boolean {
+  if (!READ_FILE_PREFILTER.test(source)) return false;
+  const parsed = ts.createSourceFile(
+    "candidate.test.ts",
+    source,
+    ts.ScriptTarget.Latest,
+    /* setParentNodes */ true,
+    ts.ScriptKind.TS,
+  );
+  const sourcePathIdentifiers = new Set<string>();
+  const variableDeclarations: ts.VariableDeclaration[] = [];
+  const readCalls: ts.CallExpression[] = [];
+
+  function collect(node: ts.Node): void {
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.initializer !== undefined
+    ) {
+      variableDeclarations.push(node);
+    } else if (ts.isCallExpression(node) && isReadFileCall(node)) {
+      readCalls.push(node);
+    }
+    ts.forEachChild(node, collect);
+  }
+  collect(parsed);
+
+  // Propagate path variables holding a "src" segment to fixed point.
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const declaration of variableDeclarations) {
+      if (
+        !ts.isIdentifier(declaration.name) ||
+        declaration.initializer === undefined
+      ) {
+        continue;
+      }
+      if (sourcePathIdentifiers.has(declaration.name.text)) continue;
+      if (
+        expressionMentionsSourcePath(
+          declaration.initializer,
+          sourcePathIdentifiers,
+        )
+      ) {
+        sourcePathIdentifiers.add(declaration.name.text);
+        changed = true;
+      }
+    }
+  }
+
+  return readCalls.some((call) => {
+    const firstArgument = call.arguments[0];
+    return (
+      firstArgument !== undefined &&
+      expressionMentionsSourcePath(firstArgument, sourcePathIdentifiers)
+    );
+  });
+}
+
+function detectGuardSignals(source: string): readonly string[] {
+  const matched = GUARD_SIGNALS.filter((signal) =>
+    signal.pattern.test(source),
+  ).map((signal) => signal.name);
+  if (readsSourcePathByPlainPath(source)) {
+    matched.push('readFile/readFileSync of path with "src" segment');
+  }
+  return matched;
+}
 
 function collectTestFiles(directory: string): readonly string[] {
   const results: string[] = [];
@@ -122,17 +245,33 @@ describe("guards vitest project completeness", () => {
     const guardsOverlaps = GUARDS_TEST_FILES.filter(
       (relativePath) =>
         pgliteSet.has(relativePath) ||
-        relativePath.startsWith("tests/graph-merge/") ||
         relativePath.startsWith("tests/property/graph-merge/") ||
         relativePath.startsWith("tests/backends/postgres/pglite-") ||
         relativePath.startsWith("tests/do-sqlite/"),
     );
     expect(guardsOverlaps).toEqual([]);
 
+    const vitestConfig = fs.readFileSync(
+      path.join(PACKAGE_ROOT, "vitest.config.ts"),
+      "utf8",
+    );
+    expect(vitestConfig).toContain(
+      "exclude: [...SHARED_EXCLUDE, ...GUARDS_GLOBS]",
+    );
+
     const nonPgliteEntries = GUARDS_PGLITE_TEST_FILES.filter(
       (relativePath) => !pgliteSet.has(relativePath),
     );
     expect(nonPgliteEntries).toEqual([]);
+  });
+
+  it("serializes guards:update with --no-file-parallelism so shared data writes cannot race", () => {
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(PACKAGE_ROOT, "package.json"), "utf8"),
+    ) as Readonly<{ scripts?: Readonly<Record<string, string>> }>;
+    expect(manifest.scripts?.["guards:update"]).toContain(
+      "--no-file-parallelism",
+    );
   });
 
   it("includes every test file under tests/guards/", () => {
@@ -145,6 +284,33 @@ describe("guards vitest project completeness", () => {
     expect(missing).toEqual([]);
   });
 
+  it("detects plain-path src/ reads via readFileSync or readFile without false positives on imports", () => {
+    const plainReadSync = [
+      'import fs from "node:fs";',
+      'import path from "node:path";',
+      'const TARGET = path.join(ROOT, "src", "store", "store.ts");',
+      'const content = fs.readFileSync(TARGET, "utf8");',
+    ].join("\n");
+    expect(detectGuardSignals(plainReadSync)).toContain(
+      'readFile/readFileSync of path with "src" segment',
+    );
+
+    const plainReadAsync = [
+      'import { readFile } from "node:fs/promises";',
+      'const content = await readFile("../src/backend/types.ts", "utf8");',
+    ].join("\n");
+    expect(detectGuardSignals(plainReadAsync)).toContain(
+      'readFile/readFileSync of path with "src" segment',
+    );
+
+    const ordinaryBehavioralTest = [
+      'import { readFile } from "node:fs/promises";',
+      'import { defineGraph } from "../src";',
+      'const out = await readFile(path.join(tempDir, "output.json"), "utf8");',
+    ].join("\n");
+    expect(detectGuardSignals(ordinaryBehavioralTest)).toEqual([]);
+  });
+
   it("includes every test file that reads a baseline, ledger, inventory, static scan, or shared guard helper", () => {
     const violations: string[] = [];
     for (const relativePath of collectTestFiles(TESTS_ROOT)) {
@@ -154,9 +320,7 @@ describe("guards vitest project completeness", () => {
         path.join(PACKAGE_ROOT, relativePath),
         "utf8",
       );
-      const matchedSignals = GUARD_SIGNALS.filter((signal) =>
-        signal.pattern.test(source),
-      ).map((signal) => signal.name);
+      const matchedSignals = detectGuardSignals(source);
       if (matchedSignals.length > 0) {
         violations.push(
           `${relativePath} matched [${matchedSignals.join(", ")}]`,

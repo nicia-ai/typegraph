@@ -34,7 +34,7 @@ import {
   UNBUNDLED_OPTIONAL_MEMBERS,
 } from "../src/backend/capabilities/bundle-registry";
 import { formatSymbolSiteKey } from "./guards/ast-symbol-key";
-import { assertRatchetCounts } from "./guards/ratchet-helper";
+import { assertRatchetCount } from "./guards/ratchet-helper";
 
 /**
  * Per-class and total counts (`bundle-access:*`) live in
@@ -42,15 +42,15 @@ import { assertRatchetCounts } from "./guards/ratchet-helper";
  * ratchet helper (`tests/guards/ratchet-helper.ts`).
  */
 const GUARDED_FACADE_KEYS = [
-  "graph-merge/store-operation.ts#operateStore[executeStatement#1]",
+  'graph-merge/store-operation.ts#operateStore[executeStatement#1]=dispatch(control, "executeStatement", asCompiledWriteStatementSql(sql` INSERT INTO ${sql.identifier(storeOperationsTableName(store.revisionSchema))} (graph_id, origin, scope, idempotency_key, operation_digest, evidence) VALUES (${store.graphId}, ${request.target.owner.origin}, ${request.target.scope}, ${request.idempotencyKey}, ${operationDigest}, ${serialized}) `))',
 ] as const;
 const ANNOTATED_RESIDUE_KEYS = [
-  "backend/migrate-recorded-time.ts#requireStatements[executeStatement#1]",
-  "backend/migrate-recorded-time.ts#requireStatements[executeStatement#2]",
-  "identity/sql-target.ts#requireStatementTarget[executeStatement#1]",
-  "identity/sql-target.ts#executeIdentityStatement[executeStatement#1]",
-  "store/recorded-capture/guards.ts#requireCaptureStatements[executeStatement#1]",
-  "store/recorded-capture/guards.ts#executeStatement[executeStatement#1]",
+  "backend/migrate-recorded-time.ts#requireStatements[executeStatement#1]=target.executeStatement === undefined",
+  "backend/migrate-recorded-time.ts#requireStatements[executeStatement#2]=return target.executeStatement;",
+  'identity/sql-target.ts#requireStatementTarget[executeStatement#1]=hasStatement(target, "executeStatement")',
+  'identity/sql-target.ts#executeIdentityStatement[executeStatement#1]=dispatch(target, "executeStatement", asCompiledWriteStatementSql(statement))',
+  'store/recorded-capture/guards.ts#requireCaptureStatements[executeStatement#1]=hasStatement(source, "executeStatement")',
+  'store/recorded-capture/guards.ts#executeStatement[executeStatement#1]=dispatch(source, "executeStatement", asCompiledWriteStatementSql(query))',
 ] as const;
 
 function rowKey(
@@ -59,6 +59,7 @@ function rowKey(
     symbol: string;
     member: string;
     ordinal: number;
+    fingerprint: string;
   }>,
 ): string {
   return formatSymbolSiteKey({
@@ -66,6 +67,7 @@ function rowKey(
     symbol: row.symbol,
     kind: row.member,
     ordinal: row.ordinal,
+    fingerprint: row.fingerprint,
   });
 }
 
@@ -168,9 +170,7 @@ describe("live bundle member access scan (I6, T21)", () => {
     const guardedRows = scan.rows.filter(
       (row) => row.class === "guarded-facade",
     );
-    assertRatchetCounts({
-      "bundle-access:guarded-facade": guardedRows.length,
-    });
+    assertRatchetCount("bundle-access:guarded-facade", guardedRows.length);
     expect(guardedRows.map((row) => rowKey(row))).toEqual(GUARDED_FACADE_KEYS);
     expect(
       guardedRows.every(
@@ -216,14 +216,9 @@ describe("live bundle member access scan (I6, T21)", () => {
 
   it("reports zero pilot-class accesses (I6 target, T22(d))", () => {
     const pilotRows = scan.rows.filter((row) => row.class === "pilot");
-    assertRatchetCounts(
-      { "bundle-access:pilot": scan.byClass.pilot },
-      {
-        detailsByFamily: {
-          "bundle-access:pilot": pilotRows.map((row) => rowKey(row)),
-        },
-      },
-    );
+    assertRatchetCount("bundle-access:pilot", scan.byClass.pilot, {
+      details: pilotRows.map((row) => rowKey(row)),
+    });
     expect(
       pilotRows.map((row) => rowKey(row)),
       "every pilot-class row must be rewired or annotated away; none remain",
@@ -235,10 +230,8 @@ describe("live bundle member access scan (I6, T21)", () => {
       (row) => row.class === "annotated-residue",
     );
     const pairs = new Set(annotatedRows.map((row) => pairKey(row)));
-    assertRatchetCounts({
-      "bundle-access:annotated-residue": annotatedRows.length,
-      "bundle-access:annotated-residue-pairs": pairs.size,
-    });
+    assertRatchetCount("bundle-access:annotated-residue", annotatedRows.length);
+    assertRatchetCount("bundle-access:annotated-residue-pairs", pairs.size);
     expect([...pairs].toSorted()).toEqual(
       [
         "identity/sql-target.ts#executeStatement",
@@ -314,7 +307,7 @@ describe("live bundle member access scan (I6, T21)", () => {
     }
     expect(mismatches).toEqual([]);
     expect(scan.byClass.reasoned).toBe(reasonedTotal);
-    assertRatchetCounts({ "bundle-access:reasoned-floor": reasonedTotal });
+    assertRatchetCount("bundle-access:reasoned-floor", reasonedTotal);
   });
 
   it("counts each optional node insert member's probe and dispatch through the facade", () => {
@@ -358,10 +351,11 @@ describe("live bundle member access scan (I6, T21)", () => {
     }
     expect(overages).toEqual([]);
     expect(scan.byClass.deferred).toBe(deferredLiveTotal);
-    assertRatchetCounts({
-      "bundle-access:deferred-live-total": deferredLiveTotal,
-      "bundle-access:deferred-declared-total": deferredDeclaredTotal,
-    });
+    assertRatchetCount("bundle-access:deferred-live-total", deferredLiveTotal);
+    assertRatchetCount(
+      "bundle-access:deferred-declared-total",
+      deferredDeclaredTotal,
+    );
   });
 
   it("the class partition covers every scanned row", () => {
@@ -390,10 +384,11 @@ describe("live bundle member access scan (I6, T21)", () => {
       scan.byClass.deferred +
       scan.byClass.excluded;
     expect(sum).toBe(scan.rows.length);
-    assertRatchetCounts({
-      "bundle-access:statically-required": scan.byClass["statically-required"],
-      "bundle-access:total-rows": scan.rows.length,
-    });
+    assertRatchetCount(
+      "bundle-access:statically-required",
+      scan.byClass["statically-required"],
+    );
+    assertRatchetCount("bundle-access:total-rows", scan.rows.length);
 
     const knownClasses = new Set<string>([
       "pilot",
@@ -417,7 +412,7 @@ describe("live bundle member access scan (I6, T21)", () => {
     const excludedRows = scan.rows.filter((row) => row.class === "excluded");
     expect(EXCLUDED_ACCESS_SITES).toHaveLength(excludedRows.length);
     expect(scan.byClass.excluded).toBe(excludedRows.length);
-    assertRatchetCounts({ "bundle-access:excluded": excludedRows.length });
+    assertRatchetCount("bundle-access:excluded", excludedRows.length);
 
     for (const site of EXCLUDED_ACCESS_SITES) {
       // (i) every inventory row's snippet occurs verbatim in the file (a

@@ -27,6 +27,8 @@ import * as ts from "typescript";
 import {
   assignSymbolOrdinals,
   enclosingSymbolPath,
+  normalizeAstNodeText,
+  normalizeCallHeaderText,
 } from "./guards/ast-symbol-key";
 
 const ADAPTER_SUITE_FILE = "tests/backends/adapter-test-suite.ts";
@@ -37,6 +39,7 @@ type SkipAxisSite = Readonly<{
   symbol: string;
   kind: string;
   ordinal: number;
+  fingerprint: string;
   line: number;
 }>;
 
@@ -46,6 +49,7 @@ type MemberGuard = Readonly<{
   symbol: string;
   kind: "single" | "conjunction";
   ordinal: number;
+  fingerprint: string;
   line: number;
   members: readonly string[];
   form: "single" | "conjunction";
@@ -165,6 +169,7 @@ function scanMemberGuards(sourceFile: ts.SourceFile): readonly MemberGuard[] {
           file: ADAPTER_SUITE_FILE,
           symbol: enclosingSymbolPath(node, sourceFile),
           kind: form,
+          fingerprint: normalizeAstNodeText(node, sourceFile),
           line: lineOf(sourceFile, node.expression),
           members,
           form,
@@ -189,6 +194,7 @@ function scanOptionAxisSites(
         file: ADAPTER_SUITE_FILE,
         symbol: enclosingSymbolPath(node, sourceFile),
         kind: "skipRawQueries",
+        fingerprint: normalizeAstNodeText(node.parent, sourceFile),
         line: lineOf(sourceFile, node),
       });
     }
@@ -330,6 +336,7 @@ function scanTransactionCallSites(
         file: ADAPTER_SUITE_FILE,
         symbol: enclosingSymbolPath(node, sourceFile),
         kind: "backend.transaction",
+        fingerprint: normalizeCallHeaderText(node, sourceFile),
         line: lineOf(sourceFile, node),
       });
     }

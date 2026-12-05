@@ -148,10 +148,11 @@ inventory, allowlist, or ledger. Categories:
 | `tests/write-pipeline-ratchet.test.ts` | count ratchet | yes | Pins `WRITE_PIPELINE_EXEMPTIONS`, `RATCHET` counts (`0`, `2`, `5`), `UNFENCED_TARGET_ESCAPE_INVENTORY`, and `MEMBER_COUNT = 144` (convert counts). |
 | `tests/write-plan-fence-threading.test.ts` | behavioural | no | PGlite + SQLite behavioural test for write-plan fence threading; comment mentions active `population`. |
 
-## Additional guard files outside the legacy `rg` selector (16)
+## Additional guard files outside the legacy `rg` selector (19)
 
-Discovered via static-scan audit of `tests/**/*.test.ts` (R3); included in the
-`guards` and `guards-pglite` vitest projects:
+Discovered via static-scan audit of `tests/**/*.test.ts` (R3 + plain-path `src/`
+read and spec count-pin audit); included in the `guards` and `guards-pglite`
+vitest projects:
 
 | File | Class | Guard | Evidence |
 | --- | --- | --- | --- |
@@ -162,13 +163,16 @@ Discovered via static-scan audit of `tests/**/*.test.ts` (R3); included in the
 | `tests/claim-props-identity-ratchet.test.ts` | allowlist | yes | Asserts zero `{ ...props }` / `Object.assign` / `structuredClone` copies in `src/store/claims` and `src/constraints`. |
 | `tests/composite-children-ratchet.test.ts` | allowlist | yes | Pins `ALLOWED_USES` of root-form transaction write members in `src/**`. |
 | `tests/fence-binding.test.ts` | allowlist | yes | AST-scans `src/**/*.ts` to pin exact importer lists for `unkeyedSource`, `fenceTargetOf`, and `graphCommandPortOf`, plus PGlite fence-refusal tests (`guards-pglite` project). |
+| `tests/graph-merge/composition-orphan-docs.test.ts` | allowlist | yes | Reads `apps/docs/src/content/docs/graph-merge.md` and `CHANGELOG.md` via `readFileSync` to enforce `NEVER_REPORTED_CLAIMS` and exact documentation wording (excluded from `graph-merge` so it runs once in `guards`). |
 | `tests/integration-suite-slices.test.ts` | inventory | yes | Pins `EXPECTED_LANES`, slice file completeness, and `INTEGRATION_REGISTRATIONS` coverage. |
 | `tests/kernel/frozen-keys.test.ts` | inventory | yes | Builds a TypeScript program over `src/backend/kernel/api.ts` to pin `DispatchKey`, `OptionalDispatchKey`, and `GenericDispatchKey` against `FROZEN_*_KEYS`. |
+| `tests/kernel/kernel-coverage-spec.test.ts` | count ratchet | yes | Reads `specs/TransactionSession.tla`, `specs/KernelCoverage.tla`, and `specs/*.cfg` via `readFileSync` to pin exact state-space counts (`ENGINE_PINS`: `full`, `projected`, `generated`, `edges`, `duplicates`, `noRecovery`). |
 | `tests/operation-scope-review-edits.test.ts` | inventory | yes | Pins four virtual-file review-edit mutations against `src/**` to exact TypeScript error codes. |
 | `tests/postgres-lane-coverage.test.ts` | inventory | yes | Pins `scripts/test-postgres.sh` targets and exclusions against every Postgres-provisioning test file. |
 | `tests/public-type-reachability.test.ts` | allowlist | yes | Pins `PENDING_BACKEND_CONTRACT_LEAKS` and `DECLARATION_LOADS` necessity over `etc/*.api.md`. |
 | `tests/recorded-scope-release-ratchet.test.ts` | inventory | yes | Pins every `createRecordedTransactionScope` call site in `src/**` by symbol (`file#enclosingMember`). |
 | `tests/root-export-surface.test.ts` | inventory | yes | Pins `ROOT_VALUE_EXPORTS`, `ROOT_TYPE_EXPORTS`, `EXPECTED_ROOT_EXPORT_COUNT = 114`, and `etc/root-export-moves.json`. |
+| `tests/root-handle-transaction-hazard.test.ts` | allowlist | yes | Reads `src/store/store.ts` and `apps/docs/src/content/docs/recipes.md` via `readFileSync` to pin the #528 transaction-adoption warning in source and docs. |
 | `tests/root-savepoint-unit-ratchet.test.ts` | inventory | yes | Pins `SAVEPOINT_SITES` (every `.transaction` call and savepoint SQL literal under `src/backend/**`). |
 | `tests/write-boundary-allowlist-ratchet.test.ts` | allowlist | yes | Pins `DOOM_CALL_ALLOWLIST` and `EFFECT_COUNTER_ALLOWLIST` in `eslint/declared-refusal-catch.mjs` both directions. |
 
@@ -177,13 +181,13 @@ Discovered via static-scan audit of `tests/**/*.test.ts` (R3); included in the
 - Legacy `rg` selector: **123** files total -> **34** guards (**8** count
   ratchets, **15** inventories, **1** empty-ledger, **10** allowlists) and
   **89** behavioural (non-guard) files.
-- Additional guards outside legacy `rg` selector: **16** files (**1** count
-  ratchet, **9** inventories, **6** allowlists).
+- Additional guards outside legacy `rg` selector: **19** files (**2** count
+  ratchets, **9** inventories, **8** allowlists).
 - New guards added by G0: **3** files
   (`tests/guards/transitional-ledger.test.ts`,
   `tests/guards/guards-project-completeness.test.ts`,
   `tests/guards/ratchet-helper.test.ts`).
-- Total guard suites selected by `test:guards`: **53** files (**51** in
+- Total guard suites selected by `test:guards`: **56** files (**54** in
   `guards`, **2** PGlite-booting guards in `guards-pglite`).
 
 ## Post-base upstream test files merged from `origin/feat/write-gateway` (`dcf32156`) (7)

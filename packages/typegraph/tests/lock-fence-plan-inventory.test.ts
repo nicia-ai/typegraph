@@ -111,6 +111,7 @@ import {
   diffSymbolInventory,
   enclosingSymbolPath,
   formatSymbolSiteKey,
+  normalizeAstNodeText,
 } from "./guards/ast-symbol-key";
 
 const SOURCE_ROOT = path.resolve(
@@ -123,6 +124,7 @@ type InventoryEntry = Readonly<{
   symbol: string;
   kind: string;
   ordinal: number;
+  fingerprint: string;
   site: string;
   reason: string;
 }>;
@@ -135,6 +137,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
       "buildPostgresEngineProfileInternal/lateMembers/transactions/adoptSchemaWriteTransaction",
     kind: "resolve-call",
     ordinal: 1,
+    fingerprint: "schemaFencePlan = resolveWriteFencePlan(fenceTarget)",
     site: "J22",
     reason:
       "Adopted schema evolution refuses deployment-only serialization assertions before mutation and requires a real database lock or row fence.",
@@ -144,6 +147,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
     symbol: "keyedRecordedGraphFence",
     kind: "resolve-call",
     ordinal: 1,
+    fingerprint: "plan = resolveWriteFencePlan(target)",
     site: "J1",
     reason:
       "lockRecordedGraphWrite resolves the plan for the per-graph recorded-write advisory lock.",
@@ -153,6 +157,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
     symbol: "lockRecordedClock",
     kind: "resolve-call",
     ordinal: 1,
+    fingerprint: "plan = resolveWriteFencePlan(target)",
     site: "J2",
     reason:
       "lockRecordedClock resolves the plan for TypeGraph-owned recorded-clock allocation.",
@@ -162,6 +167,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
     symbol: "lockIdentityGraph",
     kind: "facade-read",
     ordinal: 1,
+    fingerprint: "plan = operationFacts(target).writeFencePlan",
     site: "J3",
     reason:
       "lockIdentityGraph reads the identity-bound plan for the per-graph identity advisory lock.",
@@ -171,6 +177,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
     symbol: "lockIdentityEnablementNodes",
     kind: "facade-read",
     ordinal: 1,
+    fingerprint: "plan = operationFacts(target).writeFencePlan",
     site: "J4",
     reason:
       "lockIdentityEnablementNodes reads the identity-bound plan for the enablement drain's relation lock.",
@@ -180,6 +187,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
     symbol: "lockIdentityDdl",
     kind: "facade-read",
     ordinal: 1,
+    fingerprint: "plan = operationFacts(source).writeFencePlan",
     site: "J5",
     reason:
       "lockIdentityDdl reads the identity-bound plan for the database-scoped identity DDL advisory lock.",
@@ -189,6 +197,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
     symbol: "drainUnfencedRowWriters",
     kind: "facade-read",
     ordinal: 1,
+    fingerprint: "plan = tx.writeFencePlan",
     site: "J6",
     reason:
       "drainUnfencedRowWriters resolves the plan for the sidecar-claim relation lock.",
@@ -198,6 +207,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
     symbol: "createContributionMaterializer/lockContributionDdl",
     kind: "resolve-call",
     ordinal: 1,
+    fingerprint: "plan = resolveWriteFencePlan(deps.fenceTarget)",
     site: "J7",
     reason:
       "lockContributionDdl resolves the plan for the database-scoped contribution DDL advisory lock.",
@@ -207,6 +217,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
     symbol: "createContributionMaterializer/lockSharedFulltextTable",
     kind: "resolve-call",
     ordinal: 1,
+    fingerprint: "plan = resolveWriteFencePlan(deps.fenceTarget)",
     site: "J8",
     reason:
       "lockSharedFulltextTable resolves the plan for the shared fulltext table's relation lock.",
@@ -216,6 +227,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
     symbol: "StoreImplementation/constructor",
     kind: "resolve-call",
     ordinal: 1,
+    fingerprint: "identityFencePlan = resolveWriteFencePlan(backend)",
     site: "J9b",
     reason:
       "The Operational Identity construction gate refuses an unfenced backend before any statement runs.",
@@ -225,6 +237,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
     symbol: "StoreImplementation/constructor",
     kind: "resolve-call",
     ordinal: 2,
+    fingerprint: "clockFencePlan = resolveWriteFencePlan(backend)",
     site: "J9a",
     reason:
       "The recorded-clock-allocation construction gate refuses an unfenced backend before any statement runs.",
@@ -234,6 +247,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
     symbol: "opensKeyedFenceTransaction",
     kind: "resolve-call",
     ordinal: 1,
+    fingerprint: "plan = resolveWriteFencePlan(backend)",
     site: "J23",
     reason:
       "A store-owned transaction replays on a stale-snapshot refusal only when its graph-write fence is a keyed acquisition, whose deciding form advances the fence row; a serialized engine takes none and never replays.",
@@ -243,6 +257,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
     symbol: "ensureAdoptedWriterSlot",
     kind: "resolve-call",
     ordinal: 1,
+    fingerprint: "resolveWriteFencePlan(target)",
     site: "J9c",
     reason:
       "An adopted engine-serialized transaction proves its writer slot before any constrained-write read.",
@@ -253,6 +268,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
       "buildPostgresEngineProfileInternal/lateMembers/resolveSchemaCommitFence",
     kind: "resolve-call",
     ordinal: 1,
+    fingerprint: "resolveWriteFencePlan(fenceTarget)",
     site: "J14",
     reason:
       "acquireSchemaWriteFence resolves the plan for the per-graph schema-commit advisory lock and its FOR UPDATE. Refuses an unfenced backend: commitSchemaVersion reads the active version and writes the flip in separate statements, and says so in its own comment.",
@@ -262,6 +278,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
     symbol: "createPostgresOperationHelpers/lockActiveSchemaVersion",
     kind: "resolve-call",
     ordinal: 1,
+    fingerprint: "resolveWriteFencePlan(fenceTarget)",
     site: "J15",
     reason:
       "lockActiveSchemaVersion resolves the plan for the managed writer's FOR SHARE on the active schema row — J14's other half, so the two must resolve one decision. Refuses an unfenced backend: the transaction HOLDS this lock across the writes it fences.",
@@ -271,6 +288,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
     symbol: "createPostgresOperationGroups",
     kind: "resolve-call",
     ordinal: 1,
+    fingerprint: "schemaFenceFusionPlan = resolveWriteFencePlan(fenceTarget)",
     site: "J16",
     reason:
       "schemaFenceInsertLockClause resolves the plan for the FOR SHARE the fused managed-insert programs carry INSIDE their own statement. The ONLY degrading site: an in-statement predicate cannot race itself, so an empty clause stays correct.",
@@ -280,6 +298,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
     symbol: "createSqlBackend",
     kind: "resolve-call",
     ordinal: 1,
+    fingerprint: "fencePlan = resolveWriteFencePlan(declarationFenceTarget)",
     site: "J17",
     reason:
       "createSqlBackend resolves the plan once, from the profile's DECLARED capabilities (before its capability tail runs, since the tail needs this plan's conflict fact to derive optimistic-retry), and gates markSchemaFencedInsertEligible on the result — every dialect profile this factory assembles shares this one resolution.",
@@ -289,6 +308,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
     symbol: "lockPostgresTrustedImportTables",
     kind: "resolve-call",
     ordinal: 1,
+    fingerprint: "plan = resolveWriteFencePlan(backend)",
     site: "J18",
     reason:
       "lockPostgresTrustedImportTables resolves the plan for the trusted-import table lock. The one site that takes a table lock with no advisory lock preceding it — the import owns the whole node and edge relations for its duration and runs inside its own transaction.",
@@ -298,6 +318,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
     symbol: "createSqliteOperationGroups/build/lockSchemaVersionForWrite",
     kind: "resolve-call",
     ordinal: 1,
+    fingerprint: "resolveWriteFencePlan(fenceTarget)",
     site: "J19",
     reason:
       "lockSchemaVersionForWrite resolves the plan for SQLite's schema-commit/writer fence — the SQLite counterpart to J14/J15's PostgreSQL FOR UPDATE/FOR SHARE pair. Under mechanism: \"row\" the fence row is taken as a preceding statement in the same transaction before the plain schema-version read, giving a concurrent schema commit and this write the row to contend on.",
@@ -307,6 +328,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
     symbol: "assertMergeTransactionPristine",
     kind: "facade-read",
     ordinal: 1,
+    fingerprint: "operationFacts(operation).writeFencePlan",
     site: "J20",
     reason:
       "Adopted merge application acquires the engine writer slot before plan decision reads, using the same writer-slot helper as constrained writes.",
@@ -316,6 +338,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
     symbol: "requireFreshSnapshotAfterGraphLock",
     kind: "facade-read",
     ordinal: 1,
+    fingerprint: "plan = operationFacts(source).writeFencePlan",
     site: "J21",
     reason:
       "The store write-fence prelude's one freshness decision (composed merge application, durable store operations, the read-set fence, and provenance's support reads) admits a plan that serializes writers per its caller's rule (engine-serialized always; caller-serialized for provenance only) and otherwise requires observed read-committed isolation; missing coordination evidence is refused.",
@@ -325,6 +348,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
     symbol: "createSqliteOperationGroups",
     kind: "resolve-call",
     ordinal: 1,
+    fingerprint: "resolveWriteFencePlan(fenceTarget)",
     site: "J24",
     reason:
       "The SQLite operation layer resolves the plan into its node-row lock plan (`resolveNodeRowLockPlan`); under engine-serialized (every bundled SQLite driver) it takes no node-row locks, so the closed node-delete program omits its leading lock slots, which would lock nothing. PostgreSQL resolves the same decision off J16's plan.",
@@ -334,6 +358,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
     symbol: "executeNodeHardDelete",
     kind: "resolve-call",
     ordinal: 1,
+    fingerprint: "resolveWriteFencePlan(target)",
     site: "J25",
     reason:
       "A hard delete takes the node's delete lock before its cascade reads connected edges only where writers contend; a writer-serializing plan (engine- or caller-serialized) has no concurrent edge write to wait for, so it pays no lock statement.",
@@ -343,6 +368,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
     symbol: "runImportWritePlanAttempt/frame",
     kind: "resolve-call",
     ordinal: 1,
+    fingerprint: "resolveWriteFencePlan(target)",
     site: "J26",
     reason:
       "An import attempt resolves the plan once to learn whether other writers can contend for endpoint rows; under a writer-serializing plan a live node the import skipped needs no locked re-read, as before endpoint locks existed.",
@@ -352,6 +378,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
     symbol: "lockCascadeMembers",
     kind: "resolve-call",
     ordinal: 1,
+    fingerprint: "resolveWriteFencePlan(target)",
     site: "J27",
     reason:
       "A composition cascade reads its members' liveness through each member's delete lock, before it reads the members' connected edges, only where writers contend, the same rule as J25's hard delete; a writer-serializing plan has no concurrent write to wait for and reads the members unlocked.",
@@ -361,6 +388,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
     symbol: "rowLockPlanFor",
     kind: "resolve-call",
     ordinal: 1,
+    fingerprint: "resolveWriteFencePlan(target)",
     site: "J28",
     reason:
       "A node update's planning read takes the update lock, held to the update's write, only where writers contend, the same rule as J25 and J27; under a writer-serializing plan the write transaction already holds the writer slot when the read runs, so the read stays the plain getNode / getNodes read. The same plan distinguishes physical row-lock retries from keyed fences which already own missing names.",
@@ -370,6 +398,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
     symbol: "assertReadSetUnchangedSince",
     kind: "resolve-call",
     ordinal: 1,
+    fingerprint: "resolveWriteFencePlan(txBackend)",
     site: "J29",
     reason:
       "A SQLite read-set check inside an adopted transaction needs a writer-slot witness from the same native generation before it reads.",
@@ -379,6 +408,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
     symbol: "createPostgresOperationHelpers/resolveClearFencePlan",
     kind: "resolve-call",
     ordinal: 1,
+    fingerprint: "resolvedPlan = resolveWriteFencePlan(fenceTarget)",
     site: "J30",
     reason:
       "resolveClearFencePlan resolves the PostgreSQL clear fence plan (exclusive schema-clear fence with read_committed check, advisory lock / FOR UPDATE or nonblocking upgrade, portable fence row, and unversioned clear table drain).",
@@ -388,6 +418,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
     symbol: "operationFacts/writeFencePlan",
     kind: "resolve-call",
     ordinal: 1,
+    fingerprint: "resolveWriteFencePlan(target)",
     site: "J31",
     reason:
       "operationFacts' writeFencePlan getter resolves the plan on the backend a source's statements go through, the object the factory marked, so a Store site holding a source reads the identity-bound decision (J6, J20, J21) without handing a facts object to the resolver.",
@@ -417,6 +448,7 @@ const NON_LOCK_EXEMPTIONS: readonly InventoryEntry[] = [
     symbol: "migrationMapDdl",
     kind: "dialect-binary",
     ordinal: 1,
+    fingerprint: 'dialect === "postgres"',
     site: "J12",
     reason: "Column-type selection in a migration — not a lock.",
   },
@@ -425,6 +457,7 @@ const NON_LOCK_EXEMPTIONS: readonly InventoryEntry[] = [
     symbol: "migrationMapDdl",
     kind: "dialect-binary",
     ordinal: 2,
+    fingerprint: 'dialect === "postgres"',
     site: "J12",
     reason: "Column-type selection in a migration — not a lock.",
   },
@@ -433,6 +466,7 @@ const NON_LOCK_EXEMPTIONS: readonly InventoryEntry[] = [
     symbol: "mappingMatch",
     kind: "dialect-binary",
     ordinal: 1,
+    fingerprint: 'dialect === "postgres"',
     site: "J12",
     reason: "Column-type selection in a migration — not a lock.",
   },
@@ -441,6 +475,7 @@ const NON_LOCK_EXEMPTIONS: readonly InventoryEntry[] = [
     symbol: "runIterativeGraphOperation",
     kind: "dialect-binary",
     ordinal: 1,
+    fingerprint: 'ctx.backend.dialect !== "postgres"',
     site: "J11",
     reason: "A PostgreSQL error-code classification — not a lock.",
   },
@@ -449,6 +484,7 @@ const NON_LOCK_EXEMPTIONS: readonly InventoryEntry[] = [
     symbol: "runWorkingTableRoundsInContext",
     kind: "dialect-binary",
     ordinal: 1,
+    fingerprint: 'ctx.backend.dialect === "postgres"',
     site: "J13",
     reason: "A dialect-keyed value selection — not a lock.",
   },
@@ -496,10 +532,18 @@ function scanForResolveCalls(
     if (isResolveCall || isFacadeRead) {
       const start = node.getStart(parsed);
       const { line } = parsed.getLineAndCharacterOfPosition(start);
+      const fingerprintNode =
+        (
+          ts.isVariableDeclaration(node.parent) &&
+          node.parent.initializer === node
+        ) ?
+          node.parent
+        : node;
       rawSites.push({
         file,
         symbol: enclosingSymbolPath(node, parsed),
         kind: isResolveCall ? "resolve-call" : "facade-read",
+        fingerprint: normalizeAstNodeText(fingerprintNode, parsed),
         lineNumber: line + 1,
         line: (lines[line] ?? "").trim(),
       });
@@ -647,6 +691,8 @@ const FENCE_TOKEN_PROSE_EXEMPTIONS: readonly InventoryEntry[] = [
     symbol: "assertIndependentDatabase",
     kind: "fence-token",
     ordinal: 1,
+    fingerprint:
+      "sql`SELECT pg_advisory_xact_lock(hashtext(${graphId}), hashtext(${aliasKey}))`",
     site: "N1",
     reason:
       "Serializes allocation of one namespace alias during fork; it is not a write-fence decision or reusable fence SQL.",
@@ -656,6 +702,8 @@ const FENCE_TOKEN_PROSE_EXEMPTIONS: readonly InventoryEntry[] = [
     symbol: "assertIndependentDatabase",
     kind: "fence-token",
     ordinal: 2,
+    fingerprint:
+      "sql`SELECT pg_try_advisory_xact_lock(hashtext(${graphId}), hashtext(${aliasKey})) AS acquired`",
     site: "N2",
     reason:
       "Probes namespace alias ownership during fork; it is not a write-fence decision or reusable fence SQL.",
@@ -687,6 +735,22 @@ function isStringOrTemplatePart(
  * each `BinaryExpression` or `case` clause it counts is already its own
  * node.
  */
+function fenceTokenFingerprintNode(node: ts.Node): ts.Node {
+  let current: ts.Node = node;
+  while (!ts.isSourceFile(current.parent)) {
+    if (
+      ts.isTemplateSpan(current.parent) ||
+      ts.isTemplateExpression(current.parent) ||
+      ts.isTaggedTemplateExpression(current.parent)
+    ) {
+      current = current.parent;
+      continue;
+    }
+    break;
+  }
+  return current;
+}
+
 function scanForFenceTokens(
   file: string,
   source: string,
@@ -705,6 +769,10 @@ function scanForFenceTokens(
       file,
       symbol: enclosingSymbolPath(node, parsed),
       kind: "fence-token",
+      fingerprint: normalizeAstNodeText(
+        fenceTokenFingerprintNode(node),
+        parsed,
+      ),
       lineNumber,
       line: (lines[line] ?? "").trim(),
     });
@@ -778,5 +846,121 @@ describe("T17 — the four PostgreSQL lock-statement tokens have exactly one own
         `expected ${FENCE_MODULE_FILE} to contain "${token}"`,
       ).toBe(true);
     }
+  });
+});
+
+describe("T17 — symbol key content fingerprints catch argument and order changes while surviving reformats", () => {
+  it("fails when resolveWriteFencePlan arguments change (e.g. dialect override) and survives reformatting", () => {
+    const baseline = [
+      "function keyedRecordedGraphFence(target: unknown) {",
+      "  const plan = resolveWriteFencePlan(target);",
+      "  return plan;",
+      "}",
+    ].join("\n");
+    const declared = scanForResolveCalls(
+      "store/recorded-capture/clock.ts",
+      baseline,
+    ).map((site) => ({
+      ...site,
+      site: "J1",
+      reason: "fixture",
+    }));
+
+    // Moving down and reformatting with comments/trailing comma preserves the key.
+    const reformatted = [
+      "function keyedRecordedGraphFence(target: unknown) {",
+      "  // unrelated comment",
+      "  const ignored = 1;",
+      "  const plan = resolveWriteFencePlan(",
+      "    /* inline comment */",
+      "    target,",
+      "  );",
+      "  return [ignored, plan];",
+      "}",
+    ].join("\n");
+    const reformattedDiff = diffAgainstInventory(
+      scanForResolveCalls("store/recorded-capture/clock.ts", reformatted),
+      declared,
+    );
+    expect(reformattedDiff.undeclared).toEqual([]);
+    expect(reformattedDiff.stale).toEqual([]);
+
+    // Changing the call argument trips both undeclared and stale.
+    const mutated = [
+      "function keyedRecordedGraphFence(target: Record<string, unknown>) {",
+      '  const plan = resolveWriteFencePlan({ ...target, dialect: "sqlite" });',
+      "  return plan;",
+      "}",
+    ].join("\n");
+    const mutatedDiff = diffAgainstInventory(
+      scanForResolveCalls("store/recorded-capture/clock.ts", mutated),
+      declared,
+    );
+    expect(mutatedDiff.undeclared).toHaveLength(1);
+    expect(mutatedDiff.stale).toHaveLength(1);
+  });
+
+  it("fails when two sites inside one function are swapped (J9a/J9b and N1/N2)", () => {
+    const originalConstructor = [
+      "class StoreImplementation {",
+      "  constructor(backend: unknown) {",
+      "    const identityFencePlan = resolveWriteFencePlan(backend);",
+      "    const clockFencePlan = resolveWriteFencePlan(backend);",
+      "    void identityFencePlan; void clockFencePlan;",
+      "  }",
+      "}",
+    ].join("\n");
+    const swappedConstructor = [
+      "class StoreImplementation {",
+      "  constructor(backend: unknown) {",
+      "    const clockFencePlan = resolveWriteFencePlan(backend);",
+      "    const identityFencePlan = resolveWriteFencePlan(backend);",
+      "    void identityFencePlan; void clockFencePlan;",
+      "  }",
+      "}",
+    ].join("\n");
+    const declaredCtor = scanForResolveCalls(
+      "store/store.ts",
+      originalConstructor,
+    ).map((site, index) => ({
+      ...site,
+      site: index === 0 ? "J9b" : "J9a",
+      reason: "fixture",
+    }));
+    const swappedCtorDiff = diffAgainstInventory(
+      scanForResolveCalls("store/store.ts", swappedConstructor),
+      declaredCtor,
+    );
+    expect(swappedCtorDiff.undeclared).toHaveLength(2);
+    expect(swappedCtorDiff.stale).toHaveLength(2);
+
+    const originalFork = [
+      "function assertIndependentDatabase(graphId: string, aliasKey: string) {",
+      "  const a = sql`SELECT pg_advisory_xact_lock(hashtext(${graphId}), hashtext(${aliasKey}))`;",
+      "  const b = sql`SELECT pg_try_advisory_xact_lock(hashtext(${graphId}), hashtext(${aliasKey})) AS acquired`;",
+      "  return [a, b];",
+      "}",
+    ].join("\n");
+    const swappedFork = [
+      "function assertIndependentDatabase(graphId: string, aliasKey: string) {",
+      "  const b = sql`SELECT pg_try_advisory_xact_lock(hashtext(${graphId}), hashtext(${aliasKey})) AS acquired`;",
+      "  const a = sql`SELECT pg_advisory_xact_lock(hashtext(${graphId}), hashtext(${aliasKey}))`;",
+      "  return [a, b];",
+      "}",
+    ].join("\n");
+    const declaredFork = scanForFenceTokens(
+      "graph-merge/namespace-fork.ts",
+      originalFork,
+    ).map((site, index) => ({
+      ...site,
+      site: index === 0 ? "N1" : "N2",
+      reason: "fixture",
+    }));
+    const swappedForkDiff = diffAgainstInventory(
+      scanForFenceTokens("graph-merge/namespace-fork.ts", swappedFork),
+      declaredFork,
+    );
+    expect(swappedForkDiff.undeclared).toHaveLength(2);
+    expect(swappedForkDiff.stale).toHaveLength(2);
   });
 });

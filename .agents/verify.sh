@@ -22,23 +22,30 @@ EOF
 }
 
 resolve_verify_base() {
-  local requested="${VERIFY_BASE:-origin/feat/write-gateway}"
-  if git rev-parse --verify --quiet "$requested" >/dev/null; then
-    printf '%s\n' "$requested"
+  if [[ "${VERIFY_BASE+set}" == "set" ]]; then
+    if [[ -z "$VERIFY_BASE" ]] || ! git rev-parse --verify --quiet "${VERIFY_BASE}^{commit}" >/dev/null; then
+      echo "ERROR: explicit VERIFY_BASE ref '${VERIFY_BASE}' does not exist." >&2
+      return 1
+    fi
+    printf '%s\n' "$VERIFY_BASE"
     return 0
   fi
-  if [[ -z "${VERIFY_BASE:-}" ]] && git rev-parse --verify --quiet origin/main >/dev/null; then
+  if git rev-parse --verify --quiet "origin/feat/write-gateway^{commit}" >/dev/null; then
+    printf '%s\n' "origin/feat/write-gateway"
+    return 0
+  fi
+  if git rev-parse --verify --quiet "origin/main^{commit}" >/dev/null; then
     printf '%s\n' "origin/main"
     return 0
   fi
-  echo "ERROR: VERIFY_BASE ref '$requested' does not exist." >&2
+  echo "ERROR: default VERIFY_BASE ref 'origin/feat/write-gateway' (and fallback 'origin/main') do not exist." >&2
   return 1
 }
 
-ensure_docs_types() {
+require_docs_types() {
   if [[ -d "$REPO_ROOT/apps/docs" && ! -f "$REPO_ROOT/apps/docs/.astro/types.d.ts" ]]; then
-    echo "==> [verify] syncing Astro generated types for docs lint"
-    pnpm --filter @nicia-ai/typegraph-docs exec astro sync
+    echo "ERROR: missing generated Astro types at apps/docs/.astro/types.d.ts (verify.sh does not write generated files). Run: pnpm --filter @nicia-ai/typegraph-docs exec astro sync" >&2
+    return 1
   fi
 }
 
@@ -46,7 +53,7 @@ run_fast() {
   echo "==> [verify:fast] typecheck"
   pnpm typecheck
 
-  ensure_docs_types
+  require_docs_types
   echo "==> [verify:fast] lint"
   pnpm lint
 
@@ -96,7 +103,7 @@ run_full() {
   echo "==> [verify:full] docs lint (no writes)"
   pnpm test:docs
 
-  ensure_docs_types
+  require_docs_types
   echo "==> [verify:full] lint"
   pnpm lint
 

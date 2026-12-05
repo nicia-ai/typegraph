@@ -149,7 +149,10 @@ describe("read-only guarantee ledger", () => {
     () => {
       const ledger = readLedger();
       expect(ledgerFindings(ledger, createSourceProgram())).toEqual([]);
-      assertRatchetCounts({ "read-only-guarantee:rows": ledger.rows.length });
+      assertRatchetCounts(
+        { "read-only-guarantee:rows": ledger.rows.length },
+        { prefixes: ["read-only-guarantee:"] },
+      );
     },
   );
 });

@@ -45,7 +45,10 @@ import {
 } from "../eslint/write-pipeline-inventory.mjs";
 import { GRAPH_BACKEND_MEMBER_CLASSES } from "../src/backend/member-classes";
 import { WRITE_MEMBER_KEYS } from "../src/store/operations/write-members";
-import { assertRatchetCounts } from "./guards/ratchet-helper";
+import {
+  assertRatchetCount,
+  assertRatchetCounts,
+} from "./guards/ratchet-helper";
 
 const PACKAGE_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -323,7 +326,7 @@ describe("the GraphBackend member classification", () => {
       (member, index) => classified.indexOf(member) !== index,
     );
     expect(duplicates).toEqual([]);
-    assertRatchetCounts({ "write-pipeline:member-count": classified.length });
+    assertRatchetCount("write-pipeline:member-count", classified.length);
   });
 
   it("derives the ban from exactly the three write classes", () => {
@@ -412,15 +415,16 @@ describe("write-pipeline ratchet", () => {
     const nonPermanent = WRITE_PIPELINE_EXEMPTIONS.filter(
       (entry) => !entry.permanent,
     );
-    assertRatchetCounts({
-      "write-pipeline:non-permanent-exemptions": nonPermanent.length,
-    });
+    assertRatchetCount(
+      "write-pipeline:non-permanent-exemptions",
+      nonPermanent.length,
+    );
     expect(nonPermanent.length).toBeGreaterThanOrEqual(0);
   });
 
   it("does not grow the set of unsanctioned managed-write entry points", () => {
     const count = countManagedWriteEntryPoints();
-    assertRatchetCounts({ "write-pipeline:managed-write-entry-points": count });
+    assertRatchetCount("write-pipeline:managed-write-entry-points", count);
     expect(count).toBeGreaterThanOrEqual(0);
   });
 
@@ -439,9 +443,9 @@ describe("write-pipeline ratchet", () => {
       0,
     );
     expect(treeTotal).toBe(inventoriedTotal);
-    assertRatchetCounts({
-      "write-pipeline:unfenced-target-escapes": treeTotal,
-      ...Object.fromEntries(perFileEntries),
+    assertRatchetCount("write-pipeline:unfenced-target-escapes", treeTotal);
+    assertRatchetCounts(Object.fromEntries(perFileEntries), {
+      prefixes: ["write-pipeline:unfenced-escape:"],
     });
   });
 

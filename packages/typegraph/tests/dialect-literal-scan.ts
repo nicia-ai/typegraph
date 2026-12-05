@@ -44,6 +44,7 @@ import ts from "typescript";
 import {
   assignSymbolOrdinals,
   enclosingSymbolPath,
+  normalizeAstNodeText,
 } from "./guards/ast-symbol-key";
 
 /** A site found by scanning source text. */
@@ -56,6 +57,8 @@ export type FoundSite = Readonly<{
   kind: string;
   /** 1-based ordinal within `(file, symbol, kind)` in source order. */
   ordinal: number;
+  /** Normalized source text fingerprint (comments stripped, whitespace collapsed). */
+  fingerprint: string;
   lineNumber: number;
   /** The site's own source line, trimmed. */
   line: string;
@@ -109,13 +112,14 @@ export function scanForDialectLiterals(
   const lines = source.split("\n");
   const rawSites: Omit<FoundSite, "ordinal">[] = [];
 
-  function recordAt(node: ts.Node, kind: string): void {
+  function recordAt(node: ts.Node, kind: string, fingerprint: string): void {
     const start = node.getStart(parsed);
     const { line } = parsed.getLineAndCharacterOfPosition(start);
     rawSites.push({
       file,
       symbol: enclosingSymbolPath(node, parsed),
       kind,
+      fingerprint,
       lineNumber: line + 1,
       line: (lines[line] ?? "").trim(),
     });
@@ -123,10 +127,14 @@ export function scanForDialectLiterals(
 
   function visit(node: ts.Node): void {
     if (dialectLiteralComparison(node)) {
-      recordAt(node, "dialect-binary");
+      recordAt(node, "dialect-binary", normalizeAstNodeText(node, parsed));
     }
     if (ts.isCaseClause(node) && isDialectStringLiteral(node.expression)) {
-      recordAt(node, "dialect-case");
+      recordAt(
+        node,
+        "dialect-case",
+        `case ${normalizeAstNodeText(node.expression, parsed)}:`,
+      );
     }
     ts.forEachChild(node, (child) => {
       visit(child);

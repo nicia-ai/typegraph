@@ -16,7 +16,7 @@ import {
   UNBUNDLED_OPTIONAL_MEMBERS,
   WS5B_SEED_BUNDLES,
 } from "../src/backend/capabilities/bundle-registry";
-import { assertRatchetCounts } from "./guards/ratchet-helper";
+import { assertRatchetCount } from "./guards/ratchet-helper";
 
 function bundledMembers(): readonly string[] {
   const members: string[] = [];
@@ -39,12 +39,15 @@ describe("capability bundle totality (T9)", () => {
     const overlap = unbundledNames.filter((name) => bundledSet.has(name));
     expect(overlap).toEqual([]);
 
-    assertRatchetCounts({
-      "bundle-totality:pilot-members": bundledSet.size,
-      "bundle-totality:unbundled-members": unbundledNames.length,
-      "bundle-totality:total-optional-members":
-        bundledSet.size + unbundledNames.length,
-    });
+    assertRatchetCount("bundle-totality:pilot-members", bundledSet.size);
+    assertRatchetCount(
+      "bundle-totality:unbundled-members",
+      unbundledNames.length,
+    );
+    assertRatchetCount(
+      "bundle-totality:total-optional-members",
+      bundledSet.size + unbundledNames.length,
+    );
   });
 
   it("pairwise bundle member sets are disjoint", () => {
@@ -115,17 +118,15 @@ describe("capability bundle totality (T9)", () => {
     const entries = Object.values(UNBUNDLED_OPTIONAL_MEMBERS);
     const reasoned = entries.filter((entry) => entry.kind === "reasoned");
     const deferred = entries.filter((entry) => entry.kind === "deferred");
-    assertRatchetCounts({
-      "bundle-totality:reasoned-entries": reasoned.length,
-      "bundle-totality:deferred-entries": deferred.length,
-      "bundle-totality:reasoned-accesses": reasoned.reduce(
-        (sum, entry) => sum + entry.accesses,
-        0,
-      ),
-      "bundle-totality:deferred-ceilings": deferred.reduce(
-        (sum, entry) => sum + entry.ceiling,
-        0,
-      ),
-    });
+    assertRatchetCount("bundle-totality:reasoned-entries", reasoned.length);
+    assertRatchetCount("bundle-totality:deferred-entries", deferred.length);
+    assertRatchetCount(
+      "bundle-totality:reasoned-accesses",
+      reasoned.reduce((sum, entry) => sum + entry.accesses, 0),
+    );
+    assertRatchetCount(
+      "bundle-totality:deferred-ceilings",
+      deferred.reduce((sum, entry) => sum + entry.ceiling, 0),
+    );
   });
 });
