@@ -112,12 +112,12 @@ async function expectGatewayClassification(
       binding.deleteNode({ graphId: "graph", kind: "Person", id: "person" }),
     );
     expect(primitive).toBe("primitive failure");
-    expect(gatewayFailureCounted(primitive)).toBe("not-object");
+    expect(gatewayFailureCounted(primitive)).toBe("not-an-object");
     expect(classifyStoreFailure(session, primitive).effect).toBe("possible");
     expect(kernelDriftCounts()).toEqual(before);
 
     const unreceipted = new Error("not dispatched by the gateway");
-    expect(gatewayFailureCounted(unreceipted)).toBe("unreceipted");
+    expect(gatewayFailureCounted(unreceipted)).toBe("unrecorded");
     expect(classifyStoreFailure(session, unreceipted).effect).toBe("possible");
     expect(kernelDriftCounts().failureUnreceipted).toBe(
       before.failureUnreceipted + 1,

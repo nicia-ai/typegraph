@@ -132,11 +132,11 @@ const GATEWAY_FAILURE_COUNTS = new WeakMap<object, boolean>();
 /** @internal The gateway's failure count decision, including absent receipts. */
 export function gatewayFailureCounted(
   error: unknown,
-): "counted" | "uncounted" | "unreceipted" | "not-object" {
-  if (!isObject(error)) return "not-object";
+): "counted" | "uncounted" | "unrecorded" | "not-an-object" {
+  if (!isObject(error)) return "not-an-object";
   const counted = GATEWAY_FAILURE_COUNTS.get(error);
   return (
-    counted === undefined ? "unreceipted"
+    counted === undefined ? "unrecorded"
     : counted ? "counted"
     : "uncounted"
   );

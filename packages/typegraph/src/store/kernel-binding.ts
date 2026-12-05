@@ -102,11 +102,11 @@ function failedStatementEffect(error: unknown): FailureClass["effect"] {
     case "uncounted": {
       return "none";
     }
-    case "unreceipted": {
+    case "unrecorded": {
       failureUnreceipted += 1;
       return "possible";
     }
-    case "not-object": {
+    case "not-an-object": {
       return "possible";
     }
   }
