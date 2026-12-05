@@ -57,6 +57,7 @@ import {
 } from "./recorded-anchor-origin";
 import { recordedBindParamBudget } from "./recorded-capture/relations";
 import { rowToEdge, rowToNode } from "./row-mappers";
+import { withBackendRead } from "./statements";
 import {
   type Edge,
   type Node,
@@ -689,17 +690,19 @@ export function createRecordedReadService(
 
   return {
     adjacency: (root, coordinate, edgeKinds, options) =>
-      readRecordedAdjacency({
-        graphId,
-        backend,
-        binding: recordedReadBinding,
-        origin: revisionOrigin,
-        root,
-        coordinate,
-        edgeKinds,
-        options,
-        toEdge: (row) => rowToEdge(mapRecordedEdgeRow(row)),
-      }),
+      withBackendRead(backend, (operation) =>
+        readRecordedAdjacency({
+          graphId,
+          backend: operation,
+          binding: recordedReadBinding,
+          origin: revisionOrigin,
+          root,
+          coordinate,
+          edgeKinds,
+          options,
+          toEdge: (row) => rowToEdge(mapRecordedEdgeRow(row)),
+        }),
+      ),
     backendForCoordinate(
       coordinate: ReadCoordinate,
       surface: string,

@@ -35,6 +35,7 @@
  *   identical to what a full enumeration would have produced.
  */
 import { lineageSessionOf } from "../store/recorded-capture/lineage";
+import { withRootRead } from "../store/statements";
 import { requireDefined } from "../utils/presence";
 import { lineageDeltaSinceAnchor } from "./base-version";
 import type { CandidateIdentityScope } from "./candidate-identity-closure";
@@ -59,11 +60,7 @@ import type {
   LineageDelta,
   Store,
 } from "./typegraph-internal";
-import {
-  resolveLineage,
-  storeBackend,
-  storeRuntime,
-} from "./typegraph-internal";
+import { resolveLineage, storeRuntime } from "./typegraph-internal";
 import type { BranchId, GraphBranch } from "./types";
 
 /** A new fork node tagged with the branch that introduced it. */
@@ -299,10 +296,12 @@ export async function branchPruneTo<G extends GraphDef>(
   // `resolveLineage(branch.store)` just resolved `lineage` off of, and the
   // only session available this far outside any transaction.
   const forkDelta = await safeLineageDelta(() =>
-    forkLineage.changesSince(
-      lineageSessionOf(storeBackend(branch.store)),
-      forkRevision,
-      branch.store.graphId,
+    withRootRead(branch.store, (operation) =>
+      forkLineage.changesSince(
+        lineageSessionOf(operation),
+        forkRevision,
+        branch.store.graphId,
+      ),
     ),
   );
   if (forkDelta?.kind !== "keys") return undefined;
@@ -333,10 +332,12 @@ async function branchPruneFromRecordedAncestor<G extends GraphDef>(
   const lineage = resolveLineage(branch.store);
   if (lineage === undefined) return undefined;
   const delta = await safeLineageDelta(() =>
-    lineage.changesSince(
-      lineageSessionOf(storeBackend(branch.store)),
-      forkRevision,
-      branch.store.graphId,
+    withRootRead(branch.store, (operation) =>
+      lineage.changesSince(
+        lineageSessionOf(operation),
+        forkRevision,
+        branch.store.graphId,
+      ),
     ),
   );
   return delta?.kind === "keys" ? delta : undefined;

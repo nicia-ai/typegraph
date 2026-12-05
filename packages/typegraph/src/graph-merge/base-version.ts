@@ -856,20 +856,25 @@ export async function lineageDeltaSinceAnchor<G extends GraphDef>(
     if (!storeCaptureEnabled(baseStore)) return undefined;
     const originMatch = await revisionOriginMatch(
       () =>
-        readRevisionOriginFrom(
-          storeBackend(baseStore),
-          baseStore.revisionSchema,
-          baseStore.graphId,
+        withRootRead(baseStore, (operation) =>
+          readRevisionOriginFrom(
+            operation,
+            baseStore.revisionSchema,
+            baseStore.graphId,
+          ),
         ),
       base,
     );
     if (!originMatch.matches || originMatch.liveOrigin === undefined) {
       return undefined;
     }
-    return recordedRelationsLineage(baseStore).changesSince(
-      lineageSessionOf(storeBackend(baseStore)),
-      encodeRecordedLineageRevision(originMatch.liveOrigin, revisionAnchor),
-      baseStore.graphId,
+    const liveOrigin = originMatch.liveOrigin;
+    return withRootRead(baseStore, (operation) =>
+      recordedRelationsLineage(baseStore).changesSince(
+        lineageSessionOf(operation),
+        encodeRecordedLineageRevision(liveOrigin, revisionAnchor),
+        baseStore.graphId,
+      ),
     );
   }
   return undefined;

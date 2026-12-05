@@ -45,6 +45,7 @@ import {
 import {
   dispatch,
   hasStatement,
+  type Operation,
   operationFacts,
   type StatementSource,
 } from "../backend/statements";
@@ -89,6 +90,7 @@ import {
   runBucketedMaterialization,
 } from "./materialize-shared";
 import type { OperationEntry } from "./operation-scope";
+import { withBackendWrite, withEntryOperation } from "./statements";
 
 /**
  * Cross-caller build claim timing (Postgres).
@@ -138,25 +140,28 @@ function hasIndexBuildClaimProtocol(source: StatementSource): boolean {
 export async function ensureTrigramExtension(
   backend: OperationEntry,
 ): Promise<void> {
-  if (hasStatement(backend, "ensureExtension")) {
-    await dispatch(backend, "ensureExtension", "pg_trgm");
-    return;
-  }
-  // Consulting the deprecated seam IS this branch's purpose: a backend written
-  // against 0.47 implements only this one, and skipping it would drop such a
-  // backend to the bare statement below and lose the fence it does have.
-  if (hasStatement(backend, "ensureTrigramExtension")) {
-    await dispatch(backend, "ensureTrigramExtension");
-    return;
-  }
+  return withEntryOperation(backend, async (operation) => {
+    if (hasStatement(operation, "ensureExtension")) {
+      await dispatch(operation, "ensureExtension", "pg_trgm");
+      return;
+    }
+    // Consulting the deprecated seam IS this branch's purpose: a backend written
+    // against 0.47 implements only this one, and skipping it would drop such a
+    // backend to the bare statement below and lose the fence it does have.
+    if (hasStatement(operation, "ensureTrigramExtension")) {
+      await dispatch(operation, "ensureTrigramExtension");
+      return;
+    }
 
-  const runDdl = () => dispatch(backend, "executeDdl", TRIGRAM_EXTENSION_DDL);
-  try {
-    await runDdl();
-  } catch (error) {
-    if (!isPostgresConcurrentDdlRaceError(error)) throw error;
-    await runDdl();
-  }
+    const runDdl = () =>
+      dispatch(operation, "executeDdl", TRIGRAM_EXTENSION_DDL);
+    try {
+      await runDdl();
+    } catch (error) {
+      if (!isPostgresConcurrentDdlRaceError(error)) throw error;
+      await runDdl();
+    }
+  });
 }
 
 export type MaterializeIndexesOptions = Readonly<{
@@ -302,121 +307,130 @@ export async function materializeIndexes(
     return { results: [] };
   }
 
-  await prepareRelationalIndexNames(backend, candidates);
+  return withBackendWrite(backend, async (operation) => {
+    await prepareRelationalIndexNames(backend, candidates);
 
-  await ensureFocusedStatusTable(backend, "ensureIndexMaterializationsTable");
+    await ensureFocusedStatusTable(
+      operation,
+      "ensureIndexMaterializationsTable",
+    );
 
-  const catalog = requireCatalog(backend, "store.materializeIndexes()");
-  const facts = operationFacts(backend);
-  const dialect = facts.dialect;
-  const ddlOptions = relationalIndexDdlOptions(
-    backend,
-    catalog.indexBehavior.concurrentBuilds,
-  );
+    const catalog = requireCatalog(backend, "store.materializeIndexes()");
+    const facts = operationFacts(backend);
+    const dialect = facts.dialect;
+    const ddlOptions = relationalIndexDdlOptions(
+      backend,
+      catalog.indexBehavior.concurrentBuilds,
+    );
 
-  // Bulk-preload existing materialization rows for every candidate's
-  // status key in one round-trip. With 30 declared indexes this drops 30
-  // sequential SELECTs to one. Backends without the bulk primitive fall
-  // back to per-key lookups inside `materializeOne`.
-  const statusKeys = candidates.map((declaration) =>
-    indexMaterializationStatusKey(declaration, graphId, backend),
-  );
-  const existingByStatusKey = await preloadMaterializations(
-    backend,
-    statusKeys,
-  );
+    // Bulk-preload existing materialization rows for every candidate's
+    // status key in one round-trip. With 30 declared indexes this drops 30
+    // sequential SELECTs to one. Backends without the bulk primitive fall
+    // back to per-key lookups inside `materializeOne`.
+    const statusKeys = candidates.map((declaration) =>
+      indexMaterializationStatusKey(declaration, graphId, backend),
+    );
+    const existingByStatusKey = await preloadMaterializations(
+      operation,
+      statusKeys,
+    );
 
-  // Bulk-preload unusable relational indexes (absent or INVALID after an
-  // interrupted CONCURRENTLY build)
-  // for the relational candidates in one `pg_index` query. On a warm start
-  // `settleAgainstExisting` would otherwise fire one leftover check per
-  // already-materialized index — the same N-round-trip cost the status
-  // preload above just eliminated. Vector entries are excluded: their
-  // per-field physical index leftovers are operator-repair, and
-  // `settleAgainstExisting` only consults this set for non-vector
-  // declarations. A managed working copy resolves relational names through
-  // its allocation binding; ordinary backends use the declaration name.
-  const relationalPhysicalNames = candidates
-    .filter((declaration) => declaration.entity !== "vector")
-    .map((declaration) => relationalIndexPhysicalName(backend, declaration));
-  const unusableIndexes = await preloadUnusableRelationalIndexes(
-    backend,
-    relationalPhysicalNames,
-  );
+    // Bulk-preload unusable relational indexes (absent or INVALID after an
+    // interrupted CONCURRENTLY build)
+    // for the relational candidates in one `pg_index` query. On a warm start
+    // `settleAgainstExisting` would otherwise fire one leftover check per
+    // already-materialized index — the same N-round-trip cost the status
+    // preload above just eliminated. Vector entries are excluded: their
+    // per-field physical index leftovers are operator-repair, and
+    // `settleAgainstExisting` only consults this set for non-vector
+    // declarations. A managed working copy resolves relational names through
+    // its allocation binding; ordinary backends use the declaration name.
+    const relationalPhysicalNames = candidates
+      .filter((declaration) => declaration.entity !== "vector")
+      .map((declaration) => relationalIndexPhysicalName(backend, declaration));
+    const unusableIndexes = await preloadUnusableRelationalIndexes(
+      operation,
+      relationalPhysicalNames,
+    );
 
-  // System index names are reserved: a colliding relational declaration's
-  // `CREATE INDEX IF NOT EXISTS` would silently no-op against the
-  // (differently shaped) system index while recording a false success.
-  // The schema factories reject the same collision at table-definition
-  // time; this covers declarations that never pass through them.
-  const reservedSystemNames = resolveSystemIndexNames(facts.tableNames);
+    // System index names are reserved: a colliding relational declaration's
+    // `CREATE INDEX IF NOT EXISTS` would silently no-op against the
+    // (differently shaped) system index while recording a false success.
+    // The schema factories reject the same collision at table-definition
+    // time; this covers declarations that never pass through them.
+    const reservedSystemNames = resolveSystemIndexNames(facts.tableNames);
 
-  const materializeEntry = (
-    declaration: IndexDeclaration,
-  ): Promise<MaterializeIndexesEntry> => {
-    if (
-      declaration.entity !== "vector" &&
-      reservedSystemNames.has(relationalIndexPhysicalName(backend, declaration))
-    ) {
-      return Promise.resolve(
-        entry(
-          declaration,
-          "failed",
-          new Error(
-            `Index name "${declaration.name}" collides with a TypeGraph ` +
-              `system index. Rename the declaration — a same-named CREATE ` +
-              `INDEX IF NOT EXISTS would silently no-op against the system ` +
-              `index instead of creating the declared one.`,
-          ),
-        ),
-      );
-    }
-    return declaration.entity === "vector" ?
-        materializeVectorIndex(
-          declaration,
-          backend,
-          catalog,
-          graphId,
-          schemaVersion,
-          existingByStatusKey,
-          unusableIndexes,
-        )
-      : materializeRelationalIndex(
-          declaration,
-          backend,
-          catalog,
-          dialect,
-          ddlOptions,
-          graphId,
-          schemaVersion,
-          existingByStatusKey,
-          unusableIndexes,
+    const materializeEntry = (
+      declaration: IndexDeclaration,
+    ): Promise<MaterializeIndexesEntry> => {
+      if (
+        declaration.entity !== "vector" &&
+        reservedSystemNames.has(
           relationalIndexPhysicalName(backend, declaration),
+        )
+      ) {
+        return Promise.resolve(
+          entry(
+            declaration,
+            "failed",
+            new Error(
+              `Index name "${declaration.name}" collides with a TypeGraph ` +
+                `system index. Rename the declaration — a same-named CREATE ` +
+                `INDEX IF NOT EXISTS would silently no-op against the system ` +
+                `index instead of creating the declared one.`,
+            ),
+          ),
         );
-  };
+      }
+      return declaration.entity === "vector" ?
+          materializeVectorIndex(
+            declaration,
+            backend,
+            operation,
+            catalog,
+            graphId,
+            schemaVersion,
+            existingByStatusKey,
+            unusableIndexes,
+          )
+        : materializeRelationalIndex(
+            declaration,
+            backend,
+            operation,
+            catalog,
+            dialect,
+            ddlOptions,
+            graphId,
+            schemaVersion,
+            existingByStatusKey,
+            unusableIndexes,
+            relationalIndexPhysicalName(backend, declaration),
+          );
+    };
 
-  // Postgres restricts `CREATE INDEX CONCURRENTLY` to one in-flight
-  // build per relation, so declarations group by target relation and
-  // each group runs sequentially while the groups run in parallel.
-  // Typical schemas land in three buckets (nodes, edges, vector
-  // embeddings), giving a ~3× round-trip win over fully sequential
-  // without ever issuing two CONCURRENTLY builds against the same
-  // relation. SQLite ignores the grouping (writes serialize at the
-  // engine level either way).
-  const results = await runBucketedMaterialization(
-    backend,
-    candidates,
-    options,
-    (declaration) => parallelBucketKey(declaration),
-    (declaration) => materializeEntry(declaration),
-  );
-  await refreshStatisticsAfterCreation(
-    backend,
-    results,
-    options,
-    ddlOptions.concurrent,
-  );
-  return { results };
+    // Postgres restricts `CREATE INDEX CONCURRENTLY` to one in-flight
+    // build per relation, so declarations group by target relation and
+    // each group runs sequentially while the groups run in parallel.
+    // Typical schemas land in three buckets (nodes, edges, vector
+    // embeddings), giving a ~3× round-trip win over fully sequential
+    // without ever issuing two CONCURRENTLY builds against the same
+    // relation. SQLite ignores the grouping (writes serialize at the
+    // engine level either way).
+    const results = await runBucketedMaterialization(
+      backend,
+      candidates,
+      options,
+      (declaration) => parallelBucketKey(declaration),
+      (declaration) => materializeEntry(declaration),
+    );
+    await refreshStatisticsAfterCreation(
+      operation,
+      results,
+      options,
+      ddlOptions.concurrent,
+    );
+    return { results };
+  });
 }
 
 /**
@@ -480,6 +494,7 @@ function parallelBucketKey(declaration: IndexDeclaration): IndexEntity {
 async function materializeRelationalIndex(
   declaration: RelationalIndexDeclaration,
   backend: GraphBackend,
+  operation: Operation,
   catalog: BackendCatalogProbes,
   dialect: SqlDialect,
   ddlOptions: Readonly<{
@@ -527,36 +542,45 @@ async function materializeRelationalIndex(
     targetTable,
     declaration,
   );
-  return materializeOne(declaration, backend, catalog, graphId, schemaVersion, {
-    statusKey: physicalName,
-    signature,
-    driftLabel: "Index",
-    run: async () => {
-      if (declaration.method === "trigram") {
-        // gin_trgm_ops lives in the pg_trgm extension (contrib — present
-        // on stock Postgres and the hosted variants). Idempotent, and a
-        // permission failure surfaces as this index's `failed` entry.
-        //
-        // The install needs a fence this claim cannot give it: the extension
-        // is database-global while this claim is per-index, so two
-        // materializers building DIFFERENT trigram indexes both reach it and
-        // race on the catalog row — the loser's 23505 would be a spurious
-        // `failed` entry (#446). The backend seam owns that fence (#475); a
-        // backend offering neither seam keeps issuing it bare, so the index is
-        // still materialized, just with this function's own retry rather than
-        // the backend's serialization.
-        await ensureTrigramExtension(backend);
-      }
-      await dispatch(backend, "executeDdl", ddl);
+  return materializeOne(
+    declaration,
+    backend,
+    operation,
+    catalog,
+    graphId,
+    schemaVersion,
+    {
+      statusKey: physicalName,
+      signature,
+      driftLabel: "Index",
+      run: async () => {
+        if (declaration.method === "trigram") {
+          // gin_trgm_ops lives in the pg_trgm extension (contrib — present
+          // on stock Postgres and the hosted variants). Idempotent, and a
+          // permission failure surfaces as this index's `failed` entry.
+          //
+          // The install needs a fence this claim cannot give it: the extension
+          // is database-global while this claim is per-index, so two
+          // materializers building DIFFERENT trigram indexes both reach it and
+          // race on the catalog row — the loser's 23505 would be a spurious
+          // `failed` entry (#446). The backend seam owns that fence (#475); a
+          // backend offering neither seam keeps issuing it bare, so the index is
+          // still materialized, just with this function's own retry rather than
+          // the backend's serialization.
+          await ensureTrigramExtension(operation);
+        }
+        await dispatch(operation, "executeDdl", ddl);
+      },
+      existingByStatusKey,
+      physicalRebuildPreload: unusableIndexes,
     },
-    existingByStatusKey,
-    physicalRebuildPreload: unusableIndexes,
-  });
+  );
 }
 
 async function materializeVectorIndex(
   declaration: VectorIndexDeclaration,
   backend: GraphBackend,
+  operation: Operation,
   catalog: BackendCatalogProbes,
   graphId: string,
   schemaVersion: number,
@@ -583,7 +607,7 @@ async function materializeVectorIndex(
   const vectorCapability = facts.capabilities.vector;
   if (
     vectorCapability?.supported !== true ||
-    !hasStatement(backend, "createVectorIndex") ||
+    !hasStatement(operation, "createVectorIndex") ||
     facts.vectorStrategy === undefined
   ) {
     return skippedEntry(
@@ -624,37 +648,45 @@ async function materializeVectorIndex(
     graphId,
     catalog.indexBehavior.concurrentBuilds,
   );
-  return materializeOne(declaration, backend, catalog, graphId, schemaVersion, {
-    // Compound status-table key for vector entries. Pgvector creates
-    // one physical index per (graphId, kind, field) — so the
-    // per-deployment status table needs to disambiguate entries that
-    // SHARE a declaration name but belong to different graphs.
-    // Applied uniformly to auto-derived AND explicit declarations.
-    statusKey: vectorStatusKey(graphId, declaration.name),
-    signature,
-    driftLabel: "Vector index",
-    run: async () => {
-      // `run` executes only when this database holds no valid record of
-      // building the index. An IVFFlat index that exists anyway (left behind
-      // by an aborted namespace fork, or created outside TypeGraph) was
-      // clustered for other rows, and `IF NOT EXISTS` would keep it with poor
-      // recall. Rebuild it over the rows present now.
-      // A backend without `dropVectorIndex` keeps its prior behavior.
-      if (
-        declaration.indexType === "ivfflat" &&
-        hasStatement(backend, "dropVectorIndex")
-      ) {
-        await dispatch(backend, "dropVectorIndex", {
-          graphId,
-          nodeKind: declaration.kind,
-          fieldPath: declaration.fieldPath,
-        });
-      }
-      await dispatch(backend, "createVectorIndex", params);
+  return materializeOne(
+    declaration,
+    backend,
+    operation,
+    catalog,
+    graphId,
+    schemaVersion,
+    {
+      // Compound status-table key for vector entries. Pgvector creates
+      // one physical index per (graphId, kind, field) — so the
+      // per-deployment status table needs to disambiguate entries that
+      // SHARE a declaration name but belong to different graphs.
+      // Applied uniformly to auto-derived AND explicit declarations.
+      statusKey: vectorStatusKey(graphId, declaration.name),
+      signature,
+      driftLabel: "Vector index",
+      run: async () => {
+        // `run` executes only when this database holds no valid record of
+        // building the index. An IVFFlat index that exists anyway (left behind
+        // by an aborted namespace fork, or created outside TypeGraph) was
+        // clustered for other rows, and `IF NOT EXISTS` would keep it with poor
+        // recall. Rebuild it over the rows present now.
+        // A backend without `dropVectorIndex` keeps its prior behavior.
+        if (
+          declaration.indexType === "ivfflat" &&
+          hasStatement(operation, "dropVectorIndex")
+        ) {
+          await dispatch(operation, "dropVectorIndex", {
+            graphId,
+            nodeKind: declaration.kind,
+            fieldPath: declaration.fieldPath,
+          });
+        }
+        await dispatch(operation, "createVectorIndex", params);
+      },
+      existingByStatusKey,
+      physicalRebuildPreload: unusableIndexes,
     },
-    existingByStatusKey,
-    physicalRebuildPreload: unusableIndexes,
-  });
+  );
 }
 
 /**
@@ -680,6 +712,7 @@ type MaterializableIndexIdentity = Readonly<{
 async function materializeOne(
   declaration: MaterializableIndexIdentity,
   backend: GraphBackend,
+  operation: Operation,
   catalog: BackendCatalogProbes,
   graphId: string,
   schemaVersion: number,
@@ -713,7 +746,7 @@ async function materializeOne(
   }>,
 ): Promise<MaterializeIndexesEntry> {
   const recordAttempt = (params: RecordIndexMaterializationParams) =>
-    dispatch(backend, "recordIndexMaterialization", params);
+    dispatch(operation, "recordIndexMaterialization", params);
 
   const { statusKey, signature, driftLabel, run, existingByStatusKey } = action;
   const statusOverride =
@@ -724,7 +757,7 @@ async function materializeOne(
   const settled = await settleAgainstExisting(
     existingByStatusKey.get(statusKey),
     declaration,
-    backend,
+    operation,
     graphId,
     schemaVersion,
     {
@@ -743,10 +776,11 @@ async function materializeOne(
   // Backends whose concurrent builds can deadlock across callers expose a
   // claim primitive; one caller builds, the rest wait and converge through
   // the already-materialized check on re-claim.
-  if (hasIndexBuildClaimProtocol(backend)) {
+  if (hasIndexBuildClaimProtocol(operation)) {
     return materializeWithClaim(
       declaration,
       backend,
+      operation,
       catalog,
       graphId,
       schemaVersion,
@@ -942,6 +976,7 @@ function runAsIndexMaterializationUnit<T>(
 async function materializeWithClaim(
   declaration: MaterializableIndexIdentity,
   backend: GraphBackend,
+  operation: Operation,
   catalog: BackendCatalogProbes,
   graphId: string,
   schemaVersion: number,
@@ -958,7 +993,7 @@ async function materializeWithClaim(
   const statusOverride =
     statusKey === declaration.name ? undefined : { statusName: statusKey };
   const recordAttempt = (params: RecordIndexMaterializationParams) =>
-    dispatch(backend, "recordIndexMaterialization", params);
+    dispatch(operation, "recordIndexMaterialization", params);
   const token = `${statusKey}:${nowIso()}:${Math.floor(performance.now() * 1000)}`;
   const deadline = Date.now() + CLAIM_WAIT_TIMEOUT_MS;
 
@@ -967,7 +1002,7 @@ async function materializeWithClaim(
       backend,
       "claimIndexMaterialization",
       () =>
-        dispatch(backend, "claimIndexMaterialization", {
+        dispatch(operation, "claimIndexMaterialization", {
           indexName: statusKey,
           graphId,
           entity: declaration.entity,
@@ -997,14 +1032,14 @@ async function materializeWithClaim(
       // Fresh re-check: the bulk preload happened before (possibly) waiting
       // on another caller's build.
       const fresh = await dispatch(
-        backend,
+        operation,
         "getIndexMaterialization",
         statusKey,
       );
       const settled = await settleAgainstExisting(
         fresh,
         declaration,
-        backend,
+        operation,
         graphId,
         schemaVersion,
         {
@@ -1016,7 +1051,7 @@ async function materializeWithClaim(
           needsPhysicalRebuild:
             action.freshNeedsPhysicalRebuild ??
             ((physicalIndexName) =>
-              hasUnusableRelationalIndex(backend, physicalIndexName)),
+              hasUnusableRelationalIndex(operation, physicalIndexName)),
           ...(action.rebuildWithoutClaim === undefined ?
             {}
           : { rebuildWithoutClaim: action.rebuildWithoutClaim }),
@@ -1025,7 +1060,7 @@ async function materializeWithClaim(
       if (settled !== undefined) return settled;
 
       if (declaration.entity !== "vector") {
-        await dropInvalidIndexLeftover(backend, catalog, statusKey);
+        await dropInvalidIndexLeftover(operation, catalog, statusKey);
       }
 
       try {
@@ -1081,7 +1116,7 @@ async function materializeWithClaim(
           backend,
           "releaseIndexMaterializationClaim",
           () =>
-            dispatch(backend, "releaseIndexMaterializationClaim", {
+            dispatch(operation, "releaseIndexMaterializationClaim", {
               indexName: statusKey,
               token,
             }),
@@ -1462,142 +1497,159 @@ export async function materializeSystemIndexes(
     "store.materializeSystemIndexes()",
   );
 
-  await ensureFocusedStatusTable(backend, "ensureIndexMaterializationsTable");
+  return withBackendWrite(backend, async (operation) => {
+    await ensureFocusedStatusTable(
+      operation,
+      "ensureIndexMaterializationsTable",
+    );
 
-  const catalog = requireCatalog(backend, "store.materializeSystemIndexes()");
-  const facts = operationFacts(backend);
-  const concurrent = catalog.indexBehavior.concurrentBuilds;
-  const candidates: readonly SystemIndexCandidate[] =
-    systemIndexDeclarationsFor(facts.dialect).map((declaration) => {
-      const physicalTable = resolveSystemIndexTableName(
-        declaration.table,
-        facts.tableNames,
-      );
-      return {
-        declaration,
-        physicalTable,
-        name: systemIndexName(physicalTable, declaration.suffix),
-      };
-    });
+    const catalog = requireCatalog(backend, "store.materializeSystemIndexes()");
+    const facts = operationFacts(backend);
+    const concurrent = catalog.indexBehavior.concurrentBuilds;
+    const candidates: readonly SystemIndexCandidate[] =
+      systemIndexDeclarationsFor(facts.dialect).map((declaration) => {
+        const physicalTable = resolveSystemIndexTableName(
+          declaration.table,
+          facts.tableNames,
+        );
+        return {
+          declaration,
+          physicalTable,
+          name: systemIndexName(physicalTable, declaration.suffix),
+        };
+      });
 
-  // The three preloads are mutually independent reads (status table +
-  // two catalog probes); running them concurrently keeps the warm boot at
-  // one round-trip latency after the ensure step.
-  const statusKeys = candidates.map((candidate) => candidate.name);
-  const targetTables = [
-    ...new Set(candidates.map((candidate) => candidate.physicalTable)),
-  ];
-  const [existingByStatusKey, physicalStates, existingTables] = await settleAll(
-    [
-      () => preloadMaterializations(backend, statusKeys),
-      () => preloadPhysicalIndexStates(backend, statusKeys),
-      () => preloadExistingTables(backend, targetTables),
-    ],
-  );
-  const { valid: physicallyPresent } = physicalStates;
-  // Physical state is authoritative for system indexes: absent or INVALID
-  // must rebuild even under a matching success row (dump/restore, manual
-  // drop). One set serves every candidate's pre-claim check.
-  const physicalRebuildPreload: ReadonlySet<string> = new Set(
-    statusKeys.filter((name) => !physicallyPresent.has(name)),
-  );
+    // The three preloads are mutually independent reads (status table +
+    // two catalog probes); running them concurrently keeps the warm boot at
+    // one round-trip latency after the ensure step.
+    const statusKeys = candidates.map((candidate) => candidate.name);
+    const targetTables = [
+      ...new Set(candidates.map((candidate) => candidate.physicalTable)),
+    ];
+    const [existingByStatusKey, physicalStates, existingTables] =
+      await settleAll([
+        () => preloadMaterializations(operation, statusKeys),
+        () => preloadPhysicalIndexStates(operation, statusKeys),
+        () => preloadExistingTables(operation, targetTables),
+      ]);
+    const { valid: physicallyPresent } = physicalStates;
+    // Physical state is authoritative for system indexes: absent or INVALID
+    // must rebuild even under a matching success row (dump/restore, manual
+    // drop). One set serves every candidate's pre-claim check.
+    const physicalRebuildPreload: ReadonlySet<string> = new Set(
+      statusKeys.filter((name) => !physicallyPresent.has(name)),
+    );
 
-  const materializeEntry = async (
-    candidate: SystemIndexCandidate,
-  ): Promise<MaterializeIndexesEntry> => {
-    const identity: MaterializableIndexIdentity = {
-      name: candidate.name,
-      entity: "system",
-      kind: candidate.declaration.table,
-    };
-    // Legacy databases can predate optional relations (the recorded
-    // tables ship with history support; `operation-backend-core` guards
-    // its clears the same way). Their indexes are skipped, not failed —
-    // the relation appearing later (bootstrap on a fresh database always
-    // creates it) brings the indexes with it.
-    if (!existingTables.has(candidate.physicalTable)) {
-      return {
-        indexName: candidate.name,
+    const materializeEntry = async (
+      candidate: SystemIndexCandidate,
+    ): Promise<MaterializeIndexesEntry> => {
+      const identity: MaterializableIndexIdentity = {
+        name: candidate.name,
         entity: "system",
         kind: candidate.declaration.table,
-        status: "skipped",
-        reason: `Relation "${candidate.physicalTable}" does not exist in this database`,
       };
-    }
+      // Legacy databases can predate optional relations (the recorded
+      // tables ship with history support; `operation-backend-core` guards
+      // its clears the same way). Their indexes are skipped, not failed —
+      // the relation appearing later (bootstrap on a fresh database always
+      // creates it) brings the indexes with it.
+      if (!existingTables.has(candidate.physicalTable)) {
+        return {
+          indexName: candidate.name,
+          entity: "system",
+          kind: candidate.declaration.table,
+          status: "skipped",
+          reason: `Relation "${candidate.physicalTable}" does not exist in this database`,
+        };
+      }
 
-    const existing = existingByStatusKey.get(candidate.name);
+      const existing = existingByStatusKey.get(candidate.name);
 
-    // A status row owned by another entity means a graph-declared index
-    // was materialized under this name. Refuse WITHOUT writing: driving
-    // this through the drift path would record a system-signature failure
-    // over the graph-declared index's row and permanently brick it.
-    if (existing !== undefined && existing.entity !== "system") {
-      return entry(
-        identity,
-        "failed",
-        new Error(
-          `System index name "${candidate.name}" is already recorded by a ` +
-            `${existing.entity} index declaration (graph "${existing.graphId}"). ` +
-            `Rename the graph-declared index — "typegraph_"-prefixed names ` +
-            `belong to TypeGraph's system indexes.`,
-        ),
+      // A status row owned by another entity means a graph-declared index
+      // was materialized under this name. Refuse WITHOUT writing: driving
+      // this through the drift path would record a system-signature failure
+      // over the graph-declared index's row and permanently brick it.
+      if (existing !== undefined && existing.entity !== "system") {
+        return entry(
+          identity,
+          "failed",
+          new Error(
+            `System index name "${candidate.name}" is already recorded by a ` +
+              `${existing.entity} index declaration (graph "${existing.graphId}"). ` +
+              `Rename the graph-declared index — "typegraph_"-prefixed names ` +
+              `belong to TypeGraph's system indexes.`,
+          ),
+        );
+      }
+
+      // Name-presence fast path: valid physical index, no status row — the
+      // normal steady state, since bootstrap DDL creates system indexes
+      // without recording status rows. Trusting name-presence is sound
+      // ONLY here: system index names are library-owned with a stable
+      // name→shape contract (reshaping requires a rename), whereas a
+      // graph-declared index name could collide with a foreign index whose
+      // shape only the recorded signature can vouch for. Known limitation
+      // of that contract: a declaration reshaped in place (violating the
+      // rename rule) is NOT detected on bootstrap-created databases, since
+      // there is no recorded signature to drift against — the rename rule
+      // is enforced by review and the parity tests, not at runtime. A row
+      // with a mismatching signature must NOT take the fast path — that is
+      // drift, and the frame below records it as a failure.
+      if (existing === undefined && physicallyPresent.has(candidate.name)) {
+        return entry(identity, "alreadyMaterialized");
+      }
+      const signature = await computeSystemIndexSignature(
+        facts.dialect,
+        candidate.physicalTable,
+        candidate.declaration,
       );
-    }
+      const ddl = generateSystemIndexDDL(
+        candidate.declaration,
+        candidate.physicalTable,
+        { concurrent, dialect: facts.dialect },
+      );
+      return materializeOne(
+        identity,
+        backend,
+        operation,
+        catalog,
+        graphId,
+        schemaVersion,
+        {
+          statusKey: candidate.name,
+          signature,
+          driftLabel: "System index",
+          run: () => dispatch(operation, "executeDdl", ddl),
+          existingByStatusKey,
+          physicalRebuildPreload,
+          freshNeedsPhysicalRebuild: async (physicalIndexName) => {
+            const fresh = await preloadPhysicalIndexStates(operation, [
+              physicalIndexName,
+            ]);
+            return !fresh.valid.has(physicalIndexName);
+          },
+          rebuildWithoutClaim: true,
+        },
+      );
+    };
 
-    // Name-presence fast path: valid physical index, no status row — the
-    // normal steady state, since bootstrap DDL creates system indexes
-    // without recording status rows. Trusting name-presence is sound
-    // ONLY here: system index names are library-owned with a stable
-    // name→shape contract (reshaping requires a rename), whereas a
-    // graph-declared index name could collide with a foreign index whose
-    // shape only the recorded signature can vouch for. Known limitation
-    // of that contract: a declaration reshaped in place (violating the
-    // rename rule) is NOT detected on bootstrap-created databases, since
-    // there is no recorded signature to drift against — the rename rule
-    // is enforced by review and the parity tests, not at runtime. A row
-    // with a mismatching signature must NOT take the fast path — that is
-    // drift, and the frame below records it as a failure.
-    if (existing === undefined && physicallyPresent.has(candidate.name)) {
-      return entry(identity, "alreadyMaterialized");
-    }
-    const signature = await computeSystemIndexSignature(
-      facts.dialect,
-      candidate.physicalTable,
-      candidate.declaration,
+    // Same shape as the relational runner: one CONCURRENTLY build per
+    // relation, so buckets key on the physical table.
+    const results = await runBucketedMaterialization(
+      backend,
+      candidates,
+      options,
+      (candidate) => candidate.physicalTable,
+      (candidate) => materializeEntry(candidate),
     );
-    const ddl = generateSystemIndexDDL(
-      candidate.declaration,
-      candidate.physicalTable,
-      { concurrent, dialect: facts.dialect },
+    await refreshStatisticsAfterCreation(
+      operation,
+      results,
+      options,
+      concurrent,
     );
-    return materializeOne(identity, backend, catalog, graphId, schemaVersion, {
-      statusKey: candidate.name,
-      signature,
-      driftLabel: "System index",
-      run: () => dispatch(backend, "executeDdl", ddl),
-      existingByStatusKey,
-      physicalRebuildPreload,
-      freshNeedsPhysicalRebuild: async (physicalIndexName) => {
-        const fresh = await preloadPhysicalIndexStates(backend, [
-          physicalIndexName,
-        ]);
-        return !fresh.valid.has(physicalIndexName);
-      },
-      rebuildWithoutClaim: true,
-    });
-  };
-
-  // Same shape as the relational runner: one CONCURRENTLY build per
-  // relation, so buckets key on the physical table.
-  const results = await runBucketedMaterialization(
-    backend,
-    candidates,
-    options,
-    (candidate) => candidate.physicalTable,
-    (candidate) => materializeEntry(candidate),
-  );
-  await refreshStatisticsAfterCreation(backend, results, options, concurrent);
-  return { results };
+    return { results };
+  });
 }
 
 /**
