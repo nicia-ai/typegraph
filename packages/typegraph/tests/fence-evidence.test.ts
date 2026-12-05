@@ -8,6 +8,7 @@
  * - E-O5b: ECORE-S3 mixed-arm pairs keep BASE's decision.
  * - E-O6: Error parity against BASE fixture (`tests/fixtures/fence-evidence-error-parity.json`).
  * - E-O7: One convergence-error owner (`matchKeyConvergenceError`).
+ * - E-O8: Port token derived per exact port on every command.
  * - E-O11: Nested minting starts no second step call (K1-S7), dynamic + static.
  * - E-O12: ECORE-S3 kernel decision is final (M1 shape).
  */
@@ -22,13 +23,16 @@ import { z } from "zod";
 import { createStoreWithSchema, defineGraph, defineNode } from "../src";
 import {
   assertGraphCommandConvergenceIsolation,
+  assertGraphCommandCoordination,
   mintGraphCommandCoordination,
+  presentFenceEvidence,
 } from "../src/backend/command-contract";
 import { deriveBackend } from "../src/backend/derive-backend";
 import { postgresFenceSql } from "../src/backend/drizzle/postgres-fence-sql";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
 import { fenceTargetOf, graphCommandPortOf } from "../src/backend/statements";
 import type {
+  GraphCommandCoordination,
   GraphCommandPort,
   GraphWriteFenceAcquisition,
   NodeCreateCommand,
@@ -1110,5 +1114,128 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
       }
     }
     expect(hits).toEqual(["src/backend/command-contract.ts"]);
+  });
+
+  it("E-O8: derives a fresh port token bound to each exact transparent wrapper port", async () => {
+    const { backend } = createLocalSqliteBackend();
+    try {
+      await backend.transaction(async (rawTx) => {
+        const recorded: {
+          port: GraphCommandPort;
+          coordination: "none" | GraphCommandCoordination;
+        }[] = [];
+
+        function makeDistinctPort(): GraphCommandPort {
+          const port: GraphCommandPort = {
+            session: "transaction",
+            execute(command, context) {
+              if (context.coordination !== "none") {
+                assertGraphCommandCoordination(
+                  port,
+                  command,
+                  context.coordination,
+                );
+              }
+              recorded.push({ port, coordination: context.coordination });
+              return Promise.resolve({
+                outcome: "rejected",
+                entity: "node",
+                reason: "unknown",
+              });
+            },
+          };
+          return port;
+        }
+
+        const mintPort = makeDistinctPort();
+        const wrapperPortOne = makeDistinctPort();
+        const wrapperPortTwo = makeDistinctPort();
+        const activePort: { current: GraphCommandPort } = { current: mintPort };
+
+        const keyedTx = createKeyedAdvisoryTx(rawTx);
+        Object.defineProperty(keyedTx, "commands", {
+          configurable: true,
+          enumerable: true,
+          get(): GraphCommandPort {
+            return activePort.current;
+          },
+        });
+
+        const session = openTransactionSession(keyedTx);
+        const op = enterOperation(session);
+
+        // Lock minted on mintPort (lock.coordination is bound to mintPort).
+        const lock = await lockRecordedGraphWrite(op, "graph-a", undefined);
+        expect(isKeyedGraphWriteLock(lock)).toBe(true);
+
+        // Command 1 runs through wrapperPortOne (distinct wrapper, no metadata carry from mintPort).
+        activePort.current = wrapperPortOne;
+        await executeGraphCommand(op, PARITY_NODE_COMMAND, {
+          graphId: "graph-a",
+          lock,
+        });
+
+        // Command 2 runs through wrapperPortTwo (second distinct wrapper).
+        activePort.current = wrapperPortTwo;
+        await executeGraphCommand(op, PARITY_NODE_COMMAND, {
+          graphId: "graph-a",
+          lock,
+        });
+
+        expect(recorded).toHaveLength(2);
+        const first = requireDefined(recorded[0]);
+        const second = requireDefined(recorded[1]);
+
+        const firstCoord = requireDefined(
+          first.coordination === "none" ? undefined : first.coordination,
+        );
+        const secondCoord = requireDefined(
+          second.coordination === "none" ? undefined : second.coordination,
+        );
+
+        expect(first.port).toBe(wrapperPortOne);
+        expect(second.port).toBe(wrapperPortTwo);
+        expect(firstCoord).not.toBe(lock.coordination);
+        expect(secondCoord).not.toBe(lock.coordination);
+        expect(firstCoord).not.toBe(secondCoord);
+
+        // Each token is bound to its own port's session identity and refused on the other.
+        expect(
+          presentFenceEvidence(
+            wrapperPortOne,
+            firstCoord,
+            "graph-a",
+            "post-fence-commits",
+          ).decision,
+        ).toBe("admitted");
+        expect(
+          presentFenceEvidence(
+            wrapperPortTwo,
+            firstCoord,
+            "graph-a",
+            "post-fence-commits",
+          ).decision,
+        ).toBe("evidence-refused");
+        expect(
+          presentFenceEvidence(
+            wrapperPortTwo,
+            secondCoord,
+            "graph-a",
+            "post-fence-commits",
+          ).decision,
+        ).toBe("admitted");
+        expect(
+          presentFenceEvidence(
+            wrapperPortOne,
+            secondCoord,
+            "graph-a",
+            "post-fence-commits",
+          ).decision,
+        ).toBe("evidence-refused");
+        expect(kernelViewOf(op)?.calls.size).toBe(0);
+      });
+    } finally {
+      await backend.close();
+    }
   });
 });

@@ -12,7 +12,6 @@ import {
   answersFenceQuestion,
   assertFenceAcquisitionIsFresh,
   executeAuthoritativeGraphCommand,
-  graphCommandCoordinationAcquisition,
   matchKeyConvergenceError,
   mintGraphCommandCoordination,
   normalizeGraphCommandIsolation,
@@ -434,36 +433,32 @@ export function presentGraphWriteLock(
 }
 
 /**
- * Bind verified evidence to the exact port read by this command. A getter
- * may provide a different transparent wrapper for every dispatch.
+ * Derives a fresh command-port coordination token bound to the exact `port`
+ * read for this command from the presented graph-write lock decision.
  */
-function coordinationOnPort(
-  source: StatementSource,
-  graphId: string,
-  lock: GraphWriteLock,
+function commandCoordinationForPort(
+  stepSource: StatementSource,
+  operation: KernelOperation | undefined,
   port: GraphCommandPort,
-): GraphCommandCoordination | undefined {
-  const decision = withKernelStep(source, (stepSource, operation) =>
-    presentGraphWriteLockOn(
-      stepSource,
-      operation,
-      graphId,
-      lock,
-      "post-fence-commits",
-    ),
+  fence: GraphWriteFence | undefined,
+): "none" | GraphCommandCoordination {
+  if (fence === undefined) return "none";
+  const decision = presentGraphWriteLockOn(
+    stepSource,
+    operation,
+    fence.graphId,
+    fence.lock,
+    "post-fence-commits",
   );
-  if (decision === undefined) return undefined;
+  if (decision === undefined) return "none";
   if (decision.decision === "evidence-refused") {
-    throw graphWriteLockRefusedError(graphId, decision.refusal);
+    throw graphWriteLockRefusedError(fence.graphId, decision.refusal);
   }
-  const coordination = lock.coordination;
-  if (coordination === undefined) return undefined;
-  return (
-      graphCommandCoordinationAcquisition(port, coordination, graphId) ===
-        decision.acquisition
-    ) ?
-      coordination
-    : mintGraphCommandCoordination(port, graphId, decision.acquisition);
+  return mintGraphCommandCoordination(
+    port,
+    fence.graphId,
+    decision.acquisition,
+  );
 }
 
 /** The fence a graph command runs under: the graph and the lock held on it. */
@@ -502,12 +497,16 @@ export function executeGraphCommand(
   command: GraphCommand,
   fence?: GraphWriteFence,
 ): Promise<GraphCommandResult> {
-  const port = graphCommandPortOf(source);
-  const coordination =
-    fence === undefined ? "none" : (
-      (coordinationOnPort(source, fence.graphId, fence.lock, port) ?? "none")
+  return withKernelStep(source, (stepSource, operation) => {
+    const port = graphCommandPortOf(stepSource);
+    const coordination = commandCoordinationForPort(
+      stepSource,
+      operation,
+      port,
+      fence,
     );
-  return executeAuthoritativeGraphCommand(port, command, coordination);
+    return executeAuthoritativeGraphCommand(port, command, coordination);
+  });
 }
 
 /**
