@@ -37,7 +37,7 @@ async function expectGatewayFailureReceipts(
     await expect(binding.getNode("graph", "Person", "missing")).rejects.toBe(
       readError,
     );
-    expect(gatewayFailureCounted(readError)).toBe(false);
+    expect(gatewayFailureCounted(readError)).toBe("uncounted");
     expect(charges).toBe(0);
 
     await expect(
@@ -48,13 +48,13 @@ async function expectGatewayFailureReceipts(
         props: { name: "Ada" },
       }),
     ).rejects.toBe(writeError);
-    expect(gatewayFailureCounted(writeError)).toBe(true);
+    expect(gatewayFailureCounted(writeError)).toBe("counted");
     expect(charges).toBe(1);
 
     expect(() =>
       binding.deleteNode({ graphId: "graph", kind: "Person", id: "person" }),
     ).toThrow(synchronousError);
-    expect(gatewayFailureCounted(synchronousError)).toBe(true);
+    expect(gatewayFailureCounted(synchronousError)).toBe("counted");
     expect(charges).toBe(2);
   });
 }

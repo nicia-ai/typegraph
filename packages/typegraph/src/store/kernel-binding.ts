@@ -6,18 +6,33 @@
 import {
   type ChargeSink,
   createKernel,
+  type FailureClass,
   type GenerationStatements,
   type Kernel,
   kernelRefusalOf,
 } from "../backend/kernel";
 import type { DispatchKey, KernelRefusalCode } from "../backend/kernel/api";
-import { gatewayNativeStatementRefusal } from "../backend/transaction-gateway";
-import { CompilerInvariantError } from "../errors";
 import {
+  abortedSavepointUnit,
+  readStatementFailureEvidence,
+} from "../backend/statement-failure-evidence";
+import {
+  gatewayFailureCounted,
+  gatewayNativeStatementRefusal,
+} from "../backend/transaction-gateway";
+import {
+  CompilerInvariantError,
+  TransactionClosedError,
+  TransactionDoomedError,
+} from "../errors";
+import { recordNativeGenerationEnd } from "./native-transaction-state";
+import {
+  kernelSessionOf,
   type Operation,
   operationCallRefusal,
   operationSession,
   sessionBackendForNarrowing,
+  type TransactionSession,
 } from "./operation-scope";
 
 export const STORE_KERNEL: Kernel = createKernel();
@@ -31,12 +46,20 @@ const NATIVE_REFUSAL_CODES: ReadonlySet<KernelRefusalCode> = new Set([
 ]);
 
 let kernelOnlyRefusals = 0;
+let gatewayBackstopRefusals = 0;
+let failureUnreceipted = 0;
 
 /** @internal The Store/kernel refusal drift seen in this module copy. */
 export function kernelDriftCounts(): Readonly<{
+  gatewayBackstop: number;
   kernelOnly: number;
+  failureUnreceipted: number;
 }> {
-  return { kernelOnly: kernelOnlyRefusals };
+  return {
+    gatewayBackstop: gatewayBackstopRefusals,
+    kernelOnly: kernelOnlyRefusals,
+    failureUnreceipted,
+  };
 }
 
 /** Today's error for a kernel-refused statement, using the native and call owners. */
@@ -59,6 +82,59 @@ export function storeStatementError(
   if (call !== undefined) return call;
   kernelOnlyRefusals += 1;
   return error;
+}
+
+/** Records a confirmed probe abort in the native and kernel generations. */
+export function recordProbedAbort(
+  session: TransactionSession,
+  cause: unknown,
+): void {
+  recordNativeGenerationEnd(session.native, "aborted", cause);
+  STORE_KERNEL.engineEnded(kernelSessionOf(session), "aborted");
+}
+
+/** The gateway's settled effect decision, with missing object receipts counted. */
+function failedStatementEffect(error: unknown): FailureClass["effect"] {
+  switch (gatewayFailureCounted(error)) {
+    case "counted": {
+      return "possible";
+    }
+    case "uncounted": {
+      return "none";
+    }
+    case "unreceipted": {
+      failureUnreceipted += 1;
+      return "possible";
+    }
+    case "not-object": {
+      return "possible";
+    }
+  }
+}
+
+/** The native state and gateway receipt for one failed Operation dispatch. */
+export function classifyStoreFailure(
+  session: TransactionSession,
+  error: unknown,
+): FailureClass {
+  const native = session.native;
+  const effect = failedStatementEffect(error);
+  if (
+    error instanceof TransactionClosedError ||
+    error instanceof TransactionDoomedError
+  ) {
+    gatewayBackstopRefusals += 1;
+  }
+  const evidence = readStatementFailureEvidence(error, native);
+  const abortedUnit =
+    evidence?.kind === "aborted" && evidence.level.scope === "unit" ?
+      abortedSavepointUnit(native, evidence.level)
+    : undefined;
+  return {
+    abort: abortedUnit === undefined ? "none" : "unit",
+    effect,
+    engineEnded: native.generation.end !== undefined,
+  };
 }
 
 /**

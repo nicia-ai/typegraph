@@ -129,9 +129,17 @@ const GATEWAY_SESSIONS = new WeakMap<object, GatewaySession>();
 // Whether the gateway counted a failed dispatch, keyed by its error.
 const GATEWAY_FAILURE_COUNTS = new WeakMap<object, boolean>();
 
-/** @internal Whether the gateway counted this failed statement, if it recorded one. */
-export function gatewayFailureCounted(error: unknown): boolean | undefined {
-  return isObject(error) ? GATEWAY_FAILURE_COUNTS.get(error) : undefined;
+/** @internal The gateway's failure count decision, including absent receipts. */
+export function gatewayFailureCounted(
+  error: unknown,
+): "counted" | "uncounted" | "unreceipted" | "not-object" {
+  if (!isObject(error)) return "not-object";
+  const counted = GATEWAY_FAILURE_COUNTS.get(error);
+  return (
+    counted === undefined ? "unreceipted"
+    : counted ? "counted"
+    : "uncounted"
+  );
 }
 
 function recordGatewayFailureCounted(error: unknown, counted: boolean): void {

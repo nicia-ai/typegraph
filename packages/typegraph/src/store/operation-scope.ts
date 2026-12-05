@@ -2186,6 +2186,13 @@ export function kernelViewOf(
     : undefined;
 }
 
+/** @internal The kernel session a Store transaction session opened. */
+export function kernelSessionOf<Engine extends TransactionBackend>(
+  session: TransactionSession<Engine>,
+): KernelSession<OperationScoped<Engine>> {
+  return session[SESSION_KERNEL];
+}
+
 /** What `entry`'s statements go through: the root, or the operation's handle. */
 export function operationEntryBackend(entry: OperationEntry): StatementBackend {
   return OPERATION_SESSION in entry ? entry.backend : entry;
