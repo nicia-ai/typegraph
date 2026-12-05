@@ -1,7 +1,15 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { z } from "zod";
 
-import { statementExecutionVerdict } from "../src/backend/capabilities/resolve";
-import { deriveBackend } from "../src/backend/derive-backend";
+import { defineGraph, defineNode } from "../src";
+import {
+  statementExecutionVerdict,
+  uniqueSidecarBatchVerdict,
+} from "../src/backend/capabilities/resolve";
+import {
+  deriveBackend,
+  projectBackendWithout,
+} from "../src/backend/derive-backend";
 import { createLocalPgliteBackend } from "../src/backend/postgres/pglite";
 import {
   registerDriverSavepointScope,
@@ -10,17 +18,53 @@ import {
 } from "../src/backend/session-savepoint";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
 import type { GraphBackend } from "../src/backend/types";
+import { ConfigurationError } from "../src/errors";
+import { sql } from "../src/query/sql-fragment";
+import { asCompiledSelectSql } from "../src/query/sql-intent";
+import { buildKindRegistry } from "../src/registry";
 import {
   enterOperation,
   openTransactionSession,
 } from "../src/store/operation-scope";
+import { refuseNodeSetUpdateTarget } from "../src/store/operations/node-write-pipeline";
 import {
   resolveWriteUnitRefusal,
   runWritesAsRollbackUnit,
 } from "../src/store/operations/write-transaction";
 import { requireDefined } from "../src/utils/presence";
 
+const Person = defineNode("Person", { schema: z.object({ name: z.string() }) });
+const graph = defineGraph({
+  id: "write_session_operation",
+  nodes: { Person: { type: Person } },
+  edges: {},
+});
+const registry = buildKindRegistry(graph);
+const work = {
+  kind: "Person",
+  schema: Person.schema,
+  uniqueConstraints: [],
+  patch: { name: "new" },
+  unsetProperties: [],
+  candidateIds: asCompiledSelectSql(
+    sql`SELECT id FROM typegraph_nodes WHERE 1 = 0`,
+  ),
+  candidateIdColumn: "id",
+  operation: "updateWhere",
+} as const;
+
 const backends: GraphBackend[] = [];
+
+function expectRefusal(run: () => unknown, code: string): void {
+  try {
+    run();
+  } catch (error) {
+    expect(error).toBeInstanceOf(ConfigurationError);
+    expect(error).toMatchObject({ details: { code, kind: "Person" } });
+    return;
+  }
+  throw new Error(`Expected ${code}`);
+}
 
 function sqliteBackend(): Promise<GraphBackend> {
   return Promise.resolve(createLocalSqliteBackend().backend);
@@ -39,6 +83,57 @@ describe.each([
   ["SQLite", sqliteBackend],
   ["PGlite", pgliteBackend],
 ])("write rollback unit on %s", (_name, makeBackend) => {
+  it("refuses missing set-update members before dispatch", async () => {
+    const backend = await makeBackend();
+    backends.push(backend);
+    const context = {
+      graph,
+      graphId: graph.id,
+      registry,
+      uniqueSidecarBatch: uniqueSidecarBatchVerdict(backend),
+    };
+    const noSetUpdate = projectBackendWithout(backend, ["updateNodeSet"]);
+    expectRefusal(
+      () => refuseNodeSetUpdateTarget(context, work, noSetUpdate),
+      "SET_UPDATE_UNSUPPORTED",
+    );
+    const noCompareAndSet = projectBackendWithout(backend, [
+      "compareAndSetNode",
+    ]);
+    expectRefusal(
+      () =>
+        refuseNodeSetUpdateTarget(
+          context,
+          { ...work, operation: "compareAndSet", expected: {} },
+          noCompareAndSet,
+        ),
+      "COMPARE_AND_SET_UNSUPPORTED",
+    );
+  });
+
+  it("applies the bind budget only to a bundled set-update member", async () => {
+    const backend = await makeBackend();
+    backends.push(backend);
+    const context = {
+      graph,
+      graphId: graph.id,
+      registry,
+      uniqueSidecarBatch: uniqueSidecarBatchVerdict(backend),
+    };
+    const budgeted = deriveBackend(backend, {
+      capabilities: { ...backend.capabilities, maxBindParameters: 1 },
+    });
+    expectRefusal(
+      () => refuseNodeSetUpdateTarget(context, work, budgeted),
+      "SET_UPDATE_BIND_BUDGET_EXCEEDED",
+    );
+    const custom = deriveBackend(budgeted, {
+      updateNodeSet: () => Promise.resolve({ affectedCount: 0, rows: [] }),
+    });
+    const execute = refuseNodeSetUpdateTarget(context, work, custom);
+    await expect(execute()).resolves.toEqual({ affectedCount: 0, rows: [] });
+  });
+
   it("sends control through the frame backend and preserves its guards", async () => {
     const backend = await makeBackend();
     backends.push(backend);

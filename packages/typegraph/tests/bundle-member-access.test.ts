@@ -151,7 +151,7 @@ const REASONED_FLOOR = 161;
 // The lineage session over a source dispatches `executeRaw` by key, and the
 // composition-cascade endpoint-set read probes and then dispatches its member:
 // 251 -> 253 live, 280 -> 282 declared.
-const DEFERRED_LIVE_TOTAL = 253;
+const DEFERRED_LIVE_TOTAL = 255;
 const DEFERRED_DECLARED_TOTAL = 282;
 const EXCLUDED_COUNT = 5;
 // Lineage source selection reads the backend's own `lineage` once instead of
@@ -173,7 +173,7 @@ const EXCLUDED_COUNT = 5;
 // the raw write guard's executeStatement and executeDdl reads: 447 -> 420.
 // The edge and node write-path conversions add one reasoned and seven
 // deferred probe reads: 420 -> 428.
-const TOTAL_ROW_COUNT = 428;
+const TOTAL_ROW_COUNT = 430;
 const ANNOTATED_RESIDUE_KEYS = [
   "backend/migrate-recorded-time.ts:171#executeStatement",
   "backend/migrate-recorded-time.ts:178#executeStatement",
