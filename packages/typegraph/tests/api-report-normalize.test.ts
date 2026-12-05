@@ -53,12 +53,65 @@ describe("API report ZodEnum member order", () => {
 
   it("rejects reordered ZodObject properties", () => {
     const original = `item: z.ZodObject<{
-    fold: z.ZodString;
-    detach: z.ZodString;
+    fold: "fold";
+    detach: "detach";
 }>;`;
     const reordered = `item: z.ZodObject<{
-    detach: z.ZodString;
-    fold: z.ZodString;
+    detach: "detach";
+    fold: "fold";
+}>;`;
+    expect(equivalent(original, reordered)).toBe(false);
+  });
+
+  it("rejects reordered plain object properties", () => {
+    const original = `item: Foo<{
+    fold: "fold";
+    detach: "detach";
+}>;`;
+    const reordered = `item: Foo<{
+    detach: "detach";
+    fold: "fold";
+}>;`;
+    expect(equivalent(original, reordered)).toBe(false);
+  });
+
+  it("normalizes consecutive ZodEnum listings independently", () => {
+    const original = `first: z.ZodEnum<{
+    fold: "fold";
+    detach: "detach";
+}>;
+second: z.ZodEnum<{
+    assert: "assert";
+    restore: "restore";
+}>;`;
+    const reordered = `first: z.ZodEnum<{
+    detach: "detach";
+    fold: "fold";
+}>;
+second: z.ZodEnum<{
+    restore: "restore";
+    assert: "assert";
+}>;`;
+    const moved = `first: z.ZodEnum<{
+    fold: "fold";
+}>;
+second: z.ZodEnum<{
+    assert: "assert";
+    restore: "restore";
+    detach: "detach";
+}>;`;
+    expect(equivalent(original, reordered)).toBe(true);
+    expect(equivalent(original, moved)).toBe(false);
+  });
+
+  it("rejects reordering when a member line has trailing text", () => {
+    const original = `cause: z.ZodEnum<{
+    fold: "fold"; // note
+    detach: "detach";
+}>;`;
+    const reordered = `cause: z.ZodEnum<{
+    detach: "detach";
+    fold: "fold"; // note
 }>;`;
     expect(equivalent(original, reordered)).toBe(false);
   });
