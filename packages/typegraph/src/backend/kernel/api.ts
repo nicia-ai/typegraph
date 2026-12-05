@@ -778,7 +778,7 @@ export type Kernel = Readonly<{
    */
   sessionSurface: <B extends TransactionBackend>(
     session: KernelSession<B>,
-  ) => TransactionBackend;
+  ) => B;
   /**
    * Whether `value` is an operation THIS kernel minted (module-private
    * brand; nothing another copy builds carries it). The runtime port admits

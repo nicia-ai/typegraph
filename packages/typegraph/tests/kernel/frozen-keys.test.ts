@@ -9,8 +9,18 @@
 import path from "node:path";
 
 import ts from "typescript";
-import { describe, expect, it } from "vitest";
+import { describe, expect, expectTypeOf, it } from "vitest";
 
+import { createKernel } from "../../src/backend/kernel";
+import type { KernelSession } from "../../src/backend/kernel/api";
+import type { createLocalPgliteBackend } from "../../src/backend/postgres/pglite";
+import type { createLocalSqliteBackend } from "../../src/backend/sqlite/local";
+import type {
+  BackendCapabilities,
+  GraphBackend,
+  TransactionBackend,
+} from "../../src/backend/types";
+import type { createFakeBackend } from "./fake-backend";
 import {
   FROZEN_DISPATCH_KEYS,
   FROZEN_GENERIC_KEYS,
@@ -21,6 +31,21 @@ const PACKAGE_ROOT = path.resolve(import.meta.dirname, "../..");
 const KERNEL_API = path.join(PACKAGE_ROOT, "src/backend/kernel/api.ts");
 const BAG_SEPARATOR = ".";
 const SCAN_TIMEOUT_MS = 120_000;
+
+type TransactionOf<Backend extends GraphBackend> = Parameters<
+  Parameters<Backend["transaction"]>[0]
+>[0];
+type SqliteTransaction = TransactionOf<
+  ReturnType<typeof createLocalSqliteBackend>["backend"]
+>;
+type PostgresTransaction = TransactionOf<
+  Awaited<ReturnType<typeof createLocalPgliteBackend>>["backend"]
+>;
+type FakeTransaction = ReturnType<typeof createFakeBackend>["backend"];
+type EngineExtraBackend = TransactionBackend &
+  Readonly<{
+    engineExtra: () => string;
+  }>;
 
 type KernelApiScan = Readonly<{
   checker: ts.TypeChecker;
@@ -112,6 +137,23 @@ function isGenericMember(scan: KernelApiScan, key: string): boolean {
 }
 
 describe("frozen kernel dispatch keys", () => {
+  it("keeps the covariant session surface signature and capability types", () => {
+    expectTypeOf<
+      SqliteTransaction["capabilities"]
+    >().toEqualTypeOf<BackendCapabilities>();
+    expectTypeOf<
+      PostgresTransaction["capabilities"]
+    >().toEqualTypeOf<BackendCapabilities>();
+    expectTypeOf<
+      FakeTransaction["capabilities"]
+    >().toEqualTypeOf<BackendCapabilities>();
+    expectTypeOf(
+      createKernel().sessionSurface<EngineExtraBackend>,
+    ).toEqualTypeOf<
+      (session: KernelSession<EngineExtraBackend>) => EngineExtraBackend
+    >();
+  });
+
   const scanned: { current?: KernelApiScan } = {};
   function scan(): KernelApiScan {
     scanned.current ??= scanKernelApi();

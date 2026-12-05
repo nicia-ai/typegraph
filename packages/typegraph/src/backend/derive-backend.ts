@@ -69,6 +69,14 @@ export function backendDerivationChain(
 
 /** Returns whether `candidate` was built from `source` through this seam. */
 export function isBackendDerivedFrom(
+  candidate: GraphBackend,
+  source: GraphBackend,
+): boolean;
+export function isBackendDerivedFrom<S extends object>(
+  candidate: object,
+  source: S,
+): candidate is S;
+export function isBackendDerivedFrom(
   candidate: object,
   source: object,
 ): boolean {
