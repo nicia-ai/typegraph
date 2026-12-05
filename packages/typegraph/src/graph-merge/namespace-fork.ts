@@ -48,6 +48,11 @@ import {
   type Operation,
   type StoreTransactionBackend,
 } from "../store/operation-scope";
+import {
+  entryOperation,
+  withBackendRead,
+  withBackendWrite,
+} from "../store/statements";
 import { createStore, type Store } from "../store/store";
 import type { StoreOptions } from "../store/types";
 import { sha256Hex } from "../utils/hash";
@@ -93,7 +98,7 @@ function hasFulltextStorage(source: BackendFactsSource): boolean {
  * graph-scoped relation the backend provisions. A backend with the fulltext
  * stack disabled has no fulltext table to read, copy or digest.
  */
-function forkRelationTables(source: StatementSource): readonly string[] {
+function forkRelationTables(source: BackendFactsSource): readonly string[] {
   return graphRelationsProvisionedBy({
     fulltext: hasFulltextStorage(source),
   }).map((relation) => FORK_RELATION_NAMES[relation.key]);
@@ -216,7 +221,7 @@ function vectorStorageOf(
   return strategy === pgvectorStrategy ? "pgvector" : "custom";
 }
 
-function assertDefaultTables(source: StatementSource): void {
+function assertDefaultTables(source: BackendFactsSource): void {
   const facts = operationFacts(source);
   const fulltextStrategy = facts.fulltextStrategy;
   if (
@@ -251,8 +256,8 @@ function vectorRelations(graph: GraphDef): readonly string[] {
  */
 function assertMatchingVectorStorage(
   graph: GraphDef,
-  sourceBackend: StatementSource,
-  targetBackend: StatementSource,
+  sourceBackend: BackendFactsSource,
+  targetBackend: BackendFactsSource,
 ): void {
   if (resolveGraphVectorSlots(graph).length === 0) return;
   const source = vectorStorageOf(sourceBackend);
@@ -272,8 +277,8 @@ function assertMatchingVectorStorage(
  * content for a target's index to hold.
  */
 function assertMatchingFulltextStorage(
-  sourceBackend: StatementSource,
-  targetBackend: StatementSource,
+  sourceBackend: BackendFactsSource,
+  targetBackend: BackendFactsSource,
 ): void {
   const source = hasFulltextStorage(sourceBackend);
   const target = hasFulltextStorage(targetBackend);
@@ -858,17 +863,15 @@ export async function prepareNamespaceForkTarget<G extends GraphDef>(
   assertDefaultTables(targetBackend);
   assertMatchingVectorStorage(source.graph, sourceBackend, targetBackend);
   assertMatchingFulltextStorage(sourceBackend, targetBackend);
-  if (!hasStatement(targetBackend, "executeDdl"))
+  if (!hasStatement(entryOperation(targetBackend), "executeDdl"))
     throw new BranchError(
       "Namespace fork target does not support owner-side provisioning.",
     );
   // The replay set is fixed by what the source materialized, and the target
   // must be able to build every entry of it: refused here, through the same
   // gate `materializeIndexes` uses, before the target sees any DDL.
-  const recorded = await graphRows(
-    sourceBackend,
-    INDEX_MATERIALIZATIONS_TABLE,
-    source.graphId,
+  const recorded = await withBackendRead(sourceBackend, (operation) =>
+    graphRows(operation, INDEX_MATERIALIZATIONS_TABLE, source.graphId),
   );
   const replayed = materializedIndexes(source.graph, recorded);
   assertDateIndexExpressionsSupported(
@@ -876,45 +879,44 @@ export async function prepareNamespaceForkTarget<G extends GraphDef>(
     replayed.map(({ declaration }) => declaration),
     "prepareNamespaceForkTarget()",
   );
-  await dispatch(
-    targetBackend,
-    "executeDdl",
-    `CREATE TABLE IF NOT EXISTS ${FORK_LEDGER} (
+  const ledgerDdl = `CREATE TABLE IF NOT EXISTS ${FORK_LEDGER} (
     operation_key text PRIMARY KEY, graph_id text NOT NULL, source_base text NOT NULL,
-    content_digest text NOT NULL, copied_at timestamptz NOT NULL DEFAULT now())`,
-  );
+    content_digest text NOT NULL, copied_at timestamptz NOT NULL DEFAULT now())`;
+  await withBackendWrite(targetBackend, async (operation) => {
+    await dispatch(operation, "executeDdl", ledgerDdl);
 
-  const slots =
-    vectorStorageOf(targetBackend) === "pgvector" ?
-      resolveGraphVectorSlots(source.graph)
-    : [];
-  for (const slot of slots) {
-    for (const contribution of pgvectorStrategy.ownedTables(slot)) {
-      for (const statement of contribution.createDdl)
-        await dispatch(targetBackend, "executeDdl", statement);
+    const slots =
+      vectorStorageOf(operation) === "pgvector" ?
+        resolveGraphVectorSlots(source.graph)
+      : [];
+    for (const slot of slots) {
+      for (const contribution of pgvectorStrategy.ownedTables(slot)) {
+        for (const statement of contribution.createDdl)
+          await dispatch(operation, "executeDdl", statement);
+      }
     }
-  }
 
-  for (const { declaration } of replayed) {
-    if (declaration.entity === "vector") {
-      const statement = pgvectorStrategy.buildCreateIndex?.(
-        vectorIndexSlot(declaration, source.graphId),
+    for (const { declaration } of replayed) {
+      if (declaration.entity === "vector") {
+        const statement = pgvectorStrategy.buildCreateIndex?.(
+          vectorIndexSlot(declaration, source.graphId),
+        );
+        if (statement !== undefined) await queryRows(operation, statement);
+        continue;
+      }
+      if (declaration.method === "trigram")
+        await ensureTrigramExtension(operation);
+      await dispatch(
+        operation,
+        "executeDdl",
+        compileIndexDDL(
+          declaration,
+          targetBackend.dialect,
+          relationalIndexDdlOptions(operation, false),
+        ),
       );
-      if (statement !== undefined) await queryRows(targetBackend, statement);
-      continue;
     }
-    if (declaration.method === "trigram")
-      await ensureTrigramExtension(targetBackend);
-    await dispatch(
-      targetBackend,
-      "executeDdl",
-      compileIndexDDL(
-        declaration,
-        targetBackend.dialect,
-        relationalIndexDdlOptions(targetBackend, false),
-      ),
-    );
-  }
+  });
 }
 
 async function assertForkLedgerInstalled(
@@ -992,11 +994,15 @@ export async function forkGraphNamespace<G extends GraphDef>(
       ),
     { accessMode: "read_only" },
   );
-  await assertForkLedgerInstalled(targetBackend);
+  await withBackendRead(targetBackend, (operation) =>
+    assertForkLedgerInstalled(operation),
+  );
 
-  const existing = await queryRows<LedgerRow>(
-    targetBackend,
-    sql`SELECT graph_id, source_base, content_digest, copied_at::text FROM ${sql.identifier(FORK_LEDGER)} WHERE operation_key = ${operationKey}`,
+  const existing = await withBackendRead(targetBackend, (operation) =>
+    queryRows<LedgerRow>(
+      operation,
+      sql`SELECT graph_id, source_base, content_digest, copied_at::text FROM ${sql.identifier(FORK_LEDGER)} WHERE operation_key = ${operationKey}`,
+    ),
   );
   if (existing[0] !== undefined) {
     const ledgerProof = await targetBackend.transaction(
