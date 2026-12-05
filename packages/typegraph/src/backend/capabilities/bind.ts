@@ -13,7 +13,11 @@ import { legacyBundleSource } from "../../store/operation-scope";
 import { createDataKeyedBag } from "../../utils/object";
 import { type Assert, type Equal } from "../../utils/type-assert";
 import type { PlainDispatchKey } from "../kernel/api";
-import { statementMember, type StatementSource } from "../statements";
+import {
+  type KeyedSource,
+  statementMember,
+  type StatementSource,
+} from "../statements";
 import { type GraphBackend } from "../types";
 import {
   BATCH_POINT_READ,
@@ -62,7 +66,7 @@ export type LegacyBundlePort<M extends BundleMemberKey> = Readonly<
 
 /** What a bundle binds off. */
 export type BundleSource<M extends BundleMemberKey> =
-  StatementSource | LegacyBundlePort<M>;
+  KeyedSource<M> | LegacyBundlePort<M>;
 
 /**
  * I21. The brand is what makes a BOUND member type-distinguishable from a
@@ -220,9 +224,9 @@ export function bindExtraIfReachable<const M extends BundleMemberKey>(
  * graduated bundle-wide "members" accessors below each call this with their
  * own bundle id rather than re-spelling the present/absent fold.
  */
-function bindPresentExtraVerdicts(
-  source: BundleSource<BundleMemberKey>,
-  extras: Readonly<Record<string, ExtraVerdict<BundleMemberKey>>>,
+function bindPresentExtraVerdicts<const M extends BundleMemberKey>(
+  source: BundleSource<M>,
+  extras: Readonly<Record<string, ExtraVerdict<M>>>,
   bundle: CapabilityBundleId,
 ): Record<string, unknown> {
   const bound = createDataKeyedBag<unknown>();
