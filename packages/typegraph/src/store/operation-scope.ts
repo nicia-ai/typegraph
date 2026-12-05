@@ -1079,28 +1079,34 @@ function exitSettledCall(
  * Runs `work`, an extent in which `operation`'s root issues statements and no
  * sibling root call of its session is admitted, as one bracketed call of that
  * root: its kernel call starts here ({@link enterCall}, adopting a call a
- * lookup already started) and ends when `work` settles ({@link exitCall}), so
- * it never spans a sibling's units. Refuses a child operation or a root whose
- * bracket is already running: a nested exit would end the outer bracket's call.
+ * lookup already started) and ends when `work` settles, so it never spans a
+ * sibling's units. On return, the call ends through {@link exitCall}; on throw
+ * or reject, it settles through {@link settleCallSince} against the root's
+ * marks at bracket entry and rethrows. Refuses a child operation or a root
+ * whose bracket is already running: a nested exit would end the outer
+ * bracket's call.
  */
 export async function withOpenerExtent<T>(
   operation: Operation,
   work: () => Promise<T>,
 ): Promise<T> {
-  if (
-    operation[OPERATION_PARENT] !== undefined ||
-    operation[OPERATION_ROOT][OPERATION_IN_FLIGHT]
-  ) {
+  const root = operation[OPERATION_ROOT];
+  if (operation[OPERATION_PARENT] !== undefined || root[OPERATION_IN_FLIGHT]) {
     throw new CompilerInvariantError(
       "An opener extent brackets a root operation whose call is not already running.",
     );
   }
+  const since = root[OPERATION_MARKS];
   enterCall(operation);
+  let result: T;
   try {
-    return await work();
-  } finally {
-    exitCall(operation);
+    result = await work();
+  } catch (error) {
+    settleCallSince(operation, since, callFailed(error));
+    throw error;
   }
+  exitCall(operation);
+  return result;
 }
 
 /** The kernel call `root`'s running bracket started or adopted. */
@@ -1272,8 +1278,21 @@ export function callFailed(failure: unknown): CallOutcome {
  */
 export function settleCall(entry: OperationEntry, outcome: CallOutcome): void {
   if (!(OPERATION_SESSION in entry)) return;
+  settleCallSince(entry, entry[OPERATION_SINCE], outcome);
+}
+
+/**
+ * Shared settlement for a public call ({@link settleCall}) and an opener
+ * extent ({@link withOpenerExtent}): judges a failure against `since`, applies
+ * the ending-transaction doom, and ends the kernel call as it settled.
+ */
+function settleCallSince(
+  entry: Operation,
+  since: number,
+  outcome: CallOutcome,
+): void {
   if (outcome.failed) {
-    failAtBoundary(entry, entry[OPERATION_SINCE], outcome.failure);
+    failAtBoundary(entry, since, outcome.failure);
     const session: SessionCallbackView = entry[OPERATION_SESSION];
     if (
       entry[OPERATION_PARENT] === undefined &&

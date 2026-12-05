@@ -13,6 +13,7 @@ import { z } from "zod";
 import {
   asNodeId,
   createStoreWithSchema,
+  defineEdge,
   defineGraph,
   defineNode,
 } from "../src";
@@ -32,7 +33,7 @@ import {
   type LocalPgliteBackendResult,
 } from "../src/backend/postgres/pglite";
 import type { GraphBackend, TransactionBackend } from "../src/backend/types";
-import { CompilerInvariantError } from "../src/errors";
+import { CompilerInvariantError, TransactionDoomedError } from "../src/errors";
 import {
   applyMergePlan,
   applyMergePlanInTransaction,
@@ -43,7 +44,7 @@ import {
   planMerge,
   type StoreOperationRequest,
 } from "../src/graph-merge";
-import { unwrap } from "../src/graph-merge/result";
+import { isErr, unwrap } from "../src/graph-merge/result";
 import { asBaseVersion, asBranchId } from "../src/graph-merge/types";
 import { storeOperationsTableName } from "../src/query/compiler/schema";
 import {
@@ -57,6 +58,7 @@ import {
   type CompiledRowsSql,
   type CompiledStatementSql,
 } from "../src/query/sql-intent";
+import { STORE_KERNEL } from "../src/store/kernel-binding";
 import {
   enterCall,
   enterOperation,
@@ -64,9 +66,12 @@ import {
   exitCall,
   kernelOperationOf,
   kernelViewOf,
+  observeOperationEffectMarks,
   type Operation,
+  operationEffectMarks,
   type OperationEntry,
   operationSession,
+  runSettledCall,
   withOpenerExtent,
 } from "../src/store/operation-scope";
 import { withTransactionPreCommitHook } from "../src/store/recorded-capture";
@@ -81,6 +86,10 @@ import { createTestBackend } from "./test-utils";
 
 const Item = defineNode("Item", {
   schema: z.object({ name: z.string() }),
+});
+
+const links = defineEdge("links", {
+  schema: z.object({}),
 });
 
 function itemGraph(id: string) {
@@ -103,7 +112,33 @@ function itemGraph(id: string) {
   });
 }
 
+function linkedItemGraph(id: string) {
+  return defineGraph({
+    id,
+    nodes: {
+      Item: {
+        type: Item,
+      },
+    },
+    edges: {
+      links: {
+        type: links,
+        from: [Item],
+        to: [Item],
+      },
+    },
+  });
+}
+
 type ItemGraph = ReturnType<typeof itemGraph>;
+type LinkedItemGraph = ReturnType<typeof linkedItemGraph>;
+
+class InjectedSite4ApplyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "InjectedSite4ApplyError";
+  }
+}
 
 type Engine = Readonly<{
   name: "SQLite" | "PGlite";
@@ -145,6 +180,11 @@ function nextGraph(): ItemGraph {
   return itemGraph(`opener_extent_${graphSequence}`);
 }
 
+function nextLinkedGraph(): LinkedItemGraph {
+  graphSequence += 1;
+  return linkedItemGraph(`opener_extent_linked_${graphSequence}`);
+}
+
 /** Kernel call IDs currently registered on `entry`'s session. */
 function registeredCalls(entry: OperationEntry): readonly CallId[] {
   return [...requireDefined(kernelViewOf(entry)).calls.keys()];
@@ -184,7 +224,10 @@ type RecordingHarness = Readonly<{
  */
 function createRecordingBackend(
   base: GraphBackend,
-  options?: Readonly<{ fakeEvidenceTable?: string }>,
+  options?: Readonly<{
+    fakeEvidenceTable?: string;
+    onAfterEffectRead?: () => Promise<void>;
+  }>,
 ): RecordingHarness {
   const sessionStatements: RecordedStatement[] = [];
   const rootExecuteStatements: string[] = [];
@@ -252,15 +295,50 @@ function createRecordingBackend(
         });
         return tx.getActiveSchema(graphId);
       },
-      getNode: (graphId: string, kind: string, id: string) => {
+      getNode: async (graphId: string, kind: string, id: string) => {
         sessionStatements.push({
           member: "getNode",
           phase: currentPhase,
           sqlText: undefined,
           calls: snapshotCalls(),
         });
+        await options?.onAfterEffectRead?.();
         return tx.getNode(graphId, kind, id);
       },
+      ...(options?.onAfterEffectRead === undefined ?
+        {}
+      : {
+          getEdge: async (graphId: string, id: string) => {
+            await requireDefined(options.onAfterEffectRead)();
+            return tx.getEdge(graphId, id);
+          },
+          ...(tx.getEdges === undefined ?
+            {}
+          : {
+              getEdges: async (graphId: string, ids: readonly string[]) => {
+                await requireDefined(options.onAfterEffectRead)();
+                return requireDefined(tx.getEdges)(graphId, ids);
+              },
+            }),
+          ...(tx.getNodes === undefined ?
+            {}
+          : {
+              getNodes: async (
+                graphId: string,
+                kind: string,
+                ids: readonly string[],
+              ) => {
+                await requireDefined(options.onAfterEffectRead)();
+                return requireDefined(tx.getNodes)(graphId, kind, ids);
+              },
+            }),
+          findEdgesConnectedTo: async (
+            params: Parameters<TransactionBackend["findEdgesConnectedTo"]>[0],
+          ) => {
+            await requireDefined(options.onAfterEffectRead)();
+            return tx.findEdgesConnectedTo(params);
+          },
+        }),
       insertNode: (params) => {
         sessionStatements.push({
           member: "insertNode",
@@ -659,6 +737,251 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
         expect(registeredCalls(spy.lastProbe())).toEqual([]);
       } finally {
         spy.restore();
+      }
+    });
+
+    it("settles a post-effect throw in site 4 B like the adopted arm (K2A-EXTENT-SETTLE case a)", async () => {
+      const graph = nextLinkedGraph();
+      let site4Operation: Operation | undefined;
+      let marksAfterNodeWrite = 0;
+      let activePhase = "setup";
+      let injectedThrowCount = 0;
+      const recording = createRecordingBackend(await engine.backend(), {
+        onAfterEffectRead: async () => {
+          if (activePhase !== "site4-apply" || site4Operation === undefined) {
+            return;
+          }
+          const op = site4Operation;
+          expect(operationEffectMarks(op)).toBeGreaterThan(0);
+          expect(operationEffectMarks(op)).toBe(marksAfterNodeWrite);
+          const kernelOp = requireDefined(kernelOperationOf(op));
+          const beforeMark = STORE_KERNEL.effectMark(kernelOp);
+          await STORE_KERNEL.dispatch(kernelOp, "deleteNode", {
+            graphId: graph.id,
+            kind: "Item",
+            id: "absent",
+          });
+          expect(STORE_KERNEL.effectMark(kernelOp)).toBeGreaterThan(beforeMark);
+          injectedThrowCount += 1;
+          throw new InjectedSite4ApplyError("site 4 B failure after row write");
+        },
+      });
+      const [target] = await createStoreWithSchema(graph, recording.backend, {
+        history: true,
+      });
+      await target.nodes.Item.create(
+        { name: "seed" },
+        { id: asNodeId("seed") },
+      );
+      const forkRecorded = requireDefined(await target.recordedNow());
+      const branchA = unwrap(
+        await branch(target, () => engine.isolatedBackend()),
+      );
+      const forkPoint = { recorded: forkRecorded, base: branchA.base };
+      try {
+        const added = await branchA.store.nodes.Item.create(
+          { name: "from-branch" },
+          { id: asNodeId("from-branch") },
+        );
+        await branchA.store.edges.links.create(
+          { kind: "Item", id: asNodeId("seed") },
+          { kind: "Item", id: added.id },
+          {},
+        );
+        await target.nodes.Item.create(
+          { name: "on-target" },
+          { id: asNodeId("on-target") },
+        );
+
+        let openerCommitError: unknown;
+        const originalTransaction = target.transaction.bind(target);
+        Object.defineProperty(target, "transaction", {
+          configurable: true,
+          writable: true,
+          value: async <T>(
+            fn: (tx: TransactionContext<LinkedItemGraph>) => Promise<T>,
+            txOptions?: Parameters<Store<LinkedItemGraph>["transaction"]>[1],
+          ): Promise<T> => {
+            try {
+              return await originalTransaction(async (tx) => {
+                try {
+                  return await fn(tx);
+                } catch (error) {
+                  // Simulate a caller catching the failed apply and attempting
+                  // to commit: the boundary rule must refuse commit with
+                  // TransactionDoomedError on both arms.
+                  if (error instanceof InjectedSite4ApplyError) {
+                    return undefined as T;
+                  }
+                  throw error;
+                }
+              }, txOptions);
+            } catch (commitError) {
+              openerCommitError = commitError;
+              throw commitError;
+            }
+          },
+        });
+
+        const restoreObserver = observeOperationEffectMarks((root) => {
+          if (activePhase === "site4-apply" && !("transaction" in root)) {
+            site4Operation = root;
+            marksAfterNodeWrite = operationEffectMarks(root);
+          }
+        });
+        try {
+          activePhase = "site4-apply";
+          const mergeResult = await mergeIncremental({
+            forkPoint,
+            target,
+            branches: [branchA],
+          });
+          expect(injectedThrowCount).toBe(1);
+          expect(isErr(mergeResult)).toBe(true);
+        } finally {
+          activePhase = "done";
+          restoreObserver();
+          Reflect.deleteProperty(target, "transaction");
+        }
+
+        const openerOp = requireDefined(
+          site4Operation,
+          "expected site 4 opener operation",
+        );
+        const openerView = requireDefined(kernelViewOf(openerOp));
+        const openerKernelDoomed = openerView.doomed;
+        const openerNativeDoomed =
+          operationSession(openerOp).native.doom.failure !== undefined;
+
+        // Run the same post-effect throw on the adopted arm (`runSettledCall`)
+        // and verify parity across call end, kernel/native doom, and commit refusal.
+        let adoptedOp: Operation | undefined;
+        let adoptedCommitError: unknown;
+        try {
+          await target.transaction(async (tx) => {
+            const op = enterCall(
+              enterOperation(operationSession(enterTransactionOperation(tx))),
+            );
+            adoptedOp = op;
+            try {
+              await runSettledCall(op, async () => {
+                await op.backend.deleteNode({
+                  graphId: graph.id,
+                  kind: "Item",
+                  id: "absent",
+                });
+                const kernelOp = requireDefined(kernelOperationOf(op));
+                await STORE_KERNEL.dispatch(kernelOp, "deleteNode", {
+                  graphId: graph.id,
+                  kind: "Item",
+                  id: "absent",
+                });
+                throw new InjectedSite4ApplyError(
+                  "adopted arm failure after effect",
+                );
+              });
+            } catch (error) {
+              if (!(error instanceof InjectedSite4ApplyError)) {
+                throw error;
+              }
+            }
+          });
+        } catch (commitError) {
+          adoptedCommitError = commitError;
+        }
+
+        const resolvedAdoptedOp = requireDefined(adoptedOp);
+        const adoptedView = requireDefined(kernelViewOf(resolvedAdoptedOp));
+        const adoptedKernelDoomed = adoptedView.doomed;
+        const adoptedNativeDoomed =
+          operationSession(resolvedAdoptedOp).native.doom.failure !== undefined;
+
+        expect(registeredCalls(openerOp)).toEqual([]);
+        expect(registeredCalls(resolvedAdoptedOp)).toEqual([]);
+        expect(openerKernelDoomed).toBe(true);
+        expect(openerNativeDoomed).toBe(true);
+        expect(openerKernelDoomed).toBe(adoptedKernelDoomed);
+        expect(openerNativeDoomed).toBe(adoptedNativeDoomed);
+        // Zero kernel-vs-native doom drift on both arms.
+        expect(openerKernelDoomed).toBe(openerNativeDoomed);
+        expect(adoptedKernelDoomed).toBe(adoptedNativeDoomed);
+
+        expect(openerCommitError).toBeInstanceOf(TransactionDoomedError);
+        expect(adoptedCommitError).toBeInstanceOf(TransactionDoomedError);
+        if (
+          !(openerCommitError instanceof TransactionDoomedError) ||
+          !(adoptedCommitError instanceof TransactionDoomedError)
+        ) {
+          throw new Error("Expected TransactionDoomedError on both arms.");
+        }
+        expect(openerCommitError.constructor).toBe(
+          adoptedCommitError.constructor,
+        );
+        expect(openerCommitError.code).toBe(adoptedCommitError.code);
+      } finally {
+        await branchA.close();
+      }
+    });
+
+    it("judges a second bracket's throw against entry marks, not OPERATION_SINCE (K2A-EXTENT-SETTLE case b)", async () => {
+      for (const history of [true, false]) {
+        const graph = nextGraph();
+        const [store] = await createStoreWithSchema(
+          graph,
+          await engine.backend(),
+          history ? { history: true } : {},
+        );
+        let openerOp: Operation | undefined;
+        await store.transaction(async (tx) => {
+          const operation = enterTransactionOperation(tx);
+          openerOp = operation;
+          // Bracket A settles a marked effect on the root operation.
+          await withOpenerExtent(operation, async () => {
+            await operation.backend.deleteNode({
+              graphId: graph.id,
+              kind: "Item",
+              id: "absent",
+            });
+            const kernelOp = requireDefined(kernelOperationOf(operation));
+            await STORE_KERNEL.dispatch(kernelOp, "deleteNode", {
+              graphId: graph.id,
+              kind: "Item",
+              id: "absent",
+            });
+          });
+          expect(operationEffectMarks(operation)).toBe(1);
+
+          // Bracket B throws before issuing any effect of its own.
+          await expect(
+            withOpenerExtent(operation, () =>
+              Promise.reject(new Error("pre-effect throw in bracket B")),
+            ),
+          ).rejects.toThrow("pre-effect throw in bracket B");
+
+          // Neither kernel nor native transaction is doomed; caller handles
+          // the error and commits cleanly, matching the adopted arm.
+          expect(registeredCalls(operation)).toEqual([]);
+          expect(requireDefined(kernelViewOf(operation)).doomed).toBe(false);
+          expect(
+            operationSession(operation).native.doom.failure,
+          ).toBeUndefined();
+
+          await tx.nodes.Item.create({
+            name: `committed-after-b-throw-${String(history)}`,
+          });
+        });
+
+        const persisted = await store
+          .query()
+          .from("Item", "item")
+          .select((ctx) => ctx.item.name)
+          .execute();
+        expect(persisted).toEqual([
+          `committed-after-b-throw-${String(history)}`,
+        ]);
+        expect(
+          requireDefined(kernelViewOf(requireDefined(openerOp))).doomed,
+        ).toBe(false);
       }
     });
   });
