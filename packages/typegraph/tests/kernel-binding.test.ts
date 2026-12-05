@@ -343,6 +343,48 @@ describe.each(ENGINES)("the Store's kernel registry on $name", (engine) => {
     });
   });
 
+  describe("kernel overlay resolution", () => {
+    it("caches a session operation's kernel overlay and removes it with unoverlaid", async () => {
+      const graph = nextGraph();
+      const store = await createInitializedStore(graph, await engine.backend());
+
+      await store.transaction(async (tx) => {
+        const root = enterTransactionOperation(tx);
+        let overrideCalls = 0;
+        const overlaid = withOverrides(
+          root,
+          {
+            getNode: (next, ...args) => {
+              overrideCalls += 1;
+              return next(...args);
+            },
+          },
+          "restate",
+        );
+        const kernelOverlay = requireDefined(kernelOperationOf(overlaid));
+        expect(kernelOperationOf(overlaid)).toBe(kernelOverlay);
+        await STORE_KERNEL.dispatch(
+          kernelOverlay,
+          "getNode",
+          graph.id,
+          "Person",
+          "absent",
+        );
+        expect(overrideCalls).toBe(1);
+
+        const bare = requireDefined(kernelOperationOf(unoverlaid(overlaid)));
+        await STORE_KERNEL.dispatch(
+          bare,
+          "getNode",
+          graph.id,
+          "Person",
+          "absent",
+        );
+        expect(overrideCalls).toBe(1);
+      });
+    });
+  });
+
   describe("bracketed calls end at their exit (K-O2)", () => {
     it("ends a public write's call once the write settles, leaving the unbracketed call", async () => {
       const store = await createInitializedStore(
@@ -550,15 +592,24 @@ describe.each(ENGINES)("the Store's kernel registry on $name", (engine) => {
       const graph = nextGraph();
       const store = await createInitializedStore(graph, await engine.backend());
 
-      await expect(
-        store.transaction(async (tx) => {
+      // BASE's charged facade path is the caller-visible parity witness:
+      // both engines refuse commit with TRANSACTION_DOOMED after this effect.
+      const refusal = await store
+        .transaction(async (tx) => {
           const session = operationSession(enterTransactionOperation(tx));
           const call = enterCall(enterOperation(session));
           await settleEffect(requireDefined(kernelOperationOf(call)), graph.id);
           settleCall(call, callFailed(new StepFailure("call failed")));
           expect(requireDefined(kernelViewOf(call)).doomed).toBe(true);
-        }),
-      ).rejects.toBeInstanceOf(TransactionDoomedError);
+        })
+        .then(
+          () => {
+            throw new Error("The doomed transaction unexpectedly committed.");
+          },
+          (error: unknown) => error,
+        );
+      expect(refusal).toBeInstanceOf(TransactionDoomedError);
+      expect(refusal).toMatchObject({ code: "TRANSACTION_DOOMED" });
     });
 
     it("ends a step call that rejected after a settled effect as a failure, dooming the generation", async () => {

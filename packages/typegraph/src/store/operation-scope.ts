@@ -71,6 +71,7 @@
 // eslint-disable-next-line no-restricted-syntax -- the statement facades' overlays and session capture tables derive the session's or operation's own backend
 import { deriveBackend, isBackendDerivedFrom } from "../backend/derive-backend";
 import type {
+  CapabilityAttestation,
   CaptureKey,
   CaptureOverrideTable,
   ChargeSink,
@@ -313,6 +314,26 @@ const OPERATION_KERNEL: unique symbol = Symbol("typegraph.operationKernel");
 const OPERATION_KERNEL_SINCE: unique symbol = Symbol(
   "typegraph.operationKernelSince",
 );
+const OPERATION_KERNEL_OVERLAY: unique symbol = Symbol(
+  "typegraph.operationKernelOverlay",
+);
+const OPERATION_KERNEL_RESOLVED: unique symbol = Symbol(
+  "typegraph.operationKernelResolved",
+);
+
+type KernelOverlay =
+  | Readonly<{
+      kind: "withOverrides";
+      parent: Operation;
+      table: OverrideTable;
+      attestation: CapabilityAttestation;
+    }>
+  | Readonly<{ kind: "unoverlaid"; parent: Operation }>;
+
+type ResolvedKernelOperation = Readonly<{
+  base: SessionKernelOperation;
+  operation: KernelOperation;
+}>;
 
 /**
  * One native transaction as one Store binding opened or joined it: the value
@@ -475,6 +496,7 @@ export type Operation<Engine extends TransactionBackend = TransactionBackend> =
        * none carries a copy of its root's.
        */
       [OPERATION_KERNEL]: SessionKernelOperation | undefined;
+      [OPERATION_KERNEL_RESOLVED]: ResolvedKernelOperation | undefined;
       /**
        * On a root call: its kernel call's effect mark when that call started,
        * what the call's net effect is judged against when it ends
@@ -488,6 +510,7 @@ export type Operation<Engine extends TransactionBackend = TransactionBackend> =
        * operation serves fails ({@link settleCall}).
        */
       [OPERATION_SINCE]: number;
+      [OPERATION_KERNEL_OVERLAY]: KernelOverlay | undefined;
       [OPERATION_SESSION]: TransactionSession<Engine>;
       /**
        * The root call this operation belongs to: itself when it was entered
@@ -838,6 +861,8 @@ export function enterOperation(
     [OPERATION_MARKS]: 0,
     [OPERATION_BINDINGS]: undefined,
     [OPERATION_KERNEL]: undefined,
+    [OPERATION_KERNEL_RESOLVED]: undefined,
+    [OPERATION_KERNEL_OVERLAY]: undefined,
     [OPERATION_KERNEL_SINCE]: undefined,
     [OPERATION_SURFACE]: session[SESSION_TRANSACTION],
   } as unknown as EnteredOperation;
@@ -1114,11 +1139,28 @@ export function kernelOperationOf(
   if (!(OPERATION_SESSION in source)) return undefined;
   const root = source[OPERATION_ROOT];
   const started = source[OPERATION_KERNEL] ?? root[OPERATION_KERNEL];
-  if (started !== undefined) return started;
-  const call = startSessionCall(root);
-  holdRootCall(root, call);
-  root[OPERATION_SESSION][SESSION_UNBRACKETED].add(call);
-  return call;
+  const base = started ?? startSessionCall(root);
+  if (started === undefined) {
+    holdRootCall(root, base);
+    root[OPERATION_SESSION][SESSION_UNBRACKETED].add(base);
+  }
+  const cached = source[OPERATION_KERNEL_RESOLVED];
+  if (cached?.base === base) return cached.operation;
+  const resolved = resolveKernelOverlay(source, base);
+  source[OPERATION_KERNEL_RESOLVED] = { base, operation: resolved };
+  return resolved;
+}
+
+function resolveKernelOverlay(
+  source: Operation,
+  base: SessionKernelOperation,
+): KernelOperation {
+  const overlay = source[OPERATION_KERNEL_OVERLAY];
+  if (overlay === undefined) return base;
+  const parent = resolveKernelOverlay(overlay.parent, base);
+  return overlay.kind === "withOverrides" ?
+      STORE_KERNEL.withOverrides(parent, overlay.table, overlay.attestation)
+    : STORE_KERNEL.unoverlaid(parent);
 }
 
 /**
@@ -1918,6 +1960,7 @@ export function transactionContextNativeState(
 function rebindOperation<Engine extends TransactionBackend>(
   operation: Operation<Engine>,
   backend: OperationBackend,
+  kernelOverlay: KernelOverlay,
 ): Operation {
   const session: TransactionSession = operation[OPERATION_SESSION];
   const control: OperationBackend = operation.control;
@@ -1932,6 +1975,8 @@ function rebindOperation<Engine extends TransactionBackend>(
     [OPERATION_MARKS]: 0,
     [OPERATION_BINDINGS]: undefined,
     [OPERATION_KERNEL]: undefined,
+    [OPERATION_KERNEL_RESOLVED]: undefined,
+    [OPERATION_KERNEL_OVERLAY]: kernelOverlay,
     [OPERATION_KERNEL_SINCE]: undefined,
     backend,
     control,
@@ -1957,6 +2002,7 @@ function withOwnCall(
     [OPERATION_MARKS]: 0,
     [OPERATION_BINDINGS]: undefined,
     [OPERATION_KERNEL]: ownCall,
+    [OPERATION_KERNEL_RESOLVED]: undefined,
     [OPERATION_KERNEL_SINCE]: undefined,
   } as unknown as Operation;
   /* eslint-enable no-restricted-syntax */
@@ -2546,6 +2592,12 @@ export function overlayOperation(
   return rebindOperation(
     operation,
     deriveBackend(base, overrideTableMembers(base, table, restates)),
+    {
+      kind: "withOverrides",
+      parent: operation,
+      table,
+      attestation: restates ? "restate" : "attenuate",
+    },
   );
 }
 
@@ -2558,7 +2610,10 @@ export function unoverlaidStatementOperation(
   operation: StatementOperation,
 ): StatementOperation {
   return OPERATION_SESSION in operation ?
-      rebindOperation(operation, operation.control)
+      rebindOperation(operation, operation.control, {
+        kind: "unoverlaid",
+        parent: operation,
+      })
     : operation;
 }
 
