@@ -12,10 +12,12 @@ import {
   batchPointReadVerdict,
   claimsVerdict,
 } from "../src/backend/capabilities/resolve";
+import { deriveBackend } from "../src/backend/derive-backend";
 import { createLocalPgliteBackend } from "../src/backend/postgres/pglite";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
 import { statementMember, withOverrides } from "../src/backend/statements";
 import type { GraphBackend } from "../src/backend/types";
+import { ConfigurationError } from "../src/errors";
 import {
   enterOperation,
   openTransactionSession,
@@ -127,6 +129,36 @@ describe("bundle binding source types", () => {
         await readBinding.getNodes?.("test", "Person", []);
         expect(overrideCalls).toEqual(["getNodes"]);
       });
+    },
+  );
+
+  it.each([
+    ["SQLite", sqliteBackend],
+    ["PGlite", pgliteBackend],
+  ])(
+    "reports the first missing %s claims member",
+    async (_name, makeBackend) => {
+      const backend = await makeBackend();
+      backends.push(backend);
+      const verdict = claimsVerdict(backend);
+      if (!verdict.supported)
+        throw new Error("The backend must support claims");
+      const malformedBackend = deriveBackend(backend, {});
+      Object.defineProperty(malformedBackend, "claimEdgeCardinalityBatch", {
+        value: undefined,
+      });
+
+      let caught: unknown;
+      try {
+        claimsMembers(malformedBackend, verdict);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(ConfigurationError);
+      if (!(caught instanceof ConfigurationError)) {
+        throw new Error("Expected a configuration refusal");
+      }
+      expect(caught.details["member"]).toBe("claimEdgeCardinalityBatch");
     },
   );
 });
