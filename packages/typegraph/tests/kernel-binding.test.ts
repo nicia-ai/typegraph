@@ -32,6 +32,7 @@ import type { AdapterBackend, GraphBackend } from "../src/backend/types";
 import { defineGraph, defineNode } from "../src/core";
 import {
   CompilerInvariantError,
+  TransactionDoomedError,
   UnsupportedBackendCapabilityError,
   ValidationError,
 } from "../src/errors";
@@ -46,6 +47,7 @@ import {
   kernelViewOf,
   observeOperationEffectMarks,
   type Operation,
+  operationEffectMarks,
   type OperationEntry,
   operationSession,
   resumeAdoptionForFlush,
@@ -319,6 +321,28 @@ describe.each(ENGINES)("the Store's kernel registry on $name", (engine) => {
     });
   });
 
+  describe("kernel effect charge (D3)", () => {
+    it("charges one kernel-dispatched write to its root call", async () => {
+      const graph = nextGraph();
+      const store = await createInitializedStore(graph, await engine.backend());
+
+      await store.transaction(async (tx) => {
+        const root = enterTransactionOperation(tx);
+        const operation = requireDefined(kernelOperationOf(root));
+        const beforeMarks = operationEffectMarks(root);
+        const beforeKernel = STORE_KERNEL.effectMark(operation);
+        await STORE_KERNEL.dispatch(operation, "insertNode", {
+          graphId: graph.id,
+          kind: "Person",
+          id: "charged",
+          props: { name: "Charged" },
+        });
+        expect(operationEffectMarks(root)).toBe(beforeMarks + 1);
+        expect(STORE_KERNEL.effectMark(operation)).toBe(beforeKernel + 1);
+      });
+    });
+  });
+
   describe("bracketed calls end at their exit (K-O2)", () => {
     it("ends a public write's call once the write settles, leaving the unbracketed call", async () => {
       const store = await createInitializedStore(
@@ -526,15 +550,15 @@ describe.each(ENGINES)("the Store's kernel registry on $name", (engine) => {
       const graph = nextGraph();
       const store = await createInitializedStore(graph, await engine.backend());
 
-      const doomed = await store.transaction(async (tx) => {
-        const session = operationSession(enterTransactionOperation(tx));
-        const call = enterCall(enterOperation(session));
-        await settleEffect(requireDefined(kernelOperationOf(call)), graph.id);
-        settleCall(call, callFailed(new StepFailure("call failed")));
-        return requireDefined(kernelViewOf(call)).doomed;
-      });
-
-      expect(doomed).toBe(true);
+      await expect(
+        store.transaction(async (tx) => {
+          const session = operationSession(enterTransactionOperation(tx));
+          const call = enterCall(enterOperation(session));
+          await settleEffect(requireDefined(kernelOperationOf(call)), graph.id);
+          settleCall(call, callFailed(new StepFailure("call failed")));
+          expect(requireDefined(kernelViewOf(call)).doomed).toBe(true);
+        }),
+      ).rejects.toBeInstanceOf(TransactionDoomedError);
     });
 
     it("ends a step call that rejected after a settled effect as a failure, dooming the generation", async () => {

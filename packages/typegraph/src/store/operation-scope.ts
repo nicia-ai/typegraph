@@ -73,6 +73,7 @@ import { deriveBackend, isBackendDerivedFrom } from "../backend/derive-backend";
 import type {
   CaptureKey,
   CaptureOverrideTable,
+  ChargeSink,
   DispatchKey,
   EffectMark,
   ExactKeys,
@@ -947,7 +948,7 @@ function bracketKernelCall(root: Operation): void {
   }
   holdRootCall(
     root,
-    STORE_KERNEL.startCall(session[SESSION_KERNEL], ROOT_CALL_CHARGE, "write"),
+    STORE_KERNEL.startCall(session[SESSION_KERNEL], rootCharge(root), "write"),
   );
 }
 
@@ -981,8 +982,15 @@ function rootCallNet(root: Operation, call: KernelOperation): NetEffect {
  * counts the root's effect marks ({@link callStatementBinding}), so the
  * kernel's count is not read.
  */
-const ROOT_CALL_CHARGE = rootCallCharge(() => {
-  // Counted by the gateway's call layer.
+function rootCharge(root: Operation): ChargeSink {
+  return rootCallCharge(() => {
+    root[OPERATION_MARKS] += 1;
+    operationMarksObserver?.(root);
+  });
+}
+
+const READ_CALL_CHARGE = rootCallCharge(() => {
+  // Read calls have no Store effect-mark receipt.
 });
 
 /**
@@ -1107,7 +1115,7 @@ export function kernelOperationOf(
   const root = source[OPERATION_ROOT];
   const started = source[OPERATION_KERNEL] ?? root[OPERATION_KERNEL];
   if (started !== undefined) return started;
-  const call = startSessionCall(root[OPERATION_SESSION]);
+  const call = startSessionCall(root);
   holdRootCall(root, call);
   root[OPERATION_SESSION][SESSION_UNBRACKETED].add(call);
   return call;
@@ -1157,7 +1165,7 @@ export function withKernelStep(
   if (own !== undefined) return step(source, own);
   const live = liveRootCall(root);
   if (live !== undefined) return step(source, live);
-  const call = startSessionCall(root[OPERATION_SESSION]);
+  const call = startSessionCall(root);
   const since = STORE_KERNEL.effectMark(call);
   const endStep = (settled: "returned" | "threw"): void => {
     STORE_KERNEL.endCallSettled(call, settled, callNet(call, since));
@@ -1209,7 +1217,8 @@ function liveRootCall(root: Operation): SessionKernelOperation | undefined {
 }
 
 /** A fresh kernel call on `session`, refused once its end handshake began. */
-function startSessionCall(session: TransactionSession): SessionKernelOperation {
+function startSessionCall(root: Operation): SessionKernelOperation {
+  const session = root[OPERATION_SESSION];
   if (session[SESSION_ENDING]) {
     throw new CompilerInvariantError(
       "A kernel call cannot start once its transaction session's end handshake has begun.",
@@ -1217,7 +1226,7 @@ function startSessionCall(session: TransactionSession): SessionKernelOperation {
   }
   return STORE_KERNEL.startCall(
     session[SESSION_KERNEL],
-    ROOT_CALL_CHARGE,
+    rootCharge(root),
     "write",
   );
 }
@@ -1390,7 +1399,7 @@ export function enterReadCall(scope: EntryScope, parent?: Operation): ReadCall {
   try {
     const operation = STORE_KERNEL.startCall(
       session[SESSION_KERNEL],
-      ROOT_CALL_CHARGE,
+      READ_CALL_CHARGE,
       "read",
     );
     return readCall(session[SESSION_TRANSACTION], {
