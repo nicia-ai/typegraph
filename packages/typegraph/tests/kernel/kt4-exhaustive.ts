@@ -170,10 +170,10 @@ async function main(engine: string | undefined): Promise<void> {
     ) as CorpusCounts;
     if (
       corpus.nodes !== 332_754 ||
-      corpus.rawEdges !== 1_269_184 ||
-      corpus.transitions !== 448_951 ||
+      corpus.rawEdges !== 1_119_795 ||
+      corpus.transitions !== 406_170 ||
       corpus.reached !== 133_536 ||
-      corpus.depth12 !== 142_824 ||
+      corpus.depth12 !== 127_672 ||
       corpus.sample !== 2000 ||
       corpus.seed !== 20_261_204
     )
@@ -213,20 +213,20 @@ async function main(engine: string | undefined): Promise<void> {
         "tests/kernel/kernel-generations-runtime.test.ts",
         "--reporter=dot",
         "-t",
-        `${engine} (refuses|dooms)`,
+        `${engine} (refuses|dooms|resolves)`,
       ],
       path.resolve(directory, "../.."),
     );
-    if (!/Tests\s+3 passed/u.test(replayOutput))
+    if (!/Tests\s+7 passed/u.test(replayOutput))
       throw new Error(
-        `KT-4 expected three ${engine} kernel replays: ${replayOutput}`,
+        `KT-4 expected seven ${engine} kernel replays: ${replayOutput}`,
       );
     const replayWallSeconds = (performance.now() - replayStarted) / 1000;
     const result = {
       engine,
       workers,
       wallSeconds: (performance.now() - started) / 1000,
-      kernelReplays: 3,
+      kernelReplays: 7,
       replayWallSeconds,
       edgesCovered: checked,
       expectedEdges: corpus.transitions,

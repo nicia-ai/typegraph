@@ -7,13 +7,15 @@ VARIABLES generation, live, u, v, epoch, recoveries, opGeneration, opEpoch,
           evidenceGeneration, evidenceUnit, evidenceEpoch, sent, charged,
           baseHits, staleEvidenceUsed, staleStatementSent, endedStatementSent,
           retried, epochV, recoveriesV, evidenceEpochV, overrideStack,
-          unoverlaid, callHolding, unitDoomed, heldCallEnded, opUnit, opEpochV
+          unoverlaid, callHolding, unitDoomed, heldCallEnded, opUnit, opEpochV,
+          unitOpAfterEnd
 kvars == <<vars, generation, live, u, v, epoch, recoveries, opGeneration, opEpoch,
            evidenceGeneration, evidenceUnit, evidenceEpoch, sent, charged,
            baseHits, staleEvidenceUsed, staleStatementSent, endedStatementSent,
            retried>>
 evars == <<epochV, recoveriesV, evidenceEpochV, overrideStack,
-           unoverlaid, callHolding, unitDoomed, heldCallEnded, opUnit, opEpochV>>
+           unoverlaid, callHolding, unitDoomed, heldCallEnded, opUnit, opEpochV,
+           unitOpAfterEnd>>
 allvars == <<kvars, evars>>
 
 KInit ==
@@ -28,7 +30,7 @@ KInit ==
   /\ epochV = 0 /\ recoveriesV = 0 /\ evidenceEpochV = 0
   /\ overrideStack = <<>> /\ unoverlaid = FALSE
   /\ callHolding = TRUE /\ unitDoomed = FALSE /\ heldCallEnded = FALSE
-  /\ opUnit = "U" /\ opEpochV = 0
+  /\ opUnit = "U" /\ opEpochV = 0 /\ unitOpAfterEnd = FALSE
 
 OpenU ==
   /\ live /\ u = "absent"
@@ -45,6 +47,7 @@ OpenV ==
                   evidenceEpoch, sent, charged, baseHits, staleEvidenceUsed,
                   staleStatementSent, endedStatementSent, retried>>
 ReleaseV ==
+  /\ (live \/ Mutant = "release-v-after-end")
   /\ v = "open" /\ v' = "released"
   /\ UNCHANGED <<generation, live, u, epoch, recoveries,
                   opGeneration, opEpoch, evidenceGeneration, evidenceUnit,
@@ -149,7 +152,8 @@ RollbackV ==
   /\ live /\ v = "open" /\ recoveriesV = 0
   /\ epochV' = epochV + 1 /\ recoveriesV' = 1
   /\ UNCHANGED <<kvars, evidenceEpochV, overrideStack, unoverlaid,
-                  callHolding, unitDoomed, heldCallEnded, opUnit, opEpochV>>
+                  callHolding, unitDoomed, heldCallEnded, opUnit, opEpochV,
+                  unitOpAfterEnd>>
 MintEvidenceV ==
   /\ live /\ v = "open" /\ evidenceUnit = "none"
   /\ evidenceUnit' = "V" /\ evidenceGeneration' = generation
@@ -158,30 +162,37 @@ MintEvidenceV ==
                   opGeneration, opEpoch, sent, charged, baseHits,
                   staleEvidenceUsed, staleStatementSent, endedStatementSent,
                   retried, epochV, recoveriesV, overrideStack, unoverlaid,
-                  callHolding, unitDoomed, heldCallEnded, opUnit, opEpochV>>
+                  callHolding, unitDoomed, heldCallEnded, opUnit, opEpochV,
+                  unitOpAfterEnd>>
 InstallSessionOverride ==
   /\ live /\ Len(overrideStack) = 0
   /\ overrideStack' = Append(overrideStack, "session")
   /\ UNCHANGED <<kvars, epochV, recoveriesV, evidenceEpochV,
-                  unoverlaid, callHolding, unitDoomed, heldCallEnded, opUnit, opEpochV>>
+                  unoverlaid, callHolding, unitDoomed, heldCallEnded, opUnit, opEpochV,
+                  unitOpAfterEnd>>
 InstallCaptureOverride ==
   /\ live /\ Len(overrideStack) < 2
   /\ overrideStack' = Append(overrideStack, "capture")
   /\ UNCHANGED <<kvars, epochV, recoveriesV, evidenceEpochV,
-                  unoverlaid, callHolding, unitDoomed, heldCallEnded, opUnit, opEpochV>>
+                  unoverlaid, callHolding, unitDoomed, heldCallEnded, opUnit, opEpochV,
+                  unitOpAfterEnd>>
 InstallOperationOverride ==
   /\ live /\ Len(overrideStack) < 3
   /\ overrideStack' = Append(overrideStack, "operation")
   /\ UNCHANGED <<kvars, epochV, recoveriesV, evidenceEpochV,
-                  unoverlaid, callHolding, unitDoomed, heldCallEnded, opUnit, opEpochV>>
+                  unoverlaid, callHolding, unitDoomed, heldCallEnded, opUnit, opEpochV,
+                  unitOpAfterEnd>>
 Unoverlay ==
   /\ live /\ ~unoverlaid /\ Len(overrideStack) > 0
   /\ unoverlaid' = TRUE
   /\ UNCHANGED <<kvars, epochV, recoveriesV, evidenceEpochV,
-                  overrideStack, callHolding, unitDoomed, heldCallEnded, opUnit, opEpochV>>
+                  overrideStack, callHolding, unitDoomed, heldCallEnded, opUnit, opEpochV,
+                  unitOpAfterEnd>>
 ReleaseU ==
+  /\ (live \/ Mutant = "release-after-end")
   /\ u = "open" /\ v # "open"
   /\ u' = "released" /\ callHolding' = FALSE
+  /\ unitOpAfterEnd' = (unitOpAfterEnd \/ ~live)
   /\ UNCHANGED <<generation, live, v, epoch, recoveries,
                   opGeneration, opEpoch, evidenceGeneration, evidenceUnit,
                   evidenceEpoch, sent, charged, baseHits, staleEvidenceUsed,
@@ -189,10 +200,12 @@ ReleaseU ==
                   epochV, recoveriesV, evidenceEpochV, overrideStack,
                   unoverlaid, unitDoomed, heldCallEnded, opUnit, opEpochV>>
 EndCallHoldingUnit ==
+  /\ (live \/ Mutant = "end-call-after-end")
   /\ callHolding /\ u = "open"
   /\ u' = "failed" /\ v' = IF v = "absent" THEN v ELSE "failed"
   /\ callHolding' = FALSE /\ unitDoomed' = TRUE
   /\ heldCallEnded' = TRUE
+  /\ unitOpAfterEnd' = (unitOpAfterEnd \/ ~live)
   /\ UNCHANGED <<generation, live, epoch, recoveries,
                   opGeneration, opEpoch, evidenceGeneration, evidenceUnit,
                   evidenceEpoch, sent, charged, baseHits, staleEvidenceUsed,
@@ -204,7 +217,7 @@ StartNextGeneration ==
   /\ epochV' = 0 /\ recoveriesV' = 0
   /\ overrideStack' = <<>> /\ unoverlaid' = FALSE
   /\ callHolding' = TRUE /\ unitDoomed' = FALSE /\ heldCallEnded' = FALSE
-  /\ UNCHANGED <<evidenceEpochV, opUnit, opEpochV>>
+  /\ UNCHANGED <<evidenceEpochV, opUnit, opEpochV, unitOpAfterEnd>>
 
 \* A child operation carries the entire U/V epoch path. Returning from V
 \* restores the parent's operation; a rollback in V leaves the old child
@@ -212,22 +225,27 @@ StartNextGeneration ==
 OpenUOperation ==
   /\ OpenU /\ opUnit' = "U" /\ opEpochV' = epochV
   /\ UNCHANGED <<epochV, recoveriesV, evidenceEpochV, overrideStack,
-                  unoverlaid, callHolding, unitDoomed, heldCallEnded>>
+                  unoverlaid, callHolding, unitDoomed, heldCallEnded,
+                  unitOpAfterEnd>>
 OpenVOperation ==
+  /\ (live \/ Mutant = "open-v-after-end")
   /\ v = "open" /\ opUnit = "U" /\ opEpoch = epoch
   /\ opUnit' = "V" /\ opEpochV' = epochV
+  /\ unitOpAfterEnd' = (unitOpAfterEnd \/ ~live)
   /\ UNCHANGED <<kvars, epochV, recoveriesV, evidenceEpochV,
                   overrideStack, unoverlaid, callHolding, unitDoomed,
                   heldCallEnded>>
 ReleaseVOperation ==
   /\ ReleaseV /\ opUnit' = "U"
+  /\ unitOpAfterEnd' = (unitOpAfterEnd \/ ~live)
   /\ UNCHANGED <<epochV, recoveriesV, evidenceEpochV, overrideStack,
                   unoverlaid, callHolding, unitDoomed, heldCallEnded,
                   opEpochV>>
 RetryInUOperation ==
   /\ RetryInU /\ opUnit' = "U" /\ opEpochV' = epochV
   /\ UNCHANGED <<epochV, recoveriesV, evidenceEpochV, overrideStack,
-                  unoverlaid, callHolding, unitDoomed, heldCallEnded>>
+                  unoverlaid, callHolding, unitDoomed, heldCallEnded,
+                  unitOpAfterEnd>>
 DispatchStaleV ==
   /\ live /\ v = "open" /\ opUnit = "V" /\ opEpochV # epochV
   /\ IF Mutant = "stale-op-dispatch"
@@ -300,6 +318,7 @@ KNext ==
 KSpec == KInit /\ [][KNext]_allvars
 
 NoStatementAfterGenerationEnd == ~endedStatementSent
+NoUnitOpAfterGenerationEnd == ~unitOpAfterEnd
 NoStaleEvidence == ~staleEvidenceUsed
 NoStaleStatement == ~staleStatementSent
 AtMostOneRecovery == recoveries <= 1 /\ recoveriesV <= 1

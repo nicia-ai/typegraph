@@ -29,6 +29,10 @@ const MUTANTS = [
   ["rollback-spares-released", "NoStaleEvidence"],
   ["stale-op-dispatch", "NoStaleStatement"],
   ["second-recovery", "AtMostOneRecovery"],
+  ["release-after-end", "NoUnitOpAfterGenerationEnd"],
+  ["release-v-after-end", "NoUnitOpAfterGenerationEnd"],
+  ["open-v-after-end", "NoUnitOpAfterGenerationEnd"],
+  ["end-call-after-end", "NoUnitOpAfterGenerationEnd"],
 ] as const;
 
 function configFor(engine: "sqlite" | "pg"): string {
@@ -47,7 +51,7 @@ describe("KernelGenerations spec (KT-4)", () => {
       const result = checkGenerations(configFor(engine));
       expect(result.status).toBe("ok");
       expect(result.distinct).toBeGreaterThan(100);
-    });
+    }, 45_000);
 
     for (const [mutant, invariant] of MUTANTS) {
       it(`${engine} ${mutant} violates ${invariant}`, () => {

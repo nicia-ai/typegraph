@@ -41,6 +41,18 @@ function configFor(engine: "sqlite" | "pg"): string {
   );
 }
 
+function transactionSessionConfigFor(engine: "sqlite" | "pg"): string {
+  return readFileSync(
+    path.join(
+      SPEC_DIR,
+      engine === "sqlite" ?
+        "TransactionSession.cfg"
+      : "TransactionSessionPg.cfg",
+    ),
+    "utf8",
+  );
+}
+
 function checkTrace(
   engine: "sqlite" | "pg",
   trace: readonly Readonly<{
@@ -183,6 +195,184 @@ describe("KT-4 kernel generation traces", () => {
         },
         { action: "KDispatchOldGeneration", state: { sent: 0 } },
       ]);
+    });
+
+    // Mutant: ReleaseU drops /\ live (release-after-end), enabling KReleaseU after KEndGeneration.
+    it(`${engine} refuses releaseUnit after generation end and model disables KReleaseU`, async () => {
+      const fake = createFakeBackend({ engine });
+      const kernel = createKernel({});
+      const session = kernel.openGeneration(
+        fake.backend,
+        "transaction",
+        "typegraph",
+        "begin",
+        fake.statements,
+      );
+      const root = kernel.startCall(session, CHARGE, "write");
+      const u = await kernel.openUnit(root);
+      kernel.endCall(root, "failure", "unknown");
+      await kernel.settle(session, "threw");
+      await kernel.reject(session);
+      expect(kernel.view(session).outcome).toBe("rejected");
+      const wireBefore = fake.wire.length;
+      let error: unknown;
+      try {
+        await kernel.releaseUnit(u);
+      } catch (error_) {
+        error = error_;
+      }
+      expect(kernelRefusalOf(error)?.code).toBe("GENERATION_ENDED");
+      expect(fake.wire).toHaveLength(wireBefore);
+      checkTrace(engine, [
+        { action: "KOpenUOperation", state: { u: "open" } },
+        { action: "KEndGeneration", state: { live: false } },
+      ]);
+      const disabled = conform({
+        root: "KernelGenerations",
+        modules: MODULES,
+        config: configFor(engine),
+        trace: [
+          { action: "KOpenUOperation" },
+          { action: "KEndGeneration" },
+          { action: "KReleaseU" },
+        ],
+      });
+      expect(disabled.status).toBe("mismatch");
+    });
+
+    // Mutant: ReleaseV drops /\ live (release-v-after-end), enabling KReleaseVOperation after KEndGeneration.
+    it(`${engine} refuses nested releaseUnit after generation end and model disables KReleaseVOperation`, async () => {
+      const fake = createFakeBackend({ engine });
+      const kernel = createKernel({});
+      const session = kernel.openGeneration(
+        fake.backend,
+        "transaction",
+        "typegraph",
+        "begin",
+        fake.statements,
+      );
+      const root = kernel.startCall(session, CHARGE, "write");
+      const u = await kernel.openUnit(root);
+      const v = await kernel.openUnit(u);
+      kernel.endCall(root, "failure", "unknown");
+      await kernel.settle(session, "threw");
+      await kernel.reject(session);
+      expect(kernel.view(session).outcome).toBe("rejected");
+      const wireBefore = fake.wire.length;
+      let error: unknown;
+      try {
+        await kernel.releaseUnit(v);
+      } catch (error_) {
+        error = error_;
+      }
+      expect(kernelRefusalOf(error)?.code).toBe("GENERATION_ENDED");
+      expect(fake.wire).toHaveLength(wireBefore);
+      checkTrace(engine, [
+        { action: "KOpenUOperation", state: { u: "open" } },
+        { action: "KOpenV", state: { v: "open" } },
+        { action: "KEndGeneration", state: { live: false } },
+      ]);
+      const disabled = conform({
+        root: "KernelGenerations",
+        modules: MODULES,
+        config: configFor(engine),
+        trace: [
+          { action: "KOpenUOperation" },
+          { action: "KOpenV" },
+          { action: "KEndGeneration" },
+          { action: "KReleaseVOperation" },
+        ],
+      });
+      expect(disabled.status).toBe("mismatch");
+    });
+
+    // Mutant: OpenVOperation drops /\ live (open-v-after-end), enabling KOpenVOperation after KEndGeneration.
+    it(`${engine} refuses openUnit for nested V after generation end and model disables KOpenVOperation`, async () => {
+      const fake = createFakeBackend({ engine });
+      const kernel = createKernel({});
+      const session = kernel.openGeneration(
+        fake.backend,
+        "transaction",
+        "typegraph",
+        "begin",
+        fake.statements,
+      );
+      const root = kernel.startCall(session, CHARGE, "write");
+      const u = await kernel.openUnit(root);
+      kernel.endCall(root, "failure", "unknown");
+      await kernel.settle(session, "threw");
+      await kernel.reject(session);
+      expect(kernel.view(session).outcome).toBe("rejected");
+      const wireBefore = fake.wire.length;
+      let error: unknown;
+      try {
+        await kernel.openUnit(u);
+      } catch (error_) {
+        error = error_;
+      }
+      expect(kernelRefusalOf(error)?.code).toBe("GENERATION_ENDED");
+      expect(fake.wire).toHaveLength(wireBefore);
+      checkTrace(engine, [
+        { action: "KOpenUOperation", state: { u: "open" } },
+        { action: "KOpenV", state: { v: "open" } },
+        { action: "KEndGeneration", state: { live: false } },
+      ]);
+      const disabled = conform({
+        root: "KernelGenerations",
+        modules: MODULES,
+        config: configFor(engine),
+        trace: [
+          { action: "KOpenUOperation" },
+          { action: "KOpenV" },
+          { action: "KEndGeneration" },
+          { action: "KOpenVOperation" },
+        ],
+      });
+      expect(disabled.status).toBe("mismatch");
+    });
+
+    // Pins KT-MODEL-EDGE-AMEND item 2: releaseUnit after engineEnded is a local no-wire close
+    // with outcome still "open", conforming to TransactionSession.tla Release(c) (guarded on Open).
+    it(`${engine} resolves releaseUnit without wire traffic after engineEnded while outcome stays open`, async () => {
+      const fake = createFakeBackend({ engine });
+      const kernel = createKernel({});
+      const session = kernel.openGeneration(
+        fake.backend,
+        "transaction",
+        "typegraph",
+        "begin",
+        fake.statements,
+      );
+      const root = kernel.startCall(session, CHARGE, "write");
+      const u = await kernel.openUnit(root);
+      kernel.engineEnded(session, "ended");
+      expect(kernel.view(session).gen).toBe("ended");
+      expect(kernel.view(session).outcome).toBe("open");
+      const wireBefore = fake.wire.length;
+      await expect(kernel.releaseUnit(u)).resolves.toBeUndefined();
+      expect(fake.wire).toHaveLength(wireBefore);
+      expect(kernel.view(session).outcome).toBe("open");
+      expect(kernel.view(session).gen).toBe("ended");
+      expect(kernel.view(session).unitHolder).toBeUndefined();
+      expect(kernel.view(session).units.has(u.scope.unit)).toBe(false);
+      const engineEndAction =
+        engine === "sqlite" ? "EngineEnded" : "LockOrderLost";
+      const verdict = conform({
+        root: "TransactionSession",
+        modules: { TransactionSession: MODULES.TransactionSession },
+        config: transactionSessionConfigFor(engine),
+        trace: [
+          { action: "CallStart", params: ["c1"] },
+          { action: "SavepointOpen", params: ["c1"] },
+          { action: engineEndAction, state: { gen: "ended", tx: "open" } },
+          {
+            action: "Release",
+            params: ["c1"],
+            state: { gen: "ended", tx: "open", unit: "NoCall" },
+          },
+        ],
+      });
+      expect(verdict.status).toBe("conforms");
     });
   }
 });
