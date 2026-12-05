@@ -10,9 +10,7 @@
       "details": {
         "graphId": "graph-b"
       },
-      "detailKeys": [
-        "graphId"
-      ],
+      "detailKeys": ["graphId"],
       "suggestion": "This is an internal compiler error. Please report it as a bug with the query that triggered it."
     },
     "fenceLockOnlyDecision:other-transaction": {
@@ -24,9 +22,7 @@
       "details": {
         "graphId": "graph-a"
       },
-      "detailKeys": [
-        "graphId"
-      ],
+      "detailKeys": ["graphId"],
       "suggestion": "This is an internal compiler error. Please report it as a bug with the query that triggered it."
     },
     "fenceLockOnlyDecision:stale-snapshot": {
@@ -41,12 +37,7 @@
         "isolation": "repeatable_read",
         "fenceRow": "none"
       },
-      "detailKeys": [
-        "code",
-        "fenceRow",
-        "graphId",
-        "isolation"
-      ],
+      "detailKeys": ["code", "fenceRow", "graphId", "isolation"],
       "suggestion": "Use read_committed transaction isolation. Snapshot isolation levels (repeatable_read, serializable) are supported only on a backend whose graph-write fence advances the graph's fence row (`tableNames.fences`) and reports the effective transaction isolation."
     },
     "fenceLockOnlyDecision:unkeyed": {
@@ -61,9 +52,7 @@
       "details": {
         "graphId": "graph-b"
       },
-      "detailKeys": [
-        "graphId"
-      ],
+      "detailKeys": ["graphId"],
       "suggestion": "This is an internal compiler error. Please report it as a bug with the query that triggered it."
     },
     "lockGraphDecisionOn:other-transaction": {
@@ -75,9 +64,7 @@
       "details": {
         "graphId": "graph-a"
       },
-      "detailKeys": [
-        "graphId"
-      ],
+      "detailKeys": ["graphId"],
       "suggestion": "This is an internal compiler error. Please report it as a bug with the query that triggered it."
     },
     "lockGraphDecisionOn:stale-snapshot": {
@@ -95,9 +82,7 @@
       "details": {
         "graphId": "graph-b"
       },
-      "detailKeys": [
-        "graphId"
-      ],
+      "detailKeys": ["graphId"],
       "suggestion": "This is an internal compiler error. Please report it as a bug with the query that triggered it."
     },
     "requireFreshSnapshotAfterGraphLock:other-transaction": {
@@ -109,9 +94,7 @@
       "details": {
         "graphId": "graph-a"
       },
-      "detailKeys": [
-        "graphId"
-      ],
+      "detailKeys": ["graphId"],
       "suggestion": "This is an internal compiler error. Please report it as a bug with the query that triggered it."
     },
     "requireFreshSnapshotAfterGraphLock:stale-snapshot": {
@@ -126,12 +109,7 @@
         "graphId": "graph-a",
         "isolation": "repeatable_read"
       },
-      "detailKeys": [
-        "capability",
-        "graphId",
-        "isolation",
-        "operation"
-      ],
+      "detailKeys": ["capability", "graphId", "isolation", "operation"],
       "suggestion": "On PostgreSQL, run the transaction at read committed isolation so reads after the graph write lock observe every earlier writer. A backend whose write fence is caller-serialized cannot provide this evidence; use an engine-serialized or advisory-lock write fence."
     },
     "requireFreshSnapshotAfterGraphLock:unkeyed": {
@@ -145,12 +123,7 @@
         "capability": "observedReadCommittedIsolation",
         "graphId": "graph-a"
       },
-      "detailKeys": [
-        "capability",
-        "graphId",
-        "isolation",
-        "operation"
-      ],
+      "detailKeys": ["capability", "graphId", "isolation", "operation"],
       "suggestion": "On PostgreSQL, run the transaction at read committed isolation so reads after the graph write lock observe every earlier writer. A backend whose write fence is caller-serialized cannot provide this evidence; use an engine-serialized or advisory-lock write fence."
     },
     "assertGraphWriteLockConverges:other-graph": {
@@ -162,9 +135,7 @@
       "details": {
         "graphId": "graph-b"
       },
-      "detailKeys": [
-        "graphId"
-      ],
+      "detailKeys": ["graphId"],
       "suggestion": "This is an internal compiler error. Please report it as a bug with the query that triggered it."
     },
     "assertGraphWriteLockConverges:other-transaction": {
@@ -176,9 +147,7 @@
       "details": {
         "graphId": "graph-a"
       },
-      "detailKeys": [
-        "graphId"
-      ],
+      "detailKeys": ["graphId"],
       "suggestion": "This is an internal compiler error. Please report it as a bug with the query that triggered it."
     },
     "assertGraphWriteLockConverges:stale-snapshot": {
@@ -192,11 +161,7 @@
         "isolation": "repeatable_read",
         "fenceRow": "none"
       },
-      "detailKeys": [
-        "code",
-        "fenceRow",
-        "isolation"
-      ],
+      "detailKeys": ["code", "fenceRow", "isolation"],
       "suggestion": "Use read_committed transaction isolation. Snapshot isolation levels (repeatable_read, serializable) are supported only on a backend whose graph-write fence advances the graph's fence row (`tableNames.fences`) and reports the effective transaction isolation."
     },
     "assertGraphWriteLockConverges:unkeyed": {
@@ -215,9 +180,7 @@
       "details": {
         "graphId": "graph-b"
       },
-      "detailKeys": [
-        "graphId"
-      ],
+      "detailKeys": ["graphId"],
       "suggestion": "This is an internal compiler error. Please report it as a bug with the query that triggered it."
     },
     "executeGraphCommand:other-transaction": {
@@ -229,9 +192,7 @@
       "details": {
         "graphId": "graph-a"
       },
-      "detailKeys": [
-        "graphId"
-      ],
+      "detailKeys": ["graphId"],
       "suggestion": "This is an internal compiler error. Please report it as a bug with the query that triggered it."
     },
     "executeGraphCommand:stale-snapshot": {
