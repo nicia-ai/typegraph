@@ -27,6 +27,16 @@ import {
 import { isErr, unwrap } from "../../../src/graph-merge/result";
 import { storeOperationsTableName } from "../../../src/query/compiler/schema";
 import { asCompiledStatementSql } from "../../../src/query/sql-intent";
+import {
+  enterTransactionOperation,
+  isRootBackend,
+  kernelOperationOf,
+  kernelViewOf,
+  observeOperationEffectMarks,
+  type OperationEntry,
+  operationSession,
+  type TransactionSession,
+} from "../../../src/store/operation-scope";
 import { requireDefined } from "../../../src/utils/presence";
 import { type IntegrationTestContext } from "./test-context";
 
@@ -659,5 +669,67 @@ export function registerStoreOperationIntegrationTests(
         await source.close();
       }
     });
+
+    for (const arm of ["history", "plain"] as const) {
+      it(`charges the evidence write to the firing layer on the same session (K2-O4b, ${arm})`, async () => {
+        const store =
+          arm === "history" ?
+            await context.createHistoryStore(graph)
+          : await context.createStore(graph, { revisionTracking: true });
+        const input = request(
+          await captureStoreOperationTarget(store),
+          `hook-charge-${arm}`,
+        );
+        const marks: {
+          root: OperationEntry;
+          callActive: boolean;
+          duringApply: boolean;
+        }[] = [];
+        let inApply = false;
+        let callbackSession: TransactionSession | undefined;
+        const restore = observeOperationEffectMarks((root) => {
+          const call = kernelOperationOf(root);
+          const view = kernelViewOf(root);
+          const callActive =
+            call !== undefined && view?.calls.get(call.scope.call) === "active";
+          marks.push({ root, callActive, duringApply: inApply });
+        });
+        try {
+          const applied = unwrap(
+            await operateStore(store, input, async (tx, mutation) => {
+              callbackSession = operationSession(enterTransactionOperation(tx));
+              inApply = true;
+              try {
+                return await applyCreate(tx, mutation);
+              } finally {
+                inApply = false;
+              }
+            }),
+          );
+          expect(applied.outcome).toBe("applied");
+        } finally {
+          restore();
+        }
+        const applyMarks = marks.filter((entry) => entry.duringApply);
+        const postApplyMarks = marks.filter((entry) => !entry.duringApply);
+        expect(applyMarks.length).toBeGreaterThan(0);
+        expect(postApplyMarks.length).toBeGreaterThan(0);
+
+        const applyRoots = applyMarks.map((entry) => entry.root);
+        const last = requireDefined(
+          postApplyMarks.at(-1),
+          `expected final post-apply evidence mark on ${arm} arm`,
+        );
+        expect(last.callActive).toBe(true);
+        expect(isRootBackend(last.root)).toBe(false);
+        if (isRootBackend(last.root)) {
+          throw new Error("Expected a session operation, not a root backend.");
+        }
+        expect(operationSession(last.root)).toBe(
+          requireDefined(callbackSession, "expected callback session"),
+        );
+        expect(applyRoots).not.toContain(last.root);
+      });
+    }
   });
 }

@@ -26,7 +26,6 @@ import {
 } from "../query/sql-intent";
 import {
   enterTransactionOperation,
-  type Operation,
   type OperationBackend,
   type StatementBackend,
   withOpenerExtent,
@@ -513,21 +512,19 @@ export async function operateStore<G extends GraphDef>(
       result: JsonValue;
       receipt: TransactionReceipt;
       before: string | undefined;
-      /** The operation this attempt's callback entered. */
-      operation: Operation;
     }>;
     let pending: Pending | undefined;
     const options = withTransactionPreCommitHook(
       store,
       { isolationLevel: "read_committed" },
-      async () => {
+      async (operation) => {
         if (pending === undefined) return;
         // The evidence is this call's own statement: it goes through the
-        // operation the callback entered, beneath any surface its session
-        // hands out (a history Store's capture surface refuses raw SQL), as
-        // every recorded control statement does.
-        const control = unoverlaid(pending.operation);
-        const controlBackend = pending.operation.control;
+        // operation the firing layer hands the hook (the opener's), beneath any
+        // surface its session hands out (a history Store's capture surface
+        // refuses raw SQL), as every recorded control statement does.
+        const control = unoverlaid(operation);
+        const controlBackend = operation.control;
         const recorded =
           store.historyEnabled ?
             await readRecordedClockFrom(
@@ -621,7 +618,6 @@ export async function operateStore<G extends GraphDef>(
         result,
         receipt: measured.receipt,
         before,
-        operation,
       };
       pending = attempt;
       attemptState.phase = "evidence";
