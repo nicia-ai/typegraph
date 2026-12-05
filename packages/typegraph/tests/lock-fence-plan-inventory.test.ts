@@ -298,7 +298,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
   },
   {
     file: "store/operations/node-row-locks.ts",
-    line: "return resolveNodeRowLockPlan(resolveWriteFencePlan(target));",
+    line: "return resolveNodeRowLockPlan(operationFacts(source).writeFencePlan);",
     site: "J28",
     reason:
       "A node update's planning read takes the update lock, held to the update's write, only where writers contend, the same rule as J25 and J27; under a writer-serializing plan the write transaction already holds the writer slot when the read runs, so the read stays the plain getNode / getNodes read. The same plan distinguishes physical row-lock retries from keyed fences which already own missing names.",
