@@ -97,7 +97,11 @@ const RAW_STATEMENT_TARGET_BASELINE = {
   "operations/edge": 9,
   "operations/node": 7,
   "operations/composition": 15,
-  "operations/write": 2,
+  // Transitional +4 (owner: L): `bundledRootAutocommitBackendOf`,
+  // `isSchemaFencedInsertEligibleSource`, `canFuseSchemaFenceInFirstWrite`,
+  // and `isAutocommitSingleStatementWrite` take `StatementSource`, whose
+  // legacy arm admits a raw transaction.
+  "operations/write": 6,
   // Transitional +1 (owner: L): `readRevisionOriginFrom` takes a
   // `StatementSource`, whose legacy arm admits a raw transaction. Deleting
   // that arm returns this family to 22.
