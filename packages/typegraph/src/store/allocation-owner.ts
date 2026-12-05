@@ -3,6 +3,7 @@ import {
   sessionIsolationExpression,
   sessionReadsShareOneSnapshot,
 } from "../backend/graph-storage";
+import { type StatementSource } from "../backend/statements";
 import {
   type GraphBackend,
   type OptionalTransactionExecution,
@@ -24,10 +25,12 @@ import { lockSchemaVersionForStoreWrite } from "./operations/write-transaction";
 import { recordedAnchorOwner } from "./recorded-anchor-origin";
 import {
   lockRecordedGraphWrite,
-  readRevisionOrigin,
   withRecordedRelationsPrecondition,
 } from "./recorded-capture";
-import { readRevisionOriginState } from "./recorded-capture/clock";
+import {
+  readRevisionOriginFrom,
+  readRevisionOriginState,
+} from "./recorded-capture/clock";
 import { executeStatement } from "./recorded-capture/guards";
 
 export type GraphAllocationOwnerRead = Readonly<{
@@ -65,11 +68,11 @@ async function allocationOwnerFromOrigin(
 }
 
 export async function readGraphAllocationOwner(
-  target: Pick<GraphBackend, "execute">,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
 ): Promise<GraphAllocationOwner | undefined> {
-  const origin = await readRevisionOrigin(target, schema, graphId);
+  const origin = await readRevisionOriginFrom(target, schema, graphId);
   return allocationOwnerFromOrigin(schema, origin);
 }
 

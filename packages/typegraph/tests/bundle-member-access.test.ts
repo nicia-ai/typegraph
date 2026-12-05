@@ -177,8 +177,8 @@ const TOTAL_ROW_COUNT = 428;
 const ANNOTATED_RESIDUE_KEYS = [
   "backend/migrate-recorded-time.ts:171#executeStatement",
   "backend/migrate-recorded-time.ts:178#executeStatement",
-  "identity/sql-target.ts:104#executeStatement",
-  "identity/sql-target.ts:158#executeStatement",
+  "identity/sql-target.ts:75#executeStatement",
+  "identity/sql-target.ts:129#executeStatement",
   "store/recorded-capture/guards.ts:78#executeStatement",
   "store/recorded-capture/guards.ts:99#executeStatement",
 ] as const;

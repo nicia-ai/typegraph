@@ -144,17 +144,17 @@ const CALL_SITES: readonly InventoryEntry[] = [
   },
   {
     file: "identity/service-read.ts",
-    line: "const plan = resolveWriteFencePlan(target);",
+    line: "const plan = operationFacts(target).writeFencePlan;",
     site: "J3",
     reason:
-      "lockIdentityGraph resolves the plan for the per-graph identity advisory lock.",
+      "lockIdentityGraph reads the identity-bound plan for the per-graph identity advisory lock.",
   },
   {
     file: "identity/service-read.ts",
-    line: "const plan = resolveWriteFencePlan(target);",
+    line: "const plan = operationFacts(target).writeFencePlan;",
     site: "J4",
     reason:
-      "lockIdentityEnablementNodes resolves the plan for the enablement drain's relation lock.",
+      "lockIdentityEnablementNodes reads the identity-bound plan for the enablement drain's relation lock.",
   },
   {
     file: "identity/schema-transition.ts",
