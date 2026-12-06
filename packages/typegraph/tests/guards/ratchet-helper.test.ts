@@ -822,6 +822,53 @@ describe("shared ratchet helper", () => {
       }).exitCode,
     ).not.toBe(0);
 
+    // Run the actual full dispatch with a fake pnpm. The file is already
+    // untracked before full starts, so porcelain status stays identical.
+    const verifyDirectory = path.join(scratchRepo, ".agents");
+    fs.mkdirSync(verifyDirectory);
+    const scratchVerifyScript = path.join(verifyDirectory, "verify.sh");
+    fs.writeFileSync(scratchVerifyScript, scriptSource, { mode: 0o755 });
+    const fakePnpmDirectory = createFixtureDir();
+    fs.writeFileSync(
+      path.join(fakePnpmDirectory, "pnpm"),
+      '#!/usr/bin/env bash\nprintf "changed\\n" >> untracked.txt\n',
+      { mode: 0o755 },
+    );
+    fs.writeFileSync(path.join(scratchRepo, "untracked.txt"), "initial\n");
+    const untrackedStatusBefore = execFileSync(
+      "git",
+      ["status", "--porcelain"],
+      { cwd: scratchRepo, encoding: "utf8" },
+    );
+    let fullExitCode = 0;
+    try {
+      execFileSync("bash", [scratchVerifyScript, "full"], {
+        cwd: scratchRepo,
+        env: {
+          ...process.env,
+          PATH: `${fakePnpmDirectory}:${process.env["PATH"] ?? ""}`,
+        },
+        stdio: "pipe",
+      });
+    } catch (error: unknown) {
+      fullExitCode =
+        (
+          typeof error === "object" &&
+          error !== null &&
+          "status" in error &&
+          typeof error.status === "number"
+        ) ?
+          error.status
+        : 1;
+    }
+    expect(
+      execFileSync("git", ["status", "--porcelain"], {
+        cwd: scratchRepo,
+        encoding: "utf8",
+      }),
+    ).toBe(untrackedStatusBefore);
+    expect(fullExitCode).not.toBe(0);
+
     // 2. verify.sh fast: exercise the script's real call shape
     //    `changed_list="$(collect_changed_typegraph_files ...)"` inside
     //    `set -euo pipefail` with a `git` shim that exits 17, and assert a
@@ -853,5 +900,19 @@ describe("shared ratchet helper", () => {
     }
 
     expect(scriptSource).toContain("shopt -s inherit_errexit");
+  });
+
+  it("keeps the bag scan's original wall-clock budget alongside the CPU bound", () => {
+    const bagTestPath = path.resolve(
+      import.meta.dirname,
+      "../data-keyed-bag-ratchet.test.ts",
+    );
+    const source = fs.readFileSync(bagTestPath, "utf8");
+    expect(source).toContain(
+      ["const started = performance", ".now();"].join(""),
+    );
+    expect(source).toContain(
+      ["expect(wallElapsedMs)", ".toBeLessThan(2000);"].join(""),
+    );
   });
 });

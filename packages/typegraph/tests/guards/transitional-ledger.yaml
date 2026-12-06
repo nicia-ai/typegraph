@@ -3,6 +3,42 @@ later_than_L:
   - K2b-2
   - C7
 rows:
+  - id: raw-operations-node-w2b-early
+    family: raw:operations/node
+    count: 2
+    owner: L
+    stage: L
+    reason: "Node precondition helpers take StatementSource whose legacy arm admits a raw transaction (W2b-early)"
+    removal:
+      kind: family-at-or-below-floor
+      family: raw:operations/node
+  - id: raw-operations-write-w2b-early
+    family: raw:operations/write
+    count: 6
+    owner: L
+    stage: L
+    reason: "Write helpers take StatementSource or BoundarySource whose legacy arm admits a raw transaction (W2b-early)"
+    removal:
+      kind: family-at-or-below-floor
+      family: raw:operations/write
+  - id: raw-claims-w2b-early
+    family: raw:claims
+    count: 8
+    owner: L
+    stage: L
+    reason: "Claim helpers take StatementSource whose legacy arm admits a raw transaction (W2b-early)"
+    removal:
+      kind: family-at-or-below-floor
+      family: raw:claims
+  - id: raw-store-w2b-early
+    family: raw:store
+    count: 3
+    owner: L
+    stage: L
+    reason: "Insert dispatch and validity-end helpers take StatementSource whose legacy arm admits a raw transaction (W2b-early)"
+    removal:
+      kind: family-at-or-below-floor
+      family: raw:store
   - id: raw-recorded-capture-i-early
     family: raw:recorded-capture
     count: 1
@@ -133,8 +169,8 @@ rows:
   - id: e-core-legacy-proof-arm
     family: none
     count: 0
-    owner: L
-    stage: L
+    owner: K2b-2
+    stage: C7
     reason: "E-core legacy proof arm in clock.ts; removed when the legacy StatementSource arm is deleted"
     removal:
       kind: pattern-absent

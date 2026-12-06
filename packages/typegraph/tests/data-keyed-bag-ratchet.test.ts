@@ -334,6 +334,8 @@ const AST_PARSE_OPTIONS: ts.CreateSourceFileOptions = {
  * matching file is clean.
  */
 function hasEmptyBracesAfterDelimiter(source: string): boolean {
+  // Deliberately over-select: comments and strings can contain delimiter
+  // characters, so only the AST may decide whether a candidate is a site.
   let position = source.indexOf("{");
   while (position !== -1) {
     let after = position + 1;
@@ -351,12 +353,13 @@ function hasEmptyBracesAfterDelimiter(source: string): boolean {
       }
       if (code === 47 && source.codePointAt(after + 1) === 47) {
         const end = source.indexOf("\n", after + 2);
-        after = end === -1 ? source.length : end + 1;
+        if (end === -1) break;
+        after = end + 1;
         continue;
       }
       break;
     }
-    if (after < source.length && source.codePointAt(after) === 125) {
+    if (source.codePointAt(after) === 125) {
       let before = position - 1;
       while (before >= 0) {
         const code = source.codePointAt(before);
@@ -370,23 +373,18 @@ function hasEmptyBracesAfterDelimiter(source: string): boolean {
           source.codePointAt(before - 1) === 42
         ) {
           const start = source.lastIndexOf("/*", before - 2);
-          if (start === -1) break;
+          if (start === -1) return true;
           before = start - 1;
-          continue;
-        }
-        const lineStart = source.lastIndexOf("\n", before) + 1;
-        const commentIndex = source.indexOf("//", lineStart);
-        if (commentIndex !== -1 && commentIndex <= before) {
-          before = commentIndex - 1;
           continue;
         }
         break;
       }
-      if (before >= 0) {
-        const previous = source.codePointAt(before);
-        // `=`, `>`, or `(` immediately precedes `{}` (modulo whitespace/comments).
-        if (previous === 61 || previous === 62 || previous === 40) return true;
-      }
+      const previous = source.codePointAt(before);
+      if (previous === 61 || previous === 62 || previous === 40) return true;
+      // A `//` before the braces might be a comment or part of a string.
+      // Either way, defer the decision to the AST.
+      const lineStart = source.lastIndexOf("\n", before) + 1;
+      if (source.includes("//", lineStart)) return true;
     }
     position = source.indexOf("{", position + 1);
   }
@@ -447,6 +445,7 @@ function matchEmptyObjectAstTarget(node: ts.Node): ts.Expression | undefined {
 
 function isPureTypeSubtree(node: ts.Node): boolean {
   const kind = node.kind;
+  if (ts.isExpressionWithTypeArguments(node)) return false;
   return (
     kind === KIND_IMPORT_DECLARATION ||
     kind === KIND_INTERFACE_DECLARATION ||
@@ -791,18 +790,36 @@ describe("data-keyed bag ratchet", () => {
     expect(letLegacyDiff.stale).toHaveLength(1);
   });
 
+  it("scans empty objects after URL strings", () => {
+    for (const source of [
+      'export const u = "http://example"; export const bag = <{ [key: string]: number }>{};',
+      'export const u = "http://example"; g(cache = {});',
+    ]) {
+      expect(scanSourceWithAst("fixture.ts", source)).toHaveLength(1);
+    }
+  });
+
+  it("scans assignments in class heritage expressions", () => {
+    expect(
+      scanSourceWithAst(
+        "fixture.ts",
+        "export class A extends mixin(cache = {}) {}",
+      ),
+    ).toHaveLength(1);
+  });
+
   it("scans the tree cheaply enough to stay in the unit suite", () => {
-    // Measure per-worker CPU time (user + system ms) rather than wall clock so
-    // the 2000ms budget stays strict on unloaded hosts (where CPU >= wall) and
-    // does not flake under heavy parallel-worker CPU contention.
+    const started = performance.now();
     const cpuStart = process.cpuUsage();
     const rescan = scanForEmptyObjectAccumulators();
     const cpuDelta = process.cpuUsage(cpuStart);
     const elapsedMs = (cpuDelta.user + cpuDelta.system) / 1000;
+    const wallElapsedMs = performance.now() - started;
 
     expect(rescan.astSites.length).toBe(scan.astSites.length);
     expect(rescan.legacySites.length).toBe(scan.legacySites.length);
     expect(elapsedMs).toBeLessThan(2000);
+    expect(wallElapsedMs).toBeLessThan(2000);
   });
 
   it("requires a reason on every allowlist entry", () => {

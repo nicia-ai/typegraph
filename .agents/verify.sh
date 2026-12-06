@@ -84,6 +84,11 @@ compute_git_worktree_fingerprint() {
     git diff || exit 1
     printf '\n===CACHED===\n'
     git diff --cached || exit 1
+    printf '\n===UNTRACKED CONTENT===\n'
+    git ls-files --others --exclude-standard -z | while IFS= read -r -d '' file; do
+      printf '%s\0' "$file"
+      git hash-object -- "$file" || exit 1
+    done
   } | git hash-object --stdin
 }
 
@@ -112,7 +117,7 @@ run_fast() {
   pnpm lint
 
   echo "==> [verify:fast] test:guards"
-  pnpm --filter @nicia-ai/typegraph test:guards
+  pnpm --filter @nicia-ai/typegraph test:guards --maxWorkers=1
 
   local base_ref
   base_ref="$(resolve_verify_base)"

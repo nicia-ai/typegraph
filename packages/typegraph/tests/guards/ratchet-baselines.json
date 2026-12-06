@@ -94,7 +94,7 @@
     },
     "raw:claims": {
       "floor": 16,
-      "baseline": 16
+      "baseline": 24
     },
     "raw:collections": {
       "floor": 0,
@@ -110,11 +110,11 @@
     },
     "raw:operations/node": {
       "floor": 7,
-      "baseline": 7
+      "baseline": 9
     },
     "raw:operations/write": {
       "floor": 2,
-      "baseline": 2
+      "baseline": 8
     },
     "raw:recorded-capture": {
       "floor": 22,
@@ -126,7 +126,7 @@
     },
     "raw:store": {
       "floor": 16,
-      "baseline": 18
+      "baseline": 21
     },
     "read-only-guarantee:rows": {
       "floor": 123,

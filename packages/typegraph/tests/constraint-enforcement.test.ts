@@ -30,7 +30,7 @@ import {
 } from "../src/store/claims/node-claims";
 import { uncapturedGraphWriteLock } from "../src/store/recorded-capture/clock";
 import { requireDefined } from "../src/utils/presence";
-import { createTestBackend } from "./test-utils";
+import { createTestBackend, enterRootOperation } from "./test-utils";
 
 // ============================================================
 // Test Schema - Cardinality Constraints
@@ -972,7 +972,7 @@ describe("Uniqueness sidecar for a field named after a prototype member", () => 
         props,
         constraints: protoNamedConstraints(graph),
       },
-      backend,
+      enterRootOperation(backend),
       alreadyAppliedRowWrite,
     );
   }

@@ -118,7 +118,13 @@ type RecordedClockState = Readonly<{
 /** How a clock or origin read sends its one `SELECT`. */
 type RowsExecutor = <Row>(query: CompiledRowsSql) => Promise<readonly Row[]>;
 
-/** The executor for a port-shaped reader: a `LineageSession` or a backend. */
+/**
+ * The executor for a port-shaped reader: a `LineageSession` (which carries
+ * only `{ execute, executeRaw }`, not a `GraphBackend` or `StatementSource`)
+ * or a backend-layer `Pick<GraphBackend, "execute">` reader such as
+ * `migrateRecordedAnchor`. Kept for `readRecordedClock` and
+ * `readRevisionOrigin`, which both receive `LineageSession`.
+ */
 function portExecutor(target: Pick<GraphBackend, "execute">): RowsExecutor {
   return <Row>(query: CompiledRowsSql) => target.execute<Row>(query);
 }
@@ -1265,13 +1271,13 @@ export async function readRevisionOriginFrom(
 
 /** Return the origin and any requested isolation evidence from the same session SELECT. */
 export function readRevisionOriginState(
-  target: Pick<GraphBackend, "execute">,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
   isolationExpression?: SqlFragment,
 ): Promise<RevisionOriginState> {
   return runRevisionOriginState(
-    portExecutor(target),
+    sourceExecutor(target),
     schema,
     graphId,
     isolationExpression,

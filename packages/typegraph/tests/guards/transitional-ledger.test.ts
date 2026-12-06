@@ -16,6 +16,10 @@
  * - Stage `C7`: nothing is deferred; the ledger must be empty and every family
  *   must be at or below its floor.
  */
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
 import { describe, expect, it } from "vitest";
 
 import {
@@ -25,6 +29,7 @@ import {
   resolveLedgerStageFromEnv,
   validateFloorsWithinBase,
   validateRawFloorsWithinBase,
+  writeTransitionalLedger,
 } from "./ratchet-helper";
 
 /**
@@ -101,6 +106,40 @@ describe("transitional ledger", () => {
   it("contains no stale rows whose removal check already passes", () => {
     const evaluation = evaluateTransitionalLedger();
     expect(evaluation.staleRows).toEqual([]);
+  });
+
+  it("defers the E-core proof arm at L and reports it at C7", () => {
+    const ledger = loadTransitionalLedger();
+    const row = ledger.rows.find(
+      (entry) => entry.id === "e-core-legacy-proof-arm",
+    );
+    expect(row).toMatchObject({ owner: "K2b-2", stage: "C7" });
+    if (row === undefined) return;
+    const fixtureDirectory = fs.mkdtempSync(
+      path.join(os.tmpdir(), "typegraph-ledger-stage-"),
+    );
+    try {
+      const ledgerPath = path.join(
+        fixtureDirectory,
+        "transitional-ledger.yaml",
+      );
+      writeTransitionalLedger({ ...ledger, rows: [row] }, ledgerPath);
+      const paths = { ledgerPath };
+      expect(
+        evaluateTransitionalLedger({ stage: "L", paths }).deferredRows,
+      ).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining("e-core-legacy-proof-arm"),
+        ]),
+      );
+      expect(
+        evaluateTransitionalLedger({ stage: "C7", paths }).stageFailures.map(
+          (failure) => failure.id,
+        ),
+      ).toContain("e-core-legacy-proof-arm");
+    } finally {
+      fs.rmSync(fixtureDirectory, { recursive: true, force: true });
+    }
   });
 
   it(

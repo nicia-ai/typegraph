@@ -52,6 +52,7 @@ import {
 } from "../src/store/operations/autocommit-single-statement";
 import type { AdapterStore } from "../src/store/store";
 import { requireDefined } from "../src/utils/presence";
+import { enterRootOperation } from "./test-utils";
 
 const Person = defineNode("Person", { schema: z.object({ name: z.string() }) });
 const knows = defineEdge("knows", { schema: z.object({}) });
@@ -712,7 +713,7 @@ describe("single-statement autocommit eligibility", () => {
     const { backend } = createLocalSqliteBackend();
     const plainSchema = z.object({ name: z.string() });
     const candidate: NodeAutocommitSingleStatementCandidate = {
-      backend,
+      backend: enterRootOperation(backend),
       schemaVersion: 1,
       historyEnabled: false,
       revisionTrackingEnabled: false,
@@ -750,7 +751,9 @@ describe("single-statement autocommit eligibility", () => {
       expect(eligible({ schema: z.object({ vector: embedding(2) }) })).toBe(
         false,
       );
-      expect(eligible({ backend: deriveBackend(backend, {}) })).toBe(false);
+      expect(
+        eligible({ backend: enterRootOperation(deriveBackend(backend, {})) }),
+      ).toBe(false);
     } finally {
       await backend.close();
     }
@@ -759,7 +762,7 @@ describe("single-statement autocommit eligibility", () => {
   it("refuses every edge guard and only accepts a plain many-edge create", async () => {
     const { backend } = createLocalSqliteBackend();
     const candidate: EdgeAutocommitSingleStatementCandidate = {
-      backend,
+      backend: enterRootOperation(backend),
       schemaVersion: 1,
       historyEnabled: false,
       revisionTrackingEnabled: false,
@@ -793,7 +796,9 @@ describe("single-statement autocommit eligibility", () => {
       // fold is unit-tested separately (constraint-fence-capability.test.ts,
       // edge-acyclicity.test.ts).
       expect(eligible({ constrained: true })).toBe(false);
-      expect(eligible({ backend: deriveBackend(backend, {}) })).toBe(false);
+      expect(
+        eligible({ backend: enterRootOperation(deriveBackend(backend, {})) }),
+      ).toBe(false);
     } finally {
       await backend.close();
     }
@@ -812,7 +817,7 @@ describe("single-statement autocommit eligibility", () => {
       },
     });
     const nodeCandidate: NodeAutocommitSingleStatementCandidate = {
-      backend,
+      backend: enterRootOperation(backend),
       schemaVersion: 1,
       historyEnabled: false,
       revisionTrackingEnabled: false,
@@ -824,7 +829,7 @@ describe("single-statement autocommit eligibility", () => {
       schema: plainSchema,
     };
     const edgeCandidate: EdgeAutocommitSingleStatementCandidate = {
-      backend,
+      backend: enterRootOperation(backend),
       schemaVersion: 1,
       historyEnabled: false,
       revisionTrackingEnabled: false,
@@ -843,7 +848,10 @@ describe("single-statement autocommit eligibility", () => {
       expect(
         canFuseSchemaFenceInFirstWrite({
           kind: "node",
-          candidate: { ...nodeCandidate, backend: derivedNoninteractive },
+          candidate: {
+            ...nodeCandidate,
+            backend: enterRootOperation(derivedNoninteractive),
+          },
         }),
       ).toBe(false);
       expect(
@@ -877,7 +885,10 @@ describe("single-statement autocommit eligibility", () => {
       expect(
         canFuseSchemaFenceInFirstWrite({
           kind: "edge",
-          candidate: { ...edgeCandidate, backend: derivedNoninteractive },
+          candidate: {
+            ...edgeCandidate,
+            backend: enterRootOperation(derivedNoninteractive),
+          },
         }),
       ).toBe(false);
       expect(
