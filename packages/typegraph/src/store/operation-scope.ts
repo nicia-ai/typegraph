@@ -1080,33 +1080,58 @@ function exitSettledCall(
  * sibling root call of its session is admitted, as one bracketed call of that
  * root: its kernel call starts here ({@link enterCall}, adopting a call a
  * lookup already started) and ends when `work` settles, so it never spans a
- * sibling's units. On return, the call ends through {@link exitCall}; on throw
- * or reject, it settles through {@link settleCallSince} against the root's
- * marks at bracket entry and rethrows. Refuses a child operation or a root
- * whose bracket is already running: a nested exit would end the outer
- * bracket's call.
+ * sibling's units. Calls `work()` synchronously with no `async` wrapper: a
+ * synchronous return or throw settles immediately, and a thenable attaches one
+ * continuation. On return or fulfilment, the call ends through
+ * {@link exitCall}; on throw or rejection, it settles through
+ * {@link settleCallSince} against the root's marks at bracket entry and
+ * rethrows. Refuses a child operation or a root whose bracket is already
+ * running: a nested exit would end the outer bracket's call.
  */
-export async function withOpenerExtent<T>(
+export function withOpenerExtent<T>(
   operation: Operation,
   work: () => Promise<T>,
-): Promise<T> {
+): Promise<T>;
+export function withOpenerExtent<T>(operation: Operation, work: () => T): T;
+export function withOpenerExtent(
+  operation: Operation,
+  work: () => unknown,
+): unknown {
   const root = operation[OPERATION_ROOT];
   if (operation[OPERATION_PARENT] !== undefined || root[OPERATION_IN_FLIGHT]) {
-    throw new CompilerInvariantError(
-      "An opener extent brackets a root operation whose call is not already running.",
+    return Promise.reject(
+      new CompilerInvariantError(
+        "An opener extent brackets a root operation whose call is not already running.",
+      ),
     );
   }
   const since = root[OPERATION_MARKS];
   enterCall(operation);
-  let result: T;
+  let result: unknown;
   try {
-    result = await work();
+    result = work();
   } catch (error) {
     settleCallSince(operation, since, callFailed(error));
     throw error;
   }
-  exitCall(operation);
-  return result;
+  const promise: Promise<unknown> | undefined =
+    result instanceof Promise ? result
+    : isPromiseLike(result) ? Promise.resolve(result)
+    : undefined;
+  if (promise === undefined) {
+    exitCall(operation);
+    return result;
+  }
+  return promise.then(
+    (value: unknown) => {
+      exitCall(operation);
+      return value;
+    },
+    (error: unknown) => {
+      settleCallSince(operation, since, callFailed(error));
+      throw error;
+    },
+  );
 }
 
 /** The kernel call `root`'s running bracket started or adopted. */

@@ -1055,6 +1055,227 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
         ).toBe(false);
       }
     });
+
+    it("settles synchronously throwing and async-rejecting work identically after a marked effect (K2-O1 case c)", async () => {
+      const base = await engine.backend();
+      const syncEffectBackend = deriveBackend(base, {
+        transaction: (fn, txOptions) =>
+          base.transaction(
+            (tx) =>
+              fn(
+                deriveBackend(tx, {
+                  deleteNode: (params) =>
+                    params.id === "sync-marked" ?
+                      (undefined as unknown as Promise<void>)
+                    : tx.deleteNode(params),
+                }),
+              ),
+            txOptions,
+          ),
+      });
+
+      const graph = nextGraph();
+      const [store] = await createStoreWithSchema(graph, syncEffectBackend, {});
+
+      // 1. Sync return fast path returns the value directly (non-thenable)
+      // and ends its call, and a sync pre-effect throw after a prior bracket's
+      // marked effect judges against the second bracket's own entry since.
+      await store.transaction(async (tx) => {
+        const operation = enterTransactionOperation(tx);
+        const syncValue = withOpenerExtent(operation, () => "sync-ok");
+        expect(syncValue).toBe("sync-ok");
+        expect(registeredCalls(operation)).toEqual([]);
+
+        // Bracket A settles 1 marked effect so bracket B enters with since = 1.
+        await withOpenerExtent(operation, async () => {
+          await operation.backend.deleteNode({
+            graphId: graph.id,
+            kind: "Item",
+            id: "absent",
+          });
+          const kernelOp = requireDefined(kernelOperationOf(operation));
+          await STORE_KERNEL.dispatch(kernelOp, "deleteNode", {
+            graphId: graph.id,
+            kind: "Item",
+            id: "absent",
+          });
+        });
+        expect(operationEffectMarks(operation)).toBe(1);
+
+        // Bracket B throws synchronously before any effect of its own: nothing
+        // is doomed because marks did not rise past bracket B's entry since.
+        let syncPreEffectError: unknown;
+        try {
+          withOpenerExtent(operation, (): void => {
+            throw new InjectedSite4ApplyError("sync pre-effect throw");
+          });
+        } catch (error) {
+          syncPreEffectError = error;
+        }
+        expect(syncPreEffectError).toBeInstanceOf(InjectedSite4ApplyError);
+        expect(registeredCalls(operation)).toEqual([]);
+        expect(requireDefined(kernelViewOf(operation)).doomed).toBe(false);
+        expect(operationSession(operation).native.doom.failure).toBeUndefined();
+      });
+
+      // 2. Post-effect synchronous throw inside bracket B (entry since = 1).
+      let syncOp: Operation | undefined;
+      let syncCommitError: unknown;
+      let syncMarksBeforeB = -1;
+      let syncMarksInB = -1;
+      let syncKernelMarkDelta = -1;
+      let syncGatewayResult: unknown = "unset";
+      let syncKernelResult: unknown = "unset";
+      let caughtSyncError: unknown;
+      try {
+        await store.transaction(async (tx) => {
+          const operation = enterTransactionOperation(tx);
+          syncOp = operation;
+          // Bracket A settles 1 marked effect so bracket B enters with since = 1.
+          await withOpenerExtent(operation, async () => {
+            await operation.backend.deleteNode({
+              graphId: graph.id,
+              kind: "Item",
+              id: "absent",
+            });
+            const kernelOp = requireDefined(kernelOperationOf(operation));
+            await STORE_KERNEL.dispatch(kernelOp, "deleteNode", {
+              graphId: graph.id,
+              kind: "Item",
+              id: "absent",
+            });
+          });
+          syncMarksBeforeB = operationEffectMarks(operation);
+
+          try {
+            withOpenerExtent(operation, (): void => {
+              syncGatewayResult = operation.backend.deleteNode({
+                graphId: graph.id,
+                kind: "Item",
+                id: "sync-marked",
+              });
+              const kernelOp = requireDefined(kernelOperationOf(operation));
+              const beforeMark = STORE_KERNEL.effectMark(kernelOp);
+              syncKernelResult = STORE_KERNEL.dispatch(kernelOp, "deleteNode", {
+                graphId: graph.id,
+                kind: "Item",
+                id: "sync-marked",
+              });
+              syncMarksInB = operationEffectMarks(operation);
+              syncKernelMarkDelta =
+                STORE_KERNEL.effectMark(kernelOp) - beforeMark;
+              throw new InjectedSite4ApplyError(
+                "sync throw after marked effect",
+              );
+            });
+          } catch (error) {
+            caughtSyncError = error;
+          }
+        });
+      } catch (commitError) {
+        syncCommitError = commitError;
+      }
+
+      expect(syncMarksBeforeB).toBe(1);
+      expect(syncGatewayResult).toBeUndefined();
+      expect(syncKernelResult).toBeUndefined();
+      expect(syncMarksInB).toBe(2);
+      expect(syncKernelMarkDelta).toBeGreaterThan(0);
+      expect(caughtSyncError).toBeInstanceOf(InjectedSite4ApplyError);
+
+      // 3. Post-effect async rejection inside bracket B (entry since = 1).
+      let asyncOp: Operation | undefined;
+      let asyncCommitError: unknown;
+      let asyncMarksBeforeB = -1;
+      let asyncMarksInB = -1;
+      let asyncKernelMarkDelta = -1;
+      let caughtAsyncError: unknown;
+      try {
+        await store.transaction(async (tx) => {
+          const operation = enterTransactionOperation(tx);
+          asyncOp = operation;
+          // Bracket A settles 1 marked effect so bracket B enters with since = 1.
+          await withOpenerExtent(operation, async () => {
+            await operation.backend.deleteNode({
+              graphId: graph.id,
+              kind: "Item",
+              id: "absent",
+            });
+            const kernelOp = requireDefined(kernelOperationOf(operation));
+            await STORE_KERNEL.dispatch(kernelOp, "deleteNode", {
+              graphId: graph.id,
+              kind: "Item",
+              id: "absent",
+            });
+          });
+          asyncMarksBeforeB = operationEffectMarks(operation);
+
+          try {
+            await withOpenerExtent(operation, async () => {
+              await operation.backend.deleteNode({
+                graphId: graph.id,
+                kind: "Item",
+                id: "absent",
+              });
+              const kernelOp = requireDefined(kernelOperationOf(operation));
+              const beforeMark = STORE_KERNEL.effectMark(kernelOp);
+              await STORE_KERNEL.dispatch(kernelOp, "deleteNode", {
+                graphId: graph.id,
+                kind: "Item",
+                id: "absent",
+              });
+              asyncMarksInB = operationEffectMarks(operation);
+              asyncKernelMarkDelta =
+                STORE_KERNEL.effectMark(kernelOp) - beforeMark;
+              throw new InjectedSite4ApplyError(
+                "async reject after marked effect",
+              );
+            });
+          } catch (error) {
+            caughtAsyncError = error;
+          }
+        });
+      } catch (commitError) {
+        asyncCommitError = commitError;
+      }
+
+      expect(asyncMarksBeforeB).toBe(1);
+      expect(asyncMarksInB).toBe(2);
+      expect(asyncKernelMarkDelta).toBeGreaterThan(0);
+      expect(caughtAsyncError).toBeInstanceOf(InjectedSite4ApplyError);
+
+      const resolvedSyncOp = requireDefined(syncOp);
+      const resolvedAsyncOp = requireDefined(asyncOp);
+      const syncKernelDoomed = requireDefined(
+        kernelViewOf(resolvedSyncOp),
+      ).doomed;
+      const asyncKernelDoomed = requireDefined(
+        kernelViewOf(resolvedAsyncOp),
+      ).doomed;
+      const syncNativeDoomed =
+        operationSession(resolvedSyncOp).native.doom.failure !== undefined;
+      const asyncNativeDoomed =
+        operationSession(resolvedAsyncOp).native.doom.failure !== undefined;
+
+      expect(registeredCalls(resolvedSyncOp)).toEqual([]);
+      expect(registeredCalls(resolvedAsyncOp)).toEqual([]);
+      // Kernel call settled as threw after effect on both arms (returned never dooms).
+      expect(syncKernelDoomed).toBe(true);
+      expect(asyncKernelDoomed).toBe(true);
+      expect(syncNativeDoomed).toBe(true);
+      expect(asyncNativeDoomed).toBe(true);
+
+      expect(syncCommitError).toBeInstanceOf(TransactionDoomedError);
+      expect(asyncCommitError).toBeInstanceOf(TransactionDoomedError);
+      if (
+        !(syncCommitError instanceof TransactionDoomedError) ||
+        !(asyncCommitError instanceof TransactionDoomedError)
+      ) {
+        throw new Error("Expected TransactionDoomedError on both arms.");
+      }
+      expect(syncCommitError.constructor).toBe(asyncCommitError.constructor);
+      expect(syncCommitError.code).toBe(asyncCommitError.code);
+    });
   });
 
   describe("K2-O2: a bracket is present at each extent's statement", () => {
