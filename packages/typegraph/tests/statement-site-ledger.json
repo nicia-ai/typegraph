@@ -695,9 +695,7 @@
       "o": 0,
       "v": 0,
       "b": 0,
-      "projectionMembers": [
-        "createHistoryStoreBackendProjection"
-      ]
+      "projectionMembers": ["createHistoryStoreBackendProjection"]
     },
     "src/store/insert-dispatch.ts": {
       "s": 0,
