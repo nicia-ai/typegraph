@@ -15,8 +15,10 @@ import type { GraphBackend } from "../../../src/backend/types";
 import { defineGraph, defineNode } from "../../../src/core";
 import {
   enterOperation,
+  kernelOperationOf,
   openTransactionSession,
   operationEntryBackend,
+  operationEntryControl,
   statementHandle,
   storeOperationOf,
   withKernelStep,
@@ -89,6 +91,9 @@ for (const engine of ["SQLite", "PGlite"] as const) {
           return;
         });
         const derivedOperation = deriveBackend(rootOperation, {});
+        const overlaidOperation = deriveBackend(rootOperation, {
+          backend: sessionOperation.backend,
+        });
         const chainedOperation = deriveBackend(derivedOperation, {});
         const sessionBackend = sessionOperation.backend;
         const gatewayCall = rootOperation.backend;
@@ -107,6 +112,7 @@ for (const engine of ["SQLite", "PGlite"] as const) {
           ["gateway call", gatewayCall, false],
           ["root Operation", rootOperation, true],
           ["session Operation", sessionOperation, true],
+          ["overlaid Operation", overlaidOperation, true],
           ["derived Operation", derivedOperation, true],
           ["twice derived Operation", chainedOperation, true],
           [
@@ -123,8 +129,12 @@ for (const engine of ["SQLite", "PGlite"] as const) {
         for (const [, source, expected] of rows) {
           expect(Reflect.has(source, operationKey)).toBe(expected);
           expect(classifiedAsOperation(source)).toBe(expected);
+          expect(kernelOperationOf(source) !== undefined).toBe(expected);
           expect(statementHandle(source) === source).toBe(!expected);
           expect(operationEntryBackend(source as GraphBackend) === source).toBe(
+            !expected,
+          );
+          expect(operationEntryControl(source as GraphBackend) === source).toBe(
             !expected,
           );
         }
@@ -150,8 +160,12 @@ for (const engine of ["SQLite", "PGlite"] as const) {
       for (const source of sources) {
         const counted = countedSource(source);
         expect(storeOperationOf(counted.source)).toBeUndefined();
+        expect(kernelOperationOf(counted.source)).toBeUndefined();
         expect(statementHandle(counted.source)).toBe(counted.source);
         expect(operationEntryBackend(counted.source as GraphBackend)).toBe(
+          counted.source,
+        );
+        expect(operationEntryControl(counted.source as GraphBackend)).toBe(
           counted.source,
         );
         expect(counted.traps()).toBe(0);

@@ -51,8 +51,8 @@ function recordBackendDerivation(derived: object, source: object): void {
 const inheritedBackendBrands = new Set<WeakMap<object, object>>();
 
 /** Register a mint-owned brand that derived backends inherit from their base. */
-export function registerInheritedBackendBrand(
-  brand: WeakMap<object, object>,
+export function registerInheritedBackendBrand<T extends object>(
+  brand: WeakMap<object, T>,
 ): void {
   inheritedBackendBrands.add(brand);
 }
