@@ -123,7 +123,7 @@ const INVENTORY: readonly InventoryEntry[] = [
     kind: "deriveTransactionSessionBackendByMember",
     ordinal: 1,
     fingerprint:
-      "deriveTransactionSessionBackendByMember(session.base as T, (key, value) => gatewayMember(session, key, value, charge), gateway)",
+      "deriveTransactionSessionBackendByMember(session.base as T, (key, value) => gatewayMember(session, key, value, charge, beforeDispatch), gateway)",
     reason:
       "The write gateway's call layer, minted lazily per root call over the session layer: the same session, each settled effect-bearing dispatch charged to the root call's own counter rather than to the session its sibling calls share.",
   },

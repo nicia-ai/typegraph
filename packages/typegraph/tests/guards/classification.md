@@ -188,11 +188,24 @@ count-pin audit); included in the `guards` and `guards-pglite` vitest projects:
   (`tests/guards/transitional-ledger.test.ts`,
   `tests/guards/guards-project-completeness.test.ts`,
   `tests/guards/ratchet-helper.test.ts`).
-- Total guard suites selected by `test:guards`: **58** files (**55** in
-  `guards`, **3** PGlite-booting guards in `guards-pglite`, including
+- Post-base upstream guards: **5** files (`kernel-binding`, `catalog-owner`,
+  `fence-evidence`, `node-operation-source-types`, and
+  `identity-tail-statement-source`).
+- Total guard suites selected by `test:guards`: **62** files (**57** in
+  `guards`, **5** PGlite-booting guards in `guards-pglite`, including
   `tests/kernel-binding.test.ts` promoted in batch 19 and
   `tests/atomic-mutation-program-profile.test.ts` caught by the subprocess scan
   meta-guard).
+
+## Post-base upstream test files merged in batches 22–24
+
+| File | Class | Guard | Evidence |
+| --- | --- | --- | --- |
+| `tests/node-operation-source-types.test.ts` | allowlist | yes (`guards`) | Reads node operation source and pins the entry root arms against an explicit source set. |
+| `tests/identity-tail-statement-source.test.ts` | allowlist | yes (`guards-pglite`) | Reads identity source to pin statement target routing, and also boots PGlite. |
+| `tests/write-helper-source.test.ts` | behavioural | no | Executes write helper source flows on SQLite and PGlite without a committed scan inventory. |
+| `tests/write-helper-source-types.test.ts` | behavioural | no | Compile-time `expectTypeOf` pins on write helper key sets without a source scan. |
+| `tests/operation-entry-dispatch.test.ts` | behavioural | no | Runtime checks that hard-delete gate reads use the transaction entry. |
 
 ## Post-base upstream test files merged from `origin/feat/write-gateway` (`dcf32156`) (7)
 

@@ -1265,6 +1265,19 @@ function findMetaGuardViolations(
 }
 
 describe("guards vitest project completeness", () => {
+  it("keeps classification totals aligned with the guard projects", () => {
+    const classification = fs.readFileSync(
+      path.join(import.meta.dirname, "classification.md"),
+      "utf8",
+    );
+    const total = GUARDS_TEST_FILES.length + GUARDS_PGLITE_TEST_FILES.length;
+    expect(classification).toContain(
+      `Total guard suites selected by \`test:guards\`: **${total}** files (**${GUARDS_TEST_FILES.length}** in`,
+    );
+    expect(classification).toContain(
+      `\`guards\`, **${GUARDS_PGLITE_TEST_FILES.length}** PGlite-booting guards in \`guards-pglite\``,
+    );
+  });
   const guardsSet = new Set<string>(GUARDS_TEST_FILES);
   const guardsPgliteSet = new Set<string>(GUARDS_PGLITE_TEST_FILES);
   const allGuardsSet = new Set<string>([

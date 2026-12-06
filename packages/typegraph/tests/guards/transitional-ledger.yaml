@@ -186,3 +186,25 @@ rows:
       pattern: '[a]rm: "legacy"'
       paths:
         - src/store/recorded-capture/clock.ts
+  - id: boundary-source-union
+    family: none
+    count: 0
+    owner: L
+    stage: L
+    reason: "BoundarySource union remains in write operations until L removes the interim source arm"
+    removal:
+      kind: pattern-absent
+      pattern: "[B]oundarySource"
+      paths:
+        - src
+  - id: enter-root-operation-helper
+    family: none
+    count: 0
+    owner: K2b-2
+    stage: C7
+    reason: "Test helper enterRootOperation remains until K2b-2 replaces hand-spelled root minting"
+    removal:
+      kind: pattern-absent
+      pattern: "[e]nterRootOperation"
+      paths:
+        - tests
