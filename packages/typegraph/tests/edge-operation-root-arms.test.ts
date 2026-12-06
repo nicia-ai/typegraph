@@ -11,8 +11,10 @@ import {
   defineNode,
   type GraphBackend,
 } from "../src";
+import { deriveBackend } from "../src/backend/derive-backend";
 import { createLocalPgliteBackend } from "../src/backend/postgres/pglite";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
+import { rowPropsToObject } from "../src/backend/types";
 
 const Item = defineNode("Item", { schema: z.object({ name: z.string() }) });
 const linked = defineEdge("linked", {
@@ -39,7 +41,7 @@ const RESOURCE_ROOTS = [
 
 function functionText(source: string, name: string): string {
   const match = new RegExp(`(?:async )?function ${name}<`).exec(source);
-  expect(match, `${name} exists`).toBeDefined();
+  expect(match, `${name} exists`).not.toBeNull();
   const start = match?.index ?? -1;
   const next = source.indexOf(`function ${name}OnOperation<`, start + 1);
   return source.slice(start, next === -1 ? undefined : next);
@@ -74,11 +76,45 @@ describe("edge root arms", () => {
 
 type Family = "create" | "update" | "hardDelete";
 
+type RecordedEdgeUpdates = Readonly<{
+  root: string[];
+  transaction: string[];
+}>;
+
+function recordEdgeUpdates(
+  raw: GraphBackend,
+  updates: RecordedEdgeUpdates,
+): GraphBackend {
+  return deriveBackend(raw, {
+    updateEdge: (params) => {
+      updates.root.push(params.id);
+      return raw.updateEdge(params);
+    },
+    transaction: (fn, options) =>
+      raw.transaction(
+        (transaction) =>
+          fn(
+            deriveBackend(transaction, {
+              updateEdge: (params) => {
+                updates.transaction.push(params.id);
+                return transaction.updateEdge(params);
+              },
+            }),
+          ),
+        options,
+      ),
+  });
+}
+
 async function exerciseRootArm(
   backend: GraphBackend,
   family: Family,
 ): Promise<void> {
-  const [store] = await createStoreWithSchema(graph, backend);
+  const updates: RecordedEdgeUpdates = { root: [], transaction: [] };
+  const [store] = await createStoreWithSchema(
+    graph,
+    recordEdgeUpdates(backend, updates),
+  );
   const first = await store.nodes.Item.create({ name: "first" });
   const second = await store.nodes.Item.create({ name: "second" });
   if (family === "create") {
@@ -92,6 +128,8 @@ async function exerciseRootArm(
     label: "initial",
   });
   if (family === "update") {
+    updates.root.length = 0;
+    updates.transaction.length = 0;
     const updated = await store.edges.linked.getOrCreateByEndpoints(
       first,
       second,
@@ -100,8 +138,14 @@ async function exerciseRootArm(
     );
     expect(updated.action).toBe("updated");
     expect(updated.edge.id).toBe(edge.id);
+    const stored = await backend.getEdge(graph.id, edge.id);
+    expect(stored).toBeDefined();
+    expect(stored && rowPropsToObject(stored.props)).toEqual({
+      label: "updated",
+    });
+    expect(updates.root).toEqual([]);
+    expect(updates.transaction).toEqual([edge.id]);
     expect(updated.edge.label).toBe("updated");
-    expect(await backend.getEdge(graph.id, edge.id)).toBeDefined();
     return;
   }
   await store.edges.linked.hardDelete(edge.id);

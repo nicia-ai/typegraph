@@ -98,6 +98,9 @@ const RAW_STATEMENT_TARGET_BASELINE = {
   // Transitional +2 (owner: L): `assertNodeUpdatePreconditionSupported` and
   // `nodeRowPrecondition` take `StatementSource`, whose legacy arm admits a
   // raw transaction.
+  // Transitional +3 (owner: L, P10): `assertNodeKindUpdateSupported`,
+  // `executeNodeFindByConstraint`, and `executeNodeBulkFindByConstraint`
+  // accept the same legacy source arm until L removes it.
   "operations/node": 12,
   "operations/composition": 15,
   // Transitional +6 (owner: L): `bundledRootAutocommitBackendOf`,
