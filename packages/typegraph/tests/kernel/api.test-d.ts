@@ -15,6 +15,7 @@ import type {
   GenericDispatchKey,
   Kernel,
   KernelOperation,
+  KernelScope,
   KernelSession,
   NonDispatchedKey,
   OptionalDispatchKey,
@@ -237,6 +238,18 @@ export async function retryAfterRollback(
 }
 export type UnitStates = [
   Assert<Equal<Extract<UnitState, "aborted">, "aborted">>,
+];
+
+// A call ends with how it settled; the kernel derives the result (K1-2).
+kernel.endCallSettled(operation, "threw", "no");
+// @ts-expect-error -- a call result is the kernel's to derive, not the caller's.
+kernel.endCallSettled(operation, "failure", "no");
+
+// The kernel names no command session (K-O19): a scope carries none, and a
+// generation opens without one.
+export type NoCommandSession = [
+  Assert<Equal<Extract<"session", keyof KernelScope>, never>>,
+  Assert<Equal<Parameters<Kernel["openGeneration"]>["length"], 4>>,
 ];
 
 // Operation-level capture does not exist: the only capture installer is the session's.

@@ -75,6 +75,7 @@ export const GUARDS_TEST_FILES = [
 export const GUARDS_PGLITE_TEST_FILES = [
   "tests/engine-profile-derivable-keys.test.ts",
   "tests/fence-binding.test.ts",
+  "tests/kernel-binding.test.ts",
 ] as const;
 
 export const GUARDS_GLOBS = [...GUARDS_TEST_FILES] as const;

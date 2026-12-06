@@ -89,7 +89,6 @@ describe("KT-3 predicate injection", () => {
       const fake = createFakeBackend();
       const session = kernel.openGeneration(
         fake.backend,
-        "transaction",
         "typegraph",
         "begin",
         fake.statements,
@@ -114,7 +113,6 @@ describe("KT-3 predicate injection", () => {
       const fault = createFakeBackend();
       const faultSession = kernel.openGeneration(
         fault.backend,
-        "transaction",
         "typegraph",
         "begin",
         fault.statements,
@@ -151,14 +149,12 @@ describe("KT-3 predicate injection", () => {
     const secondFake = createFakeBackend();
     const firstSession = first.openGeneration(
       firstFake.backend,
-      "transaction",
       "typegraph",
       "begin",
       firstFake.statements,
     );
     const secondSession = second.openGeneration(
       secondFake.backend,
-      "transaction",
       "typegraph",
       "begin",
       secondFake.statements,

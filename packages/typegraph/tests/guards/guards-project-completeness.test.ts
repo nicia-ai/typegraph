@@ -116,10 +116,21 @@ function isReadFileCall(node: ts.CallExpression): boolean {
   return false;
 }
 
+const ITERATION_METHODS = new Set([
+  "every",
+  "filter",
+  "find",
+  "flatMap",
+  "forEach",
+  "map",
+  "some",
+]);
+
 /**
  * Detects `readFileSync` / `readFile` calls reading a path built with a `"src"`
- * segment (directly or via local path constants/helpers), without tripping on
- * ordinary `import ... from "../src/..."` statements or temp-dir fixtures.
+ * segment (directly or via local path constants/helpers/iterators), without
+ * tripping on ordinary `import ... from "../src/..."` statements or temp-dir
+ * fixtures.
  */
 function readsSourcePathByPlainPath(source: string): boolean {
   if (!READ_FILE_PREFILTER.test(source)) return false;
@@ -172,12 +183,62 @@ function readsSourcePathByPlainPath(source: string): boolean {
     }
   }
 
+  /**
+   * Collects loop/callback element parameter names that are in scope at
+   * `call` from enclosing `for..of` loops or array-iteration callbacks whose
+   * iterable mentions a `"src"` path. Keeping these bindings scoped to their
+   * enclosing loop/callback prevents a common parameter name like `file` in a
+   * `tmpdir()` write fixture from tainting unrelated `readFile` calls.
+   */
+  function scopedSourceIdentifiersAt(call: ts.CallExpression): Set<string> {
+    const scoped = new Set(sourcePathIdentifiers);
+    const ancestors: ts.Node[] = [];
+    for (
+      let cursor: ts.Node = call.parent;
+      !ts.isSourceFile(cursor);
+      cursor = cursor.parent
+    ) {
+      ancestors.push(cursor);
+    }
+    for (const ancestor of ancestors.toReversed()) {
+      if (
+        ts.isForOfStatement(ancestor) &&
+        expressionMentionsSourcePath(ancestor.expression, scoped) &&
+        ts.isVariableDeclarationList(ancestor.initializer)
+      ) {
+        for (const declaration of ancestor.initializer.declarations) {
+          if (ts.isIdentifier(declaration.name)) {
+            scoped.add(declaration.name.text);
+          }
+        }
+      } else if (
+        (ts.isArrowFunction(ancestor) || ts.isFunctionExpression(ancestor)) &&
+        ts.isCallExpression(ancestor.parent) &&
+        ancestor.parent.arguments[0] === ancestor &&
+        ts.isPropertyAccessExpression(ancestor.parent.expression) &&
+        ITERATION_METHODS.has(ancestor.parent.expression.name.text) &&
+        expressionMentionsSourcePath(
+          ancestor.parent.expression.expression,
+          scoped,
+        )
+      ) {
+        const firstParameter = ancestor.parameters[0];
+        if (
+          firstParameter !== undefined &&
+          ts.isIdentifier(firstParameter.name)
+        ) {
+          scoped.add(firstParameter.name.text);
+        }
+      }
+    }
+    return scoped;
+  }
+
   return readCalls.some((call) => {
     const firstArgument = call.arguments[0];
-    return (
-      firstArgument !== undefined &&
-      expressionMentionsSourcePath(firstArgument, sourcePathIdentifiers)
-    );
+    if (firstArgument === undefined) return false;
+    const scoped = scopedSourceIdentifiersAt(call);
+    return expressionMentionsSourcePath(firstArgument, scoped);
   });
 }
 
@@ -300,6 +361,16 @@ describe("guards vitest project completeness", () => {
       'const content = await readFile("../src/backend/types.ts", "utf8");',
     ].join("\n");
     expect(detectGuardSignals(plainReadAsync)).toContain(
+      'readFile/readFileSync of path with "src" segment',
+    );
+
+    const iteratedReadSync = [
+      'import { readFileSync } from "node:fs";',
+      'import path from "node:path";',
+      'const files = ["src/store/operation-scope.ts"];',
+      'const hits = files.filter((file) => /foo/.test(readFileSync(path.join(ROOT, file), "utf8")));',
+    ].join("\n");
+    expect(detectGuardSignals(iteratedReadSync)).toContain(
       'readFile/readFileSync of path with "src" segment',
     );
 

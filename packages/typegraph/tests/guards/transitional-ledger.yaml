@@ -103,18 +103,6 @@ rows:
           pattern: "^export type [S]tatementSource = Operation;$"
           paths:
             - src/backend/statements.ts
-  - id: knip-predicate-mutants
-    family: none
-    count: 0
-    owner: KT-4
-    stage: L
-    reason: "Transitional knip entry for tests/kernel/predicate-mutants.ts until KT round 4 imports it"
-    removal:
-      kind: pattern-absent
-      pattern: "[p]redicate-mutants"
-      root: repo
-      paths:
-        - knip.config.ts
   - id: k1-direct-callback-generations
     family: none
     count: 0

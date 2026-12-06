@@ -14,7 +14,6 @@ function setup(charge?: ChargeSink, heldRead = false) {
   const kernel = createKernel({});
   const session = kernel.openGeneration(
     fake.backend,
-    "transaction",
     "typegraph",
     "begin",
     fake.statements,

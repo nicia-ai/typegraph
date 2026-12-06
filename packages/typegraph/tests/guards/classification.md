@@ -187,8 +187,9 @@ vitest projects:
   (`tests/guards/transitional-ledger.test.ts`,
   `tests/guards/guards-project-completeness.test.ts`,
   `tests/guards/ratchet-helper.test.ts`).
-- Total guard suites selected by `test:guards`: **56** files (**54** in
-  `guards`, **2** PGlite-booting guards in `guards-pglite`).
+- Total guard suites selected by `test:guards`: **57** files (**54** in
+  `guards`, **3** PGlite-booting guards in `guards-pglite`, including
+  `tests/kernel-binding.test.ts` promoted in batch 19).
 
 ## Post-base upstream test files merged from `origin/feat/write-gateway` (`dcf32156`) (7)
 
@@ -213,3 +214,13 @@ Audited when merging batches 17–18 (C5b final, R-b1) into `phase0/g0`:
 | `tests/backends/postgres/search-hydration-transaction.test.ts` | behavioural | no | Server-PostgreSQL hydration oracle verifying boundary overlap and wire serialization on a single `pg` client (skipped when `POSTGRES_URL` unset). |
 | `tests/read-path-source-types.test.ts` | behavioural | no | Compile-time `expectTypeOf` / `@ts-expect-error` type pins for keyed read-path sources (`lineageSessionOf`, `readRecordedAdjacency`, `graphCapturesRecordedHistory`, `recordedNodeChunkSize`). |
 | `tests/search-hydration.test.ts` | behavioural | no | SQLite + PGlite runtime suite (`pglite`) verifying search hydration batch-or-point-read policy and soft-deleted hit filtering. |
+
+## Post-base upstream test files merged from `origin/feat/write-gateway` (`d1b2ce4e`) (2 new, 1 promoted)
+
+Audited when merging batch 19 (K1-2 + KT rounds 4–5) into `phase0/g0`:
+
+| File | Class | Guard | Evidence |
+| --- | --- | --- | --- |
+| `tests/kernel-binding.test.ts` | allowlist | yes (`guards-pglite`) | Batch 19 (K1-2) added `describe("no command session in the kernel (K-O19)")` reading `src/backend/kernel/**`, `src/store/kernel-binding.ts`, and `src/store/operation-scope.ts` via `readFileSync` to forbid `commandSession` / `scope.session`; also boots PGlite so registered in `GUARDS_PGLITE_TEST_FILES`. |
+| `tests/kernel/kernel-additive-contract.test.ts` | behavioural | no | Runtime kernel tests for K1-S8 additive unit-name and `failStep` outcome contracts over `fake-backend.ts`. |
+| `tests/kernel/kernel-predicate-sweep.test.ts` | behavioural | no | Opt-in KT-3 public-predicate mutant sweep against the KT-1 graph oracle (skipped unless `TYPEGRAPH_KT3_SWEEP=1`). |
