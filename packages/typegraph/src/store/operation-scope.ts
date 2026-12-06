@@ -330,10 +330,12 @@ type KernelOverlay =
     }>
   | Readonly<{ kind: "unoverlaid"; parent: Operation }>;
 
-type ResolvedKernelOperation = Readonly<{
+interface ResolvedKernelOperation {
   base: SessionKernelOperation;
+  captureCount: number;
   operation: KernelOperation;
-}>;
+  otherCaptures?: KernelOperation[];
+}
 
 const resolvedKernelOperations = new WeakMap<
   Operation,
@@ -342,6 +344,9 @@ const resolvedKernelOperations = new WeakMap<
 
 /** Session capture tables for each operation's no-retroactivity snapshot. */
 const sessionCaptureTables = new WeakMap<TransactionSession, OverrideTable[]>();
+
+/** Only capture-key overrides, after the session's capture-table validation. */
+type CaptureSnapshotTable = Pick<OverrideTable, CaptureKey>;
 
 /**
  * One native transaction as one Store binding opened or joined it: the value
@@ -1163,8 +1168,23 @@ export function kernelOperationOf(
     holdRootCall(root, base);
     root[OPERATION_SESSION][SESSION_UNBRACKETED].add(base);
   }
+  const captureCount = source[OPERATION_CAPTURE_COUNT];
   const cached = resolvedKernelOperations.get(source);
-  if (cached?.base === base) return cached.operation;
+  if (cached?.base === base) {
+    if (cached.captureCount === captureCount) return cached.operation;
+    const alternate = cached.otherCaptures?.[captureCount];
+    if (alternate !== undefined) return alternate;
+  }
+  const sharesRoot =
+    source[OPERATION_KERNEL_OVERLAY] === undefined &&
+    source[OPERATION_KERNEL] === undefined;
+  const rootCached =
+    sharesRoot ? resolvedKernelOperations.get(root) : undefined;
+  if (rootCached?.base === base) {
+    if (rootCached.captureCount === captureCount) return rootCached.operation;
+    const alternate = rootCached.otherCaptures?.[captureCount];
+    if (alternate !== undefined) return alternate;
+  }
   const session = source[OPERATION_SESSION];
   const sessionTables = sessionCaptureTables.get(session);
   if (sessionTables === undefined) {
@@ -1172,7 +1192,6 @@ export function kernelOperationOf(
       "A kernel session has no capture table record.",
     );
   }
-  const captureCount = source[OPERATION_CAPTURE_COUNT];
   let scopedBase: KernelOperation = base;
   if (captureCount !== sessionTables.length) {
     scopedBase = STORE_KERNEL.unoverlaid(base);
@@ -1181,7 +1200,24 @@ export function kernelOperationOf(
     }
   }
   const resolved = resolveKernelOverlay(source, scopedBase);
-  resolvedKernelOperations.set(source, { base, operation: resolved });
+  if (sharesRoot) {
+    if (rootCached?.base === base) {
+      rootCached.otherCaptures ??= [];
+      rootCached.otherCaptures[captureCount] = resolved;
+    } else {
+      resolvedKernelOperations.set(root, {
+        base,
+        captureCount,
+        operation: resolved,
+      });
+    }
+  } else {
+    resolvedKernelOperations.set(source, {
+      base,
+      captureCount,
+      operation: resolved,
+    });
+  }
   return resolved;
 }
 
@@ -2701,8 +2737,9 @@ export function installSessionCaptureOverrides<T extends CaptureOverrideTable>(
     surface,
     sessionLiveness(session),
   );
+  const captureTable: CaptureSnapshotTable = table;
   const capturedTable: OverrideTable = Object.fromEntries(
-    Object.entries(table),
+    Object.entries(captureTable),
   );
   const sessionTables = sessionCaptureTables.get(session);
   if (sessionTables === undefined) {

@@ -7,7 +7,11 @@
  */
 import { ConfigurationError } from "../../errors";
 import { dispatchStatementClass } from "../statement-class";
-import { callStatementMember, hasStatementMember } from "../statement-members";
+import {
+  callStatementMember,
+  hasStatementMember,
+  statementMemberValue,
+} from "../statement-members";
 import type {
   Dispatch,
   // eslint-disable-next-line unicorn/name-replacements -- the frozen kernel API's type name
@@ -116,6 +120,7 @@ function invokeBase(
   key: DispatchKey,
   args: readonly unknown[],
   recheck: boolean,
+  directMember?: unknown,
 ): unknown {
   if (recheck) {
     const refusal = operationRefusal(kernel, operation);
@@ -124,7 +129,10 @@ function invokeBase(
   operation.unitRecord.pending += 1;
   let result: unknown;
   try {
-    result = callStatementMember(operation.scope.backend, key, args);
+    result =
+      typeof directMember === "function" ?
+        Reflect.apply(directMember, operation.scope.backend, args)
+      : callStatementMember(operation.scope.backend, key, args);
   } catch (error) {
     statementLeftFlight(operation);
     if (isMemberAbsentRefusal(error, key)) {
@@ -163,13 +171,22 @@ function invokeOverride(
   chain: readonly Override[],
   index: number,
   args: readonly unknown[],
+  directMember: unknown,
 ): unknown {
   const override = chain[index];
   if (override === undefined) {
-    return invokeBase(kernel, operation, key, args, true);
+    return invokeBase(kernel, operation, key, args, true, directMember);
   }
   const next = (...forwarded: unknown[]): unknown =>
-    invokeOverride(kernel, operation, key, chain, index + 1, forwarded);
+    invokeOverride(
+      kernel,
+      operation,
+      key,
+      chain,
+      index + 1,
+      forwarded,
+      directMember,
+    );
   return override(next, ...args);
 }
 
@@ -188,11 +205,22 @@ export function dispatchOperation(
   const refusal = operationRefusal(kernel, owned);
   if (refusal !== undefined) refuse(refusal, key);
   const chain = owned.resolved?.get(key);
-  if (chain === undefined) return invokeBase(kernel, owned, key, args, false);
+  const boundMember = owned.boundMembers?.get(key);
+  if (chain === undefined) {
+    return invokeBase(kernel, owned, key, args, false, boundMember);
+  }
+  if (typeof boundMember === "function") {
+    return invokeOverride(kernel, owned, key, chain, 0, args, boundMember);
+  }
+  if (classifiedMember(key) === key) {
+    const member = statementMemberValue(owned.scope.backend, key);
+    if (typeof member !== "function") refuse(REFUSAL.MEMBER_ABSENT, key);
+    return invokeOverride(kernel, owned, key, chain, 0, args, member);
+  }
   if (!hasStatementMember(owned.scope.backend, key)) {
     refuse(REFUSAL.MEMBER_ABSENT, key);
   }
-  return invokeOverride(kernel, owned, key, chain, 0, args);
+  return invokeOverride(kernel, owned, key, chain, 0, args, undefined);
 }
 
 /** `typeof <member> === "function"` on the operation's own backend object, read once. */
@@ -201,10 +229,15 @@ export function operationHasStatement(
   operation: KernelOperation,
   key: DispatchKey,
 ): boolean {
-  return hasStatementMember(
-    ownedOperation(kernel, operation).scope.backend,
-    key,
-  );
+  const owned = ownedOperation(kernel, operation);
+  if (classifiedMember(key) !== key) {
+    return hasStatementMember(owned.scope.backend, key);
+  }
+  const member = statementMemberValue(owned.scope.backend, key);
+  if (typeof member !== "function") return false;
+  owned.boundMembers ??= new Map();
+  owned.boundMembers.set(key, member);
+  return true;
 }
 
 /** Bind once; every call uses the dispatch path and its current refusal decision. */

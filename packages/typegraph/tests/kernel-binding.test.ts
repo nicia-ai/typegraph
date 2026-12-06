@@ -47,6 +47,7 @@ import {
   enterOperation,
   enterTransactionOperation,
   exitCall,
+  installSessionCaptureOverrides,
   kernelOperationOf,
   kernelViewOf,
   narrowSessionSurface,
@@ -507,6 +508,97 @@ describe.each(ENGINES)("the Store's kernel registry on $name", (engine) => {
   });
 
   describe("kernel overlay resolution", () => {
+    it("rechecks bound refusals without rereading the member", async () => {
+      const graph = nextGraph();
+      const backend = await engine.backend();
+      await createInitializedStore(graph, backend);
+      await backend.transaction(async (transaction) => {
+        let reads = 0;
+        const original = transaction.deleteNode;
+        const observed = deriveBackend(transaction, {});
+        Object.defineProperty(observed, "deleteNode", {
+          get() {
+            reads += 1;
+            return original;
+          },
+        });
+        const operation = enterOperation(openTransactionSession(observed));
+        const overlaid = withOverrides(
+          operation,
+          { deleteNode: (next, ...args) => next(...args) },
+          "restate",
+        );
+        const bound = statementMember(overlaid, "deleteNode");
+        if (bound === undefined) throw new Error("deleteNode must be present");
+        const afterBind = reads;
+        const params = { graphId: graph.id, kind: "Person", id: "absent" };
+        await bound(params);
+        await bound(params);
+        expect(reads).toBe(afterBind);
+      });
+    });
+
+    it("reads an overridden plain member once when its chain calls next", async () => {
+      const graph = nextGraph();
+      const backend = await engine.backend();
+      await createInitializedStore(graph, backend);
+      await backend.transaction(async (transaction) => {
+        let reads = 0;
+        const original = transaction.deleteNode;
+        const observed = deriveBackend(transaction, {});
+        Object.defineProperty(observed, "deleteNode", {
+          get() {
+            reads += 1;
+            return original;
+          },
+        });
+        const operation = enterOperation(openTransactionSession(observed));
+        const overlaid = withOverrides(
+          operation,
+          { deleteNode: (next, ...args) => next(...args) },
+          "restate",
+        );
+        const before = reads;
+        await dispatch(overlaid, "deleteNode", {
+          graphId: graph.id,
+          kind: "Person",
+          id: "absent",
+        });
+        expect(reads - before).toBe(1);
+      });
+    });
+
+    it("shares one call's capture snapshot without sharing a later capture", async () => {
+      const graph = nextGraph();
+      const backend = await engine.backend();
+      await backend.transaction(async (transaction) => {
+        const session = openTransactionSession(transaction);
+        const root = enterOperation(session);
+        const early = enterOperation(session, root);
+        const earlySibling = enterOperation(session, root);
+
+        let capturedWrites = 0;
+        installSessionCaptureOverrides(session, {
+          deleteNode: (next, ...args) => {
+            capturedWrites += 1;
+            return next(...args);
+          },
+        });
+        const late = enterOperation(session, root);
+        const lateSibling = enterOperation(session, root);
+        const earlyKernel = requireDefined(kernelOperationOf(early));
+        expect(kernelOperationOf(earlySibling)).toBe(earlyKernel);
+        const lateKernel = requireDefined(kernelOperationOf(late));
+        expect(kernelOperationOf(lateSibling)).toBe(lateKernel);
+        expect(lateKernel).not.toBe(earlyKernel);
+
+        const params = { graphId: graph.id, kind: "Person", id: "absent" };
+        await dispatch(early, "deleteNode", params);
+        await dispatch(late, "deleteNode", params);
+        expect(capturedWrites).toBe(1);
+      });
+    });
+
     it("caches a session operation's kernel overlay and removes it with unoverlaid", async () => {
       const graph = nextGraph();
       const store = await createInitializedStore(graph, await engine.backend());
