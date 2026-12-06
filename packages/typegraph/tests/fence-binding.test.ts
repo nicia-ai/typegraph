@@ -114,6 +114,14 @@ describe("the fence seam's resolvers", () => {
   });
 });
 
+describe("the bundled statement resolver", () => {
+  it("is imported by bind.ts alone", () => {
+    expect(importersOf(["statementMembers"])).toEqual([
+      "src/backend/capabilities/bind.ts",
+    ]);
+  });
+});
+
 describe("a graph-write fence over a source without a command port", () => {
   it("is refused before any statement", async () => {
     const logged = await createLoggedPostgresBackend();

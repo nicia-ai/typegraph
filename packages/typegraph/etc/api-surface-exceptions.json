@@ -1,5 +1,21 @@
 [
   {
+    "entrypoint": "typegraph-backend.api.md",
+    "declaration": "BundleBinding",
+    "member": "[BUNDLE_BINDING]",
+    "kind": "member-removed",
+    "reason": "The capability bundle binding types are removed from the backend entry point (#1043); their private brand is no longer a published member.",
+    "issue": "#1043"
+  },
+  {
+    "entrypoint": "typegraph-backend.api.md",
+    "declaration": "PartialBundleBinding",
+    "member": "[BUNDLE_BINDING]",
+    "kind": "member-removed",
+    "reason": "The capability bundle binding types are removed from the backend entry point (#1043); their private brand is no longer a published member.",
+    "issue": "#1043"
+  },
+  {
     "entrypoint": "typegraph-adapters-drizzle-engine.api.md",
     "declaration": "SerializedEdgeDef",
     "member": "endpointExistence",
