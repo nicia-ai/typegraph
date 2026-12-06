@@ -218,6 +218,10 @@ function admittedOverride<Override extends object>(
   return override;
 }
 
+export type WriteTouchResolver = (
+  next: object,
+) => Readonly<{ sink: WriteTouchSink; hooks: WriteMemberHooks }>;
+
 /**
  * Builds the graph-entity write member override table both recorded-time capture and
  * the engine-native mutation witness install on a transaction backend. See
@@ -225,16 +229,17 @@ function admittedOverride<Override extends object>(
  * function, `sink`, and `hooks`.
  */
 function recordedWriteOverrides(
-  sink: WriteTouchSink,
+  sink: WriteTouchSink | WriteTouchResolver,
   hooks: WriteMemberHooks = {},
 ): RecordedWriteOverrides {
+  const binding = typeof sink === "function" ? sink : () => ({ sink, hooks });
   return {
     insertNode: admittedOverride<
       NonNullable<CaptureOverrideTable["insertNode"]>
     >(async function insertNodeMember(next, params: InsertNodeParams) {
-      await hooks.beforeOne?.(params.graphId);
+      await binding(next).hooks.beforeOne?.(params.graphId);
       const row = await next(params);
-      sink.touchNode(params.graphId, params.kind, params.id, row);
+      binding(next).sink.touchNode(params.graphId, params.kind, params.id, row);
       return row;
     }),
 
@@ -244,10 +249,15 @@ function recordedWriteOverrides(
       next,
       params: InsertNodeParams,
     ): Promise<NodeRow | undefined> {
-      await hooks.beforeOne?.(params.graphId);
+      await binding(next).hooks.beforeOne?.(params.graphId);
       const row = await next(params);
       if (row !== undefined) {
-        sink.touchNode(params.graphId, params.kind, params.id, row);
+        binding(next).sink.touchNode(
+          params.graphId,
+          params.kind,
+          params.id,
+          row,
+        );
       }
       return row;
     }),
@@ -259,10 +269,15 @@ function recordedWriteOverrides(
       params: InsertNodeParams,
       schemaFence: SchemaWriteFenceParams,
     ): Promise<NodeRow | undefined> {
-      await hooks.beforeOne?.(params.graphId);
+      await binding(next).hooks.beforeOne?.(params.graphId);
       const row = await next(params, schemaFence);
       if (row !== undefined) {
-        sink.touchNode(params.graphId, params.kind, params.id, row);
+        binding(next).sink.touchNode(
+          params.graphId,
+          params.kind,
+          params.id,
+          row,
+        );
       }
       return row;
     }),
@@ -274,10 +289,15 @@ function recordedWriteOverrides(
       params: InsertNodeParams,
       schemaFence: SchemaWriteFenceParams,
     ): Promise<NodeRow | undefined> {
-      await hooks.beforeOne?.(params.graphId);
+      await binding(next).hooks.beforeOne?.(params.graphId);
       const row = await next(params, schemaFence);
       if (row !== undefined) {
-        sink.touchNode(params.graphId, params.kind, params.id, row);
+        binding(next).sink.touchNode(
+          params.graphId,
+          params.kind,
+          params.id,
+          row,
+        );
       }
       return row;
     }),
@@ -288,9 +308,9 @@ function recordedWriteOverrides(
       next,
       params: InsertNodeParams,
     ): Promise<void> {
-      await hooks.beforeOne?.(params.graphId);
+      await binding(next).hooks.beforeOne?.(params.graphId);
       await next(params);
-      sink.touchNode(params.graphId, params.kind, params.id);
+      binding(next).sink.touchNode(params.graphId, params.kind, params.id);
     }),
 
     insertNodesBatch: admittedOverride<
@@ -299,11 +319,11 @@ function recordedWriteOverrides(
       next,
       params: readonly InsertNodeParams[],
     ): Promise<void> {
-      await hooks.beforeMany?.(params);
+      await binding(next).hooks.beforeMany?.(params);
       if (params.length === 0) return;
       await next(params);
       for (const node of params) {
-        sink.touchNode(node.graphId, node.kind, node.id);
+        binding(next).sink.touchNode(node.graphId, node.kind, node.id);
       }
     }),
 
@@ -313,14 +333,14 @@ function recordedWriteOverrides(
       next,
       params: readonly InsertNodeParams[],
     ): Promise<readonly NodeRow[]> {
-      await hooks.beforeMany?.(params);
+      await binding(next).hooks.beforeMany?.(params);
       if (params.length === 0) return [];
       const rows = await next(params);
       const rowsByIdentity = new Map(
         rows.map((row) => [nodeRowIdentityKey(row), row] as const),
       );
       for (const node of params) {
-        sink.touchNode(
+        binding(next).sink.touchNode(
           node.graphId,
           node.kind,
           node.id,
@@ -336,9 +356,9 @@ function recordedWriteOverrides(
       next,
       params: UpdateNodeParams,
     ): Promise<NodeRow> {
-      await hooks.beforeOne?.(params.graphId);
+      await binding(next).hooks.beforeOne?.(params.graphId);
       const row = await next(params);
-      sink.touchNode(params.graphId, params.kind, params.id, row);
+      binding(next).sink.touchNode(params.graphId, params.kind, params.id, row);
       return row;
     }),
 
@@ -346,10 +366,10 @@ function recordedWriteOverrides(
       next,
       params: HeterogeneousNodeUpsertParams,
     ): Promise<readonly NodeRow[]> {
-      await hooks.beforeOne?.(params.schemaFence.graphId);
+      await binding(next).hooks.beforeOne?.(params.schemaFence.graphId);
       const rows = await next(params);
       for (const row of rows) {
-        sink.touchNode(row.graph_id, row.kind, row.id, row);
+        binding(next).sink.touchNode(row.graph_id, row.kind, row.id, row);
       }
       return rows;
     },
@@ -357,46 +377,47 @@ function recordedWriteOverrides(
     async updateResolvedNodesBatch(next, params) {
       if (params.entries.length === 0) return [];
       const first = requireDefined(params.entries[0]);
-      await hooks.beforeOne?.(first.graphId);
+      await binding(next).hooks.beforeOne?.(first.graphId);
       const rows = await next(params);
       for (const row of rows) {
-        sink.touchNode(row.graph_id, row.kind, row.id, row);
+        binding(next).sink.touchNode(row.graph_id, row.kind, row.id, row);
       }
       return rows;
     },
 
     async updateNodeSet(next, params) {
-      await hooks.beforeOne?.(params.graphId);
+      await binding(next).hooks.beforeOne?.(params.graphId);
       const result = await next(params);
       for (const row of result.rows) {
-        sink.touchNode(row.graph_id, row.kind, row.id, row);
+        binding(next).sink.touchNode(row.graph_id, row.kind, row.id, row);
       }
       return result;
     },
 
     async compareAndSetNode(next, params) {
-      await hooks.beforeOne?.(params.graphId);
+      await binding(next).hooks.beforeOne?.(params.graphId);
       const result = await next(params);
       for (const row of result.rows) {
-        sink.touchNode(row.graph_id, row.kind, row.id, row);
+        binding(next).sink.touchNode(row.graph_id, row.kind, row.id, row);
       }
       return result;
     },
 
     async deleteNode(next, params) {
-      await hooks.beforeOne?.(params.graphId);
+      await binding(next).hooks.beforeOne?.(params.graphId);
       await next(params);
-      sink.touchNode(params.graphId, params.kind, params.id);
+      binding(next).sink.touchNode(params.graphId, params.kind, params.id);
     },
 
     async hardDeleteNode(next, params) {
-      await hooks.beforeOne?.(params.graphId);
+      await binding(next).hooks.beforeOne?.(params.graphId);
       const connectedEdgeIds =
-        (await hooks.connectedEdgeIdsForHardDelete?.(params)) ?? [];
+        (await binding(next).hooks.connectedEdgeIdsForHardDelete?.(params)) ??
+        [];
       await next(params);
-      sink.touchNode(params.graphId, params.kind, params.id);
+      binding(next).sink.touchNode(params.graphId, params.kind, params.id);
       for (const edgeId of connectedEdgeIds) {
-        sink.touchEdge(params.graphId, edgeId);
+        binding(next).sink.touchEdge(params.graphId, edgeId);
       }
     },
 
@@ -407,13 +428,13 @@ function recordedWriteOverrides(
       next,
       params: HardDeleteNodesBatchParams,
     ): Promise<HardDeleteNodesBatchResult> {
-      await hooks.beforeOne?.(params.graphId);
+      await binding(next).hooks.beforeOne?.(params.graphId);
       const removed = await next(params);
       for (const id of removed.removedNodeIds) {
-        sink.touchNode(params.graphId, params.kind, id);
+        binding(next).sink.touchNode(params.graphId, params.kind, id);
       }
       for (const id of removed.removedEdgeIds) {
-        sink.touchEdge(params.graphId, id);
+        binding(next).sink.touchEdge(params.graphId, id);
       }
       return removed;
     },
@@ -421,9 +442,9 @@ function recordedWriteOverrides(
     insertEdge: admittedOverride<
       NonNullable<CaptureOverrideTable["insertEdge"]>
     >(async function insertEdgeMember(next, params: InsertEdgeParams) {
-      await hooks.beforeOne?.(params.graphId);
+      await binding(next).hooks.beforeOne?.(params.graphId);
       const row = await next(params);
-      sink.touchEdge(params.graphId, params.id, row);
+      binding(next).sink.touchEdge(params.graphId, params.id, row);
       return row;
     }),
 
@@ -433,9 +454,9 @@ function recordedWriteOverrides(
       next,
       params: InsertEdgeParams,
     ): Promise<void> {
-      await hooks.beforeOne?.(params.graphId);
+      await binding(next).hooks.beforeOne?.(params.graphId);
       await next(params);
-      sink.touchEdge(params.graphId, params.id);
+      binding(next).sink.touchEdge(params.graphId, params.id);
     }),
 
     insertEdgesBatch: admittedOverride<
@@ -444,11 +465,11 @@ function recordedWriteOverrides(
       next,
       params: readonly InsertEdgeParams[],
     ): Promise<void> {
-      await hooks.beforeMany?.(params);
+      await binding(next).hooks.beforeMany?.(params);
       if (params.length === 0) return;
       await next(params);
       for (const edge of params) {
-        sink.touchEdge(edge.graphId, edge.id);
+        binding(next).sink.touchEdge(edge.graphId, edge.id);
       }
     }),
 
@@ -458,14 +479,14 @@ function recordedWriteOverrides(
       next,
       params: readonly InsertEdgeParams[],
     ): Promise<readonly EdgeRow[]> {
-      await hooks.beforeMany?.(params);
+      await binding(next).hooks.beforeMany?.(params);
       if (params.length === 0) return [];
       const rows = await next(params);
       const rowsByIdentity = new Map(
         rows.map((row) => [edgeRowIdentityKey(row), row] as const),
       );
       for (const edge of params) {
-        sink.touchEdge(
+        binding(next).sink.touchEdge(
           edge.graphId,
           edge.id,
           rowsByIdentity.get(edgeParamsIdentityKey(edge)),
@@ -478,10 +499,10 @@ function recordedWriteOverrides(
       next,
       params: readonly InsertEdgeParams[],
     ): Promise<readonly EdgeRow[]> {
-      await hooks.beforeMany?.(params);
+      await binding(next).hooks.beforeMany?.(params);
       const rows = await next(params);
       for (const row of rows) {
-        sink.touchEdge(row.graph_id, row.id, row);
+        binding(next).sink.touchEdge(row.graph_id, row.id, row);
       }
       return rows;
     },
@@ -492,22 +513,22 @@ function recordedWriteOverrides(
       next,
       params: UpdateEdgeParams,
     ): Promise<EdgeRow> {
-      await hooks.beforeOne?.(params.graphId);
+      await binding(next).hooks.beforeOne?.(params.graphId);
       const row = await next(params);
-      sink.touchEdge(params.graphId, params.id, row);
+      binding(next).sink.touchEdge(params.graphId, params.id, row);
       return row;
     }),
 
     async deleteEdge(next, params) {
-      await hooks.beforeOne?.(params.graphId);
+      await binding(next).hooks.beforeOne?.(params.graphId);
       await next(params);
-      sink.touchEdge(params.graphId, params.id);
+      binding(next).sink.touchEdge(params.graphId, params.id);
     },
 
     async hardDeleteEdge(next, params) {
-      await hooks.beforeOne?.(params.graphId);
+      await binding(next).hooks.beforeOne?.(params.graphId);
       const removed = await next(params);
-      sink.touchEdge(params.graphId, params.id);
+      binding(next).sink.touchEdge(params.graphId, params.id);
       return removed;
     },
 
@@ -515,10 +536,10 @@ function recordedWriteOverrides(
       next,
       params: DeleteEdgesBatchParams,
     ): Promise<void> {
-      await hooks.beforeOne?.(params.graphId);
+      await binding(next).hooks.beforeOne?.(params.graphId);
       await next(params);
       for (const id of params.ids) {
-        sink.touchEdge(params.graphId, id);
+        binding(next).sink.touchEdge(params.graphId, id);
       }
     },
 
@@ -526,10 +547,10 @@ function recordedWriteOverrides(
       next,
       params: DeleteEdgesBatchParams,
     ): Promise<readonly string[]> {
-      await hooks.beforeOne?.(params.graphId);
+      await binding(next).hooks.beforeOne?.(params.graphId);
       const removedIds = await next(params);
       for (const id of params.ids) {
-        sink.touchEdge(params.graphId, id);
+        binding(next).sink.touchEdge(params.graphId, id);
       }
       return removedIds;
     },
@@ -542,9 +563,10 @@ function recordedWriteOverrides(
  * method, so it cannot join that function's returned object literal.
  */
 function recordedCommandOverride(
-  sink: WriteTouchSink,
+  sink: WriteTouchSink | WriteTouchResolver,
   hooks: WriteMemberHooks = {},
 ): NonNullable<CaptureOverrideTable["commands.execute"]> {
+  const binding = typeof sink === "function" ? sink : () => ({ sink, hooks });
   return admittedOverride<
     NonNullable<CaptureOverrideTable["commands.execute"]>
   >(async function executeRecordedCommand(
@@ -552,19 +574,19 @@ function recordedCommandOverride(
     command: GraphCommand,
     context: GraphCommandExecutionContext,
   ): Promise<GraphCommandResult> {
-    await hooks.beforeOne?.(command.plan.params.graphId);
+    await binding(next).hooks.beforeOne?.(command.plan.params.graphId);
     const result = await next(command, context);
     assertCommandResultMatchesCommand(command, result);
     if (result.outcome === "created") {
       if (result.entity === "node") {
-        sink.touchNode(
+        binding(next).sink.touchNode(
           command.plan.params.graphId,
           command.plan.params.kind,
           command.plan.params.id,
           result.row,
         );
       } else {
-        sink.touchEdge(
+        binding(next).sink.touchEdge(
           command.plan.params.graphId,
           command.plan.params.id,
           result.row,
@@ -576,7 +598,7 @@ function recordedCommandOverride(
 }
 
 export function recordedCaptureOverrides(
-  sink: WriteTouchSink,
+  sink: WriteTouchSink | WriteTouchResolver,
   hooks: WriteMemberHooks = {},
 ): RecordedCaptureOverrides {
   return {

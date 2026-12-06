@@ -112,6 +112,49 @@ describe("withRecordedTransaction (adopted-tx recorded capture)", () => {
     sqlite.close();
   });
 
+  it("keeps simultaneous SQLite capture sessions on one Store separate", async () => {
+    const second = createSqlite();
+    try {
+      const store = createHistoryStore(db);
+      let ready = 0;
+      let releasePeer: (() => void) | undefined;
+      const bothReady = new Promise<void>((resolve) => {
+        releasePeer = resolve;
+      });
+      async function waitForPeer(): Promise<void> {
+        ready += 1;
+        if (ready === 2) releasePeer?.();
+        await bothReady;
+      }
+      sqlite.exec("BEGIN");
+      second.sqlite.exec("BEGIN");
+      const [firstReceipt, secondReceipt] = await Promise.all([
+        store.withRecordedTransaction(db, async (tx) => {
+          await waitForPeer();
+          return tx.nodes.Person.create({ name: "first" });
+        }),
+        store.withRecordedTransaction(second.db, async (tx) => {
+          await waitForPeer();
+          return tx.nodes.Person.create({ name: "second" });
+        }),
+      ]);
+      sqlite.exec("COMMIT");
+      second.sqlite.exec("COMMIT");
+      expect(firstReceipt.receipt.writes.total).toBe(1);
+      expect(secondReceipt.receipt.writes.total).toBe(1);
+      const recordedIds = (connection: Database.Database) =>
+        connection
+          .prepare("SELECT id FROM typegraph_recorded_nodes ORDER BY id")
+          .all();
+      expect(recordedIds(sqlite)).toEqual([{ id: firstReceipt.result.id }]);
+      expect(recordedIds(second.sqlite)).toEqual([
+        { id: secondReceipt.result.id },
+      ]);
+    } finally {
+      second.sqlite.close();
+    }
+  });
+
   it("returns a requested revision before application SQL in the native transaction", async () => {
     const store = createHistoryStore(db);
     sqlite.exec("CREATE TABLE app_checkpoints (recorded TEXT NOT NULL)");

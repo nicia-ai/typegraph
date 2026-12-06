@@ -6,6 +6,7 @@
  * The one kernel export that calls a backend member.
  */
 import { ConfigurationError } from "../../errors";
+import { bindCaptureOverrideContext } from "../capture-override-context";
 import { dispatchStatementClass } from "../statement-class";
 import { callStatementMember, hasStatementMember } from "../statement-members";
 import type {
@@ -164,6 +165,7 @@ function invokeOverride(
   }
   const next = (...forwarded: unknown[]): unknown =>
     invokeOverride(kernel, operation, key, chain, index + 1, forwarded);
+  bindCaptureOverrideContext(next, operation.generationRecord);
   return override(next, ...args);
 }
 

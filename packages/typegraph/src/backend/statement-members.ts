@@ -9,6 +9,7 @@
 import { ConfigurationError } from "../errors";
 import { createDataKeyedBag } from "../utils/object";
 import { type Assert, type Equal } from "../utils/type-assert";
+import { bindCaptureOverrideContext } from "./capture-override-context";
 import type {
   CaptureKey,
   CaptureOverrideTable,
@@ -168,6 +169,7 @@ export function overrideTableMembers<B extends object>(
   base: B,
   table: OverrideTable | CaptureOverrideTable,
   restates: boolean,
+  captureSession?: object,
 ): Partial<B> {
   const members = createDataKeyedBag<unknown>();
   if (restates) members["capabilities"] = Reflect.get(base, "capabilities");
@@ -178,12 +180,13 @@ export function overrideTableMembers<B extends object>(
     const overridden = (
       session: object | undefined,
       args: readonly unknown[],
-    ): unknown =>
-      Reflect.apply(override, undefined, [
-        (...forwarded: readonly unknown[]) =>
-          callStatementMember(base, dispatchKey, forwarded, session ?? base),
-        ...args,
-      ]);
+    ): unknown => {
+      const next = (...forwarded: readonly unknown[]) =>
+        callStatementMember(base, dispatchKey, forwarded, session ?? base);
+      if (captureSession !== undefined)
+        bindCaptureOverrideContext(next, captureSession);
+      return Reflect.apply(override, undefined, [next, ...args]);
+    };
     const separator = key.indexOf(BAG_KEY_SEPARATOR);
     if (separator === -1) {
       const member = (...args: readonly unknown[]) =>
