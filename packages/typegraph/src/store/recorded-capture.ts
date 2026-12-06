@@ -89,6 +89,7 @@ import {
   type StatementOperation,
   type StoreTransactionBackend,
   type TransactionSession,
+  withOpenerExtent,
   withSessionOpener,
 } from "./operation-scope";
 import {
@@ -1566,9 +1567,11 @@ export function createRecordedBackend(
                 graphId,
               );
             }
-            await assertRecordedCaptureTransactionIsolation(
-              operation,
-              backendOptions,
+            await withOpenerExtent(operation, () =>
+              assertRecordedCaptureTransactionIsolation(
+                operation,
+                backendOptions,
+              ),
             );
             const scope = createRecordedTransactionScope(
               operation,
@@ -1588,9 +1591,15 @@ export function createRecordedBackend(
           // The owned transaction rolls back when a savepoint failure doomed
           // it, even if the callback caught the original error.
           assertNativeTransactionLive(session.native);
-          const instants = await scope.flush();
-          observer?.(instants);
-          await firePreCommitHook?.(operation);
+          if (observer === undefined && firePreCommitHook === undefined) {
+            await withOpenerExtent(operation, scope.flush);
+          } else {
+            await withOpenerExtent(operation, async () => {
+              const instants = await scope.flush();
+              observer?.(instants);
+              await firePreCommitHook?.(operation);
+            });
+          }
           return result;
         } finally {
           scope.release();
