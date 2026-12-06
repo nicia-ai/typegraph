@@ -94,7 +94,7 @@ import {
  */
 export type IdentityRebuildContext<G extends GraphDef> = Pick<
   IdentityCallContext<G>,
-  "backend" | "graphId" | "registry" | "schema" | "sameIdAcrossKinds"
+  "graphId" | "registry" | "schema" | "sameIdAcrossKinds"
 >;
 
 /**
@@ -154,7 +154,7 @@ async function runOnTransactionIfSupported(
  */
 export async function rebuildIdentityClosureForContext<G extends GraphDef>(
   ctx: IdentityRebuildContext<G>,
-  // Where `ctx.backend` came from: the root, or the operation whose handle it is.
+  // Where the rebuild enters: the root, or the operation of a transaction.
   entry: OperationEntry,
 ): Promise<void> {
   requireAtomicIdentityBackend(entry, ctx.graphId);
@@ -780,7 +780,7 @@ export async function diffFullRebuildTransitions(
  * longer registers, whether or not identity is currently switched on.
  */
 export async function removeIdentityKindsForContext<G extends GraphDef>(
-  ctx: IdentityServiceContext<G>,
+  ctx: IdentityCallContext<G>,
   // Where the cascade enters the write executor; see `runIdentityMutation`.
   entry: OperationEntry,
   kinds: readonly string[],

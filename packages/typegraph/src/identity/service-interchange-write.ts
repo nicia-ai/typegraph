@@ -38,6 +38,7 @@ import {
 import type { Backend } from "./service-read";
 import { normalizePair, refKey } from "./service-read";
 import {
+  type IdentityCallContext,
   type IdentityImportSummary,
   type IdentityServiceContext,
   type IdentityTransferAssertion,
@@ -729,7 +730,7 @@ export async function importIdentityTransitionsIntoTarget(
 }
 
 export async function applyIdentityChangesForContext<G extends GraphDef>(
-  ctx: IdentityServiceContext<G>,
+  ctx: IdentityCallContext<G>,
   // Where the apply enters the write executor; see `runIdentityMutation`.
   entry: OperationEntry,
   retractions: readonly IdentityTransferAssertion[],

@@ -103,7 +103,6 @@ import {
   enterOperation,
   openTransactionSession,
   type OperationEntry,
-  operationEntryBackend,
   operationSession,
 } from "../src/store/operation-scope";
 import {
@@ -1177,7 +1176,6 @@ function identityProvisioningOptions(
     recomputeDerivedRelations: (entry: OperationEntry) =>
       rebuildIdentityClosureForContext(
         {
-          backend: operationEntryBackend(entry),
           graphId: identityGraph.id,
           registry,
           schema,
