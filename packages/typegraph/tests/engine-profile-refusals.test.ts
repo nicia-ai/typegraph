@@ -637,6 +637,33 @@ describe("assertRecordedCaptureTransactionIsolation refusals", () => {
     expect(configurationError.message).toContain("fenceSql");
     expect(configurationError.suggestion).toContain("postgresFenceSql");
   });
+
+  it("returns undefined synchronously on SQLite and read-only PostgreSQL, and rejects unsupported PostgreSQL isolation", async () => {
+    const sqliteTarget = createSqlBackend(createRealSqliteProfile());
+    const sqliteResult =
+      assertRecordedCaptureTransactionIsolation(sqliteTarget);
+    expect(sqliteResult).toBeUndefined();
+    expect(sqliteResult).not.toBeInstanceOf(Promise);
+
+    const postgresTarget = createSqlBackend(await createRealPostgresProfile());
+    const postgresReadOnlyResult = assertRecordedCaptureTransactionIsolation(
+      postgresTarget,
+      { accessMode: "read_only" },
+    );
+    expect(postgresReadOnlyResult).toBeUndefined();
+    expect(postgresReadOnlyResult).not.toBeInstanceOf(Promise);
+
+    await postgresTarget.transaction(
+      async (tx) => {
+        const unsupportedResult = assertRecordedCaptureTransactionIsolation(tx);
+        expect(unsupportedResult).toBeInstanceOf(Promise);
+        await expect(unsupportedResult).rejects.toBeInstanceOf(
+          ConfigurationError,
+        );
+      },
+      { isolationLevel: "repeatable_read" },
+    );
+  });
 });
 
 describe("requireCatalog refusals", () => {

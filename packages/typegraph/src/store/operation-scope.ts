@@ -1086,7 +1086,8 @@ function exitSettledCall(
  * {@link exitCall}; on throw or rejection, it settles through
  * {@link settleCallSince} against the root's marks at bracket entry and
  * rethrows. Refuses a child operation or a root whose bracket is already
- * running: a nested exit would end the outer bracket's call.
+ * running by throwing {@link CompilerInvariantError} synchronously: a nested
+ * exit would end the outer bracket's call.
  */
 export function withOpenerExtent<T>(
   operation: Operation,
@@ -1099,25 +1100,24 @@ export function withOpenerExtent(
 ): unknown {
   const root = operation[OPERATION_ROOT];
   if (operation[OPERATION_PARENT] !== undefined || root[OPERATION_IN_FLIGHT]) {
-    return Promise.reject(
-      new CompilerInvariantError(
-        "An opener extent brackets a root operation whose call is not already running.",
-      ),
+    throw new CompilerInvariantError(
+      "An opener extent brackets a root operation whose call is not already running.",
     );
   }
   const since = root[OPERATION_MARKS];
   enterCall(operation);
   let result: unknown;
+  let promise: Promise<unknown> | undefined;
   try {
     result = work();
+    promise =
+      result instanceof Promise ? result
+      : isPromiseLike(result) ? Promise.resolve(result)
+      : undefined;
   } catch (error) {
     settleCallSince(operation, since, callFailed(error));
     throw error;
   }
-  const promise: Promise<unknown> | undefined =
-    result instanceof Promise ? result
-    : isPromiseLike(result) ? Promise.resolve(result)
-    : undefined;
   if (promise === undefined) {
     exitCall(operation);
     return result;

@@ -33,7 +33,11 @@ import {
   type LocalPgliteBackendResult,
 } from "../src/backend/postgres/pglite";
 import type { GraphBackend, TransactionBackend } from "../src/backend/types";
-import { CompilerInvariantError, TransactionDoomedError } from "../src/errors";
+import {
+  CompilerInvariantError,
+  ConfigurationError,
+  TransactionDoomedError,
+} from "../src/errors";
 import {
   applyMergePlan,
   applyMergePlanInTransaction,
@@ -75,6 +79,7 @@ import {
   withOpenerExtent,
 } from "../src/store/operation-scope";
 import { withTransactionPreCommitHook } from "../src/store/recorded-capture";
+import { assertRecordedCaptureTransactionIsolation } from "../src/store/recorded-capture/guards";
 import type { Store } from "../src/store/store";
 import type {
   MeasurableTransactionContext,
@@ -138,6 +143,36 @@ class InjectedSite4ApplyError extends Error {
     super(message);
     this.name = "InjectedSite4ApplyError";
   }
+}
+
+function makeRejectingThenable(reason: unknown): PromiseLike<never> {
+  const target: Record<string, unknown> = {};
+  // eslint-disable-next-line unicorn/no-thenable -- intentionally constructs a non-native thenable for K2-O1 (c).
+  Object.defineProperty(target, "then", {
+    enumerable: true,
+    value(
+      onFulfilled?: (value: never) => unknown,
+      onRejected?: (error: unknown) => unknown,
+    ): void {
+      onRejected?.(reason);
+      // A misbehaving thenable invoking a second callback must not
+      // settle or end the bracket twice.
+      onFulfilled?.("ignored" as never);
+    },
+  });
+  return target as unknown as PromiseLike<never>;
+}
+
+function makeThrowingThenGetter(error: unknown): unknown {
+  const target: Record<string, unknown> = {};
+  // eslint-disable-next-line unicorn/no-thenable -- intentionally constructs a throwing `then` getter for K2-O1 (c).
+  Object.defineProperty(target, "then", {
+    enumerable: true,
+    get(): never {
+      throw error;
+    },
+  });
+  return target;
 }
 
 type Engine = Readonly<{
@@ -1104,21 +1139,27 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
 
         // Bracket B throws synchronously before any effect of its own: nothing
         // is doomed because marks did not rise past bracket B's entry since.
+        const syncPreEffectThrown = new InjectedSite4ApplyError(
+          "sync pre-effect throw",
+        );
         let syncPreEffectError: unknown;
         try {
           withOpenerExtent(operation, (): void => {
-            throw new InjectedSite4ApplyError("sync pre-effect throw");
+            throw syncPreEffectThrown;
           });
         } catch (error) {
           syncPreEffectError = error;
         }
-        expect(syncPreEffectError).toBeInstanceOf(InjectedSite4ApplyError);
+        expect(syncPreEffectError).toBe(syncPreEffectThrown);
         expect(registeredCalls(operation)).toEqual([]);
         expect(requireDefined(kernelViewOf(operation)).doomed).toBe(false);
         expect(operationSession(operation).native.doom.failure).toBeUndefined();
       });
 
       // 2. Post-effect synchronous throw inside bracket B (entry since = 1).
+      const syncThrown = new InjectedSite4ApplyError(
+        "sync throw after marked effect",
+      );
       let syncOp: Operation | undefined;
       let syncCommitError: unknown;
       let syncMarksBeforeB = -1;
@@ -1164,9 +1205,7 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
               syncMarksInB = operationEffectMarks(operation);
               syncKernelMarkDelta =
                 STORE_KERNEL.effectMark(kernelOp) - beforeMark;
-              throw new InjectedSite4ApplyError(
-                "sync throw after marked effect",
-              );
+              throw syncThrown;
             });
           } catch (error) {
             caughtSyncError = error;
@@ -1181,9 +1220,12 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
       expect(syncKernelResult).toBeUndefined();
       expect(syncMarksInB).toBe(2);
       expect(syncKernelMarkDelta).toBeGreaterThan(0);
-      expect(caughtSyncError).toBeInstanceOf(InjectedSite4ApplyError);
+      expect(caughtSyncError).toBe(syncThrown);
 
       // 3. Post-effect async rejection inside bracket B (entry since = 1).
+      const asyncThrown = new InjectedSite4ApplyError(
+        "async reject after marked effect",
+      );
       let asyncOp: Operation | undefined;
       let asyncCommitError: unknown;
       let asyncMarksBeforeB = -1;
@@ -1227,9 +1269,7 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
               asyncMarksInB = operationEffectMarks(operation);
               asyncKernelMarkDelta =
                 STORE_KERNEL.effectMark(kernelOp) - beforeMark;
-              throw new InjectedSite4ApplyError(
-                "async reject after marked effect",
-              );
+              throw asyncThrown;
             });
           } catch (error) {
             caughtAsyncError = error;
@@ -1242,7 +1282,7 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
       expect(asyncMarksBeforeB).toBe(1);
       expect(asyncMarksInB).toBe(2);
       expect(asyncKernelMarkDelta).toBeGreaterThan(0);
-      expect(caughtAsyncError).toBeInstanceOf(InjectedSite4ApplyError);
+      expect(caughtAsyncError).toBe(asyncThrown);
 
       const resolvedSyncOp = requireDefined(syncOp);
       const resolvedAsyncOp = requireDefined(asyncOp);
@@ -1264,6 +1304,8 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
       expect(asyncKernelDoomed).toBe(true);
       expect(syncNativeDoomed).toBe(true);
       expect(asyncNativeDoomed).toBe(true);
+      expect(syncKernelDoomed).toBe(syncNativeDoomed);
+      expect(asyncKernelDoomed).toBe(asyncNativeDoomed);
 
       expect(syncCommitError).toBeInstanceOf(TransactionDoomedError);
       expect(asyncCommitError).toBeInstanceOf(TransactionDoomedError);
@@ -1275,6 +1317,260 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
       }
       expect(syncCommitError.constructor).toBe(asyncCommitError.constructor);
       expect(syncCommitError.code).toBe(asyncCommitError.code);
+    });
+
+    it("settles rejecting non-native thenables and throwing then getters as threw with bracket-entry since (K2-O1 case c)", async () => {
+      const base = await engine.backend();
+      const syncEffectBackend = deriveBackend(base, {
+        transaction: (fn, txOptions) =>
+          base.transaction(
+            (tx) =>
+              fn(
+                deriveBackend(tx, {
+                  deleteNode: (params) =>
+                    params.id === "sync-marked" ?
+                      (undefined as unknown as Promise<void>)
+                    : tx.deleteNode(params),
+                }),
+              ),
+            txOptions,
+          ),
+      });
+
+      const graph = nextGraph();
+      const [store] = await createStoreWithSchema(graph, syncEffectBackend, {});
+
+      // 1. Pre-effect rejecting non-native thenable and throwing then getter in
+      // bracket B (entry since = 1): both settle as threw, leave no open call,
+      // rethrow the original error, and doom nothing because marks did not rise.
+      await store.transaction(async (tx) => {
+        const operation = enterTransactionOperation(tx);
+        await withOpenerExtent(operation, async () => {
+          await operation.backend.deleteNode({
+            graphId: graph.id,
+            kind: "Item",
+            id: "absent",
+          });
+          const kernelOp = requireDefined(kernelOperationOf(operation));
+          await STORE_KERNEL.dispatch(kernelOp, "deleteNode", {
+            graphId: graph.id,
+            kind: "Item",
+            id: "absent",
+          });
+        });
+        expect(operationEffectMarks(operation)).toBe(1);
+
+        const thenablePreError = new InjectedSite4ApplyError(
+          "non-native thenable pre-effect reject",
+        );
+        const rejectingThenable = makeRejectingThenable(thenablePreError);
+        expect(rejectingThenable).not.toBeInstanceOf(Promise);
+        let caughtThenablePreError: unknown;
+        try {
+          await withOpenerExtent(operation, () => rejectingThenable);
+        } catch (error) {
+          caughtThenablePreError = error;
+        }
+        expect(caughtThenablePreError).toBe(thenablePreError);
+        expect(registeredCalls(operation)).toEqual([]);
+        expect(requireDefined(kernelViewOf(operation)).doomed).toBe(false);
+        expect(operationSession(operation).native.doom.failure).toBeUndefined();
+
+        const getterPreError = new InjectedSite4ApplyError(
+          "throwing then getter pre-effect",
+        );
+        let caughtGetterPreError: unknown;
+        try {
+          withOpenerExtent(operation, () =>
+            makeThrowingThenGetter(getterPreError),
+          );
+        } catch (error) {
+          caughtGetterPreError = error;
+        }
+        const callsAfterGetterPre = registeredCalls(operation);
+        if (callsAfterGetterPre.length > 0) {
+          // Release any leaked call so transaction teardown cannot hang before
+          // the assertion below reports the failure.
+          exitCall(operation);
+        }
+        expect(caughtGetterPreError).toBe(getterPreError);
+        expect(callsAfterGetterPre).toEqual([]);
+        expect(requireDefined(kernelViewOf(operation)).doomed).toBe(false);
+        expect(operationSession(operation).native.doom.failure).toBeUndefined();
+      });
+
+      // 2. Post-effect rejecting non-native thenable in bracket B (entry since = 1).
+      const thenablePostError = new InjectedSite4ApplyError(
+        "non-native thenable post-effect reject",
+      );
+      let thenableOp: Operation | undefined;
+      let thenableCommitError: unknown;
+      let caughtThenablePostError: unknown;
+      try {
+        await store.transaction(async (tx) => {
+          const operation = enterTransactionOperation(tx);
+          thenableOp = operation;
+          await withOpenerExtent(operation, async () => {
+            await operation.backend.deleteNode({
+              graphId: graph.id,
+              kind: "Item",
+              id: "absent",
+            });
+            const kernelOp = requireDefined(kernelOperationOf(operation));
+            await STORE_KERNEL.dispatch(kernelOp, "deleteNode", {
+              graphId: graph.id,
+              kind: "Item",
+              id: "absent",
+            });
+          });
+          expect(operationEffectMarks(operation)).toBe(1);
+
+          try {
+            await withOpenerExtent(operation, () => {
+              void operation.backend.deleteNode({
+                graphId: graph.id,
+                kind: "Item",
+                id: "sync-marked",
+              });
+              const kernelOp = requireDefined(kernelOperationOf(operation));
+              void STORE_KERNEL.dispatch(kernelOp, "deleteNode", {
+                graphId: graph.id,
+                kind: "Item",
+                id: "sync-marked",
+              });
+              return makeRejectingThenable(thenablePostError);
+            });
+          } catch (error) {
+            caughtThenablePostError = error;
+          }
+        });
+      } catch (commitError) {
+        thenableCommitError = commitError;
+      }
+
+      const resolvedThenableOp = requireDefined(thenableOp);
+      expect(caughtThenablePostError).toBe(thenablePostError);
+      expect(registeredCalls(resolvedThenableOp)).toEqual([]);
+      expect(requireDefined(kernelViewOf(resolvedThenableOp)).doomed).toBe(
+        true,
+      );
+      expect(
+        operationSession(resolvedThenableOp).native.doom.failure,
+      ).toBeDefined();
+      expect(thenableCommitError).toBeInstanceOf(TransactionDoomedError);
+
+      // 3. Post-effect throwing then getter in bracket B (entry since = 1).
+      const getterPostError = new InjectedSite4ApplyError(
+        "throwing then getter post-effect",
+      );
+      let getterOp: Operation | undefined;
+      let getterCommitError: unknown;
+      let caughtGetterPostError: unknown;
+      let callsAfterGetterPost: readonly CallId[] = [];
+      try {
+        await store.transaction(async (tx) => {
+          const operation = enterTransactionOperation(tx);
+          getterOp = operation;
+          await withOpenerExtent(operation, async () => {
+            await operation.backend.deleteNode({
+              graphId: graph.id,
+              kind: "Item",
+              id: "absent",
+            });
+            const kernelOp = requireDefined(kernelOperationOf(operation));
+            await STORE_KERNEL.dispatch(kernelOp, "deleteNode", {
+              graphId: graph.id,
+              kind: "Item",
+              id: "absent",
+            });
+          });
+          expect(operationEffectMarks(operation)).toBe(1);
+
+          try {
+            withOpenerExtent(operation, () => {
+              void operation.backend.deleteNode({
+                graphId: graph.id,
+                kind: "Item",
+                id: "sync-marked",
+              });
+              const kernelOp = requireDefined(kernelOperationOf(operation));
+              void STORE_KERNEL.dispatch(kernelOp, "deleteNode", {
+                graphId: graph.id,
+                kind: "Item",
+                id: "sync-marked",
+              });
+              return makeThrowingThenGetter(getterPostError);
+            });
+          } catch (error) {
+            caughtGetterPostError = error;
+          }
+          callsAfterGetterPost = registeredCalls(operation);
+          if (callsAfterGetterPost.length > 0) {
+            exitCall(operation);
+          }
+        });
+      } catch (commitError) {
+        getterCommitError = commitError;
+      }
+
+      const resolvedGetterOp = requireDefined(getterOp);
+      expect(caughtGetterPostError).toBe(getterPostError);
+      expect(callsAfterGetterPost).toEqual([]);
+      expect(registeredCalls(resolvedGetterOp)).toEqual([]);
+      expect(requireDefined(kernelViewOf(resolvedGetterOp)).doomed).toBe(true);
+      expect(
+        operationSession(resolvedGetterOp).native.doom.failure,
+      ).toBeDefined();
+      expect(getterCommitError).toBeInstanceOf(TransactionDoomedError);
+    });
+
+    it("returns undefined synchronously from assertRecordedCaptureTransactionIsolation on SQLite/read-only and rejects unsupported PostgreSQL isolation", async () => {
+      const graph = nextGraph();
+      const [store] = await createStoreWithSchema(
+        graph,
+        await engine.backend(),
+        {},
+      );
+
+      const expectsPostgresCheck = engine.name === "PGlite";
+      await store.transaction(async (tx) => {
+        const operation = enterTransactionOperation(tx);
+        const readOnlyResult = assertRecordedCaptureTransactionIsolation(
+          operation,
+          { accessMode: "read_only" },
+        );
+        expect(readOnlyResult).toBeUndefined();
+        expect(readOnlyResult).not.toBeInstanceOf(Promise);
+
+        const defaultResult =
+          assertRecordedCaptureTransactionIsolation(operation);
+        expect(defaultResult instanceof Promise).toBe(expectsPostgresCheck);
+        await expect(Promise.resolve(defaultResult)).resolves.toBeUndefined();
+      });
+
+      const repeatableOutcome =
+        expectsPostgresCheck ?
+          await store.transaction(
+            async (tx) => {
+              const operation = enterTransactionOperation(tx);
+              const unsupportedResult =
+                assertRecordedCaptureTransactionIsolation(operation);
+              const wasPromise = unsupportedResult instanceof Promise;
+              let thrown: unknown;
+              try {
+                await unsupportedResult;
+              } catch (error) {
+                thrown = error;
+              }
+              return { wasPromise, thrown };
+            },
+            { isolationLevel: "repeatable_read" },
+          )
+        : undefined;
+      expect(repeatableOutcome?.wasPromise ?? false).toBe(expectsPostgresCheck);
+      expect(repeatableOutcome?.thrown instanceof ConfigurationError).toBe(
+        expectsPostgresCheck,
+      );
     });
   });
 
@@ -1507,24 +1803,28 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
   });
 
   describe("K2-O3: withOpenerExtent refuses misuse", () => {
-    it("refuses a child operation and leaves no call registered", async () => {
+    it("refuses a child operation synchronously and leaves no call registered", async () => {
       const graph = nextGraph();
       const [store] = await createStoreWithSchema(
         graph,
         await engine.backend(),
         {},
       );
-      await store.transaction(async (tx) => {
+      await store.transaction((tx) => {
         const root = enterTransactionOperation(tx);
         const child = enterOperation(operationSession(root), root);
-        await expect(
+        expect(() =>
           withOpenerExtent(child, () => Promise.resolve("nope")),
-        ).rejects.toBeInstanceOf(CompilerInvariantError);
+        ).toThrow(CompilerInvariantError);
+        expect(() => withOpenerExtent(child, () => "nope")).toThrow(
+          CompilerInvariantError,
+        );
         expect(registeredCalls(root)).toEqual([]);
+        return Promise.resolve();
       });
     });
 
-    it("refuses a nested withOpenerExtent on a running root without ending the outer call", async () => {
+    it("refuses a nested withOpenerExtent on a running root synchronously without ending the outer call", async () => {
       const graph = nextGraph();
       const [store] = await createStoreWithSchema(
         graph,
@@ -1533,36 +1833,44 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
       );
       await store.transaction(async (tx) => {
         const root = enterTransactionOperation(tx);
-        await withOpenerExtent(root, async () => {
+        await withOpenerExtent(root, () => {
           const outerCalls = registeredCalls(root);
           expect(outerCalls).toHaveLength(1);
-          await expect(
+          expect(() =>
             withOpenerExtent(root, () => Promise.resolve("nested")),
-          ).rejects.toBeInstanceOf(CompilerInvariantError);
+          ).toThrow(CompilerInvariantError);
+          expect(() => withOpenerExtent(root, () => "nested")).toThrow(
+            CompilerInvariantError,
+          );
           // The outer call must still be live after the nested refusal.
           expect(registeredCalls(root)).toEqual(outerCalls);
+          return Promise.resolve();
         });
         expect(registeredCalls(root)).toEqual([]);
       });
     });
 
-    it("refuses a root whose call was already entered with enterCall", async () => {
+    it("refuses a root whose call was already entered with enterCall synchronously", async () => {
       const graph = nextGraph();
       const [store] = await createStoreWithSchema(
         graph,
         await engine.backend(),
         {},
       );
-      await store.transaction(async (tx) => {
+      await store.transaction((tx) => {
         const root = enterCall(enterTransactionOperation(tx));
         try {
-          await expect(
+          expect(() =>
             withOpenerExtent(root, () => Promise.resolve("running")),
-          ).rejects.toBeInstanceOf(CompilerInvariantError);
+          ).toThrow(CompilerInvariantError);
+          expect(() => withOpenerExtent(root, () => "running")).toThrow(
+            CompilerInvariantError,
+          );
         } finally {
           exitCall(root);
         }
         expect(registeredCalls(root)).toEqual([]);
+        return Promise.resolve();
       });
     });
   });

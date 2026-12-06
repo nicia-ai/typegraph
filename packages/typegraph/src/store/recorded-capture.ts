@@ -1597,9 +1597,7 @@ export function createRecordedBackend(
             await withOpenerExtent(operation, async () => {
               const instants = await scope.flush();
               observer?.(instants);
-              if (firePreCommitHook !== undefined) {
-                await firePreCommitHook(operation);
-              }
+              await firePreCommitHook?.(operation);
             });
           }
           return result;
