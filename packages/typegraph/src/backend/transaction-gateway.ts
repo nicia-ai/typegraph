@@ -229,7 +229,16 @@ function dispatchThroughGateway(
   invoke: () => unknown,
   charge: GatewayCharge | undefined,
   attempt?: GatewayAttempt,
+  beforeDispatch?: GatewayBeforeDispatchSlot,
 ): unknown {
+  if (
+    beforeDispatch?.beforeDispatch !== undefined &&
+    !dispatchesNoStatement(member)
+  ) {
+    const hook = beforeDispatch.beforeDispatch;
+    beforeDispatch.beforeDispatch = undefined;
+    hook();
+  }
   dispatchObserver?.({ member, statementClass });
   const refusal = nativeStatementRefusal(
     session.native,
@@ -332,6 +341,7 @@ function gatewayFunction(
   target: GatewayFunction,
   receiver: object,
   charge: GatewayCharge | undefined,
+  beforeDispatch?: GatewayBeforeDispatchSlot,
 ): GatewayFunction {
   let admitted = false;
   const wrapped = new Proxy(target, {
@@ -348,6 +358,7 @@ function gatewayFunction(
         () => Reflect.apply(target, receiver, args),
         charge,
         { member: wrapped, args },
+        beforeDispatch,
       );
     },
   });
@@ -360,6 +371,7 @@ function gatewayPort(
   key: string,
   port: object,
   charge: GatewayCharge | undefined,
+  beforeDispatch?: GatewayBeforeDispatchSlot,
 ): object {
   const members = createDataKeyedBag<unknown>() as Record<PropertyKey, unknown>;
   for (const portKey of Reflect.ownKeys(port)) {
@@ -373,6 +385,7 @@ function gatewayPort(
           value as GatewayFunction,
           port,
           charge,
+          beforeDispatch,
         )
       : value;
   }
@@ -389,6 +402,7 @@ function gatewayMember(
   key: PropertyKey,
   value: unknown,
   charge: GatewayCharge | undefined,
+  beforeDispatch?: GatewayBeforeDispatchSlot,
 ): unknown {
   if (typeof key !== "string") return value;
   if (typeof value === "function")
@@ -399,9 +413,10 @@ function gatewayMember(
       value as GatewayFunction,
       session.base,
       charge,
+      beforeDispatch,
     );
   if (GATEWAY_PORT_KEYS.has(key) && typeof value === "object" && value !== null)
-    return gatewayPort(session, key, value, charge);
+    return gatewayPort(session, key, value, charge, beforeDispatch);
   return value;
 }
 
@@ -410,6 +425,7 @@ function carryGatewayAtomicRegistration<T extends TransactionBackend>(
   session: GatewaySession,
   derived: T,
   charge: GatewayCharge | undefined,
+  beforeDispatch?: GatewayBeforeDispatchSlot,
 ): T {
   const { base } = session;
   if (!hasAtomicSqlProgramRegistration(base)) return derived;
@@ -426,6 +442,8 @@ function carryGatewayAtomicRegistration<T extends TransactionBackend>(
             args[0],
             () => Reflect.apply(target as GatewayFunction, receiver, args),
             charge,
+            undefined,
+            beforeDispatch,
           );
         },
       }),
@@ -454,13 +472,25 @@ export function deriveTransactionGateway<T extends TransactionBackend>(
 }
 
 /**
+ * Mutable one-shot slot checked before the first statement a call layer
+ * dispatches: cleared before running, skipped when `undefined` or when a
+ * member sends no statement.
+ */
+export interface GatewayBeforeDispatchSlot {
+  beforeDispatch: (() => void) | undefined;
+}
+
+/**
  * The call layer over `gateway`, a session layer
  * ({@link deriveTransactionGateway}): the same session, with every settled
- * effect-bearing dispatch reported to `charge`.
+ * effect-bearing dispatch reported to `charge`, and an optional one-shot
+ * `beforeDispatch` slot run before the first statement dispatched through the
+ * layer.
  */
 export function bindGatewayCharge<T extends TransactionBackend>(
   gateway: T,
   charge: GatewayCharge,
+  beforeDispatch?: GatewayBeforeDispatchSlot,
 ): T {
   const session = GATEWAY_SESSIONS.get(gateway);
   if (session === undefined) {
@@ -470,12 +500,17 @@ export function bindGatewayCharge<T extends TransactionBackend>(
   }
   const binding = deriveTransactionSessionBackendByMember(
     session.base as T,
-    (key, value) => gatewayMember(session, key, value, charge),
+    (key, value) => gatewayMember(session, key, value, charge, beforeDispatch),
     gateway,
   );
   GATEWAY_SESSIONS.set(binding, session);
   CALL_LAYERS.add(binding);
-  return carryGatewayAtomicRegistration(session, binding, charge);
+  return carryGatewayAtomicRegistration(
+    session,
+    binding,
+    charge,
+    beforeDispatch,
+  );
 }
 
 /**

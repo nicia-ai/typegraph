@@ -37,6 +37,7 @@ import {
 import {
   bindGatewayCharge,
   deriveTransactionGateway,
+  type GatewayBeforeDispatchSlot,
   type GatewayDispatch,
   gatewaySessionBackend,
   isSameSessionBackend,
@@ -781,6 +782,128 @@ describe("the call layer charges a settled effect-bearing dispatch", () => {
         // Never reached: the binding is refused.
       }),
     ).toThrow(CompilerInvariantError);
+  });
+
+  it("fires a one-shot beforeDispatch hook once across read, control, effect, port, and atomic dispatches while skipping statement-free members", async () => {
+    const { session, invocations } = createFakeSession();
+    registerAtomicSqlProgram(session, () => Promise.resolve([]));
+    registerAtomicMutationPrograms(session, {
+      updateNodes: Object.assign(() => Promise.resolve(0), { maxEntries: 1 }),
+    } as unknown as AtomicMutationProgramRegistration);
+    const gateway = sessionLayer(session);
+    const slot: GatewayBeforeDispatchSlot = { beforeDispatch: undefined };
+    const binding = bindGatewayCharge(
+      gateway,
+      () => {
+        // Charge not under test here.
+      },
+      slot,
+    );
+    const events: string[] = [];
+
+    // Statement-free member skips the hook and leaves it armed.
+    slot.beforeDispatch = () => {
+      events.push("hook:after-statement-free");
+    };
+    binding.compileSql?.(sql`SELECT 1`);
+    expect(events).toEqual([]);
+    expect(slot.beforeDispatch).toBeDefined();
+
+    // Read dispatch fires hook once before invoke; second dispatch skips it.
+    await binding.getNode("graph", "Kind", "id-1");
+    await binding.getNode("graph", "Kind", "id-2");
+    expect(events).toEqual(["hook:after-statement-free"]);
+    expect(slot.beforeDispatch).toBeUndefined();
+
+    // Control dispatch fires hook once.
+    slot.beforeDispatch = () => {
+      events.push("hook:control");
+    };
+    await binding.lockNodes("graph", "Kind", [], "update");
+    await binding.lockNodes("graph", "Kind", [], "update");
+    expect(events).toEqual(["hook:after-statement-free", "hook:control"]);
+
+    // Effect dispatch fires hook once.
+    slot.beforeDispatch = () => {
+      events.push("hook:effect");
+    };
+    await binding.insertEdge({} as never);
+    await binding.insertEdge({} as never);
+    expect(events).toEqual([
+      "hook:after-statement-free",
+      "hook:control",
+      "hook:effect",
+    ]);
+
+    // Port-path dispatch fires hook once.
+    slot.beforeDispatch = () => {
+      events.push("hook:port");
+    };
+    await binding.catalog?.tableExists("typegraph_nodes");
+    await binding.catalog?.tableExists("typegraph_nodes");
+    expect(events).toEqual([
+      "hook:after-statement-free",
+      "hook:control",
+      "hook:effect",
+      "hook:port",
+    ]);
+
+    // Atomic-registration dispatch fires hook once.
+    slot.beforeDispatch = () => {
+      events.push("hook:atomic");
+    };
+    const atomicBatch = requireDefined(
+      resolveRegisteredAtomicSqlBatchExecutor(binding),
+    );
+    await atomicBatch([]);
+    await atomicBatch([]);
+    expect(events).toEqual([
+      "hook:after-statement-free",
+      "hook:control",
+      "hook:effect",
+      "hook:port",
+      "hook:atomic",
+    ]);
+    expect(invocations.length).toBeGreaterThan(0);
+  });
+
+  it("runs beforeDispatch before native refusal and propagates a hook throw without charging, observing a dispatch, recording a native failure, or invoking", () => {
+    const { session, invocations } = createFakeSession();
+    const native = resolveNativeTransactionState(session);
+    const gateway = sessionLayer(session);
+    const { dispatches, restore } = observeDispatches();
+    restores.push(restore);
+    // Native session has already ended, so nativeStatementRefusal would reject.
+    recordNativeGenerationEnd(native, "ended", new Error("native ended"));
+
+    let charges = 0;
+    const hookError = new Error("before-dispatch start refusal");
+    const slot: GatewayBeforeDispatchSlot = {
+      beforeDispatch: () => {
+        throw hookError;
+      },
+    };
+    const binding = bindGatewayCharge(
+      gateway,
+      () => {
+        charges += 1;
+      },
+      slot,
+    );
+
+    let thrown: unknown;
+    try {
+      void binding.insertEdge({} as never);
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(thrown).toBe(hookError);
+    expect(charges).toBe(0);
+    expect(dispatches).toEqual([]);
+    expect(invocations).toEqual([]);
+    expect(native.generation.undeterminedAbort).toBeUndefined();
+    expect(native.doom.failure).toBeUndefined();
   });
 });
 

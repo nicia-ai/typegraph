@@ -17,6 +17,14 @@ import {
   defineGraph,
   defineNode,
 } from "../src";
+import {
+  type AtomicMutationProgramRegistration,
+  registerAtomicMutationPrograms,
+} from "../src/backend/capabilities/atomic-mutation-program";
+import {
+  registerAtomicSqlProgram,
+  resolveRegisteredAtomicSqlBatchExecutor,
+} from "../src/backend/capabilities/atomic-sql-program";
 import { deriveBackend } from "../src/backend/derive-backend";
 import {
   createPostgresOperationCapability,
@@ -32,10 +40,12 @@ import {
   createLocalPgliteBackend,
   type LocalPgliteBackendResult,
 } from "../src/backend/postgres/pglite";
+import { observeGatewayDispatches } from "../src/backend/transaction-gateway";
 import type { GraphBackend, TransactionBackend } from "../src/backend/types";
 import {
   CompilerInvariantError,
   ConfigurationError,
+  TransactionClosedError,
   TransactionDoomedError,
 } from "../src/errors";
 import {
@@ -63,6 +73,7 @@ import {
   type CompiledStatementSql,
 } from "../src/query/sql-intent";
 import { STORE_KERNEL } from "../src/store/kernel-binding";
+import { recordNativeGenerationEnd } from "../src/store/native-transaction-state";
 import {
   enterCall,
   enterOperation,
@@ -71,11 +82,14 @@ import {
   kernelOperationOf,
   kernelViewOf,
   observeOperationEffectMarks,
+  openTransactionSession,
   type Operation,
   operationEffectMarks,
   type OperationEntry,
   operationSession,
   runSettledCall,
+  type StoreTransactionBackend,
+  type TransactionSession,
   withOpenerExtent,
 } from "../src/store/operation-scope";
 import { withTransactionPreCommitHook } from "../src/store/recorded-capture";
@@ -223,6 +237,29 @@ function nextLinkedGraph(): LinkedItemGraph {
 /** Kernel call IDs currently registered on `entry`'s session. */
 function registeredCalls(entry: OperationEntry): readonly CallId[] {
   return [...requireDefined(kernelViewOf(entry)).calls.keys()];
+}
+
+/**
+ * Samples the process-wide monotonic kernel `CallId` sequence on a live
+ * session by minting and immediately ending one probe call. The number of
+ * `startCall` invocations between `before` and `after` is `after - before - 1`.
+ */
+function sampleKernelCallSequence(liveSession: TransactionSession): number {
+  const probe = enterCall(enterOperation(liveSession));
+  const id = requireDefined(kernelOperationOf(probe)).scope.call as number;
+  exitCall(probe);
+  return id;
+}
+
+/** Counts exact `STORE_KERNEL.startCall` invocations while `work` runs. */
+async function countStartCalls<T>(
+  liveSession: TransactionSession,
+  work: () => T | Promise<T>,
+): Promise<Readonly<{ value: T; startCalls: number }>> {
+  const before = sampleKernelCallSequence(liveSession);
+  const value = await work();
+  const after = sampleKernelCallSequence(liveSession);
+  return { value, startCalls: after - before - 1 };
 }
 
 function sqlTextOf(query: SqlFragment): string {
@@ -510,7 +547,9 @@ async function createSite5Fixture(
   options: Readonly<{
     history?: boolean;
     failInLockSealed?: boolean;
-    onLockSealed?: () => void;
+    onLockSealed?: (
+      target: Parameters<OperationAllocation<ItemGraph>["lockSealed"]>[0],
+    ) => void | Promise<void>;
     onApply?: (
       tx: Parameters<PostgresWorkingCopyOperations<ItemGraph>["apply"]>[0],
     ) => Promise<void>;
@@ -555,8 +594,8 @@ async function createSite5Fixture(
     transaction: (use, txOptions) =>
       recording.backend.transaction(use, txOptions),
     evidenceRelation,
-    lockSealed: async () => {
-      options.onLockSealed?.();
+    lockSealed: async (target) => {
+      await options.onLockSealed?.(target);
       if (options.failInLockSealed) {
         throw new Error("site 5 lockSealed failure");
       }
@@ -591,6 +630,7 @@ async function createSite5Fixture(
   } as const;
 
   return {
+    graph,
     store,
     recording,
     capability,
@@ -659,18 +699,30 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
         );
         let probe: Operation | undefined;
         let callsInCallback: readonly CallId[] | undefined;
-        let callsInHookB: readonly CallId[] | undefined;
-        const options = withTransactionPreCommitHook(store, {}, (operation) => {
-          callsInHookB = registeredCalls(operation);
-          return Promise.resolve();
-        });
+        let callsBeforeHookDispatch: readonly CallId[] | undefined;
+        let callsAfterHookDispatch: readonly CallId[] | undefined;
+        const options = withTransactionPreCommitHook(
+          store,
+          {},
+          async (operation) => {
+            callsBeforeHookDispatch = registeredCalls(operation);
+            await operation.backend.getNode(graph.id, "Item", "o1-hook-probe");
+            callsAfterHookDispatch = registeredCalls(operation);
+          },
+        );
         await store.transaction(async (tx) => {
           probe = enterTransactionOperation(tx);
           callsInCallback = registeredCalls(probe);
           await tx.nodes.Item.create({ name: `o1-tx-${String(history)}` });
         }, options);
         expect(callsInCallback).toEqual([]);
-        expect(callsInHookB).toHaveLength(1);
+        // On history, scope.flush() already dispatched inside site 2 B before
+        // the hook; on plain, site 3 B is lazy ([] before dispatch, [call] after).
+        expect(callsBeforeHookDispatch).toHaveLength(history ? 1 : 0);
+        expect(callsAfterHookDispatch).toHaveLength(1);
+        expect(
+          history ? callsAfterHookDispatch : callsBeforeHookDispatch,
+        ).toEqual(history ? callsBeforeHookDispatch : []);
         expect(registeredCalls(requireDefined(probe))).toEqual([]);
       }
     });
@@ -787,15 +839,23 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
       );
       await store.transaction(async (tx) => {
         const operation = enterTransactionOperation(tx);
-        let callsDuringWork: readonly CallId[] | undefined;
+        let callsBeforeDispatch: readonly CallId[] | undefined;
+        let callsAfterDispatch: readonly CallId[] | undefined;
         try {
           await expect(
-            withOpenerExtent(operation, () => {
-              callsDuringWork = registeredCalls(operation);
-              return Promise.reject(new Error("boom inside A"));
+            withOpenerExtent(operation, async () => {
+              callsBeforeDispatch = registeredCalls(operation);
+              await operation.backend.getNode(
+                graph.id,
+                "Item",
+                "o1-throw-probe",
+              );
+              callsAfterDispatch = registeredCalls(operation);
+              throw new Error("boom inside A");
             }),
           ).rejects.toThrow("boom inside A");
-          expect(callsDuringWork).toHaveLength(1);
+          expect(callsBeforeDispatch).toEqual([]);
+          expect(callsAfterDispatch).toHaveLength(1);
           expect(registeredCalls(operation)).toEqual([]);
         } finally {
           // Idempotent on the fixed path; prevents a leaked call under the
@@ -807,17 +867,19 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
     });
 
     it("ends site 5's opener call when lockSealed throws inside extent A", async () => {
-      let callsInLockSealed: readonly CallId[] | undefined;
+      let callsBeforeDispatch: readonly CallId[] | undefined;
+      let callsAfterDispatch: readonly CallId[] | undefined;
       const spyHolder: {
         spy: ReturnType<typeof spyStoreTransactions> | undefined;
       } = { spy: undefined };
       const failingSite5 = await createSite5Fixture(engine, {
         history: false,
         failInLockSealed: true,
-        onLockSealed: () => {
-          callsInLockSealed = registeredCalls(
-            requireDefined(spyHolder.spy).lastProbe(),
-          );
+        onLockSealed: async (target) => {
+          const probe = requireDefined(spyHolder.spy).lastProbe();
+          callsBeforeDispatch = registeredCalls(probe);
+          await target.execute(asCompiledRowsSql(sql`SELECT 1`));
+          callsAfterDispatch = registeredCalls(probe);
         },
       });
       const spy = spyStoreTransactions(
@@ -839,7 +901,8 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
             },
           }),
         ).rejects.toThrow("site 5 lockSealed failure");
-        expect(callsInLockSealed).toHaveLength(1);
+        expect(callsBeforeDispatch).toEqual([]);
+        expect(callsAfterDispatch).toHaveLength(1);
         expect(registeredCalls(spy.lastProbe())).toEqual([]);
       } finally {
         spy.restore();
@@ -1572,6 +1635,392 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
         expectsPostgresCheck,
       );
     });
+
+    it("starts no kernel call for a non-dispatching extent and exactly one from the first statement for a dispatching extent (K2-O1 case d)", async () => {
+      const graph = nextGraph();
+      const [store] = await createStoreWithSchema(
+        graph,
+        await engine.backend(),
+        {},
+      );
+      await store.transaction(async (tx) => {
+        const operation = enterTransactionOperation(tx);
+        const session = operationSession(operation);
+
+        // 1. Non-dispatching sync extent: startCall +0.
+        const syncNoDispatch = await countStartCalls(session, () =>
+          withOpenerExtent(operation, () => {
+            expect(registeredCalls(operation)).toEqual([]);
+            return "idle-sync";
+          }),
+        );
+        expect(syncNoDispatch.value).toBe("idle-sync");
+        expect(syncNoDispatch.startCalls).toBe(0);
+        expect(registeredCalls(operation)).toEqual([]);
+
+        // 2. Non-dispatching async extent: startCall +0.
+        const asyncNoDispatch = await countStartCalls(session, () =>
+          withOpenerExtent(operation, async () => {
+            expect(registeredCalls(operation)).toEqual([]);
+            await Promise.resolve();
+            return "idle-async";
+          }),
+        );
+        expect(asyncNoDispatch.value).toBe("idle-async");
+        expect(asyncNoDispatch.startCalls).toBe(0);
+        expect(registeredCalls(operation)).toEqual([]);
+
+        // 3. Statement-free member (compileSql) dispatches nothing: startCall +0.
+        const statementFree = await countStartCalls(session, () => {
+          withOpenerExtent(operation, () => {
+            operation.backend.compileSql?.(sql`SELECT 1`);
+            expect(registeredCalls(operation)).toEqual([]);
+          });
+        });
+        expect(statementFree.startCalls).toBe(0);
+        expect(registeredCalls(operation)).toEqual([]);
+
+        // 4. Dispatching extent: startCall +1, bracketed from its first statement.
+        const observedDuringDispatch: (readonly CallId[])[] = [];
+        const restoreObserver = observeGatewayDispatches(() => {
+          observedDuringDispatch.push(registeredCalls(operation));
+        });
+        let callsBeforeFirst: readonly CallId[] | undefined;
+        let callsAfterFirst: readonly CallId[] | undefined;
+        let callsAfterSecond: readonly CallId[] | undefined;
+        try {
+          const dispatching = await countStartCalls(session, () =>
+            withOpenerExtent(operation, async () => {
+              callsBeforeFirst = registeredCalls(operation);
+              await operation.backend.getNode(graph.id, "Item", "d-first");
+              callsAfterFirst = registeredCalls(operation);
+              await operation.backend.getNode(graph.id, "Item", "d-second");
+              callsAfterSecond = registeredCalls(operation);
+            }),
+          );
+          expect(dispatching.startCalls).toBe(1);
+        } finally {
+          restoreObserver();
+        }
+        expect(callsBeforeFirst).toEqual([]);
+        expect(callsAfterFirst).toHaveLength(1);
+        expect(callsAfterSecond).toEqual(callsAfterFirst);
+        expect(observedDuringDispatch).toHaveLength(2);
+        expect(observedDuringDispatch[0]).toEqual(callsAfterFirst);
+        expect(observedDuringDispatch[1]).toEqual(callsAfterFirst);
+        expect(registeredCalls(operation)).toEqual([]);
+      });
+    });
+
+    it("matches BASE refusal class and code on an ended generation without reaching the native session (K2-O1 case f)", async () => {
+      // Separate live backend/session solely to sample kernel call ids even
+      // while the test session's native generation has ended.
+      const counterBackend = createTestBackend();
+      await counterBackend.transaction(async (counterTx) => {
+        const counterSession = openTransactionSession(
+          counterTx as unknown as StoreTransactionBackend,
+        );
+
+        for (const endMode of ["ended", "aborted"] as const) {
+          const base = await engine.backend();
+          const nativeInvocations: string[] = [];
+          const observedBackend = deriveBackend(base, {
+            transaction: (fn, txOptions) =>
+              base.transaction(
+                (tx) =>
+                  fn(
+                    deriveBackend(tx, {
+                      getNode: (graphId, kind, id) => {
+                        nativeInvocations.push(`getNode:${id}`);
+                        return tx.getNode(graphId, kind, id);
+                      },
+                    }),
+                  ),
+                txOptions,
+              ),
+          });
+          const graph = nextGraph();
+          const [store] = await createStoreWithSchema(
+            graph,
+            observedBackend,
+            {},
+          );
+
+          await store.transaction(async (tx) => {
+            const operation = enterTransactionOperation(tx);
+            const session = operationSession(operation);
+            const cause = new Error(`synthetic ${endMode}`);
+            recordNativeGenerationEnd(session.native, endMode, cause);
+            nativeInvocations.length = 0;
+
+            const expectedClass =
+              endMode === "ended" ?
+                TransactionClosedError
+              : TransactionDoomedError;
+            const expectedCode =
+              endMode === "ended" ? "TRANSACTION_CLOSED" : "TRANSACTION_DOOMED";
+
+            // 1. Non-dispatching extent on the ended session: no call started,
+            //    no start refusal, zero native invocations.
+            const nonDispatching = await countStartCalls(counterSession, () =>
+              withOpenerExtent(operation, () => "no-dispatch"),
+            );
+            expect(nonDispatching.value).toBe("no-dispatch");
+            expect(nonDispatching.startCalls).toBe(0);
+            expect(registeredCalls(operation)).toEqual([]);
+            expect(nativeInvocations).toEqual([]);
+
+            // 2. Next statement outside the extent is refused with BASE's class & code.
+            let nextStatementError: unknown;
+            try {
+              await operation.backend.getNode(graph.id, "Item", "f-after-idle");
+            } catch (error) {
+              nextStatementError = error;
+            }
+            expect(nextStatementError).toBeInstanceOf(expectedClass);
+            if (!(nextStatementError instanceof expectedClass)) {
+              throw new TypeError("Expected refusal on next statement.");
+            }
+            expect(nextStatementError.code).toBe(expectedCode);
+            expect(nativeInvocations).toEqual([]);
+
+            // 3. Dispatching extent on the ended session: refused with BASE's
+            //    exact class and code, zero statements reach the native session,
+            //    and no call leaks after the extent settles.
+            let dispatchingError: unknown;
+            const dispatchesObserved: string[] = [];
+            const restoreObserver = observeGatewayDispatches((dispatch) => {
+              dispatchesObserved.push(dispatch.member);
+            });
+            try {
+              await withOpenerExtent(operation, async () => {
+                await operation.backend.getNode(
+                  graph.id,
+                  "Item",
+                  "f-dispatching",
+                );
+              });
+            } catch (error) {
+              dispatchingError = error;
+            } finally {
+              restoreObserver();
+            }
+            expect(dispatchingError).toBeInstanceOf(expectedClass);
+            if (!(dispatchingError instanceof expectedClass)) {
+              throw new TypeError("Expected refusal on dispatching extent.");
+            }
+            expect(dispatchingError.code).toBe(expectedCode);
+            expect(dispatchingError.constructor).toBe(
+              nextStatementError.constructor,
+            );
+            expect(nativeInvocations).toEqual([]);
+            expect(dispatchesObserved).toEqual(["getNode"]);
+            expect(registeredCalls(operation)).toEqual([]);
+            expect(requireDefined(kernelViewOf(operation)).doomed).toBe(false);
+          });
+        }
+      });
+    });
+
+    it("settles non-dispatching pre-dispatch throws through settleCallSince with bracket-entry since and leaves no kernel call (K2-O1 case g)", async () => {
+      const counterBackend = createTestBackend();
+      await counterBackend.transaction(async (counterTx) => {
+        const counterSession = openTransactionSession(
+          counterTx as unknown as StoreTransactionBackend,
+        );
+
+        // 1. Site 5 lockSealed pre-dispatch throw: starts 0 kernel calls,
+        //    rolls back cleanly (same commit outcome as BASE), no leaked call.
+        let callsInSite5LockSealed: readonly CallId[] | undefined;
+        const spyHolder: {
+          spy: ReturnType<typeof spyStoreTransactions> | undefined;
+        } = { spy: undefined };
+        const failingSite5 = await createSite5Fixture(engine, {
+          history: false,
+          failInLockSealed: true,
+          onLockSealed: () => {
+            callsInSite5LockSealed = registeredCalls(
+              requireDefined(spyHolder.spy).lastProbe(),
+            );
+          },
+        });
+        const spy = spyStoreTransactions(
+          failingSite5.store,
+          failingSite5.recording.setProbe,
+        );
+        spyHolder.spy = spy;
+        try {
+          const site5Before = sampleKernelCallSequence(counterSession);
+          await expect(
+            failingSite5.capability.operate({
+              descriptor: failingSite5.locator,
+              descriptorVersion: 1,
+              expectedOrigin: failingSite5.expectedOrigin,
+              request: {
+                idempotencyKey: "site5-pre-dispatch-throw",
+                operationDigest: "digest-g",
+                metadata: {},
+                mutation: { name: "never-written" },
+              },
+            }),
+          ).rejects.toThrow("site 5 lockSealed failure");
+          const site5After = sampleKernelCallSequence(counterSession);
+          expect(site5After - site5Before - 1).toBe(0);
+          expect(callsInSite5LockSealed).toEqual([]);
+          expect(registeredCalls(spy.lastProbe())).toEqual([]);
+          const surviving = await failingSite5.store.nodes.Item.find();
+          expect(surviving).toEqual([]);
+        } finally {
+          spy.restore();
+        }
+
+        // 2. Bracket B pre-dispatch throw after bracket A settled 1 mark:
+        //    starts 0 calls, judges against bracket B's entry since (1),
+        //    dooms nothing, and the transaction commits cleanly.
+        const graph = nextGraph();
+        const [store] = await createStoreWithSchema(
+          graph,
+          await engine.backend(),
+          {},
+        );
+        await store.transaction(async (tx) => {
+          const operation = enterTransactionOperation(tx);
+          await withOpenerExtent(operation, async () => {
+            await operation.backend.deleteNode({
+              graphId: graph.id,
+              kind: "Item",
+              id: "absent-g",
+            });
+          });
+          expect(operationEffectMarks(operation)).toBe(1);
+
+          const preDispatchError = new InjectedSite4ApplyError(
+            "pre-dispatch throw in B",
+          );
+          let caught: unknown;
+          const bResult = await countStartCalls(counterSession, () => {
+            try {
+              withOpenerExtent(operation, (): void => {
+                throw preDispatchError;
+              });
+            } catch (error) {
+              caught = error;
+            }
+          });
+          expect(caught).toBe(preDispatchError);
+          expect(bResult.startCalls).toBe(0);
+          expect(registeredCalls(operation)).toEqual([]);
+          expect(requireDefined(kernelViewOf(operation)).doomed).toBe(false);
+          expect(
+            operationSession(operation).native.doom.failure,
+          ).toBeUndefined();
+          await tx.nodes.Item.create({ name: "g-committed" });
+        });
+        const committedItems = await store.nodes.Item.find();
+        expect(committedItems.map((item) => item.name)).toEqual([
+          "g-committed",
+        ]);
+
+        // 3. Non-dispatching throw inside site 3 B pre-commit hook (after
+        //    callback settled): starts 0 kernel calls, yet settleCallSince
+        //    still runs and dooms the ending native transaction.
+        let hookOp: Operation | undefined;
+        let hookCalls: readonly CallId[] | undefined;
+        const hookError = new InjectedSite4ApplyError(
+          "non-dispatching hook throw",
+        );
+        const options = withTransactionPreCommitHook(store, {}, (operation) => {
+          hookOp = operation;
+          hookCalls = registeredCalls(operation);
+          throw hookError;
+        });
+        let hookCaught: unknown;
+        try {
+          await store.transaction(async (tx) => {
+            await tx.nodes.Item.create({ name: "g-rolled-back" });
+          }, options);
+        } catch (error) {
+          hookCaught = error;
+        }
+        expect(hookCaught).toBe(hookError);
+        expect(hookCalls).toEqual([]);
+        const resolvedHookOp = requireDefined(hookOp);
+        expect(registeredCalls(resolvedHookOp)).toEqual([]);
+        expect(
+          operationSession(resolvedHookOp).native.doom.failure?.cause,
+        ).toBe(hookError);
+        const remainingItems = await store.nodes.Item.find();
+        expect(remainingItems.map((item) => item.name)).toEqual([
+          "g-committed",
+        ]);
+      });
+    });
+
+    it("starts exactly one call and disarms the gateway hook when kernelOperationOf runs inside an armed extent (K2-O1 case h)", async () => {
+      const graph = nextGraph();
+      const [store] = await createStoreWithSchema(
+        graph,
+        await engine.backend(),
+        {},
+      );
+      await store.transaction(async (tx) => {
+        const operation = enterTransactionOperation(tx);
+        const session = operationSession(operation);
+
+        // 1. First bracket: kernelOperationOf runs before any dispatch, then two dispatches run.
+        let callA: CallId | undefined;
+        const first = await countStartCalls(session, () =>
+          withOpenerExtent(operation, async () => {
+            expect(registeredCalls(operation)).toEqual([]);
+            const kernelOp = requireDefined(kernelOperationOf(operation));
+            callA = kernelOp.scope.call;
+            expect(registeredCalls(operation)).toEqual([callA]);
+            await operation.backend.getNode(graph.id, "Item", "h-a-1");
+            expect(registeredCalls(operation)).toEqual([callA]);
+            await operation.backend.getNode(graph.id, "Item", "h-a-2");
+            expect(registeredCalls(operation)).toEqual([callA]);
+            expect(kernelOperationOf(operation)).toBe(kernelOp);
+          }),
+        );
+        expect(first.startCalls).toBe(1);
+        expect(registeredCalls(operation)).toEqual([]);
+
+        // 2. Second bracket on the SAME root (which still holds bracket A's ended call):
+        //    kernelOperationOf starts a fresh call (not A's) and disarms the gateway hook.
+        let callB: CallId | undefined;
+        const second = await countStartCalls(session, () =>
+          withOpenerExtent(operation, async () => {
+            expect(registeredCalls(operation)).toEqual([]);
+            const kernelOp = requireDefined(kernelOperationOf(operation));
+            callB = kernelOp.scope.call;
+            expect(callB).not.toBe(callA);
+            expect(registeredCalls(operation)).toEqual([callB]);
+            await operation.backend.getNode(graph.id, "Item", "h-b-1");
+            expect(registeredCalls(operation)).toEqual([callB]);
+          }),
+        );
+        expect(second.startCalls).toBe(1);
+        expect(registeredCalls(operation)).toEqual([]);
+
+        // 3. Reverse order: dispatch runs first, then kernelOperationOf returns the same call.
+        let callC: CallId | undefined;
+        const third = await countStartCalls(session, () =>
+          withOpenerExtent(operation, async () => {
+            expect(registeredCalls(operation)).toEqual([]);
+            await operation.backend.getNode(graph.id, "Item", "h-c-1");
+            const callsAfterDispatch = registeredCalls(operation);
+            expect(callsAfterDispatch).toHaveLength(1);
+            callC = requireDefined(callsAfterDispatch[0]);
+            expect(callC).not.toBe(callB);
+            const kernelOp = requireDefined(kernelOperationOf(operation));
+            expect(kernelOp.scope.call).toBe(callC);
+            expect(registeredCalls(operation)).toEqual([callC]);
+          }),
+        );
+        expect(third.startCalls).toBe(1);
+        expect(registeredCalls(operation)).toEqual([]);
+      });
+    });
   });
 
   describe("K2-O2: a bracket is present at each extent's statement", () => {
@@ -1623,22 +2072,34 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
           await engine.backend(),
           history ? { history: true } : {},
         );
-        let hookCalls: readonly CallId[] | undefined;
+        let hookCallsBeforeDispatch: readonly CallId[] | undefined;
+        let hookCallsAfterDispatch: readonly CallId[] | undefined;
         let hookOperationCall: CallId | undefined;
         let hookActive = false;
-        const options = withTransactionPreCommitHook(store, {}, (operation) => {
-          const view = requireDefined(kernelViewOf(operation));
-          hookCalls = [...view.calls.keys()];
-          const call = requireDefined(kernelOperationOf(operation));
-          hookOperationCall = call.scope.call;
-          hookActive = view.calls.get(call.scope.call) === "active";
-          return Promise.resolve();
-        });
+        const options = withTransactionPreCommitHook(
+          store,
+          {},
+          async (operation) => {
+            hookCallsBeforeDispatch = [
+              ...requireDefined(kernelViewOf(operation)).calls.keys(),
+            ];
+            await operation.backend.getNode(graph.id, "Item", "o2-hook-probe");
+            const viewAfter = requireDefined(kernelViewOf(operation));
+            hookCallsAfterDispatch = [...viewAfter.calls.keys()];
+            const call = requireDefined(kernelOperationOf(operation));
+            hookOperationCall = call.scope.call;
+            hookActive = viewAfter.calls.get(call.scope.call) === "active";
+          },
+        );
         await store.transaction(async (tx) => {
           await tx.nodes.Item.create({ name: `o2-hook-${String(history)}` });
         }, options);
-        expect(hookCalls).toHaveLength(1);
-        expect(hookCalls).toEqual([hookOperationCall]);
+        expect(hookCallsBeforeDispatch).toHaveLength(history ? 1 : 0);
+        expect(
+          history ? hookCallsBeforeDispatch : hookCallsAfterDispatch,
+        ).toEqual([hookOperationCall]);
+        expect(hookCallsAfterDispatch).toHaveLength(1);
+        expect(hookCallsAfterDispatch).toEqual([hookOperationCall]);
         expect(hookActive).toBe(true);
       }
     });
@@ -1800,6 +2261,292 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
         spy.restore();
       }
     });
+
+    it("triggers lazy start before invoke on site 2 B flushTarget, read-only, port-path, and atomic-registration first statements (K2-O2 case e)", async () => {
+      // 1. Site 2 B: call registers at the first flush statement through flushTarget.
+      {
+        const graph = nextGraph();
+        const recording = createRecordingBackend(await engine.backend());
+        const [store] = await createStoreWithSchema(graph, recording.backend, {
+          history: true,
+        });
+        let probe: Operation | undefined;
+        let callsAtCallbackEnd: readonly CallId[] | undefined;
+        let site2BStartCalls = -1;
+        const counterBackend = createTestBackend();
+        await counterBackend.transaction(async (counterTx) => {
+          const counterSession = openTransactionSession(
+            counterTx as unknown as StoreTransactionBackend,
+          );
+          let beforeFlushSeq = -1;
+          try {
+            recording.clear();
+            recording.setPhase("e-site2-callback");
+            await store.transaction(async (tx) => {
+              await tx.nodes.Item.create({ name: "e-site2b-item" });
+              probe = enterTransactionOperation(tx);
+              recording.setProbe(probe);
+              callsAtCallbackEnd = registeredCalls(probe);
+              beforeFlushSeq = sampleKernelCallSequence(counterSession);
+              recording.setPhase("e-site2-B");
+            });
+            const afterFlushSeq = sampleKernelCallSequence(counterSession);
+            site2BStartCalls = afterFlushSeq - beforeFlushSeq - 1;
+          } finally {
+            recording.setProbe(undefined);
+          }
+        });
+        expect(callsAtCallbackEnd).toEqual([]);
+        expect(site2BStartCalls).toBe(1);
+        const flushStatements = recording.sessionStatements.filter(
+          (entry) => entry.phase === "e-site2-B" && entry.calls !== undefined,
+        );
+        expect(flushStatements.length).toBeGreaterThanOrEqual(2);
+        const firstFlushCall = requireDefined(
+          flushStatements[0]?.calls?.[0],
+          "expected site 2 B first flush statement to run under a started call",
+        );
+        for (const entry of flushStatements) {
+          expect(entry.calls).toEqual([firstFlushCall]);
+        }
+        expect(registeredCalls(requireDefined(probe))).toEqual([]);
+      }
+
+      // 2. Read-only and port-path first statements (wrapped to observe both
+      //    dispatch observer AND native invoke): each moves registeredCalls
+      //    from [] to [call] BEFORE invoke and adds no second call on the 2nd.
+      const base = await engine.backend();
+      let activeOp: Operation | undefined;
+      const invokeLog: Readonly<{
+        path: string;
+        calls: readonly CallId[];
+      }>[] = [];
+      const instrumentedBackend = deriveBackend(base, {
+        transaction: (fn, txOptions) =>
+          base.transaction((tx) => {
+            const wrapped = deriveBackend(tx, {
+              getNode: (graphId, kind, id) => {
+                if (activeOp !== undefined) {
+                  invokeLog.push({
+                    path: "read",
+                    calls: registeredCalls(activeOp),
+                  });
+                }
+                return tx.getNode(graphId, kind, id);
+              },
+              catalog:
+                tx.catalog === undefined ?
+                  undefined
+                : {
+                    ...tx.catalog,
+                    tableExists: (tableName) => {
+                      if (activeOp !== undefined) {
+                        invokeLog.push({
+                          path: "port",
+                          calls: registeredCalls(activeOp),
+                        });
+                      }
+                      return requireDefined(tx.catalog).tableExists(tableName);
+                    },
+                  },
+            });
+            return fn(wrapped);
+          }, txOptions),
+      });
+
+      const graph = nextGraph();
+      const [store] = await createStoreWithSchema(
+        graph,
+        instrumentedBackend,
+        {},
+      );
+      await store.transaction(async (tx) => {
+        const operation = enterTransactionOperation(tx);
+        const session = operationSession(operation);
+        activeOp = operation;
+        try {
+          // 2a. Read-only first statement
+          invokeLog.length = 0;
+          const readObserverCalls: (readonly CallId[])[] = [];
+          const restoreReadObserver = observeGatewayDispatches(() => {
+            readObserverCalls.push(registeredCalls(operation));
+          });
+          let readAfterFirst: readonly CallId[] | undefined;
+          let readAfterSecond: readonly CallId[] | undefined;
+          try {
+            const readCount = await countStartCalls(session, () =>
+              withOpenerExtent(operation, async () => {
+                expect(registeredCalls(operation)).toEqual([]);
+                await operation.backend.getNode(graph.id, "Item", "e-read-1");
+                readAfterFirst = registeredCalls(operation);
+                await operation.backend.getNode(graph.id, "Item", "e-read-2");
+                readAfterSecond = registeredCalls(operation);
+              }),
+            );
+            expect(readCount.startCalls).toBe(1);
+          } finally {
+            restoreReadObserver();
+          }
+          expect(readAfterFirst).toHaveLength(1);
+          expect(readAfterSecond).toEqual(readAfterFirst);
+          expect(readObserverCalls).toEqual([readAfterFirst, readAfterFirst]);
+          expect(invokeLog).toEqual([
+            { path: "read", calls: readAfterFirst },
+            { path: "read", calls: readAfterFirst },
+          ]);
+          expect(registeredCalls(operation)).toEqual([]);
+
+          // 2b. Port-path first statement (catalog.tableExists)
+          invokeLog.length = 0;
+          const portObserverCalls: (readonly CallId[])[] = [];
+          const restorePortObserver = observeGatewayDispatches(() => {
+            portObserverCalls.push(registeredCalls(operation));
+          });
+          let portAfterFirst: readonly CallId[] | undefined;
+          let portAfterSecond: readonly CallId[] | undefined;
+          try {
+            const portCount = await countStartCalls(session, () =>
+              withOpenerExtent(operation, async () => {
+                expect(registeredCalls(operation)).toEqual([]);
+                const catalog = requireDefined(operation.backend.catalog);
+                await catalog.tableExists("typegraph_nodes");
+                portAfterFirst = registeredCalls(operation);
+                await catalog.tableExists("typegraph_edges");
+                portAfterSecond = registeredCalls(operation);
+              }),
+            );
+            expect(portCount.startCalls).toBe(1);
+          } finally {
+            restorePortObserver();
+          }
+          expect(portAfterFirst).toHaveLength(1);
+          expect(portAfterSecond).toEqual(portAfterFirst);
+          expect(portObserverCalls).toEqual([portAfterFirst, portAfterFirst]);
+          expect(invokeLog).toEqual([
+            { path: "port", calls: portAfterFirst },
+            { path: "port", calls: portAfterFirst },
+          ]);
+          expect(registeredCalls(operation)).toEqual([]);
+        } finally {
+          activeOp = undefined;
+        }
+      });
+
+      // 3. Atomic-registration first statement:
+      //    On PGlite, uses the native session atomic executor directly; on
+      //    SQLite (which does not register a native session atomic batch),
+      //    opens a real TransactionSession over a session-atomic wrapper backed
+      //    by the SQLite transaction. In both engines, registeredCalls moves
+      //    from [] to [call] BEFORE dispatch/invoke, and the second statement
+      //    adds no second call.
+      const atomicBase = await engine.backend();
+      const atomicGraph = nextGraph();
+      const [atomicStore] = await createStoreWithSchema(
+        atomicGraph,
+        atomicBase,
+        {},
+      );
+      await atomicStore.transaction(async (tx) => {
+        const txOp = enterTransactionOperation(tx);
+        const atomicOp =
+          resolveRegisteredAtomicSqlBatchExecutor(txOp.backend) === undefined ?
+            (() => {
+              const atomicTarget = Object.create(
+                txOp.backend,
+              ) as TransactionBackend;
+              Object.defineProperties(atomicTarget, {
+                capabilities: {
+                  enumerable: true,
+                  value: {
+                    ...txOp.backend.capabilities,
+                    execution: {
+                      ...txOp.backend.capabilities.execution,
+                      atomicBatch: "session",
+                    },
+                  },
+                },
+                commands: {
+                  enumerable: true,
+                  value: {
+                    session: "transaction",
+                    execute: () =>
+                      Promise.resolve({ kind: "unsupported" as const }),
+                  },
+                },
+              });
+              registerAtomicSqlProgram(
+                atomicTarget,
+                async <TRow>(
+                  statements: readonly Readonly<{
+                    sql: string;
+                    params: readonly unknown[];
+                  }>[],
+                ): Promise<readonly (readonly TRow[])[]> => {
+                  const results: (readonly TRow[])[] = [];
+                  for (const statement of statements) {
+                    results.push(
+                      await requireDefined(txOp.backend.executeRaw)<TRow>(
+                        statement.sql,
+                        statement.params,
+                      ),
+                    );
+                  }
+                  return results;
+                },
+              );
+              registerAtomicMutationPrograms(atomicTarget, {
+                updateNodes: Object.assign(() => Promise.resolve(0), {
+                  maxEntries: 1,
+                }),
+              } as unknown as AtomicMutationProgramRegistration);
+              return enterOperation(
+                openTransactionSession(
+                  atomicTarget as unknown as StoreTransactionBackend,
+                ),
+              );
+            })()
+          : txOp;
+        const session = operationSession(atomicOp);
+        const atomicObserverEvents: Readonly<{
+          member: string;
+          calls: readonly CallId[];
+        }>[] = [];
+        const restoreAtomicObserver = observeGatewayDispatches((dispatch) => {
+          if (dispatch.member === "atomic.executeAtomicBatch") {
+            atomicObserverEvents.push({
+              member: dispatch.member,
+              calls: registeredCalls(atomicOp),
+            });
+          }
+        });
+        let atomicAfterFirst: readonly CallId[] | undefined;
+        let atomicAfterSecond: readonly CallId[] | undefined;
+        try {
+          const atomicCount = await countStartCalls(session, () =>
+            withOpenerExtent(atomicOp, async () => {
+              expect(registeredCalls(atomicOp)).toEqual([]);
+              const executor = requireDefined(
+                resolveRegisteredAtomicSqlBatchExecutor(atomicOp.backend),
+              );
+              await executor([{ sql: "SELECT 1", params: [] }]);
+              atomicAfterFirst = registeredCalls(atomicOp);
+              await executor([{ sql: "SELECT 2", params: [] }]);
+              atomicAfterSecond = registeredCalls(atomicOp);
+            }),
+          );
+          expect(atomicCount.startCalls).toBe(1);
+        } finally {
+          restoreAtomicObserver();
+        }
+        expect(atomicAfterFirst).toHaveLength(1);
+        expect(atomicAfterSecond).toEqual(atomicAfterFirst);
+        expect(atomicObserverEvents).toEqual([
+          { member: "atomic.executeAtomicBatch", calls: atomicAfterFirst },
+          { member: "atomic.executeAtomicBatch", calls: atomicAfterFirst },
+        ]);
+        expect(registeredCalls(atomicOp)).toEqual([]);
+      });
+    });
   });
 
   describe("K2-O3: withOpenerExtent refuses misuse", () => {
@@ -1833,7 +2580,18 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
       );
       await store.transaction(async (tx) => {
         const root = enterTransactionOperation(tx);
-        await withOpenerExtent(root, () => {
+        await withOpenerExtent(root, async () => {
+          // Even before the first dispatch, the outer bracket is in flight and refuses nesting.
+          expect(registeredCalls(root)).toEqual([]);
+          expect(() =>
+            withOpenerExtent(root, () => Promise.resolve("nested-pre")),
+          ).toThrow(CompilerInvariantError);
+          expect(() => withOpenerExtent(root, () => "nested-pre")).toThrow(
+            CompilerInvariantError,
+          );
+          expect(registeredCalls(root)).toEqual([]);
+
+          await root.backend.getNode(graph.id, "Item", "o3-nested-probe");
           const outerCalls = registeredCalls(root);
           expect(outerCalls).toHaveLength(1);
           expect(() =>
@@ -1844,7 +2602,6 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
           );
           // The outer call must still be live after the nested refusal.
           expect(registeredCalls(root)).toEqual(outerCalls);
-          return Promise.resolve();
         });
         expect(registeredCalls(root)).toEqual([]);
       });
