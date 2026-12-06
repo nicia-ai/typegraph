@@ -5,11 +5,7 @@ import {
   requireWriteFence,
 } from "../backend/capabilities/write-fence";
 import { asControlSql } from "../backend/statement-class";
-import {
-  dispatch,
-  operationFacts,
-  type StatementSource,
-} from "../backend/statements";
+import { dispatch, operationFacts } from "../backend/statements";
 import { type GraphDef } from "../core/define-graph";
 import { type ReadCoordinate } from "../core/temporal";
 import { KindNotFoundError } from "../errors";
@@ -46,6 +42,7 @@ import {
   type IdentityCallContext,
   type IdentityServiceContext,
 } from "./service-types";
+import type { IdentityStatementSource } from "./sql-target";
 import {
   executeIdentityStatement,
   identityChunkSize,
@@ -348,7 +345,7 @@ export async function lockIdentityEnablementNodes(
 }
 
 export async function loadNodeSnapshot(
-  target: StatementSource,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   coordinate: ReadCoordinate | undefined,
@@ -380,7 +377,7 @@ export function isCurrentClosureCoordinate(
 }
 
 export async function loadCurrentStructuralClasses(
-  target: StatementSource,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   references: readonly PlainNodeRef[],
@@ -461,7 +458,7 @@ export async function loadCurrentStructuralClasses(
  * anchors avoids returning the same N-member class S times for S seeds.
  */
 export async function loadCurrentStructuralClassComponents(
-  target: StatementSource,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   references: readonly PlainNodeRef[],
@@ -527,7 +524,7 @@ export async function loadCurrentStructuralClassComponents(
 }
 
 export async function loadCurrentVisibleMembers(
-  target: StatementSource,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   ref: PlainNodeRef,
@@ -583,7 +580,7 @@ export async function loadCurrentVisibleMembers(
 }
 
 async function loadHistoricalVisibleMembers(
-  target: StatementSource,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   ref: PlainNodeRef,
@@ -610,7 +607,7 @@ export type HistoricalClass = Readonly<{
 }>;
 
 export async function loadHistoricalClasses(
-  target: StatementSource,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   references: readonly PlainNodeRef[],
@@ -747,7 +744,7 @@ export function visibleMembersAtCoordinate<G extends GraphDef>(
 }
 
 export async function loadAssertions(
-  target: StatementSource,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   coordinate: ReadCoordinate | undefined,
@@ -782,7 +779,7 @@ export function referenceCondition(
 }
 
 export async function loadAssertionsTouching(
-  target: StatementSource,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   references: readonly PlainNodeRef[],
@@ -839,7 +836,7 @@ export async function loadAssertionsTouching(
 }
 
 export async function loadSpanningDifferentAssertion(
-  target: StatementSource,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   firstClass: readonly PlainNodeRef[],
