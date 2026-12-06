@@ -3,15 +3,18 @@ import {
   sessionIsolationExpression,
   sessionReadsShareOneSnapshot,
 } from "../backend/graph-storage";
-import { dispatch, operationFacts } from "../backend/statements";
+import {
+  dispatch,
+  type Operation,
+  operationFacts,
+} from "../backend/statements";
 import { UnsupportedBackendCapabilityError } from "../errors";
 import { sql } from "../query/sql-fragment";
 import { asCompiledSelectSql } from "../query/sql-intent";
-import type { OperationEntry } from "./operation-scope";
 
 /** Assert that reads through this transaction-bound target share one snapshot. */
 export async function assertSnapshotIsolation(
-  target: OperationEntry,
+  target: Operation,
   graphId: string,
   operation: string,
 ): Promise<void> {

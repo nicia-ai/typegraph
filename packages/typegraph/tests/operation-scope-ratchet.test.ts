@@ -108,9 +108,8 @@ const RAW_STATEMENT_TARGET_BASELINE = {
   "search-sync": 8,
   collections: 0,
   // Iterative algorithms hold a root or operation-scoped statement target.
-  // The 17th (W2a) and 18th (R-b1) are transitional: owner L, removed by the
-  // legacy-arm deletion.
-  store: 18,
+  // Eight iterative graph readers admit the legacy arm until L removes it.
+  store: 26,
 } as const satisfies Record<StoreFamily, number>;
 
 /**
