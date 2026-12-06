@@ -138,14 +138,11 @@ export function assertRequestedRecordedIsolation(
   throw unsupportedPostgresIsolationError(isolationLevel);
 }
 
-export async function assertRecordedCaptureTransactionIsolation(
+async function assertPostgresRecordedCaptureTransactionIsolation(
   source: StatementSource,
-  options?: TransactionOptions,
+  dialect: SqlDialect,
+  fenceSql: ReturnType<typeof operationFacts>["fenceSql"],
 ): Promise<void> {
-  const { dialect, fenceSql } = operationFacts(source);
-  if (!RECORDED_ISOLATION_REQUIRES_POSTGRES_CHECK[dialect]) return;
-  if (options?.accessMode === "read_only") return;
-
   // This check is gated purely on `dialect`, not on a resolved write-fence
   // plan (it runs whether or not history capture takes a lock at all), so it
   // cannot resolve a `WriteFencePlan` to read the isolation fact through —
@@ -171,6 +168,22 @@ export async function assertRecordedCaptureTransactionIsolation(
   if (isolationLevel === "read_committed") return;
 
   throw unsupportedPostgresIsolationError(isolationLevel);
+}
+
+export function assertRecordedCaptureTransactionIsolation(
+  source: StatementSource,
+  options?: TransactionOptions,
+): Promise<void> | undefined {
+  const facts = operationFacts(source);
+  if (!RECORDED_ISOLATION_REQUIRES_POSTGRES_CHECK[facts.dialect]) {
+    return undefined;
+  }
+  if (options?.accessMode === "read_only") return undefined;
+  return assertPostgresRecordedCaptureTransactionIsolation(
+    source,
+    facts.dialect,
+    facts.fenceSql,
+  );
 }
 
 /**

@@ -17,6 +17,9 @@ const config: KnipConfig = {
         // Run in a child process by lazy-backend-heap.test.ts, so its heap
         // is measured apart from the test runner's; never imported.
         "tests/fixtures/lazy-backend-heap-probe.ts",
+        // Run in a child process by opener-extent-call-count.test.ts, so V8
+        // precise coverage runs apart from the test runner; never imported.
+        "tests/fixtures/h1-claim-call-count-probe.ts",
         // Run in a child process by kernel-heap.test.ts, so its heap is
         // measured apart from the test runner's; never imported.
         "tests/kernel/kernel-heap-child.ts",
