@@ -1345,6 +1345,42 @@ describe("guards vitest project completeness", () => {
     );
   });
 
+  it("runs the bag budget alone after parallel guards in both test tiers (R8)", () => {
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(PACKAGE_ROOT, "package.json"), "utf8"),
+    ) as Readonly<{ scripts?: Readonly<Record<string, string>> }>;
+    const bagFile = "tests/data-keyed-bag-ratchet.test.ts";
+
+    for (const scriptName of ["test:guards", "test"] as const) {
+      const script = manifest.scripts?.[scriptName];
+      expect(script).toBeDefined();
+      const steps = script?.split(" && ") ?? [];
+      expect(steps).toHaveLength(2);
+      expect(steps[0]).toContain("TYPEGRAPH_EXCLUDE_BAG=1 vitest run");
+      expect(steps[1]).toContain(
+        `--project guards --maxWorkers=1 --disableConsoleIntercept ${bagFile}`,
+      );
+      expect(steps[1]).not.toContain("TYPEGRAPH_EXCLUDE_BAG=1");
+    }
+
+    const verifyScript = fs.readFileSync(
+      path.resolve(PACKAGE_ROOT, "../..", ".agents/verify.sh"),
+      "utf8",
+    );
+    const vitestConfig = fs.readFileSync(
+      path.join(PACKAGE_ROOT, "vitest.config.ts"),
+      "utf8",
+    );
+    expect(vitestConfig).toContain('process.env.TYPEGRAPH_EXCLUDE_BAG === "1"');
+    expect(vitestConfig).toContain(
+      "exclude: [...SHARED_EXCLUDE, ...BAG_BUDGET_EXCLUDE]",
+    );
+    expect(verifyScript).toContain(
+      "pnpm --filter @nicia-ai/typegraph test:guards",
+    );
+    expect(verifyScript).toContain("  pnpm test\n");
+  });
+
   it("includes every test file under tests/guards/", () => {
     const guardDirectoryTests = collectTestFiles(
       path.join(TESTS_ROOT, "guards"),

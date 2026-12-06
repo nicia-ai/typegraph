@@ -823,6 +823,9 @@ describe("data-keyed bag ratchet", () => {
     const cpuDelta = process.cpuUsage(cpuStart);
     const elapsedMs = (cpuDelta.user + cpuDelta.system) / 1000;
     const wallElapsedMs = performance.now() - started;
+    console.info(
+      `bag scan budget: CPU ${elapsedMs.toFixed(1)} ms; wall ${wallElapsedMs.toFixed(1)} ms`,
+    );
 
     expect(rescan.astSites.length).toBe(scan.astSites.length);
     expect(rescan.legacySites.length).toBe(scan.legacySites.length);

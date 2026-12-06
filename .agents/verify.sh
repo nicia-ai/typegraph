@@ -117,7 +117,7 @@ run_fast() {
   pnpm lint
 
   echo "==> [verify:fast] test:guards"
-  pnpm --filter @nicia-ai/typegraph test:guards --maxWorkers=1
+  pnpm --filter @nicia-ai/typegraph test:guards
 
   local base_ref
   base_ref="$(resolve_verify_base)"

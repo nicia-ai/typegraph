@@ -40,6 +40,10 @@ const SHARED_EXCLUDE = [
 ];
 
 const UNIT_PROPERTY_EXCLUDE = UNIT_SCOPE ? ["tests/property/**"] : [];
+const BAG_BUDGET_EXCLUDE =
+  process.env.TYPEGRAPH_EXCLUDE_BAG === "1"
+    ? ["tests/data-keyed-bag-ratchet.test.ts"]
+    : [];
 
 export default defineConfig({
   resolve: {
@@ -168,7 +172,7 @@ export default defineConfig({
         test: {
           name: "guards",
           include: [...GUARDS_GLOBS],
-          exclude: SHARED_EXCLUDE,
+          exclude: [...SHARED_EXCLUDE, ...BAG_BUDGET_EXCLUDE],
           testTimeout: propertyTestTimeout(120_000),
         },
       },
