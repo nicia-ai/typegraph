@@ -22,6 +22,7 @@ import path from "node:path";
 
 import { describe, expect, it } from "vitest";
 
+import { assertPerfLedgerOwners } from "../../scripts/perf-counts/ledger-owner";
 import {
   evaluateTransitionalLedger,
   loadRatchetBaselines,
@@ -71,11 +72,24 @@ const EXPECTED_LATER_THAN_L: readonly string[] = ["K2b-2", "C7"];
 describe("transitional ledger", () => {
   it("parses cleanly with valid structure, later_than_L lanes, and row accounting", () => {
     const ledger = loadTransitionalLedger();
+    expect(() => {
+      assertPerfLedgerOwners(ledger.rows);
+    }).not.toThrow();
     expect(ledger.version).toBe(1);
     expect(ledger.later_than_L).toEqual(EXPECTED_LATER_THAN_L);
 
     const evaluation = evaluateTransitionalLedger();
     expect(evaluation.accountingErrors).toEqual([]);
+  });
+
+  it("accepts only an R recovery lane as a perf row owner", () => {
+    const row = { id: "perf-rise", family: "perf:claim-h1:calls", owner: "L" };
+    expect(() => {
+      assertPerfLedgerOwners([row]);
+    }).toThrow("perf-rise:L");
+    expect(() => {
+      assertPerfLedgerOwners([{ ...row, owner: "R2" }]);
+    }).not.toThrow();
   });
 
   it("pins every raw:* floor at or below the frozen Phase 0 BASE", () => {

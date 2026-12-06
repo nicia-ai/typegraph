@@ -9,13 +9,14 @@ export NODE_OPTIONS="--max-old-space-size=12288"
 
 usage() {
   cat >&2 <<'EOF'
-Usage: .agents/verify.sh <fast|full|pg> [args...]
+Usage: .agents/verify.sh <fast|full|perf|pg> [args...]
 
 Modes:
   fast  Run typecheck, lint, guards project, and vitest related on changed files
         since merge-base with $VERIFY_BASE (default: origin/feat/write-gateway).
   full  Run format check (no writes), docs lint, eslint, typecheck, pnpm test,
         test:api-report, test:api-surface, and test:unused.
+  perf  Run the per-write performance count ratchet.
   pg    Run PostgreSQL suites against $POSTGRES_URL (refuses if unset or on
         port 5432; TYPEGRAPH_PG_MAX_WORKERS defaults to 2 and is capped at 4;
         never starts or removes containers).
@@ -174,7 +175,15 @@ run_full() {
   echo "==> [verify:full] test:unused"
   pnpm test:unused
 
+  echo "==> [verify:full] perf"
+  run_perf
+
   assert_git_status_unchanged "$fingerprint_before"
+}
+
+run_perf() {
+  echo "==> [verify:perf] per-write counts"
+  pnpm --filter @nicia-ai/typegraph test:perf-counts
 }
 
 run_pg() {
@@ -245,6 +254,9 @@ case "$mode" in
     ;;
   pg)
     run_pg "$@"
+    ;;
+  perf)
+    run_perf "$@"
     ;;
   *)
     echo "ERROR: unknown verify mode '$mode'." >&2

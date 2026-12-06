@@ -84,6 +84,102 @@
       "floor": 94,
       "baseline": 94
     },
+    "perf:claim-h0:allocatedBytes": {
+      "floor": 266809,
+      "baseline": 266809
+    },
+    "perf:claim-h0:awaits": {
+      "floor": 123004,
+      "baseline": 123004
+    },
+    "perf:claim-h0:calls": {
+      "floor": 1241348,
+      "baseline": 1241348
+    },
+    "perf:claim-h0:statements": {
+      "floor": 4000,
+      "baseline": 4000
+    },
+    "perf:claim-h1:allocatedBytes": {
+      "floor": 467391,
+      "baseline": 467391
+    },
+    "perf:claim-h1:awaits": {
+      "floor": 235004,
+      "baseline": 235004
+    },
+    "perf:claim-h1:calls": {
+      "floor": 3732348,
+      "baseline": 3732348
+    },
+    "perf:claim-h1:statements": {
+      "floor": 9000,
+      "baseline": 9000
+    },
+    "perf:node-create-h0:allocatedBytes": {
+      "floor": 122785,
+      "baseline": 122785
+    },
+    "perf:node-create-h0:awaits": {
+      "floor": 115004,
+      "baseline": 115004
+    },
+    "perf:node-create-h0:calls": {
+      "floor": 801000,
+      "baseline": 801000
+    },
+    "perf:node-create-h0:statements": {
+      "floor": 3000,
+      "baseline": 3000
+    },
+    "perf:node-create-h1:allocatedBytes": {
+      "floor": 311542,
+      "baseline": 311542
+    },
+    "perf:node-create-h1:awaits": {
+      "floor": 223004,
+      "baseline": 223004
+    },
+    "perf:node-create-h1:calls": {
+      "floor": 3069000,
+      "baseline": 3069000
+    },
+    "perf:node-create-h1:statements": {
+      "floor": 8000,
+      "baseline": 8000
+    },
+    "perf:node-update-h0:allocatedBytes": {
+      "floor": 169405,
+      "baseline": 169405
+    },
+    "perf:node-update-h0:awaits": {
+      "floor": 112004,
+      "baseline": 112004
+    },
+    "perf:node-update-h0:calls": {
+      "floor": 957000,
+      "baseline": 957000
+    },
+    "perf:node-update-h0:statements": {
+      "floor": 4000,
+      "baseline": 4000
+    },
+    "perf:node-update-h1:allocatedBytes": {
+      "floor": 359655,
+      "baseline": 359655
+    },
+    "perf:node-update-h1:awaits": {
+      "floor": 223004,
+      "baseline": 223004
+    },
+    "perf:node-update-h1:calls": {
+      "floor": 3261000,
+      "baseline": 3261000
+    },
+    "perf:node-update-h1:statements": {
+      "floor": 9000,
+      "baseline": 9000
+    },
     "population:audit-relevant": {
       "floor": 2,
       "baseline": 2

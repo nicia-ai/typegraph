@@ -1,0 +1,176 @@
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { promisify } from "node:util";
+
+import {
+  assertRatchetCounts,
+  loadRatchetBaselines,
+  loadTransitionalLedger,
+} from "../../tests/guards/ratchet-helper";
+import { assertPerfLedgerOwners } from "./ledger-owner";
+
+type Metric = "calls" | "statements" | "awaits" | "allocatedBytes";
+type Measurement = Readonly<
+  Record<Metric, number> & {
+    functions: Readonly<Record<string, number>>;
+    shapes: Readonly<Record<string, number>>;
+    byteBatches: readonly number[];
+  }
+>;
+const METRICS: readonly Metric[] = [
+  "calls",
+  "statements",
+  "awaits",
+  "allocatedBytes",
+];
+const ROWS = [
+  "claim-h0",
+  "claim-h1",
+  "node-create-h0",
+  "node-create-h1",
+  "node-update-h0",
+  "node-update-h1",
+] as const;
+// Conservative ceiling from loaded-host runs at the seed tip, rounded upward
+// from the widest observed spread. The ranges are recorded in the lane report.
+const ALLOCATION_TOLERANCE = 0.018;
+const PACKAGE_ROOT = path.resolve(import.meta.dirname, "../..");
+const DETAIL_PATH = path.join(import.meta.dirname, "baseline-details.json");
+const UPDATE_COMMAND =
+  "TYPEGRAPH_RATCHET_UPDATE=1 pnpm --filter @nicia-ai/typegraph test:perf-counts";
+const execFileAsync = promisify(execFile);
+
+function topDeltas(
+  actual: Readonly<Record<string, number>>,
+  baseline: Readonly<Record<string, number>>,
+): string[] {
+  return [...new Set([...Object.keys(actual), ...Object.keys(baseline)])]
+    .map((name) => ({
+      name,
+      delta: (actual[name] ?? 0) - (baseline[name] ?? 0),
+    }))
+    .filter(({ delta }) => delta !== 0)
+    .toSorted((left, right) => Math.abs(right.delta) - Math.abs(left.delta))
+    .slice(0, 15)
+    .map(
+      ({ name, delta }) =>
+        `${name}: ${delta > 0 ? "+" : ""}${delta.toFixed(3)}`,
+    );
+}
+
+async function readMeasurements(): Promise<
+  Readonly<Record<string, Measurement>>
+> {
+  const pairs = await Promise.all(
+    ROWS.map(async (row) => {
+      const [operation, history] = row.split("-h") as [string, string];
+      const { stdout } = await execFileAsync(
+        process.execPath,
+        [
+          "--import",
+          "tsx",
+          "scripts/perf-counts/measure.mts",
+          operation,
+          history,
+        ],
+        { cwd: PACKAGE_ROOT, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 },
+      );
+      const measurement = JSON.parse(stdout) as Measurement;
+      console.log(
+        `${row}: ${METRICS.map((metric) => `${metric}=${measurement[metric]}`).join(" ")}`,
+      );
+      return [row, measurement] as const;
+    }),
+  );
+  return Object.fromEntries(pairs);
+}
+
+async function main(): Promise<void> {
+  assertPerfLedgerOwners(loadTransitionalLedger().rows);
+  const measurements = await readMeasurements();
+  const baselines = loadRatchetBaselines();
+  const expectedFamilies = new Set(
+    ROWS.flatMap((row) => METRICS.map((metric) => `perf:${row}:${metric}`)),
+  );
+  const unexpectedFamilies = Object.keys(baselines.families).filter(
+    (family) => family.startsWith("perf:") && !expectedFamilies.has(family),
+  );
+  if (unexpectedFamilies.length > 0) {
+    throw new Error(
+      `Unexpected perf ratchet families: ${unexpectedFamilies.join(", ")}`,
+    );
+  }
+  const details = JSON.parse(fs.readFileSync(DETAIL_PATH, "utf8")) as Readonly<
+    Record<string, Measurement>
+  >;
+  const measuredByFamily: Record<string, number> = {};
+  const detailsByFamily: Record<string, readonly string[]> = {};
+  const failures: string[] = [];
+  for (const row of ROWS) {
+    const actual = measurements[row];
+    if (actual === undefined) throw new Error(`Missing measurement for ${row}`);
+    const previous = details[row];
+    if (previous === undefined)
+      throw new Error(`Missing detail baseline for ${row}`);
+    for (const metric of METRICS) {
+      if (!Number.isFinite(actual[metric]) || actual[metric] < 0) {
+        throw new Error(`Invalid ${metric} measurement for ${row}`);
+      }
+      const family = `perf:${row}:${metric}`;
+      const recorded = baselines.families[family];
+      if (recorded === undefined) throw new Error(`Missing baseline ${family}`);
+      const scaled =
+        metric === "allocatedBytes" ?
+          Math.round(actual[metric])
+        : Math.round(actual[metric] * 1000);
+      const tolerance =
+        metric === "allocatedBytes" ?
+          Math.floor(recorded.baseline * ALLOCATION_TOLERANCE)
+        : 0;
+      // Allocation profiles are sampled. Values within the published spread
+      // are treated as unchanged; a larger decrease still tightens via G0.
+      measuredByFamily[family] =
+        Math.abs(scaled - recorded.baseline) <= tolerance ?
+          recorded.baseline
+        : scaled;
+      detailsByFamily[family] = [
+        ...topDeltas(actual.functions, previous.functions).map(
+          (line) => `call ${line}`,
+        ),
+        ...topDeltas(actual.shapes, previous.shapes).map(
+          (line) => `statement ${line}`,
+        ),
+      ];
+      if (
+        metric === "allocatedBytes" &&
+        Math.abs(scaled - recorded.baseline) > tolerance &&
+        scaled < recorded.baseline &&
+        process.env["TYPEGRAPH_RATCHET_UPDATE"] !== "1"
+      ) {
+        failures.push(`${family}: sampled decrease requires ${UPDATE_COMMAND}`);
+      }
+    }
+  }
+  try {
+    assertRatchetCounts(measuredByFamily, {
+      detailsByFamily,
+      prefixes: ROWS.map((row) => `perf:${row}:`),
+    });
+  } catch (error) {
+    failures.push(
+      (error instanceof Error ? error.message : String(error)).replaceAll(
+        "pnpm --filter @nicia-ai/typegraph guards:update",
+        UPDATE_COMMAND,
+      ),
+    );
+  }
+  if (failures.length > 0) throw new Error(failures.join("\n\n"));
+  if (process.env["TYPEGRAPH_RATCHET_UPDATE"] === "1")
+    fs.writeFileSync(
+      DETAIL_PATH,
+      `${JSON.stringify(measurements, undefined, 2)}\n`,
+    );
+}
+
+await main();
