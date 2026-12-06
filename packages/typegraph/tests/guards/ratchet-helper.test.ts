@@ -844,7 +844,7 @@ describe("shared ratchet helper", () => {
           cwd: scratchRepo,
           env: {
             ...process.env,
-            PATH: `${fakeBinDir}:${process.env.PATH ?? ""}`,
+            PATH: `${fakeBinDir}:${process.env["PATH"] ?? ""}`,
           },
         },
       );
