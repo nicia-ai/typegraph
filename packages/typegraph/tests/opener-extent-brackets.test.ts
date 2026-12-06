@@ -90,6 +90,7 @@ import {
   runSettledCall,
   type StoreTransactionBackend,
   type TransactionSession,
+  withKernelStep,
   withOpenerExtent,
 } from "../src/store/operation-scope";
 import { withTransactionPreCommitHook } from "../src/store/recorded-capture";
@@ -260,6 +261,19 @@ async function countStartCalls<T>(
   const value = await work();
   const after = sampleKernelCallSequence(liveSession);
   return { value, startCalls: after - before - 1 };
+}
+
+/**
+ * Marks `session`'s end handshake as begun (`typegraph.sessionEnding`), so
+ * `startSessionCall` refuses any new kernel call with `CompilerInvariantError`.
+ */
+function beginEndHandshake(session: TransactionSession): void {
+  const ending = Object.getOwnPropertySymbols(session).find(
+    (key) => key.description === "typegraph.sessionEnding",
+  );
+  expect(ending).toBeDefined();
+  expect(Reflect.get(session, requireDefined(ending))).toBe(false);
+  Reflect.set(session, requireDefined(ending), true);
 }
 
 function sqlTextOf(query: SqlFragment): string {
@@ -1822,6 +1836,189 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
       });
     });
 
+    it("propagates a start refusal when the gateway hook throws without invoking or charging (K2-O1 case f hook throw)", async () => {
+      for (const alsoEndNative of [false, true]) {
+        const base = await engine.backend();
+        const nativeInvocations: string[] = [];
+        const observedBackend = deriveBackend(base, {
+          transaction: (fn, txOptions) =>
+            base.transaction(
+              (tx) =>
+                fn(
+                  deriveBackend(tx, {
+                    deleteNode: (params) => {
+                      nativeInvocations.push(`deleteNode:${params.id}`);
+                      return tx.deleteNode(params);
+                    },
+                    getNode: (graphId, kind, id) => {
+                      nativeInvocations.push(`getNode:${id}`);
+                      return tx.getNode(graphId, kind, id);
+                    },
+                  }),
+                ),
+              txOptions,
+            ),
+        });
+        const graph = nextGraph();
+        const [store] = await createStoreWithSchema(graph, observedBackend, {});
+
+        await store.transaction(async (tx) => {
+          const operation = enterTransactionOperation(tx);
+          const session = operationSession(operation);
+          if (alsoEndNative) {
+            recordNativeGenerationEnd(
+              session.native,
+              "ended",
+              new Error("native ended"),
+            );
+          }
+          beginEndHandshake(session);
+          nativeInvocations.length = 0;
+
+          const dispatchesObserved: string[] = [];
+          const chargedMarks: OperationEntry[] = [];
+          const restoreObserver = observeGatewayDispatches((dispatch) => {
+            dispatchesObserved.push(dispatch.member);
+          });
+          const restoreMarks = observeOperationEffectMarks((root) => {
+            chargedMarks.push(root);
+          });
+
+          let thrownAsync: unknown;
+          let thrownSync: unknown;
+          try {
+            try {
+              await withOpenerExtent(operation, async () => {
+                await operation.backend.deleteNode({
+                  graphId: graph.id,
+                  kind: "Item",
+                  id: "f-hook-throw-async",
+                });
+              });
+            } catch (error) {
+              thrownAsync = error;
+            }
+
+            try {
+              withOpenerExtent(operation, () => {
+                void operation.backend.deleteNode({
+                  graphId: graph.id,
+                  kind: "Item",
+                  id: "f-hook-throw-sync",
+                });
+              });
+            } catch (error) {
+              thrownSync = error;
+            }
+          } finally {
+            restoreMarks();
+            restoreObserver();
+          }
+
+          for (const thrown of [thrownAsync, thrownSync]) {
+            expect(thrown).toBeInstanceOf(CompilerInvariantError);
+            if (!(thrown instanceof CompilerInvariantError)) {
+              throw new TypeError(
+                "Expected start refusal CompilerInvariantError.",
+              );
+            }
+            expect(thrown.code).toBe("COMPILER_INVARIANT_ERROR");
+          }
+          expect(nativeInvocations).toEqual([]);
+          expect(dispatchesObserved).toEqual([]);
+          expect(chargedMarks).toEqual([]);
+          expect(operationEffectMarks(operation)).toBe(0);
+          expect(registeredCalls(operation)).toEqual([]);
+        });
+      }
+    });
+
+    it("keeps the gateway hook armed after a throwing start so a caught refusal followed by a second dispatch is refused again", async () => {
+      const base = await engine.backend();
+      const nativeInvocations: string[] = [];
+      const observedBackend = deriveBackend(base, {
+        transaction: (fn, txOptions) =>
+          base.transaction(
+            (tx) =>
+              fn(
+                deriveBackend(tx, {
+                  deleteNode: (params) => {
+                    nativeInvocations.push(`deleteNode:${params.id}`);
+                    return tx.deleteNode(params);
+                  },
+                }),
+              ),
+            txOptions,
+          ),
+      });
+      const graph = nextGraph();
+      const [store] = await createStoreWithSchema(graph, observedBackend, {});
+
+      await store.transaction(async (tx) => {
+        const operation = enterTransactionOperation(tx);
+        const session = operationSession(operation);
+        beginEndHandshake(session);
+        nativeInvocations.length = 0;
+
+        const dispatchesObserved: string[] = [];
+        const chargedMarks: OperationEntry[] = [];
+        const restoreObserver = observeGatewayDispatches((dispatch) => {
+          dispatchesObserved.push(dispatch.member);
+        });
+        const restoreMarks = observeOperationEffectMarks((root) => {
+          chargedMarks.push(root);
+        });
+
+        let firstError: unknown;
+        let secondError: unknown;
+        let callsAfterBoth: readonly CallId[] | undefined;
+        try {
+          await withOpenerExtent(operation, async () => {
+            try {
+              await operation.backend.deleteNode({
+                graphId: graph.id,
+                kind: "Item",
+                id: "disarm-retry-1",
+              });
+            } catch (error) {
+              firstError = error;
+            }
+            try {
+              await operation.backend.deleteNode({
+                graphId: graph.id,
+                kind: "Item",
+                id: "disarm-retry-2",
+              });
+            } catch (error) {
+              secondError = error;
+            }
+            callsAfterBoth = registeredCalls(operation);
+          });
+        } finally {
+          restoreMarks();
+          restoreObserver();
+        }
+
+        expect(firstError).toBeInstanceOf(CompilerInvariantError);
+        expect(secondError).toBeInstanceOf(CompilerInvariantError);
+        if (
+          !(firstError instanceof CompilerInvariantError) ||
+          !(secondError instanceof CompilerInvariantError)
+        ) {
+          throw new TypeError("Expected both dispatches to refuse start.");
+        }
+        expect(secondError.constructor).toBe(firstError.constructor);
+        expect(secondError.code).toBe(firstError.code);
+        expect(secondError.code).toBe("COMPILER_INVARIANT_ERROR");
+        expect(callsAfterBoth).toEqual([]);
+        expect(nativeInvocations).toEqual([]);
+        expect(dispatchesObserved).toEqual([]);
+        expect(chargedMarks).toEqual([]);
+        expect(operationEffectMarks(operation)).toBe(0);
+        expect(registeredCalls(operation)).toEqual([]);
+      });
+    });
+
     it("settles non-dispatching pre-dispatch throws through settleCallSince with bracket-entry since and leaves no kernel call (K2-O1 case g)", async () => {
       const counterBackend = createTestBackend();
       await counterBackend.transaction(async (counterTx) => {
@@ -2015,6 +2212,110 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
             const kernelOp = requireDefined(kernelOperationOf(operation));
             expect(kernelOp.scope.call).toBe(callC);
             expect(registeredCalls(operation)).toEqual([callC]);
+          }),
+        );
+        expect(third.startCalls).toBe(1);
+        expect(registeredCalls(operation)).toEqual([]);
+      });
+    });
+
+    it("starts one extent call, disarms the hook, and ends once when withKernelStep runs inside an armed extent (K2-O1 case h withKernelStep)", async () => {
+      const graph = nextGraph();
+      const [store] = await createStoreWithSchema(
+        graph,
+        await engine.backend(),
+        {},
+      );
+      await store.transaction(async (tx) => {
+        const operation = enterTransactionOperation(tx);
+        const session = operationSession(operation);
+
+        // 1. First armed bracket: withKernelStep starts the extent's own call,
+        //    runs statements on it without firing the gateway hook a second
+        //    time, leaves the call active after the step returns, and lets
+        //    withOpenerExtent end it once (startCall == 1, endCall == 1).
+        let callA: CallId | undefined;
+        const first = await countStartCalls(session, () =>
+          withOpenerExtent(operation, async () => {
+            expect(registeredCalls(operation)).toEqual([]);
+            await withKernelStep(operation, async (stepSource, kernelOp) => {
+              if (!("backend" in stepSource)) {
+                throw new TypeError("Expected Operation stepSource.");
+              }
+              const resolved = requireDefined(kernelOp);
+              callA = resolved.scope.call;
+              expect(registeredCalls(operation)).toEqual([callA]);
+              await stepSource.backend.getNode(graph.id, "Item", "h-step-a-1");
+              expect(registeredCalls(operation)).toEqual([callA]);
+              expect(stepSource === operation).toBe(true);
+              await operation.backend.getNode(graph.id, "Item", "h-step-a-2");
+              expect(registeredCalls(operation)).toEqual([callA]);
+            });
+            // Step returned without ending the extent's call; hook stays disarmed.
+            const activeCallA = requireDefined(callA);
+            expect(registeredCalls(operation)).toEqual([activeCallA]);
+            expect(
+              requireDefined(kernelViewOf(operation)).calls.get(activeCallA),
+            ).toBe("active");
+            await operation.backend.getNode(graph.id, "Item", "h-step-a-3");
+            expect(registeredCalls(operation)).toEqual([activeCallA]);
+          }),
+        );
+        expect(first.startCalls).toBe(1);
+        expect(registeredCalls(operation)).toEqual([]);
+
+        // 2. Second armed bracket on the same root (holding bracket A's ended
+        //    call): withKernelStep starts a fresh extent call, disarms the
+        //    hook, and ends once at extent exit.
+        let callB: CallId | undefined;
+        const second = await countStartCalls(session, () =>
+          withOpenerExtent(operation, async () => {
+            expect(registeredCalls(operation)).toEqual([]);
+            await withKernelStep(operation, async (stepSource, kernelOp) => {
+              if (!("backend" in stepSource)) {
+                throw new TypeError("Expected Operation stepSource.");
+              }
+              const resolved = requireDefined(kernelOp);
+              callB = resolved.scope.call;
+              expect(callB).not.toBe(callA);
+              expect(registeredCalls(operation)).toEqual([callB]);
+              await stepSource.backend.getNode(graph.id, "Item", "h-step-b-1");
+              expect(registeredCalls(operation)).toEqual([callB]);
+              expect(stepSource === operation).toBe(true);
+            });
+            const activeCallB = requireDefined(callB);
+            expect(registeredCalls(operation)).toEqual([activeCallB]);
+            expect(
+              requireDefined(kernelViewOf(operation)).calls.get(activeCallB),
+            ).toBe("active");
+          }),
+        );
+        expect(second.startCalls).toBe(1);
+        expect(registeredCalls(operation)).toEqual([]);
+
+        // 3. Child operation passed to withKernelStep inside its root's armed
+        //    extent: starts the root's one extent call and disarms the hook.
+        const child = enterOperation(session, operation);
+        let callC: CallId | undefined;
+        const third = await countStartCalls(session, () =>
+          withOpenerExtent(operation, async () => {
+            expect(registeredCalls(operation)).toEqual([]);
+            await withKernelStep(child, async (stepSource, kernelOp) => {
+              if (!("backend" in stepSource)) {
+                throw new TypeError("Expected Operation stepSource.");
+              }
+              const resolved = requireDefined(kernelOp);
+              callC = resolved.scope.call;
+              expect(callC).not.toBe(callB);
+              expect(registeredCalls(operation)).toEqual([callC]);
+              await stepSource.backend.getNode(graph.id, "Item", "h-step-c-1");
+              expect(registeredCalls(operation)).toEqual([callC]);
+              expect(stepSource === child).toBe(true);
+            });
+            const activeCallC = requireDefined(callC);
+            expect(registeredCalls(operation)).toEqual([activeCallC]);
+            await operation.backend.getNode(graph.id, "Item", "h-step-c-2");
+            expect(registeredCalls(operation)).toEqual([activeCallC]);
           }),
         );
         expect(third.startCalls).toBe(1);

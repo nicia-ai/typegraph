@@ -983,10 +983,10 @@ function bracketKernelCall(root: Operation): void {
  */
 function startLazyExtentCall(root: Operation): SessionKernelOperation {
   const call = startSessionCall(root[OPERATION_SESSION]);
+  holdRootCall(root, call);
   root[OPERATION_EXTENT_LAZY] = false;
   const slot = root[OPERATION_BEFORE_DISPATCH];
   if (slot !== undefined) slot.beforeDispatch = undefined;
-  holdRootCall(root, call);
   return call;
 }
 
@@ -1279,7 +1279,10 @@ export function withKernelStep(
   const root = source[OPERATION_ROOT];
   const own = source === root ? undefined : source[OPERATION_KERNEL];
   if (own !== undefined) return step(source, own);
-  const live = liveRootCall(root);
+  const live =
+    root[OPERATION_EXTENT_LAZY] ?
+      startLazyExtentCall(root)
+    : liveRootCall(root);
   if (live !== undefined) return step(source, live);
   const call = startSessionCall(root[OPERATION_SESSION]);
   const since = STORE_KERNEL.effectMark(call);

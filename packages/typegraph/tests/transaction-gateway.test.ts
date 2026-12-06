@@ -877,9 +877,11 @@ describe("the call layer charges a settled effect-bearing dispatch", () => {
     recordNativeGenerationEnd(native, "ended", new Error("native ended"));
 
     let charges = 0;
+    let hookCalls = 0;
     const hookError = new Error("before-dispatch start refusal");
     const slot: GatewayBeforeDispatchSlot = {
       beforeDispatch: () => {
+        hookCalls += 1;
         throw hookError;
       },
     };
@@ -891,14 +893,28 @@ describe("the call layer charges a settled effect-bearing dispatch", () => {
       slot,
     );
 
-    let thrown: unknown;
+    let thrownFirst: unknown;
     try {
       void binding.insertEdge({} as never);
     } catch (error) {
-      thrown = error;
+      thrownFirst = error;
     }
 
-    expect(thrown).toBe(hookError);
+    expect(thrownFirst).toBe(hookError);
+    expect(hookCalls).toBe(1);
+    expect(slot.beforeDispatch).toBeDefined();
+
+    // Hook stays armed after throwing, so a second dispatch retries and throws again.
+    let thrownSecond: unknown;
+    try {
+      void binding.insertEdge({} as never);
+    } catch (error) {
+      thrownSecond = error;
+    }
+
+    expect(thrownSecond).toBe(hookError);
+    expect(hookCalls).toBe(2);
+    expect(slot.beforeDispatch).toBeDefined();
     expect(charges).toBe(0);
     expect(dispatches).toEqual([]);
     expect(invocations).toEqual([]);

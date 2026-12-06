@@ -236,8 +236,10 @@ function dispatchThroughGateway(
     !dispatchesNoStatement(member)
   ) {
     const hook = beforeDispatch.beforeDispatch;
-    beforeDispatch.beforeDispatch = undefined;
     hook();
+    if (beforeDispatch.beforeDispatch === hook) {
+      beforeDispatch.beforeDispatch = undefined;
+    }
   }
   dispatchObserver?.({ member, statementClass });
   const refusal = nativeStatementRefusal(
@@ -473,8 +475,9 @@ export function deriveTransactionGateway<T extends TransactionBackend>(
 
 /**
  * Mutable one-shot slot checked before the first statement a call layer
- * dispatches: cleared before running, skipped when `undefined` or when a
- * member sends no statement.
+ * dispatches: cleared only after the hook returns normally (staying armed if
+ * it throws), and skipped when `undefined` or when a member sends no
+ * statement.
  */
 export interface GatewayBeforeDispatchSlot {
   beforeDispatch: (() => void) | undefined;
