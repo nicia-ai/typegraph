@@ -17,6 +17,14 @@ function rejectIncompleteClaimSource(
 type CompleteClaimKeys = KeyedSource<
   (typeof CLAIMS)["core"][number] | "claimEdgeCardinalityGuarded"
 >;
+type ClaimKeyArm = StatementKeys<
+  (typeof CLAIMS)["core"][number] | "claimEdgeCardinalityGuarded"
+>;
+type StatementSourceOnly =
+  ClaimKeyArm extends Parameters<typeof claimEdgeCardinalities>[0] ? false
+  : true;
+// @ts-expect-error a StatementSource-only signature drops the claim-key arm
+const statementSourceOnly: StatementSourceOnly = true;
 const completeClaimKeysAreAccepted: CompleteClaimKeys extends (
   Parameters<typeof claimEdgeCardinalities>[0]
 ) ?
@@ -26,6 +34,7 @@ const completeClaimKeysAreAccepted: CompleteClaimKeys extends (
 describe("write session source types", () => {
   it("keeps incomplete claim keys out of the claim writer", () => {
     expect(rejectIncompleteClaimSource).toBeTypeOf("function");
+    expect(statementSourceOnly).toBe(true);
     expect(completeClaimKeysAreAccepted).toBe(true);
     expectTypeOf<Parameters<typeof claimEdgeCardinalities>[0]>().toEqualTypeOf<
       KeyedSource<

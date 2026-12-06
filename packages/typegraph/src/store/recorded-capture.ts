@@ -867,8 +867,8 @@ export function guardRecordedSessionLifetime(
  *
  * `entry` is the operation the call entered, and `target` what it holds: the
  * savepoint statements go through the operation's undecorated holding beneath
- * a recorded binding ({@link Operation.control}), and through `target`
- * otherwise.
+ * a recorded binding ({@link Operation.control}), and through the backend
+ * of `entry` otherwise.
  *
  * This is deliberately the only supported savepoint seam for recorded writes.
  * Savepoints issued directly through an adopted backend remain outside the

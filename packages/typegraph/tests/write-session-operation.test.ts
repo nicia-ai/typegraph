@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import { defineEdge, defineGraph, defineNode } from "../src";
@@ -292,10 +292,10 @@ describe.each([
     expect(statementExecution.supported).toBe(true);
     if (!statementExecution.supported) return;
     await backend.transaction(async (transaction) => {
-      const receivers: object[] = [];
+      const receivers: unknown[] = [];
       const recording = deriveBackend(transaction, {
-        executeStatement: async (statement) => {
-          receivers.push(recording);
+        async executeStatement(statement) {
+          receivers.push(this);
           return requireDefined(transaction.executeStatement)(statement);
         },
       });
@@ -311,6 +311,7 @@ describe.each([
         return undefined;
       });
       const frame = enterOperation(openTransactionSession(recording));
+      const gatewayExecution = vi.spyOn(frame.backend, "executeStatement");
       const context = { statementExecution };
       await expect(
         runWritesAsRollbackUnit(
@@ -324,7 +325,9 @@ describe.each([
           },
         ),
       ).resolves.toBe(7);
-      expect(receivers).toEqual([recording, recording]);
+      expect(receivers).toHaveLength(2);
+      for (const receiver of receivers) expect(receiver).toBe(recording);
+      expect(gatewayExecution).toHaveBeenCalledTimes(2);
       expect(driverScopeCalls).toBe(1);
       expect(guardCalls).toBe(1);
       const rolledBackNode = {
@@ -355,7 +358,9 @@ describe.each([
           rolledBackNode.id,
         ),
       ).toBeUndefined();
-      expect(receivers.slice(2)).toEqual([recording, recording, recording]);
+      expect(receivers).toHaveLength(5);
+      for (const receiver of receivers) expect(receiver).toBe(recording);
+      expect(gatewayExecution).toHaveBeenCalledTimes(5);
       expect(driverScopeCalls).toBe(2);
       expect(guardCalls).toBe(2);
       registerSavepointlessSession(recording);
