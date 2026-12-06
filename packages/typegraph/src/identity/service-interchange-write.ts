@@ -42,8 +42,11 @@ import {
   type IdentityServiceContext,
   type IdentityTransferAssertion,
 } from "./service-types";
-import type { IdentityStatementSource } from "./sql-target";
-import { type IdentityTarget, type PlainNodeRef } from "./sql-target";
+import {
+  type IdentityStatementSource,
+  type IdentityTarget,
+  type PlainNodeRef,
+} from "./sql-target";
 import { type IdentityAssertionStorageRow } from "./storage-types";
 import {
   advanceIdentityTransitionCut,
