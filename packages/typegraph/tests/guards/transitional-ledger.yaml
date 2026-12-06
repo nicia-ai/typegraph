@@ -12,6 +12,15 @@ rows:
     removal:
       kind: family-at-or-below-floor
       family: raw:operations/node
+  - id: raw-operations-node-r-a1
+    family: raw:operations/node
+    count: 3
+    owner: L
+    stage: L
+    reason: "Early node operation helpers take StatementSource whose legacy arm admits a raw transaction (R-a1)"
+    removal:
+      kind: family-at-or-below-floor
+      family: raw:operations/node
   - id: raw-operations-write-w2b-early
     family: raw:operations/write
     count: 6

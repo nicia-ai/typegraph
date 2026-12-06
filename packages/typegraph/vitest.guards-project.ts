@@ -46,6 +46,7 @@ export const GUARDS_TEST_FILES = [
   "tests/lock-fence-plan-inventory.test.ts",
   "tests/missing-peer-refusal.test.ts",
   "tests/no-change-receipt-ratchet.test.ts",
+  "tests/node-operation-source-types.test.ts",
   "tests/operation-scope-ratchet.test.ts",
   "tests/operation-scope-review-edits.test.ts",
   "tests/pglite-project-inventory.test.ts",

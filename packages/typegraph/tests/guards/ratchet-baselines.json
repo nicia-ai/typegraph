@@ -110,7 +110,7 @@
     },
     "raw:operations/node": {
       "floor": 7,
-      "baseline": 9
+      "baseline": 12
     },
     "raw:operations/write": {
       "floor": 2,

@@ -355,10 +355,10 @@ const CALL_SITES: readonly InventoryEntry[] = [
   },
   {
     file: "store/operations/node-operations.ts",
-    symbol: "executeNodeHardDelete",
-    kind: "resolve-call",
+    symbol: "executeNodeHardDeleteOnOperation",
+    kind: "facade-read",
     ordinal: 1,
-    fingerprint: "resolveWriteFencePlan(target)",
+    fingerprint: "operationFacts(target).writeFencePlan",
     site: "J25",
     reason:
       "A hard delete takes the node's delete lock before its cascade reads connected edges only where writers contend; a writer-serializing plan (engine- or caller-serialized) has no concurrent edge write to wait for, so it pays no lock statement.",
@@ -376,9 +376,9 @@ const CALL_SITES: readonly InventoryEntry[] = [
   {
     file: "store/operations/node-operations.ts",
     symbol: "lockCascadeMembers",
-    kind: "resolve-call",
+    kind: "facade-read",
     ordinal: 1,
-    fingerprint: "resolveWriteFencePlan(target)",
+    fingerprint: "operationFacts(target).writeFencePlan",
     site: "J27",
     reason:
       "A composition cascade reads its members' liveness through each member's delete lock, before it reads the members' connected edges, only where writers contend, the same rule as J25's hard delete; a writer-serializing plan has no concurrent write to wait for and reads the members unlocked.",
