@@ -18,8 +18,8 @@ import {
   resolveRegisteredAtomicSqlBatchExecutor,
 } from "../src/backend/capabilities/atomic-sql-program";
 import {
-  graphCommandCoordinationAcquisition,
   mintGraphCommandCoordination,
+  presentFenceEvidence,
 } from "../src/backend/command-contract";
 import {
   backendDerivationChain,
@@ -739,14 +739,15 @@ describe("the call layer charges a settled effect-bearing dispatch", () => {
       isolation: "read_committed",
       fenceRow: "advanced",
     };
-    function acquisitionThrough(
+    function decisionThrough(
       wrapped: GraphCommandPort,
       sessionPort: GraphCommandPort,
-    ): GraphWriteFenceAcquisition {
-      return graphCommandCoordinationAcquisition(
+    ) {
+      return presentFenceEvidence(
         wrapped,
         mintGraphCommandCoordination(sessionPort, "graph", acquired),
         "graph",
+        "post-fence-commits",
       );
     }
 
@@ -754,7 +755,10 @@ describe("the call layer charges a settled effect-bearing dispatch", () => {
     Reflect.set(session, "commands", first);
     const wrappedFirst = binding.commands;
     // Read between the swaps: the derivation now holds a computed member.
-    expect(acquisitionThrough(wrappedFirst, first)).toEqual(acquired);
+    expect(decisionThrough(wrappedFirst, first)).toEqual({
+      decision: "admitted",
+      acquisition: acquired,
+    });
 
     const replaced = commandsPort();
     Reflect.set(session, "commands", replaced);
@@ -762,14 +766,17 @@ describe("the call layer charges a settled effect-bearing dispatch", () => {
 
     const observed = {
       rewrapped: wrappedReplaced !== wrappedFirst,
-      replacedSession: acquisitionThrough(wrappedReplaced, replaced),
-      firstSession: acquisitionThrough(wrappedReplaced, first),
+      replacedSession: decisionThrough(wrappedReplaced, replaced),
+      firstSession: decisionThrough(wrappedReplaced, first),
     };
     console.log("coordination read through the rewrapped port:", observed);
     expect(observed).toEqual({
       rewrapped: true,
-      replacedSession: acquired,
-      firstSession: { isolation: "unknown", fenceRow: "none" },
+      replacedSession: { decision: "admitted", acquisition: acquired },
+      firstSession: {
+        decision: "evidence-refused",
+        refusal: { code: "EVIDENCE_OTHER_GENERATION", unit: undefined },
+      },
     });
   });
 

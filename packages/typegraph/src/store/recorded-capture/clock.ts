@@ -9,15 +9,23 @@ import {
   type WriteFencePlan,
 } from "../../backend/capabilities/write-fence";
 import {
+  answersFenceQuestion,
   assertFenceAcquisitionIsFresh,
-  assertGraphCommandConvergenceIsolation,
   executeAuthoritativeGraphCommand,
-  graphCommandCoordinationAcquisition,
+  matchKeyConvergenceError,
   mintGraphCommandCoordination,
   normalizeGraphCommandIsolation,
   readGraphWriteFenceAcquisition,
 } from "../../backend/command-contract";
 import { postgresFenceSql } from "../../backend/drizzle/postgres-fence-sql";
+import type {
+  Evidence,
+  EvidenceKind,
+  EvidenceRefusal,
+  FenceDecision,
+  FenceQuestion,
+  KernelOperation,
+} from "../../backend/kernel";
 import { resolveNativeTransactionHandle } from "../../backend/native-transaction-handle";
 import { asControlSql } from "../../backend/statement-class";
 import {
@@ -78,6 +86,7 @@ import {
   isSerializationFailure,
   withRecordedRelationsPrecondition,
 } from "../../utils/sql-errors";
+import { STORE_KERNEL } from "../kernel-binding";
 import {
   nativeBackendReadOnlyGraph,
   transactionWriteAccessRefusal,
@@ -87,6 +96,7 @@ import {
   type OperationEntry,
   type ScopedStatementSource,
   type TransactionSession,
+  withKernelStep,
 } from "../operation-scope";
 import { recordedAnchorOwner } from "../recorded-anchor-origin";
 import { executeStatement } from "./guards";
@@ -220,6 +230,7 @@ declare const GRAPH_WRITE_LOCK_BRAND: unique symbol;
 
 export type GraphWriteLock = Readonly<{
   [GRAPH_WRITE_LOCK_BRAND]: true;
+  /** Kept until E-tail deletes it; read only through {@link isKeyedGraphWriteLock}. */
   coordination: GraphCommandCoordination | undefined;
   /**
    * The single-flight memo of the session the lock was taken in, when a
@@ -235,92 +246,219 @@ const UNCOORDINATED_GRAPH_WRITE_LOCK = Object.freeze({
   graphLocks: undefined,
 }) as GraphWriteLock;
 
-type GraphWriteLockEvidence = Readonly<{
+// Module-private: only `mintGraphWriteLock` attaches a lock's proof, and only
+// `graphWriteLockProof` reads it back.
+const GRAPH_WRITE_LOCK_PROOF: unique symbol = Symbol(
+  "typegraph.graphWriteLockProof",
+);
+
+/** Transitional legacy proof, kept verbatim until K2b-2 deletes it per ruling LP. */
+type LegacyGraphWriteLockProof = Readonly<{
+  arm: "legacy";
   graphId: string;
   target: object;
   nativeTransaction: object | undefined;
   acquisition: GraphWriteFenceAcquisition;
 }>;
 
-type OwnedGraphWriteLock = GraphWriteLock &
-  Readonly<{ evidence?: GraphWriteLockEvidence }>;
+/** Kernel fence evidence, present on every lock minted on an `Operation`. */
+type KernelGraphWriteLockProof = Readonly<{
+  arm: "kernel";
+  evidence: Evidence;
+}>;
 
 /**
- * Evidence is recorded on the acquired lock itself. A command port or
- * capture memo can be shared by wrappers, so neither can replace the native
- * transaction proof. Without an engine record only the exact issuing
- * backend and its direct derivation chain are trusted.
+ * Module-private: what a lock proves, carrying today's legacy proof and (when
+ * minted on an `Operation`) kernel evidence (ruling ECORE-S3).
  */
-function acquiredGraphWriteLock(
-  target: FenceTarget,
+type GraphWriteLockProof = Readonly<{
+  legacy: LegacyGraphWriteLockProof;
+  kernel: KernelGraphWriteLockProof | undefined;
+}>;
+
+type OwnedGraphWriteLock = GraphWriteLock &
+  Readonly<{ [GRAPH_WRITE_LOCK_PROOF]?: GraphWriteLockProof }>;
+
+function graphWriteLockProof(
+  lock: OwnedGraphWriteLock,
+): GraphWriteLockProof | undefined {
+  return lock[GRAPH_WRITE_LOCK_PROOF];
+}
+
+/** THE "does this lock hold a keyed fence" predicate (replaces `lock.coordination !== undefined`, E-tail's three sites). */
+export function isKeyedGraphWriteLock(lock: GraphWriteLock): boolean {
+  return graphWriteLockProof(lock) !== undefined;
+}
+
+/** The kernel evidence kind of an acquisition: the advanced row makes it a fence, else a lock. One owner. */
+function graphWriteEvidenceKind(
+  acquisition: GraphWriteFenceAcquisition,
+): EvidenceKind {
+  return acquisition.fenceRow === "advanced" ? "fence" : "lock";
+}
+
+export function graphWriteLockRefusedError(
+  graphId: string,
+  refusal: EvidenceRefusal,
+): CompilerInvariantError {
+  return new CompilerInvariantError(
+    "A keyed graph write lock cannot serve another graph or transaction.",
+    { graphId, refusal: refusal.code },
+  );
+}
+
+/**
+ * Evidence is recorded on the acquired lock itself. Every lock carries today's
+ * legacy proof; a lock minted inside a kernel step on an `Operation` also
+ * carries kernel `Evidence` from `STORE_KERNEL.mintEvidence`.
+ */
+function mintGraphWriteLock(
+  stepSource: StatementSource,
+  operation: KernelOperation | undefined,
   port: GraphCommandPort,
   graphId: string,
   acquisition: GraphWriteFenceAcquisition,
   graphLocks: RecordedGraphLockMemo | undefined,
 ): GraphWriteLock {
-  const evidence: GraphWriteLockEvidence = Object.freeze({
+  const target = fenceTargetOf(stepSource);
+  const legacy: LegacyGraphWriteLockProof = Object.freeze({
+    arm: "legacy",
     graphId,
     target,
     nativeTransaction: resolveNativeTransactionHandle(target),
     acquisition,
   });
+  const kernel: KernelGraphWriteLockProof | undefined =
+    operation === undefined ? undefined : (
+      Object.freeze({
+        arm: "kernel",
+        evidence: STORE_KERNEL.mintEvidence(
+          operation,
+          graphId,
+          graphWriteEvidenceKind(acquisition),
+          acquisition,
+        ),
+      })
+    );
+  const proof: GraphWriteLockProof = Object.freeze({ legacy, kernel });
   const lock = {
     coordination: mintGraphCommandCoordination(port, graphId, acquisition),
     graphLocks,
   } as GraphWriteLock;
-  Object.defineProperty(lock, "evidence", { value: evidence });
+  Object.defineProperty(lock, GRAPH_WRITE_LOCK_PROOF, { value: proof });
   return Object.freeze(lock);
 }
 
-/** Reads the acquisition only on the graph and native transaction that earned it. */
-export function graphWriteLockAcquisitionFor(
-  source: ScopedStatementSource,
+/**
+ * Transitional legacy presentation arm (ECORE-S3; deleted by K2b-2 per ruling
+ * LP): today's `fenceAcquisitionOn` ownership test verbatim.
+ */
+function presentLegacyGraphWriteLock(
+  stepSource: StatementSource,
   graphId: string,
-  lock: GraphWriteLock,
-): GraphWriteFenceAcquisition | undefined {
-  return fenceAcquisitionOn(source, graphId, lock);
-}
-
-function fenceAcquisitionOn(
-  source: StatementSource,
-  graphId: string,
-  lock: OwnedGraphWriteLock,
-): GraphWriteFenceAcquisition | undefined {
-  if (lock.coordination === undefined) return undefined;
-  const target = fenceTargetOf(source);
-  const evidence = lock.evidence;
+  legacy: LegacyGraphWriteLockProof,
+  question: FenceQuestion,
+): FenceDecision {
+  const target = fenceTargetOf(stepSource);
   const owner =
-    evidence?.nativeTransaction === undefined ?
-      evidence !== undefined && isSameSessionBackend(target, evidence.target)
-    : resolveNativeTransactionHandle(target) === evidence.nativeTransaction;
-  if (evidence?.graphId !== graphId || !owner) {
-    throw new CompilerInvariantError(
-      "A keyed graph write lock cannot serve another graph or transaction.",
-      { graphId },
-    );
+    legacy.nativeTransaction === undefined ?
+      isSameSessionBackend(target, legacy.target)
+    : resolveNativeTransactionHandle(target) === legacy.nativeTransaction;
+  if (legacy.graphId !== graphId || !owner) {
+    return {
+      decision: "evidence-refused",
+      refusal: {
+        code:
+          legacy.graphId === graphId ?
+            "EVIDENCE_OTHER_GENERATION"
+          : "EVIDENCE_OTHER_GRAPH",
+        unit: undefined,
+      },
+    };
   }
-  return evidence.acquisition;
+  return answersFenceQuestion(legacy.acquisition, question) ?
+      { decision: "admitted", acquisition: legacy.acquisition }
+    : { decision: "stale-snapshot", acquisition: legacy.acquisition };
 }
 
 /**
- * Bind verified evidence to the exact port read by this command. A getter
- * may provide a different transparent wrapper for every dispatch.
+ * THE decision whether `lock` may serve `stepSource` for `graphId`, and what
+ * its acquisition answers to `question`. `undefined` for a lock that holds no
+ * keyed fence ({@link isKeyedGraphWriteLock}).
+ *
+ * Runs inside the caller's `withKernelStep`: `operation` is that step's. Under
+ * ruling ECORE-S3, the kernel decides whenever both the lock and the presenter
+ * are on the kernel arm, and its decision is final (never re-judged on
+ * `proof.legacy`). Otherwise today's legacy ownership test decides verbatim.
  */
-function coordinationOnPort(
-  source: StatementSource,
+function presentGraphWriteLockOn(
+  stepSource: StatementSource,
+  operation: KernelOperation | undefined,
   graphId: string,
   lock: GraphWriteLock,
+  question: FenceQuestion,
+): FenceDecision | undefined {
+  if (!isKeyedGraphWriteLock(lock)) return undefined;
+  const proof = graphWriteLockProof(lock);
+  if (proof === undefined) return undefined;
+  if (proof.kernel !== undefined && operation !== undefined) {
+    return STORE_KERNEL.presentFenceEvidence(
+      operation,
+      proof.kernel.evidence,
+      graphId,
+      question,
+    );
+  }
+  return presentLegacyGraphWriteLock(
+    stepSource,
+    graphId,
+    proof.legacy,
+    question,
+  );
+}
+
+/**
+ * THE presentation decision for a Store-side caller outside `clock.ts`, run in
+ * a sync `withKernelStep` over `source`.
+ */
+export function presentGraphWriteLock(
+  source: ScopedStatementSource,
+  graphId: string,
+  lock: GraphWriteLock,
+  question: FenceQuestion,
+): FenceDecision | undefined {
+  return withKernelStep(source, (stepSource, operation) =>
+    presentGraphWriteLockOn(stepSource, operation, graphId, lock, question),
+  );
+}
+
+/**
+ * Derives a fresh command-port coordination token bound to the exact `port`
+ * read for this command from the presented graph-write lock decision.
+ */
+function commandCoordinationForPort(
+  stepSource: StatementSource,
+  operation: KernelOperation | undefined,
   port: GraphCommandPort,
-): GraphCommandCoordination | undefined {
-  const acquisition = fenceAcquisitionOn(source, graphId, lock);
-  const coordination = lock.coordination;
-  if (acquisition === undefined || coordination === undefined) return undefined;
-  return (
-      graphCommandCoordinationAcquisition(port, coordination, graphId) ===
-        acquisition
-    ) ?
-      coordination
-    : mintGraphCommandCoordination(port, graphId, acquisition);
+  fence: GraphWriteFence | undefined,
+): "none" | GraphCommandCoordination {
+  if (fence === undefined) return "none";
+  const decision = presentGraphWriteLockOn(
+    stepSource,
+    operation,
+    fence.graphId,
+    fence.lock,
+    "post-fence-commits",
+  );
+  if (decision === undefined) return "none";
+  if (decision.decision === "evidence-refused") {
+    throw graphWriteLockRefusedError(fence.graphId, decision.refusal);
+  }
+  return mintGraphCommandCoordination(
+    port,
+    fence.graphId,
+    decision.acquisition,
+  );
 }
 
 /** The fence a graph command runs under: the graph and the lock held on it. */
@@ -359,12 +497,16 @@ export function executeGraphCommand(
   command: GraphCommand,
   fence?: GraphWriteFence,
 ): Promise<GraphCommandResult> {
-  const port = graphCommandPortOf(source);
-  const coordination =
-    fence === undefined ? "none" : (
-      (coordinationOnPort(source, fence.graphId, fence.lock, port) ?? "none")
+  return withKernelStep(source, (stepSource, operation) => {
+    const port = graphCommandPortOf(stepSource);
+    const coordination = commandCoordinationForPort(
+      stepSource,
+      operation,
+      port,
+      fence,
     );
-  return executeAuthoritativeGraphCommand(port, command, coordination);
+    return executeAuthoritativeGraphCommand(port, command, coordination);
+  });
 }
 
 /**
@@ -377,12 +519,15 @@ export function assertGraphWriteLockConverges(
   graphId: string,
   lock: GraphWriteLock,
 ): void {
-  const port = graphCommandPortOf(source);
-  assertGraphCommandConvergenceIsolation(
-    port,
-    graphId,
-    requireDefined(coordinationOnPort(source, graphId, lock, port)),
+  const decision = requireDefined(
+    presentGraphWriteLock(source, graphId, lock, "post-fence-commits"),
   );
+  if (decision.decision === "evidence-refused") {
+    throw graphWriteLockRefusedError(graphId, decision.refusal);
+  }
+  if (decision.decision === "stale-snapshot") {
+    throw matchKeyConvergenceError(decision.acquisition);
+  }
 }
 
 /**
@@ -396,20 +541,23 @@ export function acquiredGraphWriteLockFromCombinedFence(
   acquisition: GraphWriteFenceAcquisition,
   graphLocks: RecordedGraphLockMemo | undefined,
 ): GraphWriteLock {
-  const target = fenceTargetOf(source);
-  memoizeAcquiredRecordedGraphWriteLock(
-    target,
-    graphLocks,
-    graphId,
-    acquisition,
-  );
-  return acquiredGraphWriteLock(
-    target,
-    graphCommandPortOf(source),
-    graphId,
-    acquisition,
-    ownGraphLockMemo(target, graphId, graphLocks),
-  );
+  return withKernelStep(source, (stepSource, operation) => {
+    const target = fenceTargetOf(stepSource);
+    memoizeAcquiredRecordedGraphWriteLock(
+      target,
+      graphLocks,
+      graphId,
+      acquisition,
+    );
+    return mintGraphWriteLock(
+      stepSource,
+      operation,
+      graphCommandPortOf(stepSource),
+      graphId,
+      acquisition,
+      ownGraphLockMemo(target, graphId, graphLocks),
+    );
+  });
 }
 
 /**
@@ -644,7 +792,7 @@ export function recordedGraphWriteLockWrites(
  * top of this.
  */
 export async function lockRecordedGraphWrite(
-  source: ScopedStatementSource,
+  source: StatementSource,
   graphId: string,
   graphLocks: RecordedGraphLockMemo | undefined,
 ): Promise<GraphWriteLock> {
@@ -656,39 +804,52 @@ async function lockGraphWriteOn(
   graphId: string,
   graphLocks: RecordedGraphLockMemo | undefined,
 ): Promise<GraphWriteLock> {
-  const target = fenceTargetOf(source);
-  const fence = keyedRecordedGraphFence(target, "recorded graph write");
+  const fence = keyedRecordedGraphFence(
+    fenceTargetOf(source),
+    "recorded graph write",
+  );
   if (fence === undefined) return uncapturedGraphWriteLock();
-  const port = graphCommandPortOf(source);
-  const memo = ownGraphLockMemo(target, graphId, graphLocks);
-  const acquire = (): Promise<GraphWriteFenceAcquisition> =>
-    executeGraphWriteFenceStatement(
-      source,
-      target,
-      fence.sql.acquireKeyedWithIsolation(
-        RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE,
+  return withKernelStep(source, async (stepSource, operation) => {
+    const target = fenceTargetOf(stepSource);
+    const port = graphCommandPortOf(stepSource);
+    const memo = ownGraphLockMemo(target, graphId, graphLocks);
+    const acquire = (): Promise<GraphWriteFenceAcquisition> =>
+      executeGraphWriteFenceStatement(
+        stepSource,
+        target,
+        fence.sql.acquireKeyedWithIsolation(
+          RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE,
+          graphId,
+        ),
+      );
+    if (memo === undefined) {
+      return mintGraphWriteLock(
+        stepSource,
+        operation,
+        port,
         graphId,
-      ),
-    );
-  if (memo === undefined) {
-    return acquiredGraphWriteLock(
-      target,
+        await acquire(),
+        undefined,
+      );
+    }
+    let pending = memo.get(graphId);
+    if (pending === undefined) {
+      pending = acquire().catch((error: unknown) => {
+        memo.delete(graphId);
+        throw error;
+      });
+      memo.set(graphId, pending);
+    }
+    const acquisition = await pending;
+    return mintGraphWriteLock(
+      stepSource,
+      operation,
       port,
       graphId,
-      await acquire(),
-      undefined,
+      acquisition,
+      memo,
     );
-  }
-  let pending = memo.get(graphId);
-  if (pending === undefined) {
-    pending = acquire().catch((error: unknown) => {
-      memo.delete(graphId);
-      throw error;
-    });
-    memo.set(graphId, pending);
-  }
-  const acquisition = await pending;
-  return acquiredGraphWriteLock(target, port, graphId, acquisition, memo);
+  });
 }
 
 /**
@@ -785,72 +946,95 @@ async function lockGraphDecisionOn(
   sessionGraphLocks: RecordedGraphLockMemo | undefined,
 ): Promise<GraphWriteLock> {
   // A frame that holds no keyed fence cannot acquire one out of lock order.
-  if (held !== undefined && held.coordination === undefined) return held;
-  const heldAcquisition =
-    held === undefined ? undefined : fenceAcquisitionOn(source, graphId, held);
-  const target = fenceTargetOf(source);
-  const fence = keyedRecordedGraphFence(target, "recorded graph write");
-  if (fence === undefined) return held ?? uncapturedGraphWriteLock();
-  assertDecisionLockOfSession(graphId, held, sessionGraphLocks);
-  const memo = decisionGraphLockMemo(target, graphId, held, sessionGraphLocks);
-  if (held !== undefined && heldAcquisition?.fenceRow === "advanced")
-    return held;
-  const memoized = memo?.get(graphId);
-  if (memoized !== undefined) {
-    const acquisition = await memoized;
-    if (acquisition.fenceRow === "advanced") {
-      return acquiredGraphWriteLock(
-        target,
-        graphCommandPortOf(source),
+  if (held !== undefined && !isKeyedGraphWriteLock(held)) return held;
+  return withKernelStep(source, async (stepSource, operation) => {
+    const heldDecision =
+      held === undefined ? undefined : (
+        presentGraphWriteLockOn(
+          stepSource,
+          operation,
+          graphId,
+          held,
+          "post-fence-commits",
+        )
+      );
+    if (heldDecision?.decision === "evidence-refused") {
+      throw graphWriteLockRefusedError(graphId, heldDecision.refusal);
+    }
+    const heldAcquisition = heldDecision?.acquisition;
+    const target = fenceTargetOf(stepSource);
+    const fence = keyedRecordedGraphFence(target, "recorded graph write");
+    if (fence === undefined) return held ?? uncapturedGraphWriteLock();
+    assertDecisionLockOfSession(graphId, held, sessionGraphLocks);
+    const memo = decisionGraphLockMemo(
+      target,
+      graphId,
+      held,
+      sessionGraphLocks,
+    );
+    if (held !== undefined && heldAcquisition?.fenceRow === "advanced") {
+      return held;
+    }
+    const memoized = memo?.get(graphId);
+    if (memoized !== undefined) {
+      const acquisition = await memoized;
+      if (acquisition.fenceRow === "advanced") {
+        return mintGraphWriteLock(
+          stepSource,
+          operation,
+          graphCommandPortOf(stepSource),
+          graphId,
+          acquisition,
+          memo,
+        );
+      }
+    }
+    const { acquireKeyedSnapshotFence } = fence.sql;
+    if (acquireKeyedSnapshotFence === undefined) {
+      return held ?? lockGraphWriteOn(stepSource, graphId, memo);
+    }
+    // Read before the fence statement: a source without a port is refused
+    // before anything runs.
+    const port = graphCommandPortOf(stepSource);
+    const pending = executeGraphWriteFenceStatement(
+      stepSource,
+      target,
+      acquireKeyedSnapshotFence(
+        RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE,
         graphId,
-        acquisition,
-        memo,
+      ),
+    );
+    if (memo === undefined) {
+      return mintGraphWriteLock(
+        stepSource,
+        operation,
+        port,
+        graphId,
+        await pending,
+        undefined,
       );
     }
-  }
-  const { acquireKeyedSnapshotFence } = fence.sql;
-  if (acquireKeyedSnapshotFence === undefined) {
-    return held ?? lockGraphWriteOn(source, graphId, memo);
-  }
-  // Read before the fence statement: a source without a port is refused
-  // before anything runs.
-  const port = graphCommandPortOf(source);
-  const pending = executeGraphWriteFenceStatement(
-    source,
-    target,
-    acquireKeyedSnapshotFence(
-      RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE,
-      graphId,
-    ),
-  );
-  if (memo === undefined) {
-    return acquiredGraphWriteLock(
-      target,
+    // The memo is what a later frame of this transaction reads, and what the
+    // recorded savepoint coordinator checkpoints: a rollback to a savepoint
+    // taken before this statement restores the entry it replaced, so the row
+    // advance that rollback undid is not remembered as done.
+    const memoizedPending = pending.catch((error: unknown) => {
+      if (memo.get(graphId) === memoizedPending) {
+        if (memoized === undefined) memo.delete(graphId);
+        else memo.set(graphId, memoized);
+      }
+      throw error;
+    });
+    memo.set(graphId, memoizedPending);
+    return mintGraphWriteLock(
+      stepSource,
+      operation,
       port,
       graphId,
-      await pending,
-      undefined,
+      await memoizedPending,
+      memo,
     );
-  }
-  // The memo is what a later frame of this transaction reads, and what the
-  // recorded savepoint coordinator checkpoints: a rollback to a savepoint
-  // taken before this statement restores the entry it replaced, so the row
-  // advance that rollback undid is not remembered as done.
-  const memoizedPending = pending.catch((error: unknown) => {
-    if (memo.get(graphId) === memoizedPending) {
-      if (memoized === undefined) memo.delete(graphId);
-      else memo.set(graphId, memoized);
-    }
-    throw error;
   });
-  memo.set(graphId, memoizedPending);
-  return acquiredGraphWriteLock(
-    target,
-    port,
-    graphId,
-    await memoizedPending,
-    memo,
-  );
 }
 
 /**
@@ -876,11 +1060,28 @@ export async function fenceLockOnlyDecision(
   held: GraphWriteLock,
   refusal: Readonly<{ code: string; subject: string }>,
 ): Promise<void> {
-  const lock = await lockGraphDecisionOn(source, graphId, held, undefined);
-  const acquisition = fenceAcquisitionOn(source, graphId, lock);
-  if (acquisition !== undefined) {
-    assertFenceAcquisitionIsFresh(graphId, acquisition, refusal);
-  }
+  await withKernelStep(source, async (stepSource, operation) => {
+    const lock = await lockGraphDecisionOn(
+      stepSource,
+      graphId,
+      held,
+      undefined,
+    );
+    const decision = presentGraphWriteLockOn(
+      stepSource,
+      operation,
+      graphId,
+      lock,
+      "post-fence-commits",
+    );
+    if (decision === undefined) return;
+    if (decision.decision === "evidence-refused") {
+      throw graphWriteLockRefusedError(graphId, decision.refusal);
+    }
+    if (decision.decision === "stale-snapshot") {
+      assertFenceAcquisitionIsFresh(graphId, decision.acquisition, refusal);
+    }
+  });
 }
 
 function failInvalidClock(value: unknown, cause?: unknown): never {

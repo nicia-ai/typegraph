@@ -33,6 +33,7 @@ export const GUARDS_TEST_FILES = [
   "tests/drizzle-reachability.test.ts",
   "tests/drizzle-zone-inventory.test.ts",
   "tests/entrypoint-rendering-parity.test.ts",
+  "tests/fence-evidence.test.ts",
   "tests/graph-merge/composition-orphan-docs.test.ts",
   "tests/graph-relations.test.ts",
   "tests/guards/guards-project-completeness.test.ts",
@@ -74,6 +75,7 @@ export const GUARDS_TEST_FILES = [
  * `vitest run` executes them exclusively under `guards-pglite`.
  */
 export const GUARDS_PGLITE_TEST_FILES = [
+  "tests/catalog-owner.test.ts",
   "tests/engine-profile-derivable-keys.test.ts",
   "tests/fence-binding.test.ts",
   "tests/kernel-binding.test.ts",

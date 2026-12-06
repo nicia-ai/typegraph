@@ -263,11 +263,32 @@ const legacyPattern = {
   cast: /=\s*\{\}\s*as\s/,
 } as const;
 
+const {
+  createSourceFile,
+  forEachChild,
+  isAsExpression,
+  isBinaryExpression,
+  isBindingElement,
+  isNonNullExpression,
+  isObjectLiteralExpression,
+  isParameter,
+  isParenthesizedExpression,
+  isPropertyDeclaration,
+  isSatisfiesExpression,
+  isTypeAssertionExpression,
+  isTypeNode,
+  isVariableDeclaration,
+  JSDocParsingMode,
+  ScriptKind,
+  ScriptTarget,
+  SyntaxKind,
+} = ts;
+
 const ASSIGNMENT_OPERATORS: ReadonlySet<ts.SyntaxKind> = new Set([
-  ts.SyntaxKind.EqualsToken,
-  ts.SyntaxKind.QuestionQuestionEqualsToken,
-  ts.SyntaxKind.BarBarEqualsToken,
-  ts.SyntaxKind.AmpersandAmpersandEqualsToken,
+  SyntaxKind.EqualsToken,
+  SyntaxKind.QuestionQuestionEqualsToken,
+  SyntaxKind.BarBarEqualsToken,
+  SyntaxKind.AmpersandAmpersandEqualsToken,
 ]);
 
 function inspectEmptyObjectLiteral(expression: ts.Expression): Readonly<{
@@ -278,16 +299,16 @@ function inspectEmptyObjectLiteral(expression: ts.Expression): Readonly<{
   let unwrapped: ts.Expression = expression;
   let hasCast = false;
   while (
-    ts.isParenthesizedExpression(unwrapped) ||
-    ts.isAsExpression(unwrapped) ||
-    ts.isSatisfiesExpression(unwrapped) ||
-    ts.isTypeAssertionExpression(unwrapped) ||
-    ts.isNonNullExpression(unwrapped)
+    isParenthesizedExpression(unwrapped) ||
+    isAsExpression(unwrapped) ||
+    isSatisfiesExpression(unwrapped) ||
+    isTypeAssertionExpression(unwrapped) ||
+    isNonNullExpression(unwrapped)
   ) {
     if (
-      ts.isAsExpression(unwrapped) ||
-      ts.isSatisfiesExpression(unwrapped) ||
-      ts.isTypeAssertionExpression(unwrapped)
+      isAsExpression(unwrapped) ||
+      isSatisfiesExpression(unwrapped) ||
+      isTypeAssertionExpression(unwrapped)
     ) {
       hasCast = true;
     }
@@ -295,16 +316,15 @@ function inspectEmptyObjectLiteral(expression: ts.Expression): Readonly<{
   }
   return {
     isEmptyObject:
-      ts.isObjectLiteralExpression(unwrapped) &&
-      unwrapped.properties.length === 0,
+      isObjectLiteralExpression(unwrapped) && unwrapped.properties.length === 0,
     hasCast,
     literal: unwrapped,
   };
 }
 
 const AST_PARSE_OPTIONS: ts.CreateSourceFileOptions = {
-  languageVersion: ts.ScriptTarget.Latest,
-  jsDocParsingMode: ts.JSDocParsingMode.ParseNone,
+  languageVersion: ScriptTarget.Latest,
+  jsDocParsingMode: JSDocParsingMode.ParseNone,
 };
 
 /**
@@ -375,24 +395,46 @@ function hasEmptyBracesAfterDelimiter(source: string): boolean {
 
 type RawFoundSite = Omit<FoundSite, "ordinal">;
 
+const KIND_FIRST_TYPE = SyntaxKind.FirstTypeNode;
+const KIND_LAST_TYPE = SyntaxKind.LastTypeNode;
+const KIND_IMPORT_DECLARATION = SyntaxKind.ImportDeclaration;
+const KIND_INTERFACE_DECLARATION = SyntaxKind.InterfaceDeclaration;
+const KIND_TYPE_ALIAS_DECLARATION = SyntaxKind.TypeAliasDeclaration;
+const KIND_VARIABLE_DECLARATION = SyntaxKind.VariableDeclaration;
+const KIND_PROPERTY_DECLARATION = SyntaxKind.PropertyDeclaration;
+const KIND_BINARY_EXPRESSION = SyntaxKind.BinaryExpression;
+const KIND_PARAMETER = SyntaxKind.Parameter;
+const KIND_BINDING_ELEMENT = SyntaxKind.BindingElement;
+
 function matchEmptyObjectAstTarget(node: ts.Node): ts.Expression | undefined {
+  const kind = node.kind;
   if (
-    (ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node)) &&
-    node.initializer !== undefined
+    kind === KIND_VARIABLE_DECLARATION ||
+    kind === KIND_PROPERTY_DECLARATION
   ) {
-    const inspected = inspectEmptyObjectLiteral(node.initializer);
-    return inspected.isEmptyObject ? inspected.literal : undefined;
+    if (
+      (isVariableDeclaration(node) || isPropertyDeclaration(node)) &&
+      node.initializer !== undefined
+    ) {
+      const inspected = inspectEmptyObjectLiteral(node.initializer);
+      return inspected.isEmptyObject ? inspected.literal : undefined;
+    }
+    return undefined;
+  }
+  if (kind === KIND_BINARY_EXPRESSION) {
+    if (
+      isBinaryExpression(node) &&
+      ASSIGNMENT_OPERATORS.has(node.operatorToken.kind)
+    ) {
+      // Record any assignment whose RHS is an empty literal, whatever its parent.
+      const inspected = inspectEmptyObjectLiteral(node.right);
+      return inspected.isEmptyObject ? inspected.literal : undefined;
+    }
+    return undefined;
   }
   if (
-    ts.isBinaryExpression(node) &&
-    ASSIGNMENT_OPERATORS.has(node.operatorToken.kind)
-  ) {
-    // Record any assignment whose RHS is an empty literal, whatever its parent.
-    const inspected = inspectEmptyObjectLiteral(node.right);
-    return inspected.isEmptyObject ? inspected.literal : undefined;
-  }
-  if (
-    (ts.isParameter(node) || ts.isBindingElement(node)) &&
+    (kind === KIND_PARAMETER || kind === KIND_BINDING_ELEMENT) &&
+    (isParameter(node) || isBindingElement(node)) &&
     node.initializer !== undefined
   ) {
     const inspected = inspectEmptyObjectLiteral(node.initializer);
@@ -404,18 +446,20 @@ function matchEmptyObjectAstTarget(node: ts.Node): ts.Expression | undefined {
 }
 
 function isPureTypeSubtree(node: ts.Node): boolean {
+  const kind = node.kind;
   return (
-    ts.isImportDeclaration(node) ||
-    ts.isInterfaceDeclaration(node) ||
-    ts.isTypeAliasDeclaration(node) ||
-    ts.isTypeNode(node)
+    kind === KIND_IMPORT_DECLARATION ||
+    kind === KIND_INTERFACE_DECLARATION ||
+    kind === KIND_TYPE_ALIAS_DECLARATION ||
+    (kind >= KIND_FIRST_TYPE && kind <= KIND_LAST_TYPE) ||
+    isTypeNode(node)
   );
 }
 
 function hasEmptyObjectAstTarget(node: ts.Node): boolean {
   if (isPureTypeSubtree(node)) return false;
   if (matchEmptyObjectAstTarget(node) !== undefined) return true;
-  return ts.forEachChild(node, hasEmptyObjectAstTarget) === true;
+  return forEachChild(node, hasEmptyObjectAstTarget) === true;
 }
 
 function scanSourceWithAst(
@@ -424,23 +468,23 @@ function scanSourceWithAst(
   parsedCache?: { value?: ts.SourceFile },
 ): readonly FoundSite[] {
   if (!hasEmptyBracesAfterDelimiter(source)) return [];
-  const quickParsed = ts.createSourceFile(
+  const quickParsed = createSourceFile(
     file,
     source,
     AST_PARSE_OPTIONS,
     /* setParentNodes */ false,
-    ts.ScriptKind.TS,
+    ScriptKind.TS,
   );
   if (!hasEmptyObjectAstTarget(quickParsed)) return [];
 
   const parsed =
     parsedCache?.value ??
-    ts.createSourceFile(
+    createSourceFile(
       file,
       source,
       AST_PARSE_OPTIONS,
       /* setParentNodes */ true,
-      ts.ScriptKind.TS,
+      ScriptKind.TS,
     );
   if (parsedCache !== undefined) {
     parsedCache.value = parsed;
@@ -449,13 +493,7 @@ function scanSourceWithAst(
   const rawSites: RawFoundSite[] = [];
 
   function visit(node: ts.Node): void {
-    if (
-      ts.isImportDeclaration(node) ||
-      ts.isInterfaceDeclaration(node) ||
-      ts.isTypeAliasDeclaration(node)
-    ) {
-      return;
-    }
+    if (isPureTypeSubtree(node)) return;
     const literal = matchEmptyObjectAstTarget(node);
     if (literal !== undefined) {
       const literalStart = literal.getStart(parsed);
@@ -469,7 +507,7 @@ function scanSourceWithAst(
         line: (lines[line] ?? "").trim(),
       });
     }
-    ts.forEachChild(node, visit);
+    forEachChild(node, visit);
   }
 
   visit(parsed);
@@ -503,12 +541,12 @@ function scanSourceWithLegacyPattern(
         legacyPattern.statement.exec(rawLine) ??
         legacyPattern.cast.exec(rawLine);
       const offset = lineStartOffset + (match?.index ?? 0);
-      parsed ??= ts.createSourceFile(
+      parsed ??= createSourceFile(
         file,
         source,
         AST_PARSE_OPTIONS,
         /* setParentNodes */ true,
-        ts.ScriptKind.TS,
+        ScriptKind.TS,
       );
       if (parsedCache !== undefined) {
         parsedCache.value = parsed;
@@ -754,9 +792,13 @@ describe("data-keyed bag ratchet", () => {
   });
 
   it("scans the tree cheaply enough to stay in the unit suite", () => {
-    const started = performance.now();
+    // Measure per-worker CPU time (user + system ms) rather than wall clock so
+    // the 2000ms budget stays strict on unloaded hosts (where CPU >= wall) and
+    // does not flake under heavy parallel-worker CPU contention.
+    const cpuStart = process.cpuUsage();
     const rescan = scanForEmptyObjectAccumulators();
-    const elapsedMs = performance.now() - started;
+    const cpuDelta = process.cpuUsage(cpuStart);
+    const elapsedMs = (cpuDelta.user + cpuDelta.system) / 1000;
 
     expect(rescan.astSites.length).toBe(scan.astSites.length);
     expect(rescan.legacySites.length).toBe(scan.legacySites.length);

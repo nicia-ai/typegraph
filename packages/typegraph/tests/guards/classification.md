@@ -227,3 +227,14 @@ Audited when merging batch 19 (K1-2 + KT rounds 4–5) into `phase0/g0`:
 | `tests/kernel-binding.test.ts` | allowlist | yes (`guards-pglite`) | Batch 19 (K1-2) added `describe("no command session in the kernel (K-O19)")` reading `src/backend/kernel/**`, `src/store/kernel-binding.ts`, and `src/store/operation-scope.ts` via `readFileSync` to forbid `commandSession` / `scope.session`; also boots PGlite so registered in `GUARDS_PGLITE_TEST_FILES`. |
 | `tests/kernel/kernel-additive-contract.test.ts` | behavioural | no | Runtime kernel tests for K1-S8 additive unit-name and `failStep` outcome contracts over `fake-backend.ts`. |
 | `tests/kernel/kernel-predicate-sweep.test.ts` | behavioural | no | Opt-in KT-3 public-predicate mutant sweep against the KT-1 graph oracle (skipped unless `TYPEGRAPH_KT3_SWEEP=1`). |
+
+## Post-base upstream test files merged from `origin/feat/write-gateway` (`ea31984e`) (4 new, 2 guards)
+
+Audited when merging batches 20–21 (B1a + E-core) into `phase0/g0`:
+
+| File | Class | Guard | Evidence |
+| --- | --- | --- | --- |
+| `tests/bundle-binding-dispatch.test.ts` | behavioural | no | SQLite + PGlite runtime suite (`pglite`) verifying capability bundle binding dispatch across statement handles. |
+| `tests/bundled-statement.test.ts` | behavioural | no | SQLite + PGlite runtime suite (`pglite`) verifying bundled set-update statement execution. |
+| `tests/catalog-owner.test.ts` | allowlist | yes (`guards-pglite`) | Batch 20 (B1a) statically scans `src/**/*.ts` via `readFileSync` to assert `"CATALOG_UNAVAILABLE"` is spelled at one source site, and boots PGlite; registered in `GUARDS_PGLITE_TEST_FILES`. |
+| `tests/fence-evidence.test.ts` | allowlist | yes (`guards`) | Batch 21 (E-core) statically scans `src/` via TypeScript AST and `readFileSync` (E-O7, E-O9, E-O10, E-O11 static pins) without booting PGlite; registered in `GUARDS_TEST_FILES`. |

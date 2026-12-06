@@ -22,11 +22,13 @@
  * layer beneath dispatch (a projection's member bodies): they are not
  * counted, and each name must exist in the file.
  */
+import { readFileSync } from "node:fs";
 import path from "node:path";
 
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
+import { isBundleBindingReceiver } from "../scripts/bundle-member-access-scan";
 import {
   assertStatementSiteRatchet,
   loadStatementSiteLedger,
@@ -277,6 +279,13 @@ function scanStatementSites(ledger: StatementSiteLedgerFile): SiteScan {
         if (excluded.has(name)) return;
       }
       if (ts.isPropertyAccessExpression(node)) {
+        const receiverType = checker.getNonNullableType(
+          checker.getTypeAtLocation(node.expression),
+        );
+        if (isBundleBindingReceiver(checker, receiverType)) {
+          ts.forEachChild(node, visit);
+          return;
+        }
         const symbol = checker.getSymbolAtLocation(node.name);
         const member = classify(symbol);
         if (member !== undefined && member.kind !== "fact") {
@@ -288,6 +297,13 @@ function scanStatementSites(ledger: StatementSiteLedgerFile): SiteScan {
         ts.isBindingElement(node) &&
         ts.isObjectBindingPattern(node.parent)
       ) {
+        const receiverType = checker.getNonNullableType(
+          checker.getTypeAtLocation(node.parent),
+        );
+        if (isBundleBindingReceiver(checker, receiverType)) {
+          ts.forEachChild(node, visit);
+          return;
+        }
         const propertyName = node.propertyName ?? node.name;
         if (ts.isIdentifier(propertyName)) {
           const property = checker
@@ -345,6 +361,11 @@ function sitesByFileAndCategory(
 }
 
 describe("statement-site ledger", () => {
+  it("uses the shared brand skip", () => {
+    expect(readFileSync(import.meta.filename, "utf8")).not.toContain(
+      "BUNDLE" + "_BINDING",
+    );
+  });
   it(
     "every file's statement sites equal its ledger row",
     { timeout: SCAN_TIMEOUT_MS },

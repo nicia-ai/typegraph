@@ -21,6 +21,15 @@ rows:
     removal:
       kind: family-at-or-below-floor
       family: raw:recorded-capture
+  - id: raw-recorded-capture-e-core
+    family: raw:recorded-capture
+    count: 1
+    owner: L
+    stage: L
+    reason: "E-core-1 RAW +1 (FOLD-C6b R1): lockRecordedGraphWrite widened to StatementSource for B2b; removed by legacy-arm deletion"
+    removal:
+      kind: family-at-or-below-floor
+      family: raw:recorded-capture
   - id: raw-search-sync-w2a
     family: raw:search-sync
     count: 8
@@ -121,3 +130,14 @@ rows:
           pattern: "[K]-O27"
           paths:
             - tests
+  - id: e-core-legacy-proof-arm
+    family: none
+    count: 0
+    owner: L
+    stage: L
+    reason: "E-core legacy proof arm in clock.ts; removed when the legacy StatementSource arm is deleted"
+    removal:
+      kind: pattern-absent
+      pattern: '[a]rm: "legacy"'
+      paths:
+        - src/store/recorded-capture/clock.ts
