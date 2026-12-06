@@ -70,7 +70,6 @@ import {
 import { runRecordedTransactionSavepoint } from "../src/store/recorded-capture";
 import * as clockModule from "../src/store/recorded-capture/clock";
 import {
-  acquiredGraphWriteLockFromCombinedFence,
   assertGraphWriteLockConverges,
   createRecordedGraphLockMemo,
   executeGraphCommand,
@@ -78,9 +77,11 @@ import {
   type GraphWriteLock,
   graphWriteLockRefusedError,
   isKeyedGraphWriteLock,
+  lockGraphWriteByCombinedFence,
   lockRecordedGraphDecision,
   lockRecordedGraphWrite,
   presentGraphWriteLock,
+  type RecordedGraphLockMemo,
   uncapturedGraphWriteLock,
 } from "../src/store/recorded-capture/clock";
 import { requireDefined } from "../src/utils/presence";
@@ -104,7 +105,7 @@ type KeyedTxOptions = Readonly<{
   preserveBaseCommands?: boolean;
   onFenceStatement?: () => void;
   onPortRead?: (port: GraphCommandPort) => void;
-  onCommand?: (coordination: unknown) => void;
+  onCommand?: (coordination: "none" | GraphCommandCoordination) => void;
 }>;
 
 const PARITY_NODE_COMMAND: NodeCreateCommand = {
@@ -209,7 +210,7 @@ function sessionUnbracketedSet(
 }
 
 function makeRecordingPort(
-  onCommand?: (coordination: unknown) => void,
+  onCommand?: (coordination: "none" | GraphCommandCoordination) => void,
 ): GraphCommandPort {
   return {
     session: "transaction",
@@ -445,11 +446,22 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
   });
 
   it("E-O4: preserves fenceTarget, command port, and memo identity across steps with single acquisition", async () => {
+    // eslint-disable-next-line unicorn/consistent-function-scoping -- This fixture belongs to E-O4 only.
+    function commandFor(graphId: string): NodeCreateCommand {
+      return {
+        ...PARITY_NODE_COMMAND,
+        plan: {
+          ...PARITY_NODE_COMMAND.plan,
+          params: { ...PARITY_NODE_COMMAND.plan.params, graphId },
+        },
+      };
+    }
     const { backend } = createLocalSqliteBackend();
     try {
       await backend.transaction(async (rawTx) => {
         let fenceStatements = 0;
         const portsSeen: GraphCommandPort[] = [];
+        const coordinationSeen: GraphCommandCoordination[] = [];
         // Every read of `commands` returns a brand-new port wrapper with its
         // own session identity so no port check passes by construction.
         const keyedTx = createKeyedAdvisoryTx(rawTx, {
@@ -460,6 +472,9 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
           onPortRead: (port) => {
             portsSeen.push(port);
           },
+          onCommand: (coordination) => {
+            if (coordination !== "none") coordinationSeen.push(coordination);
+          },
         });
         const session = openTransactionSession(keyedTx);
         const siblingSession = openTransactionSession(keyedTx);
@@ -468,14 +483,18 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
         const siblingOp = enterOperation(siblingSession);
 
         // 1. Production `lockRecordedGraphWrite` (first write): acquires once,
-        // reads `commands` once, binds `lock.coordination` to that exact port,
+        // sends a command whose token is bound to the port it reached,
         // carries kernel evidence (refused on siblingOp over same native tx).
         const firstLock = await lockRecordedGraphWrite(op, "graph-id", memo);
+        await executeGraphCommand(op, commandFor("graph-id"), {
+          graphId: "graph-id",
+          lock: firstLock,
+        });
         expect(fenceStatements).toBe(1);
         expect(portsSeen).toHaveLength(1);
         expect(firstLock.graphLocks).toBe(memo);
         const port1 = requireDefined(portsSeen[0]);
-        const firstCoord = requireDefined(firstLock.coordination);
+        const firstCoord = requireDefined(coordinationSeen[0]);
         expect(
           presentFenceEvidence(
             port1,
@@ -505,14 +524,18 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
         });
 
         // 2. Second `lockRecordedGraphWrite`: memo hit (still 1 acquisition),
-        // fresh port read bound to the second lock's coordination, kernel evidence present.
+        // fresh command token bound to its port, kernel evidence present.
         const secondLock = await lockRecordedGraphWrite(op, "graph-id", memo);
+        await executeGraphCommand(op, commandFor("graph-id"), {
+          graphId: "graph-id",
+          lock: secondLock,
+        });
         expect(fenceStatements).toBe(1);
         expect(portsSeen).toHaveLength(2);
         const port2 = requireDefined(portsSeen[1]);
         expect(port2).not.toBe(port1);
         expect(secondLock.graphLocks).toBe(memo);
-        const secondCoord = requireDefined(secondLock.coordination);
+        const secondCoord = requireDefined(coordinationSeen[1]);
         expect(
           presentFenceEvidence(
             port2,
@@ -542,19 +565,23 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
         });
 
         // 3. Production `lockRecordedGraphDecision`: hits memo (advanced row),
-        // reads `commands` once, binds coordination to that exact port, kernel evidence present.
+        // sends a fresh command token to its port, kernel evidence present.
         const decisionLock = await lockRecordedGraphDecision(
           op,
           "graph-id",
           undefined,
           memo,
         );
+        await executeGraphCommand(op, commandFor("graph-id"), {
+          graphId: "graph-id",
+          lock: decisionLock,
+        });
         expect(fenceStatements).toBe(1);
         expect(portsSeen).toHaveLength(3);
         const port3 = requireDefined(portsSeen[2]);
         expect(port3).not.toBe(port2);
         expect(decisionLock.graphLocks).toBe(memo);
-        const decisionCoord = requireDefined(decisionLock.coordination);
+        const decisionCoord = requireDefined(coordinationSeen[2]);
         expect(
           presentFenceEvidence(
             port3,
@@ -583,19 +610,29 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
           refusal: { code: "EVIDENCE_OTHER_GENERATION", unit: undefined },
         });
 
-        // 4. Production `acquiredGraphWriteLockFromCombinedFence`: seeds the
-        // same memo, reads `commands` once, binds coordination to that exact port.
-        const combinedLock = acquiredGraphWriteLockFromCombinedFence(
-          op,
-          "graph-combined",
-          { isolation: "read_committed", fenceRow: "advanced" },
-          memo,
+        // 4. Production combined fence: seeds the same memo; the next command
+        // sends a token bound to the port it reaches.
+        const combinedLock = requireDefined(
+          await lockGraphWriteByCombinedFence(
+            op,
+            "graph-combined",
+            () =>
+              Promise.resolve({
+                isolation: "read_committed",
+                fenceRow: "advanced",
+              }),
+            memo,
+          ),
         );
+        await executeGraphCommand(op, commandFor("graph-combined"), {
+          graphId: "graph-combined",
+          lock: combinedLock,
+        });
         expect(portsSeen).toHaveLength(4);
         const port4 = requireDefined(portsSeen[3]);
         expect(port4).not.toBe(port3);
         expect(combinedLock.graphLocks).toBe(memo);
-        const combinedCoord = requireDefined(combinedLock.coordination);
+        const combinedCoord = requireDefined(coordinationSeen[3]);
         expect(
           presentFenceEvidence(
             port4,
@@ -631,6 +668,10 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
           "graph-combined",
           memo,
         );
+        await executeGraphCommand(op, commandFor("graph-combined"), {
+          graphId: "graph-combined",
+          lock: followUpLock,
+        });
         expect(fenceStatements).toBe(1);
         expect(portsSeen).toHaveLength(5);
         const port5 = requireDefined(portsSeen[4]);
@@ -638,12 +679,55 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
         expect(
           presentFenceEvidence(
             port5,
-            requireDefined(followUpLock.coordination),
+            requireDefined(coordinationSeen[4]),
             "graph-combined",
             "post-fence-commits",
           ).decision,
         ).toBe("admitted");
       });
+
+      // Two real transaction sessions each acquire their own fence. A memo
+      // from the first session must be refused by the second.
+      let firstSessionMemo: RecordedGraphLockMemo | undefined;
+      let firstSessionAcquisitions = 0;
+      let secondSessionAcquisitions = 0;
+      await backend.transaction(async (rawTx) => {
+        const keyedTx = createKeyedAdvisoryTx(rawTx, {
+          onFenceStatement: () => {
+            firstSessionAcquisitions += 1;
+          },
+        });
+        const session = openTransactionSession(keyedTx);
+        firstSessionMemo = createRecordedGraphLockMemo(session);
+        await lockRecordedGraphWrite(
+          enterOperation(session),
+          "eo4-session-memo",
+          firstSessionMemo,
+        );
+      });
+      await backend.transaction(async (rawTx) => {
+        const keyedTx = createKeyedAdvisoryTx(rawTx, {
+          onFenceStatement: () => {
+            secondSessionAcquisitions += 1;
+          },
+        });
+        const session = openTransactionSession(keyedTx);
+        const operation = enterOperation(session);
+        await lockRecordedGraphWrite(
+          operation,
+          "eo4-session-memo",
+          createRecordedGraphLockMemo(session),
+        );
+        await expect(
+          lockRecordedGraphWrite(
+            operation,
+            "eo4-session-memo",
+            requireDefined(firstSessionMemo),
+          ),
+        ).rejects.toThrow(CompilerInvariantError);
+      });
+      expect(firstSessionAcquisitions).toBe(1);
+      expect(secondSessionAcquisitions).toBe(1);
 
       // Two captured writes in one `store.transaction` on a keyed history Store
       // issue exactly one fence acquisition (memo single-flight end-to-end).
@@ -716,11 +800,17 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
         expect(kernelViewOf(opener)?.calls.size).toBe(0);
         expect(sessionUnbracketedSet(session).size).toBe(0);
 
-        const combined = acquiredGraphWriteLockFromCombinedFence(
-          opener,
-          "g-eo5-combined",
-          { isolation: "read_committed", fenceRow: "advanced" },
-          memo,
+        const combined = requireDefined(
+          await lockGraphWriteByCombinedFence(
+            opener,
+            "g-eo5-combined",
+            () =>
+              Promise.resolve({
+                isolation: "read_committed",
+                fenceRow: "advanced",
+              }),
+            memo,
+          ),
         );
         expect(isKeyedGraphWriteLock(combined)).toBe(true);
         expect(kernelViewOf(opener)?.calls.size).toBe(0);
@@ -891,11 +981,17 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
 
         // Seed a lock whose fenceRow is "none" so fenceLockOnlyDecision's
         // nested lockGraphDecisionOn must execute acquireKeyedSnapshotFence.
-        const initialLock = acquiredGraphWriteLockFromCombinedFence(
-          opener,
-          "g-upgrade",
-          { isolation: "read_committed", fenceRow: "none" },
-          undefined,
+        const initialLock = requireDefined(
+          await lockGraphWriteByCombinedFence(
+            opener,
+            "g-upgrade",
+            () =>
+              Promise.resolve({
+                isolation: "read_committed",
+                fenceRow: "none",
+              }),
+            undefined,
+          ),
         );
         expect(observedCallCounts).toEqual([]);
 
@@ -1503,11 +1599,13 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
         const port = graphCommandPortOf(op);
 
         for (const acquisition of staleAcquisitions) {
-          const lock = acquiredGraphWriteLockFromCombinedFence(
-            op,
-            "graph-conv",
-            acquisition,
-            undefined,
+          const lock = requireDefined(
+            await lockGraphWriteByCombinedFence(
+              op,
+              "graph-conv",
+              () => Promise.resolve(acquisition),
+              undefined,
+            ),
           );
           const coordination = mintGraphCommandCoordination(
             port,
@@ -1601,7 +1699,7 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
         const session = openTransactionSession(keyedTx);
         const op = enterOperation(session);
 
-        // Lock minted on mintPort (lock.coordination is bound to mintPort).
+        // The lock carries the acquisition; each command mints its own port token.
         const lock = await lockRecordedGraphWrite(op, "graph-a", undefined);
         expect(isKeyedGraphWriteLock(lock)).toBe(true);
 
@@ -1632,9 +1730,13 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
 
         expect(first.port).toBe(wrapperPortOne);
         expect(second.port).toBe(wrapperPortTwo);
-        expect(firstCoord).not.toBe(lock.coordination);
-        expect(secondCoord).not.toBe(lock.coordination);
         expect(firstCoord).not.toBe(secondCoord);
+        expect(() =>
+          wrapperPortTwo.execute(PARITY_NODE_COMMAND, {
+            session: "transaction",
+            coordination: firstCoord,
+          }),
+        ).toThrow(CompilerInvariantError);
 
         // Each token is bound to its own port's session identity and refused on the other.
         expect(

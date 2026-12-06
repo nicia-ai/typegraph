@@ -113,6 +113,8 @@ import {
   type AdapterBackend,
   type BackendCapabilities,
   type GraphBackend,
+  type GraphCommandCoordination,
+  type GraphCommandPort,
 } from "../../../src/backend/types";
 import {
   lockIdentityEnablementNodes,
@@ -126,6 +128,10 @@ import {
   registerGraphTemplate,
 } from "../../../src/schema/graph-templates";
 import { lockRecordedGraphWrite } from "../../../src/store/recorded-capture";
+import {
+  executeGraphCommand,
+  isKeyedGraphWriteLock,
+} from "../../../src/store/recorded-capture/clock";
 import { generateId } from "../../../src/utils/id";
 import { requireDefined } from "../../../src/utils/presence";
 import { createLoggedPgliteClient } from "../../lock-fence-test-utils";
@@ -575,18 +581,55 @@ export function registerWriteFenceConformanceIntegrationTests(
             );
             const graphId = `write-fence-conformance-${generateId()}`;
             await backend.transaction(async (tx) => {
+              let received: GraphCommandCoordination | undefined;
+              const port: GraphCommandPort = {
+                session: "transaction",
+                execute(_command, execution) {
+                  if (execution.coordination !== "none") {
+                    received = execution.coordination;
+                  }
+                  return Promise.resolve({
+                    outcome: "rejected",
+                    entity: "node",
+                    reason: "unknown",
+                  });
+                },
+              };
+              const operation = enterTransactionOperation(
+                deriveBackend(tx, { commands: port }),
+              );
               const lock = await lockRecordedGraphWrite(
-                enterTransactionOperation(tx),
+                operation,
                 graphId,
                 undefined,
               );
+              await executeGraphCommand(
+                operation,
+                {
+                  kind: "node.create",
+                  plan: {
+                    entity: "node",
+                    params: {
+                      graphId,
+                      kind: "FenceProbe",
+                      id: "probe",
+                      props: {},
+                    },
+                    idGenerated: true,
+                    mode: { kind: "ordinary" },
+                    claims: [],
+                    projections: [],
+                  },
+                },
+                { graphId, lock },
+              );
               const coordination = requireDefined(
-                lock.coordination,
-                "an advisory-mechanism lock always mints coordination",
+                received,
+                "an advisory-mechanism command always receives coordination",
               );
               expect(
                 presentFenceEvidence(
-                  tx.commands,
+                  port,
                   coordination,
                   graphId,
                   "post-fence-commits",
@@ -620,7 +663,7 @@ export function registerWriteFenceConformanceIntegrationTests(
             );
             // No key was ever acquired, so there is nothing to certify: a
             // caller-serialized mechanism never mints a coordination token.
-            expect(lock.coordination).toBeUndefined();
+            expect(isKeyedGraphWriteLock(lock)).toBe(false);
           });
         } finally {
           await fixture.close();
@@ -942,18 +985,55 @@ export function registerWriteFenceConformanceIntegrationTests(
             // mechanism's `isolationFactExpression` rides the SAME acquisition
             // statement `postgresFenceSql` already supplies.
             await backend.transaction(async (tx) => {
+              let received: GraphCommandCoordination | undefined;
+              const port: GraphCommandPort = {
+                session: "transaction",
+                execute(_command, execution) {
+                  if (execution.coordination !== "none") {
+                    received = execution.coordination;
+                  }
+                  return Promise.resolve({
+                    outcome: "rejected",
+                    entity: "node",
+                    reason: "unknown",
+                  });
+                },
+              };
+              const operation = enterTransactionOperation(
+                deriveBackend(tx, { commands: port }),
+              );
               const lock = await lockRecordedGraphWrite(
-                enterTransactionOperation(tx),
+                operation,
                 graphId,
                 undefined,
               );
+              await executeGraphCommand(
+                operation,
+                {
+                  kind: "node.create",
+                  plan: {
+                    entity: "node",
+                    params: {
+                      graphId,
+                      kind: "FenceProbe",
+                      id: "probe",
+                      props: {},
+                    },
+                    idGenerated: true,
+                    mode: { kind: "ordinary" },
+                    claims: [],
+                    projections: [],
+                  },
+                },
+                { graphId, lock },
+              );
               const coordination = requireDefined(
-                lock.coordination,
-                "a row-mechanism lock always mints coordination",
+                received,
+                "a row-mechanism command always receives coordination",
               );
               expect(
                 presentFenceEvidence(
-                  tx.commands,
+                  port,
                   coordination,
                   graphId,
                   "post-fence-commits",
@@ -1028,18 +1108,55 @@ export function registerWriteFenceConformanceIntegrationTests(
           ).resolves.toBeUndefined();
 
           await backend.transaction(async (tx) => {
+            let received: GraphCommandCoordination | undefined;
+            const port: GraphCommandPort = {
+              session: "transaction",
+              execute(_command, execution) {
+                if (execution.coordination !== "none") {
+                  received = execution.coordination;
+                }
+                return Promise.resolve({
+                  outcome: "rejected",
+                  entity: "node",
+                  reason: "unknown",
+                });
+              },
+            };
+            const operation = enterTransactionOperation(
+              deriveBackend(tx, { commands: port }),
+            );
             const lock = await lockRecordedGraphWrite(
-              enterTransactionOperation(tx),
+              operation,
               graphId,
               undefined,
             );
+            await executeGraphCommand(
+              operation,
+              {
+                kind: "node.create",
+                plan: {
+                  entity: "node",
+                  params: {
+                    graphId,
+                    kind: "FenceProbe",
+                    id: "probe",
+                    props: {},
+                  },
+                  idGenerated: true,
+                  mode: { kind: "ordinary" },
+                  claims: [],
+                  projections: [],
+                },
+              },
+              { graphId, lock },
+            );
             const coordination = requireDefined(
-              lock.coordination,
-              "a row-mechanism lock always mints coordination",
+              received,
+              "a row-mechanism command always receives coordination",
             );
             expect(
               presentFenceEvidence(
-                tx.commands,
+                port,
                 coordination,
                 graphId,
                 "post-fence-commits",

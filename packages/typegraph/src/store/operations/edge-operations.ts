@@ -229,6 +229,7 @@ import {
   assertGraphWriteLockConverges,
   executeGraphCommand,
   type GraphWriteLock,
+  isKeyedGraphWriteLock,
 } from "../recorded-capture/clock";
 import {
   appliedResolvedMutationSet,
@@ -1432,7 +1433,7 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
             : { kind: "durable", identity: durableMatchIdentity },
         };
         const result =
-          lock.coordination === undefined && command.match.kind === "dynamic" ?
+          !isKeyedGraphWriteLock(lock) && command.match.kind === "dynamic" ?
             {
               outcome: "unsupported" as const,
               entity: "edge" as const,
@@ -5976,7 +5977,7 @@ export async function executeEdgeBulkGetOrCreateByEndpoints<G extends GraphDef>(
           // still derives create-vs-found from the fenced snapshot, so enforce
           // the same freshness contract as the single-item command before the
           // first create. Existing-only batches never reach this gate.
-          if (lock.coordination !== undefined) {
+          if (isKeyedGraphWriteLock(lock)) {
             assertGraphWriteLockConverges(target, ctx.graphId, lock);
           }
           const createInputs = toCreate.map((entry) => entry.input);
