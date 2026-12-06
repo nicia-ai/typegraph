@@ -19,6 +19,7 @@ import {
   unkeyedSource,
   unoverlaidStatementOperation,
 } from "../store/operation-scope";
+import { createDataKeyedBag } from "../utils/object";
 import type { CatalogIndexBehavior } from "./capabilities/catalog";
 import type { EngineRecordedTimeMembers } from "./capabilities/recorded-time";
 import {
@@ -189,6 +190,21 @@ export function statementMember<K extends BindableStatementKey>(
   return typeof member === "function" ?
       (member as StatementCallable<K>)
     : undefined;
+}
+
+/** Resolve a bundle's members through one statement handle, or name its first missing member. */
+export function statementMembers<M extends BindableStatementKey>(
+  source: KeyedSource<NoInfer<M>>,
+  names: readonly M[],
+): Readonly<{ bound: Record<string, unknown> }> | Readonly<{ missing: M }> {
+  const handle = statementHandle(unkeyedSource(source));
+  const bound = createDataKeyedBag<unknown>();
+  for (const name of names) {
+    const member = statementMemberValue(handle, name);
+    if (typeof member !== "function") return { missing: name };
+    bound[name] = member;
+  }
+  return { bound };
 }
 
 /**
