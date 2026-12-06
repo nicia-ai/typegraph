@@ -2595,7 +2595,10 @@ export function overlayOperation(
   const base = operation.backend;
   return rebindOperation(
     operation,
-    deriveBackend(base, overrideTableMembers(base, table, restates)),
+    deriveBackend(
+      base,
+      overrideTableMembers(base, table, restates, operationSession(operation)),
+    ),
   );
 }
 
@@ -2631,11 +2634,19 @@ export function installSessionCaptureOverrides<T extends CaptureOverrideTable>(
   }
   assertCaptureTable(table);
   const held = session[SESSION_TRANSACTION];
-  const surface = deriveBackend(held, overrideTableMembers(held, table, true));
+  const surface = deriveBackend(
+    held,
+    overrideTableMembers(held, table, true, session),
+  );
   session[SESSION_TRANSACTION] = sessionGateway(
     surface,
     sessionLiveness(session),
   );
+}
+
+/** The kernel session identity used by capture dispatch for this Store session. */
+export function captureKernelSession(session: TransactionSession): object {
+  return session[SESSION_KERNEL];
 }
 
 const handedOutSessions = new WeakSet<TransactionSession>();

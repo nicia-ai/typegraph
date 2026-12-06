@@ -532,6 +532,7 @@ import {
   clearPendingRecordedGraphWrites,
   createMutationWitness,
   createRecordedBackend,
+  createRecordedCaptureInstall,
   createRecordedTransactionScope,
   ensureRevisionOrigin,
   ensureRevisionOriginsRelation,
@@ -539,6 +540,7 @@ import {
   lockRecordedGraphWrite,
   mintsOriginNamespacedAnchor,
   readRecordedClock,
+  type RecordedCaptureInstall,
   recordedCaptureRequiresCallbackTransactionError,
   recordedCaptureSealedError,
   type RecordedFlushInstants,
@@ -1751,6 +1753,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    */
   readonly #baseBackend: RawBackend;
   readonly #backend: GraphWriteBackend;
+  readonly #captureInstall: RecordedCaptureInstall | undefined;
   /**
    * The `claims` bundle's memoized, at-most-once verdict thunk (ruling B7
    * refinement 2), minted from `#backend` — the same object every claimed
@@ -1961,10 +1964,17 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           readSchema,
         )
       : externalRecordedRead;
+    this.#captureInstall =
+      this.#captureEnabled ? createRecordedCaptureInstall() : undefined;
     this.#backend =
       this.#captureEnabled ?
         asGraphWriteBackend(
-          createRecordedBackend(backend, resolvedSchema, graph.id),
+          createRecordedBackend(
+            backend,
+            resolvedSchema,
+            graph.id,
+            this.#captureInstall,
+          ),
         )
       : asGraphWriteBackend(backend);
     this.#claimsVerdict = createClaimsVerdictThunk(this.#backend);
@@ -2497,6 +2507,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           this.#batchPointRead,
           this.#sqlSchema(),
           transactionOwnsSqliteWriteLock(target),
+          this.#captureInstall,
         )
       : undefined;
     // A cascade or flush that fails leaves the scope unflushed: its
@@ -5892,6 +5903,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               this.#batchPointRead,
               this.#sqlSchema(),
               false,
+              this.#captureInstall,
             )
           : undefined;
         if (scope !== undefined) {

@@ -110,13 +110,13 @@ const INVENTORY: readonly InventoryEntry[] = [
   },
   {
     file: "store/operation-scope.ts",
-    line: "deriveBackend(base, overrideTableMembers(base, table, restates)),",
+    line: "deriveBackend(",
     reason:
       "A transaction operation with an override table in front of its handle (the statement facade's withOverrides): a derivation of the call's own handle whose statements stay charged to the call.",
   },
   {
     file: "store/operation-scope.ts",
-    line: "const surface = deriveBackend(held, overrideTableMembers(held, table, true));",
+    line: "const surface = deriveBackend(",
     reason:
       "A session capture table installed on the session's surface (recorded capture, the mutation witness): the derivation remains on the session, which openBoundTransactionSession never reassigns, restating capabilities.",
   },

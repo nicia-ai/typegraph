@@ -69,11 +69,18 @@ function capabilitiesAfter(
     : attenuated;
 }
 
+const frozenCaptureSnapshots = new WeakMap<object, ResolvedOverrides>();
+
 /** Per key, the overrides of `tables` (outermost first), innermost first. */
 function resolveOverrides(
   tables: readonly OverrideTable[],
 ): ResolvedOverrides | undefined {
   if (tables.length === 0) return undefined;
+  const soleTable = tables.length === 1 ? tables[0] : undefined;
+  if (soleTable !== undefined && Object.isFrozen(soleTable)) {
+    const cached = frozenCaptureSnapshots.get(soleTable);
+    if (cached !== undefined) return cached;
+  }
   const chains = new Map<string, Override[]>();
   for (const table of tables.toReversed()) {
     for (const key of Object.keys(table)) {
@@ -84,6 +91,8 @@ function resolveOverrides(
       else chain.push(override);
     }
   }
+  if (soleTable !== undefined && Object.isFrozen(soleTable))
+    frozenCaptureSnapshots.set(soleTable, chains);
   return chains;
 }
 
