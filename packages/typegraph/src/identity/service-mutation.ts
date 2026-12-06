@@ -72,7 +72,10 @@ import {
   refKey,
   registeredPlainRef,
 } from "./service-read";
-import { type IdentityServiceContext } from "./service-types";
+import {
+  type IdentityCallContext,
+  type IdentityServiceContext,
+} from "./service-types";
 import {
   executeIdentityStatement,
   identityChunkSize,
@@ -1431,7 +1434,7 @@ export function identityAssertionRequests<G extends GraphDef>(
 }
 
 export async function assertPair<G extends GraphDef>(
-  ctx: IdentityServiceContext<G>,
+  ctx: IdentityCallContext<G>,
   target: StatementSource,
   relation: IdentityRelation,
   request: IdentityAssertionRequest,

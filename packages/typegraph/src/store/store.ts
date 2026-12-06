@@ -11261,7 +11261,7 @@ function identityMigrationRequiredError(
 
 /** One fenced, revision-neutral entry for public and startup identity repair. */
 function rebuildIdentityClosureWithSchemaFence<G extends GraphDef>(
-  identityContext: Omit<IdentityRebuildContext<G>, "backend">,
+  identityContext: IdentityRebuildContext<G>,
   writeContext: WriteTransactionContext,
   // The pooled root (public and startup repair), or the entry of the
   // transaction the caller is recomputing inside.
@@ -11271,10 +11271,7 @@ function rebuildIdentityClosureWithSchemaFence<G extends GraphDef>(
     writeContext,
     entry,
     async (_operation, _lock, _transactionMode, frame) =>
-      rebuildIdentityClosureForContext(
-        { ...identityContext, backend: operationEntryBackend(frame) },
-        frame,
-      ),
+      rebuildIdentityClosureForContext(identityContext, frame),
     { didWrite: () => false },
   );
 }
