@@ -98,7 +98,7 @@ const RAW_STATEMENT_TARGET_BASELINE = {
   // Transitional +2 (owner: L): `assertNodeUpdatePreconditionSupported` and
   // `nodeRowPrecondition` take `StatementSource`, whose legacy arm admits a
   // raw transaction.
-  "operations/node": 9,
+  "operations/node": 12,
   "operations/composition": 15,
   // Transitional +6 (owner: L): `bundledRootAutocommitBackendOf`,
   // `isSchemaFencedInsertEligibleSource`, `canFuseSchemaFenceInFirstWrite`,
