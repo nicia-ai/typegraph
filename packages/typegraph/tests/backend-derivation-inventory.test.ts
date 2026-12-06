@@ -48,7 +48,7 @@ import {
   diffSymbolInventory,
   enclosingSymbolPath,
   formatSymbolSiteKey,
-  normalizeCallHeaderText,
+  normalizeAstNodeText,
 } from "./guards/ast-symbol-key";
 
 const SOURCE_ROOT = path.resolve(
@@ -91,7 +91,7 @@ type InventoryEntry = Readonly<{
   kind: SeamConstructor;
   /** 1-based ordinal within `(file, symbol, kind)` in source order. */
   ordinal: number;
-  /** Normalized call-header fingerprint (callee, type arguments, arguments/keys). */
+  /** Complete normalized call source fingerprint (comments stripped, whitespace collapsed). */
   fingerprint: string;
   /** What this wrapper is for. Mandatory. */
   reason: string;
@@ -113,7 +113,7 @@ const INVENTORY: readonly InventoryEntry[] = [
     kind: "deriveTransactionSessionBackendByMember",
     ordinal: 1,
     fingerprint:
-      "deriveTransactionSessionBackendByMember(base, (key, value) => { ... })",
+      "deriveTransactionSessionBackendByMember(base, (key, value) => gatewayMember(session, key, value, undefined))",
     reason:
       "The write gateway's session layer: every member, nested port function and atomic executor of a transaction session is classified (read, control, effect) at one wrapper; deriving per member keeps the session declaration, the atomic-session evidence and every resource proof without wrapping members no call reaches.",
   },
@@ -123,7 +123,7 @@ const INVENTORY: readonly InventoryEntry[] = [
     kind: "deriveTransactionSessionBackendByMember",
     ordinal: 1,
     fingerprint:
-      "deriveTransactionSessionBackendByMember(session.base as T, (key, value) => { ... }, gateway)",
+      "deriveTransactionSessionBackendByMember(session.base as T, (key, value) => gatewayMember(session, key, value, charge), gateway)",
     reason:
       "The write gateway's call layer, minted lazily per root call over the session layer: the same session, each settled effect-bearing dispatch charged to the root call's own counter rather than to the session its sibling calls share.",
   },
@@ -238,7 +238,8 @@ const INVENTORY: readonly InventoryEntry[] = [
       "buildPostgresEngineProfileInternal/lateMembers/runSchemaWriteTransaction/attempt",
     kind: "deriveBackend",
     ordinal: 1,
-    fingerprint: "deriveBackend(txBackend, { executeSchemaDdl })",
+    fingerprint:
+      "deriveBackend(txBackend, { executeSchemaDdl(ddl: string): Promise<void> { releaseNativeTransaction(tx); return txBackend.executeSchemaDdl(ddl); } })",
     reason:
       "The control-releasing view of a schema-write transaction, handed to a preflight and to a public schemaWriteTransaction callback: executeSchemaDdl is overridden to release control of the transaction first (that port forwards arbitrary SQL); every other member, and the transaction's connection, stays the same.",
   },
@@ -247,7 +248,8 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "buildPostgresEngineProfileInternal/lateMembers/trustedImport",
     kind: "deriveBackend",
     ordinal: 1,
-    fingerprint: "deriveBackend(tx, { executeRaw })",
+    fingerprint:
+      "deriveBackend(tx, { executeRaw<T>(sqlText: string, params: readonly unknown[]): Promise<readonly T[]> { return executeCompiled<T>({ params, sql: sqlText }); } })",
     reason:
       "Trusted import runs its bulk path against the caller's transaction with the temporary-write members overridden; the rest of the transaction backend must stay reachable.",
   },
@@ -257,7 +259,7 @@ const INVENTORY: readonly InventoryEntry[] = [
     kind: "deriveBackend",
     ordinal: 1,
     fingerprint:
-      "deriveBackend(backend, { commitSchemaVersion, setActiveVersion, ...(backend.commitSchemaVersionIfKindsEmpty === undefined ? {} : { commitSchemaVersionIfKindsEmpty }), ...(backend.commitSchemaVersionWithPreflight === undefined ? {} : { commitSchemaVersionWithPreflight }), ...(backend.setActiveVersionWithPreflight === undefined ? {} : { setActiveVersionWithPreflight }), ...(backend.instantiateGraphTemplate === undefined ? {} : { instantiateGraphTemplate }), ...(backend.registerGraphTemplate === undefined ? {} : { registerGraphTemplate }), ...(backend.schemaWriteTransaction === undefined ? {} : { schemaWriteTransaction }) })",
+      'deriveBackend(backend, { commitSchemaVersion: () => Promise.reject(fixedSchemaError("commitSchemaVersion")), setActiveVersion: () => Promise.reject(fixedSchemaError("setActiveVersion")), ...(backend.commitSchemaVersionIfKindsEmpty === undefined ? {} : { commitSchemaVersionIfKindsEmpty: () => Promise.reject(fixedSchemaError("commitSchemaVersionIfKindsEmpty")) }), ...(backend.commitSchemaVersionWithPreflight === undefined ? {} : { commitSchemaVersionWithPreflight: () => Promise.reject(fixedSchemaError("commitSchemaVersionWithPreflight")) }), ...(backend.setActiveVersionWithPreflight === undefined ? {} : { setActiveVersionWithPreflight: () => Promise.reject(fixedSchemaError("setActiveVersionWithPreflight")) }), ...(backend.instantiateGraphTemplate === undefined ? {} : { instantiateGraphTemplate: () => Promise.reject(fixedSchemaError("instantiateGraphTemplate")) }), ...(backend.registerGraphTemplate === undefined ? {} : { registerGraphTemplate: () => Promise.reject(fixedSchemaError("registerGraphTemplate")) }), ...(backend.schemaWriteTransaction === undefined ? {} : { schemaWriteTransaction: () => Promise.reject(fixedSchemaError("schemaWriteTransaction")) }) })',
     reason:
       "A table-backed working copy guards its exact allocated backend before exposing it as a Store while retaining the backend's transaction and resource identity.",
   },
@@ -266,7 +268,8 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "withoutBootstrapDdl",
     kind: "deriveBackend",
     ordinal: 1,
-    fingerprint: "deriveBackend(backend, { bootstrapTables })",
+    fingerprint:
+      "deriveBackend(backend, { bootstrapTables: () => Promise.resolve() })",
     reason:
       "The allocator installs owned tables before Store bootstrap; this derived backend suppresses only repeat bootstrap while retaining the allocated connection and its backend proofs.",
   },
@@ -276,7 +279,7 @@ const INVENTORY: readonly InventoryEntry[] = [
     kind: "wrapWithManagedClose",
     ordinal: 1,
     fingerprint:
-      "wrapWithManagedClose(withoutBootstrapDdl(connected), () => { ... })",
+      "wrapWithManagedClose(withoutBootstrapDdl(connected), () => dropAllocation(ledger, allocationId))",
     reason:
       "A makeBackend allocation closes its derived connection and then discards the empty, schema-mutable table set it owns, including vector tables created after allocation.",
   },
@@ -285,7 +288,8 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "createPostgresWorkingCopyManager/ephemeral/create",
     kind: "wrapWithManagedClose",
     ordinal: 1,
-    fingerprint: "wrapWithManagedClose(created.backend, () => { ... })",
+    fingerprint:
+      "wrapWithManagedClose(created.backend, () => dropAllocation(created.ledger, allocationId))",
     reason:
       "An ephemeral working copy closes its derived connection and then discards only the tables owned by its allocation.",
   },
@@ -294,7 +298,8 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "createLocalPgliteBackend",
     kind: "wrapWithManagedClose",
     ordinal: 1,
-    fingerprint: "wrapWithManagedClose(backend, async () => { ... })",
+    fingerprint:
+      "wrapWithManagedClose(backend, async () => { await client.close(); })",
     reason:
       "The batteries-included PGlite factory owns the instance it created, so closing the backend must also close it — once, however many times close is called.",
   },
@@ -303,7 +308,7 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "createLocalSqliteBackend",
     kind: "wrapWithManagedClose",
     ordinal: 1,
-    fingerprint: "wrapWithManagedClose(backend, () => { ... })",
+    fingerprint: "wrapWithManagedClose(backend, () => { sqlite.close(); })",
     reason:
       "The batteries-included better-sqlite3 factory owns the handle it opened, so closing the backend must also close it.",
   },
@@ -312,7 +317,8 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "forkedWorkingCopyStrategy/create",
     kind: "wrapWithManagedClose",
     ordinal: 1,
-    fingerprint: "wrapWithManagedClose(connectedBackend, async () => { ... })",
+    fingerprint:
+      "wrapWithManagedClose(connectedBackend, async () => { await fork.dispose?.(); })",
     reason:
       "A forked working copy owns both the connection `connect()` opened and the host-level fork it opened it on, so closing the working copy's backend must release both — once, however many times close is called.",
   },
@@ -331,7 +337,7 @@ const INVENTORY: readonly InventoryEntry[] = [
     kind: "deriveBackend",
     ordinal: 1,
     fingerprint:
-      "deriveBackend(backend, { lockNodes, countEdgesAtEndpoint, edgeExistsBetween } satisfies Partial<WriteTarget>)",
+      "deriveBackend(backend, { lockNodes: lockNodesCached, countEdgesAtEndpoint: countEdgesAtEndpointCached, edgeExistsBetween: edgeExistsBetweenCached } satisfies Partial<WriteTarget>)",
     reason:
       "In-batch cardinality accounting reads through the caller's write target, so the reads it issues must see that target's uncommitted rows.",
   },
@@ -341,7 +347,7 @@ const INVENTORY: readonly InventoryEntry[] = [
     kind: "deriveBackend",
     ordinal: 1,
     fingerprint:
-      "deriveBackend(target, { countEdgesAtEndpoint } satisfies Partial<WriteTarget>)",
+      'deriveBackend(target, { countEdgesAtEndpoint: async (params: CountEdgesAtEndpointParams): Promise<number> => { const count = await dispatch(target, "countEdgesAtEndpoint", params); const leaving = retiring.filter((edge) => retireLeavesCount(params, edge)); return count - leaving.length; } } satisfies Partial<WriteTarget>)',
     reason:
       "A reparent prepares its replacement edge before retiring the incumbent, so its cardinality reads go through the frame's own target with the retiring row already subtracted from the counts it holds.",
   },
@@ -351,7 +357,7 @@ const INVENTORY: readonly InventoryEntry[] = [
     kind: "deriveBackend",
     ordinal: 1,
     fingerprint:
-      "deriveBackend(target, { countEdgesAtEndpoint, edgeExistsBetween } satisfies Partial<WriteTarget>)",
+      'deriveBackend(target, { countEdgesAtEndpoint: async (params: CountEdgesAtEndpointParams): Promise<number> => { const storedCount = await dispatch(target, "countEdgesAtEndpoint", params); const pendingDelta = [...transitions.values()].reduce((delta, { stored, after }) => delta - ((stored !== undefined && countEdgesAtEndpointIncludes(params, stored)) ? 1 : 0) + (countEdgesAtEndpointIncludes(params, after) ? 1 : 0), 0); return storedCount + pendingDelta; }, edgeExistsBetween: async (params): Promise<boolean> => { for (const { after } of transitions.values()) { if (after.graph_id === params.graphId && after.kind === params.edgeKind && after.from_kind === params.fromKind && after.from_id === params.fromId && after.to_kind === params.toKind && after.to_id === params.toId && after.deleted_at === undefined) { return true; } } return dispatch(target, "edgeExistsBetween", params); } } satisfies Partial<WriteTarget>)',
     reason:
       "A batch decides every update, resurrection and window reopen before its first write, so each later item's cardinality and existence reads go through the frame's own target with the earlier items' transitions already applied to the counts.",
   },
@@ -388,7 +394,7 @@ const INVENTORY: readonly InventoryEntry[] = [
     kind: "deriveBackend",
     ordinal: 1,
     fingerprint:
-      'deriveBackend(projectedBackend, { capabilities, ...overrideTableMembers(backend, rawWriteGuardOverrides("backend"), false), insertNode, ...(backend.insertNodeIfAbsent === undefined ? {} : { insertNodeIfAbsent }), ...(backend.insertNodeIfAbsentWithSchemaFence === undefined ? {} : { insertNodeIfAbsentWithSchemaFence }), ...(backend.insertNodeWithSchemaFence === undefined ? {} : { insertNodeWithSchemaFence }), commands, ...(backend.insertNodeNoReturn === undefined ? {} : { insertNodeNoReturn }), ...(backend.insertNodesBatch === undefined ? {} : { insertNodesBatch }), ...(backend.insertNodesBatchReturning === undefined ? {} : { insertNodesBatchReturning }), updateNode, ...(backend.upsertHeterogeneousNodes === undefined ? {} : { upsertHeterogeneousNodes }), ...(backend.updateResolvedNodesBatch === undefined ? {} : { updateResolvedNodesBatch }), ...(backend.updateNodeSet === undefined ? {} : { updateNodeSet }), ...(backend.compareAndSetNode === undefined ? {} : { compareAndSetNode }), deleteNode, hardDeleteNode, ...(backend.hardDeleteNodesBatch === undefined ? {} : { hardDeleteNodesBatch }), insertEdge, ...(backend.insertEdgeNoReturn === undefined ? {} : { insertEdgeNoReturn }), ...(backend.insertEdgesBatch === undefined ? {} : { insertEdgesBatch }), ...(backend.insertEdgesBatchReturning === undefined ? {} : { insertEdgesBatchReturning }), ...(backend.insertEdgesDurableBatchReturning === undefined ? {} : { insertEdgesDurableBatchReturning }), updateEdge, deleteEdge, hardDeleteEdge, ...(backend.deleteEdgesBatch === undefined ? {} : { deleteEdgesBatch }), ...(backend.hardDeleteEdgesBatch === undefined ? {} : { hardDeleteEdgesBatch }), transaction })',
+      'deriveBackend(projectedBackend, { capabilities: projectedBackend.capabilities, ...overrideTableMembers(backend, rawWriteGuardOverrides("backend"), false), async insertNode(params) { return capture((target) => target.insertNode(params)); }, ...(backend.insertNodeIfAbsent === undefined ? {} : { async insertNodeIfAbsent(params: InsertNodeParams): Promise<NodeRow | undefined> { return capture((target) => requireDefined(target.insertNodeIfAbsent)(params)); } }), ...(backend.insertNodeIfAbsentWithSchemaFence === undefined ? {} : { async insertNodeIfAbsentWithSchemaFence(params: InsertNodeParams, schemaFence: SchemaWriteFenceParams): Promise<NodeRow | undefined> { return capture((target) => requireDefined(target.insertNodeIfAbsentWithSchemaFence)(params, schemaFence)); } }), ...(backend.insertNodeWithSchemaFence === undefined ? {} : { async insertNodeWithSchemaFence(params: InsertNodeParams, schemaFence: SchemaWriteFenceParams): Promise<NodeRow | undefined> { return capture((target) => requireDefined(target.insertNodeWithSchemaFence)(params, schemaFence)); } }), commands: { session: "root", execute: async (command: GraphCommand, context: GraphCommandExecutionContext): Promise<GraphCommandResult> => { assertGraphCommandExecutionContext(context); if (context.session !== "root") { throw new CompilerInvariantError("A recorded root command received a transaction execution context.", { contextSession: context.session }); } const result = await capture((target) => executeGraphCommand(target, command)); return result; } }, ...(backend.insertNodeNoReturn === undefined ? {} : { async insertNodeNoReturn(params: InsertNodeParams): Promise<void> { await capture((target) => runInsertNoReturn(nodeInsertDispatch(target), params)); } }), ...(backend.insertNodesBatch === undefined ? {} : { async insertNodesBatch(params: readonly InsertNodeParams[]): Promise<void> { await capture((target) => runInsertBatch(nodeInsertDispatch(target), params)); } }), ...(backend.insertNodesBatchReturning === undefined ? {} : { async insertNodesBatchReturning(params: readonly InsertNodeParams[]): Promise<readonly NodeRow[]> { return capture((target) => runInsertBatchReturning(nodeInsertDispatch(target), params)); } }), async updateNode(params) { return capture((target) => target.updateNode(params)); }, ...(backend.upsertHeterogeneousNodes === undefined ? {} : { async upsertHeterogeneousNodes(params: HeterogeneousNodeUpsertParams): Promise<readonly NodeRow[]> { return capture((target) => { const upsert = target.upsertHeterogeneousNodes; if (upsert === undefined) { throw new ConfigurationError("Recorded heterogeneous node upsert capability disappeared inside a transaction.", { operation: "upsertHeterogeneousNodes" }); } return upsert(params); }); } }), ...(backend.updateResolvedNodesBatch === undefined ? {} : { async updateResolvedNodesBatch(params) { return capture((target) => { const updateResolvedNodesBatch = target.updateResolvedNodesBatch; if (updateResolvedNodesBatch === undefined) { throw new ConfigurationError("Recorded resolved node update batch capability disappeared inside a transaction", { operation: "updateResolvedNodesBatch" }); } return updateResolvedNodesBatch(params); }); } }), ...(backend.updateNodeSet === undefined ? {} : { async updateNodeSet(params) { return capture((target) => { const updateNodeSet = target.updateNodeSet; if (updateNodeSet === undefined) { throw new ConfigurationError("Recorded updateNodeSet capability disappeared inside a transaction", { operation: "updateNodeSet" }); } return updateNodeSet(params); }); } }), ...(backend.compareAndSetNode === undefined ? {} : { async compareAndSetNode(params) { return capture((target) => { const compareAndSetNode = target.compareAndSetNode; if (compareAndSetNode === undefined) { throw new ConfigurationError("Recorded compareAndSetNode capability disappeared inside a transaction", { operation: "compareAndSetNode" }); } return compareAndSetNode(params); }); } }), async deleteNode(params) { await capture((target) => target.deleteNode(params)); }, async hardDeleteNode(params) { await capture((target) => target.hardDeleteNode(params)); }, ...(backend.hardDeleteNodesBatch === undefined ? {} : { async hardDeleteNodesBatch(params: HardDeleteNodesBatchParams): Promise<HardDeleteNodesBatchResult> { return capture((target) => requireDefined(target.hardDeleteNodesBatch)(params)); } }), async insertEdge(params) { return capture((target) => target.insertEdge(params)); }, ...(backend.insertEdgeNoReturn === undefined ? {} : { async insertEdgeNoReturn(params: InsertEdgeParams): Promise<void> { await capture((target) => runInsertNoReturn(edgeInsertDispatch(target), params)); } }), ...(backend.insertEdgesBatch === undefined ? {} : { async insertEdgesBatch(params: readonly InsertEdgeParams[]): Promise<void> { await capture((target) => runInsertBatch(edgeInsertDispatch(target), params)); } }), ...(backend.insertEdgesBatchReturning === undefined ? {} : { async insertEdgesBatchReturning(params: readonly InsertEdgeParams[]): Promise<readonly EdgeRow[]> { return capture((target) => runInsertBatchReturning(edgeInsertDispatch(target), params)); } }), ...(backend.insertEdgesDurableBatchReturning === undefined ? {} : { async insertEdgesDurableBatchReturning(params: readonly InsertEdgeParams[]): Promise<readonly EdgeRow[]> { return capture((target) => requireDefined(target.insertEdgesDurableBatchReturning)(params)); } }), async updateEdge(params) { return capture((target) => target.updateEdge(params)); }, async deleteEdge(params) { await capture((target) => target.deleteEdge(params)); }, async hardDeleteEdge(params) { return capture((target) => target.hardDeleteEdge(params)); }, ...(backend.deleteEdgesBatch === undefined ? {} : { async deleteEdgesBatch(params: DeleteEdgesBatchParams): Promise<void> { await capture((target) => requireDefined(target.deleteEdgesBatch)(params)); } }), ...(backend.hardDeleteEdgesBatch === undefined ? {} : { async hardDeleteEdgesBatch(params: DeleteEdgesBatchParams): Promise<readonly string[]> { return capture((target) => requireDefined(target.hardDeleteEdgesBatch)(params)); } }), transaction: withSessionOpener((fn, options) => runRecordedTransaction((session) => fn(sessionSurface(session)), options), (fn, options) => runRecordedTransaction((session) => fn(session), options)) })',
     reason:
       "The capture backend itself: write members forward through the recorded-write path, every other member through the projection.",
   },
@@ -417,7 +423,7 @@ const INVENTORY: readonly InventoryEntry[] = [
     kind: "deriveBackend",
     ordinal: 1,
     fingerprint:
-      "deriveBackend(projectedBackend, { ...recordedReadExecutionMembers(backend, surface, assertOrigin), transaction })",
+      "deriveBackend(projectedBackend, { ...recordedReadExecutionMembers(backend, surface, assertOrigin), transaction: withSessionOpener((fn, options) => runRecordedReadTransaction((_session, guarded) => fn(guarded), options), (fn, options) => runRecordedReadTransaction((session) => fn(session), options)) })",
     reason:
       "Recorded reads rewrite the read members to target the recorded relation at a coordinate; the write members forward untouched.",
   },
@@ -436,7 +442,7 @@ const INVENTORY: readonly InventoryEntry[] = [
     kind: "deriveBackend",
     ordinal: 1,
     fingerprint:
-      "deriveBackend(projected, { execute, ...(executeRaw === undefined ? {} : { executeRaw }) })",
+      "deriveBackend(projected, { execute: <T>(query: CompiledRowsSql): Promise<readonly T[]> => { const compiled = compileSql === undefined ? renderSql(query, backend.dialect) : compileSql(query); return this.#withQueryHooks(compiled.sql, compiled.params, () => backend.execute<T>(query), attempt); }, ...(executeRaw === undefined ? {} : { executeRaw: <T>(sqlText: string, params: readonly unknown[]): Promise<readonly T[]> => this.#withQueryHooks(sqlText, params, () => executeRaw<T>(sqlText, params), attempt) }) })",
     reason:
       "The hooked query backend: `execute`/`executeRaw` are wrapped in the query hooks, and the object must still answer the serialized-connection question its source answers.",
   },
@@ -505,7 +511,7 @@ function scanForSeamCalls(file: string, source: string): readonly FoundSite[] {
           file,
           symbol: enclosingSymbolPath(node, parsed),
           kind: name,
-          fingerprint: normalizeCallHeaderText(node, parsed),
+          fingerprint: normalizeAstNodeText(node, parsed),
           lineNumber: line + 1,
           line: (lines[line] ?? "").trim(),
           constructor: name,
@@ -641,5 +647,56 @@ describe("derived-backend inventory ratchet", () => {
       (entry) => entry.reason.trim().length < 20,
     );
     expect(missing.map((entry) => entry.file)).toEqual([]);
+  });
+
+  it("fingerprints full argument values and callback bodies while surviving moves and reformats", () => {
+    const baseline = [
+      "function withoutBootstrapDdl(backend: GraphBackend) {",
+      "  return deriveBackend(backend, { bootstrapTables: () => Promise.resolve() });",
+      "}",
+    ].join("\n");
+    const declared = scanForSeamCalls(
+      "backend/drizzle/postgres-working-copy.ts",
+      baseline,
+    ).map((site) => ({ ...site, reason: "fixture" }));
+
+    // Moving down and reformatting across lines with comments preserves the pin.
+    const movedAndReformatted = [
+      "function withoutBootstrapDdl(backend: GraphBackend) {",
+      "  // unrelated comment",
+      "  const kept = backend;",
+      "  void kept;",
+      "  return deriveBackend(",
+      "    backend,",
+      "    {",
+      "      /* keep comments out of the fingerprint */",
+      "      bootstrapTables: () =>",
+      "        Promise.resolve(),",
+      "    },",
+      "  );",
+      "}",
+    ].join("\n");
+    const reformattedDiff = diffSymbolInventory(
+      scanForSeamCalls(
+        "backend/drizzle/postgres-working-copy.ts",
+        movedAndReformatted,
+      ),
+      declared,
+    );
+    expect(reformattedDiff.undeclared).toEqual([]);
+    expect(reformattedDiff.stale).toEqual([]);
+
+    // Changing a callback body inside an object-literal property value trips the pin.
+    const mutated = [
+      "function withoutBootstrapDdl(backend: GraphBackend) {",
+      "  return deriveBackend(backend, { bootstrapTables: () => Promise.reject() });",
+      "}",
+    ].join("\n");
+    const mutatedDiff = diffSymbolInventory(
+      scanForSeamCalls("backend/drizzle/postgres-working-copy.ts", mutated),
+      declared,
+    );
+    expect(mutatedDiff.undeclared).toHaveLength(1);
+    expect(mutatedDiff.stale).toHaveLength(1);
   });
 });

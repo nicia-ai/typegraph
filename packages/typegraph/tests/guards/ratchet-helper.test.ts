@@ -31,6 +31,7 @@ import {
   serializeTransitionalLedger,
   type TransitionalLedger,
   UPDATE_COMMAND,
+  validateFloorsWithinBase,
   validateRawFloorsWithinBase,
   writeRatchetBaselines,
   writeStatementSiteLedger,
@@ -312,11 +313,11 @@ describe("shared ratchet helper", () => {
     expect(staleEval.staleRows).toHaveLength(1);
     expect(staleEval.staleRows[0]).toContain("already-gone");
 
-    // Live K2b-2 row only: passes default mode, is DEFERRED at stage L, and FAILS at stage C7.
+    // Live K2b-2 and C7 rows: pass default mode, are DEFERRED at stage L, and FAIL at stage C7.
     writeTransitionalLedger(
       {
         version: 1,
-        later_than_L: ["K2b-2"],
+        later_than_L: ["K2b-2", "C7"],
         rows: [
           {
             id: "deferred-k2b2",
@@ -325,6 +326,19 @@ describe("shared ratchet helper", () => {
             owner: "K2b-2",
             stage: "C7",
             reason: "still present interim marker owned by K2b-2",
+            removal: {
+              kind: "pattern-absent",
+              pattern: "liveMarker",
+              paths: ["src"],
+            },
+          },
+          {
+            id: "deferred-c7",
+            family: "none",
+            count: 0,
+            owner: "C7",
+            stage: "C7",
+            reason: "still present interim marker owned by C7",
             removal: {
               kind: "pattern-absent",
               pattern: "liveMarker",
@@ -350,7 +364,7 @@ describe("shared ratchet helper", () => {
       packageRoot: dir,
       repoRoot: dir,
     });
-    expect(stageLEval.deferredRows).toHaveLength(1);
+    expect(stageLEval.deferredRows).toHaveLength(2);
     expect(stageLEval.stageFailures).toEqual([]);
     expect(stageLEval.floorFailures).toEqual([]);
 
@@ -361,8 +375,10 @@ describe("shared ratchet helper", () => {
       repoRoot: dir,
     });
     expect(stageC7Eval.deferredRows).toEqual([]);
-    expect(stageC7Eval.stageFailures).toHaveLength(1);
-    expect(stageC7Eval.stageFailures[0]?.id).toBe("deferred-k2b2");
+    expect(stageC7Eval.stageFailures.map((failure) => failure.id)).toEqual([
+      "deferred-k2b2",
+      "deferred-c7",
+    ]);
   });
 
   it("enforces identical ratchet semantics on statement-site ledger counts", () => {
@@ -472,6 +488,25 @@ describe("shared ratchet helper", () => {
     expect(violations[0]).toContain("raw:claims");
     expect(violations[0]).toContain("17");
     expect(violations[0]).toContain("16");
+
+    // Same pin applies to frozen bundle-access BASE ceilings (DEFERRED_LIVE_TOTAL <= 253, TOTAL_ROW_COUNT <= 428).
+    const bundleBase = {
+      "bundle-access:deferred-live-total": 253,
+      "bundle-access:total-rows": 428,
+    };
+    const bundleViolations = validateFloorsWithinBase(
+      {
+        families: {
+          "bundle-access:deferred-live-total": { floor: 254, baseline: 254 },
+          "bundle-access:total-rows": { floor: 428, baseline: 428 },
+        },
+      },
+      bundleBase,
+    );
+    expect(bundleViolations).toHaveLength(1);
+    expect(bundleViolations[0]).toContain("bundle-access:deferred-live-total");
+    expect(bundleViolations[0]).toContain("254");
+    expect(bundleViolations[0]).toContain("253");
   });
 
   it("runs typecheck removal checks only at stage L/C7 and fails on tsc --noEmit errors", () => {
@@ -630,5 +665,101 @@ describe("shared ratchet helper", () => {
       expect(exitCode).not.toBe(0);
       expect(stderr).toContain("VERIFY_BASE");
     }
+  });
+
+  it("enforces verify.sh full git-status stability (R5) and fail-closed git diff in verify.sh fast", () => {
+    const repoRoot = path.resolve(import.meta.dirname, "../../../..");
+    const verifyScriptPath = path.join(repoRoot, ".agents", "verify.sh");
+    const scriptSource = fs.readFileSync(verifyScriptPath, "utf8");
+
+    expect(scriptSource).toContain("assert_git_status_unchanged");
+    expect(scriptSource).toContain("collect_changed_typegraph_files");
+    expect(scriptSource).not.toContain("< <(");
+
+    const statusFunctionMatch =
+      /assert_git_status_unchanged\(\) \{[\s\S]*?\n\}/u.exec(scriptSource);
+    const collectFunctionMatch =
+      /collect_changed_typegraph_files\(\) \{[\s\S]*?\n\}/u.exec(scriptSource);
+    expect(statusFunctionMatch).not.toBeNull();
+    expect(collectFunctionMatch).not.toBeNull();
+    const statusFunction = statusFunctionMatch?.[0] ?? "";
+    const collectFunction = collectFunctionMatch?.[0] ?? "";
+
+    // Build an isolated scratch git repository to exercise both functions.
+    const scratchRepo = createFixtureDir();
+    execFileSync("git", ["init", "-q"], { cwd: scratchRepo });
+    execFileSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: scratchRepo,
+    });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: scratchRepo });
+    fs.writeFileSync(path.join(scratchRepo, ".gitignore"), "ignored.log\n");
+    fs.writeFileSync(path.join(scratchRepo, "tracked.txt"), "initial\n");
+    execFileSync("git", ["add", ".gitignore", "tracked.txt"], {
+      cwd: scratchRepo,
+    });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: scratchRepo });
+
+    // 1. R5: gitignored output is allowed; creating an untracked file or modifying a tracked file fails.
+    const before = execFileSync("git", ["status", "--porcelain"], {
+      cwd: scratchRepo,
+      encoding: "utf8",
+    });
+    fs.writeFileSync(path.join(scratchRepo, "ignored.log"), "build cache\n");
+    expect(() =>
+      execFileSync(
+        "bash",
+        [
+          "-euo",
+          "pipefail",
+          "-c",
+          `${statusFunction}\nassert_git_status_unchanged "$1"`,
+          "--",
+          before,
+        ],
+        {
+          cwd: scratchRepo,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      ),
+    ).not.toThrow();
+
+    fs.writeFileSync(path.join(scratchRepo, "untracked.txt"), "oops\n");
+    expect(() =>
+      execFileSync(
+        "bash",
+        [
+          "-euo",
+          "pipefail",
+          "-c",
+          `${statusFunction}\nassert_git_status_unchanged "$1"`,
+          "--",
+          before,
+        ],
+        {
+          cwd: scratchRepo,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      ),
+    ).toThrow();
+
+    // 2. verify.sh fast: a failing git diff inside collect_changed_typegraph_files fails closed.
+    expect(() =>
+      execFileSync(
+        "bash",
+        [
+          "-euo",
+          "pipefail",
+          "-c",
+          `REPO_ROOT="$PWD"\n${collectFunction}\ncollect_changed_typegraph_files "0000000000000000000000000000000000000000"`,
+        ],
+        {
+          cwd: scratchRepo,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      ),
+    ).toThrow();
   });
 });

@@ -43,7 +43,6 @@ import {
   enclosingSymbolPath,
   formatSymbolSiteKey,
   normalizeAstNodeText,
-  normalizeCallHeaderText,
   normalizeTextFragment,
   type SymbolSiteSpec,
 } from "./guards/ast-symbol-key";
@@ -53,8 +52,16 @@ const BACKEND_DIR = fileURLToPath(new URL("../src/backend/", import.meta.url));
 const STAMPING_OWNER = "resolveStampedValidityLowerBound";
 const STATED_OWNER = "resolveStatedValidityLowerBound";
 
+/**
+ * Verbatim base regex from the pre-G0 line scanner. Kept running alongside the
+ * AST scan so the union of both scans is a superset of the base guard by
+ * construction: any non-comment line matching `legacyPattern` without an owner
+ * call on the same line counts and fails unless declared in LEAK_ALLOWLIST.
+ */
+const legacyPattern = /validFrom|valid_from/;
+
 /** Every way the column can be named in source: the property and the column. */
-const COLUMN_MENTION = /validFrom|valid_from/;
+const COLUMN_MENTION = legacyPattern;
 
 /**
  * The writer files, with the exact number of call sites of each owner.
@@ -461,6 +468,12 @@ function withoutComments(source: string): string {
   return source.replaceAll(/\/\*[\s\S]*?\*\//g, "").replaceAll(/\/\/.*$/gm, "");
 }
 
+function withoutCommentsPreservingLines(source: string): string {
+  return source
+    .replaceAll(/\/\*[\s\S]*?\*\//g, (match) => match.replaceAll(/[^\n]/g, ""))
+    .replaceAll(/\/\/.*$/gm, "");
+}
+
 function countCalls(source: string, owner: string): number {
   return withoutComments(source).split(`${owner}(`).length - 1;
 }
@@ -491,10 +504,11 @@ function identifierMentionFingerprint(
   let target: ts.Node = node;
   if (ts.isPropertyAccessExpression(node.parent) && node.parent.name === node) {
     target = node.parent;
-    if (ts.isBinaryExpression(target.parent)) {
+    if (
+      ts.isBinaryExpression(target.parent) ||
+      ts.isCallExpression(target.parent)
+    ) {
       target = target.parent;
-    } else if (ts.isCallExpression(target.parent)) {
-      return normalizeCallHeaderText(target.parent, sourceFile);
     }
   } else if (
     ts.isPropertyAssignment(node.parent) &&
@@ -505,10 +519,13 @@ function identifierMentionFingerprint(
   return normalizeAstNodeText(target, sourceFile);
 }
 
-function scanNonOwnerColumnMentions(
+type RawMentionSite = Omit<SymbolSiteSpec, "ordinal"> &
+  Readonly<{ lineNumber: number }>;
+
+function scanNonOwnerColumnMentionsAst(
   relativePath: string,
   source: string,
-): readonly (SymbolSiteSpec & Readonly<{ lineNumber: number }>)[] {
+): readonly RawMentionSite[] {
   const sourceFile = ts.createSourceFile(
     relativePath,
     source,
@@ -517,8 +534,7 @@ function scanNonOwnerColumnMentions(
     ts.ScriptKind.TS,
   );
   const lines = source.split("\n");
-  const rawSites: (Omit<SymbolSiteSpec, "ordinal"> &
-    Readonly<{ lineNumber: number }>)[] = [];
+  const rawSites: RawMentionSite[] = [];
 
   function visit(node: ts.Node): void {
     if (
@@ -563,7 +579,52 @@ function scanNonOwnerColumnMentions(
   }
 
   visit(sourceFile);
-  return assignSymbolOrdinals(rawSites);
+  return rawSites;
+}
+
+function scanNonOwnerColumnMentionsLegacy(
+  relativePath: string,
+  source: string,
+  astCoveredLines: ReadonlySet<number> = new Set(),
+): readonly RawMentionSite[] {
+  const rawSites: RawMentionSite[] = [];
+  const lines = withoutCommentsPreservingLines(source).split("\n");
+  for (const [index, rawLine] of lines.entries()) {
+    const line = rawLine.trim();
+    if (!legacyPattern.test(line)) continue;
+    if (
+      line.includes(`${STAMPING_OWNER}(`) ||
+      line.includes(`${STATED_OWNER}(`)
+    ) {
+      continue;
+    }
+    const lineNumber = index + 1;
+    if (astCoveredLines.has(lineNumber)) continue;
+    rawSites.push({
+      file: relativePath,
+      symbol: "<legacy-line>",
+      kind: "legacy:column-line",
+      fingerprint: normalizeTextFragment(line),
+      lineNumber,
+    });
+  }
+  return rawSites;
+}
+
+function scanNonOwnerColumnMentions(
+  relativePath: string,
+  source: string,
+): readonly (SymbolSiteSpec & Readonly<{ lineNumber: number }>)[] {
+  const astSites = scanNonOwnerColumnMentionsAst(relativePath, source);
+  const astCoveredLines = new Set<number>(
+    astSites.map((site) => site.lineNumber),
+  );
+  const legacyOnlySites = scanNonOwnerColumnMentionsLegacy(
+    relativePath,
+    source,
+    astCoveredLines,
+  );
+  return assignSymbolOrdinals([...astSites, ...legacyOnlySites]);
 }
 
 /** Every `.ts` file under `src/backend/**`, relative to that directory. */
@@ -639,5 +700,41 @@ describe("the stamping-site inventory (I5)", () => {
     ].join("\n");
     const found = scanNonOwnerColumnMentions("drizzle/fixture.ts", fixture);
     expect(found.length).toBeGreaterThanOrEqual(4);
+  });
+
+  it("unions legacy regex hits so shapes skipped by the AST scan still fail", () => {
+    // A multi-line owner call puts `params.validFrom` on a line without the
+    // owner call name; the AST considers it inside the owner call, while the
+    // base line scanner flags it. The union keeps the base scanner's verdict.
+    const multilineOwnerCall = [
+      "function write(params: Params, ts: string) {",
+      "  return resolveStampedValidityLowerBound(",
+      "    params.validFrom,",
+      "    params.validTo,",
+      "    ts,",
+      "  );",
+      "}",
+    ].join("\n");
+    expect(
+      scanNonOwnerColumnMentionsAst("drizzle/fixture.ts", multilineOwnerCall),
+    ).toEqual([]);
+    expect(
+      scanNonOwnerColumnMentionsLegacy(
+        "drizzle/fixture.ts",
+        multilineOwnerCall,
+      ),
+    ).toHaveLength(1);
+    expect(
+      scanNonOwnerColumnMentions("drizzle/fixture.ts", multilineOwnerCall),
+    ).toHaveLength(1);
+
+    // A RegExp literal mentioning `valid_from` is also caught via the union.
+    const regexMention = "const re = /valid_from/;";
+    expect(
+      scanNonOwnerColumnMentionsAst("drizzle/fixture.ts", regexMention),
+    ).toEqual([]);
+    expect(
+      scanNonOwnerColumnMentions("drizzle/fixture.ts", regexMention),
+    ).toHaveLength(1);
   });
 });

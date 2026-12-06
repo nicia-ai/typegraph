@@ -1,0 +1,24 @@
+{
+  "exemptions": [
+    {
+      "file": "tests/declaration-emit-fixtures.test.ts",
+      "reason": "Behavioural unit test of scripts/declaration-emit-fixtures.ts reading checked-in type-smoke/declaration-emit fixtures, not a src/ static scan or baseline."
+    },
+    {
+      "file": "tests/formal/transaction-session-spec.test.ts",
+      "reason": "Behavioural everystate TLA+ model checker reading specs/TransactionSession.{tla,cfg}, not a src/ static scan or count ratchet."
+    },
+    {
+      "file": "tests/kernel/kernel-generations-runtime.test.ts",
+      "reason": "Behavioural KT-4 runtime conformance suite reading specs/KernelGenerations.{tla,cfg} and a depth-12 trace sample (180s budget)."
+    },
+    {
+      "file": "tests/kernel/kernel-generations-spec.test.ts",
+      "reason": "Behavioural everystate TLA+ model checker reading specs/KernelGenerations.{tla,cfg}, not a src/ static scan or count ratchet."
+    },
+    {
+      "file": "tests/kernel/kernel-walks.test.ts",
+      "reason": "Behavioural KT-2 fast-check random-walk suite reading specs/{TransactionSession,KernelCoverage}.tla and .cfg."
+    }
+  ]
+}

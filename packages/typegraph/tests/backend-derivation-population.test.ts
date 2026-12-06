@@ -95,7 +95,8 @@ const EXEMPT_SITES: readonly ExemptSite[] = [
     symbol: "disableTransactions",
     kind: "spread",
     ordinal: 1,
-    fingerprint: "...backend",
+    fingerprint:
+      '{ ...backend, capabilities: { ...backend.capabilities, execution: { ...backend.capabilities.execution, interactiveTransactions: false } }, transaction: () => Promise.reject(new Error("synthetic backend has transactions disabled")), ...("transactionWithNative" in backend ? { transactionWithNative: () => Promise.reject(new Error("synthetic backend has transactions disabled")) } : {}) }',
     derivationClass: "audit-relevant",
   },
   {
@@ -104,7 +105,7 @@ const EXEMPT_SITES: readonly ExemptSite[] = [
       'describe("KT-5 session boundaries")/it("(s) accepts a registered projection but refuses a spread copy")/copy',
     kind: "spread",
     ordinal: 1,
-    fingerprint: "...run.fake.backend",
+    fingerprint: "{ ...run.fake.backend }",
     derivationClass: "transaction-scoped",
   },
 ];

@@ -49,6 +49,46 @@ require_docs_types() {
   fi
 }
 
+collect_changed_typegraph_files() {
+  local merge_base="$1"
+  local diff_output
+  diff_output="$(git diff --name-only "$merge_base")"
+  local untracked_output
+  untracked_output="$(git ls-files --others --exclude-standard)"
+  local combined
+  combined="$(printf '%s\n%s\n' "$diff_output" "$untracked_output" | sort -u)"
+
+  local rel_path
+  while IFS= read -r rel_path; do
+    [[ -n "$rel_path" ]] || continue
+    [[ "$rel_path" == packages/typegraph/* ]] || continue
+    [[ -f "$REPO_ROOT/$rel_path" ]] || continue
+    local pkg_rel="${rel_path#packages/typegraph/}"
+    case "$pkg_rel" in
+      tests/do-sqlite/* | tests/backends/postgres/*)
+        continue
+        ;;
+      src/*.ts | src/**/*.ts | tests/*.ts | tests/**/*.ts | scripts/*.ts | scripts/**/*.ts)
+        printf '%s\n' "$pkg_rel"
+        ;;
+    esac
+  done <<< "$combined"
+}
+
+assert_git_status_unchanged() {
+  local status_before="$1"
+  local status_after
+  status_after="$(git status --porcelain)"
+  if [[ "$status_after" != "$status_before" ]]; then
+    echo "ERROR: verify.sh full changed git status --porcelain during the run." >&2
+    echo "--- before ---" >&2
+    printf '%s\n' "$status_before" >&2
+    echo "--- after ---" >&2
+    printf '%s\n' "$status_after" >&2
+    return 1
+  fi
+}
+
 run_fast() {
   echo "==> [verify:fast] typecheck"
   pnpm typecheck
@@ -65,26 +105,16 @@ run_fast() {
   local merge_base
   merge_base="$(git merge-base "$base_ref" HEAD)"
 
+  local changed_list
+  changed_list="$(collect_changed_typegraph_files "$merge_base")"
   local -a changed_files=()
-  while IFS= read -r rel_path; do
-    [[ -n "$rel_path" ]] || continue
-    [[ "$rel_path" == packages/typegraph/* ]] || continue
-    [[ -f "$REPO_ROOT/$rel_path" ]] || continue
-    local pkg_rel="${rel_path#packages/typegraph/}"
-    case "$pkg_rel" in
-      tests/do-sqlite/* | tests/backends/postgres/*)
-        continue
-        ;;
-      src/*.ts | src/**/*.ts | tests/*.ts | tests/**/*.ts | scripts/*.ts | scripts/**/*.ts)
-        changed_files+=("$pkg_rel")
-        ;;
-    esac
-  done < <(
-    {
-      git diff --name-only "$merge_base"
-      git ls-files --others --exclude-standard
-    } | sort -u
-  )
+  if [[ -n "$changed_list" ]]; then
+    local pkg_rel
+    while IFS= read -r pkg_rel; do
+      [[ -n "$pkg_rel" ]] || continue
+      changed_files+=("$pkg_rel")
+    done <<< "$changed_list"
+  fi
 
   if [[ "${#changed_files[@]}" -eq 0 ]]; then
     echo "==> [verify:fast] vitest related (no changed source/test/script files under packages/typegraph)"
@@ -97,6 +127,9 @@ run_fast() {
 }
 
 run_full() {
+  local status_before
+  status_before="$(git status --porcelain)"
+
   echo "==> [verify:full] prettier check (no writes)"
   pnpm prettier
 
@@ -121,6 +154,8 @@ run_full() {
 
   echo "==> [verify:full] test:unused"
   pnpm test:unused
+
+  assert_git_status_unchanged "$status_before"
 }
 
 run_pg() {

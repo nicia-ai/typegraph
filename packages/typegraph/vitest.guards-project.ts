@@ -13,6 +13,7 @@ export const GUARDS_TEST_FILES = [
   "tests/adapter-suite-skip-axes.test.ts",
   "tests/api-report-internal-reachability.test.ts",
   "tests/api-surface-exceptions-ledger.test.ts",
+  "tests/atomic-mutation-program-profile.test.ts",
   "tests/backend-construction-lint.test.ts",
   "tests/backend-derivation-inventory.test.ts",
   "tests/backend-derivation-population.test.ts",

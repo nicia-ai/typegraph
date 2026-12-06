@@ -28,7 +28,6 @@ import {
   assignSymbolOrdinals,
   enclosingSymbolPath,
   normalizeAstNodeText,
-  normalizeCallHeaderText,
 } from "./guards/ast-symbol-key";
 
 const ADAPTER_SUITE_FILE = "tests/backends/adapter-test-suite.ts";
@@ -336,7 +335,7 @@ function scanTransactionCallSites(
         file: ADAPTER_SUITE_FILE,
         symbol: enclosingSymbolPath(node, sourceFile),
         kind: "backend.transaction",
-        fingerprint: normalizeCallHeaderText(node, sourceFile),
+        fingerprint: normalizeAstNodeText(node, sourceFile),
         line: lineOf(sourceFile, node),
       });
     }

@@ -192,7 +192,7 @@ export function scanTestBackendDerivations(): BackendDerivationScan {
         const text = (sourceFile.text.split("\n")[line - 1] ?? "").trim();
         const symbol = enclosingSymbolPath(node, sourceFile);
         const fingerprintNode =
-          candidate.kind === "rest-omission" ? node.parent.parent : node;
+          candidate.kind === "rest-omission" ? node.parent.parent : node.parent;
         const fingerprint = normalizeAstNodeText(fingerprintNode, sourceFile);
         // Marker test, UNIVERSAL: a union with one non-backend arm is not a
         // backend derivation.

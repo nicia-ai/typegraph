@@ -130,11 +130,7 @@ export function scanForDialectLiterals(
       recordAt(node, "dialect-binary", normalizeAstNodeText(node, parsed));
     }
     if (ts.isCaseClause(node) && isDialectStringLiteral(node.expression)) {
-      recordAt(
-        node,
-        "dialect-case",
-        `case ${normalizeAstNodeText(node.expression, parsed)}:`,
-      );
+      recordAt(node, "dialect-case", normalizeAstNodeText(node, parsed));
     }
     ts.forEachChild(node, (child) => {
       visit(child);

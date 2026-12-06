@@ -676,23 +676,28 @@ function runPackageTypecheck(
   }
 }
 
-export function validateRawFloorsWithinBase(
+export function validateFloorsWithinBase(
   baselines: RatchetBaselinesFile,
   frozenBase: Readonly<Record<string, number>>,
+  options: Readonly<{ requirePrefixMatch?: string }> = {},
 ): readonly string[] {
   const errors: string[] = [];
-  const rawFamilies = Object.keys(baselines.families)
-    .filter((family) => family.startsWith("raw:"))
-    .toSorted();
   const baseFamilies = Object.keys(frozenBase).toSorted();
 
-  for (const family of rawFamilies) {
-    if (!(family in frozenBase)) {
-      errors.push(
-        `RAW family "${family}" in ratchet-baselines.json is absent from the frozen Phase 0 BASE`,
-      );
+  if (options.requirePrefixMatch !== undefined) {
+    const prefix = options.requirePrefixMatch;
+    const prefixFamilies = Object.keys(baselines.families)
+      .filter((family) => family.startsWith(prefix))
+      .toSorted();
+    for (const family of prefixFamilies) {
+      if (!(family in frozenBase)) {
+        errors.push(
+          `Family "${family}" in ratchet-baselines.json is absent from the frozen Phase 0 BASE`,
+        );
+      }
     }
   }
+
   for (const family of baseFamilies) {
     const entry = baselines.families[family];
     const ceiling = frozenBase[family];
@@ -704,11 +709,20 @@ export function validateRawFloorsWithinBase(
     }
     if (entry.floor > ceiling) {
       errors.push(
-        `RAW family "${family}": floor (${entry.floor}) > frozen Phase 0 BASE (${ceiling}); changing BASE is a design decision, not a ratchet update`,
+        `Family "${family}": floor (${entry.floor}) > frozen Phase 0 BASE (${ceiling}); changing BASE is a design decision, not a ratchet update`,
       );
     }
   }
   return errors;
+}
+
+export function validateRawFloorsWithinBase(
+  baselines: RatchetBaselinesFile,
+  frozenBase: Readonly<Record<string, number>>,
+): readonly string[] {
+  return validateFloorsWithinBase(baselines, frozenBase, {
+    requirePrefixMatch: "raw:",
+  });
 }
 
 function evaluateRemovalCheck(

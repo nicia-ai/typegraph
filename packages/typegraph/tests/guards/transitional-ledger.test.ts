@@ -23,6 +23,7 @@ import {
   loadRatchetBaselines,
   loadTransitionalLedger,
   resolveLedgerStageFromEnv,
+  validateFloorsWithinBase,
   validateRawFloorsWithinBase,
 } from "./ratchet-helper";
 
@@ -46,10 +47,27 @@ const PHASE0_RAW_BASE: Readonly<Record<string, number>> = {
   "raw:store": 16,
 };
 
+/**
+ * Frozen Phase 0 bundle-access BASE ceilings (mirroring `l-final-gate.py`'s
+ * `guarded_claim_access`: `DEFERRED_LIVE_TOTAL <= 253` and
+ * `TOTAL_ROW_COUNT <= 428`).
+ *
+ * Changing PHASE0_BUNDLE_ACCESS_BASE is a design decision, not a routine
+ * ratchet update: committed floors in `ratchet-baselines.json` must stay at or
+ * below these ceilings so floors cannot be raised silently alongside baselines.
+ */
+const PHASE0_BUNDLE_ACCESS_BASE: Readonly<Record<string, number>> = {
+  "bundle-access:deferred-live-total": 253,
+  "bundle-access:total-rows": 428,
+};
+
+const EXPECTED_LATER_THAN_L: readonly string[] = ["K2b-2", "C7"];
+
 describe("transitional ledger", () => {
-  it("parses cleanly with valid structure and row accounting", () => {
+  it("parses cleanly with valid structure, later_than_L lanes, and row accounting", () => {
     const ledger = loadTransitionalLedger();
     expect(ledger.version).toBe(1);
+    expect(ledger.later_than_L).toEqual(EXPECTED_LATER_THAN_L);
 
     const evaluation = evaluateTransitionalLedger();
     expect(evaluation.accountingErrors).toEqual([]);
@@ -58,6 +76,13 @@ describe("transitional ledger", () => {
   it("pins every raw:* floor at or below the frozen Phase 0 BASE", () => {
     const baselines = loadRatchetBaselines();
     expect(validateRawFloorsWithinBase(baselines, PHASE0_RAW_BASE)).toEqual([]);
+  });
+
+  it("pins bundle-access BASE floors at or below the frozen Phase 0 ceilings", () => {
+    const baselines = loadRatchetBaselines();
+    expect(
+      validateFloorsWithinBase(baselines, PHASE0_BUNDLE_ACCESS_BASE),
+    ).toEqual([]);
   });
 
   it("requires a typecheck removal check on the c6b-carries row when present", () => {

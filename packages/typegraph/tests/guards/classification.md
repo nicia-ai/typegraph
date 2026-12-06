@@ -148,15 +148,16 @@ inventory, allowlist, or ledger. Categories:
 | `tests/write-pipeline-ratchet.test.ts` | count ratchet | yes | Pins `WRITE_PIPELINE_EXEMPTIONS`, `RATCHET` counts (`0`, `2`, `5`), `UNFENCED_TARGET_ESCAPE_INVENTORY`, and `MEMBER_COUNT = 144` (convert counts). |
 | `tests/write-plan-fence-threading.test.ts` | behavioural | no | PGlite + SQLite behavioural test for write-plan fence threading; comment mentions active `population`. |
 
-## Additional guard files outside the legacy `rg` selector (19)
+## Additional guard files outside the legacy `rg` selector (20)
 
 Discovered via static-scan audit of `tests/**/*.test.ts` (R3 + plain-path `src/`
-read and spec count-pin audit); included in the `guards` and `guards-pglite`
-vitest projects:
+read, helper-parameter reader, subprocess `git grep`/`rg`/`grep` scan, and spec
+count-pin audit); included in the `guards` and `guards-pglite` vitest projects:
 
 | File | Class | Guard | Evidence |
 | --- | --- | --- | --- |
 | `tests/api-report-internal-reachability.test.ts` | count ratchet | yes | Pins `PUBLISHED_HANDLES`, `PRE_SR_DEBT_CEILINGS` against `scripts/api-report.ts`, and runtime-symbol read discipline. |
+| `tests/atomic-mutation-program-profile.test.ts` | allowlist | yes | Runs `execFileSync("git", ["grep", "-l", "markBundledRootAtomicMutationPrograms", "--", "packages/typegraph/src"])` to pin production callers to `atomic-mutation-program.ts`. |
 | `tests/backend-facts-source.test.ts` | inventory | yes | Pins `BackendFactsSource` union members in `src/backend/statements.ts` to `["StatementSource", "GraphBackend"]`. |
 | `tests/capability-operation-cover.test.ts` | inventory | yes | Reads `tests/fixtures/bundle-member-access-baseline.json` and verifies 1-to-1 cover of all 59 pilot keys. |
 | `tests/claim-key-owner-ratchet.test.ts` | allowlist | yes | Pins `computeUniqueKey`/`claimKeyValue` callers in `src/**` to `constraints/index.ts`. |
@@ -181,15 +182,17 @@ vitest projects:
 - Legacy `rg` selector: **123** files total -> **34** guards (**8** count
   ratchets, **15** inventories, **1** empty-ledger, **10** allowlists) and
   **89** behavioural (non-guard) files.
-- Additional guards outside legacy `rg` selector: **19** files (**2** count
-  ratchets, **9** inventories, **8** allowlists).
+- Additional guards outside legacy `rg` selector: **20** files (**2** count
+  ratchets, **9** inventories, **9** allowlists).
 - New guards added by G0: **3** files
   (`tests/guards/transitional-ledger.test.ts`,
   `tests/guards/guards-project-completeness.test.ts`,
   `tests/guards/ratchet-helper.test.ts`).
-- Total guard suites selected by `test:guards`: **57** files (**54** in
+- Total guard suites selected by `test:guards`: **58** files (**55** in
   `guards`, **3** PGlite-booting guards in `guards-pglite`, including
-  `tests/kernel-binding.test.ts` promoted in batch 19).
+  `tests/kernel-binding.test.ts` promoted in batch 19 and
+  `tests/atomic-mutation-program-profile.test.ts` caught by the subprocess scan
+  meta-guard).
 
 ## Post-base upstream test files merged from `origin/feat/write-gateway` (`dcf32156`) (7)
 

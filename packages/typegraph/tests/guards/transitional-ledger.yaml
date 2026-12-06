@@ -1,6 +1,7 @@
 version: 1
 later_than_L:
   - K2b-2
+  - C7
 rows:
   - id: raw-recorded-capture-i-early
     family: raw:recorded-capture

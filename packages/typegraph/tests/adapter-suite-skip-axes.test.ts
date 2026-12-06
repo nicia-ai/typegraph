@@ -173,7 +173,8 @@ const RECORDED_UNGUARDED_TRANSACTION_CALL_SITES: readonly SymbolSiteSpec[] = [
       'createAdapterTestSuite/describe("Node Operations")/it("keeps a transaction usable after insertNodeIfAbsent finds an occupied slot")',
     kind: "backend.transaction",
     ordinal: 1,
-    fingerprint: "backend.transaction(async (transaction) => { ... })",
+    fingerprint:
+      'backend.transaction(async (transaction) => { const result = await requireDefined(transaction.insertNodeIfAbsent)({ ...params, props: { name: "Duplicate" } }); expect(result).toBeUndefined(); const existing = await transaction.getNode(params.graphId, params.kind, params.id); expect(requireDefined(existing).deleted_at).toBeUndefined(); })',
   },
   {
     file: ADAPTER_SUITE_FILE,
@@ -181,7 +182,8 @@ const RECORDED_UNGUARDED_TRANSACTION_CALL_SITES: readonly SymbolSiteSpec[] = [
       'createAdapterTestSuite/describe("Transaction Operations")/it("commits successful transactions")',
     kind: "backend.transaction",
     ordinal: 1,
-    fingerprint: "backend.transaction(async (tx) => { ... })",
+    fingerprint:
+      'backend.transaction(async (tx) => { await tx.insertNode({ graphId: "test_graph", kind: "Person", id: "person-1", props: { name: "Alice" } }); await tx.insertNode({ graphId: "test_graph", kind: "Person", id: "person-2", props: { name: "Bob" } }); })',
   },
   {
     file: ADAPTER_SUITE_FILE,
@@ -189,7 +191,8 @@ const RECORDED_UNGUARDED_TRANSACTION_CALL_SITES: readonly SymbolSiteSpec[] = [
       'createAdapterTestSuite/describe("Transaction Operations")/it("rolls back failed transactions")',
     kind: "backend.transaction",
     ordinal: 1,
-    fingerprint: "backend.transaction(async (tx) => { ... })",
+    fingerprint:
+      'backend.transaction(async (tx) => { await tx.insertNode({ graphId: "test_graph", kind: "Person", id: "person-1", props: { name: "Alice" } }); throw new Error("Simulated failure"); })',
   },
   {
     file: ADAPTER_SUITE_FILE,
@@ -197,7 +200,8 @@ const RECORDED_UNGUARDED_TRANSACTION_CALL_SITES: readonly SymbolSiteSpec[] = [
       'createAdapterTestSuite/describe("Transaction Operations")/it("returns value from successful transaction")',
     kind: "backend.transaction",
     ordinal: 1,
-    fingerprint: "backend.transaction(async (tx) => { ... })",
+    fingerprint:
+      'backend.transaction(async (tx) => { const node = await tx.insertNode({ graphId: "test_graph", kind: "Person", id: "person-1", props: { name: "Alice" } }); return node.id; })',
   },
   {
     file: ADAPTER_SUITE_FILE,
@@ -205,7 +209,8 @@ const RECORDED_UNGUARDED_TRANSACTION_CALL_SITES: readonly SymbolSiteSpec[] = [
       'createAdapterTestSuite/describe("Transaction Operations")/it("supports mixed operations in transaction")',
     kind: "backend.transaction",
     ordinal: 1,
-    fingerprint: "backend.transaction(async (tx) => { ... })",
+    fingerprint:
+      'backend.transaction(async (tx) => { await tx.insertNode({ graphId: "test_graph", kind: "Person", id: "person-1", props: { name: "Alice" } }); await tx.insertNode({ graphId: "test_graph", kind: "Company", id: "company-1", props: { name: "Acme" } }); await tx.insertEdge({ graphId: "test_graph", id: "edge-1", kind: "worksAt", fromKind: "Person", fromId: "person-1", toKind: "Company", toId: "company-1", props: { role: "Engineer" } }); await tx.insertUnique({ graphId: "test_graph", nodeKind: "Person", constraintName: "name_unique", key: "Alice", nodeId: "person-1", concreteKind: "Person" }); })',
   },
 ];
 
