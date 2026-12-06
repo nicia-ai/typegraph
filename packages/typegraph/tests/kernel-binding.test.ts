@@ -14,9 +14,13 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import { UniquenessError } from "../src";
-import { deriveBackend } from "../src/backend/derive-backend";
+import {
+  deriveBackend,
+  projectGraphBackend,
+} from "../src/backend/derive-backend";
 import { kernelRefusalOf } from "../src/backend/kernel";
 import type { CallId } from "../src/backend/kernel/api";
+import { createPostgresBackend } from "../src/backend/postgres";
 import {
   createLocalPgliteBackend,
   type LocalPgliteBackendResult,
@@ -33,7 +37,7 @@ import {
   withOverrides,
 } from "../src/backend/statements";
 import type { AdapterBackend, GraphBackend } from "../src/backend/types";
-import { defineGraph, defineNode } from "../src/core";
+import { asNodeId, defineGraph, defineNode } from "../src/core";
 import {
   CompilerInvariantError,
   ConfigurationError,
@@ -41,13 +45,18 @@ import {
   UnsupportedBackendCapabilityError,
   ValidationError,
 } from "../src/errors";
-import { recordProbedAbort, STORE_KERNEL } from "../src/store/kernel-binding";
+import {
+  kernelDriftCounts,
+  recordProbedAbort,
+  STORE_KERNEL,
+} from "../src/store/kernel-binding";
 import {
   callFailed,
   enterCall,
   enterOperation,
   enterTransactionOperation,
   exitCall,
+  failAtBoundary,
   installSessionCaptureOverrides,
   kernelOperationOf,
   kernelSessionOf,
@@ -68,6 +77,7 @@ import {
   withKernelStep,
 } from "../src/store/operation-scope";
 import { requireDefined } from "../src/utils/presence";
+import { faultGatedBackend } from "./helpers/write-fault-gate";
 import { createInitializedStore, createTestBackend } from "./test-utils";
 
 const Person = defineNode("Person", {
@@ -353,6 +363,204 @@ describe.each(ENGINES)("the Store's kernel registry on $name", (engine) => {
       });
     });
   });
+
+  describe("Store kernel savepoint units (K-O10)", () => {
+    it("refuses the stale child and dispatches through the recovered epoch", async () => {
+      const graph = nextGraph();
+      const store = await createInitializedStore(graph, await engine.backend());
+
+      await store.transaction(async (tx) => {
+        const root = enterTransactionOperation(tx);
+        const kernel = requireDefined(kernelOperationOf(root));
+        const child = await STORE_KERNEL.openUnit(
+          kernel,
+          "typegraph_k1b_retry",
+        );
+        const recovered = await STORE_KERNEL.rollbackUnit(child);
+        expect(recovered.result).toBe("ok");
+        if (recovered.result !== "ok") {
+          throw new Error("The Store kernel unit must recover.");
+        }
+
+        let staleError: unknown;
+        try {
+          await STORE_KERNEL.dispatch(
+            child,
+            "getNode",
+            graph.id,
+            "Person",
+            "absent",
+          );
+        } catch (error) {
+          staleError = error;
+        }
+        expect(kernelRefusalOf(staleError)?.code).toBe("UNIT_EPOCH_ADVANCED");
+        await expect(
+          STORE_KERNEL.dispatch(
+            recovered.operation,
+            "getNode",
+            graph.id,
+            "Person",
+            "absent",
+          ),
+        ).resolves.toBeUndefined();
+        await STORE_KERNEL.releaseUnit(recovered.operation);
+      });
+    });
+  });
+
+  describe("kernel and native failure agreement (K-O24/K-O26)", () => {
+    it("dooms the native transaction when a root step fails after an effect", async () => {
+      const graph = nextGraph();
+      const store = await createInitializedStore(graph, await engine.backend());
+      const beforeKernelOnly = kernelDriftCounts().kernelOnly;
+      const failure = new Error("failed after write");
+
+      await expect(
+        store.transaction(async (tx) => {
+          const root = enterTransactionOperation(tx);
+          const since = operationEffectMarks(root);
+          const kernelSince = STORE_KERNEL.effectMark(
+            requireDefined(kernelOperationOf(root)),
+          );
+          await dispatch(root, "insertNode", {
+            graphId: graph.id,
+            kind: "Person",
+            id: "doomed",
+            props: { name: "Doomed" },
+          });
+          failAtBoundary(root, since, failure, kernelSince);
+          expect(requireDefined(kernelViewOf(root)).doomed).toBe(true);
+          let refusal: unknown;
+          try {
+            await dispatch(root, "getNode", graph.id, "Person", "doomed");
+          } catch (error) {
+            refusal = error;
+          }
+          expect(refusal).toBeInstanceOf(TransactionDoomedError);
+          expect(kernelDriftCounts().kernelOnly).toBe(beforeKernelOnly);
+        }),
+      ).rejects.toBeInstanceOf(TransactionDoomedError);
+    });
+
+    it("keeps a transaction usable after a step fails without an effect", async () => {
+      const graph = nextGraph();
+      const store = await createInitializedStore(graph, await engine.backend());
+      const failure = new Error("refused before any statement");
+
+      await store.transaction(async (tx) => {
+        const root = enterTransactionOperation(tx);
+        const since = operationEffectMarks(root);
+        const kernelSince = STORE_KERNEL.effectMark(
+          requireDefined(kernelOperationOf(root)),
+        );
+        failAtBoundary(root, since, failure, kernelSince);
+        expect(requireDefined(kernelViewOf(root)).doomed).toBe(false);
+        await dispatch(root, "insertNode", {
+          graphId: graph.id,
+          kind: "Person",
+          id: "after-no-effect",
+          props: { name: "After no effect" },
+        });
+      });
+      await expect(
+        store.nodes.Person.getById(asNodeId<typeof Person>("after-no-effect")),
+      ).resolves.toMatchObject({ name: "After no effect" });
+    });
+
+    it("counts a decorated member's inner effect missing from the kernel mark", async () => {
+      const graph = nextGraph();
+      const gated = faultGatedBackend(await engine.backend());
+      const store = await createInitializedStore(
+        graph,
+        projectGraphBackend(gated.backend),
+      );
+      const before = kernelDriftCounts().storeOnlyEffect;
+
+      await expect(
+        store.transaction(async (tx) => {
+          gated.gate.arm({ mode: "after", at: 1 });
+          let failure: unknown;
+          try {
+            await tx.nodes.Person.create(
+              { name: "Faulted" },
+              { id: "faulted" },
+            );
+          } catch (error) {
+            failure = error;
+          } finally {
+            gated.gate.disarm();
+          }
+          expect(gated.gate.fired()).toBe(true);
+          expect(failure).toBeInstanceOf(Error);
+          expect(kernelDriftCounts().storeOnlyEffect).toBeGreaterThan(before);
+        }),
+      ).rejects.toBeInstanceOf(TransactionDoomedError);
+    });
+  });
+
+  if (engine.name === "PGlite") {
+    it("leaves an enclosing engine savepoint pending until its caller rolls back (K-O26)", async () => {
+      const graph = nextGraph();
+      const backend = await sharedPglite();
+      const store = await createInitializedStore(graph, backend);
+      const failure = new Error("failed inside the engine savepoint");
+
+      await backend.transactionWithNative(async (_outer, native) => {
+        const nestedBackend = createPostgresBackend(native);
+        await expect(
+          nestedBackend.transactionWithNative(async (_nested, savepoint) => {
+            const root = enterTransactionOperation(
+              store.withTransaction(savepoint),
+            );
+            enterCall(root);
+            try {
+              const since = operationEffectMarks(root);
+              const kernelSince = STORE_KERNEL.effectMark(
+                requireDefined(kernelOperationOf(root)),
+              );
+              const enclosing = operationSession(root).enclosingUnit;
+              expect(enclosing?.owner).toBe("engine");
+              if (enclosing?.owner !== "engine") {
+                throw new Error(
+                  "The caller's engine savepoint was not observed.",
+                );
+              }
+              await dispatch(root, "insertNode", {
+                graphId: graph.id,
+                kind: "Person",
+                id: "rolled-back",
+                props: { name: "Rolled back" },
+              });
+              failAtBoundary(root, since, failure, kernelSince);
+              expect(enclosing.recovery.failure?.cause).toBe(failure);
+              expect(
+                operationSession(root).native.doom.failure,
+              ).toBeUndefined();
+              throw failure;
+            } finally {
+              exitCall(root);
+            }
+          }),
+        ).rejects.toBe(failure);
+        await store
+          .withTransaction(native)
+          .nodes.Person.create(
+            { name: "After rollback" },
+            { id: "after-rollback" },
+          );
+      });
+
+      await expect(
+        store.nodes.Person.getById(asNodeId<typeof Person>("rolled-back")),
+      ).resolves.toBeUndefined();
+      await expect(
+        store.nodes.Person.getById(asNodeId<typeof Person>("after-rollback")),
+      ).resolves.toMatchObject({
+        name: "After rollback",
+      });
+    });
+  }
 
   describe("facade members (K-O20)", () => {
     it("charges direct, bound, and batch Operation writes through one call", async () => {

@@ -11,7 +11,12 @@ import {
   type Kernel,
   kernelRefusalOf,
 } from "../backend/kernel";
-import type { DispatchKey, KernelRefusalCode } from "../backend/kernel/api";
+import type {
+  DispatchKey,
+  EffectMark,
+  FailStepOutcome,
+  KernelRefusalCode,
+} from "../backend/kernel/api";
 import {
   abortedSavepointUnit,
   readStatementFailureEvidence,
@@ -33,10 +38,24 @@ import {
   operationCallRefusal,
   operationSession,
   sessionBackendForNarrowing,
+  type SessionKernelOperation,
   type TransactionSession,
 } from "./operation-scope";
 
 export const STORE_KERNEL: Kernel = createKernel();
+
+/** A refused step already has a kernel decision; the Store keeps the original failure. */
+export function failStoreStep(
+  operation: SessionKernelOperation,
+  since: EffectMark | "unknown",
+): FailStepOutcome | undefined {
+  try {
+    return STORE_KERNEL.failStep(operation, since);
+  } catch (error) {
+    if (kernelRefusalOf(error) !== undefined) return undefined;
+    throw error;
+  }
+}
 
 const NATIVE_REFUSAL_CODES: ReadonlySet<KernelRefusalCode> = new Set([
   "GENERATION_DOOMED",
@@ -49,17 +68,25 @@ const NATIVE_REFUSAL_CODES: ReadonlySet<KernelRefusalCode> = new Set([
 let kernelOnlyRefusals = 0;
 let gatewayBackstopRefusals = 0;
 let failureUnreceipted = 0;
+let storeOnlyEffects = 0;
+
+/** Counts a failed step whose Store receipt is not in the kernel effect mark. */
+export function recordStoreOnlyEffect(): void {
+  storeOnlyEffects += 1;
+}
 
 /** @internal The Store/kernel refusal drift seen in this module copy. */
 export function kernelDriftCounts(): Readonly<{
   gatewayBackstop: number;
   kernelOnly: number;
   failureUnreceipted: number;
+  storeOnlyEffect: number;
 }> {
   return {
     gatewayBackstop: gatewayBackstopRefusals,
     kernelOnly: kernelOnlyRefusals,
     failureUnreceipted,
+    storeOnlyEffect: storeOnlyEffects,
   };
 }
 
@@ -151,9 +178,18 @@ function classifyNativeStoreFailure(
 /** The generation's live failure classifier, sharing the Store's one decision. */
 export function storeGenerationStatements(
   native: NativeTransactionState,
+  issueUnitStatement: (
+    statement: string,
+    cleanup?: "rollback" | "release",
+  ) => Promise<void>,
 ): GenerationStatements {
   return {
     ...UNROUTED_GENERATION_STATEMENTS,
+    savepoint: (name) => issueUnitStatement(`SAVEPOINT ${name}`),
+    release: (name) =>
+      issueUnitStatement(`RELEASE SAVEPOINT ${name}`, "release"),
+    rollbackTo: (name) =>
+      issueUnitStatement(`ROLLBACK TO SAVEPOINT ${name}`, "rollback"),
     classifyFailure: (error) => classifyNativeStoreFailure(native, error),
   };
 }

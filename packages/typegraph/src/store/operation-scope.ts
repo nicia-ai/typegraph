@@ -91,7 +91,11 @@ import {
   resolveBoundTransactionHandle,
   usesObservedAdoptionInterval,
 } from "../backend/native-transaction-handle";
-import type { SavepointDecision } from "../backend/session-savepoint";
+import {
+  executeOwnedSavepointCleanup,
+  type SavepointDecision,
+} from "../backend/session-savepoint";
+import { asControlSql } from "../backend/statement-class";
 import {
   enclosingEngineSavepoint,
   type EstablishedSavepoint,
@@ -102,9 +106,10 @@ import {
   assertCaptureTable,
   overrideTableMembers,
 } from "../backend/statement-members";
-import type {
-  LegacyStatementSource,
-  StatementSource,
+import {
+  dispatch,
+  type LegacyStatementSource,
+  type StatementSource,
 } from "../backend/statements";
 import {
   bindGatewayCharge,
@@ -131,8 +136,12 @@ import {
   TransactionClosedError,
   TransactionDoomedError,
 } from "../errors";
+import { sql as portableSql } from "../query/sql-fragment";
+import { asCompiledStatementSql } from "../query/sql-intent";
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 import {
+  failStoreStep,
+  recordStoreOnlyEffect,
   rootCallCharge,
   STORE_KERNEL,
   storeGenerationStatements,
@@ -301,6 +310,9 @@ const OPERATION_CAPTURE_COUNT: unique symbol = Symbol(
 );
 const OPERATION_UNITS: unique symbol = Symbol("typegraph.operationUnits");
 const OPERATION_SINCE: unique symbol = Symbol("typegraph.operationSince");
+const OPERATION_FAIL_SINCE: unique symbol = Symbol(
+  "typegraph.operationFailSince",
+);
 const OPERATION_PARENT: unique symbol = Symbol("typegraph.operationParent");
 const OPERATION_IN_FLIGHT: unique symbol = Symbol(
   "typegraph.operationInFlight",
@@ -333,8 +345,8 @@ type KernelOverlay =
 interface ResolvedKernelOperation {
   base: SessionKernelOperation;
   captureCount: number;
-  operation: KernelOperation;
-  otherCaptures?: KernelOperation[];
+  operation: SessionKernelOperation;
+  otherCaptures?: SessionKernelOperation[];
 }
 
 const resolvedKernelOperations = new WeakMap<
@@ -522,6 +534,7 @@ export type Operation<Engine extends TransactionBackend = TransactionBackend> =
        * operation serves fails ({@link settleCall}).
        */
       [OPERATION_SINCE]: number;
+      [OPERATION_FAIL_SINCE]: EffectMark | undefined;
       [OPERATION_KERNEL_OVERLAY]: KernelOverlay | undefined;
       [OPERATION_CAPTURE_COUNT]: number;
       [OPERATION_SESSION]: TransactionSession<Engine>;
@@ -550,7 +563,7 @@ export type Operation<Engine extends TransactionBackend = TransactionBackend> =
  * session's gateway layer, an operation-scoped handle, never the raw
  * transaction beneath it.
  */
-type SessionKernelOperation = KernelOperation<
+export type SessionKernelOperation = KernelOperation<
   OperationScoped<TransactionBackend>
 >;
 
@@ -632,7 +645,23 @@ function openSession<Engine extends TransactionBackend>(
       gateway,
       owner,
       kind,
-      storeGenerationStatements(liveness.native),
+      storeGenerationStatements(liveness.native, async (statement, cleanup) => {
+        const query = asControlSql(
+          asCompiledStatementSql(portableSql.raw(statement)),
+        );
+        if (cleanup === undefined) {
+          await dispatch(gateway, "executeStatement", query);
+          return;
+        }
+        await executeOwnedSavepointCleanup(
+          query,
+          gateway,
+          liveness.native,
+          cleanup,
+          async (ownedQuery) =>
+            dispatch(gateway, "executeStatement", ownedQuery),
+        );
+      }),
     ),
     [SESSION_UNBRACKETED]: new Set<SessionKernelOperation>(),
     [SESSION_ENDING]: false,
@@ -869,6 +898,9 @@ export function enterOperation(
       "A kernel session has no capture table record.",
     );
   }
+  // Entering a child must not start its parent's call: session capture can
+  // still be installed before the first statement of that call.
+  const parentKernelOperation = parent?.[OPERATION_ROOT][OPERATION_KERNEL];
   // This module is the mint: an operation of a session is built here and
   // nowhere else. Its root is set once the object exists, so a root call's
   // root is the operation itself.
@@ -881,6 +913,10 @@ export function enterOperation(
     [OPERATION_IN_FLIGHT]: false,
     [OPERATION_UNITS]: undefined,
     [OPERATION_SINCE]: parent?.[OPERATION_ROOT][OPERATION_MARKS] ?? 0,
+    [OPERATION_FAIL_SINCE]:
+      parentKernelOperation === undefined ? undefined : (
+        STORE_KERNEL.effectMark(parentKernelOperation)
+      ),
     [OPERATION_MARKS]: 0,
     [OPERATION_BINDINGS]: undefined,
     [OPERATION_KERNEL]: undefined,
@@ -1157,12 +1193,21 @@ function bracketedKernelCall(root: Operation): SessionKernelOperation {
  * `CompilerInvariantError` rather than start a call once the session's end
  * handshake has begun: nothing would end it.
  */
+const activeKernelUnits = new WeakMap<Operation, SessionKernelOperation>();
+
+export function kernelOperationOf(source: Operation): SessionKernelOperation;
 export function kernelOperationOf(
   source: StatementSource,
-): KernelOperation | undefined {
+): KernelOperation | undefined;
+export function kernelOperationOf(
+  source: StatementSource,
+): SessionKernelOperation | undefined {
   if (!(OPERATION_SESSION in source)) return undefined;
   const root = source[OPERATION_ROOT];
-  const started = source[OPERATION_KERNEL] ?? root[OPERATION_KERNEL];
+  const started =
+    activeKernelUnits.get(root) ??
+    source[OPERATION_KERNEL] ??
+    root[OPERATION_KERNEL];
   const base = started ?? startSessionCall(root);
   if (started === undefined) {
     holdRootCall(root, base);
@@ -1192,7 +1237,7 @@ export function kernelOperationOf(
       "A kernel session has no capture table record.",
     );
   }
-  let scopedBase: KernelOperation = base;
+  let scopedBase: SessionKernelOperation = base;
   if (captureCount !== sessionTables.length) {
     scopedBase = STORE_KERNEL.unoverlaid(base);
     for (const table of sessionTables.slice(0, captureCount)) {
@@ -1221,10 +1266,18 @@ export function kernelOperationOf(
   return resolved;
 }
 
+/** The kernel call of an entered Store savepoint; roots have no kernel unit. */
+export function kernelUnitParentOf(
+  entry: OperationEntry,
+): SessionKernelOperation | undefined {
+  const operation = storeOperationOf(entry);
+  return operation === undefined ? undefined : kernelOperationOf(operation);
+}
+
 function resolveKernelOverlay(
   source: Operation,
-  base: KernelOperation,
-): KernelOperation {
+  base: SessionKernelOperation,
+): SessionKernelOperation {
   const overlay = source[OPERATION_KERNEL_OVERLAY];
   if (overlay === undefined) return base;
   const parent = resolveKernelOverlay(overlay.parent, base);
@@ -1370,7 +1423,13 @@ export function callFailed(failure: unknown): CallOutcome {
 export function settleCall(entry: OperationEntry, outcome: CallOutcome): void {
   if (!(OPERATION_SESSION in entry)) return;
   if (outcome.failed) {
-    failAtBoundary(entry, entry[OPERATION_SINCE], outcome.failure);
+    failAtBoundary(
+      entry,
+      entry[OPERATION_SINCE],
+      outcome.failure,
+      entry[OPERATION_FAIL_SINCE] ??
+        entry[OPERATION_ROOT][OPERATION_KERNEL_SINCE],
+    );
     const session: SessionCallbackView = entry[OPERATION_SESSION];
     if (
       entry[OPERATION_PARENT] === undefined &&
@@ -1427,13 +1486,14 @@ export async function rowOutcome<T, Failure>(
   isRowFailure: (error: unknown) => error is Failure,
 ): Promise<RowOutcome<T, Failure>> {
   const since = operationEffectMarks(entry);
+  const kernelSince = operationKernelEffectMark(entry);
   try {
     return { ok: true, value: await run() };
   } catch (error) {
     if (!isRowFailure(error)) throw error;
     if (operationEffectMarks(entry) <= since)
       return { ok: false, failure: error };
-    failAtBoundary(entry, since, error);
+    failAtBoundary(entry, since, error, kernelSince);
     throw error;
   }
 }
@@ -2043,6 +2103,7 @@ function rebindOperation<Engine extends TransactionBackend>(
     [OPERATION_IN_FLIGHT]: false,
     [OPERATION_UNITS]: undefined,
     [OPERATION_SINCE]: operation[OPERATION_SINCE],
+    [OPERATION_FAIL_SINCE]: operation[OPERATION_FAIL_SINCE],
     [OPERATION_MARKS]: 0,
     [OPERATION_BINDINGS]: undefined,
     [OPERATION_KERNEL]: undefined,
@@ -2163,16 +2224,37 @@ export function failAtBoundary(
   entry: OperationEntry,
   since: number,
   failure: unknown,
+  kernelSince?: EffectMark,
 ): void {
   if (!(OPERATION_SESSION in entry)) return;
   const root = entry[OPERATION_ROOT];
-  if (root[OPERATION_MARKS] <= since) return;
+  const kernelOperation = kernelOperationOf(entry);
+  const effectMark = kernelSince ?? root[OPERATION_KERNEL_SINCE] ?? "unknown";
+  // A decorated member can settle an inner statement, then reject its outer
+  // dispatch. The gateway receipts that inner effect while the kernel cannot
+  // give the failed outer dispatch a settled effect mark. Ask failStep to
+  // decide from unknown effect evidence in that case.
+  const uncertainEffect =
+    root[OPERATION_MARKS] > since &&
+    effectMark !== "unknown" &&
+    STORE_KERNEL.effectMark(kernelOperation) === effectMark;
+  if (uncertainEffect) recordStoreOnlyEffect();
+  const outcome = failStoreStep(
+    kernelOperation,
+    uncertainEffect ? "unknown" : effectMark,
+  );
+  if (outcome === undefined || outcome === "unchanged") return;
   const native = entry[OPERATION_SESSION].native;
   const unit = innermostUnitOpenedBy(root, since);
-  if (
-    unit !== undefined &&
-    recordSavepointUnitFailure(native, unit.savepoint, "pending", failure)
-  ) {
+  if (outcome === "unit-pending") {
+    if (
+      unit === undefined ||
+      !recordSavepointUnitFailure(native, unit.savepoint, "pending", failure)
+    ) {
+      throw new CompilerInvariantError(
+        "A pending kernel unit has no matching native savepoint.",
+      );
+    }
     return;
   }
   const { enclosingUnit } = entry[OPERATION_SESSION];
@@ -2229,9 +2311,12 @@ export async function runOperationSavepointScope<T>(
   entry: OperationEntry,
   savepoint: EstablishedSavepoint | undefined,
   run: () => Promise<SavepointDecision<T>>,
+  kernelUnit?: SessionKernelOperation,
 ): Promise<SavepointDecision<T>> {
   if (!(OPERATION_SESSION in entry) || savepoint === undefined) return run();
   const root = entry[OPERATION_ROOT];
+  const enclosingKernelUnit = activeKernelUnits.get(root);
+  if (kernelUnit !== undefined) activeKernelUnits.set(root, kernelUnit);
   const units = (root[OPERATION_UNITS] ??= []);
   const unit: OperationUnit = {
     marksAtOpen: root[OPERATION_MARKS],
@@ -2250,6 +2335,10 @@ export async function runOperationSavepointScope<T>(
     return decision;
   } finally {
     units.splice(units.lastIndexOf(unit), 1);
+    if (kernelUnit !== undefined) {
+      if (enclosingKernelUnit === undefined) activeKernelUnits.delete(root);
+      else activeKernelUnits.set(root, enclosingKernelUnit);
+    }
   }
 }
 
@@ -2299,6 +2388,16 @@ export function operationEffectMarks(entry: OperationEntry): number {
   return OPERATION_SESSION in entry ?
       entry[OPERATION_ROOT][OPERATION_MARKS]
     : 0;
+}
+
+/** The kernel's effect mark at a Store work boundary, when it has a session. */
+export function operationKernelEffectMark(
+  entry: OperationEntry,
+): EffectMark | undefined {
+  if (!(OPERATION_SESSION in entry)) return undefined;
+  const root = entry[OPERATION_ROOT];
+  const call = activeKernelUnits.get(root) ?? root[OPERATION_KERNEL];
+  return call === undefined ? undefined : STORE_KERNEL.effectMark(call);
 }
 
 /**

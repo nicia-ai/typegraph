@@ -121,6 +121,7 @@ import {
   type OperationEntry,
   operationEntryBackend,
   operationEntrySession,
+  operationKernelEffectMark,
   runOperationUnit,
   type StatementBackend,
   type TransactionSession,
@@ -1382,10 +1383,11 @@ async function runWriteFrame<T>(
   body: () => Promise<T>,
 ): Promise<T> {
   const since = operationEffectMarks(frame);
+  const kernelSince = operationKernelEffectMark(frame);
   try {
     return await body();
   } catch (error) {
-    failAtBoundary(frame, since, error);
+    failAtBoundary(frame, since, error, kernelSince);
     throw error;
   }
 }

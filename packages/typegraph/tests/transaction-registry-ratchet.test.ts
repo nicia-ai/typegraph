@@ -252,6 +252,11 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
     reason:
       "Marks a TransactionSession whose surface sessionSurface handed out, so installSessionCaptureOverrides refuses a later install (SESSION_SURFACE_HANDED_OUT). Keyed by the session object itself, never by a backend or target.",
   },
+  "store/operation-scope.ts#activeKernelUnits": {
+    keyedBy: "other",
+    reason:
+      "K1b savepoint scope: the active kernel child unit of one Operation root while its Store-owned savepoint body runs. Weakly keyed by the root and restored on scope exit.",
+  },
   "store/operation-scope.ts#resolvedKernelOperations": {
     keyedBy: "other",
     reason:
