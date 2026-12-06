@@ -299,10 +299,10 @@ const SESSION_CALLBACK: unique symbol = typeGraphGlobalSymbol(
 );
 const SESSION_TRANSACTION: unique symbol = Symbol("typegraph.session");
 const OPERATION_SESSION: unique symbol = Symbol("typegraph.operation");
-const mintedOperations = new WeakSet<object>();
+const mintedOperations = new WeakMap<object, Operation>();
 registerInheritedBackendBrand(mintedOperations);
 
-// eslint-disable-next-line no-restricted-syntax -- The predicate is backed by the mint-owned set and cannot forge an Operation.
+// eslint-disable-next-line no-restricted-syntax -- The predicate is backed by the mint-owned map and cannot forge an Operation.
 function isOperation(source: object): source is Operation {
   return mintedOperations.has(source);
 }
@@ -896,7 +896,7 @@ export function enterOperation(
     [OPERATION_SURFACE]: session[SESSION_TRANSACTION],
   } as unknown as EnteredOperation;
   operation[OPERATION_ROOT] = parent?.[OPERATION_ROOT] ?? operation;
-  mintedOperations.add(operation);
+  mintedOperations.set(operation, operation);
   return operation;
 }
 
@@ -977,13 +977,14 @@ function callStatementBinding(
  * within its root call's extent. The pooled root has no session to count on.
  */
 export function enterCall<Entry extends OperationEntry>(entry: Entry): Entry {
-  if (!isOperation(entry) || entry[OPERATION_PARENT] !== undefined) {
+  const operation = mintedOperations.get(entry);
+  if (operation === undefined || operation[OPERATION_PARENT] !== undefined) {
     return entry;
   }
-  const root = entry[OPERATION_ROOT];
+  const root = operation[OPERATION_ROOT];
   if (!root[OPERATION_IN_FLIGHT]) {
     root[OPERATION_IN_FLIGHT] = true;
-    countRootCall(entry[OPERATION_SESSION]);
+    countRootCall(operation[OPERATION_SESSION]);
     bracketKernelCall(root);
   }
   return entry;
@@ -1168,24 +1169,25 @@ function bracketedKernelCall(root: Operation): SessionKernelOperation {
 export function kernelOperationOf(
   source: StatementSource,
 ): KernelOperation | undefined {
-  if (!isOperation(source)) return undefined;
-  const root = source[OPERATION_ROOT];
-  const started = source[OPERATION_KERNEL] ?? root[OPERATION_KERNEL];
+  const operation = mintedOperations.get(source);
+  if (operation === undefined) return undefined;
+  const root = operation[OPERATION_ROOT];
+  const started = operation[OPERATION_KERNEL] ?? root[OPERATION_KERNEL];
   const base = started ?? startSessionCall(root);
   if (started === undefined) {
     holdRootCall(root, base);
     root[OPERATION_SESSION][SESSION_UNBRACKETED].add(base);
   }
-  const cached = resolvedKernelOperations.get(source);
+  const cached = resolvedKernelOperations.get(operation);
   if (cached?.base === base) return cached.operation;
-  const session = source[OPERATION_SESSION];
+  const session = operation[OPERATION_SESSION];
   const sessionTables = sessionCaptureTables.get(session);
   if (sessionTables === undefined) {
     throw new CompilerInvariantError(
       "A kernel session has no capture table record.",
     );
   }
-  const captureCount = source[OPERATION_CAPTURE_COUNT];
+  const captureCount = operation[OPERATION_CAPTURE_COUNT];
   let scopedBase: KernelOperation = base;
   if (captureCount !== sessionTables.length) {
     scopedBase = STORE_KERNEL.unoverlaid(base);
@@ -1193,8 +1195,8 @@ export function kernelOperationOf(
       scopedBase = STORE_KERNEL.withOverrides(scopedBase, table, "restate");
     }
   }
-  const resolved = resolveKernelOverlay(source, scopedBase);
-  resolvedKernelOperations.set(source, { base, operation: resolved });
+  const resolved = resolveKernelOverlay(operation, scopedBase);
+  resolvedKernelOperations.set(operation, { base, operation: resolved });
   return resolved;
 }
 
@@ -1345,19 +1347,20 @@ export function callFailed(failure: unknown): CallOutcome {
  * failure ({@link runSettledCall}).
  */
 export function settleCall(entry: OperationEntry, outcome: CallOutcome): void {
-  if (!isOperation(entry)) return;
+  const operation = mintedOperations.get(entry);
+  if (operation === undefined) return;
   if (outcome.failed) {
-    failAtBoundary(entry, entry[OPERATION_SINCE], outcome.failure);
-    const session: SessionCallbackView = entry[OPERATION_SESSION];
+    failAtBoundary(operation, operation[OPERATION_SINCE], outcome.failure);
+    const session: SessionCallbackView = operation[OPERATION_SESSION];
     if (
-      entry[OPERATION_PARENT] === undefined &&
+      operation[OPERATION_PARENT] === undefined &&
       (session[SESSION_CALLBACK]?.refusal !== undefined ||
         isNativeTransactionEnding(session.native))
     ) {
       doomNativeTransaction(session.native, outcome.failure);
     }
   }
-  exitSettledCall(entry, outcome.failed ? "threw" : "returned");
+  exitSettledCall(operation, outcome.failed ? "threw" : "returned");
 }
 
 /**
@@ -2028,7 +2031,7 @@ function rebindOperation<Engine extends TransactionBackend>(
     backend,
     control,
   } as Operation;
-  mintedOperations.add(rebound);
+  mintedOperations.set(rebound, rebound);
   return rebound;
   /* eslint-enable no-restricted-syntax */
 }
@@ -2053,7 +2056,7 @@ function withOwnCall(
     [OPERATION_KERNEL]: ownCall,
     [OPERATION_KERNEL_SINCE]: undefined,
   } as unknown as Operation;
-  mintedOperations.add(stepOperation);
+  mintedOperations.set(stepOperation, stepOperation);
   return stepOperation;
   /* eslint-enable no-restricted-syntax */
 }
@@ -2094,7 +2097,7 @@ export function isSessionStatementSurface(
 export function storeOperationOf(
   source: StatementOperation | LegacyStatementSource,
 ): Operation | undefined {
-  return isOperation(source) ? source : undefined;
+  return mintedOperations.get(source);
 }
 
 /** The session `operation` belongs to. */
@@ -2108,7 +2111,7 @@ export function operationSession<Engine extends TransactionBackend>(
 export function operationEntrySession(
   entry: OperationEntry,
 ): TransactionSession | undefined {
-  return isOperation(entry) ? entry[OPERATION_SESSION] : undefined;
+  return mintedOperations.get(entry)?.[OPERATION_SESSION];
 }
 
 /**
@@ -2277,7 +2280,7 @@ export function observeOperationEffectMarks(
  * pooled root, which has no gateway.
  */
 export function operationEffectMarks(entry: OperationEntry): number {
-  return isOperation(entry) ? entry[OPERATION_ROOT][OPERATION_MARKS] : 0;
+  return mintedOperations.get(entry)?.[OPERATION_ROOT][OPERATION_MARKS] ?? 0;
 }
 
 /**
@@ -2287,9 +2290,10 @@ export function operationEffectMarks(entry: OperationEntry): number {
 export function kernelViewOf(
   entry: OperationEntry,
 ): GenerationView | undefined {
-  return isOperation(entry) ?
-      STORE_KERNEL.view(entry[OPERATION_SESSION][SESSION_KERNEL])
-    : undefined;
+  const operation = mintedOperations.get(entry);
+  return operation === undefined ? undefined : (
+      STORE_KERNEL.view(operation[OPERATION_SESSION][SESSION_KERNEL])
+    );
 }
 
 /** @internal The kernel session a Store transaction session opened. */
@@ -2638,13 +2642,14 @@ export function overlayStatementOperation(
   table: OverrideTable,
   restates: boolean,
 ): StatementOperation {
-  if (!isOperation(operation)) {
+  const minted = mintedOperations.get(operation);
+  if (minted === undefined) {
     return deriveBackend(
       operation,
       overrideTableMembers(operation, table, restates),
     );
   }
-  return overlayOperation(operation, table, restates);
+  return overlayOperation(minted, table, restates);
 }
 
 /** The same session operation with `table` over its statement backend. */
@@ -2674,12 +2679,13 @@ export function overlayOperation(
 export function unoverlaidStatementOperation(
   operation: StatementOperation,
 ): StatementOperation {
-  return isOperation(operation) ?
-      rebindOperation(operation, operation.control, {
+  const minted = mintedOperations.get(operation);
+  return minted === undefined ? operation : (
+      rebindOperation(minted, minted.control, {
         kind: "unoverlaid",
-        parent: operation,
+        parent: minted,
       })
-    : operation;
+    );
 }
 
 /**

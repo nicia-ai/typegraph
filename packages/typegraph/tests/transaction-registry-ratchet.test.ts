@@ -255,7 +255,7 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
   "store/operation-scope.ts#mintedOperations": {
     keyedBy: "other",
     reason:
-      "Marks Operation values constructed by this copy, including inherited step operations and registered backend derivations; it holds no transaction binding state.",
+      "Maps each Operation constructed by this copy, including inherited step operations and registered backend derivations, to itself; it holds no transaction binding state.",
   },
   "store/operation-scope.ts#resolvedKernelOperations": {
     keyedBy: "other",
