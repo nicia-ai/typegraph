@@ -69,29 +69,45 @@ function capabilitiesAfter(
     : attenuated;
 }
 
+/** Resolve each dispatched key once from the install-time table snapshots. */
+class LazyResolvedOverrides extends Map<
+  string,
+  readonly Override[] | undefined
+> {
+  constructor(private readonly tables: readonly OverrideTable[]) {
+    super();
+  }
+
+  override get(key: string): readonly Override[] | undefined {
+    if (super.has(key)) return super.get(key);
+    const chain: Override[] = [];
+    for (let index = this.tables.length - 1; index >= 0; index -= 1) {
+      const table = this.tables[index];
+      if (table === undefined) continue;
+      const override = overrideOf(table, key);
+      if (override !== undefined) chain.push(override);
+    }
+    const resolved = chain.length === 0 ? undefined : chain;
+    super.set(key, resolved);
+    return resolved;
+  }
+}
+
 /** Per key, the overrides of `tables` (outermost first), innermost first. */
 function resolveOverrides(
   tables: readonly OverrideTable[],
 ): ResolvedOverrides | undefined {
-  if (tables.length === 0) return undefined;
-  const chains = new Map<string, Override[]>();
-  for (const table of tables.toReversed()) {
-    for (const key of Object.keys(table)) {
-      const override = overrideOf(table, key);
-      if (override === undefined) continue;
-      const chain = chains.get(key);
-      if (chain === undefined) chains.set(key, [override]);
-      else chain.push(override);
-    }
-  }
-  return chains;
+  return tables.length === 0 ? undefined : new LazyResolvedOverrides(tables);
 }
 
 function layerOf(
   table: OverrideTable,
   attestation: CapabilityAttestation,
 ): OverrideLayer {
-  return { table, restates: attestation === "restate" };
+  return {
+    table: Object.freeze({ ...table }),
+    restates: attestation === "restate",
+  };
 }
 
 /** The session overlay of `layers` over `capabilities`, the backend's own. */
@@ -118,12 +134,13 @@ export function withOverrides(
   attestation: CapabilityAttestation,
 ): KernelOperation {
   const owned = ownedOperation(kernel, operation);
-  const overrides = [...owned.overrides, table];
+  const layer = layerOf(table, attestation);
+  const overrides = [...owned.overrides, layer.table];
   return new OperationRecord(
     kernel,
     owned.scope,
     overrides,
-    capabilitiesAfter(owned.capabilities, layerOf(table, attestation)),
+    capabilitiesAfter(owned.capabilities, layer),
     owned.charge,
     owned.generationRecord,
     owned.callRecord,

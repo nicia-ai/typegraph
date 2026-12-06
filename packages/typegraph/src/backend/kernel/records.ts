@@ -145,8 +145,11 @@ export type OverrideLayer = Readonly<{
 /** An override as the kernel calls it: `next`, then the dispatched arguments. */
 export type Override = (next: unknown, ...args: unknown[]) => unknown;
 
-/** Per key, the overrides of a stack, innermost first. */
-export type ResolvedOverrides = ReadonlyMap<string, readonly Override[]>;
+/** Per key, the overrides of a stack, innermost first; absence is cached too. */
+export type ResolvedOverrides = ReadonlyMap<
+  string,
+  readonly Override[] | undefined
+>;
 
 /** What a session hands every call it starts: its tables as they stand now. */
 export type SessionOverlay = Readonly<{

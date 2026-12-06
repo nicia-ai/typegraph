@@ -36,6 +36,7 @@ import type { AdapterBackend, GraphBackend } from "../src/backend/types";
 import { defineGraph, defineNode } from "../src/core";
 import {
   CompilerInvariantError,
+  ConfigurationError,
   TransactionDoomedError,
   UnsupportedBackendCapabilityError,
   ValidationError,
@@ -49,6 +50,7 @@ import {
   exitCall,
   installSessionCaptureOverrides,
   kernelOperationOf,
+  kernelSessionOf,
   kernelViewOf,
   narrowSessionSurface,
   observeOperationEffectMarks,
@@ -508,6 +510,42 @@ describe.each(ENGINES)("the Store's kernel registry on $name", (engine) => {
   });
 
   describe("kernel overlay resolution", () => {
+    it("refuses an invalid capture key at install in both Store and kernel", async () => {
+      const backend = await engine.backend();
+      await backend.transaction((transaction) => {
+        const session = openTransactionSession(transaction);
+        const invalid = {};
+        Reflect.set(invalid, "getNode", () => Promise.resolve(undefined));
+        let storeError: unknown;
+        try {
+          installSessionCaptureOverrides(session, invalid);
+        } catch (error) {
+          storeError = error;
+        }
+        expect(storeError).toBeInstanceOf(ConfigurationError);
+        if (!(storeError instanceof ConfigurationError)) {
+          throw new Error("Expected the Store capture-table refusal");
+        }
+        expect(storeError.constructor).toBe(ConfigurationError);
+        expect(kernelRefusalOf(storeError)).toBeUndefined();
+        expect(storeError.details["code"]).toBe("CAPTURE_TABLE_KEY");
+        expect(storeError.details["key"]).toBe("getNode");
+
+        let kernelError: unknown;
+        try {
+          STORE_KERNEL.installSessionCaptureOverrides(
+            kernelSessionOf(session),
+            invalid,
+          );
+        } catch (error) {
+          kernelError = error;
+        }
+        expect(kernelRefusalOf(kernelError)?.code).toBe("CAPTURE_TABLE_KEY");
+        expect(kernelRefusalOf(kernelError)?.key).toBe("getNode");
+        return Promise.resolve();
+      });
+    });
+
     it("rechecks bound refusals without rereading the member", async () => {
       const graph = nextGraph();
       const backend = await engine.backend();

@@ -2,7 +2,10 @@
 import { describe, expect, it } from "vitest";
 
 import { createKernel } from "../../src/backend/kernel";
-import type { ChargeSink } from "../../src/backend/kernel/api";
+import type {
+  CaptureOverrideTable,
+  ChargeSink,
+} from "../../src/backend/kernel/api";
 import { createFakeBackend } from "./fake-backend";
 
 const CHARGE: ChargeSink = { effect: () => 0 };
@@ -23,6 +26,87 @@ function setup(charge?: ChargeSink, heldRead = false) {
 }
 
 describe("KT-5(i) override stack", () => {
+  it("resolves a capture layer and nested overlays in inner-to-outer order", async () => {
+    const run = setup();
+    const order: string[] = [];
+    run.kernel.installSessionCaptureOverrides(run.session, {
+      insertNode: async (next, ...args) => {
+        order.push("capture-in");
+        const value = await next(...args);
+        order.push("capture-out");
+        return value;
+      },
+    });
+    run.kernel.endCall(run.operation, "ok", "no");
+    const current = run.kernel.startCall(run.session, CHARGE, "write");
+    const outer = run.kernel.withOverrides(
+      current,
+      {
+        insertNode: async (next, ...args) => {
+          order.push("outer-in");
+          const value = await next(...args);
+          order.push("outer-out");
+          return value;
+        },
+      },
+      "restate",
+    );
+    const inner = run.kernel.withOverrides(
+      outer,
+      {
+        insertNode: async (next, ...args) => {
+          order.push("inner-in");
+          const value = await next(...args);
+          order.push("inner-out");
+          return value;
+        },
+      },
+      "restate",
+    );
+    await run.kernel.dispatch(inner, "insertNode", {
+      graphId: "g",
+      kind: "Person",
+      id: "lazy",
+      props: {},
+    });
+    expect(order).toEqual([
+      "inner-in",
+      "outer-in",
+      "capture-in",
+      "capture-out",
+      "outer-out",
+      "inner-out",
+    ]);
+  });
+
+  it("uses an install-time table snapshot after the caller changes its entry", async () => {
+    const run = setup();
+    const calls: string[] = [];
+    const table = {
+      insertNode: (next, ...args) => {
+        calls.push("installed");
+        return next(...args);
+      },
+    } satisfies CaptureOverrideTable;
+    run.kernel.installSessionCaptureOverrides(run.session, table);
+    const changed = {
+      insertNode: (next, ...args) => {
+        calls.push("changed");
+        return next(...args);
+      },
+    } satisfies CaptureOverrideTable;
+    Reflect.set(table, "insertNode", changed.insertNode);
+    run.kernel.endCall(run.operation, "ok", "no");
+    const current = run.kernel.startCall(run.session, CHARGE, "write");
+    await run.kernel.dispatch(current, "insertNode", {
+      graphId: "g",
+      kind: "Person",
+      id: "snapshot",
+      props: {},
+    });
+    expect(calls).toEqual(["installed"]);
+  });
+
   // Mutant: every override calls base even when it returns its own result.
   it("lets an override return without reaching the base", async () => {
     const run = setup();
