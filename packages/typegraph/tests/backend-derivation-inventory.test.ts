@@ -71,6 +71,8 @@ const SEAM_QUERIES = [
   "isBackendDerivedFrom",
 ] as const;
 
+const SEAM_REGISTRATIONS = ["registerInheritedBackendBrand"] as const;
+
 type SeamConstructor = (typeof SEAM_CONSTRUCTORS)[number];
 
 /** A declared derivation site: where it is, and why it exists. */
@@ -496,7 +498,7 @@ describe("derived-backend inventory ratchet", () => {
       );
 
     expect(exportedFunctions.toSorted()).toEqual(
-      [...SEAM_CONSTRUCTORS, ...SEAM_QUERIES].toSorted(),
+      [...SEAM_CONSTRUCTORS, ...SEAM_QUERIES, ...SEAM_REGISTRATIONS].toSorted(),
     );
   });
 

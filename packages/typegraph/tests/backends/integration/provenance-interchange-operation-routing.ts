@@ -160,8 +160,10 @@ function routeOperationsThroughRecordingHandles(): Recording {
       insertNode: recorded("insertNode", transaction.insertNode),
       getActiveSchema: recorded("getActiveSchema", transaction.getActiveSchema),
     });
-    const routed: object = { ...entry, backend: handle };
-    return routed as operationScope.OperationEntry;
+    const routed = deriveBackend(entry as operationScope.Operation, {
+      backend: handle as unknown as operationScope.OperationBackend,
+    });
+    return routed;
   }
   /** The operation a boundary mint handed its callback, as {@link recordingEntry} routes it. */
   function recordingMinted<Engine extends TransactionBackend>(

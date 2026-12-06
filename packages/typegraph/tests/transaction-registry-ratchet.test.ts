@@ -252,6 +252,11 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
     reason:
       "Marks a TransactionSession whose surface sessionSurface handed out, so installSessionCaptureOverrides refuses a later install (SESSION_SURFACE_HANDED_OUT). Keyed by the session object itself, never by a backend or target.",
   },
+  "store/operation-scope.ts#mintedOperations": {
+    keyedBy: "other",
+    reason:
+      "Marks Operation values constructed by this copy, including inherited step operations and registered backend derivations; it holds no transaction binding state.",
+  },
   "store/operation-scope.ts#resolvedKernelOperations": {
     keyedBy: "other",
     reason:

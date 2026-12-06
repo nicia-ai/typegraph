@@ -129,9 +129,11 @@ function routeOperations(): Routing {
       overrides as Partial<GraphBackend>,
     );
     handles.push(handle);
-    const routed: object = { ...entry, backend: handle };
+    const routed = deriveBackend(entry as operationScope.Operation, {
+      backend: handle as unknown as operationScope.OperationBackend,
+    });
     minted.push(routed);
-    return routed as operationScope.OperationEntry;
+    return routed;
   }
   const spy = vi
     .spyOn(operationScope, "enterOperation")
