@@ -25,6 +25,7 @@ import { sql, type SqlFragment } from "../query/sql-fragment";
 import { asCompiledSelectSql } from "../query/sql-intent";
 import type { KindRegistry } from "../registry";
 import { rowToEdge, rowToNode } from "./row-mappers";
+import { withBackendRead } from "./statements";
 import type {
   Edge,
   GraphEdgeForKinds,
@@ -148,12 +149,14 @@ export function createNeighborRead<G extends GraphDef, K extends EdgeKinds<G>>(
   return {
     execute: async () => {
       if (options.edges.length === 0) return [];
-      return runQueryExecution(ctx, async (source) =>
-        mapRows(
-          await dispatch<NeighborRow>(
-            source,
-            "execute",
-            asCompiledSelectSql(query),
+      return withBackendRead(ctx.backend, (operation) =>
+        runQueryExecution({ ...ctx, backend: operation }, async (source) =>
+          mapRows(
+            await dispatch<NeighborRow>(
+              source,
+              "execute",
+              asCompiledSelectSql(query),
+            ),
           ),
         ),
       );
@@ -203,12 +206,14 @@ export function createNeighborCountRead<
   return {
     execute: async () => {
       if (options.edges.length === 0) return 0;
-      return runQueryExecution(ctx, async (source) =>
-        mapNeighborCountRows(
-          await dispatch<NeighborRow>(
-            source,
-            "execute",
-            asCompiledSelectSql(query),
+      return withBackendRead(ctx.backend, (operation) =>
+        runQueryExecution({ ...ctx, backend: operation }, async (source) =>
+          mapNeighborCountRows(
+            await dispatch<NeighborRow>(
+              source,
+              "execute",
+              asCompiledSelectSql(query),
+            ),
           ),
         ),
       );

@@ -102,7 +102,9 @@ const RAW_STATEMENT_TARGET_BASELINE = {
   // `StatementSource`, whose legacy arm admits a raw transaction. Deleting
   // that arm returns this family to 22.
   // Transitional +9 (owner: L, R-b1): removed by the legacy-arm deletion.
-  "recorded-capture": 32,
+  // Transitional +1 (owner: L, FOLD-C6b R1): lockRecordedGraphWrite widened to
+  // StatementSource for B2b.
+  "recorded-capture": 33,
   claims: 16,
   // transitional: owner L, removed by the legacy-arm deletion
   "search-sync": 8,
@@ -131,6 +133,7 @@ const MINT_SITES = [
     route: "generic-instantiation",
   },
   { file: MINT_MODULE, function: "scopeWriteFrameTarget", route: "assertion" },
+  { file: MINT_MODULE, function: "legacyBundleSource", route: "assertion" },
   { file: MINT_MODULE, function: "unkeyedSource", route: "assertion" },
 ] as const;
 

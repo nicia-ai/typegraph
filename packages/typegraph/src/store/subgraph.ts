@@ -102,6 +102,7 @@ import {
   rowToNode,
   rowToNodeMeta,
 } from "./row-mappers";
+import { withBackendRead } from "./statements";
 import type {
   Edge,
   EdgeMeta,
@@ -973,8 +974,10 @@ export async function executeSubgraph<
   // Entered once the plan's refusals have run: every statement below (the
   // closure fetch, the composition walk, the node and edge fetches) goes
   // through this one execution's target.
-  return runQueryExecution(params, (source) =>
-    executeSubgraphPlan(params, plan, source),
+  return withBackendRead(params.backend, (operation) =>
+    runQueryExecution({ ...params, backend: operation }, (source) =>
+      executeSubgraphPlan(params, plan, source),
+    ),
   );
 }
 
@@ -1244,12 +1247,14 @@ export function createSubgraphRead<
   }
   return {
     execute: () =>
-      runQueryExecution(params, async (source) =>
-        mapRows(
-          await dispatch<OneStatementSubgraphRow>(
-            source,
-            "execute",
-            asCompiledSelectSql(query),
+      withBackendRead(params.backend, (operation) =>
+        runQueryExecution({ ...params, backend: operation }, async (source) =>
+          mapRows(
+            await dispatch<OneStatementSubgraphRow>(
+              source,
+              "execute",
+              asCompiledSelectSql(query),
+            ),
           ),
         ),
       ),
