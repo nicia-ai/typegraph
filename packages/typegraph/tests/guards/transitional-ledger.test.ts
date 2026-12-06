@@ -30,6 +30,7 @@ import {
   resolveLedgerStageFromEnv,
   validateFloorsWithinBase,
   validateRawFloorsWithinBase,
+  writeRatchetBaselines,
   writeTransitionalLedger,
 } from "./ratchet-helper";
 
@@ -90,6 +91,50 @@ describe("transitional ledger", () => {
     expect(() => {
       assertPerfLedgerOwners([{ ...row, owner: "R2" }]);
     }).not.toThrow();
+  });
+
+  it("accepts an instruction ledger family without a stored instruction baseline", () => {
+    const ledger = loadTransitionalLedger();
+    const family = "perf:claim-h0:instructions";
+    const instructionRow = {
+      id: "instruction-rise",
+      family,
+      count: 1,
+      owner: "R2",
+      stage: "L" as const,
+      reason: "A measured instruction rise is assigned for recovery",
+      removal: { kind: "family-at-or-below-floor" as const, family },
+    };
+    const fixtureDirectory = fs.mkdtempSync(
+      path.join(os.tmpdir(), "perf-ledger-"),
+    );
+    try {
+      const ledgerPath = path.join(fixtureDirectory, "ledger.yaml");
+      const baselinesPath = path.join(fixtureDirectory, "baselines.json");
+      writeTransitionalLedger(
+        { ...ledger, rows: [...ledger.rows, instructionRow] },
+        ledgerPath,
+      );
+      // The G0 accounting helper needs an entry for every row. Its fixture
+      // entry is synthesized here; the committed baseline keeps 24 perf cells.
+      const baselines = loadRatchetBaselines();
+      writeRatchetBaselines(
+        {
+          families: {
+            ...baselines.families,
+            [family]: { floor: 0, baseline: 1 },
+          },
+        },
+        baselinesPath,
+      );
+      expect(
+        evaluateTransitionalLedger({ paths: { ledgerPath, baselinesPath } })
+          .accountingErrors,
+      ).toEqual([]);
+      expect(baselines.families[family]).toBeUndefined();
+    } finally {
+      fs.rmSync(fixtureDirectory, { recursive: true, force: true });
+    }
   });
 
   it("pins every raw:* floor at or below the frozen Phase 0 BASE", () => {

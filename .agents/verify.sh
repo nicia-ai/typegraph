@@ -16,7 +16,10 @@ Modes:
         since merge-base with $VERIFY_BASE (default: origin/feat/write-gateway).
   full  Run format check (no writes), docs lint, eslint, typecheck, pnpm test,
         test:api-report, test:api-surface, and test:unused.
-  perf  Run the per-write performance count ratchet.
+  perf  Run the per-write performance count ratchet. Set
+        TYPEGRAPH_PERF_INSTRUCTIONS=1 and TYPEGRAPH_PERF_BASE_TREE to a clean
+        base checkout to include paired built-dist instructions; otherwise
+        instructions reports skipped (unavailable).
   pg    Run PostgreSQL suites against $POSTGRES_URL (refuses if unset or on
         port 5432; TYPEGRAPH_PG_MAX_WORKERS defaults to 2 and is capped at 4;
         never starts or removes containers).

@@ -28,6 +28,7 @@ const config: KnipConfig = {
         "tests/kernel/kt4-corpus.ts",
         "scripts/perf-counts/check.ts",
         "scripts/perf-counts/measure.mts",
+        "scripts/perf-counts/instructions-workload.mjs",
       ],
       // `cloudflare:test` / `cloudflare:workers` are workerd virtual
       // modules provided by the pool at runtime, not npm packages.

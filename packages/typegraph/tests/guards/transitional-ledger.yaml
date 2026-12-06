@@ -208,3 +208,30 @@ rows:
       pattern: "[e]nterRootOperation"
       paths:
         - tests
+  - id: perf-k2a-claim-h1-calls
+    family: perf:claim-h1:calls
+    count: 41000
+    owner: R6
+    stage: L
+    reason: "K2a history call bracket adds 41 source calls per claim write; R6 owns its recovery"
+    removal:
+      kind: family-at-or-below-floor
+      family: perf:claim-h1:calls
+  - id: perf-k2a-node-create-h1-calls
+    family: perf:node-create-h1:calls
+    count: 41000
+    owner: R6
+    stage: L
+    reason: "K2a history call bracket adds 41 source calls per node-create write; R6 owns its recovery"
+    removal:
+      kind: family-at-or-below-floor
+      family: perf:node-create-h1:calls
+  - id: perf-k2a-node-update-h1-calls
+    family: perf:node-update-h1:calls
+    count: 41000
+    owner: R6
+    stage: L
+    reason: "K2a history call bracket adds 41 source calls per node-update write; R6 owns its recovery"
+    removal:
+      kind: family-at-or-below-floor
+      family: perf:node-update-h1:calls

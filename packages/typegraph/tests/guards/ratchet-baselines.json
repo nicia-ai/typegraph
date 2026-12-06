@@ -105,12 +105,12 @@
       "baseline": 467391
     },
     "perf:claim-h1:awaits": {
-      "floor": 235004,
-      "baseline": 235004
+      "floor": 234004,
+      "baseline": 234004
     },
     "perf:claim-h1:calls": {
       "floor": 3732348,
-      "baseline": 3732348
+      "baseline": 3773348
     },
     "perf:claim-h1:statements": {
       "floor": 9000,
@@ -137,12 +137,12 @@
       "baseline": 311542
     },
     "perf:node-create-h1:awaits": {
-      "floor": 223004,
-      "baseline": 223004
+      "floor": 222004,
+      "baseline": 222004
     },
     "perf:node-create-h1:calls": {
       "floor": 3069000,
-      "baseline": 3069000
+      "baseline": 3110000
     },
     "perf:node-create-h1:statements": {
       "floor": 8000,
@@ -169,12 +169,12 @@
       "baseline": 359655
     },
     "perf:node-update-h1:awaits": {
-      "floor": 223004,
-      "baseline": 223004
+      "floor": 222004,
+      "baseline": 222004
     },
     "perf:node-update-h1:calls": {
       "floor": 3261000,
-      "baseline": 3261000
+      "baseline": 3302000
     },
     "perf:node-update-h1:statements": {
       "floor": 9000,

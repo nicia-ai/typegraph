@@ -8,6 +8,7 @@ import {
   loadRatchetBaselines,
   loadTransitionalLedger,
 } from "../../tests/guards/ratchet-helper";
+import { checkInstructions } from "./instructions";
 import { assertPerfLedgerOwners } from "./ledger-owner";
 
 type Metric = "calls" | "statements" | "awaits" | "allocatedBytes";
@@ -88,6 +89,7 @@ async function readMeasurements(): Promise<
 
 async function main(): Promise<void> {
   assertPerfLedgerOwners(loadTransitionalLedger().rows);
+  await checkInstructions();
   const measurements = await readMeasurements();
   const baselines = loadRatchetBaselines();
   const expectedFamilies = new Set(
