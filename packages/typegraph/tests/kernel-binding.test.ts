@@ -534,6 +534,7 @@ describe.each(ENGINES)("the Store's kernel registry on $name", (engine) => {
         const session = openTransactionSession(transaction);
         const invalid = {};
         Reflect.set(invalid, "getNode", () => Promise.resolve(undefined));
+        Reflect.set(invalid, "getNodes", () => Promise.resolve(undefined));
         let storeError: unknown;
         try {
           installSessionCaptureOverrides(session, invalid);
@@ -558,6 +559,11 @@ describe.each(ENGINES)("the Store's kernel registry on $name", (engine) => {
         } catch (error) {
           kernelError = error;
         }
+        expect(kernelError).toBeInstanceOf(ConfigurationError);
+        if (!(kernelError instanceof ConfigurationError)) {
+          throw new Error("Expected the kernel capture-table refusal");
+        }
+        expect(kernelError.constructor.name).toBe("KernelRefusalError");
         expect(kernelRefusalOf(kernelError)?.code).toBe("CAPTURE_TABLE_KEY");
         expect(kernelRefusalOf(kernelError)?.key).toBe("getNode");
         return Promise.resolve();
