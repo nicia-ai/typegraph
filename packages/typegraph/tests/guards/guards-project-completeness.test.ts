@@ -33,6 +33,7 @@ const EXEMPTIONS_PATH = path.join(
 
 type MetaGuardExemption = Readonly<{
   file: string;
+  signals: readonly string[];
   reason: string;
 }>;
 
@@ -54,14 +55,23 @@ function loadMetaGuardExemptions(): readonly MetaGuardExemption[] {
       entry === null ||
       !("file" in entry) ||
       typeof entry.file !== "string" ||
+      !("signals" in entry) ||
+      !Array.isArray(entry.signals) ||
+      !entry.signals.every(
+        (signal): signal is string => typeof signal === "string",
+      ) ||
       !("reason" in entry) ||
       typeof entry.reason !== "string"
     ) {
       throw new TypeError(
-        `meta-guard-exemptions.json exemptions[${index}] must have string file and reason`,
+        `meta-guard-exemptions.json exemptions[${index}] must have string file, string[] signals, and string reason`,
       );
     }
-    return { file: entry.file, reason: entry.reason };
+    return {
+      file: entry.file,
+      signals: entry.signals,
+      reason: entry.reason,
+    };
   });
 }
 
@@ -114,6 +124,65 @@ const SUBPROCESS_PREFILTER =
   /\b(?:execFileSync|spawnSync|execSync|execFile|spawn|exec)\b/u;
 const SUBPROCESS_SCAN_COMMAND_PATTERN =
   /(?:^|[\s;|&`"(])(?:(?:\/[\w./-]+\/)?(?:git\s+(?:-[^\s]+\s+)*grep|rg|grep))(?=$|[\s;|&`")])/u;
+
+function collectReadFileLocalNames(parsed: ts.SourceFile): ReadonlySet<string> {
+  const names = new Set<string>(["readFileSync", "readFile"]);
+  for (const statement of parsed.statements) {
+    if (!ts.isImportDeclaration(statement)) continue;
+    if (!ts.isStringLiteral(statement.moduleSpecifier)) continue;
+    const spec = statement.moduleSpecifier.text;
+    if (
+      spec !== "node:fs" &&
+      spec !== "fs" &&
+      spec !== "node:fs/promises" &&
+      spec !== "fs/promises"
+    ) {
+      continue;
+    }
+    const bindings = statement.importClause?.namedBindings;
+    if (bindings === undefined || !ts.isNamedImports(bindings)) continue;
+    for (const element of bindings.elements) {
+      const imported = element.propertyName?.text ?? element.name.text;
+      if (imported === "readFileSync" || imported === "readFile") {
+        names.add(element.name.text);
+      }
+    }
+  }
+  return names;
+}
+
+function collectChildProcessAliases(
+  parsed: ts.SourceFile,
+): ReadonlyMap<string, string> {
+  const aliases = new Map<string, string>();
+  const tracked = new Set([
+    "execFileSync",
+    "spawnSync",
+    "execSync",
+    "execFile",
+    "spawn",
+    "exec",
+  ]);
+  for (const statement of parsed.statements) {
+    if (!ts.isImportDeclaration(statement)) continue;
+    if (
+      !ts.isStringLiteral(statement.moduleSpecifier) ||
+      (statement.moduleSpecifier.text !== "node:child_process" &&
+        statement.moduleSpecifier.text !== "child_process")
+    ) {
+      continue;
+    }
+    const bindings = statement.importClause?.namedBindings;
+    if (bindings === undefined || !ts.isNamedImports(bindings)) continue;
+    for (const element of bindings.elements) {
+      const imported = element.propertyName?.text ?? element.name.text;
+      if (tracked.has(imported)) {
+        aliases.set(element.name.text, imported);
+      }
+    }
+  }
+  return aliases;
+}
 
 function stringPartsOf(node: ts.Node): readonly string[] {
   if (
@@ -282,12 +351,12 @@ function expressionMentionsSourcePath(
   return matched;
 }
 
-function isReadFileCall(node: ts.CallExpression): boolean {
+function isReadFileCall(
+  node: ts.CallExpression,
+  readFileLocalNames: ReadonlySet<string>,
+): boolean {
   const callee = node.expression;
-  if (
-    ts.isIdentifier(callee) &&
-    (callee.text === "readFileSync" || callee.text === "readFile")
-  ) {
+  if (ts.isIdentifier(callee) && readFileLocalNames.has(callee.text)) {
     return true;
   }
   if (
@@ -316,6 +385,7 @@ const ITERATION_METHODS = new Set([
  * fixtures.
  */
 function readsSourcePathByPlainPath(parsed: ts.SourceFile): boolean {
+  const readFileLocalNames = collectReadFileLocalNames(parsed);
   const sourcePathIdentifiers = new Set<string>();
   const variableDeclarations: ts.VariableDeclaration[] = [];
   const readCalls: ts.CallExpression[] = [];
@@ -327,7 +397,10 @@ function readsSourcePathByPlainPath(parsed: ts.SourceFile): boolean {
       node.initializer !== undefined
     ) {
       variableDeclarations.push(node);
-    } else if (ts.isCallExpression(node) && isReadFileCall(node)) {
+    } else if (
+      ts.isCallExpression(node) &&
+      isReadFileCall(node, readFileLocalNames)
+    ) {
       readCalls.push(node);
     }
     ts.forEachChild(node, collect);
@@ -426,6 +499,7 @@ function readsSourcePathByPlainPath(parsed: ts.SourceFile): boolean {
 function readsPackageOrSourceViaHelperParameter(
   parsed: ts.SourceFile,
 ): boolean {
+  const readFileLocalNames = collectReadFileLocalNames(parsed);
   const variableDeclarations: ts.VariableDeclaration[] = [];
   const functions: ts.FunctionLikeDeclaration[] = [];
   const calls: ts.CallExpression[] = [];
@@ -624,7 +698,7 @@ function readsPackageOrSourceViaHelperParameter(
     }
 
     for (const call of localCalls) {
-      if (isReadFileCall(call)) {
+      if (isReadFileCall(call, readFileLocalNames)) {
         const firstArgument = call.arguments[0];
         if (firstArgument !== undefined) recordPathArgument(firstArgument);
       } else {
@@ -803,6 +877,7 @@ function runsSubprocessSourceScan(parsed: ts.SourceFile): boolean {
   const arrayVariables = new Map<string, readonly string[]>();
   const calls: ts.CallExpression[] = [];
   const functions: ts.FunctionLikeDeclaration[] = [];
+  const childProcessAliases = collectChildProcessAliases(parsed);
   const hasChildProcessExec = importsChildProcessExec(parsed);
 
   function collect(node: ts.Node): void {
@@ -837,7 +912,11 @@ function runsSubprocessSourceScan(parsed: ts.SourceFile): boolean {
   collect(parsed);
 
   function subprocessCalleeName(call: ts.CallExpression): string | undefined {
-    if (ts.isIdentifier(call.expression)) return call.expression.text;
+    if (ts.isIdentifier(call.expression)) {
+      return (
+        childProcessAliases.get(call.expression.text) ?? call.expression.text
+      );
+    }
     if (ts.isPropertyAccessExpression(call.expression)) {
       return call.expression.name.text;
     }
@@ -979,6 +1058,19 @@ function runsSubprocessSourceScan(parsed: ts.SourceFile): boolean {
   return false;
 }
 
+const PLAIN_SRC_READ_SIGNAL =
+  'readFile/readFileSync of path with "src" segment';
+const HELPER_PARAM_READ_SIGNAL =
+  "helper-parameter file reader rooted at package or src";
+const SUBPROCESS_SCAN_SIGNAL = "subprocess source scan (git grep / rg / grep)";
+
+const KNOWN_GUARD_SIGNAL_NAMES: ReadonlySet<string> = new Set([
+  ...GUARD_SIGNALS.map((signal) => signal.name),
+  PLAIN_SRC_READ_SIGNAL,
+  HELPER_PARAM_READ_SIGNAL,
+  SUBPROCESS_SCAN_SIGNAL,
+]);
+
 function detectGuardSignals(source: string): readonly string[] {
   const matched = GUARD_SIGNALS.filter((signal) =>
     signal.pattern.test(source),
@@ -994,25 +1086,25 @@ function detectGuardSignals(source: string): readonly string[] {
       ts.ScriptKind.TS,
     );
     if (needsReadAst && readsSourcePathByPlainPath(parsed)) {
-      matched.push('readFile/readFileSync of path with "src" segment');
+      matched.push(PLAIN_SRC_READ_SIGNAL);
     }
     if (needsReadAst && readsPackageOrSourceViaHelperParameter(parsed)) {
-      matched.push("helper-parameter file reader rooted at package or src");
+      matched.push(HELPER_PARAM_READ_SIGNAL);
     }
     if (needsSubprocessAst && runsSubprocessSourceScan(parsed)) {
-      matched.push("subprocess source scan (git grep / rg / grep)");
+      matched.push(SUBPROCESS_SCAN_SIGNAL);
     }
   }
   return matched;
 }
 
-function collectTestFiles(directory: string): readonly string[] {
+function collectTestsTypeScriptFiles(directory: string): readonly string[] {
   const results: string[] = [];
   for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
     const fullPath = path.join(directory, entry.name);
     if (entry.isDirectory()) {
-      results.push(...collectTestFiles(fullPath));
-    } else if (entry.isFile() && entry.name.endsWith(".test.ts")) {
+      results.push(...collectTestsTypeScriptFiles(fullPath));
+    } else if (entry.isFile() && entry.name.endsWith(".ts")) {
       const relative = path
         .relative(PACKAGE_ROOT, fullPath)
         .split(path.sep)
@@ -1023,6 +1115,155 @@ function collectTestFiles(directory: string): readonly string[] {
   return results.toSorted((left, right) => left.localeCompare(right));
 }
 
+function collectTestFiles(directory: string): readonly string[] {
+  return collectTestsTypeScriptFiles(directory).filter((relativePath) =>
+    relativePath.endsWith(".test.ts"),
+  );
+}
+
+function resolveTestsRelativeImport(
+  fromRelativePath: string,
+  specifier: string,
+  knownFiles: ReadonlySet<string>,
+): string | undefined {
+  if (!specifier.startsWith(".")) return undefined;
+  const fromDir = path.posix.dirname(fromRelativePath);
+  const raw = path.posix.normalize(path.posix.join(fromDir, specifier));
+  const candidates = [
+    raw,
+    raw.replace(/\.[cm]?js$/u, ".ts"),
+    `${raw}.ts`,
+    `${raw}/index.ts`,
+  ];
+  for (const candidate of candidates) {
+    if (knownFiles.has(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+type TransitiveSignalIndex = Readonly<{
+  signalsFor(relativePath: string): ReadonlyMap<string, readonly string[]>;
+}>;
+
+/**
+ * Scans every `.ts` module in `sourcesByRelativePath` (both `*.test.ts` files
+ * and non-test helper modules under `tests/`) and computes transitive signal
+ * inheritance along relative imports within `tests/`.
+ */
+function buildTestsSignalIndex(
+  sourcesByRelativePath: ReadonlyMap<string, string>,
+): TransitiveSignalIndex {
+  const knownFiles = new Set<string>(sourcesByRelativePath.keys());
+  const directSignalsByFile = new Map<string, readonly string[]>();
+  const importsByFile = new Map<string, readonly string[]>();
+
+  for (const [relativePath, source] of sourcesByRelativePath.entries()) {
+    directSignalsByFile.set(relativePath, detectGuardSignals(source));
+    const preprocessed = ts.preProcessFile(
+      source,
+      /* readImportFiles */ true,
+      /* detectJavaScriptImports */ true,
+    );
+    const targets = new Set<string>();
+    for (const imported of preprocessed.importedFiles) {
+      const resolved = resolveTestsRelativeImport(
+        relativePath,
+        imported.fileName,
+        knownFiles,
+      );
+      if (resolved !== undefined) {
+        targets.add(resolved);
+      }
+    }
+    importsByFile.set(relativePath, [...targets]);
+  }
+
+  return {
+    signalsFor(startFile: string): ReadonlyMap<string, readonly string[]> {
+      const visited = new Set<string>();
+      const queue: string[] = [startFile];
+      const signalSources = new Map<string, Set<string>>();
+
+      while (queue.length > 0) {
+        const current = queue.pop();
+        if (current === undefined || visited.has(current)) continue;
+        visited.add(current);
+        for (const signal of directSignalsByFile.get(current) ?? []) {
+          const sources = signalSources.get(signal) ?? new Set<string>();
+          sources.add(current);
+          signalSources.set(signal, sources);
+        }
+        for (const dependency of importsByFile.get(current) ?? []) {
+          if (!visited.has(dependency)) queue.push(dependency);
+        }
+      }
+
+      const sortedEntries = [...signalSources.entries()]
+        .toSorted(([left], [right]) => left.localeCompare(right))
+        .map(
+          ([signal, sources]) =>
+            [
+              signal,
+              [...sources].toSorted((left, right) => left.localeCompare(right)),
+            ] as const,
+        );
+      return new Map(sortedEntries);
+    },
+  };
+}
+
+function loadTestsTreeSources(): ReadonlyMap<string, string> {
+  const sources = new Map<string, string>();
+  for (const relativePath of collectTestsTypeScriptFiles(TESTS_ROOT)) {
+    if (relativePath.startsWith("tests/do-sqlite/")) continue;
+    sources.set(
+      relativePath,
+      fs.readFileSync(path.join(PACKAGE_ROOT, relativePath), "utf8"),
+    );
+  }
+  return sources;
+}
+
+function formatSignalWithOrigin(
+  relativePath: string,
+  signal: string,
+  sources: readonly string[],
+): string {
+  const inheritedFrom = sources.filter((source) => source !== relativePath);
+  if (inheritedFrom.length === 0) return signal;
+  return `${signal} (via ${inheritedFrom.join(", ")})`;
+}
+
+function findMetaGuardViolations(
+  testFiles: readonly string[],
+  signalIndex: TransitiveSignalIndex,
+  guardFiles: ReadonlySet<string>,
+  exemptions: readonly MetaGuardExemption[],
+): readonly string[] {
+  const exemptSignalsByFile = new Map<string, ReadonlySet<string>>(
+    exemptions.map((entry) => [entry.file, new Set(entry.signals)]),
+  );
+  const violations: string[] = [];
+
+  for (const relativePath of testFiles) {
+    if (relativePath.startsWith("tests/do-sqlite/")) continue;
+    if (guardFiles.has(relativePath)) continue;
+    const matchedSignals = signalIndex.signalsFor(relativePath);
+    if (matchedSignals.size === 0) continue;
+    const exemptSignals = exemptSignalsByFile.get(relativePath);
+    const unexempted = [...matchedSignals.entries()]
+      .filter(([signal]) => !(exemptSignals?.has(signal) ?? false))
+      .map(([signal, sources]) =>
+        formatSignalWithOrigin(relativePath, signal, sources),
+      );
+    if (unexempted.length > 0) {
+      violations.push(`${relativePath} matched [${unexempted.join(", ")}]`);
+    }
+  }
+
+  return violations;
+}
+
 describe("guards vitest project completeness", () => {
   const guardsSet = new Set<string>(GUARDS_TEST_FILES);
   const guardsPgliteSet = new Set<string>(GUARDS_PGLITE_TEST_FILES);
@@ -1031,6 +1272,8 @@ describe("guards vitest project completeness", () => {
     ...GUARDS_PGLITE_TEST_FILES,
   ]);
   const pgliteSet = new Set<string>(PGLITE_TEST_FILES);
+  const testsSources = loadTestsTreeSources();
+  const testsSignalIndex = buildTestsSignalIndex(testsSources);
 
   it("lists only existing files, sorted and without duplicates", () => {
     const sortedGuards = [...GUARDS_TEST_FILES].toSorted((left, right) =>
@@ -1223,6 +1466,80 @@ describe("guards vitest project completeness", () => {
     expect(detectGuardSignals(benignHelperAndGit)).toEqual([]);
   });
 
+  it("enforces exact per-signal exemptions and transitive signal inheritance from non-test modules", () => {
+    // (a) Per-signal exemption: exempting a file for one signal does not
+    //     exempt any other signal added to that file (e.g. a `git grep` pin).
+    const kernelWalksWithGitGrep = [
+      'import { execFileSync } from "node:child_process";',
+      'import { readFileSync } from "node:fs";',
+      'import path from "node:path";',
+      'const SPEC_DIR = path.resolve(import.meta.dirname, "../../specs");',
+      'function readSpec(name: string) { return readFileSync(path.join(SPEC_DIR, name), "utf8"); }',
+      'void readSpec("KernelCoverage.tla");',
+      'execFileSync("git", ["grep", "-l", "forbidden", "src"]);',
+    ].join("\n");
+    const perSignalIndex = buildTestsSignalIndex(
+      new Map([["tests/kernel/kernel-walks.test.ts", kernelWalksWithGitGrep]]),
+    );
+    const perSignalViolations = findMetaGuardViolations(
+      ["tests/kernel/kernel-walks.test.ts"],
+      perSignalIndex,
+      new Set(),
+      [
+        {
+          file: "tests/kernel/kernel-walks.test.ts",
+          signals: [HELPER_PARAM_READ_SIGNAL],
+          reason: "Only helper-parameter spec reading is exempted.",
+        },
+      ],
+    );
+    expect(perSignalViolations).toHaveLength(1);
+    expect(perSignalViolations[0]).toContain(SUBPROCESS_SCAN_SIGNAL);
+
+    // (b) Transitive non-test module scan: a test file importing a helper
+    //     module (directly or transitively within `tests/`) inherits its
+    //     signals and fails unless registered or explicitly exempted.
+    const sourceReaderModule = [
+      'import { readFileSync } from "node:fs";',
+      'import path from "node:path";',
+      'const SRC_ROOT = path.resolve(import.meta.dirname, "../src");',
+      "export function readSourceModule(relativePath: string) {",
+      '  return readFileSync(path.join(SRC_ROOT, relativePath), "utf8");',
+      "}",
+    ].join("\n");
+    const directImporter = [
+      'import { readSourceModule } from "./zz-src-reader";',
+      'void readSourceModule("store/store.ts");',
+    ].join("\n");
+    const middleBarrel = 'export { readSourceModule } from "./zz-src-reader";';
+    const transitiveImporter = [
+      'import { readSourceModule } from "./zz-barrel";',
+      'void readSourceModule("store/store.ts");',
+    ].join("\n");
+
+    const transitiveIndex = buildTestsSignalIndex(
+      new Map([
+        ["tests/zz-src-reader.ts", sourceReaderModule],
+        ["tests/zz-barrel.ts", middleBarrel],
+        ["tests/zz-f.test.ts", directImporter],
+        ["tests/zz-g.test.ts", transitiveImporter],
+      ]),
+    );
+    const transitiveViolations = findMetaGuardViolations(
+      ["tests/zz-f.test.ts", "tests/zz-g.test.ts"],
+      transitiveIndex,
+      new Set(),
+      [],
+    );
+    expect(transitiveViolations).toHaveLength(2);
+    expect(transitiveViolations[0]).toContain("tests/zz-f.test.ts");
+    expect(transitiveViolations[0]).toContain(HELPER_PARAM_READ_SIGNAL);
+    expect(transitiveViolations[0]).toContain("via tests/zz-src-reader.ts");
+    expect(transitiveViolations[1]).toContain("tests/zz-g.test.ts");
+    expect(transitiveViolations[1]).toContain(HELPER_PARAM_READ_SIGNAL);
+    expect(transitiveViolations[1]).toContain("via tests/zz-src-reader.ts");
+  });
+
   it("keeps meta-guard-exemptions.json valid, sorted, reasoned, disjoint from guards, and free of stale rows", () => {
     const exemptions = loadMetaGuardExemptions();
     const files = exemptions.map((entry) => entry.file);
@@ -1249,42 +1566,49 @@ describe("guards vitest project completeness", () => {
         `Exemption reason must be a single line: ${entry.file}`,
       ).toBe(false);
 
-      const source = fs.readFileSync(
-        path.join(PACKAGE_ROOT, entry.file),
-        "utf8",
-      );
-      const signals = detectGuardSignals(source);
       expect(
-        signals.length,
-        `Stale behavioural exemption (matches no guard signal): ${entry.file}`,
+        entry.signals.length,
+        `Exemption must declare at least one exact signal: ${entry.file}`,
       ).toBeGreaterThan(0);
+      const sortedSignals = [...entry.signals].toSorted((left, right) =>
+        left.localeCompare(right),
+      );
+      expect(
+        entry.signals,
+        `Exemption signals must be sorted: ${entry.file}`,
+      ).toEqual(sortedSignals);
+      expect(
+        new Set(entry.signals).size,
+        `Exemption signals must not contain duplicates: ${entry.file}`,
+      ).toBe(entry.signals.length);
+      for (const signal of entry.signals) {
+        expect(
+          KNOWN_GUARD_SIGNAL_NAMES.has(signal),
+          `Unknown signal "${signal}" in exemption for ${entry.file}`,
+        ).toBe(true);
+      }
+
+      const actualSignals = [...testsSignalIndex.signalsFor(entry.file).keys()];
+      expect(
+        actualSignals,
+        `Exemption signals for ${entry.file} must match the exact signals raised by the file (including transitive tests/ imports)`,
+      ).toEqual(entry.signals);
     }
   });
 
   it("includes every test file that reads a baseline, ledger, inventory, static scan, or shared guard helper", () => {
     const exemptions = loadMetaGuardExemptions();
-    const exemptFiles = new Set(exemptions.map((entry) => entry.file));
-    const violations: string[] = [];
-    for (const relativePath of collectTestFiles(TESTS_ROOT)) {
-      if (relativePath.startsWith("tests/do-sqlite/")) continue;
-      if (allGuardsSet.has(relativePath)) continue;
-      if (exemptFiles.has(relativePath)) continue;
-      const source = fs.readFileSync(
-        path.join(PACKAGE_ROOT, relativePath),
-        "utf8",
-      );
-      const matchedSignals = detectGuardSignals(source);
-      if (matchedSignals.length > 0) {
-        violations.push(
-          `${relativePath} matched [${matchedSignals.join(", ")}]`,
-        );
-      }
-    }
+    const violations = findMetaGuardViolations(
+      collectTestFiles(TESTS_ROOT),
+      testsSignalIndex,
+      allGuardsSet,
+      exemptions,
+    );
 
     if (violations.length > 0) {
       throw new Error(
         `Guard test file(s) found outside vitest.guards-project.ts (GUARDS_TEST_FILES / GUARDS_PGLITE_TEST_FILES) and meta-guard-exemptions.json:\n\n${violations.join("\n")}\n\n` +
-          `Add each guard test file to GUARDS_TEST_FILES (or GUARDS_PGLITE_TEST_FILES if it boots PGlite) in packages/typegraph/vitest.guards-project.ts so \`pnpm --filter @nicia-ai/typegraph test:guards\` runs it, or record it as behavioural with a one-line reason in packages/typegraph/tests/guards/meta-guard-exemptions.json.`,
+          `Add each guard test file to GUARDS_TEST_FILES (or GUARDS_PGLITE_TEST_FILES if it boots PGlite) in packages/typegraph/vitest.guards-project.ts so \`pnpm --filter @nicia-ai/typegraph test:guards\` runs it, or record each exact behavioural signal with a one-line reason in packages/typegraph/tests/guards/meta-guard-exemptions.json.`,
       );
     }
     expect(violations).toEqual([]);

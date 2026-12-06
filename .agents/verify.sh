@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+shopt -s inherit_errexit
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
@@ -52,11 +53,11 @@ require_docs_types() {
 collect_changed_typegraph_files() {
   local merge_base="$1"
   local diff_output
-  diff_output="$(git diff --name-only "$merge_base")"
+  diff_output="$(git diff --name-only "$merge_base")" || return 1
   local untracked_output
-  untracked_output="$(git ls-files --others --exclude-standard)"
+  untracked_output="$(git ls-files --others --exclude-standard)" || return 1
   local combined
-  combined="$(printf '%s\n%s\n' "$diff_output" "$untracked_output" | sort -u)"
+  combined="$(printf '%s\n%s\n' "$diff_output" "$untracked_output" | sort -u)" || return 1
 
   local rel_path
   while IFS= read -r rel_path; do
@@ -75,16 +76,29 @@ collect_changed_typegraph_files() {
   done <<< "$combined"
 }
 
+compute_git_worktree_fingerprint() {
+  {
+    printf '===STATUS===\n'
+    git status --porcelain || exit 1
+    printf '\n===DIFF===\n'
+    git diff || exit 1
+    printf '\n===CACHED===\n'
+    git diff --cached || exit 1
+  } | git hash-object --stdin
+}
+
 assert_git_status_unchanged() {
-  local status_before="$1"
-  local status_after
-  status_after="$(git status --porcelain)"
-  if [[ "$status_after" != "$status_before" ]]; then
-    echo "ERROR: verify.sh full changed git status --porcelain during the run." >&2
-    echo "--- before ---" >&2
-    printf '%s\n' "$status_before" >&2
-    echo "--- after ---" >&2
-    printf '%s\n' "$status_after" >&2
+  local fingerprint_before="$1"
+  local fingerprint_after
+  fingerprint_after="$(compute_git_worktree_fingerprint)" || return 1
+  if [[ "$fingerprint_after" != "$fingerprint_before" ]]; then
+    echo "ERROR: verify.sh full changed git worktree/index state during the run." >&2
+    echo "--- fingerprint before ---" >&2
+    printf '%s\n' "$fingerprint_before" >&2
+    echo "--- fingerprint after ---" >&2
+    printf '%s\n' "$fingerprint_after" >&2
+    echo "--- git status --porcelain ---" >&2
+    git status --porcelain >&2 || true
     return 1
   fi
 }
@@ -127,8 +141,8 @@ run_fast() {
 }
 
 run_full() {
-  local status_before
-  status_before="$(git status --porcelain)"
+  local fingerprint_before
+  fingerprint_before="$(compute_git_worktree_fingerprint)"
 
   echo "==> [verify:full] prettier check (no writes)"
   pnpm prettier
@@ -155,7 +169,7 @@ run_full() {
   echo "==> [verify:full] test:unused"
   pnpm test:unused
 
-  assert_git_status_unchanged "$status_before"
+  assert_git_status_unchanged "$fingerprint_before"
 }
 
 run_pg() {

@@ -26,6 +26,12 @@ export type SymbolSiteSpec = Readonly<{
   fingerprint: string;
 }>;
 
+export type LegacyLineSiteKey = Readonly<{
+  file: string;
+  symbol: string;
+  line: string;
+}>;
+
 const TEST_BLOCK_CALLEES = new Set(["describe", "it", "test"]);
 
 function propertyNameText(
@@ -161,6 +167,51 @@ export function enclosingSymbolPath(
   }
   if (segments.length === 0) return "<module>";
   return segments.toReversed().join("/");
+}
+
+function findDeepestNodeAtOffset(
+  root: ts.Node,
+  sourceFile: ts.SourceFile,
+  offset: number,
+): ts.Node {
+  let current: ts.Node = root;
+  let advanced = true;
+  while (advanced) {
+    advanced = false;
+    let nextChild: ts.Node | undefined;
+    ts.forEachChild(current, (child) => {
+      if (nextChild !== undefined) return;
+      const start = child.getStart(sourceFile);
+      if (start <= offset && offset < child.end) {
+        nextChild = child;
+      }
+    });
+    if (nextChild === undefined) {
+      ts.forEachChild(current, (child) => {
+        if (nextChild !== undefined) return;
+        if (child.pos <= offset && offset < child.end) {
+          nextChild = child;
+        }
+      });
+    }
+    if (nextChild !== undefined) {
+      current = nextChild;
+      advanced = true;
+    }
+  }
+  return current;
+}
+
+/**
+ * Returns the enclosing symbol path at a character `offset` in `sourceFile`
+ * (outermost to innermost, `/`-joined, or `"<module>"` at module scope).
+ */
+export function enclosingSymbolPathAtOffset(
+  sourceFile: ts.SourceFile,
+  offset: number,
+): string {
+  const node = findDeepestNodeAtOffset(sourceFile, sourceFile, offset);
+  return enclosingSymbolPath(node, sourceFile);
 }
 
 /**
@@ -313,6 +364,47 @@ export function diffSymbolInventory<
     .toSorted();
   const stale = declared.filter((entry) => {
     const index = remainingFound.indexOf(formatSymbolSiteKey(entry));
+    if (index === -1) return true;
+    remainingFound.splice(index, 1);
+    return false;
+  });
+
+  return { undeclared, stale };
+}
+
+export function formatLegacyLineKey(site: LegacyLineSiteKey): string {
+  return `${site.file}#${site.symbol}::${site.line}`;
+}
+
+/**
+ * Both-directions exact diff over legacy line-scan sites keyed by
+ * `(file, enclosing symbol path, full normalized line text)`.
+ */
+export function diffLegacyLineInventory<
+  Found extends LegacyLineSiteKey,
+  Declared extends LegacyLineSiteKey,
+>(
+  found: readonly Found[],
+  declared: readonly Declared[],
+): Readonly<{
+  undeclared: readonly Found[];
+  stale: readonly Declared[];
+}> {
+  const remainingDeclared = declared
+    .map((entry) => formatLegacyLineKey(entry))
+    .toSorted();
+  const undeclared = found.filter((site) => {
+    const index = remainingDeclared.indexOf(formatLegacyLineKey(site));
+    if (index === -1) return true;
+    remainingDeclared.splice(index, 1);
+    return false;
+  });
+
+  const remainingFound = found
+    .map((site) => formatLegacyLineKey(site))
+    .toSorted();
+  const stale = declared.filter((entry) => {
+    const index = remainingFound.indexOf(formatLegacyLineKey(entry));
     if (index === -1) return true;
     remainingFound.splice(index, 1);
     return false;

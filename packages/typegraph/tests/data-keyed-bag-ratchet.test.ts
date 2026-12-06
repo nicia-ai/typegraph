@@ -47,9 +47,13 @@ import { describe, expect, it } from "vitest";
 
 import {
   assignSymbolOrdinals,
+  diffLegacyLineInventory,
   diffSymbolInventory,
   enclosingSymbolPath,
+  enclosingSymbolPathAtOffset,
+  formatLegacyLineKey,
   formatSymbolSiteKey,
+  type LegacyLineSiteKey,
   normalizeAstNodeText,
   normalizeTextFragment,
 } from "./guards/ast-symbol-key";
@@ -70,7 +74,7 @@ type AllowedSite = Readonly<{
   file: string;
   /** Enclosing AST symbol path (outermost to innermost, `/`-joined). */
   symbol: string;
-  kind: "empty-object-literal" | "legacy-empty-object-literal";
+  kind: "empty-object-literal";
   /** 1-based ordinal within `(file, symbol, kind)` in source order. */
   ordinal: number;
   /** Normalized source text fingerprint (comments stripped, whitespace collapsed). */
@@ -78,6 +82,12 @@ type AllowedSite = Readonly<{
   /** Why a `{}` literal is correct here. Mandatory. */
   reason: string;
 }>;
+
+type LegacyAllowedSite = LegacyLineSiteKey &
+  Readonly<{
+    /** Why a `{}` literal is correct here. Mandatory. */
+    reason: string;
+  }>;
 
 const ALLOWLIST: readonly AllowedSite[] = [
   {
@@ -165,21 +175,88 @@ const ALLOWLIST: readonly AllowedSite[] = [
   },
 ];
 
+/**
+ * Independent legacy line-scanner allowlist, keyed by `(file, enclosing symbol
+ * path, full normalized line text)`. Every non-comment line matching
+ * `legacyPattern.statement` or `legacyPattern.cast` is checked against this
+ * list directly without deduplicating against the AST scan.
+ */
+const LEGACY_ALLOWLIST: readonly LegacyAllowedSite[] = [
+  {
+    file: "backend/drizzle/contribution-materializations.ts",
+    symbol: "gateFulltextMethods",
+    line: "} = {};",
+    reason:
+      "`gated` is keyed by `keyof GatableFulltextBackend` — a closed set of method names written in this file, not data.",
+  },
+  {
+    file: "backend/graph-backend-keys.ts",
+    symbol: "<module>",
+    line: "> = {};",
+    reason:
+      "A compile-time exhaustiveness witness (`Record<Exclude<keyof GraphBackend, …>, never>`); never read, never assigned.",
+  },
+  {
+    file: "backend/lazy-backend.ts",
+    symbol: "buildBackendMembers",
+    line: "const members: Record<PropertyKey, unknown> = {};",
+    reason:
+      "`buildBackendMembers` assembles a backend from its groups; every key is a backend member name a group returns, written by name in the backend files, not data. The backend keeps `Object.prototype`, as a lazily built one does.",
+  },
+  {
+    file: "backend/serialized-execution-queue.ts",
+    symbol: "createSerializedExecutionQueue",
+    line: "const taskMarker: object = {};",
+    reason:
+      "An identity sentinel compared by reference; no key is ever assigned to it.",
+  },
+  {
+    file: "backend/session-savepoint.ts",
+    symbol: "decideInsideDriverScope",
+    line: "const decided: { release?: ReleaseDecision<T> } = {};",
+    reason:
+      "A one-slot holder with the single static key `release`, set from inside the driver scope; never keyed by data.",
+  },
+  {
+    file: "graph-extension/validation.ts",
+    symbol: "validatePropertyModifiers",
+    line: "searchable = {};",
+    reason:
+      "The `{ language?: string }` modifier struct in its default form — a fixed shape, not a bag.",
+  },
+  {
+    file: "interchange/export.ts",
+    symbol: "createRendezvousChannel/finish",
+    line: "terminal = {};",
+    reason:
+      "A `{ error?: unknown }` discriminator marking the channel closed; its one key is written by name in this file.",
+  },
+  {
+    file: "utils/object.ts",
+    symbol: "compactUndefined",
+    line: "const result: Record<string, unknown> = {};",
+    reason:
+      "`compactUndefined` rebuilds an OPTION/STRUCT literal whose keys the caller writes out by name (every call site passes a literal). Its result is a public struct compared with `toStrictEqual`, so it must keep `Object.prototype`.",
+  },
+];
+
 type FoundSite = Readonly<{
   file: string;
   symbol: string;
-  kind: "empty-object-literal" | "legacy-empty-object-literal";
+  kind: "empty-object-literal";
   ordinal: number;
   fingerprint: string;
   lineNumber: number;
   line: string;
 }>;
 
+type LegacyFoundSite = LegacyLineSiteKey & Readonly<{ lineNumber: number }>;
+
 /**
- * Verbatim base regexes from the pre-G0 line scanner. Kept running alongside
- * the AST scan so the union of both scans is a superset of the base guard by
- * construction: any line flagged by either the AST visitor or a legacy regex
- * counts and fails unless declared in ALLOWLIST.
+ * Verbatim base regexes from the pre-G0 line scanner. Kept running as a
+ * separate, independent check alongside the AST scan (with no deduplication):
+ * any line flagged by either regex must match `LEGACY_ALLOWLIST` exactly, even
+ * if the AST scan accepts the site.
  */
 const legacyPattern = {
   statement: /=\s*\{\}\s*;\s*$/,
@@ -204,7 +281,8 @@ function inspectEmptyObjectLiteral(expression: ts.Expression): Readonly<{
     ts.isParenthesizedExpression(unwrapped) ||
     ts.isAsExpression(unwrapped) ||
     ts.isSatisfiesExpression(unwrapped) ||
-    ts.isTypeAssertionExpression(unwrapped)
+    ts.isTypeAssertionExpression(unwrapped) ||
+    ts.isNonNullExpression(unwrapped)
   ) {
     if (
       ts.isAsExpression(unwrapped) ||
@@ -224,331 +302,178 @@ function inspectEmptyObjectLiteral(expression: ts.Expression): Readonly<{
   };
 }
 
-/**
- * Sound pre-filter for the AST pass: every declaration initializer, assignment
- * (`=`, `??=`, `||=`, `&&=`), or cast default parameter whose RHS unwraps to an
- * empty `ObjectLiteralExpression` must match this pattern.
- */
-const POSSIBLE_EMPTY_OBJECT_ASSIGNMENT_PATTERN =
-  /(?:[?|&]{2}|(?<![=!<>]))=(?!=|>)(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n|\(|<[^;{}]+>)*\{(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)*\}/g;
-
-const CONTROL_FLOW_KEYWORDS = new Set([
-  "if",
-  "while",
-  "for",
-  "switch",
-  "with",
-  "catch",
-]);
-
-const EXPRESSION_PREFIX_TOKENS = new Set([
-  "return",
-  "throw",
-  "yield",
-  "await",
-  "case",
-  "typeof",
-  "void",
-  "delete",
-  "new",
-]);
+const AST_PARSE_OPTIONS: ts.CreateSourceFileOptions = {
+  languageVersion: ts.ScriptTarget.Latest,
+  jsDocParsingMode: ts.JSDocParsingMode.ParseNone,
+};
 
 /**
- * Sound fast-path that avoids full-file parsing of large modules whose only
- * `= {}` occurrences are uncast function/method/arrow parameter defaults
- * (`options: SomeOptions = {},`). Returns `true` ONLY when TypeScript itself
- * parses the enclosing parameter header cleanly with zero diagnostics and zero
- * AST hits; every ambiguous or non-parameter shape returns `false` so the full
- * file is parsed.
+ * Minimal sound pre-filter for the AST pass: every file whose text contains
+ * `{}` after `=`, `>`, or `(` (allowing intervening whitespace or comments) is
+ * parsed in full with the TypeScript AST. No regex fast path decides that a
+ * matching file is clean.
  */
-function isGuaranteedUncastParameterDefault(
-  source: string,
-  matchText: string,
-  matchStart: number,
-  matchEnd: number,
-): boolean {
-  // Compound assignments (`??=`, `||=`, `&&=`) are never parameter defaults.
-  if (!matchText.startsWith("=")) return false;
-
-  // An uncast parameter default must be followed immediately by `,` or `)`.
-  if (!/^\s*[,)]/.test(source.slice(matchEnd, matchEnd + 32))) return false;
-
-  // Walk back to the enclosing `(` within a bounded window.
-  const minPos = Math.max(0, matchStart - 2000);
-  let depthParen = 0;
-  let depthBrace = 0;
-  let depthBracket = 0;
-  let openParen = -1;
-  for (
-    let index = matchStart - 1;
-    index >= minPos && openParen === -1;
-    index -= 1
-  ) {
-    const ch = source.charAt(index);
-    switch (ch) {
-      case ")": {
-        depthParen += 1;
-        break;
+function hasEmptyBracesAfterDelimiter(source: string): boolean {
+  let position = source.indexOf("{");
+  while (position !== -1) {
+    let after = position + 1;
+    while (after < source.length) {
+      const code = source.codePointAt(after);
+      if (code === 32 || code === 9 || code === 10 || code === 13) {
+        after += 1;
+        continue;
       }
-      case "(": {
-        if (depthParen === 0 && depthBrace === 0 && depthBracket === 0) {
-          openParen = index;
-        } else {
-          depthParen -= 1;
+      if (code === 47 && source.codePointAt(after + 1) === 42) {
+        const end = source.indexOf("*/", after + 2);
+        if (end === -1) break;
+        after = end + 2;
+        continue;
+      }
+      if (code === 47 && source.codePointAt(after + 1) === 47) {
+        const end = source.indexOf("\n", after + 2);
+        after = end === -1 ? source.length : end + 1;
+        continue;
+      }
+      break;
+    }
+    if (after < source.length && source.codePointAt(after) === 125) {
+      let before = position - 1;
+      while (before >= 0) {
+        const code = source.codePointAt(before);
+        if (code === 32 || code === 9 || code === 10 || code === 13) {
+          before -= 1;
+          continue;
+        }
+        if (
+          code === 47 &&
+          before > 0 &&
+          source.codePointAt(before - 1) === 42
+        ) {
+          const start = source.lastIndexOf("/*", before - 2);
+          if (start === -1) break;
+          before = start - 1;
+          continue;
+        }
+        const lineStart = source.lastIndexOf("\n", before) + 1;
+        const commentIndex = source.indexOf("//", lineStart);
+        if (commentIndex !== -1 && commentIndex <= before) {
+          before = commentIndex - 1;
+          continue;
         }
         break;
       }
-      case "}": {
-        depthBrace += 1;
-        break;
-      }
-      case "{": {
-        depthBrace -= 1;
-        break;
-      }
-      case "]": {
-        depthBracket += 1;
-        break;
-      }
-      case "[": {
-        depthBracket -= 1;
-        break;
-      }
-      default: {
-        break;
+      if (before >= 0) {
+        const previous = source.codePointAt(before);
+        // `=`, `>`, or `(` immediately precedes `{}` (modulo whitespace/comments).
+        if (previous === 61 || previous === 62 || previous === 40) return true;
       }
     }
+    position = source.indexOf("{", position + 1);
   }
-  if (openParen === -1) return false;
-
-  // Walk forward from `openParen` to the matching `)`.
-  const maxPos = Math.min(source.length, matchEnd + 2000);
-  let fwdParen = 0;
-  let fwdBrace = 0;
-  let fwdBracket = 0;
-  let closeParen = -1;
-  for (let index = openParen; index < maxPos && closeParen === -1; index += 1) {
-    const ch = source.charAt(index);
-    switch (ch) {
-      case "(": {
-        fwdParen += 1;
-        break;
-      }
-      case ")": {
-        fwdParen -= 1;
-        if (fwdParen === 0 && fwdBrace === 0 && fwdBracket === 0) {
-          closeParen = index;
-        }
-        break;
-      }
-      case "{": {
-        fwdBrace += 1;
-        break;
-      }
-      case "}": {
-        fwdBrace -= 1;
-        break;
-      }
-      case "[": {
-        fwdBracket += 1;
-        break;
-      }
-      case "]": {
-        fwdBracket -= 1;
-        break;
-      }
-      default: {
-        break;
-      }
-    }
-  }
-  if (closeParen === -1 || closeParen < matchEnd) return false;
-
-  // Inspect what precedes `(` to exclude control-flow / expression calls.
-  const lineStart = source.lastIndexOf("\n", openParen - 1) + 1;
-  const beforeOnLine = source.slice(lineStart, openParen).trimEnd();
-  const previousWordMatch = /([A-Za-z_$][\w$]*)$/.exec(beforeOnLine);
-  const previousWord = previousWordMatch?.[1];
-  if (previousWord !== undefined && CONTROL_FLOW_KEYWORDS.has(previousWord)) {
-    return false;
-  }
-
-  // Locate the `=>` or `{` that terminates the function/method header.
-  const tailWindow = source.slice(
-    closeParen + 1,
-    Math.min(source.length, closeParen + 400),
-  );
-  const arrowOrBrace = /^\s*(?:=>|\{|:\s*[^;=]*?(?:=>|\{))/.exec(tailWindow);
-  if (arrowOrBrace === null) return false;
-
-  const headerTail = arrowOrBrace[0];
-  const isArrow = headerTail.endsWith("=>");
-  if (!isArrow) {
-    // Non-arrow `{` body: reject call expressions in ternary/value positions
-    // (e.g. `cond ? fn(x = {}) : obj\n{`).
-    if (/[?:=,(]/.test(beforeOnLine)) return false;
-    const leadingWord = /^\s*([A-Za-z_$][\w$]*)/.exec(beforeOnLine)?.[1];
-    if (
-      leadingWord !== undefined &&
-      EXPRESSION_PREFIX_TOKENS.has(leadingWord)
-    ) {
-      return false;
-    }
-    if (previousWord === undefined && !beforeOnLine.endsWith(">")) return false;
-  }
-
-  const headerSlice = source.slice(openParen, closeParen + 1) + headerTail;
-  const snippet =
-    isArrow ?
-      `const __p = ${headerSlice} undefined;`
-    : `function __p${headerSlice} }`;
-  const parsed = ts.createSourceFile(
-    "param-check.ts",
-    snippet,
-    ts.ScriptTarget.Latest,
-    /* setParentNodes */ false,
-    ts.ScriptKind.TS,
-  );
-  const diagnostics = (
-    parsed as unknown as Readonly<{ parseDiagnostics?: readonly unknown[] }>
-  ).parseDiagnostics;
-  if (diagnostics !== undefined && diagnostics.length > 0) return false;
-
-  // Verify the parsed header has zero AST hits (no assignments, casts, or declarations).
-  let hasHit = false;
-  const visitHeader = (node: ts.Node): void => {
-    if (hasHit) return;
-    if (
-      ts.isBinaryExpression(node) ||
-      ts.isPropertyDeclaration(node) ||
-      (ts.isVariableDeclaration(node) &&
-        !(ts.isIdentifier(node.name) && node.name.text === "__p"))
-    ) {
-      hasHit = true;
-      return;
-    }
-    if (
-      (ts.isParameter(node) || ts.isBindingElement(node)) &&
-      node.initializer !== undefined
-    ) {
-      const inspected = inspectEmptyObjectLiteral(node.initializer);
-      if (inspected.isEmptyObject && inspected.hasCast) {
-        hasHit = true;
-        return;
-      }
-    }
-    ts.forEachChild(node, visitHeader);
-  };
-  visitHeader(parsed);
-  return !hasHit;
+  return false;
 }
 
-type RawFoundSite = Omit<FoundSite, "ordinal"> &
-  Readonly<{ literalStart?: number }>;
+type RawFoundSite = Omit<FoundSite, "ordinal">;
+
+function matchEmptyObjectAstTarget(node: ts.Node): ts.Expression | undefined {
+  if (
+    (ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node)) &&
+    node.initializer !== undefined
+  ) {
+    const inspected = inspectEmptyObjectLiteral(node.initializer);
+    return inspected.isEmptyObject ? inspected.literal : undefined;
+  }
+  if (
+    ts.isBinaryExpression(node) &&
+    ASSIGNMENT_OPERATORS.has(node.operatorToken.kind)
+  ) {
+    // Record any assignment whose RHS is an empty literal, whatever its parent.
+    const inspected = inspectEmptyObjectLiteral(node.right);
+    return inspected.isEmptyObject ? inspected.literal : undefined;
+  }
+  if (
+    (ts.isParameter(node) || ts.isBindingElement(node)) &&
+    node.initializer !== undefined
+  ) {
+    const inspected = inspectEmptyObjectLiteral(node.initializer);
+    return inspected.isEmptyObject && inspected.hasCast ?
+        inspected.literal
+      : undefined;
+  }
+  return undefined;
+}
+
+function isPureTypeSubtree(node: ts.Node): boolean {
+  return (
+    ts.isImportDeclaration(node) ||
+    ts.isInterfaceDeclaration(node) ||
+    ts.isTypeAliasDeclaration(node) ||
+    ts.isTypeNode(node)
+  );
+}
+
+function hasEmptyObjectAstTarget(node: ts.Node): boolean {
+  if (isPureTypeSubtree(node)) return false;
+  if (matchEmptyObjectAstTarget(node) !== undefined) return true;
+  return ts.forEachChild(node, hasEmptyObjectAstTarget) === true;
+}
 
 function scanSourceWithAst(
   file: string,
   source: string,
-): readonly RawFoundSite[] {
-  const matches = [
-    ...source.matchAll(POSSIBLE_EMPTY_OBJECT_ASSIGNMENT_PATTERN),
-  ];
-  if (matches.length === 0) return [];
-  const needsFullParse = matches.some(
-    (match) =>
-      !isGuaranteedUncastParameterDefault(
-        source,
-        match[0],
-        match.index,
-        match.index + match[0].length,
-      ),
-  );
-  if (!needsFullParse) return [];
-  const parsed = ts.createSourceFile(
+  parsedCache?: { value?: ts.SourceFile },
+): readonly FoundSite[] {
+  if (!hasEmptyBracesAfterDelimiter(source)) return [];
+  const quickParsed = ts.createSourceFile(
     file,
     source,
-    ts.ScriptTarget.Latest,
-    /* setParentNodes */ true,
+    AST_PARSE_OPTIONS,
+    /* setParentNodes */ false,
     ts.ScriptKind.TS,
   );
+  if (!hasEmptyObjectAstTarget(quickParsed)) return [];
+
+  const parsed =
+    parsedCache?.value ??
+    ts.createSourceFile(
+      file,
+      source,
+      AST_PARSE_OPTIONS,
+      /* setParentNodes */ true,
+      ts.ScriptKind.TS,
+    );
+  if (parsedCache !== undefined) {
+    parsedCache.value = parsed;
+  }
   const lines = source.split("\n");
   const rawSites: RawFoundSite[] = [];
 
-  function recordAt(node: ts.Node, literal: ts.Expression): void {
-    const literalStart = literal.getStart(parsed);
-    const { line } = parsed.getLineAndCharacterOfPosition(literalStart);
-    rawSites.push({
-      file,
-      symbol: enclosingSymbolPath(node, parsed),
-      kind: "empty-object-literal",
-      fingerprint: normalizeAstNodeText(node, parsed),
-      lineNumber: line + 1,
-      line: (lines[line] ?? "").trim(),
-      literalStart,
-    });
-  }
-
   function visit(node: ts.Node): void {
     if (
-      (ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node)) &&
-      node.initializer !== undefined
+      ts.isImportDeclaration(node) ||
+      ts.isInterfaceDeclaration(node) ||
+      ts.isTypeAliasDeclaration(node)
     ) {
-      const inspected = inspectEmptyObjectLiteral(node.initializer);
-      if (inspected.isEmptyObject) {
-        recordAt(node, inspected.literal);
-      }
-    } else if (
-      ts.isBinaryExpression(node) &&
-      ASSIGNMENT_OPERATORS.has(node.operatorToken.kind)
-    ) {
-      // Record any assignment whose RHS is an empty literal, whatever its parent.
-      const inspected = inspectEmptyObjectLiteral(node.right);
-      if (inspected.isEmptyObject) {
-        recordAt(node, inspected.literal);
-      }
-    } else if (
-      (ts.isParameter(node) || ts.isBindingElement(node)) &&
-      node.initializer !== undefined
-    ) {
-      const inspected = inspectEmptyObjectLiteral(node.initializer);
-      if (inspected.isEmptyObject && inspected.hasCast) {
-        recordAt(node, inspected.literal);
-      }
+      return;
+    }
+    const literal = matchEmptyObjectAstTarget(node);
+    if (literal !== undefined) {
+      const literalStart = literal.getStart(parsed);
+      const { line } = parsed.getLineAndCharacterOfPosition(literalStart);
+      rawSites.push({
+        file,
+        symbol: enclosingSymbolPath(node, parsed),
+        kind: "empty-object-literal",
+        fingerprint: normalizeAstNodeText(node, parsed),
+        lineNumber: line + 1,
+        line: (lines[line] ?? "").trim(),
+      });
     }
     ts.forEachChild(node, visit);
   }
 
   visit(parsed);
-  return rawSites;
-}
-
-function legacyLineLiteralOffsets(
-  rawLine: string,
-  lineStartOffset: number,
-): readonly number[] {
-  const trimmed = rawLine.trim();
-  // Doc-comment and comment bodies routinely quote `{}` while explaining
-  // this very rule.
-  if (trimmed.startsWith("*") || trimmed.startsWith("//")) return [];
-  const offsets: number[] = [];
-  const statementMatch = legacyPattern.statement.exec(rawLine);
-  if (statementMatch !== null) {
-    const braceIndex = statementMatch[0].indexOf("{");
-    if (braceIndex !== -1) {
-      offsets.push(lineStartOffset + statementMatch.index + braceIndex);
-    }
-  }
-  const castMatch = legacyPattern.cast.exec(rawLine);
-  if (castMatch !== null) {
-    const braceIndex = castMatch[0].indexOf("{");
-    if (braceIndex !== -1) {
-      const offset = lineStartOffset + castMatch.index + braceIndex;
-      if (!offsets.includes(offset)) {
-        offsets.push(offset);
-      }
-    }
-  }
-  return offsets;
+  return assignSymbolOrdinals(rawSites);
 }
 
 const LEGACY_LINE_PREFILTER = /=\s*\{\}/;
@@ -556,53 +481,65 @@ const LEGACY_LINE_PREFILTER = /=\s*\{\}/;
 function scanSourceWithLegacyPattern(
   file: string,
   source: string,
-  coveredLiteralStarts: ReadonlySet<number> = new Set(),
-): readonly RawFoundSite[] {
+  parsedCache?: { value?: ts.SourceFile },
+): readonly LegacyFoundSite[] {
   if (!LEGACY_LINE_PREFILTER.test(source)) return [];
-  const rawSites: RawFoundSite[] = [];
+  const sites: LegacyFoundSite[] = [];
   const lines = source.split("\n");
+  let parsed: ts.SourceFile | undefined = parsedCache?.value;
   let lineStartOffset = 0;
 
   for (const [index, rawLine] of lines.entries()) {
-    const offsets = legacyLineLiteralOffsets(rawLine, lineStartOffset);
     const trimmed = rawLine.trim();
-    for (const offset of offsets) {
-      if (coveredLiteralStarts.has(offset)) continue;
-      rawSites.push({
+    // Doc-comment and comment bodies routinely quote `{}` while explaining
+    // this very rule.
+    if (
+      !trimmed.startsWith("*") &&
+      !trimmed.startsWith("//") &&
+      (legacyPattern.statement.test(trimmed) ||
+        legacyPattern.cast.test(trimmed))
+    ) {
+      const match =
+        legacyPattern.statement.exec(rawLine) ??
+        legacyPattern.cast.exec(rawLine);
+      const offset = lineStartOffset + (match?.index ?? 0);
+      parsed ??= ts.createSourceFile(
         file,
-        symbol: "<legacy-line>",
-        kind: "legacy-empty-object-literal",
-        fingerprint: normalizeTextFragment(trimmed),
+        source,
+        AST_PARSE_OPTIONS,
+        /* setParentNodes */ true,
+        ts.ScriptKind.TS,
+      );
+      if (parsedCache !== undefined) {
+        parsedCache.value = parsed;
+      }
+      sites.push({
+        file,
+        symbol: enclosingSymbolPathAtOffset(parsed, offset),
+        line: normalizeTextFragment(trimmed),
         lineNumber: index + 1,
-        line: trimmed,
-        literalStart: offset,
       });
     }
     lineStartOffset += rawLine.length + 1;
   }
 
-  return rawSites;
+  return sites;
 }
+
+type DualScanResult = Readonly<{
+  astSites: readonly FoundSite[];
+  legacySites: readonly LegacyFoundSite[];
+}>;
 
 function scanSourceForEmptyObjectAccumulators(
   file: string,
   source: string,
-): readonly FoundSite[] {
-  const astSites = scanSourceWithAst(file, source);
-  const coveredLiteralStarts = new Set<number>(
-    astSites.flatMap((site) =>
-      site.literalStart === undefined ? [] : [site.literalStart],
-    ),
-  );
-  const legacyOnlySites = scanSourceWithLegacyPattern(
-    file,
-    source,
-    coveredLiteralStarts,
-  );
-  const combined = [...astSites, ...legacyOnlySites].map(
-    ({ literalStart: _literalStart, ...site }) => site,
-  );
-  return assignSymbolOrdinals(combined);
+): DualScanResult {
+  const parsedCache: { value?: ts.SourceFile } = {};
+  return {
+    astSites: scanSourceWithAst(file, source, parsedCache),
+    legacySites: scanSourceWithLegacyPattern(file, source, parsedCache),
+  };
 }
 
 function collectTypeScriptFiles(directory: string): readonly string[] {
@@ -618,31 +555,46 @@ function collectTypeScriptFiles(directory: string): readonly string[] {
   return found;
 }
 
-function scanForEmptyObjectAccumulators(): readonly FoundSite[] {
-  return collectTypeScriptFiles(SOURCE_ROOT).flatMap((file) =>
-    scanSourceForEmptyObjectAccumulators(
+function scanForEmptyObjectAccumulators(): DualScanResult {
+  const astSites: FoundSite[] = [];
+  const legacySites: LegacyFoundSite[] = [];
+  for (const file of collectTypeScriptFiles(SOURCE_ROOT)) {
+    const result = scanSourceForEmptyObjectAccumulators(
       path.relative(SOURCE_ROOT, file).replaceAll(path.sep, "/"),
       fs.readFileSync(file, "utf8"),
-    ),
-  );
+    );
+    astSites.push(...result.astSites);
+    legacySites.push(...result.legacySites);
+  }
+  return { astSites, legacySites };
 }
 
 describe("data-keyed bag ratchet", () => {
-  const sites = scanForEmptyObjectAccumulators();
-  const diff = diffSymbolInventory(sites, ALLOWLIST);
+  const scan = scanForEmptyObjectAccumulators();
+  const astDiff = diffSymbolInventory(scan.astSites, ALLOWLIST);
+  const legacyDiff = diffLegacyLineInventory(
+    scan.legacySites,
+    LEGACY_ALLOWLIST,
+  );
 
   it("has no empty-object-literal accumulator outside the allowlist", () => {
-    const reported = diff.undeclared.map(
-      (site) =>
-        `${formatSymbolSiteKey(site)} (${site.file}:${site.lineNumber})  ${site.line}`,
-    );
+    const reported = [
+      ...astDiff.undeclared.map(
+        (site) =>
+          `[ast] ${formatSymbolSiteKey(site)} (${site.file}:${site.lineNumber})  ${site.line}`,
+      ),
+      ...legacyDiff.undeclared.map(
+        (site) =>
+          `[legacy] ${formatLegacyLineKey(site)} (${site.file}:${site.lineNumber})`,
+      ),
+    ];
     if (reported.length > 0) {
       // Thrown rather than asserted so the remediation instructions lead the
       // failure output instead of trailing a diff of anonymous strings.
       throw new Error(
         `A \`{}\` literal was assigned in statement position at a site the allowlist does not cover:\n\n${reported.join("\n")}\n\n` +
           `If its keys are DATA — a kind name, a schema property name, a JSON-Schema keyword, a query alias, anything off \`JSON.parse\` — build it with \`createDataKeyedBag()\` from src/utils/object.ts. A \`bag[key] = value\` with \`key === "__proto__"\` reaches \`Object.prototype\`'s setter and silently drops the value.\n\n` +
-          `If its keys are STATIC — an options struct, a discriminated-union member, a fixed lookup table — add it to ALLOWLIST in this file with a one-line reason.`,
+          `If its keys are STATIC — an options struct, a discriminated-union member, a fixed lookup table — add it to ALLOWLIST (and LEGACY_ALLOWLIST if matched by the base regex) in this file with a one-line reason.`,
       );
     }
     expect(reported).toEqual([]);
@@ -651,7 +603,12 @@ describe("data-keyed bag ratchet", () => {
   it("has no stale allowlist entry", () => {
     // An allowlist that outlives the code it excuses is how the class comes
     // back: the next reader trusts a list that no longer describes the tree.
-    const reported = diff.stale.map((entry) => formatSymbolSiteKey(entry));
+    const reported = [
+      ...astDiff.stale.map((entry) => `[ast] ${formatSymbolSiteKey(entry)}`),
+      ...legacyDiff.stale.map(
+        (entry) => `[legacy] ${formatLegacyLineKey(entry)}`,
+      ),
+    ];
     if (reported.length > 0) {
       throw new Error(
         `These allowlist entries no longer match any source site — the code moved or was fixed. Delete them:\n\n${reported.join("\n")}`,
@@ -671,8 +628,8 @@ describe("data-keyed bag ratchet", () => {
       "core/define-graph.ts",
       regressed,
     );
-    expect(found).toHaveLength(1);
-    expect(found[0]?.symbol).toBe("defineGraph");
+    expect(found.astSites).toHaveLength(1);
+    expect(found.astSites[0]?.symbol).toBe("defineGraph");
     expect(
       ALLOWLIST.some(
         (entry) =>
@@ -688,15 +645,13 @@ describe("data-keyed bag ratchet", () => {
     ].join("\n");
     expect(
       scanSourceForEmptyObjectAccumulators("fixture.ts", defaultParams),
-    ).toEqual([]);
+    ).toEqual({ astSites: [], legacySites: [] });
   });
 
   it("catches class property initializers, compound assignments, and cast parameter defaults", () => {
     const classProperty =
       "class Registry { readonly entries: Record<string, number> = {}; }";
-    expect(
-      scanSourceForEmptyObjectAccumulators("fixture.ts", classProperty),
-    ).toHaveLength(1);
+    expect(scanSourceWithAst("fixture.ts", classProperty)).toHaveLength(1);
 
     const compoundAssignments = [
       "function init(a?: Record<string, number>, b?: Record<string, number>) {",
@@ -704,15 +659,15 @@ describe("data-keyed bag ratchet", () => {
       "  b ||= {};",
       "}",
     ].join("\n");
-    expect(
-      scanSourceForEmptyObjectAccumulators("fixture.ts", compoundAssignments),
-    ).toHaveLength(2);
+    expect(scanSourceWithAst("fixture.ts", compoundAssignments)).toHaveLength(
+      2,
+    );
 
     const castParameterDefault =
       "function accumulate(bag = {} as Record<string, number>) { return bag; }";
-    expect(
-      scanSourceForEmptyObjectAccumulators("fixture.ts", castParameterDefault),
-    ).toHaveLength(1);
+    expect(scanSourceWithAst("fixture.ts", castParameterDefault)).toHaveLength(
+      1,
+    );
   });
 
   it("catches non-statement-parent assignments in both AST and legacy scans, and unions legacy-only hits", () => {
@@ -731,9 +686,6 @@ describe("data-keyed bag ratchet", () => {
     ];
     for (const fixture of nonStatementAssignments) {
       expect(scanSourceWithAst("fixture.ts", fixture)).toHaveLength(1);
-      expect(
-        scanSourceForEmptyObjectAccumulators("fixture.ts", fixture),
-      ).toHaveLength(1);
     }
     for (const baseRegexFixture of [
       "other = cache = {};",
@@ -746,15 +698,59 @@ describe("data-keyed bag ratchet", () => {
     }
 
     // Legacy-only shape (e.g. a template line ending with `= {};` that AST
-    // does not treat as an assignment) still fails through the union.
+    // does not treat as an assignment) still fails through the independent legacy check.
     const legacyOnly = ["const raw = `", "cache = {};", "`;"].join("\n");
     expect(scanSourceWithAst("fixture.ts", legacyOnly)).toEqual([]);
     expect(scanSourceWithLegacyPattern("fixture.ts", legacyOnly)).toHaveLength(
       1,
     );
+  });
+
+  it("rejects angle-bracket object-type assertions, call-before-block assignments, and allowlisted-line keyword edits", () => {
+    // 1. Angle-bracket assertion whose type contains `{ ... }` alone in a file.
+    const angleBracketAssertion = "const bag = <{ [key: string]: number }>{};";
+    expect(scanSourceWithAst("fixture.ts", angleBracketAssertion)).toHaveLength(
+      1,
+    );
+
+    // 2. Call expression `fn(cache = {})` followed by `{` on the next line.
+    const callBeforeBlock = "fn(cache = {})\n{\n  void cache;\n}";
+    expect(scanSourceWithAst("fixture.ts", callBeforeBlock)).toHaveLength(1);
+
+    // 3. Mutating `const result` -> `let result` in `utils/object.ts` leaves
+    //    the AST `VariableDeclaration` fingerprint unchanged, but fails the
+    //    independent legacy line check.
+    const objectFile = "utils/object.ts";
+    const objectSource = fs.readFileSync(
+      path.join(SOURCE_ROOT, objectFile),
+      "utf8",
+    );
+    const letMutant = objectSource.replace(
+      "const result: Record<string, unknown> = {};",
+      "let result: Record<string, unknown> = {};",
+    );
+    expect(letMutant).not.toBe(objectSource);
+    const objectAstAllowlist = ALLOWLIST.filter(
+      (entry) => entry.file === objectFile,
+    );
+    const objectLegacyAllowlist = LEGACY_ALLOWLIST.filter(
+      (entry) => entry.file === objectFile,
+    );
     expect(
-      scanSourceForEmptyObjectAccumulators("fixture.ts", legacyOnly),
-    ).toHaveLength(1);
+      diffSymbolInventory(
+        scanSourceWithAst(objectFile, letMutant),
+        objectAstAllowlist,
+      ),
+    ).toEqual({ undeclared: [], stale: [] });
+    const letLegacyDiff = diffLegacyLineInventory(
+      scanSourceWithLegacyPattern(objectFile, letMutant),
+      objectLegacyAllowlist,
+    );
+    expect(letLegacyDiff.undeclared).toHaveLength(1);
+    expect(letLegacyDiff.undeclared[0]?.line).toBe(
+      "let result: Record<string, unknown> = {};",
+    );
+    expect(letLegacyDiff.stale).toHaveLength(1);
   });
 
   it("scans the tree cheaply enough to stay in the unit suite", () => {
@@ -762,12 +758,13 @@ describe("data-keyed bag ratchet", () => {
     const rescan = scanForEmptyObjectAccumulators();
     const elapsedMs = performance.now() - started;
 
-    expect(rescan.length).toBe(sites.length);
+    expect(rescan.astSites.length).toBe(scan.astSites.length);
+    expect(rescan.legacySites.length).toBe(scan.legacySites.length);
     expect(elapsedMs).toBeLessThan(2000);
   });
 
   it("requires a reason on every allowlist entry", () => {
-    const missing = ALLOWLIST.filter(
+    const missing = [...ALLOWLIST, ...LEGACY_ALLOWLIST].filter(
       (entry) => entry.reason.trim().length < 20,
     );
     expect(missing.map((entry) => entry.file)).toEqual([]);

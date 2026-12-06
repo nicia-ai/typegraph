@@ -672,20 +672,67 @@ describe("shared ratchet helper", () => {
     const verifyScriptPath = path.join(repoRoot, ".agents", "verify.sh");
     const scriptSource = fs.readFileSync(verifyScriptPath, "utf8");
 
+    expect(scriptSource).toContain("compute_git_worktree_fingerprint");
     expect(scriptSource).toContain("assert_git_status_unchanged");
     expect(scriptSource).toContain("collect_changed_typegraph_files");
     expect(scriptSource).not.toContain("< <(");
 
-    const statusFunctionMatch =
-      /assert_git_status_unchanged\(\) \{[\s\S]*?\n\}/u.exec(scriptSource);
-    const collectFunctionMatch =
-      /collect_changed_typegraph_files\(\) \{[\s\S]*?\n\}/u.exec(scriptSource);
-    expect(statusFunctionMatch).not.toBeNull();
-    expect(collectFunctionMatch).not.toBeNull();
-    const statusFunction = statusFunctionMatch?.[0] ?? "";
-    const collectFunction = collectFunctionMatch?.[0] ?? "";
+    // Strip only the CLI dispatch and repo-root cd so the harness executes
+    // verify.sh's verbatim shell options (`set -euo pipefail`, `shopt ...`)
+    // and function definitions inside the scratch repository.
+    const dispatchMarker = '\nif [[ "$#" -lt 1 ]]; then';
+    const dispatchIndex = scriptSource.indexOf(dispatchMarker);
+    expect(dispatchIndex).toBeGreaterThan(0);
+    const verifyLibrarySource = scriptSource
+      .slice(0, dispatchIndex)
+      .replace(/^REPO_ROOT=.*$/m, 'REPO_ROOT="$PWD"')
+      .replace(/^cd "\$REPO_ROOT"$/m, "");
 
-    // Build an isolated scratch git repository to exercise both functions.
+    function runBash(
+      body: string,
+      options: Readonly<{
+        cwd: string;
+        args?: readonly string[];
+        env?: NodeJS.ProcessEnv;
+      }>,
+    ): Readonly<{ exitCode: number; stdout: string; stderr: string }> {
+      try {
+        const stdout = execFileSync(
+          "bash",
+          [
+            "-c",
+            `${verifyLibrarySource}\n${body}`,
+            "--",
+            ...(options.args ?? []),
+          ],
+          {
+            cwd: options.cwd,
+            env: options.env ?? process.env,
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+        return { exitCode: 0, stdout, stderr: "" };
+      } catch (error: unknown) {
+        const record = typeof error === "object" && error !== null ? error : {};
+        return {
+          exitCode:
+            "status" in record && typeof record.status === "number" ?
+              record.status
+            : 1,
+          stdout:
+            "stdout" in record && typeof record.stdout === "string" ?
+              record.stdout
+            : "",
+          stderr:
+            "stderr" in record && typeof record.stderr === "string" ?
+              record.stderr
+            : "",
+        };
+      }
+    }
+
+    // Build an isolated scratch git repository to exercise both modes.
     const scratchRepo = createFixtureDir();
     execFileSync("git", ["init", "-q"], { cwd: scratchRepo });
     execFileSync("git", ["config", "user.email", "test@example.com"], {
@@ -699,67 +746,112 @@ describe("shared ratchet helper", () => {
     });
     execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: scratchRepo });
 
-    // 1. R5: gitignored output is allowed; creating an untracked file or modifying a tracked file fails.
-    const before = execFileSync("git", ["status", "--porcelain"], {
+    // 1. R5: gitignored output is allowed; untracked files, further edits to
+    //    an already-modified tracked file, and further edits to an already-
+    //    staged file all change the combined fingerprint and fail.
+    const beforeClean = runBash("compute_git_worktree_fingerprint", {
+      cwd: scratchRepo,
+    });
+    expect(beforeClean.exitCode).toBe(0);
+    const cleanFingerprint = beforeClean.stdout.trim();
+    expect(cleanFingerprint.length).toBeGreaterThan(0);
+
+    fs.writeFileSync(path.join(scratchRepo, "ignored.log"), "build cache\n");
+    expect(
+      runBash('assert_git_status_unchanged "$1"', {
+        cwd: scratchRepo,
+        args: [cleanFingerprint],
+      }).exitCode,
+    ).toBe(0);
+
+    fs.writeFileSync(path.join(scratchRepo, "untracked.txt"), "oops\n");
+    expect(
+      runBash('assert_git_status_unchanged "$1"', {
+        cwd: scratchRepo,
+        args: [cleanFingerprint],
+      }).exitCode,
+    ).not.toBe(0);
+    fs.rmSync(path.join(scratchRepo, "untracked.txt"));
+
+    // Further edit to an already-modified tracked file (identical porcelain status).
+    fs.writeFileSync(path.join(scratchRepo, "tracked.txt"), "dirty-1\n");
+    const dirtyStatusBefore = execFileSync("git", ["status", "--porcelain"], {
       cwd: scratchRepo,
       encoding: "utf8",
     });
-    fs.writeFileSync(path.join(scratchRepo, "ignored.log"), "build cache\n");
-    expect(() =>
-      execFileSync(
-        "bash",
-        [
-          "-euo",
-          "pipefail",
-          "-c",
-          `${statusFunction}\nassert_git_status_unchanged "$1"`,
-          "--",
-          before,
-        ],
-        {
-          cwd: scratchRepo,
-          encoding: "utf8",
-          stdio: ["ignore", "pipe", "pipe"],
-        },
-      ),
-    ).not.toThrow();
+    const dirtyBefore = runBash("compute_git_worktree_fingerprint", {
+      cwd: scratchRepo,
+    });
+    expect(dirtyBefore.exitCode).toBe(0);
 
-    fs.writeFileSync(path.join(scratchRepo, "untracked.txt"), "oops\n");
-    expect(() =>
-      execFileSync(
-        "bash",
-        [
-          "-euo",
-          "pipefail",
-          "-c",
-          `${statusFunction}\nassert_git_status_unchanged "$1"`,
-          "--",
-          before,
-        ],
-        {
-          cwd: scratchRepo,
-          encoding: "utf8",
-          stdio: ["ignore", "pipe", "pipe"],
-        },
-      ),
-    ).toThrow();
+    fs.writeFileSync(path.join(scratchRepo, "tracked.txt"), "dirty-2\n");
+    const dirtyStatusAfter = execFileSync("git", ["status", "--porcelain"], {
+      cwd: scratchRepo,
+      encoding: "utf8",
+    });
+    expect(dirtyStatusAfter).toBe(dirtyStatusBefore);
+    expect(
+      runBash('assert_git_status_unchanged "$1"', {
+        cwd: scratchRepo,
+        args: [dirtyBefore.stdout.trim()],
+      }).exitCode,
+    ).not.toBe(0);
 
-    // 2. verify.sh fast: a failing git diff inside collect_changed_typegraph_files fails closed.
-    expect(() =>
-      execFileSync(
-        "bash",
+    // Further edit to an already-staged tracked file (identical porcelain status).
+    execFileSync("git", ["add", "tracked.txt"], { cwd: scratchRepo });
+    const stagedStatusBefore = execFileSync("git", ["status", "--porcelain"], {
+      cwd: scratchRepo,
+      encoding: "utf8",
+    });
+    const stagedBefore = runBash("compute_git_worktree_fingerprint", {
+      cwd: scratchRepo,
+    });
+    expect(stagedBefore.exitCode).toBe(0);
+
+    fs.writeFileSync(path.join(scratchRepo, "tracked.txt"), "dirty-3\n");
+    execFileSync("git", ["add", "tracked.txt"], { cwd: scratchRepo });
+    const stagedStatusAfter = execFileSync("git", ["status", "--porcelain"], {
+      cwd: scratchRepo,
+      encoding: "utf8",
+    });
+    expect(stagedStatusAfter).toBe(stagedStatusBefore);
+    expect(
+      runBash('assert_git_status_unchanged "$1"', {
+        cwd: scratchRepo,
+        args: [stagedBefore.stdout.trim()],
+      }).exitCode,
+    ).not.toBe(0);
+
+    // 2. verify.sh fast: exercise the script's real call shape
+    //    `changed_list="$(collect_changed_typegraph_files ...)"` inside
+    //    `set -euo pipefail` with a `git` shim that exits 17, and assert a
+    //    non-zero exit BEFORE reaching `vitest related`.
+    const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+    for (const failingSubcommand of ["diff", "ls-files"]) {
+      const fakeBinDir = createFixtureDir();
+      const fakeGitPath = path.join(fakeBinDir, "git");
+      fs.writeFileSync(
+        fakeGitPath,
+        `#!/usr/bin/env bash\nif [[ "\${1:-}" == "${failingSubcommand}" ]]; then\n  exit 17\nfi\nexec "${realGit}" "$@"\n`,
+        { mode: 0o755 },
+      );
+      const result = runBash(
         [
-          "-euo",
-          "pipefail",
-          "-c",
-          `REPO_ROOT="$PWD"\n${collectFunction}\ncollect_changed_typegraph_files "0000000000000000000000000000000000000000"`,
-        ],
+          'changed_list="$(collect_changed_typegraph_files "HEAD")"',
+          'echo "REACHED_VITEST_RELATED:${changed_list}"',
+        ].join("\n"),
         {
           cwd: scratchRepo,
-          encoding: "utf8",
-          stdio: ["ignore", "pipe", "pipe"],
+          env: {
+            ...process.env,
+            PATH: `${fakeBinDir}:${process.env.PATH ?? ""}`,
+          },
         },
-      ),
-    ).toThrow();
+      );
+      expect(result.exitCode).not.toBe(0);
+      expect(result.stdout).not.toContain("REACHED_VITEST_RELATED");
+    }
+
+    expect(scriptSource).toContain("shopt -s inherit_errexit");
   });
 });
