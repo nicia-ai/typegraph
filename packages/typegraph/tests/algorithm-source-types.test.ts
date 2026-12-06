@@ -5,7 +5,11 @@ import { z } from "zod";
 
 import { deriveBackend } from "../src/backend/derive-backend";
 import { createLocalPgliteBackend } from "../src/backend/postgres/pglite";
-import { dispatch, type KeyedSource } from "../src/backend/statements";
+import {
+  type BackendFacts,
+  dispatch,
+  type KeyedSource,
+} from "../src/backend/statements";
 import type { GraphBackend } from "../src/backend/types";
 import { defineEdge, defineGraph, defineNode } from "../src/core";
 import { createSqlSchema } from "../src/query/compiler/schema";
@@ -16,6 +20,12 @@ import { buildKindRegistry } from "../src/registry";
 import type { AlgorithmContext } from "../src/store/algorithms/context";
 import type { IterativeGraphOperation } from "../src/store/algorithms/iterative-graph-operation";
 import { withInlineIterativeGraphOperation } from "../src/store/algorithms/iterative-graph-operation";
+import {
+  recordedEdgeChunkSize,
+  recordedIdentityAssertionChunkSize,
+  recordedIdentityTransitionChunkSize,
+  recordedNodeChunkSize,
+} from "../src/store/recorded-capture/relations";
 import { createTestBackend } from "./test-utils";
 
 const Person = defineNode("Person", { schema: z.object({ name: z.string() }) });
@@ -35,9 +45,20 @@ function algorithmSourcePins(operation: IterativeGraphOperation): void {
   void dispatch(operation.backend, "getNode", "graph", "Kind", "id");
 }
 
+/** Never called: recorded chunking accepts the already-read capabilities. */
+function recordedChunkFactsPins(
+  facts: Pick<BackendFacts, "capabilities">,
+): void {
+  void recordedNodeChunkSize(facts);
+  void recordedEdgeChunkSize(facts);
+  void recordedIdentityAssertionChunkSize(facts);
+  void recordedIdentityTransitionChunkSize(facts);
+}
+
 describe("iterative algorithm source", () => {
   it("keeps its statement key set narrow", () => {
     expectTypeOf(algorithmSourcePins).toBeFunction();
+    expectTypeOf(recordedChunkFactsPins).toBeFunction();
   });
 
   it.each([

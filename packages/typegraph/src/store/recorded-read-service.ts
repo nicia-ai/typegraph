@@ -60,7 +60,7 @@ import {
 } from "./recorded-anchor-origin";
 import { recordedBindParamBudget } from "./recorded-capture/relations";
 import { rowToEdge, rowToNode } from "./row-mappers";
-import { entryOperation, withBackendRead } from "./statements";
+import { withBackendRead } from "./statements";
 import {
   type Edge,
   type Node,
@@ -508,9 +508,9 @@ export function createRecordedReadService(
     );
     const temporalFilter = recordedTemporalFilter(coordinate, alias, binding);
     const orderBy = recordedPointReadOrderBy(binding, aliasSql);
-    const chunkResults = await withRelationsPrecondition(
-      entryOperation(backend),
-      withBackendRead(backend, (operation) =>
+    const chunkResults = await withBackendRead(backend, (operation) =>
+      withRelationsPrecondition(
+        operation,
         settleAll(
           chunk(uniqueIds, recordedPointReadIdChunk(operation)).map(
             (idChunk) => () =>
@@ -528,8 +528,8 @@ export function createRecordedReadService(
               ),
           ),
         ),
+        "recorded-point-read",
       ),
-      "recorded-point-read",
     );
 
     await assertOrigin(coordinate);
@@ -570,9 +570,9 @@ export function createRecordedReadService(
     );
     const temporalFilter = recordedTemporalFilter(coordinate, alias, binding);
     const orderBy = recordedScanOrderBy(binding, aliasSql);
-    const rows = await withRelationsPrecondition(
-      entryOperation(backend),
-      withBackendRead(backend, (operation) =>
+    const rows = await withBackendRead(backend, (operation) =>
+      withRelationsPrecondition(
+        operation,
         dispatch<Record<string, unknown>>(
           operation,
           "execute",
@@ -586,8 +586,8 @@ export function createRecordedReadService(
             LIMIT ${limit + 1}
           `),
         ),
+        "recorded-scan",
       ),
-      "recorded-scan",
     );
     await assertOrigin(coordinate);
     const entities = rows.map((row) => toEntity(row));

@@ -1,4 +1,5 @@
 import {
+  type BackendFacts,
   dispatch,
   type KeyedSource,
   operationFacts,
@@ -175,11 +176,19 @@ export function recordedBindParamBudget(
  * divided by the per-row column count.
  */
 function recordedChunkSize(
-  target: KeyedSource<never>,
+  facts: Pick<BackendFacts, "capabilities">,
   columnCount: number,
 ): number {
-  const budget = recordedBindParamBudget(operationFacts(target));
+  const budget = recordedBindParamBudget(facts);
   return Math.max(1, Math.floor(budget / columnCount));
+}
+
+type RecordedChunkFacts = Pick<BackendFacts, "capabilities">;
+
+function chunkFacts(
+  facts: RecordedChunkFacts | KeyedSource<never>,
+): RecordedChunkFacts {
+  return "capabilities" in facts ? facts : operationFacts(facts);
 }
 
 /**
@@ -332,24 +341,34 @@ async function insertRecordedRows<Row, Column extends string>(
   );
 }
 
-export function recordedNodeChunkSize(target: KeyedSource<never>): number {
-  return recordedChunkSize(target, RECORDED_NODE_COLUMNS.length);
+export function recordedNodeChunkSize(
+  facts: RecordedChunkFacts | KeyedSource<never>,
+): number {
+  return recordedChunkSize(chunkFacts(facts), RECORDED_NODE_COLUMNS.length);
 }
 
-export function recordedEdgeChunkSize(target: KeyedSource<never>): number {
-  return recordedChunkSize(target, RECORDED_EDGE_COLUMNS.length);
+export function recordedEdgeChunkSize(
+  facts: RecordedChunkFacts | KeyedSource<never>,
+): number {
+  return recordedChunkSize(chunkFacts(facts), RECORDED_EDGE_COLUMNS.length);
 }
 
 export function recordedIdentityAssertionChunkSize(
-  target: KeyedSource<never>,
+  facts: RecordedChunkFacts | KeyedSource<never>,
 ): number {
-  return recordedChunkSize(target, RECORDED_IDENTITY_ASSERTION_COLUMNS.length);
+  return recordedChunkSize(
+    chunkFacts(facts),
+    RECORDED_IDENTITY_ASSERTION_COLUMNS.length,
+  );
 }
 
 export function recordedIdentityTransitionChunkSize(
-  target: KeyedSource<never>,
+  facts: RecordedChunkFacts | KeyedSource<never>,
 ): number {
-  return recordedChunkSize(target, IDENTITY_TRANSITION_COLUMN_NAMES.length);
+  return recordedChunkSize(
+    chunkFacts(facts),
+    IDENTITY_TRANSITION_COLUMN_NAMES.length,
+  );
 }
 
 export function insertRecordedNodeRows(

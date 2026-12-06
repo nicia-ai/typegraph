@@ -3,12 +3,19 @@ import {
   normalizeRequiredRowTimestamp,
   normalizeRowTimestamp,
 } from "../backend/row-mappers";
-import { dispatch, operationFacts } from "../backend/statements";
+import {
+  dispatch,
+  operationFacts,
+  type StatementSource,
+} from "../backend/statements";
 import type { GraphBackend, RowProps } from "../backend/types";
 import type { AllNodeTypes, EdgeKinds, GraphDef } from "../core/define-graph";
 import type { TemporalMode } from "../core/types";
 import { ValidationError } from "../errors";
-import { runQueryExecution } from "../query/builder/query-operation";
+import {
+  queryOperationSourceOf,
+  runQueryExecution,
+} from "../query/builder/query-operation";
 import type { ExecutableOneStatementRead } from "../query/builder/types";
 import { compileKindFilter } from "../query/compiler/predicate-utils";
 import type { SqlSchema } from "../query/compiler/schema";
@@ -146,19 +153,17 @@ export function createNeighborRead<G extends GraphDef, K extends EdgeKinds<G>>(
       node: mapNode(row) as Node<AllNodeTypes<G>>,
     }));
   }
+  const run = (source: StatementSource) =>
+    dispatch<NeighborRow>(source, "execute", asCompiledSelectSql(query)).then(
+      (rows) => mapRows(rows),
+    );
   return {
     execute: async () => {
       if (options.edges.length === 0) return [];
+      if (queryOperationSourceOf(ctx) !== undefined)
+        return runQueryExecution({ ...ctx, backend: undefined }, run);
       return withBackendRead(ctx.backend, (operation) =>
-        runQueryExecution({ ...ctx, backend: operation }, async (source) =>
-          mapRows(
-            await dispatch<NeighborRow>(
-              source,
-              "execute",
-              asCompiledSelectSql(query),
-            ),
-          ),
-        ),
+        runQueryExecution({ ...ctx, backend: operation }, run),
       );
     },
     compileOneStatementBatchItem: () => ({
@@ -203,19 +208,17 @@ export function createNeighborCountRead<
 ): ExecutableOneStatementRead<number> {
   validateEdgeReadBounds(options, "countNeighbors");
   const query = buildNeighborQuery(ctx, source, options, true);
+  const run = (source: StatementSource) =>
+    dispatch<NeighborRow>(source, "execute", asCompiledSelectSql(query)).then(
+      (rows) => mapNeighborCountRows(rows),
+    );
   return {
     execute: async () => {
       if (options.edges.length === 0) return 0;
+      if (queryOperationSourceOf(ctx) !== undefined)
+        return runQueryExecution({ ...ctx, backend: undefined }, run);
       return withBackendRead(ctx.backend, (operation) =>
-        runQueryExecution({ ...ctx, backend: operation }, async (source) =>
-          mapNeighborCountRows(
-            await dispatch<NeighborRow>(
-              source,
-              "execute",
-              asCompiledSelectSql(query),
-            ),
-          ),
-        ),
+        runQueryExecution({ ...ctx, backend: operation }, run),
       );
     },
     compileOneStatementBatchItem: () => ({

@@ -46,11 +46,7 @@ import {
 import { recordedAnchorOwner } from "./recorded-anchor-origin";
 import { lockRecordedGraphWrite } from "./recorded-capture/clock";
 import { requireRecordedAnchorLog } from "./recorded-capture/guards";
-import {
-  entryOperation,
-  withBackendRead,
-  withBackendWrite,
-} from "./statements";
+import { withBackendRead, withBackendWrite } from "./statements";
 
 export type PruneRecordedInstantsOptions = Readonly<{
   /** Maximum allocation rows deleted by this call (1–10,000; default 1,000). */
@@ -278,22 +274,22 @@ export async function pruneRecordedAnchors(
       { graphId: context.graphId, dialect: context.backend.dialect },
     );
   const { backend, schema, graphId } = context;
-  const operation = entryOperation(backend);
-  if (!hasStatement(operation, "assertBaseSchemaCurrent"))
-    throw new ConfigurationError(
-      "recordedAnchorPruning requires backend.assertBaseSchemaCurrent.",
-      {
-        capability: "recordedAnchorPruning",
-        missingMember: "assertBaseSchemaCurrent",
-        graphId,
-        dialect: backend.dialect,
-      },
-    );
-  validateCanonicalIsoDate(before, "before");
-  const limit = pruneLimit(options);
-  await withBackendWrite(backend, (writeOperation) =>
-    dispatch(writeOperation, "assertBaseSchemaCurrent"),
-  );
+  const limit = await withBackendWrite(backend, async (operation) => {
+    if (!hasStatement(operation, "assertBaseSchemaCurrent"))
+      throw new ConfigurationError(
+        "recordedAnchorPruning requires backend.assertBaseSchemaCurrent.",
+        {
+          capability: "recordedAnchorPruning",
+          missingMember: "assertBaseSchemaCurrent",
+          graphId,
+          dialect: backend.dialect,
+        },
+      );
+    validateCanonicalIsoDate(before, "before");
+    const limit = pruneLimit(options);
+    await dispatch(operation, "assertBaseSchemaCurrent");
+    return limit;
+  });
   return runRetriedUnit(
     {
       target: backend,
