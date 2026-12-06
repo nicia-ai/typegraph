@@ -240,8 +240,6 @@ export const WRITE_PIPELINE_EXEMPTIONS = [
     allowedMembers: [
       "updateNode",
       "updateResolvedNodesBatch",
-      "compareAndSetNode",
-      "updateNodeSet",
       "deleteNode",
       "hardDeleteNode",
       "hardDeleteNodesBatch",

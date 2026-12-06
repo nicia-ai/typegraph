@@ -420,6 +420,7 @@ const STATEMENT_FACADE_FUNCTIONS: ReadonlySet<string> = new Set([
   "dispatch",
   "hasStatement",
   "statementMember",
+  "resolveNodeSetUpdateMember",
 ]);
 
 function toSourceRelativePosixPath(fileName: string): string {

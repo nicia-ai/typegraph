@@ -37,10 +37,19 @@ new RuleTester({
       code: 'dispatch(source, "insertNode", params);',
       options,
     },
+    {
+      code: 'resolveNodeSetUpdateMember(source, "updateNodeSet");',
+      options,
+    },
   ],
   invalid: [
     {
       code: "dispatch(source, key, params);",
+      options,
+      errors: [{ message: literalKeyRestriction.message }],
+    },
+    {
+      code: "resolveNodeSetUpdateMember(source, key);",
       options,
       errors: [{ message: literalKeyRestriction.message }],
     },

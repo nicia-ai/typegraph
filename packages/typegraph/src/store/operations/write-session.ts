@@ -88,6 +88,7 @@ import { type Assert, type Equal } from "../../utils/type-assert";
 import {
   claimEdgeCardinalities,
   claimEdgeCardinalityBatch,
+  type EdgeCardinalityClaimMode,
 } from "../claims/edge-claims";
 import {
   type NodeClaimItem,
@@ -431,6 +432,7 @@ export type EdgeInsertWork = Readonly<{
   params: InsertEdgeParams;
   /** Every axis this row reserves, in claim order. Empty when it reserves none. */
   claims: readonly ClaimEdgeCardinalityParams[];
+  claimMode?: EdgeCardinalityClaimMode;
 }>;
 
 /**
@@ -516,6 +518,7 @@ export type EdgeWriteSession = Readonly<{
   createEdgeWithPlan: (
     command: EdgeCreateCommand,
     beforeClaims?: () => Promise<void>,
+    claimMode?: EdgeCardinalityClaimMode,
   ) => Promise<EdgeCreateCommandResult>;
   createEdgeNoReturn: (work: EdgeInsertWork) => Promise<void>;
   createEdges: (work: readonly EdgeInsertWork[]) => Promise<readonly EdgeRow[]>;
@@ -880,11 +883,16 @@ export function createWriteSession(
     // `compareClaimTargets`), so a batch and a peer batch take their row locks
     // in the same order.
     createEdge: async (work) => {
-      await claimEdgeCardinalities(target, ctx.claimsVerdict(), work.claims);
+      await claimEdgeCardinalities(
+        target,
+        ctx.claimsVerdict(),
+        work.claims,
+        work.claimMode,
+      );
       return edgeDispatch.one(work.params);
     },
 
-    createEdgeWithPlan: async (command, beforeClaims) => {
+    createEdgeWithPlan: async (command, beforeClaims, claimMode) => {
       const result = await executeGraphCommand(target, command);
       // Membership, not exact-arity identity: a two-axis declaration's
       // `unsupported` result still names only `"cardinalityClaim"` dimensions
@@ -901,7 +909,12 @@ export function createWriteSession(
         claims.length > 0
       ) {
         await beforeClaims?.();
-        await claimEdgeCardinalities(target, ctx.claimsVerdict(), claims);
+        await claimEdgeCardinalities(
+          target,
+          ctx.claimsVerdict(),
+          claims,
+          claimMode,
+        );
         const retryCommand: EdgeCreateCommand = {
           kind: "edge.create",
           plan: {
@@ -916,7 +929,12 @@ export function createWriteSession(
     },
 
     createEdgeNoReturn: async (work) => {
-      await claimEdgeCardinalities(target, ctx.claimsVerdict(), work.claims);
+      await claimEdgeCardinalities(
+        target,
+        ctx.claimsVerdict(),
+        work.claims,
+        work.claimMode,
+      );
       await runInsertNoReturn(edgeDispatch, work.params);
     },
 

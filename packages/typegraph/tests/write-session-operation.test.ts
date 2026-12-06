@@ -19,8 +19,10 @@ import {
 } from "../src/backend/session-savepoint";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
 import type {
+  ClaimEdgeCardinalityParams,
   EdgeCreateCommandResult,
   GraphBackend,
+  UpdateNodeSetResult,
 } from "../src/backend/types";
 import { ConfigurationError } from "../src/errors";
 import { sql } from "../src/query/sql-fragment";
@@ -29,7 +31,7 @@ import { buildKindRegistry } from "../src/registry";
 import { createStore } from "../src/store";
 import {
   claimEdgeCardinalities,
-  edgeCardinalityClaimMode,
+  resolveEdgeCardinalityClaimMode,
 } from "../src/store/claims/edge-claims";
 import {
   enterOperation,
@@ -81,6 +83,14 @@ function expectRefusal(run: () => unknown, code: string): void {
     return;
   }
   throw new Error(`Expected ${code}`);
+}
+
+function firstSetUpdate(): Promise<UpdateNodeSetResult> {
+  return Promise.resolve({ affectedCount: 1, rows: [] });
+}
+
+function secondSetUpdate(): Promise<UpdateNodeSetResult> {
+  return Promise.resolve({ affectedCount: 2, rows: [] });
 }
 
 function sqliteBackend(): Promise<GraphBackend> {
@@ -151,6 +161,33 @@ describe.each([
     await expect(execute()).resolves.toEqual({ affectedCount: 0, rows: [] });
   });
 
+  it("reads the set-update member again when the deferred call executes", async () => {
+    const backend = await makeBackend();
+    backends.push(backend);
+    const context = {
+      graph,
+      graphId: graph.id,
+      registry,
+      uniqueSidecarBatch: uniqueSidecarBatchVerdict(backend),
+    };
+    let currentMember: GraphBackend["updateNodeSet"] = firstSetUpdate;
+    const dynamic = new Proxy(backend, {
+      get(target, property, receiver) {
+        if (property === "updateNodeSet") return currentMember;
+        const forwarded: unknown = Reflect.get(target, property, receiver);
+        return forwarded;
+      },
+    });
+    const execute = refuseNodeSetUpdateTarget(context, work, dynamic);
+    currentMember = secondSetUpdate;
+    await expect(execute()).resolves.toEqual({ affectedCount: 2, rows: [] });
+    currentMember = undefined;
+    expect(() => execute()).toThrow(ConfigurationError);
+    expect(() => execute()).toThrow(
+      'The backend has no "updateNodeSet" member to dispatch to.',
+    );
+  });
+
   it("chooses the guarded claim only when its statement is present", async () => {
     const backend = await makeBackend();
     backends.push(backend);
@@ -174,7 +211,9 @@ describe.each([
         return Promise.resolve({ status: "claimed" });
       },
     });
-    expect(edgeCardinalityClaimMode(recording, verdict).kind).toBe("guarded");
+    expect(resolveEdgeCardinalityClaimMode(recording, verdict).kind).toBe(
+      "guarded",
+    );
     await claimEdgeCardinalities(recording, verdict, [claim]);
     expect(guardedCalls).toEqual(["edge-one"]);
 
@@ -187,7 +226,7 @@ describe.each([
         return Promise.resolve({ status: "claimed" });
       },
     });
-    expect(edgeCardinalityClaimMode(fallback, verdict).kind).toBe(
+    expect(resolveEdgeCardinalityClaimMode(fallback, verdict).kind).toBe(
       "probeThenClaim",
     );
     await claimEdgeCardinalities(fallback, verdict, [claim]);
@@ -240,6 +279,7 @@ describe.each([
     const to = await seed.nodes.Person.create({ name: "to" });
     const probes: string[] = [];
     const guardedClaims: string[] = [];
+    let guardedMemberReads = 0;
     const recording = deriveBackend(backend, {
       transaction: (run, options) =>
         backend.transaction(
@@ -252,11 +292,18 @@ describe.each([
                     params,
                   );
                 },
-                claimEdgeCardinalityGuarded: async (params) => {
-                  guardedClaims.push(params.edgeId);
-                  return requireDefined(
-                    transaction.claimEdgeCardinalityGuarded,
-                  )(params);
+                get claimEdgeCardinalityGuarded(): NonNullable<
+                  GraphBackend["claimEdgeCardinalityGuarded"]
+                > {
+                  guardedMemberReads++;
+                  return async function guardedClaim(
+                    params: ClaimEdgeCardinalityParams,
+                  ) {
+                    guardedClaims.push(params.edgeId);
+                    return requireDefined(
+                      transaction.claimEdgeCardinalityGuarded,
+                    )(params);
+                  };
                 },
                 commands: {
                   session: transaction.commands.session,
@@ -283,6 +330,7 @@ describe.each([
     const created = await store.edges.one.create(from, to, {});
     expect(probes).toEqual([]);
     expect(guardedClaims).toEqual([created.id]);
+    expect(guardedMemberReads).toBe(1);
   });
 
   it("sends control through the frame backend and preserves its guards", async () => {

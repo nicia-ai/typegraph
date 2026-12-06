@@ -148,7 +148,15 @@ export function dispatch(
   key: DispatchKey,
   ...args: readonly unknown[]
 ): unknown {
-  return callStatementMember(statementHandle(unkeyedSource(source)), key, args);
+  return dispatchMember(statementHandle(unkeyedSource(source)), key, args);
+}
+
+function dispatchMember(
+  target: object,
+  key: DispatchKey,
+  args: readonly unknown[],
+): unknown {
+  return callStatementMember(target, key, args);
 }
 
 /**
@@ -160,7 +168,11 @@ export function hasStatement<K extends DispatchKey>(
   source: KeyedSource<NoInfer<K>>,
   key: K,
 ): boolean {
-  return hasStatementMember(statementHandle(unkeyedSource(source)), key);
+  return hasStatementOnTarget(statementHandle(unkeyedSource(source)), key);
+}
+
+function hasStatementOnTarget(target: object, key: DispatchKey): boolean {
+  return hasStatementMember(target, key);
 }
 
 /** A plain, top-level member whose call needs no implicit session argument. */
@@ -216,8 +228,45 @@ export function isBundledStatement(
   source: StatementSource,
   key: BundledNodeSetUpdateKey,
 ): boolean {
-  const member = statementMemberValue(statementHandle(source), key);
+  return isBundledStatementOnTarget(statementHandle(source), key);
+}
+
+function isBundledStatementOnTarget(
+  target: object,
+  key: BundledNodeSetUpdateKey,
+): boolean {
+  const member = statementMemberValue(target, key);
   return typeof member === "function" && isBundledNodeSetUpdateMember(member);
+}
+
+/** A set-update member's admission and deferred call over one resolved handle. */
+export type NodeSetUpdateMember<K extends BundledNodeSetUpdateKey> = Readonly<{
+  present: boolean;
+  bundled: boolean;
+  facts: BackendFacts;
+  execute: (...args: DispatchArgs<K>) => DispatchResult<K>;
+}>;
+
+/** Resolve the handle once while retaining dispatch's fresh read at execution. @internal */
+export function resolveNodeSetUpdateMember<K extends BundledNodeSetUpdateKey>(
+  source: KeyedSource<NoInfer<K>>,
+  key: K,
+): NodeSetUpdateMember<K>;
+export function resolveNodeSetUpdateMember(
+  source: KeyedSource<never>,
+  key: BundledNodeSetUpdateKey,
+): unknown {
+  const target = statementHandle(unkeyedSource(source));
+  return {
+    present: hasStatementOnTarget(target, key),
+    get bundled() {
+      return isBundledStatementOnTarget(target, key);
+    },
+    get facts() {
+      return factsOfTarget(target);
+    },
+    execute: (...args: readonly unknown[]) => dispatchMember(target, key, args),
+  };
 }
 
 /** The facts of the backend `source`'s statements go through, read when each is read. */
@@ -225,6 +274,10 @@ export function operationFacts(
   source: BackendFactsSource | KeyedSource<never>,
 ): BackendFacts {
   const target: FactsTarget = statementHandle(unkeyedSource(source));
+  return factsOfTarget(target);
+}
+
+function factsOfTarget(target: FactsTarget): BackendFacts {
   return {
     get dialect() {
       return target.dialect;
