@@ -257,12 +257,17 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
     reason:
       "K1b kernel overlay cache: a per-operation resolved kernel overlay, weakly keyed by Operation and never iterated.",
   },
+  "store/operation-scope.ts#sessionCaptureTables": {
+    keyedBy: "other",
+    reason:
+      "K1b session capture snapshot: tables installed on one TransactionSession, weakly keyed by that session and never iterated across sessions; each operation records the count present when it entered.",
+  },
   "store/operation-scope.ts#settledBoundSessions": {
     keyedBy: "other",
     reason:
       "Marks the TransactionSession whose bound-session binder settled, even on rejection, so a capture table cannot be installed after the session escaped that binder. Keyed by the session itself, never by a backend or native handle.",
   },
-  "store/operation-scope.ts#openSession": {
+  "store/operation-scope.ts#session": {
     keyedBy: "other",
     reason:
       "A TransactionSession's root calls whose kernel call no bracket started (SESSION_UNBRACKETED): held on the session itself and keyed by the kernel call objects, so the session's generation end can end them. No backend, target or native handle keys it.",

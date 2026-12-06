@@ -296,6 +296,9 @@ const SESSION_TRANSACTION: unique symbol = Symbol("typegraph.session");
 const OPERATION_SESSION: unique symbol = Symbol("typegraph.operation");
 const SESSION_CONTROL: unique symbol = Symbol("typegraph.sessionControl");
 const OPERATION_ROOT: unique symbol = Symbol("typegraph.operationRoot");
+const OPERATION_CAPTURE_COUNT: unique symbol = Symbol(
+  "typegraph.operationCaptureCount",
+);
 const OPERATION_UNITS: unique symbol = Symbol("typegraph.operationUnits");
 const OPERATION_SINCE: unique symbol = Symbol("typegraph.operationSince");
 const OPERATION_PARENT: unique symbol = Symbol("typegraph.operationParent");
@@ -336,6 +339,9 @@ const resolvedKernelOperations = new WeakMap<
   Operation,
   ResolvedKernelOperation
 >();
+
+/** Session capture tables for each operation's no-retroactivity snapshot. */
+const sessionCaptureTables = new WeakMap<TransactionSession, OverrideTable[]>();
 
 /**
  * One native transaction as one Store binding opened or joined it: the value
@@ -512,6 +518,7 @@ export type Operation<Engine extends TransactionBackend = TransactionBackend> =
        */
       [OPERATION_SINCE]: number;
       [OPERATION_KERNEL_OVERLAY]: KernelOverlay | undefined;
+      [OPERATION_CAPTURE_COUNT]: number;
       [OPERATION_SESSION]: TransactionSession<Engine>;
       /**
        * The root call this operation belongs to: itself when it was entered
@@ -613,7 +620,7 @@ function openSession<Engine extends TransactionBackend>(
   };
   const gateway = sessionGateway(transaction, liveness);
   /* eslint-disable no-restricted-syntax -- This module is the mint: a session over a transaction the Store opened or joined is built here and nowhere else. */
-  return {
+  const session = {
     [SESSION_TRANSACTION]: gateway,
     [SESSION_CONTROL]: gateway,
     [SESSION_KERNEL]: STORE_KERNEL.openGeneration(
@@ -634,6 +641,8 @@ function openSession<Engine extends TransactionBackend>(
       : undefined,
     recorded: { binding: undefined },
   } as TransactionSession<Engine>;
+  sessionCaptureTables.set(session, []);
+  return session;
   /* eslint-enable no-restricted-syntax */
 }
 
@@ -849,6 +858,12 @@ export function enterOperation(
   const admission = admitCall(scope, parent);
   if (admission.root !== undefined) return admission.root;
   const session = admission.session;
+  const sessionTables = sessionCaptureTables.get(session);
+  if (sessionTables === undefined) {
+    throw new CompilerInvariantError(
+      "A kernel session has no capture table record.",
+    );
+  }
   // This module is the mint: an operation of a session is built here and
   // nowhere else. Its root is set once the object exists, so a root call's
   // root is the operation itself.
@@ -856,6 +871,7 @@ export function enterOperation(
     __proto__: ENTERED_OPERATION_SURFACES,
     [OPERATION_SESSION]: session,
     [OPERATION_ROOT]: undefined,
+    [OPERATION_CAPTURE_COUNT]: sessionTables.length,
     [OPERATION_PARENT]: parent,
     [OPERATION_IN_FLIGHT]: false,
     [OPERATION_UNITS]: undefined,
@@ -1015,8 +1031,10 @@ function rootCharge(root: Operation): ChargeSink {
   });
 }
 
-const READ_CALL_CHARGE = rootCallCharge(() => {
-  // Read calls have no Store effect-mark receipt.
+const READ_CALL_CHARGE: ChargeSink = Object.freeze({
+  effect: () => {
+    // Read calls have no Store effect-mark receipt.
+  },
 });
 
 /**
@@ -1147,14 +1165,29 @@ export function kernelOperationOf(
   }
   const cached = resolvedKernelOperations.get(source);
   if (cached?.base === base) return cached.operation;
-  const resolved = resolveKernelOverlay(source, base);
+  const session = source[OPERATION_SESSION];
+  const sessionTables = sessionCaptureTables.get(session);
+  if (sessionTables === undefined) {
+    throw new CompilerInvariantError(
+      "A kernel session has no capture table record.",
+    );
+  }
+  const captureCount = source[OPERATION_CAPTURE_COUNT];
+  let scopedBase: KernelOperation = base;
+  if (captureCount !== sessionTables.length) {
+    scopedBase = STORE_KERNEL.unoverlaid(base);
+    for (const table of sessionTables.slice(0, captureCount)) {
+      scopedBase = STORE_KERNEL.withOverrides(scopedBase, table, "restate");
+    }
+  }
+  const resolved = resolveKernelOverlay(source, scopedBase);
   resolvedKernelOperations.set(source, { base, operation: resolved });
   return resolved;
 }
 
 function resolveKernelOverlay(
   source: Operation,
-  base: SessionKernelOperation,
+  base: KernelOperation,
 ): KernelOperation {
   const overlay = source[OPERATION_KERNEL_OVERLAY];
   if (overlay === undefined) return base;
@@ -1969,6 +2002,7 @@ function rebindOperation<Engine extends TransactionBackend>(
   return {
     [OPERATION_SESSION]: session,
     [OPERATION_ROOT]: operation[OPERATION_ROOT],
+    [OPERATION_CAPTURE_COUNT]: operation[OPERATION_CAPTURE_COUNT],
     [OPERATION_PARENT]: operation[OPERATION_PARENT],
     [OPERATION_IN_FLIGHT]: false,
     [OPERATION_UNITS]: undefined,
@@ -2009,7 +2043,8 @@ function withOwnCall(
 
 /** Admits the root or an operation this copy minted before a port member runs. */
 export function portOperationEntry(entry: OperationEntry): OperationEntry {
-  if (isRootBackend(entry) || isOwnOperation(entry)) return entry;
+  if (isRootBackend(entry) || storeOperationOf(entry) !== undefined)
+    return entry;
   throw new ConfigurationError(
     "A Store runtime port member cannot run in an operation another copy of TypeGraph minted: this copy cannot see that operation's session.",
     { code: "OPERATION_FROM_ANOTHER_COPY" },
@@ -2038,9 +2073,11 @@ export function isSessionStatementSurface(
   );
 }
 
-/** Whether `operation` was minted by this copy of the module. */
-function isOwnOperation(operation: Operation): boolean {
-  return OPERATION_SESSION in operation;
+/** The operation this module minted, if `source` carries one. */
+export function storeOperationOf(
+  source: StatementOperation | LegacyStatementSource,
+): Operation | undefined {
+  return OPERATION_SESSION in source ? source : undefined;
 }
 
 /** The session `operation` belongs to. */
@@ -2659,10 +2696,21 @@ export function installSessionCaptureOverrides<T extends CaptureOverrideTable>(
   assertCaptureTable(table);
   const held = session[SESSION_TRANSACTION];
   const surface = deriveBackend(held, overrideTableMembers(held, table, true));
+  STORE_KERNEL.installSessionCaptureOverrides(session[SESSION_KERNEL], table);
   session[SESSION_TRANSACTION] = sessionGateway(
     surface,
     sessionLiveness(session),
   );
+  const capturedTable: OverrideTable = Object.fromEntries(
+    Object.entries(table),
+  );
+  const sessionTables = sessionCaptureTables.get(session);
+  if (sessionTables === undefined) {
+    throw new CompilerInvariantError(
+      "A kernel session has no capture table record.",
+    );
+  }
+  sessionTables.push(capturedTable);
 }
 
 const handedOutSessions = new WeakSet<TransactionSession>();
@@ -2680,5 +2728,5 @@ export function sessionSurface<Engine extends TransactionBackend>(
   session: TransactionSession<Engine>,
 ): OperationScoped<Engine> {
   handedOutSessions.add(session);
-  return gatewaySessionBackend(session[SESSION_TRANSACTION]);
+  return STORE_KERNEL.sessionSurface(session[SESSION_KERNEL]);
 }

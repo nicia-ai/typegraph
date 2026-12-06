@@ -25,6 +25,9 @@ import {
   dispatch,
   fenceTargetOf,
   graphCommandPortOf,
+  hasStatement,
+  statementMember,
+  statementMembers,
   type StatementSource,
   unoverlaid,
   withOverrides,
@@ -37,7 +40,7 @@ import {
   UnsupportedBackendCapabilityError,
   ValidationError,
 } from "../src/errors";
-import { STORE_KERNEL } from "../src/store/kernel-binding";
+import { recordProbedAbort, STORE_KERNEL } from "../src/store/kernel-binding";
 import {
   callFailed,
   enterCall,
@@ -48,6 +51,7 @@ import {
   kernelViewOf,
   narrowSessionSurface,
   observeOperationEffectMarks,
+  openTransactionSession,
   type Operation,
   operationEffectMarks,
   type OperationEntry,
@@ -56,6 +60,7 @@ import {
   rowOutcome,
   sessionBackendForNarrowing,
   settleCall,
+  storeOperationOf,
   type TransactionSession,
   withKernelStep,
 } from "../src/store/operation-scope";
@@ -342,6 +347,161 @@ describe.each(ENGINES)("the Store's kernel registry on $name", (engine) => {
         });
         expect(operationEffectMarks(root)).toBe(beforeMarks + 1);
         expect(STORE_KERNEL.effectMark(operation)).toBe(beforeKernel + 1);
+      });
+    });
+  });
+
+  describe("facade members (K-O20)", () => {
+    it("charges direct, bound, and batch Operation writes through one call", async () => {
+      const graph = nextGraph();
+      const store = await createInitializedStore(graph, await engine.backend());
+
+      await store.transaction(async (tx) => {
+        const operation = enterTransactionOperation(tx);
+        const bound = statementMember(operation, "deleteNode");
+        const batch = statementMembers(operation, ["deleteNode"]);
+        if (bound === undefined || "missing" in batch) {
+          throw new Error("deleteNode must be present");
+        }
+        const batchMember = batch.bound["deleteNode"];
+        if (typeof batchMember !== "function") {
+          throw new TypeError("batch deleteNode must be callable");
+        }
+        const params = {
+          graphId: graph.id,
+          kind: "Person",
+          id: "absent",
+        };
+        const before = operationEffectMarks(operation);
+        const kernel = requireDefined(kernelOperationOf(operation));
+        const beforeKernel = STORE_KERNEL.effectMark(kernel);
+        await dispatch(operation, "deleteNode", params);
+        expect(operationEffectMarks(operation)).toBe(before + 1);
+        expect(STORE_KERNEL.effectMark(kernel)).toBe(beforeKernel + 1);
+        await bound(params);
+        expect(operationEffectMarks(operation)).toBe(before + 2);
+        expect(STORE_KERNEL.effectMark(kernel)).toBe(beforeKernel + 2);
+        await Reflect.apply(batchMember, undefined, [params]);
+        expect(operationEffectMarks(operation)).toBe(before + 3);
+        expect(STORE_KERNEL.effectMark(kernel)).toBe(beforeKernel + 3);
+      });
+    });
+
+    it("names the first of two absent members and agrees with hasStatement", async () => {
+      const backend = await engine.backend();
+      await backend.transaction((transaction) => {
+        const missing = deriveBackend(transaction, {});
+        Object.defineProperty(missing, "getNode", { value: undefined });
+        Object.defineProperty(missing, "deleteNode", { value: undefined });
+        const operation = enterOperation(openTransactionSession(missing));
+        expect(hasStatement(operation, "getNode")).toBe(false);
+        expect(hasStatement(operation, "deleteNode")).toBe(false);
+        expect(statementMember(operation, "getNode")).toBeUndefined();
+        expect(statementMember(operation, "deleteNode")).toBeUndefined();
+        expect(statementMembers(operation, ["getNode", "deleteNode"])).toEqual({
+          missing: "getNode",
+        });
+        return Promise.resolve();
+      });
+    });
+
+    it("maps a delayed override refusal identically for bound and direct calls", async () => {
+      const graph = nextGraph();
+      const backend = await engine.backend();
+      const store = await createInitializedStore(graph, backend);
+      let release: (() => void) | undefined;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+
+      await store.transaction(async (tx) => {
+        const operation = enterTransactionOperation(tx);
+        const session = operationSession(operation);
+        const overlaid = withOverrides(
+          operation,
+          {
+            getNode: async (next, ...args) => {
+              await gate;
+              return next(...args);
+            },
+          },
+          "restate",
+        );
+        const bound = statementMember(overlaid, "getNode");
+        if (bound === undefined) throw new Error("getNode must be present");
+        const boundError = bound(graph.id, "Person", "absent").then(
+          () => "resolved",
+          (error: unknown) => error,
+        );
+        const directError = dispatch(
+          overlaid,
+          "getNode",
+          graph.id,
+          "Person",
+          "absent",
+        ).then(
+          () => "resolved",
+          (error: unknown) => error,
+        );
+        recordProbedAbort(session, new Error("abort for refusal parity"));
+        release?.();
+        const [fromBound, fromDirect] = await Promise.all([
+          boundError,
+          directError,
+        ]);
+        expect(fromBound).toBeInstanceOf(TransactionDoomedError);
+        expect(fromDirect).toBeInstanceOf(TransactionDoomedError);
+        if (
+          !(fromBound instanceof TransactionDoomedError) ||
+          !(fromDirect instanceof TransactionDoomedError)
+        ) {
+          throw new Error("Expected mapped transaction refusals");
+        }
+        expect(fromBound.constructor).toBe(fromDirect.constructor);
+        expect(fromBound.details["code"]).toBe(fromDirect.details["code"]);
+      });
+    });
+
+    it("binds an overlay and a step source of one root to their own operations", async () => {
+      const graph = nextGraph();
+      const store = await createInitializedStore(graph, await engine.backend());
+      await store.transaction(async (tx) => {
+        const root = enterTransactionOperation(tx);
+        const calls: string[] = [];
+        const overlay = withOverrides(
+          root,
+          {
+            getNode: async (next, ...args) => {
+              calls.push("overlay");
+              return next(...args);
+            },
+          },
+          "restate",
+        );
+        await withKernelStep(root, async (stepSource) => {
+          const stepOperation = storeOperationOf(stepSource);
+          if (stepOperation === undefined) {
+            throw new Error("The step source must be an operation");
+          }
+          const step = withOverrides(
+            stepOperation,
+            {
+              getNode: async (next, ...args) => {
+                calls.push("step");
+                return next(...args);
+              },
+            },
+            "restate",
+          );
+          const overlayMember = statementMember(overlay, "getNode");
+          const stepMember = statementMember(step, "getNode");
+          if (overlayMember === undefined || stepMember === undefined) {
+            throw new Error("getNode must be present on both sources");
+          }
+          await overlayMember(graph.id, "Person", "absent");
+          await stepMember(graph.id, "Person", "absent");
+        });
+        expect(calls).toEqual(["overlay", "step"]);
       });
     });
   });

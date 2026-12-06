@@ -1477,8 +1477,11 @@ describe("operation-scope ratchet", () => {
 
   // The statement facade joins it when operations dispatch through the
   // kernel; every other caller reaches the kernel through `withKernelStep`.
-  it("only the operation-scope module names the root call's kernel lookup", () => {
-    expect(modulesNaming(scan, "kernelOperationOf")).toEqual([MINT_MODULE]);
+  it("only the facade and operation-scope module name the root call's kernel lookup", () => {
+    expect(modulesNaming(scan, "kernelOperationOf")).toEqual([
+      "src/backend/statements.ts",
+      MINT_MODULE,
+    ]);
   });
 
   it(
