@@ -142,6 +142,46 @@ describe("transitional ledger", () => {
     }
   });
 
+  it("reports BoundarySource at L and defers enterRootOperation until C7", () => {
+    const ledger = loadTransitionalLedger();
+    const boundary = ledger.rows.find(
+      (row) => row.id === "boundary-source-union",
+    );
+    const rootHelper = ledger.rows.find(
+      (row) => row.id === "enter-root-operation-helper",
+    );
+    expect(boundary).toMatchObject({ owner: "L", stage: "L" });
+    expect(rootHelper).toMatchObject({ owner: "K2b-2", stage: "C7" });
+    if (boundary === undefined || rootHelper === undefined) return;
+    const fixtureDirectory = fs.mkdtempSync(
+      path.join(os.tmpdir(), "typegraph-ledger-stage-"),
+    );
+    try {
+      const ledgerPath = path.join(
+        fixtureDirectory,
+        "transitional-ledger.yaml",
+      );
+      writeTransitionalLedger(
+        { ...ledger, rows: [boundary, rootHelper] },
+        ledgerPath,
+      );
+      const paths = { ledgerPath };
+      const atL = evaluateTransitionalLedger({ stage: "L", paths });
+      expect(atL.stageFailures.map((failure) => failure.id)).toContain(
+        boundary.id,
+      );
+      expect(atL.deferredRows).toEqual(
+        expect.arrayContaining([expect.stringContaining(rootHelper.id)]),
+      );
+      const atC7 = evaluateTransitionalLedger({ stage: "C7", paths });
+      expect(atC7.stageFailures.map((failure) => failure.id)).toEqual(
+        expect.arrayContaining([boundary.id, rootHelper.id]),
+      );
+    } finally {
+      fs.rmSync(fixtureDirectory, { recursive: true, force: true });
+    }
+  });
+
   it(
     "honors TYPEGRAPH_LEDGER_STAGE=L|C7 final-stage semantics when set",
     { timeout: 300_000 },

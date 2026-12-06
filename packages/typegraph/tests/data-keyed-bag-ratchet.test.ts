@@ -341,7 +341,7 @@ function hasEmptyBracesAfterDelimiter(source: string): boolean {
     let after = position + 1;
     while (after < source.length) {
       const code = source.codePointAt(after);
-      if (code === 32 || code === 9 || code === 10 || code === 13) {
+      if (code !== undefined && ts.isWhiteSpaceLike(code)) {
         after += 1;
         continue;
       }
@@ -363,7 +363,7 @@ function hasEmptyBracesAfterDelimiter(source: string): boolean {
       let before = position - 1;
       while (before >= 0) {
         const code = source.codePointAt(before);
-        if (code === 32 || code === 9 || code === 10 || code === 13) {
+        if (code !== undefined && ts.isWhiteSpaceLike(code)) {
           before -= 1;
           continue;
         }
@@ -455,34 +455,19 @@ function isPureTypeSubtree(node: ts.Node): boolean {
   );
 }
 
-function hasEmptyObjectAstTarget(node: ts.Node): boolean {
-  if (isPureTypeSubtree(node)) return false;
-  if (matchEmptyObjectAstTarget(node) !== undefined) return true;
-  return forEachChild(node, hasEmptyObjectAstTarget) === true;
-}
-
 function scanSourceWithAst(
   file: string,
   source: string,
   parsedCache?: { value?: ts.SourceFile },
 ): readonly FoundSite[] {
   if (!hasEmptyBracesAfterDelimiter(source)) return [];
-  const quickParsed = createSourceFile(
-    file,
-    source,
-    AST_PARSE_OPTIONS,
-    /* setParentNodes */ false,
-    ScriptKind.TS,
-  );
-  if (!hasEmptyObjectAstTarget(quickParsed)) return [];
-
   const parsed =
     parsedCache?.value ??
     createSourceFile(
       file,
       source,
       AST_PARSE_OPTIONS,
-      /* setParentNodes */ true,
+      /* setParentNodes */ false,
       ScriptKind.TS,
     );
   if (parsedCache !== undefined) {
@@ -490,11 +475,21 @@ function scanSourceWithAst(
   }
   const lines = source.split("\n");
   const rawSites: RawFoundSite[] = [];
+  const ancestors: ts.Node[] = [];
+  const needsLegacyParents = LEGACY_LINE_PREFILTER.test(source);
 
   function visit(node: ts.Node): void {
-    if (isPureTypeSubtree(node)) return;
-    const literal = matchEmptyObjectAstTarget(node);
+    ancestors.push(node);
+    const pureType = isPureTypeSubtree(node);
+    if (pureType && !needsLegacyParents) {
+      ancestors.pop();
+      return;
+    }
+    const literal = pureType ? undefined : matchEmptyObjectAstTarget(node);
     if (literal !== undefined) {
+      for (const [index, ancestor] of ancestors.entries()) {
+        if (index > 0) Reflect.set(ancestor, "parent", ancestors[index - 1]);
+      }
       const literalStart = literal.getStart(parsed);
       const { line } = parsed.getLineAndCharacterOfPosition(literalStart);
       rawSites.push({
@@ -506,7 +501,11 @@ function scanSourceWithAst(
         line: (lines[line] ?? "").trim(),
       });
     }
-    forEachChild(node, visit);
+    forEachChild(node, (child) => {
+      if (needsLegacyParents) Reflect.set(child, "parent", node);
+      visit(child);
+    });
+    ancestors.pop();
   }
 
   visit(parsed);
@@ -592,14 +591,16 @@ function collectTypeScriptFiles(directory: string): readonly string[] {
   return found;
 }
 
+const SOURCE_TEXTS = collectTypeScriptFiles(SOURCE_ROOT).map((file) => ({
+  file: path.relative(SOURCE_ROOT, file).replaceAll(path.sep, "/"),
+  source: fs.readFileSync(file, "utf8"),
+}));
+
 function scanForEmptyObjectAccumulators(): DualScanResult {
   const astSites: FoundSite[] = [];
   const legacySites: LegacyFoundSite[] = [];
-  for (const file of collectTypeScriptFiles(SOURCE_ROOT)) {
-    const result = scanSourceForEmptyObjectAccumulators(
-      path.relative(SOURCE_ROOT, file).replaceAll(path.sep, "/"),
-      fs.readFileSync(file, "utf8"),
-    );
+  for (const { file, source } of SOURCE_TEXTS) {
+    const result = scanSourceForEmptyObjectAccumulators(file, source);
     astSites.push(...result.astSites);
     legacySites.push(...result.legacySites);
   }
@@ -795,6 +796,13 @@ describe("data-keyed bag ratchet", () => {
       'export const u = "http://example"; export const bag = <{ [key: string]: number }>{};',
       'export const u = "http://example"; g(cache = {});',
     ]) {
+      expect(scanSourceWithAst("fixture.ts", source)).toHaveLength(1);
+    }
+  });
+
+  it("scans assignments after Unicode and control whitespace", () => {
+    for (const separator of ["\u00A0", "\v", "\f"]) {
+      const source = `export const x = g(cache =${separator}{});`;
       expect(scanSourceWithAst("fixture.ts", source)).toHaveLength(1);
     }
   });
