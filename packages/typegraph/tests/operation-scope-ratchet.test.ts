@@ -118,6 +118,9 @@ const RAW_STATEMENT_TARGET_BASELINE = {
  * source's one way back to its unkeyed arm.
  */
 const MINT_SITES = [
+  // This predicate is backed by the mint-owned WeakSet; it cannot accept an
+  // arbitrary value merely because the type checker sees a predicate return.
+  { file: MINT_MODULE, function: "isOperation", route: "type-predicate" },
   { file: MINT_MODULE, function: "sessionGateway", route: "assertion" },
   // The opaque transaction handle is widened for the operation's session carrier.
   {

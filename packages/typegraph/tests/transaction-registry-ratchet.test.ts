@@ -257,6 +257,11 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
     reason:
       "K1b savepoint scope: the active kernel child unit of one Operation root while its Store-owned savepoint body runs. Weakly keyed by the root and restored on scope exit.",
   },
+  "store/operation-scope.ts#mintedOperations": {
+    keyedBy: "other",
+    reason:
+      "Maps each Operation constructed by this copy, including inherited step operations and registered backend derivations, to itself; it holds no transaction binding state.",
+  },
   "store/operation-scope.ts#resolvedKernelOperations": {
     keyedBy: "other",
     reason:

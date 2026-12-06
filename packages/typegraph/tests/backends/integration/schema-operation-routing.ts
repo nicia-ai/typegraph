@@ -207,24 +207,24 @@ function recordSchemaChannel(base: AdapterBackend<unknown>) {
   ): Entry {
     const session = operationScope.operationEntrySession(entry);
     if (session === undefined) return entry;
-    const routed: { backend?: unknown } = { ...(entry as object) };
-    const handle = deriveWithWrappedMembers(
-      operationScope.operationEntryBackend(entry),
-      (_member, call) =>
-        (...args) => {
-          const outerSession = throughSession;
-          const outerOperation = throughOperation;
-          throughSession = session;
-          throughOperation = routed;
-          try {
-            return call(...args);
-          } finally {
-            throughSession = outerSession;
-            throughOperation = outerOperation;
-          }
-        },
-    );
-    routed.backend = handle;
+    const routed = deriveBackend(entry as operationScope.Operation, {
+      backend: deriveWithWrappedMembers(
+        operationScope.operationEntryBackend(entry),
+        (_member, call) =>
+          (...args) => {
+            const outerSession = throughSession;
+            const outerOperation = throughOperation;
+            throughSession = session;
+            throughOperation = routed;
+            try {
+              return call(...args);
+            } finally {
+              throughSession = outerSession;
+              throughOperation = outerOperation;
+            }
+          },
+      ) as operationScope.OperationBackend,
+    });
     recording.entered.push({ session, operation: routed });
     return routed as Entry;
   }

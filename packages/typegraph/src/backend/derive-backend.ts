@@ -48,6 +48,15 @@ function recordBackendDerivation(derived: object, source: object): void {
   nativeTransactionRegistry.derivationSources.set(derived, source);
 }
 
+const inheritedBackendBrands = new Set<WeakMap<object, object>>();
+
+/** Register a mint-owned brand that derived backends inherit from their base. */
+export function registerInheritedBackendBrand(
+  brand: WeakMap<object, object>,
+): void {
+  inheritedBackendBrands.add(brand);
+}
+
 /**
  * The backend and each source it was derived from through this seam, nearest
  * first. Identity a resource earned on any link is inherited by the links
@@ -368,6 +377,9 @@ function deriveBackendInternal<
   carrySerializationFailureClassifier(decoratedBackend, base);
   carryDerivedCommandPortMetadata(base, overrides);
   recordBackendDerivation(decoratedBackend, memberOverlay?.lineage ?? base);
+  for (const brand of inheritedBackendBrands) {
+    if (brand.has(base)) brand.set(decoratedBackend, decoratedBackend);
+  }
   return decoratedBackend;
 }
 
