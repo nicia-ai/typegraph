@@ -78,7 +78,6 @@ type Row = Readonly<{
 function openBegin(kernel: Kernel, backend: TransactionBackend) {
   return kernel.openGeneration(
     backend,
-    "transaction",
     "typegraph",
     "begin",
     MEASURED_STATEMENTS,

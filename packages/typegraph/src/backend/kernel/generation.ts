@@ -5,7 +5,7 @@
  * opening a generation copies no member (s8 §6 H4).
  */
 import { CompilerInvariantError } from "../../errors";
-import type { GraphCommandSession, TransactionBackend } from "../types";
+import type { TransactionBackend } from "../types";
 import type {
   GenerationKind,
   GenerationOwner,
@@ -23,7 +23,6 @@ import { REFUSAL, refuse } from "./refusals";
 export function openGeneration<B extends TransactionBackend>(
   kernel: KernelState,
   backend: B,
-  session: GraphCommandSession,
   owner: GenerationOwner,
   kind: GenerationKind,
   statements: GenerationStatements | undefined,
@@ -34,14 +33,7 @@ export function openGeneration<B extends TransactionBackend>(
       { kind, statements: statements !== undefined },
     );
   }
-  return new GenerationRecord(
-    kernel,
-    backend,
-    session,
-    owner,
-    kind,
-    statements,
-  );
+  return new GenerationRecord(kernel, backend, owner, kind, statements);
 }
 
 /** The autocommit session of a root backend: one per backend object, allocated on first use. */
@@ -54,7 +46,6 @@ export function rootSession<B extends TransactionBackend>(
   const created = new GenerationRecord(
     kernel,
     backend,
-    "root",
     "typegraph",
     "autocommit",
     undefined,

@@ -5,7 +5,7 @@ import type {
   KernelRefusal,
 } from "../../src/backend/kernel/api";
 
-export function admitWhenDoomed(
+function admitWhenDoomed(
   generation: Parameters<KernelPredicates["admissionRefusal"]>[0],
 ): KernelRefusal | undefined {
   return generation.doomed ? undefined : (
@@ -13,7 +13,7 @@ export function admitWhenDoomed(
     );
 }
 
-export function admitAfterSettle(
+function admitAfterSettle(
   generation: Parameters<KernelPredicates["admissionRefusal"]>[0],
 ): KernelRefusal | undefined {
   return generation.settle === "running" ?
@@ -21,7 +21,7 @@ export function admitAfterSettle(
     : undefined;
 }
 
-export function ignoreEngineAbort(
+function ignoreEngineAbort(
   generation: Parameters<KernelPredicates["admissionRefusal"]>[0],
 ): KernelRefusal | undefined {
   return generation.gen === "aborted" ?
@@ -29,7 +29,7 @@ export function ignoreEngineAbort(
     : DEFAULT_KERNEL_PREDICATES.admissionRefusal(generation);
 }
 
-export function openUnitBesideSibling(
+function openUnitBesideSibling(
   generation: Parameters<KernelPredicates["unitOpenRefusal"]>[0],
   call: Parameters<KernelPredicates["unitOpenRefusal"]>[1],
   parent: Parameters<KernelPredicates["unitOpenRefusal"]>[2],
@@ -42,11 +42,11 @@ export function openUnitBesideSibling(
   return refusal?.code === "UNIT_BESIDE_SIBLING" ? undefined : refusal;
 }
 
-export function ignoreRecoveryFailure(): boolean {
+function ignoreRecoveryFailure(): boolean {
   return false;
 }
 
-export function ignorePartialWrite(
+function ignorePartialWrite(
   generation: Parameters<KernelPredicates["doomOnCallEnd"]>[0],
   result: Parameters<KernelPredicates["doomOnCallEnd"]>[1],
   net: Parameters<KernelPredicates["doomOnCallEnd"]>[2],
@@ -56,7 +56,7 @@ export function ignorePartialWrite(
     : DEFAULT_KERNEL_PREDICATES.doomOnCallEnd(generation, result, net);
 }
 
-export function ignoreLateFailure(
+function ignoreLateFailure(
   generation: Parameters<KernelPredicates["doomOnCallEnd"]>[0],
   result: Parameters<KernelPredicates["doomOnCallEnd"]>[1],
   net: Parameters<KernelPredicates["doomOnCallEnd"]>[2],
@@ -70,7 +70,7 @@ export function ignoreLateFailure(
     : DEFAULT_KERNEL_PREDICATES.doomOnCallEnd(generation, result, net);
 }
 
-export function doomRefusals(
+function doomRefusals(
   generation: Parameters<KernelPredicates["doomOnCallEnd"]>[0],
   result: Parameters<KernelPredicates["doomOnCallEnd"]>[1],
   net: Parameters<KernelPredicates["doomOnCallEnd"]>[2],
@@ -85,11 +85,11 @@ export function doomRefusals(
     : DEFAULT_KERNEL_PREDICATES.doomOnCallEnd(generation, result, net);
 }
 
-export function skipDrain(): boolean {
+function skipDrain(): boolean {
   return false;
 }
 
-export function releaseWithPending(
+function releaseWithPending(
   generation: Parameters<KernelPredicates["releaseRefusal"]>[0],
   unit: Parameters<KernelPredicates["releaseRefusal"]>[1],
 ): KernelRefusal | undefined {
@@ -97,14 +97,29 @@ export function releaseWithPending(
   return refusal?.code === "RELEASE_WITH_PENDING" ? undefined : refusal;
 }
 
-export function swallowRowFailure(): "none" {
+function swallowRowFailure(): "none" {
   return "none";
 }
 
-export function minimalDoom(
+function minimalDoom(
   _generation: Parameters<KernelPredicates["doomOnCallEnd"]>[0],
   result: Parameters<KernelPredicates["doomOnCallEnd"]>[1],
   net: Parameters<KernelPredicates["doomOnCallEnd"]>[2],
 ): boolean {
   return result !== "ok" && net === "yes";
 }
+
+export const PREDICATE_MUTANT_CASES = [
+  ["admit-when-doomed", "admissionRefusal", admitWhenDoomed],
+  ["admit-after-settle", "admissionRefusal", admitAfterSettle],
+  ["ignore-engine-abort", "admissionRefusal", ignoreEngineAbort],
+  ["open-unit-beside-sibling", "unitOpenRefusal", openUnitBesideSibling],
+  ["ignore-recovery-failure", "recoveryFailureDooms", ignoreRecoveryFailure],
+  ["ignore-partial-write", "doomOnCallEnd", ignorePartialWrite],
+  ["ignore-late-failure", "doomOnCallEnd", ignoreLateFailure],
+  ["doom-refusals", "doomOnCallEnd", doomRefusals],
+  ["skip-drain", "drainBeforeSettle", skipDrain],
+  ["release-with-pending", "releaseRefusal", releaseWithPending],
+  ["swallow-row-failure", "observeStatementFailure", swallowRowFailure],
+  ["minimal-doom", "doomOnCallEnd", minimalDoom],
+] as const;

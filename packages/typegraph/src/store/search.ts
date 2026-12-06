@@ -7,16 +7,14 @@
  * rank-based, so it papers over score-scale differences between
  * pgvector/sqlite-vec (distance-derived) and tsvector/FTS5 (BM25-style).
  */
-import { bindExtraIfReachable } from "../backend/capabilities/bind";
-import { BATCH_POINT_READ } from "../backend/capabilities/bundle-registry";
+import { type BATCH_POINT_READ } from "../backend/capabilities/bundle-registry";
 import { resolveBackendFulltext } from "../backend/capabilities/fulltext";
 import { type BundleVerdictOf } from "../backend/capabilities/resolve";
 import {
-  type BackendFactsSource,
   dispatch,
   hasStatement,
+  type KeyedSource,
   operationFacts,
-  type StatementSource,
 } from "../backend/statements";
 import {
   type FulltextCapabilities,
@@ -58,6 +56,7 @@ import { compareCodePoints } from "../utils/compare";
 import { requireDefined } from "../utils/presence";
 import { settleAll } from "../utils/settle-all";
 import { getEmbeddingFields } from "./embedding-sync";
+import { getNodeRowsByIds } from "./node-fetch";
 import { rowToNode } from "./row-mappers";
 import { type Node } from "./types";
 
@@ -242,6 +241,11 @@ export type HybridSearchOptions<N extends AnyNodeType = AnyNodeType> =
       /** Final number of fused results to return. Required. */
       limit: number;
     }>;
+
+/** What a search's ranking statements go through: the three search members alone. */
+type SearchSource = KeyedSource<
+  "fulltextSearch" | "vectorSearch" | "hybridSearch"
+>;
 
 type StoreSearchContext = Readonly<{
   graphId: string;
@@ -457,6 +461,15 @@ function scoreDescending(metric: VectorMetric): boolean {
  * Hydrates ranked rows spanning multiple kinds. One batched fetch per
  * kind, results keyed by {@link searchNodeKey}.
  */
+/**
+ * The source a search's ranking statements go through: the Store's root
+ * backend today. A function result, not a typed local, so every statement
+ * below is checked against the keyed source instead of the narrowed root.
+ */
+function searchSourceOf(ctx: StoreSearchContext): SearchSource {
+  return ctx.backend;
+}
+
 async function fetchNodesForRows(
   backend: GraphBackend,
   batchPointRead: BundleVerdictOf<typeof BATCH_POINT_READ>,
@@ -542,11 +555,12 @@ export async function executeFulltextSearch<N = Node>(
   nodeKind: string,
   options: FulltextSearchOptions,
 ): Promise<readonly FulltextSearchHit<N>[]> {
-  const { backend, graphId } = ctx;
-  refuseUnlessFulltextAvailable(backend, "fulltextSearch");
-  if (!hasStatement(backend, "fulltextSearch")) {
+  const { graphId } = ctx;
+  const source = searchSourceOf(ctx);
+  refuseUnlessFulltextAvailable(source, "fulltextSearch");
+  if (!hasStatement(source, "fulltextSearch")) {
     throw new ConfigurationError("Backend does not support fulltext search", {
-      backend: operationFacts(backend).dialect,
+      backend: operationFacts(source).dialect,
       capability: "fulltext",
     });
   }
@@ -556,7 +570,7 @@ export async function executeFulltextSearch<N = Node>(
     );
   }
   assertSearchOffset(options.offset, "fulltextSearch.offset");
-  validateFulltextCallOptions(backend, {
+  validateFulltextCallOptions(source, {
     mode: options.mode,
     includeSnippets: options.includeSnippets,
     language: options.language,
@@ -570,7 +584,7 @@ export async function executeFulltextSearch<N = Node>(
     kinds.map((kind) => async (): Promise<readonly RankedSourceRow[]> => {
       const candidates = buildKindCandidates(ctx, kind, options.where);
       const language = effectiveFulltextLanguage(ctx, kind, options.language);
-      const rows = await dispatch(backend, "fulltextSearch", {
+      const rows = await dispatch(source, "fulltextSearch", {
         graphId,
         nodeKind: kind,
         query: options.query,
@@ -612,7 +626,7 @@ export async function executeFulltextSearch<N = Node>(
   if (merged.length === 0) return [];
 
   const nodeMap = await fetchNodesForRows(
-    backend,
+    ctx.backend,
     requireDefined(ctx.batchPointRead),
     graphId,
     merged,
@@ -639,10 +653,11 @@ export async function executeVectorSearch<N = Node>(
   nodeKind: string,
   options: VectorSearchOptions,
 ): Promise<readonly VectorSearchHit<N>[]> {
-  const { backend, graphId } = ctx;
-  if (!hasStatement(backend, "vectorSearch")) {
+  const { graphId } = ctx;
+  const source = searchSourceOf(ctx);
+  if (!hasStatement(source, "vectorSearch")) {
     throw new ConfigurationError("Backend does not support vector search", {
-      backend: operationFacts(backend).dialect,
+      backend: operationFacts(source).dialect,
       capability: "vector",
     });
   }
@@ -663,7 +678,7 @@ export async function executeVectorSearch<N = Node>(
   );
   for (const { slot } of searchKinds) {
     assertVectorQueryCompatible(
-      backend,
+      source,
       slot,
       { metric: options.metric, queryEmbedding: options.queryEmbedding },
       "vectorSearch",
@@ -683,7 +698,7 @@ export async function executeVectorSearch<N = Node>(
       ({ kind, slot }) =>
         async (): Promise<readonly RankedSourceRow[]> => {
           const candidates = buildKindCandidates(ctx, kind, options.where);
-          const rows = await dispatch(backend, "vectorSearch", {
+          const rows = await dispatch(source, "vectorSearch", {
             graphId,
             nodeKind: kind,
             fieldPath: options.fieldPath,
@@ -726,7 +741,7 @@ export async function executeVectorSearch<N = Node>(
   if (merged.length === 0) return [];
 
   const nodeMap = await fetchNodesForRows(
-    backend,
+    ctx.backend,
     requireDefined(ctx.batchPointRead),
     graphId,
     merged,
@@ -868,19 +883,20 @@ export async function executeHybridSearch<N = Node>(
   nodeKind: string,
   options: HybridSearchOptions,
 ): Promise<readonly HybridSearchHit<N>[]> {
-  const { backend, graphId } = ctx;
+  const { graphId } = ctx;
+  const source = searchSourceOf(ctx);
   // Checked ahead of the vector gate so a fulltext-off backend refuses on
   // the fulltext leg regardless of what the vector leg supports.
-  refuseUnlessFulltextAvailable(backend, "hybridSearch");
-  if (!hasStatement(backend, "vectorSearch")) {
+  refuseUnlessFulltextAvailable(source, "hybridSearch");
+  if (!hasStatement(source, "vectorSearch")) {
     throw new ConfigurationError("Backend does not support vector search", {
-      backend: operationFacts(backend).dialect,
+      backend: operationFacts(source).dialect,
       capability: "vector",
     });
   }
-  if (!hasStatement(backend, "fulltextSearch")) {
+  if (!hasStatement(source, "fulltextSearch")) {
     throw new ConfigurationError("Backend does not support fulltext search", {
-      backend: operationFacts(backend).dialect,
+      backend: operationFacts(source).dialect,
       capability: "fulltext",
     });
   }
@@ -895,7 +911,7 @@ export async function executeHybridSearch<N = Node>(
   }
   assertEfSearch(options.vector.efSearch, "hybridSearch.vector.efSearch");
 
-  validateFulltextCallOptions(backend, {
+  validateFulltextCallOptions(source, {
     mode: options.fulltext.mode,
     includeSnippets: options.fulltext.includeSnippets,
     language: options.fulltext.language,
@@ -927,7 +943,7 @@ export async function executeHybridSearch<N = Node>(
   );
   for (const { slot } of vectorKinds) {
     assertVectorQueryCompatible(
-      backend,
+      source,
       slot,
       {
         metric: options.vector.metric,
@@ -960,7 +976,7 @@ export async function executeHybridSearch<N = Node>(
   // `buildHybridSearchStatement`) — the multi-statement path below remains
   // for kind expansions and backends without the member.
   if (
-    hasStatement(backend, "hybridSearch") &&
+    hasStatement(source, "hybridSearch") &&
     fulltextKinds.length === 1 &&
     vectorKinds.length === 1 &&
     fulltextKinds[0] === requireDefined(vectorKinds[0]).kind
@@ -973,7 +989,7 @@ export async function executeHybridSearch<N = Node>(
       kind,
       options.fulltext.language,
     );
-    const rows = await dispatch(backend, "hybridSearch", {
+    const rows = await dispatch(source, "hybridSearch", {
       graphId,
       nodeKind: kind,
       vector: {
@@ -1046,7 +1062,7 @@ export async function executeHybridSearch<N = Node>(
         ({ kind, slot }) =>
           async (): Promise<readonly RankedSourceRow[]> => {
             const candidates = candidatesByKind.get(kind);
-            const rows = await dispatch(backend, "vectorSearch", {
+            const rows = await dispatch(source, "vectorSearch", {
               graphId,
               nodeKind: kind,
               fieldPath: options.vector.fieldPath,
@@ -1085,7 +1101,7 @@ export async function executeHybridSearch<N = Node>(
             kind,
             options.fulltext.language,
           );
-          const rows = await dispatch(backend, "fulltextSearch", {
+          const rows = await dispatch(source, "fulltextSearch", {
             graphId,
             nodeKind: kind,
             query: options.fulltext.query,
@@ -1177,7 +1193,7 @@ export async function executeHybridSearch<N = Node>(
     .slice(offset, offset + options.limit);
 
   const nodeMap = await fetchNodesForRows(
-    backend,
+    ctx.backend,
     requireDefined(ctx.batchPointRead),
     graphId,
     ranked.map((entry) => ({
@@ -1268,7 +1284,7 @@ function assertMinScore(
  * opaque engine error from deep in `buildSearch`.
  */
 function assertVectorQueryCompatible(
-  source: BackendFactsSource,
+  source: KeyedSource<never>,
   slot: ResolvedSearchSlot,
   options: {
     metric: VectorMetric | undefined;
@@ -1305,7 +1321,7 @@ function assertVectorQueryCompatible(
  * presence.
  */
 function refuseUnlessFulltextAvailable(
-  source: BackendFactsSource,
+  source: KeyedSource<never>,
   operation: string,
 ): void {
   const resolved = operationFacts(source);
@@ -1337,7 +1353,7 @@ type FulltextCallOptions = Readonly<{
  * `ConfigurationError` at the API boundary.
  */
 function validateFulltextCallOptions(
-  source: StatementSource,
+  source: KeyedSource<never>,
   options: FulltextCallOptions,
 ): void {
   const resolved = operationFacts(source);
@@ -1361,7 +1377,7 @@ function validateFulltextCallOptions(
 }
 
 function validateFulltextMode(
-  source: BackendFactsSource,
+  source: KeyedSource<never>,
   strategy: FulltextStrategy | undefined,
   capabilities: FulltextCapabilities | undefined,
   mode: FulltextQueryMode,
@@ -1388,7 +1404,7 @@ function validateFulltextMode(
 }
 
 function validateFulltextSnippets(
-  source: BackendFactsSource,
+  source: KeyedSource<never>,
   strategy: FulltextStrategy | undefined,
   capabilities: FulltextCapabilities | undefined,
 ): void {
@@ -1408,7 +1424,7 @@ function validateFulltextSnippets(
 }
 
 function validateFulltextLanguageOption(
-  source: BackendFactsSource,
+  source: KeyedSource<never>,
   strategy: FulltextStrategy | undefined,
   capabilities: FulltextCapabilities | undefined,
   language: string,
@@ -1461,31 +1477,21 @@ async function fetchNodesByIds(
   nodeKind: string,
   ids: readonly string[],
 ): Promise<Map<string, Node>> {
-  if (ids.length === 0) return new Map();
-  const map = new Map<string, Node>();
-  const bound = bindExtraIfReachable(
+  const rowsById = await getNodeRowsByIds(
     backend,
-    batchPointRead.extras.getNodes,
-    BATCH_POINT_READ.id,
+    batchPointRead,
+    graphId,
+    nodeKind,
+    ids,
   );
-  if (bound !== undefined) {
-    const rows = await bound.getNodes(graphId, nodeKind, ids);
-    for (const row of rows) {
-      // `getNodes` returns rows regardless of deleted_at. The search SQL
-      // already constrains top-k to live nodes; this skip is
-      // defense-in-depth for the window between the search statement and
-      // this hydration read (they are separate transactions, so a
-      // concurrent delete can land in between).
-      if (row.deleted_at !== undefined) continue;
-      map.set(row.id, rowToNode(row));
-    }
-    return map;
-  }
-  // Fallback: fetch one at a time. Slow, but only triggers on backends
-  // that haven't implemented the batched accessor.
-  for (const id of ids) {
-    const row = await dispatch(backend, "getNode", graphId, nodeKind, id);
-    if (row && row.deleted_at === undefined) map.set(row.id, rowToNode(row));
+  const map = new Map<string, Node>();
+  for (const row of rowsById.values()) {
+    // The point read returns rows regardless of deleted_at. The search SQL
+    // already constrains top-k to live nodes; this skip is defense-in-depth
+    // for the window between the search statement and this hydration read
+    // (they are separate transactions, so a concurrent delete can land in
+    // between).
+    if (row.deleted_at === undefined) map.set(row.id, rowToNode(row));
   }
   return map;
 }

@@ -29,7 +29,6 @@ it("KT-5(h) propagates the transaction catalog ConfigurationError unchanged", as
   await backend.transaction(async (transaction) => {
     const session = kernel.openGeneration(
       transaction,
-      "transaction",
       "caller",
       "adopted",
       fake.statements,

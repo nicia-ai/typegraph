@@ -9,6 +9,7 @@ import type {
   CallResult,
   ChargeSink,
   EffectMark,
+  FailStepOutcome,
   KernelOperation,
   KernelSession,
   NetEffect,
@@ -42,7 +43,6 @@ export function startCall<B extends TransactionBackend>(
   const { root, overlay } = generation;
   const call: CallRecord = {
     backend: generation.backend,
-    session: generation.commandSession,
     generation: generation.generation,
     unit: root.id,
     call: nextCallId(),
@@ -119,6 +119,37 @@ export function endCall(
   notifyDrain(generation);
 }
 
+/**
+ * [CallEnd] `endCall` with the result N7 derives from how the call settled
+ * ({@link settledCallResult}): the one derivation, which `runQuery` uses too.
+ */
+export function endCallSettled(
+  kernel: KernelState,
+  operation: KernelOperation,
+  settled: "returned" | "threw",
+  net: NetEffect,
+): void {
+  const { callRecord: call, generationRecord: generation } = ownedOperation(
+    kernel,
+    operation,
+  );
+  endCall(kernel, operation, settledCallResult(call, generation, settled), net);
+}
+
+/**
+ * How a call that settled ends (N7): a `"refusing"` call is refused; a
+ * returned one is `"ok"`; a thrown one is refused only once the generation
+ * cannot continue ({@link thrownCallResult}), and a failure otherwise.
+ */
+function settledCallResult(
+  call: CallRecord,
+  generation: GenerationRecord,
+  settled: "returned" | "threw",
+): CallResult {
+  if (call.state === "refusing") return "refused";
+  return settled === "returned" ? "ok" : thrownCallResult(generation);
+}
+
 /** The operation's call's effect mark now (N6). */
 export function effectMark(
   kernel: KernelState,
@@ -155,14 +186,18 @@ export function failStep(
   kernel: KernelState,
   operation: KernelOperation,
   since: EffectMark | "unknown",
-): void {
+): FailStepOutcome {
   const owned = ownedOperation(kernel, operation);
   const { callRecord: call, generationRecord: generation } = owned;
   const refusal = callRefusal(owned, generationRefusal);
   if (refusal !== undefined) refuse(refusal);
-  if (generation.kind === "autocommit") return;
-  if (since !== "unknown" && call.effects === since) return;
-  stepFailedAfterEffect(kernel, generation, unitCovering(generation, since));
+  if (generation.kind === "autocommit") return "unchanged";
+  if (since !== "unknown" && call.effects === since) return "unchanged";
+  return stepFailedAfterEffect(
+    kernel,
+    generation,
+    unitCovering(generation, since),
+  );
 }
 
 /** How a thrown call ends (N7): refused only once the generation cannot continue. */
@@ -171,8 +206,8 @@ export function thrownCallResult(generation: GenerationRecord): CallResult {
 }
 
 /**
- * The query bracket: a `"read"` call around `run`, ended exactly once with
- * the result it derives, net `"no"`. Rethrows the original error.
+ * The query bracket: a `"read"` call around `run`, ended exactly once by
+ * {@link endCallSettled}, net `"no"`. Rethrows the original error.
  */
 export async function runQuery<B extends TransactionBackend, T>(
   kernel: KernelState,
@@ -181,21 +216,18 @@ export async function runQuery<B extends TransactionBackend, T>(
   run: (operation: KernelOperation<B>) => Promise<T>,
 ): Promise<T> {
   const operation = startCall(kernel, session, charge, "read");
-  const { callRecord: call, generationRecord: generation } = ownedOperation(
-    kernel,
-    operation,
-  );
-  if (call.admission !== undefined) {
-    endCall(kernel, operation, "refused", "no");
-    refuse(call.admission);
+  const { admission } = ownedOperation(kernel, operation).callRecord;
+  if (admission !== undefined) {
+    endCallSettled(kernel, operation, "threw", "no");
+    refuse(admission);
   }
   let value: T;
   try {
     value = await run(operation);
   } catch (error) {
-    endCall(kernel, operation, thrownCallResult(generation), "no");
+    endCallSettled(kernel, operation, "threw", "no");
     throw error;
   }
-  endCall(kernel, operation, "ok", "no");
+  endCallSettled(kernel, operation, "returned", "no");
   return value;
 }

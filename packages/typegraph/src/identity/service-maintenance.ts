@@ -1,9 +1,5 @@
-import {
-  type BackendFactsSource,
-  dispatch,
-  operationFacts,
-  type StatementSource,
-} from "../backend/statements";
+import type { KeyedSource } from "../backend/statements";
+import { dispatch, operationFacts } from "../backend/statements";
 import { type GraphDef } from "../core/define-graph";
 import {
   ConfigurationError,
@@ -74,6 +70,7 @@ import {
   type IdentityCallContext,
   type IdentityServiceContext,
 } from "./service-types";
+import type { IdentityStatementSource } from "./sql-target";
 import {
   executeIdentityStatement,
   identityChunkSize,
@@ -94,7 +91,7 @@ import {
  */
 export type IdentityRebuildContext<G extends GraphDef> = Pick<
   IdentityCallContext<G>,
-  "backend" | "graphId" | "registry" | "schema" | "sameIdAcrossKinds"
+  "graphId" | "registry" | "schema" | "sameIdAcrossKinds"
 >;
 
 /**
@@ -108,7 +105,7 @@ export type IdentityRebuildContext<G extends GraphDef> = Pick<
  * preflights that do not go through `Store`'s constructor.
  */
 function requireAtomicIdentityBackend(
-  backend: BackendFactsSource,
+  backend: KeyedSource<never>,
   graphId: string,
 ): void {
   if (!operationFacts(backend).capabilities.execution.interactiveTransactions) {
@@ -154,7 +151,7 @@ async function runOnTransactionIfSupported(
  */
 export async function rebuildIdentityClosureForContext<G extends GraphDef>(
   ctx: IdentityRebuildContext<G>,
-  // Where `ctx.backend` came from: the root, or the operation whose handle it is.
+  // Where the rebuild enters: the root, or the operation of a transaction.
   entry: OperationEntry,
 ): Promise<void> {
   requireAtomicIdentityBackend(entry, ctx.graphId);
@@ -259,7 +256,7 @@ type AffectedIdentityClasses = Readonly<{
  */
 async function loadAffectedIdentityClasses<G extends GraphDef>(
   ctx: IdentityConsistencyContext<G>,
-  target: StatementSource,
+  target: IdentityStatementSource,
   seeds: readonly PlainNodeRef[],
 ): Promise<AffectedIdentityClasses> {
   const classes = await loadCurrentStructuralClassComponents(
@@ -324,7 +321,7 @@ function firstMemberOfKind(
  */
 async function findAffectedClassInconsistency<G extends GraphDef>(
   ctx: IdentityConsistencyContext<G>,
-  target: StatementSource,
+  target: IdentityStatementSource,
   seeds: readonly PlainNodeRef[],
 ): Promise<AffectedClassInconsistency | undefined> {
   const classes = await loadAffectedIdentityClasses(ctx, target, seeds);
@@ -510,7 +507,7 @@ export async function assertAffectedIdentityClassesConsistent<
  * @internal
  */
 export async function deleteAssertionsTouchingKinds(
-  target: StatementSource,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   kinds: readonly string[],
@@ -577,7 +574,7 @@ export async function deleteAssertionsTouchingKinds(
  * @internal
  */
 export async function hasAssertionsTouchingKinds(
-  target: StatementSource,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   kinds: readonly string[],
@@ -621,7 +618,7 @@ export async function hasAssertionsTouchingKinds(
  * @internal
  */
 export async function purgeAssertionsWithUnregisteredKinds(
-  target: StatementSource,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   registeredKinds: ReadonlySet<string>,
@@ -660,7 +657,7 @@ export async function purgeAssertionsWithUnregisteredKinds(
  * on a hot write path.
  */
 export async function snapshotIdentityClosureClasses(
-  target: StatementSource,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
 ): Promise<ReadonlyMap<string, readonly PlainNodeRef[]>> {
@@ -749,7 +746,7 @@ function fillLiveSingletons(
  * enablement folding two previously-untouched singletons.
  */
 export async function diffFullRebuildTransitions(
-  target: StatementSource,
+  target: IdentityStatementSource,
   ctx: Pick<
     IdentityServiceContext<GraphDef>,
     "graphId" | "registry" | "schema"
@@ -780,7 +777,7 @@ export async function diffFullRebuildTransitions(
  * longer registers, whether or not identity is currently switched on.
  */
 export async function removeIdentityKindsForContext<G extends GraphDef>(
-  ctx: IdentityServiceContext<G>,
+  ctx: IdentityCallContext<G>,
   // Where the cascade enters the write executor; see `runIdentityMutation`.
   entry: OperationEntry,
   kinds: readonly string[],
@@ -849,7 +846,7 @@ export async function liveNodeKindsSharingIds(
     IdentityServiceContext<GraphDef>,
     "graphId" | "registry" | "schema"
   >,
-  target: StatementSource,
+  target: IdentityStatementSource,
   ids: readonly string[],
 ): Promise<ReadonlyMap<string, ReadonlySet<string>>> {
   const uniqueIds = [...new Set(ids)];
@@ -904,7 +901,7 @@ type FoldContext = Pick<
  */
 async function validateFoldPeers(
   ctx: FoldContext,
-  rawTarget: StatementSource,
+  rawTarget: IdentityStatementSource,
   references: readonly PlainNodeRef[],
 ): Promise<readonly PlainNodeRef[]> {
   const liveKindsById = await liveNodeKindsSharingIds(
@@ -1061,7 +1058,7 @@ async function writeIdentityFold(
  * a created node's own fold materializes at create time.
  */
 async function hasMaterializedIdentityClass(
-  target: StatementSource,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   ref: PlainNodeRef,
@@ -1095,7 +1092,7 @@ async function hasMaterializedIdentityClass(
  * their own instant.
  */
 async function readNodeDeletionInstant(
-  target: StatementSource,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   ref: PlainNodeRef,
@@ -1120,7 +1117,7 @@ async function readNodeDeletionInstant(
 
 /** Reads a node's currently stored `valid_to`, as it stands BEFORE the write in progress applies it. */
 async function readNodeValidTo(
-  target: StatementSource,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   ref: PlainNodeRef,
@@ -1146,7 +1143,7 @@ async function readNodeValidTo(
 /** Refuses a finite node window end that an open or later-ending identity assertion touching `ref` would outlive. */
 async function refuseStrandedAssertionHistory(
   ctx: Pick<IdentityServiceContext<GraphDef>, "graphId" | "schema">,
-  rawTarget: StatementSource,
+  rawTarget: IdentityStatementSource,
   ref: PlainNodeRef,
   validTo: string,
 ): Promise<void> {

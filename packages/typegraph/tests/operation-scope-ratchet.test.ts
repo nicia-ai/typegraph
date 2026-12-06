@@ -112,7 +112,8 @@ const RAW_STATEMENT_TARGET_BASELINE = {
   // Transitional +1 (owner: L): `readRevisionOriginFrom` takes a
   // `StatementSource`, whose legacy arm admits a raw transaction. Deleting
   // that arm returns this family to 22.
-  "recorded-capture": 23,
+  // Transitional +9 (owner: L, R-b1): removed by the legacy-arm deletion.
+  "recorded-capture": 32,
   // Transitional +8 (owner: L): `withNodeCreateClaims`,
   // `withNodeCreateClaimsBatch`, `releaseNodeClaims`,
   // `hardDeleteClaimsByNodeIds`, `withNodeClaimTransition`,
@@ -124,10 +125,10 @@ const RAW_STATEMENT_TARGET_BASELINE = {
   "search-sync": 8,
   collections: 0,
   // Iterative algorithms hold a root or operation-scoped statement target.
-  // Transitional +4 (owner: L, removed by the legacy-arm deletion): the 17th
-  // plus `nodeInsertDispatch`, `edgeInsertDispatch`, and
+  // Transitional +5 (owner: L, removed by the legacy-arm deletion): the 17th
+  // plus R-b1's 18th, `nodeInsertDispatch`, `edgeInsertDispatch`, and
   // `assertClearValidToSupported`.
-  store: 20,
+  store: 21,
 } as const satisfies Record<StoreFamily, number>;
 
 /**

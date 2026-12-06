@@ -1,4 +1,4 @@
-import { dispatch, type StatementSource } from "../backend/statements";
+import { dispatch } from "../backend/statements";
 import { type ReadCoordinate } from "../core/temporal";
 import {
   ConfigurationError,
@@ -22,6 +22,7 @@ import {
   referenceCondition,
   refKey,
 } from "./service-read";
+import type { IdentityStatementSource } from "./sql-target";
 import {
   identityChunkSize,
   MAX_REFERENCE_CHUNK_SIZE,
@@ -211,7 +212,7 @@ export function identityActiveKinds(
 }
 
 export async function loadSnapshot(
-  target: StatementSource,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   coordinate?: ReadCoordinate,
@@ -427,7 +428,7 @@ type RawClosureMemberClassRow = RawClosureClassRow &
  * projection while the other is updated.
  */
 export async function readClosureRowsForGraph(
-  target: StatementSource,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
 ): Promise<readonly RawClosureMemberClassRow[]> {
@@ -474,7 +475,7 @@ export function closureMismatchError(
  * singletons carry none.
  */
 export async function assertClosureMatchesComponents(
-  target: StatementSource,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   components: ReadonlyMap<string, readonly PlainNodeRef[]>,
@@ -544,7 +545,7 @@ export function selfAssertionError(
 }
 
 export async function requireLiveEndpoint(
-  target: StatementSource,
+  target: IdentityStatementSource,
   graphId: string,
   ref: PlainNodeRef,
 ): Promise<void> {
@@ -555,7 +556,7 @@ export async function requireLiveEndpoint(
 }
 
 export async function loadLiveReferences(
-  target: StatementSource,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   references: readonly PlainNodeRef[],
@@ -590,7 +591,7 @@ export async function loadLiveReferences(
 }
 
 export async function requireLiveEndpoints(
-  target: StatementSource,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   references: readonly PlainNodeRef[],
@@ -615,7 +616,7 @@ export async function requireLiveEndpoints(
  * documents are refused.
  */
 export async function requireStructuralEndpoints(
-  target: StatementSource,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   references: readonly PlainNodeRef[],

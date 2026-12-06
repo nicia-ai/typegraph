@@ -33,7 +33,7 @@ import {
 import { defineGraphExtension } from "../src/graph-extension";
 import { identityReferenceKey } from "../src/identity/reference";
 import { applyIdentityChangesForContext } from "../src/identity/service-interchange-write";
-import { type IdentityServiceContext } from "../src/identity/service-types";
+import { type IdentityCallContext } from "../src/identity/service-types";
 import { type PlainNodeRef } from "../src/identity/sql-target";
 import {
   advanceIdentityTransitionCut,
@@ -92,7 +92,7 @@ function requireRecordedNow(
 }
 
 function readTransitions<G extends GraphDef>(
-  ctx: IdentityServiceContext<G>,
+  ctx: IdentityCallContext<G>,
   classReferences: readonly Readonly<{
     kind: string;
     id: string;
