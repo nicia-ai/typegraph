@@ -271,7 +271,7 @@ export function registerMergeOperationRoutingIntegrationTests(
       expect(names).toEqual(["added", "kept"]);
     });
 
-    it("a durable Store operation sends its own statements through the operation it entered in the session it opened", async () => {
+    it("a durable Store operation routes its statements in its session, writing evidence on the firing layer's operation", async () => {
       const store = await context.createHistoryStore(graph);
       if (store.backend.capabilities.durableStoreOperations !== true) return;
       const request = {
@@ -313,8 +313,9 @@ export function registerMergeOperationRoutingIntegrationTests(
         routedThroughItsOperation: true,
         ofThisSession: true,
       });
-      // The evidence row is written at pre-commit, by the operation the
-      // durable call entered, beneath the capture surface of its session.
+      // The evidence row is written at pre-commit through the firing layer's
+      // operation (C6b K2a §2.4 / K2a-S2 / K2A-S7), beneath the capture surface
+      // of the same host session.
       const ledger = storeOperationsTableName(store.revisionSchema);
       expect({
         evidenceInserts: calls
@@ -328,7 +329,7 @@ export function registerMergeOperationRoutingIntegrationTests(
               routeOf(call, hostSession)
             ),
           ),
-      }).toEqual({ evidenceInserts: ["its operation"] });
+      }).toEqual({ evidenceInserts: ["another operation of its session"] });
     });
 
     it("a history-enabled adopted merge apply takes and releases its savepoint through the operation it entered", async () => {

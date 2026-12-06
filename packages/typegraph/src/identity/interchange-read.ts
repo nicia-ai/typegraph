@@ -22,8 +22,8 @@ import { referenceCondition } from "./service-read";
 import {
   type IdentityAssertionPage,
   type IdentityAssertionPageOptions,
+  type IdentityCallContext,
   type IdentityInterchangeReadOptions,
-  type IdentityServiceContext,
   type IdentityTransferAssertion,
 } from "./service-types";
 import {
@@ -36,7 +36,7 @@ import {
 export async function readIdentityAssertionsTouchingAtTarget<
   G extends GraphDef,
 >(
-  ctx: IdentityServiceContext<G>,
+  ctx: IdentityCallContext<G>,
   target: StatementSource,
   references: readonly PlainNodeRef[],
   mode: "state" | "archival",
@@ -91,7 +91,7 @@ export async function readIdentityAssertionsTouchingAtTarget<
 
 /** Reads the interchange-visible rows matching the supplied assertion IDs. */
 export async function readIdentityAssertionsByIdsAtTarget<G extends GraphDef>(
-  ctx: IdentityServiceContext<G>,
+  ctx: IdentityCallContext<G>,
   target: StatementSource,
   ids: readonly string[],
   mode: "state" | "archival",
@@ -143,7 +143,7 @@ function interchangeAssertionVisibility(
 }
 
 function liveEndpointJoins<G extends GraphDef>(
-  ctx: IdentityServiceContext<G>,
+  ctx: IdentityCallContext<G>,
   options: Readonly<{ includeDeleted?: boolean }> | undefined,
 ): SqlFragment {
   if (options?.includeDeleted !== false) return sql``;
@@ -215,7 +215,7 @@ function codePointOrderedAssertionId(target: BackendFactsSource): SqlFragment {
 }
 
 export async function readIdentityAssertionPageAtTarget<G extends GraphDef>(
-  ctx: IdentityServiceContext<G>,
+  ctx: IdentityCallContext<G>,
   target: StatementSource,
   mode: "state" | "archival",
   options: IdentityAssertionPageOptions,
@@ -295,7 +295,7 @@ export async function readIdentityAssertionPageAtTarget<G extends GraphDef>(
  * backend, or the operation handle of the call that reads them.
  */
 export async function readIdentityAssertionsForInterchange<G extends GraphDef>(
-  ctx: IdentityServiceContext<G>,
+  ctx: IdentityCallContext<G>,
   target: StatementBackend,
   mode: "state" | "archival",
   options?: IdentityInterchangeReadOptions,

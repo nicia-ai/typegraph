@@ -43,6 +43,8 @@ import {
   enterOperation,
   openTransactionSession,
   type Operation,
+  rootStatementOperation,
+  type StatementOperation,
   type StoreTransactionBackend,
 } from "../src/store/operation-scope";
 import type { AdapterStore } from "../src/store-entry";
@@ -657,4 +659,12 @@ export function enterTransactionOperation(
   transaction: StoreTransactionBackend,
 ): Operation {
   return enterOperation(openTransactionSession(transaction));
+}
+
+/**
+ * Transitional root-operation helper for tests until K2b-2 replaces root
+ * operations with per-call brackets.
+ */
+export function enterRootOperation(backend: GraphBackend): StatementOperation {
+  return rootStatementOperation(backend);
 }

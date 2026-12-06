@@ -49,10 +49,7 @@ import {
   initializeSchema,
   migrateSchema,
 } from "../src/schema";
-import {
-  type OperationEntry,
-  operationEntryBackend,
-} from "../src/store/operation-scope";
+import { type OperationEntry } from "../src/store/operation-scope";
 import { storeRuntime } from "../src/store/runtime-port";
 import { requireDefined } from "../src/utils/presence";
 import { matchingObject } from "./test-utils";
@@ -170,7 +167,6 @@ async function rebuildSeparationFromLedger(
 ): Promise<void> {
   await rebuildIdentityClosureForContext<typeof enabledGraph>(
     {
-      backend: operationEntryBackend(entry),
       graphId: GRAPH_ID,
       registry: buildKindRegistry(enabledGraph),
       schema: identitySchema(result),

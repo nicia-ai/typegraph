@@ -21,7 +21,7 @@
  * for every decision the write made, the row that was read, and the write is
  * correct on it.
  */
-import { operationFacts } from "../../backend/statements";
+import { operationFacts, type StatementSource } from "../../backend/statements";
 import {
   type BackendCapabilities,
   type NodeRow,
@@ -34,7 +34,6 @@ import {
   type ConstraintFenceReason,
   nodeWriteNeedsConstraintFence,
 } from "../constraints";
-import { type StatementBackend } from "../operation-scope";
 import {
   constraintFenceRefusal,
   resolveWriteTransactionMode,
@@ -115,7 +114,7 @@ export function nodeUpdateClaimReads(
  * `"version-and-props"`.
  */
 export function assertNodeUpdatePreconditionSupported(
-  backend: StatementBackend,
+  backend: StatementSource,
   claimReads?: NodeUpdateClaimReads,
 ): void {
   const declared = operationFacts(backend).capabilities.nodeUpdatePrecondition;
@@ -140,7 +139,7 @@ export function assertNodeUpdatePreconditionSupported(
 }
 
 function assertClaimReadsHeld(
-  backend: StatementBackend,
+  backend: StatementSource,
   declared: NonNullable<BackendCapabilities["nodeUpdatePrecondition"]>,
   claimReads: NodeUpdateClaimReads,
 ): void {
@@ -177,7 +176,7 @@ function assertClaimReadsHeld(
  * cannot apply it, so no statement of the write runs on one.
  */
 export function nodeRowPrecondition(
-  backend: StatementBackend,
+  backend: StatementSource,
   existing: NodeRow,
   claimReads?: NodeUpdateClaimReads,
 ): NodeRowPrecondition {

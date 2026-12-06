@@ -6,7 +6,6 @@
  * deadlock against an ordinary store write or against each other.
  */
 import { serializesWriters } from "../../backend/capabilities/write-fence";
-import { observesEveryEarlierFenceHolder } from "../../backend/command-contract";
 import { operationFacts } from "../../backend/statements";
 import { type GraphCommandIsolation } from "../../backend/types";
 import {
@@ -26,7 +25,8 @@ import {
 } from "../recorded-capture";
 import {
   type GraphWriteLock,
-  graphWriteLockAcquisitionFor,
+  graphWriteLockRefusedError,
+  presentGraphWriteLock,
 } from "../recorded-capture/clock";
 import {
   type AdoptedWriterSlotRefusals,
@@ -155,15 +155,16 @@ export type FreshSnapshotAdmission = "evidence" | "serialized-or-evidence";
  * Every other plan is keyed (`lock`, `row`): other sessions can commit while
  * this one waits for the lock. It is admitted only on the evidence of a keyed
  * acquisition bound to this graph and transaction whose own statement
- * observed read committed on this session. Refused with
- * `freshSnapshotError(isolation)`: no coordination token, an acquisition
- * minted for another graph or session, an isolation the acquisition could not
- * observe (`unknown`), and a snapshot isolation, whose snapshot can predate a
- * holder it then waited for. The fact is the isolation the fence statement
- * observed on the pinned session — never the isolation the transaction
- * requested, nor the server's default. This is the same per-profile rule the
- * store's lock-only decisions (an edge-acyclicity probe, a match-key
- * convergence) apply.
+ * observed read committed on this session. An acquisition minted for another
+ * graph or transaction is a {@link CompilerInvariantError}
+ * ({@link graphWriteLockRefusedError}). Refused with
+ * `freshSnapshotError(isolation)`: no coordination token (`undefined`), an
+ * isolation the acquisition could not observe (`unknown`), and a snapshot
+ * isolation, whose snapshot can predate a holder it then waited for. The fact
+ * is the isolation the fence statement observed on the pinned session — never
+ * the isolation the transaction requested, nor the server's default. This is
+ * the same per-profile rule the store's lock-only decisions (an
+ * edge-acyclicity probe, a match-key convergence) apply.
  *
  * `lock` is the evidence the graph-lock acquisition returned.
  */
@@ -179,12 +180,20 @@ function requireFreshSnapshotAfterGraphLock(
   const plan = operationFacts(source).writeFencePlan;
   if (plan.kind === "engine-serialized") return;
   if (admits === "serialized-or-evidence" && serializesWriters(plan)) return;
-  const acquisition = graphWriteLockAcquisitionFor(source, graphId, lock);
-  if (
-    acquisition === undefined ||
-    !observesEveryEarlierFenceHolder(acquisition)
-  ) {
-    throw freshSnapshotError(acquisition?.isolation);
+  const decision = presentGraphWriteLock(
+    source,
+    graphId,
+    lock,
+    "every-earlier-holder",
+  );
+  if (decision === undefined) {
+    throw freshSnapshotError(undefined);
+  }
+  if (decision.decision === "evidence-refused") {
+    throw graphWriteLockRefusedError(graphId, decision.refusal);
+  }
+  if (decision.decision === "stale-snapshot") {
+    throw freshSnapshotError(decision.acquisition.isolation);
   }
 }
 

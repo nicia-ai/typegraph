@@ -63,6 +63,7 @@ import {
   resolveWriteTransactionMode,
 } from "../src/store/operations/write-transaction";
 import { requireDefined } from "../src/utils/presence";
+import { enterRootOperation } from "./test-utils";
 import {
   createTransactionFaultInjector,
   type FaultInjectableEngine,
@@ -475,7 +476,9 @@ describe("requiresOptimisticRetryUnit — the mode gate", () => {
       const backend = createSqlBackend(profile);
 
       expect(isOptimisticRetryTier(backend)).toBe(true);
-      expect(resolveWriteTransactionMode(backend)).toBe("opened");
+      expect(resolveWriteTransactionMode(enterRootOperation(backend))).toBe(
+        "opened",
+      );
       expect(requiresOptimisticRetryUnit(backend)).toBe(true);
 
       await backend.transaction(async (tx) => {
@@ -485,7 +488,7 @@ describe("requiresOptimisticRetryUnit — the mode gate", () => {
         expect(isOptimisticRetryTier(tx)).toBe(true);
         expect(
           resolveWriteTransactionMode(
-            enterOperation(openTransactionSession(tx)).backend,
+            enterOperation(openTransactionSession(tx)),
           ),
         ).toBe("existing");
         expect(

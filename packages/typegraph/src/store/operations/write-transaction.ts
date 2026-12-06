@@ -86,6 +86,8 @@ import {
   dispatch,
   hasStatement,
   type Operation,
+  operationFacts,
+  type StatementSource,
 } from "../../backend/statements";
 import { type GraphBackend } from "../../backend/types";
 import {
@@ -922,9 +924,12 @@ const EXISTING_TRANSACTION_BOUNDARY: WriteTransactionBoundary = {
 };
 const NO_TRANSACTION_BOUNDARY: WriteTransactionBoundary = { mode: "none" };
 
+/** What the boundary decision is asked about until L narrows it to `Operation`. */
+type BoundarySource = StatementBackend | OperationEntry | StatementSource;
+
 /** The one owner of the {@link WriteTransactionBoundary} decision. */
 function resolveWriteTransactionBoundary(
-  source: StatementBackend | OperationEntry,
+  source: BoundarySource,
 ): WriteTransactionBoundary {
   if (!isRootBackend(source)) return EXISTING_TRANSACTION_BOUNDARY;
   return source.capabilities.execution.interactiveTransactions ?
@@ -934,7 +939,7 @@ function resolveWriteTransactionBoundary(
 
 /** The mode of {@link resolveWriteTransactionBoundary}'s decision. */
 export function resolveWriteTransactionMode(
-  backend: StatementBackend,
+  backend: BoundarySource,
 ): WriteTransactionMode {
   return resolveWriteTransactionBoundary(backend).mode;
 }
@@ -1084,12 +1089,12 @@ const CONSTRAINT_FENCE_ADVICE = {
  */
 export function constraintFenceRefusal(
   ctx: Readonly<{ graphId: string }>,
-  backend: StatementBackend,
+  backend: BoundarySource,
   reason: ConstraintFenceReason,
 ): ConfigurationError | undefined {
   if (resolveWriteTransactionMode(backend) !== "none") return undefined;
 
-  const verdict = resolveBatchWriteVerdict(backend, {
+  const verdict = resolveBatchWriteVerdict(operationFacts(backend), {
     needs: "constraint-needs-probe",
   });
 

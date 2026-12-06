@@ -96,8 +96,8 @@ import {
 } from "../../../src/backend/capabilities/write-fence";
 import {
   assertGraphCommandConvergenceIsolation,
-  graphCommandCoordinationAcquisition,
   mintGraphCommandCoordination,
+  presentFenceEvidence,
 } from "../../../src/backend/command-contract";
 import { deriveBackend } from "../../../src/backend/derive-backend";
 import { generateVectorlessPostgresMigrationSQL } from "../../../src/backend/drizzle/ddl";
@@ -585,12 +585,20 @@ export function registerWriteFenceConformanceIntegrationTests(
                 "an advisory-mechanism lock always mints coordination",
               );
               expect(
-                graphCommandCoordinationAcquisition(
+                presentFenceEvidence(
                   tx.commands,
                   coordination,
                   graphId,
-                ).isolation,
-              ).toBe("read_committed");
+                  "post-fence-commits",
+                ),
+              ).toEqual(
+                expect.objectContaining({
+                  decision: "admitted",
+                  acquisition: expect.objectContaining({
+                    isolation: "read_committed",
+                  }) as unknown,
+                }),
+              );
             });
           } finally {
             await fixture.close();
@@ -944,12 +952,20 @@ export function registerWriteFenceConformanceIntegrationTests(
                 "a row-mechanism lock always mints coordination",
               );
               expect(
-                graphCommandCoordinationAcquisition(
+                presentFenceEvidence(
                   tx.commands,
                   coordination,
                   graphId,
-                ).isolation,
-              ).toBe("read_committed");
+                  "post-fence-commits",
+                ),
+              ).toEqual(
+                expect.objectContaining({
+                  decision: "admitted",
+                  acquisition: expect.objectContaining({
+                    isolation: "read_committed",
+                  }) as unknown,
+                }),
+              );
             });
           } finally {
             await fixture.close();
@@ -1022,12 +1038,20 @@ export function registerWriteFenceConformanceIntegrationTests(
               "a row-mechanism lock always mints coordination",
             );
             expect(
-              graphCommandCoordinationAcquisition(
+              presentFenceEvidence(
                 tx.commands,
                 coordination,
                 graphId,
-              ).isolation,
-            ).toBe("read_committed");
+                "post-fence-commits",
+              ),
+            ).toEqual(
+              expect.objectContaining({
+                decision: "admitted",
+                acquisition: expect.objectContaining({
+                  isolation: "read_committed",
+                }) as unknown,
+              }),
+            );
           });
         } finally {
           await connection.close();

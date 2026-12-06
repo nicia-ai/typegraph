@@ -105,7 +105,6 @@ import {
 } from "./service-read";
 import {
   type IdentityCallContext,
-  type IdentityServiceContext,
   type IdentityTransferAssertion,
 } from "./service-types";
 import {
@@ -135,7 +134,7 @@ function assertionSemanticKey(
 }
 
 async function bulkAssertPairs<G extends GraphDef>(
-  ctx: IdentityServiceContext<G>,
+  ctx: IdentityCallContext<G>,
   target: StatementSource,
   relation: IdentityRelation,
   requests: readonly IdentityAssertionRequest[],
@@ -338,7 +337,7 @@ async function bulkAssertPairs<G extends GraphDef>(
 }
 
 async function bulkAssertWindowedPairs<G extends GraphDef>(
-  ctx: IdentityServiceContext<G>,
+  ctx: IdentityCallContext<G>,
   target: StatementSource,
   relation: IdentityRelation,
   requests: readonly IdentityAssertionRequest[],
@@ -404,7 +403,7 @@ async function findCurrentAssertionById(
  * re-reading the same row) or `undefined` when no open row matched.
  */
 async function retractById(
-  ctx: IdentityServiceContext<GraphDef>,
+  ctx: IdentityCallContext<GraphDef>,
   target: StatementSource,
   id: string,
   touch: IdentityTouch,
@@ -434,7 +433,7 @@ async function retractById(
 }
 
 async function retractCurrentAssertions(
-  ctx: IdentityServiceContext<GraphDef>,
+  ctx: IdentityCallContext<GraphDef>,
   target: StatementSource,
   ids: readonly string[],
   touch: IdentityTouch,
@@ -526,7 +525,7 @@ async function retractCurrentAssertions(
 }
 
 async function retractByIds(
-  ctx: IdentityServiceContext<GraphDef>,
+  ctx: IdentityCallContext<GraphDef>,
   target: StatementSource,
   ids: readonly string[],
   touch: IdentityTouch,
@@ -542,7 +541,7 @@ async function retractByIds(
 
 /** Ends merge assertions at the exact valid-time boundaries in the reviewed plan. */
 export async function retractPlannedAssertions(
-  ctx: IdentityServiceContext<GraphDef>,
+  ctx: IdentityCallContext<GraphDef>,
   target: StatementSource,
   retractions: readonly IdentityTransferAssertion[],
   touch: IdentityTouch,
@@ -588,7 +587,7 @@ type IdentityMutationBody<T> = (
 ) => Promise<T>;
 
 export async function runIdentityMutation<G extends GraphDef, T>(
-  ctx: IdentityServiceContext<G>,
+  ctx: IdentityCallContext<G>,
   fn: IdentityMutationBody<T>,
   // Where the mutation enters the write executor: the pooled root, or the
   // operation of a transaction session the caller entered for this call. The
@@ -828,7 +827,7 @@ export type IdentityFacadeSource<G extends GraphDef> = Readonly<{
    * What a call reads BEFORE it enters its operation: its refusals, its
    * capability checks and its SQL compilation. Never a statement target.
    */
-  context: IdentityServiceContext<G>;
+  context: IdentityCallContext<G>;
   /**
    * The pooled root backend, or the session of the transaction the facade
    * belongs to: each call enters one operation of it.
@@ -902,7 +901,7 @@ export function createIdentityReadFacade<G extends GraphDef>(
         ctx.coordinate === undefined ||
         isCurrentClosureCoordinate(ctx.coordinate)
       ) {
-        if (!ctx.backend.capabilities.windowFunctions)
+        if (!operationFacts(ctx.backend).capabilities.windowFunctions)
           throw new ConfigurationError(
             "identity.classes current page requires SQL window functions, but this backend profile declares windowFunctions: false.",
             {
@@ -1417,7 +1416,7 @@ type RetractionAftermathNote = Omit<ClassTransitionNoteContext, "assertions">;
  * batch, and never a `different` row, which splits nothing.
  */
 export async function applyRetractionAftermath<G extends GraphDef>(
-  ctx: IdentityServiceContext<G>,
+  ctx: IdentityCallContext<G>,
   target: StatementSource,
   retracted: readonly IdentityAssertionStorageRow[],
   noteTransition: IdentityTransitionNoteFunction,

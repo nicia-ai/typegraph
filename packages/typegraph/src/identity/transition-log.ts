@@ -61,7 +61,10 @@ import {
 } from "./row-codec";
 import { runIdentityMutation } from "./service-facade";
 import { refKey } from "./service-read";
-import { type IdentityServiceContext } from "./service-types";
+import {
+  type IdentityCallContext,
+  type IdentityServiceContext,
+} from "./service-types";
 import {
   executeIdentityStatement,
   identityChunkSize,
@@ -1226,7 +1229,7 @@ export type IdentityTransitionPruneResult = Readonly<{
  * not explanation.
  */
 export async function pruneIdentityTransitionsForContext<G extends GraphDef>(
-  ctx: IdentityServiceContext<G>,
+  ctx: IdentityCallContext<G>,
   // Where the prune enters the write executor; see `runIdentityMutation`.
   entry: OperationEntry,
   options: Readonly<{ beforeRecorded: RecordedInstant }>,

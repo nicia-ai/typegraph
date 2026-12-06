@@ -64,6 +64,7 @@ export { registerEdgeTargetCardinalityIntegrationTests } from "./edge-target-car
 export { registerEdgeTargetCardinalityTemporalIntegrationTests } from "./edge-target-cardinality-temporal";
 export { registerErasureAuditIntegrationTests } from "./erasure-audit";
 export { registerExpressionSubqueryQueryIntegrationTests } from "./expression-subquery-queries";
+export { registerFenceEvidenceIntegrationTests } from "./fence-evidence";
 export { registerFirstSchemaInstallIntegrationTests } from "./first-schema-install";
 export type { IntegrationStore } from "./fixtures";
 export { integrationTestGraph } from "./fixtures";
