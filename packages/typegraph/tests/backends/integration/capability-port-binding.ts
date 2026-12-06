@@ -55,11 +55,23 @@ import { z } from "zod";
 
 import { createStore, defineEdge, defineGraph, defineNode } from "../../../src";
 import {
+  batchPointReadMembers,
+  bindExtra,
+} from "../../../src/backend/capabilities/bind";
+import { BATCH_POINT_READ } from "../../../src/backend/capabilities/bundle-registry";
+import { batchPointReadVerdict } from "../../../src/backend/capabilities/resolve";
+import {
   deriveBackend,
   projectBackendWithout,
   projectGraphBackend,
 } from "../../../src/backend/derive-backend";
+import { dispatch, withOverrides } from "../../../src/backend/statements";
 import { type ClaimEdgeCardinalityParams } from "../../../src/backend/types";
+import { ConfigurationError } from "../../../src/errors";
+import {
+  enterOperation,
+  openTransactionSession,
+} from "../../../src/store/operation-scope";
 import { requireDefined } from "../../../src/utils/presence";
 import { type IntegrationTestContext } from "./test-context";
 
@@ -108,6 +120,104 @@ const portBindingUniqueGraph = defineGraph({
 export function registerCapabilityPortBindingIntegrationTests(
   context: IntegrationTestContext,
 ): void {
+  describe("dispatching bundle bindings", () => {
+    it("sends an operation binding through its transaction and override", async () => {
+      const store = await context.createStore(portBindingGraph);
+      let recordedCount = 0;
+      const recordingBackend = deriveBackend(
+        projectGraphBackend(store.backend),
+        {
+          transaction: (fn, options) =>
+            store.backend.transaction(
+              (transaction) =>
+                fn(
+                  deriveBackend(transaction, {
+                    getNodes: (graphId, kind, ids) => {
+                      recordedCount += 1;
+                      return requireDefined(transaction.getNodes)(
+                        graphId,
+                        kind,
+                        ids,
+                      );
+                    },
+                  }),
+                ),
+              options,
+            ),
+        },
+      );
+      const recordingStore = createStore(portBindingGraph, recordingBackend);
+      const alice = await recordingStore.nodes.PortBindingPerson.create({
+        name: "Alice",
+      });
+      const verdict = batchPointReadVerdict(recordingBackend);
+      await recordingBackend.transaction(async (transaction) => {
+        const operation = enterOperation(openTransactionSession(transaction));
+        const binding = batchPointReadMembers(operation, verdict);
+        const boundRows = await requireDefined(binding.getNodes)(
+          portBindingGraph.id,
+          PortBindingPerson.kind,
+          [alice.id],
+        );
+        expect(recordedCount).toBe(1);
+        expect(boundRows).toEqual(
+          await dispatch(
+            operation,
+            "getNodes",
+            portBindingGraph.id,
+            PortBindingPerson.kind,
+            [alice.id],
+          ),
+        );
+        const overrideCalls: string[] = [];
+        const overlaid = withOverrides(
+          operation,
+          {
+            getNodes: (next, graphId, kind, ids) => {
+              overrideCalls.push("getNodes");
+              return next(graphId, kind, ids);
+            },
+          },
+          "restate",
+        );
+        await requireDefined(batchPointReadMembers(overlaid, verdict).getNodes)(
+          portBindingGraph.id,
+          PortBindingPerson.kind,
+          [alice.id],
+        );
+        expect(overrideCalls).toEqual(["getNodes"]);
+      });
+    });
+
+    it("reports a non-function port member as missing at bind time", async () => {
+      const store = await context.createStore(portBindingGraph);
+      const verdict = batchPointReadVerdict(store.backend);
+      if (!verdict.extras.getNodes.present) {
+        throw new Error("The integration backend must support getNodes");
+      }
+      const malformedBackend = deriveBackend(
+        projectGraphBackend(store.backend),
+        {},
+      );
+      Object.defineProperty(malformedBackend, "getNodes", { value: 42 });
+      let caught: unknown;
+      try {
+        bindExtra(
+          malformedBackend,
+          verdict.extras.getNodes,
+          BATCH_POINT_READ.id,
+        );
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(ConfigurationError);
+      if (!(caught instanceof ConfigurationError)) {
+        throw new Error("Expected a configuration refusal");
+      }
+      expect(caught.details["code"]).toBe(BATCH_POINT_READ.portSurfaceCode);
+    });
+  });
+
   describe("claims binding is off the port (T22(c))", () => {
     it("binds off the transaction target, not off the resolved backend", async () => {
       const store = await context.createStore(portBindingGraph);

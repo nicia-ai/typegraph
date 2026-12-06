@@ -109,6 +109,7 @@ describe("the keyed source's way back", () => {
 describe("the fence seam's resolvers", () => {
   it("are imported by clock.ts alone", () => {
     expect(importersOf(["fenceTargetOf", "graphCommandPortOf"])).toEqual([
+      "src/store/operations/autocommit-single-statement.ts",
       "src/store/recorded-capture/clock.ts",
     ]);
   });

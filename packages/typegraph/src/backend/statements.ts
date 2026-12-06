@@ -34,9 +34,18 @@ import type {
   DispatchResult,
   OverrideTable,
   PlainDispatchKey,
+  PortKey,
 } from "./kernel/api";
 import type { ReadDispatchKey } from "./member-access";
-import { callStatementMember, hasStatementMember } from "./statement-members";
+import {
+  type BundledNodeSetUpdateKey,
+  isBundledNodeSetUpdateMember,
+} from "./node-set-update-bindings";
+import {
+  callStatementMember,
+  hasStatementMember,
+  statementMemberValue,
+} from "./statement-members";
 import type {
   BackendIdentity,
   GraphBackend,
@@ -151,6 +160,45 @@ export function hasStatement<K extends DispatchKey>(
   key: K,
 ): boolean {
   return hasStatementMember(statementHandle(unkeyedSource(source)), key);
+}
+
+/** A plain, top-level member whose call needs no implicit session argument. */
+type BindableStatementKey = Exclude<PlainDispatchKey, PortKey>;
+
+/** What a binding holds for `K`: the function `dispatch(source, K, …)` calls. */
+export type StatementCallable<K extends BindableStatementKey> = (
+  ...args: DispatchArgs<K>
+) => DispatchResult<K>;
+
+/**
+ * The function `dispatch(source, key, …)` calls, resolved once, or
+ * `undefined` when it is not a function. A holder that calls one member many
+ * times (a bundle binding) calls the member itself, with nothing in between.
+ * K1-3 re-points this with `dispatch`.
+ */
+export function statementMember<K extends BindableStatementKey>(
+  source: StatementSource,
+  key: K,
+): StatementCallable<K> | undefined {
+  const member = statementMemberValue(statementHandle(source), key);
+  // This module is the mint: a plain key's member is the function dispatch
+  // calls, and its type is the key's dispatch signature.
+  return typeof member === "function" ?
+      (member as StatementCallable<K>)
+    : undefined;
+}
+
+/**
+ * Whether the member `dispatch(source, key, …)` would call is the bundled
+ * adapter's own set-update member: false for a custom backend's member, and
+ * false when an override replaces it on `source`.
+ */
+export function isBundledStatement(
+  source: StatementSource,
+  key: BundledNodeSetUpdateKey,
+): boolean {
+  const member = statementMemberValue(statementHandle(source), key);
+  return typeof member === "function" && isBundledNodeSetUpdateMember(member);
 }
 
 /** The facts of the backend `source`'s statements go through, read when each is read. */

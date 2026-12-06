@@ -1,7 +1,6 @@
-import { operationFacts } from "../backend/statements";
+import { type KeyedSource, operationFacts } from "../backend/statements";
 import type { KindEntity } from "../core/types";
 import { ConfigurationError, ValidationError } from "../errors";
-import type { StatementBackend } from "./operation-scope";
 
 export type ValidityEndMutationInput = Readonly<{
   validTo?: string;
@@ -43,7 +42,7 @@ export function validityEndAfterMutation(
  * invoking a backend that has not promised to apply the new state.
  */
 export function assertClearValidToSupported(
-  backend: StatementBackend,
+  backend: KeyedSource<never>,
   entityType: KindEntity,
 ): void {
   if (operationFacts(backend).capabilities.clearValidTo === true) return;
