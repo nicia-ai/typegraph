@@ -262,7 +262,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 4
+      "b": 3
     },
     "src/interchange/stream-source.ts": {
       "s": 0,
@@ -815,7 +815,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 28
+      "b": 20
     },
     "src/store/operations/edge-write-fences.ts": {
       "s": 0,

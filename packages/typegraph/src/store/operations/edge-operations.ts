@@ -80,7 +80,6 @@ import {
   AtomicEdgeDeleteIdentityRefusalError,
   type AtomicEdgeResolvedUpdateBatchExecutor,
 } from "../../backend/capabilities/atomic-mutation-program";
-import { isBundledRootAutocommitEligible } from "../../backend/capabilities/autocommit-single-statement";
 import { bindExtraIfReachable } from "../../backend/capabilities/bind";
 import {
   BATCH_POINT_READ,
@@ -91,12 +90,11 @@ import {
   type BundleVerdictOf,
   type ClaimsVerdictThunk,
 } from "../../backend/capabilities/resolve";
-import { isSchemaFencedInsertEligible } from "../../backend/capabilities/schema-fenced-insert";
 import { assertEdgeMatchIdentityBackendSupport } from "../../backend/edge-match-identity";
 import {
   dispatch,
   hasStatement,
-  type LegacyStatementSource,
+  type Operation,
   operationFacts,
   type StatementSource,
 } from "../../backend/statements";
@@ -106,7 +104,6 @@ import {
   type EdgeCreateCommand,
   type EdgeRow as BackendEdgeRow,
   type GraphBackend,
-  type GraphReadBackend,
   type InsertEdgeParams,
   type NodeRow,
   readOptionsForTransactionOpen,
@@ -220,6 +217,7 @@ import {
   resolveEdgeMatchIdentityStorage,
 } from "../edge-match-key";
 import {
+  isRootBackend,
   type OperationEntry,
   operationEntryBackend,
   type OperationScoped,
@@ -237,6 +235,7 @@ import {
   unsupportedResolvedMutationSet,
 } from "../resolved-mutation-set";
 import { type EdgeRow, rowToEdge } from "../row-mappers";
+import { withBackendWrite } from "../statements";
 import { reviveStoredDateProps } from "../stored-date-revival";
 import {
   type CompositionNodeRef,
@@ -267,8 +266,10 @@ import {
 } from "./atomic-mutation-program";
 import {
   AutocommitWriteRequiresTransaction,
+  bundledRootAutocommitBackendOf,
   canFuseSchemaFenceInFirstWrite,
   isAutocommitSingleStatementWrite,
+  isSchemaFencedInsertEligibleSource,
 } from "./autocommit-single-statement";
 import {
   assertCompositionExistencePreserved,
@@ -728,7 +729,7 @@ export async function validateAndPrepareEdgeCreate<G extends GraphDef>(
 async function refuseCardinalityAfterEndpoints<G extends GraphDef, T>(
   ctx: EdgeOperationContext<G>,
   endpoints: readonly EdgeEndpointInput[],
-  backend: WriteTarget,
+  backend: StatementSource,
   probe: () => Promise<T>,
 ): Promise<T> {
   try {
@@ -1003,7 +1004,7 @@ function edgeCreateFenceReasons<G extends GraphDef>(
  */
 function acyclicityProbeContext<G extends GraphDef>(
   ctx: EdgeOperationContext<G>,
-  target: WriteTarget,
+  target: StatementSource,
   lock: GraphWriteLock,
   operation: string,
 ): AcyclicityProbeContext {
@@ -1146,7 +1147,36 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
     idDecided?: true;
   }>,
 ): Promise<EdgeCreateInternalResult> {
-  const backend = operationEntryBackend(entry);
+  return isRootBackend(entry) ?
+      withBackendWrite(entry, (operation) =>
+        executeEdgeCreateInternalOnOperation(ctx, input, operation, options),
+      )
+    : executeEdgeCreateInternalOnOperation(ctx, input, entry, options);
+}
+
+async function executeEdgeCreateInternalOnOperation<G extends GraphDef>(
+  ctx: EdgeOperationContext<G>,
+  input: CreateEdgeInput,
+  entry: Operation,
+  options?: Readonly<{
+    returnRow?: boolean;
+    convergeOn?: EdgeConvergenceGuard;
+    /** Batch callers deliberately skip per-item operation hooks. */
+    skipHooks?: boolean;
+    /**
+     * The batch's composition window verdict, which this row-by-row create
+     * consumes instead of judging its window against the batch's
+     * intermediate state; see `CompositionWindowVerdict`.
+     */
+    decidedCompositionWindows?: CompositionWindowVerdict;
+    /**
+     * Set by a batch that already refused its taken ids
+     * ({@link refuseTakenEdgeIds}) before handing this create its id.
+     */
+    idDecided?: true;
+  }>,
+): Promise<EdgeCreateInternalResult> {
+  const backend = entry;
   const kind = input.kind;
   const id = input.id ?? generateId();
   const registration = getEdgeRegistration(ctx.graph, kind);
@@ -1164,8 +1194,6 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
   const convergeOn = options?.convergeOn;
   const durableConvergence =
     convergeOn !== undefined && registration.matchIdentity !== undefined;
-  const autocommitBackend =
-    isBundledRootAutocommitEligible(backend) ? backend : undefined;
   const declarations = edgeCardinalityDeclarations(ctx, kind);
   const fenceReason = edgeCreateFenceReason(ctx, kind);
   const candidate =
@@ -1179,6 +1207,10 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
         convergesDynamically: convergeOn !== undefined && !durableConvergence,
         constrained: fenceReason !== undefined,
       } as const)
+    : undefined;
+  const autocommitBackend =
+    candidate?.constrained === false ?
+      bundledRootAutocommitBackendOf(backend)
     : undefined;
   const schemaFenceInFirstWrite =
     candidate !== undefined &&
@@ -1207,7 +1239,7 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
     const targetBackend = unfencedTarget(target);
     const fuseSchemaFenceInFirstWrite =
       schemaFenceInFirstWrite &&
-      isSchemaFencedInsertEligible(targetBackend) &&
+      isSchemaFencedInsertEligibleSource(target) &&
       !hasLeasedSchemaFence(ctx, frame);
     if (schemaFenceInFirstWrite && !fuseSchemaFenceInFirstWrite) {
       await lockSchemaVersionForStoreWrite(ctx, frame);
@@ -1729,7 +1761,7 @@ type BoundBatchNodeRead = (
 
 function bindBatchNodeRead<G extends GraphDef>(
   ctx: EdgeOperationContext<G>,
-  backend: WriteTarget,
+  backend: StatementSource,
 ): BoundBatchNodeRead | undefined {
   const bound = bindExtraIfReachable(
     backend,
@@ -2017,7 +2049,7 @@ function assertEndpointRowsLive(
 async function diagnoseEdgeEndpointsLive<G extends GraphDef>(
   ctx: EdgeOperationContext<G>,
   inputs: readonly EdgeEndpointInput[],
-  backend: WriteTarget,
+  backend: StatementSource,
 ): Promise<void> {
   const readNodes = bindBatchNodeRead(ctx, backend);
   const windows =
@@ -2039,7 +2071,7 @@ async function diagnoseEdgeEndpointsLive<G extends GraphDef>(
 async function diagnoseAtomicEdgeBatchEndpointRefusal<G extends GraphDef>(
   ctx: EdgeOperationContext<G>,
   inputs: readonly EdgeEndpointInput[],
-  backend: WriteTarget,
+  backend: StatementSource,
   cause: unknown,
 ): Promise<never> {
   await diagnoseEdgeEndpointsLive(ctx, inputs, backend);
@@ -2055,7 +2087,7 @@ async function diagnoseAtomicEdgeBatchEndpointRefusal<G extends GraphDef>(
 async function assertAtomicEdgeBatchCardinality<G extends GraphDef>(
   ctx: EdgeOperationContext<G>,
   preparedCreates: readonly EdgeCreatePrepared[],
-  backend: WriteTarget,
+  backend: StatementSource,
 ): Promise<void> {
   const constraintContext: ConstraintContext = {
     graphId: ctx.graphId,
@@ -2799,7 +2831,7 @@ async function assertBatchEdgeRelations<G extends GraphDef>(
  */
 async function assertResurrectionsAcyclic<G extends GraphDef>(
   ctx: EdgeOperationContext<G>,
-  target: WriteTarget,
+  target: StatementSource,
   lock: GraphWriteLock,
   entries: readonly EdgeUpsertUpdateBatchEntry[],
 ): Promise<void> {
@@ -3339,7 +3371,7 @@ async function writePreparedEdgeUpdate<G extends GraphDef>(
   input: UpsertUpdateEdgeInput,
   { work, fences }: EdgeUpdatePrepared,
   session: EdgeWriteSession,
-  target: WriteTarget,
+  target: StatementSource,
 ): Promise<Edge> {
   const row = await withUnmatchedEdgeUpdateRefusal(
     ctx.graphId,
@@ -3865,7 +3897,35 @@ async function executeEdgeUpsertUpdateWithOutcome<G extends GraphDef>(
     decidedCompositionWindows?: CompositionWindowVerdict | undefined;
   }>,
 ): Promise<EdgeUpsertUpdateOutcome> {
-  const backend = operationEntryBackend(entry);
+  return isRootBackend(entry) ?
+      withBackendWrite(entry, (operation) =>
+        executeEdgeUpsertUpdateWithOutcomeOnOperation(
+          ctx,
+          input,
+          operation,
+          options,
+        ),
+      )
+    : executeEdgeUpsertUpdateWithOutcomeOnOperation(ctx, input, entry, options);
+}
+
+async function executeEdgeUpsertUpdateWithOutcomeOnOperation<
+  G extends GraphDef,
+>(
+  ctx: EdgeOperationContext<G>,
+  input: UpsertUpdateEdgeInput,
+  entry: Operation,
+  options?: Readonly<{
+    clearDeleted?: boolean;
+    coalesceUnchanged?: boolean;
+    coalesceCandidate?: BackendEdgeRow;
+    matchOn?: readonly string[];
+    matchProps?: Record<string, unknown>;
+    /** See {@link EdgeUpdateOptions}' `decidedCompositionWindows`. */
+    decidedCompositionWindows?: CompositionWindowVerdict | undefined;
+  }>,
+): Promise<EdgeUpsertUpdateOutcome> {
+  const backend = entry;
   if (input.clearValidTo === true) {
     assertClearValidToSupported(backend, "edge");
   }
@@ -4544,7 +4604,20 @@ export async function executeEdgeHardDelete<G extends GraphDef>(
   id: string,
   entry: OperationEntry,
 ): Promise<void> {
-  const backend = operationEntryBackend(entry);
+  return isRootBackend(entry) ?
+      withBackendWrite(entry, (operation) =>
+        executeEdgeHardDeleteOnOperation(ctx, expectedKind, id, operation),
+      )
+    : executeEdgeHardDeleteOnOperation(ctx, expectedKind, id, entry);
+}
+
+async function executeEdgeHardDeleteOnOperation<G extends GraphDef>(
+  ctx: EdgeOperationContext<G>,
+  expectedKind: string,
+  id: string,
+  entry: Operation,
+): Promise<void> {
+  const backend = entry;
   // Gate outside the transaction so an absent edge never opens an empty one;
   // hooks wrap the transaction (see executeEdgeDelete).
   const gate = await dispatch(backend, "getEdge", ctx.graphId, id);
@@ -5627,8 +5700,7 @@ export async function executeEdgeBulkGetOrCreateByEndpoints<G extends GraphDef>(
   // outside-transaction probe (reading the root backend) and the
   // transactional body (re-reading through the transaction target).
   async function fetchRowsByEndpoint(
-    reader: LegacyStatementSource &
-      Pick<GraphReadBackend, "findEdgesByHeterogeneousEndpointSet">,
+    reader: StatementSource,
   ): Promise<ReadonlyMap<string, readonly BackendEdgeRow[]>> {
     const rowsByEndpoint = new Map<string, readonly BackendEdgeRow[]>();
     if (hasStatement(reader, "findEdgesByHeterogeneousEndpointSet")) {
