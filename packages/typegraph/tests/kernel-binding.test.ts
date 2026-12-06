@@ -408,7 +408,7 @@ describe.each(ENGINES)("the Store's kernel registry on $name", (engine) => {
       });
     });
 
-    it("maps a delayed override refusal identically for bound and direct calls", async () => {
+    it("maps a delayed override refusal identically for bound, batch and direct calls", async () => {
       const graph = nextGraph();
       const backend = await engine.backend();
       const store = await createInitializedStore(graph, backend);
@@ -432,7 +432,20 @@ describe.each(ENGINES)("the Store's kernel registry on $name", (engine) => {
         );
         const bound = statementMember(overlaid, "getNode");
         if (bound === undefined) throw new Error("getNode must be present");
+        const batch = statementMembers(overlaid, ["getNode"]);
+        if ("missing" in batch)
+          throw new Error("batch getNode must be present");
+        const batchMember = batch.bound["getNode"];
+        if (typeof batchMember !== "function") {
+          throw new TypeError("batch getNode must be callable");
+        }
         const boundError = bound(graph.id, "Person", "absent").then(
+          () => "resolved",
+          (error: unknown) => error,
+        );
+        const batchError = Promise.resolve(
+          Reflect.apply(batchMember, undefined, [graph.id, "Person", "absent"]),
+        ).then(
           () => "resolved",
           (error: unknown) => error,
         );
@@ -448,20 +461,25 @@ describe.each(ENGINES)("the Store's kernel registry on $name", (engine) => {
         );
         recordProbedAbort(session, new Error("abort for refusal parity"));
         release?.();
-        const [fromBound, fromDirect] = await Promise.all([
+        const [fromBound, fromBatch, fromDirect] = await Promise.all([
           boundError,
+          batchError,
           directError,
         ]);
         expect(fromBound).toBeInstanceOf(TransactionDoomedError);
+        expect(fromBatch).toBeInstanceOf(TransactionDoomedError);
         expect(fromDirect).toBeInstanceOf(TransactionDoomedError);
         if (
           !(fromBound instanceof TransactionDoomedError) ||
+          !(fromBatch instanceof TransactionDoomedError) ||
           !(fromDirect instanceof TransactionDoomedError)
         ) {
           throw new Error("Expected mapped transaction refusals");
         }
         expect(fromBound.constructor).toBe(fromDirect.constructor);
+        expect(fromBatch.constructor).toBe(fromBound.constructor);
         expect(fromBound.details["code"]).toBe(fromDirect.details["code"]);
+        expect(fromBatch.details["code"]).toBe(fromBound.details["code"]);
       });
     });
 
