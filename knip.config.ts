@@ -26,6 +26,9 @@ const config: KnipConfig = {
         // Opt-in KT-4 model walk and its spawned corpus builder.
         "tests/kernel/kt4-exhaustive.ts",
         "tests/kernel/kt4-corpus.ts",
+        "scripts/perf-counts/check.ts",
+        "scripts/perf-counts/measure.mts",
+        "scripts/perf-counts/instructions-workload.mjs",
       ],
       // `cloudflare:test` / `cloudflare:workers` are workerd virtual
       // modules provided by the pool at runtime, not npm packages.

@@ -22,6 +22,7 @@ import path from "node:path";
 
 import { describe, expect, it } from "vitest";
 
+import { assertPerfLedgerOwners } from "../../scripts/perf-counts/ledger-owner";
 import {
   evaluateTransitionalLedger,
   loadRatchetBaselines,
@@ -29,6 +30,7 @@ import {
   resolveLedgerStageFromEnv,
   validateFloorsWithinBase,
   validateRawFloorsWithinBase,
+  writeRatchetBaselines,
   writeTransitionalLedger,
 } from "./ratchet-helper";
 
@@ -79,14 +81,107 @@ const EXPECTED_LATER_THAN_L: readonly string[] = [
   "R6",
 ];
 
+function evaluateCommittedLedger(
+  stage?: ReturnType<typeof resolveLedgerStageFromEnv>,
+): ReturnType<typeof evaluateTransitionalLedger> {
+  const stageOptions = stage === undefined ? {} : { stage };
+  const instructionRows = loadTransitionalLedger().rows.filter((row) =>
+    /^perf:(?:claim|node-create|node-update)-h[01]:instructions$/.test(
+      row.family,
+    ),
+  );
+  if (instructionRows.length === 0)
+    return evaluateTransitionalLedger(stageOptions);
+  // Instruction rows cover a paired rise of any size and never go stale by
+  // design: there is no stored instruction floor to compare against.
+  const fixtureDirectory = fs.mkdtempSync(
+    path.join(os.tmpdir(), "perf-ledger-accounting-"),
+  );
+  try {
+    const baselinesPath = path.join(fixtureDirectory, "baselines.json");
+    const families = { ...loadRatchetBaselines().families };
+    for (const row of instructionRows) {
+      const previous = families[row.family];
+      families[row.family] = {
+        floor: 0,
+        baseline: (previous?.baseline ?? 0) + row.count,
+      };
+    }
+    writeRatchetBaselines({ families }, baselinesPath);
+    return evaluateTransitionalLedger({
+      ...stageOptions,
+      paths: { baselinesPath },
+    });
+  } finally {
+    fs.rmSync(fixtureDirectory, { recursive: true, force: true });
+  }
+}
+
 describe("transitional ledger", () => {
   it("parses cleanly with valid structure, later_than_L lanes, and row accounting", () => {
     const ledger = loadTransitionalLedger();
+    expect(() => {
+      assertPerfLedgerOwners(ledger.rows);
+    }).not.toThrow();
     expect(ledger.version).toBe(1);
     expect(ledger.later_than_L).toEqual(EXPECTED_LATER_THAN_L);
 
-    const evaluation = evaluateTransitionalLedger();
+    const evaluation = evaluateCommittedLedger();
     expect(evaluation.accountingErrors).toEqual([]);
+  });
+
+  it("accepts only an R recovery lane as a perf row owner", () => {
+    const row = { id: "perf-rise", family: "perf:claim-h1:calls", owner: "L" };
+    expect(() => {
+      assertPerfLedgerOwners([row]);
+    }).toThrow("perf-rise:L");
+    expect(() => {
+      assertPerfLedgerOwners([{ ...row, owner: "R2" }]);
+    }).not.toThrow();
+  });
+
+  it("accepts an instruction ledger family without a stored instruction baseline", () => {
+    const ledger = loadTransitionalLedger();
+    const family = "perf:claim-h0:instructions";
+    const instructionRow = {
+      id: "instruction-rise",
+      family,
+      count: 1,
+      owner: "R2",
+      stage: "L" as const,
+      reason: "A measured instruction rise is assigned for recovery",
+      removal: { kind: "family-at-or-below-floor" as const, family },
+    };
+    const fixtureDirectory = fs.mkdtempSync(
+      path.join(os.tmpdir(), "perf-ledger-"),
+    );
+    try {
+      const ledgerPath = path.join(fixtureDirectory, "ledger.yaml");
+      const baselinesPath = path.join(fixtureDirectory, "baselines.json");
+      writeTransitionalLedger(
+        { ...ledger, rows: [...ledger.rows, instructionRow] },
+        ledgerPath,
+      );
+      // The G0 accounting helper needs an entry for every row. Its fixture
+      // entry is synthesized here; the committed baseline keeps 24 perf cells.
+      const baselines = loadRatchetBaselines();
+      writeRatchetBaselines(
+        {
+          families: {
+            ...baselines.families,
+            [family]: { floor: 0, baseline: 1 },
+          },
+        },
+        baselinesPath,
+      );
+      expect(
+        evaluateTransitionalLedger({ paths: { ledgerPath, baselinesPath } })
+          .accountingErrors,
+      ).toEqual([]);
+      expect(baselines.families[family]).toBeUndefined();
+    } finally {
+      fs.rmSync(fixtureDirectory, { recursive: true, force: true });
+    }
   });
 
   it("pins every raw:* floor at or below the frozen Phase 0 BASE", () => {
@@ -115,7 +210,7 @@ describe("transitional ledger", () => {
   });
 
   it("contains no stale rows whose removal check already passes", () => {
-    const evaluation = evaluateTransitionalLedger();
+    const evaluation = evaluateCommittedLedger();
     expect(evaluation.staleRows).toEqual([]);
   });
 
@@ -200,7 +295,7 @@ describe("transitional ledger", () => {
       const stage = resolveLedgerStageFromEnv();
       if (stage === undefined) return;
 
-      const evaluation = evaluateTransitionalLedger({ stage });
+      const evaluation = evaluateCommittedLedger(stage);
       expect(evaluation.accountingErrors).toEqual([]);
       const formattedRowFailures = evaluation.stageFailures.map(
         (failure) =>
