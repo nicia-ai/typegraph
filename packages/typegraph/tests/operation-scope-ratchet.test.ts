@@ -130,7 +130,12 @@ const RAW_STATEMENT_TARGET_BASELINE = {
   // Transitional (owner: L, removed by the legacy-arm deletion): the 17th
   // (W2a), the 18th (R-b1), and W2b-early's +3 `nodeInsertDispatch`,
   // `edgeInsertDispatch`, and `assertClearValidToSupported`.
-  store: 21,
+  // Transitional +8 (R-b1-T, owner L): assertValidEdgeWeights,
+  // frontierIndexIdentifier, countWorkingTableRows, seedWorkingTableFromNodes,
+  // fetchVisibleWorkingNodes, reduceExpandedWorkingSet,
+  // compileWorkingTableExpansion, and compileWorkingTableEdgeExpansion admit
+  // the legacy arm until L removes it.
+  store: 29,
 } as const satisfies Record<StoreFamily, number>;
 
 /**
