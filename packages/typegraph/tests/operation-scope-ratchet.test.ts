@@ -115,7 +115,8 @@ const RAW_STATEMENT_TARGET_BASELINE = {
   // Transitional +9 (owner: L, R-b1): removed by the legacy-arm deletion.
   // Transitional +1 (owner: L, FOLD-C6b R1): lockRecordedGraphWrite widened to
   // StatementSource for B2b.
-  "recorded-capture": 33,
+  // R-b1-T facts-only chunk sizes remove four raw source admissions.
+  "recorded-capture": 29,
   // Transitional +8 (owner: L): `withNodeCreateClaims`,
   // `withNodeCreateClaimsBatch`, `releaseNodeClaims`,
   // `hardDeleteClaimsByNodeIds`, `withNodeClaimTransition`,
