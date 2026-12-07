@@ -109,7 +109,7 @@
       "baseline": 234004
     },
     "perf:claim-h1:calls": {
-      "floor": 3732348,
+      "floor": 3773348,
       "baseline": 3773348
     },
     "perf:claim-h1:statements": {
@@ -141,7 +141,7 @@
       "baseline": 222004
     },
     "perf:node-create-h1:calls": {
-      "floor": 3069000,
+      "floor": 3110000,
       "baseline": 3110000
     },
     "perf:node-create-h1:statements": {
@@ -173,7 +173,7 @@
       "baseline": 222004
     },
     "perf:node-update-h1:calls": {
-      "floor": 3261000,
+      "floor": 3302000,
       "baseline": 3302000
     },
     "perf:node-update-h1:statements": {

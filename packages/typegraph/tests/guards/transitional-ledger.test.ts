@@ -81,6 +81,8 @@ function evaluateCommittedLedger(
   );
   if (instructionRows.length === 0)
     return evaluateTransitionalLedger(stageOptions);
+  // Instruction rows cover a paired rise of any size and never go stale by
+  // design: there is no stored instruction floor to compare against.
   const fixtureDirectory = fs.mkdtempSync(
     path.join(os.tmpdir(), "perf-ledger-accounting-"),
   );
@@ -95,7 +97,10 @@ function evaluateCommittedLedger(
       };
     }
     writeRatchetBaselines({ families }, baselinesPath);
-    return evaluateTransitionalLedger({ ...stageOptions, paths: { baselinesPath } });
+    return evaluateTransitionalLedger({
+      ...stageOptions,
+      paths: { baselinesPath },
+    });
   } finally {
     fs.rmSync(fixtureDirectory, { recursive: true, force: true });
   }

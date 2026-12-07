@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -10,7 +11,7 @@ const execFileAsync = promisify(execFile);
 const ROOT = path.resolve(import.meta.dirname, "../../../..");
 const WORKER = path.join(import.meta.dirname, "instructions-workload.mjs");
 const COUNTER_SOURCE = path.join(import.meta.dirname, "instructions-counter.c");
-const WINDOW_LOCK = "/home/agent/tg/swarm/state/PERF-WINDOW.lock";
+const WINDOW_TIMEOUT_MS = 60_000;
 const ROWS = [
   "claim-h0",
   "claim-h1",
@@ -39,7 +40,14 @@ async function run(
 }
 
 async function waitForWindow(): Promise<void> {
-  while (fs.existsSync(WINDOW_LOCK)) {
+  const lock = process.env["TYPEGRAPH_PERF_WINDOW_LOCK"];
+  if (!lock) return;
+  const deadline = Date.now() + WINDOW_TIMEOUT_MS;
+  while (fs.existsSync(lock)) {
+    if (Date.now() >= deadline)
+      throw new Error(
+        `Timed out waiting for TYPEGRAPH_PERF_WINDOW_LOCK: ${lock}`,
+      );
     await new Promise((resolve) => setTimeout(resolve, 1000));
   }
 }
@@ -52,7 +60,7 @@ async function inspectTree(root: string, label: string): Promise<Tree> {
   if (status.length > 0)
     throw new Error(`${label} tree is dirty: ${resolved}\n${status}`);
   const sha = await run("git", ["rev-parse", "HEAD"], resolved);
-  return { root: resolved, sha };
+  return { root: fs.realpathSync(resolved), sha };
 }
 
 async function build(tree: Tree): Promise<void> {
@@ -157,16 +165,27 @@ export async function checkInstructions(): Promise<void> {
     );
   const current = await inspectTree(ROOT, "current");
   const base = await inspectTree(basePath, "base");
+  if (base.root === current.root)
+    throw new Error("TYPEGRAPH_PERF_BASE_TREE must be a separate checkout");
   console.log(`instructions trees: base=${base.sha} current=${current.sha}`);
   const cache = path.join(os.tmpdir(), "typegraph-perf-counts");
   fs.mkdirSync(cache, { recursive: true });
   const counter = path.join(cache, "instructions-counter");
-  await waitForWindow();
-  await run(
-    "cc",
-    ["-O2", "-Wall", "-Wextra", COUNTER_SOURCE, "-o", counter],
-    ROOT,
+  const temporaryCounter = path.join(
+    cache,
+    `instructions-counter-${process.pid}-${randomUUID()}`,
   );
+  await waitForWindow();
+  try {
+    await run(
+      "cc",
+      ["-O2", "-Wall", "-Wextra", COUNTER_SOURCE, "-o", temporaryCounter],
+      ROOT,
+    );
+    fs.renameSync(temporaryCounter, counter);
+  } finally {
+    if (fs.existsSync(temporaryCounter)) fs.unlinkSync(temporaryCounter);
+  }
   await Promise.all([build(base), build(current)]);
   const results = await Promise.all(
     ROWS.map(async (row) => measureRow(counter, base, current, row)),

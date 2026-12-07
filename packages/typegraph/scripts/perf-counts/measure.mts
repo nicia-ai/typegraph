@@ -73,9 +73,10 @@ await session.post("Profiler.startPreciseCoverage", {
   detailed: false,
 });
 
-const sourceRoot =
+const sourceRoot = path.resolve(
   process.env["TYPEGRAPH_PERF_SOURCE_ROOT"] ??
-  path.resolve(import.meta.dirname, "../../src");
+    path.resolve(import.meta.dirname, "../../src"),
+);
 function sourceUrl(relativePath: string): string {
   return pathToFileURL(path.join(sourceRoot, relativePath)).href;
 }

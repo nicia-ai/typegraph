@@ -34,6 +34,7 @@ int main(int argc, char **argv) {
   attr.exclude_hv = 1;
   attr.inherit = 0;
   attr.enable_on_exec = 1;
+  attr.read_format = PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING;
   int counter = syscall(SYS_perf_event_open, &attr, child, -1, -1, 0);
   if (counter < 0) {
     perror("perf_event_open");
@@ -45,8 +46,8 @@ int main(int argc, char **argv) {
   close(pipefd[1]);
   int status;
   if (waitpid(child, &status, 0) != child) { perror("waitpid"); return 2; }
-  uint64_t instructions;
-  if (read(counter, &instructions, sizeof(instructions)) != sizeof(instructions)) {
+  uint64_t result[3];
+  if (read(counter, result, sizeof(result)) != sizeof(result)) {
     perror("counter read");
     return 2;
   }
@@ -55,6 +56,11 @@ int main(int argc, char **argv) {
     fprintf(stderr, "counter child failed: %d\n", status);
     return 2;
   }
-  printf("ICOUNT %llu\n", (unsigned long long)instructions);
+  if (result[2] < result[1]) {
+    fprintf(stderr, "instruction counter was multiplexed: running %llu < enabled %llu\n",
+      (unsigned long long)result[2], (unsigned long long)result[1]);
+    return 2;
+  }
+  printf("ICOUNT %llu\n", (unsigned long long)result[0]);
   return 0;
 }

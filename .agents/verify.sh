@@ -18,8 +18,12 @@ Modes:
         test:api-report, test:api-surface, and test:unused.
   perf  Run the per-write performance count ratchet. Set
         TYPEGRAPH_PERF_INSTRUCTIONS=1 and TYPEGRAPH_PERF_BASE_TREE to a clean
-        base checkout to include paired built-dist instructions; otherwise
-        instructions reports skipped (unavailable).
+        base checkout to include paired built-dist instructions; with the flag,
+        a missing counter, missing base tree, or dirty tree fails closed.
+        Without it, instructions reports skipped (unavailable). Set
+        TYPEGRAPH_PERF_WINDOW_LOCK to a lock file path to wait for a perf window.
+        Four stored metrics have a 3-minute limit; the paired instructions step,
+        including both builds, has an 8-minute limit.
   pg    Run PostgreSQL suites against $POSTGRES_URL (refuses if unset or on
         port 5432; TYPEGRAPH_PG_MAX_WORKERS defaults to 2 and is capped at 4;
         never starts or removes containers).

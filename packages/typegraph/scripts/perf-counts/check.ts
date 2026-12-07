@@ -89,8 +89,18 @@ async function readMeasurements(): Promise<
 
 async function main(): Promise<void> {
   assertPerfLedgerOwners(loadTransitionalLedger().rows);
-  await checkInstructions();
-  const measurements = await readMeasurements();
+  const [measurementResult, instructionResult] = await Promise.allSettled([
+    readMeasurements(),
+    checkInstructions(),
+  ]);
+  const failures: string[] = [];
+  if (instructionResult.status === "rejected")
+    failures.push(`instructions: ${String(instructionResult.reason)}`);
+  if (measurementResult.status === "rejected") {
+    failures.push(`stored metrics: ${String(measurementResult.reason)}`);
+    throw new Error(failures.join("\n\n"));
+  }
+  const measurements = measurementResult.value;
   const baselines = loadRatchetBaselines();
   const expectedFamilies = new Set(
     ROWS.flatMap((row) => METRICS.map((metric) => `perf:${row}:${metric}`)),
@@ -106,9 +116,19 @@ async function main(): Promise<void> {
   const details = JSON.parse(fs.readFileSync(DETAIL_PATH, "utf8")) as Readonly<
     Record<string, Measurement>
   >;
+  if (instructionResult.status === "rejected") {
+    for (const row of ROWS) {
+      const actual = measurements[row];
+      const previous = details[row];
+      if (actual === undefined || previous === undefined) continue;
+      for (const line of topDeltas(actual.functions, previous.functions))
+        console.error(`${row} call ${line}`);
+      for (const line of topDeltas(actual.shapes, previous.shapes))
+        console.error(`${row} statement ${line}`);
+    }
+  }
   const measuredByFamily: Record<string, number> = {};
   const detailsByFamily: Record<string, readonly string[]> = {};
-  const failures: string[] = [];
   for (const row of ROWS) {
     const actual = measurements[row];
     if (actual === undefined) throw new Error(`Missing measurement for ${row}`);
@@ -116,7 +136,7 @@ async function main(): Promise<void> {
     if (previous === undefined)
       throw new Error(`Missing detail baseline for ${row}`);
     for (const metric of METRICS) {
-      if (!Number.isFinite(actual[metric]) || actual[metric] < 0) {
+      if (!Number.isFinite(actual[metric]) || actual[metric] <= 0) {
         throw new Error(`Invalid ${metric} measurement for ${row}`);
       }
       const family = `perf:${row}:${metric}`;
@@ -168,7 +188,14 @@ async function main(): Promise<void> {
     );
   }
   if (failures.length > 0) throw new Error(failures.join("\n\n"));
-  if (process.env["TYPEGRAPH_RATCHET_UPDATE"] === "1")
+  if (
+    process.env["TYPEGRAPH_RATCHET_UPDATE"] === "1" &&
+    ROWS.some((row) =>
+      METRICS.some(
+        (metric) => details[row]?.[metric] !== measurements[row]?.[metric],
+      ),
+    )
+  )
     fs.writeFileSync(
       DETAIL_PATH,
       `${JSON.stringify(measurements, undefined, 2)}\n`,
