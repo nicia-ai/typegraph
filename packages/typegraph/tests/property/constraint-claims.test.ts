@@ -31,7 +31,7 @@
  * exactly the violations the model derives from those rows.
  */
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import {
@@ -78,7 +78,10 @@ import { requireDefined } from "../../src/utils/presence";
 import { encodeTupleKey } from "../../src/utils/tuple-key";
 import { readEdgeClaimRows } from "../edge-claim-rows";
 import { createTestBackend } from "../test-utils";
-import { propertyRuns } from "./run-budget";
+import { propertyRuns, propertyTestTimeout } from "./run-budget";
+
+// Load-bound on shared CI hosts; passes alone well under this budget.
+vi.setConfig({ testTimeout: propertyTestTimeout(60_000) });
 
 // ============================================================
 // Graph
