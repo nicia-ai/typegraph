@@ -104,7 +104,7 @@ async function auditWeightsInSnapshot(
   options: ScoringOptions,
 ): Promise<void> {
   await assertSnapshotIsolation(
-    operation.backend,
+    operation.snapshotSource,
     operation.ctx.graphId,
     ALGORITHM,
   );

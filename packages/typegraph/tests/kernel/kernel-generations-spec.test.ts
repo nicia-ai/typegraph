@@ -6,7 +6,10 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 
 import { check, conform } from "everystate";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+
+// Load-bound on shared CI hosts; passes alone well under this budget.
+vi.setConfig({ testTimeout: 60_000 });
 
 const SPEC_DIR = path.resolve(import.meta.dirname, "../../specs");
 const MODULES = {

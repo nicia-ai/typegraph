@@ -27,8 +27,9 @@ const PROBE = "tests/fixtures/h1-claim-call-count-probe.ts";
 /**
  * Integrated feat base (3932, measured without K2a using this probe) + K2a's
  * 1.5 us/write share at 35 ns/call (+43) = 3975.
+ * R-a2 re-base (K2A-PIN-INTEGRATED): R-a2's booked h1 +3 gives 3978.
  */
-const MAX_H1_SRC_CALLS_PER_WRITE = 3975;
+const MAX_H1_SRC_CALLS_PER_WRITE = 3978;
 
 type CallCountReport = Readonly<{
   totalCallsPerWrite: number;
@@ -54,7 +55,7 @@ describe("opener extent h1 claim call-count pin", () => {
   // Mutant: eager startCall in withOpenerExtent raises totalCallsPerWrite
   // by ~29 (above 3975 on the integrated tip) and startCallsPerWrite /
   // endCallsPerWrite to 2.
-  it("keeps h1 claim writes within 3975 src calls with one startCall and one endCall per write", async () => {
+  it("keeps h1 claim writes within 3978 src calls with one startCall and one endCall per write", async () => {
     const report = await runProbe();
     expect(report.totalCallsPerWrite).toBeLessThanOrEqual(
       MAX_H1_SRC_CALLS_PER_WRITE,

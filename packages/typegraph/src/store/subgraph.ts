@@ -36,7 +36,10 @@ import {
   type OneStatementCombinedItem,
   registerOneStatementSharing,
 } from "../query/builder/one-statement-sharing";
-import { runQueryExecution } from "../query/builder/query-operation";
+import {
+  queryOperationSourceOf,
+  runQueryExecution,
+} from "../query/builder/query-operation";
 import type { ExecutableOneStatementRead } from "../query/builder/types";
 import { compileKindFilter } from "../query/compiler/predicate-utils";
 import { MAX_EXPLICIT_RECURSIVE_DEPTH } from "../query/compiler/recursive";
@@ -102,6 +105,7 @@ import {
   rowToNode,
   rowToNodeMeta,
 } from "./row-mappers";
+import { withBackendRead } from "./statements";
 import type {
   Edge,
   EdgeMeta,
@@ -973,8 +977,12 @@ export async function executeSubgraph<
   // Entered once the plan's refusals have run: every statement below (the
   // closure fetch, the composition walk, the node and edge fetches) goes
   // through this one execution's target.
-  return runQueryExecution(params, (source) =>
-    executeSubgraphPlan(params, plan, source),
+  const run = (source: StatementSource) =>
+    executeSubgraphPlan(params, plan, source);
+  if (queryOperationSourceOf(params) !== undefined)
+    return runQueryExecution({ ...params, backend: undefined }, run);
+  return withBackendRead(params.backend, (operation) =>
+    runQueryExecution({ ...params, backend: operation }, run),
   );
 }
 
@@ -1242,17 +1250,22 @@ export function createSubgraphRead<
       P
     >(ctx.root, rows as readonly OneStatementSubgraphRow[], nodePlan, edgePlan);
   }
-  return {
-    execute: () =>
-      runQueryExecution(params, async (source) =>
-        mapRows(
-          await dispatch<OneStatementSubgraphRow>(
-            source,
-            "execute",
-            asCompiledSelectSql(query),
-          ),
-        ),
+  const run = async (source: StatementSource) =>
+    mapRows(
+      await dispatch<OneStatementSubgraphRow>(
+        source,
+        "execute",
+        asCompiledSelectSql(query),
       ),
+    );
+  return {
+    execute: () => {
+      if (queryOperationSourceOf(params) !== undefined)
+        return runQueryExecution({ ...params, backend: undefined }, run);
+      return withBackendRead(params.backend, (operation) =>
+        runQueryExecution({ ...params, backend: operation }, run),
+      );
+    },
     compileOneStatementBatchItem: () => {
       const item: OneStatementBatchItem<
         SubgraphResult<G, NK, SubgraphResultEdgeKinds<G, EK, C>, P>

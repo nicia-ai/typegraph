@@ -1,6 +1,7 @@
 import {
   dispatch,
   hasStatement,
+  type KeyedSource,
   operationFacts,
   type StatementSource,
 } from "../../backend/statements";
@@ -53,7 +54,9 @@ import {
   openRootTransaction,
   type Operation,
   type OperationEntry,
+  type StatementOperation,
 } from "../operation-scope";
+import { entryOperation, withBackendRead } from "../statements";
 import type { AlgorithmContext, InternalTraversalOptions } from "./context";
 import { resolveReadSchema, resolveTemporalOptions } from "./context";
 import type { PathNode, TraversalDirection } from "./types";
@@ -62,7 +65,8 @@ type WorkingTableIdentifier = ReturnType<typeof sql.identifier>;
 type CapturedFailure = Readonly<{ error: unknown }>;
 
 export type IterativeGraphOperation = Readonly<{
-  backend: OperationEntry;
+  backend: KeyedSource<"execute">;
+  snapshotSource: StatementOperation;
   ctx: AlgorithmContext;
   edgeKindChunks: readonly (readonly string[])[];
   direction: TraversalDirection;
@@ -381,7 +385,9 @@ export async function withInlineIterativeGraphOperation<T>(
       },
     );
   }
-  return run(createOperation(ctx, options, ctx.backend));
+  return withBackendRead(ctx.backend, (operation) =>
+    run(createOperation(ctx, options, operation)),
+  );
 }
 
 /**
@@ -1046,8 +1052,10 @@ function createOperation(
     );
   }
 
+  const operation = entryOperation(backend);
   return {
-    backend,
+    backend: operation,
+    snapshotSource: operation,
     ctx,
     edgeKindChunks,
     direction,
@@ -1101,7 +1109,7 @@ export function supportsTemporaryIteration(ctx: AlgorithmContext): boolean {
     facts.capabilities.execution.interactiveTransactions &&
     facts.capabilities.graphAnalytics?.supported !== false &&
     facts.capabilities.returning !== false &&
-    hasStatement(ctx.backend, "executeTemporaryStatement")
+    hasStatement(entryOperation(ctx.backend), "executeTemporaryStatement")
   );
 }
 

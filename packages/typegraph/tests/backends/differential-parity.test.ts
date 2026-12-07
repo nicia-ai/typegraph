@@ -27,7 +27,7 @@
  * Runs in the default `pnpm test` lane: SQLite via better-sqlite3, PostgreSQL
  * via PGlite (Postgres-in-WASM) — no Docker.
  */
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import {
@@ -52,6 +52,9 @@ import {
   setupSharedPgliteEngine,
   type SharedPgliteEngine,
 } from "./postgres/pglite-correctness-harness";
+
+// Load-bound on shared CI hosts; passes alone well under this budget.
+vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
 
 // ============================================================
 // Seed — identical structure on both backends

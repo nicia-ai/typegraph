@@ -284,7 +284,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
   },
   {
     file: "interchange/import.ts",
-    line: "endpointLocksContend: !serializesWriters(resolveWriteFencePlan(target)),",
+    line: "operationFacts(target).writeFencePlan,",
     site: "J26",
     reason:
       "An import attempt resolves the plan once to learn whether other writers can contend for endpoint rows; under a writer-serializing plan a live node the import skipped needs no locked re-read, as before endpoint locks existed.",

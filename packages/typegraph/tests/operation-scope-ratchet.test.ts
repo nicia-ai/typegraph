@@ -98,6 +98,9 @@ const RAW_STATEMENT_TARGET_BASELINE = {
   // Transitional +2 (owner: L): `assertNodeUpdatePreconditionSupported` and
   // `nodeRowPrecondition` take `StatementSource`, whose legacy arm admits a
   // raw transaction.
+  // Transitional +3 (owner: L, P10): `assertNodeKindUpdateSupported`,
+  // `executeNodeFindByConstraint`, and `executeNodeBulkFindByConstraint`
+  // accept the same legacy source arm until L removes it.
   "operations/node": 12,
   "operations/composition": 15,
   // Transitional +6 (owner: L): `bundledRootAutocommitBackendOf`,
@@ -105,7 +108,9 @@ const RAW_STATEMENT_TARGET_BASELINE = {
   // `isAutocommitSingleStatementWrite`, `resolveWriteTransactionMode`, and
   // `constraintFenceRefusal` take `StatementSource`/`BoundarySource`, whose
   // legacy arm admits a raw transaction.
-  "operations/write": 8,
+  // Transitional +1 (owner: L): `diagnoseFusedSchemaFenceNoRow` takes a
+  // keyed source whose legacy arm admits its backend-typed callers.
+  "operations/write": 9,
   // Transitional +1 (owner: L): `readRevisionOriginFrom` takes a
   // `StatementSource`, whose legacy arm admits a raw transaction. Deleting
   // that arm returns this family to 22.
@@ -127,7 +132,12 @@ const RAW_STATEMENT_TARGET_BASELINE = {
   // Transitional (owner: L, removed by the legacy-arm deletion): the 17th
   // (W2a), the 18th (R-b1), and W2b-early's +3 `nodeInsertDispatch`,
   // `edgeInsertDispatch`, and `assertClearValidToSupported`.
-  store: 21,
+  // Transitional +8 (R-b1-T, owner L): assertValidEdgeWeights,
+  // frontierIndexIdentifier, countWorkingTableRows, seedWorkingTableFromNodes,
+  // fetchVisibleWorkingNodes, reduceExpandedWorkingSet,
+  // compileWorkingTableExpansion, and compileWorkingTableEdgeExpansion admit
+  // the legacy arm until L removes it.
+  store: 29,
 } as const satisfies Record<StoreFamily, number>;
 
 /**
