@@ -48,6 +48,7 @@ import { createSqlSchema } from "../src/query/compiler/schema";
 import { buildKindRegistry } from "../src/registry/builders";
 import { getActiveSchema, migrateSchema } from "../src/schema";
 import { storeRuntime } from "../src/store/runtime-port";
+import { withBackendRead } from "../src/store/statements";
 import { requireDefined } from "../src/utils/presence";
 import { expectAuditedBackend, matchingObject } from "./test-utils";
 
@@ -743,10 +744,12 @@ describe("separationRebuildRequired", () => {
     const result = createLocalSqliteBackend();
     const schema = createSqlSchema(result.backend.tableNames);
     const required = async (relationExists: boolean): Promise<boolean> =>
-      separationRebuildRequired(result.backend, schema, GRAPH_ID, {
-        relationExists,
-        registry: buildKindRegistry(foldGraph),
-      });
+      withBackendRead(result.backend, (operation) =>
+        separationRebuildRequired(operation, schema, GRAPH_ID, {
+          relationExists,
+          registry: buildKindRegistry(foldGraph),
+        }),
+      );
     try {
       const [store] = await createStoreWithSchema(foldGraph, result.backend);
       const first = await store.nodes.Person.create(

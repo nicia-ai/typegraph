@@ -898,7 +898,9 @@ describe("T15 — J3 lockIdentityGraph", () => {
     try {
       logged.reset();
       await expect(
-        lockIdentityGraph(logged.backend, "graph-c"),
+        withBackendWrite(logged.backend, (operation) =>
+          lockIdentityGraph(operation, "graph-c"),
+        ),
       ).resolves.toBeUndefined();
       expect(
         advisoryLockIndices(logged.statements, IDENTITY_ADVISORY_LOCK),
@@ -913,7 +915,9 @@ describe("T15 — J3 lockIdentityGraph", () => {
     try {
       logged.reset();
       await expect(
-        lockIdentityGraph(logged.backend, "graph-c"),
+        withBackendWrite(logged.backend, (operation) =>
+          lockIdentityGraph(operation, "graph-c"),
+        ),
       ).resolves.toBeUndefined();
       expect(
         advisoryLockIndices(logged.statements, IDENTITY_ADVISORY_LOCK),
@@ -930,7 +934,9 @@ describe("T15 — J3 lockIdentityGraph", () => {
     try {
       logged.reset();
       await expect(
-        lockIdentityGraph(logged.backend, "graph-c"),
+        withBackendWrite(logged.backend, (operation) =>
+          lockIdentityGraph(operation, "graph-c"),
+        ),
       ).resolves.toBeUndefined();
       expect(
         advisoryLockIndices(logged.statements, IDENTITY_ADVISORY_LOCK),
@@ -947,7 +953,9 @@ describe("T15 — J3 lockIdentityGraph", () => {
     try {
       logged.reset();
       await expect(
-        lockIdentityGraph(logged.backend, "graph-c"),
+        withBackendWrite(logged.backend, (operation) =>
+          lockIdentityGraph(operation, "graph-c"),
+        ),
       ).resolves.toBeUndefined();
       expect(
         advisoryLockIndices(logged.statements, IDENTITY_ADVISORY_LOCK),
@@ -964,7 +972,9 @@ describe("T15 — J3 lockIdentityGraph", () => {
     try {
       logged.reset();
       await expect(
-        lockIdentityGraph(logged.backend, "graph-c"),
+        withBackendWrite(logged.backend, (operation) =>
+          lockIdentityGraph(operation, "graph-c"),
+        ),
       ).resolves.toBeUndefined();
       expect(
         rowFenceAcquireIndices(
@@ -988,7 +998,9 @@ describe("T15 — J3 lockIdentityGraph", () => {
     try {
       logged.reset();
       await expect(
-        lockIdentityGraph(logged.backend, "graph-c"),
+        withBackendWrite(logged.backend, (operation) =>
+          lockIdentityGraph(operation, "graph-c"),
+        ),
       ).resolves.toBeUndefined();
       expect(
         advisoryLockIndices(logged.statements, IDENTITY_ADVISORY_LOCK),
@@ -1004,7 +1016,11 @@ describe("T15 — J3 lockIdentityGraph", () => {
       const { writeFence: _writeFence, ...undeclared } =
         logged.backend.capabilities;
       const target = overlayCapabilities(logged.backend, undeclared);
-      await expect(lockIdentityGraph(target, "graph-c")).rejects.toThrow(
+      await expect(
+        withBackendWrite(target, (operation) =>
+          lockIdentityGraph(operation, "graph-c"),
+        ),
+      ).rejects.toThrow(
         expect.objectContaining({
           details: expect.objectContaining({
             code: "WRITE_FENCE_UNAVAILABLE",
@@ -1025,7 +1041,9 @@ describe("T15 — J4 lockIdentityEnablementNodes", () => {
     try {
       logged.reset();
       await expect(
-        lockIdentityEnablementNodes(logged.backend, schema),
+        withBackendWrite(logged.backend, (operation) =>
+          lockIdentityEnablementNodes(operation, schema),
+        ),
       ).resolves.toBeUndefined();
       expect(tableLockIndices(logged.statements, "nodes")).toHaveLength(0);
     } finally {
@@ -1042,7 +1060,7 @@ describe("T15 — J4 lockIdentityEnablementNodes", () => {
       // enablement runs under the backend's schema-write fence).
       await expect(
         logged.backend.transaction((tx) =>
-          lockIdentityEnablementNodes(tx, schema),
+          lockIdentityEnablementNodes(enterTransactionOperation(tx), schema),
         ),
       ).resolves.toBeUndefined();
       const lockStatements = logged.statements.filter(
@@ -1069,7 +1087,9 @@ describe("T15 — J4 lockIdentityEnablementNodes", () => {
     try {
       logged.reset();
       await expect(
-        lockIdentityEnablementNodes(logged.backend, schema),
+        withBackendWrite(logged.backend, (operation) =>
+          lockIdentityEnablementNodes(operation, schema),
+        ),
       ).rejects.toThrow(
         expect.objectContaining({
           details: expect.objectContaining({
@@ -1090,7 +1110,9 @@ describe("T15 — J4 lockIdentityEnablementNodes", () => {
     try {
       logged.reset();
       await expect(
-        lockIdentityEnablementNodes(logged.backend, schema),
+        withBackendWrite(logged.backend, (operation) =>
+          lockIdentityEnablementNodes(operation, schema),
+        ),
       ).resolves.toBeUndefined();
       expect(tableLockIndices(logged.statements, "nodes")).toHaveLength(0);
     } finally {
@@ -1105,7 +1127,9 @@ describe("T15 — J4 lockIdentityEnablementNodes", () => {
     try {
       logged.reset();
       await expect(
-        lockIdentityEnablementNodes(logged.backend, schema),
+        withBackendWrite(logged.backend, (operation) =>
+          lockIdentityEnablementNodes(operation, schema),
+        ),
       ).resolves.toBeUndefined();
       expect(tableLockIndices(logged.statements, "nodes")).toHaveLength(0);
       expect(logged.statements).toHaveLength(0);
@@ -1121,7 +1145,9 @@ describe("T15 — J4 lockIdentityEnablementNodes", () => {
     try {
       logged.reset();
       await expect(
-        lockIdentityEnablementNodes(logged.backend, schema),
+        withBackendWrite(logged.backend, (operation) =>
+          lockIdentityEnablementNodes(operation, schema),
+        ),
       ).resolves.toBeUndefined();
       expect(tableLockIndices(logged.statements, "nodes")).toHaveLength(0);
     } finally {
@@ -1135,7 +1161,11 @@ describe("T15 — J4 lockIdentityEnablementNodes", () => {
       const { writeFence: _writeFence, ...undeclared } =
         logged.backend.capabilities;
       const target = overlayCapabilities(logged.backend, undeclared);
-      await expect(lockIdentityEnablementNodes(target, schema)).rejects.toThrow(
+      await expect(
+        withBackendWrite(target, (operation) =>
+          lockIdentityEnablementNodes(operation, schema),
+        ),
+      ).rejects.toThrow(
         expect.objectContaining({
           details: expect.objectContaining({
             code: "WRITE_FENCE_UNAVAILABLE",

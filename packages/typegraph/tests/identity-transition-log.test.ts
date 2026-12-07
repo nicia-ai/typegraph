@@ -60,6 +60,7 @@ import {
   withRecordedIdentityMutationTarget,
 } from "../src/store/recorded-capture";
 import { storeRuntime } from "../src/store/runtime-port";
+import { withBackendRead, withBackendWrite } from "../src/store/statements";
 import { compareCodePoints } from "../src/utils/compare";
 import { generateId } from "../src/utils/id";
 import { requireDefined } from "../src/utils/presence";
@@ -466,10 +467,12 @@ describe("identity transition log", () => {
       await scope.flush();
     });
 
-    const rows = await readIdentityTransitions(backend, schema, graphId, {
-      classRefs: [rolledBackDraft.classRef, releasedDraft.classRef],
-      limit: 200,
-    });
+    const rows = await withBackendRead(backend, (operation) =>
+      readIdentityTransitions(operation, schema, graphId, {
+        classRefs: [rolledBackDraft.classRef, releasedDraft.classRef],
+        limit: 200,
+      }),
+    );
     expect(rows.map((row) => row.class_id)).toEqual(["released"]);
   });
 
@@ -700,19 +703,23 @@ describe("identity transition log", () => {
     });
     const ctx = storeRuntime(store).identityContext();
     const stored = () =>
-      readIdentityTransitionRetention(backend, ctx.schema, ctx.graphId);
+      withBackendRead(backend, (operation) =>
+        readIdentityTransitionRetention(operation, ctx.schema, ctx.graphId),
+      );
     const advance = (
       axis: "pruned" | "restored-pruned",
       revision: number,
       recordedAt: string,
     ) =>
-      advanceIdentityTransitionCut(
-        backend,
-        ctx.schema,
-        ctx.graphId,
-        axis,
-        { revision, recordedAt },
-        "transition-prune",
+      withBackendWrite(backend, (operation) =>
+        advanceIdentityTransitionCut(
+          operation,
+          ctx.schema,
+          ctx.graphId,
+          axis,
+          { revision, recordedAt },
+          "transition-prune",
+        ),
       );
 
     expect(await stored()).toEqual({});
