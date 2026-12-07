@@ -10,6 +10,7 @@ import {
   enterOperation,
   openTransactionSession,
 } from "../src/store/operation-scope";
+import { withBackendRead } from "../src/store/statements";
 import { requireDefined } from "../src/utils/presence";
 
 const backends: GraphBackend[] = [];
@@ -61,7 +62,10 @@ describe("bundled set-update statement", () => {
         updateNodeSet: (params) =>
           requireDefined(backend.updateNodeSet)(params),
       });
-      expect(isBundledStatement(custom, "updateNodeSet")).toBe(false);
+      await withBackendRead(custom, (operation) => {
+        expect(isBundledStatement(operation, "updateNodeSet")).toBe(false);
+        return Promise.resolve();
+      });
     },
   );
 });
