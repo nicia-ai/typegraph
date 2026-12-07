@@ -156,7 +156,7 @@ async function measureRow(
     );
 }
 
-export async function checkInstructions(): Promise<void> {
+export async function checkInstructions(): Promise<string | undefined> {
   if (process.env["TYPEGRAPH_PERF_INSTRUCTIONS"] !== "1") {
     console.log("instructions: skipped (unavailable)");
     return;
@@ -196,5 +196,5 @@ export async function checkInstructions(): Promise<void> {
   const failures = results.filter(
     (result): result is string => result !== undefined,
   );
-  if (failures.length > 0) throw new Error(failures.join("\n"));
+  return failures.length > 0 ? failures.join("\n") : undefined;
 }

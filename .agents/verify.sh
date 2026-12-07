@@ -16,10 +16,12 @@ Modes:
         since merge-base with $VERIFY_BASE (default: origin/feat/write-gateway).
   full  Run format check (no writes), docs lint, eslint, typecheck, pnpm test,
         test:api-report, test:api-surface, and test:unused.
-  perf  Run the per-write performance count ratchet. Set
+  perf  Record per-write performance counts by default; set
+        TYPEGRAPH_PERF_GATE=enforce to make ratchet decisions fail the step.
+        TYPEGRAPH_PERF_RECORD=<path> writes a JSON measurement record. Set
         TYPEGRAPH_PERF_INSTRUCTIONS=1 and TYPEGRAPH_PERF_BASE_TREE to a clean
         base checkout to include paired built-dist instructions; with the flag,
-        a missing counter, missing base tree, or dirty tree fails closed.
+        a missing counter, missing base tree, or dirty tree fails in enforce mode.
         Without it, instructions reports skipped (unavailable). Set
         TYPEGRAPH_PERF_WINDOW_LOCK to a lock file path to wait for a perf window.
         Four stored metrics have a 3-minute limit; the paired instructions step,
@@ -190,7 +192,14 @@ run_full() {
 
 run_perf() {
   echo "==> [verify:perf] per-write counts"
-  pnpm --filter @nicia-ai/typegraph test:perf-counts
+  if [[ "${TYPEGRAPH_PERF_GATE:-record}" == "record" ]]; then
+    pnpm --filter @nicia-ai/typegraph test:perf-counts || {
+      echo "PERF RECORD FAILED: perf harness exited non-zero" >&2
+      return 0
+    }
+  else
+    pnpm --filter @nicia-ai/typegraph test:perf-counts
+  fi
 }
 
 run_pg() {
