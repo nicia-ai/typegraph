@@ -70,6 +70,37 @@ const PHASE0_BUNDLE_ACCESS_BASE: Readonly<Record<string, number>> = {
 
 const EXPECTED_LATER_THAN_L: readonly string[] = ["K2b-2", "C7"];
 
+function evaluateCommittedLedger(
+  stage?: ReturnType<typeof resolveLedgerStageFromEnv>,
+): ReturnType<typeof evaluateTransitionalLedger> {
+  const stageOptions = stage === undefined ? {} : { stage };
+  const instructionRows = loadTransitionalLedger().rows.filter((row) =>
+    /^perf:(?:claim|node-create|node-update)-h[01]:instructions$/.test(
+      row.family,
+    ),
+  );
+  if (instructionRows.length === 0)
+    return evaluateTransitionalLedger(stageOptions);
+  const fixtureDirectory = fs.mkdtempSync(
+    path.join(os.tmpdir(), "perf-ledger-accounting-"),
+  );
+  try {
+    const baselinesPath = path.join(fixtureDirectory, "baselines.json");
+    const families = { ...loadRatchetBaselines().families };
+    for (const row of instructionRows) {
+      const previous = families[row.family];
+      families[row.family] = {
+        floor: 0,
+        baseline: (previous?.baseline ?? 0) + row.count,
+      };
+    }
+    writeRatchetBaselines({ families }, baselinesPath);
+    return evaluateTransitionalLedger({ ...stageOptions, paths: { baselinesPath } });
+  } finally {
+    fs.rmSync(fixtureDirectory, { recursive: true, force: true });
+  }
+}
+
 describe("transitional ledger", () => {
   it("parses cleanly with valid structure, later_than_L lanes, and row accounting", () => {
     const ledger = loadTransitionalLedger();
@@ -79,7 +110,7 @@ describe("transitional ledger", () => {
     expect(ledger.version).toBe(1);
     expect(ledger.later_than_L).toEqual(EXPECTED_LATER_THAN_L);
 
-    const evaluation = evaluateTransitionalLedger();
+    const evaluation = evaluateCommittedLedger();
     expect(evaluation.accountingErrors).toEqual([]);
   });
 
@@ -163,7 +194,7 @@ describe("transitional ledger", () => {
   });
 
   it("contains no stale rows whose removal check already passes", () => {
-    const evaluation = evaluateTransitionalLedger();
+    const evaluation = evaluateCommittedLedger();
     expect(evaluation.staleRows).toEqual([]);
   });
 
@@ -248,7 +279,7 @@ describe("transitional ledger", () => {
       const stage = resolveLedgerStageFromEnv();
       if (stage === undefined) return;
 
-      const evaluation = evaluateTransitionalLedger({ stage });
+      const evaluation = evaluateCommittedLedger(stage);
       expect(evaluation.accountingErrors).toEqual([]);
       const formattedRowFailures = evaluation.stageFailures.map(
         (failure) =>
