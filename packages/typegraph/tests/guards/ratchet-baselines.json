@@ -157,8 +157,8 @@
       "baseline": 112004
     },
     "perf:node-update-h0:calls": {
-      "floor": 957000,
-      "baseline": 957000
+      "floor": 968000,
+      "baseline": 968000
     },
     "perf:node-update-h0:statements": {
       "floor": 4000,
@@ -173,8 +173,8 @@
       "baseline": 222004
     },
     "perf:node-update-h1:calls": {
-      "floor": 3253000,
-      "baseline": 3253000
+      "floor": 3274000,
+      "baseline": 3274000
     },
     "perf:node-update-h1:statements": {
       "floor": 9000,
