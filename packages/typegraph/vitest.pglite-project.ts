@@ -44,6 +44,7 @@ export const PGLITE_TEST_FILES = [
   "tests/engine-profile-derivation.test.ts",
   "tests/engine-profile-parity.test.ts",
   "tests/engine-profile-refusals.test.ts",
+  "tests/formal/transaction-session-conformance-pglite.test.ts",
   "tests/fence-row-scope.test.ts",
   "tests/fused-edge-endpoints.test.ts",
   "tests/graph-templates.test.ts",

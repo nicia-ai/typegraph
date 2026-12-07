@@ -180,6 +180,7 @@ export { registerTransactionLocalSettingIntegrationTests } from "./transaction-l
 export { registerTransactionReceiptIntegrationTests } from "./transaction-receipt";
 export { registerTransactionRootAdmissionTests } from "./transaction-root-admission";
 export { registerTransactionSessionHazardTests } from "./transaction-session-hazards";
+export { registerTransactionSessionObservationTests } from "./transaction-session-observations";
 export { registerTransactionPortCallBudgetTests } from "./transaction-statement-budget";
 export { registerTraversalLimitPushdownIntegrationTests } from "./traversal-limit-pushdown";
 export { registerTraversalIntegrationTests } from "./traversals";
