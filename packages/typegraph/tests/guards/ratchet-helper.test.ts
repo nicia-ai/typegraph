@@ -18,8 +18,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { format, resolveConfig } from "prettier";
 import { afterEach, describe, expect, it } from "vitest";
 
+import { writePerfDetails } from "../../scripts/perf-counts/write-details";
 import {
   assertRatchetCount,
   assertRatchetCounts,
@@ -66,6 +68,54 @@ afterEach(() => {
   for (const dir of temporaryDirectories.splice(0)) {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+describe("update JSON writers", () => {
+  it.each([
+    [
+      "perf details",
+      (filePath: string) => {
+        writePerfDetails({ sample: { byteBatches: [1, 2, 3] } }, filePath);
+      },
+    ],
+    [
+      "ratchet baselines",
+      (filePath: string) => {
+        writeRatchetBaselines(
+          { families: { "sample:long-family": { floor: 1, baseline: 2 } } },
+          filePath,
+        );
+      },
+    ],
+    [
+      "statement site ledger",
+      (filePath: string) => {
+        writeStatementSiteLedger(
+          {
+            files: {
+              "src/example.ts": {
+                floor: { s: 1, p: 2, d: 3, o: 4, v: 5, b: 6 },
+                baseline: { s: 1, p: 2, d: 3, o: 4, v: 5, b: 6 },
+              },
+            },
+          },
+          filePath,
+        );
+      },
+    ],
+  ] as const)("matches Prettier for %s", async (_name, write) => {
+    const filePath = path.join(createFixtureDir(), "sample.json");
+    write(filePath);
+    const repoRoot = path.resolve(import.meta.dirname, "../../../..");
+    const config = await resolveConfig(path.join(repoRoot, "sample.json"));
+    const output = fs.readFileSync(filePath, "utf8");
+    expect(output).toBe(
+      await format(JSON.stringify(JSON.parse(output)), {
+        ...config,
+        parser: "json",
+      }),
+    );
+  });
 });
 
 describe("shared ratchet helper", () => {
