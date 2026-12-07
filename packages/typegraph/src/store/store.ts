@@ -294,7 +294,6 @@ import {
 import { prepareStoreVerbSchemaTighteningPreflight } from "../schema/tightening-preflight";
 import { type SerializedSchema } from "../schema/types";
 import { nowIso } from "../utils/date";
-import { generateId } from "../utils/id";
 import { createDataKeyedBag, hasOwnKey } from "../utils/object";
 import { requireDefined } from "../utils/presence";
 import { settleAll } from "../utils/settle-all";
@@ -565,7 +564,6 @@ import {
   transactionChildSurfaceCarrier,
 } from "./runtime-port";
 import {
-  publishSavepointEffect,
   registerSavepointState,
   releaseSavepointState,
 } from "./savepoint-state";
@@ -578,6 +576,21 @@ import {
   validateStore as validateStoreImpl,
   type ValidateStoreOptions,
 } from "./store-analysis";
+import {
+  asError,
+  type BulkOperationHookRunner,
+  createBufferedBulkHookRunner,
+  createBufferedHookRunner,
+  createHookContext,
+  createOperationContext,
+  immediateBulkHookRunner,
+  immediateHookRunner,
+  type OperationHookRunner,
+  type PendingOperationOutcome,
+  reportError,
+  runBeforeWrite,
+  type TransactionWriteHook,
+} from "./store-hooks";
 import {
   coalescesUnchangedUpserts,
   maybeRefreshStatisticsAfterBulk,
@@ -642,7 +655,6 @@ import {
   type BulkFindEdgesToResult,
   type BulkFindRuntimeEdgesFromParams,
   type BulkFindRuntimeEdgesFromResult,
-  type BulkOperationHookContext,
   type CompositionCascadedPart,
   type DynamicEdgeCollection,
   type DynamicNodeCollection,
@@ -657,14 +669,11 @@ import {
   type HeterogeneousNodeUpsertResult,
   type HistoryStoreOptions,
   type HistoryTransactionContext,
-  type HookContext,
   type LiveStoreOptions,
   type MeasurableAdapterTransactionContext,
   type MeasurableHistoryTransactionContext,
   type Node,
   type NodeReferenceLookup,
-  type OperationHookContext,
-  type OperationOutcomeFacts,
   type QueryHookContext,
   type RecordedHeterogeneousNodeWriteBatch,
   type RecordedReadStoreOptions,
@@ -821,56 +830,6 @@ function withPortEntry<T>(
  *   .execute();
  * ```
  */
-
-/** One place for the hooks' error normalization. */
-function asError(error: unknown): Error {
-  return error instanceof Error ? error : new Error(String(error));
-}
-
-/** The `(hook context, operation body)` wrapper shape operation contexts carry. */
-type OperationHookRunner = <T>(
-  ctx: OperationHookContext,
-  fn: () => Promise<T>,
-  didWrite?: (result: T) => boolean,
-  operationFacts?: (result: T) => OperationOutcomeFacts | undefined,
-) => Promise<T>;
-
-/**
- * THE one place a start context becomes an end context: the facts the
- * operation learned while it ran, folded on. `onOperationStart` always sees
- * the bare context — the facts do not exist yet — so the immediate and
- * buffered runners share this fold rather than each re-spelling the spread
- * and drifting on which hook gets the enriched object.
- */
-function operationEndContext<T>(
-  ctx: OperationHookContext,
-  result: T,
-  operationFacts:
-    ((result: T) => OperationOutcomeFacts | undefined) | undefined,
-): OperationHookContext {
-  const facts = operationFacts?.(result);
-  return facts === undefined ? ctx : { ...ctx, ...facts };
-}
-
-type BulkOperationHookRunner = <T extends Readonly<{ affectedCount: number }>>(
-  ctx: BulkOperationHookContext,
-  fn: () => Promise<T>,
-) => Promise<T>;
-
-/** A committed-inside-the-transaction operation awaiting the outer COMMIT. */
-type PendingOperationOutcome =
-  | Readonly<{
-      type: "operation";
-      ctx: OperationHookContext;
-      durationMs: number;
-      outcome: "written" | "unchanged" | "unknown";
-    }>
-  | Readonly<{
-      type: "bulkOperation";
-      ctx: BulkOperationHookContext;
-      affectedCount: number;
-      durationMs: number;
-    }>;
 
 /**
  * The session one `store.transaction` attempt runs in, with what it bound
@@ -1107,25 +1066,6 @@ async function reconcileTransactionClearState(
     return false;
   }
   return true;
-}
-
-type TransactionWriteHook = Readonly<{
-  before: (entry: OperationEntry) => Promise<void>;
-  after: (entry: OperationEntry) => void;
-}>;
-
-async function runBeforeWrite<T>(
-  writeHook: TransactionWriteHook | undefined,
-  entry: OperationEntry,
-  run: () => Promise<T>,
-): Promise<T> {
-  if (writeHook === undefined) return run();
-  await writeHook.before(entry);
-  try {
-    return await run();
-  } finally {
-    writeHook.after(entry);
-  }
 }
 
 /**
@@ -4824,8 +4764,13 @@ export class StoreImplementation<
             writeAccess.readOnly ?
               holdReadOnlyTransaction(session.native, this.graphId)
             : undefined;
-          const runHooks = this.#createBufferedHookRunner(pending, session);
-          const runBulkHooks = this.#createBufferedBulkHookRunner(
+          const runHooks = createBufferedHookRunner(
+            this.#state,
+            pending,
+            session,
+          );
+          const runBulkHooks = createBufferedBulkHookRunner(
+            this.#state,
             pending,
             session,
           );
@@ -4968,7 +4913,7 @@ export class StoreImplementation<
         if (!frame.willRetry(error)) {
           const failure = asError(frame.reportedFailure(error));
           for (const outcome of pending) {
-            this.#reportError(outcome.ctx, failure);
+            reportError(this.#state, outcome.ctx, failure);
           }
         }
         throw error;
@@ -6038,9 +5983,9 @@ export class StoreImplementation<
       openedReadOnly || nativeReadOnlyGraphId(session.native) !== undefined;
     const sessionHandle = enterOperation(session).backend;
     const txBackend = sessionHandle;
-    const runHooks = bufferedHooks ?? this.#immediateHookRunner(session);
+    const runHooks = bufferedHooks ?? immediateHookRunner(this.#state, session);
     const runBulkHooks =
-      bufferedBulkHooks ?? this.#immediateBulkHookRunner(session);
+      bufferedBulkHooks ?? immediateBulkHookRunner(this.#state, session);
     if (receiptRecorder !== undefined) {
       registerSavepointState(session.native, receiptRecorder.checkpoint);
     }
@@ -9305,24 +9250,6 @@ export class StoreImplementation<
 
   // === Internal: Operation Contexts ===
 
-  #immediateHookRunner(session?: TransactionSession): OperationHookRunner {
-    return <T>(
-      ctx: OperationHookContext,
-      fn: () => Promise<T>,
-      didWrite?: (result: T) => boolean,
-      operationFacts?: (result: T) => OperationOutcomeFacts | undefined,
-    ) => this.#withOperationHooks(ctx, fn, didWrite, operationFacts, session);
-  }
-
-  #immediateBulkHookRunner(
-    session?: TransactionSession,
-  ): BulkOperationHookRunner {
-    return <T extends Readonly<{ affectedCount: number }>>(
-      ctx: BulkOperationHookContext,
-      fn: () => Promise<T>,
-    ) => this.#withBulkOperationHooks(ctx, fn, session);
-  }
-
   /**
    * The slice of a node operation context `applyIdentityWindowEnd` reads, for
    * the import update leg, which holds no operation context of its own.
@@ -9347,8 +9274,10 @@ export class StoreImplementation<
    * absent there.
    */
   #createNodeOperationContext(
-    runHooks: OperationHookRunner = this.#immediateHookRunner(),
-    runBulkHooks: BulkOperationHookRunner = this.#immediateBulkHookRunner(),
+    runHooks: OperationHookRunner = immediateHookRunner(this.#state),
+    runBulkHooks: BulkOperationHookRunner = immediateBulkHookRunner(
+      this.#state,
+    ),
     attempt = 1,
     receiptRecorders: readonly TransactionReceiptRecorder[] = [],
     isReadOnlyTransaction?: () => boolean,
@@ -9447,7 +9376,14 @@ export class StoreImplementation<
           },
         }),
       createOperationContext: (operation, entity, kind, id) =>
-        this.#createOperationContext(operation, entity, kind, id, attempt),
+        createOperationContext(
+          this.#state,
+          operation,
+          entity,
+          kind,
+          id,
+          attempt,
+        ),
       withOperationHooks: runHooks,
       // Present only inside a receipt-tracked transaction; its absence is
       // why a top-level delete records nothing (there is no receipt to
@@ -9465,7 +9401,7 @@ export class StoreImplementation<
           },
         }),
       createBulkOperationContext: (operation, kind) => ({
-        ...this.#createHookContext(attempt),
+        ...createHookContext(this.#state, attempt),
         operation,
         entity: "node",
         kind,
@@ -9475,7 +9411,7 @@ export class StoreImplementation<
   }
 
   #createEdgeOperationContext(
-    runHooks: OperationHookRunner = this.#immediateHookRunner(),
+    runHooks: OperationHookRunner = immediateHookRunner(this.#state),
     attempt = 1,
     getSchemaVersion: () => number | undefined = () =>
       this.#state.schemaMetadata.schemaVersion,
@@ -9496,7 +9432,14 @@ export class StoreImplementation<
       uniqueSidecarBatch: this.#state.uniqueSidecarBatch,
       statementExecution: this.#state.statementExecution,
       createOperationContext: (operation, entity, kind, id) =>
-        this.#createOperationContext(operation, entity, kind, id, attempt),
+        createOperationContext(
+          this.#state,
+          operation,
+          entity,
+          kind,
+          id,
+          attempt,
+        ),
       withOperationHooks: runHooks,
     };
   }
@@ -9568,7 +9511,7 @@ export class StoreImplementation<
     attempt = 1,
   ): Promise<readonly T[]> {
     const ctx: QueryHookContext = {
-      ...this.#createHookContext(attempt),
+      ...createHookContext(this.#state, attempt),
       sql,
       params,
     };
@@ -9582,204 +9525,9 @@ export class StoreImplementation<
       });
       return rows;
     } catch (error) {
-      this.#reportError(ctx, asError(error));
+      reportError(this.#state, ctx, asError(error));
       throw error;
     }
-  }
-
-  /**
-   * `attempt` is 1 everywhere outside a retried `store.transaction`; its
-   * attempt factory is the only caller that threads its own attempt number
-   * through, so a listener can tell a replay from a fresh operation.
-   */
-  #createHookContext(attempt = 1): HookContext {
-    return {
-      operationId: generateId(),
-      graphId: this.graphId,
-      startedAt: new Date(),
-      attempt,
-    };
-  }
-
-  #createOperationContext(
-    operation: "create" | "update" | "delete",
-    entity: KindEntity,
-    kind: string,
-    id: string,
-    attempt = 1,
-  ): OperationHookContext {
-    return {
-      ...this.#createHookContext(attempt),
-      operation,
-      entity,
-      kind,
-      id,
-    };
-  }
-
-  async #withOperationHooks<T>(
-    ctx: OperationHookContext,
-    fn: () => Promise<T>,
-    didWrite?: (result: T) => boolean,
-    operationFacts?: (result: T) => OperationOutcomeFacts | undefined,
-    session?: TransactionSession,
-  ): Promise<T> {
-    this.#state.hooks.onOperationStart?.(ctx);
-    const startTime = Date.now();
-    try {
-      const result = await fn();
-      const durationMs = Date.now() - startTime;
-      const endContext = operationEndContext(ctx, result, operationFacts);
-      const outcome =
-        didWrite === undefined ? "unknown"
-        : didWrite(result) ? "written"
-        : "unchanged";
-      publishSavepointEffect(
-        session?.native,
-        () =>
-          this.#state.hooks.onOperationEnd?.(endContext, {
-            durationMs,
-            outcome,
-          }),
-        (cause) => {
-          this.#reportError(endContext, asError(cause));
-        },
-      );
-      return result;
-    } catch (error) {
-      this.#reportError(ctx, asError(error));
-      throw error;
-    }
-  }
-
-  async #withBulkOperationHooks<T extends Readonly<{ affectedCount: number }>>(
-    ctx: BulkOperationHookContext,
-    fn: () => Promise<T>,
-    session?: TransactionSession,
-  ): Promise<T> {
-    this.#state.hooks.onBulkOperationStart?.(ctx);
-    const startTime = Date.now();
-    try {
-      const result = await fn();
-      const durationMs = Date.now() - startTime;
-      publishSavepointEffect(
-        session?.native,
-        () =>
-          this.#state.hooks.onBulkOperationEnd?.(ctx, {
-            affectedCount: result.affectedCount,
-            durationMs,
-          }),
-        (cause) => {
-          this.#reportError(ctx, asError(cause));
-        },
-      );
-      return result;
-    } catch (error) {
-      this.#reportError(ctx, asError(error));
-      throw error;
-    }
-  }
-
-  /**
-   * THE one caller of `hooks.onError`. A hook that throws while being told
-   * about a failure must not replace that failure: the error being reported
-   * is what the caller — and, for a unit nested in a retried transaction,
-   * the retry owner classifying it — receives, so the hook's own exception
-   * is discarded here (see `StoreHooks.onError`).
-   */
-  #reportError(ctx: HookContext, error: Error): void {
-    try {
-      this.#state.hooks.onError?.(ctx, error);
-    } catch {
-      // Discarded on purpose; see `StoreHooks.onError`.
-    }
-  }
-
-  /**
-   * A hook runner for operations that execute INSIDE an explicit
-   * `store.transaction`: `onOperationStart` (and a failed operation's
-   * `onError`) fire immediately — the attempt and the failure are real when
-   * they happen — but a successful operation's `onOperationEnd` is only
-   * BUFFERED. `transaction()` flushes the buffer after the backend COMMIT
-   * succeeds, or converts every buffered success into `onError` when the
-   * transaction fails, so `onOperationEnd` always means durably committed
-   * even for operations nested in a caller-controlled transaction.
-   */
-  #createBufferedHookRunner(
-    pending: PendingOperationOutcome[],
-    session: TransactionSession,
-  ): OperationHookRunner {
-    return async <T>(
-      ctx: OperationHookContext,
-      fn: () => Promise<T>,
-      didWrite?: (result: T) => boolean,
-      operationFacts?: (result: T) => OperationOutcomeFacts | undefined,
-    ): Promise<T> => {
-      this.#state.hooks.onOperationStart?.(ctx);
-      const startTime = Date.now();
-      try {
-        const result = await fn();
-        const endContext = operationEndContext(ctx, result, operationFacts);
-        const outcome = {
-          type: "operation",
-          ctx: endContext,
-          durationMs: Date.now() - startTime,
-          outcome:
-            didWrite === undefined ? "unknown"
-            : didWrite(result) ? "written"
-            : "unchanged",
-        } satisfies PendingOperationOutcome;
-        publishSavepointEffect(
-          session.native,
-          () => {
-            pending.push(outcome);
-          },
-          (cause) => {
-            this.#reportError(endContext, asError(cause));
-          },
-        );
-        return result;
-      } catch (error) {
-        this.#reportError(ctx, asError(error));
-        throw error;
-      }
-    };
-  }
-
-  /** Buffered counterpart for set-based operations inside `transaction()`. */
-  #createBufferedBulkHookRunner(
-    pending: PendingOperationOutcome[],
-    session: TransactionSession,
-  ): BulkOperationHookRunner {
-    return async <T extends Readonly<{ affectedCount: number }>>(
-      ctx: BulkOperationHookContext,
-      fn: () => Promise<T>,
-    ): Promise<T> => {
-      this.#state.hooks.onBulkOperationStart?.(ctx);
-      const startTime = Date.now();
-      try {
-        const result = await fn();
-        const outcome = {
-          type: "bulkOperation",
-          ctx,
-          affectedCount: result.affectedCount,
-          durationMs: Date.now() - startTime,
-        } satisfies PendingOperationOutcome;
-        publishSavepointEffect(
-          session.native,
-          () => {
-            pending.push(outcome);
-          },
-          (cause) => {
-            this.#reportError(ctx, asError(cause));
-          },
-        );
-        return result;
-      } catch (error) {
-        this.#reportError(ctx, asError(error));
-        throw error;
-      }
-    };
   }
 
   // === Internal: Temporal Filtering ===
