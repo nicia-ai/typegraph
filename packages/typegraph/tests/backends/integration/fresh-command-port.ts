@@ -32,7 +32,12 @@ import { z } from "zod";
 import { createStoreWithSchema, defineGraph, defineNode } from "../../../src";
 import { RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE } from "../../../src/backend/advisory-lock-namespaces";
 import { resolveWriteFencePlan } from "../../../src/backend/capabilities/write-fence";
-import type { GraphBackend } from "../../../src/backend/types";
+import { carryGraphCommandPortSessionMetadata } from "../../../src/backend/command-contract";
+import { deriveBackend } from "../../../src/backend/derive-backend";
+import type {
+  GraphBackend,
+  GraphCommandPort,
+} from "../../../src/backend/types";
 import { CompilerInvariantError } from "../../../src/errors";
 import { isSqlFragment } from "../../../src/query/sql-fragment";
 import {
@@ -41,6 +46,7 @@ import {
 } from "../../../src/store/operation-scope";
 import {
   createRecordedGraphLockMemo,
+  executeGraphCommand,
   fenceLockOnlyDecision,
   type GraphWriteLock,
   lockRecordedGraphDecision,
@@ -286,6 +292,17 @@ function sessionMemo(operation: Operation): RecordedGraphLockMemo {
   return createRecordedGraphLockMemo(operationSession(operation));
 }
 
+function isCommandPort(value: unknown): value is GraphCommandPort {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "session" in value &&
+    (value.session === "root" || value.session === "transaction") &&
+    "execute" in value &&
+    typeof value.execute === "function"
+  );
+}
+
 export function registerFreshCommandPortIntegrationTests(
   context: IntegrationTestContext,
 ): void {
@@ -349,7 +366,7 @@ export function registerFreshCommandPortIntegrationTests(
       expect(fresh).toEqual(stable);
     });
 
-    it("a lock-only decision on a fresh port read takes its own session's memo and refuses another transaction's memo and lock", async () => {
+    it("a lock-only decision reuses its session memo without a port read while commands read fresh ports", async () => {
       const backend = context.getStore().backend;
       const counts: CallCounts = {
         statements: 0,
@@ -372,10 +389,39 @@ export function registerFreshCommandPortIntegrationTests(
         return { memo, lock };
       });
       const observed = await wrapped.transaction(async (transaction) => {
-        const operation = enterTransactionOperation(transaction);
+        const commandPorts: object[] = [];
+        const observedTransaction = deriveBackend(transaction, {
+          get commands() {
+            const rawTransaction: unknown = Object.getPrototypeOf(transaction);
+            const basePort: unknown =
+              (
+                typeof rawTransaction === "object" &&
+                rawTransaction !== null &&
+                "commands" in rawTransaction
+              ) ?
+                rawTransaction.commands
+              : undefined;
+            if (!isCommandPort(basePort)) {
+              throw new Error("The transaction has no command port.");
+            }
+            const port: GraphCommandPort = {
+              session: basePort.session,
+              execute: (command, executionContext) => {
+                counts.commands += 1;
+                return basePort.execute(command, executionContext);
+              },
+            };
+            counts.commandReads += 1;
+            carryGraphCommandPortSessionMetadata(basePort, port);
+            commandPorts.push(port);
+            return port;
+          },
+        });
+        const operation = enterTransactionOperation(observedTransaction);
         const memo = sessionMemo(operation);
         counts.graphFences = 0;
         counts.commandReads = 0;
+        commandPorts.length = 0;
         const own = await decisionOutcome(
           lockRecordedGraphDecision(operation, graphId, undefined, memo),
         );
@@ -392,6 +438,36 @@ export function registerFreshCommandPortIntegrationTests(
           subject: "fresh command port",
         });
         const freshnessReads = counts.commandReads - initialReads - memoReads;
+        const command = (id: string) => ({
+          kind: "node.create" as const,
+          plan: {
+            entity: "node" as const,
+            params: {
+              graphId,
+              kind: "FreshPortItem",
+              id,
+              props: { label: id },
+            },
+            idGenerated: true,
+            mode: { kind: "ordinary" as const },
+            claims: [],
+            projections: [],
+          },
+        });
+        const beforeCommands = counts.commandReads;
+        await executeGraphCommand(operation, command("first-command"), {
+          graphId,
+          lock: held,
+        });
+        const firstCommandReads = counts.commandReads - beforeCommands;
+        const afterFirstCommand = counts.commandReads;
+        await executeGraphCommand(operation, command("second-command"), {
+          graphId,
+          lock: held,
+        });
+        const secondCommandReads = counts.commandReads - afterFirstCommand;
+        const freshCommands =
+          commandPorts.length === 2 && commandPorts[0] !== commandPorts[1];
         const ownFences = counts.graphFences;
         counts.statements = 0;
         counts.graphFences = 0;
@@ -405,6 +481,8 @@ export function registerFreshCommandPortIntegrationTests(
           own,
           ownFences,
           ownPortReads: [initialReads, memoReads, freshnessReads],
+          commandPortReads: [firstCommandReads, secondCommandReads],
+          freshCommands,
           otherMemo,
           otherLock,
           otherStatements: counts.statements,
@@ -418,7 +496,9 @@ export function registerFreshCommandPortIntegrationTests(
         plan: plan.kind,
         own: "decided",
         ownFences: keyed ? 1 : 0,
-        ownPortReads: keyed ? [1, 1, 0] : [0, 0, 0],
+        ownPortReads: [0, 0, 0],
+        commandPortReads: [1, 1],
+        freshCommands: true,
         otherMemo: keyed ? "refused" : "decided",
         otherLock: keyed ? "refused" : "decided",
         otherStatements: 0,

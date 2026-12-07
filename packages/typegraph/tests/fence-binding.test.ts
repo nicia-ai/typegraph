@@ -45,7 +45,11 @@ import { openProvenanceStore } from "../src/graph-merge/provenance-store";
 import { unwrap } from "../src/graph-merge/result";
 import { asBranchId } from "../src/graph-merge/types";
 import { lockStoreWriteFence } from "../src/store/operations/write-fence-prelude";
-import { lockRecordedGraphWrite } from "../src/store/recorded-capture/clock";
+import {
+  executeGraphCommand,
+  isKeyedGraphWriteLock,
+  lockRecordedGraphWrite,
+} from "../src/store/recorded-capture/clock";
 import { withRootWrite } from "../src/store/statements";
 import { requireDefined } from "../src/utils/presence";
 import {
@@ -107,16 +111,26 @@ describe("the keyed source's way back", () => {
 });
 
 describe("the fence seam's resolvers", () => {
-  it("are imported by clock.ts alone", () => {
+  it("are imported by the recorded clock and write transaction", () => {
     expect(importersOf(["fenceTargetOf", "graphCommandPortOf"])).toEqual([
+      "src/store/operations/autocommit-single-statement.ts",
       "src/store/operations/node-row-locks.ts",
+      "src/store/operations/write-transaction.ts",
       "src/store/recorded-capture/clock.ts",
     ]);
   });
 });
 
+describe("the bundled statement resolver", () => {
+  it("is imported by bind.ts alone", () => {
+    expect(importersOf(["statementMembers"])).toEqual([
+      "src/backend/capabilities/bind.ts",
+    ]);
+  });
+});
+
 describe("a graph-write fence over a source without a command port", () => {
-  it("is refused before any statement", async () => {
+  it("acquires without a port and refuses the first command before another statement", async () => {
     const logged = await createLoggedPostgresBackend();
     try {
       await logged.backend.transaction(async (transaction) => {
@@ -132,13 +146,38 @@ describe("a graph-write fence over a source without a command port", () => {
         );
         logged.reset();
 
-        await expect(
-          lockRecordedGraphWrite(
-            enterTransactionOperation(portless),
-            "graph-a",
-            undefined,
+        const operation = enterTransactionOperation(portless);
+        const lock = await lockRecordedGraphWrite(
+          operation,
+          "graph-a",
+          undefined,
+        );
+        expect(executes).toBe(1);
+        expect(isKeyedGraphWriteLock(lock)).toBe(true);
+        const statementsAfterFence = logged.statements.length;
+
+        expect(() =>
+          executeGraphCommand(
+            operation,
+            {
+              kind: "node.create",
+              plan: {
+                entity: "node",
+                params: {
+                  graphId: "graph-a",
+                  kind: "FenceProbe",
+                  id: "probe",
+                  props: {},
+                },
+                idGenerated: true,
+                mode: { kind: "ordinary" },
+                claims: [],
+                projections: [],
+              },
+            },
+            { graphId: "graph-a", lock },
           ),
-        ).rejects.toThrow(
+        ).toThrow(
           expect.objectContaining({
             name: CompilerInvariantError.name,
             message: expect.stringContaining(
@@ -146,10 +185,7 @@ describe("a graph-write fence over a source without a command port", () => {
             ) as unknown,
           }),
         );
-        expect({ executes, statements: logged.statements.length }).toEqual({
-          executes: 0,
-          statements: 0,
-        });
+        expect(logged.statements).toHaveLength(statementsAfterFence);
       });
     } finally {
       await logged.close();

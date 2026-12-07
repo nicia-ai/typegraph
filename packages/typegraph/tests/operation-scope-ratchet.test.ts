@@ -95,20 +95,49 @@ import {
  */
 const RAW_STATEMENT_TARGET_BASELINE = {
   "operations/edge": 9,
-  "operations/node": 7,
+  // Transitional +2 (owner: L): `assertNodeUpdatePreconditionSupported` and
+  // `nodeRowPrecondition` take `StatementSource`, whose legacy arm admits a
+  // raw transaction.
+  // Transitional +3 (owner: L, P10): `assertNodeKindUpdateSupported`,
+  // `executeNodeFindByConstraint`, and `executeNodeBulkFindByConstraint`
+  // accept the same legacy source arm until L removes it.
+  "operations/node": 12,
   "operations/composition": 15,
-  "operations/write": 2,
+  // Transitional +6 (owner: L): `bundledRootAutocommitBackendOf`,
+  // `isSchemaFencedInsertEligibleSource`, `canFuseSchemaFenceInFirstWrite`,
+  // `isAutocommitSingleStatementWrite`, `resolveWriteTransactionMode`, and
+  // `constraintFenceRefusal` take `StatementSource`/`BoundarySource`, whose
+  // legacy arm admits a raw transaction.
+  // Transitional +1 (owner: L): `diagnoseFusedSchemaFenceNoRow` takes a
+  // keyed source whose legacy arm admits its backend-typed callers.
+  "operations/write": 9,
   // Transitional +1 (owner: L): `readRevisionOriginFrom` takes a
   // `StatementSource`, whose legacy arm admits a raw transaction. Deleting
   // that arm returns this family to 22.
-  "recorded-capture": 23,
-  claims: 16,
+  // Transitional +9 (owner: L, R-b1): removed by the legacy-arm deletion.
+  // Transitional +1 (owner: L, FOLD-C6b R1): lockRecordedGraphWrite widened to
+  // StatementSource for B2b.
+  "recorded-capture": 33,
+  // Transitional +8 (owner: L): `withNodeCreateClaims`,
+  // `withNodeCreateClaimsBatch`, `releaseNodeClaims`,
+  // `hardDeleteClaimsByNodeIds`, `withNodeClaimTransition`,
+  // `requireBatchProbe`, `validateResolvedNodeClaims`, and
+  // `applyResolvedNodeClaims` take `StatementSource` (directly or via
+  // `UniquenessContext`), whose legacy arm admits a raw transaction.
+  claims: 24,
   // transitional: owner L, removed by the legacy-arm deletion
   "search-sync": 8,
   collections: 0,
   // Iterative algorithms hold a root or operation-scoped statement target.
-  // The 17th is transitional: owner L, removed by the legacy-arm deletion.
-  store: 17,
+  // Transitional (owner: L, removed by the legacy-arm deletion): the 17th
+  // (W2a), the 18th (R-b1), and W2b-early's +3 `nodeInsertDispatch`,
+  // `edgeInsertDispatch`, and `assertClearValidToSupported`.
+  // Transitional +8 (R-b1-T, owner L): assertValidEdgeWeights,
+  // frontierIndexIdentifier, countWorkingTableRows, seedWorkingTableFromNodes,
+  // fetchVisibleWorkingNodes, reduceExpandedWorkingSet,
+  // compileWorkingTableExpansion, and compileWorkingTableEdgeExpansion admit
+  // the legacy arm until L removes it.
+  store: 29,
 } as const satisfies Record<StoreFamily, number>;
 
 /**

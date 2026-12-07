@@ -77,18 +77,16 @@ async function executeConvergence(
   command: EdgeConvergeCreateCommand,
 ): Promise<EdgeConvergeCreateCommandResult> {
   return backend.transaction(async (transaction) => {
-    const coordination = await lockRecordedGraphWrite(
-      enterTransactionOperation(transaction),
+    const operation = enterTransactionOperation(transaction);
+    const lock = await lockRecordedGraphWrite(
+      operation,
       command.plan.params.graphId,
       undefined,
     );
-    const result = await transaction.commands.execute(
-      command,
-      graphCommandExecutionContext(
-        "transaction",
-        coordination.coordination ?? "none",
-      ),
-    );
+    const result = await executeGraphCommand(operation, command, {
+      graphId: command.plan.params.graphId,
+      lock,
+    });
     assertCommandResultMatchesCommand(command, result);
     return result;
   });

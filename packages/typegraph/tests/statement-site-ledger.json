@@ -156,7 +156,7 @@
       "s": 1,
       "p": 0,
       "d": 0,
-      "o": 3,
+      "o": 2,
       "v": 0,
       "b": 5
     },
@@ -222,7 +222,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 2
+      "b": 1
     },
     "src/identity/sql-target.ts": {
       "s": 0,
@@ -262,7 +262,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 4
+      "b": 3
     },
     "src/interchange/stream-source.ts": {
       "s": 0,
@@ -508,9 +508,9 @@
       "s": 0,
       "p": 0,
       "d": 0,
-      "o": 2,
+      "o": 1,
       "v": 0,
-      "b": 4
+      "b": 0
     },
     "src/store/algorithms/label-propagation.ts": {
       "s": 0,
@@ -569,7 +569,7 @@
       "b": 2
     },
     "src/store/claims/edge-claims.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -582,7 +582,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 5
+      "b": 0
     },
     "src/store/claims/resolved-node-claims.ts": {
       "s": 0,
@@ -590,7 +590,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 1
+      "b": 0
     },
     "src/store/claims/verify.ts": {
       "s": 0,
@@ -703,7 +703,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 2
+      "b": 0
     },
     "src/store/inspect-graph-storage.ts": {
       "s": 0,
@@ -783,7 +783,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 3
+      "b": 0
     },
     "src/store/operations/composition-cascade.ts": {
       "s": 0,
@@ -815,7 +815,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 28
+      "b": 20
     },
     "src/store/operations/edge-write-fences.ts": {
       "s": 0,
@@ -847,7 +847,7 @@
       "d": 0,
       "o": 0,
       "v": 1,
-      "b": 50
+      "b": 33
     },
     "src/store/operations/node-row-locks.ts": {
       "s": 0,
@@ -863,10 +863,10 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 3
+      "b": 0
     },
     "src/store/operations/node-write-pipeline.ts": {
-      "s": 2,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -903,7 +903,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 15
+      "b": 9
     },
     "src/store/read-set-fence.ts": {
       "s": 0,
@@ -944,7 +944,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 6
+      "b": 5
     },
     "src/store/recorded-capture/flush.ts": {
       "s": 0,
@@ -976,7 +976,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 7
+      "b": 0
     },
     "src/store/recorded-capture/schema-version.ts": {
       "s": 1,
@@ -1052,7 +1052,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 1
+      "b": 0
     },
     "src/store/statements.ts": {
       "s": 0,
@@ -1100,7 +1100,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 1
+      "b": 0
     }
   }
 }

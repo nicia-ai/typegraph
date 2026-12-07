@@ -22,7 +22,8 @@
  * The scan implements the rule's selectors exactly — a call through a
  * member expression, a hoist of a member into a local, a
  * `requireDefined(...)` wrap, and a statement-facade
- * `dispatch(source, "member", …)` — and, like the rule, deliberately does NOT match
+ * `dispatch(source, "member", …)` or
+ * `resolveNodeSetUpdateMember(source, "member")` — and, like the rule, deliberately does NOT match
  * capability probes (`x.member === undefined`), which are legitimate.
  *
  * Following `data-keyed-bag-ratchet.test.ts`'s rationale: no ESLint API, no
@@ -33,6 +34,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { RuleTester } from "eslint";
+import { builtinRules } from "eslint/use-at-your-own-risk";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
@@ -41,6 +44,7 @@ import {
   profileCovers,
   WRITE_MEMBER_NAMES,
   WRITE_PIPELINE_EXEMPTIONS,
+  WRITE_PIPELINE_RESTRICTIONS,
   writePipelineBlocks,
 } from "../eslint/write-pipeline-inventory.mjs";
 import { GRAPH_BACKEND_MEMBER_CLASSES } from "../src/backend/member-classes";
@@ -209,13 +213,14 @@ function scanSourceText(
     ) {
       record(node, "commands");
     }
-    // 4. the statement facade: dispatch(source, "insertNode", params) is the
-    // call source.insertNode(params); a bag key ("commands.execute") calls
-    // through its bag.
+    // 4. Statement facades: dispatch(source, "insertNode", params) is the
+    // call source.insertNode(params); the set-update accessor holds a deferred
+    // write, and a bag key ("commands.execute") calls through its bag.
     if (
       ts.isCallExpression(node) &&
       ts.isIdentifier(node.expression) &&
-      node.expression.text === "dispatch"
+      (node.expression.text === "dispatch" ||
+        node.expression.text === "resolveNodeSetUpdateMember")
     ) {
       const key = node.arguments[1];
       const member =
@@ -547,6 +552,13 @@ describe("write-pipeline ratchet", () => {
     expect(
       write('export const go = () => dispatch(b, "commands.execute", c);\n'),
     ).toHaveLength(1);
+    expect(
+      write(
+        'export const go = () => resolveNodeSetUpdateMember(b, "updateNodeSet");\n',
+      ),
+    ).toEqual([
+      { file: "src/store/ratchet-probe.ts", member: "updateNodeSet", line: 1 },
+    ]);
 
     // …and the shapes it must NOT flag: capability probes and unrelated names.
     expect(
@@ -664,3 +676,39 @@ describe("write-pipeline lint blocks", () => {
     ).toBe(false);
   });
 });
+
+// Exercise the real ESLint selector: reverting the accessor arm must make this
+// invalid case pass unexpectedly.
+RuleTester.describe = describe;
+RuleTester.it = it;
+RuleTester.itOnly = it.only;
+// eslint-disable-next-line @typescript-eslint/no-deprecated -- ESLint exposes its core rule here.
+const noRestrictedSyntax = builtinRules.get("no-restricted-syntax");
+if (noRestrictedSyntax === undefined)
+  throw new Error("ESLint no longer ships no-restricted-syntax.");
+const accessorRestriction = WRITE_PIPELINE_RESTRICTIONS.find((restriction) =>
+  restriction.selector.includes("arguments.1.value"),
+);
+if (accessorRestriction === undefined)
+  throw new Error("Set-update accessor write restriction is missing.");
+new RuleTester({
+  languageOptions: { ecmaVersion: "latest", sourceType: "module" },
+}).run(
+  "set-update accessor obeys write-pipeline restriction",
+  noRestrictedSyntax,
+  {
+    valid: [
+      {
+        code: 'resolveNodeSetUpdateMember(source, "getNode");',
+        options: [accessorRestriction],
+      },
+    ],
+    invalid: [
+      {
+        code: 'resolveNodeSetUpdateMember(source, "updateNodeSet");',
+        options: [accessorRestriction],
+        errors: [{ message: accessorRestriction.message }],
+      },
+    ],
+  },
+);

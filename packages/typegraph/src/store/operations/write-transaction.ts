@@ -84,8 +84,12 @@ import { engineSerializedWriterSlotStatement } from "../../backend/sqlite-writer
 import { asControlSql } from "../../backend/statement-class";
 import {
   dispatch,
+  fenceTargetOf,
   hasStatement,
+  type KeyedSource,
   type Operation,
+  operationFacts,
+  type StatementSource,
 } from "../../backend/statements";
 import { type GraphBackend } from "../../backend/types";
 import {
@@ -97,6 +101,7 @@ import {
 import { type SqlSchema } from "../../query/compiler/schema";
 import { sql } from "../../query/sql-fragment";
 import { asCompiledRowsSql } from "../../query/sql-intent";
+import { requireDefined } from "../../utils/presence";
 import {
   isPostgresFailedTransactionError,
   isSqliteStaleSnapshotError,
@@ -134,13 +139,14 @@ import {
   runRecordedTransactionSavepoint,
 } from "../recorded-capture";
 import {
-  acquiredGraphWriteLockFromCombinedFence,
   acquiringGraphWriteFence,
   type GraphWriteLock,
+  isKeyedGraphWriteLock,
+  lockGraphWriteByCombinedFence,
   uncapturedGraphWriteLock,
 } from "../recorded-capture/clock";
 import { registerSavepointState } from "../savepoint-state";
-import { withEntryOperation } from "../statements";
+import { entryOperation, withEntryOperation } from "../statements";
 import {
   type OperationHookContext,
   type OperationOutcomeFacts,
@@ -635,7 +641,7 @@ export async function lockSchemaVersionForStoreWrite(
 ): Promise<void> {
   const expectedVersion = ctx.schemaVersion;
   if (expectedVersion === undefined) return;
-  const backend = operationEntryBackend(entry);
+  const source = entryOperation(entry);
 
   markNativeTransactionLowerOrderLock(
     operationEntrySession(entry)?.native,
@@ -646,7 +652,7 @@ export async function lockSchemaVersionForStoreWrite(
   const existingLease = leases?.get(leaseKey);
   if (existingLease !== undefined) return existingLease;
 
-  const acquisition = lockSchemaVersionForStoreWriteUncached(ctx, backend);
+  const acquisition = lockSchemaVersionForStoreWriteUncached(ctx, source);
   leases?.set(leaseKey, acquisition);
   try {
     await acquisition;
@@ -658,12 +664,12 @@ export async function lockSchemaVersionForStoreWrite(
 
 async function lockSchemaVersionForStoreWriteUncached(
   ctx: Pick<WriteTransactionContext, "graphId" | "schemaVersion">,
-  backend: StatementBackend,
+  source: Operation,
 ): Promise<void> {
   const expectedVersion = ctx.schemaVersion;
   if (expectedVersion === undefined) return;
 
-  if (resolveWriteTransactionMode(backend) === "none") {
+  if (resolveWriteTransactionMode(source) === "none") {
     // Reached from every call site above through many different fuse
     // failures (an ineligible kind, a derived backend an execution-boundary
     // proof does not cover, a provenance mismatch at the actual write
@@ -683,7 +689,7 @@ async function lockSchemaVersionForStoreWriteUncached(
     );
   }
 
-  if (!hasStatement(backend, "lockSchemaVersionForWrite")) {
+  if (!hasStatement(source, "lockSchemaVersionForWrite")) {
     throw new ConfigurationError(
       "This backend cannot fence schema-managed Store writes against a " +
         "concurrent schema change.",
@@ -694,7 +700,7 @@ async function lockSchemaVersionForStoreWriteUncached(
     );
   }
 
-  await dispatch(backend, "lockSchemaVersionForWrite", {
+  await dispatch(source, "lockSchemaVersionForWrite", {
     graphId: ctx.graphId,
     expectedVersion,
   });
@@ -713,7 +719,7 @@ async function lockSchemaVersionForStoreWriteUncached(
  */
 export async function diagnoseFusedSchemaFenceNoRow(
   ctx: Pick<WriteTransactionContext, "graphId" | "schemaVersion">,
-  source: StatementBackend,
+  source: KeyedSource<"getActiveSchema">,
 ): Promise<void> {
   const expectedVersion = ctx.schemaVersion;
   if (expectedVersion === undefined) return;
@@ -807,18 +813,19 @@ export type WriteUnitRefusalState =
  */
 export function resolveWriteUnitRefusal(
   ctx: Pick<WriteTransactionContext, "statementExecution">,
-  backend: StatementBackend,
+  source: StatementBackend | OperationEntry,
 ): WriteUnitRefusalState | undefined {
-  const boundary = resolveWriteTransactionBoundary(backend);
+  const boundary = resolveWriteTransactionBoundary(source);
   if (boundary.mode === "opened") return undefined;
   if (boundary.mode === "none") return "no-transaction";
   if (
     ctx.statementExecution?.supported !== true ||
-    !statementExecutionMembersReachable(backend, ctx.statementExecution)
+    !statementExecutionMembersReachable(source, ctx.statementExecution)
   ) {
     return "transaction-without-statement-execution";
   }
-  if (isSavepointlessSession(backend)) return "transaction-without-savepoints";
+  if (isSavepointlessSession(fenceTargetOf(source)))
+    return "transaction-without-savepoints";
   return undefined;
 }
 
@@ -831,11 +838,9 @@ export function runBulkHardDeleteWrites<T>(
   kind: string,
   writes: () => Promise<T>,
 ): Promise<T> {
-  const target = operationEntryBackend(frame);
   return runWritesAsRollbackUnit(
     ctx,
     frame,
-    target,
     mode,
     FRAME_WRITES_SAVEPOINT,
     writes,
@@ -845,7 +850,7 @@ export function runBulkHardDeleteWrites<T>(
         ctx.statementExecution?.supported === true
       ) {
         // Keep the binding diagnostic when only the target declined.
-        statementExecutionMembers(target, ctx.statementExecution);
+        statementExecutionMembers(frame, ctx.statementExecution);
       }
       throw new UnsupportedBackendCapabilityError(
         operation,
@@ -880,7 +885,6 @@ export function runBulkHardDeleteWrites<T>(
 export async function runWritesAsRollbackUnit<T>(
   ctx: Pick<WriteTransactionContext, "statementExecution">,
   frame: OperationEntry,
-  target: StatementBackend,
   transactionMode: WriteTransactionMode,
   savepoint: string,
   writes: () => Promise<T>,
@@ -888,7 +892,7 @@ export async function runWritesAsRollbackUnit<T>(
 ): Promise<T> {
   if (transactionMode === "opened") return writes();
   if (transactionMode === "none") refuse("no-transaction");
-  const refusal = resolveWriteUnitRefusal(ctx, target);
+  const refusal = resolveWriteUnitRefusal(ctx, frame);
   if (refusal !== undefined) refuse(refusal);
   const statementExecution = ctx.statementExecution;
   if (statementExecution?.supported !== true) {
@@ -896,7 +900,7 @@ export async function runWritesAsRollbackUnit<T>(
   }
   return runRecordedTransactionSavepoint(
     frame,
-    target,
+    frame,
     statementExecution,
     savepoint,
     async () => ({ action: "release", value: await writes() }),
@@ -921,9 +925,12 @@ const EXISTING_TRANSACTION_BOUNDARY: WriteTransactionBoundary = {
 };
 const NO_TRANSACTION_BOUNDARY: WriteTransactionBoundary = { mode: "none" };
 
+/** What the boundary decision is asked about until L narrows it to `Operation`. */
+type BoundarySource = StatementBackend | OperationEntry | StatementSource;
+
 /** The one owner of the {@link WriteTransactionBoundary} decision. */
 function resolveWriteTransactionBoundary(
-  source: StatementBackend | OperationEntry,
+  source: BoundarySource,
 ): WriteTransactionBoundary {
   if (!isRootBackend(source)) return EXISTING_TRANSACTION_BOUNDARY;
   return source.capabilities.execution.interactiveTransactions ?
@@ -933,7 +940,7 @@ function resolveWriteTransactionBoundary(
 
 /** The mode of {@link resolveWriteTransactionBoundary}'s decision. */
 export function resolveWriteTransactionMode(
-  backend: StatementBackend,
+  backend: BoundarySource,
 ): WriteTransactionMode {
   return resolveWriteTransactionBoundary(backend).mode;
 }
@@ -1083,12 +1090,12 @@ const CONSTRAINT_FENCE_ADVICE = {
  */
 export function constraintFenceRefusal(
   ctx: Readonly<{ graphId: string }>,
-  backend: StatementBackend,
+  backend: BoundarySource,
   reason: ConstraintFenceReason,
 ): ConfigurationError | undefined {
   if (resolveWriteTransactionMode(backend) !== "none") return undefined;
 
-  const verdict = resolveBatchWriteVerdict(backend, {
+  const verdict = resolveBatchWriteVerdict(operationFacts(backend), {
     needs: "constraint-needs-probe",
   });
 
@@ -1513,16 +1520,21 @@ async function runWriteFrameBody<T>(
       // one statement only when THIS frame owes both acquisitions; a held
       // graph lock must never suppress the per-write schema fence.
       const fenceParams = combinedSchemaGraphFence.params;
-      const fenceAcquisition = await acquiringGraphWriteFence(frame, () =>
-        dispatch(frame, "lockSchemaVersionAndGraphWrite", fenceParams),
-      );
-      // The combined statement acquired the real advisory lock, so mint
-      // graph/port-bound command coordination only after it returns.
-      lock = acquiredGraphWriteLockFromCombinedFence(
-        frame,
-        ctx.graphId,
-        fenceAcquisition,
-        recordedGraphLockMemoOf(frame),
+      lock = requireDefined(
+        await lockGraphWriteByCombinedFence(
+          frame,
+          ctx.graphId,
+          (stepSource) =>
+            acquiringGraphWriteFence(stepSource, () =>
+              dispatch(
+                stepSource,
+                "lockSchemaVersionAndGraphWrite",
+                fenceParams,
+              ),
+            ),
+          recordedGraphLockMemoOf(frame),
+        ),
+        "The combined schema and graph fence returned no acquisition.",
       );
     }
   } catch (error) {
@@ -1612,7 +1624,7 @@ export function acquireManagedWriteFences(
     ctx,
     entry,
     async (_operation, lock, _transactionMode, frame) => {
-      if (lock.coordination !== undefined) return lock;
+      if (isKeyedGraphWriteLock(lock)) return lock;
       return lockRecordedGraphWrite(
         frame,
         ctx.graphId,

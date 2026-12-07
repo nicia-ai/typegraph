@@ -130,7 +130,7 @@ export type BundleMemberAccessRow = Readonly<{
   receiverType: string;
   /**
    * Which arm of the receiver test accepted this candidate; `"facade"` is a
-   * statement-facade call (`dispatch` / `hasStatement`), whose key names the
+   * statement-facade call (`dispatch` / `hasStatement` / `statementMember`), whose key names the
    * member.
    */
   arm: "declared" | "derived" | "facade";
@@ -414,11 +414,13 @@ const BACKEND_TYPE_REFERENCE_PATTERN =
 const packageRoot = path.resolve(import.meta.dirname, "..");
 const sourceRoot = path.join(packageRoot, "src");
 
-/** The statement facade, and its two functions that name a member by key. */
+/** The statement facade, and its functions that name a member by key. */
 const STATEMENT_FACADE_FILE = path.join(sourceRoot, "backend/statements.ts");
 const STATEMENT_FACADE_FUNCTIONS: ReadonlySet<string> = new Set([
   "dispatch",
   "hasStatement",
+  "statementMember",
+  "resolveNodeSetUpdateMember",
 ]);
 
 function toSourceRelativePosixPath(fileName: string): string {
@@ -742,9 +744,10 @@ function candidateFromNode(
     };
   }
   // `dispatch(source, "insertNodesBatch", ...)` reads the member as
-  // `source.insertNodesBatch(...)` does, and `hasStatement(source, "...")` as
-  // a presence probe does. The key is a string literal (enforced by
-  // STATEMENT_KEY_RESTRICTIONS in eslint.config.mjs); a bag key
+  // `source.insertNodesBatch(...)` does, `hasStatement(source, "...")` as
+  // a presence probe does, and `statementMember(source, "...")` as a member
+  // resolution does. The key is a string literal (enforced for dispatch and
+  // hasStatement by STATEMENT_KEY_RESTRICTIONS in eslint.config.mjs); a bag key
   // ("catalog.listIndexes") reads its bag.
   if (ts.isCallExpression(node) && isStatementFacadeCall(checker, node)) {
     const [receiver, key] = node.arguments;

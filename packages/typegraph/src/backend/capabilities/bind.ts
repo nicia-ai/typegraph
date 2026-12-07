@@ -15,7 +15,7 @@ import { type Assert, type Equal } from "../../utils/type-assert";
 import type { PlainDispatchKey } from "../kernel/api";
 import {
   type KeyedSource,
-  statementMember,
+  statementMembers,
   type StatementSource,
 } from "../statements";
 import { type GraphBackend } from "../types";
@@ -111,13 +111,7 @@ function resolveMembers<M extends BundleMemberKey>(
   source: StatementSource,
   names: readonly M[],
 ): Readonly<{ bound: Record<string, unknown> }> | Readonly<{ missing: M }> {
-  const bound = createDataKeyedBag<unknown>();
-  for (const name of names) {
-    const member = statementMember(source, name);
-    if (member === undefined) return { missing: name };
-    bound[name] = member;
-  }
-  return { bound };
+  return statementMembers(source, names);
 }
 
 function bindNames<const M extends BundleMemberKey>(

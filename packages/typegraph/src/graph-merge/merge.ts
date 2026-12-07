@@ -23,6 +23,7 @@ import {
   runOperationUnit,
   runSettledCall,
   type StatementBackend,
+  withOpenerExtent,
 } from "../store/operation-scope";
 import { lockStoreWriteFence } from "../store/operations/write-fence-prelude";
 import { storeWritersTakeGraphWriteFence } from "../store/operations/write-transaction";
@@ -6296,13 +6297,16 @@ async function applyValidatedMergePlanInTransaction<G extends GraphDef>(
   options: MergePlanApplyOptions<G>,
   requireFreshSnapshot: boolean,
   decision: IdentityDecisionProvenance | undefined,
+  extent: <T>(work: () => Promise<T>) => Promise<T>,
 ): Promise<MergedCounts> {
   const { beforeApply, afterApply } = options;
-  await assertMergePlanFenceInsideTransaction(
-    target,
-    operation,
-    artifact,
-    requireFreshSnapshot,
+  await extent(() =>
+    assertMergePlanFenceInsideTransaction(
+      target,
+      operation,
+      artifact,
+      requireFreshSnapshot,
+    ),
   );
   if (beforeApply !== undefined) {
     assertMergeCallbackResult(
@@ -6313,23 +6317,25 @@ async function applyValidatedMergePlanInTransaction<G extends GraphDef>(
   // The apply's collection writes are children of its operation: an adopted
   // apply holds its savepoint unit open around them, and a write entered
   // through `tx` itself is refused while that unit is open.
-  const child = transactionChildSurface(tx, operation);
-  const nodes = child.nodes as unknown as TxNodes;
-  const edges = child.edges as unknown as TxEdges;
-  await preflightWireMergeWrites(target, nodes, edges, artifact);
-  await assertPlannedIdentityIdsFresh(target, operation, {
-    identityAssertions: artifact.writes.identityAssertions,
-    identityRetractions: artifact.writes.identityRetractions,
+  const applied = await extent(async () => {
+    const child = transactionChildSurface(tx, operation);
+    const nodes = child.nodes as unknown as TxNodes;
+    const edges = child.edges as unknown as TxEdges;
+    await preflightWireMergeWrites(target, nodes, edges, artifact);
+    await assertPlannedIdentityIdsFresh(target, operation, {
+      identityAssertions: artifact.writes.identityAssertions,
+      identityRetractions: artifact.writes.identityRetractions,
+    });
+    return applyWireMergeWrites(
+      target,
+      nodes,
+      edges,
+      operation,
+      artifact,
+      (work, policy) => child.deleteNodeWithPolicy(work, policy),
+      decision,
+    );
   });
-  const applied = await applyWireMergeWrites(
-    target,
-    nodes,
-    edges,
-    operation,
-    artifact,
-    (work, policy) => child.deleteNodeWithPolicy(work, policy),
-    decision,
-  );
   if (afterApply !== undefined) {
     assertMergeCallbackResult(
       await afterApply(tx, { merged: structuredClone(applied) }),
@@ -6387,19 +6393,19 @@ export async function applyMergePlan<G extends GraphDef>(
         target: storeBackend(target),
       },
       () =>
-        target.transactionWithReceipt(
-          (tx) =>
-            applyValidatedMergePlanInTransaction(
-              target,
-              tx,
-              enterTransactionOperation(tx),
-              artifact,
-              options,
-              composed,
-              decision,
-            ),
-          transactionOptions,
-        ),
+        target.transactionWithReceipt((tx) => {
+          const operation = enterTransactionOperation(tx);
+          return applyValidatedMergePlanInTransaction(
+            target,
+            tx,
+            operation,
+            artifact,
+            options,
+            composed,
+            decision,
+            (work) => withOpenerExtent(operation, work),
+          );
+        }, transactionOptions),
     );
     const warnings = [...artifact.review.warnings];
     let provenancePersisted: MergeReport<G>["provenancePersisted"];
@@ -6526,6 +6532,9 @@ export async function applyMergePlanInTransaction<G extends GraphDef>(
               {},
               true,
               decision,
+              // The enclosing `enterCall` + `runSettledCall` is this
+              // operation's bracket and covers both A and B.
+              (work) => work(),
             ),
         );
         return reportFromArtifact(artifact, applied, artifact.review.warnings);
@@ -7766,15 +7775,17 @@ async function commitIncrementalPlan<G extends GraphDef>(
           // The commit is one operation of the session of the transaction
           // it opened; the collection writes it drives enter their own.
           const operation = enterTransactionOperation(tx);
-          // The fork point carries no target base version to anchor on.
-          await lockMergeCommitFence(operation, target, undefined);
-          // Fork-point TOCTOU guard: the ancestor the whole plan was diffed
-          // against is re-read here, so a write to it in the plan→commit window
-          // refuses the merge instead of committing diffs against a fork point
-          // that has moved. Runs first: it is the premise every later guard's
-          // baseline was derived under, and on a revision-anchored fork point it
-          // is an O(1) read.
-          await assertForkPointUnchanged(guard.forkPoint, operation);
+          await withOpenerExtent(operation, async () => {
+            // The fork point carries no target base version to anchor on.
+            await lockMergeCommitFence(operation, target, undefined);
+            // Fork-point TOCTOU guard: the ancestor the whole plan was diffed
+            // against is re-read here, so a write to it in the plan→commit window
+            // refuses the merge instead of committing diffs against a fork point
+            // that has moved. Runs first: it is the premise every later guard's
+            // baseline was derived under, and on a revision-anchored fork point it
+            // is an O(1) read.
+            await assertForkPointUnchanged(guard.forkPoint, operation);
+          });
           const child = transactionChildSurface(tx, operation);
           const nodesApi = child.nodes as unknown as TxNodes;
           const edgesApi = child.edges as unknown as TxEdges;
@@ -7791,27 +7802,34 @@ async function commitIncrementalPlan<G extends GraphDef>(
           // it), then the probe-based layers revalidate peers, classes, the
           // negative ledger, and finally re-run the full identity simulation on
           // the tx snapshot.
-          await assertPlannedIdentityIdsFresh(target, operation, plan);
-          await assertIdentityPeersStable(
-            target,
-            operation,
-            guard.identityPeerProbe,
-            plan,
-          );
-          // Inherited-row TOCTOU guard: refuse if a committed node OR edge the plan
-          // writes or deletes changed since it was observed at plan time (lost update).
-          await assertInheritedTargetUnchanged(nodesApi, edgesApi, guard, plan);
-          await validateIncrementalNodeWrites(target, nodesApi, plan);
-          await validateIncrementalEdgeWrites(target, edgesApi, plan);
-          return applyInternalMergePlan(
-            plan,
-            nodesApi,
-            edgesApi,
-            target,
-            operation,
-            (work, policy) => child.deleteNodeWithPolicy(work, policy),
-            decision,
-          );
+          return withOpenerExtent(operation, async () => {
+            await assertPlannedIdentityIdsFresh(target, operation, plan);
+            await assertIdentityPeersStable(
+              target,
+              operation,
+              guard.identityPeerProbe,
+              plan,
+            );
+            // Inherited-row TOCTOU guard: refuse if a committed node OR edge the plan
+            // writes or deletes changed since it was observed at plan time (lost update).
+            await assertInheritedTargetUnchanged(
+              nodesApi,
+              edgesApi,
+              guard,
+              plan,
+            );
+            await validateIncrementalNodeWrites(target, nodesApi, plan);
+            await validateIncrementalEdgeWrites(target, edgesApi, plan);
+            return applyInternalMergePlan(
+              plan,
+              nodesApi,
+              edgesApi,
+              target,
+              operation,
+              (work, policy) => child.deleteNodeWithPolicy(work, policy),
+              decision,
+            );
+          });
         }, mergeCommitTransactionOptions(target)),
     ),
   );

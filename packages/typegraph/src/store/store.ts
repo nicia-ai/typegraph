@@ -440,6 +440,7 @@ import {
   transactionRuntimeHandle,
   transactionRuntimeSession,
   type TransactionSession,
+  withOpenerExtent,
 } from "./operation-scope";
 import {
   applyIdentityWindowEnd,
@@ -557,8 +558,8 @@ import {
   withRecordedRelationsPrecondition,
 } from "./recorded-capture";
 import {
-  acquiredGraphWriteLockFromCombinedFence,
   type GraphWriteLock,
+  lockGraphWriteByCombinedFence,
 } from "./recorded-capture/clock";
 import { requireCaptureStatements } from "./recorded-capture/guards";
 import { lineageSessionOf } from "./recorded-capture/lineage";
@@ -5390,37 +5391,39 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             // Fires the pre-commit hook here, once the write session has advanced
             // the revision clock, unless the recorded-capture backend claimed it
             // to fire after its own flush.
-            await settleTransactionPreCommitHook(
-              transactionOptions,
-              txOperation,
-            );
-            // The engine-native counterpart to capture's flush observer: read
-            // inside the transaction (before its outer COMMIT), on the SAME
-            // committing session `txOperation` is, so `recordedTime.revisionNow`
-            // answers with the PENDING revision this transaction's writes will
-            // land at once it commits, not the last one already committed
-            // before it opened. Exactly once — never once per graph, since an
-            // engine-native store answers for exactly one. Only when the
-            // mutation witness actually saw a write — `TransactionReceipt.recorded`
-            // is undefined for a read-only or no-op engine-native transaction.
-            // TypeGraph-owned capture can instead stamp an explicitly requested
-            // revision without an entity mutation, so a plain `store.transaction()`
-            // or an empty-body `transactionWithReceipt()` neither takes the
-            // extra round trip nor stamps an instant nothing earned.
-            if (mutationWitness?.mutated === true) {
-              recordedByGraph = await this.#engineRecordedFlushInstants(
-                txOperation.backend,
+            await withOpenerExtent(txOperation, async () => {
+              await settleTransactionPreCommitHook(
+                transactionOptions,
+                txOperation,
               );
-            }
-            // Reconcile on the pinned session before COMMIT: if a native
-            // savepoint on `tx.sql` rolled back `tx.clear()`, the committed
-            // schema row survived and Store schema metadata must not be reset.
-            await reconcileTransactionClearState(
-              clearState,
-              txOperation.backend,
-              this.graphId,
-              this.#schemaMetadata.schemaVersion,
-            );
+              // The engine-native counterpart to capture's flush observer: read
+              // inside the transaction (before its outer COMMIT), on the SAME
+              // committing session `txOperation` is, so `recordedTime.revisionNow`
+              // answers with the PENDING revision this transaction's writes will
+              // land at once it commits, not the last one already committed
+              // before it opened. Exactly once — never once per graph, since an
+              // engine-native store answers for exactly one. Only when the
+              // mutation witness actually saw a write — `TransactionReceipt.recorded`
+              // is undefined for a read-only or no-op engine-native transaction.
+              // TypeGraph-owned capture can instead stamp an explicitly requested
+              // revision without an entity mutation, so a plain `store.transaction()`
+              // or an empty-body `transactionWithReceipt()` neither takes the
+              // extra round trip nor stamps an instant nothing earned.
+              if (mutationWitness?.mutated === true) {
+                recordedByGraph = await this.#engineRecordedFlushInstants(
+                  txOperation.backend,
+                );
+              }
+              // Reconcile on the pinned session before COMMIT: if a native
+              // savepoint on `tx.sql` rolled back `tx.clear()`, the committed
+              // schema row survived and Store schema metadata must not be reset.
+              await reconcileTransactionClearState(
+                clearState,
+                txOperation.backend,
+                this.graphId,
+                this.#schemaMetadata.schemaVersion,
+              );
+            });
             return output;
           } finally {
             releaseSavepointState(session.native, receiptRecorder.checkpoint);
@@ -7544,14 +7547,15 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           graphLockMemo,
         );
       } else {
-        const acquisition = await clearFenceSession.acquireGraphWriteLock();
-        if (this.#revisionTrackingEnabled && acquisition !== undefined) {
-          graphLock = acquiredGraphWriteLockFromCombinedFence(
+        if (this.#revisionTrackingEnabled) {
+          graphLock = await lockGraphWriteByCombinedFence(
             controlTarget,
             this.graphId,
-            acquisition,
+            () => clearFenceSession.acquireGraphWriteLock(),
             graphLockMemo,
           );
+        } else {
+          await clearFenceSession.acquireGraphWriteLock();
         }
       }
     } else if (this.#revisionTrackingEnabled) {
@@ -11261,7 +11265,7 @@ function identityMigrationRequiredError(
 
 /** One fenced, revision-neutral entry for public and startup identity repair. */
 function rebuildIdentityClosureWithSchemaFence<G extends GraphDef>(
-  identityContext: Omit<IdentityRebuildContext<G>, "backend">,
+  identityContext: IdentityRebuildContext<G>,
   writeContext: WriteTransactionContext,
   // The pooled root (public and startup repair), or the entry of the
   // transaction the caller is recomputing inside.
@@ -11271,10 +11275,7 @@ function rebuildIdentityClosureWithSchemaFence<G extends GraphDef>(
     writeContext,
     entry,
     async (_operation, _lock, _transactionMode, frame) =>
-      rebuildIdentityClosureForContext(
-        { ...identityContext, backend: operationEntryBackend(frame) },
-        frame,
-      ),
+      rebuildIdentityClosureForContext(identityContext, frame),
     { didWrite: () => false },
   );
 }

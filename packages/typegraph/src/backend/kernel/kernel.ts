@@ -9,7 +9,14 @@ import type {
   KernelOperation,
   KernelOptions,
 } from "./api";
-import { effectMark, endCall, failStep, runQuery, startCall } from "./calls";
+import {
+  effectMark,
+  endCall,
+  endCallSettled,
+  failStep,
+  runQuery,
+  startCall,
+} from "./calls";
 import { dispatchOperation, operationHasStatement } from "./dispatch";
 import { checkEvidence, mintEvidence, presentFenceEvidence } from "./evidence";
 import {
@@ -40,13 +47,16 @@ export function createKernel(options?: KernelOptions): Kernel {
     rootSessions: new WeakMap(),
   };
   return Object.freeze({
-    openGeneration: (backend, session, owner, kind, statements) =>
-      openGeneration(kernel, backend, session, owner, kind, statements),
+    openGeneration: (backend, owner, kind, statements) =>
+      openGeneration(kernel, backend, owner, kind, statements),
     rootSession: (backend) => rootSession(kernel, backend),
     startCall: (session, charge, kind) =>
       startCall(kernel, session, charge, kind),
     endCall: (operation, result, net) => {
       endCall(kernel, operation, result, net);
+    },
+    endCallSettled: (operation, settled, net) => {
+      endCallSettled(kernel, operation, settled, net);
     },
     dispatch: ((
       operation: KernelOperation,
@@ -71,8 +81,8 @@ export function createKernel(options?: KernelOptions): Kernel {
       OperationRecord.isOwnedBy(value, kernel),
     unoverlaid: (operation) =>
       unoverlaid(kernel, operation) as typeof operation,
-    openUnit: async (operation) =>
-      (await openUnit(kernel, operation)) as typeof operation,
+    openUnit: async (operation, name) =>
+      (await openUnit(kernel, operation, name)) as typeof operation,
     releaseUnit: (child) => releaseUnit(kernel, child),
     rollbackUnit: async (child) => {
       const outcome = await rollbackUnit(kernel, child);
@@ -81,9 +91,7 @@ export function createKernel(options?: KernelOptions): Kernel {
         : outcome;
     },
     effectMark: (operation) => effectMark(kernel, operation),
-    failStep: (operation, since) => {
-      failStep(kernel, operation, since);
-    },
+    failStep: (operation, since) => failStep(kernel, operation, since),
     runQuery: (session, charge, run) => runQuery(kernel, session, charge, run),
     // Records at once; a misuse rejects rather than throwing synchronously.
     settle: (session, how) =>

@@ -19,7 +19,10 @@
  * {@link isSameClaimOwner} / {@link claimOwnerKey}, and the rebuild from the
  * same claim writer every create-shaped write uses.
  */
-import { bindExtraIfReachable } from "../../backend/capabilities/bind";
+import {
+  bindExtraIfReachable,
+  type BundleSource,
+} from "../../backend/capabilities/bind";
 import { UNIQUE_SIDECAR_BATCH } from "../../backend/capabilities/bundle-registry";
 import { missingRequiredExtras } from "../../backend/capabilities/resolve";
 import { type GraphBackend } from "../../backend/types";
@@ -88,15 +91,8 @@ function resolvedNodeUniquenessOperationsRefusal(): ConfigurationError {
  */
 export function resolvedNodeUniqueSidecarBatchIsReachable(
   ctx: Readonly<{
-    backend: Readonly<
-      Partial<
-        Pick<
-          GraphBackend,
-          | "checkUniqueBatch"
-          | "hardDeleteUniquesByNodeIds"
-          | "insertUniqueBatch"
-        >
-      >
+    backend: BundleSource<
+      "checkUniqueBatch" | "hardDeleteUniquesByNodeIds" | "insertUniqueBatch"
     >;
     uniqueSidecarBatch: UniquenessContext["uniqueSidecarBatch"];
   }>,
@@ -330,7 +326,7 @@ function groupClaimsForProbe(
  */
 export function requireBatchProbe(
   ctx: UniquenessContext,
-): NonNullable<UniquenessContext["backend"]["checkUniqueBatch"]> {
+): NonNullable<GraphBackend["checkUniqueBatch"]> {
   const bound = bindExtraIfReachable(
     ctx.backend,
     ctx.uniqueSidecarBatch.extras.checkUniqueBatch,

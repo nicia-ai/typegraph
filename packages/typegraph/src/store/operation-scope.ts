@@ -74,12 +74,14 @@ import type {
   CaptureKey,
   CaptureOverrideTable,
   DispatchKey,
+  EffectMark,
   ExactKeys,
   GenerationKind,
   GenerationOwner,
   GenerationView,
   KernelOperation,
   KernelSession,
+  NetEffect,
   OverrideTable,
 } from "../backend/kernel/api";
 import {
@@ -98,14 +100,14 @@ import {
   assertCaptureTable,
   overrideTableMembers,
 } from "../backend/statement-members";
-import {
-  type LegacyStatementSource,
-  operationFacts,
-  type StatementSource,
+import type {
+  LegacyStatementSource,
+  StatementSource,
 } from "../backend/statements";
 import {
   bindGatewayCharge,
   deriveTransactionGateway,
+  type GatewayBeforeDispatchSlot,
   type GatewayLiveness,
   gatewaySessionBackend,
   isDerivedFromGatewayCallLayer,
@@ -308,6 +310,15 @@ const SESSION_UNBRACKETED: unique symbol = Symbol(
 );
 const SESSION_ENDING: unique symbol = Symbol("typegraph.sessionEnding");
 const OPERATION_KERNEL: unique symbol = Symbol("typegraph.operationKernel");
+const OPERATION_KERNEL_SINCE: unique symbol = Symbol(
+  "typegraph.operationKernelSince",
+);
+const OPERATION_EXTENT_LAZY: unique symbol = Symbol(
+  "typegraph.operationExtentLazy",
+);
+const OPERATION_BEFORE_DISPATCH: unique symbol = Symbol(
+  "typegraph.operationBeforeDispatch",
+);
 
 /**
  * One native transaction as one Store binding opened or joined it: the value
@@ -470,6 +481,23 @@ export type Operation<Engine extends TransactionBackend = TransactionBackend> =
        * none carries a copy of its root's.
        */
       [OPERATION_KERNEL]: SessionKernelOperation | undefined;
+      /**
+       * On a root call: its kernel call's effect mark when that call started,
+       * what the call's net effect is judged against when it ends
+       * ({@link rootCallNet}). Written with {@link OPERATION_KERNEL}.
+       */
+      [OPERATION_KERNEL_SINCE]: EffectMark | undefined;
+      /**
+       * On a root call: whether a running {@link withOpenerExtent} bracket has
+       * armed a deferred kernel call that no dispatch or
+       * {@link kernelOperationOf} has started yet.
+       */
+      [OPERATION_EXTENT_LAZY]: boolean;
+      /**
+       * On a root call: mutable one-shot pre-dispatch hook slot shared by
+       * every gateway call layer {@link callStatementBinding} binds for it.
+       */
+      [OPERATION_BEFORE_DISPATCH]: GatewayBeforeDispatchSlot | undefined;
     } & Readonly<{
       /**
        * Its root call's {@link OPERATION_MARKS} when this operation was
@@ -583,8 +611,6 @@ function openSession<Engine extends TransactionBackend>(
     [SESSION_CONTROL]: gateway,
     [SESSION_KERNEL]: STORE_KERNEL.openGeneration(
       gateway,
-      operationFacts(gatewaySessionBackend(gateway)).commandSession ??
-        "transaction",
       owner,
       kind,
       UNROUTED_GENERATION_STATEMENTS,
@@ -825,6 +851,9 @@ export function enterOperation(
     [OPERATION_MARKS]: 0,
     [OPERATION_BINDINGS]: undefined,
     [OPERATION_KERNEL]: undefined,
+    [OPERATION_KERNEL_SINCE]: undefined,
+    [OPERATION_EXTENT_LAZY]: false,
+    [OPERATION_BEFORE_DISPATCH]: undefined,
     [OPERATION_SURFACE]: session[SESSION_TRANSACTION],
   } as unknown as EnteredOperation;
   operation[OPERATION_ROOT] = parent?.[OPERATION_ROOT] ?? operation;
@@ -889,10 +918,17 @@ function callStatementBinding(
   for (const [bound, binding] of bindings) {
     if (bound === gateway) return binding;
   }
-  const binding = bindGatewayCharge(gateway, () => {
-    root[OPERATION_MARKS] += 1;
-    operationMarksObserver?.(root);
+  const beforeDispatch = (root[OPERATION_BEFORE_DISPATCH] ??= {
+    beforeDispatch: undefined,
   });
+  const binding = bindGatewayCharge(
+    gateway,
+    () => {
+      root[OPERATION_MARKS] += 1;
+      operationMarksObserver?.(root);
+    },
+    beforeDispatch,
+  );
   bindings.push([gateway, binding]);
   return binding;
 }
@@ -932,11 +968,51 @@ function bracketKernelCall(root: Operation): void {
   if (started !== undefined && session[SESSION_UNBRACKETED].delete(started)) {
     return;
   }
-  root[OPERATION_KERNEL] = STORE_KERNEL.startCall(
-    session[SESSION_KERNEL],
-    ROOT_CALL_CHARGE,
-    "write",
+  holdRootCall(
+    root,
+    STORE_KERNEL.startCall(session[SESSION_KERNEL], ROOT_CALL_CHARGE, "write"),
   );
+}
+
+/**
+ * THE one owner of a lazy opener extent's deferred kernel call: starts a fresh
+ * call on `root`'s session, adopts it immediately into `root`'s running
+ * bracket (never adding it to {@link SESSION_UNBRACKETED}), and disarms both
+ * lazy triggers (the gateway's pre-dispatch slot and
+ * {@link OPERATION_EXTENT_LAZY}).
+ */
+function startLazyExtentCall(root: Operation): SessionKernelOperation {
+  const call = startSessionCall(root[OPERATION_SESSION]);
+  holdRootCall(root, call);
+  root[OPERATION_EXTENT_LAZY] = false;
+  const slot = root[OPERATION_BEFORE_DISPATCH];
+  if (slot !== undefined) slot.beforeDispatch = undefined;
+  return call;
+}
+
+/** Makes `call`, just started, `root`'s kernel call, with its starting mark. */
+function holdRootCall(root: Operation, call: SessionKernelOperation): void {
+  root[OPERATION_KERNEL] = call;
+  root[OPERATION_KERNEL_SINCE] = STORE_KERNEL.effectMark(call);
+}
+
+/**
+ * The net effect of `call`: `"yes"` once its effect mark passed `since`, the
+ * mark it started with; otherwise `"no"`.
+ */
+function callNet(call: KernelOperation, since: EffectMark): NetEffect {
+  return STORE_KERNEL.effectMark(call) > since ? "yes" : "no";
+}
+
+/** The net effect of the kernel call `root`'s bracket is ending. */
+function rootCallNet(root: Operation, call: KernelOperation): NetEffect {
+  const since = root[OPERATION_KERNEL_SINCE];
+  if (since === undefined) {
+    throw new CompilerInvariantError(
+      "A root call's kernel call has no starting effect mark.",
+    );
+  }
+  return callNet(call, since);
 }
 
 /**
@@ -1011,19 +1087,117 @@ export async function settleStoreTransactionCallback<T>(
   return result;
 }
 
-/** Releases a call {@link enterCall} counted as running; idempotent. */
+/**
+ * Releases a call {@link enterCall} counted as running, as a call that
+ * returned; idempotent. A call whose work failed is released by
+ * {@link settleCall}.
+ */
 export function exitCall(entry: OperationEntry): void {
+  exitSettledCall(entry, "returned");
+}
+
+/**
+ * Releases a call {@link enterCall} counted as running, ending its kernel
+ * call as it `settled`; idempotent.
+ */
+function exitSettledCall(
+  entry: OperationEntry,
+  settled: "returned" | "threw",
+): void {
   if (!(OPERATION_SESSION in entry) || entry[OPERATION_PARENT] !== undefined) {
     return;
   }
   const root = entry[OPERATION_ROOT];
   if (!root[OPERATION_IN_FLIGHT]) return;
   root[OPERATION_IN_FLIGHT] = false;
+  const started = !root[OPERATION_EXTENT_LAZY];
+  if (!started) {
+    root[OPERATION_EXTENT_LAZY] = false;
+    const slot = root[OPERATION_BEFORE_DISPATCH];
+    if (slot !== undefined) slot.beforeDispatch = undefined;
+  }
   try {
-    STORE_KERNEL.endCall(bracketedKernelCall(root), "ok", "no");
+    if (started) {
+      const call = bracketedKernelCall(root);
+      STORE_KERNEL.endCallSettled(call, settled, rootCallNet(root, call));
+    }
   } finally {
     releaseRootCall(entry[OPERATION_SESSION]);
   }
+}
+
+/**
+ * Runs `work`, an extent in which `operation`'s root may issue statements and
+ * no sibling root call of its session is admitted, as one bracketed call of
+ * that root: unless an unbracketed call already exists on `root` (adopted at
+ * entry), the extent's kernel call starts lazily on the first statement
+ * dispatched inside the extent (or the first {@link kernelOperationOf} lookup)
+ * through {@link startLazyExtentCall}, and ends when `work` settles if one
+ * started, so an extent that dispatches nothing starts and ends no kernel
+ * call. Calls `work()` synchronously with no `async` wrapper: a synchronous
+ * return or throw settles immediately, and a thenable attaches one
+ * continuation. On return or fulfilment, the call ends through
+ * {@link exitCall}; on throw or rejection, it settles through
+ * {@link settleCallSince} against the root's marks at bracket entry and
+ * rethrows. Refuses a child operation or a root whose bracket is already
+ * running by throwing {@link CompilerInvariantError} synchronously: a nested
+ * exit would end the outer bracket's call.
+ */
+export function withOpenerExtent<T>(
+  operation: Operation,
+  work: () => Promise<T>,
+): Promise<T>;
+export function withOpenerExtent<T>(operation: Operation, work: () => T): T;
+export function withOpenerExtent(
+  operation: Operation,
+  work: () => unknown,
+): unknown {
+  const root = operation[OPERATION_ROOT];
+  if (operation[OPERATION_PARENT] !== undefined || root[OPERATION_IN_FLIGHT]) {
+    throw new CompilerInvariantError(
+      "An opener extent brackets a root operation whose call is not already running.",
+    );
+  }
+  const since = root[OPERATION_MARKS];
+  const session = operation[OPERATION_SESSION];
+  root[OPERATION_IN_FLIGHT] = true;
+  countRootCall(session);
+  const started = root[OPERATION_KERNEL];
+  if (started === undefined || !session[SESSION_UNBRACKETED].delete(started)) {
+    root[OPERATION_EXTENT_LAZY] = true;
+    const slot = (root[OPERATION_BEFORE_DISPATCH] ??= {
+      beforeDispatch: undefined,
+    });
+    slot.beforeDispatch = () => {
+      startLazyExtentCall(root);
+    };
+  }
+  let result: unknown;
+  let promise: Promise<unknown> | undefined;
+  try {
+    result = work();
+    promise =
+      result instanceof Promise ? result
+      : isPromiseLike(result) ? Promise.resolve(result)
+      : undefined;
+  } catch (error) {
+    settleCallSince(operation, since, callFailed(error));
+    throw error;
+  }
+  if (promise === undefined) {
+    exitCall(operation);
+    return result;
+  }
+  return promise.then(
+    (value: unknown) => {
+      exitCall(operation);
+      return value;
+    },
+    (error: unknown) => {
+      settleCallSince(operation, since, callFailed(error));
+      throw error;
+    },
+  );
 }
 
 /** The kernel call `root`'s running bracket started or adopted. */
@@ -1052,38 +1226,41 @@ export function kernelOperationOf(
 ): KernelOperation | undefined {
   if (!(OPERATION_SESSION in source)) return undefined;
   const root = source[OPERATION_ROOT];
-  const started = source[OPERATION_KERNEL] ?? root[OPERATION_KERNEL];
+  const own = source === root ? undefined : source[OPERATION_KERNEL];
+  if (own !== undefined) return own;
+  if (root[OPERATION_EXTENT_LAZY]) return startLazyExtentCall(root);
+  const started = root[OPERATION_KERNEL];
   if (started !== undefined) return started;
   const call = startSessionCall(root[OPERATION_SESSION]);
-  root[OPERATION_KERNEL] = call;
+  holdRootCall(root, call);
   root[OPERATION_SESSION][SESSION_UNBRACKETED].add(call);
   return call;
 }
 
 /**
- * Runs `step` on a kernel operation whose call is live for exactly the step:
- * its root call's, when a bracket or an earlier lookup started it and it has
- * not ended; otherwise a step call started here and ended when `step`
- * settles, which never becomes the root's. `step` issues its statements on
- * `stepSource`: `source` itself, or, on a step call, the same call's
- * operation over `source`'s own handles, carrying the step call. A root
- * backend or any other legacy source runs `step` on itself with no kernel
- * operation. Throws a `CompilerInvariantError` rather than start a step call
- * once the session's end handshake has begun.
+ * Runs `step` on a kernel operation whose call is live for exactly the step,
+ * by the first of these that applies:
+ * - a root backend or any other legacy source: `step` runs on itself with no
+ *   kernel operation;
+ * - `source` carries its own call (a step's operation, so this step is nested
+ *   in that one): `step` runs on `source` and that call, and nothing starts or
+ *   ends here. Once that call ended, the kernel refuses its entries;
+ * - its root call is live (a bracket or an earlier lookup started it, and it
+ *   has not ended): `step` runs on `source` and that call;
+ * - otherwise a step call is started here and ended when `step` settles, and
+ *   never becomes the root's: `step` runs on the same call's operation over
+ *   `source`'s own handles, carrying the step call.
+ *
+ * Throws a `CompilerInvariantError` rather than start a step call once the
+ * session's end handshake has begun.
  */
-export function withKernelStep<T>(
-  source: StatementSource,
-  step: (
-    stepSource: StatementSource,
-    operation: KernelOperation | undefined,
-  ) => Promise<T>,
+export function withKernelStep<S extends StatementSource, T>(
+  source: S,
+  step: (stepSource: S, operation: KernelOperation | undefined) => Promise<T>,
 ): Promise<T>;
-export function withKernelStep<T>(
-  source: StatementSource,
-  step: (
-    stepSource: StatementSource,
-    operation: KernelOperation | undefined,
-  ) => T,
+export function withKernelStep<S extends StatementSource, T>(
+  source: S,
+  step: (stepSource: S, operation: KernelOperation | undefined) => T,
 ): T;
 export function withKernelStep(
   source: StatementSource,
@@ -1094,27 +1271,45 @@ export function withKernelStep(
 ): unknown {
   if (!(OPERATION_SESSION in source)) return step(source, undefined);
   const root = source[OPERATION_ROOT];
-  const live = liveRootCall(root);
+  const own = source === root ? undefined : source[OPERATION_KERNEL];
+  if (own !== undefined) return step(source, own);
+  const live =
+    root[OPERATION_EXTENT_LAZY] ?
+      startLazyExtentCall(root)
+    : liveRootCall(root);
   if (live !== undefined) return step(source, live);
   const call = startSessionCall(root[OPERATION_SESSION]);
-  const endStep = (): void => {
-    STORE_KERNEL.endCall(call, "ok", "no");
+  const since = STORE_KERNEL.effectMark(call);
+  const endStep = (settled: "returned" | "threw"): void => {
+    STORE_KERNEL.endCallSettled(call, settled, callNet(call, since));
   };
   const stepSource = withOwnCall(source, call);
   const result = runEndingOnThrow(() => step(stepSource, call), endStep);
   if (!isPromiseLike(result)) {
-    endStep();
+    endStep("returned");
     return result;
   }
-  return Promise.resolve(result).finally(endStep);
+  return Promise.resolve(result).then(
+    (value) => {
+      endStep("returned");
+      return value;
+    },
+    (error: unknown) => {
+      endStep("threw");
+      throw error;
+    },
+  );
 }
 
-/** `run()`, running `end` before a synchronous throw leaves it. */
-function runEndingOnThrow(run: () => unknown, end: () => void): unknown {
+/** `run()`, ending its call as thrown before a synchronous throw leaves it. */
+function runEndingOnThrow(
+  run: () => unknown,
+  end: (settled: "threw") => void,
+): unknown {
   try {
     return run();
   } catch (error) {
-    end();
+    end("threw");
     throw error;
   }
 }
@@ -1124,6 +1319,7 @@ function runEndingOnThrow(run: () => unknown, end: () => void): unknown {
  * ({@link enterCall}), or a lookup started it and it is still unbracketed.
  */
 function liveRootCall(root: Operation): SessionKernelOperation | undefined {
+  if (root[OPERATION_EXTENT_LAZY]) return undefined;
   const call = root[OPERATION_KERNEL];
   if (call === undefined) return undefined;
   return (
@@ -1174,8 +1370,21 @@ export function callFailed(failure: unknown): CallOutcome {
  */
 export function settleCall(entry: OperationEntry, outcome: CallOutcome): void {
   if (!(OPERATION_SESSION in entry)) return;
+  settleCallSince(entry, entry[OPERATION_SINCE], outcome);
+}
+
+/**
+ * Shared settlement for a public call ({@link settleCall}) and an opener
+ * extent ({@link withOpenerExtent}): judges a failure against `since`, applies
+ * the ending-transaction doom, and ends the kernel call as it settled.
+ */
+function settleCallSince(
+  entry: Operation,
+  since: number,
+  outcome: CallOutcome,
+): void {
   if (outcome.failed) {
-    failAtBoundary(entry, entry[OPERATION_SINCE], outcome.failure);
+    failAtBoundary(entry, since, outcome.failure);
     const session: SessionCallbackView = entry[OPERATION_SESSION];
     if (
       entry[OPERATION_PARENT] === undefined &&
@@ -1185,7 +1394,7 @@ export function settleCall(entry: OperationEntry, outcome: CallOutcome): void {
       doomNativeTransaction(session.native, outcome.failure);
     }
   }
-  exitCall(entry);
+  exitSettledCall(entry, outcome.failed ? "threw" : "returned");
 }
 
 /**
@@ -1756,6 +1965,9 @@ function rebindOperation<Engine extends TransactionBackend>(
     [OPERATION_MARKS]: 0,
     [OPERATION_BINDINGS]: undefined,
     [OPERATION_KERNEL]: undefined,
+    [OPERATION_KERNEL_SINCE]: undefined,
+    [OPERATION_EXTENT_LAZY]: false,
+    [OPERATION_BEFORE_DISPATCH]: undefined,
     backend,
     control,
   } as Operation;
@@ -1780,6 +1992,9 @@ function withOwnCall(
     [OPERATION_MARKS]: 0,
     [OPERATION_BINDINGS]: undefined,
     [OPERATION_KERNEL]: ownCall,
+    [OPERATION_KERNEL_SINCE]: undefined,
+    [OPERATION_EXTENT_LAZY]: false,
+    [OPERATION_BEFORE_DISPATCH]: undefined,
   } as unknown as Operation;
   /* eslint-enable no-restricted-syntax */
 }

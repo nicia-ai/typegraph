@@ -1,4 +1,3 @@
-import type { StatementSource } from "../backend/statements";
 import { type GraphDef } from "../core/define-graph";
 import {
   ConfigurationError,
@@ -38,11 +37,16 @@ import {
 import type { Backend } from "./service-read";
 import { normalizePair, refKey } from "./service-read";
 import {
+  type IdentityCallContext,
   type IdentityImportSummary,
   type IdentityServiceContext,
   type IdentityTransferAssertion,
 } from "./service-types";
-import { type IdentityTarget, type PlainNodeRef } from "./sql-target";
+import {
+  type IdentityStatementSource,
+  type IdentityTarget,
+  type PlainNodeRef,
+} from "./sql-target";
 import { type IdentityAssertionStorageRow } from "./storage-types";
 import {
   advanceIdentityTransitionCut,
@@ -274,7 +278,7 @@ function rethrowTaggedWithAssertion(
  */
 export async function loadIdentityWindowHistory(
   ctx: IdentityAssertionImportContext,
-  target: StatementSource,
+  target: IdentityStatementSource,
   assertions: readonly IdentityTransferAssertion[],
   operationInstant: string,
 ): Promise<readonly IdentityTransferAssertion[]> {
@@ -729,7 +733,7 @@ export async function importIdentityTransitionsIntoTarget(
 }
 
 export async function applyIdentityChangesForContext<G extends GraphDef>(
-  ctx: IdentityServiceContext<G>,
+  ctx: IdentityCallContext<G>,
   // Where the apply enters the write executor; see `runIdentityMutation`.
   entry: OperationEntry,
   retractions: readonly IdentityTransferAssertion[],

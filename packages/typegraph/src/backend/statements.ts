@@ -19,6 +19,7 @@ import {
   unkeyedSource,
   unoverlaidStatementOperation,
 } from "../store/operation-scope";
+import { createDataKeyedBag } from "../utils/object";
 import type { CatalogIndexBehavior } from "./capabilities/catalog";
 import type { EngineRecordedTimeMembers } from "./capabilities/recorded-time";
 import {
@@ -147,8 +148,10 @@ export function dispatch(
   key: DispatchKey,
   ...args: readonly unknown[]
 ): unknown {
-  return callStatementMember(statementHandle(unkeyedSource(source)), key, args);
+  return dispatchMember(statementHandle(unkeyedSource(source)), key, args);
 }
+
+const dispatchMember = callStatementMember;
 
 /**
  * Whether `key`'s member on the backend `source`'s statements go through is
@@ -159,8 +162,10 @@ export function hasStatement<K extends DispatchKey>(
   source: KeyedSource<NoInfer<K>>,
   key: K,
 ): boolean {
-  return hasStatementMember(statementHandle(unkeyedSource(source)), key);
+  return hasStatementOnTarget(statementHandle(unkeyedSource(source)), key);
 }
+
+const hasStatementOnTarget = hasStatementMember;
 
 /** A plain, top-level member whose call needs no implicit session argument. */
 type BindableStatementKey = Exclude<PlainDispatchKey, PortKey>;
@@ -177,15 +182,33 @@ export type StatementCallable<K extends BindableStatementKey> = (
  * K1-3 re-points this with `dispatch`.
  */
 export function statementMember<K extends BindableStatementKey>(
-  source: StatementSource,
+  source: KeyedSource<NoInfer<K>>,
   key: K,
 ): StatementCallable<K> | undefined {
-  const member = statementMemberValue(statementHandle(source), key);
+  const member = statementMemberValue(
+    statementHandle(unkeyedSource(source)),
+    key,
+  );
   // This module is the mint: a plain key's member is the function dispatch
   // calls, and its type is the key's dispatch signature.
   return typeof member === "function" ?
       (member as StatementCallable<K>)
     : undefined;
+}
+
+/** Resolve a bundle's members through one statement handle, or name its first missing member. */
+export function statementMembers<M extends BindableStatementKey>(
+  source: KeyedSource<NoInfer<M>>,
+  names: readonly M[],
+): Readonly<{ bound: Record<string, unknown> }> | Readonly<{ missing: M }> {
+  const handle = statementHandle(unkeyedSource(source));
+  const bound = createDataKeyedBag<unknown>();
+  for (const name of names) {
+    const member = statementMemberValue(handle, name);
+    if (typeof member !== "function") return { missing: name };
+    bound[name] = member;
+  }
+  return { bound };
 }
 
 /**
@@ -196,16 +219,49 @@ export function statementMember<K extends BindableStatementKey>(
 export function isBundledStatement(
   source: StatementSource,
   key: BundledNodeSetUpdateKey,
+  /** @internal Already resolved statement handle. */
+  target: object = statementHandle(source),
 ): boolean {
-  const member = statementMemberValue(statementHandle(source), key);
+  const member = statementMemberValue(target, key);
   return typeof member === "function" && isBundledNodeSetUpdateMember(member);
+}
+
+/** A set-update member's admission and deferred call over one resolved handle. */
+export type NodeSetUpdateMember<K extends BundledNodeSetUpdateKey> = Readonly<{
+  present: boolean;
+  bundled: boolean;
+  facts: BackendFacts;
+  execute: (...args: DispatchArgs<K>) => DispatchResult<K>;
+}>;
+
+/** Resolve the handle once while retaining dispatch's fresh read at execution. @internal */
+export function resolveNodeSetUpdateMember<K extends BundledNodeSetUpdateKey>(
+  source: KeyedSource<NoInfer<K>>,
+  key: K,
+): NodeSetUpdateMember<K>;
+export function resolveNodeSetUpdateMember(
+  source: KeyedSource<never>,
+  key: BundledNodeSetUpdateKey,
+): unknown {
+  const target = statementHandle(unkeyedSource(source));
+  return {
+    present: hasStatementOnTarget(target, key),
+    get bundled() {
+      return isBundledStatement(unkeyedSource(source), key, target);
+    },
+    get facts() {
+      return operationFacts(source, target);
+    },
+    execute: (...args: readonly unknown[]) => dispatchMember(target, key, args),
+  };
 }
 
 /** The facts of the backend `source`'s statements go through, read when each is read. */
 export function operationFacts(
   source: BackendFactsSource | KeyedSource<never>,
+  /** @internal Already resolved statement handle. */
+  target: FactsTarget = statementHandle(unkeyedSource(source)),
 ): BackendFacts {
-  const target: FactsTarget = statementHandle(unkeyedSource(source));
   return {
     get dialect() {
       return target.dialect;

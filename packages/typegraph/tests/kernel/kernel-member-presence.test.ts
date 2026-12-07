@@ -10,7 +10,6 @@ function setup(fake: ReturnType<typeof createFakeBackend>) {
   const kernel = createKernel({});
   const session = kernel.openGeneration(
     fake.backend,
-    "transaction",
     "typegraph",
     "begin",
     fake.statements,

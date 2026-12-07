@@ -7,9 +7,9 @@
  * service can both use them without importing each other.
  */
 import {
-  type BackendFactsSource,
   dispatch,
   hasStatement,
+  type KeyedSource,
   operationFacts,
   type StatementSource,
 } from "../backend/statements";
@@ -46,7 +46,7 @@ export const MAX_REFERENCE_CHUNK_SIZE = 200;
  * @throws {ConfigurationError} when even a single item cannot fit.
  */
 export function identityChunkSize(
-  target: BackendFactsSource,
+  target: KeyedSource<never>,
   input: Readonly<{
     fixedParameters: number;
     maxItems: number;
@@ -71,7 +71,7 @@ export function identityChunkSize(
   return Math.min(input.maxItems, chunkSize);
 }
 
-function requireStatementTarget(target: StatementSource): void {
+function requireStatementTarget(target: IdentityStatementSource): void {
   if (!hasStatement(target, "executeStatement")) {
     throw new ConfigurationError(
       "Operational Identity requires statement execution support.",
@@ -121,7 +121,7 @@ function identityWriterSlotError(cause: unknown): ConfigurationError {
 
 /** Runs one write statement against an identity target. */
 export async function executeIdentityStatement(
-  target: StatementSource,
+  target: IdentityStatementSource,
   statement: SqlFragment,
 ): Promise<void> {
   requireStatementTarget(target);
@@ -139,3 +139,32 @@ export async function executeIdentityStatement(
     throw identityWriterSlotError(error);
   }
 }
+
+/** The 23 statement members sent by identity code. */
+export type IdentityStatementKey =
+  | "countEdgesAtEndpoint"
+  | "countEdgesByKind"
+  | "countNodesByKind"
+  | "edgeExistsBetween"
+  | "execute"
+  | "executeRaw"
+  | "executeStatement"
+  | "findActiveEdgesBySourceV1"
+  | "findEdgesAcrossKinds"
+  | "findEdgesByEndpointSet"
+  | "findEdgesByHeterogeneousEndpointSet"
+  | "findEdgesByKind"
+  | "findEdgesByMatchIdentity"
+  | "findEdgesConnectedTo"
+  | "findEdgesConnectedToNodes"
+  | "findNodesAcrossKinds"
+  | "findNodesByKind"
+  | "getActiveSchema"
+  | "getEdge"
+  | "getEdges"
+  | "getNode"
+  | "getNodes"
+  | "getSchemaVersion";
+
+/** A source identity code may send only {@link IdentityStatementKey} through. */
+export type IdentityStatementSource = KeyedSource<IdentityStatementKey>;

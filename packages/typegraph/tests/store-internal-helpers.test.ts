@@ -46,6 +46,7 @@ import { recordedBindParamBudget } from "../src/store/recorded-capture/relations
 import { createRecordedReadService } from "../src/store/recorded-read-service";
 import { getRowsByIds } from "../src/store/row-fetch";
 import { requireDefined } from "../src/utils/presence";
+import { enterRootOperation } from "./test-utils";
 
 type TestRow = Readonly<{ id: string; value: number }>;
 type TestParams = Readonly<{ id: string; value: number }>;
@@ -380,22 +381,30 @@ describe("insert dispatch", () => {
     const backend = new ClosureInsertBackend();
     const graphBackend = backend as unknown as GraphBackend;
 
-    await runInsertNoReturn(nodeInsertDispatch(graphBackend), nodeParams("n1"));
-    await runInsertBatch(nodeInsertDispatch(graphBackend), [
+    await runInsertNoReturn(
+      nodeInsertDispatch(enterRootOperation(graphBackend)),
+      nodeParams("n1"),
+    );
+    await runInsertBatch(nodeInsertDispatch(enterRootOperation(graphBackend)), [
       nodeParams("n2"),
       nodeParams("n3"),
     ]);
-    await runInsertBatchReturning(nodeInsertDispatch(graphBackend), [
-      nodeParams("n4"),
-    ]);
-    await runInsertNoReturn(edgeInsertDispatch(graphBackend), edgeParams("e1"));
-    await runInsertBatch(edgeInsertDispatch(graphBackend), [
+    await runInsertBatchReturning(
+      nodeInsertDispatch(enterRootOperation(graphBackend)),
+      [nodeParams("n4")],
+    );
+    await runInsertNoReturn(
+      edgeInsertDispatch(enterRootOperation(graphBackend)),
+      edgeParams("e1"),
+    );
+    await runInsertBatch(edgeInsertDispatch(enterRootOperation(graphBackend)), [
       edgeParams("e2"),
       edgeParams("e3"),
     ]);
-    await runInsertBatchReturning(edgeInsertDispatch(graphBackend), [
-      edgeParams("e4"),
-    ]);
+    await runInsertBatchReturning(
+      edgeInsertDispatch(enterRootOperation(graphBackend)),
+      [edgeParams("e4")],
+    );
 
     expect(backend.calls).toEqual([
       "insertNodeNoReturn:n1",

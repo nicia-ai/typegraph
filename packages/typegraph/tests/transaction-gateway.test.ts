@@ -18,8 +18,8 @@ import {
   resolveRegisteredAtomicSqlBatchExecutor,
 } from "../src/backend/capabilities/atomic-sql-program";
 import {
-  graphCommandCoordinationAcquisition,
   mintGraphCommandCoordination,
+  presentFenceEvidence,
 } from "../src/backend/command-contract";
 import {
   backendDerivationChain,
@@ -37,6 +37,7 @@ import {
 import {
   bindGatewayCharge,
   deriveTransactionGateway,
+  type GatewayBeforeDispatchSlot,
   type GatewayDispatch,
   gatewaySessionBackend,
   isSameSessionBackend,
@@ -739,14 +740,15 @@ describe("the call layer charges a settled effect-bearing dispatch", () => {
       isolation: "read_committed",
       fenceRow: "advanced",
     };
-    function acquisitionThrough(
+    function decisionThrough(
       wrapped: GraphCommandPort,
       sessionPort: GraphCommandPort,
-    ): GraphWriteFenceAcquisition {
-      return graphCommandCoordinationAcquisition(
+    ) {
+      return presentFenceEvidence(
         wrapped,
         mintGraphCommandCoordination(sessionPort, "graph", acquired),
         "graph",
+        "post-fence-commits",
       );
     }
 
@@ -754,7 +756,10 @@ describe("the call layer charges a settled effect-bearing dispatch", () => {
     Reflect.set(session, "commands", first);
     const wrappedFirst = binding.commands;
     // Read between the swaps: the derivation now holds a computed member.
-    expect(acquisitionThrough(wrappedFirst, first)).toEqual(acquired);
+    expect(decisionThrough(wrappedFirst, first)).toEqual({
+      decision: "admitted",
+      acquisition: acquired,
+    });
 
     const replaced = commandsPort();
     Reflect.set(session, "commands", replaced);
@@ -762,14 +767,17 @@ describe("the call layer charges a settled effect-bearing dispatch", () => {
 
     const observed = {
       rewrapped: wrappedReplaced !== wrappedFirst,
-      replacedSession: acquisitionThrough(wrappedReplaced, replaced),
-      firstSession: acquisitionThrough(wrappedReplaced, first),
+      replacedSession: decisionThrough(wrappedReplaced, replaced),
+      firstSession: decisionThrough(wrappedReplaced, first),
     };
     console.log("coordination read through the rewrapped port:", observed);
     expect(observed).toEqual({
       rewrapped: true,
-      replacedSession: acquired,
-      firstSession: { isolation: "unknown", fenceRow: "none" },
+      replacedSession: { decision: "admitted", acquisition: acquired },
+      firstSession: {
+        decision: "evidence-refused",
+        refusal: { code: "EVIDENCE_OTHER_GENERATION", unit: undefined },
+      },
     });
   });
 
@@ -781,6 +789,144 @@ describe("the call layer charges a settled effect-bearing dispatch", () => {
         // Never reached: the binding is refused.
       }),
     ).toThrow(CompilerInvariantError);
+  });
+
+  it("fires a one-shot beforeDispatch hook once across read, control, effect, port, and atomic dispatches while skipping statement-free members", async () => {
+    const { session, invocations } = createFakeSession();
+    registerAtomicSqlProgram(session, () => Promise.resolve([]));
+    registerAtomicMutationPrograms(session, {
+      updateNodes: Object.assign(() => Promise.resolve(0), { maxEntries: 1 }),
+    } as unknown as AtomicMutationProgramRegistration);
+    const gateway = sessionLayer(session);
+    const slot: GatewayBeforeDispatchSlot = { beforeDispatch: undefined };
+    const binding = bindGatewayCharge(
+      gateway,
+      () => {
+        // Charge not under test here.
+      },
+      slot,
+    );
+    const events: string[] = [];
+
+    // Statement-free member skips the hook and leaves it armed.
+    slot.beforeDispatch = () => {
+      events.push("hook:after-statement-free");
+    };
+    binding.compileSql?.(sql`SELECT 1`);
+    expect(events).toEqual([]);
+    expect(slot.beforeDispatch).toBeDefined();
+
+    // Read dispatch fires hook once before invoke; second dispatch skips it.
+    await binding.getNode("graph", "Kind", "id-1");
+    await binding.getNode("graph", "Kind", "id-2");
+    expect(events).toEqual(["hook:after-statement-free"]);
+    expect(slot.beforeDispatch).toBeUndefined();
+
+    // Control dispatch fires hook once.
+    slot.beforeDispatch = () => {
+      events.push("hook:control");
+    };
+    await binding.lockNodes("graph", "Kind", [], "update");
+    await binding.lockNodes("graph", "Kind", [], "update");
+    expect(events).toEqual(["hook:after-statement-free", "hook:control"]);
+
+    // Effect dispatch fires hook once.
+    slot.beforeDispatch = () => {
+      events.push("hook:effect");
+    };
+    await binding.insertEdge({} as never);
+    await binding.insertEdge({} as never);
+    expect(events).toEqual([
+      "hook:after-statement-free",
+      "hook:control",
+      "hook:effect",
+    ]);
+
+    // Port-path dispatch fires hook once.
+    slot.beforeDispatch = () => {
+      events.push("hook:port");
+    };
+    await binding.catalog?.tableExists("typegraph_nodes");
+    await binding.catalog?.tableExists("typegraph_nodes");
+    expect(events).toEqual([
+      "hook:after-statement-free",
+      "hook:control",
+      "hook:effect",
+      "hook:port",
+    ]);
+
+    // Atomic-registration dispatch fires hook once.
+    slot.beforeDispatch = () => {
+      events.push("hook:atomic");
+    };
+    const atomicBatch = requireDefined(
+      resolveRegisteredAtomicSqlBatchExecutor(binding),
+    );
+    await atomicBatch([]);
+    await atomicBatch([]);
+    expect(events).toEqual([
+      "hook:after-statement-free",
+      "hook:control",
+      "hook:effect",
+      "hook:port",
+      "hook:atomic",
+    ]);
+    expect(invocations.length).toBeGreaterThan(0);
+  });
+
+  it("runs beforeDispatch before native refusal and propagates a hook throw without charging, observing a dispatch, recording a native failure, or invoking", () => {
+    const { session, invocations } = createFakeSession();
+    const native = resolveNativeTransactionState(session);
+    const gateway = sessionLayer(session);
+    const { dispatches, restore } = observeDispatches();
+    restores.push(restore);
+    // Native session has already ended, so nativeStatementRefusal would reject.
+    recordNativeGenerationEnd(native, "ended", new Error("native ended"));
+
+    let charges = 0;
+    let hookCalls = 0;
+    const hookError = new Error("before-dispatch start refusal");
+    const slot: GatewayBeforeDispatchSlot = {
+      beforeDispatch: () => {
+        hookCalls += 1;
+        throw hookError;
+      },
+    };
+    const binding = bindGatewayCharge(
+      gateway,
+      () => {
+        charges += 1;
+      },
+      slot,
+    );
+
+    let thrownFirst: unknown;
+    try {
+      void binding.insertEdge({} as never);
+    } catch (error) {
+      thrownFirst = error;
+    }
+
+    expect(thrownFirst).toBe(hookError);
+    expect(hookCalls).toBe(1);
+    expect(slot.beforeDispatch).toBeDefined();
+
+    // Hook stays armed after throwing, so a second dispatch retries and throws again.
+    let thrownSecond: unknown;
+    try {
+      void binding.insertEdge({} as never);
+    } catch (error) {
+      thrownSecond = error;
+    }
+
+    expect(thrownSecond).toBe(hookError);
+    expect(hookCalls).toBe(2);
+    expect(slot.beforeDispatch).toBeDefined();
+    expect(charges).toBe(0);
+    expect(dispatches).toEqual([]);
+    expect(invocations).toEqual([]);
+    expect(native.generation.undeterminedAbort).toBeUndefined();
+    expect(native.doom.failure).toBeUndefined();
   });
 });
 

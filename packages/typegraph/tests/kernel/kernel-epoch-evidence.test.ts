@@ -24,7 +24,6 @@ function setup(predicates?: KernelPredicates) {
   const kernel = createKernel(predicates === undefined ? {} : { predicates });
   const session = kernel.openGeneration(
     fake.backend,
-    "transaction",
     "typegraph",
     "begin",
     fake.statements,
@@ -261,7 +260,6 @@ describe("KT-5(g) epoch evidence", () => {
     );
     const nextSession = run.kernel.openGeneration(
       run.fake.backend,
-      "transaction",
       "typegraph",
       "begin",
       run.fake.statements,

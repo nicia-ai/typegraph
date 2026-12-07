@@ -177,7 +177,9 @@ export async function flushNodes(
   entities: readonly TouchedNode[],
   recordedRevision: number,
 ): Promise<void> {
-  const chunkSize = recordedNodeChunkSize(target);
+  const chunkSize = recordedNodeChunkSize({
+    capabilities: target.capabilities,
+  });
   for (const [kind, group] of groupNodesByKind(entities)) {
     for (const entityChunk of chunk(group, chunkSize)) {
       const ids = entityChunk.map((entity) => entity.id);
@@ -210,7 +212,9 @@ export async function flushEdges(
   entities: readonly TouchedEdge[],
   recordedRevision: number,
 ): Promise<void> {
-  const chunkSize = recordedEdgeChunkSize(target);
+  const chunkSize = recordedEdgeChunkSize({
+    capabilities: target.capabilities,
+  });
   for (const entityChunk of chunk(entities, chunkSize)) {
     const ids = entityChunk.map((entity) => entity.id);
     const closed = await closeOpenReturning(
@@ -260,7 +264,9 @@ export async function flushIdentityAssertions(
   recordedRevision: number,
 ): Promise<void> {
   if (entities.length === 0) return;
-  const chunkSize = recordedIdentityAssertionChunkSize(target);
+  const chunkSize = recordedIdentityAssertionChunkSize({
+    capabilities: target.capabilities,
+  });
   for (const entityChunk of chunk(entities, chunkSize)) {
     const ids = entityChunk.map((entity) => entity.id);
     const closed = await closeOpenReturning(
@@ -300,7 +306,9 @@ export async function flushIdentityTransitions(
   recordedAt: string,
 ): Promise<void> {
   if (notes.length === 0) return;
-  const chunkSize = recordedIdentityTransitionChunkSize(target);
+  const chunkSize = recordedIdentityTransitionChunkSize({
+    capabilities: target.capabilities,
+  });
   // Ids that sort in recording order, so the readers' (revision, id) order
   // lists the transitions of one flush the way they were noted.
   const transitionIdAt = identityTransitionIdSequence();

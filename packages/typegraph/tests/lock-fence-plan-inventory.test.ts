@@ -277,21 +277,21 @@ const CALL_SITES: readonly InventoryEntry[] = [
   },
   {
     file: "store/operations/node-operations.ts",
-    line: "if (!serializesWriters(resolveWriteFencePlan(target))) {",
+    line: "if (!serializesWriters(operationFacts(target).writeFencePlan)) {",
     site: "J25",
     reason:
       "A hard delete takes the node's delete lock before its cascade reads connected edges only where writers contend; a writer-serializing plan (engine- or caller-serialized) has no concurrent edge write to wait for, so it pays no lock statement.",
   },
   {
     file: "interchange/import.ts",
-    line: "endpointLocksContend: !serializesWriters(resolveWriteFencePlan(target)),",
+    line: "operationFacts(target).writeFencePlan,",
     site: "J26",
     reason:
       "An import attempt resolves the plan once to learn whether other writers can contend for endpoint rows; under a writer-serializing plan a live node the import skipped needs no locked re-read, as before endpoint locks existed.",
   },
   {
     file: "store/operations/node-operations.ts",
-    line: "if (serializesWriters(resolveWriteFencePlan(target))) {",
+    line: "if (serializesWriters(operationFacts(target).writeFencePlan)) {",
     site: "J27",
     reason:
       "A composition cascade reads its members' liveness through each member's delete lock, before it reads the members' connected edges, only where writers contend, the same rule as J25's hard delete; a writer-serializing plan has no concurrent write to wait for and reads the members unlocked.",
