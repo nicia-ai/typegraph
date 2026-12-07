@@ -300,11 +300,41 @@ export function isBundledStatement(
   return typeof member === "function" && isBundledNodeSetUpdateMember(member);
 }
 
+/** A set-update member's admission and deferred call over one resolved handle. */
+export type NodeSetUpdateMember<K extends BundledNodeSetUpdateKey> = Readonly<{
+  present: boolean;
+  bundled: boolean;
+  facts: BackendFacts;
+  execute: (...args: DispatchArgs<K>) => DispatchResult<K>;
+}>;
+
+/** Resolve a set-update member through the facade's kernel-aware operations. @internal */
+export function resolveNodeSetUpdateMember<K extends BundledNodeSetUpdateKey>(
+  source: KeyedSource<NoInfer<K>>,
+  key: K,
+): NodeSetUpdateMember<K> {
+  return {
+    // eslint-disable-next-line no-restricted-syntax -- This facade forwards the caller's constrained set-update key.
+    present: hasStatement(source, key),
+    get bundled() {
+      return isBundledStatement(unkeyedSource(source), key);
+    },
+    get facts() {
+      return operationFacts(source);
+    },
+    execute: (...args: DispatchArgs<K>): DispatchResult<K> => {
+      // eslint-disable-next-line no-restricted-syntax -- This facade forwards the caller's constrained set-update key.
+      return dispatch(source, key, ...args);
+    },
+  };
+}
+
 /** The facts of the backend `source`'s statements go through, read when each is read. */
 export function operationFacts(
   source: BackendFactsSource | KeyedSource<never>,
+  /** @internal Already resolved statement handle. */
+  target: FactsTarget = statementHandle(unkeyedSource(source)),
 ): BackendFacts {
-  const target: FactsTarget = statementHandle(unkeyedSource(source));
   return {
     get dialect() {
       return target.dialect;

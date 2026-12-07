@@ -23,7 +23,8 @@
       "cache": false,
       "passThroughEnv": [
         "TYPEGRAPH_LIBSQL_TMPDIR",
-        "TYPEGRAPH_HEAVY_FILE_PARALLELISM"
+        "TYPEGRAPH_HEAVY_FILE_PARALLELISM",
+        "TYPEGRAPH_EXCLUDE_BAG"
       ]
     },
     "test:property": {

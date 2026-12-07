@@ -59,13 +59,15 @@ import {
   statementExecutionVerdict,
   uniqueSidecarBatchVerdict,
 } from "../backend/capabilities/resolve";
-import {
-  resolveWriteFencePlan,
-  serializesWriters,
-} from "../backend/capabilities/write-fence";
+import { serializesWriters } from "../backend/capabilities/write-fence";
 import { assertEdgeMatchIdentityBackendSupport } from "../backend/edge-match-identity";
 import { serializedStreamRefusal } from "../backend/serialized-stream-refusal";
-import { dispatch, hasStatement, operationFacts } from "../backend/statements";
+import {
+  dispatch,
+  hasStatement,
+  operationFacts,
+  type StatementSource,
+} from "../backend/statements";
 import {
   acquireSerializedStreamLease,
   type SnapshotExportContention,
@@ -611,7 +613,9 @@ export async function runImportWritePlanAttempt<G extends GraphDef>(
     applyNodeWindowEnd: (input) =>
       inputs.runtime.applyImportedNodeWindowEnd(operation, input),
     endpointLiveness: new Map<string, boolean>(),
-    endpointLocksContend: !serializesWriters(resolveWriteFencePlan(target)),
+    endpointLocksContend: !serializesWriters(
+      operationFacts(target).writeFencePlan,
+    ),
   };
   await processNodes(
     frame,
@@ -4095,7 +4099,7 @@ function edgeMatchIdentityOwnerKey(
  * complete slice.
  */
 async function readEdgeMatchIdentityOwnerKeys(
-  target: WriteTarget,
+  target: StatementSource,
   preparedCreates: readonly PreparedEdgeImportCreate[],
 ): Promise<ReadonlySet<string>> {
   const durableCandidates = preparedCreates.filter(

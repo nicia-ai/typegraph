@@ -59,8 +59,9 @@ import ts from "typescript";
 import { beforeAll, describe, expect, it } from "vitest";
 
 import { OPERATION_BRAND_RESTRICTIONS } from "../eslint.config.mjs";
-import type { BOUNDARY_MINT_MEMBERS } from "./helpers/operation-scope-scan";
+import { assertRatchetCounts } from "./guards/ratchet-helper";
 import {
+  BOUNDARY_MINT_MEMBERS,
   boundaryMintCalls,
   brandKeyDeclaration,
   countByFamily,
@@ -75,16 +76,14 @@ import {
   rawTransactionSites,
   type ScanProgram,
   storeFacingModules,
-  type StoreFamily,
   storeModules,
 } from "./helpers/operation-scope-scan";
 
 /**
- * Exported functions that accept a raw `TransactionBackend` for
- * statement-issuing work, per family. Each may only ever DECREASE, and the
- * change that narrows a parameter lowers its family here in the same commit.
- * The mint module is excluded: its mints accept a raw backend by
- * definition.
+ * Raw statement targets per store family are pinned in
+ * `tests/guards/ratchet-baselines.json` (`raw:<family>`), checked through the
+ * shared ratchet helper (`tests/guards/ratchet-helper.ts`). The mint module is
+ * excluded: its mints accept a raw backend by definition.
  *
  * What remains after Store code stopped holding the engine transaction type
  * (254 before that change) are parameters typed as a statement FRAGMENT —
@@ -93,42 +92,6 @@ import {
  * produce a raw transaction to pass them (invariant 3); narrowing each to the
  * handle is the family conversions' work.
  */
-const RAW_STATEMENT_TARGET_BASELINE = {
-  "operations/edge": 9,
-  // Transitional +2 (owner: L): `assertNodeUpdatePreconditionSupported` and
-  // `nodeRowPrecondition` take `StatementSource`, whose legacy arm admits a
-  // raw transaction.
-  "operations/node": 12,
-  "operations/composition": 15,
-  // Transitional +6 (owner: L): `bundledRootAutocommitBackendOf`,
-  // `isSchemaFencedInsertEligibleSource`, `canFuseSchemaFenceInFirstWrite`,
-  // `isAutocommitSingleStatementWrite`, `resolveWriteTransactionMode`, and
-  // `constraintFenceRefusal` take `StatementSource`/`BoundarySource`, whose
-  // legacy arm admits a raw transaction.
-  "operations/write": 8,
-  // Transitional +1 (owner: L): `readRevisionOriginFrom` takes a
-  // `StatementSource`, whose legacy arm admits a raw transaction. Deleting
-  // that arm returns this family to 22.
-  // Transitional +9 (owner: L, R-b1): removed by the legacy-arm deletion.
-  // Transitional +1 (owner: L, FOLD-C6b R1): lockRecordedGraphWrite widened to
-  // StatementSource for B2b.
-  "recorded-capture": 33,
-  // Transitional +8 (owner: L): `withNodeCreateClaims`,
-  // `withNodeCreateClaimsBatch`, `releaseNodeClaims`,
-  // `hardDeleteClaimsByNodeIds`, `withNodeClaimTransition`,
-  // `requireBatchProbe`, `validateResolvedNodeClaims`, and
-  // `applyResolvedNodeClaims` take `StatementSource` (directly or via
-  // `UniquenessContext`), whose legacy arm admits a raw transaction.
-  claims: 24,
-  // transitional: owner L, removed by the legacy-arm deletion
-  "search-sync": 8,
-  collections: 0,
-  // Iterative algorithms hold a root or operation-scoped statement target.
-  // Transitional (owner: L, removed by the legacy-arm deletion): the 17th
-  // (W2a), the 18th (R-b1), and W2b-early's +3 `nodeInsertDispatch`,
-  // `edgeInsertDispatch`, and `assertClearValidToSupported`.
-  store: 21,
-} as const satisfies Record<StoreFamily, number>;
 
 /**
  * The forge sites `src` may contain: one assertion per mint, and the keyed
@@ -1121,15 +1084,13 @@ function rawCaseIndexOfLine(line: number): number {
 // ---------------------------------------------------------------------------
 
 /**
- * Each boundary mint's calls in `src`, by mint. Every one passes a read of
- * the mint's own engine member.
+ * Each boundary mint's calls in `src`, by mint, are pinned in
+ * `tests/guards/ratchet-baselines.json` (`boundary-mint:<mint>`). Every one
+ * passes a read of the mint's own engine member.
  */
-const BOUNDARY_MINT_CALLS = {
-  storeSchemaWriteTransaction: 4,
-  storeCommitSchemaVersionWithPreflight: 2,
-  storeSetActiveVersionWithPreflight: 1,
-  storeAdoptSchemaWriteTransaction: 1,
-} as const satisfies Record<keyof typeof BOUNDARY_MINT_MEMBERS, number>;
+const BOUNDARY_MINT_NAMES = Object.keys(
+  BOUNDARY_MINT_MEMBERS,
+) as readonly (keyof typeof BOUNDARY_MINT_MEMBERS)[];
 
 /**
  * The session-opening calls in each boundary mint that hands its callback an
@@ -1528,10 +1489,14 @@ describe("operation-scope ratchet", () => {
           .filter((call) => call.argument !== "member-read")
           .map((call) => `${call.file}:${call.line} ${call.mint}`),
       ).toEqual([]);
-      const counts: Record<string, number> = {};
-      for (const call of calls)
-        counts[call.mint] = (counts[call.mint] ?? 0) + 1;
-      expect(counts).toEqual(BOUNDARY_MINT_CALLS);
+      const counts: Record<string, number> = Object.fromEntries(
+        BOUNDARY_MINT_NAMES.map((mint) => [`boundary-mint:${mint}`, 0]),
+      );
+      for (const call of calls) {
+        const key = `boundary-mint:${call.mint}`;
+        counts[key] = (counts[key] ?? 0) + 1;
+      }
+      assertRatchetCounts(counts, { prefixes: ["boundary-mint:"] });
     },
   );
 
@@ -1573,7 +1538,23 @@ describe("operation-scope ratchet", () => {
     { timeout: 180_000 },
     () => {
       const targets = rawStatementTargets(scan, storeModules(scan));
-      expect(countByFamily(targets)).toEqual(RAW_STATEMENT_TARGET_BASELINE);
+      const measuredByFamily = Object.fromEntries(
+        Object.entries(countByFamily(targets)).map(([family, count]) => [
+          `raw:${family}`,
+          count,
+        ]),
+      );
+      const detailsByFamily: Record<string, string[]> = {};
+      for (const target of targets) {
+        const key = `raw:${target.family}`;
+        const list = detailsByFamily[key] ?? [];
+        list.push(`${target.file}#${target.function}`);
+        detailsByFamily[key] = list;
+      }
+      assertRatchetCounts(measuredByFamily, {
+        detailsByFamily,
+        prefixes: ["raw:"],
+      });
 
       const rawFunctions = new Set(targets.map((target) => target.function));
       expect(

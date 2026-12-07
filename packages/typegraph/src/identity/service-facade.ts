@@ -1,8 +1,4 @@
-import {
-  dispatch,
-  operationFacts,
-  type StatementSource,
-} from "../backend/statements";
+import { dispatch, operationFacts } from "../backend/statements";
 import { type GraphDef } from "../core/define-graph";
 import {
   ConfigurationError,
@@ -107,6 +103,7 @@ import {
   type IdentityCallContext,
   type IdentityTransferAssertion,
 } from "./service-types";
+import type { IdentityStatementSource } from "./sql-target";
 import {
   executeIdentityStatement,
   identityChunkSize,
@@ -135,7 +132,7 @@ function assertionSemanticKey(
 
 async function bulkAssertPairs<G extends GraphDef>(
   ctx: IdentityCallContext<G>,
-  target: StatementSource,
+  target: IdentityStatementSource,
   relation: IdentityRelation,
   requests: readonly IdentityAssertionRequest[],
   touch: IdentityTouch,
@@ -338,7 +335,7 @@ async function bulkAssertPairs<G extends GraphDef>(
 
 async function bulkAssertWindowedPairs<G extends GraphDef>(
   ctx: IdentityCallContext<G>,
-  target: StatementSource,
+  target: IdentityStatementSource,
   relation: IdentityRelation,
   requests: readonly IdentityAssertionRequest[],
   touch: IdentityTouch,
@@ -374,7 +371,7 @@ async function bulkAssertWindowedPairs<G extends GraphDef>(
 }
 
 async function findCurrentAssertionById(
-  target: StatementSource,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   id: string,
@@ -404,7 +401,7 @@ async function findCurrentAssertionById(
  */
 async function retractById(
   ctx: IdentityCallContext<GraphDef>,
-  target: StatementSource,
+  target: IdentityStatementSource,
   id: string,
   touch: IdentityTouch,
 ): Promise<IdentityAssertionStorageRow | undefined> {
@@ -434,7 +431,7 @@ async function retractById(
 
 async function retractCurrentAssertions(
   ctx: IdentityCallContext<GraphDef>,
-  target: StatementSource,
+  target: IdentityStatementSource,
   ids: readonly string[],
   touch: IdentityTouch,
   resolveValidTo: (
@@ -526,7 +523,7 @@ async function retractCurrentAssertions(
 
 async function retractByIds(
   ctx: IdentityCallContext<GraphDef>,
-  target: StatementSource,
+  target: IdentityStatementSource,
   ids: readonly string[],
   touch: IdentityTouch,
 ): Promise<readonly IdentityAssertionStorageRow[]> {
@@ -542,7 +539,7 @@ async function retractByIds(
 /** Ends merge assertions at the exact valid-time boundaries in the reviewed plan. */
 export async function retractPlannedAssertions(
   ctx: IdentityCallContext<GraphDef>,
-  target: StatementSource,
+  target: IdentityStatementSource,
   retractions: readonly IdentityTransferAssertion[],
   touch: IdentityTouch,
 ): Promise<readonly IdentityAssertionStorageRow[]> {
@@ -1417,7 +1414,7 @@ type RetractionAftermathNote = Omit<ClassTransitionNoteContext, "assertions">;
  */
 export async function applyRetractionAftermath<G extends GraphDef>(
   ctx: IdentityCallContext<G>,
-  target: StatementSource,
+  target: IdentityStatementSource,
   retracted: readonly IdentityAssertionStorageRow[],
   noteTransition: IdentityTransitionNoteFunction,
   common: RetractionAftermathNote,

@@ -18,6 +18,7 @@ import path from "node:path";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
+import { assertRatchetCounts } from "./guards/ratchet-helper";
 import {
   type DeclaredParameter,
   declaredParameters,
@@ -32,12 +33,10 @@ const LEDGER_PATH = path.join(
 const SCAN_TIMEOUT_MS = 180_000;
 
 /**
- * The most rows the ledger may hold. C5b raised it only in the commits that
- * added rows, and its final commit froze it at the final count. From then on
- * it only falls: a row added outside C5b fails here. C6 owns the ledger and
- * takes it, and this ceiling, to 0.
+ * The row-count baseline (`read-only-guarantee:rows`) lives in
+ * `tests/guards/ratchet-baselines.json` and is enforced through the shared
+ * ratchet helper (`tests/guards/ratchet-helper.ts`).
  */
-const READ_ONLY_GUARANTEE_CEILING = 123;
 
 type LedgerRow = Readonly<{
   file: string;
@@ -140,14 +139,6 @@ function ledgerFindings(ledger: Ledger, program: ts.Program): string[] {
   if (sorted.some((row, index) => row !== ledger.rows[index])) {
     findings.push("rows are not sorted by file, declaration, parameter.");
   }
-  if (ledger.rows.length > READ_ONLY_GUARANTEE_CEILING) {
-    findings.push(
-      `${ledger.rows.length} rows, ceiling ${READ_ONLY_GUARANTEE_CEILING}: the ledger only falls. Restore the guarantee instead of recording a new drop; the rows past the ceiling: ${ledger.rows
-        .slice(READ_ONLY_GUARANTEE_CEILING)
-        .map((row) => rowKey(row))
-        .join(", ")}.`,
-    );
-  }
   return findings;
 }
 
@@ -156,7 +147,12 @@ describe("read-only guarantee ledger", () => {
     "names each dropped guarantee once, at a parameter still typed as recorded, under the ceiling",
     { timeout: SCAN_TIMEOUT_MS },
     () => {
-      expect(ledgerFindings(readLedger(), createSourceProgram())).toEqual([]);
+      const ledger = readLedger();
+      expect(ledgerFindings(ledger, createSourceProgram())).toEqual([]);
+      assertRatchetCounts(
+        { "read-only-guarantee:rows": ledger.rows.length },
+        { prefixes: ["read-only-guarantee:"] },
+      );
     },
   );
 });

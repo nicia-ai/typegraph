@@ -173,11 +173,17 @@ function recordSchemaChannel(base: AdapterBackend<unknown>) {
                 ),
               )
             : undefined;
+          // A nested kernel step can dispatch through another operation while
+          // the entered handle still owns this transaction's session.
+          const throughOwnsTransaction =
+            throughSession !== undefined &&
+            operationScope.isSessionStatementSurface(throughSession, recorded);
           recording.received.push({
             transaction: recorded,
             member,
-            session: routed?.session ?? throughSession,
-            operation: routed?.operation ?? throughOperation,
+            session: throughOwnsTransaction ? throughSession : routed?.session,
+            operation:
+              throughOwnsTransaction ? throughOperation : routed?.operation,
           });
           return call(...args);
         },

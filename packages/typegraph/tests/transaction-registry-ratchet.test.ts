@@ -27,6 +27,7 @@ import path from "node:path";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
+import { assertRatchetCount } from "./guards/ratchet-helper";
 import {
   createScanProgram,
   PACKAGE_ROOT,
@@ -316,20 +317,11 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
 };
 
 /**
- * Construction sites keyed by a transaction binding, as the scan finds them.
- * May only decrease: lower it when a registry moves onto state the
- * transaction carries explicitly.
+ * Baseline counts (`registry:transaction-binding-keyed`,
+ * `registry:transaction-member-probes`) live in
+ * `tests/guards/ratchet-baselines.json` and are enforced through the shared
+ * ratchet helper (`tests/guards/ratchet-helper.ts`).
  */
-const TRANSACTION_BINDING_KEYED_BASELINE = 2;
-
-/** `"transaction" in x` probes in the Store layers. May only decrease. */
-// Portable node creation now takes its transaction disposition from the
-// admitted write frame rather than probing the backend surface.
-// The write frame's combined-fence decision and the write-transaction
-// boundary decide a root through `isRootBackend` rather than probing the
-// backend surface: 4 -> 2. Identity maintenance tests its entry with
-// `isRootBackend` rather than probing the entry's handle: 2 -> 1.
-const TRANSACTION_MEMBER_PROBE_BASELINE = 1;
 
 const PRIMITIVE_FLAGS =
   ts.TypeFlags.StringLike |
@@ -491,17 +483,14 @@ describe("transaction registry ratchet", () => {
             OBJECT_KEYED_COLLECTIONS[label]?.keyedBy === "transaction-binding",
         )
         .reduce((total, [, sites]) => total + sites, 0);
-      expect(
-        count,
-        "Lower TRANSACTION_BINDING_KEYED_BASELINE when a registry moves onto state the transaction carries explicitly; never raise it.",
-      ).toBe(TRANSACTION_BINDING_KEYED_BASELINE);
+      assertRatchetCount("registry:transaction-binding-keyed", count);
+      expect(count).toBeGreaterThanOrEqual(0);
     },
   );
 
   it('"transaction" in probes only decrease', { timeout: 180_000 }, () => {
-    expect(
-      scanned().transactionProbes,
-      "Lower TRANSACTION_MEMBER_PROBE_BASELINE when a probe is replaced; never raise it.",
-    ).toBe(TRANSACTION_MEMBER_PROBE_BASELINE);
+    const probes = scanned().transactionProbes;
+    assertRatchetCount("registry:transaction-member-probes", probes);
+    expect(probes).toBeGreaterThanOrEqual(0);
   });
 });
