@@ -128,12 +128,13 @@ function routeOperationsThroughRecordingHandles(
     // through this operation too: where it is a different object from the
     // handle (a history session's capture surface), its own derivation.
     const control = operationScope.operationEntryControl(entry) as GraphBackend;
-    const routed: object = {
-      ...entry,
-      backend: handle,
-      control: control === transaction ? handle : recordingHandle(control),
-    };
-    return routed as operationScope.OperationEntry;
+    const routed = deriveBackend(entry as operationScope.Operation, {
+      backend: handle as unknown as operationScope.OperationBackend,
+      control: (control === transaction ? handle : (
+        recordingHandle(control)
+      )) as unknown as operationScope.OperationBackend,
+    });
+    return routed;
   }
   return vi
     .spyOn(operationScope, "enterOperation")

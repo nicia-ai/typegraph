@@ -38,7 +38,7 @@
     },
     "bundle-access:guarded-facade": {
       "floor": 1,
-      "baseline": 1
+      "baseline": 3
     },
     "bundle-access:pilot": {
       "floor": 0,
@@ -54,7 +54,7 @@
     },
     "bundle-access:total-rows": {
       "floor": 428,
-      "baseline": 428
+      "baseline": 430
     },
     "bundle-totality:deferred-ceilings": {
       "floor": 282,

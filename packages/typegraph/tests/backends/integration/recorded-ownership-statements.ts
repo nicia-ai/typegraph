@@ -11,6 +11,7 @@ import type {
 import { createSqlSchema } from "../../../src/query/compiler/schema";
 import { sql } from "../../../src/query/sql-fragment";
 import {
+  asCompiledRowsSql,
   asCompiledStatementSql,
   type CompiledRowsSql,
 } from "../../../src/query/sql-intent";
@@ -199,7 +200,22 @@ export function registerRecordedOwnershipStatementIntegrationTests(
 
     it("keeps guards when transaction() passes an autocommit target reporting repeatable read", async () => {
       const handle = await context.createSerializedBackend();
+      async function temporaryWorkingTableNames(): Promise<readonly string[]> {
+        const rows = await handle.backend.execute<{ relname: string }>(
+          asCompiledRowsSql(sql`
+            SELECT relname FROM pg_catalog.pg_class
+            WHERE relpersistence = 't'
+              AND relkind = 'r'
+              AND relname LIKE 'typegraph_iterative_%'
+          `),
+        );
+        return rows.map((row) => row.relname);
+      }
+      let priorWorkingTables: ReadonlySet<string> | undefined;
       try {
+        if (handle.backend.dialect === "postgres") {
+          priorWorkingTables = new Set(await temporaryWorkingTableNames());
+        }
         const [writer] = await createStoreWithSchema(
           integrationTestGraph,
           handle.backend,
@@ -251,7 +267,25 @@ export function registerRecordedOwnershipStatementIntegrationTests(
           ),
         ).toHaveLength(0);
       } finally {
-        await handle.close();
+        try {
+          if (priorWorkingTables !== undefined) {
+            // This backend reports a transaction but autocommits, so rollback
+            // cannot clean up temporary tables from the refused algorithm.
+            const executeStatement = requireDefined(
+              handle.backend.executeStatement,
+            );
+            for (const name of await temporaryWorkingTableNames()) {
+              if (priorWorkingTables.has(name)) continue;
+              await executeStatement(
+                asCompiledStatementSql(
+                  sql`DROP TABLE IF EXISTS ${sql.identifier(name)}`,
+                ),
+              );
+            }
+          }
+        } finally {
+          await handle.close();
+        }
       }
     });
 

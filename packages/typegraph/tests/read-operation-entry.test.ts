@@ -38,7 +38,6 @@ import {
   enterOperation,
   enterTargetOperation,
   type EntryScope,
-  exitReadCall,
   openTransactionSession,
   type OperationEntry,
   operationEntrySession,
@@ -1012,7 +1011,7 @@ describe("a read enters its operation at execution", () => {
         expectEnteredFrom("second query after throw", session, 1);
         inFlightAfterSecond = session.native.calls.inFlight;
       } finally {
-        while (session.native.calls.inFlight > 0) exitReadCall(session);
+        expect(session.native.calls.inFlight).toBe(0);
       }
     });
 

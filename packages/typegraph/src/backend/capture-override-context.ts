@@ -33,16 +33,25 @@ const CAPTURE_OVERRIDE_TABLE: unique symbol = Symbol(
 // Keyed only by ephemeral per-call `next` delegate closures (never by a
 // session, backend, or native handle), so entries collect when calls end.
 const contexts = new WeakMap<object, CaptureOverrideSession>();
+const captureOverrides = new WeakSet<object>();
 
 /**
  * Marks a shared capture override table so statement overlays bind the running
  * session only for session-bound capture tables.
  */
 export function markCaptureOverrideTable<T extends object>(table: T): T {
+  for (const override of Object.values(table) as unknown[]) {
+    if (typeof override === "function") captureOverrides.add(override);
+  }
   Object.defineProperty(table, CAPTURE_OVERRIDE_TABLE, {
     value: true,
   });
   return table;
+}
+
+/** Whether an override belongs to a shared session-bound capture table. */
+export function isSessionCaptureOverride(override: object): boolean {
+  return captureOverrides.has(override);
 }
 
 /** Whether `table` is a shared session-bound capture override table. */

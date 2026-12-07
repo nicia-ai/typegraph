@@ -79,6 +79,8 @@ const SEAM_QUERIES = [
   "isBackendDerivedFrom",
 ] as const;
 
+const SEAM_REGISTRATIONS = ["registerInheritedBackendBrand"] as const;
+
 type SeamConstructor = (typeof SEAM_CONSTRUCTORS)[number];
 
 /** A declared derivation site: where it is, and why it exists. */
@@ -225,11 +227,12 @@ const INVENTORY: readonly InventoryEntry[] = [
   },
   {
     file: "backend/kernel/surface.ts",
+
     symbol: "sessionSurface",
     kind: "deriveTransactionSessionBackend",
     ordinal: 1,
     fingerprint:
-      "deriveTransactionSessionBackend<TransactionBackend>(generation.backend, members)",
+      "deriveTransactionSessionBackend<TransactionBackend>(backend, members)",
     reason:
       "the kernel's session surface, built once per session; §15 ruling 2 / N15",
   },
@@ -639,7 +642,7 @@ describe("derived-backend inventory ratchet", () => {
       );
 
     expect(exportedFunctions.toSorted()).toEqual(
-      [...SEAM_CONSTRUCTORS, ...SEAM_QUERIES].toSorted(),
+      [...SEAM_CONSTRUCTORS, ...SEAM_QUERIES, ...SEAM_REGISTRATIONS].toSorted(),
     );
   });
 

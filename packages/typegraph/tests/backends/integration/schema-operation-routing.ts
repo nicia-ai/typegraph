@@ -27,6 +27,7 @@ import {
   defineGraph,
   defineNode,
 } from "../../../src";
+import { resolveWriteFencePlan } from "../../../src/backend/capabilities/write-fence";
 import {
   deriveBackend,
   type ExactBackendOverlay,
@@ -37,6 +38,20 @@ import { defineGraphExtension } from "../../../src/graph-extension";
 import { rollbackSchema } from "../../../src/schema/manager";
 import * as operationScope from "../../../src/store/operation-scope";
 import { requireDefined } from "../../../src/utils/presence";
+import {
+  allowedHandleStatementRead,
+  type HandleStatementRead,
+  observeHandleStatementReads,
+} from "./kernel-handle-read-recorder";
+import {
+  activeKernelDispatch,
+  dispatchBelongsToSource,
+  type KernelDispatchRecord,
+  type KernelResolutionRecord,
+  type KernelStepRecord,
+  observeKernelResolutions,
+  observeKernelSteps,
+} from "./kernel-routing-recorder";
 import type { IntegrationTestContext } from "./test-context";
 
 /** One statement member call a transaction the engine handed out received. */
@@ -52,7 +67,7 @@ type ReceivedCall = Readonly<{
 /** One operation the Store entered from a session. */
 type EnteredOperation = Readonly<{
   session: operationScope.TransactionSession;
-  operation: object;
+  operation: operationScope.OperationEntry;
 }>;
 
 /** One session the Store opened, and the transaction it was opened over. */
@@ -67,6 +82,10 @@ type Recording = Readonly<{
   received: ReceivedCall[];
   opened: OpenedSession[];
   entered: EnteredOperation[];
+  siblings: Map<object, operationScope.OperationEntry>;
+  steps: KernelStepRecord[];
+  resolutions: KernelResolutionRecord[];
+  dispatches: KernelDispatchRecord[];
 }>;
 
 /** Members a Store transaction may read: identity and SQL compilation. */
@@ -113,7 +132,17 @@ function recordSchemaChannel(base: AdapterBackend<unknown>) {
     received: [],
     opened: [],
     entered: [],
+    siblings: new Map(),
+    steps: [],
+    resolutions: [],
+    dispatches: [],
   };
+  const stopRecordingSteps = observeKernelSteps((step) => {
+    recording.steps.push(step);
+  });
+  const stopRecordingResolutions = observeKernelResolutions((resolution) => {
+    recording.resolutions.push(resolution);
+  });
   // The operation handle a call is passing through right now, and its
   // session. A handle tags synchronously around its call into the
   // transaction, so no await separates the tag from the call it attributes.
@@ -132,11 +161,31 @@ function recordSchemaChannel(base: AdapterBackend<unknown>) {
       transaction,
       (member, call) =>
         (...args) => {
+          const dispatch = activeKernelDispatch();
+          if (dispatch?.key === member) recording.dispatches.push(dispatch);
+          const routed =
+            dispatch?.key === member ?
+              recording.entered.find((entry) =>
+                dispatchBelongsToSource(
+                  dispatch,
+                  entry.operation,
+                  operationScope.kernelSessionOf(entry.session).generation,
+                  recording.resolutions,
+                  recording.steps,
+                ),
+              )
+            : undefined;
+          // A nested kernel step can dispatch through another operation while
+          // the entered handle still owns this transaction's session.
+          const throughOwnsTransaction =
+            throughSession !== undefined &&
+            operationScope.isSessionStatementSurface(throughSession, recorded);
           recording.received.push({
             transaction: recorded,
             member,
-            session: throughSession,
-            operation: throughOperation,
+            session: throughOwnsTransaction ? throughSession : routed?.session,
+            operation:
+              throughOwnsTransaction ? throughOperation : routed?.operation,
           });
           return call(...args);
         },
@@ -207,25 +256,26 @@ function recordSchemaChannel(base: AdapterBackend<unknown>) {
   ): Entry {
     const session = operationScope.operationEntrySession(entry);
     if (session === undefined) return entry;
-    const routed: { backend?: unknown } = { ...(entry as object) };
-    const handle = deriveWithWrappedMembers(
-      operationScope.operationEntryBackend(entry),
-      (_member, call) =>
-        (...args) => {
-          const outerSession = throughSession;
-          const outerOperation = throughOperation;
-          throughSession = session;
-          throughOperation = routed;
-          try {
-            return call(...args);
-          } finally {
-            throughSession = outerSession;
-            throughOperation = outerOperation;
-          }
-        },
-    );
-    routed.backend = handle;
+    const routed = deriveBackend(entry as operationScope.Operation, {
+      backend: deriveWithWrappedMembers(
+        operationScope.operationEntryBackend(entry),
+        (_member, call) =>
+          (...args) => {
+            const outerSession = throughSession;
+            const outerOperation = throughOperation;
+            throughSession = session;
+            throughOperation = routed;
+            try {
+              return call(...args);
+            } finally {
+              throughSession = outerSession;
+              throughOperation = outerOperation;
+            }
+          },
+      ) as operationScope.OperationBackend,
+    });
     recording.entered.push({ session, operation: routed });
+    recording.siblings.set(routed, enterOperation(session));
     return routed as Entry;
   }
   const enterOperation = operationScope.enterOperation;
@@ -303,6 +353,8 @@ function recordSchemaChannel(base: AdapterBackend<unknown>) {
     backend,
     recording,
     restore: () => {
+      stopRecordingSteps();
+      stopRecordingResolutions();
       mintedActivatePreflight.mockRestore();
       mintedCommitPreflight.mockRestore();
       mintedSchemaWrite.mockRestore();
@@ -342,6 +394,49 @@ function expectOneOperationPerHandedTransaction(recording: Recording): number {
     }
   }
   return checked;
+}
+
+/** The real keyed step is attributed; each forbidden ownership mutation is refused. */
+function expectKeyedStepOwnership(recording: Recording): void {
+  const step = requireDefined(
+    recording.steps.find((candidate) =>
+      recording.entered.some((entry) => entry.operation === candidate.source),
+    ),
+  );
+  const owner = requireDefined(
+    recording.entered.find((entry) => entry.operation === step.source),
+  );
+  const dispatch = requireDefined(
+    recording.dispatches.find(
+      (candidate) =>
+        candidate.call === step.operation.scope.call &&
+        candidate.generation === step.operation.scope.generation,
+    ),
+  );
+  const foreign = requireDefined(
+    recording.entered.find((entry) => entry.session !== owner.session),
+  );
+  const sibling = requireDefined(recording.siblings.get(owner.operation));
+  const generation = operationScope.kernelSessionOf(owner.session).generation;
+  const foreignGeneration = operationScope.kernelSessionOf(
+    foreign.session,
+  ).generation;
+  const matches = (
+    source: object,
+    sessionGeneration: typeof generation | undefined,
+  ) =>
+    dispatchBelongsToSource(
+      dispatch,
+      source,
+      sessionGeneration,
+      recording.resolutions,
+      recording.steps,
+    );
+  expect(matches(owner.operation, generation)).toBe(true);
+  expect(matches(owner.operation, undefined)).toBe(false);
+  expect(matches(owner.operation, foreignGeneration)).toBe(false);
+  expect(matches(foreign.operation, generation)).toBe(false);
+  expect(matches(sibling, generation)).toBe(false);
 }
 
 const RoutedPerson = defineNode("RoutedPerson", {
@@ -475,6 +570,9 @@ export function registerSchemaOperationRoutingIntegrationTests(
         expect(
           expectOneOperationPerHandedTransaction(channel.recording),
         ).toBeGreaterThan(0);
+        if (resolveWriteFencePlan(base).kind === "lock") {
+          expectKeyedStepOwnership(channel.recording);
+        }
       } finally {
         channel.restore();
       }
@@ -508,6 +606,17 @@ export function registerSchemaOperationRoutingIntegrationTests(
       }
       const id = "schema_routing_tightening";
       await createAdapterStoreWithSchema(acyclicGraph(id, false), base);
+      const auditId = "schema_routing_tightening_audit";
+      await createAdapterStoreWithSchema(acyclicGraph(auditId, false), base);
+      const handleReads: HandleStatementRead[] = [];
+      const restoreHandleReads = observeHandleStatementReads((read) => {
+        handleReads.push(read);
+      });
+      try {
+        await createAdapterStoreWithSchema(acyclicGraph(auditId, true), base);
+      } finally {
+        restoreHandleReads();
+      }
       const channel = recordSchemaChannel(base);
       try {
         // v2 declares `acyclic`: committing it owes the tightening preflight.
@@ -528,6 +637,19 @@ export function registerSchemaOperationRoutingIntegrationTests(
       } finally {
         channel.restore();
       }
+      const direct = handleReads.filter((read) => read.route === "direct");
+      const counts = new Map<string, number>();
+      for (const read of direct)
+        counts.set(read.acquisition, (counts.get(read.acquisition) ?? 0) + 1);
+      const auditAcquisition = "at Object.run (src/schema/manager.ts:1111)";
+      expect([...counts.keys()]).toEqual([auditAcquisition]);
+      expect(counts.get(auditAcquisition)).toBeLessThanOrEqual(2);
+      expect(
+        direct.some(
+          (read) =>
+            allowedHandleStatementRead(read) === "auditConstraintFences",
+        ),
+      ).toBe(true);
     });
 
     it("a kind removal's commit and its materialization run through one session per transaction", async () => {
@@ -563,6 +685,9 @@ export function registerSchemaOperationRoutingIntegrationTests(
         expect(
           expectOneOperationPerHandedTransaction(channel.recording),
         ).toBeGreaterThan(0);
+        if (resolveWriteFencePlan(base).kind === "lock") {
+          expectKeyedStepOwnership(channel.recording);
+        }
       } finally {
         channel.restore();
       }

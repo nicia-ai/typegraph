@@ -98,6 +98,9 @@ import {
  * source's one way back to its unkeyed arm.
  */
 const MINT_SITES = [
+  // This predicate is backed by the mint-owned WeakMap; it cannot accept an
+  // arbitrary value merely because the type checker sees a predicate return.
+  { file: MINT_MODULE, function: "isOperation", route: "type-predicate" },
   { file: MINT_MODULE, function: "sessionGateway", route: "assertion" },
   // The opaque transaction handle is widened for the operation's session carrier.
   {
@@ -1455,8 +1458,11 @@ describe("operation-scope ratchet", () => {
 
   // The statement facade joins it when operations dispatch through the
   // kernel; every other caller reaches the kernel through `withKernelStep`.
-  it("only the operation-scope module names the root call's kernel lookup", () => {
-    expect(modulesNaming(scan, "kernelOperationOf")).toEqual([MINT_MODULE]);
+  it("only the facade and operation-scope module name the root call's kernel lookup", () => {
+    expect(modulesNaming(scan, "kernelOperationOf")).toEqual([
+      "src/backend/statements.ts",
+      MINT_MODULE,
+    ]);
   });
 
   it(

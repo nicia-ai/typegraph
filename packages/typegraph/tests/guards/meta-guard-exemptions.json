@@ -2,155 +2,163 @@
   "exemptions": [
     {
       "file": "tests/backends/differential-parity.test.ts",
-      "signals": [
-        "committed baseline/ledger/inventory data file read",
-        "pinned key/export/surface/lane/spec inventory"
-      ],
+      "signals": ["pinned key/export/surface/lane/spec inventory"],
       "reason": "Behavioural cross-backend differential parity runner importing the shared integration barrel (graph-storage GRAPH_RELATIONS and write-fault-injection ledger harness)."
     },
     {
       "file": "tests/backends/postgres/pglite-integration-slice-0.test.ts",
-      "signals": [
-        "committed baseline/ledger/inventory data file read",
-        "pinned key/export/surface/lane/spec inventory"
-      ],
+      "signals": ["pinned key/export/surface/lane/spec inventory"],
       "reason": "Behavioural PGlite integration slice 0 runner importing the shared integration barrel (graph-storage GRAPH_RELATIONS and write-fault-injection ledger harness)."
     },
     {
       "file": "tests/backends/postgres/pglite-integration-slice-1.test.ts",
-      "signals": [
-        "committed baseline/ledger/inventory data file read",
-        "pinned key/export/surface/lane/spec inventory"
-      ],
+      "signals": ["pinned key/export/surface/lane/spec inventory"],
       "reason": "Behavioural PGlite integration slice 1 runner importing the shared integration barrel (graph-storage GRAPH_RELATIONS and write-fault-injection ledger harness)."
     },
     {
       "file": "tests/backends/postgres/pglite-integration-slice-2.test.ts",
-      "signals": [
-        "committed baseline/ledger/inventory data file read",
-        "pinned key/export/surface/lane/spec inventory"
-      ],
+      "signals": ["pinned key/export/surface/lane/spec inventory"],
       "reason": "Behavioural PGlite integration slice 2 runner importing the shared integration barrel (graph-storage GRAPH_RELATIONS and write-fault-injection ledger harness)."
     },
     {
       "file": "tests/backends/postgres/pglite-integration-slice-3.test.ts",
-      "signals": [
-        "committed baseline/ledger/inventory data file read",
-        "pinned key/export/surface/lane/spec inventory"
-      ],
+      "signals": ["pinned key/export/surface/lane/spec inventory"],
       "reason": "Behavioural PGlite integration slice 3 runner importing the shared integration barrel (graph-storage GRAPH_RELATIONS and write-fault-injection ledger harness)."
     },
     {
-      "file": "tests/backends/postgres/postgres-integration-slice-0.test.ts",
+      "file": "tests/backends/postgres/pglite-kernel-handle-reads.test.ts",
       "signals": [
         "committed baseline/ledger/inventory data file read",
         "pinned key/export/surface/lane/spec inventory"
       ],
+      "reason": "Behavioural engine runner imports the shared integration barrel and its guard inventories; it runs in the engine suite."
+    },
+    {
+      "file": "tests/backends/postgres/pglite-operation-routing.test.ts",
+      "signals": ["pinned key/export/surface/lane/spec inventory"],
+      "reason": "Behavioural engine runner imports the shared integration barrel and its guard inventories; it runs in the engine suite."
+    },
+    {
+      "file": "tests/backends/postgres/postgres-integration-slice-0.test.ts",
+      "signals": ["pinned key/export/surface/lane/spec inventory"],
       "reason": "Behavioural server-PostgreSQL integration slice 0 runner importing the shared integration barrel (graph-storage GRAPH_RELATIONS and write-fault-injection ledger harness)."
     },
     {
       "file": "tests/backends/postgres/postgres-integration-slice-1.test.ts",
-      "signals": [
-        "committed baseline/ledger/inventory data file read",
-        "pinned key/export/surface/lane/spec inventory"
-      ],
+      "signals": ["pinned key/export/surface/lane/spec inventory"],
       "reason": "Behavioural server-PostgreSQL integration slice 1 runner importing the shared integration barrel (graph-storage GRAPH_RELATIONS and write-fault-injection ledger harness)."
     },
     {
       "file": "tests/backends/postgres/postgres-integration-slice-2.test.ts",
-      "signals": [
-        "committed baseline/ledger/inventory data file read",
-        "pinned key/export/surface/lane/spec inventory"
-      ],
+      "signals": ["pinned key/export/surface/lane/spec inventory"],
       "reason": "Behavioural server-PostgreSQL integration slice 2 runner importing the shared integration barrel (graph-storage GRAPH_RELATIONS and write-fault-injection ledger harness)."
     },
     {
       "file": "tests/backends/postgres/postgres-integration-slice-3.test.ts",
-      "signals": [
-        "committed baseline/ledger/inventory data file read",
-        "pinned key/export/surface/lane/spec inventory"
-      ],
+      "signals": ["pinned key/export/surface/lane/spec inventory"],
       "reason": "Behavioural server-PostgreSQL integration slice 3 runner importing the shared integration barrel (graph-storage GRAPH_RELATIONS and write-fault-injection ledger harness)."
     },
     {
       "file": "tests/backends/postgres/postgres-js-integration-slice-0.test.ts",
-      "signals": [
-        "committed baseline/ledger/inventory data file read",
-        "pinned key/export/surface/lane/spec inventory"
-      ],
+      "signals": ["pinned key/export/surface/lane/spec inventory"],
       "reason": "Behavioural postgres.js integration slice 0 runner importing the shared integration barrel (graph-storage GRAPH_RELATIONS and write-fault-injection ledger harness)."
     },
     {
       "file": "tests/backends/postgres/postgres-js-integration-slice-1.test.ts",
-      "signals": [
-        "committed baseline/ledger/inventory data file read",
-        "pinned key/export/surface/lane/spec inventory"
-      ],
+      "signals": ["pinned key/export/surface/lane/spec inventory"],
       "reason": "Behavioural postgres.js integration slice 1 runner importing the shared integration barrel (graph-storage GRAPH_RELATIONS and write-fault-injection ledger harness)."
     },
     {
       "file": "tests/backends/postgres/postgres-js-integration-slice-2.test.ts",
-      "signals": [
-        "committed baseline/ledger/inventory data file read",
-        "pinned key/export/surface/lane/spec inventory"
-      ],
+      "signals": ["pinned key/export/surface/lane/spec inventory"],
       "reason": "Behavioural postgres.js integration slice 2 runner importing the shared integration barrel (graph-storage GRAPH_RELATIONS and write-fault-injection ledger harness)."
     },
     {
       "file": "tests/backends/postgres/postgres-js-integration-slice-3.test.ts",
-      "signals": [
-        "committed baseline/ledger/inventory data file read",
-        "pinned key/export/surface/lane/spec inventory"
-      ],
+      "signals": ["pinned key/export/surface/lane/spec inventory"],
       "reason": "Behavioural postgres.js integration slice 3 runner importing the shared integration barrel (graph-storage GRAPH_RELATIONS and write-fault-injection ledger harness)."
     },
     {
-      "file": "tests/backends/sqlite/libsql-integration-slice-0.test.ts",
+      "file": "tests/backends/postgres/postgres-js-kernel-handle-reads.test.ts",
       "signals": [
         "committed baseline/ledger/inventory data file read",
         "pinned key/export/surface/lane/spec inventory"
       ],
+      "reason": "Behavioural engine runner imports the shared integration barrel and its guard inventories; it runs in the engine suite."
+    },
+    {
+      "file": "tests/backends/postgres/postgres-js-operation-routing.test.ts",
+      "signals": ["pinned key/export/surface/lane/spec inventory"],
+      "reason": "Behavioural engine runner imports the shared integration barrel and its guard inventories; it runs in the engine suite."
+    },
+    {
+      "file": "tests/backends/postgres/postgres-kernel-handle-reads.test.ts",
+      "signals": [
+        "committed baseline/ledger/inventory data file read",
+        "pinned key/export/surface/lane/spec inventory"
+      ],
+      "reason": "Behavioural engine runner imports the shared integration barrel and its guard inventories; it runs in the engine suite."
+    },
+    {
+      "file": "tests/backends/postgres/postgres-operation-routing.test.ts",
+      "signals": ["pinned key/export/surface/lane/spec inventory"],
+      "reason": "Behavioural engine runner imports the shared integration barrel and its guard inventories; it runs in the engine suite."
+    },
+    {
+      "file": "tests/backends/sqlite/libsql-integration-slice-0.test.ts",
+      "signals": ["pinned key/export/surface/lane/spec inventory"],
       "reason": "Behavioural libSQL integration slice 0 runner importing the shared integration barrel (graph-storage GRAPH_RELATIONS and write-fault-injection ledger harness)."
     },
     {
       "file": "tests/backends/sqlite/libsql-integration-slice-1.test.ts",
-      "signals": [
-        "committed baseline/ledger/inventory data file read",
-        "pinned key/export/surface/lane/spec inventory"
-      ],
+      "signals": ["pinned key/export/surface/lane/spec inventory"],
       "reason": "Behavioural libSQL integration slice 1 runner importing the shared integration barrel (graph-storage GRAPH_RELATIONS and write-fault-injection ledger harness)."
     },
     {
       "file": "tests/backends/sqlite/libsql-integration-slice-2.test.ts",
-      "signals": [
-        "committed baseline/ledger/inventory data file read",
-        "pinned key/export/surface/lane/spec inventory"
-      ],
+      "signals": ["pinned key/export/surface/lane/spec inventory"],
       "reason": "Behavioural libSQL integration slice 2 runner importing the shared integration barrel (graph-storage GRAPH_RELATIONS and write-fault-injection ledger harness)."
     },
     {
       "file": "tests/backends/sqlite/libsql-integration-slice-3.test.ts",
-      "signals": [
-        "committed baseline/ledger/inventory data file read",
-        "pinned key/export/surface/lane/spec inventory"
-      ],
+      "signals": ["pinned key/export/surface/lane/spec inventory"],
       "reason": "Behavioural libSQL integration slice 3 runner importing the shared integration barrel (graph-storage GRAPH_RELATIONS and write-fault-injection ledger harness)."
     },
     {
-      "file": "tests/backends/sqlite/sqlite-integration-slice-0.test.ts",
+      "file": "tests/backends/sqlite/libsql-kernel-handle-reads.test.ts",
       "signals": [
         "committed baseline/ledger/inventory data file read",
         "pinned key/export/surface/lane/spec inventory"
       ],
+      "reason": "Behavioural engine runner imports the shared integration barrel and its guard inventories; it runs in the engine suite."
+    },
+    {
+      "file": "tests/backends/sqlite/libsql-operation-routing.test.ts",
+      "signals": ["pinned key/export/surface/lane/spec inventory"],
+      "reason": "Behavioural engine runner imports the shared integration barrel and its guard inventories; it runs in the engine suite."
+    },
+    {
+      "file": "tests/backends/sqlite/sqlite-integration-slice-0.test.ts",
+      "signals": ["pinned key/export/surface/lane/spec inventory"],
       "reason": "Behavioural SQLite integration slice 0 runner importing the shared integration barrel (graph-storage GRAPH_RELATIONS and write-fault-injection ledger harness)."
     },
     {
       "file": "tests/backends/sqlite/sqlite-integration-slice-1.test.ts",
+      "signals": ["pinned key/export/surface/lane/spec inventory"],
+      "reason": "Behavioural SQLite integration slice 1 runner importing the shared integration barrel (graph-storage GRAPH_RELATIONS and write-fault-injection ledger harness)."
+    },
+    {
+      "file": "tests/backends/sqlite/sqlite-kernel-handle-reads.test.ts",
       "signals": [
         "committed baseline/ledger/inventory data file read",
         "pinned key/export/surface/lane/spec inventory"
       ],
-      "reason": "Behavioural SQLite integration slice 1 runner importing the shared integration barrel (graph-storage GRAPH_RELATIONS and write-fault-injection ledger harness)."
+      "reason": "Behavioural engine runner imports the shared integration barrel and its guard inventories; it runs in the engine suite."
+    },
+    {
+      "file": "tests/backends/sqlite/sqlite-operation-routing.test.ts",
+      "signals": ["pinned key/export/surface/lane/spec inventory"],
+      "reason": "Behavioural engine runner imports the shared integration barrel and its guard inventories; it runs in the engine suite."
     },
     {
       "file": "tests/declaration-emit-fixtures.test.ts",

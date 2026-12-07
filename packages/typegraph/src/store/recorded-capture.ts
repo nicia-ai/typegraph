@@ -65,6 +65,7 @@ import {
   runInsertBatchReturning,
   runInsertNoReturn,
 } from "./insert-dispatch";
+import { STORE_KERNEL } from "./kernel-binding";
 import {
   assertNativeTransactionLive,
   doomNativeTransaction,
@@ -76,6 +77,7 @@ import {
   closeOperationUnit,
   enterOperation,
   installSessionCaptureOverrides,
+  kernelUnitParentOf,
   openBoundTransactionSession,
   openOperationUnit,
   openTransactionSession,
@@ -88,6 +90,7 @@ import {
   operationMarksCheckpoint,
   operationSession,
   runOperationSavepointScope,
+  type SessionKernelOperation,
   sessionSurface,
   type StatementBackend,
   type StatementOperation,
@@ -928,6 +931,31 @@ export async function runRecordedTransactionSavepoint<T>(
     native === undefined || marksCheckpoint === undefined ?
       undefined
     : registerSavepointState(native, marksCheckpoint);
+  const parentKernelOperation = kernelUnitParentOf(entry);
+  let unitOperation: SessionKernelOperation | undefined;
+  const unitIssuer =
+    parentKernelOperation === undefined ? undefined : (
+      {
+        open: async () => {
+          unitOperation = await STORE_KERNEL.openUnit(
+            parentKernelOperation,
+            savepoint,
+          );
+        },
+        release: async () => {
+          await STORE_KERNEL.releaseUnit(requireDefined(unitOperation));
+        },
+        rollback: async (cause: unknown) => {
+          const outcome = await STORE_KERNEL.rollbackUnit(
+            requireDefined(unitOperation),
+          );
+          if (outcome.result === "failed") {
+            throw new Error("The kernel savepoint rollback failed.", { cause });
+          }
+          unitOperation = outcome.operation;
+        },
+      }
+    );
   try {
     return await withSavepointState(native, async (restoreState) => {
       try {
@@ -957,9 +985,11 @@ export async function runRecordedTransactionSavepoint<T>(
             guardSavepoint: resolveSavepointGuard(control),
             establishment:
               native === undefined ? undefined : { native, owner: "store" },
+            unitIssuer,
           },
           savepoint,
-          (established) => runOperationSavepointScope(entry, established, fn),
+          (established) =>
+            runOperationSavepointScope(entry, established, fn, unitOperation),
           restoreState,
         );
       } catch (error) {

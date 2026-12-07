@@ -108,11 +108,11 @@ import {
 } from "../../utils/sql-errors";
 import { CONSTRAINT_FENCE_DECIDES_UNDER_LOCK_ONLY } from "../claims/backing";
 import { type ConstraintFenceReason } from "../constraints";
+import { recordProbedAbort } from "../kernel-binding";
 import {
   assertNativeTransactionLive,
   markNativeTransactionLowerOrderLock,
   nativeGenerationEndRefusal,
-  recordNativeGenerationEnd,
   takeUndeterminedNativeAbort,
   transactionWriteAccessRefusal,
 } from "../native-transaction-state";
@@ -126,6 +126,7 @@ import {
   type OperationEntry,
   operationEntryBackend,
   operationEntrySession,
+  operationKernelEffectMark,
   runOperationUnit,
   type StatementBackend,
   type TransactionSession,
@@ -614,7 +615,7 @@ export async function withWriteTransactionSession<T>(
       } catch (probeError) {
         if (!isPostgresFailedTransactionError(probeError)) throw probeError;
         const native = transactionSession.native;
-        recordNativeGenerationEnd(native, "aborted", undetermined.cause);
+        recordProbedAbort(transactionSession, undetermined.cause);
         throw nativeGenerationEndRefusal(native) ?? probeError;
       }
     }
@@ -1389,10 +1390,11 @@ async function runWriteFrame<T>(
   body: () => Promise<T>,
 ): Promise<T> {
   const since = operationEffectMarks(frame);
+  const kernelSince = operationKernelEffectMark(frame);
   try {
     return await body();
   } catch (error) {
-    failAtBoundary(frame, since, error);
+    failAtBoundary(frame, since, error, kernelSince);
     throw error;
   }
 }

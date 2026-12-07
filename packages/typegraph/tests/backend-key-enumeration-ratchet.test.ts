@@ -75,6 +75,10 @@ const NOT_A_BACKEND_TYPES: ReadonlyMap<string, string> = new Map([
     "src/backend/kernel/api.ts#CaptureOverrideTable",
     "plain data: dispatch key → override; not a backend",
   ],
+  [
+    "src/store/operation-scope.ts#CaptureSnapshotTable",
+    "validated capture-key override data; not a backend",
+  ],
 ]);
 
 const TRANSPARENT_WRAPPERS: ReadonlySet<string> = new Set([

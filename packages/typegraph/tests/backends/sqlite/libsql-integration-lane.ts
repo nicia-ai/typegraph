@@ -13,8 +13,10 @@ import { createLibsqlBackend } from "../../../src/backend/sqlite/libsql";
 import { openReopenableLibsqlStorage } from "../../helpers/reopenable-storage";
 import { openTracedLibsqlConnection } from "../../helpers/traced-connection";
 import { refuseUnsupportedSerializedBackendCapabilities } from "../integration/test-context";
-import type { IntegrationSuiteSlice } from "../integration-registrations";
-import { createIntegrationTestSuite } from "../integration-test-suite";
+import {
+  createIntegrationTestSuite,
+  type IntegrationSuiteSelection,
+} from "../integration-test-suite";
 import {
   cleanupTemporaryFiles,
   createTemporaryDbPath,
@@ -23,7 +25,7 @@ import {
 const LANE_NAME = "libsql";
 
 export function registerLibsqlIntegrationLane(
-  params: Readonly<{ slice: IntegrationSuiteSlice }>,
+  params: IntegrationSuiteSelection,
 ): void {
   afterEach(cleanupTemporaryFiles);
 
@@ -87,7 +89,7 @@ export function registerLibsqlIntegrationLane(
       };
     },
     {
-      slice: params.slice,
+      ...params,
       driver: "libsql",
       openTracedConnection: openTracedLibsqlConnection,
       openReopenableStorage: openReopenableLibsqlStorage,

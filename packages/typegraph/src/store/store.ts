@@ -431,6 +431,7 @@ import {
   portOperationEntry,
   resumeAdoptionForFlush,
   runSettledCall,
+  sessionBackendForNarrowing,
   sessionSurface,
   settleCall,
   settleStoreTransactionCallback,
@@ -5928,7 +5929,6 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         const mutationWitness =
           this.#engineNativeHistory ? createMutationWitness() : undefined;
         mutationWitness?.install(opened);
-        const writeTarget = sessionSurface(opened);
         if (mutationWitness !== undefined) {
           // Same registration as the other engine-native receipt site: identity
           // assertions bypass the witness table entirely, so its sink
@@ -5937,7 +5937,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         }
         const executionScope =
           originalStore === undefined ? undefined : (
-            scopeBackendExecution(writeTarget, opened)
+            scopeBackendExecution(sessionBackendForNarrowing(opened), opened)
           );
         if (executionScope !== undefined) {
           // Inside this `try`: a refused narrowing settles this binder's call
@@ -6924,11 +6924,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       backend: createTransactionReadBackend(txBackend, {
         enter: () => {
           const operation = enterOperation(session);
-          countReadCall(operation);
-          return operation.backend;
+          return countReadCall(operation);
         },
-        exit: () => {
-          exitReadCall(session);
+        exit: (read) => {
+          exitReadCall(read);
         },
       }),
       [TRANSACTION_RUNTIME]: transactionRuntimeHandle(outerSurface.runtime),
@@ -10360,11 +10359,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         // Counted once nothing left can throw: a read whose handle failed to
         // build rejects without ever being running, so it leaves no count
         // behind for its `exit` to miss.
-        countReadCall(operation);
-        return entered;
+        const read = countReadCall(operation);
+        return { backend: entered, read };
       },
-      exit: () => {
-        exitReadCall(session);
+      exit: (read) => {
+        exitReadCall(read);
       },
     };
   }

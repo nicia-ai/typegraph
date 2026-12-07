@@ -1,10 +1,35 @@
 /** K1-S8's additive unit-name and failure-boundary results through C0. */
-import { describe, expect, it } from "vitest";
+import { describe, expect, expectTypeOf, it } from "vitest";
 
+import {
+  deriveBackend,
+  isBackendDerivedFrom,
+} from "../../src/backend/derive-backend";
 import { createKernel, kernelRefusalOf } from "../../src/backend/kernel";
+import type { Kernel, KernelSession } from "../../src/backend/kernel/api";
+import type {
+  BackendCapabilities,
+  TransactionBackend,
+} from "../../src/backend/types";
 import { createFakeBackend } from "./fake-backend";
 
 const CHARGE = { effect: () => 0 };
+
+function engineExtra(): string {
+  return "engine-extra";
+}
+
+type EngineExtraBackend = TransactionBackend &
+  Readonly<{
+    engineExtra: () => string;
+  }>;
+
+function assertSurfaceType<B extends TransactionBackend>(
+  kernel: Kernel,
+  session: KernelSession<B>,
+): B {
+  return kernel.sessionSurface(session);
+}
 
 function setup(engine: "sqlite" | "pg") {
   const fake = createFakeBackend({ engine });
@@ -32,7 +57,78 @@ async function insert(
 }
 
 describe("K1-S8 additive C0 contract", () => {
+  it("keeps the engine-specific session surface return type", () => {
+    expectTypeOf<
+      EngineExtraBackend["capabilities"]
+    >().toEqualTypeOf<BackendCapabilities>();
+    expectTypeOf<
+      TransactionBackend["capabilities"]
+    >().toEqualTypeOf<BackendCapabilities>();
+    const run = setup("sqlite");
+    expect(assertSurfaceType(run.kernel, run.session)).toBe(
+      run.kernel.sessionSurface(run.session),
+    );
+  });
+
   for (const engine of ["sqlite", "pg"] as const) {
+    it(`${engine} retains extra backend members through the session surface`, () => {
+      const run = setup(engine);
+      Reflect.set(run.fake.backend, "engineExtra", engineExtra);
+      const surface = run.kernel.sessionSurface(run.session);
+      expect(Reflect.get(surface, "engineExtra")).toBe(engineExtra);
+      expect(isBackendDerivedFrom(surface, run.session.backend)).toBe(true);
+    });
+
+    it(`${engine} builds a narrowed session surface over its projection`, () => {
+      const run = setup(engine);
+      Reflect.set(run.fake.backend, "engineExtra", engineExtra);
+      const projection = deriveBackend(run.session.backend, {});
+      run.kernel.narrowSessionBackend(run.session, projection);
+      const surface = run.kernel.sessionSurface(run.session);
+      expect(Reflect.get(surface, "engineExtra")).toBe(engineExtra);
+      expect(isBackendDerivedFrom(surface, projection)).toBe(true);
+    });
+
+    it(`${engine} bound statement members follow dispatch and call liveness`, async () => {
+      const run = setup(engine);
+      let overrideCalls = 0;
+      const overlaid = run.kernel.withOverrides(
+        run.operation,
+        {
+          insertNode: (next, params) => {
+            overrideCalls += 1;
+            return next(params);
+          },
+        },
+        "restate",
+      );
+      const bound = run.kernel.statementMember(overlaid, "insertNode");
+      if (bound === undefined) throw new Error("Expected insertNode member");
+      const first = { graphId: "g", kind: "Person", id: "p", props: {} };
+      const second = { graphId: "g", kind: "Person", id: "q", props: {} };
+      await bound(first);
+      const afterBound = run.kernel.effectMark(run.operation);
+      await run.kernel.dispatch(overlaid, "insertNode", second);
+      const afterDispatch = run.kernel.effectMark(run.operation);
+      expect(afterBound).toBe(1);
+      expect(afterDispatch - afterBound).toBe(1);
+      expect(overrideCalls).toBe(2);
+      const starts = run.fake.wire.filter(
+        (entry) => entry.key === "insertNode" && entry.phase === "start",
+      );
+      expect(starts).toHaveLength(2);
+
+      run.kernel.endCall(run.operation, "ok", "yes");
+      let refusal: unknown;
+      try {
+        await bound(first);
+      } catch (error) {
+        refusal = error;
+      }
+      expect(kernelRefusalOf(refusal)?.code).toBe("CALL_ENDED");
+      expect(run.fake.wire).toHaveLength(starts.length * 2);
+    });
+
     // Mutant: openUnit drops the supplied name or hard-codes its default.
     it(`${engine} issues the caller's savepoint name exactly`, async () => {
       const run = setup(engine);

@@ -46,20 +46,21 @@ afterEach(async () => {
 
 describe("bundled set-update statement", () => {
   it("routes accessor execution through dispatch's shared routine", () => {
-    // Structural guard against direct-call mutants until K1-3 moves the
-    // dispatch binding into the kernel.
+    // The accessor must use the same kernel-routed dispatch as direct calls.
     const source = readFileSync(
       path.join(import.meta.dirname, "../src/backend/statements.ts"),
       "utf8",
     );
     const accessor = source
-      .slice(source.lastIndexOf("export function resolveNodeSetUpdateMember("))
+      .slice(source.lastIndexOf("export function resolveNodeSetUpdateMember<"))
       .split("/** The facts of")[0];
-    expect(accessor).toMatch(/execute:.*dispatchMember\(target, key, args\)/);
+    expect(accessor).toMatch(/return dispatch\(source, key, \.\.\.args\)/);
     const dispatchBody = source
       .slice(source.lastIndexOf("export function dispatch("))
-      .split("const dispatchMember")[0];
-    expect(dispatchBody).toMatch(/dispatchMember\(statementHandle\(/);
+      .split("/** The Operation arm")[0];
+    expect(dispatchBody).toMatch(
+      /dispatchAndMap\(operation, unkeyed, key, args\)/,
+    );
   });
   it.each([
     ["SQLite", sqliteBackend],

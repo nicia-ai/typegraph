@@ -101,15 +101,29 @@ describe("bundle binding source types", () => {
       await backend.transaction(async (transaction) => {
         const operation = enterOperation(openTransactionSession(transaction));
         const binding = claimsMembers(operation, claims);
-        expect(binding.claimEdgeCardinality).toBe(
+        expect(binding.claimEdgeCardinality).not.toBe(
           operation.backend.claimEdgeCardinality,
         );
-        expect(binding.claimEdgeCardinalityBatch).toBe(
+        expect(binding.claimEdgeCardinalityBatch).not.toBe(
           operation.backend.claimEdgeCardinalityBatch,
         );
-        expect(binding.purgeEdgeClaims).toBe(operation.backend.purgeEdgeClaims);
-        expect(binding.hardDeleteUniquesByConcreteKind).toBe(
+        expect(binding.purgeEdgeClaims).not.toBe(
+          operation.backend.purgeEdgeClaims,
+        );
+        expect(binding.hardDeleteUniquesByConcreteKind).not.toBe(
           operation.backend.hardDeleteUniquesByConcreteKind,
+        );
+        const handle = operation.backend;
+        const handleBinding = claimsMembers(handle, claims);
+        expect(handleBinding.claimEdgeCardinality).toBe(
+          handle.claimEdgeCardinality,
+        );
+        expect(handleBinding.claimEdgeCardinalityBatch).toBe(
+          handle.claimEdgeCardinalityBatch,
+        );
+        expect(handleBinding.purgeEdgeClaims).toBe(handle.purgeEdgeClaims);
+        expect(handleBinding.hardDeleteUniquesByConcreteKind).toBe(
+          handle.hardDeleteUniquesByConcreteKind,
         );
 
         const readVerdict = batchPointReadVerdict(backend);

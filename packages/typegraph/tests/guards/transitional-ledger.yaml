@@ -234,3 +234,43 @@ rows:
       pattern: "[e]nterRootOperation"
       paths:
         - tests
+  - id: k1-3-generation-bootstrap-guarded-facade
+    family: bundle-access:guarded-facade
+    count: 2
+    owner: K1-5
+    stage: C7
+    reason: "K1-3 openSession/issueSessionGenerationStatement has +2 guarded accesses: hasStatement(gateway, executeStatement) and dispatch(gateway, executeStatement, query); K1-5 removes them"
+    removal:
+      kind: family-at-or-below-floor
+      family: bundle-access:guarded-facade
+  - id: k1-3-generation-bootstrap-total-rows
+    family: bundle-access:total-rows
+    count: 2
+    owner: K1-5
+    stage: C7
+    reason: "The same two generation bootstrap statement accesses increase the total bundle scan until K1-5 removes openTransactionSession"
+    removal:
+      kind: family-at-or-below-floor
+      family: bundle-access:total-rows
+  - id: k1-3-statement-handle-legacy-read
+    family: none
+    count: 0
+    owner: C7
+    stage: C7
+    reason: "statementHandle legacy arm read via operation; half-migrated, PAUL-CUTOVER §1"
+    removal:
+      kind: pattern-absent
+      pattern: "at [s]tatementHandle"
+      paths:
+        - tests/backends/integration/kernel-handle-read-baselines.ts
+  - id: k1-4-recorded-control-no-binding-frame
+    family: none
+    count: 0
+    owner: K1-4
+    stage: C7
+    reason: "K1-4 stage: recordedControlStatementTarget:831 no-binding acquisition arm; kernel branch A2 owns removal before C7"
+    removal:
+      kind: pattern-absent
+      pattern: "at [r]ecordedControlStatementTarget \\(src/store/recorded-capture.ts:831\\)"
+      paths:
+        - tests/backends/integration/kernel-handle-read-baselines.ts

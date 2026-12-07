@@ -33,6 +33,7 @@ import { computeUniqueKey } from "../../../src/constraints";
 import { TransactionDoomedError } from "../../../src/errors";
 import { buildKindRegistry } from "../../../src/registry";
 import { uniquenessClaimAxis } from "../../../src/store/claims/axis";
+import { kernelDriftCounts } from "../../../src/store/kernel-binding";
 import { requireDefined } from "../../../src/utils/presence";
 import { createGate } from "../../concurrency-utils";
 import { type IntegrationTestContext } from "./test-context";
@@ -413,21 +414,29 @@ export function registerSetUpdateRefusalIntegrationTests(
       it("rolls back the row when an adopted call's final revision advance fails", async () => {
         const root = context.getBackend();
         const failure = new Error("revision advance refused");
+        const beforeKernelOnly = kernelDriftCounts().kernelOnly;
+        let openedSetUpdateUnits = 0;
         let fail = false;
         const adapter = deriveBackend(root, {
           adoptTransaction: (native: unknown) => {
             const target = root.adoptTransaction(native);
             const executeStatement = requireDefined(target.executeStatement);
             return deriveBackend(target, {
-              executeStatement: (statement) =>
-                (
+              executeStatement: (statement) => {
+                const text = JSON.stringify(statement);
+                if (
                   fail &&
-                  JSON.stringify(statement).includes(
-                    "revision = excluded.revision",
-                  )
-                ) ?
-                  Promise.reject(failure)
-                : executeStatement(statement),
+                  text.includes("SAVEPOINT typegraph_set_update") &&
+                  !text.includes(
+                    "ROLLBACK TO SAVEPOINT typegraph_set_update",
+                  ) &&
+                  !text.includes("RELEASE SAVEPOINT typegraph_set_update")
+                )
+                  openedSetUpdateUnits += 1;
+                return fail && text.includes("revision = excluded.revision") ?
+                    Promise.reject(failure)
+                  : executeStatement(statement);
+              },
             });
           },
         });
@@ -466,6 +475,8 @@ export function registerSetUpdateRefusalIntegrationTests(
           },
         );
         expect(observation.error).toBe(failure);
+        expect(openedSetUpdateUnits).toBe(1);
+        expect(kernelDriftCounts().kernelOnly).toBe(beforeKernelOnly);
         expect([observation.row?.name, observation.row?.meta.version]).toEqual([
           "Before",
           account.meta.version,

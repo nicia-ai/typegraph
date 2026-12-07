@@ -6,14 +6,29 @@
  * The one kernel export that calls a backend member.
  */
 import { ConfigurationError } from "../../errors";
+import {
+  bindCaptureOverrideContext,
+  type CaptureOverrideSession,
+  isSessionCaptureOverride,
+} from "../capture-override-context";
 import { dispatchStatementClass } from "../statement-class";
-import { callStatementMember, hasStatementMember } from "../statement-members";
+import {
+  callStatementMember,
+  hasStatementMember,
+  statementMemberValue,
+} from "../statement-members";
 import type {
+  Dispatch,
+  // eslint-disable-next-line unicorn/name-replacements -- the frozen kernel API's type name
+  DispatchArgs,
   DispatchKey,
+  DispatchResult,
   EpochPath,
   GenerationView,
   KernelOperation,
   KernelRefusal,
+  KernelStatementCallable,
+  PlainDispatchKey,
 } from "./api";
 import { observeFailure } from "./failures";
 import { notifyDrain } from "./generation";
@@ -110,6 +125,7 @@ function invokeBase(
   key: DispatchKey,
   args: readonly unknown[],
   recheck: boolean,
+  directMember?: unknown,
 ): unknown {
   if (recheck) {
     const refusal = operationRefusal(kernel, operation);
@@ -118,7 +134,10 @@ function invokeBase(
   operation.unitRecord.pending += 1;
   let result: unknown;
   try {
-    result = callStatementMember(operation.scope.backend, key, args);
+    result =
+      typeof directMember === "function" ?
+        Reflect.apply(directMember, operation.scope.backend, args)
+      : callStatementMember(operation.scope.backend, key, args);
   } catch (error) {
     statementLeftFlight(operation);
     if (isMemberAbsentRefusal(error, key)) {
@@ -157,13 +176,28 @@ function invokeOverride(
   chain: readonly Override[],
   index: number,
   args: readonly unknown[],
+  directMember: unknown,
 ): unknown {
   const override = chain[index];
   if (override === undefined) {
-    return invokeBase(kernel, operation, key, args, true);
+    return invokeBase(kernel, operation, key, args, true, directMember);
   }
   const next = (...forwarded: unknown[]): unknown =>
-    invokeOverride(kernel, operation, key, chain, index + 1, forwarded);
+    invokeOverride(
+      kernel,
+      operation,
+      key,
+      chain,
+      index + 1,
+      forwarded,
+      directMember,
+    );
+  if (isSessionCaptureOverride(override)) {
+    bindCaptureOverrideContext(
+      next,
+      operation.generationRecord as unknown as CaptureOverrideSession,
+    );
+  }
   return override(next, ...args);
 }
 
@@ -182,11 +216,18 @@ export function dispatchOperation(
   const refusal = operationRefusal(kernel, owned);
   if (refusal !== undefined) refuse(refusal, key);
   const chain = owned.resolved?.get(key);
-  if (chain === undefined) return invokeBase(kernel, owned, key, args, false);
+  if (chain === undefined) {
+    return invokeBase(kernel, owned, key, args, false);
+  }
+  if (classifiedMember(key) === key) {
+    const member = statementMemberValue(owned.scope.backend, key);
+    if (typeof member !== "function") refuse(REFUSAL.MEMBER_ABSENT, key);
+    return invokeOverride(kernel, owned, key, chain, 0, args, member);
+  }
   if (!hasStatementMember(owned.scope.backend, key)) {
     refuse(REFUSAL.MEMBER_ABSENT, key);
   }
-  return invokeOverride(kernel, owned, key, chain, 0, args);
+  return invokeOverride(kernel, owned, key, chain, 0, args, undefined);
 }
 
 /** `typeof <member> === "function"` on the operation's own backend object, read once. */
@@ -199,4 +240,17 @@ export function operationHasStatement(
     ownedOperation(kernel, operation).scope.backend,
     key,
   );
+}
+
+/** Bind once; every call uses the dispatch path and its current refusal decision. */
+export function operationStatementMember<K extends PlainDispatchKey>(
+  kernel: KernelState,
+  operation: KernelOperation,
+  key: K,
+  dispatch: Dispatch,
+): KernelStatementCallable<K> | undefined {
+  if (!operationHasStatement(kernel, operation, key)) return undefined;
+  return (...args: DispatchArgs<K>): DispatchResult<K> =>
+    // eslint-disable-next-line no-restricted-syntax -- a bound kernel member re-enters the same dynamic-key dispatch as an unbound call
+    dispatch(operation, key, ...args);
 }

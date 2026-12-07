@@ -107,8 +107,10 @@ function routeOperationsThroughRecordingHandles(): Recording {
       },
     });
     operationOfHandle.set(handle, operation);
-    const routed: object = { ...entry, backend: handle };
-    return routed as operationScope.OperationEntry;
+    const routed = deriveBackend(entry as operationScope.Operation, {
+      backend: handle as unknown as operationScope.OperationBackend,
+    });
+    return routed;
   }
   const spies = [
     vi

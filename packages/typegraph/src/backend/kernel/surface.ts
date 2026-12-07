@@ -5,19 +5,14 @@
  * serialized-resource audit follows it. Also the one narrowing of a session's
  * backend (§15 ruling 7).
  */
+import { CompilerInvariantError } from "../../errors";
 import {
   deriveTransactionSessionBackend,
   isBackendDerivedFrom,
 } from "../derive-backend";
 import { overrideTableMembers } from "../statement-members";
 import type { TransactionBackend } from "../types";
-import type {
-  ChargeSink,
-  DispatchKey,
-  KernelSession,
-  NetEffect,
-  OverrideTable,
-} from "./api";
+import type { ChargeSink, DispatchKey, KernelSession, NetEffect } from "./api";
 import { endCall, startCall, thrownCallResult } from "./calls";
 import { dispatchOperation, isPromiseLike } from "./dispatch";
 import { DISPATCH_KEYS } from "./keys";
@@ -80,12 +75,33 @@ function surfaceCall(
  * `atomicBatch: "session"` holds while no table is installed. Once one is,
  * the restated capabilities are the session's, already withdrawn.
  */
-export function sessionSurface(
+function typedSurfaceBackend<B extends TransactionBackend>(
+  generation: GenerationRecord,
+  session: KernelSession<B>,
+): B {
+  if (generation.backend === session.backend) return session.backend;
+  if (isBackendDerivedFrom(generation.backend, session.backend)) {
+    return generation.backend;
+  }
+  throw new CompilerInvariantError(
+    "The session surface's backend is not derived from its session backend.",
+  );
+}
+
+export function sessionSurface<B extends TransactionBackend>(
   kernel: KernelState,
-  session: KernelSession,
-): TransactionBackend {
+  session: KernelSession<B>,
+): B {
   const generation = ownedSession(kernel, session);
-  if (generation.surface !== undefined) return generation.surface;
+  if (generation.surface !== undefined) {
+    if (!isBackendDerivedFrom(generation.surface, session.backend)) {
+      throw new CompilerInvariantError(
+        "The cached session surface is not derived from its session backend.",
+      );
+    }
+    return generation.surface;
+  }
+  const backend = typedSurfaceBackend(generation, session);
   const table = Object.fromEntries(
     DISPATCH_KEYS.map((key) => [
       key,
@@ -96,15 +112,21 @@ export function sessionSurface(
   const { overlay } = generation;
   const restates = overlay.layers.length > 0;
   const members: Partial<TransactionBackend> = {
-    ...overrideTableMembers(generation.backend, table as OverrideTable, false),
+    ...overrideTableMembers<TransactionBackend>(backend, table, false),
     ...(restates ? { capabilities: overlay.capabilities } : {}),
   };
   generation.surfaceHandedOut = true;
-  generation.surface = deriveTransactionSessionBackend<TransactionBackend>(
-    generation.backend,
+  const surface = deriveTransactionSessionBackend<TransactionBackend>(
+    backend,
     members,
   );
-  return generation.surface;
+  if (!isBackendDerivedFrom(surface, session.backend)) {
+    throw new CompilerInvariantError(
+      "The session surface is not derived from its session backend.",
+    );
+  }
+  generation.surface = surface;
+  return surface;
 }
 
 /**

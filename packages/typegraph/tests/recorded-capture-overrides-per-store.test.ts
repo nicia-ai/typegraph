@@ -51,6 +51,7 @@ import {
 import { createPostgresBackend } from "../src/backend/postgres";
 import { tables as defaultSqliteTables } from "../src/backend/sqlite";
 import { overrideTableMembers } from "../src/backend/statement-members";
+import { dispatch } from "../src/backend/statements";
 import type {
   AdapterBackend,
   InsertNodeParams,
@@ -808,6 +809,12 @@ function registerOracles<TBackendTx, TNativeTx extends TBackendTx>(
               props: { name: "survived" },
             });
             expect(operationEffectMarks(callOp)).toBe(1);
+            await dispatch(callOp, "insertNode", {
+              graphId: graph.id,
+              kind: "Person",
+              id: "kernel-dispatch",
+              props: { name: "kernel" },
+            });
             await scope.flush();
           } finally {
             scope.release();
@@ -815,7 +822,10 @@ function registerOracles<TBackendTx, TNativeTx extends TBackendTx>(
         });
 
         const recorded = await pair.first.readRecordedNodes();
-        expect(recorded.map((row) => row.id)).toEqual(["after-refusal"]);
+        expect(recorded.map((row) => row.id)).toEqual([
+          "after-refusal",
+          "kernel-dispatch",
+        ]);
 
         // 2. Verify `takeNoChangeReceipt` directly on the shared frozen table
         // wrapped via `overrideTableMembers` (before any gateway consumes the
@@ -920,6 +930,7 @@ function registerOracles<TBackendTx, TNativeTx extends TBackendTx>(
         expect(recordedAfterOverlay.map((row) => row.id)).toEqual([
           "after-refusal",
           "capture-overlay-node",
+          "kernel-dispatch",
         ]);
 
         // 4. Installing the shared capture table on a session without binding

@@ -240,12 +240,13 @@ function createRecordedReadBackend(
     const result = await openRootTransaction(
       backend,
       async (session) => {
-        const target = enterReadCall(session);
+        const read = enterReadCall(session);
+        const target = read.backend;
         // The owner read resolves snapshot evidence on THIS target. A confirmed
         // snapshot covers every subsequent read until this callback ends;
         // the root check below still rejects retirement outside that snapshot.
         const pinned = await assertSnapshotOrigin(target).finally(() => {
-          exitReadCall(session);
+          exitReadCall(read);
         });
         const guarded = deriveBackend(
           target,

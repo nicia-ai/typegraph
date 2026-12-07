@@ -126,6 +126,50 @@ const GATEWAY_PORT_KEYS: ReadonlySet<PropertyKey> = new Set([
 // The session each gateway layer dispatches to.
 const GATEWAY_SESSIONS = new WeakMap<object, GatewaySession>();
 
+// Whether the gateway counted a failed dispatch, keyed by its error.
+const GATEWAY_FAILURE_COUNTS = new WeakMap<object, boolean>();
+
+/** @internal The gateway's failure count decision, including absent receipts. */
+export function gatewayFailureCounted(
+  error: unknown,
+): "counted" | "uncounted" | "unrecorded" | "not-an-object" {
+  if (!isObject(error)) return "not-an-object";
+  const counted = GATEWAY_FAILURE_COUNTS.get(error);
+  return (
+    counted === undefined ? "unrecorded"
+    : counted ? "counted"
+    : "uncounted"
+  );
+}
+
+function recordGatewayFailureCounted(error: unknown, counted: boolean): void {
+  if (isObject(error)) {
+    GATEWAY_FAILURE_COUNTS.set(
+      error,
+      GATEWAY_FAILURE_COUNTS.get(error) === true || counted,
+    );
+  }
+}
+
+/** @internal The gateway session's existing native refusal for this query. */
+export function gatewayNativeStatementRefusal(
+  gateway: TransactionBackend,
+  query: unknown,
+): Error | undefined {
+  const session = GATEWAY_SESSIONS.get(gateway);
+  if (session === undefined) {
+    throw new CompilerInvariantError(
+      "A native statement refusal can only be read through a session gateway.",
+    );
+  }
+  return nativeStatementRefusal(
+    session.native,
+    session.at,
+    query,
+    session.base,
+  );
+}
+
 // The call layers `bindGatewayCharge` minted: each charges one root call.
 const CALL_LAYERS = new WeakSet<object>();
 
@@ -248,17 +292,21 @@ function dispatchThroughGateway(
     query,
     session.base,
   );
-  if (refusal !== undefined && !dispatchesNoStatement(member))
+  if (refusal !== undefined && !dispatchesNoStatement(member)) {
+    recordGatewayFailureCounted(refusal, false);
     return Promise.reject(refusal);
+  }
   const charged = statementClass === "effect" ? charge : undefined;
-  const settle = (settled: unknown): void => {
-    if (charged !== undefined && !leftNoChange(attempt, settled)) charged();
+  const settle = (settled: unknown): boolean => {
+    if (charged === undefined || leftNoChange(attempt, settled)) return false;
+    charged();
+    return true;
   };
   let result: unknown;
   try {
     result = invoke();
   } catch (error) {
-    settle(error);
+    recordGatewayFailureCounted(error, settle(error));
     observeDispatchFailure(session, error);
     throw error;
   }
@@ -271,6 +319,7 @@ function dispatchThroughGateway(
     // Registered before the caller can react to the rejection, so the
     // session's state is recorded before anything the caller dispatches next.
     void dispatched.then(undefined, (error: unknown) => {
+      recordGatewayFailureCounted(error, false);
       observeDispatchFailure(session, error);
     });
     return dispatched;
@@ -281,7 +330,7 @@ function dispatchThroughGateway(
       return value;
     },
     (error: unknown) => {
-      settle(error);
+      recordGatewayFailureCounted(error, settle(error));
       observeDispatchFailure(session, error);
       throw error;
     },

@@ -8,14 +8,17 @@
  */
 import { CompilerInvariantError } from "../errors";
 import type { CompiledRowsSql } from "../query/sql-intent";
+import { STORE_KERNEL, storeStatementError } from "../store/kernel-binding";
 import type * as SessionScope from "../store/operation-scope";
 import {
   isRootBackend,
+  kernelOperationOf,
   overlayOperation,
   overlayStatementOperation,
   statementHandle,
   type StatementKeys,
   type StatementOperation,
+  storeOperationOf,
   unkeyedSource,
   unoverlaidStatementOperation,
 } from "../store/operation-scope";
@@ -33,6 +36,7 @@ import type {
   DispatchArgs,
   DispatchKey,
   DispatchResult,
+  KernelOperation,
   OverrideTable,
   PlainDispatchKey,
   PortKey,
@@ -47,6 +51,7 @@ import {
   hasStatementMember,
   statementMemberValue,
 } from "./statement-members";
+import { isPromiseLike } from "./transaction-gateway";
 import type {
   BackendIdentity,
   GraphBackend,
@@ -148,10 +153,60 @@ export function dispatch(
   key: DispatchKey,
   ...args: readonly unknown[]
 ): unknown {
-  return dispatchMember(statementHandle(unkeyedSource(source)), key, args);
+  const unkeyed = unkeyedSource(source);
+  const operation = kernelOperationOf(unkeyed);
+  return operation === undefined ?
+      callStatementMember(statementHandle(unkeyed), key, args)
+    : dispatchAndMap(operation, unkeyed, key, args);
 }
 
-const dispatchMember = callStatementMember;
+/** The Operation arm shared by direct and bound dispatch, including rejected promises. */
+function dispatchAndMap<K extends PlainDispatchKey>(
+  operation: KernelOperation,
+  source: StatementSource,
+  key: K,
+  args: DispatchArgs<K>,
+): DispatchResult<K>;
+function dispatchAndMap(
+  operation: KernelOperation,
+  source: StatementSource,
+  key: DispatchKey,
+  args: readonly unknown[],
+): unknown;
+function dispatchAndMap(
+  operation: KernelOperation,
+  source: StatementSource,
+  key: DispatchKey,
+  args: readonly unknown[],
+): unknown {
+  try {
+    const result: unknown = Reflect.apply(STORE_KERNEL.dispatch, STORE_KERNEL, [
+      operation,
+      key,
+      ...args,
+    ]);
+    if (isPromiseLike(result)) {
+      return result.then(undefined, (error: unknown) => {
+        throw mapStatementError(error, source, key, args);
+      });
+    }
+    return result;
+  } catch (error) {
+    throw mapStatementError(error, source, key, args);
+  }
+}
+
+function mapStatementError(
+  error: unknown,
+  source: StatementSource,
+  key: DispatchKey,
+  args: readonly unknown[],
+): unknown {
+  const operation = storeOperationOf(source);
+  return error instanceof Error && operation !== undefined ?
+      storeStatementError(error, operation, key, args)
+    : error;
+}
 
 /**
  * Whether `key`'s member on the backend `source`'s statements go through is
@@ -162,10 +217,12 @@ export function hasStatement<K extends DispatchKey>(
   source: KeyedSource<NoInfer<K>>,
   key: K,
 ): boolean {
-  return hasStatementOnTarget(statementHandle(unkeyedSource(source)), key);
+  const unkeyed = unkeyedSource(source);
+  const operation = kernelOperationOf(unkeyed);
+  return operation === undefined ?
+      hasStatementMember(statementHandle(unkeyed), key)
+    : STORE_KERNEL.hasStatement(operation, key);
 }
-
-const hasStatementOnTarget = hasStatementMember;
 
 /** A plain, top-level member whose call needs no implicit session argument. */
 type BindableStatementKey = Exclude<PlainDispatchKey, PortKey>;
@@ -185,10 +242,14 @@ export function statementMember<K extends BindableStatementKey>(
   source: KeyedSource<NoInfer<K>>,
   key: K,
 ): StatementCallable<K> | undefined {
-  const member = statementMemberValue(
-    statementHandle(unkeyedSource(source)),
-    key,
-  );
+  const unkeyed = unkeyedSource(source);
+  const operation = kernelOperationOf(unkeyed);
+  if (operation !== undefined) {
+    if (!STORE_KERNEL.hasStatement(operation, key)) return undefined;
+    return (...args: DispatchArgs<K>): DispatchResult<K> =>
+      dispatchAndMap(operation, unkeyed, key, args);
+  }
+  const member = statementMemberValue(statementHandle(unkeyed), key);
   // This module is the mint: a plain key's member is the function dispatch
   // calls, and its type is the key's dispatch signature.
   return typeof member === "function" ?
@@ -196,15 +257,22 @@ export function statementMember<K extends BindableStatementKey>(
     : undefined;
 }
 
-/** Resolve a bundle's members through one statement handle, or name its first missing member. */
+/** Resolve a bundle's members through one statement handle, or name its first missing member.
+ * K1-3 re-pointed: one facade closure per Operation member.
+ */
 export function statementMembers<M extends BindableStatementKey>(
   source: KeyedSource<NoInfer<M>>,
   names: readonly M[],
 ): Readonly<{ bound: Record<string, unknown> }> | Readonly<{ missing: M }> {
-  const handle = statementHandle(unkeyedSource(source));
+  const unkeyed = unkeyedSource(source);
+  const operation = kernelOperationOf(unkeyed);
+  const handle = operation === undefined ? statementHandle(unkeyed) : undefined;
   const bound = createDataKeyedBag<unknown>();
   for (const name of names) {
-    const member = statementMemberValue(handle, name);
+    const member =
+      handle === undefined ?
+        statementMember(source, name)
+      : statementMemberValue(handle, name);
     if (typeof member !== "function") return { missing: name };
     bound[name] = member;
   }
@@ -219,10 +287,16 @@ export function statementMembers<M extends BindableStatementKey>(
 export function isBundledStatement(
   source: StatementSource,
   key: BundledNodeSetUpdateKey,
-  /** @internal Already resolved statement handle. */
-  target: object = statementHandle(source),
 ): boolean {
-  const member = statementMemberValue(target, key);
+  const operation = kernelOperationOf(source);
+  if (operation !== undefined) {
+    if (operation.overrides.some((table) => Object.hasOwn(table, key))) {
+      return false;
+    }
+    const member = statementMemberValue(operation.scope.backend, key);
+    return typeof member === "function" && isBundledNodeSetUpdateMember(member);
+  }
+  const member = statementMemberValue(statementHandle(source), key);
   return typeof member === "function" && isBundledNodeSetUpdateMember(member);
 }
 
@@ -234,25 +308,24 @@ export type NodeSetUpdateMember<K extends BundledNodeSetUpdateKey> = Readonly<{
   execute: (...args: DispatchArgs<K>) => DispatchResult<K>;
 }>;
 
-/** Resolve the handle once while retaining dispatch's fresh read at execution. @internal */
+/** Resolve a set-update member through the facade's kernel-aware operations. @internal */
 export function resolveNodeSetUpdateMember<K extends BundledNodeSetUpdateKey>(
   source: KeyedSource<NoInfer<K>>,
   key: K,
-): NodeSetUpdateMember<K>;
-export function resolveNodeSetUpdateMember(
-  source: KeyedSource<never>,
-  key: BundledNodeSetUpdateKey,
-): unknown {
-  const target = statementHandle(unkeyedSource(source));
+): NodeSetUpdateMember<K> {
   return {
-    present: hasStatementOnTarget(target, key),
+    // eslint-disable-next-line no-restricted-syntax -- This facade forwards the caller's constrained set-update key.
+    present: hasStatement(source, key),
     get bundled() {
-      return isBundledStatement(unkeyedSource(source), key, target);
+      return isBundledStatement(unkeyedSource(source), key);
     },
     get facts() {
-      return operationFacts(source, target);
+      return operationFacts(source);
     },
-    execute: (...args: readonly unknown[]) => dispatchMember(target, key, args),
+    execute: (...args: DispatchArgs<K>): DispatchResult<K> => {
+      // eslint-disable-next-line no-restricted-syntax -- This facade forwards the caller's constrained set-update key.
+      return dispatch(source, key, ...args);
+    },
   };
 }
 

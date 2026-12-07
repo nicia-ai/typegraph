@@ -143,6 +143,14 @@ type SessionSavepointPort = Readonly<{
     statement: string,
     cleanup: SavepointCleanup,
   ) => Promise<unknown>;
+  /** A Store kernel unit issues these statements; engine units use the SQL callbacks above. */
+  unitIssuer?:
+    | Readonly<{
+        open: () => Promise<void>;
+        release: () => Promise<void>;
+        rollback: (cause: unknown) => Promise<void>;
+      }>
+    | undefined;
   enterDriverScope?: DriverSavepointScope | undefined;
   guardSavepoint?: SavepointGuard | undefined;
   /**
@@ -249,11 +257,13 @@ export async function runSessionSavepoint<T>(
     enterDriverScope,
     guardSavepoint,
     establishment,
+    unitIssuer,
   } = port;
   const openStatement = `SAVEPOINT ${savepoint}`;
   const afterRollback = guardSavepoint?.(openStatement);
 
-  await executeControl(openStatement);
+  if (unitIssuer === undefined) await executeControl(openStatement);
+  else await unitIssuer.open();
   // Established only once its SAVEPOINT succeeded, and no longer once its
   // cleanup is issued: a failed cleanup statement is not one it can recover.
   const established:
@@ -273,13 +283,17 @@ export async function runSessionSavepoint<T>(
   async function rollBack(cause: unknown): Promise<void> {
     closeEstablished?.();
     try {
-      await executeCleanup(`ROLLBACK TO SAVEPOINT ${savepoint}`, "rollback");
+      if (unitIssuer === undefined)
+        await executeCleanup(`ROLLBACK TO SAVEPOINT ${savepoint}`, "rollback");
+      else await unitIssuer.rollback(cause);
       // Whatever a failure inside the unit aborted or left pending is undone.
       if (established !== undefined)
         restoreSavepointUnit(established.native, established.unit);
       afterRollback?.();
       onRolledBack?.(cause);
-      await executeCleanup(`RELEASE SAVEPOINT ${savepoint}`, "release");
+      if (unitIssuer === undefined)
+        await executeCleanup(`RELEASE SAVEPOINT ${savepoint}`, "release");
+      else await unitIssuer.release();
     } catch (recoveryError) {
       throw new SavepointRecoveryFailure(cause, recoveryError);
     }
@@ -293,7 +307,9 @@ export async function runSessionSavepoint<T>(
     if (decided.decision.action === "release") {
       closeEstablished?.();
       // Refused while the unit failed: the throw rolls it back instead.
-      await executeCleanup(`RELEASE SAVEPOINT ${savepoint}`, "release");
+      if (unitIssuer === undefined)
+        await executeCleanup(`RELEASE SAVEPOINT ${savepoint}`, "release");
+      else await unitIssuer.release();
     }
   } catch (error) {
     await rollBack(error);

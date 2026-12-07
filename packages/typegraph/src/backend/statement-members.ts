@@ -146,7 +146,10 @@ export function callStatementMember(
 
 /** The first key of `table` that is not a capture key, if any. */
 function nonCaptureTableKey(table: object): string | undefined {
-  return Object.keys(table).find((key) => !CAPTURE_KEY_SET.has(key));
+  for (const key of Object.keys(table)) {
+    if (!CAPTURE_KEY_SET.has(key)) return key;
+  }
+  return undefined;
 }
 
 /** Refuses a capture table that carries a key capture may not override. */

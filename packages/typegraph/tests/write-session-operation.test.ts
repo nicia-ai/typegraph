@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import { defineEdge, defineGraph, defineNode } from "../src";
@@ -333,7 +333,7 @@ describe.each([
     expect(guardedMemberReads).toBe(1);
   });
 
-  it("sends control through the frame backend and preserves its guards", async () => {
+  it("sends control through the frame and preserves its guards", async () => {
     const backend = await makeBackend();
     backends.push(backend);
     const statementExecution = statementExecutionVerdict(backend);
@@ -359,7 +359,6 @@ describe.each([
         return undefined;
       });
       const frame = enterOperation(openTransactionSession(recording));
-      const gatewayExecution = vi.spyOn(frame.backend, "executeStatement");
       const context = { statementExecution };
       await expect(
         runWritesAsRollbackUnit(
@@ -375,7 +374,6 @@ describe.each([
       ).resolves.toBe(7);
       expect(receivers).toHaveLength(2);
       for (const receiver of receivers) expect(receiver).toBe(recording);
-      expect(gatewayExecution).toHaveBeenCalledTimes(2);
       expect(driverScopeCalls).toBe(1);
       expect(guardCalls).toBe(1);
       const rolledBackNode = {
@@ -408,7 +406,6 @@ describe.each([
       ).toBeUndefined();
       expect(receivers).toHaveLength(5);
       for (const receiver of receivers) expect(receiver).toBe(recording);
-      expect(gatewayExecution).toHaveBeenCalledTimes(5);
       expect(driverScopeCalls).toBe(2);
       expect(guardCalls).toBe(2);
       registerSavepointlessSession(recording);

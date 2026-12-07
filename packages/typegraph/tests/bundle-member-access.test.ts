@@ -42,6 +42,8 @@ import { assertRatchetCount } from "./guards/ratchet-helper";
  * ratchet helper (`tests/guards/ratchet-helper.ts`).
  */
 const GUARDED_FACADE_KEYS = [
+  'store/operation-scope.ts#openSession/issueSessionGenerationStatement[executeStatement#1]=hasStatement(gateway, "executeStatement")',
+  'store/operation-scope.ts#openSession/issueSessionGenerationStatement[executeStatement#2]=dispatch(gateway, "executeStatement", query)',
   'graph-merge/store-operation.ts#operateStore[executeStatement#1]=dispatch(control, "executeStatement", asCompiledWriteStatementSql(sql` INSERT INTO ${sql.identifier(storeOperationsTableName(store.revisionSchema))} (graph_id, origin, scope, idempotency_key, operation_digest, evidence) VALUES (${store.graphId}, ${request.target.owner.origin}, ${request.target.scope}, ${request.idempotencyKey}, ${operationDigest}, ${serialized}) `))',
 ] as const;
 const ANNOTATED_RESIDUE_KEYS = [
@@ -157,6 +159,11 @@ describe("live bundle member access scan (I6, T21)", () => {
         file: "graph-merge/store-operation.ts",
         member: "executeStatement",
         guard: "requireOperationStatementMembers",
+      }),
+      expect.objectContaining({
+        file: "store/operation-scope.ts",
+        member: "executeStatement",
+        guard: "hasStatement",
       }),
     ]);
 

@@ -7,7 +7,7 @@
  * runs under its enclosing `enterCall` rather than re-bracketing (ruling
  * K2A-S8).
  */
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import {
@@ -40,6 +40,7 @@ import {
   createLocalPgliteBackend,
   type LocalPgliteBackendResult,
 } from "../src/backend/postgres/pglite";
+import { withOverrides } from "../src/backend/statements";
 import { observeGatewayDispatches } from "../src/backend/transaction-gateway";
 import type { GraphBackend, TransactionBackend } from "../src/backend/types";
 import {
@@ -74,10 +75,12 @@ import {
 } from "../src/query/sql-intent";
 import { STORE_KERNEL } from "../src/store/kernel-binding";
 import { recordNativeGenerationEnd } from "../src/store/native-transaction-state";
+import type * as OperationScopeModule from "../src/store/operation-scope";
 import {
   enterCall,
   enterOperation,
   enterTransactionOperation,
+  type EntryScope,
   exitCall,
   kernelOperationOf,
   kernelViewOf,
@@ -103,6 +106,31 @@ import type {
 } from "../src/store/types";
 import { requireDefined } from "../src/utils/presence";
 import { createTestBackend } from "./test-utils";
+
+function isSession(scope: EntryScope): scope is TransactionSession {
+  return "native" in scope;
+}
+
+const site4EnteredOperation = vi.hoisted(() => ({
+  decorate: (operation: Operation): Operation => operation,
+}));
+
+vi.mock("../src/store/operation-scope", async (importOriginal) => {
+  const actual = await importOriginal<typeof OperationScopeModule>();
+  return {
+    ...actual,
+    enterOperation: (scope: EntryScope, parent?: Operation): OperationEntry =>
+      isSession(scope) ?
+        site4EnteredOperation.decorate(actual.enterOperation(scope, parent))
+      : actual.enterOperation(scope, parent),
+    enterTransactionOperation: (
+      transaction: Parameters<typeof actual.enterTransactionOperation>[0],
+    ): Operation =>
+      site4EnteredOperation.decorate(
+        actual.enterTransactionOperation(transaction),
+      ),
+  };
+});
 
 const Item = defineNode("Item", {
   schema: z.object({ name: z.string() }),
@@ -929,26 +957,26 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
       let marksAfterNodeWrite = 0;
       let activePhase = "setup";
       let injectedThrowCount = 0;
-      const recording = createRecordingBackend(await engine.backend(), {
-        onAfterEffectRead: async () => {
-          if (activePhase !== "site4-apply" || site4Operation === undefined) {
-            return;
-          }
-          const op = site4Operation;
-          expect(operationEffectMarks(op)).toBeGreaterThan(0);
-          expect(operationEffectMarks(op)).toBe(marksAfterNodeWrite);
-          const kernelOp = requireDefined(kernelOperationOf(op));
-          const beforeMark = STORE_KERNEL.effectMark(kernelOp);
-          await STORE_KERNEL.dispatch(kernelOp, "deleteNode", {
-            graphId: graph.id,
-            kind: "Item",
-            id: "absent",
-          });
-          expect(STORE_KERNEL.effectMark(kernelOp)).toBeGreaterThan(beforeMark);
-          injectedThrowCount += 1;
-          throw new InjectedSite4ApplyError("site 4 B failure after row write");
-        },
-      });
+      let overrideReadCount = 0;
+      async function injectAfterEffectRead(): Promise<void> {
+        if (activePhase !== "site4-apply" || site4Operation === undefined) {
+          return;
+        }
+        const op = site4Operation;
+        expect(operationEffectMarks(op)).toBeGreaterThan(0);
+        expect(operationEffectMarks(op)).toBe(marksAfterNodeWrite);
+        const kernelOp = requireDefined(kernelOperationOf(op));
+        const beforeMark = STORE_KERNEL.effectMark(kernelOp);
+        await STORE_KERNEL.dispatch(kernelOp, "deleteNode", {
+          graphId: graph.id,
+          kind: "Item",
+          id: "absent",
+        });
+        expect(STORE_KERNEL.effectMark(kernelOp)).toBeGreaterThan(beforeMark);
+        injectedThrowCount += 1;
+        throw new InjectedSite4ApplyError("site 4 B failure after row write");
+      }
+      const recording = createRecordingBackend(await engine.backend());
       const [target] = await createStoreWithSchema(graph, recording.backend, {
         history: true,
       });
@@ -1012,6 +1040,58 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
             marksAfterNodeWrite = operationEffectMarks(root);
           }
         });
+        site4EnteredOperation.decorate = (operation) =>
+          withOverrides(
+            operation,
+            {
+              getNode: async (next, ...args) => {
+                overrideReadCount += 1;
+                if (
+                  site4Operation !== undefined &&
+                  operationEffectMarks(site4Operation) > 0
+                )
+                  await injectAfterEffectRead();
+                return next(...args);
+              },
+              getEdge: async (next, ...args) => {
+                overrideReadCount += 1;
+                if (
+                  site4Operation !== undefined &&
+                  operationEffectMarks(site4Operation) > 0
+                )
+                  await injectAfterEffectRead();
+                return next(...args);
+              },
+              getNodes: async (next, ...args) => {
+                overrideReadCount += 1;
+                if (
+                  site4Operation !== undefined &&
+                  operationEffectMarks(site4Operation) > 0
+                )
+                  await injectAfterEffectRead();
+                return next(...args);
+              },
+              getEdges: async (next, ...args) => {
+                overrideReadCount += 1;
+                if (
+                  site4Operation !== undefined &&
+                  operationEffectMarks(site4Operation) > 0
+                )
+                  await injectAfterEffectRead();
+                return next(...args);
+              },
+              findEdgesConnectedTo: async (next, ...args) => {
+                overrideReadCount += 1;
+                if (
+                  site4Operation !== undefined &&
+                  operationEffectMarks(site4Operation) > 0
+                )
+                  await injectAfterEffectRead();
+                return next(...args);
+              },
+            },
+            "restate",
+          );
         try {
           activePhase = "site4-apply";
           const mergeResult = await mergeIncremental({
@@ -1019,11 +1099,13 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
             target,
             branches: [branchA],
           });
+          expect(overrideReadCount).toBeGreaterThan(0);
           expect(injectedThrowCount).toBe(1);
           expect(isErr(mergeResult)).toBe(true);
         } finally {
           activePhase = "done";
           restoreObserver();
+          site4EnteredOperation.decorate = (operation) => operation;
           Reflect.deleteProperty(target, "transaction");
         }
 
@@ -1132,7 +1214,8 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
               id: "absent",
             });
           });
-          expect(operationEffectMarks(operation)).toBe(1);
+          // K1-3xK2A-ORACLES: both effect-bearing statements charge this bracket.
+          expect(operationEffectMarks(operation)).toBe(2);
 
           // Bracket B throws before issuing any effect of its own.
           await expect(
@@ -1198,7 +1281,7 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
         expect(syncValue).toBe("sync-ok");
         expect(registeredCalls(operation)).toEqual([]);
 
-        // Bracket A settles 1 marked effect so bracket B enters with since = 1.
+        // Bracket A settles two marked effects so bracket B enters with since = 2.
         await withOpenerExtent(operation, async () => {
           await operation.backend.deleteNode({
             graphId: graph.id,
@@ -1212,7 +1295,8 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
             id: "absent",
           });
         });
-        expect(operationEffectMarks(operation)).toBe(1);
+        // K1-3xK2A-ORACLES: both effect-bearing statements charge this bracket.
+        expect(operationEffectMarks(operation)).toBe(2);
 
         // Bracket B throws synchronously before any effect of its own: nothing
         // is doomed because marks did not rise past bracket B's entry since.
@@ -1233,7 +1317,7 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
         expect(operationSession(operation).native.doom.failure).toBeUndefined();
       });
 
-      // 2. Post-effect synchronous throw inside bracket B (entry since = 1).
+      // 2. Post-effect synchronous throw inside bracket B (entry since = 2).
       const syncThrown = new InjectedSite4ApplyError(
         "sync throw after marked effect",
       );
@@ -1249,7 +1333,7 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
         await store.transaction(async (tx) => {
           const operation = enterTransactionOperation(tx);
           syncOp = operation;
-          // Bracket A settles 1 marked effect so bracket B enters with since = 1.
+          // Bracket A settles two marked effects so bracket B enters with since = 2.
           await withOpenerExtent(operation, async () => {
             await operation.backend.deleteNode({
               graphId: graph.id,
@@ -1292,14 +1376,16 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
         syncCommitError = commitError;
       }
 
-      expect(syncMarksBeforeB).toBe(1);
+      // K1-3xK2A-ORACLES: both effect-bearing statements charge bracket A.
+      expect(syncMarksBeforeB).toBe(2);
       expect(syncGatewayResult).toBeUndefined();
       expect(syncKernelResult).toBeUndefined();
-      expect(syncMarksInB).toBe(2);
+      // K1-3xK2A-ORACLES: brackets A and B each charge two statements.
+      expect(syncMarksInB).toBe(4);
       expect(syncKernelMarkDelta).toBeGreaterThan(0);
       expect(caughtSyncError).toBe(syncThrown);
 
-      // 3. Post-effect async rejection inside bracket B (entry since = 1).
+      // 3. Post-effect async rejection inside bracket B (entry since = 2).
       const asyncThrown = new InjectedSite4ApplyError(
         "async reject after marked effect",
       );
@@ -1313,7 +1399,7 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
         await store.transaction(async (tx) => {
           const operation = enterTransactionOperation(tx);
           asyncOp = operation;
-          // Bracket A settles 1 marked effect so bracket B enters with since = 1.
+          // Bracket A settles two marked effects so bracket B enters with since = 2.
           await withOpenerExtent(operation, async () => {
             await operation.backend.deleteNode({
               graphId: graph.id,
@@ -1356,8 +1442,10 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
         asyncCommitError = commitError;
       }
 
-      expect(asyncMarksBeforeB).toBe(1);
-      expect(asyncMarksInB).toBe(2);
+      // K1-3xK2A-ORACLES: both effect-bearing statements charge bracket A.
+      expect(asyncMarksBeforeB).toBe(2);
+      // K1-3xK2A-ORACLES: brackets A and B each charge two statements.
+      expect(asyncMarksInB).toBe(4);
       expect(asyncKernelMarkDelta).toBeGreaterThan(0);
       expect(caughtAsyncError).toBe(asyncThrown);
 
@@ -1418,7 +1506,7 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
       const [store] = await createStoreWithSchema(graph, syncEffectBackend, {});
 
       // 1. Pre-effect rejecting non-native thenable and throwing then getter in
-      // bracket B (entry since = 1): both settle as threw, leave no open call,
+      // bracket B (entry since = 2): both settle as threw, leave no open call,
       // rethrow the original error, and doom nothing because marks did not rise.
       await store.transaction(async (tx) => {
         const operation = enterTransactionOperation(tx);
@@ -1435,7 +1523,8 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
             id: "absent",
           });
         });
-        expect(operationEffectMarks(operation)).toBe(1);
+        // K1-3xK2A-ORACLES: both effect-bearing statements charge this bracket.
+        expect(operationEffectMarks(operation)).toBe(2);
 
         const thenablePreError = new InjectedSite4ApplyError(
           "non-native thenable pre-effect reject",
@@ -1476,7 +1565,7 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
         expect(operationSession(operation).native.doom.failure).toBeUndefined();
       });
 
-      // 2. Post-effect rejecting non-native thenable in bracket B (entry since = 1).
+      // 2. Post-effect rejecting non-native thenable in bracket B (entry since = 2).
       const thenablePostError = new InjectedSite4ApplyError(
         "non-native thenable post-effect reject",
       );
@@ -1500,7 +1589,8 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
               id: "absent",
             });
           });
-          expect(operationEffectMarks(operation)).toBe(1);
+          // K1-3xK2A-ORACLES: both effect-bearing statements charge this bracket.
+          expect(operationEffectMarks(operation)).toBe(2);
 
           try {
             await withOpenerExtent(operation, () => {
@@ -1536,7 +1626,7 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
       ).toBeDefined();
       expect(thenableCommitError).toBeInstanceOf(TransactionDoomedError);
 
-      // 3. Post-effect throwing then getter in bracket B (entry since = 1).
+      // 3. Post-effect throwing then getter in bracket B (entry since = 2).
       const getterPostError = new InjectedSite4ApplyError(
         "throwing then getter post-effect",
       );
@@ -1561,7 +1651,8 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
               id: "absent",
             });
           });
-          expect(operationEffectMarks(operation)).toBe(1);
+          // K1-3xK2A-ORACLES: both effect-bearing statements charge this bracket.
+          expect(operationEffectMarks(operation)).toBe(2);
 
           try {
             withOpenerExtent(operation, () => {
