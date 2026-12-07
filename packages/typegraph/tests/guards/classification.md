@@ -188,10 +188,10 @@ count-pin audit); included in the `guards` and `guards-pglite` vitest projects:
   (`tests/guards/transitional-ledger.test.ts`,
   `tests/guards/guards-project-completeness.test.ts`,
   `tests/guards/ratchet-helper.test.ts`).
-- Post-base upstream guards: **5** files (`kernel-binding`, `catalog-owner`,
-  `fence-evidence`, `node-operation-source-types`, and
-  `identity-tail-statement-source`).
-- Total guard suites selected by `test:guards`: **62** files (**57** in
+- Post-base upstream guards: **6** files (`kernel-binding`, `catalog-owner`,
+  `fence-evidence`, `node-operation-source-types`,
+  `identity-tail-statement-source`, and `opener-extent-call-count`).
+- Total guard suites selected by `test:guards`: **63** files (**58** in
   `guards`, **5** PGlite-booting guards in `guards-pglite`, including
   `tests/kernel-binding.test.ts` promoted in batch 19 and
   `tests/atomic-mutation-program-profile.test.ts` caught by the subprocess scan
@@ -206,6 +206,13 @@ count-pin audit); included in the `guards` and `guards-pglite` vitest projects:
 | `tests/write-helper-source.test.ts` | behavioural | no | Executes write helper source flows on SQLite and PGlite without a committed scan inventory. |
 | `tests/write-helper-source-types.test.ts` | behavioural | no | Compile-time `expectTypeOf` pins on write helper key sets without a source scan. |
 | `tests/operation-entry-dispatch.test.ts` | behavioural | no | Runtime checks that hard-delete gate reads use the transaction entry. |
+
+## Post-base upstream test files merged in batch 25
+
+| File | Class | Guard | Evidence |
+| --- | --- | --- | --- |
+| `tests/opener-extent-call-count.test.ts` | count ratchet | yes (`guards`) | Pins the committed 3975 source-call ceiling and exact kernel start/end call counts through a child-process probe. |
+| `tests/opener-extent-brackets.test.ts` | behavioural | no | Exercises opener bracket and admission behavior across SQLite and PGlite; it reads no committed scan count, set, or ledger. |
 
 ## Post-base upstream test files merged from `origin/feat/write-gateway` (`dcf32156`) (7)
 
