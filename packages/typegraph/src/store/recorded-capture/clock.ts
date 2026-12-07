@@ -240,8 +240,6 @@ declare const GRAPH_WRITE_LOCK_BRAND: unique symbol;
 
 export type GraphWriteLock = Readonly<{
   [GRAPH_WRITE_LOCK_BRAND]: true;
-  /** Kept until E-tail deletes it; read only through {@link isKeyedGraphWriteLock}. */
-  coordination: GraphCommandCoordination | undefined;
   /**
    * The single-flight memo of the session the lock was taken in, when a
    * capture scope bound one ({@link RecordedGraphLockMemo}): a later decision
@@ -252,7 +250,6 @@ export type GraphWriteLock = Readonly<{
 }>;
 
 const UNCOORDINATED_GRAPH_WRITE_LOCK = Object.freeze({
-  coordination: undefined,
   graphLocks: undefined,
 }) as GraphWriteLock;
 
@@ -325,7 +322,6 @@ export function graphWriteLockRefusedError(
 function mintGraphWriteLock(
   stepSource: StatementSource,
   operation: KernelOperation | undefined,
-  port: GraphCommandPort,
   graphId: string,
   acquisition: GraphWriteFenceAcquisition,
   graphLocks: RecordedGraphLockMemo | undefined,
@@ -352,7 +348,6 @@ function mintGraphWriteLock(
     );
   const proof: GraphWriteLockProof = Object.freeze({ legacy, kernel });
   const lock = {
-    coordination: mintGraphCommandCoordination(port, graphId, acquisition),
     graphLocks,
   } as GraphWriteLock;
   Object.defineProperty(lock, GRAPH_WRITE_LOCK_PROOF, { value: proof });
@@ -541,17 +536,21 @@ export function assertGraphWriteLockConverges(
 }
 
 /**
- * Record a graph write fence acquired by a combined backend primitive: seeds
- * the session's memo (`graphLocks`, when a capture scope bound one) with the
- * acquisition, then mints the lock.
+ * Run the combined fence and lock mint in one kernel step. An absent acquisition
+ * returns no lock or memo entry; otherwise the acquisition seeds the session's
+ * memo (`graphLocks`, when a capture scope bound one) before the lock is minted.
  */
-export function acquiredGraphWriteLockFromCombinedFence(
+export function lockGraphWriteByCombinedFence(
   source: ScopedStatementSource,
   graphId: string,
-  acquisition: GraphWriteFenceAcquisition,
+  fence: (
+    stepSource: ScopedStatementSource,
+  ) => Promise<GraphWriteFenceAcquisition | undefined>,
   graphLocks: RecordedGraphLockMemo | undefined,
-): GraphWriteLock {
-  return withKernelStep(source, (stepSource, operation) => {
+): Promise<GraphWriteLock | undefined> {
+  return withKernelStep(source, async (stepSource, operation) => {
+    const acquisition = await fence(stepSource);
+    if (acquisition === undefined) return;
     const target = fenceTargetOf(stepSource);
     memoizeAcquiredRecordedGraphWriteLock(
       target,
@@ -562,7 +561,6 @@ export function acquiredGraphWriteLockFromCombinedFence(
     return mintGraphWriteLock(
       stepSource,
       operation,
-      graphCommandPortOf(stepSource),
       graphId,
       acquisition,
       ownGraphLockMemo(target, graphId, graphLocks),
@@ -675,7 +673,7 @@ function ownGraphLockMemo(
  * lock.
  *
  * The combined schema/graph fence is the only caller
- * ({@link acquiredGraphWriteLockFromCombinedFence}): it is reached only after
+ * ({@link lockGraphWriteByCombinedFence}): it is reached only after
  * its statement succeeds. An existing entry is never replaced — it may be an
  * in-flight acquisition whose rejection must retain the ordinary
  * eviction/error semantics.
@@ -821,7 +819,6 @@ async function lockGraphWriteOn(
   if (fence === undefined) return uncapturedGraphWriteLock();
   return withKernelStep(source, async (stepSource, operation) => {
     const target = fenceTargetOf(stepSource);
-    const port = graphCommandPortOf(stepSource);
     const memo = ownGraphLockMemo(target, graphId, graphLocks);
     const acquire = (): Promise<GraphWriteFenceAcquisition> =>
       executeGraphWriteFenceStatement(
@@ -836,7 +833,6 @@ async function lockGraphWriteOn(
       return mintGraphWriteLock(
         stepSource,
         operation,
-        port,
         graphId,
         await acquire(),
         undefined,
@@ -854,7 +850,6 @@ async function lockGraphWriteOn(
     return mintGraphWriteLock(
       stepSource,
       operation,
-      port,
       graphId,
       acquisition,
       memo,
@@ -934,7 +929,7 @@ function decisionGraphLockMemo(
  * deployment, which has no stale snapshot to detect, and an advisory fence
  * naming no fences relation, on which
  * {@link assertFenceAcquisitionIsFresh} then refuses a snapshot isolation. A
- * `held` lock carrying no coordination is a frame that holds no keyed fence —
+ * A non-keyed `held` lock is a frame that holds no keyed fence —
  * a serialized engine's, or a lock-free plan-time read; it is returned
  * unchanged rather than fenced late, out of lock order.
  */
@@ -992,7 +987,6 @@ async function lockGraphDecisionOn(
         return mintGraphWriteLock(
           stepSource,
           operation,
-          graphCommandPortOf(stepSource),
           graphId,
           acquisition,
           memo,
@@ -1003,9 +997,6 @@ async function lockGraphDecisionOn(
     if (acquireKeyedSnapshotFence === undefined) {
       return held ?? lockGraphWriteOn(stepSource, graphId, memo);
     }
-    // Read before the fence statement: a source without a port is refused
-    // before anything runs.
-    const port = graphCommandPortOf(stepSource);
     const pending = executeGraphWriteFenceStatement(
       stepSource,
       target,
@@ -1018,7 +1009,6 @@ async function lockGraphDecisionOn(
       return mintGraphWriteLock(
         stepSource,
         operation,
-        port,
         graphId,
         await pending,
         undefined,
@@ -1039,7 +1029,6 @@ async function lockGraphDecisionOn(
     return mintGraphWriteLock(
       stepSource,
       operation,
-      port,
       graphId,
       await memoizedPending,
       memo,

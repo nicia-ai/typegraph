@@ -558,8 +558,8 @@ import {
   withRecordedRelationsPrecondition,
 } from "./recorded-capture";
 import {
-  acquiredGraphWriteLockFromCombinedFence,
   type GraphWriteLock,
+  lockGraphWriteByCombinedFence,
 } from "./recorded-capture/clock";
 import { requireCaptureStatements } from "./recorded-capture/guards";
 import { lineageSessionOf } from "./recorded-capture/lineage";
@@ -7547,14 +7547,15 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           graphLockMemo,
         );
       } else {
-        const acquisition = await clearFenceSession.acquireGraphWriteLock();
-        if (this.#revisionTrackingEnabled && acquisition !== undefined) {
-          graphLock = acquiredGraphWriteLockFromCombinedFence(
+        if (this.#revisionTrackingEnabled) {
+          graphLock = await lockGraphWriteByCombinedFence(
             controlTarget,
             this.graphId,
-            acquisition,
+            () => clearFenceSession.acquireGraphWriteLock(),
             graphLockMemo,
           );
+        } else {
+          await clearFenceSession.acquireGraphWriteLock();
         }
       }
     } else if (this.#revisionTrackingEnabled) {
