@@ -18,8 +18,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { format, resolveConfig } from "prettier";
 import { afterEach, describe, expect, it } from "vitest";
 
+import { writePerfDetails } from "../../scripts/perf-counts/write-details";
 import {
   assertRatchetCount,
   assertRatchetCounts,
@@ -68,6 +70,54 @@ afterEach(() => {
   }
 });
 
+describe("update JSON writers", () => {
+  it.each([
+    [
+      "perf details",
+      (filePath: string) => {
+        writePerfDetails({ sample: { byteBatches: [1, 2, 3] } }, filePath);
+      },
+    ],
+    [
+      "ratchet baselines",
+      (filePath: string) => {
+        writeRatchetBaselines(
+          { families: { "sample:long-family": { floor: 1, baseline: 2 } } },
+          filePath,
+        );
+      },
+    ],
+    [
+      "statement site ledger",
+      (filePath: string) => {
+        writeStatementSiteLedger(
+          {
+            files: {
+              "src/example.ts": {
+                floor: { s: 1, p: 2, d: 3, o: 4, v: 5, b: 6 },
+                baseline: { s: 1, p: 2, d: 3, o: 4, v: 5, b: 6 },
+              },
+            },
+          },
+          filePath,
+        );
+      },
+    ],
+  ] as const)("matches Prettier for %s", async (_name, write) => {
+    const filePath = path.join(createFixtureDir(), "sample.json");
+    write(filePath);
+    const repoRoot = path.resolve(import.meta.dirname, "../../../..");
+    const config = await resolveConfig(path.join(repoRoot, "sample.json"));
+    const output = fs.readFileSync(filePath, "utf8");
+    expect(output).toBe(
+      await format(JSON.stringify(JSON.parse(output)), {
+        ...config,
+        parser: "json",
+      }),
+    );
+  });
+});
+
 describe("shared ratchet helper", () => {
   it("fails on a rise naming the family and instructing to add a ledger row (even in update mode)", () => {
     const dir = createFixtureDir();
@@ -83,7 +133,7 @@ describe("shared ratchet helper", () => {
     emptyStatementSiteLedger(paths.statementSiteLedgerPath);
 
     expect(() => {
-      assertRatchetCounts({ "raw:claims": 17 }, { paths });
+      assertRatchetCounts({ "raw:claims": 17 }, { paths, updateMode: true });
     }).toThrow(/raw:claims.*add a ledger row/s);
 
     // Update mode MUST NEVER raise anything.
@@ -131,7 +181,7 @@ describe("shared ratchet helper", () => {
 
     // Normal mode rejects the decrease with the exact update command.
     expect(() => {
-      assertRatchetCounts({ "raw:store": 18 }, { paths });
+      assertRatchetCounts({ "raw:store": 18 }, { paths, updateMode: false });
     }).toThrow(UPDATE_COMMAND);
 
     // Update mode shrinks the newest row (row-second: 2 -> 1) first.
@@ -151,7 +201,7 @@ describe("shared ratchet helper", () => {
 
     // Re-running normal mode at 18 now passes.
     expect(() => {
-      assertRatchetCounts({ "raw:store": 18 }, { paths });
+      assertRatchetCounts({ "raw:store": 18 }, { paths, updateMode: false });
     }).not.toThrow();
 
     // Shrinking further past all ledger rows (18 -> 14) deletes both rows and lowers the floor (16 -> 14).
@@ -161,7 +211,7 @@ describe("shared ratchet helper", () => {
     ).toEqual({ floor: 14, baseline: 14 });
     expect(loadTransitionalLedger(paths.ledgerPath).rows).toEqual([]);
     expect(() => {
-      assertRatchetCounts({ "raw:store": 14 }, { paths });
+      assertRatchetCounts({ "raw:store": 14 }, { paths, updateMode: false });
     }).not.toThrow();
   });
 
@@ -466,19 +516,19 @@ describe("shared ratchet helper", () => {
       ["src/store/example.ts", { s: 3, p: 0, d: 0, o: 1, v: 0, b: 3 }],
     ]);
     expect(() => {
-      assertStatementSiteRatchet(raised, { paths });
+      assertStatementSiteRatchet(raised, { paths, updateMode: false });
     }).toThrow(/statement-site:src\/store\/example\.ts#s.*add a ledger row/);
 
     const decreased = new Map([
       ["src/store/example.ts", { s: 1, p: 0, d: 0, o: 1, v: 0, b: 3 }],
     ]);
     expect(() => {
-      assertStatementSiteRatchet(decreased, { paths });
+      assertStatementSiteRatchet(decreased, { paths, updateMode: false });
     }).toThrow(UPDATE_COMMAND);
 
     assertStatementSiteRatchet(decreased, { paths, updateMode: true });
     expect(() => {
-      assertStatementSiteRatchet(decreased, { paths });
+      assertStatementSiteRatchet(decreased, { paths, updateMode: false });
     }).not.toThrow();
   });
 

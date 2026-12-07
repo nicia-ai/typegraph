@@ -85,6 +85,7 @@ export const PGLITE_TEST_FILES = [
   "tests/projection-prepare-checked-statement.test.ts",
   "tests/provenance-lock-order.test.ts",
   "tests/provenance-write-fence-profiles.test.ts",
+  "tests/recorded-capture-overrides-per-store.test.ts",
   "tests/recorded-capture-write-parity.test.ts",
   "tests/recorded-read-source.test.ts",
   "tests/recorded-time-transaction-threading.test.ts",

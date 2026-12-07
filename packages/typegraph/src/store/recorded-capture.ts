@@ -8,6 +8,10 @@ import {
   type BundleVerdictOf,
 } from "../backend/capabilities/resolve";
 import {
+  captureOverrideTarget,
+  markCaptureOverrideTable,
+} from "../backend/capture-override-context";
+import {
   assertGraphCommandExecutionContext,
   type GraphCommandExecutionContext,
 } from "../backend/command-contract";
@@ -757,10 +761,13 @@ const RECORDED_SESSION_BINDING: unique symbol = Symbol(
  * absent: its mutation flag is checkpointed through the savepoint-state
  * registry and it takes no advisory lock.
  */
+const EMPTY_WRITE_MEMBER_HOOKS: WriteMemberHooks = Object.freeze({});
+
 type RecordedSessionBinding = Readonly<{
   [RECORDED_SESSION_BINDING]: true;
   assertOpen: () => void;
   sink: WriteTouchSink;
+  hooks: WriteMemberHooks;
   capture?: Readonly<{
     session: RecordedCaptureSession;
     graphLocks: RecordedGraphLockMemo;
@@ -1227,6 +1234,7 @@ export function registerRecordedIdentityMutationWitness(
       /* An engine-native mutation witness never seals. */
     },
     sink,
+    hooks: EMPTY_WRITE_MEMBER_HOOKS,
   });
 }
 
@@ -1254,11 +1262,31 @@ export async function withRecordedNodeMutationTarget(
   return rows;
 }
 
+function resolveRecordedCaptureBinding(next: object): RecordedSessionBinding {
+  const binding = captureOverrideTarget(next);
+  if (!isRecordedSessionBinding(binding)) {
+    throw new CompilerInvariantError(
+      "A recorded write has no capture binding.",
+    );
+  }
+  return binding;
+}
+
+export function createRecordedCaptureInstall(): RecordedCaptureOverrides {
+  return Object.freeze(
+    markCaptureOverrideTable({
+      ...rawWriteGuardOverrides("tx.backend"),
+      ...recordedCaptureOverrides(resolveRecordedCaptureBinding),
+    }),
+  );
+}
+
 function createRecordedTransactionBackend(
   target: OperationBackend,
   session: RecordedCaptureSession,
   schema: SqlSchema,
   owner: TransactionSession,
+  captureOverrides: RecordedCaptureOverrides,
 ): Readonly<{
   captureOverrides: RecordedCaptureOverrides;
   binding: RecordedSessionBinding;
@@ -1313,18 +1341,21 @@ function createRecordedTransactionBackend(
       queryConnectedEdgeIds(target, schema, params),
   };
 
-  const captureOverrides = {
-    ...rawWriteGuardOverrides("tx.backend"),
-    ...recordedCaptureOverrides(sink, hooks),
+  const binding: RecordedSessionBinding = {
+    [RECORDED_SESSION_BINDING]: true,
+    assertOpen: session.assertOpen,
+    sink,
+    hooks,
+    capture: { session, graphLocks },
   };
+  // Carry the capture target directly on the session (separate from
+  // `session.recorded.binding`) so shared capture overrides resolve their own
+  // transaction without any session-keyed side table and without colliding
+  // with an engine-native identity witness on the same session.
+  owner.recorded.captureTarget = binding;
   return {
     captureOverrides,
-    binding: {
-      [RECORDED_SESSION_BINDING]: true,
-      assertOpen: session.assertOpen,
-      sink,
-      capture: { session, graphLocks },
-    },
+    binding,
   };
 }
 
@@ -1370,6 +1401,7 @@ export function createRecordedTransactionScope<
   // redundant seed-UPSERT. Defaults to false so an adopted (possibly deferred)
   // external transaction still seeds the lock — the safe choice.
   ownsWriteLock = false,
+  captureInstall = createRecordedCaptureInstall(),
 ): RecordedTransactionScope {
   const flushTarget: OperationBackend = operation.backend;
   // Compared beneath the write gateway's layers: each root call hands out its
@@ -1396,6 +1428,7 @@ export function createRecordedTransactionScope<
     session,
     resolvedSchema,
     owner,
+    captureInstall,
   );
   bindRecordedSession(owner, binding);
   const graphLocks = requireDefined(binding.capture).graphLocks;
@@ -1506,6 +1539,7 @@ async function runCapturedAutocommit<T>(
   schema: SqlSchema | undefined,
   graphId: string | undefined,
   batchPointRead: BundleVerdictOf<typeof BATCH_POINT_READ>,
+  captureInstall: RecordedCaptureOverrides,
   fn: (target: OperationBackend) => Promise<T>,
   options?: InternalTransactionOptions,
 ): Promise<T> {
@@ -1529,6 +1563,7 @@ async function runCapturedAutocommit<T>(
         batchPointRead,
         schema,
         true,
+        captureInstall,
       );
       installSessionCaptureOverrides(opened, scope.captureOverrides);
       try {
@@ -1549,6 +1584,7 @@ export function createRecordedBackend(
   backend: GraphBackend,
   schema?: SqlSchema,
   graphId?: string,
+  captureInstall = createRecordedCaptureInstall(),
 ): GraphBackend {
   assertCapturableBackend(backend);
   // Resolved ONCE, here, into a closure local threaded to every capture path
@@ -1558,7 +1594,14 @@ export function createRecordedBackend(
   const capture = <T>(
     fn: (target: OperationBackend) => Promise<T>,
   ): Promise<T> =>
-    runCapturedAutocommit(backend, schema, graphId, batchPointRead, fn);
+    runCapturedAutocommit(
+      backend,
+      schema,
+      graphId,
+      batchPointRead,
+      captureInstall,
+      fn,
+    );
 
   /**
    * The capture overlay's transaction: it opens the transaction and its one
@@ -1607,6 +1650,7 @@ export function createRecordedBackend(
               batchPointRead,
               schema,
               !readOnly,
+              captureInstall,
             );
             installSessionCaptureOverrides(opened, scope.captureOverrides);
             return { operation, scope };

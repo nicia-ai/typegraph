@@ -68,6 +68,7 @@
  * mints below. ESLint's `OPERATION_BRAND_RESTRICTIONS` reports the
  * spellings a selector can see before the test runs.
  */
+import { isCaptureOverrideTable } from "../backend/capture-override-context";
 /* eslint-disable no-restricted-syntax -- the statement facades' overlays and session capture tables derive the session's or operation's own backend */
 import {
   deriveBackend,
@@ -719,7 +720,7 @@ function openSession<Engine extends TransactionBackend>(
       isEngineSavepointBinding(transaction) ?
         enclosingEngineSavepoint(liveness.native)
       : undefined,
-    recorded: { binding: undefined },
+    recorded: { binding: undefined, captureTarget: undefined },
   } as TransactionSession<Engine>;
   sessionCaptureTables.set(session, []);
   return session;
@@ -2969,7 +2970,15 @@ export function overlayOperation(
   const base = operation.backend;
   return rebindOperation(
     operation,
-    deriveBackend(base, overrideTableMembers(base, table, restates)),
+    deriveBackend(
+      base,
+      overrideTableMembers(
+        base,
+        table,
+        restates,
+        isCaptureOverrideTable(table) ? operationSession(operation) : undefined,
+      ),
+    ),
     {
       kind: "withOverrides",
       parent: operation,
@@ -3024,7 +3033,15 @@ export function installSessionCaptureOverrides<T extends CaptureOverrideTable>(
   }
   assertCaptureTable(table);
   const held = session[SESSION_TRANSACTION];
-  const surface = deriveBackend(held, overrideTableMembers(held, table, true));
+  const surface = deriveBackend(
+    held,
+    overrideTableMembers(
+      held,
+      table,
+      true,
+      isCaptureOverrideTable(table) ? session : undefined,
+    ),
+  );
   STORE_KERNEL.installSessionCaptureOverrides(session[SESSION_KERNEL], table);
   session[SESSION_TRANSACTION] = sessionGateway(
     surface,
