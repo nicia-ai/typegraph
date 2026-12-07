@@ -97,6 +97,9 @@ jobs:
       - name: Unused code check
         run: pnpm test:unused
 
+      - name: Run isolated bag budget
+        run: pnpm --filter @nicia-ai/typegraph exec vitest run --project guards --maxWorkers=1 --disableConsoleIntercept tests/data-keyed-bag-ratchet.test.ts
+
   test-sqlite-unit:
     name: Test Unit (SQLite, Node 22, shard ${{ matrix.shard }})
     runs-on: ubuntu-24.04
@@ -130,6 +133,7 @@ jobs:
 
       - name: Run unit tests
         env:
+          TYPEGRAPH_EXCLUDE_BAG: "1"
           TYPEGRAPH_LIBSQL_TMPDIR: /dev/shm
           # The PGlite and graph-merge projects run their files one at a time
           # unless told otherwise, which leaves three of the runner's four
@@ -250,6 +254,7 @@ jobs:
 
       - name: Run coverage shard
         env:
+          TYPEGRAPH_EXCLUDE_BAG: "1"
           TYPEGRAPH_LIBSQL_TMPDIR: /dev/shm
           # The PGlite and graph-merge projects run their files one at a time
           # unless told otherwise, which leaves three of the runner's four

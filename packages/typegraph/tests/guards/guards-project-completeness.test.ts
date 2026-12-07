@@ -1394,6 +1394,45 @@ describe("guards vitest project completeness", () => {
         .filter((line) => /^\s*pnpm\b/u.test(line))
         .filter((line) => /\|\|\s*(?:true|:)\s*$/u.test(line)),
     ).toEqual([]);
+
+    const repositoryRoot = path.resolve(PACKAGE_ROOT, "../..");
+    const workflow = fs.readFileSync(
+      path.join(repositoryRoot, ".github/workflows/ci.yml"),
+      "utf8",
+    );
+    const workflowSteps = workflow.split(/^ {6}- name: /mu).slice(1);
+    function namedStep(name: string): string {
+      const matches = workflowSteps.filter((step) =>
+        step.startsWith(`${name}\n`),
+      );
+      expect(matches, `CI must have exactly one ${name} step`).toHaveLength(1);
+      return matches[0] ?? "";
+    }
+
+    for (const name of ["Run unit tests", "Run coverage shard"]) {
+      expect(namedStep(name)).toMatch(/^ {10}TYPEGRAPH_EXCLUDE_BAG: "1"$/mu);
+    }
+
+    const turbo = JSON.parse(
+      fs.readFileSync(path.join(repositoryRoot, "turbo.json"), "utf8"),
+    ) as Readonly<{
+      tasks?: Readonly<
+        Record<string, Readonly<{ passThroughEnv?: readonly string[] }>>
+      >;
+    }>;
+    expect(turbo.tasks?.["test:unit"]?.passThroughEnv).toContain(
+      "TYPEGRAPH_EXCLUDE_BAG",
+    );
+
+    const isolatedStep = namedStep("Run isolated bag budget");
+    expect(isolatedStep).toContain(
+      `run: pnpm --filter @nicia-ai/typegraph exec vitest run --project guards --maxWorkers=1 --disableConsoleIntercept ${bagFile}`,
+    );
+    expect(isolatedStep).not.toContain("--coverage");
+    const checkJob = workflow
+      .split("  lint-and-check:\n")[1]
+      ?.split("  test-sqlite-unit:\n")[0];
+    expect(checkJob).toContain("      - name: Run isolated bag budget\n");
   });
 
   it("includes every test file under tests/guards/", () => {
