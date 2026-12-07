@@ -12,6 +12,11 @@ import {
   type LineageDelta,
   type TransactionOptions,
 } from "../backend/types";
+
+export type StoreSchemaMetadata = Readonly<{
+  schemaVersion: number | undefined;
+  schemaHash: string | undefined;
+}>;
 import { type GraphAllocationOwner } from "../core/allocation-owner";
 import {
   type EdgeKinds,

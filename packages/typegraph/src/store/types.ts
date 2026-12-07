@@ -82,15 +82,15 @@ import type { TransactionRuntimeHandle } from "./operation-scope";
 import type { NodeDeletePolicy } from "./operations/node-write-pipeline";
 import type { ReadSetScope } from "./read-set";
 import type {
-  BatchReadBuilder,
-  EdgeCollectionLookup,
-  RequiredEdgeCollectionLookup,
-} from "./store";
-import type {
   StoreDescription,
   StoreValidationPage,
   ValidateStoreOptions,
 } from "./store-analysis";
+import type {
+  BatchReadBuilder,
+  EdgeCollectionLookup,
+  RequiredEdgeCollectionLookup,
+} from "./store-types";
 import type {
   SubgraphCompositionSelection,
   SubgraphOptions,

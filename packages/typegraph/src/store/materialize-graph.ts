@@ -25,7 +25,7 @@ import { enterOperation, openRootTransaction } from "./operation-scope";
 import { rowToEdge, rowToNode } from "./row-mappers";
 import { storeBackend } from "./runtime-port";
 import { assertSnapshotIsolation } from "./snapshot-isolation";
-import { type Store } from "./store";
+import { type Store } from "./store-types";
 import { decodeStoredProps, storedPropsReadPlan } from "./stored-date-revival";
 import { type GraphEdgeForKinds, type GraphNodeForKinds } from "./types";
 

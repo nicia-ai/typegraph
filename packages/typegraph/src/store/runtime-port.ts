@@ -58,7 +58,7 @@ import {
   type TransactionRuntimeHandle,
 } from "./operation-scope";
 import { type NodeDeletePolicy } from "./operations/node-write-pipeline";
-import type { Store } from "./store";
+import type { Store } from "./store-types";
 import {
   type InternalSubgraphOptions,
   type SubgraphCompositionSelection,

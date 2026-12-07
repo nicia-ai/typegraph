@@ -86,7 +86,7 @@ import {
 } from "./node-reference-read";
 import { storeRuntime } from "./runtime-port";
 import { type StoreSearch } from "./search-facade";
-import { type Store, type ViewIdentityAccess } from "./store";
+import { type Store, type ViewIdentityAccess } from "./store-types";
 import {
   type InternalSubgraphOptions,
   type SubgraphCompositionSelection,

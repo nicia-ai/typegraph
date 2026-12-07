@@ -12,7 +12,7 @@ import { type BackendFactsSource, operationFacts } from "../backend/statements";
 import type { GraphDef } from "../core/define-graph";
 import { resolveGraphVectorSlots } from "../core/embedding";
 import { storeBackend } from "./runtime-port";
-import type { Store } from "./store";
+import type { Store } from "./store-types";
 
 const INSPECT_GRAPH_STORAGE_OPERATION = "inspectGraphStorage";
 

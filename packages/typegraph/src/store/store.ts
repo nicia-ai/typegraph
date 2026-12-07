@@ -602,6 +602,7 @@ import type {
   Store,
   StoreCore,
   StoreEvolution,
+  StoreSchemaMetadata,
   StoreTransactionOptions,
   StoreTransactions,
   TransactionReadMethods,
@@ -711,15 +712,11 @@ export type {
   StoreCore,
   StoreEvolution,
   StoreIdentityAccess,
+  StoreSchemaMetadata,
   StoreTransactionOptions,
   StoreTransactions,
   ViewIdentityAccess,
 } from "./store-types";
-
-export type StoreSchemaMetadata = Readonly<{
-  schemaVersion: number | undefined;
-  schemaHash: string | undefined;
-}>;
 
 const UNKNOWN_SCHEMA_METADATA: StoreSchemaMetadata = Object.freeze({
   schemaVersion: undefined,
@@ -1150,12 +1147,24 @@ function callerSuppliedParsedNodeProps(
   return updateProps;
 }
 
+/** Access to the private state of another store, installed by the class brand. */
+export let storeStateOf: <G extends GraphDef, TNativeTransaction>(
+  store: StoreImplementation<G, TNativeTransaction>,
+) => StoreState<G, TNativeTransaction>;
+
 export class StoreImplementation<
   G extends GraphDef,
   TNativeTransaction = unknown,
 > {
   readonly [STORE_RUNTIME]: StoreRuntimeHandle<G>;
   readonly #state: StoreState<G, TNativeTransaction>;
+  static {
+    storeStateOf = (store) => {
+      if (!(#state in store))
+        throw new TypeError("Expected a StoreImplementation");
+      return store.#state;
+    };
+  }
   constructor(
     graph: G,
     backend: GraphBackend,

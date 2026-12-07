@@ -132,7 +132,7 @@ import {
 } from "./recorded-capture/write-touch";
 import { isOwnStore } from "./runtime-port";
 import { registerSavepointState, withSavepointState } from "./savepoint-state";
-import type { Store } from "./store";
+import type { Store } from "./store-types";
 
 export {
   advanceRevisionClock,

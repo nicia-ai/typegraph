@@ -28,7 +28,8 @@ import type { RecordedCaptureOverrides } from "./recorded-capture/write-touch";
 import { type RecordedReadService } from "./recorded-read-service";
 import { type StoreRuntime } from "./runtime-port";
 import type { StoreSearch } from "./search-facade";
-import type { StoreImplementation, StoreSchemaMetadata } from "./store";
+import type { StoreImplementation } from "./store";
+import type { StoreSchemaMetadata } from "./store-types";
 import {
   type GraphEdgeCollections,
   type GraphNodeCollections,

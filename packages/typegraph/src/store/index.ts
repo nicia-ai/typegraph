@@ -25,8 +25,7 @@ export type {
   ReadSetEdgeReference,
   ReadSetScope,
 } from "./read-set";
-export type { CheckedReadScope } from "./store";
-export type { StoreEvolution } from "./store";
+export type { CheckedReadScope, StoreEvolution } from "./store-types";
 export {
   type AdapterTransactionContext,
   type BaseStoreOptions,
