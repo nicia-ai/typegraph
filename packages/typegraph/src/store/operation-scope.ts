@@ -1254,19 +1254,13 @@ export function kernelOperationOf(
  * Throws a `CompilerInvariantError` rather than start a step call once the
  * session's end handshake has begun.
  */
-export function withKernelStep<T>(
-  source: StatementSource,
-  step: (
-    stepSource: StatementSource,
-    operation: KernelOperation | undefined,
-  ) => Promise<T>,
+export function withKernelStep<S extends StatementSource, T>(
+  source: S,
+  step: (stepSource: S, operation: KernelOperation | undefined) => Promise<T>,
 ): Promise<T>;
-export function withKernelStep<T>(
-  source: StatementSource,
-  step: (
-    stepSource: StatementSource,
-    operation: KernelOperation | undefined,
-  ) => T,
+export function withKernelStep<S extends StatementSource, T>(
+  source: S,
+  step: (stepSource: S, operation: KernelOperation | undefined) => T,
 ): T;
 export function withKernelStep(
   source: StatementSource,

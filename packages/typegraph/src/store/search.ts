@@ -458,10 +458,6 @@ function scoreDescending(metric: VectorMetric): boolean {
 }
 
 /**
- * Hydrates ranked rows spanning multiple kinds. One batched fetch per
- * kind, results keyed by {@link searchNodeKey}.
- */
-/**
  * The source a search's ranking statements go through: the Store's root
  * backend today. A function result, not a typed local, so every statement
  * below is checked against the keyed source instead of the narrowed root.
@@ -470,6 +466,10 @@ function searchSourceOf(ctx: StoreSearchContext): SearchSource {
   return ctx.backend;
 }
 
+/**
+ * Hydrates ranked rows spanning multiple kinds. One batched fetch per
+ * kind, results keyed by {@link searchNodeKey}.
+ */
 async function fetchNodesForRows(
   backend: GraphBackend,
   batchPointRead: BundleVerdictOf<typeof BATCH_POINT_READ>,

@@ -192,8 +192,8 @@ count-pin audit); included in the `guards` and `guards-pglite` vitest projects:
   `fence-evidence`, `node-operation-source-types`,
   `identity-tail-statement-source`, `opener-extent-call-count`, and
   `edge-operation-root-arms`).
-- Total guard suites selected by `test:guards`: **64** files (**58** in
-  `guards`, **6** PGlite-booting guards in `guards-pglite`, including
+- Total guard suites selected by `test:guards`: **66** files (**58** in
+  `guards`, **8** PGlite-booting guards in `guards-pglite`, including
   `tests/kernel-binding.test.ts` promoted in batch 19 and
   `tests/atomic-mutation-program-profile.test.ts` caught by the subprocess scan
   meta-guard).
@@ -266,3 +266,11 @@ Audited when merging batches 20–21 (B1a + E-core) into `phase0/g0`:
 | `tests/bundled-statement.test.ts` | behavioural | no | SQLite + PGlite runtime suite (`pglite`) verifying bundled set-update statement execution. |
 | `tests/catalog-owner.test.ts` | allowlist | yes (`guards-pglite`) | Batch 20 (B1a) statically scans `src/**/*.ts` via `readFileSync` to assert `"CATALOG_UNAVAILABLE"` is spelled at one source site, and boots PGlite; registered in `GUARDS_PGLITE_TEST_FILES`. |
 | `tests/fence-evidence.test.ts` | allowlist | yes (`guards`) | Batch 21 (E-core) statically scans `src/` via TypeScript AST and `readFileSync` (E-O7, E-O9, E-O10, E-O11 static pins) without booting PGlite; registered in `GUARDS_TEST_FILES`. |
+
+## Post-base upstream test files merged from `origin/feat/write-gateway` (batch 28–29)
+
+| File | Class | Guard | Evidence |
+| --- | --- | --- | --- |
+| `tests/algorithm-source-types.test.ts` | allowlist | yes (`guards-pglite`) | Reads algorithm source files to pin operation-source routing and boots PGlite for runtime coverage. |
+| `tests/recorded-read-source.test.ts` | allowlist | yes (`guards-pglite`) | Reads Store source files to pin root read brackets and boots PGlite for runtime coverage. |
+| `tests/fence-evidence-tail.test.ts` | behavioural | no | Exercises keyed fence evidence across SQLite and in-process PGlite without scanning source or reading committed guard data. |

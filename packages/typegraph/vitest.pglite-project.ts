@@ -5,6 +5,7 @@
  * pure-unit budget.
  */
 export const PGLITE_TEST_FILES = [
+  "tests/algorithm-source-types.test.ts",
   "tests/atomic-create-row-lock-order-pglite.test.ts",
   "tests/atomic-edge-target-cardinality.test.ts",
   "tests/atomic-generated-edge-batch-pglite.test.ts",
@@ -50,6 +51,7 @@ export const PGLITE_TEST_FILES = [
   "tests/engine-profile-parity.test.ts",
   "tests/engine-profile-refusals.test.ts",
   "tests/fence-binding.test.ts",
+  "tests/fence-evidence-tail.test.ts",
   "tests/fence-row-scope.test.ts",
   "tests/formal/transaction-session-conformance-pglite.test.ts",
   "tests/fused-edge-endpoints.test.ts",
@@ -84,6 +86,7 @@ export const PGLITE_TEST_FILES = [
   "tests/provenance-lock-order.test.ts",
   "tests/provenance-write-fence-profiles.test.ts",
   "tests/recorded-capture-write-parity.test.ts",
+  "tests/recorded-read-source.test.ts",
   "tests/recorded-time-transaction-threading.test.ts",
   "tests/release-uniques-by-owner-chunking.test.ts",
   "tests/root-entry-brackets.test.ts",

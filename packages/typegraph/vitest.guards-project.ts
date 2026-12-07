@@ -77,12 +77,14 @@ export const GUARDS_TEST_FILES = [
  * `vitest run` executes them exclusively under `guards-pglite`.
  */
 export const GUARDS_PGLITE_TEST_FILES = [
+  "tests/algorithm-source-types.test.ts",
   "tests/catalog-owner.test.ts",
   "tests/edge-operation-root-arms.test.ts",
   "tests/engine-profile-derivable-keys.test.ts",
   "tests/fence-binding.test.ts",
   "tests/identity-tail-statement-source.test.ts",
   "tests/kernel-binding.test.ts",
+  "tests/recorded-read-source.test.ts",
 ] as const;
 
 export const GUARDS_GLOBS = [...GUARDS_TEST_FILES] as const;
