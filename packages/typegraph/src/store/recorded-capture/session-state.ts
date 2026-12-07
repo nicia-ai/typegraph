@@ -17,4 +17,11 @@ export interface RecordedSessionState {
    * `recorded-capture.ts` built it, or `undefined` when nothing is bound.
    */
   binding: unknown;
+  /**
+   * The per-transaction capture target read by the Store's shared capture
+   * override table (`src/backend/capture-override-context.ts`). Kept separate
+   * from `binding` so an engine-native identity witness on the same session
+   * never overwrites a capture scope's target.
+   */
+  captureTarget: unknown;
 }

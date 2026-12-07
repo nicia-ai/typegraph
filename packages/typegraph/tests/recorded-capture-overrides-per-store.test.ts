@@ -35,11 +35,6 @@ import { batchPointReadVerdict } from "../src/backend/capabilities/resolve";
 import { deriveBackend } from "../src/backend/derive-backend";
 import { generateSqliteDDL } from "../src/backend/drizzle/ddl";
 import { createSqliteBackend } from "../src/backend/drizzle/sqlite";
-import { createKernel } from "../src/backend/kernel";
-import type {
-  ChargeSink,
-  GenerationStatements,
-} from "../src/backend/kernel/api";
 import {
   isAdmittedOverride,
   takeNoChangeReceipt,
@@ -49,14 +44,11 @@ import { tables as defaultSqliteTables } from "../src/backend/sqlite";
 import { overrideTableMembers } from "../src/backend/statement-members";
 import type {
   AdapterBackend,
-  GraphBackend,
   InsertNodeParams,
-  TransactionBackend,
   UpdateNodeParams,
 } from "../src/backend/types";
 import { createSqlSchema } from "../src/query/compiler/schema";
 import {
-  captureKernelSession,
   enterOperation,
   installSessionCaptureOverrides,
   openTransactionSession,
@@ -96,26 +88,6 @@ const secondaryGraph = defineGraph({
   id: "r2_capture_per_store_secondary",
   nodes: { Person: { type: Person } },
   edges: {},
-});
-
-const NOOP_CHARGE: ChargeSink = Object.freeze({
-  effect: () => {
-    // Kernel test charge sink.
-  },
-});
-
-const NOOP_GENERATION_STATEMENTS: GenerationStatements = Object.freeze({
-  commit: () => Promise.resolve(),
-  rollback: () => Promise.resolve(),
-  savepoint: () => Promise.resolve(),
-  release: () => Promise.resolve(),
-  rollbackTo: () => Promise.resolve(),
-  classifyFailure: () =>
-    ({
-      abort: "none",
-      effect: "none",
-      engineEnded: false,
-    }) satisfies ReturnType<GenerationStatements["classifyFailure"]>,
 });
 
 type SqliteAdapterBackend = ReturnType<typeof createSqliteBackend>;
@@ -391,70 +363,6 @@ function registerOracles<TBackendTx, TNativeTx extends TBackendTx>(
         expect(JSON.parse(requireDefined(secondRecorded[0]).props)).toEqual({
           name: "second-only",
         });
-      } finally {
-        await pair.close();
-      }
-    });
-
-    it("oracle (a): isolates concurrent sessions and kernel snapshot reuse on one frozen capture table", async () => {
-      const pair = await harness.openPair();
-      try {
-        const captureTable = createRecordedCaptureInstall();
-        expect(Object.isFrozen(captureTable)).toBe(true);
-        const kernel = createKernel();
-        const waitForPeer = createBarrier(2);
-
-        const runOne = async (
-          backend: GraphBackend,
-          nodeId: string,
-        ): Promise<void> => {
-          const schema = createSqlSchema(backend.tableNames);
-          const batchPointRead = batchPointReadVerdict(backend);
-          await backend.transaction(async (transaction: TransactionBackend) => {
-            const storeSession = openTransactionSession(transaction);
-            const operation = enterOperation(storeSession);
-            const scope = createRecordedTransactionScope(
-              operation,
-              operation.backend,
-              batchPointRead,
-              schema,
-              true,
-              captureTable,
-            );
-            const kernelSession = kernel.openGeneration(
-              operation.backend,
-              "caller",
-              "adopted",
-              NOOP_GENERATION_STATEMENTS,
-            );
-            expect(captureKernelSession(storeSession)).toBeDefined();
-            kernel.installSessionCaptureOverrides(kernelSession, captureTable);
-            installSessionCaptureOverrides(
-              storeSession,
-              scope.captureOverrides,
-            );
-            await waitForPeer();
-            const surface = sessionSurface(storeSession);
-            await surface.insertNode({
-              graphId: graph.id,
-              kind: "Person",
-              id: nodeId,
-              props: { name: nodeId },
-            });
-            await scope.flush();
-            scope.release();
-          });
-        };
-
-        await Promise.all([
-          runOne(pair.first.backend, "kernel-first"),
-          runOne(pair.second.backend, "kernel-second"),
-        ]);
-
-        const firstRecorded = await pair.first.readRecordedNodes();
-        const secondRecorded = await pair.second.readRecordedNodes();
-        expect(firstRecorded.map((row) => row.id)).toEqual(["kernel-first"]);
-        expect(secondRecorded.map((row) => row.id)).toEqual(["kernel-second"]);
       } finally {
         await pair.close();
       }
@@ -785,27 +693,21 @@ function registerOracles<TBackendTx, TNativeTx extends TBackendTx>(
         ).toBe(true);
         expect(isAdmittedOverride(captureTable["commands.execute"])).toBe(true);
 
-        // 3. Kernel dispatch with `captureTable` refuses an unbound session
-        // loudly rather than falling back to another session's sink.
+        // 3. Installing the shared capture table on a session without binding
+        // a capture target refuses loudly rather than falling back to another
+        // session's sink.
         await pair.first.backend.transaction(async (tx) => {
-          const kernel = createKernel();
-          const kernelSession = kernel.openGeneration(
-            tx,
-            "caller",
-            "adopted",
-            NOOP_GENERATION_STATEMENTS,
-          );
-          kernel.installSessionCaptureOverrides(kernelSession, captureTable);
-          const call = kernel.startCall(kernelSession, NOOP_CHARGE, "write");
+          const unboundSession = openTransactionSession(tx);
+          installSessionCaptureOverrides(unboundSession, captureTable);
+          const surface = sessionSurface(unboundSession);
           await expect(
-            kernel.dispatch(call, "insertNode", {
+            surface.insertNode({
               graphId: graph.id,
               kind: "Person",
-              id: "unbound-kernel-node",
+              id: "unbound-session-node",
               props: { name: "unbound" },
             }),
           ).rejects.toThrow("A recorded write has no capture binding.");
-          kernel.endCall(call, "failure", "no");
         });
       } finally {
         await pair.close();

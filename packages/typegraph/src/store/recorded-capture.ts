@@ -8,8 +8,8 @@ import {
   type BundleVerdictOf,
 } from "../backend/capabilities/resolve";
 import {
-  bindCaptureOverrideSession,
   captureOverrideTarget,
+  markCaptureOverrideTable,
 } from "../backend/capture-override-context";
 import {
   assertGraphCommandExecutionContext,
@@ -73,7 +73,6 @@ import {
 } from "./native-transaction-state";
 import {
   assertTransactionSessionOpen,
-  captureKernelSession,
   closeOperationUnit,
   enterOperation,
   installSessionCaptureOverrides,
@@ -1246,10 +1245,12 @@ function resolveRecordedCaptureBinding(next: object): RecordedSessionBinding {
 }
 
 export function createRecordedCaptureInstall(): RecordedCaptureOverrides {
-  return Object.freeze({
-    ...rawWriteGuardOverrides("tx.backend"),
-    ...recordedCaptureOverrides(resolveRecordedCaptureBinding),
-  });
+  return Object.freeze(
+    markCaptureOverrideTable({
+      ...rawWriteGuardOverrides("tx.backend"),
+      ...recordedCaptureOverrides(resolveRecordedCaptureBinding),
+    }),
+  );
 }
 
 function createRecordedTransactionBackend(
@@ -1319,7 +1320,11 @@ function createRecordedTransactionBackend(
     hooks,
     capture: { session, graphLocks },
   };
-  bindCaptureOverrideSession(owner, captureKernelSession(owner), binding);
+  // Carry the capture target directly on the session (separate from
+  // `session.recorded.binding`) so shared capture overrides resolve their own
+  // transaction without any session-keyed side table and without colliding
+  // with an engine-native identity witness on the same session.
+  owner.recorded.captureTarget = binding;
   return {
     captureOverrides,
     binding,
