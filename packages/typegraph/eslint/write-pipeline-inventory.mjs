@@ -128,9 +128,10 @@ export function writePipelineMemberRestrictions(memberNames) {
           message: WRITE_PIPELINE_MESSAGE,
         },
         {
-          // 4. the statement facade: dispatch(source, "insertNode", params)
+          // 4. statement facades: dispatch(source, "insertNode", params)
+          //    or resolveNodeSetUpdateMember(source, "updateNodeSet")
           //    (its key is a string literal, enforced source-wide)
-          selector: `CallExpression[callee.name="dispatch"][arguments.1.value=/^(${memberPattern})$/]`,
+          selector: `CallExpression[callee.name=/^(dispatch|resolveNodeSetUpdateMember)$/][arguments.1.value=/^(${memberPattern})$/]`,
           message: WRITE_PIPELINE_MESSAGE,
         },
       ];
@@ -240,6 +241,8 @@ export const WRITE_PIPELINE_EXEMPTIONS = [
     allowedMembers: [
       "updateNode",
       "updateResolvedNodesBatch",
+      "compareAndSetNode",
+      "updateNodeSet",
       "deleteNode",
       "hardDeleteNode",
       "hardDeleteNodesBatch",

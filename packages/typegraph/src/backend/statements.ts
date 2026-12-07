@@ -151,13 +151,7 @@ export function dispatch(
   return dispatchMember(statementHandle(unkeyedSource(source)), key, args);
 }
 
-function dispatchMember(
-  target: object,
-  key: DispatchKey,
-  args: readonly unknown[],
-): unknown {
-  return callStatementMember(target, key, args);
-}
+const dispatchMember = callStatementMember;
 
 /**
  * Whether `key`'s member on the backend `source`'s statements go through is
@@ -171,9 +165,7 @@ export function hasStatement<K extends DispatchKey>(
   return hasStatementOnTarget(statementHandle(unkeyedSource(source)), key);
 }
 
-function hasStatementOnTarget(target: object, key: DispatchKey): boolean {
-  return hasStatementMember(target, key);
-}
+const hasStatementOnTarget = hasStatementMember;
 
 /** A plain, top-level member whose call needs no implicit session argument. */
 type BindableStatementKey = Exclude<PlainDispatchKey, PortKey>;
@@ -227,13 +219,8 @@ export function statementMembers<M extends BindableStatementKey>(
 export function isBundledStatement(
   source: StatementSource,
   key: BundledNodeSetUpdateKey,
-): boolean {
-  return isBundledStatementOnTarget(statementHandle(source), key);
-}
-
-function isBundledStatementOnTarget(
-  target: object,
-  key: BundledNodeSetUpdateKey,
+  /** @internal Already resolved statement handle. */
+  target: object = statementHandle(source),
 ): boolean {
   const member = statementMemberValue(target, key);
   return typeof member === "function" && isBundledNodeSetUpdateMember(member);
@@ -260,10 +247,10 @@ export function resolveNodeSetUpdateMember(
   return {
     present: hasStatementOnTarget(target, key),
     get bundled() {
-      return isBundledStatementOnTarget(target, key);
+      return isBundledStatement(unkeyedSource(source), key, target);
     },
     get facts() {
-      return factsOfTarget(target);
+      return operationFacts(source, target);
     },
     execute: (...args: readonly unknown[]) => dispatchMember(target, key, args),
   };
@@ -272,12 +259,9 @@ export function resolveNodeSetUpdateMember(
 /** The facts of the backend `source`'s statements go through, read when each is read. */
 export function operationFacts(
   source: BackendFactsSource | KeyedSource<never>,
+  /** @internal Already resolved statement handle. */
+  target: FactsTarget = statementHandle(unkeyedSource(source)),
 ): BackendFacts {
-  const target: FactsTarget = statementHandle(unkeyedSource(source));
-  return factsOfTarget(target);
-}
-
-function factsOfTarget(target: FactsTarget): BackendFacts {
   return {
     get dialect() {
       return target.dialect;

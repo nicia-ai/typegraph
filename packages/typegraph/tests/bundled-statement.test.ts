@@ -3,7 +3,10 @@ import path from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { deriveBackend } from "../src/backend/derive-backend";
+import {
+  deriveBackend,
+  projectBackendWithout,
+} from "../src/backend/derive-backend";
 import { BUNDLED_NODE_SET_UPDATE_KEYS } from "../src/backend/node-set-update-bindings";
 import { createLocalPgliteBackend } from "../src/backend/postgres/pglite";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
@@ -42,6 +45,8 @@ afterEach(async () => {
 
 describe("bundled set-update statement", () => {
   it("routes accessor execution through dispatch's shared routine", () => {
+    // Structural guard against direct-call mutants until K1-3 moves the
+    // dispatch binding into the kernel.
     const source = readFileSync(
       path.join(import.meta.dirname, "../src/backend/statements.ts"),
       "utf8",
@@ -50,6 +55,10 @@ describe("bundled set-update statement", () => {
       .slice(source.lastIndexOf("export function resolveNodeSetUpdateMember("))
       .split("/** The facts of")[0];
     expect(accessor).toMatch(/execute:.*dispatchMember\(target, key, args\)/);
+    const dispatchBody = source
+      .slice(source.lastIndexOf("export function dispatch("))
+      .split("const dispatchMember")[0];
+    expect(dispatchBody).toMatch(/dispatchMember\(statementHandle\(/);
   });
   it.each([
     ["SQLite", sqliteBackend],
@@ -59,6 +68,15 @@ describe("bundled set-update statement", () => {
     async (_name, makeBackend) => {
       const backend = await makeBackend();
       backends.push(backend);
+      const bundledRoot = resolveNodeSetUpdateMember(backend, "updateNodeSet");
+      expect(bundledRoot.present).toBe(true);
+      expect(bundledRoot.bundled).toBe(true);
+      const missing = resolveNodeSetUpdateMember(
+        projectBackendWithout(backend, ["updateNodeSet"]),
+        "updateNodeSet",
+      );
+      expect(missing.present).toBe(false);
+      expect(missing.bundled).toBe(false);
       const calls: string[] = [];
       const params = {
         operation: "updateWhere",
