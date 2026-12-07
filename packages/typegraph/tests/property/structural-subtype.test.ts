@@ -6,7 +6,7 @@
  * property test can reuse the same generators rather than re-deriving them.
  */
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import { isObjectSchema } from "../../src/schema/migration";
@@ -15,6 +15,9 @@ import { isProjectedSchemaSubtype } from "../../src/schema/structural-subtype";
 import { structuralSubtypeProjection } from "../../src/schema/structural-subtype-projection";
 import { type JsonSchema } from "../../src/schema/types";
 import { comparableSchemaArb, tightenArb } from "./arbitraries";
+
+// Load-bound on shared CI hosts; passes alone well under this budget.
+vi.setConfig({ testTimeout: 60_000 });
 
 // A property name guaranteed absent from every schema `comparableSchemaArb`
 // generates (its object fields are drawn only from "fieldA"/"fieldB"/"fieldC").

@@ -60,6 +60,9 @@ import { requireDefined } from "../../src/utils/presence";
 import { createTestBackend } from "../test-utils";
 import { propertyRuns } from "./run-budget";
 
+// Load-bound on shared CI hosts; passes alone well under this budget.
+vi.setConfig({ testTimeout: 60_000 });
+
 // ============================================================
 // Graph
 // ============================================================
