@@ -151,6 +151,7 @@ const REASONED_FLOOR = 161;
 // The lineage session over a source dispatches `executeRaw` by key, and the
 // composition-cascade endpoint-set read probes and then dispatches its member:
 // 251 -> 253 live, 280 -> 282 declared.
+// Two set-update resolutions replace four presence/dispatch reads: 255 -> 253 live.
 const DEFERRED_LIVE_TOTAL = 253;
 const DEFERRED_DECLARED_TOTAL = 282;
 const EXCLUDED_COUNT = 5;
@@ -173,6 +174,7 @@ const EXCLUDED_COUNT = 5;
 // the raw write guard's executeStatement and executeDdl reads: 447 -> 420.
 // The edge and node write-path conversions add one reasoned and seven
 // deferred probe reads: 420 -> 428.
+// Two set-update resolutions replace four scanned reads: 430 -> 428.
 const TOTAL_ROW_COUNT = 428;
 const ANNOTATED_RESIDUE_KEYS = [
   "backend/migrate-recorded-time.ts:171#executeStatement",
@@ -231,6 +233,43 @@ describe("live bundle member access scan (I6, T21)", () => {
   // budget under file-parallel load, even though `scanBundleMemberAccesses`
   // itself memoizes.
   const scan = scanBundleMemberAccesses();
+
+  it("counts a literal statementMember key but ignores a variable bundle key", () => {
+    const guardedClaimReads = scan.rows.filter(
+      (row) =>
+        row.file === "store/claims/edge-claims.ts" &&
+        row.member === "claimEdgeCardinalityGuarded",
+    );
+    expect(guardedClaimReads).toHaveLength(1);
+    expect(guardedClaimReads[0]?.arm).toBe("facade");
+
+    const bindingLine =
+      readSourceFile("backend/capabilities/bind.ts")
+        .split("\n")
+        .findIndex((line) => line.includes("statementMembers(source, names)")) +
+      1;
+    expect(bindingLine).toBeGreaterThan(0);
+    expect(
+      scan.rows.filter(
+        (row) =>
+          row.file === "backend/capabilities/bind.ts" &&
+          row.line === bindingLine,
+      ),
+    ).toEqual([]);
+  });
+
+  it("counts the two literal set-update accessor keys", () => {
+    expect(
+      scan.rows
+        .filter(
+          (row) =>
+            row.file === "store/operations/node-write-pipeline.ts" &&
+            (row.member === "updateNodeSet" ||
+              row.member === "compareAndSetNode"),
+        )
+        .map((row) => row.member),
+    ).toEqual(["compareAndSetNode", "updateNodeSet"]);
+  });
 
   it("guards only declared facade sites whose enclosing function calls the guard", () => {
     expect(GUARDED_FACADE_SITES).toEqual([

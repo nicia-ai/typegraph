@@ -356,13 +356,14 @@ const SETTLE_BRANCH_RESTRICTIONS = [
 ];
 
 // The statement facade's key is read by the write-pipeline and bundle-member
-// scanners to see which backend member a `dispatch` runs or a `hasStatement`
-// probes. A computed key, a renamed import or a namespace import would hide
-// the member from both, so the key is a string literal and the two facade
+// scanners to see which backend member a facade call runs or probes.
+// A computed key, a renamed import or a namespace import would hide
+// the member from both, so the key is a string literal and facade
 // functions are called by their own names.
 const STATEMENT_KEY_MESSAGE =
-  'Call dispatch / hasStatement by name with a string-literal key (dispatch(source, "insertNode", params)): the write-pipeline and bundle-member scanners read the key to see which backend member runs.';
-const STATEMENT_FACADE_FUNCTIONS = "/^(dispatch|hasStatement)$/";
+  'Call statement facades by name with a string-literal key (dispatch(source, "insertNode", params)): the write-pipeline and bundle-member scanners read the key to see which backend member runs.';
+const STATEMENT_FACADE_FUNCTIONS =
+  "/^(dispatch|hasStatement|resolveNodeSetUpdateMember)$/";
 export const STATEMENT_KEY_RESTRICTIONS = [
   {
     selector: `CallExpression[callee.name=${STATEMENT_FACADE_FUNCTIONS}]:not([arguments.1.type="Literal"][arguments.1.value=/./])`,

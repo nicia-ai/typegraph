@@ -22,7 +22,7 @@ import {
 } from "../backend/session-savepoint";
 import { asControlSql } from "../backend/statement-class";
 import { overrideTableMembers } from "../backend/statement-members";
-import { unoverlaid } from "../backend/statements";
+import { type StatementSource, unoverlaid } from "../backend/statements";
 import { isSameSessionBackend } from "../backend/transaction-gateway";
 import {
   type DeleteEdgesBatchParams,
@@ -740,10 +740,6 @@ function createRecordedCaptureSession(): RecordedCaptureSession {
   };
 }
 
-type TransactionControlTarget = Readonly<
-  Pick<OperationBackend, "executeStatement">
->;
-
 // Module-private: only this module builds a recorded binding, so no other
 // value a session's opaque slot could hold reads back as one.
 const RECORDED_SESSION_BINDING: unique symbol = Symbol(
@@ -814,14 +810,16 @@ function boundRecordedSession(
  * that entered `entry` while holding `held`: beneath a recorded binding, the
  * operation's undecorated holding ({@link Operation.control}), whose
  * statements the capture surface neither refuses nor records; otherwise
- * `held` itself.
+ * the backend of `entry` itself.
  */
-function recordedControlStatementTarget<T extends object>(
+function recordedControlStatementTarget(
   entry: OperationEntry,
   binding: RecordedSessionBinding | undefined,
-  held: T,
-): T | StatementBackend {
-  return binding === undefined ? held : operationEntryControl(entry);
+  _held: object,
+): StatementBackend {
+  return binding === undefined ?
+      operationEntryBackend(entry)
+    : operationEntryControl(entry);
 }
 
 /**
@@ -870,8 +868,8 @@ export function guardRecordedSessionLifetime(
  *
  * `entry` is the operation the call entered, and `target` what it holds: the
  * savepoint statements go through the operation's undecorated holding beneath
- * a recorded binding ({@link Operation.control}), and through `target`
- * otherwise.
+ * a recorded binding ({@link Operation.control}), and through the backend
+ * of `entry` otherwise.
  *
  * This is deliberately the only supported savepoint seam for recorded writes.
  * Savepoints issued directly through an adopted backend remain outside the
@@ -889,7 +887,7 @@ export function guardRecordedSessionLifetime(
  */
 export async function runRecordedTransactionSavepoint<T>(
   entry: OperationEntry,
-  target: TransactionControlTarget,
+  target: StatementSource,
   statementExecution: Extract<
     BundleVerdictOf<typeof STATEMENT_EXECUTION>,
     { supported: true }

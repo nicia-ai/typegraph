@@ -181,12 +181,12 @@ import {
   claimRefusalFor,
   type EdgeCardinalityAxisRef,
   edgeCardinalityAxisReferences,
-  edgeCardinalityClaimMode,
   edgeCardinalityClaims,
   edgeCardinalityClaimTarget,
   type EdgeCardinalityDeclarations,
   type EdgeClaimSubject,
   isClaimRefusal,
+  resolveEdgeCardinalityClaimMode,
   sortedByClaimTarget,
 } from "../claims/edge-claims";
 import {
@@ -1350,9 +1350,11 @@ async function executeEdgeCreateInternalOnOperation<G extends GraphDef>(
     // one axis row) — a kind declaring BOTH axes always takes the portable
     // claim-then-insert path, on every engine, per the fused command port's
     // arity contract (`ManagedEdgeCreatePlan.cardinalityClaims`).
-    const usesGuardedCardinalityClaim =
-      constrainedAxisCount === 1 &&
-      edgeCardinalityClaimMode(target, ctx.claimsVerdict()).kind === "guarded";
+    const claimMode =
+      constrainedAxisCount === 1 ?
+        resolveEdgeCardinalityClaimMode(target, ctx.claimsVerdict())
+      : undefined;
+    const usesGuardedCardinalityClaim = claimMode?.kind === "guarded";
     const usesFusedCardinalityInsert = usesGuardedCardinalityClaim;
     // A constrained convergence has to see an incumbent match before it
     // derives a cardinality refusal. Otherwise a stale root dispatcher turns a
@@ -1442,7 +1444,10 @@ async function executeEdgeCreateInternalOnOperation<G extends GraphDef>(
           validateRelations: false,
         });
       }
-      const work = edgeInsertWork(ctx, prepared);
+      const work = {
+        ...edgeInsertWork(ctx, prepared),
+        ...(claimMode === undefined ? {} : { claimMode }),
+      };
       const durableMatchIdentity = work.params.matchIdentity;
       if (work.claims.length === 0 || durableMatchIdentity !== undefined) {
         const command: EdgeConvergeCreateCommand = {
@@ -1489,6 +1494,7 @@ async function executeEdgeCreateInternalOnOperation<G extends GraphDef>(
               target,
               ctx.claimsVerdict(),
               work.claims,
+              claimMode,
             );
           }
           return createdEdgeResult(rowToEdge(result.row));
@@ -1646,8 +1652,10 @@ async function executeEdgeCreateInternalOnOperation<G extends GraphDef>(
         target,
         () =>
           withAlreadyExistsTranslation("edge", () =>
-            session.createEdgeWithPlan(fusedCommand, () =>
-              refuseTakenId("run", "supplied"),
+            session.createEdgeWithPlan(
+              fusedCommand,
+              () => refuseTakenId("run", "supplied"),
+              claimMode,
             ),
           ),
       );
@@ -1677,7 +1685,10 @@ async function executeEdgeCreateInternalOnOperation<G extends GraphDef>(
     // the probe above read a population no key fences, so the claim row is what
     // stops a concurrent writer that read the same population from also
     // committing, and a refusal there has written no edge row.
-    const work = edgeInsertWork(ctx, prepared);
+    const work = {
+      ...edgeInsertWork(ctx, prepared),
+      ...(claimMode === undefined ? {} : { claimMode }),
+    };
     const row = await withAlreadyExistsTranslation("edge", async () => {
       if (shouldReturnRow) return session.createEdge(work);
       await session.createEdgeNoReturn(work);

@@ -569,7 +569,7 @@
       "b": 2
     },
     "src/store/claims/edge-claims.ts": {
-      "s": 1,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -866,7 +866,7 @@
       "b": 0
     },
     "src/store/operations/node-write-pipeline.ts": {
-      "s": 2,
+      "s": 0,
       "p": 0,
       "d": 0,
       "o": 0,
@@ -903,7 +903,7 @@
       "d": 0,
       "o": 0,
       "v": 0,
-      "b": 11
+      "b": 9
     },
     "src/store/read-set-fence.ts": {
       "s": 0,
