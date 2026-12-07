@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
-import { defineEdge, defineGraph, defineNode } from "../src";
+import { defineEdge, defineGraph, defineNode, searchable } from "../src";
 import {
   claimsVerdict,
   statementExecutionVerdict,
@@ -22,13 +22,15 @@ import type {
   ClaimEdgeCardinalityParams,
   EdgeCreateCommandResult,
   GraphBackend,
+  NodeCreateCommandResult,
+  TransactionBackend,
   UpdateNodeSetResult,
 } from "../src/backend/types";
 import { ConfigurationError } from "../src/errors";
 import { sql } from "../src/query/sql-fragment";
 import { asCompiledSelectSql } from "../src/query/sql-intent";
 import { buildKindRegistry } from "../src/registry";
-import { createStore } from "../src/store";
+import { createStore, createStoreWithSchema } from "../src/store";
 import {
   claimEdgeCardinalities,
   resolveEdgeCardinalityClaimMode,
@@ -59,6 +61,35 @@ const claimGraph = defineGraph({
     one: { type: one, from: [Person], to: [Person], cardinality: "one" },
   },
 });
+const Article = defineNode("Article", {
+  schema: z.object({ title: searchable(), slug: z.string() }),
+});
+const related = defineEdge("related", { schema: z.object({}) });
+const sessionGraph = defineGraph({
+  id: "write_session_frame_operation",
+  nodes: {
+    Article: {
+      type: Article,
+      unique: [
+        {
+          name: "unique_slug",
+          fields: ["slug"],
+          scope: "kind",
+          collation: "binary",
+        },
+      ],
+    },
+  },
+  edges: {
+    related: {
+      type: related,
+      from: [Article],
+      to: [Article],
+      cardinality: "one",
+    },
+  },
+});
+
 const work = {
   kind: "Person",
   schema: Person.schema,
@@ -110,6 +141,146 @@ describe.each([
   ["SQLite", sqliteBackend],
   ["PGlite", pgliteBackend],
 ])("write rollback unit on %s", (_name, makeBackend) => {
+  it("routes session writes through the frame operation's transaction backend", async () => {
+    const backend = await makeBackend();
+    backends.push(backend);
+    const recorded: { member: string; receiver: unknown }[] = [];
+    const txBackends: unknown[] = [];
+
+    function recordingMembers(base: GraphBackend | TransactionBackend) {
+      return {
+        insertNode(
+          this: unknown,
+          ...args: Parameters<GraphBackend["insertNode"]>
+        ) {
+          recorded.push({ member: "insertNode", receiver: this });
+          return base.insertNode(...args);
+        },
+        upsertFulltext(
+          this: unknown,
+          ...args: Parameters<NonNullable<GraphBackend["upsertFulltext"]>>
+        ) {
+          recorded.push({ member: "upsertFulltext", receiver: this });
+          return requireDefined(base.upsertFulltext)(...args);
+        },
+        insertUnique(
+          this: unknown,
+          ...args: Parameters<GraphBackend["insertUnique"]>
+        ) {
+          recorded.push({ member: "insertUnique", receiver: this });
+          return base.insertUnique(...args);
+        },
+        claimEdgeCardinality(
+          this: unknown,
+          ...args: Parameters<NonNullable<GraphBackend["claimEdgeCardinality"]>>
+        ) {
+          recorded.push({ member: "claimEdgeCardinality", receiver: this });
+          return requireDefined(base.claimEdgeCardinality)(...args);
+        },
+        ...(base.claimEdgeCardinalityGuarded === undefined ?
+          {}
+        : {
+            claimEdgeCardinalityGuarded(
+              this: unknown,
+              ...args: Parameters<
+                NonNullable<GraphBackend["claimEdgeCardinalityGuarded"]>
+              >
+            ) {
+              recorded.push({
+                member: "claimEdgeCardinalityGuarded",
+                receiver: this,
+              });
+              return requireDefined(base.claimEdgeCardinalityGuarded)(...args);
+            },
+          }),
+        commands: {
+          session: base.commands.session,
+          execute(
+            command: Parameters<GraphBackend["commands"]["execute"]>[0],
+            context: Parameters<GraphBackend["commands"]["execute"]>[1],
+          ) {
+            if (command.kind === "node.create") {
+              return Promise.resolve({
+                outcome: "unsupported",
+                entity: "node",
+                dimensions: ["projections"],
+              } satisfies NodeCreateCommandResult);
+            }
+            if (command.kind === "edge.create") {
+              return Promise.resolve({
+                outcome: "unsupported",
+                entity: "edge",
+                dimensions: ["cardinalityClaim"],
+              } satisfies EdgeCreateCommandResult);
+            }
+            return base.commands.execute(command, context);
+          },
+        },
+      };
+    }
+
+    const recordingRoot = deriveBackend(backend, {
+      ...recordingMembers(backend),
+      transaction: (run, options) =>
+        backend.transaction(async (transaction) => {
+          const recordingTx = deriveBackend(
+            transaction,
+            recordingMembers(transaction),
+          );
+          txBackends.push(recordingTx);
+          return run(recordingTx);
+        }, options),
+    });
+
+    const [store] = await createStoreWithSchema(sessionGraph, recordingRoot);
+    recorded.length = 0;
+    txBackends.length = 0;
+    await store.transaction(async (tx) => {
+      const first = await tx.nodes.Article.create({
+        title: "hello world",
+        slug: "slug-1",
+      });
+      const second = await tx.nodes.Article.create({
+        title: "second doc",
+        slug: "slug-2",
+      });
+      await tx.edges.related.create(first, second, {});
+    });
+
+    expect(txBackends).toHaveLength(1);
+    const txBackend = txBackends[0];
+    const members = new Set(recorded.map((entry) => entry.member));
+    expect(members.has("insertNode")).toBe(true);
+    expect(members.has("upsertFulltext")).toBe(true);
+    expect(members.has("insertUnique")).toBe(true);
+    expect(
+      members.has("claimEdgeCardinalityGuarded") ||
+        members.has("claimEdgeCardinality"),
+    ).toBe(true);
+    for (const entry of recorded) {
+      expect(entry.receiver).toBe(txBackend);
+      expect(entry.receiver).not.toBe(recordingRoot);
+    }
+
+    recorded.length = 0;
+    txBackends.length = 0;
+    const standalone = await store.nodes.Article.create({
+      title: "standalone doc",
+      slug: "slug-3",
+    });
+    expect(txBackends).toHaveLength(1);
+    const standaloneTx = txBackends[0];
+    const standaloneMembers = new Set(recorded.map((entry) => entry.member));
+    expect(standaloneMembers.has("insertNode")).toBe(true);
+    expect(standaloneMembers.has("upsertFulltext")).toBe(true);
+    expect(standaloneMembers.has("insertUnique")).toBe(true);
+    for (const entry of recorded) {
+      expect(entry.receiver).toBe(standaloneTx);
+      expect(entry.receiver).not.toBe(recordingRoot);
+    }
+    expect(standalone.slug).toBe("slug-3");
+  });
+
   it("refuses missing set-update members before dispatch", async () => {
     const backend = await makeBackend();
     backends.push(backend);

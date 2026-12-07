@@ -760,7 +760,7 @@ export type WriteTransactionOptions<T> = Readonly<{
    */
   schemaFenceInFirstWrite?: boolean | undefined;
   /** Checks the executing target before any frame statement. */
-  preflight?: (target: StatementBackend, mode: WriteTransactionMode) => void;
+  preflight?: (source: StatementSource, mode: WriteTransactionMode) => void;
   /** This frame advances its own clock inside its rollback unit. */
   advanceRevisionInsideUnit?: true;
   /**
@@ -813,7 +813,7 @@ export type WriteUnitRefusalState =
  */
 export function resolveWriteUnitRefusal(
   ctx: Pick<WriteTransactionContext, "statementExecution">,
-  source: StatementBackend | OperationEntry,
+  source: StatementSource,
 ): WriteUnitRefusalState | undefined {
   const boundary = resolveWriteTransactionBoundary(source);
   if (boundary.mode === "opened") return undefined;
@@ -1410,7 +1410,7 @@ async function runWriteFrameBody<T>(
   const fenceReason = options?.fencesConstraintProbe;
   const needsGraphWriteLock = writeNeedsGraphWriteFence(ctx, fenceReason);
   const decidesUnderLockOnly = writeDecidesUnderLockOnly(fenceReason);
-  options?.preflight?.(operationEntryBackend(frame), transactionMode);
+  options?.preflight?.(frame, transactionMode);
   await ensureAdoptedWriterSlot(
     ctx,
     frame,

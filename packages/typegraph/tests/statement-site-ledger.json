@@ -438,20 +438,20 @@
       "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/operations/write-executor.ts": {
-      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 1, "b": 5 },
-      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 1, "b": 5 }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 1, "b": 4 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 1, "b": 4 }
     },
     "src/store/operations/write-fence-prelude.ts": {
       "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
       "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/operations/write-session.ts": {
-      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 5 },
-      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 5 }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 3 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 3 }
     },
     "src/store/operations/write-transaction.ts": {
-      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 9 },
-      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 9 }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 8 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 8 }
     },
     "src/store/read-set-fence.ts": {
       "floor": { "s": 0, "p": 0, "d": 0, "o": 1, "v": 0, "b": 1 },

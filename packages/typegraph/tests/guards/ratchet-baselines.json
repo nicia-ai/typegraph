@@ -210,7 +210,7 @@
     },
     "raw:operations/write": {
       "floor": 2,
-      "baseline": 9
+      "baseline": 10
     },
     "raw:recorded-capture": {
       "floor": 22,

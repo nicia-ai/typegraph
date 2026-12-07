@@ -22,6 +22,7 @@ import {
   type OperationEntry,
   operationEntryBackend,
   type OperationScoped,
+  type ScopedStatementSource,
   scopeWriteFrameTarget,
   type StatementBackend,
 } from "../operation-scope";
@@ -190,7 +191,7 @@ function planFrame<K extends RowWorkKind, T>(
   rowWork: WriteRowWork<K, T>,
 ): WriteFrame<T> {
   return async (
-    _operation: Operation,
+    operation: Operation,
     lock: GraphWriteLock,
     transactionMode: WriteTransactionMode,
     frame: OperationEntry,
@@ -209,10 +210,12 @@ function planFrame<K extends RowWorkKind, T>(
     // different context or a different lock. The overlaid variant is that
     // spelling applied to a decorated target — the decoration is the ONLY
     // difference between them, and the frame's own session pays for no proxy.
-    const mintSessionOver = (sessionTarget: StatementBackend): WriteSession =>
+    const mintSessionOver = (
+      sessionSource: ScopedStatementSource,
+    ): WriteSession =>
       createWriteSession(
         ctx,
-        sessionTarget,
+        sessionSource,
         lock,
         frame,
         transactionMode,
@@ -220,12 +223,11 @@ function planFrame<K extends RowWorkKind, T>(
       );
     const mintOverlaidSession: OverlaidSessionMint<K> = (reads) =>
       mintSessionOver(deriveBackend(target, reads)) as WriteSessionFor<K>;
-    // The two handles are the SAME object: the session closes over the raw
-    // target (its step modules probe optional members on it), while row work
-    // sees it through the type-only `WriteTarget` projection. One value, two
-    // static views.
+    // The frame's own session dispatches through `operation`, while row work
+    // still receives the type-only `WriteTarget` projection until the row-work
+    // bodies move to `StatementSource`.
     return rowWork(
-      mintSessionOver(target) as WriteSessionFor<K>,
+      mintSessionOver(operation) as WriteSessionFor<K>,
       scopeWriteFrameTarget(target),
       mintOverlaidSession,
       lock,

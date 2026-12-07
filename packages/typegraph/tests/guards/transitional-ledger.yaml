@@ -65,6 +65,15 @@ rows:
     removal:
       kind: family-at-or-below-floor
       family: raw:operations/write
+  - id: raw-operations-write-o1-2
+    family: raw:operations/write
+    count: 1
+    owner: L
+    stage: L
+    reason: "resolveWriteUnitRefusal takes StatementSource whose legacy arm admits a raw transaction (O1-2)"
+    removal:
+      kind: family-at-or-below-floor
+      family: raw:operations/write
   - id: raw-claims-w2b-early
     family: raw:claims
     count: 8
