@@ -32,6 +32,8 @@ import path from "node:path";
 
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 
+import { serializePrettierJson } from "./prettier-json";
+
 const GUARDS_DIR = import.meta.dirname;
 const PACKAGE_ROOT = path.resolve(GUARDS_DIR, "..", "..");
 const REPO_ROOT = path.resolve(PACKAGE_ROOT, "..", "..");
@@ -367,7 +369,7 @@ export function writeRatchetBaselines(
   );
   fs.writeFileSync(
     baselinesPath,
-    `${JSON.stringify({ families: sortedFamilies }, undefined, 2)}\n`,
+    serializePrettierJson({ families: sortedFamilies }),
     "utf8",
   );
 }
@@ -460,7 +462,7 @@ export function writeStatementSiteLedger(
   );
   fs.writeFileSync(
     statementSiteLedgerPath,
-    `${JSON.stringify({ files: sortedFiles }, undefined, 2)}\n`,
+    serializePrettierJson({ files: sortedFiles }),
     "utf8",
   );
 }

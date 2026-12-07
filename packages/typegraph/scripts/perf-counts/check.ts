@@ -11,6 +11,7 @@ import {
 import { shouldRewriteDetails, storedMetricUpdateMode } from "./gate-decisions";
 import { checkInstructions } from "./instructions";
 import { assertPerfLedgerOwners } from "./ledger-owner";
+import { writePerfDetails } from "./write-details";
 
 type Metric = "calls" | "statements" | "awaits" | "allocatedBytes";
 type Measurement = Readonly<
@@ -209,10 +210,7 @@ async function main(): Promise<void> {
       );
     })
   )
-    fs.writeFileSync(
-      DETAIL_PATH,
-      `${JSON.stringify(measurements, undefined, 2)}\n`,
-    );
+    writePerfDetails(measurements, DETAIL_PATH);
 }
 
 await main();
