@@ -188,11 +188,12 @@ count-pin audit); included in the `guards` and `guards-pglite` vitest projects:
   (`tests/guards/transitional-ledger.test.ts`,
   `tests/guards/guards-project-completeness.test.ts`,
   `tests/guards/ratchet-helper.test.ts`).
-- Post-base upstream guards: **5** files (`kernel-binding`, `catalog-owner`,
-  `fence-evidence`, `node-operation-source-types`, and
-  `identity-tail-statement-source`).
-- Total guard suites selected by `test:guards`: **62** files (**57** in
-  `guards`, **5** PGlite-booting guards in `guards-pglite`, including
+- Post-base upstream guards: **7** files (`kernel-binding`, `catalog-owner`,
+  `fence-evidence`, `node-operation-source-types`,
+  `identity-tail-statement-source`, `opener-extent-call-count`, and
+  `edge-operation-root-arms`).
+- Total guard suites selected by `test:guards`: **66** files (**58** in
+  `guards`, **8** PGlite-booting guards in `guards-pglite`, including
   `tests/kernel-binding.test.ts` promoted in batch 19 and
   `tests/atomic-mutation-program-profile.test.ts` caught by the subprocess scan
   meta-guard).
@@ -206,6 +207,20 @@ count-pin audit); included in the `guards` and `guards-pglite` vitest projects:
 | `tests/write-helper-source.test.ts` | behavioural | no | Executes write helper source flows on SQLite and PGlite without a committed scan inventory. |
 | `tests/write-helper-source-types.test.ts` | behavioural | no | Compile-time `expectTypeOf` pins on write helper key sets without a source scan. |
 | `tests/operation-entry-dispatch.test.ts` | behavioural | no | Runtime checks that hard-delete gate reads use the transaction entry. |
+
+## Post-base upstream test files merged in batch 25
+
+| File | Class | Guard | Evidence |
+| --- | --- | --- | --- |
+| `tests/opener-extent-call-count.test.ts` | count ratchet | yes (`guards`) | Pins the committed 3978 source-call ceiling and exact kernel start/end call counts through a child-process probe. |
+| `tests/opener-extent-brackets.test.ts` | behavioural | no | Exercises opener bracket and admission behavior across SQLite and PGlite; it reads no committed scan count, set, or ledger. |
+
+## Post-base upstream test files merged in batches 26–27
+
+| File | Class | Guard | Evidence |
+| --- | --- | --- | --- |
+| `tests/edge-operation-root-arms.test.ts` | allowlist | yes (`guards-pglite`) | Reads edge-operation and import source to pin the exact root bracket and backend identity consumers; also boots PGlite. |
+| `tests/identity-read-source-types.test.ts` | behavioural | no | Type-level assertion of identity statement source key sets; it does not scan source files or read a committed inventory. |
 
 ## Post-base upstream test files merged from `origin/feat/write-gateway` (`dcf32156`) (7)
 
@@ -251,3 +266,11 @@ Audited when merging batches 20–21 (B1a + E-core) into `phase0/g0`:
 | `tests/bundled-statement.test.ts` | behavioural | no | SQLite + PGlite runtime suite (`pglite`) verifying bundled set-update statement execution. |
 | `tests/catalog-owner.test.ts` | allowlist | yes (`guards-pglite`) | Batch 20 (B1a) statically scans `src/**/*.ts` via `readFileSync` to assert `"CATALOG_UNAVAILABLE"` is spelled at one source site, and boots PGlite; registered in `GUARDS_PGLITE_TEST_FILES`. |
 | `tests/fence-evidence.test.ts` | allowlist | yes (`guards`) | Batch 21 (E-core) statically scans `src/` via TypeScript AST and `readFileSync` (E-O7, E-O9, E-O10, E-O11 static pins) without booting PGlite; registered in `GUARDS_TEST_FILES`. |
+
+## Post-base upstream test files merged from `origin/feat/write-gateway` (batch 28–29)
+
+| File | Class | Guard | Evidence |
+| --- | --- | --- | --- |
+| `tests/algorithm-source-types.test.ts` | allowlist | yes (`guards-pglite`) | Reads algorithm source files to pin operation-source routing and boots PGlite for runtime coverage. |
+| `tests/recorded-read-source.test.ts` | allowlist | yes (`guards-pglite`) | Reads Store source files to pin root read brackets and boots PGlite for runtime coverage. |
+| `tests/fence-evidence-tail.test.ts` | behavioural | no | Exercises keyed fence evidence across SQLite and in-process PGlite without scanning source or reading committed guard data. |

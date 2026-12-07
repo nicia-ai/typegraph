@@ -1271,6 +1271,7 @@ describe("guards vitest project completeness", () => {
       "utf8",
     );
     const total = GUARDS_TEST_FILES.length + GUARDS_PGLITE_TEST_FILES.length;
+    expect(total).toBe(66);
     expect(classification).toContain(
       `Total guard suites selected by \`test:guards\`: **${total}** files (**${GUARDS_TEST_FILES.length}** in`,
     );
@@ -1356,7 +1357,11 @@ describe("guards vitest project completeness", () => {
       expect(script).toBeDefined();
       const steps = script?.split(" && ") ?? [];
       expect(steps).toHaveLength(2);
-      expect(steps[0]).toContain("TYPEGRAPH_EXCLUDE_BAG=1 vitest run");
+      expect(steps[0]).toBe(
+        scriptName === "test:guards" ?
+          "TYPEGRAPH_EXCLUDE_BAG=1 vitest run --project guards --project guards-pglite"
+        : "TYPEGRAPH_EXCLUDE_BAG=1 vitest run",
+      );
       expect(steps[1]).toContain(
         `--project guards --maxWorkers=1 --disableConsoleIntercept ${bagFile}`,
       );
@@ -1375,10 +1380,20 @@ describe("guards vitest project completeness", () => {
     expect(vitestConfig).toContain(
       "exclude: [...SHARED_EXCLUDE, ...BAG_BUDGET_EXCLUDE]",
     );
-    expect(verifyScript).toContain(
-      "pnpm --filter @nicia-ai/typegraph test:guards",
-    );
+    expect(
+      verifyScript
+        .split("\n")
+        .filter((line) =>
+          line.includes("pnpm --filter @nicia-ai/typegraph test:guards"),
+        ),
+    ).toEqual(["  pnpm --filter @nicia-ai/typegraph test:guards"]);
     expect(verifyScript).toContain("  pnpm test\n");
+    expect(
+      verifyScript
+        .split("\n")
+        .filter((line) => /^\s*pnpm\b/u.test(line))
+        .filter((line) => /\|\|\s*(?:true|:)\s*$/u.test(line)),
+    ).toEqual([]);
   });
 
   it("includes every test file under tests/guards/", () => {

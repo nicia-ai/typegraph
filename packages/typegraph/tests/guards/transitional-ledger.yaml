@@ -1,7 +1,15 @@
 version: 1
 later_than_L:
+  - K1-4
+  - K1-5
+  - K1-6
   - K2b-2
   - C7
+  - R1
+  - R3
+  - R4
+  - R5
+  - R6
 rows:
   - id: raw-operations-node-w2b-early
     family: raw:operations/node
@@ -17,7 +25,7 @@ rows:
     count: 3
     owner: L
     stage: L
-    reason: "Early node operation helpers take StatementSource whose legacy arm admits a raw transaction (R-a1)"
+    reason: "Node kind update and find-by-constraint helpers take StatementSource whose legacy arm admits a raw transaction (R-a1 P10)"
     removal:
       kind: family-at-or-below-floor
       family: raw:operations/node
@@ -27,6 +35,15 @@ rows:
     owner: L
     stage: L
     reason: "Write helpers take StatementSource or BoundarySource whose legacy arm admits a raw transaction (W2b-early)"
+    removal:
+      kind: family-at-or-below-floor
+      family: raw:operations/write
+  - id: raw-operations-write-legacy-arm
+    family: raw:operations/write
+    count: 1
+    owner: L
+    stage: L
+    reason: "Write schema-fence helper takes KeyedSource whose legacy source arm admits a raw transaction"
     removal:
       kind: family-at-or-below-floor
       family: raw:operations/write
@@ -99,6 +116,15 @@ rows:
     owner: L
     stage: L
     reason: "store read helper takes KeyedSource whose legacy arm is counted as raw until legacy-arm deletion (C6b R-b1)"
+    removal:
+      kind: family-at-or-below-floor
+      family: raw:store
+  - id: raw-store-algorithm-legacy-arm
+    family: raw:store
+    count: 8
+    owner: L
+    stage: L
+    reason: "Iterative-algorithm helpers take KeyedSource whose legacy source arm admits a raw transaction"
     removal:
       kind: family-at-or-below-floor
       family: raw:store

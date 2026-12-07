@@ -210,7 +210,7 @@
     },
     "raw:operations/write": {
       "floor": 2,
-      "baseline": 8
+      "baseline": 9
     },
     "raw:recorded-capture": {
       "floor": 22,
@@ -222,11 +222,11 @@
     },
     "raw:store": {
       "floor": 16,
-      "baseline": 21
+      "baseline": 29
     },
     "read-only-guarantee:rows": {
-      "floor": 123,
-      "baseline": 123
+      "floor": 29,
+      "baseline": 29
     },
     "registry:transaction-binding-keyed": {
       "floor": 2,

@@ -366,9 +366,9 @@ const CALL_SITES: readonly InventoryEntry[] = [
   {
     file: "interchange/import.ts",
     symbol: "runImportWritePlanAttempt/frame",
-    kind: "resolve-call",
+    kind: "facade-read",
     ordinal: 1,
-    fingerprint: "resolveWriteFencePlan(target)",
+    fingerprint: "operationFacts(target).writeFencePlan",
     site: "J26",
     reason:
       "An import attempt resolves the plan once to learn whether other writers can contend for endpoint rows; under a writer-serializing plan a live node the import skipped needs no locked re-read, as before endpoint locks existed.",

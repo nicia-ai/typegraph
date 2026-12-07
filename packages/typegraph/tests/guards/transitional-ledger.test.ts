@@ -68,7 +68,18 @@ const PHASE0_BUNDLE_ACCESS_BASE: Readonly<Record<string, number>> = {
   "bundle-access:total-rows": 428,
 };
 
-const EXPECTED_LATER_THAN_L: readonly string[] = ["K2b-2", "C7"];
+const EXPECTED_LATER_THAN_L: readonly string[] = [
+  "K1-4",
+  "K1-5",
+  "K1-6",
+  "K2b-2",
+  "C7",
+  "R1",
+  "R3",
+  "R4",
+  "R5",
+  "R6",
+];
 
 function evaluateCommittedLedger(
   stage?: ReturnType<typeof resolveLedgerStageFromEnv>,

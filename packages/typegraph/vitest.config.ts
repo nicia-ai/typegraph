@@ -41,9 +41,9 @@ const SHARED_EXCLUDE = [
 
 const UNIT_PROPERTY_EXCLUDE = UNIT_SCOPE ? ["tests/property/**"] : [];
 const BAG_BUDGET_EXCLUDE =
-  process.env.TYPEGRAPH_EXCLUDE_BAG === "1"
-    ? ["tests/data-keyed-bag-ratchet.test.ts"]
-    : [];
+  process.env.TYPEGRAPH_EXCLUDE_BAG === "1" ?
+    ["tests/data-keyed-bag-ratchet.test.ts"]
+  : [];
 
 export default defineConfig({
   resolve: {
