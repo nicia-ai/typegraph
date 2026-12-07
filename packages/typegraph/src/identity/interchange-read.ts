@@ -1,9 +1,5 @@
-import {
-  type BackendFactsSource,
-  dispatch,
-  operationFacts,
-  type StatementSource,
-} from "../backend/statements";
+import type { KeyedSource } from "../backend/statements";
+import { dispatch, operationFacts } from "../backend/statements";
 import { type GraphDef } from "../core/define-graph";
 import { ConfigurationError } from "../errors";
 import { getDialect } from "../query/dialect";
@@ -26,6 +22,7 @@ import {
   type IdentityInterchangeReadOptions,
   type IdentityTransferAssertion,
 } from "./service-types";
+import type { IdentityStatementSource } from "./sql-target";
 import {
   identityChunkSize,
   MAX_REFERENCE_CHUNK_SIZE,
@@ -37,7 +34,7 @@ export async function readIdentityAssertionsTouchingAtTarget<
   G extends GraphDef,
 >(
   ctx: IdentityCallContext<G>,
-  target: StatementSource,
+  target: IdentityStatementSource,
   references: readonly PlainNodeRef[],
   mode: "state" | "archival",
   options?: Readonly<{ includeDeleted?: boolean }>,
@@ -92,7 +89,7 @@ export async function readIdentityAssertionsTouchingAtTarget<
 /** Reads the interchange-visible rows matching the supplied assertion IDs. */
 export async function readIdentityAssertionsByIdsAtTarget<G extends GraphDef>(
   ctx: IdentityCallContext<G>,
-  target: StatementSource,
+  target: IdentityStatementSource,
   ids: readonly string[],
   mode: "state" | "archival",
   options?: Readonly<{ includeDeleted?: boolean }>,
@@ -208,7 +205,7 @@ function interchangeIdentityAssertionProjection(): SqlFragment {
  * for this (`COLLATE "C"` on PostgreSQL, identity on SQLite), so SQLite's
  * emitted SQL is unchanged.
  */
-function codePointOrderedAssertionId(target: BackendFactsSource): SqlFragment {
+function codePointOrderedAssertionId(target: KeyedSource<never>): SqlFragment {
   return getDialect(operationFacts(target).dialect).binaryText(
     sql`identity_assertions.id`,
   );
@@ -216,7 +213,7 @@ function codePointOrderedAssertionId(target: BackendFactsSource): SqlFragment {
 
 export async function readIdentityAssertionPageAtTarget<G extends GraphDef>(
   ctx: IdentityCallContext<G>,
-  target: StatementSource,
+  target: IdentityStatementSource,
   mode: "state" | "archival",
   options: IdentityAssertionPageOptions,
 ): Promise<IdentityAssertionPage> {

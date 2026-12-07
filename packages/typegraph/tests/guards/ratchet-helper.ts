@@ -798,7 +798,14 @@ function isRowDeferredAtStage(
   stage: LedgerStage,
 ): boolean {
   if (stage === "C7") return false;
-  return ledger.later_than_L.some((lane) => row.owner.includes(lane));
+  const ownerTokens = row.owner
+    .split(/\/|,|\bthen\b/giu)
+    .map((owner) => owner.trim())
+    .filter((owner) => owner.length > 0);
+  return (
+    ownerTokens.length > 0 &&
+    ownerTokens.every((owner) => ledger.later_than_L.includes(owner))
+  );
 }
 
 export function evaluateTransitionalLedger(

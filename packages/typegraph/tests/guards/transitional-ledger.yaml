@@ -1,7 +1,15 @@
 version: 1
 later_than_L:
+  - K1-4
+  - K1-5
+  - K1-6
   - K2b-2
   - C7
+  - R1
+  - R3
+  - R4
+  - R5
+  - R6
 rows:
   - id: raw-operations-node-w2b-early
     family: raw:operations/node

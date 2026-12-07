@@ -381,6 +381,67 @@ describe("shared ratchet helper", () => {
     ]);
   });
 
+  it("defers only exact later-than-L owner tokens and checks every row at C7", () => {
+    const dir = createFixtureDir();
+    const paths = createFixturePaths(dir);
+    fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "src", "sample.ts"), "liveMarker\n");
+    writeRatchetBaselines({ families: {} }, paths.baselinesPath);
+    emptyStatementSiteLedger(paths.statementSiteLedgerPath);
+
+    const owners = [
+      "K1-4",
+      "K1-5/K1-6",
+      "K1-4, then L",
+      "R1",
+      "R2",
+      "R-a1",
+      "R4",
+      "R7",
+      "R10",
+      "O1/O2",
+    ];
+    writeTransitionalLedger(
+      {
+        version: 1,
+        later_than_L: ["K1-4", "K1-5", "K1-6", "R1", "R4"],
+        rows: owners.map((owner, index) => ({
+          id: `owner-${index}`,
+          family: "none" as const,
+          count: 0,
+          owner,
+          stage: "C7" as const,
+          reason: "live interim marker",
+          removal: {
+            kind: "pattern-absent" as const,
+            pattern: "liveMarker",
+            paths: ["src"],
+          },
+        })),
+      },
+      paths.ledgerPath,
+    );
+
+    const options = { paths, packageRoot: dir, repoRoot: dir };
+    const atL = evaluateTransitionalLedger({ ...options, stage: "L" });
+    expect(atL.deferredRows).toHaveLength(4);
+    expect(atL.deferredRows.join("\n")).toContain("owner-6");
+    expect(atL.stageFailures.map((failure) => failure.id)).toEqual([
+      "owner-2",
+      "owner-4",
+      "owner-5",
+      "owner-7",
+      "owner-8",
+      "owner-9",
+    ]);
+
+    const atC7 = evaluateTransitionalLedger({ ...options, stage: "C7" });
+    expect(atC7.deferredRows).toEqual([]);
+    expect(atC7.stageFailures.map((failure) => failure.id)).toEqual(
+      owners.map((_, index) => `owner-${index}`),
+    );
+  });
+
   it("enforces identical ratchet semantics on statement-site ledger counts", () => {
     const dir = createFixtureDir();
     const paths = createFixturePaths(dir);

@@ -1271,7 +1271,7 @@ describe("guards vitest project completeness", () => {
       "utf8",
     );
     const total = GUARDS_TEST_FILES.length + GUARDS_PGLITE_TEST_FILES.length;
-    expect(total).toBe(63);
+    expect(total).toBe(64);
     expect(classification).toContain(
       `Total guard suites selected by \`test:guards\`: **${total}** files (**${GUARDS_TEST_FILES.length}** in`,
     );

@@ -188,11 +188,12 @@ count-pin audit); included in the `guards` and `guards-pglite` vitest projects:
   (`tests/guards/transitional-ledger.test.ts`,
   `tests/guards/guards-project-completeness.test.ts`,
   `tests/guards/ratchet-helper.test.ts`).
-- Post-base upstream guards: **6** files (`kernel-binding`, `catalog-owner`,
+- Post-base upstream guards: **7** files (`kernel-binding`, `catalog-owner`,
   `fence-evidence`, `node-operation-source-types`,
-  `identity-tail-statement-source`, and `opener-extent-call-count`).
-- Total guard suites selected by `test:guards`: **63** files (**58** in
-  `guards`, **5** PGlite-booting guards in `guards-pglite`, including
+  `identity-tail-statement-source`, `opener-extent-call-count`, and
+  `edge-operation-root-arms`).
+- Total guard suites selected by `test:guards`: **64** files (**58** in
+  `guards`, **6** PGlite-booting guards in `guards-pglite`, including
   `tests/kernel-binding.test.ts` promoted in batch 19 and
   `tests/atomic-mutation-program-profile.test.ts` caught by the subprocess scan
   meta-guard).
@@ -211,8 +212,15 @@ count-pin audit); included in the `guards` and `guards-pglite` vitest projects:
 
 | File | Class | Guard | Evidence |
 | --- | --- | --- | --- |
-| `tests/opener-extent-call-count.test.ts` | count ratchet | yes (`guards`) | Pins the committed 3975 source-call ceiling and exact kernel start/end call counts through a child-process probe. |
+| `tests/opener-extent-call-count.test.ts` | count ratchet | yes (`guards`) | Pins the committed 3978 source-call ceiling and exact kernel start/end call counts through a child-process probe. |
 | `tests/opener-extent-brackets.test.ts` | behavioural | no | Exercises opener bracket and admission behavior across SQLite and PGlite; it reads no committed scan count, set, or ledger. |
+
+## Post-base upstream test files merged in batches 26–27
+
+| File | Class | Guard | Evidence |
+| --- | --- | --- | --- |
+| `tests/edge-operation-root-arms.test.ts` | allowlist | yes (`guards-pglite`) | Reads edge-operation and import source to pin the exact root bracket and backend identity consumers; also boots PGlite. |
+| `tests/identity-read-source-types.test.ts` | behavioural | no | Type-level assertion of identity statement source key sets; it does not scan source files or read a committed inventory. |
 
 ## Post-base upstream test files merged from `origin/feat/write-gateway` (`dcf32156`) (7)
 

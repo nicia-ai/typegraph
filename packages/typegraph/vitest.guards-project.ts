@@ -78,6 +78,7 @@ export const GUARDS_TEST_FILES = [
  */
 export const GUARDS_PGLITE_TEST_FILES = [
   "tests/catalog-owner.test.ts",
+  "tests/edge-operation-root-arms.test.ts",
   "tests/engine-profile-derivable-keys.test.ts",
   "tests/fence-binding.test.ts",
   "tests/identity-tail-statement-source.test.ts",
