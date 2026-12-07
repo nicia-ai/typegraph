@@ -23,6 +23,7 @@ import { resolveRecursiveTraversal } from "../src/backend/capabilities/recursive
 import { deriveBackend } from "../src/backend/derive-backend";
 import { generateVectorlessPostgresMigrationSQL } from "../src/backend/drizzle/ddl";
 import { createPostgresBackend } from "../src/backend/postgres";
+import type { Operation } from "../src/backend/statements";
 import { type GraphBackend } from "../src/backend/types";
 import {
   EdgeAcyclicityError,
@@ -50,6 +51,7 @@ import {
   type AcyclicityProbeSeed,
   buildEdgeAcyclicityProbe,
 } from "../src/store/recursive-cte";
+import { withBackendRead } from "../src/store/statements";
 import { requireDefined } from "../src/utils/presence";
 import { advisoryOnlyBackend } from "./advisory-only-backend";
 import { createTestBackend, matchingObject } from "./test-utils";
@@ -303,28 +305,30 @@ describe("recursiveTraversal: { supported: false } refuses both the write and th
 
   it("refuses the write-path probe with RECURSIVE_TRAVERSAL_UNSUPPORTED", async () => {
     await expect(
-      assertEdgeRelationsAcyclic(
-        {
-          graphId: graph.id,
-          graph,
-          registry,
-          schema: createSqlSchema(backend.tableNames),
-          dialect: getDialect(backend.dialect),
-          target: backend,
-          lock: uncapturedGraphWriteLock(),
-          operation: "test",
-        },
-        [
+      withBackendRead(backend, (operation) =>
+        assertEdgeRelationsAcyclic(
           {
-            edgeId: "e1",
-            edgeKind: "dependsOn",
-            fromKind: "Task",
-            fromId: "a",
-            toKind: "Task",
-            toId: "b",
-            validTo: undefined,
+            graphId: graph.id,
+            graph,
+            registry,
+            schema: createSqlSchema(backend.tableNames),
+            dialect: getDialect(backend.dialect),
+            target: operation,
+            lock: uncapturedGraphWriteLock(),
+            operation: "test",
           },
-        ],
+          [
+            {
+              edgeId: "e1",
+              edgeKind: "dependsOn",
+              fromKind: "Task",
+              fromId: "a",
+              toKind: "Task",
+              toId: "b",
+              validTo: undefined,
+            },
+          ],
+        ),
       ),
     ).rejects.toThrow(
       expect.objectContaining({
@@ -335,16 +339,18 @@ describe("recursiveTraversal: { supported: false } refuses both the write and th
 
   it("refuses the audit reader too, rather than reporting an empty (falsely clean) result", async () => {
     await expect(
-      readEdgeAcyclicityViolations(
-        {
-          graphId: graph.id,
-          registry,
-          schema: createSqlSchema(backend.tableNames),
-          dialect: getDialect(backend.dialect),
-          target: backend,
-          operation: "test",
-        },
-        acyclicEdgeRelations(graph, registry),
+      withBackendRead(backend, (operation) =>
+        readEdgeAcyclicityViolations(
+          {
+            graphId: graph.id,
+            registry,
+            schema: createSqlSchema(backend.tableNames),
+            dialect: getDialect(backend.dialect),
+            target: operation,
+            operation: "test",
+          },
+          acyclicEdgeRelations(graph, registry),
+        ),
       ),
     ).rejects.toThrow(
       expect.objectContaining({
@@ -399,14 +405,14 @@ function backendWhoseExecuteThrowsNestedCause(code: unknown): GraphBackend {
   });
 }
 
-function acyclicityContext(backend: GraphBackend) {
+function acyclicityContext(backend: GraphBackend, operation: Operation) {
   return {
     graphId: graph.id,
     graph,
     registry,
     schema: createSqlSchema(backend.tableNames),
     dialect: getDialect(backend.dialect),
-    target: backend,
+    target: operation,
     lock: uncapturedGraphWriteLock(),
     operation: "test",
   };
@@ -423,17 +429,19 @@ describe("cycle witness diagnostics", () => {
         }),
       );
     await expect(
-      assertEdgeRelationsAcyclic(acyclicityContext(backend), [
-        {
-          edgeId: "closing",
-          edgeKind: "dependsOn",
-          fromKind: "Task",
-          fromId: "a",
-          toKind: "Task",
-          toId: "b",
-          validTo: undefined,
-        },
-      ]),
+      withBackendRead(backend, (operation) =>
+        assertEdgeRelationsAcyclic(acyclicityContext(backend, operation), [
+          {
+            edgeId: "closing",
+            edgeKind: "dependsOn",
+            fromKind: "Task",
+            fromId: "a",
+            toKind: "Task",
+            toId: "b",
+            validTo: undefined,
+          },
+        ]),
+      ),
     ).rejects.toMatchObject({
       name: "EdgeAcyclicityError",
       cause: {
@@ -452,9 +460,9 @@ describe("cycle witness diagnostics", () => {
       .mockRejectedValueOnce(
         Object.assign(new Error("diagnostic cancelled"), { code: "57014" }),
       );
-    const violations =
-      await acyclicityModule.readProposedEdgeAcyclicityViolations(
-        acyclicityContext(backend),
+    const violations = await withBackendRead(backend, (operation) =>
+      acyclicityModule.readProposedEdgeAcyclicityViolations(
+        acyclicityContext(backend, operation),
         graph,
         [
           {
@@ -467,7 +475,8 @@ describe("cycle witness diagnostics", () => {
             validTo: undefined,
           },
         ],
-      );
+      ),
+    );
     expect(violations).toMatchObject([
       {
         edgeIds: ["closing"],
@@ -482,17 +491,19 @@ describe("cycle witness diagnostics", () => {
   it("adds no diagnostic read to an accepted edge", async () => {
     const backend = createTestBackend();
     const execute = vi.spyOn(backend, "execute");
-    await assertEdgeRelationsAcyclic(acyclicityContext(backend), [
-      {
-        edgeId: "accepted",
-        edgeKind: "dependsOn",
-        fromKind: "Task",
-        fromId: "a",
-        toKind: "Task",
-        toId: "b",
-        validTo: undefined,
-      },
-    ]);
+    await withBackendRead(backend, (operation) =>
+      assertEdgeRelationsAcyclic(acyclicityContext(backend, operation), [
+        {
+          edgeId: "accepted",
+          edgeKind: "dependsOn",
+          fromKind: "Task",
+          fromId: "a",
+          toKind: "Task",
+          toId: "b",
+          validTo: undefined,
+        },
+      ]),
+    );
     expect(execute).toHaveBeenCalledTimes(1);
   });
 });
@@ -522,7 +533,11 @@ describe("engine cut-short mid-probe: EdgeAcyclicityIndeterminateError vs a prop
     it(`reports EdgeAcyclicityIndeterminateError when the probe is cut short with ${code}`, async () => {
       const backend = backendWhoseExecuteThrows(code);
       await expect(
-        assertEdgeRelationsAcyclic(acyclicityContext(backend), [PROPOSED_EDGE]),
+        withBackendRead(backend, (operation) =>
+          assertEdgeRelationsAcyclic(acyclicityContext(backend, operation), [
+            PROPOSED_EDGE,
+          ]),
+        ),
       ).rejects.toThrow(EdgeAcyclicityIndeterminateError);
     });
   }
@@ -530,7 +545,11 @@ describe("engine cut-short mid-probe: EdgeAcyclicityIndeterminateError vs a prop
   it("reports EdgeAcyclicityIndeterminateError when the cut-short code sits one `.cause` link down (Drizzle-wrapped shape)", async () => {
     const backend = backendWhoseExecuteThrowsNestedCause("57014");
     await expect(
-      assertEdgeRelationsAcyclic(acyclicityContext(backend), [PROPOSED_EDGE]),
+      withBackendRead(backend, (operation) =>
+        assertEdgeRelationsAcyclic(acyclicityContext(backend, operation), [
+          PROPOSED_EDGE,
+        ]),
+      ),
     ).rejects.toThrow(EdgeAcyclicityIndeterminateError);
   });
 
@@ -538,9 +557,11 @@ describe("engine cut-short mid-probe: EdgeAcyclicityIndeterminateError vs a prop
     const backend = backendWhoseExecuteThrows("42P01");
     let caught: unknown;
     try {
-      await assertEdgeRelationsAcyclic(acyclicityContext(backend), [
-        PROPOSED_EDGE,
-      ]);
+      await withBackendRead(backend, (operation) =>
+        assertEdgeRelationsAcyclic(acyclicityContext(backend, operation), [
+          PROPOSED_EDGE,
+        ]),
+      );
     } catch (error) {
       caught = error;
     }
@@ -791,10 +812,13 @@ describe("buildEdgeAcyclicityProbe / readEdgeAcyclicityViolations: a mixed-orien
       registry,
       schema: createSqlSchema(backend.tableNames),
       dialect: getDialect(backend.dialect),
-      target: backend,
       operation: "test",
     };
-    expect(await readEdgeAcyclicityViolations(ctx, [relation])).toEqual([]);
+    expect(
+      await withBackendRead(backend, (operation) =>
+        readEdgeAcyclicityViolations({ ...ctx, target: operation }, [relation]),
+      ),
+    ).toEqual([]);
 
     // Closing edge, in RELATION-direction terms: b -> c completes the cycle
     // c -> a -> b -> c. If the reversed member were walked in its STORED
@@ -813,7 +837,9 @@ describe("buildEdgeAcyclicityProbe / readEdgeAcyclicityViolations: a mixed-orien
       props: {},
     });
 
-    const violations = await readEdgeAcyclicityViolations(ctx, [relation]);
+    const violations = await withBackendRead(backend, (operation) =>
+      readEdgeAcyclicityViolations({ ...ctx, target: operation }, [relation]),
+    );
     expect(violations).toHaveLength(1);
     expect(violations[0]?.relation).toBe("mixed-orientation");
     // All three edges close the cycle c -> a -> b -> c; asserting only
@@ -929,18 +955,20 @@ describe('the `"proposed"` form\'s direct join sees a cycle among ALREADY-INSERT
     await insertEdgesDirectly(backend, edges);
 
     await expect(
-      assertEdgeRelationsAcyclic(
-        {
-          graphId: graph.id,
-          graph,
-          registry,
-          schema: createSqlSchema(backend.tableNames),
-          dialect: getDialect(backend.dialect),
-          target: backend,
-          lock: uncapturedGraphWriteLock(),
-          operation: "test",
-        },
-        edges,
+      withBackendRead(backend, (operation) =>
+        assertEdgeRelationsAcyclic(
+          {
+            graphId: graph.id,
+            graph,
+            registry,
+            schema: createSqlSchema(backend.tableNames),
+            dialect: getDialect(backend.dialect),
+            target: operation,
+            lock: uncapturedGraphWriteLock(),
+            operation: "test",
+          },
+          edges,
+        ),
       ),
     ).rejects.toThrow(expect.objectContaining({ name: "EdgeAcyclicityError" }));
   });
@@ -952,18 +980,20 @@ describe('the `"proposed"` form\'s direct join sees a cycle among ALREADY-INSERT
     await insertEdgesDirectly(backend, chain);
 
     await expect(
-      assertEdgeRelationsAcyclic(
-        {
-          graphId: graph.id,
-          graph,
-          registry,
-          schema: createSqlSchema(backend.tableNames),
-          dialect: getDialect(backend.dialect),
-          target: backend,
-          lock: uncapturedGraphWriteLock(),
-          operation: "test",
-        },
-        chain,
+      withBackendRead(backend, (operation) =>
+        assertEdgeRelationsAcyclic(
+          {
+            graphId: graph.id,
+            graph,
+            registry,
+            schema: createSqlSchema(backend.tableNames),
+            dialect: getDialect(backend.dialect),
+            target: operation,
+            lock: uncapturedGraphWriteLock(),
+            operation: "test",
+          },
+          chain,
+        ),
       ),
     ).resolves.toBeUndefined();
   });
@@ -972,19 +1002,20 @@ describe('the `"proposed"` form\'s direct join sees a cycle among ALREADY-INSERT
     const backend = createTestBackend();
     const nodes = await seedThreeNodes(backend);
 
-    const violations =
-      await acyclicityModule.readProposedEdgeAcyclicityViolations(
+    const violations = await withBackendRead(backend, (operation) =>
+      acyclicityModule.readProposedEdgeAcyclicityViolations(
         {
           graphId: graph.id,
           registry,
           schema: createSqlSchema(backend.tableNames),
           dialect: getDialect(backend.dialect),
-          target: backend,
+          target: operation,
           operation: "test",
         },
         graph,
         threeEdgeCycle(nodes),
-      );
+      ),
+    );
 
     expect(violations).toEqual([
       {
@@ -1012,14 +1043,14 @@ describe('the `"proposed"` form\'s direct join sees a cycle among ALREADY-INSERT
     const backend = createTestBackend();
     const nodes = await seedThreeNodes(backend);
 
-    const violations =
-      await acyclicityModule.readProposedEdgeAcyclicityViolations(
+    const violations = await withBackendRead(backend, (operation) =>
+      acyclicityModule.readProposedEdgeAcyclicityViolations(
         {
           graphId: graph.id,
           registry,
           schema: createSqlSchema(backend.tableNames),
           dialect: getDialect(backend.dialect),
-          target: backend,
+          target: operation,
           operation: "test",
         },
         graph,
@@ -1034,7 +1065,8 @@ describe('the `"proposed"` form\'s direct join sees a cycle among ALREADY-INSERT
             validTo: undefined,
           },
         ],
-      );
+      ),
+    );
 
     expect(violations).toEqual([
       {
@@ -1052,14 +1084,14 @@ describe('the `"proposed"` form\'s direct join sees a cycle among ALREADY-INSERT
   });
 });
 
-function probeContext(backend: GraphBackend) {
+function probeContext(backend: GraphBackend, operation: Operation) {
   return {
     graphId: graph.id,
     graph,
     registry,
     schema: createSqlSchema(backend.tableNames),
     dialect: getDialect(backend.dialect),
-    target: backend,
+    target: operation,
     lock: uncapturedGraphWriteLock(),
     operation: "test",
   };
@@ -1071,9 +1103,11 @@ describe("assertUnwrittenEdgeRelationsAcyclic: a batch probed before its insert"
     const nodes = await seedThreeNodes(backend);
 
     await expect(
-      acyclicityModule.assertUnwrittenEdgeRelationsAcyclic(
-        probeContext(backend),
-        threeEdgeCycle(nodes),
+      withBackendRead(backend, (operation) =>
+        acyclicityModule.assertUnwrittenEdgeRelationsAcyclic(
+          probeContext(backend, operation),
+          threeEdgeCycle(nodes),
+        ),
       ),
     ).rejects.toThrow(
       expect.objectContaining({
@@ -1093,9 +1127,11 @@ describe("assertUnwrittenEdgeRelationsAcyclic: a batch probed before its insert"
     await insertEdgesDirectly(backend, [bc]);
 
     await expect(
-      acyclicityModule.assertUnwrittenEdgeRelationsAcyclic(
-        probeContext(backend),
-        [ab, ca],
+      withBackendRead(backend, (operation) =>
+        acyclicityModule.assertUnwrittenEdgeRelationsAcyclic(
+          probeContext(backend, operation),
+          [ab, ca],
+        ),
       ),
     ).rejects.toThrow(expect.objectContaining({ name: "EdgeAcyclicityError" }));
   });
@@ -1120,9 +1156,11 @@ describe("assertUnwrittenEdgeRelationsAcyclic: a batch probed before its insert"
     };
 
     await expect(
-      acyclicityModule.assertUnwrittenEdgeRelationsAcyclic(
-        probeContext(backend),
-        [leadIn, ab, bc, ca],
+      withBackendRead(backend, (operation) =>
+        acyclicityModule.assertUnwrittenEdgeRelationsAcyclic(
+          probeContext(backend, operation),
+          [leadIn, ab, bc, ca],
+        ),
       ),
     ).rejects.toThrow(
       expect.objectContaining({
@@ -1141,9 +1179,11 @@ describe("assertUnwrittenEdgeRelationsAcyclic: a batch probed before its insert"
     const ac = { ...ab, edgeId: "ac", toId: nodes.c };
 
     await expect(
-      acyclicityModule.assertUnwrittenEdgeRelationsAcyclic(
-        probeContext(backend),
-        [ab, bc, ac],
+      withBackendRead(backend, (operation) =>
+        acyclicityModule.assertUnwrittenEdgeRelationsAcyclic(
+          probeContext(backend, operation),
+          [ab, bc, ac],
+        ),
       ),
     ).resolves.toBeUndefined();
   });
@@ -1204,9 +1244,11 @@ describe("the batch acyclicity probe fits the engine's bind budget", () => {
     const chain = ringEdges(nodeIds).slice(0, -1);
 
     await expect(
-      acyclicityModule.assertUnwrittenEdgeRelationsAcyclic(
-        probeContext(backend),
-        chain,
+      withBackendRead(backend, (operation) =>
+        acyclicityModule.assertUnwrittenEdgeRelationsAcyclic(
+          probeContext(backend, operation),
+          chain,
+        ),
       ),
     ).resolves.toBeUndefined();
 
@@ -1218,9 +1260,11 @@ describe("the batch acyclicity probe fits the engine's bind budget", () => {
     const { backend, nodeIds, statementBinds } = await budgetedBackend();
 
     await expect(
-      acyclicityModule.assertUnwrittenEdgeRelationsAcyclic(
-        probeContext(backend),
-        ringEdges(nodeIds),
+      withBackendRead(backend, (operation) =>
+        acyclicityModule.assertUnwrittenEdgeRelationsAcyclic(
+          probeContext(backend, operation),
+          ringEdges(nodeIds),
+        ),
       ),
     ).rejects.toThrow(
       expect.objectContaining({
@@ -1254,7 +1298,9 @@ describe("the batch acyclicity probe fits the engine's bind budget", () => {
     });
 
     await expect(
-      assertEdgeRelationsAcyclic(probeContext(backend), ring),
+      withBackendRead(backend, (operation) =>
+        assertEdgeRelationsAcyclic(probeContext(backend, operation), ring),
+      ),
     ).rejects.toThrow(
       expect.objectContaining({
         name: "EdgeAcyclicityError",

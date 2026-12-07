@@ -39,6 +39,7 @@ import {
   presentGraphWriteLock,
   uncapturedGraphWriteLock,
 } from "../src/store/recorded-capture/clock";
+import { withBackendRead } from "../src/store/statements";
 import { requireDefined } from "../src/utils/presence";
 import { disableTransactions } from "./test-utils";
 
@@ -371,9 +372,11 @@ describe("tail fence evidence", () => {
         getActiveSchema: () => Promise.resolve<undefined>(undefined),
       });
       await expect(
-        diagnoseFusedSchemaFenceNoRow(
-          { graphId: "tail-stale", schemaVersion: 2 },
-          source,
+        withBackendRead(source, (operation) =>
+          diagnoseFusedSchemaFenceNoRow(
+            { graphId: "tail-stale", schemaVersion: 2 },
+            operation,
+          ),
         ),
       ).rejects.toMatchObject({
         constructor: StaleVersionError,

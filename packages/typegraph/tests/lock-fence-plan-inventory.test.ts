@@ -155,12 +155,12 @@ const CALL_SITES: readonly InventoryEntry[] = [
   {
     file: "store/recorded-capture/clock.ts",
     symbol: "lockRecordedClock",
-    kind: "resolve-call",
+    kind: "facade-read",
     ordinal: 1,
-    fingerprint: "plan = resolveWriteFencePlan(target)",
+    fingerprint: "plan = operationFacts(source).writeFencePlan",
     site: "J2",
     reason:
-      "lockRecordedClock resolves the plan for TypeGraph-owned recorded-clock allocation.",
+      "lockRecordedClock reads the plan for TypeGraph-owned recorded-clock allocation.",
   },
   {
     file: "identity/service-read.ts",

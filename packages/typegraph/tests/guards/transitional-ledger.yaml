@@ -76,7 +76,7 @@ rows:
       family: raw:recorded-capture
   - id: raw-recorded-capture-r-b1
     family: raw:recorded-capture
-    count: 9
+    count: 5
     owner: L
     stage: L
     reason: "recorded read helpers take KeyedSource whose legacy arm is counted as raw until legacy-arm deletion (C6b R-b1)"

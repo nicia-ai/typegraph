@@ -17,6 +17,7 @@ import {
 import { recordedRelation } from "../../../src/query-entry";
 import { advanceRevisionClock } from "../../../src/store/recorded-capture";
 import { requireDefined } from "../../../src/utils/presence";
+import { enterTransactionOperation } from "../../test-utils";
 import { integrationTestGraph } from "./fixtures";
 import { type IntegrationTestContext } from "./test-context";
 
@@ -170,7 +171,7 @@ export function registerRecordedOwnershipStatementIntegrationTests(
         async function allocate() {
           return observed.transaction((target) =>
             advanceRevisionClock(
-              target,
+              enterTransactionOperation(target),
               writer.revisionSchema,
               writer.graphId,
               false,
@@ -276,7 +277,12 @@ export function registerRecordedOwnershipStatementIntegrationTests(
         );
         await expect(
           base.transaction((target) =>
-            advanceRevisionClock(target, schema, writer.graphId, false),
+            advanceRevisionClock(
+              enterTransactionOperation(target),
+              schema,
+              writer.graphId,
+              false,
+            ),
           ),
         ).rejects.toThrow(
           "Recorded clock row contained an invalid revision or wall time",

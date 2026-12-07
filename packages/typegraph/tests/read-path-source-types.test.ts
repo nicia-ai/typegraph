@@ -4,6 +4,7 @@
  */
 import { describe, expectTypeOf, it } from "vitest";
 
+import type { BackendFacts } from "../src/backend/statements";
 import type { GraphBackend } from "../src/backend/types";
 import type { SqlSchema } from "../src/query/compiler/schema";
 import type { Operation, StatementKeys } from "../src/store/operation-scope";
@@ -52,9 +53,14 @@ function historyProbePins(
   void graphCapturesRecordedHistory(operation, schema, "graph");
 }
 
-/** Never called: a chunk size reads facts only, so any source supplies them. */
-function chunkSizePins(factsOnly: StatementKeys<never>): void {
+/** Never called: a chunk size reads a facts projection only. */
+function chunkSizePins(
+  factsOnly: Pick<BackendFacts, "capabilities">,
+  source: Operation,
+): void {
   void recordedNodeChunkSize(factsOnly);
+  // @ts-expect-error an operation is not a facts projection
+  void recordedNodeChunkSize(source);
 }
 
 describe("the keyed read-path sources", () => {

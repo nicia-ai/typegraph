@@ -214,7 +214,7 @@
     },
     "raw:recorded-capture": {
       "floor": 22,
-      "baseline": 33
+      "baseline": 29
     },
     "raw:search-sync": {
       "floor": 0,
@@ -225,8 +225,8 @@
       "baseline": 29
     },
     "read-only-guarantee:rows": {
-      "floor": 29,
-      "baseline": 29
+      "floor": 17,
+      "baseline": 17
     },
     "registry:transaction-binding-keyed": {
       "floor": 2,

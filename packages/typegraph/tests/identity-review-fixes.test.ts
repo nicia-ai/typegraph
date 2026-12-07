@@ -31,6 +31,7 @@ import {
   asCompiledStatementSql,
 } from "../src/query/sql-intent";
 import { storeRuntime } from "../src/store/runtime-port";
+import { withBackendRead } from "../src/store/statements";
 import type { AdapterStore } from "../src/store-entry";
 import { requireDefined } from "../src/utils/presence";
 import {
@@ -438,15 +439,12 @@ describe("identity review fixes", () => {
     await store.identity.assertSame(first, alias);
 
     const schema = createSqlSchema(store.backend.tableNames);
-    const components = await loadCurrentStructuralClassComponents(
-      store.backend,
-      schema,
-      store.graphId,
-      [
+    const components = await withBackendRead(store.backend, (operation) =>
+      loadCurrentStructuralClassComponents(operation, schema, store.graphId, [
         { kind: "Person", id: first.id },
         { kind: "Person", id: alias.id },
         { kind: "Person", id: singleton.id },
-      ],
+      ]),
     );
 
     expect(components.size).toBe(2);

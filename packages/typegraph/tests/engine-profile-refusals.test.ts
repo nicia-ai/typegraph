@@ -68,8 +68,9 @@ import { sqliteVecStrategy } from "../src/query/dialect/vector/sqlite-vec-strate
 import { buildVectorCapabilities } from "../src/query/dialect/vector-strategy";
 import { sql } from "../src/query/sql-fragment";
 import { assertRecordedCaptureTransactionIsolation } from "../src/store/recorded-capture/guards";
+import { withBackendRead } from "../src/store/statements";
 import { requireDefined } from "../src/utils/presence";
-import { createTestBackend } from "./test-utils";
+import { createTestBackend, enterTransactionOperation } from "./test-utils";
 
 const Item = defineNode("Item", {
   schema: z.object({ label: z.string() }),
@@ -623,7 +624,9 @@ describe("assertRecordedCaptureTransactionIsolation refusals", () => {
 
     let thrown: unknown;
     try {
-      await assertRecordedCaptureTransactionIsolation(target);
+      await withBackendRead(target, async (operation) => {
+        await assertRecordedCaptureTransactionIsolation(operation);
+      });
     } catch (error) {
       thrown = error;
     }
@@ -640,22 +643,29 @@ describe("assertRecordedCaptureTransactionIsolation refusals", () => {
 
   it("returns undefined synchronously on SQLite and read-only PostgreSQL, and rejects unsupported PostgreSQL isolation", async () => {
     const sqliteTarget = createSqlBackend(createRealSqliteProfile());
-    const sqliteResult =
-      assertRecordedCaptureTransactionIsolation(sqliteTarget);
-    expect(sqliteResult).toBeUndefined();
-    expect(sqliteResult).not.toBeInstanceOf(Promise);
+    await withBackendRead(sqliteTarget, (operation) => {
+      const sqliteResult = assertRecordedCaptureTransactionIsolation(operation);
+      expect(sqliteResult).toBeUndefined();
+      expect(sqliteResult).not.toBeInstanceOf(Promise);
+      return Promise.resolve();
+    });
 
     const postgresTarget = createSqlBackend(await createRealPostgresProfile());
-    const postgresReadOnlyResult = assertRecordedCaptureTransactionIsolation(
-      postgresTarget,
-      { accessMode: "read_only" },
-    );
-    expect(postgresReadOnlyResult).toBeUndefined();
-    expect(postgresReadOnlyResult).not.toBeInstanceOf(Promise);
+    await withBackendRead(postgresTarget, (operation) => {
+      const postgresReadOnlyResult = assertRecordedCaptureTransactionIsolation(
+        operation,
+        { accessMode: "read_only" },
+      );
+      expect(postgresReadOnlyResult).toBeUndefined();
+      expect(postgresReadOnlyResult).not.toBeInstanceOf(Promise);
+      return Promise.resolve();
+    });
 
     await postgresTarget.transaction(
       async (tx) => {
-        const unsupportedResult = assertRecordedCaptureTransactionIsolation(tx);
+        const unsupportedResult = assertRecordedCaptureTransactionIsolation(
+          enterTransactionOperation(tx),
+        );
         expect(unsupportedResult).toBeInstanceOf(Promise);
         await expect(unsupportedResult).rejects.toBeInstanceOf(
           ConfigurationError,

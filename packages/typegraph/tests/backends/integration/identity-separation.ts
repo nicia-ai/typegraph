@@ -14,6 +14,7 @@ import {
   asCompiledStatementSql,
 } from "../../../src/query/sql-intent";
 import { storeRuntime } from "../../../src/store/runtime-port";
+import { withBackendRead } from "../../../src/store/statements";
 import { compareCodePoints } from "../../../src/utils/compare";
 import { requireDefined } from "../../../src/utils/presence";
 import { type IntegrationTestContext } from "./test-context";
@@ -126,11 +127,11 @@ async function ledgerSeparatingAssertionIds(
   second: Ref,
 ): Promise<readonly string[]> {
   const schema = createSqlSchema(store.backend.tableNames);
-  const classes = await loadCurrentStructuralClasses(
-    store.backend,
-    schema,
-    store.graphId,
-    [first, second],
+  const classes = await withBackendRead(store.backend, (operation) =>
+    loadCurrentStructuralClasses(operation, schema, store.graphId, [
+      first,
+      second,
+    ]),
   );
   const memberKeys = (ref: Ref): ReadonlySet<string> =>
     new Set(

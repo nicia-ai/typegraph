@@ -133,6 +133,7 @@ import {
   executeGraphCommand,
   isKeyedGraphWriteLock,
 } from "../../../src/store/recorded-capture/clock";
+import { withBackendWrite } from "../../../src/store/statements";
 import { generateId } from "../../../src/utils/id";
 import { requireDefined } from "../../../src/utils/presence";
 import { createLoggedPgliteClient } from "../../lock-fence-test-utils";
@@ -441,8 +442,12 @@ export function registerWriteFenceConformanceIntegrationTests(
       const schema = createSqlSchema();
       const attempt =
         backend.dialect === "sqlite" ?
-          lockIdentityEnablementNodes(backend, schema)
-        : backend.transaction((tx) => lockIdentityEnablementNodes(tx, schema));
+          withBackendWrite(backend, (operation) =>
+            lockIdentityEnablementNodes(operation, schema),
+          )
+        : backend.transaction((tx) =>
+            lockIdentityEnablementNodes(enterTransactionOperation(tx), schema),
+          );
       await expect(attempt).resolves.toBeUndefined();
     });
 
@@ -472,7 +477,7 @@ export function registerWriteFenceConformanceIntegrationTests(
           fixture.statements.splice(0);
           const schema = createSqlSchema();
           await backend.transaction((tx) =>
-            lockIdentityEnablementNodes(tx, schema),
+            lockIdentityEnablementNodes(enterTransactionOperation(tx), schema),
           );
           expect(capturedLockTableStatement(fixture.statements)).toBe(false);
         } finally {
@@ -503,7 +508,7 @@ export function registerWriteFenceConformanceIntegrationTests(
           fixture.statements.splice(0);
           const schema = createSqlSchema();
           await backend.transaction((tx) =>
-            lockIdentityEnablementNodes(tx, schema),
+            lockIdentityEnablementNodes(enterTransactionOperation(tx), schema),
           );
           expect(
             fixture.statements.some(
@@ -544,7 +549,10 @@ export function registerWriteFenceConformanceIntegrationTests(
           const schema = createSqlSchema();
           await expect(
             backend.transaction((tx) =>
-              lockIdentityEnablementNodes(tx, schema),
+              lockIdentityEnablementNodes(
+                enterTransactionOperation(tx),
+                schema,
+              ),
             ),
           ).rejects.toEqual(
             expect.objectContaining({
@@ -789,7 +797,7 @@ export function registerWriteFenceConformanceIntegrationTests(
                 // The override must reach the transaction handle the lock
                 // site actually resolves, not only the root proxy.
                 expect(resolveWriteFencePlan(tx)).toMatchObject({ drain });
-                await lockIdentityGraph(tx, graphId);
+                await lockIdentityGraph(enterTransactionOperation(tx), graphId);
                 await tx.execute(
                   asCompiledRowsSql(sql`
                     INSERT INTO typegraph_nodes
@@ -810,7 +818,7 @@ export function registerWriteFenceConformanceIntegrationTests(
             await waitUntilHeld(held, holderTransaction);
 
             const readerTransaction = backendB.transaction(async (tx) => {
-              await lockIdentityGraph(tx, graphId);
+              await lockIdentityGraph(enterTransactionOperation(tx), graphId);
               const rows = await tx.execute<{ props: { marker: string } }>(
                 asCompiledRowsSql(sql`
                   SELECT props FROM typegraph_nodes
@@ -867,7 +875,10 @@ export function registerWriteFenceConformanceIntegrationTests(
           const { held, markHeld } = createHeldSignal();
           const holderTransaction = backendA
             .transaction(async (tx) => {
-              await lockIdentityEnablementNodes(tx, schema);
+              await lockIdentityEnablementNodes(
+                enterTransactionOperation(tx),
+                schema,
+              );
               markHeld();
               await holdLockOpen;
             })
@@ -948,7 +959,7 @@ export function registerWriteFenceConformanceIntegrationTests(
             const nodeId = generateId();
             const marker = generateId();
             await backend.transaction(async (tx) => {
-              await lockIdentityGraph(tx, graphId);
+              await lockIdentityGraph(enterTransactionOperation(tx), graphId);
               await tx.execute(
                 asCompiledRowsSql(sql`
                   INSERT INTO typegraph_nodes
@@ -959,7 +970,7 @@ export function registerWriteFenceConformanceIntegrationTests(
               );
             });
             const observedMarker = await backend.transaction(async (tx) => {
-              await lockIdentityGraph(tx, graphId);
+              await lockIdentityGraph(enterTransactionOperation(tx), graphId);
               const rows = await tx.execute<{ props: { marker: string } }>(
                 asCompiledRowsSql(sql`
                   SELECT props FROM typegraph_nodes
@@ -975,7 +986,10 @@ export function registerWriteFenceConformanceIntegrationTests(
             fixture.statements.splice(0);
             const schema = createSqlSchema();
             await backend.transaction((tx) =>
-              lockIdentityEnablementNodes(tx, schema),
+              lockIdentityEnablementNodes(
+                enterTransactionOperation(tx),
+                schema,
+              ),
             );
             expect(capturedLockTableStatement(fixture.statements)).toBe(false);
 
@@ -1075,7 +1089,7 @@ export function registerWriteFenceConformanceIntegrationTests(
           const nodeId = generateId();
           const marker = generateId();
           await backend.transaction(async (tx) => {
-            await lockIdentityGraph(tx, graphId);
+            await lockIdentityGraph(enterTransactionOperation(tx), graphId);
             await tx.execute(
               asCompiledRowsSql(sql`
                 INSERT INTO typegraph_nodes
@@ -1086,7 +1100,7 @@ export function registerWriteFenceConformanceIntegrationTests(
             );
           });
           const observedMarker = await backend.transaction(async (tx) => {
-            await lockIdentityGraph(tx, graphId);
+            await lockIdentityGraph(enterTransactionOperation(tx), graphId);
             const rows = await tx.execute<{ props: { marker: string } }>(
               asCompiledRowsSql(sql`
                 SELECT props FROM typegraph_nodes
@@ -1100,7 +1114,10 @@ export function registerWriteFenceConformanceIntegrationTests(
           const schema = createSqlSchema();
           await expect(
             backend.transaction((tx) =>
-              lockIdentityEnablementNodes(tx, schema),
+              lockIdentityEnablementNodes(
+                enterTransactionOperation(tx),
+                schema,
+              ),
             ),
           ).resolves.toBeUndefined();
 
@@ -1203,7 +1220,9 @@ export function registerWriteFenceConformanceIntegrationTests(
             // replaced with a `DO NOTHING` that takes no row lock on an
             // existing row. Warming the row first forces the holder's
             // acquisition onto the `DO UPDATE` arm actually under test.
-            await backendA.transaction((tx) => lockIdentityGraph(tx, graphId));
+            await backendA.transaction((tx) =>
+              lockIdentityGraph(enterTransactionOperation(tx), graphId),
+            );
 
             let releaseHolder: (() => void) | undefined;
             const holdLockOpen = new Promise<void>((resolve) => {
@@ -1217,7 +1236,7 @@ export function registerWriteFenceConformanceIntegrationTests(
                   kind: "row",
                   conflict: "wait",
                 });
-                await lockIdentityGraph(tx, graphId);
+                await lockIdentityGraph(enterTransactionOperation(tx), graphId);
                 await tx.execute(
                   asCompiledRowsSql(sql`
                     INSERT INTO typegraph_nodes
@@ -1238,7 +1257,7 @@ export function registerWriteFenceConformanceIntegrationTests(
             await waitUntilHeld(held, holderTransaction);
 
             const readerTransaction = backendB.transaction(async (tx) => {
-              await lockIdentityGraph(tx, graphId);
+              await lockIdentityGraph(enterTransactionOperation(tx), graphId);
               const rows = await tx.execute<{ props: { marker: string } }>(
                 asCompiledRowsSql(sql`
                   SELECT props FROM typegraph_nodes

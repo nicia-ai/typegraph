@@ -4,7 +4,11 @@
  * Exports nodes and edges from a store to the interchange format.
  */
 import { serializedStreamRefusal } from "../backend/serialized-stream-refusal";
-import { dispatch, operationFacts } from "../backend/statements";
+import {
+  dispatch,
+  type KeyedSource,
+  operationFacts,
+} from "../backend/statements";
 import { acquireSerializedStreamLease } from "../backend/transaction-resource";
 import { type GraphBackend, rowPropsToObject } from "../backend/types";
 import {
@@ -27,8 +31,6 @@ import {
   enterOperation,
   openRootTransaction,
   type OperationEntry,
-  operationEntryBackend,
-  type StatementBackend,
 } from "../store/operation-scope";
 import {
   anotherCopyInterchange,
@@ -604,7 +606,7 @@ async function produceExportChunks<G extends GraphDef>(
   options: ExportOptions_ & Readonly<{ batchSize: number }>,
   emit: (chunk: GraphInterchangeChunk) => Promise<void>,
 ): Promise<void> {
-  const backend = operationEntryBackend(entry);
+  const backend = entry;
   const graphId = store.graphId;
   const nodeKinds = options.nodeKinds ?? getNodeKinds(store.graph);
   const edgeKinds = options.edgeKinds ?? getEdgeKinds(store.graph);
@@ -996,7 +998,7 @@ function createRendezvousChannel<T>(): RendezvousChannel<T> {
 // ============================================================
 
 async function* exportNodeChunks(
-  backend: StatementBackend,
+  backend: KeyedSource<"findNodesByKind">,
   graphId: string,
   kind: string,
   options: ExportOptions_ & Readonly<{ batchSize: number }>,
@@ -1057,7 +1059,7 @@ async function* exportNodeChunks(
 // ============================================================
 
 async function* exportEdgeChunks(
-  backend: StatementBackend,
+  backend: KeyedSource<"findEdgesByKind">,
   graphId: string,
   kind: string,
   options: ExportOptions_ & Readonly<{ batchSize: number }>,
