@@ -37,6 +37,7 @@ export const GUARDS_TEST_FILES = [
   "tests/graph-merge/composition-orphan-docs.test.ts",
   "tests/graph-relations.test.ts",
   "tests/guards/guards-project-completeness.test.ts",
+  "tests/guards/perf-counts-decisions.test.ts",
   "tests/guards/ratchet-helper.test.ts",
   "tests/guards/transitional-ledger.test.ts",
   "tests/identity-transition-log-ratchet.test.ts",

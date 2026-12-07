@@ -8,6 +8,7 @@ import {
   loadRatchetBaselines,
   loadTransitionalLedger,
 } from "../../tests/guards/ratchet-helper";
+import { shouldRewriteDetails, storedMetricUpdateMode } from "./gate-decisions";
 import { checkInstructions } from "./instructions";
 import { assertPerfLedgerOwners } from "./ledger-owner";
 
@@ -101,6 +102,10 @@ async function main(): Promise<void> {
     throw new Error(failures.join("\n\n"));
   }
   const measurements = measurementResult.value;
+  const updateMode = storedMetricUpdateMode(
+    process.env["TYPEGRAPH_RATCHET_UPDATE"] === "1",
+    instructionResult.status,
+  );
   const baselines = loadRatchetBaselines();
   const expectedFamilies = new Set(
     ROWS.flatMap((row) => METRICS.map((metric) => `perf:${row}:${metric}`)),
@@ -168,7 +173,7 @@ async function main(): Promise<void> {
         metric === "allocatedBytes" &&
         Math.abs(scaled - recorded.baseline) > tolerance &&
         scaled < recorded.baseline &&
-        process.env["TYPEGRAPH_RATCHET_UPDATE"] !== "1"
+        !updateMode
       ) {
         failures.push(`${family}: sampled decrease requires ${UPDATE_COMMAND}`);
       }
@@ -178,6 +183,7 @@ async function main(): Promise<void> {
     assertRatchetCounts(measuredByFamily, {
       detailsByFamily,
       prefixes: ROWS.map((row) => `perf:${row}:`),
+      updateMode,
     });
   } catch (error) {
     failures.push(
@@ -189,12 +195,19 @@ async function main(): Promise<void> {
   }
   if (failures.length > 0) throw new Error(failures.join("\n\n"));
   if (
-    process.env["TYPEGRAPH_RATCHET_UPDATE"] === "1" &&
-    ROWS.some((row) =>
-      METRICS.some(
-        (metric) => details[row]?.[metric] !== measurements[row]?.[metric],
-      ),
-    )
+    updateMode &&
+    ROWS.some((row) => {
+      const previous = details[row];
+      const actual = measurements[row];
+      if (previous === undefined || actual === undefined)
+        throw new Error(`Missing detail measurement for ${row}`);
+      return shouldRewriteDetails(
+        previous,
+        actual,
+        measuredByFamily[`perf:${row}:allocatedBytes`] !==
+          baselines.families[`perf:${row}:allocatedBytes`]?.baseline,
+      );
+    })
   )
     fs.writeFileSync(
       DETAIL_PATH,

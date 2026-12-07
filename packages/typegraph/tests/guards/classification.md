@@ -192,7 +192,7 @@ count-pin audit); included in the `guards` and `guards-pglite` vitest projects:
   `fence-evidence`, `node-operation-source-types`,
   `identity-tail-statement-source`, `opener-extent-call-count`, and
   `edge-operation-root-arms`).
-- Total guard suites selected by `test:guards`: **66** files (**58** in
+- Total guard suites selected by `test:guards`: **67** files (**59** in
   `guards`, **8** PGlite-booting guards in `guards-pglite`, including
   `tests/kernel-binding.test.ts` promoted in batch 19 and
   `tests/atomic-mutation-program-profile.test.ts` caught by the subprocess scan

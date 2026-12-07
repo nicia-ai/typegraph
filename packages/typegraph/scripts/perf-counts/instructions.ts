@@ -6,6 +6,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 
 import { loadTransitionalLedger } from "../../tests/guards/ratchet-helper";
+import { assertPositiveInstructionSample } from "./gate-decisions";
 
 const execFileAsync = promisify(execFile);
 const ROOT = path.resolve(import.meta.dirname, "../../../..");
@@ -104,7 +105,9 @@ async function sample(
 ): Promise<number> {
   const zero = await count(counter, tree, row, 0);
   const full = await count(counter, tree, row, 500);
-  return (full - zero) / WRITES;
+  const perWrite = (full - zero) / WRITES;
+  assertPositiveInstructionSample(perWrite, row, tree.root);
+  return perWrite;
 }
 
 function standardError(differences: readonly number[]): number {
