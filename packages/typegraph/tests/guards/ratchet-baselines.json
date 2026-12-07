@@ -85,40 +85,40 @@
       "baseline": 94
     },
     "perf:claim-h0:allocatedBytes": {
-      "floor": 266809,
-      "baseline": 266809
+      "floor": 266328,
+      "baseline": 266328
     },
     "perf:claim-h0:awaits": {
-      "floor": 123004,
-      "baseline": 123004
+      "floor": 125004,
+      "baseline": 125004
     },
     "perf:claim-h0:calls": {
-      "floor": 1241348,
-      "baseline": 1241348
+      "floor": 1243348,
+      "baseline": 1243348
     },
     "perf:claim-h0:statements": {
       "floor": 4000,
       "baseline": 4000
     },
     "perf:claim-h1:allocatedBytes": {
-      "floor": 467391,
-      "baseline": 467391
+      "floor": 464510,
+      "baseline": 464510
     },
     "perf:claim-h1:awaits": {
-      "floor": 234004,
-      "baseline": 234004
+      "floor": 236004,
+      "baseline": 236004
     },
     "perf:claim-h1:calls": {
-      "floor": 3773348,
-      "baseline": 3773348
+      "floor": 3754348,
+      "baseline": 3754348
     },
     "perf:claim-h1:statements": {
       "floor": 9000,
       "baseline": 9000
     },
     "perf:node-create-h0:allocatedBytes": {
-      "floor": 122785,
-      "baseline": 122785
+      "floor": 122481,
+      "baseline": 122481
     },
     "perf:node-create-h0:awaits": {
       "floor": 115004,
@@ -133,24 +133,24 @@
       "baseline": 3000
     },
     "perf:node-create-h1:allocatedBytes": {
-      "floor": 311542,
-      "baseline": 311542
+      "floor": 309935,
+      "baseline": 309935
     },
     "perf:node-create-h1:awaits": {
       "floor": 222004,
       "baseline": 222004
     },
     "perf:node-create-h1:calls": {
-      "floor": 3110000,
-      "baseline": 3110000
+      "floor": 3088000,
+      "baseline": 3088000
     },
     "perf:node-create-h1:statements": {
       "floor": 8000,
       "baseline": 8000
     },
     "perf:node-update-h0:allocatedBytes": {
-      "floor": 169405,
-      "baseline": 169405
+      "floor": 170203,
+      "baseline": 170203
     },
     "perf:node-update-h0:awaits": {
       "floor": 112004,
@@ -165,16 +165,16 @@
       "baseline": 4000
     },
     "perf:node-update-h1:allocatedBytes": {
-      "floor": 359655,
-      "baseline": 359655
+      "floor": 358890,
+      "baseline": 358890
     },
     "perf:node-update-h1:awaits": {
       "floor": 222004,
       "baseline": 222004
     },
     "perf:node-update-h1:calls": {
-      "floor": 3302000,
-      "baseline": 3302000
+      "floor": 3280000,
+      "baseline": 3280000
     },
     "perf:node-update-h1:statements": {
       "floor": 9000,
