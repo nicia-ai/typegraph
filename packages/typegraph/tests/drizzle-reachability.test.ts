@@ -42,7 +42,7 @@ import {
 vi.setConfig({ testTimeout: 60_000 });
 
 /** Headroom for the cold repository scan when V8 coverage instruments it. */
-const REPOSITORY_SCAN_TIMEOUT_MS = 30_000;
+const REPOSITORY_SCAN_TIMEOUT_MS = 60_000;
 
 /**
  * Recorded at HEAD by `node --import tsx

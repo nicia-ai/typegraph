@@ -29,10 +29,10 @@ import { z } from "zod";
 import { embedding } from "../../src";
 import { isProjectedSchemaSubtype } from "../../src/schema/structural-subtype";
 import { structuralSubtypeProjection } from "../../src/schema/structural-subtype-projection";
-import { propertyRuns } from "./run-budget";
+import { propertyRuns, propertyTestTimeout } from "./run-budget";
 
 // Load-bound on shared CI hosts; passes alone well under this budget.
-vi.setConfig({ testTimeout: 60_000 });
+vi.setConfig({ testTimeout: propertyTestTimeout(60_000) });
 
 // ============================================================
 // Specs
