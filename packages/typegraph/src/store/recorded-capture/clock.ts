@@ -532,9 +532,9 @@ export function assertGraphWriteLockConverges(
 }
 
 /**
- * Record a graph write fence acquired by a combined backend primitive: seeds
- * the session's memo (`graphLocks`, when a capture scope bound one) with the
- * acquisition, then mints the lock.
+ * Run the combined fence and lock mint in one kernel step. An absent acquisition
+ * returns no lock or memo entry; otherwise the acquisition seeds the session's
+ * memo (`graphLocks`, when a capture scope bound one) before the lock is minted.
  */
 export function lockGraphWriteByCombinedFence(
   source: ScopedStatementSource,
@@ -925,7 +925,7 @@ function decisionGraphLockMemo(
  * deployment, which has no stale snapshot to detect, and an advisory fence
  * naming no fences relation, on which
  * {@link assertFenceAcquisitionIsFresh} then refuses a snapshot isolation. A
- * `held` lock carrying no coordination is a frame that holds no keyed fence —
+ * A non-keyed `held` lock is a frame that holds no keyed fence —
  * a serialized engine's, or a lock-free plan-time read; it is returned
  * unchanged rather than fenced late, out of lock order.
  */

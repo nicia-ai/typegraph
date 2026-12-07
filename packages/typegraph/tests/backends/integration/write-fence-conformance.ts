@@ -96,6 +96,7 @@ import {
 } from "../../../src/backend/capabilities/write-fence";
 import {
   assertGraphCommandConvergenceIsolation,
+  carryGraphCommandPortSessionMetadata,
   mintGraphCommandCoordination,
   presentFenceEvidence,
 } from "../../../src/backend/command-contract";
@@ -582,19 +583,17 @@ export function registerWriteFenceConformanceIntegrationTests(
             const graphId = `write-fence-conformance-${generateId()}`;
             await backend.transaction(async (tx) => {
               let received: GraphCommandCoordination | undefined;
+              const realPort = requireDefined(tx.commands);
               const port: GraphCommandPort = {
-                session: "transaction",
-                execute(_command, execution) {
+                session: realPort.session,
+                execute(command, execution) {
                   if (execution.coordination !== "none") {
                     received = execution.coordination;
                   }
-                  return Promise.resolve({
-                    outcome: "rejected",
-                    entity: "node",
-                    reason: "unknown",
-                  });
+                  return realPort.execute(command, execution);
                 },
               };
+              carryGraphCommandPortSessionMetadata(realPort, port);
               const operation = enterTransactionOperation(
                 deriveBackend(tx, { commands: port }),
               );
@@ -629,7 +628,7 @@ export function registerWriteFenceConformanceIntegrationTests(
               );
               expect(
                 presentFenceEvidence(
-                  port,
+                  realPort,
                   coordination,
                   graphId,
                   "post-fence-commits",
@@ -986,19 +985,17 @@ export function registerWriteFenceConformanceIntegrationTests(
             // statement `postgresFenceSql` already supplies.
             await backend.transaction(async (tx) => {
               let received: GraphCommandCoordination | undefined;
+              const realPort = requireDefined(tx.commands);
               const port: GraphCommandPort = {
-                session: "transaction",
-                execute(_command, execution) {
+                session: realPort.session,
+                execute(command, execution) {
                   if (execution.coordination !== "none") {
                     received = execution.coordination;
                   }
-                  return Promise.resolve({
-                    outcome: "rejected",
-                    entity: "node",
-                    reason: "unknown",
-                  });
+                  return realPort.execute(command, execution);
                 },
               };
+              carryGraphCommandPortSessionMetadata(realPort, port);
               const operation = enterTransactionOperation(
                 deriveBackend(tx, { commands: port }),
               );
@@ -1033,7 +1030,7 @@ export function registerWriteFenceConformanceIntegrationTests(
               );
               expect(
                 presentFenceEvidence(
-                  port,
+                  realPort,
                   coordination,
                   graphId,
                   "post-fence-commits",
@@ -1109,19 +1106,17 @@ export function registerWriteFenceConformanceIntegrationTests(
 
           await backend.transaction(async (tx) => {
             let received: GraphCommandCoordination | undefined;
+            const realPort = requireDefined(tx.commands);
             const port: GraphCommandPort = {
-              session: "transaction",
-              execute(_command, execution) {
+              session: realPort.session,
+              execute(command, execution) {
                 if (execution.coordination !== "none") {
                   received = execution.coordination;
                 }
-                return Promise.resolve({
-                  outcome: "rejected",
-                  entity: "node",
-                  reason: "unknown",
-                });
+                return realPort.execute(command, execution);
               },
             };
+            carryGraphCommandPortSessionMetadata(realPort, port);
             const operation = enterTransactionOperation(
               deriveBackend(tx, { commands: port }),
             );
@@ -1156,7 +1151,7 @@ export function registerWriteFenceConformanceIntegrationTests(
             );
             expect(
               presentFenceEvidence(
-                port,
+                realPort,
                 coordination,
                 graphId,
                 "post-fence-commits",

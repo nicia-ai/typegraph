@@ -1,17 +1,23 @@
 import { PGlite } from "@electric-sql/pglite";
 import { drizzle as drizzlePglite } from "drizzle-orm/pglite";
-import { describe, expect, expectTypeOf, it } from "vitest";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
+import { z } from "zod";
 
+import { createAdapterStore, defineGraph, defineNode } from "../src";
 import {
   deriveBackend,
   projectBackendWithout,
 } from "../src/backend/derive-backend";
-import { generatePostgresDDL } from "../src/backend/drizzle/ddl";
+import {
+  generatePostgresDDL,
+  generateVectorlessPostgresMigrationSQL,
+} from "../src/backend/drizzle/ddl";
 import { createPostgresBackend } from "../src/backend/postgres";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
 import { dispatch, type StatementSource } from "../src/backend/statements";
 import { type GraphWriteFenceAcquisition } from "../src/backend/types";
 import { ConfigurationError, StaleVersionError } from "../src/errors";
+import { createSqlSchema } from "../src/query/compiler/schema";
 import {
   enterOperation,
   kernelViewOf,
@@ -23,6 +29,7 @@ import {
 import {
   diagnoseFusedSchemaFenceNoRow,
   lockSchemaVersionForStoreWrite,
+  runInWriteTransaction,
 } from "../src/store/operations/write-transaction";
 import {
   createRecordedGraphLockMemo,
@@ -39,6 +46,10 @@ const ACQUISITION = {
   isolation: "read_committed",
   fenceRow: "advanced",
 } satisfies GraphWriteFenceAcquisition;
+
+function isGraphWriteLock(value: unknown): value is GraphWriteLock {
+  return typeof value === "object" && value !== null && "graphLocks" in value;
+}
 
 describe("tail fence evidence", () => {
   it("the step keeps its input source type", () => {
@@ -173,6 +184,57 @@ describe("tail fence evidence", () => {
     }
   }, 60_000);
 
+  it("T-O2: the managed write frame sends its combined fence through its step source", async () => {
+    const client = await PGlite.create();
+    try {
+      await client.exec(generatePostgresDDL().join("\n\n"));
+      await client.query(
+        `INSERT INTO "typegraph_schema_versions"
+          ("graph_id", "version", "schema_hash", "schema_doc", "created_at", "is_active")
+         VALUES ($1, 1, 'hash', '{}', NOW(), TRUE)`,
+        ["tail-real-frame"],
+      );
+      const backend = createPostgresBackend(drizzlePglite(client), {
+        vector: false,
+      });
+      await backend.transaction(async (transaction) => {
+        const operation = enterOperation(openTransactionSession(transaction));
+        const actualBackend = operation.backend;
+        const wrongBackend = deriveBackend(actualBackend, {
+          lockSchemaVersionAndGraphWrite: () => {
+            throw new Error("the frame dispatched outside its step source");
+          },
+        });
+        Object.defineProperty(operation, "backend", {
+          get(this: typeof operation): typeof actualBackend {
+            return (
+                this === operation &&
+                  (kernelViewOf(operation)?.calls.size ?? 0) > 0
+              ) ?
+                wrongBackend
+              : actualBackend;
+          },
+        });
+        await runInWriteTransaction(
+          {
+            graphId: "tail-real-frame",
+            schemaVersion: 1,
+            historyEnabled: false,
+            revisionTrackingEnabled: true,
+            revisionSchema: createSqlSchema(backend.tableNames),
+          },
+          operation,
+          (_frameOperation, lock) => {
+            expect(isKeyedGraphWriteLock(lock)).toBe(true);
+            return Promise.resolve();
+          },
+        );
+      });
+    } finally {
+      await client.close();
+    }
+  }, 60_000);
+
   it("T-O4: an absent clear acquisition creates no lock or memo entry", async () => {
     const { backend } = createLocalSqliteBackend();
     try {
@@ -204,6 +266,58 @@ describe("tail fence evidence", () => {
       await backend.close();
     }
   });
+
+  it("T-O4: tracked PGlite store.clear mints one keyed lock without a capture memo", async () => {
+    const client = await PGlite.create();
+    try {
+      await client.exec(generateVectorlessPostgresMigrationSQL());
+      const backend = createPostgresBackend(drizzlePglite(client), {
+        vector: false,
+      });
+      const Node = defineNode("ClearNode", {
+        schema: z.object({ name: z.string() }),
+      });
+      const trackedGraph = defineGraph({
+        id: "tail-clear-tracked",
+        nodes: { Node: { type: Node } },
+        edges: {},
+      });
+      const untrackedGraph = defineGraph({
+        id: "tail-clear-untracked",
+        nodes: { Node: { type: Node } },
+        edges: {},
+      });
+      const tracked = createAdapterStore(trackedGraph, backend, {
+        history: true,
+      });
+      const untracked = createAdapterStore(untrackedGraph, backend);
+      const freeze = vi.spyOn(Object, "freeze");
+      try {
+        await tracked.clear();
+        const trackedLocks = freeze.mock.results
+          .map((result): unknown => result.value)
+          .filter((value) => isGraphWriteLock(value));
+        expect(trackedLocks).toHaveLength(1);
+        expect(isKeyedGraphWriteLock(requireDefined(trackedLocks[0]))).toBe(
+          true,
+        );
+        // T1: store.clear opens a fresh base session, without a capture memo.
+        expect(trackedLocks[0]?.graphLocks).toBeUndefined();
+
+        freeze.mockClear();
+        await untracked.clear();
+        expect(
+          freeze.mock.results
+            .map((result): unknown => result.value)
+            .filter((value) => isGraphWriteLock(value)),
+        ).toHaveLength(0);
+      } finally {
+        freeze.mockRestore();
+      }
+    } finally {
+      await client.close();
+    }
+  }, 60_000);
 
   it("T-O5: the schema fence keeps its no-transaction refusal", async () => {
     const { backend } = createLocalSqliteBackend();

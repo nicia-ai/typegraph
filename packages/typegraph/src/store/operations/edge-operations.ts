@@ -1433,7 +1433,7 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
             : { kind: "durable", identity: durableMatchIdentity },
         };
         const result =
-          !isKeyedGraphWriteLock(lock) && command.match.kind === "dynamic" ?
+          command.match.kind === "dynamic" && !isKeyedGraphWriteLock(lock) ?
             {
               outcome: "unsupported" as const,
               entity: "edge" as const,

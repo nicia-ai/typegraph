@@ -47,6 +47,7 @@ import { asBranchId } from "../src/graph-merge/types";
 import { lockStoreWriteFence } from "../src/store/operations/write-fence-prelude";
 import {
   executeGraphCommand,
+  isKeyedGraphWriteLock,
   lockRecordedGraphWrite,
 } from "../src/store/recorded-capture/clock";
 import { withRootWrite } from "../src/store/statements";
@@ -149,7 +150,8 @@ describe("a graph-write fence over a source without a command port", () => {
           "graph-a",
           undefined,
         );
-        expect(executes).toBeGreaterThan(0);
+        expect(executes).toBe(1);
+        expect(isKeyedGraphWriteLock(lock)).toBe(true);
         const statementsAfterFence = logged.statements.length;
 
         expect(() =>
