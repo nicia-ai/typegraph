@@ -65,6 +65,33 @@ const SOURCE_ROOT = path.resolve(
 );
 const PACKAGE_ROOT = path.dirname(SOURCE_ROOT);
 
+const FENCE_TARGET_IMPORTERS: readonly Readonly<{
+  file: string;
+  reason: string;
+  lane: string;
+}>[] = [
+  {
+    file: "src/store/operations/autocommit-single-statement.ts",
+    reason: "single-statement fence eligibility",
+    lane: "W2b-early",
+  },
+  {
+    file: "src/store/operations/node-row-locks.ts",
+    reason: "node row lock session identity",
+    lane: "B1b",
+  },
+  {
+    file: "src/store/operations/write-transaction.ts",
+    reason: "write transaction fence identity",
+    lane: "O1-1",
+  },
+  {
+    file: "src/store/recorded-capture/clock.ts",
+    reason: "recorded command clock identity",
+    lane: "base",
+  },
+];
+
 function sourceFiles(directory: string): readonly string[] {
   return fs.readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
     const entryPath = path.join(directory, entry.name);
@@ -111,11 +138,21 @@ describe("the keyed source's way back", () => {
 });
 
 describe("the fence seam's resolvers", () => {
-  it("are imported by the recorded clock and write transaction", () => {
-    expect(importersOf(["fenceTargetOf", "graphCommandPortOf"])).toEqual([
-      "src/store/operations/autocommit-single-statement.ts",
-      "src/store/operations/node-row-locks.ts",
-      "src/store/operations/write-transaction.ts",
+  it("fence target importers match the exact grant", () => {
+    expect(importersOf(["fenceTargetOf"])).toEqual(
+      FENCE_TARGET_IMPORTERS.map((row) => row.file).toSorted(),
+    );
+  });
+
+  it("every allowlisted file imports a resolver", () => {
+    const importers = importersOf(["fenceTargetOf", "graphCommandPortOf"]);
+    expect(importers).toEqual(
+      expect.arrayContaining(FENCE_TARGET_IMPORTERS.map((row) => row.file)),
+    );
+  });
+
+  it("graph command port resolution belongs to the recorded clock alone", () => {
+    expect(importersOf(["graphCommandPortOf"])).toEqual([
       "src/store/recorded-capture/clock.ts",
     ]);
   });
