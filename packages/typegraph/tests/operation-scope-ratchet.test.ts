@@ -108,7 +108,9 @@ const RAW_STATEMENT_TARGET_BASELINE = {
   // `isAutocommitSingleStatementWrite`, `resolveWriteTransactionMode`, and
   // `constraintFenceRefusal` take `StatementSource`/`BoundarySource`, whose
   // legacy arm admits a raw transaction.
-  "operations/write": 8,
+  // Transitional +1 (owner: L): `diagnoseFusedSchemaFenceNoRow` takes a
+  // keyed source whose legacy arm admits its backend-typed callers.
+  "operations/write": 9,
   // Transitional +1 (owner: L): `readRevisionOriginFrom` takes a
   // `StatementSource`, whose legacy arm admits a raw transaction. Deleting
   // that arm returns this family to 22.

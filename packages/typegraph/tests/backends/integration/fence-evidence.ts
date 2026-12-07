@@ -24,6 +24,7 @@ import { presentFenceEvidence } from "../../../src/backend/command-contract";
 import { deriveBackend } from "../../../src/backend/derive-backend";
 import type {
   GraphBackend,
+  GraphCommandCoordination,
   GraphCommandPort,
   NodeCreateCommand,
   TransactionBackend,
@@ -57,16 +58,17 @@ import {
 } from "../../../src/store/operations/write-fence-prelude";
 import { runRecordedTransactionSavepoint } from "../../../src/store/recorded-capture";
 import {
-  acquiredGraphWriteLockFromCombinedFence,
   assertGraphWriteLockConverges,
   createRecordedGraphLockMemo,
   executeGraphCommand,
   fenceLockOnlyDecision,
   type GraphWriteLock,
   isKeyedGraphWriteLock,
+  lockGraphWriteByCombinedFence,
   lockRecordedGraphDecision,
   lockRecordedGraphWrite,
   presentGraphWriteLock,
+  type RecordedGraphLockMemo,
 } from "../../../src/store/recorded-capture/clock";
 import { generateId } from "../../../src/utils/id";
 import { requireDefined } from "../../../src/utils/presence";
@@ -179,10 +181,13 @@ function sessionUnbracketedSet(
   return unbracketed as ReadonlySet<unknown>;
 }
 
-function makeFreshRecordingPort(): GraphCommandPort {
+function makeFreshRecordingPort(
+  onCommand: (coordination: "none" | GraphCommandCoordination) => void,
+): GraphCommandPort {
   return {
     session: "transaction",
-    execute() {
+    execute(_command, context) {
+      onCommand(context.coordination);
       return Promise.resolve({
         outcome: "rejected",
         entity: "node",
@@ -464,6 +469,16 @@ export function registerFenceEvidenceIntegrationTests(
     });
 
     it("E-O4: preserves command port, kernel evidence, and memo identity across production steps with single acquisition", async (testContext) => {
+      // eslint-disable-next-line unicorn/consistent-function-scoping -- This fixture belongs to E-O4 only.
+      function commandFor(graphId: string): NodeCreateCommand {
+        return {
+          ...SAVEPOINT_NODE_COMMAND,
+          plan: {
+            ...SAVEPOINT_NODE_COMMAND.plan,
+            params: { ...SAVEPOINT_NODE_COMMAND.plan.params, graphId },
+          },
+        };
+      }
       if (context.getBackend().dialect !== "postgres") {
         testContext.skip();
         return;
@@ -474,6 +489,7 @@ export function registerFenceEvidenceIntegrationTests(
       await context.getBackend().transaction(async (rawTx) => {
         let fenceStatements = 0;
         const portsSeen: GraphCommandPort[] = [];
+        const coordinationSeen: GraphCommandCoordination[] = [];
         const recordingTx = wrapTxCountingKeyedFences(rawTx, () => {
           fenceStatements += 1;
         });
@@ -481,7 +497,9 @@ export function registerFenceEvidenceIntegrationTests(
           configurable: true,
           enumerable: true,
           get(): GraphCommandPort {
-            const fresh = makeFreshRecordingPort();
+            const fresh = makeFreshRecordingPort((coordination) => {
+              if (coordination !== "none") coordinationSeen.push(coordination);
+            });
             portsSeen.push(fresh);
             return fresh;
           },
@@ -494,6 +512,10 @@ export function registerFenceEvidenceIntegrationTests(
         const siblingOp = enterOperation(siblingSession);
 
         const firstLock = await lockRecordedGraphWrite(op, graphId, memo);
+        await executeGraphCommand(op, commandFor(graphId), {
+          graphId,
+          lock: firstLock,
+        });
         expect(fenceStatements).toBe(1);
         expect(portsSeen).toHaveLength(1);
         expect(firstLock.graphLocks).toBe(memo);
@@ -501,7 +523,7 @@ export function registerFenceEvidenceIntegrationTests(
         expect(
           presentFenceEvidence(
             port1,
-            requireDefined(firstLock.coordination),
+            requireDefined(coordinationSeen[0]),
             graphId,
             "post-fence-commits",
           ).decision,
@@ -519,6 +541,10 @@ export function registerFenceEvidenceIntegrationTests(
         });
 
         const secondLock = await lockRecordedGraphWrite(op, graphId, memo);
+        await executeGraphCommand(op, commandFor(graphId), {
+          graphId,
+          lock: secondLock,
+        });
         expect(fenceStatements).toBe(1);
         expect(portsSeen).toHaveLength(2);
         const port2 = requireDefined(portsSeen[1]);
@@ -527,7 +553,7 @@ export function registerFenceEvidenceIntegrationTests(
         expect(
           presentFenceEvidence(
             port2,
-            requireDefined(secondLock.coordination),
+            requireDefined(coordinationSeen[1]),
             graphId,
             "post-fence-commits",
           ).decision,
@@ -535,7 +561,7 @@ export function registerFenceEvidenceIntegrationTests(
         expect(
           presentFenceEvidence(
             port1,
-            requireDefined(secondLock.coordination),
+            requireDefined(coordinationSeen[1]),
             graphId,
             "post-fence-commits",
           ).decision,
@@ -552,19 +578,29 @@ export function registerFenceEvidenceIntegrationTests(
           refusal: { code: "EVIDENCE_OTHER_GENERATION", unit: undefined },
         });
 
-        const combinedLock = acquiredGraphWriteLockFromCombinedFence(
-          op,
-          combinedGraphId,
-          { isolation: "read_committed", fenceRow: "advanced" },
-          memo,
+        const combinedLock = requireDefined(
+          await lockGraphWriteByCombinedFence(
+            op,
+            combinedGraphId,
+            () =>
+              Promise.resolve({
+                isolation: "read_committed",
+                fenceRow: "advanced",
+              }),
+            memo,
+          ),
         );
+        await executeGraphCommand(op, commandFor(combinedGraphId), {
+          graphId: combinedGraphId,
+          lock: combinedLock,
+        });
         expect(portsSeen).toHaveLength(3);
         const port3 = requireDefined(portsSeen[2]);
         expect(combinedLock.graphLocks).toBe(memo);
         expect(
           presentFenceEvidence(
             port3,
-            requireDefined(combinedLock.coordination),
+            requireDefined(coordinationSeen[2]),
             combinedGraphId,
             "post-fence-commits",
           ).decision,
@@ -578,6 +614,43 @@ export function registerFenceEvidenceIntegrationTests(
         expect(fenceStatements).toBe(1);
         expect(followUpLock.graphLocks).toBe(memo);
       });
+
+      let firstSessionMemo: RecordedGraphLockMemo | undefined;
+      let firstSessionAcquisitions = 0;
+      let secondSessionAcquisitions = 0;
+      await context.getBackend().transaction(async (rawTx) => {
+        const recordingTx = wrapTxCountingKeyedFences(rawTx, () => {
+          firstSessionAcquisitions += 1;
+        });
+        const session = openTransactionSession(recordingTx);
+        firstSessionMemo = createRecordedGraphLockMemo(session);
+        await lockRecordedGraphWrite(
+          enterOperation(session),
+          graphId,
+          firstSessionMemo,
+        );
+      });
+      await context.getBackend().transaction(async (rawTx) => {
+        const recordingTx = wrapTxCountingKeyedFences(rawTx, () => {
+          secondSessionAcquisitions += 1;
+        });
+        const session = openTransactionSession(recordingTx);
+        const operation = enterOperation(session);
+        await lockRecordedGraphWrite(
+          operation,
+          graphId,
+          createRecordedGraphLockMemo(session),
+        );
+        await expect(
+          lockRecordedGraphWrite(
+            operation,
+            graphId,
+            requireDefined(firstSessionMemo),
+          ),
+        ).rejects.toThrow(CompilerInvariantError);
+      });
+      expect(firstSessionAcquisitions).toBe(1);
+      expect(secondSessionAcquisitions).toBe(1);
     });
 
     it("E-O5: leaves no extent call or unbracketed entry after operateStore writes on a keyed fence", async (testContext) => {
