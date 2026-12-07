@@ -2,11 +2,23 @@ import { describe, expect, it } from "vitest";
 
 import {
   assertPositiveInstructionSample,
+  perfGateFails,
+  perfGateMode,
   shouldRewriteDetails,
   storedMetricUpdateMode,
 } from "../../scripts/perf-counts/gate-decisions";
 
 describe("perf count gate decisions", () => {
+  it("records decisions without failing and preserves enforce failures", () => {
+    expect(perfGateMode(undefined)).toBe("record");
+    expect(perfGateFails("record", ["rise"])).toBe(false);
+    expect(perfGateFails("record", ["decrease"])).toBe(false);
+    expect(perfGateFails("enforce", ["rise"])).toBe(true);
+    expect(perfGateFails("enforce", [])).toBe(false);
+    expect(() => perfGateMode("unknown")).toThrow(
+      /Unknown TYPEGRAPH_PERF_GATE value: unknown/u,
+    );
+  });
   it("refuses zero and negative per-write instructions on either tree", () => {
     for (const tree of ["base", "current"])
       for (const value of [0, -1])

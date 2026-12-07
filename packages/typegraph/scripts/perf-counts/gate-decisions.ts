@@ -5,6 +5,21 @@ type DetailValues = Readonly<{
   allocatedBytes: number;
 }>;
 
+export type PerfGateMode = "record" | "enforce";
+
+export function perfGateMode(value: string | undefined): PerfGateMode {
+  if (value === undefined || value === "record") return "record";
+  if (value === "enforce") return "enforce";
+  throw new Error(`Unknown TYPEGRAPH_PERF_GATE value: ${value}`);
+}
+
+export function perfGateFails(
+  mode: PerfGateMode,
+  reasons: readonly string[],
+): boolean {
+  return mode === "enforce" && reasons.length > 0;
+}
+
 export function assertPositiveInstructionSample(
   value: number,
   row: string,
