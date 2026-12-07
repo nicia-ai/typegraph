@@ -171,8 +171,8 @@ export type {
 export {
   createVerifiedAdapterStore,
   createVerifiedStore,
-  type ReconciledSchema,
 } from "../store/store";
+export type { ReconciledSchema } from "../store/store-types";
 
 /**
  * Types the public declarations name without being everyday API: exported so

@@ -56,11 +56,8 @@ import {
   enterOperation,
   openRootTransaction,
 } from "../../store/operation-scope";
-import {
-  createStore,
-  createStoreWithSchema,
-  type Store,
-} from "../../store/store";
+import { createStore, createStoreWithSchema } from "../../store/store";
+import type { Store } from "../../store/store-types";
 import type { StoreOptions, WorkingCopyOptions } from "../../store/types";
 import { sha256Hex } from "../../utils/hash";
 import { err, ok, type Result } from "../../utils/result";

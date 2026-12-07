@@ -1,6 +1,6 @@
 import { type GraphDef, type GraphIdentityConfig } from "../core/define-graph";
 import { storeRuntime } from "../store/runtime-port";
-import { type Store } from "../store/store";
+import type { Store } from "../store/store-types";
 
 /**
  * Rebuilds the derived current identity closure for an identity-enabled store.

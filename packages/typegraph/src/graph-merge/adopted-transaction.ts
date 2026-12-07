@@ -11,7 +11,7 @@ import {
   runRecordedTransactionSavepoint,
 } from "../store/recorded-capture";
 import { storeBackend } from "../store/runtime-port";
-import type { Store } from "../store/store";
+import type { Store } from "../store/store-types";
 import { MergePlanCapabilityError } from "./errors";
 
 /** A plan's durable revision cannot fence changes still awaiting capture flush. */

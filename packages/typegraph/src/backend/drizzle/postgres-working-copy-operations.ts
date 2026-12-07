@@ -73,7 +73,7 @@ import {
   recordedGraphLockMemoOf,
   withTransactionPreCommitHook,
 } from "../../store/recorded-capture";
-import type { Store } from "../../store/store";
+import type { Store } from "../../store/store-types";
 import type { TransactionContext } from "../../store/types";
 import { isMissingTableError } from "../../utils/sql-errors";
 import { gatewaySessionBackend } from "../transaction-gateway";

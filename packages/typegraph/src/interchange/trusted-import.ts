@@ -36,7 +36,7 @@ import {
   storeCaptureEnabled,
 } from "../store/runtime-port";
 import { withRootWrite } from "../store/statements";
-import type { Store } from "../store/store";
+import type { Store } from "../store/store-types";
 import {
   CANONICAL_DATE_OPERAND_EXPECTATION,
   describeDateOperand,

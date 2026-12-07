@@ -15,7 +15,7 @@ import type { GraphDef } from "../core/define-graph";
 import type { IdentityTransferAssertion } from "../identity/service";
 import type { OperationEntry } from "../store/operation-scope";
 import { hasScopedIdentityReads, storeRuntime } from "../store/runtime-port";
-import type { Store } from "../store/store";
+import type { Store } from "../store/store-types";
 import { compareCodePoints } from "../utils/compare";
 import { settleAll } from "../utils/settle-all";
 import { CandidateWriteSetError } from "./errors";

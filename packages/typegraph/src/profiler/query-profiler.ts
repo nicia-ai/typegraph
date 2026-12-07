@@ -17,7 +17,7 @@ import {
   type SchemaIntrospector,
   schemaIntrospectorFor,
 } from "../query/schema-introspector";
-import { type Store } from "../store/store";
+import type { Store } from "../store/store-types";
 import { requireDefined } from "../utils/presence";
 import { extractPropertyAccesses } from "./ast-extractor";
 import { ProfileCollector } from "./collector";

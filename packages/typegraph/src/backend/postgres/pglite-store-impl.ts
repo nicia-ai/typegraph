@@ -15,8 +15,8 @@ import {
   createStoreWithSchema,
   type HistoryStore,
   type RecordedReadStore,
-  type Store,
 } from "../../store/store";
+import type { Store } from "../../store/store-types";
 import { createPostgresTables } from "../drizzle/schema/postgres";
 import { closeAfterFailure } from "../types";
 import { createLocalPgliteBackend } from "./pglite";

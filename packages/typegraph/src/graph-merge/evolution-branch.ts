@@ -1,6 +1,6 @@
 import type { GraphDef } from "../core/define-graph";
 import type { EvolutionPlan } from "../schema/evolution-plan";
-import type { Store } from "../store/store";
+import type { Store } from "../store/store-types";
 import { branch } from "./branch";
 import { type BranchError, MergePlanCapabilityError } from "./errors";
 import { evolutionPlanningTarget } from "./evolution-target";

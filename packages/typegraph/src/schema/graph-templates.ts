@@ -11,7 +11,7 @@ import { resolveGraphVectorSlots } from "../core/embedding";
 import { ConfigurationError } from "../errors";
 import { buildKindRegistry } from "../registry";
 import { assertGraphUniquenessScopesCompatible } from "../store/claims/uniqueness-scope-conflict";
-import { type ReconciledSchema } from "../store/store";
+import type { ReconciledSchema } from "../store/store-types";
 import { storedSchemaHashMatches } from "./manager";
 import { computeSchemaHash, serializeSchema } from "./serializer";
 

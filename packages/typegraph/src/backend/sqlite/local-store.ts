@@ -15,11 +15,8 @@ import {
   ImportOptionsSchema,
 } from "../../interchange/types";
 import { type SchemaManagerOptions } from "../../schema/manager";
-import {
-  type HistoryStore,
-  type RecordedReadStore,
-  type Store,
-} from "../../store/store";
+import { type HistoryStore, type RecordedReadStore } from "../../store/store";
+import type { Store } from "../../store/store-types";
 import {
   type HistoryStoreOptions,
   type LiveStoreOptions,

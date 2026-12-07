@@ -53,7 +53,8 @@ import {
   withBackendRead,
   withBackendWrite,
 } from "../store/statements";
-import { createStore, type Store } from "../store/store";
+import { createStore } from "../store/store";
+import type { Store } from "../store/store-types";
 import type { StoreOptions } from "../store/types";
 import { sha256Hex } from "../utils/hash";
 import { requireDefined } from "../utils/presence";

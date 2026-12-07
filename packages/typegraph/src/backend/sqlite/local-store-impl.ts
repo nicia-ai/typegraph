@@ -15,8 +15,8 @@ import {
   createStoreWithSchema,
   type HistoryStore,
   type RecordedReadStore,
-  type Store,
 } from "../../store/store";
+import type { Store } from "../../store/store-types";
 import { createSqliteTables } from "../drizzle/schema/sqlite";
 import { closeAfterFailure } from "../types";
 import { createLocalSqliteBackend } from "./local";

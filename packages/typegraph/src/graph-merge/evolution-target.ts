@@ -1,7 +1,7 @@
 import type { GraphDef } from "../core/define-graph";
 import type { EvolutionPlan } from "../schema/evolution-plan";
 import { storeRuntime } from "../store/runtime-port";
-import type { Store } from "../store/store";
+import type { Store } from "../store/store-types";
 import { MergePlanCapabilityError } from "./errors";
 
 /**

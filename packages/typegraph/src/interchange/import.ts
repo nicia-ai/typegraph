@@ -206,7 +206,7 @@ import {
   storeCaptureEnabled,
   storeRuntime,
 } from "../store/runtime-port";
-import { type Store } from "../store/store";
+import type { Store } from "../store/store-types";
 import { reviveStoredDateProps } from "../store/stored-date-revival";
 import { type CompositionNodeRef } from "../store/types";
 import { chunk } from "../utils/array";

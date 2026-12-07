@@ -174,8 +174,8 @@ export {
   transactionChildSurface,
   type TransactionDeleteNodeWithPolicy,
 } from "../store/runtime-port";
-export type { Store } from "../store/store";
 export { createStore, createStoreWithSchema } from "../store/store";
+export type { Store } from "../store/store-types";
 export {
   type Edge,
   type Node,

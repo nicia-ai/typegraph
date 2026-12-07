@@ -35,7 +35,7 @@ import {
   storeBackend,
   storeRuntime,
 } from "../store/runtime-port";
-import { type Store } from "../store/store";
+import type { Store } from "../store/store-types";
 import { compareStrings } from "../utils/compare";
 import { nowIso } from "../utils/date";
 import { requireDefined } from "../utils/presence";

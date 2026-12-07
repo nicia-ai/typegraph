@@ -12,7 +12,7 @@ import {
   anotherCopyInterchange,
   type StoreCopyInterchange,
 } from "../store/runtime-port";
-import type { Store } from "../store/store";
+import type { Store } from "../store/store-types";
 
 declare const INGESTION_IMPORT_TARGET_BRAND: unique symbol;
 
