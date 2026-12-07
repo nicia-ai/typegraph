@@ -263,3 +263,14 @@ rows:
       pattern: "at [s]tatementHandle"
       paths:
         - tests/backends/integration/kernel-handle-read-baselines.ts
+  - id: k1-4-recorded-control-no-binding-frame
+    family: none
+    count: 0
+    owner: K1-4
+    stage: C7
+    reason: "K1-4 stage: recordedControlStatementTarget:831 no-binding acquisition arm; kernel branch A2 owns removal before C7"
+    removal:
+      kind: pattern-absent
+      pattern: "at [r]ecordedControlStatementTarget \\(src/store/recorded-capture.ts:831\\)"
+      paths:
+        - tests/backends/integration/kernel-handle-read-baselines.ts

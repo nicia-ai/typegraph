@@ -6,6 +6,11 @@
  * The one kernel export that calls a backend member.
  */
 import { ConfigurationError } from "../../errors";
+import {
+  bindCaptureOverrideContext,
+  type CaptureOverrideSession,
+  isSessionCaptureOverride,
+} from "../capture-override-context";
 import { dispatchStatementClass } from "../statement-class";
 import {
   callStatementMember,
@@ -187,6 +192,12 @@ function invokeOverride(
       forwarded,
       directMember,
     );
+  if (isSessionCaptureOverride(override)) {
+    bindCaptureOverrideContext(
+      next,
+      operation.generationRecord as unknown as CaptureOverrideSession,
+    );
+  }
   return override(next, ...args);
 }
 

@@ -1599,13 +1599,33 @@ function settleCallSince(
 ): void {
   try {
     if (outcome.failed) {
-      failAtBoundary(
-        entry,
-        since,
-        outcome.failure,
-        entry[OPERATION_FAIL_SINCE] ??
-          entry[OPERATION_ROOT][OPERATION_KERNEL_SINCE],
-      );
+      try {
+        failAtBoundary(
+          entry,
+          since,
+          outcome.failure,
+          entry[OPERATION_FAIL_SINCE] ??
+            entry[OPERATION_ROOT][OPERATION_KERNEL_SINCE],
+        );
+      } catch (error) {
+        const failure = outcome.failure;
+        try {
+          if (
+            ((typeof failure === "object" && failure !== null) ||
+              typeof failure === "function") &&
+            Object.isExtensible(failure) &&
+            !("cause" in failure)
+          ) {
+            Object.defineProperty(failure, "cause", {
+              value: error,
+              configurable: true,
+            });
+          }
+        } catch {
+          // Cause attachment is optional; the work failure must still escape.
+        }
+        throw failure;
+      }
       const session: SessionCallbackView = entry[OPERATION_SESSION];
       if (
         entry[OPERATION_PARENT] === undefined &&
@@ -2402,8 +2422,8 @@ export function operationEntrySession(
  * 3. Otherwise the native transaction is doomed with `failure`.
  *
  * The pooled root has no transaction to decide for. On the success path the
- * caller makes no call at all, and the first test here is one integer
- * compare.
+ * caller makes no call at all. The boundary checks the kernel's failure
+ * evidence and the root's savepoint state before deciding whether to doom.
  */
 export function failAtBoundary(
   entry: OperationEntry,
@@ -3039,6 +3059,12 @@ export function installSessionCaptureOverrides<T extends CaptureOverrideTable>(
   }
   assertCaptureTable(table);
   const held = session[SESSION_TRANSACTION];
+  // The kernel generation belongs to this session. Its capture delegate
+  // reads the same live state as the legacy statement overlay, without
+  // cloning the Store's shared override table or changing a gateway proxy.
+  Object.defineProperty(session[SESSION_KERNEL], "recorded", {
+    value: session.recorded,
+  });
   const surface = deriveBackend(
     held,
     overrideTableMembers(
