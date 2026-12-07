@@ -17,7 +17,6 @@ import type { BackendCapabilities, TransactionBackend } from "../types";
 import type {
   CallId,
   ChargeSink,
-  DispatchKey,
   EpochPath,
   GenerationId,
   GenerationKind,
@@ -236,7 +235,6 @@ export class OperationRecord<
   readonly callRecord: CallRecord;
   readonly unitRecord: UnitRecord;
   readonly resolved: ResolvedOverrides | undefined;
-  boundMembers?: Map<DispatchKey, unknown>;
 
   constructor(
     kernel: KernelState,

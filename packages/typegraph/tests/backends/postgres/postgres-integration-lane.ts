@@ -21,8 +21,10 @@ import { createLocalPgliteBackend } from "../../../src/backend/postgres/pglite";
 import { requireDefined } from "../../../src/utils/presence";
 import { openReopenableNodePostgresStorage } from "../../helpers/reopenable-storage";
 import { openTracedNodePostgresConnection } from "../../helpers/traced-connection";
-import type { IntegrationSuiteSlice } from "../integration-registrations";
-import { createIntegrationTestSuite } from "../integration-test-suite";
+import {
+  createIntegrationTestSuite,
+  type IntegrationSuiteSelection,
+} from "../integration-test-suite";
 import {
   clearPostgresLaneData,
   connectPostgresLanePool,
@@ -30,9 +32,9 @@ import {
 } from "./postgres-lane-database";
 
 export function registerPostgresIntegrationLane(
-  params: Readonly<{ databaseUrl: string; slice: IntegrationSuiteSlice }>,
+  params: Readonly<{ databaseUrl: string }> & IntegrationSuiteSelection,
 ): void {
-  const { databaseUrl, slice } = params;
+  const { databaseUrl, ...selection } = params;
 
   describe.runIf(process.env["POSTGRES_URL"])(
     "PostgreSQL Integration Test Suite",
@@ -115,7 +117,7 @@ export function registerPostgresIntegrationLane(
           };
         },
         {
-          slice,
+          ...selection,
           driver: "node-postgres",
           openTracedConnection: (tableNameSets) =>
             openTracedNodePostgresConnection(databaseUrl, tableNameSets),

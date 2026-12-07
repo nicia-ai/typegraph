@@ -16,6 +16,8 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 import { requireDefined } from "../src/utils/presence";
+import { KERNEL_HANDLE_READ_REGISTRATIONS } from "./backends/integration/kernel-handle-read-registrations";
+import { KERNEL_ROUTING_REGISTRATIONS } from "./backends/integration/kernel-routing-registrations";
 import {
   INTEGRATION_REGISTRATIONS,
   type IntegrationRegistration,
@@ -155,6 +157,43 @@ function sharedSuitesUsingPerTestFileSnapshots(): readonly string[] {
 }
 
 describe("integration suite slices", () => {
+  it("runs KT-8 in its recorded entry once on each lane", () => {
+    expect(registrationNames(KERNEL_HANDLE_READ_REGISTRATIONS)).toEqual([
+      "registerWriteFaultInjectionIntegrationTests",
+    ]);
+    expect(registrationNames(INTEGRATION_REGISTRATIONS)).not.toContain(
+      "registerWriteFaultInjectionIntegrationTests",
+    );
+    for (const lane of EXPECTED_LANES) {
+      const file = path.join(
+        PACKAGE_ROOT,
+        `${lane}-kernel-handle-reads.test.ts`,
+      );
+      const entry = readFileSync(file, "utf8");
+      expect(entry).toContain(
+        'vi.mock("../../../src/backend/transaction-gateway"',
+      );
+      expect(entry).toContain(
+        "registrations: KERNEL_HANDLE_READ_REGISTRATIONS",
+      );
+    }
+  });
+
+  it("runs every kernel routing family in the dedicated entry on each lane", () => {
+    expect(registrationNames(KERNEL_ROUTING_REGISTRATIONS).toSorted()).toEqual([
+      "registerCaptureFlushOperationRoutingIntegrationTests",
+      "registerMergeOperationRoutingIntegrationTests",
+      "registerProvenanceInterchangeOperationRoutingIntegrationTests",
+      "registerSchemaOperationRoutingIntegrationTests",
+    ]);
+    for (const lane of EXPECTED_LANES) {
+      const file = path.join(PACKAGE_ROOT, `${lane}-operation-routing.test.ts`);
+      const entry = readFileSync(file, "utf8");
+      expect(entry).toContain('vi.mock("../../../src/store/kernel-binding"');
+      expect(entry).toContain("registrations: KERNEL_ROUTING_REGISTRATIONS");
+    }
+  });
+
   it("keeps shared suites free of snapshots keyed by the running test file", () => {
     expect(sharedSuitesUsingPerTestFileSnapshots()).toEqual([]);
   });

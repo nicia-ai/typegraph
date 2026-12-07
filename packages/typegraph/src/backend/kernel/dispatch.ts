@@ -205,12 +205,8 @@ export function dispatchOperation(
   const refusal = operationRefusal(kernel, owned);
   if (refusal !== undefined) refuse(refusal, key);
   const chain = owned.resolved?.get(key);
-  const boundMember = owned.boundMembers?.get(key);
   if (chain === undefined) {
-    return invokeBase(kernel, owned, key, args, false, boundMember);
-  }
-  if (typeof boundMember === "function") {
-    return invokeOverride(kernel, owned, key, chain, 0, args, boundMember);
+    return invokeBase(kernel, owned, key, args, false);
   }
   if (classifiedMember(key) === key) {
     const member = statementMemberValue(owned.scope.backend, key);
@@ -229,15 +225,10 @@ export function operationHasStatement(
   operation: KernelOperation,
   key: DispatchKey,
 ): boolean {
-  const owned = ownedOperation(kernel, operation);
-  if (classifiedMember(key) !== key) {
-    return hasStatementMember(owned.scope.backend, key);
-  }
-  const member = statementMemberValue(owned.scope.backend, key);
-  if (typeof member !== "function") return false;
-  owned.boundMembers ??= new Map();
-  owned.boundMembers.set(key, member);
-  return true;
+  return hasStatementMember(
+    ownedOperation(kernel, operation).scope.backend,
+    key,
+  );
 }
 
 /** Bind once; every call uses the dispatch path and its current refusal decision. */

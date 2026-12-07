@@ -39,6 +39,10 @@ import * as writeTransaction from "../../../src/store/operations/write-transacti
 import { withTransactionPreCommitHook } from "../../../src/store/recorded-capture";
 import { requireDefined } from "../../../src/utils/presence";
 import { integrationTestGraph } from "./fixtures";
+import {
+  isKernelDispatchInProgress,
+  observeKernelDispatches,
+} from "./kernel-routing-recorder";
 import type { IntegrationTestContext } from "./test-context";
 import {
   createEngineNativeBackend,
@@ -94,6 +98,8 @@ function routeOperations(): Routing {
   const entered: operationScope.TransactionSession[] = [];
   const parents: (number | undefined)[] = [];
   const minted: object[] = [];
+  const operations: operationScope.OperationEntry[] = [];
+  const transactions: GraphBackend[] = [];
   const calls: RoutedCall[] = [];
   let phase = "setup";
   const enterOperation = operationScope.enterOperation;
@@ -110,17 +116,20 @@ function routeOperations(): Routing {
     const transaction = operationScope.operationEntryBackend(
       entry,
     ) as GraphBackend;
+    operations.push(entry);
+    transactions.push(transaction);
     const overrides: Record<string, unknown> = {};
     for (const member of RECORDED_MEMBERS) {
       const call: unknown = transaction[member];
       if (typeof call !== "function") continue;
       overrides[member] = (...args: unknown[]): unknown => {
-        calls.push({
-          session,
-          member,
-          phase,
-          text: statementText(transaction, args),
-        });
+        if (!isKernelDispatchInProgress())
+          calls.push({
+            session,
+            member,
+            phase,
+            text: statementText(transaction, args),
+          });
         return Reflect.apply(call, transaction, args) as unknown;
       };
     }
@@ -138,6 +147,29 @@ function routeOperations(): Routing {
   const spy = vi
     .spyOn(operationScope, "enterOperation")
     .mockImplementation(recordingEnter);
+  const stopRecordingDispatches = observeKernelDispatches((record) => {
+    const index = operations.findLastIndex((operation, candidate) => {
+      const session = entered[candidate];
+      return (
+        session !== undefined &&
+        operationScope.kernelViewOf(operation)?.calls.get(record.call) ===
+          "active" &&
+        operationScope.kernelSessionOf(session).generation ===
+          record.generation &&
+        operationScope.kernelOperationOf(operation)?.scope.call === record.call
+      );
+    });
+    if (index === -1) return;
+    const session = entered[index];
+    const transaction = transactions[index];
+    if (session === undefined || transaction === undefined) return;
+    calls.push({
+      session,
+      member: record.key,
+      phase,
+      text: statementText(transaction, record.args),
+    });
+  });
   return {
     sessions,
     handles,
@@ -148,6 +180,7 @@ function routeOperations(): Routing {
       phase = next;
     },
     restore: () => {
+      stopRecordingDispatches();
       spy.mockRestore();
     },
   };

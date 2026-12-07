@@ -365,6 +365,30 @@ describe.each(ENGINES)("the Store's kernel registry on $name", (engine) => {
   });
 
   describe("Store kernel savepoint units (K-O10)", () => {
+    it("refuses a unit statement when the session gateway lacks executeStatement", async () => {
+      const backend = await engine.backend();
+      await backend.transaction(async (transaction) => {
+        const missing = deriveBackend(transaction, {});
+        Object.defineProperty(missing, "executeStatement", {
+          value: undefined,
+        });
+        const root = enterOperation(openTransactionSession(missing));
+        const operation = requireDefined(kernelOperationOf(root));
+        let refusal: unknown;
+        try {
+          await STORE_KERNEL.openUnit(operation, "missing_unit_statement");
+        } catch (error) {
+          refusal = error;
+        }
+        expect(refusal).toBeInstanceOf(CompilerInvariantError);
+        if (!(refusal instanceof CompilerInvariantError))
+          throw new Error("Expected the savepoint-capability invariant");
+        expect(refusal.message).toBe(
+          "Kernel unit statements are issued only on savepoint-capable sessions.",
+        );
+      });
+    });
+
     it("refuses the stale child and dispatches through the recovered epoch", async () => {
       const graph = nextGraph();
       const store = await createInitializedStore(graph, await engine.backend());
@@ -778,7 +802,7 @@ describe.each(ENGINES)("the Store's kernel registry on $name", (engine) => {
       });
     });
 
-    it("rechecks bound refusals without rereading the member", async () => {
+    it("rechecks bound refusals and resolves the member once per invocation", async () => {
       const graph = nextGraph();
       const backend = await engine.backend();
       await createInitializedStore(graph, backend);
@@ -804,7 +828,7 @@ describe.each(ENGINES)("the Store's kernel registry on $name", (engine) => {
         const params = { graphId: graph.id, kind: "Person", id: "absent" };
         await bound(params);
         await bound(params);
-        expect(reads).toBe(afterBind);
+        expect(reads - afterBind).toBe(2);
       });
     });
 

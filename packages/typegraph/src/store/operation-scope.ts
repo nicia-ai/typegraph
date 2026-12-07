@@ -113,6 +113,7 @@ import {
 } from "../backend/statement-members";
 import {
   dispatch,
+  hasStatement,
   type LegacyStatementSource,
   type StatementSource,
 } from "../backend/statements";
@@ -143,7 +144,10 @@ import {
   TransactionDoomedError,
 } from "../errors";
 import { sql as portableSql } from "../query/sql-fragment";
-import { asCompiledStatementSql } from "../query/sql-intent";
+import {
+  asCompiledStatementSql,
+  type CompiledStatementSql,
+} from "../query/sql-intent";
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 import {
   failStoreStep,
@@ -608,6 +612,9 @@ type OperationUnit = Readonly<{
   savepoint: EstablishedSavepoint;
 }>;
 
+/** The exact failure already judged inside a still-open operation unit. */
+const judgedUnitFailures = new WeakMap<OperationUnit, unknown>();
+
 /** A session gateway and the call layer a root call bound over it. */
 type OperationGatewayBinding = readonly [
   gateway: object,
@@ -667,6 +674,16 @@ function openSession<Engine extends TransactionBackend>(
     at: resolveBoundTransactionHandle(transaction),
   };
   const gateway = sessionGateway(transaction, liveness);
+  /** G4's generation-owned statements run before any Operation exists. */
+  function issueSessionGenerationStatement(
+    query: CompiledStatementSql,
+  ): Promise<void> {
+    if (!hasStatement(gateway, "executeStatement"))
+      throw new CompilerInvariantError(
+        "Kernel unit statements are issued only on savepoint-capable sessions.",
+      );
+    return dispatch(gateway, "executeStatement", query);
+  }
   /* eslint-disable no-restricted-syntax -- This module is the mint: a session over a transaction the Store opened or joined is built here and nowhere else. */
   const session = {
     [SESSION_TRANSACTION]: gateway,
@@ -680,7 +697,7 @@ function openSession<Engine extends TransactionBackend>(
           asCompiledStatementSql(portableSql.raw(statement)),
         );
         if (cleanup === undefined) {
-          await dispatch(gateway, "executeStatement", query);
+          await issueSessionGenerationStatement(query);
           return;
         }
         await executeOwnedSavepointCleanup(
@@ -688,8 +705,7 @@ function openSession<Engine extends TransactionBackend>(
           gateway,
           liveness.native,
           cleanup,
-          async (ownedQuery) =>
-            dispatch(gateway, "executeStatement", ownedQuery),
+          async (ownedQuery) => issueSessionGenerationStatement(ownedQuery),
         );
       }),
     ),
@@ -1351,9 +1367,7 @@ export function kernelOperationOf(
     (lazyExtent ? undefined : root[OPERATION_KERNEL]);
   const base =
     started ??
-    (lazyExtent ?
-      startLazyExtentCall(root)
-    : startSessionCall(root));
+    (lazyExtent ? startLazyExtentCall(root) : startSessionCall(root));
   if (started === undefined && !lazyExtent) {
     holdRootCall(root, base);
     root[OPERATION_SESSION][SESSION_UNBRACKETED].add(base);
@@ -2399,6 +2413,20 @@ export function failAtBoundary(
 ): void {
   if (!isOperation(entry)) return;
   const root = entry[OPERATION_ROOT];
+  // A lazy extent whose first dispatch was refused has no kernel call to
+  // judge. Looking one up here would retry the refused start during settlement.
+  if (root[OPERATION_EXTENT_LAZY] && root[OPERATION_MARKS] === since) return;
+  // A write frame can judge a failure before its enclosing call settles.
+  // The same failure has already been assigned to this unit, whether the
+  // gateway recorded its native state as pending or aborted. Judging it
+  // again would consume the unit's recovery and doom the transaction.
+  const unit = innermostUnitOpenedBy(root, since);
+  if (
+    unit !== undefined &&
+    judgedUnitFailures.has(unit) &&
+    judgedUnitFailures.get(unit) === failure
+  )
+    return;
   const kernelOperation = kernelOperationOf(entry);
   const effectMark = kernelSince ?? root[OPERATION_KERNEL_SINCE] ?? "unknown";
   // A decorated member can settle an inner statement, then reject its outer
@@ -2416,7 +2444,6 @@ export function failAtBoundary(
   );
   if (outcome === undefined || outcome === "unchanged") return;
   const native = entry[OPERATION_SESSION].native;
-  const unit = innermostUnitOpenedBy(root, since);
   if (outcome === "unit-pending") {
     if (
       unit === undefined ||
@@ -2426,6 +2453,7 @@ export function failAtBoundary(
         "A pending kernel unit has no matching native savepoint.",
       );
     }
+    judgedUnitFailures.set(unit, failure);
     return;
   }
   const { enclosingUnit } = entry[OPERATION_SESSION];

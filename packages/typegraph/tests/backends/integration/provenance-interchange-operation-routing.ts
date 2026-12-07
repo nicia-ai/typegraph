@@ -38,8 +38,23 @@ import type {
 import { openProvenanceStore } from "../../../src/graph-merge";
 import { exportGraphStream } from "../../../src/interchange";
 import { createRetractionCapability } from "../../../src/provenance";
-import { renderSql, type SqlFragment } from "../../../src/query/sql-fragment";
+import {
+  isSqlFragment,
+  renderSql,
+  type SqlFragment,
+} from "../../../src/query/sql-fragment";
 import * as operationScope from "../../../src/store/operation-scope";
+import { requireDefined } from "../../../src/utils/presence";
+import {
+  dispatchBelongsToSource,
+  isKernelDispatchInProgress,
+  type KernelDispatchRecord,
+  type KernelResolutionRecord,
+  type KernelStepRecord,
+  observeKernelDispatches,
+  observeKernelResolutions,
+  observeKernelSteps,
+} from "./kernel-routing-recorder";
 import type { IntegrationTestContext } from "./test-context";
 
 /** One backend member call that went through a recording handle. */
@@ -71,12 +86,43 @@ function kindOf(member: string, args: readonly unknown[]): string | undefined {
 
 type Recording = Readonly<{
   calls: RoutedCall[];
+  dispatchedCalls: RoutedCall[];
   /** The session each operation was entered from, by operation number. */
   entered: operationScope.TransactionSession[];
+  operations: operationScope.OperationEntry[];
+  resolutions: KernelResolutionRecord[];
+  steps: KernelStepRecord[];
+  dispatches: KernelDispatchRecord[];
   /** The operations a transaction-bound internal entered itself. */
   transactionEntries: number[];
   restore: () => void;
 }>;
+
+function expectKeyedStepOwnership(
+  recording: Recording,
+  dispatch: KernelDispatchRecord,
+  owner: object,
+  sibling: object,
+  generation: KernelDispatchRecord["generation"],
+  foreignGeneration: KernelDispatchRecord["generation"],
+): void {
+  function matches(
+    source: object,
+    sessionGeneration: KernelDispatchRecord["generation"] | undefined,
+  ): boolean {
+    return dispatchBelongsToSource(
+      dispatch,
+      source,
+      sessionGeneration,
+      recording.resolutions,
+      recording.steps,
+    );
+  }
+  expect(matches(owner, generation)).toBe(true);
+  expect(matches(owner, undefined)).toBe(false);
+  expect(matches(owner, foreignGeneration)).toBe(false);
+  expect(matches(sibling, generation)).toBe(false);
+}
 
 /**
  * Wraps the entry mints (`enterOperation`, and `enterTransactionOperation`,
@@ -89,8 +135,19 @@ type Recording = Readonly<{
  */
 function routeOperationsThroughRecordingHandles(): Recording {
   const calls: RoutedCall[] = [];
+  const dispatchedCalls: RoutedCall[] = [];
   const entered: operationScope.TransactionSession[] = [];
   const transactionEntries: number[] = [];
+  const operations: operationScope.OperationEntry[] = [];
+  const resolutions: KernelResolutionRecord[] = [];
+  const steps: KernelStepRecord[] = [];
+  const dispatches: KernelDispatchRecord[] = [];
+  const stopRecordingResolutions = observeKernelResolutions((record) => {
+    resolutions.push(record);
+  });
+  const stopRecordingSteps = observeKernelSteps((record) => {
+    steps.push(record);
+  });
   const enterOperation = operationScope.enterOperation;
   const enterTransactionOperation = operationScope.enterTransactionOperation;
   const storeSchemaWriteTransaction =
@@ -120,7 +177,7 @@ function routeOperationsThroughRecordingHandles(): Recording {
       call: (...args: Arguments) => Result,
     ): (...args: Arguments) => Result {
       return (...args) => {
-        if (forwarding === 0) {
+        if (forwarding === 0 && !isKernelDispatchInProgress()) {
           calls.push({
             session,
             operation,
@@ -163,6 +220,7 @@ function routeOperationsThroughRecordingHandles(): Recording {
     const routed = deriveBackend(entry as operationScope.Operation, {
       backend: handle as unknown as operationScope.OperationBackend,
     });
+    operations.push(routed);
     return routed;
   }
   /** The operation a boundary mint handed its callback, as {@link recordingEntry} routes it. */
@@ -171,6 +229,44 @@ function routeOperationsThroughRecordingHandles(): Recording {
   ): operationScope.Operation<Engine> {
     return recordingEntry(operation) as operationScope.Operation<Engine>;
   }
+  const stopRecordingDispatches = observeKernelDispatches((record) => {
+    dispatches.push(record);
+    const candidates = operations.flatMap((operation, index) => {
+      const session = entered[index];
+      if (session === undefined) return [];
+      const view = operationScope.kernelViewOf(operation);
+      if (
+        view?.calls.get(record.call) !== "active" ||
+        !dispatchBelongsToSource(
+          record,
+          operation,
+          operationScope.kernelSessionOf(session).generation,
+          resolutions,
+          steps,
+        )
+      )
+        return [];
+      return [index];
+    });
+    const index =
+      candidates.find((candidate) => transactionEntries.includes(candidate)) ??
+      candidates.at(-1);
+    if (index === undefined) return;
+    const session = entered[index];
+    if (session === undefined) return;
+    const call = {
+      session,
+      operation: index,
+      member: record.key,
+      kind: kindOf(record.key, record.args),
+      statement:
+        record.key === "execute" && isSqlFragment(record.args[0]) ?
+          record.args[0]
+        : undefined,
+    };
+    calls.push(call);
+    dispatchedCalls.push(call);
+  });
   const spies = [
     vi
       .spyOn(operationScope, "enterOperation")
@@ -224,9 +320,17 @@ function routeOperationsThroughRecordingHandles(): Recording {
   ];
   return {
     calls,
+    dispatchedCalls,
     entered,
+    operations,
+    resolutions,
+    steps,
+    dispatches,
     transactionEntries,
     restore: () => {
+      stopRecordingDispatches();
+      stopRecordingResolutions();
+      stopRecordingSteps();
       for (const spy of spies) spy.mockRestore();
     },
   };
@@ -234,7 +338,12 @@ function routeOperationsThroughRecordingHandles(): Recording {
 
 function clear(recording: Recording): void {
   recording.calls.length = 0;
+  recording.dispatchedCalls.length = 0;
   recording.entered.length = 0;
+  recording.operations.length = 0;
+  recording.resolutions.length = 0;
+  recording.steps.length = 0;
+  recording.dispatches.length = 0;
   recording.transactionEntries.length = 0;
 }
 
@@ -352,6 +461,7 @@ export function registerProvenanceInterchangeOperationRoutingIntegrationTests(
         ]);
         expect({
           died: report.died.map((fact) => fact.id),
+          kernelDispatches: recording.dispatchedCalls.length > 0,
           // The one session of the transition's transaction: the capture
           // overlay opens it and hands it to the Store.
           sessions: distinctSessions(recording).length,
@@ -367,6 +477,7 @@ export function registerProvenanceInterchangeOperationRoutingIntegrationTests(
           ),
         }).toEqual({
           died: ["fact"],
+          kernelDispatches: true,
           sessions: 1,
           otherSessions: 0,
           sourceRead: true,
@@ -449,6 +560,49 @@ export function registerProvenanceInterchangeOperationRoutingIntegrationTests(
           graphLocks: lockSql === undefined ? [] : [holdingOperation],
           throughTheOperation: true,
         });
+        if (lockSql !== undefined) {
+          const owner = requireDefined(recording.operations[holdingOperation]);
+          const session = requireDefined(recording.entered[holdingOperation]);
+          const step = requireDefined(
+            recording.steps.find((candidate) => candidate.source === owner),
+          );
+          const dispatch = requireDefined(
+            recording.dispatches.find(
+              (candidate) =>
+                candidate.call === step.operation.scope.call &&
+                candidate.generation === step.operation.scope.generation &&
+                isSqlFragment(candidate.args[0]) &&
+                renderSql(candidate.args[0], store.backend.dialect).sql ===
+                  lockSql,
+            ),
+          );
+          const sibling = requireDefined(
+            recording.operations.find(
+              (candidate, index) =>
+                index !== holdingOperation &&
+                recording.entered[index] === session,
+            ),
+          );
+          let foreignSession: operationScope.TransactionSession | undefined;
+          await store.transaction((tx) => {
+            foreignSession = operationScope.operationSession(
+              operationScope.enterTransactionOperation(tx),
+            );
+            return Promise.resolve();
+          });
+          const generation = operationScope.kernelSessionOf(session).generation;
+          const foreignGeneration = operationScope.kernelSessionOf(
+            requireDefined(foreignSession),
+          ).generation;
+          expectKeyedStepOwnership(
+            recording,
+            dispatch,
+            owner,
+            sibling,
+            generation,
+            foreignGeneration,
+          );
+        }
       } finally {
         recording.restore();
       }
@@ -559,6 +713,7 @@ export function registerProvenanceInterchangeOperationRoutingIntegrationTests(
         const [marker] = markers;
         expect({
           markers: markers.length,
+          kernelDispatches: recording.dispatchedCalls.length > 0,
           // The claim's inspection read the sidecar's active schema through
           // the same operation before it wrote.
           inspected:
@@ -574,7 +729,12 @@ export function registerProvenanceInterchangeOperationRoutingIntegrationTests(
                 (session) => session === recording.entered[marker.operation],
               ).length
             ),
-        }).toEqual({ markers: 1, inspected: true, enteredFromItsSession: 1 });
+        }).toEqual({
+          markers: 1,
+          kernelDispatches: true,
+          inspected: true,
+          enteredFromItsSession: 1,
+        });
       } finally {
         recording.restore();
       }

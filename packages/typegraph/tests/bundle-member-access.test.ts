@@ -35,8 +35,10 @@ import {
 } from "../src/backend/capabilities/bundle-registry";
 
 const PILOT_COUNT = 0;
-const GUARDED_FACADE_COUNT = 1;
+const GUARDED_FACADE_COUNT = 3;
 const GUARDED_FACADE_KEYS = [
+  "store/operation-scope.ts:681#executeStatement",
+  "store/operation-scope.ts:685#executeStatement",
   "graph-merge/store-operation.ts:551#executeStatement",
 ] as const;
 const ANNOTATED_RESIDUE_COUNT = 6;
@@ -173,7 +175,8 @@ const EXCLUDED_COUNT = 5;
 // the raw write guard's executeStatement and executeDdl reads: 447 -> 420.
 // The edge and node write-path conversions add one reasoned and seven
 // deferred probe reads: 420 -> 428.
-const TOTAL_ROW_COUNT = 428;
+// K1-3's two G4 session-bootstrap calls share a guarded helper with one probe: 428 -> 430.
+const TOTAL_ROW_COUNT = 430;
 const ANNOTATED_RESIDUE_KEYS = [
   "backend/migrate-recorded-time.ts:171#executeStatement",
   "backend/migrate-recorded-time.ts:178#executeStatement",
@@ -238,6 +241,11 @@ describe("live bundle member access scan (I6, T21)", () => {
         file: "graph-merge/store-operation.ts",
         member: "executeStatement",
         guard: "requireOperationStatementMembers",
+      }),
+      expect.objectContaining({
+        file: "store/operation-scope.ts",
+        member: "executeStatement",
+        guard: "hasStatement",
       }),
     ]);
 

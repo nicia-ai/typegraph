@@ -187,6 +187,13 @@ export const GUARDED_FACADE_SITES: readonly Readonly<{
     reason:
       "The durable-operation transaction requires its statement bundle before dispatching the evidence insert.",
   },
+  {
+    file: "store/operation-scope.ts",
+    member: "executeStatement",
+    guard: "hasStatement",
+    reason:
+      "G4 generation-owned unit statements require a savepoint-capable session gateway before dispatch; owner K1-5 (openTransactionSession).",
+  },
 ];
 
 function isEnclosingFunction(

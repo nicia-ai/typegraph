@@ -14,7 +14,6 @@ export { registerCapabilityBundleNoThrowIntegrationTests } from "./capability-bu
 export { registerCapabilityMemberDropMatrixIntegrationTests } from "./capability-member-drop-matrix";
 export { registerCapabilityPortBindingIntegrationTests } from "./capability-port-binding";
 export { registerCapabilityRefusalIntegrationTests } from "./capability-refusals";
-export { registerCaptureFlushOperationRoutingIntegrationTests } from "./capture-flush-operation-routing";
 export { registerClaimCompensationIntegrationTests } from "./claim-compensation";
 export { registerClaimKeyOwnerIntegrationTests } from "./claim-key-owner";
 export { registerClaimLookupPreferenceIntegrationTests } from "./claim-lookup-preference";
@@ -100,7 +99,6 @@ export { registerLineageConformanceIntegrationTests } from "./lineage-conformanc
 export { registerMatchResultFilteringIntegrationTests } from "./match-result-filtering";
 export { registerMatchResultRankingIntegrationTests } from "./match-result-ranking";
 export { registerMaterializeGraphIntegrationTests } from "./materialize-graph";
-export { registerMergeOperationRoutingIntegrationTests } from "./merge-operation-routing";
 export { registerMetadataPredicateIntegrationTests } from "./metadata-predicates";
 export { registerMigrateSchemaKindIntegrationTests } from "./migrate-schema-kinds";
 export { registerMixedCaseAliasIntegrationTests } from "./mixed-case-alias";
@@ -128,7 +126,6 @@ export {
 } from "./plain-cursor-compatibility";
 export { registerPredicateIntegrationTests } from "./predicates";
 export { registerProvenanceIntegrationTests } from "./provenance";
-export { registerProvenanceInterchangeOperationRoutingIntegrationTests } from "./provenance-interchange-operation-routing";
 export { registerProvenanceRelationshipFactRecipeTests } from "./provenance-relationship-fact-recipe";
 export { registerQueryFragmentIntegrationTests } from "./query-fragments";
 export { registerQueryHookIntegrationTests } from "./query-hooks";
@@ -158,7 +155,6 @@ export { registerRemovedEndpointExistenceIntegrationTests } from "./removed-endp
 export { registerReservedAliasPrefixIntegrationTests } from "./reserved-alias-prefix";
 export { registerSavepointRecoveryIntegrationTests } from "./savepoint-recovery";
 export { registerSchemaCheckedReadIntegrationTests } from "./schema-checked-read";
-export { registerSchemaOperationRoutingIntegrationTests } from "./schema-operation-routing";
 export { registerSearchPaginationIntegrationTests } from "./search-pagination";
 export { registerSelectiveRetryIntegrationTests } from "./selective-retry";
 export { registerSetNodeMutationIntegrationTests } from "./set-node-mutation";
@@ -198,5 +194,4 @@ export { registerValidityLowerBoundIntegrationTests } from "./validity-lower-bou
 export { registerVectorSearchFreshSessionIntegrationTests } from "./vector-search-fresh-session";
 export { registerVersionComparisonRecipeTests } from "./version-comparison-recipe";
 export { registerWeightedShortestPathExtractionIntegrationTests } from "./weighted-shortest-path-extraction";
-export { registerWriteFaultInjectionIntegrationTests } from "./write-fault-injection";
 export { registerWriteFenceConformanceIntegrationTests } from "./write-fence-conformance";
