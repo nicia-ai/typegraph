@@ -709,7 +709,7 @@ export type EdgeCardinalityClaimMode =
       support: ReturnType<typeof claimSupport>;
     }>;
 
-export function edgeCardinalityClaimMode(
+function edgeCardinalityClaimMode(
   support: ClaimSupport,
   guardedClaim: StatementCallable<"claimEdgeCardinalityGuarded"> | undefined,
 ): EdgeCardinalityClaimMode {
