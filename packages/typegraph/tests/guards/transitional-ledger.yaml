@@ -16,7 +16,7 @@ rows:
     count: 2
     owner: L
     stage: L
-    reason: "Node precondition helpers take StatementSource whose legacy arm admits a raw transaction (W2b-early)"
+    reason: Node precondition helpers take StatementSource whose legacy arm admits a raw transaction (W2b-early)
     removal:
       kind: family-at-or-below-floor
       family: raw:operations/node
@@ -25,7 +25,7 @@ rows:
     count: 3
     owner: L
     stage: L
-    reason: "Node kind update and find-by-constraint helpers take StatementSource whose legacy arm admits a raw transaction (R-a1 P10)"
+    reason: Node kind update and find-by-constraint helpers take StatementSource whose legacy arm admits a raw transaction (R-a1 P10)
     removal:
       kind: family-at-or-below-floor
       family: raw:operations/node
@@ -34,7 +34,7 @@ rows:
     count: 6
     owner: L
     stage: L
-    reason: "Write helpers take StatementSource or BoundarySource whose legacy arm admits a raw transaction (W2b-early)"
+    reason: Write helpers take StatementSource or BoundarySource whose legacy arm admits a raw transaction (W2b-early)
     removal:
       kind: family-at-or-below-floor
       family: raw:operations/write
@@ -43,7 +43,7 @@ rows:
     count: 1
     owner: L
     stage: L
-    reason: "Write schema-fence helper takes KeyedSource whose legacy source arm admits a raw transaction"
+    reason: Write schema-fence helper takes KeyedSource whose legacy source arm admits a raw transaction
     removal:
       kind: family-at-or-below-floor
       family: raw:operations/write
@@ -52,7 +52,7 @@ rows:
     count: 8
     owner: L
     stage: L
-    reason: "Claim helpers take StatementSource whose legacy arm admits a raw transaction (W2b-early)"
+    reason: Claim helpers take StatementSource whose legacy arm admits a raw transaction (W2b-early)
     removal:
       kind: family-at-or-below-floor
       family: raw:claims
@@ -61,7 +61,7 @@ rows:
     count: 3
     owner: L
     stage: L
-    reason: "Insert dispatch and validity-end helpers take StatementSource whose legacy arm admits a raw transaction (W2b-early)"
+    reason: Insert dispatch and validity-end helpers take StatementSource whose legacy arm admits a raw transaction (W2b-early)
     removal:
       kind: family-at-or-below-floor
       family: raw:store
@@ -70,25 +70,16 @@ rows:
     count: 1
     owner: L
     stage: L
-    reason: "readRevisionOriginFrom takes StatementSource whose legacy arm admits a raw transaction (C6b I-early)"
+    reason: readRevisionOriginFrom takes StatementSource whose legacy arm admits a raw transaction (C6b I-early)
     removal:
       kind: family-at-or-below-floor
       family: raw:recorded-capture
   - id: raw-recorded-capture-r-b1
     family: raw:recorded-capture
-    count: 9
+    count: 6
     owner: L
     stage: L
-    reason: "recorded read helpers take KeyedSource whose legacy arm is counted as raw until legacy-arm deletion (C6b R-b1)"
-    removal:
-      kind: family-at-or-below-floor
-      family: raw:recorded-capture
-  - id: raw-recorded-capture-e-core
-    family: raw:recorded-capture
-    count: 1
-    owner: L
-    stage: L
-    reason: "E-core-1 RAW +1 (FOLD-C6b R1): lockRecordedGraphWrite widened to StatementSource for B2b; removed by legacy-arm deletion"
+    reason: recorded read helpers take KeyedSource whose legacy arm is counted as raw until legacy-arm deletion (C6b R-b1)
     removal:
       kind: family-at-or-below-floor
       family: raw:recorded-capture
@@ -97,7 +88,7 @@ rows:
     count: 8
     owner: L
     stage: L
-    reason: "search-sync KeyedSource legacy arm counted as raw until legacy-arm deletion (C6b W2a)"
+    reason: search-sync KeyedSource legacy arm counted as raw until legacy-arm deletion (C6b W2a)
     removal:
       kind: family-at-or-below-floor
       family: raw:search-sync
@@ -106,7 +97,7 @@ rows:
     count: 1
     owner: L
     stage: L
-    reason: "store KeyedSource legacy arm counted as raw until legacy-arm deletion (C6b W2a)"
+    reason: store KeyedSource legacy arm counted as raw until legacy-arm deletion (C6b W2a)
     removal:
       kind: family-at-or-below-floor
       family: raw:store
@@ -115,7 +106,7 @@ rows:
     count: 1
     owner: L
     stage: L
-    reason: "store read helper takes KeyedSource whose legacy arm is counted as raw until legacy-arm deletion (C6b R-b1)"
+    reason: store read helper takes KeyedSource whose legacy arm is counted as raw until legacy-arm deletion (C6b R-b1)
     removal:
       kind: family-at-or-below-floor
       family: raw:store
@@ -124,7 +115,7 @@ rows:
     count: 8
     owner: L
     stage: L
-    reason: "Iterative-algorithm helpers take KeyedSource whose legacy source arm admits a raw transaction"
+    reason: Iterative-algorithm helpers take KeyedSource whose legacy source arm admits a raw transaction
     removal:
       kind: family-at-or-below-floor
       family: raw:store
@@ -133,7 +124,7 @@ rows:
     count: 0
     owner: O1/O2
     stage: L
-    reason: "Transitional WriteTargetReadOverlay / mintOverlaidSession overlay in write-executor.ts"
+    reason: Transitional WriteTargetReadOverlay / mintOverlaidSession overlay in write-executor.ts
     removal:
       kind: pattern-absent
       pattern: "[W]riteTargetReadOverlay|[m]intOverlaidSession"
@@ -144,7 +135,7 @@ rows:
     count: 0
     owner: C6b
     stage: L
-    reason: "Carry tables and legacy StatementSource arm remain until the legacy-arm deletion"
+    reason: Carry tables and legacy StatementSource arm remain until the legacy-arm deletion
     removal:
       kind: all
       checks:
@@ -159,7 +150,7 @@ rows:
           paths:
             - src
         - kind: pattern-present
-          pattern: "^export type [S]tatementSource = Operation;$"
+          pattern: ^export type [S]tatementSource = Operation;$
           paths:
             - src/backend/statements.ts
   - id: legacy-bundle-source-mint
@@ -167,7 +158,7 @@ rows:
     count: 0
     owner: L
     stage: L
-    reason: "Legacy statement-source arm and legacyBundleSource mint remain until L deletes them"
+    reason: Legacy statement-source arm and legacyBundleSource mint remain until L deletes them
     removal:
       kind: all
       checks:
@@ -181,7 +172,7 @@ rows:
           paths:
             - src
         - kind: pattern-present
-          pattern: "^export type [S]tatementSource = Operation;$"
+          pattern: ^export type [S]tatementSource = Operation;$
           paths:
             - src/backend/statements.ts
   - id: k1-direct-callback-generations
@@ -189,12 +180,12 @@ rows:
     count: 0
     owner: K2b-2
     stage: C7
-    reason: "Direct-callback generations not ended via withDirectSession; E1 native-end hook deferred past L to K2b-2"
+    reason: Direct-callback generations not ended via withDirectSession; E1 native-end hook deferred past L to K2b-2
     removal:
       kind: all
       checks:
         - kind: pattern-present
-          pattern: "function [w]ithDirectSession"
+          pattern: function [w]ithDirectSession
           paths:
             - src/store/kernel-binding.ts
         - kind: pattern-present
@@ -206,7 +197,7 @@ rows:
     count: 0
     owner: K2b-2
     stage: C7
-    reason: "E-core legacy proof arm in clock.ts; removed when the legacy StatementSource arm is deleted"
+    reason: E-core legacy proof arm in clock.ts; removed when the legacy StatementSource arm is deleted
     removal:
       kind: pattern-absent
       pattern: '[a]rm: "legacy"'
@@ -217,7 +208,7 @@ rows:
     count: 0
     owner: L
     stage: L
-    reason: "BoundarySource union remains in write operations until L removes the interim source arm"
+    reason: BoundarySource union remains in write operations until L removes the interim source arm
     removal:
       kind: pattern-absent
       pattern: "[B]oundarySource"
@@ -228,7 +219,7 @@ rows:
     count: 0
     owner: K2b-2
     stage: C7
-    reason: "Test helper enterRootOperation remains until K2b-2 replaces hand-spelled root minting"
+    reason: Test helper enterRootOperation remains until K2b-2 replaces hand-spelled root minting
     removal:
       kind: pattern-absent
       pattern: "[e]nterRootOperation"

@@ -565,7 +565,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 4
+        "b": 2
       },
       "baseline": {
         "s": 0,
@@ -573,7 +573,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 4
+        "b": 2
       }
     },
     "src/interchange/import.ts": {
@@ -1565,7 +1565,9 @@
         "v": 0,
         "b": 0
       },
-      "projectionMembers": ["createHistoryStoreBackendProjection"]
+      "projectionMembers": [
+        "createHistoryStoreBackendProjection"
+      ]
     },
     "src/store/insert-dispatch.ts": {
       "floor": {
@@ -2106,7 +2108,9 @@
         "v": 0,
         "b": 7
       },
-      "projectionMembers": ["createRecordedBackend"]
+      "projectionMembers": [
+        "createRecordedBackend"
+      ]
     },
     "src/store/recorded-capture/clock.ts": {
       "floor": {
