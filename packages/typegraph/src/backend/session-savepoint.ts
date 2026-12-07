@@ -148,7 +148,7 @@ type SessionSavepointPort = Readonly<{
     | Readonly<{
         open: () => Promise<void>;
         release: () => Promise<void>;
-        rollback: () => Promise<void>;
+        rollback: (cause: unknown) => Promise<void>;
       }>
     | undefined;
   enterDriverScope?: DriverSavepointScope | undefined;
@@ -285,7 +285,7 @@ export async function runSessionSavepoint<T>(
     try {
       if (unitIssuer === undefined)
         await executeCleanup(`ROLLBACK TO SAVEPOINT ${savepoint}`, "rollback");
-      else await unitIssuer.rollback();
+      else await unitIssuer.rollback(cause);
       // Whatever a failure inside the unit aborted or left pending is undone.
       if (established !== undefined)
         restoreSavepointUnit(established.native, established.unit);

@@ -36,6 +36,7 @@ import {
   unoverlaid,
   withOverrides,
 } from "../src/backend/statements";
+import { gatewayFailureCounted } from "../src/backend/transaction-gateway";
 import type { AdapterBackend, GraphBackend } from "../src/backend/types";
 import { asNodeId, defineGraph, defineNode } from "../src/core";
 import {
@@ -67,6 +68,7 @@ import {
   type Operation,
   operationEffectMarks,
   type OperationEntry,
+  operationKernelEffectMark,
   operationSession,
   resumeAdoptionForFlush,
   rowOutcome,
@@ -75,6 +77,7 @@ import {
   storeOperationOf,
   type TransactionSession,
   withKernelStep,
+  withOpenerExtent,
 } from "../src/store/operation-scope";
 import { requireDefined } from "../src/utils/presence";
 import { faultGatedBackend } from "./helpers/write-fault-gate";
@@ -490,6 +493,68 @@ describe.each(ENGINES)("the Store's kernel registry on $name", (engine) => {
       await expect(
         store.nodes.Person.getById(asNodeId<typeof Person>("after-no-effect")),
       ).resolves.toMatchObject({ name: "After no effect" });
+    });
+
+    it("keeps an effect failure counted when a sibling sees the same error before judgment", async () => {
+      const failure = new Error("effect failed and sibling was refused");
+      const backend = await engine.backend();
+      await expect(
+        backend.transaction(async (transaction) => {
+          const failing = deriveBackend(transaction, {
+            insertNode: () => Promise.reject(failure),
+            getNode: () => Promise.reject(failure),
+          });
+          const session = openTransactionSession(failing);
+          const root = enterCall(enterOperation(session));
+          const since = operationEffectMarks(root);
+          const kernelSince = STORE_KERNEL.effectMark(
+            requireDefined(kernelOperationOf(root)),
+          );
+          try {
+            await expect(
+              root.backend.insertNode({
+                graphId: "receipt",
+                kind: "Person",
+                id: "failed",
+                props: { name: "Failed" },
+              }),
+            ).rejects.toBe(failure);
+            const sibling = enterOperation(session);
+            await expect(
+              sibling.backend.getNode("receipt", "Person", "failed"),
+            ).rejects.toBe(failure);
+            expect(gatewayFailureCounted(failure)).toBe("counted");
+            failAtBoundary(root, since, failure, kernelSince);
+            expect(requireDefined(kernelViewOf(root)).doomed).toBe(true);
+          } finally {
+            exitCall(root);
+          }
+        }),
+      ).rejects.toBeInstanceOf(TransactionDoomedError);
+    });
+
+    it("does not reuse a prior kernel mark while a second opener extent is lazy", async () => {
+      const backend = await engine.backend();
+      await backend.transaction(async (transaction) => {
+        const root = enterOperation(openTransactionSession(transaction));
+        await withOpenerExtent(root, () =>
+          root.backend.deleteNode({
+            graphId: "lazy-mark",
+            kind: "Person",
+            id: "missing",
+          }),
+        );
+        const failure = new Error("second extent failed before dispatch");
+        expect(() =>
+          withOpenerExtent(root, () => {
+            const child = enterOperation(operationSession(root), root);
+            expect(operationKernelEffectMark(child)).toBeUndefined();
+            throw failure;
+          }),
+        ).toThrow(failure);
+        expect(requireDefined(kernelViewOf(root)).doomed).toBe(false);
+        expect(operationSession(root).native.calls.inFlight).toBe(0);
+      });
     });
 
     it("counts a decorated member's inner effect missing from the kernel mark", async () => {

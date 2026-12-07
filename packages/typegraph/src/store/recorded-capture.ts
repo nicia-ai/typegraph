@@ -945,12 +945,12 @@ export async function runRecordedTransactionSavepoint<T>(
         release: async () => {
           await STORE_KERNEL.releaseUnit(requireDefined(unitOperation));
         },
-        rollback: async () => {
+        rollback: async (cause: unknown) => {
           const outcome = await STORE_KERNEL.rollbackUnit(
             requireDefined(unitOperation),
           );
           if (outcome.result === "failed") {
-            throw new Error("The kernel savepoint rollback failed.");
+            throw new Error("The kernel savepoint rollback failed.", { cause });
           }
           unitOperation = outcome.operation;
         },

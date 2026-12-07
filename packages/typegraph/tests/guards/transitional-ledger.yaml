@@ -239,7 +239,7 @@ rows:
     count: 2
     owner: K1-5
     stage: C7
-    reason: "K1-3 generation bootstrap probes and dispatches two guarded statement accesses until K1-5 removes openTransactionSession"
+    reason: "K1-3 openSession/issueSessionGenerationStatement has +2 guarded accesses: hasStatement(gateway, executeStatement) and dispatch(gateway, executeStatement, query); K1-5 removes them"
     removal:
       kind: family-at-or-below-floor
       family: bundle-access:guarded-facade

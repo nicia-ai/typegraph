@@ -278,6 +278,45 @@ describe("recorded-capture write-surface parity", () => {
     await expect(outcome).rejects.toBeInstanceOf(TransactionDoomedError);
   });
 
+  it("retains the original cause when the kernel rollback fails", async () => {
+    const backend = createTestBackend();
+    const statementExecution = statementExecutionVerdict(backend);
+    expect(statementExecution.supported).toBe(true);
+    if (!statementExecution.supported) return;
+    const cause = new Error("original unit failure");
+    const escaped = await backend
+      .transaction(async (target) => {
+        const executeStatement = target.executeStatement;
+        if (executeStatement === undefined)
+          throw new Error("Expected statement execution on the test target");
+        const failing = deriveBackend(target, {
+          async executeStatement(statement): Promise<void> {
+            const sql = statement.chunks
+              .filter((chunk) => chunk.kind === "text")
+              .map((chunk) => chunk.value)
+              .join("");
+            if (sql.startsWith("ROLLBACK TO SAVEPOINT"))
+              throw new Error("injected rollback failure");
+            await executeStatement(statement);
+          },
+        });
+        const operation = enterOperation(openTransactionSession(failing));
+        await runRecordedTransactionSavepoint(
+          operation,
+          operation.backend,
+          statementExecution,
+          "typegraph_capture_failed_rollback",
+          () =>
+            Promise.resolve({ action: "rollback", value: undefined, cause }),
+        );
+      })
+      .catch((error: unknown) => error);
+    expect(escaped).toBeInstanceOf(SavepointRecoveryFailure);
+    if (!(escaped instanceof SavepointRecoveryFailure)) return;
+    expect(escaped.errors[0]).toBe(cause);
+    expect(escaped.errors[1]).toMatchObject({ cause });
+  });
+
   it("refuses a session whose recorded slot holds a value recorded capture did not bind, instead of reading it as unbound", () => {
     const session = openTransactionSession(createTestBackend());
     const operation = enterOperation(session);

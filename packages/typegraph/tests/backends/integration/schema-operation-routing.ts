@@ -82,6 +82,7 @@ type Recording = Readonly<{
   received: ReceivedCall[];
   opened: OpenedSession[];
   entered: EnteredOperation[];
+  siblings: Map<object, operationScope.OperationEntry>;
   steps: KernelStepRecord[];
   resolutions: KernelResolutionRecord[];
   dispatches: KernelDispatchRecord[];
@@ -131,6 +132,7 @@ function recordSchemaChannel(base: AdapterBackend<unknown>) {
     received: [],
     opened: [],
     entered: [],
+    siblings: new Map(),
     steps: [],
     resolutions: [],
     dispatches: [],
@@ -273,6 +275,7 @@ function recordSchemaChannel(base: AdapterBackend<unknown>) {
       ) as operationScope.OperationBackend,
     });
     recording.entered.push({ session, operation: routed });
+    recording.siblings.set(routed, enterOperation(session));
     return routed as Entry;
   }
   const enterOperation = operationScope.enterOperation;
@@ -413,6 +416,7 @@ function expectKeyedStepOwnership(recording: Recording): void {
   const foreign = requireDefined(
     recording.entered.find((entry) => entry.session !== owner.session),
   );
+  const sibling = requireDefined(recording.siblings.get(owner.operation));
   const generation = operationScope.kernelSessionOf(owner.session).generation;
   const foreignGeneration = operationScope.kernelSessionOf(
     foreign.session,
@@ -432,6 +436,7 @@ function expectKeyedStepOwnership(recording: Recording): void {
   expect(matches(owner.operation, undefined)).toBe(false);
   expect(matches(owner.operation, foreignGeneration)).toBe(false);
   expect(matches(foreign.operation, generation)).toBe(false);
+  expect(matches(sibling, generation)).toBe(false);
 }
 
 const RoutedPerson = defineNode("RoutedPerson", {

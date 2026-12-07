@@ -144,7 +144,10 @@ export function gatewayFailureCounted(
 
 function recordGatewayFailureCounted(error: unknown, counted: boolean): void {
   if (isObject(error)) {
-    GATEWAY_FAILURE_COUNTS.set(error, counted);
+    GATEWAY_FAILURE_COUNTS.set(
+      error,
+      GATEWAY_FAILURE_COUNTS.get(error) === true || counted,
+    );
   }
 }
 

@@ -961,9 +961,12 @@ export function enterOperation(
     [OPERATION_UNITS]: undefined,
     [OPERATION_SINCE]: parent?.[OPERATION_ROOT][OPERATION_MARKS] ?? 0,
     [OPERATION_FAIL_SINCE]:
-      parentKernelOperation === undefined ? undefined : (
-        STORE_KERNEL.effectMark(parentKernelOperation)
-      ),
+      (
+        parentKernelOperation === undefined ||
+        parent?.[OPERATION_ROOT][OPERATION_EXTENT_LAZY]
+      ) ?
+        undefined
+      : STORE_KERNEL.effectMark(parentKernelOperation),
     [OPERATION_MARKS]: 0,
     [OPERATION_BINDINGS]: undefined,
     [OPERATION_KERNEL]: undefined,
@@ -1594,24 +1597,27 @@ function settleCallSince(
   since: number,
   outcome: CallOutcome,
 ): void {
-  if (outcome.failed) {
-    failAtBoundary(
-      entry,
-      since,
-      outcome.failure,
-      entry[OPERATION_FAIL_SINCE] ??
-        entry[OPERATION_ROOT][OPERATION_KERNEL_SINCE],
-    );
-    const session: SessionCallbackView = entry[OPERATION_SESSION];
-    if (
-      entry[OPERATION_PARENT] === undefined &&
-      (session[SESSION_CALLBACK]?.refusal !== undefined ||
-        isNativeTransactionEnding(session.native))
-    ) {
-      doomNativeTransaction(session.native, outcome.failure);
+  try {
+    if (outcome.failed) {
+      failAtBoundary(
+        entry,
+        since,
+        outcome.failure,
+        entry[OPERATION_FAIL_SINCE] ??
+          entry[OPERATION_ROOT][OPERATION_KERNEL_SINCE],
+      );
+      const session: SessionCallbackView = entry[OPERATION_SESSION];
+      if (
+        entry[OPERATION_PARENT] === undefined &&
+        (session[SESSION_CALLBACK]?.refusal !== undefined ||
+          isNativeTransactionEnding(session.native))
+      ) {
+        doomNativeTransaction(session.native, outcome.failure);
+      }
     }
+  } finally {
+    exitSettledCall(entry, outcome.failed ? "threw" : "returned");
   }
-  exitSettledCall(entry, outcome.failed ? "threw" : "returned");
 }
 
 /**
@@ -2379,10 +2385,9 @@ export function operationEntrySession(
  * ({@link settleCall}) and at every row outcome a composite returns as a
  * value ({@link rowOutcome}); nothing else decides it.
  *
- * 1. No effect-bearing statement of the root call settled since `since`
- *    (its marks are not past it, a rollback below it included): nothing. The
- *    failure was decided before the work's first effect, and the transaction
- *    stays usable and unchanged.
+ * 1. The kernel's effect mark and the gateway's failure receipt establish no
+ *    effect since `kernelSince`: nothing. A rollback below the mark also
+ *    leaves the transaction usable and unchanged.
  * 2. Otherwise, when the root call holds open a savepoint unit established
  *    at or before `since`, the innermost such unit records the failure as
  *    pending (`recordSavepointUnitFailure`): no statement but its owned
@@ -2588,6 +2593,7 @@ export function operationKernelEffectMark(
 ): EffectMark | undefined {
   if (!(OPERATION_SESSION in entry)) return undefined;
   const root = entry[OPERATION_ROOT];
+  if (root[OPERATION_EXTENT_LAZY]) return undefined;
   const call = activeKernelUnits.get(root) ?? root[OPERATION_KERNEL];
   return call === undefined ? undefined : STORE_KERNEL.effectMark(call);
 }
