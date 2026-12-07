@@ -86,6 +86,7 @@ export async function lockNodeRows(
   ids: readonly string[],
   lock: NodeRowLock,
   batchPointRead?: BatchPointRead,
+  /** @internal This `source`'s already-resolved write fence plan. */
   resolvedPlan?: NodeRowLockPlan,
 ): Promise<readonly NodeRow[]> {
   if (ids.length === 0) return [];

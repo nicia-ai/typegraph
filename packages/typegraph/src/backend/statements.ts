@@ -217,10 +217,10 @@ export function statementMembers<M extends BindableStatementKey>(
  * false when an override replaces it on `source`.
  */
 export function isBundledStatement(
-  source: StatementSource,
+  source: StatementSource | KeyedSource<never>,
   key: BundledNodeSetUpdateKey,
   /** @internal Already resolved statement handle. */
-  target: object = statementHandle(source),
+  target: object = statementHandle(unkeyedSource(source)),
 ): boolean {
   const member = statementMemberValue(target, key);
   return typeof member === "function" && isBundledNodeSetUpdateMember(member);
@@ -247,7 +247,7 @@ export function resolveNodeSetUpdateMember(
   return {
     present: hasStatementOnTarget(target, key),
     get bundled() {
-      return isBundledStatement(unkeyedSource(source), key, target);
+      return isBundledStatement(source, key, target);
     },
     get facts() {
       return operationFacts(source, target);

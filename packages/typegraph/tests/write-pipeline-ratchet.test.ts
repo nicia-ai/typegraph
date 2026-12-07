@@ -647,7 +647,7 @@ const noRestrictedSyntax = builtinRules.get("no-restricted-syntax");
 if (noRestrictedSyntax === undefined)
   throw new Error("ESLint no longer ships no-restricted-syntax.");
 const accessorRestriction = WRITE_PIPELINE_RESTRICTIONS.find((restriction) =>
-  restriction.selector.includes("arguments.1.value"),
+  restriction.selector.includes("resolveNodeSetUpdateMember"),
 );
 if (accessorRestriction === undefined)
   throw new Error("Set-update accessor write restriction is missing.");
