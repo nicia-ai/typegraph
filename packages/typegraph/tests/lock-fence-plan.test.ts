@@ -245,7 +245,9 @@ describe("T15 — J1 lockRecordedGraphWrite", () => {
     try {
       logged.reset();
       await expect(
-        lockRecordedGraphWrite(logged.backend, "graph-a", undefined),
+        withBackendWrite(logged.backend, (operation) =>
+          lockRecordedGraphWrite(operation, "graph-a", undefined),
+        ),
       ).resolves.toBeDefined();
       expect(
         advisoryLockIndices(
@@ -263,7 +265,9 @@ describe("T15 — J1 lockRecordedGraphWrite", () => {
     try {
       logged.reset();
       await expect(
-        lockRecordedGraphWrite(logged.backend, "graph-a", undefined),
+        withBackendWrite(logged.backend, (operation) =>
+          lockRecordedGraphWrite(operation, "graph-a", undefined),
+        ),
       ).resolves.toBeDefined();
       expect(
         advisoryLockIndices(
@@ -283,7 +287,9 @@ describe("T15 — J1 lockRecordedGraphWrite", () => {
     try {
       logged.reset();
       await expect(
-        lockRecordedGraphWrite(logged.backend, "graph-a", undefined),
+        withBackendWrite(logged.backend, (operation) =>
+          lockRecordedGraphWrite(operation, "graph-a", undefined),
+        ),
       ).resolves.toBeDefined();
       expect(
         advisoryLockIndices(
@@ -304,7 +310,9 @@ describe("T15 — J1 lockRecordedGraphWrite", () => {
       const target = overlayCapabilities(logged.backend, undeclared);
       logged.reset();
       await expect(
-        lockRecordedGraphWrite(target, "graph-a", undefined),
+        withBackendWrite(target, (operation) =>
+          lockRecordedGraphWrite(operation, "graph-a", undefined),
+        ),
       ).rejects.toThrow(
         expect.objectContaining({
           details: expect.objectContaining({
@@ -330,7 +338,9 @@ describe("T15 — J1 lockRecordedGraphWrite", () => {
     try {
       logged.reset();
       await expect(
-        lockRecordedGraphWrite(logged.backend, "graph-a", undefined),
+        withBackendWrite(logged.backend, (operation) =>
+          lockRecordedGraphWrite(operation, "graph-a", undefined),
+        ),
       ).resolves.toBeDefined();
       expect(
         advisoryLockIndices(
@@ -350,7 +360,9 @@ describe("T15 — J1 lockRecordedGraphWrite", () => {
     try {
       logged.reset();
       await expect(
-        lockRecordedGraphWrite(logged.backend, "graph-a", undefined),
+        withBackendWrite(logged.backend, (operation) =>
+          lockRecordedGraphWrite(operation, "graph-a", undefined),
+        ),
       ).resolves.toBeDefined();
       expect(
         rowFenceAcquireIndices(
@@ -377,7 +389,9 @@ describe("T15 — J1 lockRecordedGraphWrite", () => {
     try {
       logged.reset();
       await expect(
-        lockRecordedGraphWrite(logged.backend, "graph-a", undefined),
+        withBackendWrite(logged.backend, (operation) =>
+          lockRecordedGraphWrite(operation, "graph-a", undefined),
+        ),
       ).resolves.toBeDefined();
       expect(
         advisoryLockIndices(
