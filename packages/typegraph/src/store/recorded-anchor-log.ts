@@ -274,9 +274,7 @@ export async function pruneRecordedAnchors(
       { graphId: context.graphId, dialect: context.backend.dialect },
     );
   const { backend, schema, graphId } = context;
-  validateCanonicalIsoDate(before, "before");
-  const limit = pruneLimit(options);
-  await withBackendWrite(backend, async (operation) => {
+  const limit = await withBackendWrite(backend, async (operation) => {
     if (!hasStatement(operation, "assertBaseSchemaCurrent"))
       throw new ConfigurationError(
         "recordedAnchorPruning requires backend.assertBaseSchemaCurrent.",
@@ -287,7 +285,10 @@ export async function pruneRecordedAnchors(
           dialect: backend.dialect,
         },
       );
+    validateCanonicalIsoDate(before, "before");
+    const limit = pruneLimit(options);
     await dispatch(operation, "assertBaseSchemaCurrent");
+    return limit;
   });
   return runRetriedUnit(
     {
