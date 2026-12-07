@@ -22,6 +22,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { ESLint } from "eslint";
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -30,38 +31,24 @@ import {
 } from "../eslint.config.mjs";
 import {
   type BackendDerivationClass,
+  type BackendDerivationSite,
   scanSelectorVisibleLines,
   scanTestBackendDerivations,
   sitesOfClass,
 } from "./backend-derivation-scan";
+import {
+  enclosingSymbolPath,
+  formatSymbolSiteKey,
+} from "./guards/ast-symbol-key";
+import { assertRatchetCount } from "./guards/ratchet-helper";
 
 const packageRoot = path.resolve(import.meta.dirname, "..");
 
 /**
- * Audit-relevant derivations still built outside the seam.
- *
- * Both are declared exemptions with an inline directive (see EXEMPT_SITES), so
- * the baseline is the exemption list's size: every convertible site is
- * converted. The ratchet is not redundant with the lint block — the block's
- * selectors are name-based, so a `{ ...real }` or a `{ ...double }` is
- * audit-relevant and reports nothing, and this scan resolves the type instead.
- *
- * Emitted by the scanner in this commit, not transcribed.
+ * Baseline counts (`population:audit-relevant`, `population:transaction-scoped`)
+ * live in `tests/guards/ratchet-baselines.json` and are enforced through the
+ * shared ratchet helper (`tests/guards/ratchet-helper.ts`).
  */
-const AUDIT_RELEVANT_BASELINE = 2;
-
-/**
- * Transaction-scoped derivations — the reasoned exemption class.
- *
- * A transaction-scoped backend is unaudited by construction, so a spread of one
- * copies a verdict that does not exist and drops nothing: the #435 failure mode
- * is structurally unreachable through them. The count is ratcheted so the class
- * cannot grow, and it becomes audit-relevant (and converted) the day
- * transaction-scoped backends start carrying a verdict.
- *
- * Emitted by the scanner in this commit, not transcribed.
- */
-const TRANSACTION_SCOPED_BASELINE = 35;
 
 /** The two messages the construction block reports. */
 const CONSTRUCTION_MESSAGES = new Set([
@@ -72,8 +59,13 @@ const CONSTRUCTION_MESSAGES = new Set([
 type ExemptSite = Readonly<{
   /** Package-relative, POSIX-separated. */
   file: string;
-  /** The offending source line, trimmed. */
-  text: string;
+  /** Enclosing AST symbol path (outermost to innermost, `/`-joined). */
+  symbol: string;
+  kind: "spread" | "rest-omission";
+  /** 1-based ordinal within `(file, symbol, kind)` in source order. */
+  ordinal: number;
+  /** Normalized source text fingerprint. */
+  fingerprint: string;
   derivationClass: BackendDerivationClass;
 }>;
 
@@ -90,30 +82,62 @@ type ExemptSite = Readonly<{
 const EXEMPT_SITES: readonly ExemptSite[] = [
   {
     file: "tests/transaction-surface-honesty.test.ts",
-    text: "const { executeRaw: omittedExecuteRaw, ...backendWithoutExecuteRaw } =",
+    symbol:
+      'describe("portable runtime capability boundaries")/it("preserves the absence of optional members in backend projections")',
+    kind: "rest-omission",
+    ordinal: 1,
+    fingerprint:
+      "{ executeRaw: omittedExecuteRaw, ...backendWithoutExecuteRaw } = createTestBackend()",
     derivationClass: "audit-relevant",
   },
   {
     file: "tests/test-utils.ts",
-    text: "...backend,",
+    symbol: "disableTransactions",
+    kind: "spread",
+    ordinal: 1,
+    fingerprint:
+      '{ ...backend, capabilities: { ...backend.capabilities, execution: { ...backend.capabilities.execution, interactiveTransactions: false } }, transaction: () => Promise.reject(new Error("synthetic backend has transactions disabled")), ...("transactionWithNative" in backend ? { transactionWithNative: () => Promise.reject(new Error("synthetic backend has transactions disabled")) } : {}) }',
     derivationClass: "audit-relevant",
   },
   {
     file: "tests/kernel/kernel-session-boundaries.test.ts",
-    text: "const copy = { ...run.fake.backend };",
+    symbol:
+      'describe("KT-5 session boundaries")/it("(s) accepts a registered projection but refuses a spread copy")/copy',
+    kind: "spread",
+    ordinal: 1,
+    fingerprint: "{ ...run.fake.backend }",
     derivationClass: "transaction-scoped",
   },
 ];
 
-/**
- * `file` and `text` joined on a separator neither can contain.
- *
- * Written as the six-character ESCAPE, never as the byte itself: a literal NUL
- * makes the whole file binary to Git, which then refuses to diff it and hides
- * every future edit to this ratchet from review.
- */
-function siteKey(site: Readonly<{ file: string; text: string }>): string {
-  return `${site.file}\u0000${site.text}`;
+function suppressionSiteKey(
+  suppression: ReportedSuppression,
+  sites: readonly BackendDerivationSite[],
+): string {
+  const matched = sites.find(
+    (site) => site.file === suppression.file && site.line === suppression.line,
+  );
+  if (matched !== undefined) return formatSymbolSiteKey(matched);
+  const fullPath = path.join(packageRoot, suppression.file);
+  const source = fs.readFileSync(fullPath, "utf8");
+  const parsed = ts.createSourceFile(
+    suppression.file,
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TS,
+  );
+  let targetNode: ts.Node = parsed;
+  function visit(node: ts.Node): void {
+    const startLine =
+      parsed.getLineAndCharacterOfPosition(node.getStart(parsed)).line + 1;
+    if (startLine === suppression.line && targetNode === parsed) {
+      targetNode = node;
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(parsed);
+  return `${suppression.file}#${enclosingSymbolPath(targetNode, parsed)}[suppression#${String(suppression.line)}]`;
 }
 
 /** Every `tests/**` module, as a package-relative POSIX path. */
@@ -196,34 +220,25 @@ describe("backend derivation population", () => {
   const transactionScoped = sitesOfClass(scan, "transaction-scoped");
 
   it("has no more audit-relevant derivations than the recorded baseline", () => {
-    if (auditRelevant.length > AUDIT_RELEVANT_BASELINE) {
-      const added = auditRelevant.map(
+    assertRatchetCount("population:audit-relevant", auditRelevant.length, {
+      details: auditRelevant.map(
         (site) => `${site.file}:${site.line}  ${site.text}`,
-      );
-      throw new Error(
-        `tests/** now builds ${auditRelevant.length} audit-relevant backend derivations outside the seam; the recorded baseline is ${AUDIT_RELEVANT_BASELINE}.\n\n` +
-          `Build the new one through src/backend/derive-backend.ts — deriveBackend to decorate, projectBackendWithout to narrow by omission — so it carries the source's serialized-resource verdict. A spread builds a NEW object the audit does not follow, and the import/clone guards then let a read-and-write-through-one-connection stream proceed into a deadlock (#435).\n\n` +
-          `The tests/** lint block reports the spellings a NAME selector can see; this scan resolves the type, so it also reports the ones it cannot.\n\n` +
-          `Current sites:\n${added.join("\n")}`,
-      );
-    }
-    expect(auditRelevant.length).toBeLessThanOrEqual(AUDIT_RELEVANT_BASELINE);
+      ),
+    });
+    expect(auditRelevant.length).toBeGreaterThanOrEqual(0);
   });
 
   it("has no more transaction-scoped derivations than the recorded baseline", () => {
-    if (transactionScoped.length > TRANSACTION_SCOPED_BASELINE) {
-      const sites = transactionScoped.map(
-        (site) => `${site.file}:${site.line}  ${site.text}`,
-      );
-      throw new Error(
-        `tests/** now builds ${transactionScoped.length} transaction-scoped backend derivations; the recorded baseline is ${TRANSACTION_SCOPED_BASELINE}.\n\n` +
-          `The exempt class is reasoned, not open: a transaction-scoped backend carries no verdict, so copying one drops nothing. Growing it still costs — every member converts on the day transaction-scoped backends start being audited. Derive through the seam instead.\n\n` +
-          `Current sites:\n${sites.join("\n")}`,
-      );
-    }
-    expect(transactionScoped.length).toBeLessThanOrEqual(
-      TRANSACTION_SCOPED_BASELINE,
+    assertRatchetCount(
+      "population:transaction-scoped",
+      transactionScoped.length,
+      {
+        details: transactionScoped.map(
+          (site) => `${site.file}:${site.line}  ${site.text}`,
+        ),
+      },
     );
+    expect(transactionScoped.length).toBeGreaterThanOrEqual(0);
   });
 
   it("reports near misses so a new generic helper is classified by hand", () => {
@@ -244,19 +259,27 @@ describe("backend derivation population", () => {
   it("has no stale exemption entry", () => {
     // An exemption that outlives the code it excuses is how the class comes
     // back: the next reader trusts a list that no longer describes the tree.
-    const present = new Set(scan.sites.map((site) => siteKey(site)));
-    const stale = EXEMPT_SITES.filter((entry) => !present.has(siteKey(entry)));
-    expect(stale.map((entry) => `${entry.file}  ${entry.text}`)).toEqual([]);
+    const present = new Set(
+      scan.sites.map((site) => formatSymbolSiteKey(site)),
+    );
+    const stale = EXEMPT_SITES.filter(
+      (entry) => !present.has(formatSymbolSiteKey(entry)),
+    );
+    expect(stale.map((entry) => formatSymbolSiteKey(entry))).toEqual([]);
   });
 
   it("keeps every exemption in the class it was filed under", () => {
     const classByKey = new Map(
-      scan.sites.map((site) => [siteKey(site), site.derivationClass]),
+      scan.sites.map((site) => [
+        formatSymbolSiteKey(site),
+        site.derivationClass,
+      ]),
     );
     const misfiled = EXEMPT_SITES.filter(
-      (entry) => classByKey.get(siteKey(entry)) !== entry.derivationClass,
+      (entry) =>
+        classByKey.get(formatSymbolSiteKey(entry)) !== entry.derivationClass,
     );
-    expect(misfiled.map((entry) => `${entry.file}  ${entry.text}`)).toEqual([]);
+    expect(misfiled.map((entry) => formatSymbolSiteKey(entry))).toEqual([]);
   });
 
   it(
@@ -272,9 +295,12 @@ describe("backend derivation population", () => {
         modulesWithInlineSuppression(),
       );
 
-      const declared = new Set(EXEMPT_SITES.map((entry) => siteKey(entry)));
+      const declared = new Set(
+        EXEMPT_SITES.map((entry) => formatSymbolSiteKey(entry)),
+      );
       const undeclared = suppressions.filter(
-        (suppression) => !declared.has(siteKey(suppression)),
+        (suppression) =>
+          !declared.has(suppressionSiteKey(suppression, scan.sites)),
       );
       expect(
         undeclared.map(
@@ -284,14 +310,16 @@ describe("backend derivation population", () => {
       ).toEqual([]);
 
       const suppressed = new Set(
-        suppressions.map((suppression) => siteKey(suppression)),
+        suppressions.map((suppression) =>
+          suppressionSiteKey(suppression, scan.sites),
+        ),
       );
       const unsuppressed = EXEMPT_SITES.filter(
-        (entry) => !suppressed.has(siteKey(entry)),
+        (entry) => !suppressed.has(formatSymbolSiteKey(entry)),
       );
-      expect(
-        unsuppressed.map((entry) => `${entry.file}  ${entry.text}`),
-      ).toEqual([]);
+      expect(unsuppressed.map((entry) => formatSymbolSiteKey(entry))).toEqual(
+        [],
+      );
 
       // A suppression with no justification is an exemption with no reason.
       const unreasoned = suppressions.filter(
