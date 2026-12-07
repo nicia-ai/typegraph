@@ -1442,7 +1442,7 @@
     },
     "src/store/edge-fetch.ts": {
       "floor": {
-        "s": 2,
+        "s": 0,
         "p": 0,
         "d": 0,
         "o": 0,
@@ -1450,7 +1450,7 @@
         "b": 0
       },
       "baseline": {
-        "s": 2,
+        "s": 0,
         "p": 0,
         "d": 0,
         "o": 0,
@@ -1695,20 +1695,20 @@
     },
     "src/store/node-fetch.ts": {
       "floor": {
-        "s": 1,
+        "s": 0,
         "p": 0,
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 1
+        "b": 0
       },
       "baseline": {
-        "s": 1,
+        "s": 0,
         "p": 0,
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 1
+        "b": 0
       }
     },
     "src/store/operation-scope.ts": {
@@ -1916,7 +1916,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 4
+        "b": 0
       },
       "baseline": {
         "s": 0,
@@ -1924,7 +1924,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 4
+        "b": 0
       }
     },
     "src/store/operations/node-row-precondition.ts": {

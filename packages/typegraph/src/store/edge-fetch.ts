@@ -18,6 +18,7 @@ import {
   ENDPOINT_SET_READ,
 } from "../backend/capabilities/bundle-registry";
 import { type BundleVerdictOf } from "../backend/capabilities/resolve";
+import { dispatch, type KeyedSource } from "../backend/statements";
 import {
   type EdgeRow,
   type FindEdgesByEndpointSetParams,
@@ -26,21 +27,24 @@ import {
 import { groupBy } from "../utils/array";
 import { getRowsByIds } from "./row-fetch";
 
+/** The keyed statement source {@link getEdgeRowsByIds} reads through. */
+export type EdgeBatchReadSource = KeyedSource<"getEdge" | "getEdges">;
+
 /**
- * Fetches edge rows by id into a Map keyed by id. Uses `backend.getEdges`
- * when available, otherwise issues parallel `getEdge` calls for the distinct
- * ids. Missing ids are simply absent from the returned Map. `verdict` is the
+ * Fetches edge rows by id into a Map keyed by id. Uses `getEdges` when
+ * available, otherwise issues parallel `getEdge` calls for the distinct ids.
+ * Missing ids are simply absent from the returned Map. `verdict` is the
  * threaded `batchPointRead` verdict (`"edge batch fetch"` operation) — bound
- * off `backend`, the port the call executes on, never re-resolved here.
+ * off `source`, the source the call executes through, never re-resolved here.
  */
 export async function getEdgeRowsByIds(
-  backend: Readonly<Pick<GraphBackend, "getEdge" | "getEdges">>,
+  source: EdgeBatchReadSource,
   verdict: BundleVerdictOf<typeof BATCH_POINT_READ>,
   graphId: string,
   ids: readonly string[],
 ): Promise<Map<string, EdgeRow>> {
   const bound = bindExtraIfReachable(
-    backend,
+    source,
     verdict.extras.getEdges,
     BATCH_POINT_READ.id,
   );
@@ -49,7 +53,7 @@ export async function getEdgeRowsByIds(
       bound === undefined ? undefined : (
         (batchIds) => bound.getEdges(graphId, batchIds)
       ),
-    one: (id) => backend.getEdge(graphId, id),
+    one: (id) => dispatch(source, "getEdge", graphId, id),
   });
 }
 
@@ -91,9 +95,14 @@ export type FindEdgeRowsByEndpointsParams = Omit<
 > &
   Readonly<{ endpoints: readonly Readonly<{ kind: string; id: string }>[] }>;
 
+/** The keyed statement source {@link findEdgeRowsByEndpoints} reads through. */
+export type EndpointEdgeReadSource = KeyedSource<
+  "findEdgesByKind" | "findEdgesByEndpointSet"
+>;
+
 /**
  * Reads the edges of one kind at a set of endpoints, set-oriented where the
- * port the read runs on reaches `findEdgesByEndpointSet` and through one
+ * source the read runs through reaches `findEdgesByEndpointSet` and through one
  * endpoint-filtered `findEdgesByKind` per endpoint where it does not.
  *
  * The fallback is this function's whole reason to exist beside the collection
@@ -101,17 +110,17 @@ export type FindEdgeRowsByEndpointsParams = Omit<
  * a caller of those asked for set-oriented statements, while a caller of this
  * needs the rows on every backend and takes the set read as an optimization.
  * The rows are the same either way; their order is not specified. `verdict` is
- * the threaded `endpointSetRead` verdict, bound off `backend` and never
- * re-resolved here.
+ * the threaded `endpointSetRead` verdict, bound off `source`, the source the
+ * call executes through, and never re-resolved here.
  */
 export async function findEdgeRowsByEndpoints(
-  backend: EndpointEdgeReader,
+  source: EndpointEdgeReadSource,
   verdict: BundleVerdictOf<typeof ENDPOINT_SET_READ>,
   params: FindEdgeRowsByEndpointsParams,
 ): Promise<readonly EdgeRow[]> {
   const { endpoints, ...read } = params;
   const bound = bindExtraIfReachable(
-    backend,
+    source,
     verdict.extras.findEdgesByEndpointSet,
     ENDPOINT_SET_READ.id,
   );
@@ -129,7 +138,7 @@ export async function findEdgeRowsByEndpoints(
     }
     for (const endpointId of new Set(endpointIds)) {
       rows.push(
-        ...(await backend.findEdgesByKind({
+        ...(await dispatch(source, "findEdgesByKind", {
           graphId: read.graphId,
           kind: read.kind,
           ...(read.side === "from" ?

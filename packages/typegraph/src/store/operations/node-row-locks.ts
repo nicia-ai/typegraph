@@ -13,38 +13,33 @@
  * write ({@link lockNodeRow}).
  */
 import { type BATCH_POINT_READ } from "../../backend/capabilities/bundle-registry";
-import { resolveNodeRowLockPlan } from "../../backend/capabilities/node-row-lock-plan";
+import {
+  type NodeRowLockPlan,
+  resolveNodeRowLockPlan,
+} from "../../backend/capabilities/node-row-lock-plan";
 import { type BundleVerdictOf } from "../../backend/capabilities/resolve";
 import { transactionReplayRequired } from "../../backend/capabilities/retried-unit";
 import {
-  resolveWriteFencePlan,
-  type WriteFenceTarget,
-} from "../../backend/capabilities/write-fence";
-import { dispatch } from "../../backend/statements";
-import {
-  type BackendIdentity,
-  type GraphBackend,
-  type NodeRow,
-  type NodeRowLock,
-  type SqlCompilationBackend,
-} from "../../backend/types";
+  dispatch,
+  fenceTargetOf,
+  operationWriteFencePlan,
+  type StatementSource,
+} from "../../backend/statements";
+import { type NodeRow, type NodeRowLock } from "../../backend/types";
 import { compareCodePoints } from "../../utils/compare";
 import {
   doomNativeTransaction,
   resolveNativeTransactionState,
 } from "../native-transaction-state";
 import { getNodeRowsByIds } from "../node-fetch";
-import { type OperationEntry, operationEntryBackend } from "../operation-scope";
+import { type OperationEntry } from "../operation-scope";
 import { getRowsByIds } from "../row-fetch";
-
-type NodeRowLockMembers = BackendIdentity &
-  SqlCompilationBackend &
-  Pick<GraphBackend, "lockNodes" | "getNode" | "getNodes">;
 
 type BatchPointRead = BundleVerdictOf<typeof BATCH_POINT_READ>;
 
-function rowLockPlanFor(target: WriteFenceTarget) {
-  return resolveNodeRowLockPlan(resolveWriteFencePlan(target));
+/** THE row-lock plan for statements that go through `source`. */
+function rowLockPlanOf(source: StatementSource): NodeRowLockPlan {
+  return resolveNodeRowLockPlan(operationWriteFencePlan(source));
 }
 
 /**
@@ -56,8 +51,8 @@ function rowLockPlanFor(target: WriteFenceTarget) {
  * anyway, the same skip every other store lock site takes, read from the same
  * owner. The edge-endpoint and delete purposes keep their callers' own rules.
  */
-function readsUnlocked(target: WriteFenceTarget, lock: NodeRowLock): boolean {
-  return lock === "update" && rowLockPlanFor(target).kind === "none";
+function readsUnlocked(plan: NodeRowLockPlan, lock: NodeRowLock): boolean {
+  return lock === "update" && plan.kind === "none";
 }
 
 /**
@@ -85,15 +80,16 @@ function readsUnlocked(target: WriteFenceTarget, lock: NodeRowLock): boolean {
  * the lower key before the first read and can safely repeat that read.
  */
 export async function lockNodeRows(
-  backend: NodeRowLockMembers,
+  source: StatementSource,
   graphId: string,
   kind: string,
   ids: readonly string[],
   lock: NodeRowLock,
   batchPointRead?: BatchPointRead,
+  resolvedPlan?: NodeRowLockPlan,
 ): Promise<readonly NodeRow[]> {
   if (ids.length === 0) return [];
-  const rows = await dispatch(backend, "lockNodes", graphId, kind, ids, lock);
+  const rows = await dispatch(source, "lockNodes", graphId, kind, ids, lock);
   if (lock !== "update") return rows;
   const found = new Set(rows.map((row) => row.id));
   const missed = [...new Set(ids)].filter((id) => !found.has(id));
@@ -105,9 +101,12 @@ export async function lockNodeRows(
     }
   }
   const retry =
-    highest !== undefined && rowLockPlanFor(backend).kind === "row-lock" ?
+    (
+      highest !== undefined &&
+      (resolvedPlan ?? rowLockPlanOf(source)).kind === "row-lock"
+    ) ?
       await forwardRowLockMisses(
-        backend,
+        source,
         graphId,
         kind,
         missed,
@@ -118,13 +117,13 @@ export async function lockNodeRows(
   if (retry.length === 0) return rows;
   return [
     ...rows,
-    ...(await dispatch(backend, "lockNodes", graphId, kind, retry, lock)),
+    ...(await dispatch(source, "lockNodes", graphId, kind, retry, lock)),
   ];
 }
 
 /** Never wait for a row that sorts behind a lock this transaction holds. */
 async function forwardRowLockMisses(
-  backend: NodeRowLockMembers,
+  source: StatementSource,
   graphId: string,
   kind: string,
   missed: readonly string[],
@@ -141,15 +140,18 @@ async function forwardRowLockMisses(
   const visible =
     batchPointRead === undefined ?
       await getRowsByIds(lower, {
-        one: (id) => dispatch(backend, "getNode", graphId, kind, id),
+        one: (id) => dispatch(source, "getNode", graphId, kind, id),
       })
-    : await getNodeRowsByIds(backend, batchPointRead, graphId, kind, lower);
+    : await getNodeRowsByIds(source, batchPointRead, graphId, kind, lower);
   if (visible.size === 0) return higher;
   const error = transactionReplayRequired(
     "ordered node-row planning read",
     `A ${kind} row reappeared below held row "${highestHeld}". Retry from a fresh transaction to lock it in the correct order.`,
   );
-  doomNativeTransaction(resolveNativeTransactionState(backend), error);
+  doomNativeTransaction(
+    resolveNativeTransactionState(fenceTargetOf(source)),
+    error,
+  );
   throw error;
 }
 
@@ -166,16 +168,25 @@ async function forwardRowLockMisses(
  * holds. The write's `version` + `props` predicate stays as the backstop.
  */
 export async function lockNodeRow(
-  backend: NodeRowLockMembers,
+  source: StatementSource,
   graphId: string,
   kind: string,
   id: string,
   lock: NodeRowLock,
 ): Promise<NodeRow | undefined> {
-  if (readsUnlocked(backend, lock)) {
-    return dispatch(backend, "getNode", graphId, kind, id);
+  const plan = lock === "update" ? rowLockPlanOf(source) : undefined;
+  if (plan !== undefined && readsUnlocked(plan, lock)) {
+    return dispatch(source, "getNode", graphId, kind, id);
   }
-  const rows = await lockNodeRows(backend, graphId, kind, [id], lock);
+  const rows = await lockNodeRows(
+    source,
+    graphId,
+    kind,
+    [id],
+    lock,
+    undefined,
+    plan,
+  );
   return rows.find((row) => row.id === id);
 }
 
@@ -187,7 +198,7 @@ export async function lockNodeRow(
  * otherwise issue; without one the backend's own ordered read stands in.
  */
 export async function lockNodeRowsById(
-  backend: NodeRowLockMembers,
+  source: StatementSource,
   graphId: string,
   kind: string,
   ids: readonly string[],
@@ -195,16 +206,25 @@ export async function lockNodeRowsById(
   unlockedRead?: () => Promise<ReadonlyMap<string, NodeRow>>,
   batchPointRead?: BatchPointRead,
 ): Promise<ReadonlyMap<string, NodeRow>> {
-  if (unlockedRead !== undefined && readsUnlocked(backend, lock)) {
+  const plan =
+    unlockedRead !== undefined && lock === "update" ?
+      rowLockPlanOf(source)
+    : undefined;
+  if (
+    unlockedRead !== undefined &&
+    plan !== undefined &&
+    readsUnlocked(plan, lock)
+  ) {
     return unlockedRead();
   }
   const rows = await lockNodeRows(
-    backend,
+    source,
     graphId,
     kind,
     ids,
     lock,
     batchPointRead,
+    plan,
   );
   return new Map(rows.map((row) => [row.id, row]));
 }
@@ -230,7 +250,6 @@ export async function holdNodeRowsByKind(
   rowsByKind: ReadonlyMap<string, ReadonlyMap<string, NodeRow | undefined>>,
   batchPointRead: BatchPointRead,
 ): Promise<ReadonlyMap<string, ReadonlyMap<string, NodeRow>>> {
-  const backend = operationEntryBackend(operation);
   const held = new Map<string, ReadonlyMap<string, NodeRow>>();
   const kinds = [...rowsByKind.keys()].toSorted((left, right) =>
     compareCodePoints(left, right),
@@ -246,7 +265,7 @@ export async function holdNodeRowsByKind(
     held.set(
       kind,
       await lockNodeRowsById(
-        backend,
+        operation,
         graphId,
         kind,
         [...rows.keys()],
