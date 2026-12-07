@@ -22,7 +22,7 @@ import { transactionReplayRequired } from "../../backend/capabilities/retried-un
 import {
   dispatch,
   fenceTargetOf,
-  operationFacts,
+  operationWriteFencePlan,
   type StatementSource,
 } from "../../backend/statements";
 import { type NodeRow, type NodeRowLock } from "../../backend/types";
@@ -39,7 +39,7 @@ type BatchPointRead = BundleVerdictOf<typeof BATCH_POINT_READ>;
 
 /** THE row-lock plan for statements that go through `source`. */
 function rowLockPlanOf(source: StatementSource): NodeRowLockPlan {
-  return resolveNodeRowLockPlan(operationFacts(source).writeFencePlan);
+  return resolveNodeRowLockPlan(operationWriteFencePlan(source));
 }
 
 /**
@@ -51,8 +51,8 @@ function rowLockPlanOf(source: StatementSource): NodeRowLockPlan {
  * anyway, the same skip every other store lock site takes, read from the same
  * owner. The edge-endpoint and delete purposes keep their callers' own rules.
  */
-function readsUnlocked(source: StatementSource, lock: NodeRowLock): boolean {
-  return lock === "update" && rowLockPlanOf(source).kind === "none";
+function readsUnlocked(plan: NodeRowLockPlan, lock: NodeRowLock): boolean {
+  return lock === "update" && plan.kind === "none";
 }
 
 /**
@@ -86,6 +86,7 @@ export async function lockNodeRows(
   ids: readonly string[],
   lock: NodeRowLock,
   batchPointRead?: BatchPointRead,
+  resolvedPlan?: NodeRowLockPlan,
 ): Promise<readonly NodeRow[]> {
   if (ids.length === 0) return [];
   const rows = await dispatch(source, "lockNodes", graphId, kind, ids, lock);
@@ -100,7 +101,10 @@ export async function lockNodeRows(
     }
   }
   const retry =
-    highest !== undefined && rowLockPlanOf(source).kind === "row-lock" ?
+    (
+      highest !== undefined &&
+      (resolvedPlan ?? rowLockPlanOf(source)).kind === "row-lock"
+    ) ?
       await forwardRowLockMisses(
         source,
         graphId,
@@ -170,10 +174,19 @@ export async function lockNodeRow(
   id: string,
   lock: NodeRowLock,
 ): Promise<NodeRow | undefined> {
-  if (readsUnlocked(source, lock)) {
+  const plan = lock === "update" ? rowLockPlanOf(source) : undefined;
+  if (plan !== undefined && readsUnlocked(plan, lock)) {
     return dispatch(source, "getNode", graphId, kind, id);
   }
-  const rows = await lockNodeRows(source, graphId, kind, [id], lock);
+  const rows = await lockNodeRows(
+    source,
+    graphId,
+    kind,
+    [id],
+    lock,
+    undefined,
+    plan,
+  );
   return rows.find((row) => row.id === id);
 }
 
@@ -193,7 +206,15 @@ export async function lockNodeRowsById(
   unlockedRead?: () => Promise<ReadonlyMap<string, NodeRow>>,
   batchPointRead?: BatchPointRead,
 ): Promise<ReadonlyMap<string, NodeRow>> {
-  if (unlockedRead !== undefined && readsUnlocked(source, lock)) {
+  const plan =
+    unlockedRead !== undefined && lock === "update" ?
+      rowLockPlanOf(source)
+    : undefined;
+  if (
+    unlockedRead !== undefined &&
+    plan !== undefined &&
+    readsUnlocked(plan, lock)
+  ) {
     return unlockedRead();
   }
   const rows = await lockNodeRows(
@@ -203,6 +224,7 @@ export async function lockNodeRowsById(
     ids,
     lock,
     batchPointRead,
+    plan,
   );
   return new Map(rows.map((row) => [row.id, row]));
 }

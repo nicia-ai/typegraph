@@ -298,7 +298,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
   },
   {
     file: "store/operations/node-row-locks.ts",
-    line: "return resolveNodeRowLockPlan(operationFacts(source).writeFencePlan);",
+    line: "return resolveNodeRowLockPlan(operationWriteFencePlan(source));",
     site: "J28",
     reason:
       "A node update's planning read takes the update lock, held to the update's write, only where writers contend, the same rule as J25 and J27; under a writer-serializing plan the write transaction already holds the writer slot when the read runs, so the read stays the plain getNode / getNodes read. The same plan distinguishes physical row-lock retries from keyed fences which already own missing names.",
@@ -322,7 +322,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
     line: "return resolveWriteFencePlan(target);",
     site: "J31",
     reason:
-      "operationFacts' writeFencePlan getter resolves the plan on the backend a source's statements go through, the object the factory marked, so a Store site holding a source reads the identity-bound decision (J6, J20, J21) without handing a facts object to the resolver.",
+      "operationWriteFencePlan (and operationFacts' writeFencePlan getter, which delegates to it) resolves the plan on the backend a source's statements go through, the object the factory marked, so a Store site holding a source reads the identity-bound decision (J6, J20, J21, J28) without handing a facts object to the resolver.",
   },
 ];
 
@@ -396,8 +396,11 @@ function collectTypeScriptFiles(directory: string): readonly string[] {
 }
 
 /**
- * Every bare `resolveWriteFencePlan(...)` call in `source`, and every
- * `.writeFencePlan` read of a facts view (the facade's resolution, J31).
+ * Every bare `resolveWriteFencePlan(...)` call in `source`, every
+ * `operationWriteFencePlan(...)` call outside `backend/statements.ts` (the
+ * facade's own `operationFacts.writeFencePlan` getter delegates to it and is
+ * counted at its underlying `resolveWriteFencePlan` call, J31), and every
+ * `.writeFencePlan` read of a facts view.
  */
 function scanForResolveCalls(
   file: string,
@@ -411,7 +414,9 @@ function scanForResolveCalls(
     if (
       (ts.isCallExpression(node) &&
         ts.isIdentifier(node.expression) &&
-        node.expression.text === "resolveWriteFencePlan") ||
+        (node.expression.text === "resolveWriteFencePlan" ||
+          (file !== "backend/statements.ts" &&
+            node.expression.text === "operationWriteFencePlan"))) ||
       (ts.isPropertyAccessExpression(node) &&
         node.name.text === "writeFencePlan")
     ) {

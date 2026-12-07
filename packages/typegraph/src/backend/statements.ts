@@ -256,6 +256,15 @@ export function resolveNodeSetUpdateMember(
   };
 }
 
+/** The write-fence plan of the backend `source`'s statements go through. */
+export function operationWriteFencePlan(
+  source: BackendFactsSource | KeyedSource<never>,
+  /** @internal Already resolved statement handle. */
+  target: FactsTarget = statementHandle(unkeyedSource(source)),
+): WriteFencePlan {
+  return resolveWriteFencePlan(target);
+}
+
 /** The facts of the backend `source`'s statements go through, read when each is read. */
 export function operationFacts(
   source: BackendFactsSource | KeyedSource<never>,
@@ -294,7 +303,7 @@ export function operationFacts(
       return target.recordedTime?.source;
     },
     get writeFencePlan() {
-      return resolveWriteFencePlan(target);
+      return operationWriteFencePlan(source, target);
     },
     get firstPartyFactory() {
       return isFirstPartyFactory(target);
