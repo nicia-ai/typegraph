@@ -1,16 +1,18 @@
 /**
- * R2/R7 oracles: one frozen, admitted capture override table built once per
- * Store, resolving each transaction's sink and hooks through its dispatch
- * session identity (SQLite file and PGlite).
+ * Per-Store shared recorded capture override table oracles (SQLite file and
+ * PGlite): one frozen, admitted capture override table built once per Store,
+ * resolving each transaction's sink and hooks from its dispatch session.
  *
  * - (a) Two concurrent recorded transactions on one Store each record exactly
- *   their own writes, plus concurrent kernel dispatch, nested (live nested
- *   captures and nested savepoints), and adopted cases.
- * - (b) An engine-native mutation witness (`createMutationWitness().install`
- *   with a flip-sink) sees only its own session's real writes.
+ *   their own writes, plus nested savepoints, nested live multi-graph
+ *   captures, and adopted transactions.
+ * - (b) An engine-native-history Store's `withRecordedTransaction` isolates
+ *   concurrent mutation witnesses, and a mutation witness stacked with the
+ *   shared recorded capture table on one session stays isolated from a
+ *   concurrent second session.
  * - (c) Admitted overrides on the shared capture table preserve no-change
- *   receipt consumption and gateway no-change classification (K1B-D2-RECEIPT /
- *   K-O25b).
+ *   receipt consumption and zero-effect-mark classification, plain operation
+ *   overlays bind no capture context, and an unbound session refuses loudly.
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -31,10 +33,17 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import { createAdapterStore, defineGraph, defineNode } from "../src";
+import type { EngineRecordedTimeMembers } from "../src/backend/capabilities/recorded-time";
 import { batchPointReadVerdict } from "../src/backend/capabilities/resolve";
+import { captureOverrideTarget } from "../src/backend/capture-override-context";
 import { deriveBackend } from "../src/backend/derive-backend";
 import { generateSqliteDDL } from "../src/backend/drizzle/ddl";
-import { createSqliteBackend } from "../src/backend/drizzle/sqlite";
+import { createSqlBackend } from "../src/backend/drizzle/engine";
+import { buildPostgresEngineProfile } from "../src/backend/drizzle/postgres";
+import {
+  buildSqliteEngineProfile,
+  createSqliteBackend,
+} from "../src/backend/drizzle/sqlite";
 import {
   isAdmittedOverride,
   takeNoChangeReceipt,
@@ -45,29 +54,34 @@ import { overrideTableMembers } from "../src/backend/statement-members";
 import type {
   AdapterBackend,
   InsertNodeParams,
+  LineageMembers,
   UpdateNodeParams,
 } from "../src/backend/types";
 import { createSqlSchema } from "../src/query/compiler/schema";
+import { sql as tgSql } from "../src/query/sql-fragment";
 import {
   enterOperation,
   installSessionCaptureOverrides,
   openTransactionSession,
   operationEffectMarks,
+  overlayOperation,
   sessionSurface,
 } from "../src/store/operation-scope";
 import {
   createMutationWitness,
   createRecordedCaptureInstall,
   createRecordedTransactionScope,
+  registerRecordedIdentityMutationWitness,
 } from "../src/store/recorded-capture";
 import { requireDefined } from "../src/utils/presence";
+import { attachEngineNativeRecordedTime } from "./engine-native-recorded-time-fixture";
 
 const Person = defineNode("Person", {
   schema: z.object({ name: z.string() }),
 });
 
 const graph = defineGraph({
-  id: "r2_capture_per_store",
+  id: "shared_capture_overrides",
   nodes: {
     Person: {
       type: Person,
@@ -85,7 +99,7 @@ const graph = defineGraph({
 });
 
 const secondaryGraph = defineGraph({
-  id: "r2_capture_per_store_secondary",
+  id: "shared_capture_overrides_secondary",
   nodes: { Person: { type: Person } },
   edges: {},
 });
@@ -110,6 +124,7 @@ type SqliteFileHandle = Readonly<{
   sqlite: Database.Database;
   db: BetterSQLite3Database;
   backend: SqliteAdapterBackend;
+  engineNativeBackend: AdapterBackend<SqliteBackendTx>;
   readRecordedNodes: () => readonly RecordedNodeSummary[];
   close: () => Promise<void>;
 }>;
@@ -118,6 +133,7 @@ type PgliteHandle = Readonly<{
   client: PGlite;
   db: PgliteDatabase;
   backend: PostgresAdapterBackend;
+  engineNativeBackend: AdapterBackend<PostgresBackendTx>;
   readRecordedNodes: () => Promise<readonly RecordedNodeSummary[]>;
   close: () => Promise<void>;
 }>;
@@ -127,6 +143,7 @@ type DialectEndpoint<
   TNativeTx extends TBackendTx = TBackendTx,
 > = Readonly<{
   backend: AdapterBackend<TBackendTx>;
+  engineNativeBackend: AdapterBackend<TBackendTx>;
   runNativeTransaction: <T>(body: (tx: TNativeTx) => Promise<T>) => Promise<T>;
   runNestedNativeSavepoint: <T>(
     parent: TNativeTx,
@@ -167,6 +184,54 @@ function parseRecordedNodeSummary(row: unknown): RecordedNodeSummary {
   return { graph_id: graphId, id, props };
 }
 
+function createScriptedRecordedTime(prefix: string): EngineRecordedTimeMembers {
+  let counter = 0;
+  return {
+    source: (table) => tgSql.raw(`__engine_native_${table}__`),
+    revisionNow: () => {
+      counter += 1;
+      return Promise.resolve({
+        revision: `${prefix}-rev-${counter}`,
+        recordedAt: "2026-01-01T00:00:00.000Z",
+      });
+    },
+  };
+}
+
+function createUnusedLineage(): LineageMembers {
+  return {
+    revision: () => Promise.reject(new Error("lineage.revision is unused")),
+    changesSince: () => Promise.resolve({ kind: "unbounded" }),
+  };
+}
+
+function createEngineNativeSqliteBackend(
+  db: BetterSQLite3Database,
+): AdapterBackend<SqliteBackendTx> {
+  const profile = buildSqliteEngineProfile(db, {
+    executionProfile: { isSync: true },
+    tables: defaultSqliteTables,
+  });
+  attachEngineNativeRecordedTime(
+    profile.provisioning,
+    createScriptedRecordedTime("sqlite"),
+    createUnusedLineage(),
+  );
+  return createSqlBackend(profile);
+}
+
+function createEngineNativePgliteBackend(
+  db: PgliteDatabase,
+): AdapterBackend<PostgresBackendTx> {
+  const profile = buildPostgresEngineProfile(db, { vector: false });
+  attachEngineNativeRecordedTime(
+    profile.provisioning,
+    createScriptedRecordedTime("pglite"),
+    createUnusedLineage(),
+  );
+  return createSqlBackend(profile);
+}
+
 function openSqliteFile(filePath: string): SqliteFileHandle {
   const sqlite = new Database(filePath);
   const ddl = generateSqliteDDL(defaultSqliteTables).filter(
@@ -178,10 +243,12 @@ function openSqliteFile(filePath: string): SqliteFileHandle {
     executionProfile: { isSync: true },
     tables: defaultSqliteTables,
   });
+  const engineNativeBackend = createEngineNativeSqliteBackend(db);
   return {
     sqlite,
     db,
     backend,
+    engineNativeBackend,
     readRecordedNodes: () => {
       const rawRows: unknown[] = sqlite
         .prepare(
@@ -202,10 +269,12 @@ async function openPgliteInstance(): Promise<PgliteHandle> {
   const db = drizzlePglite(client);
   const backend = createPostgresBackend(db);
   await backend.bootstrapTables?.();
+  const engineNativeBackend = createEngineNativePgliteBackend(db);
   return {
     client,
     db,
     backend,
+    engineNativeBackend,
     readRecordedNodes: async () => {
       const result = await db.execute(
         sql`SELECT graph_id, id, props::text AS props FROM typegraph_recorded_nodes ORDER BY graph_id, id, recorded_from`,
@@ -221,6 +290,7 @@ function sqliteEndpoint(
 ): DialectEndpoint<SqliteBackendTx, BetterSQLite3Database> {
   return {
     backend: handle.backend,
+    engineNativeBackend: handle.engineNativeBackend,
     runNativeTransaction: async (body) => {
       handle.sqlite.exec("BEGIN");
       try {
@@ -253,6 +323,7 @@ function pgliteEndpoint(
 ): DialectEndpoint<PostgresBackendTx, PgliteNativeTx> {
   return {
     backend: handle.backend,
+    engineNativeBackend: handle.engineNativeBackend,
     runNativeTransaction: (body) => handle.db.transaction(body),
     runNestedNativeSavepoint: (parent, _name, body) => parent.transaction(body),
     readRecordedNodes: handle.readRecordedNodes,
@@ -265,7 +336,9 @@ const sqliteFileHarness: DialectHarness<
 > = {
   name: "SQLite file",
   openPair() {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "typegraph-r2-"));
+    const dir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "typegraph-shared-capture-"),
+    );
     const first = openSqliteFile(path.join(dir, "first.db"));
     const second = openSqliteFile(path.join(dir, "second.db"));
     return Promise.resolve({
@@ -432,7 +505,7 @@ function registerOracles<TBackendTx, TNativeTx extends TBackendTx>(
 
             await pair.first.runNestedNativeSavepoint(
               outerNative,
-              "r2_nested_keep",
+              "nested_keep",
               async (nestedNative) => {
                 const nested = await store.withRecordedTransaction(
                   nestedNative,
@@ -450,7 +523,7 @@ function registerOracles<TBackendTx, TNativeTx extends TBackendTx>(
             await expect(
               pair.first.runNestedNativeSavepoint(
                 outerNative,
-                "r2_nested_abort",
+                "nested_abort",
                 async (nestedNative) => {
                   await store.withRecordedTransaction(
                     nestedNative,
@@ -492,9 +565,72 @@ function registerOracles<TBackendTx, TNativeTx extends TBackendTx>(
       }
     });
 
-    it("oracle (b): engine-native witness flip-sink sees only its own session's writes", async () => {
+    it("oracle (b): engine-native withRecordedTransaction isolates concurrent mutation witnesses", async () => {
       const pair = await harness.openPair();
       try {
+        const engineNativeStore = createAdapterStore(
+          graph,
+          pair.first.engineNativeBackend,
+          { history: true },
+        );
+        // Seed a unique Person on the second database so a concurrent
+        // `getOrCreateByConstraint` there resolves as `"found"` (a write intent
+        // that changes no row).
+        await pair.second.runNativeTransaction((nativeTx) =>
+          engineNativeStore.withRecordedTransaction(nativeTx, (tx) =>
+            tx.nodes.Person.create({ name: "already-present" }),
+          ),
+        );
+
+        const waitAfterStart = createBarrier(2);
+        const waitAfterFirstWrite = createBarrier(2);
+
+        const [firstOutcome, secondNoOpOutcome] = await Promise.all([
+          pair.first.runNativeTransaction((nativeTx) =>
+            engineNativeStore.withRecordedTransaction(nativeTx, async (tx) => {
+              await waitAfterStart();
+              const created = await tx.nodes.Person.create({
+                name: "engine-native-first",
+              });
+              await waitAfterFirstWrite();
+              return created;
+            }),
+          ),
+          pair.second.runNativeTransaction((nativeTx) =>
+            engineNativeStore.withRecordedTransaction(nativeTx, async (tx) => {
+              await waitAfterStart();
+              const found = await tx.nodes.Person.getOrCreateByConstraint(
+                "person_name",
+                { name: "already-present" },
+              );
+              await waitAfterFirstWrite();
+              return found;
+            }),
+          ),
+        ]);
+
+        expect(firstOutcome.receipt.recorded).toBeDefined();
+        expect(firstOutcome.receipt.recorded).toMatch(/^e1:/);
+        expect(secondNoOpOutcome.result.action).toBe("found");
+        expect(secondNoOpOutcome.receipt.recorded).toBeUndefined();
+
+        const secondRealWrite = await pair.second.runNativeTransaction(
+          (nativeTx) =>
+            engineNativeStore.withRecordedTransaction(nativeTx, (tx) =>
+              tx.nodes.Person.create({ name: "engine-native-second" }),
+            ),
+        );
+        expect(secondRealWrite.receipt.recorded).toBeDefined();
+        expect(secondRealWrite.receipt.recorded).toMatch(/^e1:/);
+      } finally {
+        await pair.close();
+      }
+    });
+
+    it("oracle (b): witness and shared recorded capture table on one session stay isolated from a concurrent session", async () => {
+      const pair = await harness.openPair();
+      try {
+        const captureTable = createRecordedCaptureInstall();
         await pair.second.backend.insertNode({
           graphId: graph.id,
           kind: "Person",
@@ -502,16 +638,34 @@ function registerOracles<TBackendTx, TNativeTx extends TBackendTx>(
           props: { name: "seed" },
         });
 
+        const schemaFirst = createSqlSchema(pair.first.backend.tableNames);
+        const schemaSecond = createSqlSchema(pair.second.backend.tableNames);
+        const batchPointReadFirst = batchPointReadVerdict(pair.first.backend);
+        const batchPointReadSecond = batchPointReadVerdict(pair.second.backend);
+
         const waitAfterInstall = createBarrier(2);
         const waitAfterFirstWrite = createBarrier(2);
 
         const witnessA = createMutationWitness();
         const witnessB = createMutationWitness();
 
-        const [mutatedAfterFirstWrite, finalStates] = await Promise.all([
+        const [mutatedAfterFirstWrite, secondStates] = await Promise.all([
           pair.first.backend.transaction(async (txA) => {
             const sessionA = openTransactionSession(txA);
+            const openerA = enterOperation(sessionA);
+            const scopeA = createRecordedTransactionScope(
+              openerA,
+              openerA.backend,
+              batchPointReadFirst,
+              schemaFirst,
+              true,
+              captureTable,
+            );
+            installSessionCaptureOverrides(sessionA, scopeA.captureOverrides);
             witnessA.install(sessionA);
+            // Registering the identity witness writes `sessionA.recorded.binding`
+            // and must leave `sessionA.recorded.captureTarget` intact.
+            registerRecordedIdentityMutationWitness(sessionA, witnessA.sink);
             try {
               const surfaceA = sessionSurface(sessionA);
               await waitAfterInstall();
@@ -522,14 +676,27 @@ function registerOracles<TBackendTx, TNativeTx extends TBackendTx>(
                 props: { name: "from-a" },
               });
               await waitAfterFirstWrite();
+              await scopeA.flush();
               return witnessA.mutated;
             } finally {
               witnessA.release(sessionA);
+              scopeA.release();
             }
           }),
           pair.second.backend.transaction(async (txB) => {
             const sessionB = openTransactionSession(txB);
+            const openerB = enterOperation(sessionB);
+            const scopeB = createRecordedTransactionScope(
+              openerB,
+              openerB.backend,
+              batchPointReadSecond,
+              schemaSecond,
+              true,
+              captureTable,
+            );
+            installSessionCaptureOverrides(sessionB, scopeB.captureOverrides);
             witnessB.install(sessionB);
+            registerRecordedIdentityMutationWitness(sessionB, witnessB.sink);
             try {
               const surfaceB = sessionSurface(sessionB);
               await waitAfterInstall();
@@ -550,25 +717,32 @@ function registerOracles<TBackendTx, TNativeTx extends TBackendTx>(
                 id: "witness-b-node",
                 props: { name: "from-b" },
               });
+              await scopeB.flush();
               return {
                 observedBeforeOwnWrite,
                 observedAfterOwnWrite: witnessB.mutated,
               };
             } finally {
               witnessB.release(sessionB);
+              scopeB.release();
             }
           }),
         ]);
 
         expect(mutatedAfterFirstWrite).toBe(true);
-        expect(finalStates.observedBeforeOwnWrite).toBe(false);
-        expect(finalStates.observedAfterOwnWrite).toBe(true);
+        expect(secondStates.observedBeforeOwnWrite).toBe(false);
+        expect(secondStates.observedAfterOwnWrite).toBe(true);
+
+        const firstRecorded = await pair.first.readRecordedNodes();
+        const secondRecorded = await pair.second.readRecordedNodes();
+        expect(firstRecorded.map((row) => row.id)).toEqual(["witness-a-node"]);
+        expect(secondRecorded.map((row) => row.id)).toEqual(["witness-b-node"]);
       } finally {
         await pair.close();
       }
     });
 
-    it("oracle (c): admitted overrides on the shared capture table preserve no-change receipts (K1B-D2-RECEIPT / K-O25b)", async () => {
+    it("oracle (c): admitted overrides on the shared capture table preserve no-change receipts", async () => {
       const pair = await harness.openPair();
       try {
         const captureTable = createRecordedCaptureInstall();
@@ -693,7 +867,62 @@ function registerOracles<TBackendTx, TNativeTx extends TBackendTx>(
         ).toBe(true);
         expect(isAdmittedOverride(captureTable["commands.execute"])).toBe(true);
 
-        // 3. Installing the shared capture table on a session without binding
+        // 3. Plain `overlayOperation` overlays bind no capture context, while
+        // overlaying the shared capture table binds the session target.
+        await pair.first.backend.transaction(async (tx) => {
+          const session = openTransactionSession(tx);
+          const op = enterOperation(session);
+          const scope = createRecordedTransactionScope(
+            op,
+            op.backend,
+            batchPointRead,
+            schema,
+            true,
+            captureTable,
+          );
+          try {
+            let plainOverlayTarget: unknown = "unset";
+            const plainOverlay = overlayOperation(
+              op,
+              {
+                insertNode: (next, params) => {
+                  plainOverlayTarget = captureOverrideTarget(next);
+                  return next(params);
+                },
+              },
+              false,
+            );
+            await plainOverlay.backend.insertNode({
+              graphId: graph.id,
+              kind: "Person",
+              id: "plain-overlay-node",
+              props: { name: "plain" },
+            });
+            expect(plainOverlayTarget).toBeUndefined();
+
+            const captureOverlay = overlayOperation(
+              op,
+              scope.captureOverrides,
+              true,
+            );
+            await captureOverlay.backend.insertNode({
+              graphId: graph.id,
+              kind: "Person",
+              id: "capture-overlay-node",
+              props: { name: "captured" },
+            });
+            await scope.flush();
+          } finally {
+            scope.release();
+          }
+        });
+        const recordedAfterOverlay = await pair.first.readRecordedNodes();
+        expect(recordedAfterOverlay.map((row) => row.id)).toEqual([
+          "after-refusal",
+          "capture-overlay-node",
+        ]);
+
+        // 4. Installing the shared capture table on a session without binding
         // a capture target refuses loudly rather than falling back to another
         // session's sink.
         await pair.first.backend.transaction(async (tx) => {
