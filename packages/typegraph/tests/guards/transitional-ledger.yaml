@@ -25,7 +25,7 @@ rows:
     count: 3
     owner: L
     stage: L
-    reason: "Early node operation helpers take StatementSource whose legacy arm admits a raw transaction (R-a1)"
+    reason: "Node kind update and find-by-constraint helpers take StatementSource whose legacy arm admits a raw transaction (R-a1 P10)"
     removal:
       kind: family-at-or-below-floor
       family: raw:operations/node

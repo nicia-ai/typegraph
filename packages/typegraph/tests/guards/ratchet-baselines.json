@@ -129,8 +129,8 @@
       "baseline": 21
     },
     "read-only-guarantee:rows": {
-      "floor": 30,
-      "baseline": 30
+      "floor": 29,
+      "baseline": 29
     },
     "registry:transaction-binding-keyed": {
       "floor": 2,

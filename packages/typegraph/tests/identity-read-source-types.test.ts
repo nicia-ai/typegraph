@@ -14,6 +14,7 @@ import {
   type IdentityStatementKey,
 } from "../src/identity/sql-target";
 import type { StatementKeys } from "../src/store/operation-scope";
+import { readIdentityParticipants } from "../src/store/operations/identity-participation";
 
 type AfterSource<Parameters_ extends readonly unknown[]> =
   Parameters_ extends readonly [unknown, ...infer Rest] ? Rest : never;
@@ -28,12 +29,16 @@ function identitySourcePins(
   pair: AfterSource<Parameters<typeof currentAssertionForPair>>,
   insert: AfterSource<Parameters<typeof insertAssertion>>,
   chunk: AfterSource<Parameters<typeof identityChunkSize>>,
+  participantsContext: Parameters<typeof readIdentityParticipants>[0],
 ): void {
   void currentAssertionForPair(keys, ...pair);
   void insertAssertion(keys, ...insert);
   // @ts-expect-error a source without executeStatement cannot insert an assertion
   void insertAssertion(withoutWrite, ...insert);
   identityChunkSize(factsOnly, ...chunk);
+  void readIdentityParticipants(participantsContext, keys, "Item", []);
+  // @ts-expect-error a source without executeStatement cannot read identity participants
+  void readIdentityParticipants(participantsContext, withoutWrite, "Item", []);
 }
 
 describe("identity statement sources", () => {
