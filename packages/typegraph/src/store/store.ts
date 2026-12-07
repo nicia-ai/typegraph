@@ -8,24 +8,13 @@
  * - Schema management
  * - Transaction handling
  */
-import {
-  asGraphWriteBackend,
-  asRawBackend,
-  type GraphWriteBackend,
-  type RawBackend,
-} from "../backend/branded";
+import { asGraphWriteBackend, asRawBackend } from "../backend/branded";
 import {
   bindExtra,
   bindExtraIfReachable,
   statementExecutionMembers,
   statementExecutionMembersReachable,
 } from "../backend/capabilities/bind";
-import type {
-  ENDPOINT_SET_READ,
-  RECORDED_REVISION_ORIGINS,
-  STATEMENT_EXECUTION,
-  UNIQUE_SIDECAR_BATCH,
-} from "../backend/capabilities/bundle-registry";
 import {
   BATCH_POINT_READ,
   CONTRIBUTION_HEALTH,
@@ -42,8 +31,6 @@ import {
 } from "../backend/capabilities/recorded-time-ownership";
 import {
   batchPointReadVerdict,
-  type BundleVerdictOf,
-  type ClaimsVerdictThunk,
   contributionHealthVerdict,
   createClaimsVerdictThunk,
   endpointSetReadVerdict,
@@ -104,13 +91,11 @@ import {
   runOptionallyInTransaction,
   type SchemaCommitPreflightBackend,
   type SchemaVersionRow,
-  type TransactionOptions,
 } from "../backend/types";
 import { type GraphAllocationOwner } from "../core/allocation-owner";
 import {
   type EdgeKinds,
   type GraphDef,
-  type GraphIdentityConfig,
   isKnownKind,
   type NodeKinds,
 } from "../core/define-graph";
@@ -236,11 +221,9 @@ import {
   META_EDGE_SAME_AS,
   META_EDGE_SUB_CLASS_OF,
 } from "../ontology/constants";
-import type { TraversalExpansion } from "../query/ast";
 import {
   type BatchableQuery,
   type BatchResults,
-  type CompiledOneStatementRead,
   createInternalQueryBuilder,
   executeOneStatementBatch,
   type InitialQueryBuilder,
@@ -250,7 +233,6 @@ import {
 } from "../query/builder";
 import {
   bindCompileTimeAliasTyping,
-  type DefaultAliasExpansionAxis,
   resolveDefaultAliasExpansion,
 } from "../query/builder/alias-expansion";
 import type { BatchOnceOptions } from "../query/builder/one-statement-batch";
@@ -262,7 +244,6 @@ import {
   createEngineRecordedReadBinding,
   createRecordedReadBinding,
   createSqlSchema,
-  type RecordedReadBinding,
   recordedReadSchemaFor,
   requireExternalRecordedReadSource,
   requireSqlSchema,
@@ -320,7 +301,6 @@ import { settleAll } from "../utils/settle-all";
 import { markRetryableConflictError } from "../utils/sql-errors";
 import {
   createGraphAlgorithms,
-  type GraphAlgorithms,
   type InternalGraphAlgorithms,
   type ResolvedGraphAlgorithms,
 } from "./algorithms";
@@ -565,10 +545,7 @@ import {
 import { requireCaptureStatements } from "./recorded-capture/guards";
 import { lineageSessionOf } from "./recorded-capture/lineage";
 import { assertNoRecordedCoordinate } from "./recorded-coordinate-guard";
-import {
-  createRecordedReadService,
-  type RecordedReadService,
-} from "./recorded-read-service";
+import { createRecordedReadService } from "./recorded-read-service";
 import {
   assertRegisteredEdgeKinds,
   assertRegisteredNodeKinds,
@@ -582,7 +559,6 @@ import {
   registerOwnStoreRuntime,
   runInTransactionContext,
   STORE_RUNTIME,
-  type StoreRuntime,
   storeRuntime,
   type StoreRuntimeHandle,
   storeRuntimeHandle,
@@ -602,6 +578,30 @@ import {
   validateStore as validateStoreImpl,
   type ValidateStoreOptions,
 } from "./store-analysis";
+import type { StoreState } from "./store-state";
+import type {
+  AdapterStore,
+  AdapterStoreReconciliation,
+  AdapterStoreTransactions,
+  BatchReadBuilder,
+  CheckedReadScope,
+  EdgeCollectionLookup,
+  NodeCollectionLookup,
+  RebuildContributionOptions,
+  ReconciledOption,
+  ReconciledSchema,
+  ReembedVectorFieldOptions,
+  ReembedVectorFieldResult,
+  RequiredEdgeCollectionLookup,
+  ResolvedStoreCore,
+  Store,
+  StoreCore,
+  StoreEvolution,
+  StoreTransactionOptions,
+  StoreTransactions,
+  TransactionReadMethods,
+} from "./store-types";
+import { syncStoreReplacementRef } from "./store-types";
 import {
   RecordedStoreView,
   StoreView,
@@ -656,7 +656,6 @@ import {
   type LiveStoreOptions,
   type MeasurableAdapterTransactionContext,
   type MeasurableHistoryTransactionContext,
-  type MeasurableTransactionContext,
   type Node,
   type NodeReferenceLookup,
   type OperationHookContext,
@@ -671,7 +670,6 @@ import {
   type RuntimeEdgeCollection,
   type RuntimeNodeCollection,
   type ScopedMeasure,
-  type StoreHooks,
   type StoreOptions,
   type StoreRef,
   TRANSACTION_RUNTIME,
@@ -681,8 +679,41 @@ import {
   type UnboundLiveStoreOptions,
   type WorkingCopyOptions,
 } from "./types";
+export type {
+  AdapterStore,
+  AdapterStoreReconciliation,
+  AdapterStoreTransactions,
+  AddedStoreReadKey,
+  AddedStoreReads,
+  AddedStoreReadsBoundary,
+  BatchReadBuilder,
+  CheckedReadScope,
+  CheckedReadScopeBoundary,
+  EdgeCollectionLookup,
+  EdgePropsSchemaLookup,
+  NodeCollectionLookup,
+  NodePropsSchemaLookup,
+  RebuildContributionOptions,
+  ReconciledOption,
+  ReconciledSchema,
+  ReembedFunction,
+  ReembedVectorFieldOptions,
+  ReembedVectorFieldResult,
+  RequiredEdgeCollectionLookup,
+  RequiredEdgePropsSchemaLookup,
+  RequiredNodeCollectionLookup,
+  RequiredNodePropsSchemaLookup,
+  ResolvedStoreCore,
+  Store,
+  StoreCore,
+  StoreEvolution,
+  StoreIdentityAccess,
+  StoreTransactionOptions,
+  StoreTransactions,
+  ViewIdentityAccess,
+} from "./store-types";
 
-type StoreSchemaMetadata = Readonly<{
+export type StoreSchemaMetadata = Readonly<{
   schemaVersion: number | undefined;
   schemaHash: string | undefined;
 }>;
@@ -790,51 +821,6 @@ function withPortEntry<T>(
  *   .execute();
  * ```
  */
-
-/**
- * Optional embedder for {@link Store.reembedVectorField}. Receives a batch of
- * the kind's nodes and returns a map of `nodeId → new embedding vector` (omit
- * an id to leave that node without an embedding). Called once per page; the
- * page size is `batchSize`.
- */
-export type ReembedFunction = (
-  nodes: readonly Node[],
-) =>
-  | Promise<ReadonlyMap<string, readonly number[]>>
-  | ReadonlyMap<string, readonly number[]>;
-
-/** Options for {@link Store.reembedVectorField}. */
-export type ReembedVectorFieldOptions = Readonly<{
-  /**
-   * When supplied, drives a batched re-embed loop after recreating storage:
-   * pages the kind's nodes, calls `embed(batch)`, and upserts the returned
-   * vectors. When omitted, storage is recreated empty and the caller
-   * re-embeds via normal `update()` / `upsertEmbedding` writes.
-   */
-  embed?: ReembedFunction;
-  /** Re-embed page size. Default 200. */
-  batchSize?: number;
-}>;
-
-/** Result of {@link Store.reembedVectorField}. */
-export type ReembedVectorFieldResult = Readonly<{
-  /** Whether the per-field storage was dropped and recreated. */
-  recreated: boolean;
-  /** Number of nodes whose embedding was re-written (0 without `embed`). */
-  reembedded: number;
-}>;
-
-/** Options for {@link Store.rebuildContribution}. */
-export type RebuildContributionOptions = Readonly<{
-  /**
-   * Page size for the content reconstruction pass. Default 500.
-   *
-   * Every page runs inside the rebuild's single transaction, so this
-   * trades statement count against per-statement size rather than
-   * bounding how long the transaction is held — that is set by the graph.
-   */
-  pageSize?: number;
-}>;
 
 /** One place for the hooks' error normalization. */
 function asError(error: unknown): Error {
@@ -963,580 +949,6 @@ function defineUnavailableSqlGuard(context: object, guard: () => never): void {
     get: guard,
   });
 }
-
-/**
- * The identity surface a store carries, present only when the graph declared
- * `identity: { ... }`. Conditional *presence* (not a `never`-typed property) is
- * the encoding used everywhere identity is exposed — `tx.identity` and the
- * read-only views included — so an identity-disabled graph simply has no
- * `identity` member to reach for.
- */
-export type StoreIdentityAccess<G extends GraphDef> =
-  G["identity"] extends GraphIdentityConfig ?
-    Readonly<{ identity: IdentityFacade<G> }>
-  : Readonly<Record<never, never>>;
-
-/** The same conditional presence for the read-only pinned views. */
-export type ViewIdentityAccess<G extends GraphDef> =
-  G["identity"] extends GraphIdentityConfig ?
-    Readonly<{ identity: IdentityReadFacade<G> }>
-  : Readonly<Record<never, never>>;
-
-export type NodeCollectionLookup = <const K extends string>(
-  kind: K,
-) => DynamicNodeCollection<K> | undefined;
-
-export interface RequiredNodeCollectionLookup {
-  <T extends RuntimeNodeKind>(token: T): RuntimeNodeCollection<T>;
-  <const K extends string>(kind: K): DynamicNodeCollection<K>;
-}
-
-export interface EdgeCollectionLookup<G extends GraphDef = GraphDef> {
-  <K extends EdgeKinds<G>>(
-    kind: K,
-  ): DynamicEdgeCollection<G["edges"][K]["type"]> | undefined;
-  (kind: string): DynamicEdgeCollection | undefined;
-}
-
-export interface RequiredEdgeCollectionLookup<G extends GraphDef = GraphDef> {
-  <T extends RuntimeEdgeKind>(token: T): RuntimeEdgeCollection<T>;
-  <K extends EdgeKinds<G>>(
-    kind: K,
-  ): DynamicEdgeCollection<G["edges"][K]["type"]>;
-  (kind: string): DynamicEdgeCollection;
-}
-
-/**
- * Lookup for a node kind's Zod property schema.
- *
- * Known compile-time node kinds preserve their exact declared schema type
- * (for example `z.ZodObject<...>` with direct `.shape` access, or
- * `z.ZodReadonly<...>`). Dynamic `string` lookups widen to {@link KindSchema}
- * (`z.ZodObject | z.ZodReadonly<z.ZodObject>`); narrow with
- * `schema instanceof z.ZodReadonly ? schema.unwrap() : schema` before
- * reading `.shape`.
- */
-export interface NodePropsSchemaLookup<G extends GraphDef = GraphDef> {
-  <K extends NodeKinds<G>>(
-    kind: K,
-  ): G["nodes"][K]["type"]["schema"] | undefined;
-  (kind: string): KindSchema | undefined;
-}
-
-/**
- * Required lookup for a node kind's Zod property schema.
- *
- * Known compile-time node kinds preserve their exact declared schema type.
- * Dynamic `string` lookups return {@link KindSchema}; narrow with
- * `schema instanceof z.ZodReadonly ? schema.unwrap() : schema` before
- * reading `.shape`.
- */
-export interface RequiredNodePropsSchemaLookup<G extends GraphDef = GraphDef> {
-  <K extends NodeKinds<G>>(kind: K): G["nodes"][K]["type"]["schema"];
-  (kind: string): KindSchema;
-}
-
-/**
- * Lookup for an edge kind's Zod property schema.
- *
- * Known compile-time edge kinds preserve their exact declared schema type.
- * Dynamic `string` lookups return {@link KindSchema}; narrow with
- * `schema instanceof z.ZodReadonly ? schema.unwrap() : schema` before
- * reading `.shape`.
- */
-export interface EdgePropsSchemaLookup<G extends GraphDef = GraphDef> {
-  <K extends EdgeKinds<G>>(
-    kind: K,
-  ): G["edges"][K]["type"]["schema"] | undefined;
-  (kind: string): KindSchema | undefined;
-}
-
-/**
- * Required lookup for an edge kind's Zod property schema.
- *
- * Known compile-time edge kinds preserve their exact declared schema type.
- * Dynamic `string` lookups return {@link KindSchema}; narrow with
- * `schema instanceof z.ZodReadonly ? schema.unwrap() : schema` before
- * reading `.shape`.
- */
-export interface RequiredEdgePropsSchemaLookup<G extends GraphDef = GraphDef> {
-  <K extends EdgeKinds<G>>(kind: K): G["edges"][K]["type"]["schema"];
-  (kind: string): KindSchema;
-}
-
-export type CheckedReadScopeBoundary<G extends GraphDef> = Readonly<{
-  query?: () => InitialQueryBuilder<G, "open">;
-}>;
-
-/** Read scope whose fluent-query executions all verify one schema version. */
-export type CheckedReadScope<G extends GraphDef> = CheckedReadScopeBoundary<G> &
-  Required<Pick<CheckedReadScopeBoundary<G>, "query">>;
-
-export type StoreCore<
-  G extends GraphDef,
-  Algorithms extends GraphAlgorithms<G> = GraphAlgorithms<G>,
-> = Readonly<{
-  [STORE_RUNTIME]: StoreRuntimeHandle<G>;
-  graph: G;
-  graphId: string;
-  capabilities: BackendCapabilities;
-  registry: KindRegistry;
-  historyEnabled: boolean;
-  revisionTrackingEnabled: boolean;
-  revisionJournalEnabled?: boolean;
-  revisionSchema: SqlSchema;
-  recordedReadBound: boolean;
-  recordedTimeOwnership: RecordedTimeOwnership;
-  workingCopyOptions: WorkingCopyOptions;
-  nodes: GraphNodeCollections<G>;
-  edges: GraphEdgeCollections<G>;
-  algorithms: Algorithms;
-  search: StoreSearch<G>;
-  runtimeNodeKind: <const K extends string, const D extends ExtensionNodeDef>(
-    kind: K,
-    definition: D,
-  ) => RuntimeNodeKind<K, ExtensionObjectSchema<D["properties"]>>;
-  runtimeEdgeKind: <const K extends string, const D extends ExtensionEdgeDef>(
-    kind: K,
-    definition: D,
-  ) => RuntimeEdgeKind<K, ExtensionObjectSchema<ExtensionEdgeProperties<D>>>;
-  getNodeCollection: NodeCollectionLookup;
-  getNodeCollectionOrThrow: RequiredNodeCollectionLookup;
-  getNodeByRef: NodeReferenceLookup<G>;
-  getEdgeCollection: EdgeCollectionLookup<G>;
-  getEdgeCollectionOrThrow: RequiredEdgeCollectionLookup<G>;
-  getNodePropsSchema: NodePropsSchemaLookup<G>;
-  getNodePropsSchemaOrThrow: RequiredNodePropsSchemaLookup<G>;
-  getEdgePropsSchema: EdgePropsSchemaLookup<G>;
-  getEdgePropsSchemaOrThrow: RequiredEdgePropsSchemaLookup<G>;
-  introspect: () => SchemaIntrospection;
-  /** Describe the schema and current population with bounded aggregate statements. */
-  describe: () => Promise<StoreDescription>;
-  /** Page declared-schema violations without treating undeclared fields as invalid. */
-  validateStore: (
-    options: ValidateStoreOptions,
-  ) => Promise<StoreValidationPage>;
-  schemaChanges: () => Promise<SchemaDiff | undefined>;
-  requiresMigration: () => Promise<boolean>;
-  query: () => InitialQueryBuilder<G, "open">;
-  withCheckedReads?: <T>(
-    expectedSchemaVersion: number | undefined,
-    fn: (reads: CheckedReadScope<G>) => Promise<T>,
-  ) => Promise<T>;
-  asOf: (asOf: string) => StoreView<G>;
-  asOfRecorded: (recordedAsOf: RecordedInstant) => RecordedStoreView<G>;
-  recordedNow: () => Promise<RecordedInstant | undefined>;
-  /** Native write allocation, independent of external historical reads. */
-  allocationOwner?: () => Promise<GraphAllocationOwner>;
-  recordedReadOwner?: () => Promise<GraphAllocationOwner>;
-  rotateAllocationOwner?: (
-    expectedOwner: GraphAllocationOwner,
-  ) => Promise<GraphAllocationOwner>;
-  resolveRecordedInstant?: (
-    wallTime: string,
-  ) => Promise<RecordedInstant | undefined>;
-  revisionNow: () => Promise<RecordedInstant | undefined>;
-  view: (coordinate: StoreViewCoordinate) => StoreView<G>;
-  snapshot: () => StoreView<G>;
-  batch: <
-    const Queries extends readonly [
-      BatchableQuery<unknown>,
-      BatchableQuery<unknown>,
-      ...BatchableQuery<unknown>[],
-    ],
-  >(
-    ...queries: Queries
-  ) => Promise<BatchResults<Queries>>;
-  batchOnce?: <const Queries extends OneStatementBatchReads>(
-    build: (read: BatchReadBuilder<G>) => Queries,
-    options?: BatchOnceOptions,
-  ) => Promise<OneStatementBatchResults<Queries>>;
-  neighbors?: <const K extends EdgeKinds<G>>(
-    source: GraphNodeReferenceInput<G>,
-    options: NeighborReadOptions<G, K>,
-  ) => Promise<readonly NeighborResult<G, K>[]>;
-  countNeighbors?: <const K extends EdgeKinds<G>>(
-    source: GraphNodeReferenceInput<G>,
-    options: Omit<NeighborReadOptions<G, K>, "limit" | "orderBy">,
-  ) => Promise<number>;
-  bulkFindEdgesFrom: <const K extends EdgeKinds<G>>(
-    params: BulkFindEdgesFromParams<G, K>,
-    options?: EdgeBulkFindEndpointOptions,
-  ) => Promise<readonly BulkFindEdgesFromResult<G, K>[]>;
-  bulkFindEdgesTo: <const K extends EdgeKinds<G>>(
-    params: BulkFindEdgesToParams<G, K>,
-    options?: EdgeBulkFindEndpointOptions,
-  ) => Promise<readonly BulkFindEdgesToResult<G, K>[]>;
-  bulkFindRuntimeEdgesFrom: <
-    NT extends RuntimeNodeKind,
-    ET extends RuntimeEdgeKind,
-  >(
-    params: BulkFindRuntimeEdgesFromParams<NT, ET>,
-    options?: EdgeBulkFindEndpointOptions,
-  ) => Promise<readonly BulkFindRuntimeEdgesFromResult<NT, ET>[]>;
-  subgraph: <
-    const EK extends EdgeKinds<G>,
-    const NK extends NodeKinds<G> = NodeKinds<G>,
-    const P extends SubgraphProjectFor<G, NK, EK, C> | undefined = undefined,
-    const C extends SubgraphCompositionSelection | undefined = undefined,
-  >(
-    root: GraphNodeReferenceInput<G>,
-    options: SubgraphOptions<G, EK, NK, P, C>,
-  ) => Promise<SubgraphResult<G, NK, SubgraphResultEdgeKinds<G, EK, C>, P>>;
-  /** Explicit allocation-log retention; concrete Stores always provide it. */
-  pruneRecordedInstants?: (
-    before: string,
-    options?: PruneRecordedInstantsOptions,
-  ) => Promise<PruneRecordedInstantsResult>;
-  clear: (
-    options?: Readonly<{ preserveContributionMaterializations?: boolean }>,
-  ) => Promise<void>;
-  refreshStatistics: () => Promise<void>;
-  materializeIndexes: (
-    options?: MaterializeIndexesOptions,
-  ) => Promise<MaterializeIndexesResult>;
-  materializeSystemIndexes: (
-    options?: MaterializeSystemIndexesOptions,
-  ) => Promise<MaterializeIndexesResult>;
-  reembedVectorField: (
-    kind: string,
-    fieldPath: string,
-    options?: ReembedVectorFieldOptions,
-  ) => Promise<ReembedVectorFieldResult>;
-  verifyContributions: () => Promise<readonly ContributionDiagnostic[]>;
-  verifyConstraintFences: () => Promise<readonly ConstraintFenceViolation[]>;
-  repairContributions: () => Promise<ContributionRepairResult>;
-  probeContributions: () => Promise<ContributionProbeResult>;
-  rebuildContribution: (
-    scope: ContributionRebuildScope,
-    options?: RebuildContributionOptions,
-  ) => Promise<ContributionRebuildResult>;
-  materializeRemovals: (
-    options?: MaterializeRemovalsOptions,
-  ) => Promise<MaterializeRemovalsResult>;
-  close: () => Promise<void>;
-}> &
-  StoreIdentityAccess<G>;
-
-/**
- * Options for {@link Store.transaction} and {@link Store.transactionWithReceipt}.
- * `retry` is TypeGraph's own option: it is read here and never forwarded to
- * the backend, which only ever sees the {@link TransactionOptions} fields.
- *
- * Without `retry`, the callback runs once; a transaction conflict the backend
- * reports (a serialization failure or deadlock) surfaces as
- * `TransactionConflictError` with `attempts: 1` instead of the raw driver
- * error. With `retry`, such a conflict re-runs the WHOLE callback from the
- * top — up to `attempts` times total — so the callback must tolerate being
- * invoked more than once: await all of its own work before returning, read
- * and write only values it creates fresh on each call (never something a
- * previous, rolled-back try left in memory), and perform no effect outside
- * its own transaction. Every hook the callback's operations fire carries the
- * 1-based attempt number that produced it; a rolled-back attempt's completed
- * operations report no `onOperationEnd` and no `onError` of their own —
- * only the attempt that actually commits (or the last one, once `attempts`
- * is exhausted) is reported.
- */
-export type StoreTransactionOptions = TransactionOptions &
-  Readonly<{
-    /**
-     * Opts the callback into replay on a transaction conflict. The total
-     * number of tries, including the first. Exhausting it throws
-     * `TransactionConflictError`.
-     */
-    retry?: Readonly<{ attempts: number }>;
-  }>;
-
-export type StoreTransactions<G extends GraphDef> = Readonly<{
-  transaction: <T>(
-    fn: (tx: TransactionContext<G>) => Promise<T>,
-    options?: StoreTransactionOptions,
-  ) => Promise<T>;
-  transactionWithReceipt: <T>(
-    fn: (tx: MeasurableTransactionContext<G>) => Promise<T>,
-    options?: StoreTransactionOptions,
-  ) => Promise<TransactionOutcome<T>>;
-}>;
-
-/** Builds cold reads that {@link Store.batchOnce} can compose in one statement. */
-export type BatchReadBuilder<G extends GraphDef> = Readonly<{
-  neighbors: <const K extends EdgeKinds<G>>(
-    source: GraphNodeReferenceInput<G>,
-    options: NeighborReadOptions<G, K>,
-  ) => CompiledOneStatementRead<readonly NeighborResult<G, K>[]>;
-  countNeighbors: <const K extends EdgeKinds<G>>(
-    source: GraphNodeReferenceInput<G>,
-    options: Omit<NeighborReadOptions<G, K>, "limit" | "orderBy">,
-  ) => CompiledOneStatementRead<number>;
-  subgraph: <
-    const EK extends EdgeKinds<G>,
-    const NK extends NodeKinds<G> = NodeKinds<G>,
-    const P extends SubgraphProject<G, NK, EK> | undefined = undefined,
-  >(
-    root: GraphNodeReferenceInput<G>,
-    options: SubgraphOptions<G, EK, NK, P>,
-  ) => CompiledOneStatementRead<SubgraphResult<G, NK, EK, P>>;
-}>;
-
-type TransactionReadMethods<G extends GraphDef> = Readonly<{
-  query: () => InitialQueryBuilder<G, "open">;
-  describe: () => Promise<StoreDescription>;
-  validateStore: (
-    options: ValidateStoreOptions,
-  ) => Promise<StoreValidationPage>;
-  batchOnce: <const Queries extends OneStatementBatchReads>(
-    build: (read: BatchReadBuilder<G>) => Queries,
-    options?: BatchOnceOptions,
-  ) => Promise<OneStatementBatchResults<Queries>>;
-  neighbors: <const K extends EdgeKinds<G>>(
-    source: GraphNodeReferenceInput<G>,
-    options: NeighborReadOptions<G, K>,
-  ) => Promise<readonly NeighborResult<G, K>[]>;
-  countNeighbors: <const K extends EdgeKinds<G>>(
-    source: GraphNodeReferenceInput<G>,
-    options: Omit<NeighborReadOptions<G, K>, "limit" | "orderBy">,
-  ) => Promise<number>;
-  subgraph: <
-    const EK extends EdgeKinds<G>,
-    const NK extends NodeKinds<G> = NodeKinds<G>,
-    const P extends SubgraphProjectFor<G, NK, EK, C> | undefined = undefined,
-    const C extends SubgraphCompositionSelection | undefined = undefined,
-  >(
-    root: GraphNodeReferenceInput<G>,
-    options: SubgraphOptions<G, EK, NK, P, C>,
-  ) => Promise<SubgraphResult<G, NK, SubgraphResultEdgeKinds<G, EK, C>, P>>;
-}>;
-
-export type AddedStoreReadsBoundary<G extends GraphDef> = Readonly<{
-  allocationOwner?: () => Promise<GraphAllocationOwner>;
-  recordedReadOwner?: () => Promise<GraphAllocationOwner>;
-  resolveRecordedInstant?: (
-    wallTime: string,
-  ) => Promise<RecordedInstant | undefined>;
-  withCheckedReads?: <T>(
-    expectedSchemaVersion: number | undefined,
-    fn: (reads: CheckedReadScope<G>) => Promise<T>,
-  ) => Promise<T>;
-  batchOnce?: <const Queries extends OneStatementBatchReads>(
-    build: (read: BatchReadBuilder<G>) => Queries,
-    options?: BatchOnceOptions,
-  ) => Promise<OneStatementBatchResults<Queries>>;
-  neighbors?: <const K extends EdgeKinds<G>>(
-    source: GraphNodeReferenceInput<G>,
-    options: NeighborReadOptions<G, K>,
-  ) => Promise<readonly NeighborResult<G, K>[]>;
-  countNeighbors?: <const K extends EdgeKinds<G>>(
-    source: GraphNodeReferenceInput<G>,
-    options: Omit<NeighborReadOptions<G, K>, "limit" | "orderBy">,
-  ) => Promise<number>;
-  lineageRevisionNow?: () => Promise<EngineRevision | undefined>;
-  /** Return changed node and edge keys since a lineage revision, or `unbounded` when complete keys are unavailable. */
-  changesSince?: (revision: EngineRevision) => Promise<LineageDelta>;
-}>;
-
-export type AddedStoreReadKey = keyof AddedStoreReadsBoundary<GraphDef>;
-
-export type AddedStoreReads<G extends GraphDef> = AddedStoreReadsBoundary<G> &
-  Required<Pick<AddedStoreReadsBoundary<G>, AddedStoreReadKey>>;
-
-/** Lifecycle writes are required on concrete Stores, independently of the read boundary. */
-export type ResolvedStoreCore<G extends GraphDef> = StoreCore<
-  G,
-  ResolvedGraphAlgorithms<G>
-> &
-  AddedStoreReads<G> &
-  Required<Pick<StoreCore<GraphDef>, "pruneRecordedInstants">> &
-  Readonly<{
-    rotateAllocationOwner: (
-      expectedOwner: GraphAllocationOwner,
-    ) => Promise<GraphAllocationOwner>;
-  }>;
-
-/** Schema planning, reconciliation, and lifecycle operations shared by Stores. */
-export interface StoreEvolution<
-  G extends GraphDef,
-  TStore extends StoreCore<G>,
-> {
-  /**
-   * Prepares an immutable plan without acquiring a schema write fence.
-   * The default source reads the active schema; cached planning reuses this Store's snapshot.
-   * Apply the module-issued token through a compatible AdapterStore's withEvolvedTransaction().
-   */
-  readonly planEvolution: (
-    extension: GraphExtension,
-    options?: PlanEvolutionOptions,
-  ) => Promise<EvolutionPlan>;
-  /**
-   * Reconciles this Store with committed schema metadata without writes or provisioning.
-   * Call after outer commit. A cache matching minVersion skips SQL; otherwise a read
-   * accepts that version or newer. Updates ref when supplied and returns the reconciled Store.
-   */
-  readonly refreshSchema: <TRefStore extends StoreCore<G> = TStore>(
-    options?: RefreshSchemaOptions<
-      TStore extends TRefStore ? TRefStore : never
-    >,
-  ) => Promise<TStore>;
-
-  /** Commits an extension in a TypeGraph-owned transaction and returns the evolved Store. */
-  readonly evolve: <TRefStore extends StoreCore<G> = TStore>(
-    extension: GraphExtension,
-    options?: Readonly<{
-      ref?: TStore extends TRefStore ? StoreRef<TRefStore> : never;
-      eager?: MaterializeIndexesOptions;
-    }>,
-  ) => Promise<TStore>;
-  /** Marks kinds deprecated for introspection without restricting reads or writes; returns the updated Store. */
-  readonly deprecateKinds: <TRefStore extends StoreCore<G> = TStore>(
-    names: readonly string[],
-    options?: Readonly<{
-      ref?: TStore extends TRefStore ? StoreRef<TRefStore> : never;
-    }>,
-  ) => Promise<TStore>;
-  /** Clears kind deprecation markers and returns the updated Store. */
-  readonly undeprecateKinds: <TRefStore extends StoreCore<G> = TStore>(
-    names: readonly string[],
-    options?: Readonly<{
-      ref?: TStore extends TRefStore ? StoreRef<TRefStore> : never;
-    }>,
-  ) => Promise<TStore>;
-  /** Removes runtime kinds from the schema, queues physical cleanup, and returns the updated Store. */
-  readonly removeKinds: <TRefStore extends StoreCore<G> = TStore>(
-    names: readonly string[],
-    options?: Readonly<{
-      ref?: TStore extends TRefStore ? StoreRef<TRefStore> : never;
-      eager?: MaterializeRemovalsOptions;
-    }>,
-  ) => Promise<TStore>;
-}
-
-function syncStoreReplacementRef<
-  G extends GraphDef,
-  TRefStore extends StoreCore<G>,
->(ref: StoreRef<TRefStore> | undefined, replacement: StoreCore<G>): void {
-  if (ref === undefined) return;
-  // StoreEvolution admits only refs whose value is a supertype of the returned
-  // Store flavor. Runtime implementations use one broader class for every
-  // overload, so the compiler cannot recover that public conditional here.
-  ref.current = replacement as unknown as TRefStore;
-}
-
-/**
- * The default TypeGraph Store contract. It contains the complete graph API and
- * graph-owned transactions while keeping adapter-native handles, backend
- * internals, and caller-owned transaction adoption out of the public surface.
- */
-export type Store<G extends GraphDef> = ResolvedStoreCore<G> &
-  StoreTransactions<G> &
-  StoreEvolution<G, Store<G>>;
-
-/**
- * An opaque, in-memory snapshot of a store's reconciled schema: the merged
- * compile-time + runtime-committed graph plus the committed schema version and
- * hash it reflects. Produced by {@link AdapterStore.reconciledSchema} after a
- * verified open, cached once per isolate/process, and handed to
- * {@link createAdapterStore} via `{ reconciled }` (or used implicitly by
- * {@link AdapterStore.withBackend}) to build request-scoped stores against
- * fresh connections with **zero** database round-trips. Reads and writes are
- * validated against the reconciled graph, so runtime-committed kinds seen at
- * the reconcile are honored without re-querying.
- *
- * Treat it as opaque and immutable — do not construct or mutate it. Its
- * `version` is the value to compare against {@link getCommittedSchemaVersion}
- * to detect a schema commit from another process and refresh the snapshot.
- */
-export type ReconciledSchema<G extends GraphDef> = Readonly<{
-  graph: G;
-  version: number | undefined;
-  hash: string | undefined;
-}>;
-
-/** Construction option carrying a cached {@link ReconciledSchema}. */
-export type ReconciledOption<G extends GraphDef> = Readonly<{
-  reconciled?: ReconciledSchema<G>;
-}>;
-
-/**
- * The reconciliation surface shared by every adapter store flavor: read the
- * cached {@link ReconciledSchema} and rebind to a fresh connection with no
- * verify round-trip. `Self` is the receiver's own surface so `withBackend`
- * preserves the store flavor (live / history / recorded-read).
- *
- * Declared as an `interface` (not a `type`): the surface aliases intersect it
- * with `Self` bound to themselves, which a `type` alias rejects as a circular
- * self-reference (TS2456) but an interface resolves lazily — the same idiom as
- * {@link StoreEvolution}.
- */
-export interface AdapterStoreReconciliation<
-  G extends GraphDef,
-  TNativeTransaction,
-  Self,
-> {
-  /**
-   * An opaque snapshot of this store's reconciled schema. Cache it after a
-   * verified open and pass it to {@link createAdapterStore} `{ reconciled }`
-   * to build per-request stores with zero database round-trips.
-   */
-  readonly reconciledSchema: ReconciledSchema<G>;
-  /**
-   * Build an equivalent store bound to a fresh backend/connection, reusing
-   * this store's already-reconciled schema — no verify round-trip. The
-   * per-request primitive for serverless deployments that open a new
-   * connection per request; the returned store validates writes against the
-   * same reconciled graph as the receiver.
-   */
-  readonly withBackend: (backend: AdapterBackend<TNativeTransaction>) => Self;
-}
-
-/**
- * A Store with explicit adapter interoperability. Adapter entrypoints return
- * this surface so native transaction handles remain precisely typed without
- * leaking into the default Store contract.
- */
-export type AdapterStore<
-  G extends GraphDef,
-  TNativeTransaction,
-> = ResolvedStoreCore<G> &
-  StoreEvolution<G, AdapterStore<G, TNativeTransaction>> &
-  AdapterStoreTransactions<G, TNativeTransaction> &
-  AdapterStoreReconciliation<
-    G,
-    TNativeTransaction,
-    AdapterStore<G, TNativeTransaction>
-  > &
-  Readonly<{ backend: GraphBackend }>;
-
-export type AdapterStoreTransactions<
-  G extends GraphDef,
-  TNativeTransaction,
-> = Readonly<{
-  transaction: <T>(
-    fn: (tx: AdapterTransactionContext<G, TNativeTransaction>) => Promise<T>,
-    options?: StoreTransactionOptions,
-  ) => Promise<T>;
-  transactionWithReceipt: <T>(
-    fn: (
-      tx: MeasurableAdapterTransactionContext<G, TNativeTransaction>,
-    ) => Promise<T>,
-    options?: StoreTransactionOptions,
-  ) => Promise<TransactionOutcome<T>>;
-  withTransaction: (
-    externalTransaction: TNativeTransaction,
-  ) => AdapterTransactionContext<G, TNativeTransaction>;
-  withEvolvedTransaction: <T>(
-    externalTransaction: TNativeTransaction,
-    plan: EvolutionPlan,
-    fn: (
-      tx: MeasurableAdapterTransactionContext<G, TNativeTransaction>,
-    ) => Promise<T>,
-    options?: EvolvedTransactionOptions,
-  ) => Promise<EvolvedTransactionOutcome<T>>;
-  withRecordedTransaction: <T>(
-    externalTransaction: TNativeTransaction,
-    fn: (
-      tx: MeasurableAdapterTransactionContext<G, TNativeTransaction>,
-    ) => Promise<T>,
-  ) => Promise<TransactionOutcome<T>>;
-}>;
 
 async function commitEvolvedSchemaWhenRequiredKindsAreEmpty<G extends GraphDef>(
   backend: GraphBackend,
@@ -1735,80 +1147,12 @@ function callerSuppliedParsedNodeProps(
   return updateProps;
 }
 
-class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
+export class StoreImplementation<
+  G extends GraphDef,
+  TNativeTransaction = unknown,
+> {
   readonly [STORE_RUNTIME]: StoreRuntimeHandle<G>;
-  readonly #runtime: StoreRuntime<G>;
-  readonly #graph: G;
-  #evolutionPlanningSnapshot:
-    | Readonly<{
-        activeRow: SchemaVersionRow;
-        storedSchema: SerializedSchema;
-        baseline: G;
-      }>
-    | undefined;
-  /**
-   * Bare backend for DDL, vector-storage, and bulk-materialization work that must
-   * bypass recorded capture. Graph-entity writes use `#backend` instead.
-   */
-  readonly #baseBackend: RawBackend;
-  readonly #backend: GraphWriteBackend;
-  readonly #captureInstall:
-    ReturnType<typeof createRecordedCaptureInstall> | undefined;
-  /**
-   * The `claims` bundle's memoized, at-most-once verdict thunk (ruling B7
-   * refinement 2), minted from `#backend` — the same object every claimed
-   * write actually executes through — once, here, and threaded into every
-   * node/edge operation context this Store builds. Never resolved eagerly:
-   * only the thunk's own first call may reach the bidirectional cross-check's
-   * throw.
-   */
-  readonly #claimsVerdict: ClaimsVerdictThunk;
-  /**
-   * Resolved EAGERLY, once, immediately after `#claimsVerdict` — unlike
-   * `claims`, no pilot bundle below has a `crossCheck`, so `resolveBundle`
-   * cannot throw on construction and the thunk's lazy-resolution rationale
-   * does not apply (ruling B8 spec item 2). `batchPointRead` and
-   * `uniqueSidecarBatch` resolve against `#backend`, the object every graph
-   * write and read actually executes through.
-   */
-  readonly #batchPointRead: BundleVerdictOf<typeof BATCH_POINT_READ>;
-  readonly #endpointSetRead: BundleVerdictOf<typeof ENDPOINT_SET_READ>;
-  readonly #uniqueSidecarBatch: BundleVerdictOf<typeof UNIQUE_SIDECAR_BATCH>;
-  /** Root verdict minted once; transaction targets bind its member separately. */
-  readonly #statementExecution: BundleVerdictOf<typeof STATEMENT_EXECUTION>;
-  /**
-   * The contribution-health methods and `ensureRevisionOrigin` read
-   * `#baseBackend`, not `#backend` (recorded capture never wraps them), so
-   * their verdicts are resolved against `#baseBackend` too.
-   */
-  readonly #contributionHealth: BundleVerdictOf<typeof CONTRIBUTION_HEALTH>;
-  readonly #recordedRevisionOrigins: BundleVerdictOf<
-    typeof RECORDED_REVISION_ORIGINS
-  >;
-  readonly #adapterBackend: AdapterBackend<TNativeTransaction> | undefined;
-  readonly #recordedTimeOwnership: RecordedTimeOwnership;
-  readonly #requestedHistory: boolean;
-  readonly #captureEnabled: boolean;
-  readonly #engineNativeHistory: boolean;
-  readonly #revisionTrackingEnabled: boolean;
-  readonly #recordedReadBinding: RecordedReadBinding | undefined;
-  readonly #registry: KindRegistry;
-  readonly #hooks: StoreHooks;
-  readonly #schema: StoreOptions["schema"];
-  readonly #recordedReads: RecordedReadService;
-  #schemaMetadata: StoreSchemaMetadata;
-  readonly #runtimeKindOwner = Object.freeze({});
-  readonly #defaultTraversalExpansion: TraversalExpansion;
-  readonly #defaultExpansion: DefaultAliasExpansionAxis;
-  // Stored verbatim so `evolve()` can construct the next Store with
-  // identical options. Reconstructing from the individual private
-  // fields would silently drop any future StoreOptions field a
-  // maintainer adds without also threading it through evolve.
-  readonly #options: StoreOptions | undefined;
-  #nodeCollections: GraphNodeCollections<G> | undefined;
-  #edgeCollections: GraphEdgeCollections<G> | undefined;
-  #algorithms: ResolvedGraphAlgorithms<G> | undefined;
-  #search: StoreSearch<G> | undefined;
+  readonly #state: StoreState<G, TNativeTransaction>;
   constructor(
     graph: G,
     backend: GraphBackend,
@@ -1816,7 +1160,117 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     schemaMetadata?: StoreSchemaMetadata,
     adapterBackend?: AdapterBackend<TNativeTransaction>,
   ) {
-    this.#graph = graph;
+    this.#state = {
+      store: this,
+      runtime: undefined as unknown as StoreState<
+        G,
+        TNativeTransaction
+      >["runtime"],
+      graph: undefined as unknown as StoreState<G, TNativeTransaction>["graph"],
+      evolutionPlanningSnapshot: undefined,
+      baseBackend: undefined as unknown as StoreState<
+        G,
+        TNativeTransaction
+      >["baseBackend"],
+      backend: undefined as unknown as StoreState<
+        G,
+        TNativeTransaction
+      >["backend"],
+      captureInstall: undefined,
+      claimsVerdict: undefined as unknown as StoreState<
+        G,
+        TNativeTransaction
+      >["claimsVerdict"],
+      batchPointRead: undefined as unknown as StoreState<
+        G,
+        TNativeTransaction
+      >["batchPointRead"],
+      endpointSetRead: undefined as unknown as StoreState<
+        G,
+        TNativeTransaction
+      >["endpointSetRead"],
+      uniqueSidecarBatch: undefined as unknown as StoreState<
+        G,
+        TNativeTransaction
+      >["uniqueSidecarBatch"],
+      statementExecution: undefined as unknown as StoreState<
+        G,
+        TNativeTransaction
+      >["statementExecution"],
+      contributionHealth: undefined as unknown as StoreState<
+        G,
+        TNativeTransaction
+      >["contributionHealth"],
+      recordedRevisionOrigins: undefined as unknown as StoreState<
+        G,
+        TNativeTransaction
+      >["recordedRevisionOrigins"],
+      adapterBackend: undefined,
+      recordedTimeOwnership: undefined as unknown as StoreState<
+        G,
+        TNativeTransaction
+      >["recordedTimeOwnership"],
+      requestedHistory: undefined as unknown as StoreState<
+        G,
+        TNativeTransaction
+      >["requestedHistory"],
+      captureEnabled: undefined as unknown as StoreState<
+        G,
+        TNativeTransaction
+      >["captureEnabled"],
+      engineNativeHistory: undefined as unknown as StoreState<
+        G,
+        TNativeTransaction
+      >["engineNativeHistory"],
+      revisionTrackingEnabled: undefined as unknown as StoreState<
+        G,
+        TNativeTransaction
+      >["revisionTrackingEnabled"],
+      recordedReadBinding: undefined,
+      registry: undefined as unknown as StoreState<
+        G,
+        TNativeTransaction
+      >["registry"],
+      hooks: undefined as unknown as StoreState<G, TNativeTransaction>["hooks"],
+      schema: undefined,
+      recordedReads: undefined as unknown as StoreState<
+        G,
+        TNativeTransaction
+      >["recordedReads"],
+      schemaMetadata: undefined as unknown as StoreState<
+        G,
+        TNativeTransaction
+      >["schemaMetadata"],
+      runtimeKindOwner: Object.freeze({}),
+      defaultTraversalExpansion: undefined as unknown as StoreState<
+        G,
+        TNativeTransaction
+      >["defaultTraversalExpansion"],
+      defaultExpansion: undefined as unknown as StoreState<
+        G,
+        TNativeTransaction
+      >["defaultExpansion"],
+      options: undefined,
+      nodeCollections: undefined,
+      edgeCollections: undefined,
+      algorithms: undefined,
+      search: undefined,
+      requireValidityEndCompatible: (
+        frame: OperationEntry,
+        target: IdentityTarget,
+        ref: Readonly<{ kind: string; id: string }>,
+        validTo: string | undefined,
+      ): Promise<void> =>
+        requireNodeValidityEndCompatible(
+          { graphId: this.graphId, schema: this.#sqlSchema() },
+          frame,
+          target,
+          ref,
+          validTo,
+        ),
+    };
+
+    this.#state.graph = graph;
     const statementExecution = statementExecutionVerdict(backend);
     if (
       graph.identity !== undefined &&
@@ -1851,13 +1305,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         refuseUnfencedOperationalIdentity(backend.dialect);
       }
     }
-    this.#baseBackend = asRawBackend(backend);
-    this.#adapterBackend = adapterBackend;
-    this.#recordedTimeOwnership = resolveRecordedTimeOwnership(backend);
+    this.#state.baseBackend = asRawBackend(backend);
+    this.#state.adapterBackend = adapterBackend;
+    this.#state.recordedTimeOwnership = resolveRecordedTimeOwnership(backend);
     const requestedHistory = options?.history === true;
     const requestedRevisionTracking = options?.revisionTracking === true;
     if (
-      this.#recordedTimeOwnership === "engine-native" &&
+      this.#state.recordedTimeOwnership === "engine-native" &&
       requestedRevisionTracking
     ) {
       // Engine-native has no TypeGraph clock for `revisionTracking: true` to
@@ -1878,7 +1332,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       );
     }
     if (
-      this.#recordedTimeOwnership === "engine-native" &&
+      this.#state.recordedTimeOwnership === "engine-native" &&
       options?.recordedRead !== undefined
     ) {
       // An externally bound recorded relation is a TypeGraph-relations
@@ -1910,18 +1364,18 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // where the receipt/read wiring genuinely differs from TypeGraph-owned
     // capture (construction below, recordedNow/revisionNow, and the two
     // transaction-commit sites).
-    this.#requestedHistory = requestedHistory;
-    this.#captureEnabled = capturesTypeGraphRecordedHistory(
+    this.#state.requestedHistory = requestedHistory;
+    this.#state.captureEnabled = capturesTypeGraphRecordedHistory(
       requestedHistory,
       backend,
     );
-    this.#engineNativeHistory =
-      requestedHistory && this.#recordedTimeOwnership === "engine-native";
-    this.#revisionTrackingEnabled =
-      this.#recordedTimeOwnership === "engine-native" ?
+    this.#state.engineNativeHistory =
+      requestedHistory && this.#state.recordedTimeOwnership === "engine-native";
+    this.#state.revisionTrackingEnabled =
+      this.#state.recordedTimeOwnership === "engine-native" ?
         false
-      : this.#captureEnabled || requestedRevisionTracking;
-    if (this.#revisionTrackingEnabled) {
+      : this.#state.captureEnabled || requestedRevisionTracking;
+    if (this.#state.revisionTrackingEnabled) {
       // Keyed on the resource `lockRecordedClock` fences: the
       // TypeGraph-owned clock row, which `history` and `revisionTracking`
       // both reach here — unreachable under engine-native, whose
@@ -1943,7 +1397,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       explicitSchema ??
       (backend.tableNames ? createSqlSchema(backend.tableNames) : undefined);
     const readSchema = resolvedSchema ?? createSqlSchema(backend.tableNames);
-    if (this.#captureEnabled && options?.recordedRead !== undefined) {
+    if (this.#state.captureEnabled && options?.recordedRead !== undefined) {
       throw new ConfigurationError(
         "recordedRead cannot be combined with history: true.",
         { code: "RECORDED_READ_CONFLICTS_WITH_HISTORY" },
@@ -1956,70 +1410,78 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     const externalRecordedRead = requireExternalRecordedReadSource(
       options?.recordedRead,
     );
-    this.#recordedReadBinding =
-      this.#captureEnabled ? createRecordedReadBinding(readSchema)
-      : this.#engineNativeHistory ?
+    this.#state.recordedReadBinding =
+      this.#state.captureEnabled ? createRecordedReadBinding(readSchema)
+      : this.#state.engineNativeHistory ?
         createEngineRecordedReadBinding(
           requireRecordedTime(backend, "store construction"),
           readSchema,
         )
       : externalRecordedRead;
-    this.#captureInstall =
-      this.#captureEnabled ? createRecordedCaptureInstall() : undefined;
-    this.#backend =
-      this.#captureEnabled ?
+    this.#state.captureInstall =
+      this.#state.captureEnabled ? createRecordedCaptureInstall() : undefined;
+    this.#state.backend =
+      this.#state.captureEnabled ?
         asGraphWriteBackend(
           createRecordedBackend(
             backend,
             resolvedSchema,
             graph.id,
-            this.#captureInstall,
+            this.#state.captureInstall,
           ),
         )
       : asGraphWriteBackend(backend);
-    this.#claimsVerdict = createClaimsVerdictThunk(this.#backend);
-    this.#batchPointRead = batchPointReadVerdict(this.#backend);
-    this.#endpointSetRead = endpointSetReadVerdict(this.#backend);
-    this.#uniqueSidecarBatch = uniqueSidecarBatchVerdict(this.#backend);
-    this.#statementExecution = statementExecution;
-    this.#contributionHealth = contributionHealthVerdict(this.#baseBackend);
-    this.#recordedRevisionOrigins = recordedRevisionOriginsVerdict(
-      this.#baseBackend,
+    this.#state.claimsVerdict = createClaimsVerdictThunk(this.#state.backend);
+    this.#state.batchPointRead = batchPointReadVerdict(this.#state.backend);
+    this.#state.endpointSetRead = endpointSetReadVerdict(this.#state.backend);
+    this.#state.uniqueSidecarBatch = uniqueSidecarBatchVerdict(
+      this.#state.backend,
     );
-    this.#schema = resolvedSchema;
-    const rowMapperConfig = rowMapperConfigFor(this.#backend);
-    this.#recordedReads = createRecordedReadService({
+    this.#state.statementExecution = statementExecution;
+    this.#state.contributionHealth = contributionHealthVerdict(
+      this.#state.baseBackend,
+    );
+    this.#state.recordedRevisionOrigins = recordedRevisionOriginsVerdict(
+      this.#state.baseBackend,
+    );
+    this.#state.schema = resolvedSchema;
+    const rowMapperConfig = rowMapperConfigFor(this.#state.backend);
+    this.#state.recordedReads = createRecordedReadService({
       graphId: graph.id,
-      backend: this.#backend,
-      recordedReadBinding: this.#recordedReadBinding,
+      backend: this.#state.backend,
+      recordedReadBinding: this.#state.recordedReadBinding,
       revisionOriginSession: (target, execution) =>
         this.#readRecordedReadOwner(target, execution),
       mapRecordedNodeRow: createNodeRowMapper(rowMapperConfig),
       mapRecordedEdgeRow: createEdgeRowMapper(rowMapperConfig),
     });
-    this.#registry = buildKindRegistry(graph);
-    bindCompileTimeAliasTyping(this.#registry, stripGraphExtension(graph));
-    this.#hooks = options?.hooks ?? {};
-    this.#defaultTraversalExpansion =
+    this.#state.registry = buildKindRegistry(graph);
+    bindCompileTimeAliasTyping(
+      this.#state.registry,
+      stripGraphExtension(graph),
+    );
+    this.#state.hooks = options?.hooks ?? {};
+    this.#state.defaultTraversalExpansion =
       options?.queryDefaults?.traversalExpansion ?? "inverse";
-    this.#defaultExpansion = resolveDefaultAliasExpansion(
+    this.#state.defaultExpansion = resolveDefaultAliasExpansion(
       options?.queryDefaults?.expansion,
       "queryDefaults",
     );
-    this.#options = options;
-    this.#schemaMetadata = schemaMetadata ?? UNKNOWN_SCHEMA_METADATA;
-    this.#runtime = {
-      backend: this.#backend,
+    this.#state.options = options;
+    this.#state.schemaMetadata = schemaMetadata ?? UNKNOWN_SCHEMA_METADATA;
+    this.#state.runtime = {
+      backend: this.#state.backend,
       evolutionPlanningTarget: (plan) => this.#evolutionPlanningTarget(plan),
-      captureEnabled: this.#captureEnabled,
-      recordedReadBinding: this.#recordedReadBinding,
-      uniqueSidecarBatch: this.#uniqueSidecarBatch,
-      batchPointRead: this.#batchPointRead,
-      endpointSetRead: this.#endpointSetRead,
+      captureEnabled: this.#state.captureEnabled,
+      recordedReadBinding: this.#state.recordedReadBinding,
+      uniqueSidecarBatch: this.#state.uniqueSidecarBatch,
+      batchPointRead: this.#state.batchPointRead,
+      endpointSetRead: this.#state.endpointSetRead,
       // The query path's own construction, not a second spelling of it: a
       // caller that could only rebuild this object could not observe the one
       // the queries actually run on.
-      queryBackend: () => this.#createHookedQueryBackend(this.#runtime.backend),
+      queryBackend: () =>
+        this.#createHookedQueryBackend(this.#state.runtime.backend),
       sealedQuery: (coordinate) => this.sealedQuery(coordinate),
       recordedNodeGetById: (kind, id, coordinate) =>
         this.recordedNodeGetById(kind, id, coordinate),
@@ -2032,7 +1494,12 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       recordedEdgeGetByIds: (kind, ids, coordinate) =>
         this.recordedEdgeGetByIds(kind, ids, coordinate),
       recordedAdjacency: (root, coordinate, edgeKinds, options) =>
-        this.#recordedReads.adjacency(root, coordinate, edgeKinds, options),
+        this.#state.recordedReads.adjacency(
+          root,
+          coordinate,
+          edgeKinds,
+          options,
+        ),
       recordedEdgeScan: (kind, coordinate, options) =>
         this.recordedEdgeScan(kind, coordinate, options),
       subgraphAtCoordinate: (root, subgraphOptions) =>
@@ -2043,7 +1510,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         this.identityAtCoordinate(coordinate),
       identityContext: () => {
         this.#requireIdentityEnabled();
-        return this.#identityContext(this.#backend);
+        return this.#identityContext(this.#state.backend);
       },
       rebuildIdentityClosure: () => this.rebuildIdentityClosure(),
       validateIdentity: () => this.validateIdentity(),
@@ -2088,13 +1555,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           );
           return applyResolvedNodeClaims(
             {
-              graph: this.#graph,
+              graph: this.#state.graph,
               graphId: this.graphId,
-              registry: this.#registry,
+              registry: this.#state.registry,
               lock,
               operation: claimOperation,
-              claimsVerdict: this.#claimsVerdict,
-              uniqueSidecarBatch: this.#uniqueSidecarBatch,
+              claimsVerdict: this.#state.claimsVerdict,
+              uniqueSidecarBatch: this.#state.uniqueSidecarBatch,
             },
             target,
             upserts,
@@ -2107,7 +1574,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         const read = async (admitted?: OperationEntry) => {
           const backend =
             admitted === undefined ?
-              this.#baseBackend
+              this.#state.baseBackend
             : operationEntryBackend(admitted);
           const liveKindsById = await liveNodeKindsSharingIds(
             this.#identityContext(backend),
@@ -2126,11 +1593,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       },
       identityAssertionRowsByIds: async (ids, target?: OperationEntry) => {
         // An identity-disabled graph has no assertions table to read from.
-        if (this.#graph.identity === undefined) return new Map();
+        if (this.#state.graph.identity === undefined) return new Map();
         const read = async (admitted?: OperationEntry) => {
           const backend =
             admitted === undefined ?
-              this.#baseBackend
+              this.#state.baseBackend
             : operationEntryBackend(admitted);
           const ctx = this.#identityContext(backend);
           const rows = await loadAssertionsByIds(
@@ -2152,11 +1619,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         target?: OperationEntry,
       ) => {
         // An identity-disabled graph has no closure table to read from.
-        if (this.#graph.identity === undefined) return new Map();
+        if (this.#state.graph.identity === undefined) return new Map();
         const read = (admitted?: OperationEntry) => {
           const backend =
             admitted === undefined ?
-              this.#baseBackend
+              this.#state.baseBackend
             : operationEntryBackend(admitted);
           const ctx = this.#identityContext(backend);
           return loadCurrentStructuralClasses(
@@ -2196,7 +1663,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         mode,
         options,
       ) => {
-        if (this.#graph.identity === undefined || ids.length === 0) return [];
+        if (this.#state.graph.identity === undefined || ids.length === 0)
+          return [];
         return withPortEntry(transaction, (admitted) => {
           const target = operationEntryBackend(admitted);
           return readIdentityAssertionsByIdsAtTarget(
@@ -2284,7 +1752,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           this.assertIdentityClassesConsistentAtTarget(admitted, seeds),
         ),
     };
-    this[STORE_RUNTIME] = storeRuntimeHandle(this.#runtime);
+    this[STORE_RUNTIME] = storeRuntimeHandle(this.#state.runtime);
     Object.defineProperty(this, STORE_RUNTIME, {
       configurable: false,
       enumerable: false,
@@ -2293,7 +1761,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // This copy's own interchange functions on this Store: another copy of
     // TypeGraph hands an interchange call on this Store to them
     // (`anotherCopyInterchange`), so it runs where its state lives.
-    registerOwnStoreRuntime(this.#runtime, {
+    registerOwnStoreRuntime(this.#state.runtime, {
       exportGraphStream: (options) => exportGraphStream(this, options),
       importGraph: (data, options) => importGraph(this, data, options),
       importGraphStream: (chunks, options) =>
@@ -2307,22 +1775,22 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
 
   /** The graph definition */
   get graph(): G {
-    return this.#graph;
+    return this.#state.graph;
   }
 
   /** The graph ID */
   get graphId(): string {
-    return this.#graph.id;
+    return this.#state.graph.id;
   }
 
   /** Runtime features available through this store's configured backend. */
   get capabilities(): BackendCapabilities {
-    return this.#baseBackend.capabilities;
+    return this.#state.baseBackend.capabilities;
   }
 
   /** The kind registry for ontology lookups */
   get registry(): KindRegistry {
-    return this.#registry;
+    return this.#state.registry;
   }
 
   /**
@@ -2340,7 +1808,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     const existing = IDENTITY_FACADES.get(this);
     if (existing !== undefined) return existing as IdentityFacade<G>;
     const facade = createIdentityFacade(
-      this.#identityFacadeSource(this.#backend, this.#backend),
+      this.#identityFacadeSource(this.#state.backend, this.#state.backend),
     );
     IDENTITY_FACADES.set(this, facade);
     return facade;
@@ -2351,7 +1819,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * `identity: { ... }`, where none of the identity tables exist.
    */
   #requireIdentityEnabled(suggestion?: string): void {
-    if (this.#graph.identity !== undefined) return;
+    if (this.#state.graph.identity !== undefined) return;
     throw new ConfigurationError(
       "Identity is not enabled for this graph.",
       { code: "IDENTITY_NOT_ENABLED", graphId: this.graphId },
@@ -2380,18 +1848,18 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     const upserts = writes.upserts.map((upsert) => ({
       ...upsert,
       constraints:
-        requireNodeRegistration(this.#graph, upsert.kind).unique ?? [],
+        requireNodeRegistration(this.#state.graph, upsert.kind).unique ?? [],
     }));
     // Which kinds a release is worth CLEARING for: the clear exists so the
     // set's upserts can take keys the set is giving back, and only a
     // uniqueness declaration produces a key another node could take.
     const constrainedKinds = new Set(
-      Object.entries(this.#graph.nodes)
+      Object.entries(this.#state.graph.nodes)
         .filter(([, registration]) => (registration.unique ?? []).length > 0)
         .map(([kind]) => kind),
     );
     const releases = writes.releases.filter((release) => {
-      assertRegisteredNodeKinds(this.#graph, [release.kind]);
+      assertRegisteredNodeKinds(this.#state.graph, [release.kind]);
       return constrainedKinds.has(release.kind);
     });
     return { upserts, releases };
@@ -2409,21 +1877,21 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     const recordedAsOf = coordinate.recorded?.asOf;
     if (
       recordedAsOf !== undefined &&
-      isEngineNativeRecordedReadBinding(this.#recordedReadBinding)
+      isEngineNativeRecordedReadBinding(this.#state.recordedReadBinding)
     ) {
       refuseEngineNativeRecordedIdentityRead("identityAtCoordinate");
     }
     const backend =
       recordedAsOf === undefined ?
-        this.#backend
-      : this.#recordedReads.backendForCoordinate(
+        this.#state.backend
+      : this.#state.recordedReads.backendForCoordinate(
           coordinate,
           "recorded-identity",
         );
     const schema = recordedReadSchemaFor(
       this.#sqlSchema(),
       recordedAsOf,
-      this.#recordedReadBinding,
+      this.#state.recordedReadBinding,
       "recorded-identity",
     );
     return createIdentityReadFacade(
@@ -2435,16 +1903,16 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   async rebuildIdentityClosure(): Promise<void> {
     this.#requireIdentityEnabled();
     await rebuildIdentityClosureWithSchemaFence(
-      this.#identityContext(this.#baseBackend),
+      this.#identityContext(this.#state.baseBackend),
       {
         graphId: this.graphId,
-        schemaVersion: this.#schemaMetadata.schemaVersion,
-        historyEnabled: this.#captureEnabled,
-        revisionTrackingEnabled: this.#revisionTrackingEnabled,
+        schemaVersion: this.#state.schemaMetadata.schemaVersion,
+        historyEnabled: this.#state.captureEnabled,
+        revisionTrackingEnabled: this.#state.revisionTrackingEnabled,
         revisionSchema: this.#sqlSchema(),
-        statementExecution: this.#statementExecution,
+        statementExecution: this.#state.statementExecution,
       },
-      this.#baseBackend,
+      this.#state.baseBackend,
     );
   }
 
@@ -2463,28 +1931,36 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     operation: Operation<SchemaCommitPreflightBackend>,
     provisionDerivedRelations: readonly string[],
   ): Promise<void> {
-    await identitySchemaCommitPreflight(this.#identityContext(this.#backend), {
-      enablement: false,
-      provisionDerivedRelations,
-      // The schema-commit target is a raw transaction no capture session is
-      // bound to yet, so a history store binds one for the preflight's own
-      // ledger touches and transition notes.
-      ...(this.#captureEnabled ?
-        { capture: { source: "store", batchPointRead: this.#batchPointRead } }
-      : {}),
-    })(operation);
+    await identitySchemaCommitPreflight(
+      this.#identityContext(this.#state.backend),
+      {
+        enablement: false,
+        provisionDerivedRelations,
+        // The schema-commit target is a raw transaction no capture session is
+        // bound to yet, so a history store binds one for the preflight's own
+        // ledger touches and transition notes.
+        ...(this.#state.captureEnabled ?
+          {
+            capture: {
+              source: "store",
+              batchPointRead: this.#state.batchPointRead,
+            },
+          }
+        : {}),
+      },
+    )(operation);
   }
 
   /** @internal Read-only startup integrity verification. */
   async validateIdentity(): Promise<void> {
-    if (this.#graph.identity === undefined) return;
+    if (this.#state.graph.identity === undefined) return;
     // Assertion/disjointness integrity AND closure-vs-components agreement are
     // both enforced here: validateIdentityForContext now also asserts the
     // materialized closure matches the computed components (throws
     // IDENTITY_SCHEMA_CONTRADICTION with a rebuildIdentityClosure suggestion).
     await validateIdentityForContext(
-      this.#identityContext(this.#baseBackend),
-      this.#baseBackend,
+      this.#identityContext(this.#state.baseBackend),
+      this.#state.baseBackend,
     );
   }
 
@@ -2500,14 +1976,14 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   ): Promise<void> {
     const target = operation.backend;
     const scope =
-      this.#captureEnabled ?
+      this.#state.captureEnabled ?
         createRecordedTransactionScope(
           operation,
           target,
-          this.#batchPointRead,
+          this.#state.batchPointRead,
           this.#sqlSchema(),
           transactionOwnsSqliteWriteLock(target),
-          this.#captureInstall,
+          this.#state.captureInstall,
         )
       : undefined;
     // A cascade or flush that fails leaves the scope unflushed: its
@@ -2538,10 +2014,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       includeDeleted?: boolean;
     }>,
   ): Promise<readonly IdentityTransferAssertion[]> {
-    if (this.#graph.identity === undefined) return Promise.resolve([]);
+    if (this.#state.graph.identity === undefined) return Promise.resolve([]);
     return readIdentityAssertionsForInterchange(
-      this.#identityContext(this.#baseBackend),
-      this.#baseBackend,
+      this.#identityContext(this.#state.baseBackend),
+      this.#state.baseBackend,
       mode,
       options,
     );
@@ -2552,7 +2028,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     transaction: OperationEntry,
     mode: "state" | "archival" = "state",
   ): Promise<readonly IdentityTransferAssertion[]> {
-    if (this.#graph.identity === undefined) return Promise.resolve([]);
+    if (this.#state.graph.identity === undefined) return Promise.resolve([]);
     const target = operationEntryBackend(transaction);
     return readIdentityAssertionsForInterchange(
       this.#identityContext(target),
@@ -2568,7 +2044,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     mode: "state" | "archival" = "state",
     options?: Readonly<{ includeDeleted?: boolean }>,
   ): Promise<readonly IdentityTransferAssertion[]> {
-    if (this.#graph.identity === undefined || references.length === 0) {
+    if (this.#state.graph.identity === undefined || references.length === 0) {
       return Promise.resolve([]);
     }
     const target = operationEntryBackend(transaction);
@@ -2592,7 +2068,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       limit: number;
     }>,
   ): ReturnType<typeof readIdentityAssertionPageAtTarget> {
-    if (this.#graph.identity === undefined) {
+    if (this.#state.graph.identity === undefined) {
       return Promise.resolve({ assertions: [], done: true });
     }
     const target = operationEntryBackend(transaction);
@@ -2606,7 +2082,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
 
   /** @internal Acquires the enabled graph's identity lock for an import. */
   lockIdentityImportTarget(target: IdentityTarget): Promise<void> {
-    return this.#graph.identity === undefined ?
+    return this.#state.graph.identity === undefined ?
         Promise.resolve()
       : lockIdentityGraph(target, this.graphId);
   }
@@ -2623,14 +2099,14 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     entry: OperationEntry,
     references: readonly Readonly<{ kind: string; id: string }>[],
   ): Promise<void> {
-    if (this.#graph.identity === undefined || references.length === 0) {
+    if (this.#state.graph.identity === undefined || references.length === 0) {
       return Promise.resolve();
     }
     return foldIdentityForCreatedNodes(
       {
         graphId: this.graphId,
-        registry: this.#registry,
-        sameIdAcrossKinds: this.#graph.identity.sameIdAcrossKinds,
+        registry: this.#state.registry,
+        sameIdAcrossKinds: this.#state.graph.identity.sameIdAcrossKinds,
         schema: this.#sqlSchema(),
       },
       entry,
@@ -2653,11 +2129,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     entry: OperationEntry,
     reference: Readonly<{ kind: string; id: string }>,
   ): Promise<void> {
-    if (this.#graph.identity === undefined) return Promise.resolve();
+    if (this.#state.graph.identity === undefined) return Promise.resolve();
     return detachIdentityForNode(
       {
         graphId: this.graphId,
-        sameIdAcrossKinds: this.#graph.identity.sameIdAcrossKinds,
+        sameIdAcrossKinds: this.#state.graph.identity.sameIdAcrossKinds,
         schema: this.#sqlSchema(),
       },
       entry,
@@ -2677,7 +2153,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       return Promise.resolve({ created: 0, skipped: 0 });
     }
     const operation = transaction;
-    if (this.#graph.identity === undefined) {
+    if (this.#state.graph.identity === undefined) {
       throw new ConfigurationError(
         "Cannot import identity assertions into an identity-disabled graph.",
         { code: "IDENTITY_IMPORT_REQUIRES_PROFILE", graphId: this.graphId },
@@ -2688,7 +2164,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       // mode — none of which depend on the target. The target it writes
       // through is the parameter beside it, which is why this method can take
       // the narrow statement projection an import frame is able to offer.
-      this.#identityContext(this.#baseBackend),
+      this.#identityContext(this.#state.baseBackend),
       operation,
       operationEntryBackend(operation),
       assertions,
@@ -2707,7 +2183,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       done: boolean;
     }>
   > {
-    if (this.#graph.identity === undefined) {
+    if (this.#state.graph.identity === undefined) {
       return { transitions: [], done: true };
     }
     const page = await readIdentityTransitionPageForInterchange(
@@ -2727,7 +2203,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   identityTransitionRetentionAtTarget(
     transaction: OperationEntry,
   ): Promise<IdentityTransitionRetention> {
-    if (this.#graph.identity === undefined) return Promise.resolve({});
+    if (this.#state.graph.identity === undefined) return Promise.resolve({});
     return readIdentityTransitionRetention(
       operationEntryBackend(transaction),
       this.#sqlSchema(),
@@ -2745,7 +2221,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * BACKSTOP every port method of the restore passes through.
    */
   #requireIdentityTransitionRestore(): void {
-    if (this.#graph.identity === undefined) {
+    if (this.#state.graph.identity === undefined) {
       throw new ConfigurationError(
         "Cannot import identity transitions into an identity-disabled graph.",
         {
@@ -2754,10 +2230,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         },
       );
     }
-    if (!this.#captureEnabled) {
+    if (!this.#state.captureEnabled) {
       throw identityTransitionLogUnavailableError(
         this.graphId,
-        this.#recordedTimeOwnership,
+        this.#state.recordedTimeOwnership,
         "archival transition restore",
       );
     }
@@ -2794,7 +2270,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     transaction: OperationEntry,
     seeds: readonly Readonly<{ kind: string; id: string }>[],
   ): Promise<void> {
-    if (this.#graph.identity === undefined || seeds.length === 0) {
+    if (this.#state.graph.identity === undefined || seeds.length === 0) {
       return Promise.resolve();
     }
     const operation = transaction;
@@ -2817,7 +2293,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     if (retractions.length === 0 && assertions.length === 0) {
       return Promise.resolve({ created: 0, retracted: 0 });
     }
-    if (this.#graph.identity === undefined) {
+    if (this.#state.graph.identity === undefined) {
       throw new ConfigurationError(
         "Cannot apply identity merge changes to an identity-disabled graph.",
         { code: "IDENTITY_MERGE_REQUIRES_PROFILE", graphId: this.graphId },
@@ -2845,9 +2321,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    */
   get reconciledSchema(): ReconciledSchema<G> {
     return Object.freeze({
-      graph: this.#graph,
-      version: this.#schemaMetadata.schemaVersion,
-      hash: this.#schemaMetadata.schemaHash,
+      graph: this.#state.graph,
+      version: this.#state.schemaMetadata.schemaVersion,
+      hash: this.#state.schemaMetadata.schemaHash,
     });
   }
 
@@ -2865,9 +2341,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     schemaMetadata: StoreSchemaMetadata;
   }> {
     return {
-      graph: this.#graph,
-      options: this.#options,
-      schemaMetadata: this.#schemaMetadata,
+      graph: this.#state.graph,
+      options: this.#state.options,
+      schemaMetadata: this.#state.schemaMetadata,
     };
   }
 
@@ -2888,7 +2364,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * @internal
    */
   get historyEnabled(): boolean {
-    return this.#requestedHistory;
+    return this.#state.requestedHistory;
   }
 
   /**
@@ -2897,12 +2373,12 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * @internal
    */
   get revisionTrackingEnabled(): boolean {
-    return this.#revisionTrackingEnabled;
+    return this.#state.revisionTrackingEnabled;
   }
 
   /** Whether this store may use journal-backed changed-key lineage. */
   get revisionJournalEnabled(): boolean {
-    return this.#options?.revisionJournal !== false;
+    return this.#state.options?.revisionJournal !== false;
   }
 
   /**
@@ -2920,7 +2396,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * @internal
    */
   get recordedReadBound(): boolean {
-    return this.#recordedReadBinding !== undefined;
+    return this.#state.recordedReadBinding !== undefined;
   }
 
   /**
@@ -2931,7 +2407,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * @internal
    */
   get recordedTimeOwnership(): RecordedTimeOwnership {
-    return this.#recordedTimeOwnership;
+    return this.#state.recordedTimeOwnership;
   }
 
   /**
@@ -2956,7 +2432,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       history: _history,
       revisionTracking: _revisionTracking,
       ...rest
-    } = this.#options ?? {};
+    } = this.#state.options ?? {};
     return Object.freeze(rest);
   }
 
@@ -2978,19 +2454,19 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * ```
    */
   get nodes(): GraphNodeCollections<G> {
-    if (this.#nodeCollections === undefined) {
-      this.#nodeCollections = createNodeCollectionsProxy(
-        this.#graph,
+    if (this.#state.nodeCollections === undefined) {
+      this.#state.nodeCollections = createNodeCollectionsProxy(
+        this.#state.graph,
         this.graphId,
-        this.#registry,
-        this.#backend,
-        this.#backend,
-        this.#batchPointRead,
+        this.#state.registry,
+        this.#state.backend,
+        this.#state.backend,
+        this.#state.batchPointRead,
         this.#nodeOperations,
       );
     }
 
-    return this.#nodeCollections;
+    return this.#state.nodeCollections;
   }
 
   /**
@@ -3010,20 +2486,20 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * ```
    */
   get edges(): GraphEdgeCollections<G> {
-    if (this.#edgeCollections === undefined) {
-      this.#edgeCollections = createEdgeCollectionsProxy(
-        this.#graph,
+    if (this.#state.edgeCollections === undefined) {
+      this.#state.edgeCollections = createEdgeCollectionsProxy(
+        this.#state.graph,
         this.graphId,
-        this.#registry,
-        this.#backend,
-        this.#backend,
-        this.#batchPointRead,
-        this.#endpointSetRead,
+        this.#state.registry,
+        this.#state.backend,
+        this.#state.backend,
+        this.#state.batchPointRead,
+        this.#state.endpointSetRead,
         this.#edgeOperations,
       );
     }
 
-    return this.#edgeCollections;
+    return this.#state.edgeCollections;
   }
 
   // === Graph Algorithms ===
@@ -3051,18 +2527,18 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * ```
    */
   get algorithms(): ResolvedGraphAlgorithms<G> {
-    if (this.#algorithms === undefined) {
-      this.#algorithms = createGraphAlgorithms<G>({
+    if (this.#state.algorithms === undefined) {
+      this.#state.algorithms = createGraphAlgorithms<G>({
         graphId: this.graphId,
-        graph: this.#graph,
-        registry: this.#registry,
-        backend: this.#backend,
-        schema: this.#schema,
-        recordedReadBinding: this.#recordedReadBinding,
-        defaultTemporalMode: this.#graph.defaults.temporalMode,
+        graph: this.#state.graph,
+        registry: this.#state.registry,
+        backend: this.#state.backend,
+        schema: this.#state.schema,
+        recordedReadBinding: this.#state.recordedReadBinding,
+        defaultTemporalMode: this.#state.graph.defaults.temporalMode,
       });
     }
-    return this.#algorithms;
+    return this.#state.algorithms;
   }
 
   // === Dynamic Collection Access ===
@@ -3070,8 +2546,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   #runtimeKindBinding(): RuntimeKindSchemaBinding {
     return {
       graphId: this.graphId,
-      schemaVersion: this.#schemaMetadata.schemaVersion,
-      schemaHash: this.#schemaMetadata.schemaHash,
+      schemaVersion: this.#state.schemaMetadata.schemaVersion,
+      schemaHash: this.#state.schemaMetadata.schemaHash,
     };
   }
 
@@ -3081,8 +2557,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     evidence: ExtensionNodeDef | ExtensionEdgeDef,
   ): void {
     if (
-      this.#schemaMetadata.schemaVersion === undefined ||
-      this.#schemaMetadata.schemaHash === undefined
+      this.#state.schemaMetadata.schemaVersion === undefined ||
+      this.#state.schemaMetadata.schemaHash === undefined
     ) {
       throw new RuntimeKindTokenError("unreconciled", entity, {
         graphId: this.graphId,
@@ -3091,8 +2567,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     }
     const registered =
       entity === "node" ?
-        this.#graph.extension?.nodes?.[kind]
-      : this.#graph.extension?.edges?.[kind];
+        this.#state.graph.extension?.nodes?.[kind]
+      : this.#state.graph.extension?.edges?.[kind];
     if (registered === undefined || !canonicalEqual(registered, evidence)) {
       throw new RuntimeKindTokenError("schema-mismatch", entity, {
         graphId: this.graphId,
@@ -3107,7 +2583,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   ): RuntimeNodeKind<K, ExtensionObjectSchema<D["properties"]>> {
     this.#assertRuntimeKindDefinition("node", kind, definition);
     return createRuntimeKindToken<K, ExtensionObjectSchema<D["properties"]>>(
-      this.#runtimeKindOwner,
+      this.#state.runtimeKindOwner,
       this.#runtimeKindBinding(),
       "node",
       kind,
@@ -3122,7 +2598,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     return createRuntimeKindToken<
       K,
       ExtensionObjectSchema<ExtensionEdgeProperties<D>>
-    >(this.#runtimeKindOwner, this.#runtimeKindBinding(), "edge", kind);
+    >(this.#state.runtimeKindOwner, this.#runtimeKindBinding(), "edge", kind);
   }
 
   #resolveRuntimeKind(input: RuntimeKindInput, entity: KindEntity): string {
@@ -3135,7 +2611,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     return resolveRuntimeKindToken(
       token,
       entity,
-      this.#runtimeKindOwner,
+      this.#state.runtimeKindOwner,
       this.#runtimeKindBinding(),
     );
   }
@@ -3153,7 +2629,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     collections: GraphNodeCollections<G>,
     kind: K,
   ): DynamicNodeCollection<K> | undefined {
-    if (!Object.hasOwn(this.#graph.nodes, kind)) return undefined;
+    if (!Object.hasOwn(this.#state.graph.nodes, kind)) return undefined;
     return collections[
       kind as keyof G["nodes"] & string
     ] as unknown as DynamicNodeCollection<K>;
@@ -3172,7 +2648,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       reference: Readonly<{ kind: string; id: string }>,
     ): Promise<unknown> =>
       readNodeByReference(
-        this.#graph,
+        this.#state.graph,
         (kind) => getNodeCollection(kind),
         reference,
       );
@@ -3215,7 +2691,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   ): DynamicNodeCollection<K>;
   getNodeCollectionOrThrow(kindOrToken: string | RuntimeNodeKind): unknown {
     const kind = this.#resolveRuntimeKind(kindOrToken, "node");
-    assertRegisteredNodeKinds(this.#graph, [kind]);
+    assertRegisteredNodeKinds(this.#state.graph, [kind]);
     return this.#resolveDynamicNodeCollection(this.nodes, kind);
   }
 
@@ -3280,7 +2756,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     collections: GraphEdgeCollections<G>,
     kind: string,
   ): DynamicEdgeCollection | undefined {
-    if (!Object.hasOwn(this.#graph.edges, kind)) return undefined;
+    if (!Object.hasOwn(this.#state.graph.edges, kind)) return undefined;
     return collections[
       kind as EdgeKinds<G>
     ] as unknown as DynamicEdgeCollection;
@@ -3327,8 +2803,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   ): G["nodes"][K]["type"]["schema"] | undefined;
   getNodePropsSchema(kind: string): KindSchema | undefined;
   getNodePropsSchema(kind: string): KindSchema | undefined {
-    if (!Object.hasOwn(this.#graph.nodes, kind)) return undefined;
-    return requireDefined(this.#graph.nodes[kind]).type.schema;
+    if (!Object.hasOwn(this.#state.graph.nodes, kind)) return undefined;
+    return requireDefined(this.#state.graph.nodes[kind]).type.schema;
   }
 
   /**
@@ -3368,8 +2844,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   ): G["edges"][K]["type"]["schema"] | undefined;
   getEdgePropsSchema(kind: string): KindSchema | undefined;
   getEdgePropsSchema(kind: string): KindSchema | undefined {
-    if (!Object.hasOwn(this.#graph.edges, kind)) return undefined;
-    return requireDefined(this.#graph.edges[kind]).type.schema;
+    if (!Object.hasOwn(this.#state.graph.edges, kind)) return undefined;
+    return requireDefined(this.#state.graph.edges[kind]).type.schema;
   }
 
   /**
@@ -3412,11 +2888,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * by `introspect().deprecatedKinds`.
    */
   introspect(): SchemaIntrospection {
-    return introspectSchema(this.#graph, {
+    return introspectSchema(this.#state.graph, {
       graphId: this.graphId,
-      registry: this.#registry,
-      schemaVersion: this.#schemaMetadata.schemaVersion,
-      schemaHash: this.#schemaMetadata.schemaHash,
+      registry: this.#state.registry,
+      schemaVersion: this.#state.schemaMetadata.schemaVersion,
+      schemaHash: this.#state.schemaMetadata.schemaHash,
     });
   }
 
@@ -3425,7 +2901,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * aggregates compute the data observation, bracketed by active-schema reads.
    */
   async describe(): Promise<StoreDescription> {
-    return describeStore(this.#analysisContext(this.#baseBackend, undefined));
+    return describeStore(
+      this.#analysisContext(this.#state.baseBackend, undefined),
+    );
   }
 
   /**
@@ -3437,7 +2915,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     options: ValidateStoreOptions,
   ): Promise<StoreValidationPage> {
     return validateStoreImpl(
-      this.#analysisContext(this.#baseBackend, undefined),
+      this.#analysisContext(this.#state.baseBackend, undefined),
       options,
     );
   }
@@ -3453,7 +2931,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   ) {
     return withQueryOperationSource(
       {
-        graph: this.#graph,
+        graph: this.#state.graph,
         graphId: this.graphId,
         backend,
         schema: this.#sqlSchema(),
@@ -3475,7 +2953,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * between "proceed" and "ask the user" *before* attempting a commit.
    */
   async schemaChanges(): Promise<SchemaDiff | undefined> {
-    return getSchemaChanges(this.#backend, this.#graph);
+    return getSchemaChanges(this.#state.backend, this.#state.graph);
   }
 
   /**
@@ -3488,7 +2966,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * through a user's request.
    */
   async requiresMigration(): Promise<boolean> {
-    return requiresMigrationImpl(this.#backend, this.#graph);
+    return requiresMigrationImpl(this.#state.backend, this.#state.graph);
   }
 
   /**
@@ -3504,7 +2982,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * fail the (already committed) write — it degrades to a warning.
    */
   async #maybeRefreshStatisticsAfterBulk(rowCount: number): Promise<void> {
-    const configured = this.#options?.autoRefreshStatistics;
+    const configured = this.#state.options?.autoRefreshStatistics;
     if (configured === false) return;
     const threshold = configured ?? AUTO_REFRESH_STATISTICS_ROW_THRESHOLD;
     if (rowCount < threshold) return;
@@ -3524,7 +3002,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     beforeWrite?: TransactionWriteHook,
   ): NodeOperations {
     return {
-      defaultTemporalMode: this.#graph.defaults.temporalMode,
+      defaultTemporalMode: this.#state.graph.defaults.temporalMode,
       rowToNode: (row) => rowToNode(row),
       maybeRefreshStatisticsAfterBulk: (rowCount) =>
         this.#maybeRefreshStatisticsAfterBulk(rowCount),
@@ -3690,7 +3168,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     beforeWrite?: TransactionWriteHook,
   ): EdgeOperations {
     return {
-      defaultTemporalMode: this.#graph.defaults.temporalMode,
+      defaultTemporalMode: this.#state.graph.defaults.temporalMode,
       rowToEdge: (row) => rowToEdge(row),
       maybeRefreshStatisticsAfterBulk: (rowCount) =>
         this.#maybeRefreshStatisticsAfterBulk(rowCount),
@@ -3812,7 +3290,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    */
   query(): InitialQueryBuilder<G, "open"> {
     return this.#createQueryForBackend(
-      this.#backend,
+      this.#state.backend,
       undefined,
       1,
       undefined,
@@ -3833,7 +3311,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     const reads: CheckedReadScope<G> = {
       query: () =>
         this.#createQueryForBackend(
-          this.#backend,
+          this.#state.backend,
           undefined,
           1,
           { value: expectedSchemaVersion },
@@ -3851,7 +3329,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    */
   sealedQuery(coordinate: ReadCoordinate): InitialQueryBuilder<G, "sealed"> {
     return this.#createQueryForBackend(
-      this.#recordedReads.backendForCoordinate(coordinate, "recorded-query"),
+      this.#state.recordedReads.backendForCoordinate(
+        coordinate,
+        "recorded-query",
+      ),
       coordinate,
       1,
       undefined,
@@ -3860,7 +3341,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   }
 
   #sqlSchema(): SqlSchema {
-    return this.#schema ?? createSqlSchema(this.#backend.tableNames);
+    return (
+      this.#state.schema ?? createSqlSchema(this.#state.backend.tableNames)
+    );
   }
 
   /**
@@ -3875,7 +3358,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     id: NodeId<N>,
     coordinate: ReadCoordinate,
   ): Promise<Node<N> | undefined> {
-    return this.#recordedReads.nodeGetById(kind, id, coordinate);
+    return this.#state.recordedReads.nodeGetById(kind, id, coordinate);
   }
 
   /**
@@ -3889,7 +3372,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     ids: readonly NodeId<N>[],
     coordinate: ReadCoordinate,
   ): Promise<readonly (Node<N> | undefined)[]> {
-    return this.#recordedReads.nodeGetByIds(kind, ids, coordinate);
+    return this.#state.recordedReads.nodeGetByIds(kind, ids, coordinate);
   }
 
   /** @internal Bounded recorded-time node enumeration for RecordedStoreView. */
@@ -3898,7 +3381,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     coordinate: ReadCoordinate,
     options?: RecordedScanOptions,
   ): Promise<RecordedScanPage<Node<N>>> {
-    return this.#recordedReads.nodeScan(kind, coordinate, options);
+    return this.#state.recordedReads.nodeScan(kind, coordinate, options);
   }
 
   /**
@@ -3912,7 +3395,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     id: EdgeId<E>,
     coordinate: ReadCoordinate,
   ): Promise<Edge<E> | undefined> {
-    return this.#recordedReads.edgeGetById(kind, id, coordinate);
+    return this.#state.recordedReads.edgeGetById(kind, id, coordinate);
   }
 
   /**
@@ -3926,7 +3409,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     ids: readonly EdgeId<E>[],
     coordinate: ReadCoordinate,
   ): Promise<readonly (Edge<E> | undefined)[]> {
-    return this.#recordedReads.edgeGetByIds(kind, ids, coordinate);
+    return this.#state.recordedReads.edgeGetByIds(kind, ids, coordinate);
   }
 
   /** @internal Bounded recorded-time edge enumeration for RecordedStoreView. */
@@ -3935,7 +3418,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     coordinate: ReadCoordinate,
     options?: RecordedScanOptions,
   ): Promise<RecordedScanPage<Edge<E>>> {
-    return this.#recordedReads.edgeScan(kind, coordinate, options);
+    return this.#state.recordedReads.edgeScan(kind, coordinate, options);
   }
 
   // === Temporal Views ===
@@ -4020,10 +3503,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
 
   #recordedAnchorLogContext(): RecordedAnchorLogContext {
     return {
-      backend: this.#baseBackend,
+      backend: this.#state.baseBackend,
       schema: this.#sqlSchema(),
       graphId: this.graphId,
-      captureEnabled: this.#captureEnabled,
+      captureEnabled: this.#state.captureEnabled,
     };
   }
 
@@ -4052,10 +3535,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * success), not the global clock.
    */
   async recordedNow(): Promise<RecordedInstant | undefined> {
-    if (this.#engineNativeHistory) {
-      return this.#engineRecordedInstant(this.#backend);
+    if (this.#state.engineNativeHistory) {
+      return this.#engineRecordedInstant(this.#state.backend);
     }
-    if (!this.#captureEnabled) {
+    if (!this.#state.captureEnabled) {
       throw new ConfigurationError(
         "recordedNow() requires a store created with { history: true }.",
         { code: "RECORDED_NOW_REQUIRES_HISTORY" },
@@ -4067,8 +3550,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     }
     await this.#ensureAllocationOrigin();
     const recordedAt = await withRecordedRelationsPrecondition(
-      readRecordedClock(this.#backend, this.#sqlSchema(), this.graphId),
-      { dialect: this.#backend.dialect, surface: "recorded-now" },
+      readRecordedClock(this.#state.backend, this.#sqlSchema(), this.graphId),
+      { dialect: this.#state.backend.dialect, surface: "recorded-now" },
     );
     // The clock high-water mark is already a canonical recorded instant; brand
     // it so `asOfRecorded` accepts it without the caller re-wrapping.
@@ -4092,7 +3575,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     session: RecordedTimeSession,
   ): Promise<RecordedInstant> {
     const recordedTime = requireRecordedTime(
-      this.#baseBackend,
+      this.#state.baseBackend,
       "engine-native recorded time",
     );
     // The engine answers for the session object it is handed: the session
@@ -4144,11 +3627,15 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * @internal
    */
   async revisionNow(): Promise<RecordedInstant | undefined> {
-    if (this.#engineNativeHistory) {
-      return this.#engineRecordedInstant(this.#backend);
+    if (this.#state.engineNativeHistory) {
+      return this.#engineRecordedInstant(this.#state.backend);
     }
-    if (!this.#revisionTrackingEnabled) return undefined;
-    return readRecordedClock(this.#backend, this.#sqlSchema(), this.graphId);
+    if (!this.#state.revisionTrackingEnabled) return undefined;
+    return readRecordedClock(
+      this.#state.backend,
+      this.#sqlSchema(),
+      this.graphId,
+    );
   }
 
   /**
@@ -4171,15 +3658,15 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * @internal
    */
   async #ensureAllocationOrigin(): Promise<string> {
-    if (!this.#revisionTrackingEnabled) {
+    if (!this.#state.revisionTrackingEnabled) {
       throw new ConfigurationError(
         "allocationOwner() requires revisionTracking: true or history: true.",
         { code: "ALLOCATION_OWNER_REQUIRES_TRACKING", graphId: this.graphId },
       );
     }
     return ensureRevisionOrigin(
-      this.#baseBackend,
-      this.#recordedRevisionOrigins,
+      this.#state.baseBackend,
+      this.#state.recordedRevisionOrigins,
       this.#sqlSchema(),
       this.graphId,
     );
@@ -4189,7 +3676,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     target: StatementBackend,
     execution?: OptionalTransactionExecution,
   ): Promise<GraphAllocationOwnerRead> {
-    const binding = this.#recordedReadBinding;
+    const binding = this.#state.recordedReadBinding;
     if (binding?.kind === "external" && binding.owner !== undefined)
       return { owner: await binding.owner(target), sharesSnapshot: false };
     return withRecordedRelationsPrecondition(
@@ -4199,14 +3686,14 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         this.graphId,
         execution ?? { mode: "sequential" },
       ),
-      { dialect: this.#backend.dialect, surface: "allocation-owner" },
+      { dialect: this.#state.backend.dialect, surface: "allocation-owner" },
     );
   }
 
   /** Captures the owner of recorded reads, including externally managed relations. */
   async recordedReadOwner(): Promise<GraphAllocationOwner> {
-    if (this.#recordedReadBinding?.kind === "external") {
-      const { owner } = await this.#readRecordedReadOwner(this.#backend);
+    if (this.#state.recordedReadBinding?.kind === "external") {
+      const { owner } = await this.#readRecordedReadOwner(this.#state.backend);
       if (owner === undefined)
         throw new ConfigurationError(
           "External recorded relations have no allocation owner.",
@@ -4231,14 +3718,14 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   ): Promise<GraphAllocationOwner> {
     if (
       !this.revisionTrackingEnabled ||
-      this.#recordedTimeOwnership === "engine-native"
+      this.#state.recordedTimeOwnership === "engine-native"
     )
       throw new ConfigurationError(
         "rotateAllocationOwner() requires native revisionTracking: true or history: true.",
         { code: "ALLOCATION_OWNER_REQUIRES_TRACKING", graphId: this.graphId },
       );
     return rotateGraphAllocationOwner(
-      this.#baseBackend,
+      this.#state.baseBackend,
       this.#sqlSchema(),
       this.graphId,
       this.introspect().schemaVersion,
@@ -4250,7 +3737,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   async lineageRevisionNow(): Promise<EngineRevision | undefined> {
     const lineage = resolveLineage(this);
     if (lineage === undefined) return undefined;
-    return lineage.revision(lineageSessionOf(this.#backend));
+    return lineage.revision(lineageSessionOf(this.#state.backend));
   }
 
   /**
@@ -4262,7 +3749,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * only, so an identity write is never reported as an exact delta.
    */
   async changesSince(revision: EngineRevision): Promise<LineageDelta> {
-    return changesSinceIncludingIdentity(this, this.#backend, revision);
+    return changesSinceIncludingIdentity(this, this.#state.backend, revision);
   }
 
   /**
@@ -4334,16 +3821,16 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * ```
    */
   get search(): StoreSearch<G> {
-    if (this.#search === undefined) {
-      this.#search = new StoreSearch<G>({
+    if (this.#state.search === undefined) {
+      this.#state.search = new StoreSearch<G>({
         graphId: this.graphId,
-        backend: this.#backend,
-        registry: this.#registry,
+        backend: this.#state.backend,
+        registry: this.#state.registry,
         createQuery: () => this.query(),
-        batchPointRead: this.#batchPointRead,
+        batchPointRead: this.#state.batchPointRead,
       });
     }
-    return this.#search;
+    return this.#state.search;
   }
 
   // === Batch Query Execution ===
@@ -4441,7 +3928,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // through the public `executeOn`, whose type carries no session, so an
     // item joins as a binding of its own (`enterTargetOperation`).
     return runOptionallyInTransaction(
-      this.#baseBackend,
+      this.#state.baseBackend,
       async (target: GraphBackend | StoreTransactionBackend) => {
         const queryBackend = this.#createHookedQueryBackend(
           operationEntryBackend(enterTargetOperation(target)),
@@ -4472,7 +3959,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     options?: BatchOnceOptions,
   ): Promise<OneStatementBatchResults<Queries>> {
     return this.#batchOnceForBackend(
-      this.#baseBackend,
+      this.#state.baseBackend,
       1,
       build,
       options,
@@ -4556,7 +4043,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   ): Promise<readonly NeighborResult<G, K>[]> {
     this.#assertNeighborKinds(source, options.edges);
     return readNeighbors(
-      this.#neighborContext(this.#backend, 1, undefined),
+      this.#neighborContext(this.#state.backend, 1, undefined),
       source,
       options,
     );
@@ -4569,7 +4056,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   ): Promise<number> {
     this.#assertNeighborKinds(source, options.edges);
     return countNeighborsImpl(
-      this.#neighborContext(this.#backend, 1, undefined),
+      this.#neighborContext(this.#state.backend, 1, undefined),
       source,
       options,
     );
@@ -4590,8 +4077,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         graphId: this.graphId,
         backend: queryBackend,
         schema: this.#sqlSchema(),
-        defaultTemporalMode: this.#graph.defaults.temporalMode,
-        registry: this.#registry,
+        defaultTemporalMode: this.#state.graph.defaults.temporalMode,
+        registry: this.#state.registry,
       },
       session === undefined ? undefined : (
         this.#hookedReadOperationSource(session, backend, queryBackend, attempt)
@@ -4603,8 +4090,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     source: GraphNodeReferenceInput<G>,
     edgeKinds: readonly EdgeKinds<G>[],
   ): void {
-    assertRegisteredNodeKinds(this.#graph, [source.kind]);
-    assertRegisteredEdgeKinds(this.#graph, edgeKinds);
+    assertRegisteredNodeKinds(this.#state.graph, [source.kind]);
+    assertRegisteredEdgeKinds(this.#state.graph, edgeKinds);
   }
 
   /**
@@ -4643,10 +4130,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   ): Promise<readonly BulkFindEdgesFromResult<G, K>[]> {
     const operation = side === "from" ? "bulkFindEdgesFrom" : "bulkFindEdgesTo";
     assertRegisteredNodeKinds(
-      this.#graph,
+      this.#state.graph,
       params.sources.map((group) => group.kind),
     );
-    assertRegisteredEdgeKinds(this.#graph, params.edgeKinds);
+    assertRegisteredEdgeKinds(this.#state.graph, params.edgeKinds);
     // The kinds are registered (asserted above); each id is the caller's own
     // pairing, echoed back as the result's reference.
     const sources = params.sources.flatMap((group) =>
@@ -4695,7 +4182,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
 
       const temporal = resolveTemporalReadParams(
         options,
-        this.#graph.defaults.temporalMode,
+        this.#state.graph.defaults.temporalMode,
       );
       const endpoints: FindEdgesByHeterogeneousEndpointSetParams["endpoints"] =
         sources;
@@ -4878,14 +4365,14 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // operation of the session, after the subgraph's refusals.
     return withQueryOperationSource(
       {
-        graph: this.#graph,
+        graph: this.#state.graph,
         graphId: this.graphId,
         root,
         backend: queryBackend,
         dialect: getDialect(backend.dialect),
-        schema: this.#schema,
-        recordedReadBinding: this.#recordedReadBinding,
-        registry: this.#registry,
+        schema: this.#state.schema,
+        recordedReadBinding: this.#state.recordedReadBinding,
+        registry: this.#state.registry,
         options,
       },
       session === undefined ? undefined : (
@@ -4927,7 +4414,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     options: InternalSubgraphOptions<G, EK, NK, P, C>,
   ): Promise<SubgraphResult<G, NK, SubgraphResultEdgeKinds<G, EK, C>, P>> {
     const coordinate = resolveReadCoordinate(
-      options.temporalMode ?? this.#graph.defaults.temporalMode,
+      options.temporalMode ?? this.#state.graph.defaults.temporalMode,
       options.asOf,
     );
     const readCoordinate =
@@ -4938,7 +4425,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       this.#sessionSubgraphParams(
         root,
         options,
-        this.#recordedReads.backendForCoordinate(
+        this.#state.recordedReads.backendForCoordinate(
           readCoordinate,
           "recorded-subgraph",
         ),
@@ -4958,15 +4445,15 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   ): InternalGraphAlgorithms<G> {
     return createGraphAlgorithms<G>({
       graphId: this.graphId,
-      graph: this.#graph,
-      registry: this.#registry,
-      backend: this.#recordedReads.backendForCoordinate(
+      graph: this.#state.graph,
+      registry: this.#state.registry,
+      backend: this.#state.recordedReads.backendForCoordinate(
         coordinate,
         "recorded-graph-algorithm",
       ),
-      schema: this.#schema,
-      recordedReadBinding: this.#recordedReadBinding,
-      defaultTemporalMode: this.#graph.defaults.temporalMode,
+      schema: this.#state.schema,
+      recordedReadBinding: this.#state.recordedReadBinding,
+      defaultTemporalMode: this.#state.graph.defaults.temporalMode,
       allowRecordedAsOf: coordinate.recorded !== undefined,
     });
   }
@@ -5191,8 +4678,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       | undefined,
     operation: "store.transaction()" | "store.transactionWithReceipt()",
   ): Promise<TransactionRunResult<T>> {
-    if (!this.#backend.capabilities.execution.interactiveTransactions) {
-      const transactionVerdict = resolveBatchWriteVerdict(this.#backend, {
+    if (!this.#state.backend.capabilities.execution.interactiveTransactions) {
+      const transactionVerdict = resolveBatchWriteVerdict(this.#state.backend, {
         needs: "interactive-callback",
       });
       throw new UnsupportedBackendCapabilityError(
@@ -5200,7 +4687,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         "execution.interactiveTransactions",
         {
           graphId: this.graphId,
-          dialect: this.#backend.dialect,
+          dialect: this.#state.backend.dialect,
           ...batchRefusalDetails(transactionVerdict),
         },
         "Use a backend with transaction support, or call ordinary Store " +
@@ -5276,7 +4763,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       let releaseReadOnly: (() => void) | undefined;
       let recordedByGraph: RecordedFlushInstants | undefined;
       const transactionOptions = beginPreCommitHookAttempt(
-        receiptRequested && this.#captureEnabled ?
+        receiptRequested && this.#state.captureEnabled ?
           withRecordedFlushObserver(backendOptions, (instants) => {
             recordedByGraph = instants;
           })
@@ -5316,7 +4803,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           openBoundTransactionSession(transaction, (opened) => {
             const txOperation = enterOperation(opened);
             const mutationWitness =
-              this.#engineNativeHistory && receiptRequested ?
+              this.#state.engineNativeHistory && receiptRequested ?
                 createMutationWitness()
               : undefined;
             mutationWitness?.install(opened);
@@ -5389,9 +4876,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               txOperation.backend,
               {
                 graphId: this.graphId,
-                schemaVersion: this.#schemaMetadata.schemaVersion,
-                historyEnabled: this.#captureEnabled,
-                revisionTrackingEnabled: this.#revisionTrackingEnabled,
+                schemaVersion: this.#state.schemaMetadata.schemaVersion,
+                historyEnabled: this.#state.captureEnabled,
+                revisionTrackingEnabled: this.#state.revisionTrackingEnabled,
                 revisionSchema: this.#sqlSchema(),
               },
               this.#exposedTransactionSql(nativeTransaction) === undefined ?
@@ -5432,7 +4919,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
                 clearState,
                 txOperation.backend,
                 this.graphId,
-                this.#schemaMetadata.schemaVersion,
+                this.#state.schemaMetadata.schemaVersion,
               );
             });
             return output;
@@ -5443,9 +4930,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           }
         };
         const result =
-          this.#captureEnabled ?
+          this.#state.captureEnabled ?
             await openRootTransaction(
-              this.#backend,
+              this.#state.backend,
               (session) => {
                 const txOperation = enterOperation(session);
                 return run(
@@ -5460,13 +4947,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               },
               transactionOptions,
             )
-          : this.#adapterBackend === undefined ?
-            await this.#backend.transaction(
+          : this.#state.adapterBackend === undefined ?
+            await this.#state.backend.transaction(
               async (txBackend: StoreTransactionBackend) =>
                 run(await openAttemptSession(txBackend), undefined),
               transactionOptions,
             )
-          : await this.#adapterBackend.transactionWithNative(
+          : await this.#state.adapterBackend.transactionWithNative(
               async (txBackend: StoreTransactionBackend, nativeTransaction) =>
                 run(await openAttemptSession(txBackend), nativeTransaction),
               deferNativeHandle(transactionOptions),
@@ -5500,7 +4987,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     };
 
     const runResult = await runRetriedUnit(
-      { operation, attempts, target: this.#backend },
+      { operation, attempts, target: this.#state.backend },
       runAttempt,
     );
     if (runResult.cleared) {
@@ -5508,12 +4995,12 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     }
     for (const outcome of runResult.pending) {
       if (outcome.type === "bulkOperation") {
-        this.#hooks.onBulkOperationEnd?.(outcome.ctx, {
+        this.#state.hooks.onBulkOperationEnd?.(outcome.ctx, {
           affectedCount: outcome.affectedCount,
           durationMs: outcome.durationMs,
         });
       } else {
-        this.#hooks.onOperationEnd?.(outcome.ctx, {
+        this.#state.hooks.onOperationEnd?.(outcome.ctx, {
           durationMs: outcome.durationMs,
           outcome: outcome.outcome,
         });
@@ -5617,10 +5104,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   withTransaction(
     externalTx: TNativeTransaction,
   ): AdapterTransactionContext<G, TNativeTransaction> {
-    if (this.#captureEnabled) {
+    if (this.#state.captureEnabled) {
       throw recordedCaptureRequiresCallbackTransactionError();
     }
-    const adopt = this.#adapterBackend?.adoptTransaction;
+    const adopt = this.#state.adapterBackend?.adoptTransaction;
     if (adopt === undefined) {
       throw new ConfigurationError(
         "This backend cannot adopt an external transaction for cross-store " +
@@ -5639,7 +5126,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     return this.#buildTransactionContext(
       admitAdoptedSession(
         openTransactionSession(adopt(externalTx)),
-        this.#baseBackend,
+        this.#state.baseBackend,
         externalTx,
       ),
       externalTx,
@@ -5759,7 +5246,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           tx: MeasurableAdapterHistoryTransactionContext<G, TNativeTransaction>,
         ) => Promise<T>),
   ): Promise<TransactionOutcome<T>> {
-    const adopt = this.#adapterBackend?.adoptTransaction;
+    const adopt = this.#state.adapterBackend?.adoptTransaction;
     if (adopt === undefined) {
       throw new ConfigurationError(
         "This backend cannot adopt an external transaction for recorded-time capture.",
@@ -5770,8 +5257,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         },
       );
     }
-    return withAdoptedTransactionScope(this.#baseBackend, externalTx, () =>
-      this.#runAdoptedRecordedTransaction(adopt(externalTx), externalTx, fn),
+    return withAdoptedTransactionScope(
+      this.#state.baseBackend,
+      externalTx,
+      () =>
+        this.#runAdoptedRecordedTransaction(adopt(externalTx), externalTx, fn),
     );
   }
 
@@ -5868,14 +5358,14 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       const txOperation = enterCall(
         enterOperation(
           admission === undefined ?
-            admitAdoptedSession(opened, this.#baseBackend, externalTx)
+            admitAdoptedSession(opened, this.#state.baseBackend, externalTx)
           : opened,
         ),
       );
       if (admission !== undefined) exitCall(admission);
       try {
         const txBackend = txOperation.backend;
-        if (this.#captureEnabled) {
+        if (this.#state.captureEnabled) {
           refuseNativeReadOnlyWrite(opened, "store.withRecordedTransaction()");
           // An evolved adoption already held the capture before its preflight.
           if (admission === undefined) {
@@ -5885,7 +5375,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           await lockSchemaVersionForStoreWrite(
             {
               graphId: this.graphId,
-              schemaVersion: this.#schemaMetadata.schemaVersion,
+              schemaVersion: this.#state.schemaMetadata.schemaVersion,
             },
             txOperation,
           );
@@ -5896,21 +5386,21 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         // The capture surface decorates the session's holding; its flush is
         // bound here to this operation.
         const scope =
-          this.#captureEnabled ?
+          this.#state.captureEnabled ?
             createRecordedTransactionScope(
               txOperation,
               held,
-              this.#batchPointRead,
+              this.#state.batchPointRead,
               this.#sqlSchema(),
               false,
-              this.#captureInstall,
+              this.#state.captureInstall,
             )
           : undefined;
         if (scope !== undefined) {
           installSessionCaptureOverrides(opened, scope.captureOverrides);
         }
         releaseCapture = scope?.release;
-        if (this.#captureEnabled) {
+        if (this.#state.captureEnabled) {
           // Through this operation, into the capture scope's lock memo, so
           // the surface's writes find the graph lock already held.
           markNativeTransactionLowerOrderLock(opened.native, this.graphId);
@@ -5926,7 +5416,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         // row or a coalesced no-op upsert through this context leaves
         // `receipt.recorded` undefined.
         const mutationWitness =
-          this.#engineNativeHistory ? createMutationWitness() : undefined;
+          this.#state.engineNativeHistory ? createMutationWitness() : undefined;
         mutationWitness?.install(opened);
         const writeTarget = sessionSurface(opened);
         if (mutationWitness !== undefined) {
@@ -6000,7 +5490,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
                 () => invoke(activeContext),
                 {
                   refusal:
-                    this.#captureEnabled ?
+                    this.#state.captureEnabled ?
                       () =>
                         recordedCaptureSealedError({ graphId: this.graphId })
                     : undefined,
@@ -6016,7 +5506,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             } finally {
               executionScope?.seal();
               // History adoption retains the capture scope's sealed diagnostic.
-              if (!this.#captureEnabled) {
+              if (!this.#state.captureEnabled) {
                 receiptRecorder.seal();
               }
             }
@@ -6082,11 +5572,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       // the recorded-capture callback contract and is not covered by this
       // lease. Adapter/native and non-history adopted paths retain their
       // per-write fence behavior.
-      return await (this.#captureEnabled ?
+      return await (this.#state.captureEnabled ?
         withPreAcquiredTransactionSchemaFenceLease(
           {
             graphId: this.graphId,
-            schemaVersion: this.#schemaMetadata.schemaVersion,
+            schemaVersion: this.#state.schemaMetadata.schemaVersion,
           },
           session,
           finish,
@@ -6105,7 +5595,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   #holdRecordedGraphCapture(
     session: TransactionSession,
   ): (() => void) | undefined {
-    if (!this.#captureEnabled) return undefined;
+    if (!this.#state.captureEnabled) return undefined;
     return holdRecordedGraphCapture(session.native, this.graphId);
   }
 
@@ -6224,13 +5714,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     ) => Promise<number | undefined>,
   ): ReadSetFenceContext<G> {
     return {
-      graph: this.#graph,
+      graph: this.#state.graph,
       lineageStore: this,
       writers: {
-        historyEnabled: this.#captureEnabled,
-        revisionTrackingEnabled: this.#revisionTrackingEnabled,
+        historyEnabled: this.#state.captureEnabled,
+        revisionTrackingEnabled: this.#state.revisionTrackingEnabled,
       },
-      schemaVersion: this.#schemaMetadata.schemaVersion,
+      schemaVersion: this.#state.schemaMetadata.schemaVersion,
       ...(resolveSchemaVersion === undefined ? {} : { resolveSchemaVersion }),
       readOnly,
     };
@@ -6308,7 +5798,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     try {
       const schemaVersion =
         reconcileSchemaVersion === undefined ?
-          this.#schemaMetadata.schemaVersion
+          this.#state.schemaMetadata.schemaVersion
         : await reconcileSchemaVersion(call.backend);
       return await this.#writeNodeUpsertBatch(
         call,
@@ -6332,16 +5822,17 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     operation: Operation,
     entries: Entries,
     receiptRecorders: readonly TransactionReceiptRecorder[],
-    schemaVersion: number | undefined = this.#schemaMetadata.schemaVersion,
+    schemaVersion: number | undefined = this.#state.schemaMetadata
+      .schemaVersion,
   ): Promise<HeterogeneousNodeUpsertResult<G, Entries>> {
     const txBackend = operation.backend;
     if (entries.length === 0)
       return [] as HeterogeneousNodeUpsertResult<G, Entries>;
-    if (!this.#captureEnabled) {
+    if (!this.#state.captureEnabled) {
       throw new UnsupportedBackendCapabilityError(
         "tx.writeNodeUpsertBatch()",
         "recorded heterogeneous node upserts",
-        { history: this.#captureEnabled },
+        { history: this.#state.captureEnabled },
       );
     }
     if (this.#coalescesUnchangedUpserts()) {
@@ -6350,7 +5841,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         { code: "HETEROGENEOUS_NODE_BATCH_UNSUPPORTED_COALESCING" },
       );
     }
-    if (this.#graph.identity !== undefined) {
+    if (this.#state.graph.identity !== undefined) {
       throw new ConfigurationError(
         "writeNodeUpsertBatch does not support graphs with operational identity.",
         { code: "HETEROGENEOUS_NODE_BATCH_UNSUPPORTED_IDENTITY" },
@@ -6375,11 +5866,14 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           { code: "HETEROGENEOUS_NODE_BATCH_UNSUPPORTED_TEMPORAL_OPTIONS" },
         );
       }
-      const registration = requireNodeRegistration(this.#graph, entry.kind);
+      const registration = requireNodeRegistration(
+        this.#state.graph,
+        entry.kind,
+      );
       if (
         (registration.unique?.length ?? 0) > 0 ||
-        this.#registry.getDisjointKinds(entry.kind).length > 0 ||
-        nodeKindOwesCompositionEdge(this.#registry, entry.kind) ||
+        this.#state.registry.getDisjointKinds(entry.kind).length > 0 ||
+        nodeKindOwesCompositionEdge(this.#state.registry, entry.kind) ||
         schemaHasEmbeddingFields(registration.type.schema) ||
         getSearchableFields(registration.type.schema).length > 0
       ) {
@@ -6500,7 +5994,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   #exposedTransactionSql(
     sql: TNativeTransaction | undefined,
   ): TNativeTransaction | undefined {
-    return this.#captureEnabled || this.#revisionTrackingEnabled ?
+    return this.#state.captureEnabled || this.#state.revisionTrackingEnabled ?
         undefined
       : sql;
   }
@@ -6566,7 +6060,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     const currentSchemaVersion = (): number | undefined =>
       clearState?.cleared === true ?
         undefined
-      : this.#schemaMetadata.schemaVersion;
+      : this.#state.schemaMetadata.schemaVersion;
     const reconcileSchemaVersion = async (
       target: Pick<StatementBackend, "getActiveSchema">,
     ): Promise<number | undefined> => {
@@ -6576,9 +6070,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           clearState,
           target,
           this.graphId,
-          this.#schemaMetadata.schemaVersion,
+          this.#state.schemaMetadata.schemaVersion,
         ));
-      return cleared ? undefined : this.#schemaMetadata.schemaVersion;
+      return cleared ? undefined : this.#state.schemaMetadata.schemaVersion;
     };
     const transactionWriteHook: TransactionWriteHook = {
       before: async (entry: OperationEntry): Promise<void> => {
@@ -6777,29 +6271,29 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           }),
         },
         nodes: createNodeCollectionsProxy(
-          this.#graph,
+          this.#state.graph,
           this.graphId,
-          this.#registry,
+          this.#state.registry,
           txBackend,
           session,
-          this.#batchPointRead,
+          this.#state.batchPointRead,
           nodeOperations,
           parent,
           receiptRecorders,
         ),
         edges: createEdgeCollectionsProxy(
-          this.#graph,
+          this.#state.graph,
           this.graphId,
-          this.#registry,
+          this.#state.registry,
           txBackend,
           session,
-          this.#batchPointRead,
-          this.#endpointSetRead,
+          this.#state.batchPointRead,
+          this.#state.endpointSetRead,
           edgeOperations,
           parent,
           receiptRecorders,
         ),
-        ...(this.#graph.identity === undefined ?
+        ...(this.#state.graph.identity === undefined ?
           {}
         : {
             identity: createIdentityFacade(
@@ -6891,11 +6385,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         }
         if (
           clearState === undefined &&
-          this.#schemaMetadata.schemaVersion !== undefined
+          this.#state.schemaMetadata.schemaVersion !== undefined
         ) {
           throw adoptedTransactionClearUnsupportedError(
             this.graphId,
-            this.#schemaMetadata.schemaVersion,
+            this.#state.schemaMetadata.schemaVersion,
           );
         }
         const call = enterCall(enterOperation(session));
@@ -6934,7 +6428,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       [TRANSACTION_RUNTIME]: transactionRuntimeHandle(outerSurface.runtime),
       ...this.#nodeCollectionAccess(nodes),
       ...this.#edgeCollectionAccess(edges),
-      ...(this.#captureEnabled || this.#engineNativeHistory ?
+      ...(this.#state.captureEnabled || this.#state.engineNativeHistory ?
         {
           requestRecordedRevision: (): void => {
             assertTransactionSessionAdmitting(session);
@@ -6947,11 +6441,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
                 'Remove accessMode: "read_only" when the transaction must allocate a recorded revision.',
               );
             }
-            if (this.#engineNativeHistory) {
+            if (this.#state.engineNativeHistory) {
               throw new UnsupportedBackendCapabilityError(
                 "tx.requestRecordedRevision()",
                 "TypeGraph-owned recorded-time capture",
-                { graphId: this.graphId, dialect: this.#backend.dialect },
+                { graphId: this.graphId, dialect: this.#state.backend.dialect },
                 "Use a backend with TypeGraph-owned history capture; engine-native revision allocation is controlled by the database engine.",
               );
             }
@@ -6971,13 +6465,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     };
 
     let withSql: AdapterTransactionContext<G, TNativeTransaction>;
-    if (this.#captureEnabled) {
+    if (this.#state.captureEnabled) {
       withSql = {
         ...base,
         sqlAvailability: "history",
       };
       defineUnavailableSqlGuard(withSql, () => throwHistoryUnsafeSqlAccess());
-    } else if (this.#revisionTrackingEnabled) {
+    } else if (this.#state.revisionTrackingEnabled) {
       withSql = {
         ...base,
         sqlAvailability: "revisionTracking",
@@ -7065,20 +6559,21 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // identity write fail as stale against active version 0.
     const currentSchemaVersion =
       getSchemaVersion ??
-      ((): number | undefined => this.#schemaMetadata.schemaVersion);
+      ((): number | undefined => this.#state.schemaMetadata.schemaVersion);
     return {
-      graph: this.#graph,
+      graph: this.#state.graph,
       graphId: this.graphId,
       get schemaVersion(): number | undefined {
         return currentSchemaVersion();
       },
-      registry: this.#registry,
+      registry: this.#state.registry,
       backend,
       schema: this.#sqlSchema(),
-      historyEnabled: this.#captureEnabled,
-      recordedTimeOwnership: this.#recordedTimeOwnership,
-      revisionTrackingEnabled: this.#revisionTrackingEnabled,
-      sameIdAcrossKinds: this.#graph.identity?.sameIdAcrossKinds ?? "ignore",
+      historyEnabled: this.#state.captureEnabled,
+      recordedTimeOwnership: this.#state.recordedTimeOwnership,
+      revisionTrackingEnabled: this.#state.revisionTrackingEnabled,
+      sameIdAcrossKinds:
+        this.#state.graph.identity?.sameIdAcrossKinds ?? "ignore",
       loadNodes: async (references, coordinate) => {
         const idsByKind = new Map<string, Set<string>>();
         for (const reference of references) {
@@ -7113,7 +6608,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             }
             const boundGetNodes = bindExtraIfReachable(
               backend,
-              this.#batchPointRead.extras.getNodes,
+              this.#state.batchPointRead.extras.getNodes,
               BATCH_POINT_READ.id,
             );
             const rows =
@@ -7187,7 +6682,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // can carry the graph's durable origin; clear rotates that namespace.
     const mintsAnchorOrigin = mintsOriginNamespacedAnchor(
       this,
-      this.#recordedRevisionOrigins.supported,
+      this.#state.recordedRevisionOrigins.supported,
     );
     if (mintsAnchorOrigin) {
       // `ensureRevisionOriginsTable` is schema DDL, never projected onto an
@@ -7201,13 +6696,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       // never provisions anything new there; it exists for a backend whose
       // `ensureRevisionOriginsTable` provisions the relation lazily instead.
       await ensureRevisionOriginsRelation(
-        this.#baseBackend,
-        this.#recordedRevisionOrigins,
+        this.#state.baseBackend,
+        this.#state.recordedRevisionOrigins,
       );
     }
 
     const ownsWriteLock =
-      this.#baseBackend.capabilities.execution.interactiveTransactions;
+      this.#state.baseBackend.capabilities.execution.interactiveTransactions;
     let clearedVectorsInTransaction: boolean;
     if (ownsWriteLock) {
       // `clear` opened this transaction: its session opens here, and the
@@ -7227,7 +6722,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         let waitForContendedDrain: (() => Promise<void>) | undefined;
         try {
           ({ clearedVectorsInTransaction } =
-            await this.#baseBackend.transaction(
+            await this.#state.baseBackend.transaction(
               async (tx: StoreTransactionBackend) =>
                 this.#executeClearGraph(
                   enterOperation(openTransactionSession(tx)),
@@ -7270,7 +6765,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       }
     } else {
       ({ clearedVectorsInTransaction } = await this.#executeClearGraph(
-        this.#baseBackend,
+        this.#state.baseBackend,
         options,
         {
           mode: "root",
@@ -7346,7 +6841,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     const unitRefusal =
       execution.mode === "existing" ?
         resolveWriteUnitRefusal(
-          { statementExecution: this.#statementExecution },
+          { statementExecution: this.#state.statementExecution },
           controlTarget,
         )
       : undefined;
@@ -7376,13 +6871,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     }
     const targetStatementExecution =
       (
-        this.#statementExecution.supported &&
+        this.#state.statementExecution.supported &&
         statementExecutionMembersReachable(
           controlTarget,
-          this.#statementExecution,
+          this.#state.statementExecution,
         )
       ) ?
-        this.#statementExecution
+        this.#state.statementExecution
       : undefined;
     const catalogTablesExist = hasStatement(
       controlTarget,
@@ -7403,10 +6898,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
 
     const mintsAnchorOrigin = mintsOriginNamespacedAnchor(
       this,
-      this.#recordedRevisionOrigins.supported,
+      this.#state.recordedRevisionOrigins.supported,
     );
     const advancesLiveRevisionClock =
-      this.#revisionTrackingEnabled && !this.#captureEnabled;
+      this.#state.revisionTrackingEnabled && !this.#state.captureEnabled;
     if (
       (mintsAnchorOrigin || advancesLiveRevisionClock) &&
       targetStatementExecution === undefined
@@ -7549,7 +7044,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     const graphLockMemo = recordedGraphLockMemoOf(entry);
     if (clearFenceSession !== undefined) {
       if (
-        this.#revisionTrackingEnabled &&
+        this.#state.revisionTrackingEnabled &&
         (clearFenceMode === "acquire" ||
           graphLockMemo?.has(this.graphId) === true)
       ) {
@@ -7559,7 +7054,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           graphLockMemo,
         );
       } else {
-        if (this.#revisionTrackingEnabled) {
+        if (this.#state.revisionTrackingEnabled) {
           graphLock = await lockGraphWriteByCombinedFence(
             controlTarget,
             this.graphId,
@@ -7570,7 +7065,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           await clearFenceSession.acquireGraphWriteLock();
         }
       }
-    } else if (this.#revisionTrackingEnabled) {
+    } else if (this.#state.revisionTrackingEnabled) {
       graphLock = await lockRecordedGraphWrite(
         controlTarget,
         this.graphId,
@@ -7583,7 +7078,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // table drain can never deadlock with a concurrent identity writer.
     if (clearFenceSession !== undefined) {
       await clearFenceSession.acquireIdentityLock();
-    } else if (this.#graph.identity !== undefined) {
+    } else if (this.#state.graph.identity !== undefined) {
       await lockIdentityGraph(controlTarget, this.graphId);
     }
 
@@ -7708,17 +7203,17 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // has the same raw, unversioned lifecycle semantics as `createStore(...)`;
     // retaining the old version would make its documented post-clear writes
     // fail as stale against active version 0.
-    this.#schemaMetadata = UNKNOWN_SCHEMA_METADATA;
+    this.#state.schemaMetadata = UNKNOWN_SCHEMA_METADATA;
 
     // Reset lazy-initialized collection caches
-    this.#nodeCollections = undefined;
-    this.#edgeCollections = undefined;
-    this.#algorithms = undefined;
-    this.#search = undefined;
+    this.#state.nodeCollections = undefined;
+    this.#state.edgeCollections = undefined;
+    this.#state.algorithms = undefined;
+    this.#state.search = undefined;
   }
 
   #vectorStrategy(): GraphBackend["vectorStrategy"] {
-    return this.#baseBackend.vectorStrategy;
+    return this.#state.baseBackend.vectorStrategy;
   }
 
   /** Deduplicated physical table names for this graph's declared embedding slots. */
@@ -7726,7 +7221,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     const strategy = this.#vectorStrategy();
     if (strategy === undefined) return [];
     const tables = new Set<string>();
-    for (const slot of resolveGraphVectorSlots(this.#graph)) {
+    for (const slot of resolveGraphVectorSlots(this.#state.graph)) {
       for (const contribution of strategy.ownedTables(slot)) {
         tables.add(contribution.tableName);
       }
@@ -7747,7 +7242,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
 
     await withRootWrite(this, async (source) => {
       if (!hasStatement(source, "executeDdl")) return;
-      for (const [nodeKind, nodeType] of this.#registry.nodeKinds) {
+      for (const [nodeKind, nodeType] of this.#state.registry.nodeKinds) {
         for (const field of resolveEmbeddingFields(nodeType.schema)) {
           const slot: VectorSlot = {
             graphId: this.graphId,
@@ -7876,11 +7371,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     options?: EvolvedTransactionOptions,
   ): Promise<EvolvedTransactionOutcome<T>> {
     assertFixedSchemaWorkingCopyAllows(
-      this.#baseBackend,
+      this.#state.baseBackend,
       "withEvolvedTransaction",
     );
     return withAdoptedTransactionScope(
-      this.#baseBackend,
+      this.#state.baseBackend,
       externalTx,
       () => this.#applyEvolvedTransaction(externalTx, plan, fn, options),
       true,
@@ -7919,7 +7414,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           { code: "EVOLUTION_NOOP_FENCE_BUDGET_UNSUPPORTED" },
         );
       }
-      const adopt = this.#adapterBackend?.adoptTransaction;
+      const adopt = this.#state.adapterBackend?.adoptTransaction;
       if (adopt === undefined)
         throw new UnsupportedBackendCapabilityError(
           "store.withEvolvedTransaction()",
@@ -7935,7 +7430,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         enterOperation(
           admitAdoptedSession(
             openTransactionSession(adopt(externalTx)),
-            this.#baseBackend,
+            this.#state.baseBackend,
             externalTx,
           ),
         ),
@@ -7995,7 +7490,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     if (
       (requirements.vectorSlots.length > 0 ||
         requirements.identityAffectedKinds.length > 0) &&
-      this.#adapterBackend?.schemaProvisioning !== "transactional"
+      this.#state.adapterBackend?.schemaProvisioning !== "transactional"
     ) {
       throw new UnsupportedBackendCapabilityError(
         "store.withEvolvedTransaction()",
@@ -8006,8 +7501,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     }
     if (
       requirements.vectorSlots.length > 0 &&
-      (this.#backend.capabilities.vector?.supported !== true ||
-        !hasStatement(this.#backend, "ensureVectorSlotContributions"))
+      (this.#state.backend.capabilities.vector?.supported !== true ||
+        !hasStatement(this.#state.backend, "ensureVectorSlotContributions"))
     ) {
       throw new UnsupportedBackendCapabilityError(
         "store.withEvolvedTransaction()",
@@ -8019,7 +7514,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       );
     }
     const adopt = storeAdoptSchemaWriteTransaction(
-      this.#adapterBackend?.adoptSchemaWriteTransaction,
+      this.#state.adapterBackend?.adoptSchemaWriteTransaction,
     );
     if (adopt === undefined)
       throw new UnsupportedBackendCapabilityError(
@@ -8030,7 +7525,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // Live evolution needs the same session-observed isolation as recorded
     // capture: its emptiness and freshness decisions cannot use an old snapshot.
     const ordinaryAdopt = requireDefined(
-      this.#adapterBackend?.adoptTransaction,
+      this.#state.adapterBackend?.adoptTransaction,
     );
     // The probe runs before the schema-write adoption takes the fence, on an
     // ordinary adoption of its own: a binding of its own, with one operation.
@@ -8046,7 +7541,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       enterOperation(
         admitAdoptedSession(
           openTransactionSession(ordinaryAdopt(externalTx)),
-          this.#baseBackend,
+          this.#state.baseBackend,
           externalTx,
         ),
       ),
@@ -8120,7 +7615,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
                   this.#sqlSchema(),
                   {
                     graphId: this.graphId,
-                    identityTableDdl: this.#baseBackend.identityTableDdl,
+                    identityTableDdl: this.#state.baseBackend.identityTableDdl,
                   },
                 );
                 await candidate.identitySchemaPreflight(
@@ -8221,13 +7716,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         );
       }
       const storedSchema = parseSerializedSchema(activeRow.schema_doc);
-      this.#evolutionPlanningSnapshot = {
+      this.#state.evolutionPlanningSnapshot = {
         activeRow,
         storedSchema,
         baseline: this.#catchUpToStored(storedSchema),
       };
     }
-    const snapshot = this.#evolutionPlanningSnapshot;
+    const snapshot = this.#state.evolutionPlanningSnapshot;
     if (snapshot === undefined) {
       throw new ConfigurationError(
         "No schema planning snapshot is cached. Plan from the database first.",
@@ -8267,7 +7762,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     }
     if (
       minVersion !== undefined &&
-      this.#schemaMetadata.schemaVersion === minVersion
+      this.#state.schemaMetadata.schemaVersion === minVersion
     ) {
       syncStoreReplacementRef(options?.ref, this);
       return this;
@@ -8291,13 +7786,16 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       );
     }
     if (
-      active.version === this.#schemaMetadata.schemaVersion &&
-      (await activeSchemaHash(active)) === this.#schemaMetadata.schemaHash
+      active.version === this.#state.schemaMetadata.schemaVersion &&
+      (await activeSchemaHash(active)) === this.#state.schemaMetadata.schemaHash
     ) {
       syncStoreReplacementRef(options?.ref, this);
       return this;
     }
-    assertFixedSchemaWorkingCopyAllows(this.#baseBackend, "refreshSchema");
+    assertFixedSchemaWorkingCopyAllows(
+      this.#state.baseBackend,
+      "refreshSchema",
+    );
     return this.#cloneWithGraph(
       this.#catchUpToStored(parseSerializedSchema(active.schema_doc)),
       options?.ref,
@@ -8387,7 +7885,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       eager?: MaterializeIndexesOptions;
     }>,
   ): Promise<StoreImplementation<G, TNativeTransaction>> {
-    assertFixedSchemaWorkingCopyAllows(this.#baseBackend, "evolve");
+    assertFixedSchemaWorkingCopyAllows(this.#state.baseBackend, "evolve");
     // Catch up to the persisted state first (extension AND deprecated
     // set). Without this, a stale store applying an extension on top
     // of an out-of-date baseline would make ensureSchema diff against
@@ -8417,7 +7915,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // another writer commits in between.
     if (options?.eager !== undefined) {
       preflightIndexMaterialization(
-        { graph: merged, graphId: this.graphId, backend: this.#baseBackend },
+        {
+          graph: merged,
+          graphId: this.graphId,
+          backend: this.#state.baseBackend,
+        },
         options.eager,
       );
     }
@@ -8439,7 +7941,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // graph hasn't changed (restart-parity flow, prior failed
     // materialize).
     if (merged === baseline) {
-      if (baseline === this.#graph) {
+      if (baseline === this.#state.graph) {
         syncStoreReplacementRef(options?.ref, this);
         if (options?.eager !== undefined) {
           await this.#runEagerOrThrow(
@@ -8527,7 +8029,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     const identityProvisioning =
       identityCandidate === undefined ? undefined : (
         await ensureIdentityStorageOnAdoptedBaseSchema(
-          this.#baseBackend,
+          this.#state.baseBackend,
           this.#sqlSchema(),
           {
             graphId: this.graphId,
@@ -8563,20 +8065,20 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       preflight === undefined ?
         classification.requireEmpty.length > 0 ?
           await commitEvolvedSchemaWhenRequiredKindsAreEmpty(
-            this.#backend,
+            this.#state.backend,
             merged,
             activeRow.version,
             classification,
             storedSchema,
           )
         : await commitNewSchemaVersion(
-            this.#backend,
+            this.#state.backend,
             merged,
             activeRow.version,
             storedSchema,
           )
       : await commitNewSchemaVersionWithPreflight(
-          this.#backend,
+          this.#state.backend,
           merged,
           activeRow.version,
           preflight,
@@ -8590,7 +8092,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // keeps a runtime write to a freshly-added embedding field from hitting
     // an unmaterialized slot. The shared fulltext table needs no such step
     // (one table for all kinds); vectors are per-`(kind, field)`.
-    await materializeVectorContributions(this.#backend, merged);
+    await materializeVectorContributions(this.#state.backend, merged);
     const evolved = this.#cloneWithGraph(
       merged,
       options?.ref,
@@ -8620,7 +8122,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       {
         graph: preflighted.graph,
         graphId: this.graphId,
-        backend: this.#baseBackend,
+        backend: this.#state.baseBackend,
         schemaVersion: preflighted.schemaVersion,
       },
       eager,
@@ -8720,7 +8222,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       {
         graph: baseline,
         graphId: this.graphId,
-        backend: this.#baseBackend,
+        backend: this.#state.baseBackend,
         schemaVersion: activeRow.version,
       },
       options ?? {},
@@ -8745,7 +8247,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     const { activeRow } = await this.#loadCaughtUp("materialize");
     return materializeSystemIndexesImpl(
       {
-        backend: this.#baseBackend,
+        backend: this.#state.baseBackend,
         graphId: this.graphId,
         schemaVersion: activeRow.version,
       },
@@ -8785,7 +8287,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       );
     }
     const { activeRow, baseline } = await this.#loadCaughtUp("reembed");
-    const backend = this.#baseBackend;
+    const backend = this.#state.baseBackend;
     const strategy = backend.vectorStrategy;
     if (strategy === undefined) {
       throw new ConfigurationError(
@@ -9019,10 +8521,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    *   looked would be the one answer this diagnostic must never give.
    */
   async verifyContributions(): Promise<readonly ContributionDiagnostic[]> {
-    const backend = this.#baseBackend;
+    const backend = this.#state.baseBackend;
     requireExtras(
       CONTRIBUTION_HEALTH,
-      this.#contributionHealth,
+      this.#state.contributionHealth,
       "contribution verify",
       () => {
         throw new ConfigurationError(
@@ -9038,12 +8540,12 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     );
     const { verifyContributions: verify } = bindExtra(
       backend,
-      this.#contributionHealth.extras.verifyContributions,
+      this.#state.contributionHealth.extras.verifyContributions,
       CONTRIBUTION_HEALTH.id,
     );
     const vectorSlots =
       backend.capabilities.vector?.supported === true ?
-        resolveGraphVectorSlots(this.#graph)
+        resolveGraphVectorSlots(this.#state.graph)
       : [];
     return verify(this.graphId, vectorSlots);
   }
@@ -9078,16 +8580,18 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     );
     const graph =
       activeRow === undefined ?
-        this.#graph
+        this.#state.graph
       : this.#catchUpToStored(parseSerializedSchema(activeRow.schema_doc));
     const registry =
-      graph === this.#graph ? this.#registry : buildKindRegistry(graph);
+      graph === this.#state.graph ?
+        this.#state.registry
+      : buildKindRegistry(graph);
     return verifyConstraintFencesImpl({
       graph,
       registry,
       graphId: this.graphId,
-      backend: this.#baseBackend,
-      batchPointRead: this.#batchPointRead,
+      backend: this.#state.baseBackend,
+      batchPointRead: this.#state.batchPointRead,
     });
   }
 
@@ -9108,10 +8612,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    *   backend cannot probe and repair strategy-owned contributions.
    */
   async repairContributions(): Promise<ContributionRepairResult> {
-    const backend = this.#baseBackend;
+    const backend = this.#state.baseBackend;
     requireExtras(
       CONTRIBUTION_HEALTH,
-      this.#contributionHealth,
+      this.#state.contributionHealth,
       "contribution repair",
       () => {
         throw new ConfigurationError(
@@ -9127,7 +8631,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     );
     const { repairContributions: repair } = bindExtra(
       backend,
-      this.#contributionHealth.extras.repairContributions,
+      this.#state.contributionHealth.extras.repairContributions,
       CONTRIBUTION_HEALTH.id,
     );
 
@@ -9173,8 +8677,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    *   to assess and resolves to empty entries instead.
    */
   async probeContributions(): Promise<ContributionProbeResult> {
-    const backend = this.#baseBackend;
-    const probeVerdict = this.#contributionHealth.extras.probeContributions;
+    const backend = this.#state.baseBackend;
+    const probeVerdict =
+      this.#state.contributionHealth.extras.probeContributions;
     if (!probeVerdict.present) {
       if (backend.capabilities.contributions?.supported !== true) {
         return { entries: [] };
@@ -9202,7 +8707,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // set its own reads and writes will use.
     const vectorSlots =
       backend.capabilities.vector?.supported === true ?
-        resolveGraphVectorSlots(this.#graph)
+        resolveGraphVectorSlots(this.#state.graph)
       : [];
     const entries = await probe(this.graphId, vectorSlots);
     const revision = await this.revisionNow();
@@ -9287,10 +8792,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     scope: ContributionRebuildScope,
     options?: RebuildContributionOptions,
   ): Promise<ContributionRebuildResult> {
-    const backend = this.#baseBackend;
+    const backend = this.#state.baseBackend;
     requireExtras(
       CONTRIBUTION_HEALTH,
-      this.#contributionHealth,
+      this.#state.contributionHealth,
       "contribution rebuild",
       () => {
         throw new ConfigurationError(
@@ -9306,7 +8811,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     );
     const { rebuildContribution: rebuild } = bindExtra(
       backend,
-      this.#contributionHealth.extras.rebuildContribution,
+      this.#state.contributionHealth.extras.rebuildContribution,
       CONTRIBUTION_HEALTH.id,
     );
 
@@ -9315,7 +8820,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // provision the shape this Store remembers rather than the one the
     // committed schema asks for.
     await this.#loadCaughtUp("rebuild");
-    const registry = this.#registry;
+    const registry = this.#state.registry;
     const graphId = this.graphId;
     return rebuild(
       graphId,
@@ -9396,7 +8901,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       eager?: MaterializeRemovalsOptions;
     }>,
   ): Promise<StoreImplementation<G, TNativeTransaction>> {
-    assertFixedSchemaWorkingCopyAllows(this.#baseBackend, "removeKinds");
+    assertFixedSchemaWorkingCopyAllows(this.#state.baseBackend, "removeKinds");
     const { activeRow, storedSchema, baseline } =
       await this.#loadCaughtUp("remove");
     const plan = planRemovals(baseline, names);
@@ -9407,7 +8912,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       plan.removedNodeKinds.length === 0 &&
       plan.removedEdgeKinds.length === 0
     ) {
-      if (baseline === this.#graph) {
+      if (baseline === this.#state.graph) {
         syncStoreReplacementRef(options?.ref, this);
         return this;
       }
@@ -9423,7 +8928,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // graph's compile-time slice. Take the host's compile-time
     // graph (the `Store<G>`'s original `#graph` minus extension
     // kinds) and merge the planned extension on top of it.
-    const compileTimeGraph = stripGraphExtension(this.#graph);
+    const compileTimeGraph = stripGraphExtension(this.#state.graph);
     const merged =
       plan.document === undefined ?
         compileTimeGraph
@@ -9470,13 +8975,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     const committedRow =
       preflight === undefined ?
         await commitNewSchemaVersion(
-          this.#backend,
+          this.#state.backend,
           finalGraph,
           activeRow.version,
           storedSchema,
         )
       : await commitNewSchemaVersionWithPreflight(
-          this.#backend,
+          this.#state.backend,
           finalGraph,
           activeRow.version,
           preflight,
@@ -9488,9 +8993,12 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // throws, the schema commit is already done and the rows just
     // become invisible (queries against the kind go through the new
     // store). Operators reconcile via materializeRemovals later.
-    const recordKindRemoval = this.#backend.recordKindRemoval;
+    const recordKindRemoval = this.#state.backend.recordKindRemoval;
     if (recordKindRemoval !== undefined) {
-      await ensureFocusedStatusTable(this.#backend, "ensureKindRemovalsTable");
+      await ensureFocusedStatusTable(
+        this.#state.backend,
+        "ensureKindRemovalsTable",
+      );
       const attemptedAt = nowIso();
       const newSchemaVersion = committedRow.version;
       const queue = (kindName: string, entity: KindEntity): Promise<void> =>
@@ -9553,7 +9061,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     if (
       !repairClosure &&
       !(await identityKindCascadeNeeded(
-        this.#backend,
+        this.#state.backend,
         this.#sqlSchema(),
         this.graphId,
         removedNodeKinds,
@@ -9581,9 +9089,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     return materializeRemovalsImpl(
       {
         graphId: this.graphId,
-        backend: this.#baseBackend,
-        captureRecordedRemovals: this.#captureEnabled,
-        ...(this.#captureEnabled && { recordedSchema: this.#sqlSchema() }),
+        backend: this.#state.baseBackend,
+        captureRecordedRemovals: this.#state.captureEnabled,
+        ...(this.#state.captureEnabled && {
+          recordedSchema: this.#sqlSchema(),
+        }),
       },
       options ?? {},
     );
@@ -9595,7 +9105,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     options: Readonly<{ ref?: StoreRef<TRefStore> }> | undefined,
   ): Promise<StoreImplementation<G, TNativeTransaction>> {
     assertFixedSchemaWorkingCopyAllows(
-      this.#baseBackend,
+      this.#state.baseBackend,
       direction === "add" ? "deprecateKinds" : "undeprecateKinds",
     );
     const verb = direction === "add" ? "deprecate" : "undeprecate";
@@ -9632,7 +9142,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       // relative to the persisted state — return a clone of the
       // caught-up baseline so they pick up another writer's
       // extension kinds and deprecation flags.
-      if (baseline === this.#graph) {
+      if (baseline === this.#state.graph) {
         syncStoreReplacementRef(options?.ref, this);
         return this;
       }
@@ -9644,10 +9154,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     }
 
     const merged = applyDeprecatedKinds(baseline, nextSet);
-    const result = await ensureSchemaImpl(this.#backend, merged, {
+    const result = await ensureSchemaImpl(this.#state.backend, merged, {
       preloaded: { activeRow, storedSchema },
       autoMigrate: true,
-      historyEnabled: this.#captureEnabled,
+      historyEnabled: this.#state.captureEnabled,
     });
     // Use the committed row from the migration result when available,
     // skipping the post-commit `getActiveSchema` round-trip. The
@@ -9665,7 +9175,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // and the absent-from-stored kinds win the spread. Stripping first
     // makes the merge a function of the persisted document alone, so
     // removeKinds on one store cannot be silently undone by a stale peer.
-    const compileTimeGraph = stripGraphExtension(this.#graph);
+    const compileTimeGraph = stripGraphExtension(this.#state.graph);
     const withGraphExtension =
       storedSchema.extension === undefined ?
         compileTimeGraph
@@ -9694,7 +9204,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     baseline: G;
   }> {
     const activeRow = await loadActiveSchemaWithBootstrap(
-      this.#backend,
+      this.#state.backend,
       this.graphId,
     );
     if (activeRow === undefined) {
@@ -9720,7 +9230,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     baseline: G,
     target?: OperationBackend,
   ): Promise<void> {
-    const backend = target ?? this.#backend;
+    const backend = target ?? this.#state.backend;
     const getPendingKindRemovals = backend.getPendingKindRemovals;
     if (getPendingKindRemovals === undefined) return;
 
@@ -9736,7 +9246,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     if (addedNodes.length === 0 && addedEdges.length === 0) return;
 
     if (target === undefined) {
-      await ensureFocusedStatusTable(this.#backend, "ensureKindRemovalsTable");
+      await ensureFocusedStatusTable(
+        this.#state.backend,
+        "ensureKindRemovalsTable",
+      );
     }
     const pending = await getPendingKindRemovals(this.graphId);
     if (pending.length === 0) return;
@@ -9767,20 +9280,20 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   #cloneWithGraph<TRefStore extends StoreCore<G>>(
     graph: G,
     ref: StoreRef<TRefStore> | undefined,
-    schemaMetadata: StoreSchemaMetadata = this.#schemaMetadata,
+    schemaMetadata: StoreSchemaMetadata = this.#state.schemaMetadata,
   ): StoreImplementation<G, TNativeTransaction> {
     const next: StoreImplementation<G, TNativeTransaction> =
-      this.#adapterBackend === undefined ?
+      this.#state.adapterBackend === undefined ?
         new StoreImplementation<G, TNativeTransaction>(
           graph,
-          this.#baseBackend,
-          this.#options,
+          this.#state.baseBackend,
+          this.#state.options,
           schemaMetadata,
         )
       : new AdapterStoreImplementation(
           graph,
-          this.#adapterBackend,
-          this.#options,
+          this.#state.adapterBackend,
+          this.#state.options,
           schemaMetadata,
         );
     syncStoreReplacementRef(ref, next);
@@ -9796,7 +9309,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * using their respective APIs.
    */
   async close(): Promise<void> {
-    await this.#backend.close();
+    await this.#state.backend.close();
   }
 
   // === Internal: Operation Contexts ===
@@ -9819,31 +9332,17 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     ) => this.#withBulkOperationHooks(ctx, fn, session);
   }
 
-  /** The one binding of the node window-end identity hook to this graph. */
-  readonly #requireValidityEndCompatible = (
-    frame: OperationEntry,
-    target: IdentityTarget,
-    ref: Readonly<{ kind: string; id: string }>,
-    validTo: string | undefined,
-  ): Promise<void> =>
-    requireNodeValidityEndCompatible(
-      { graphId: this.graphId, schema: this.#sqlSchema() },
-      frame,
-      target,
-      ref,
-      validTo,
-    );
-
   /**
    * The slice of a node operation context `applyIdentityWindowEnd` reads, for
    * the import update leg, which holds no operation context of its own.
    */
   #identityWindowEndContext(): IdentityWindowEndContext {
-    return this.#graph.identity === undefined ?
+    return this.#state.graph.identity === undefined ?
         {}
       : {
           identity: {
-            requireValidityEndCompatible: this.#requireValidityEndCompatible,
+            requireValidityEndCompatible:
+              this.#state.requireValidityEndCompatible,
           },
         };
   }
@@ -9863,25 +9362,25 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     receiptRecorders: readonly TransactionReceiptRecorder[] = [],
     isReadOnlyTransaction?: () => boolean,
     getSchemaVersion: () => number | undefined = () =>
-      this.#schemaMetadata.schemaVersion,
+      this.#state.schemaMetadata.schemaVersion,
   ): NodeOperationContext<G> {
-    const identityConfig = this.#graph.identity;
+    const identityConfig = this.#state.graph.identity;
     return {
-      graph: this.#graph,
+      graph: this.#state.graph,
       graphId: this.graphId,
       isReadOnlyTransaction,
       get schemaVersion(): number | undefined {
         return getSchemaVersion();
       },
-      historyEnabled: this.#captureEnabled,
-      revisionTrackingEnabled: this.#revisionTrackingEnabled,
+      historyEnabled: this.#state.captureEnabled,
+      revisionTrackingEnabled: this.#state.revisionTrackingEnabled,
       coalesceUnchangedUpsertsEnabled: this.#coalescesUnchangedUpserts(),
       revisionSchema: this.#sqlSchema(),
-      statementExecution: this.#statementExecution,
-      registry: this.#registry,
-      claimsVerdict: this.#claimsVerdict,
-      batchPointRead: this.#batchPointRead,
-      uniqueSidecarBatch: this.#uniqueSidecarBatch,
+      statementExecution: this.#state.statementExecution,
+      registry: this.#state.registry,
+      claimsVerdict: this.#state.claimsVerdict,
+      batchPointRead: this.#state.batchPointRead,
+      uniqueSidecarBatch: this.#state.uniqueSidecarBatch,
       ...(identityConfig === undefined ?
         {}
       : {
@@ -9896,7 +9395,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               assertIdentityFoldable(
                 {
                   graphId: this.graphId,
-                  registry: this.#registry,
+                  registry: this.#state.registry,
                   sameIdAcrossKinds: identityConfig.sameIdAcrossKinds,
                   schema: this.#sqlSchema(),
                 },
@@ -9913,7 +9412,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               applyIdentityFold(
                 {
                   graphId: this.graphId,
-                  registry: this.#registry,
+                  registry: this.#state.registry,
                   sameIdAcrossKinds: identityConfig.sameIdAcrossKinds,
                   schema: this.#sqlSchema(),
                 },
@@ -9952,7 +9451,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
                 kind,
                 ids,
               ),
-            requireValidityEndCompatible: this.#requireValidityEndCompatible,
+            requireValidityEndCompatible:
+              this.#state.requireValidityEndCompatible,
           },
         }),
       createOperationContext: (operation, entity, kind, id) =>
@@ -9987,23 +9487,23 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     runHooks: OperationHookRunner = this.#immediateHookRunner(),
     attempt = 1,
     getSchemaVersion: () => number | undefined = () =>
-      this.#schemaMetadata.schemaVersion,
+      this.#state.schemaMetadata.schemaVersion,
   ): EdgeOperationContext<G> {
     return {
-      graph: this.#graph,
+      graph: this.#state.graph,
       graphId: this.graphId,
       get schemaVersion(): number | undefined {
         return getSchemaVersion();
       },
-      historyEnabled: this.#captureEnabled,
-      revisionTrackingEnabled: this.#revisionTrackingEnabled,
+      historyEnabled: this.#state.captureEnabled,
+      revisionTrackingEnabled: this.#state.revisionTrackingEnabled,
       coalesceUnchangedUpsertsEnabled: this.#coalescesUnchangedUpserts(),
       revisionSchema: this.#sqlSchema(),
-      registry: this.#registry,
-      claimsVerdict: this.#claimsVerdict,
-      batchPointRead: this.#batchPointRead,
-      uniqueSidecarBatch: this.#uniqueSidecarBatch,
-      statementExecution: this.#statementExecution,
+      registry: this.#state.registry,
+      claimsVerdict: this.#state.claimsVerdict,
+      batchPointRead: this.#state.batchPointRead,
+      uniqueSidecarBatch: this.#state.uniqueSidecarBatch,
+      statementExecution: this.#state.statementExecution,
       createOperationContext: (operation, entity, kind, id) =>
         this.#createOperationContext(operation, entity, kind, id, attempt),
       withOperationHooks: runHooks,
@@ -10012,7 +9512,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
 
   /** The single owner of the store-wide unchanged-upsert enablement decision. */
   #coalescesUnchangedUpserts(): boolean {
-    return this.#options?.coalesceUnchangedUpserts === true;
+    return this.#state.options?.coalesceUnchangedUpserts === true;
   }
 
   // === Internal: Hook Helpers ===
@@ -10032,9 +9532,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     attempt = 1,
   ): GraphBackend {
     if (
-      this.#hooks.onQueryStart === undefined &&
-      this.#hooks.onQueryEnd === undefined &&
-      this.#hooks.onError === undefined
+      this.#state.hooks.onQueryStart === undefined &&
+      this.#state.hooks.onQueryEnd === undefined &&
+      this.#state.hooks.onError === undefined
     ) {
       return backend as GraphBackend;
     }
@@ -10086,11 +9586,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       sql,
       params,
     };
-    this.#hooks.onQueryStart?.(ctx);
+    this.#state.hooks.onQueryStart?.(ctx);
     const startTime = Date.now();
     try {
       const rows = await execute();
-      this.#hooks.onQueryEnd?.(ctx, {
+      this.#state.hooks.onQueryEnd?.(ctx, {
         rowCount: rows.length,
         durationMs: Date.now() - startTime,
       });
@@ -10138,7 +9638,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     operationFacts?: (result: T) => OperationOutcomeFacts | undefined,
     session?: TransactionSession,
   ): Promise<T> {
-    this.#hooks.onOperationStart?.(ctx);
+    this.#state.hooks.onOperationStart?.(ctx);
     const startTime = Date.now();
     try {
       const result = await fn();
@@ -10150,7 +9650,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         : "unchanged";
       publishSavepointEffect(
         session?.native,
-        () => this.#hooks.onOperationEnd?.(endContext, { durationMs, outcome }),
+        () =>
+          this.#state.hooks.onOperationEnd?.(endContext, {
+            durationMs,
+            outcome,
+          }),
         (cause) => {
           this.#reportError(endContext, asError(cause));
         },
@@ -10167,7 +9671,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     fn: () => Promise<T>,
     session?: TransactionSession,
   ): Promise<T> {
-    this.#hooks.onBulkOperationStart?.(ctx);
+    this.#state.hooks.onBulkOperationStart?.(ctx);
     const startTime = Date.now();
     try {
       const result = await fn();
@@ -10175,7 +9679,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       publishSavepointEffect(
         session?.native,
         () =>
-          this.#hooks.onBulkOperationEnd?.(ctx, {
+          this.#state.hooks.onBulkOperationEnd?.(ctx, {
             affectedCount: result.affectedCount,
             durationMs,
           }),
@@ -10199,7 +9703,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    */
   #reportError(ctx: HookContext, error: Error): void {
     try {
-      this.#hooks.onError?.(ctx, error);
+      this.#state.hooks.onError?.(ctx, error);
     } catch {
       // Discarded on purpose; see `StoreHooks.onError`.
     }
@@ -10225,7 +9729,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       didWrite?: (result: T) => boolean,
       operationFacts?: (result: T) => OperationOutcomeFacts | undefined,
     ): Promise<T> => {
-      this.#hooks.onOperationStart?.(ctx);
+      this.#state.hooks.onOperationStart?.(ctx);
       const startTime = Date.now();
       try {
         const result = await fn();
@@ -10265,7 +9769,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       ctx: BulkOperationHookContext,
       fn: () => Promise<T>,
     ): Promise<T> => {
-      this.#hooks.onBulkOperationStart?.(ctx);
+      this.#state.hooks.onBulkOperationStart?.(ctx);
       const startTime = Date.now();
       try {
         const result = await fn();
@@ -10308,7 +9812,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // recomputing nowIso() — and re-validating — per row.
     const { temporalMode, asOf } = resolveTemporalReadParams(
       options,
-      this.#graph.defaults.temporalMode,
+      this.#state.graph.defaults.temporalMode,
     );
 
     return (row) => {
@@ -10400,19 +9904,19 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     const queryBackend = this.#createHookedQueryBackend(backend, attempt);
     return createInternalQueryBuilder<G, CoordinateState>(
       this.graphId,
-      this.#registry,
+      this.#state.registry,
       {
         // TransactionBackend omits transaction/close, but query execution only needs
         // the read-path/query capabilities shared with GraphBackend.
         backend: queryBackend,
         dialect: backend.dialect,
-        defaultTraversalExpansion: this.#defaultTraversalExpansion,
-        defaultExpansion: this.#defaultExpansion,
+        defaultTraversalExpansion: this.#state.defaultTraversalExpansion,
+        defaultExpansion: this.#state.defaultExpansion,
         runtimeKindTokenResolver: (token, entity) =>
           this.#resolveRuntimeKindToken(token, entity),
-        ...(this.#schema !== undefined && { schema: this.#schema }),
-        ...(this.#recordedReadBinding !== undefined && {
-          recordedReadBinding: this.#recordedReadBinding,
+        ...(this.#state.schema !== undefined && { schema: this.#state.schema }),
+        ...(this.#state.recordedReadBinding !== undefined && {
+          recordedReadBinding: this.#state.recordedReadBinding,
         }),
         ...(sealedCoordinate !== undefined && { sealedCoordinate }),
         ...(expectedSchemaVersion !== undefined && { expectedSchemaVersion }),
