@@ -1245,21 +1245,11 @@ function resolveRecordedCaptureBinding(next: object): RecordedSessionBinding {
   return binding;
 }
 
-export type RecordedCaptureInstall = Readonly<{
-  table: RecordedCaptureOverrides;
-  bind: (owner: TransactionSession, binding: RecordedSessionBinding) => void;
-}>;
-
-export function createRecordedCaptureInstall(): RecordedCaptureInstall {
-  return {
-    table: Object.freeze({
-      ...rawWriteGuardOverrides("tx.backend"),
-      ...recordedCaptureOverrides(resolveRecordedCaptureBinding),
-    }),
-    bind(owner, binding) {
-      bindCaptureOverrideSession(owner, captureKernelSession(owner), binding);
-    },
-  };
+export function createRecordedCaptureInstall(): RecordedCaptureOverrides {
+  return Object.freeze({
+    ...rawWriteGuardOverrides("tx.backend"),
+    ...recordedCaptureOverrides(resolveRecordedCaptureBinding),
+  });
 }
 
 function createRecordedTransactionBackend(
@@ -1267,7 +1257,7 @@ function createRecordedTransactionBackend(
   session: RecordedCaptureSession,
   schema: SqlSchema,
   owner: TransactionSession,
-  install: RecordedCaptureInstall,
+  captureOverrides: RecordedCaptureOverrides,
 ): Readonly<{
   captureOverrides: RecordedCaptureOverrides;
   binding: RecordedSessionBinding;
@@ -1329,9 +1319,9 @@ function createRecordedTransactionBackend(
     hooks,
     capture: { session, graphLocks },
   };
-  install.bind(owner, binding);
+  bindCaptureOverrideSession(owner, captureKernelSession(owner), binding);
   return {
-    captureOverrides: install.table,
+    captureOverrides,
     binding,
   };
 }
@@ -1516,7 +1506,7 @@ async function runCapturedAutocommit<T>(
   schema: SqlSchema | undefined,
   graphId: string | undefined,
   batchPointRead: BundleVerdictOf<typeof BATCH_POINT_READ>,
-  captureInstall: RecordedCaptureInstall,
+  captureInstall: RecordedCaptureOverrides,
   fn: (target: OperationBackend) => Promise<T>,
   options?: InternalTransactionOptions,
 ): Promise<T> {

@@ -540,7 +540,6 @@ import {
   lockRecordedGraphWrite,
   mintsOriginNamespacedAnchor,
   readRecordedClock,
-  type RecordedCaptureInstall,
   recordedCaptureRequiresCallbackTransactionError,
   recordedCaptureSealedError,
   type RecordedFlushInstants,
@@ -1753,7 +1752,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    */
   readonly #baseBackend: RawBackend;
   readonly #backend: GraphWriteBackend;
-  readonly #captureInstall: RecordedCaptureInstall | undefined;
+  readonly #captureInstall:
+    ReturnType<typeof createRecordedCaptureInstall> | undefined;
   /**
    * The `claims` bundle's memoized, at-most-once verdict thunk (ruling B7
    * refinement 2), minted from `#backend` — the same object every claimed

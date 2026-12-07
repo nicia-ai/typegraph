@@ -399,8 +399,8 @@ function registerOracles<TBackendTx, TNativeTx extends TBackendTx>(
     it("oracle (a): isolates concurrent sessions and kernel snapshot reuse on one frozen capture table", async () => {
       const pair = await harness.openPair();
       try {
-        const install = createRecordedCaptureInstall();
-        expect(Object.isFrozen(install.table)).toBe(true);
+        const captureTable = createRecordedCaptureInstall();
+        expect(Object.isFrozen(captureTable)).toBe(true);
         const kernel = createKernel();
         const waitForPeer = createBarrier(2);
 
@@ -419,7 +419,7 @@ function registerOracles<TBackendTx, TNativeTx extends TBackendTx>(
               batchPointRead,
               schema,
               true,
-              install,
+              captureTable,
             );
             const kernelSession = kernel.openGeneration(
               operation.backend,
@@ -428,7 +428,7 @@ function registerOracles<TBackendTx, TNativeTx extends TBackendTx>(
               NOOP_GENERATION_STATEMENTS,
             );
             expect(captureKernelSession(storeSession)).toBeDefined();
-            kernel.installSessionCaptureOverrides(kernelSession, install.table);
+            kernel.installSessionCaptureOverrides(kernelSession, captureTable);
             installSessionCaptureOverrides(
               storeSession,
               scope.captureOverrides,
@@ -663,7 +663,7 @@ function registerOracles<TBackendTx, TNativeTx extends TBackendTx>(
     it("oracle (c): admitted overrides on the shared capture table preserve no-change receipts (K1B-D2-RECEIPT / K-O25b)", async () => {
       const pair = await harness.openPair();
       try {
-        const install = createRecordedCaptureInstall();
+        const captureTable = createRecordedCaptureInstall();
 
         await pair.first.backend.insertNode({
           graphId: graph.id,
@@ -687,7 +687,7 @@ function registerOracles<TBackendTx, TNativeTx extends TBackendTx>(
             batchPointRead,
             schema,
             true,
-            install,
+            captureTable,
           );
           installSessionCaptureOverrides(session, scope.captureOverrides);
           try {
@@ -747,7 +747,7 @@ function registerOracles<TBackendTx, TNativeTx extends TBackendTx>(
             batchPointRead,
             schema,
             true,
-            install,
+            captureTable,
           );
           try {
             const wrapped = deriveBackend(
@@ -778,16 +778,14 @@ function registerOracles<TBackendTx, TNativeTx extends TBackendTx>(
           }
         });
 
-        expect(isAdmittedOverride(install.table.insertNode)).toBe(true);
-        expect(isAdmittedOverride(install.table.updateNode)).toBe(true);
+        expect(isAdmittedOverride(captureTable.insertNode)).toBe(true);
+        expect(isAdmittedOverride(captureTable.updateNode)).toBe(true);
         expect(
-          isAdmittedOverride(requireDefined(install.table.insertNodeIfAbsent)),
+          isAdmittedOverride(requireDefined(captureTable.insertNodeIfAbsent)),
         ).toBe(true);
-        expect(isAdmittedOverride(install.table["commands.execute"])).toBe(
-          true,
-        );
+        expect(isAdmittedOverride(captureTable["commands.execute"])).toBe(true);
 
-        // 3. Kernel dispatch with `install.table` refuses an unbound session
+        // 3. Kernel dispatch with `captureTable` refuses an unbound session
         // loudly rather than falling back to another session's sink.
         await pair.first.backend.transaction(async (tx) => {
           const kernel = createKernel();
@@ -797,7 +795,7 @@ function registerOracles<TBackendTx, TNativeTx extends TBackendTx>(
             "adopted",
             NOOP_GENERATION_STATEMENTS,
           );
-          kernel.installSessionCaptureOverrides(kernelSession, install.table);
+          kernel.installSessionCaptureOverrides(kernelSession, captureTable);
           const call = kernel.startCall(kernelSession, NOOP_CHARGE, "write");
           await expect(
             kernel.dispatch(call, "insertNode", {
