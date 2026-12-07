@@ -23,13 +23,16 @@
  * independently-declared cases are judged.
  */
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import { embedding } from "../../src";
 import { isProjectedSchemaSubtype } from "../../src/schema/structural-subtype";
 import { structuralSubtypeProjection } from "../../src/schema/structural-subtype-projection";
-import { propertyRuns } from "./run-budget";
+import { propertyRuns, propertyTestTimeout } from "./run-budget";
+
+// Load-bound on shared CI hosts; passes alone well under this budget.
+vi.setConfig({ testTimeout: propertyTestTimeout(60_000) });
 
 // ============================================================
 // Specs

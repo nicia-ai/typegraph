@@ -18,15 +18,13 @@
 import { type z } from "zod";
 
 import { resolveBackendFulltext } from "../../backend/capabilities/fulltext";
-import {
-  isBundledNodeSetUpdateMember,
-  nodeSetUpdateBindParameterCount,
-} from "../../backend/node-set-update-bindings";
+import { nodeSetUpdateBindParameterCount } from "../../backend/node-set-update-bindings";
 import {
   dispatch,
   hasStatement,
   type LegacyStatementSource,
   operationFacts,
+  resolveNodeSetUpdateMember,
 } from "../../backend/statements";
 import {
   type EdgeRow,
@@ -1331,33 +1329,39 @@ export function refuseNodeSetUpdateTarget(
     candidateIdColumn: args.candidateIdColumn,
   } as const;
   let executeStatement: () => Promise<UpdateNodeSetResult>;
-  let bundledMember: object;
+  let isBundledMember: () => boolean;
+  let facts: ReturnType<typeof operationFacts>;
   if (args.operation === "compareAndSet") {
-    const compareAndSetNode = backend.compareAndSetNode;
-    if (compareAndSetNode === undefined) {
+    const member = resolveNodeSetUpdateMember(backend, "compareAndSetNode");
+    if (!member.present) {
       throw new ConfigurationError(
         "The transaction backend does not support node compare-and-set",
         { code: "COMPARE_AND_SET_UNSUPPORTED", kind },
       );
     }
-    bundledMember = compareAndSetNode;
+    isBundledMember = () => member.bundled;
+    facts = member.facts;
     executeStatement = () =>
-      compareAndSetNode({
+      member.execute({
         ...commonParams,
         operation: "compareAndSet",
         expected: args.expected,
       });
   } else {
-    const updateNodeSet = backend.updateNodeSet;
-    if (updateNodeSet === undefined) {
+    const member = resolveNodeSetUpdateMember(backend, "updateNodeSet");
+    if (!member.present) {
       throw new ConfigurationError(
         "The transaction backend does not support set-based node updates",
         { code: "SET_UPDATE_UNSUPPORTED", kind },
       );
     }
-    bundledMember = updateNodeSet;
+    isBundledMember = () => member.bundled;
+    facts = member.facts;
     executeStatement = () =>
-      updateNodeSet({ ...commonParams, operation: "updateWhere" });
+      member.execute({
+        ...commonParams,
+        operation: "updateWhere",
+      });
   }
   // The probe, the purge and the re-claim each bind their member off this
   // same target and verdict, so checking all three here leaves none of them
@@ -1377,15 +1381,11 @@ export function refuseNodeSetUpdateTarget(
     }
   }
   assertNodeSetUpdateSidecars(kind, schema, backend);
-  const facts = operationFacts(backend);
   const bindBudget = facts.capabilities.maxBindParameters;
   // The count describes TypeGraph's own statement, so it is held only on a
   // target a bundled adapter bound, an adopted caller transaction included; a
   // custom port compiles a statement of its own.
-  if (
-    bindBudget === undefined ||
-    !isBundledNodeSetUpdateMember(bundledMember)
-  ) {
+  if (bindBudget === undefined || !isBundledMember()) {
     return executeStatement;
   }
   const bindCount = nodeSetUpdateBindParameterCount(facts.dialect, {

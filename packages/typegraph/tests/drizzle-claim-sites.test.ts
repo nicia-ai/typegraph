@@ -27,14 +27,16 @@ const CLAIM_WORD = "Drizzle";
 /** Derived by `node --import tsx scripts/drizzle-claim-inventory.ts`. */
 type RecordedClaimSite = Readonly<{
   file: string;
+  anchor: "exact-text-in-file";
+  ordinal: number;
   text: string;
-}> &
-  (Readonly<{ line: number }> | Readonly<{ anchor: "exact-text-in-file" }>);
+}>;
 
 const RECORDED_CLAIM_SITES: readonly RecordedClaimSite[] = [
   {
     file: "README.md",
-    line: 123,
+    anchor: "exact-text-in-file",
+    ordinal: 1,
     text:
       "strategy authors can use the complete " +
       CLAIM_WORD +
@@ -42,13 +44,15 @@ const RECORDED_CLAIM_SITES: readonly RecordedClaimSite[] = [
   },
   {
     file: "apps/docs/src/content/docs/architecture.md",
-    line: 684,
+    anchor: "exact-text-in-file",
+    ordinal: 1,
     text:
       "graph DSL and its schema-derived types from the " + CLAIM_WORD + "-free",
   },
   {
     file: "apps/docs/src/content/docs/architecture.md",
-    line: 686,
+    anchor: "exact-text-in-file",
+    ordinal: 1,
     text:
       "import the full " +
       CLAIM_WORD +
@@ -57,23 +61,27 @@ const RECORDED_CLAIM_SITES: readonly RecordedClaimSite[] = [
   {
     file: "apps/docs/src/content/docs/backend-setup.md",
     anchor: "exact-text-in-file",
+    ordinal: 1,
     text: "## " + CLAIM_WORD + "-Free Entrypoints",
   },
   {
     file: "apps/docs/src/content/docs/fulltext-search.md",
-    line: 829,
+    anchor: "exact-text-in-file",
+    ordinal: 1,
     text: "from the " + CLAIM_WORD + "-free backend-authoring entrypoint.",
   },
   {
     file: "packages/typegraph/README.md",
-    line: 63,
+    anchor: "exact-text-in-file",
+    ordinal: 1,
     text:
       CLAIM_WORD +
       "-free `@nicia-ai/typegraph/core` entrypoint. Custom backend, dialect, and",
   },
   {
     file: "packages/typegraph/README.md",
-    line: 64,
+    anchor: "exact-text-in-file",
+    ordinal: 1,
     text:
       "search-strategy authors can import the complete " +
       CLAIM_WORD +
@@ -81,7 +89,8 @@ const RECORDED_CLAIM_SITES: readonly RecordedClaimSite[] = [
   },
   {
     file: "packages/typegraph/src/backend/index.ts",
-    line: 2,
+    anchor: "exact-text-in-file",
+    ordinal: 1,
     text:
       "* " +
       CLAIM_WORD +
@@ -89,7 +98,8 @@ const RECORDED_CLAIM_SITES: readonly RecordedClaimSite[] = [
   },
   {
     file: "packages/typegraph/src/backend/table-contribution.ts",
-    line: 13,
+    anchor: "exact-text-in-file",
+    ordinal: 1,
     text:
       "* " +
       CLAIM_WORD +
@@ -97,13 +107,15 @@ const RECORDED_CLAIM_SITES: readonly RecordedClaimSite[] = [
   },
   {
     file: "packages/typegraph/src/query/dialect/fulltext-strategy.ts",
-    line: 144,
+    anchor: "exact-text-in-file",
+    ordinal: 1,
     text:
       "* The tables this strategy owns, as " + CLAIM_WORD + "-free, already",
   },
   {
     file: "packages/typegraph/src/query/dialect/vector-strategy.ts",
-    line: 145,
+    anchor: "exact-text-in-file",
+    ordinal: 1,
     text:
       "* The per-field storage this strategy owns for `slot`, as " +
       CLAIM_WORD +
@@ -111,7 +123,8 @@ const RECORDED_CLAIM_SITES: readonly RecordedClaimSite[] = [
   },
   {
     file: "packages/typegraph/tests/table-contribution.test.ts",
-    line: 264,
+    anchor: "exact-text-in-file",
+    ordinal: 1,
     text:
       "// through `ownedTables` (" +
       CLAIM_WORD +
@@ -119,7 +132,8 @@ const RECORDED_CLAIM_SITES: readonly RecordedClaimSite[] = [
   },
   {
     file: "packages/typegraph/type-smoke/strict-local-consumers.ts",
-    line: 126,
+    anchor: "exact-text-in-file",
+    ordinal: 1,
     text:
       "// declaration graph must remain " +
       CLAIM_WORD +
@@ -127,13 +141,37 @@ const RECORDED_CLAIM_SITES: readonly RecordedClaimSite[] = [
   },
 ];
 
+function assignClaimOrdinals(
+  sites: readonly Readonly<{ file: string; line: number; text: string }>[],
+): readonly Readonly<{
+  file: string;
+  line: number;
+  text: string;
+  ordinal: number;
+}>[] {
+  const counts = new Map<string, number>();
+  return sites.map((site) => {
+    const key = `${site.file}\u0000${site.text}`;
+    const ordinal = (counts.get(key) ?? 0) + 1;
+    counts.set(key, ordinal);
+    return { ...site, ordinal };
+  });
+}
+
 function matchesRecordedSite(
-  scanned: Readonly<{ file: string; line: number; text: string }>,
+  scanned: Readonly<{
+    file: string;
+    line: number;
+    text: string;
+    ordinal: number;
+  }>,
   recorded: RecordedClaimSite,
 ): boolean {
-  if (scanned.file !== recorded.file) return false;
-  if ("line" in recorded) return scanned.line === recorded.line;
-  return scanned.text === recorded.text;
+  return (
+    scanned.file === recorded.file &&
+    scanned.text === recorded.text &&
+    scanned.ordinal === recorded.ordinal
+  );
 }
 
 describe("drizzle claim-site inventory", () => {
@@ -207,7 +245,7 @@ describe("drizzle claim-site inventory", () => {
   });
 
   it("matches scanClaimSites() both directions", () => {
-    const scanned = scanClaimSites();
+    const scanned = assignClaimOrdinals(scanClaimSites());
 
     expect(scanned.length).toBe(13);
     expect(new Set(scanned.map((site) => site.file)).size).toBe(11);
@@ -217,14 +255,14 @@ describe("drizzle claim-site inventory", () => {
         RECORDED_CLAIM_SITES.some((recorded) =>
           matchesRecordedSite(site, recorded),
         ),
-        `claim site not in the recorded inventory: ${site.file}:${site.line}`,
+        `claim site not in the recorded inventory: ${site.file}:${site.line} (#${String(site.ordinal)})`,
       ).toBe(true);
     }
 
     for (const recorded of RECORDED_CLAIM_SITES) {
       expect(
         scanned.some((site) => matchesRecordedSite(site, recorded)),
-        `recorded claim site no longer exists: ${recorded.file}`,
+        `recorded claim site no longer exists: ${recorded.file} (#${String(recorded.ordinal)})`,
       ).toBe(true);
     }
 

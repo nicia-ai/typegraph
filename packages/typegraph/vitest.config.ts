@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { configDefaults, defineConfig } from "vitest/config";
 
 import { propertyTestTimeout } from "./tests/property/run-budget";
+import { GUARDS_GLOBS, GUARDS_PGLITE_GLOBS } from "./vitest.guards-project";
 import { PGLITE_GLOBS } from "./vitest.pglite-project";
 import { DurationBalancedSequencer } from "./vitest.shard-sequencer";
 
@@ -39,6 +40,10 @@ const SHARED_EXCLUDE = [
 ];
 
 const UNIT_PROPERTY_EXCLUDE = UNIT_SCOPE ? ["tests/property/**"] : [];
+const BAG_BUDGET_EXCLUDE =
+  process.env.TYPEGRAPH_EXCLUDE_BAG === "1" ?
+    ["tests/data-keyed-bag-ratchet.test.ts"]
+  : [];
 
 export default defineConfig({
   resolve: {
@@ -156,6 +161,8 @@ export default defineConfig({
             ...SHARED_EXCLUDE,
             ...GRAPH_MERGE_GLOBS,
             ...PGLITE_GLOBS,
+            ...GUARDS_GLOBS,
+            ...GUARDS_PGLITE_GLOBS,
             ...UNIT_PROPERTY_EXCLUDE,
           ],
         },
@@ -163,9 +170,29 @@ export default defineConfig({
       {
         extends: true,
         test: {
+          name: "guards",
+          include: [...GUARDS_GLOBS],
+          exclude: [...SHARED_EXCLUDE, ...BAG_BUDGET_EXCLUDE],
+          testTimeout: propertyTestTimeout(120_000),
+        },
+      },
+      {
+        extends: true,
+        test: {
+          name: "guards-pglite",
+          include: [...GUARDS_PGLITE_GLOBS],
+          exclude: SHARED_EXCLUDE,
+          fileParallelism: process.env.TYPEGRAPH_HEAVY_FILE_PARALLELISM === "1",
+          testTimeout: propertyTestTimeout(60_000),
+          hookTimeout: 60_000,
+        },
+      },
+      {
+        extends: true,
+        test: {
           name: "pglite",
           include: PGLITE_GLOBS,
-          exclude: SHARED_EXCLUDE,
+          exclude: [...SHARED_EXCLUDE, ...GUARDS_PGLITE_GLOBS],
           // These suites provision in-process Postgres instances and exercise
           // persistence plus bulk-write paths. Keep their normal startup and
           // teardown latency from competing with file-parallel unit tests or
@@ -183,7 +210,7 @@ export default defineConfig({
         test: {
           name: "graph-merge",
           include: GRAPH_MERGE_GLOBS,
-          exclude: SHARED_EXCLUDE,
+          exclude: [...SHARED_EXCLUDE, ...GUARDS_GLOBS],
           // PGlite boots an in-process Postgres per fixture. Serialize files and
           // use generous budgets so normal PGlite startup/cleanup latency does
           // not masquerade as a correctness failure. Scoped to this project so

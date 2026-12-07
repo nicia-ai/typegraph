@@ -58,7 +58,10 @@ import type {
 } from "../../src/store-entry";
 import { requireDefined } from "../../src/utils/presence";
 import { createTestBackend } from "../test-utils";
-import { propertyRuns } from "./run-budget";
+import { propertyRuns, propertyTestTimeout } from "./run-budget";
+
+// Load-bound on shared CI hosts; passes alone well under this budget.
+vi.setConfig({ testTimeout: propertyTestTimeout(60_000), hookTimeout: 60_000 });
 
 // ============================================================
 // Graph

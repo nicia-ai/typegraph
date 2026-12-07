@@ -34,15 +34,40 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
+
+import {
+  assignSymbolOrdinals,
+  diffLegacyLineInventory,
+  diffSymbolInventory,
+  enclosingSymbolPath,
+  enclosingSymbolPathAtOffset,
+  formatLegacyLineKey,
+  formatSymbolSiteKey,
+  type LegacyLineSiteKey,
+  normalizeAstNodeText,
+  normalizeTextFragment,
+  type SymbolSiteSpec,
+} from "./guards/ast-symbol-key";
 
 const BACKEND_DIR = fileURLToPath(new URL("../src/backend/", import.meta.url));
 
 const STAMPING_OWNER = "resolveStampedValidityLowerBound";
 const STATED_OWNER = "resolveStatedValidityLowerBound";
 
+/**
+ * Verbatim base regex from the pre-G0 line scanner. Kept running as a separate,
+ * independent legacy check alongside the AST scan (with no deduplication): any
+ * non-comment line matching `legacyPattern` without an owner call on the same
+ * line is keyed as `(file, enclosing symbol path, full normalized line text)`
+ * and must match `LEGACY_LEAK_ALLOWLIST` exactly, even when the AST scan
+ * accepts the site.
+ */
+const legacyPattern = /validFrom|valid_from/;
+
 /** Every way the column can be named in source: the property and the column. */
-const COLUMN_MENTION = /validFrom|valid_from/;
+const COLUMN_MENTION = legacyPattern;
 
 /**
  * The writer files, with the exact number of call sites of each owner.
@@ -73,79 +98,516 @@ const WRITER_INVENTORY = {
   Record<string, Readonly<{ stamping: number; stated: number }>>
 >;
 
+type LeakAllowlistEntry = SymbolSiteSpec & Readonly<{ reason: string }>;
+
+type LegacyLeakAllowlistEntry = LegacyLineSiteKey &
+  Readonly<{ reason: string }>;
+
 /**
- * Lines inside the writer files that may name the column without calling an
- * owner, because they READ or FORWARD it rather than deciding it. Exact trimmed
- * source text: a new line that names the column fails until it is either routed
- * through an owner or declared here with a reason.
- *
- * The check is LINE-oriented, which has one consequence worth knowing before
- * reading a failure: an owner call whose arguments are split across lines leaves
- * `item.validFrom,` on a line of its own, and that line fails. The fix is to keep
- * the call and its arguments on one line, not to widen this allowlist — a line
- * that names the column and does not say what decides it is exactly what this
- * guard exists to notice, and no reader can tell the two cases apart from the
- * line alone either.
+ * AST mentions of `validFrom`/`valid_from` inside writer files outside an
+ * owner call (`resolveStampedValidityLowerBound` /
+ * `resolveStatedValidityLowerBound`), keyed by `(file, symbol, kind, ordinal)`
+ * so reformatting or moving lines inside a function preserves the pin while
+ * adding, removing, or moving a mention across symbols fails both directions.
  */
-const LEAK_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
-  "drizzle/postgres.ts": [
-    // The heterogeneous CTE's column list and live-vs-resurrected forwarding
-    // expression; the stamped lower bound is owned immediately above them.
-    "(graph_id, kind, id, props, version, valid_from, valid_to, created_at, updated_at)",
-    'valid_from = CASE WHEN "target".deleted_at IS NULL THEN "target".valid_from ELSE EXCLUDED.valid_from END,',
-  ],
-  "drizzle/operations/edge-claims.ts": [],
-  "drizzle/operations/node-projections.ts": [],
-  "drizzle/operations/nodes.ts": [
-    // The compare-and-set fence's column argument — a READ of the bound the
-    // caller asserted, never a choice about what to store.
-    "nodes.validFrom,",
-    // The atomic create postimage owns the stamped value; the VALUES tuple only
-    // forwards it into the physical column.
-    "${castBoundValueForColumn(nodes.validFrom, sqlNull(postimage.validFrom))},",
-    // The terminal assertion duplicates the already-written row solely to
-    // trigger its dedicated created_at refusal sentinel.
-    "${nodes.validFrom},",
-    // The atomic upsert's incumbent read, assignment target, and excluded-row
-    // forwarding expression. The VALUES tuple above owns the stamped bound.
-    "const currentValidFrom = qualifiedColumn(targetAlias, nodes.validFrom);",
-    "${quotedColumn(nodes.validFrom)} = CASE",
-    "ELSE ${excluded(nodes.validFrom)}",
-  ],
-  "drizzle/operations/edges.ts": [
-    // The gate that makes the site below a pass-through: it runs only when the
-    // caller named a bound.
-    "if (params.clearDeleted && params.validFrom !== undefined) {",
-    // The fence's column argument, as for nodes.
-    "edges.validFrom,",
-    // The atomic create postimage owns the stamped value; the VALUES tuple only
-    // forwards it into the physical column.
-    "${castBoundValueForColumn(edges.validFrom, sqlNull(postimage.storedLowerBound))},",
-    // The update-only terminal assertion forwards the bound from the exact
-    // preimage its guarded update already read; it chooses no new instant.
-    "storedLowerBound: existing.valid_from,",
-    "${castBoundValueForColumn(edges.validFrom, sqlNull(first.storedLowerBound))},",
-    // The terminal assertion duplicates the already-written row solely to
-    // trigger its dedicated kind refusal sentinel.
-    "${edges.validFrom},",
-    // The resolved-set update compares the caller's already-read temporal
-    // preimage; the caller remains the owner of the new stamped bound.
-    "${expectedValidFromPredicate(edges.validFrom, existing.valid_from ?? EXPECTED_SQL_NULL)}",
-  ],
-  "drizzle/trusted-import.ts": [
-    // Column lists and projections in the two dialects' INSERT text. They name
-    // the column positionally; the VALUES bound into it are the owner calls.
-    "(graph_id, kind, id, props, version, valid_from, valid_to, created_at, updated_at)",
-    "(graph_id, id, kind, from_kind, from_id, to_kind, to_id, props, match_identity_name, match_identity_key, valid_from, valid_to, created_at, updated_at)",
-    "SELECT graph_id, kind, id, props::jsonb, 1, valid_from, valid_to, created_at, created_at",
-    ") AS imported(graph_id, kind, id, props, valid_from, valid_to, created_at)`;",
-    "SELECT graph_id, id, kind, from_kind, from_id, to_kind, to_id, props::jsonb,",
-    "match_identity_name, match_identity_key, valid_from, valid_to, created_at, created_at",
-    "match_identity_name, match_identity_key, valid_from, valid_to, created_at",
-    "valid_from, valid_to, created_at, created_at",
-    "valid_from, valid_to, created_at",
-  ],
-};
+const LEAK_ALLOWLIST: readonly LeakAllowlistEntry[] = [
+  // drizzle/postgres.ts
+  {
+    file: "drizzle/postgres.ts",
+    symbol: "createPostgresOperationGroups/build/upsertHeterogeneousNodes",
+    kind: "sql:valid_from",
+    ordinal: 1,
+    fingerprint:
+      "(graph_id, kind, id, props, version, valid_from, valid_to, created_at, updated_at)",
+    reason: "Heterogeneous CTE column list naming valid_from positionally.",
+  },
+  {
+    file: "drizzle/postgres.ts",
+    symbol: "createPostgresOperationGroups/build/upsertHeterogeneousNodes",
+    kind: "sql:valid_from",
+    ordinal: 2,
+    fingerprint:
+      'valid_from = CASE WHEN "target".deleted_at IS NULL THEN "target".valid_from ELSE EXCLUDED.valid_from END,',
+    reason: "Heterogeneous CTE ON CONFLICT target column assignment.",
+  },
+  {
+    file: "drizzle/postgres.ts",
+    symbol: "createPostgresOperationGroups/build/upsertHeterogeneousNodes",
+    kind: "sql:valid_from",
+    ordinal: 3,
+    fingerprint:
+      'valid_from = CASE WHEN "target".deleted_at IS NULL THEN "target".valid_from ELSE EXCLUDED.valid_from END,',
+    reason: "Heterogeneous CTE live-row valid_from preservation branch.",
+  },
+  {
+    file: "drizzle/postgres.ts",
+    symbol: "createPostgresOperationGroups/build/upsertHeterogeneousNodes",
+    kind: "sql:valid_from",
+    ordinal: 4,
+    fingerprint:
+      'valid_from = CASE WHEN "target".deleted_at IS NULL THEN "target".valid_from ELSE EXCLUDED.valid_from END,',
+    reason: "Heterogeneous CTE resurrected-row EXCLUDED.valid_from forwarding.",
+  },
+  // drizzle/operations/nodes.ts
+  {
+    file: "drizzle/operations/nodes.ts",
+    symbol: "atomicNodeCreatePostimage",
+    kind: "ident:validFrom",
+    ordinal: 1,
+    fingerprint:
+      "validFrom: resolveStampedValidityLowerBound(params.validFrom, params.validTo, timestamp)",
+    reason:
+      "Postimage property name receiving resolveStampedValidityLowerBound.",
+  },
+  {
+    file: "drizzle/operations/nodes.ts",
+    symbol: "buildInsertNodesBatchWithSchemaFence",
+    kind: "ident:validFrom",
+    ordinal: 1,
+    fingerprint: "nodes.validFrom",
+    reason: "Compare-and-set column list argument (nodes.validFrom).",
+  },
+  {
+    file: "drizzle/operations/nodes.ts",
+    symbol: "buildInsertNodesBatchWithSchemaFence",
+    kind: "ident:validFrom",
+    ordinal: 2,
+    fingerprint:
+      "castBoundValueForColumn(nodes.validFrom, sqlNull(resolveStampedValidityLowerBound(nodeParams.validFrom, nodeParams.validTo, timestamp)))",
+    reason: "castBoundValueForColumn column reference paired with owner call.",
+  },
+  {
+    file: "drizzle/operations/nodes.ts",
+    symbol: "buildAtomicNodeWriteBatchWithSchemaFence",
+    kind: "ident:validFrom",
+    ordinal: 1,
+    fingerprint: "nodes.validFrom",
+    reason: "Compare-and-set column list argument (nodes.validFrom).",
+  },
+  {
+    file: "drizzle/operations/nodes.ts",
+    symbol: "buildAtomicNodeWriteBatchWithSchemaFence",
+    kind: "ident:validFrom",
+    ordinal: 2,
+    fingerprint:
+      "castBoundValueForColumn(nodes.validFrom, sqlNull(postimage.validFrom))",
+    reason: "castBoundValueForColumn column reference forwarding postimage.",
+  },
+  {
+    file: "drizzle/operations/nodes.ts",
+    symbol: "buildAtomicNodeWriteBatchWithSchemaFence",
+    kind: "ident:validFrom",
+    ordinal: 3,
+    fingerprint: "sqlNull(postimage.validFrom)",
+    reason: "Forwards postimage.validFrom already stamped by owner.",
+  },
+  {
+    file: "drizzle/operations/nodes.ts",
+    symbol: "buildAtomicNodeWriteBatchWithSchemaFence",
+    kind: "ident:validFrom",
+    ordinal: 4,
+    fingerprint: "qualifiedColumn(targetAlias, nodes.validFrom)",
+    reason:
+      "Atomic upsert incumbent read (qualifiedColumn(targetAlias, nodes.validFrom)).",
+  },
+  {
+    file: "drizzle/operations/nodes.ts",
+    symbol: "buildAtomicNodeWriteBatchWithSchemaFence",
+    kind: "ident:validFrom",
+    ordinal: 5,
+    fingerprint: "quotedColumn(nodes.validFrom)",
+    reason: "Atomic upsert assignment target (quotedColumn(nodes.validFrom)).",
+  },
+  {
+    file: "drizzle/operations/nodes.ts",
+    symbol: "buildAtomicNodeWriteBatchWithSchemaFence",
+    kind: "ident:validFrom",
+    ordinal: 6,
+    fingerprint: "excluded(nodes.validFrom)",
+    reason:
+      "Atomic upsert excluded-row forwarding (excluded(nodes.validFrom)).",
+  },
+  {
+    file: "drizzle/operations/nodes.ts",
+    symbol: "buildAtomicNodeWriteBatchWithSchemaFence",
+    kind: "ident:validFrom",
+    ordinal: 7,
+    fingerprint: "quotedColumn(nodes.validFrom)",
+    reason:
+      "Second atomic upsert assignment target (quotedColumn(nodes.validFrom)).",
+  },
+  {
+    file: "drizzle/operations/nodes.ts",
+    symbol: "buildAtomicNodeWriteBatchWithSchemaFence",
+    kind: "ident:validFrom",
+    ordinal: 8,
+    fingerprint: "excluded(nodes.validFrom)",
+    reason:
+      "Second atomic upsert excluded-row forwarding (excluded(nodes.validFrom)).",
+  },
+  {
+    file: "drizzle/operations/nodes.ts",
+    symbol: "buildUpdateNode",
+    kind: "ident:validFrom",
+    ordinal: 1,
+    fingerprint: "quotedColumn(nodes.validFrom)",
+    reason: "Update SET target column reference paired with owner call.",
+  },
+  {
+    file: "drizzle/operations/nodes.ts",
+    symbol: "buildUpdateNode",
+    kind: "ident:validFrom",
+    ordinal: 2,
+    fingerprint:
+      "expectedValidFromPredicate(nodes.validFrom, params.expectedValidFrom)",
+    reason: "Compare-and-set fence column argument (nodes.validFrom).",
+  },
+  // drizzle/operations/edges.ts
+  {
+    file: "drizzle/operations/edges.ts",
+    symbol: "atomicEdgeUpdatePostimage",
+    kind: "ident:valid_from",
+    ordinal: 1,
+    fingerprint: "existing.valid_from",
+    reason: "Forwards existing.valid_from from the guarded update preimage.",
+  },
+  {
+    file: "drizzle/operations/edges.ts",
+    symbol: "buildAtomicConvergeEdges",
+    kind: "ident:validFrom",
+    ordinal: 1,
+    fingerprint: "edges.validFrom",
+    reason: "Column list reference (edges.validFrom).",
+  },
+  {
+    file: "drizzle/operations/edges.ts",
+    symbol: "buildAtomicConvergeEdges",
+    kind: "ident:validFrom",
+    ordinal: 2,
+    fingerprint:
+      "castBoundValueForColumn(edges.validFrom, sqlNull(resolveStampedValidityLowerBound(params.validFrom, params.validTo, timestamp)))",
+    reason: "castBoundValueForColumn column reference paired with owner call.",
+  },
+  {
+    file: "drizzle/operations/edges.ts",
+    symbol: "buildInsertEdgesBatchWithSchemaFenceStatement",
+    kind: "ident:validFrom",
+    ordinal: 1,
+    fingerprint: "edges.validFrom",
+    reason: "Column list reference (edges.validFrom).",
+  },
+  {
+    file: "drizzle/operations/edges.ts",
+    symbol: "buildInsertEdgesBatchWithSchemaFenceStatement",
+    kind: "ident:validFrom",
+    ordinal: 2,
+    fingerprint:
+      "castBoundValueForColumn(edges.validFrom, sqlNull(postimage.storedLowerBound))",
+    reason: "castBoundValueForColumn column reference forwarding postimage.",
+  },
+  {
+    file: "drizzle/operations/edges.ts",
+    symbol: "buildUpdateEdge",
+    kind: "ident:validFrom",
+    ordinal: 1,
+    fingerprint: "params.validFrom !== undefined",
+    reason:
+      "Gate checking params.validFrom !== undefined before pass-through owner.",
+  },
+  {
+    file: "drizzle/operations/edges.ts",
+    symbol: "buildUpdateEdge",
+    kind: "ident:validFrom",
+    ordinal: 2,
+    fingerprint: "quotedColumn(edges.validFrom)",
+    reason: "Update SET target column reference paired with stated owner call.",
+  },
+  {
+    file: "drizzle/operations/edges.ts",
+    symbol: "buildUpdateEdge",
+    kind: "ident:validFrom",
+    ordinal: 3,
+    fingerprint:
+      "expectedValidFromPredicate(edges.validFrom, params.expectedValidFrom)",
+    reason: "Compare-and-set fence column argument (edges.validFrom).",
+  },
+  {
+    file: "drizzle/operations/edges.ts",
+    symbol: "buildAtomicEdgeResolvedUpdateBatch",
+    kind: "ident:validFrom",
+    ordinal: 1,
+    fingerprint:
+      "expectedValidFromPredicate(edges.validFrom, existing.valid_from ?? EXPECTED_SQL_NULL)",
+    reason: "expectedValidFromPredicate column reference comparing preimage.",
+  },
+  {
+    file: "drizzle/operations/edges.ts",
+    symbol: "buildAtomicEdgeResolvedUpdateBatch",
+    kind: "ident:valid_from",
+    ordinal: 1,
+    fingerprint: "existing.valid_from ?? EXPECTED_SQL_NULL",
+    reason: "expectedValidFromPredicate existing.valid_from preimage read.",
+  },
+  {
+    file: "drizzle/operations/edges.ts",
+    symbol: "buildAssertAtomicEdgeMutationPostimages",
+    kind: "ident:validFrom",
+    ordinal: 1,
+    fingerprint:
+      "castBoundValueForColumn(edges.validFrom, sqlNull(first.storedLowerBound))",
+    reason: "castBoundValueForColumn column reference forwarding preimage.",
+  },
+  // drizzle/trusted-import.ts
+  {
+    file: "drizzle/trusted-import.ts",
+    symbol: "createSqliteTrustedImportSession",
+    kind: "sql:valid_from",
+    ordinal: 1,
+    fingerprint:
+      "(graph_id, kind, id, props, version, valid_from, valid_to, created_at, updated_at)",
+    reason: "SQLite node INSERT column list.",
+  },
+  {
+    file: "drizzle/trusted-import.ts",
+    symbol: "createSqliteTrustedImportSession",
+    kind: "sql:valid_from",
+    ordinal: 2,
+    fingerprint:
+      "(graph_id, id, kind, from_kind, from_id, to_kind, to_id, props, match_identity_name, match_identity_key, valid_from, valid_to, created_at, updated_at)",
+    reason: "SQLite edge INSERT column list.",
+  },
+  {
+    file: "drizzle/trusted-import.ts",
+    symbol: "createPostgresTrustedImportSession",
+    kind: "sql:valid_from",
+    ordinal: 1,
+    fingerprint:
+      "(graph_id, kind, id, props, version, valid_from, valid_to, created_at, updated_at)",
+    reason: "Postgres node INSERT column list.",
+  },
+  {
+    file: "drizzle/trusted-import.ts",
+    symbol: "createPostgresTrustedImportSession",
+    kind: "sql:valid_from",
+    ordinal: 2,
+    fingerprint:
+      "SELECT graph_id, kind, id, props::jsonb, 1, valid_from, valid_to, created_at, created_at",
+    reason: "Postgres node SELECT projection naming valid_from.",
+  },
+  {
+    file: "drizzle/trusted-import.ts",
+    symbol: "createPostgresTrustedImportSession",
+    kind: "sql:valid_from",
+    ordinal: 3,
+    fingerprint:
+      ") AS imported(graph_id, kind, id, props, valid_from, valid_to, created_at)`;",
+    reason: "Postgres node UNNEST alias column list.",
+  },
+  {
+    file: "drizzle/trusted-import.ts",
+    symbol: "createPostgresTrustedImportSession",
+    kind: "sql:valid_from",
+    ordinal: 4,
+    fingerprint:
+      "(graph_id, id, kind, from_kind, from_id, to_kind, to_id, props, match_identity_name, match_identity_key, valid_from, valid_to, created_at, updated_at)",
+    reason: "Postgres edge INSERT column list.",
+  },
+  {
+    file: "drizzle/trusted-import.ts",
+    symbol: "createPostgresTrustedImportSession",
+    kind: "sql:valid_from",
+    ordinal: 5,
+    fingerprint:
+      "match_identity_name, match_identity_key, valid_from, valid_to, created_at, created_at",
+    reason: "Postgres edge SELECT projection naming valid_from.",
+  },
+  {
+    file: "drizzle/trusted-import.ts",
+    symbol: "createPostgresTrustedImportSession",
+    kind: "sql:valid_from",
+    ordinal: 6,
+    fingerprint:
+      "match_identity_name, match_identity_key, valid_from, valid_to, created_at",
+    reason: "Postgres edge UNNEST alias column list.",
+  },
+];
+
+/**
+ * Independent legacy line-scanner allowlist, keyed by `(file, enclosing symbol
+ * path, full normalized line text)`. Compared verbatim against every
+ * non-comment line matching `legacyPattern` without an owner call on that line
+ * — never deduplicated against AST hits.
+ */
+const LEGACY_LEAK_ALLOWLIST: readonly LegacyLeakAllowlistEntry[] = [
+  // drizzle/postgres.ts
+  {
+    file: "drizzle/postgres.ts",
+    symbol: "createPostgresOperationGroups/build/upsertHeterogeneousNodes",
+    line: "(graph_id, kind, id, props, version, valid_from, valid_to, created_at, updated_at)",
+    reason: "Heterogeneous CTE column list naming valid_from positionally.",
+  },
+  {
+    file: "drizzle/postgres.ts",
+    symbol: "createPostgresOperationGroups/build/upsertHeterogeneousNodes",
+    line: 'valid_from = CASE WHEN "target".deleted_at IS NULL THEN "target".valid_from ELSE EXCLUDED.valid_from END,',
+    reason:
+      "Heterogeneous CTE ON CONFLICT valid_from preservation and EXCLUDED forwarding.",
+  },
+  // drizzle/operations/nodes.ts
+  {
+    file: "drizzle/operations/nodes.ts",
+    symbol: "buildInsertNodesBatchWithSchemaFence",
+    line: "nodes.validFrom,",
+    reason: "Compare-and-set column list argument (nodes.validFrom).",
+  },
+  {
+    file: "drizzle/operations/nodes.ts",
+    symbol: "buildAtomicNodeWriteBatchWithSchemaFence",
+    line: "nodes.validFrom,",
+    reason: "Compare-and-set column list argument (nodes.validFrom).",
+  },
+  {
+    file: "drizzle/operations/nodes.ts",
+    symbol: "buildAtomicNodeWriteBatchWithSchemaFence",
+    line: "${castBoundValueForColumn(nodes.validFrom, sqlNull(postimage.validFrom))},",
+    reason: "castBoundValueForColumn forwarding postimage already stamped.",
+  },
+  {
+    file: "drizzle/operations/nodes.ts",
+    symbol: "buildAtomicNodeWriteBatchWithSchemaFence",
+    line: "const currentValidFrom = qualifiedColumn(targetAlias, nodes.validFrom);",
+    reason: "Atomic upsert incumbent valid_from read.",
+  },
+  {
+    file: "drizzle/operations/nodes.ts",
+    symbol: "buildAtomicNodeWriteBatchWithSchemaFence",
+    line: "${quotedColumn(nodes.validFrom)} = CASE",
+    reason: "Atomic upsert resurrection assignment header.",
+  },
+  {
+    file: "drizzle/operations/nodes.ts",
+    symbol: "buildAtomicNodeWriteBatchWithSchemaFence",
+    line: "ELSE ${excluded(nodes.validFrom)}",
+    reason: "Atomic upsert resurrection excluded-row forwarding.",
+  },
+  {
+    file: "drizzle/operations/nodes.ts",
+    symbol: "buildAtomicNodeWriteBatchWithSchemaFence",
+    line: "${quotedColumn(nodes.validFrom)} = CASE",
+    reason: "Atomic upsert replacement assignment header.",
+  },
+  {
+    file: "drizzle/operations/nodes.ts",
+    symbol: "buildAtomicNodeWriteBatchWithSchemaFence",
+    line: "ELSE ${excluded(nodes.validFrom)}",
+    reason: "Atomic upsert replacement excluded-row forwarding.",
+  },
+  {
+    file: "drizzle/operations/nodes.ts",
+    symbol: "buildUpdateNode",
+    line: "nodes.validFrom,",
+    reason: "Compare-and-set fence column argument (nodes.validFrom).",
+  },
+  // drizzle/operations/edges.ts
+  {
+    file: "drizzle/operations/edges.ts",
+    symbol: "atomicEdgeUpdatePostimage",
+    line: "storedLowerBound: existing.valid_from,",
+    reason: "Forwards existing.valid_from from the guarded update preimage.",
+  },
+  {
+    file: "drizzle/operations/edges.ts",
+    symbol: "buildAtomicConvergeEdges",
+    line: "edges.validFrom,",
+    reason: "Column list reference (edges.validFrom).",
+  },
+  {
+    file: "drizzle/operations/edges.ts",
+    symbol: "buildInsertEdgesBatchWithSchemaFenceStatement",
+    line: "edges.validFrom,",
+    reason: "Column list reference (edges.validFrom).",
+  },
+  {
+    file: "drizzle/operations/edges.ts",
+    symbol: "buildInsertEdgesBatchWithSchemaFenceStatement",
+    line: "${castBoundValueForColumn(edges.validFrom, sqlNull(postimage.storedLowerBound))},",
+    reason: "castBoundValueForColumn forwarding postimage storedLowerBound.",
+  },
+  {
+    file: "drizzle/operations/edges.ts",
+    symbol: "buildUpdateEdge",
+    line: "if (params.clearDeleted && params.validFrom !== undefined) {",
+    reason:
+      "Gate checking params.validFrom !== undefined before pass-through owner.",
+  },
+  {
+    file: "drizzle/operations/edges.ts",
+    symbol: "buildUpdateEdge",
+    line: "edges.validFrom,",
+    reason: "Compare-and-set fence column argument (edges.validFrom).",
+  },
+  {
+    file: "drizzle/operations/edges.ts",
+    symbol: "buildAtomicEdgeResolvedUpdateBatch",
+    line: "${expectedValidFromPredicate(edges.validFrom, existing.valid_from ?? EXPECTED_SQL_NULL)}",
+    reason: "expectedValidFromPredicate comparing edges.validFrom preimage.",
+  },
+  {
+    file: "drizzle/operations/edges.ts",
+    symbol: "buildAssertAtomicEdgeMutationPostimages",
+    line: "${castBoundValueForColumn(edges.validFrom, sqlNull(first.storedLowerBound))},",
+    reason: "castBoundValueForColumn forwarding preimage storedLowerBound.",
+  },
+  // drizzle/trusted-import.ts
+  {
+    file: "drizzle/trusted-import.ts",
+    symbol: "createSqliteTrustedImportSession",
+    line: "(graph_id, kind, id, props, version, valid_from, valid_to, created_at, updated_at)",
+    reason: "SQLite node INSERT column list.",
+  },
+  {
+    file: "drizzle/trusted-import.ts",
+    symbol: "createSqliteTrustedImportSession",
+    line: "(graph_id, id, kind, from_kind, from_id, to_kind, to_id, props, match_identity_name, match_identity_key, valid_from, valid_to, created_at, updated_at)",
+    reason: "SQLite edge INSERT column list.",
+  },
+  {
+    file: "drizzle/trusted-import.ts",
+    symbol: "createPostgresTrustedImportSession",
+    line: "(graph_id, kind, id, props, version, valid_from, valid_to, created_at, updated_at)",
+    reason: "Postgres node INSERT column list.",
+  },
+  {
+    file: "drizzle/trusted-import.ts",
+    symbol: "createPostgresTrustedImportSession",
+    line: "SELECT graph_id, kind, id, props::jsonb, 1, valid_from, valid_to, created_at, created_at",
+    reason: "Postgres node SELECT projection naming valid_from.",
+  },
+  {
+    file: "drizzle/trusted-import.ts",
+    symbol: "createPostgresTrustedImportSession",
+    line: ") AS imported(graph_id, kind, id, props, valid_from, valid_to, created_at)`;",
+    reason: "Postgres node UNNEST alias column list.",
+  },
+  {
+    file: "drizzle/trusted-import.ts",
+    symbol: "createPostgresTrustedImportSession",
+    line: "(graph_id, id, kind, from_kind, from_id, to_kind, to_id, props, match_identity_name, match_identity_key, valid_from, valid_to, created_at, updated_at)",
+    reason: "Postgres edge INSERT column list.",
+  },
+  {
+    file: "drizzle/trusted-import.ts",
+    symbol: "createPostgresTrustedImportSession",
+    line: "match_identity_name, match_identity_key, valid_from, valid_to, created_at, created_at",
+    reason: "Postgres edge SELECT projection naming valid_from.",
+  },
+  {
+    file: "drizzle/trusted-import.ts",
+    symbol: "createPostgresTrustedImportSession",
+    line: "match_identity_name, match_identity_key, valid_from, valid_to, created_at",
+    reason: "Postgres edge UNNEST alias column list.",
+  },
+];
 
 /**
  * Every file under `src/backend/**` that names the column, and why it may.
@@ -192,15 +654,158 @@ function withoutComments(source: string): string {
   return source.replaceAll(/\/\*[\s\S]*?\*\//g, "").replaceAll(/\/\/.*$/gm, "");
 }
 
+function withoutCommentsPreservingLines(source: string): string {
+  return source
+    .replaceAll(/\/\*[\s\S]*?\*\//g, (match) => match.replaceAll(/[^\n]/g, ""))
+    .replaceAll(/\/\/.*$/gm, "");
+}
+
 function countCalls(source: string, owner: string): number {
   return withoutComments(source).split(`${owner}(`).length - 1;
 }
 
-function columnLines(source: string): readonly string[] {
-  return withoutComments(source)
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => COLUMN_MENTION.test(line));
+const OWNER_CALLEES = new Set([STAMPING_OWNER, STATED_OWNER]);
+const COLUMN_TOKEN_PATTERN = /validFrom|valid_from/g;
+
+function isInsideOwnerCall(node: ts.Node): boolean {
+  let current: ts.Node = node;
+  while (!ts.isSourceFile(current)) {
+    current = current.parent;
+    if (ts.isFunctionLike(current)) return false;
+    if (
+      ts.isCallExpression(current) &&
+      ts.isIdentifier(current.expression) &&
+      OWNER_CALLEES.has(current.expression.text)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function identifierMentionFingerprint(
+  node: ts.Node,
+  sourceFile: ts.SourceFile,
+): string {
+  let target: ts.Node = node;
+  if (ts.isPropertyAccessExpression(node.parent) && node.parent.name === node) {
+    target = node.parent;
+    if (
+      ts.isBinaryExpression(target.parent) ||
+      ts.isCallExpression(target.parent)
+    ) {
+      target = target.parent;
+    }
+  } else if (
+    ts.isPropertyAssignment(node.parent) &&
+    node.parent.name === node
+  ) {
+    target = node.parent;
+  }
+  return normalizeAstNodeText(target, sourceFile);
+}
+
+type RawMentionSite = Omit<SymbolSiteSpec, "ordinal"> &
+  Readonly<{ lineNumber: number }>;
+
+type LegacyMentionSite = LegacyLineSiteKey & Readonly<{ lineNumber: number }>;
+
+function scanNonOwnerColumnMentionsAst(
+  relativePath: string,
+  source: string,
+): readonly (SymbolSiteSpec & Readonly<{ lineNumber: number }>)[] {
+  const sourceFile = ts.createSourceFile(
+    relativePath,
+    source,
+    ts.ScriptTarget.Latest,
+    /* setParentNodes */ true,
+    ts.ScriptKind.TS,
+  );
+  const lines = source.split("\n");
+  const rawSites: RawMentionSite[] = [];
+
+  function visit(node: ts.Node): void {
+    if (
+      (ts.isIdentifier(node) || ts.isPrivateIdentifier(node)) &&
+      COLUMN_MENTION.test(node.text)
+    ) {
+      if (!isInsideOwnerCall(node)) {
+        const lineNumber =
+          sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile))
+            .line + 1;
+        rawSites.push({
+          file: relativePath,
+          symbol: enclosingSymbolPath(node, sourceFile),
+          kind: `ident:${node.text}`,
+          fingerprint: identifierMentionFingerprint(node, sourceFile),
+          lineNumber,
+        });
+      }
+    } else if (
+      (ts.isStringLiteral(node) ||
+        ts.isNoSubstitutionTemplateLiteral(node) ||
+        ts.isTemplateHead(node) ||
+        ts.isTemplateMiddleOrTemplateTail(node)) &&
+      !isInsideOwnerCall(node)
+    ) {
+      const start = node.getStart(sourceFile);
+      const slice = source.slice(start, node.end);
+      for (const match of slice.matchAll(COLUMN_TOKEN_PATTERN)) {
+        const { line } = sourceFile.getLineAndCharacterOfPosition(
+          start + match.index,
+        );
+        rawSites.push({
+          file: relativePath,
+          symbol: enclosingSymbolPath(node, sourceFile),
+          kind: `sql:${match[0]}`,
+          fingerprint: normalizeTextFragment(lines[line] ?? ""),
+          lineNumber: line + 1,
+        });
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+
+  visit(sourceFile);
+  return assignSymbolOrdinals(rawSites);
+}
+
+function scanNonOwnerColumnMentionsLegacy(
+  relativePath: string,
+  source: string,
+): readonly LegacyMentionSite[] {
+  const sourceFile = ts.createSourceFile(
+    relativePath,
+    source,
+    ts.ScriptTarget.Latest,
+    /* setParentNodes */ true,
+    ts.ScriptKind.TS,
+  );
+  const rawLines = source.split("\n");
+  const strippedLines = withoutCommentsPreservingLines(source).split("\n");
+  const sites: LegacyMentionSite[] = [];
+  let lineStartOffset = 0;
+
+  for (const [index, strippedLine] of strippedLines.entries()) {
+    const rawLine = rawLines[index] ?? "";
+    const trimmed = strippedLine.trim();
+    if (
+      legacyPattern.test(trimmed) &&
+      !trimmed.includes(`${STAMPING_OWNER}(`) &&
+      !trimmed.includes(`${STATED_OWNER}(`)
+    ) {
+      const rawMatch = legacyPattern.exec(rawLine);
+      const offset = lineStartOffset + (rawMatch?.index ?? 0);
+      sites.push({
+        file: relativePath,
+        symbol: enclosingSymbolPathAtOffset(sourceFile, offset),
+        line: normalizeTextFragment(trimmed),
+        lineNumber: index + 1,
+      });
+    }
+    lineStartOffset += rawLine.length + 1;
+  }
+  return sites;
 }
 
 /** Every `.ts` file under `src/backend/**`, relative to that directory. */
@@ -233,18 +838,39 @@ describe("the stamping-site inventory (I5)", () => {
   });
 
   it("routes every line that names the column through an owner or a declared read", () => {
-    for (const [relativePath, allowed] of Object.entries(LEAK_ALLOWLIST)) {
-      const undeclared = columnLines(backendSource(relativePath)).filter(
-        (line) =>
-          !line.includes(`${STAMPING_OWNER}(`) &&
-          !line.includes(`${STATED_OWNER}(`) &&
-          !allowed.includes(line),
-      );
-      expect({ file: relativePath, undeclared }).toStrictEqual({
-        file: relativePath,
-        undeclared: [],
-      });
-    }
+    const astFound = Object.keys(WRITER_INVENTORY).flatMap((relativePath) =>
+      scanNonOwnerColumnMentionsAst(relativePath, backendSource(relativePath)),
+    );
+    const astDiff = diffSymbolInventory(astFound, LEAK_ALLOWLIST);
+    expect(
+      astDiff.undeclared.map(
+        (site) =>
+          `${formatSymbolSiteKey(site)} (${site.file}:${site.lineNumber})`,
+      ),
+    ).toEqual([]);
+    expect(astDiff.stale.map((entry) => formatSymbolSiteKey(entry))).toEqual(
+      [],
+    );
+
+    const legacyFound = Object.keys(WRITER_INVENTORY).flatMap((relativePath) =>
+      scanNonOwnerColumnMentionsLegacy(
+        relativePath,
+        backendSource(relativePath),
+      ),
+    );
+    const legacyDiff = diffLegacyLineInventory(
+      legacyFound,
+      LEGACY_LEAK_ALLOWLIST,
+    );
+    expect(
+      legacyDiff.undeclared.map(
+        (site) =>
+          `${formatLegacyLineKey(site)} (${site.file}:${site.lineNumber})`,
+      ),
+    ).toEqual([]);
+    expect(legacyDiff.stale.map((entry) => formatLegacyLineKey(entry))).toEqual(
+      [],
+    );
   });
 
   it("names the column in exactly the declared files under src/backend", () => {
@@ -265,5 +891,124 @@ describe("the stamping-site inventory (I5)", () => {
       expect(role.length).toBeGreaterThan(0);
     }
     expect(Object.keys(BACKEND_COLUMN_FILES)).toHaveLength(16);
+  });
+
+  it("catches substring column identifiers and closures nested inside owner calls", () => {
+    const fixture = [
+      "function sneaky(validFromFallback: string, row: { valid_from_copy: string }) {",
+      "  const copy = row.valid_from_copy;",
+      "  resolveStampedValidityLowerBound(undefined, undefined, () => validFromFallback);",
+      "  return copy;",
+      "}",
+    ].join("\n");
+    const found = scanNonOwnerColumnMentionsAst("drizzle/fixture.ts", fixture);
+    expect(found.length).toBeGreaterThanOrEqual(4);
+  });
+
+  it("unions legacy regex hits so shapes skipped by the AST scan still fail", () => {
+    // A multi-line owner call puts `params.validFrom` on a line without the
+    // owner call name; the AST considers it inside the owner call, while the
+    // independent legacy line scanner flags it.
+    const multilineOwnerCall = [
+      "function write(params: Params, ts: string) {",
+      "  return resolveStampedValidityLowerBound(",
+      "    params.validFrom,",
+      "    params.validTo,",
+      "    ts,",
+      "  );",
+      "}",
+    ].join("\n");
+    expect(
+      scanNonOwnerColumnMentionsAst("drizzle/fixture.ts", multilineOwnerCall),
+    ).toEqual([]);
+    const legacyHits = scanNonOwnerColumnMentionsLegacy(
+      "drizzle/fixture.ts",
+      multilineOwnerCall,
+    );
+    expect(legacyHits).toHaveLength(1);
+    expect(legacyHits[0]?.symbol).toBe("write");
+    expect(legacyHits[0]?.line).toBe("params.validFrom,");
+
+    // A RegExp literal mentioning `valid_from` is also caught by the legacy check.
+    const regexMention = "const re = /valid_from/;";
+    expect(
+      scanNonOwnerColumnMentionsAst("drizzle/fixture.ts", regexMention),
+    ).toEqual([]);
+    expect(
+      scanNonOwnerColumnMentionsLegacy("drizzle/fixture.ts", regexMention),
+    ).toHaveLength(1);
+  });
+
+  it("rejects SQL-line edits around allowlisted AST mentions through the independent legacy check", () => {
+    const nodesFile = "drizzle/operations/nodes.ts";
+    const nodesSource = backendSource(nodesFile);
+    const nodesAstAllowlist = LEAK_ALLOWLIST.filter(
+      (entry) => entry.file === nodesFile,
+    );
+    const nodesLegacyAllowlist = LEGACY_LEAK_ALLOWLIST.filter(
+      (entry) => entry.file === nodesFile,
+    );
+
+    // 1. Mutating `} = CASE` -> `} = COALESCE(NULL) + CASE` leaves the AST
+    //    `quotedColumn(nodes.validFrom)` fingerprint unchanged, but the
+    //    independent legacy line check catches the altered SQL line.
+    const coalesceMutant = nodesSource.replace(
+      "${quotedColumn(nodes.validFrom)} = CASE",
+      "${quotedColumn(nodes.validFrom)} = COALESCE(NULL) + CASE",
+    );
+    expect(coalesceMutant).not.toBe(nodesSource);
+    expect(
+      diffSymbolInventory(
+        scanNonOwnerColumnMentionsAst(nodesFile, coalesceMutant),
+        nodesAstAllowlist,
+      ),
+    ).toEqual({ undeclared: [], stale: [] });
+    const coalesceLegacyDiff = diffLegacyLineInventory(
+      scanNonOwnerColumnMentionsLegacy(nodesFile, coalesceMutant),
+      nodesLegacyAllowlist,
+    );
+    expect(coalesceLegacyDiff.undeclared).toHaveLength(1);
+    expect(coalesceLegacyDiff.undeclared[0]?.line).toContain(
+      "COALESCE(NULL) + CASE",
+    );
+    expect(coalesceLegacyDiff.stale).toHaveLength(1);
+
+    // 2. Wrapping `CASE ... END` -> `CASE WHEN TRUE THEN NULL ELSE CASE ... END END`
+    //    in nodes.ts leaves AST mentions intact but fails the legacy check.
+    const wrappedCaseNodes = nodesSource.replace(
+      /\$\{quotedColumn\(nodes\.validFrom\)\} = CASE([\s\S]*?)END,/,
+      "${quotedColumn(nodes.validFrom)} = CASE WHEN TRUE THEN NULL ELSE CASE$1END END,",
+    );
+    expect(wrappedCaseNodes).not.toBe(nodesSource);
+    expect(
+      diffSymbolInventory(
+        scanNonOwnerColumnMentionsAst(nodesFile, wrappedCaseNodes),
+        nodesAstAllowlist,
+      ),
+    ).toEqual({ undeclared: [], stale: [] });
+    const wrappedNodesLegacyDiff = diffLegacyLineInventory(
+      scanNonOwnerColumnMentionsLegacy(nodesFile, wrappedCaseNodes),
+      nodesLegacyAllowlist,
+    );
+    expect(wrappedNodesLegacyDiff.undeclared).toHaveLength(1);
+    expect(wrappedNodesLegacyDiff.undeclared[0]?.line).toContain(
+      "CASE WHEN TRUE THEN NULL ELSE CASE",
+    );
+    expect(wrappedNodesLegacyDiff.stale).toHaveLength(1);
+
+    // 3. Same `CASE ... END` wrapper on postgres.ts single-line SQL assignment.
+    const postgresFile = "drizzle/postgres.ts";
+    const postgresSource = backendSource(postgresFile);
+    const wrappedCasePostgres = postgresSource.replace(
+      /valid_from = (CASE WHEN "target"\.deleted_at IS NULL THEN "target"\.valid_from ELSE EXCLUDED\.valid_from END),/,
+      "valid_from = CASE WHEN TRUE THEN NULL ELSE $1 END,",
+    );
+    expect(wrappedCasePostgres).not.toBe(postgresSource);
+    const wrappedPostgresLegacyDiff = diffLegacyLineInventory(
+      scanNonOwnerColumnMentionsLegacy(postgresFile, wrappedCasePostgres),
+      LEGACY_LEAK_ALLOWLIST.filter((entry) => entry.file === postgresFile),
+    );
+    expect(wrappedPostgresLegacyDiff.undeclared).toHaveLength(1);
+    expect(wrappedPostgresLegacyDiff.stale).toHaveLength(1);
   });
 });
