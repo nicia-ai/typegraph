@@ -22,9 +22,10 @@ import { nodeSetUpdateBindParameterCount } from "../../backend/node-set-update-b
 import {
   dispatch,
   hasStatement,
-  type LegacyStatementSource,
+  type KeyedSource,
   operationFacts,
   resolveNodeSetUpdateMember,
+  type StatementSource,
 } from "../../backend/statements";
 import {
   type EdgeRow,
@@ -87,11 +88,7 @@ import {
   syncFulltext,
   syncFulltextBatchForKind,
 } from "../fulltext-sync";
-import {
-  type OperationEntry,
-  operationEntryBackend,
-  type StatementBackend,
-} from "../operation-scope";
+import { type OperationEntry, operationEntryBackend } from "../operation-scope";
 import { type GraphWriteLock } from "../recorded-capture/clock";
 import { reviveStoredDateProps } from "../stored-date-revival";
 import { type NodeDeletePlan } from "../types";
@@ -103,7 +100,7 @@ import {
 } from "./node-row-precondition";
 import { type WriteUnitRefusalState } from "./write-transaction";
 
-type Backend = StatementBackend;
+type Backend = StatementSource;
 
 /**
  * The graph-scoped state the node write steps need. `lock` is compile-time
@@ -487,16 +484,16 @@ export async function deleteEdgesById(
  */
 export async function readEdgesConnectedToNodes(
   graphId: string,
-  backend: LegacyStatementSource & Pick<Backend, "findEdgesConnectedToNodes">,
+  source: KeyedSource<"findEdgesConnectedTo" | "findEdgesConnectedToNodes">,
   kind: string,
   ids: readonly string[],
 ): Promise<ReadonlyMap<string, readonly EdgeRow[]>> {
   const connected = new Map<string, EdgeRow[]>(ids.map((id) => [id, []]));
   if (ids.length === 0) return connected;
-  if (!hasStatement(backend, "findEdgesConnectedToNodes")) {
+  if (!hasStatement(source, "findEdgesConnectedToNodes")) {
     for (const id of ids) {
       connected.set(id, [
-        ...(await dispatch(backend, "findEdgesConnectedTo", {
+        ...(await dispatch(source, "findEdgesConnectedTo", {
           graphId,
           nodeKind: kind,
           nodeId: id,
@@ -505,7 +502,7 @@ export async function readEdgesConnectedToNodes(
     }
     return connected;
   }
-  const rows = await dispatch(backend, "findEdgesConnectedToNodes", {
+  const rows = await dispatch(source, "findEdgesConnectedToNodes", {
     graphId,
     nodeKind: kind,
     nodeIds: ids,
@@ -1236,13 +1233,14 @@ export function assertNodeSetUpdateSidecars(
     // for a backend that DOES have fulltext but lacks one of the four
     // members the write plan calls, mirroring the batched-uniqueness and
     // batched-vector checks around it.
-    if (resolveBackendFulltext(backend) === false) {
+    const facts = operationFacts(backend);
+    if (resolveBackendFulltext(facts) === false) {
       refuseFulltextUnavailable(backend, kind);
     }
     // Fulltext is available, so a missing batch member here is not an
     // availability decision but a backend contract violation — the same
     // invariant `syncFulltextBatchForKind` asserts on its own members.
-    const { dialect } = operationFacts(backend);
+    const { dialect } = facts;
     assertFulltextMember(
       hasStatement(backend, "upsertFulltext"),
       "upsertFulltext",

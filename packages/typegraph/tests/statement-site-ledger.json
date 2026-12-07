@@ -1,2476 +1,558 @@
 {
   "files": {
     "src/graph-merge/adopted-transaction.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 1,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 1,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 1, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 1, "v": 0, "b": 0 }
     },
     "src/graph-merge/base-version.ts": {
-      "floor": {
-        "s": 1,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 1,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 1, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 1, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/graph-merge/branch.ts": {
-      "floor": {
-        "s": 1,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 1,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 1, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 1, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/graph-merge/candidate-write-set.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/graph-merge/historical-base.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/graph-merge/merge-identity.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/graph-merge/merge.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 5,
-        "v": 0,
-        "b": 4
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 5,
-        "v": 0,
-        "b": 4
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 5, "v": 0, "b": 4 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 5, "v": 0, "b": 4 }
     },
     "src/graph-merge/mutation-plan.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/graph-merge/namespace-fork.ts": {
-      "floor": {
-        "s": 6,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 4
-      },
-      "baseline": {
-        "s": 6,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 4
-      }
+      "floor": { "s": 6, "p": 0, "d": 0, "o": 0, "v": 0, "b": 4 },
+      "baseline": { "s": 6, "p": 0, "d": 0, "o": 0, "v": 0, "b": 4 }
     },
     "src/graph-merge/plan-structure.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/graph-merge/provenance-store.ts": {
-      "floor": {
-        "s": 1,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 3
-      },
-      "baseline": {
-        "s": 1,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 3
-      }
+      "floor": { "s": 1, "p": 0, "d": 0, "o": 0, "v": 0, "b": 3 },
+      "baseline": { "s": 1, "p": 0, "d": 0, "o": 0, "v": 0, "b": 3 }
     },
     "src/graph-merge/similarity.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/graph-merge/sparse-candidate-branch.ts": {
-      "floor": {
-        "s": 1,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 2
-      },
-      "baseline": {
-        "s": 1,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 2
-      }
+      "floor": { "s": 1, "p": 0, "d": 0, "o": 0, "v": 0, "b": 2 },
+      "baseline": { "s": 1, "p": 0, "d": 0, "o": 0, "v": 0, "b": 2 }
     },
     "src/graph-merge/staging.ts": {
-      "floor": {
-        "s": 2,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 2,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 2, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 2, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/graph-merge/state-diff.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 2
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 2
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 2 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 2 }
     },
     "src/graph-merge/store-operation.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 2,
-        "v": 0,
-        "b": 1
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 2,
-        "v": 0,
-        "b": 1
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 2, "v": 0, "b": 1 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 2, "v": 0, "b": 1 }
     },
     "src/graph-merge/working-copy.ts": {
-      "floor": {
-        "s": 3,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      },
-      "baseline": {
-        "s": 3,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      }
+      "floor": { "s": 3, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 },
+      "baseline": { "s": 3, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 }
     },
     "src/identity/interchange-read.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 }
     },
     "src/identity/lineage-evidence.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/identity/schema-transition.ts": {
-      "floor": {
-        "s": 1,
-        "p": 0,
-        "d": 0,
-        "o": 2,
-        "v": 0,
-        "b": 5
-      },
-      "baseline": {
-        "s": 1,
-        "p": 0,
-        "d": 0,
-        "o": 2,
-        "v": 0,
-        "b": 5
-      }
+      "floor": { "s": 1, "p": 0, "d": 0, "o": 2, "v": 0, "b": 5 },
+      "baseline": { "s": 1, "p": 0, "d": 0, "o": 2, "v": 0, "b": 5 }
     },
     "src/identity/separation.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/identity/service-components.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/identity/service-facade.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 2
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 2
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 2 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 2 }
     },
     "src/identity/service-interchange-write.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/identity/service-maintenance.ts": {
-      "floor": {
-        "s": 1,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 1,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 1, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 1, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/identity/service-mutation.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/identity/service-read.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/identity/service-types.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 }
     },
     "src/identity/sql-target.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/identity/transition-log.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/indexes/physical-name.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 5
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 5
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 5 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 5 }
     },
     "src/interchange/export.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 4
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 4
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 4 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 4 }
     },
     "src/interchange/import.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 3
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 3
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 3 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 3 }
     },
     "src/interchange/stream-source.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 }
     },
     "src/interchange/trusted-import.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/provenance/holds.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 2,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 2,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 2, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 2, "v": 0, "b": 0 }
     },
     "src/provenance/locks.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/provenance/support-read.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 5
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 5
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 5 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 5 }
     },
     "src/provenance/transition.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/query/builder/compile-options.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/query/builder/executable-aggregate-query.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 }
     },
     "src/query/builder/executable-projection-query.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 }
     },
     "src/query/builder/executable-query.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 }
     },
     "src/query/builder/one-statement-batch.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 }
     },
     "src/query/builder/prepared-query.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 }
     },
     "src/query/builder/relation.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 }
     },
     "src/query/builder/render-query-sql.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/query/builder/terminal-query.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/query/builder/types.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 3
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 3
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 3 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 3 }
     },
     "src/query/builder/unionable-query.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 }
     },
     "src/query/compiler/schema.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 2
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 2
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 2 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 2 }
     },
     "src/query/execution/schema-checked-read.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/schema/graph-templates.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 3
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 3
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 3 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 3 }
     },
     "src/schema/manager.ts": {
-      "floor": {
-        "s": 3,
-        "p": 0,
-        "d": 0,
-        "o": 3,
-        "v": 0,
-        "b": 21
-      },
-      "baseline": {
-        "s": 3,
-        "p": 0,
-        "d": 0,
-        "o": 3,
-        "v": 0,
-        "b": 21
-      }
+      "floor": { "s": 3, "p": 0, "d": 0, "o": 3, "v": 0, "b": 21 },
+      "baseline": { "s": 3, "p": 0, "d": 0, "o": 3, "v": 0, "b": 21 }
     },
     "src/schema/tightening-preflight.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 4
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 4
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 4 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 4 }
     },
     "src/schema/uniqueness-claim-gate.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 }
     },
     "src/store/acyclicity.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/algorithms/breadth-first.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/algorithms/context.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 }
     },
     "src/store/algorithms/degree.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/algorithms/directed-working-graph.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/algorithms/edge-weight-audit.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/algorithms/index.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 }
     },
     "src/store/algorithms/iterative-graph-operation.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 1,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 1,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 1, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 1, "v": 0, "b": 0 }
     },
     "src/store/algorithms/label-propagation.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/algorithms/page-rank.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/algorithms/weakly-connected-components.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/algorithms/weighted-shortest-path.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/algorithms/widest-path-scores.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/allocation-owner.ts": {
-      "floor": {
-        "s": 1,
-        "p": 0,
-        "d": 0,
-        "o": 1,
-        "v": 0,
-        "b": 2
-      },
-      "baseline": {
-        "s": 1,
-        "p": 0,
-        "d": 0,
-        "o": 1,
-        "v": 0,
-        "b": 2
-      }
+      "floor": { "s": 1, "p": 0, "d": 0, "o": 1, "v": 0, "b": 2 },
+      "baseline": { "s": 1, "p": 0, "d": 0, "o": 1, "v": 0, "b": 2 }
     },
     "src/store/claims/composition-windows.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 2
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 2
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 2 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 2 }
     },
     "src/store/claims/edge-claims.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/claims/node-claims.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/claims/resolved-node-claims.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/claims/verify.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 2
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 2
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 2 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 2 }
     },
     "src/store/clear-graph-command.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 }
     },
     "src/store/collection-factory.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 7
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 7
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 7 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 7 }
     },
     "src/store/collections/edge-collection.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 4
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 4
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 4 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 4 }
     },
     "src/store/collections/node-collection.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 5
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 5
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 5 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 5 }
     },
     "src/store/constraints.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/edge-fetch.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/embedding-sync.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/execution-lifetime.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 1,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 1,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 1, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 1, "b": 0 }
     },
     "src/store/fixed-schema-working-copy.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 2
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 2
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 2 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 2 }
     },
     "src/store/fulltext-rebuild.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 }
     },
     "src/store/fulltext-sync.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/history-store-backend.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
       "projectionMembers": ["createHistoryStoreBackendProjection"]
     },
     "src/store/insert-dispatch.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/inspect-graph-storage.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/materialize-graph.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/materialize-indexes.ts": {
-      "floor": {
-        "s": 1,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 9
-      },
-      "baseline": {
-        "s": 1,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 9
-      }
+      "floor": { "s": 1, "p": 0, "d": 0, "o": 0, "v": 0, "b": 9 },
+      "baseline": { "s": 1, "p": 0, "d": 0, "o": 0, "v": 0, "b": 9 }
     },
     "src/store/materialize-removals.ts": {
-      "floor": {
-        "s": 2,
-        "p": 0,
-        "d": 0,
-        "o": 1,
-        "v": 0,
-        "b": 5
-      },
-      "baseline": {
-        "s": 2,
-        "p": 0,
-        "d": 0,
-        "o": 1,
-        "v": 0,
-        "b": 5
-      }
+      "floor": { "s": 2, "p": 0, "d": 0, "o": 1, "v": 0, "b": 5 },
+      "baseline": { "s": 2, "p": 0, "d": 0, "o": 1, "v": 0, "b": 5 }
     },
     "src/store/materialize-shared.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 }
     },
     "src/store/neighbors.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 }
     },
     "src/store/node-fetch.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/operation-scope.ts": {
-      "floor": {
-        "s": 2,
-        "p": 0,
-        "d": 0,
-        "o": 9,
-        "v": 3,
-        "b": 14
-      },
-      "baseline": {
-        "s": 2,
-        "p": 0,
-        "d": 0,
-        "o": 9,
-        "v": 3,
-        "b": 14
-      }
+      "floor": { "s": 2, "p": 0, "d": 0, "o": 9, "v": 3, "b": 14 },
+      "baseline": { "s": 2, "p": 0, "d": 0, "o": 9, "v": 3, "b": 14 }
     },
     "src/store/operations/atomic-mutation-program.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 2
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 2
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 2 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 2 }
     },
     "src/store/operations/autocommit-single-statement.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/operations/composition-cascade.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 }
     },
     "src/store/operations/composition-create.ts": {
-      "floor": {
-        "s": 1,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 8
-      },
-      "baseline": {
-        "s": 1,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 8
-      }
+      "floor": { "s": 1, "p": 0, "d": 0, "o": 0, "v": 0, "b": 8 },
+      "baseline": { "s": 1, "p": 0, "d": 0, "o": 0, "v": 0, "b": 8 }
     },
     "src/store/operations/edge-batch-validation.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 3,
-        "b": 5
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 3,
-        "b": 5
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 3, "b": 5 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 3, "b": 5 }
     },
     "src/store/operations/edge-operations.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 20
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 20
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 20 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 20 }
     },
     "src/store/operations/edge-write-fences.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/operations/edge-write-pipeline.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 7
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 7
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/operations/identity-participation.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/operations/node-operations.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 1,
-        "b": 33
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 1,
-        "b": 33
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 1, "b": 33 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 1, "b": 33 }
     },
     "src/store/operations/node-row-locks.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/operations/node-row-precondition.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/operations/node-write-pipeline.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 18
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 18
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/operations/write-executor.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 1,
-        "b": 5
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 1,
-        "b": 5
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 1, "b": 5 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 1, "b": 5 }
     },
     "src/store/operations/write-fence-prelude.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/operations/write-session.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 5
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 5
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 5 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 5 }
     },
     "src/store/operations/write-transaction.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 9
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 9
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 9 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 9 }
     },
     "src/store/read-set-fence.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 1,
-        "v": 0,
-        "b": 1
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 1,
-        "v": 0,
-        "b": 1
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 1, "v": 0, "b": 1 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 1, "v": 0, "b": 1 }
     },
     "src/store/recorded-adjacency.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/recorded-anchor-log.ts": {
-      "floor": {
-        "s": 1,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      },
-      "baseline": {
-        "s": 1,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      }
+      "floor": { "s": 1, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 },
+      "baseline": { "s": 1, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 }
     },
     "src/store/recorded-capture.ts": {
-      "floor": {
-        "s": 1,
-        "p": 0,
-        "d": 0,
-        "o": 3,
-        "v": 0,
-        "b": 7
-      },
-      "baseline": {
-        "s": 1,
-        "p": 0,
-        "d": 0,
-        "o": 3,
-        "v": 0,
-        "b": 7
-      },
+      "floor": { "s": 1, "p": 0, "d": 0, "o": 3, "v": 0, "b": 7 },
+      "baseline": { "s": 1, "p": 0, "d": 0, "o": 3, "v": 0, "b": 7 },
       "projectionMembers": ["createRecordedBackend"]
     },
     "src/store/recorded-capture/clock.ts": {
-      "floor": {
-        "s": 1,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 5
-      },
-      "baseline": {
-        "s": 1,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 5
-      }
+      "floor": { "s": 1, "p": 0, "d": 0, "o": 0, "v": 0, "b": 5 },
+      "baseline": { "s": 1, "p": 0, "d": 0, "o": 0, "v": 0, "b": 5 }
     },
     "src/store/recorded-capture/flush.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 6
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 6
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 6 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 6 }
     },
     "src/store/recorded-capture/guards.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 3
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 3
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 3 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 3 }
     },
     "src/store/recorded-capture/lineage.ts": {
-      "floor": {
-        "s": 8,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 16
-      },
-      "baseline": {
-        "s": 8,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 16
-      }
+      "floor": { "s": 8, "p": 0, "d": 0, "o": 0, "v": 0, "b": 16 },
+      "baseline": { "s": 8, "p": 0, "d": 0, "o": 0, "v": 0, "b": 16 }
     },
     "src/store/recorded-capture/relations.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/recorded-capture/schema-version.ts": {
-      "floor": {
-        "s": 1,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 1,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 1, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 1, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/recorded-capture/write-touch.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/recorded-read-service.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 4
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 4
-      },
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 4 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 4 },
       "projectionMembers": [
         "recordedReadExecutionMembers",
         "createRecordedReadBackend"
       ]
     },
     "src/store/resolved-mutation-set.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 2
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 2
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 2 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 2 }
     },
     "src/store/row-fetch.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/runtime-port.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 2
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 2
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 2 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 2 }
     },
     "src/store/search-facade.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 }
     },
     "src/store/search.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 3
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 3
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 3 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 3 }
     },
     "src/store/snapshot-isolation.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/statements.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 2
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 2
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 2 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 2 }
     },
     "src/store/store-analysis.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     },
     "src/store/store.ts": {
-      "floor": {
-        "s": 11,
-        "p": 0,
-        "d": 0,
-        "o": 16,
-        "v": 3,
-        "b": 82
-      },
-      "baseline": {
-        "s": 11,
-        "p": 0,
-        "d": 0,
-        "o": 16,
-        "v": 3,
-        "b": 82
-      }
+      "floor": { "s": 11, "p": 0, "d": 0, "o": 16, "v": 3, "b": 82 },
+      "baseline": { "s": 11, "p": 0, "d": 0, "o": 16, "v": 3, "b": 82 }
     },
     "src/store/subgraph.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 1
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 1 }
     },
     "src/store/types.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 2
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 2
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 2 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 2 }
     },
     "src/store/validity-end.ts": {
-      "floor": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      },
-      "baseline": {
-        "s": 0,
-        "p": 0,
-        "d": 0,
-        "o": 0,
-        "v": 0,
-        "b": 0
-      }
+      "floor": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 },
+      "baseline": { "s": 0, "p": 0, "d": 0, "o": 0, "v": 0, "b": 0 }
     }
   }
 }

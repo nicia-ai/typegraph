@@ -29,6 +29,24 @@ rows:
     removal:
       kind: family-at-or-below-floor
       family: raw:operations/node
+  - id: raw-operations-node-o1-2
+    family: raw:operations/node
+    count: 12
+    owner: L
+    stage: L
+    reason: "Node write pipeline helpers take StatementSource whose legacy arm admits a raw transaction (O1-2)"
+    removal:
+      kind: family-at-or-below-floor
+      family: raw:operations/node
+  - id: raw-operations-edge-o1-2
+    family: raw:operations/edge
+    count: 7
+    owner: L
+    stage: L
+    reason: "Edge write pipeline helpers take StatementSource whose legacy arm admits a raw transaction (O1-2)"
+    removal:
+      kind: family-at-or-below-floor
+      family: raw:operations/edge
   - id: raw-operations-write-w2b-early
     family: raw:operations/write
     count: 6

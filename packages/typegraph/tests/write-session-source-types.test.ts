@@ -5,6 +5,7 @@ import type { BundleVerdictOf } from "../src/backend/capabilities/resolve";
 import type { KeyedSource } from "../src/backend/statements";
 import { claimEdgeCardinalities } from "../src/store/claims/edge-claims";
 import type { StatementKeys } from "../src/store/operation-scope";
+import { readEdgesConnectedToNodes } from "../src/store/operations/node-write-pipeline";
 
 function rejectIncompleteClaimSource(
   keys: StatementKeys<"claimEdgeCardinality">,
@@ -12,6 +13,13 @@ function rejectIncompleteClaimSource(
 ): void {
   // @ts-expect-error one claim member cannot supply the whole claims bundle
   void claimEdgeCardinalities(keys, verdict, []);
+}
+
+function rejectUnrelatedConnectedEdgeSource(
+  keys: StatementKeys<"getEdge">,
+): void {
+  // @ts-expect-error getEdge cannot supply connected-edge lookup members
+  void readEdgesConnectedToNodes("graph", keys, "Person", ["p1"]);
 }
 
 type CompleteClaimKeys = KeyedSource<
@@ -34,12 +42,18 @@ const completeClaimKeysAreAccepted: CompleteClaimKeys extends (
 describe("write session source types", () => {
   it("keeps incomplete claim keys out of the claim writer", () => {
     expect(rejectIncompleteClaimSource).toBeTypeOf("function");
+    expect(rejectUnrelatedConnectedEdgeSource).toBeTypeOf("function");
     expect(statementSourceOnly).toBe(true);
     expect(completeClaimKeysAreAccepted).toBe(true);
     expectTypeOf<Parameters<typeof claimEdgeCardinalities>[0]>().toEqualTypeOf<
       KeyedSource<
         (typeof CLAIMS)["core"][number] | "claimEdgeCardinalityGuarded"
       >
+    >();
+    expectTypeOf<
+      Parameters<typeof readEdgesConnectedToNodes>[1]
+    >().toEqualTypeOf<
+      KeyedSource<"findEdgesConnectedTo" | "findEdgesConnectedToNodes">
     >();
   });
 });

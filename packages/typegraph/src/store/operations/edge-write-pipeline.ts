@@ -23,7 +23,11 @@
  * their own.
  */
 import { type ClaimsVerdictThunk } from "../../backend/capabilities/resolve";
-import { dispatch, hasStatement } from "../../backend/statements";
+import {
+  dispatch,
+  hasStatement,
+  type StatementSource,
+} from "../../backend/statements";
 import {
   type BackendValidityEndMutation,
   type ClaimEdgeCardinalityParams,
@@ -31,11 +35,10 @@ import {
   type UpdateEdgeParams,
 } from "../../backend/types";
 import { claimEdgeCardinalities, purgeEdgeClaims } from "../claims/edge-claims";
-import type { StatementBackend } from "../operation-scope";
 import { type GraphWriteLock } from "../recorded-capture/clock";
 import { type WriteParamsDraft } from "./write-fences";
 
-type Backend = StatementBackend;
+type Backend = StatementSource;
 
 /**
  * The graph-scoped state the edge write steps need.

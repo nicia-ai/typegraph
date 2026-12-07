@@ -202,11 +202,11 @@
     },
     "raw:operations/edge": {
       "floor": 9,
-      "baseline": 9
+      "baseline": 16
     },
     "raw:operations/node": {
       "floor": 7,
-      "baseline": 12
+      "baseline": 24
     },
     "raw:operations/write": {
       "floor": 2,
