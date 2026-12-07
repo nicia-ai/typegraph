@@ -293,7 +293,7 @@ import {
 } from "../schema/serializer";
 import { prepareStoreVerbSchemaTighteningPreflight } from "../schema/tightening-preflight";
 import { type SerializedSchema } from "../schema/types";
-import { nowIso, validityWindowContainsInstant } from "../utils/date";
+import { nowIso } from "../utils/date";
 import { generateId } from "../utils/id";
 import { createDataKeyedBag, hasOwnKey } from "../utils/object";
 import { requireDefined } from "../utils/presence";
@@ -578,6 +578,11 @@ import {
   validateStore as validateStoreImpl,
   type ValidateStoreOptions,
 } from "./store-analysis";
+import {
+  coalescesUnchangedUpserts,
+  maybeRefreshStatisticsAfterBulk,
+  temporalRowMatcher,
+} from "./store-operations";
 import type { StoreState } from "./store-state";
 import type {
   AdapterStore,
@@ -630,7 +635,6 @@ import {
 } from "./transaction-receipt";
 import {
   type AdapterTransactionContext,
-  AUTO_REFRESH_STATISTICS_ROW_THRESHOLD,
   type BulkFindEdgesFromParams,
   type BulkFindEdgesFromResult,
   type BulkFindEdgesToParams,
@@ -661,7 +665,6 @@ import {
   type OperationHookContext,
   type OperationOutcomeFacts,
   type QueryHookContext,
-  type QueryOptions,
   type RecordedHeterogeneousNodeWriteBatch,
   type RecordedReadStoreOptions,
   type RecordedRevisionRequest,
@@ -2976,27 +2979,6 @@ export class StoreImplementation<
     return this.#buildNodeOperations(this.#createNodeOperationContext());
   }
 
-  /**
-   * Refreshes planner statistics after an autocommit bulk write that
-   * reached the configured row threshold. A refresh failure must never
-   * fail the (already committed) write — it degrades to a warning.
-   */
-  async #maybeRefreshStatisticsAfterBulk(rowCount: number): Promise<void> {
-    const configured = this.#state.options?.autoRefreshStatistics;
-    if (configured === false) return;
-    const threshold = configured ?? AUTO_REFRESH_STATISTICS_ROW_THRESHOLD;
-    if (rowCount < threshold) return;
-    try {
-      await this.refreshStatistics();
-    } catch (error) {
-      console.warn(
-        "typegraph: statistics refresh after bulk write failed; run " +
-          "store.refreshStatistics() to avoid stale planner statistics.",
-        error,
-      );
-    }
-  }
-
   #buildNodeOperations(
     ctx: NodeOperationContext<G>,
     beforeWrite?: TransactionWriteHook,
@@ -3005,7 +2987,7 @@ export class StoreImplementation<
       defaultTemporalMode: this.#state.graph.defaults.temporalMode,
       rowToNode: (row) => rowToNode(row),
       maybeRefreshStatisticsAfterBulk: (rowCount) =>
-        this.#maybeRefreshStatisticsAfterBulk(rowCount),
+        maybeRefreshStatisticsAfterBulk(this.#state, rowCount),
       executeCreate: (input, entry) =>
         runBeforeWrite(beforeWrite, entry, () =>
           executeNodeCreate(ctx, input, entry),
@@ -3098,7 +3080,7 @@ export class StoreImplementation<
         ),
       executeDeletePlan: (kind, id, entry) =>
         executeNodeDeletePlan(ctx, kind, id, entry),
-      temporalRowMatcher: (options) => this.#temporalRowMatcher(options),
+      temporalRowMatcher: (options) => temporalRowMatcher(this.#state, options),
       createQuery: () => this.query(),
       executeGetOrCreateByConstraint: (
         kind,
@@ -3171,7 +3153,7 @@ export class StoreImplementation<
       defaultTemporalMode: this.#state.graph.defaults.temporalMode,
       rowToEdge: (row) => rowToEdge(row),
       maybeRefreshStatisticsAfterBulk: (rowCount) =>
-        this.#maybeRefreshStatisticsAfterBulk(rowCount),
+        maybeRefreshStatisticsAfterBulk(this.#state, rowCount),
       executeCreate: (input, entry) =>
         runBeforeWrite(beforeWrite, entry, () =>
           executeEdgeCreate(ctx, input, entry),
@@ -3217,7 +3199,7 @@ export class StoreImplementation<
         runBeforeWrite(beforeWrite, entry, () =>
           executeEdgeHardDeleteBatch(ctx, kind, ids, entry),
         ),
-      temporalRowMatcher: (options) => this.#temporalRowMatcher(options),
+      temporalRowMatcher: (options) => temporalRowMatcher(this.#state, options),
       createQuery: () => this.query(),
       executeGetOrCreateByEndpoints: (
         kind,
@@ -5835,7 +5817,7 @@ export class StoreImplementation<
         { history: this.#state.captureEnabled },
       );
     }
-    if (this.#coalescesUnchangedUpserts()) {
+    if (coalescesUnchangedUpserts(this.#state)) {
       throw new ConfigurationError(
         "writeNodeUpsertBatch does not support coalesceUnchangedUpserts.",
         { code: "HETEROGENEOUS_NODE_BATCH_UNSUPPORTED_COALESCING" },
@@ -9374,7 +9356,7 @@ export class StoreImplementation<
       },
       historyEnabled: this.#state.captureEnabled,
       revisionTrackingEnabled: this.#state.revisionTrackingEnabled,
-      coalesceUnchangedUpsertsEnabled: this.#coalescesUnchangedUpserts(),
+      coalesceUnchangedUpsertsEnabled: coalescesUnchangedUpserts(this.#state),
       revisionSchema: this.#sqlSchema(),
       statementExecution: this.#state.statementExecution,
       registry: this.#state.registry,
@@ -9497,7 +9479,7 @@ export class StoreImplementation<
       },
       historyEnabled: this.#state.captureEnabled,
       revisionTrackingEnabled: this.#state.revisionTrackingEnabled,
-      coalesceUnchangedUpsertsEnabled: this.#coalescesUnchangedUpserts(),
+      coalesceUnchangedUpsertsEnabled: coalescesUnchangedUpserts(this.#state),
       revisionSchema: this.#sqlSchema(),
       registry: this.#state.registry,
       claimsVerdict: this.#state.claimsVerdict,
@@ -9508,11 +9490,6 @@ export class StoreImplementation<
         this.#createOperationContext(operation, entity, kind, id, attempt),
       withOperationHooks: runHooks,
     };
-  }
-
-  /** The single owner of the store-wide unchanged-upsert enablement decision. */
-  #coalescesUnchangedUpserts(): boolean {
-    return this.#state.options?.coalesceUnchangedUpserts === true;
   }
 
   // === Internal: Hook Helpers ===
@@ -9797,45 +9774,6 @@ export class StoreImplementation<
   }
 
   // === Internal: Temporal Filtering ===
-
-  #temporalRowMatcher(options?: QueryOptions): (
-    row: Readonly<{
-      deleted_at: string | undefined;
-      valid_from: string | undefined;
-      valid_to: string | undefined;
-    }>,
-  ) => boolean {
-    // Resolve the coordinate ONCE (via the shared resolveTemporalReadParams, so
-    // the in-memory getById/getByIds filter cannot drift from the SQL-side
-    // filter, and a non-canonical asOf is rejected here too). Returning a
-    // predicate lets getByIds pin one instant for the whole batch instead of
-    // recomputing nowIso() — and re-validating — per row.
-    const { temporalMode, asOf } = resolveTemporalReadParams(
-      options,
-      this.#state.graph.defaults.temporalMode,
-    );
-
-    return (row) => {
-      switch (temporalMode) {
-        case "current":
-        case "asOf": {
-          // resolveTemporalReadParams always resolves an instant for these modes.
-          if (row.deleted_at || asOf === undefined) return false;
-          return validityWindowContainsInstant(
-            row.valid_from,
-            row.valid_to,
-            asOf,
-          );
-        }
-        case "includeEnded": {
-          return !row.deleted_at;
-        }
-        case "includeTombstones": {
-          return true;
-        }
-      }
-    };
-  }
 
   /**
    * The operation source a read built inside a transaction carries: each
