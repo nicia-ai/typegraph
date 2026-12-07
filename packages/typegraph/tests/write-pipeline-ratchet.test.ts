@@ -49,6 +49,10 @@ import {
 } from "../eslint/write-pipeline-inventory.mjs";
 import { GRAPH_BACKEND_MEMBER_CLASSES } from "../src/backend/member-classes";
 import { WRITE_MEMBER_KEYS } from "../src/store/operations/write-members";
+import {
+  assertRatchetCount,
+  assertRatchetCounts,
+} from "./guards/ratchet-helper";
 
 const PACKAGE_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -63,77 +67,28 @@ const SOURCE_ROOT = path.join(PACKAGE_ROOT, "src");
 const SCAN_EXCLUDED_DIRECTORY = path.join(SOURCE_ROOT, "backend");
 
 /**
- * Ratchet constants. Each may only ever DECREASE, and the batch that lowers
- * one lowers it in the same commit that changes what it counts.
+ * Ratchet counts (`write-pipeline:*`) live in
+ * `tests/guards/ratchet-baselines.json` and are enforced through the shared
+ * ratchet helper (`tests/guards/ratchet-helper.ts`).
  */
-const RATCHET = {
-  /**
-   * Exemption entries that are migration debt rather than reasoned carve-outs.
-   * ZERO from the batch that moved interchange import onto the executor: every
-   * remaining entry states why it cannot route through a write plan.
-   */
-  nonPermanentExemptions: 0,
-  /**
-   * `runInWriteTransaction` / `runHookedWriteOperation` call sites outside
-   * their owner module. The two that remain (`identity/service-facade.ts`,
-   * `store.ts`) are the permanent floor: they gain no session, no fences and
-   * no sidecars from a plan.
-   */
-  managedWriteEntryPoints: 2,
-  /**
-   * Calls through either widening seam (`unfencedTarget` or the deliberately
-   * narrower `nestedManagedWriteTarget`). Each remaining escape has a contract
-   * owner in `UNFENCED_TARGET_ESCAPE_INVENTORY`.
-   */
-  unfencedTargetEscapes: 5,
-} as const;
 
 /**
  * Bulk convergence re-enters the executor. Fused-create receiver checks
  * inspect the exact row-work backend before it may carry the schema fence.
+ * Per-file counts live in `tests/guards/ratchet-baselines.json` under
+ * `write-pipeline:unfenced-escape:<file>`.
  */
 const UNFENCED_TARGET_ESCAPE_INVENTORY = [
   {
     file: "store/operations/edge-operations.ts",
-    count: 4,
     reason:
       "the schema-fenced receiver check and three nested managed-write re-entries",
   },
   {
     file: "store/operations/node-operations.ts",
-    count: 1,
     reason: "the schema-fenced receiver check",
   },
 ] as const;
-
-/**
- * `GraphBackend`'s member count, recorded so the classification's size is
- * visible. Adding a member moves this number and forces the new member into a
- * class — which is the point: whoever adds it decides whether it is a write.
- * `lineage` (128→129) joined `catalog` in `PROVISIONING_MEMBERS`: both are
- * optional, engine-supplied bags of read-only queries, never routed through
- * the write pipeline. `recordedTime` (129→130) joined the same class for the
- * same reason: an engine-supplied bag of a read-only source function and a
- * revision-clock read. `updateResolvedNodesBatch` (130→131) joined the
- * graph-entity write surface: it is the guarded row statement for portable
- * resolved batches and is routed through recorded capture like updateNode.
- * `upsertHeterogeneousNodes` (131→132) is the exact-session, closed node
- * program and follows the same recorded-capture classification. The clear
- * preservation capability (133→134) remains in the lifecycle class.
- * `findActiveEdgesBySourceV1` (137→138) is an optional graph-entity read.
- * The optional durable edge identity owner read (138→139) joins the read
- * surface: it is a bounded lookup and never mutates rows.
- * `setActiveVersionWithPreflight` (139→140) joined the schema-version
- * lifecycle beside `setActiveVersion`, owned by the schema manager.
- * `lockNodes` (140→141) is a read too: it row-locks what it returns for the
- * edge-endpoint / delete pairing and writes no row.
- * Node `bulkHardDelete` (#460) adds the entity write `hardDeleteNodesBatch`
- * and the read `findEdgesConnectedToNodes` (141→143).
- * `releaseUniquesByOwner` (143→144) is the sidecar write every lifecycle
- * release of a node's uniqueness claims goes through: by owner, never by a
- * recomputed key.
- */
-const MEMBER_COUNT = 144;
 
 type Violation = Readonly<{ file: string; member: string; line: number }>;
 
@@ -376,7 +331,7 @@ describe("the GraphBackend member classification", () => {
       (member, index) => classified.indexOf(member) !== index,
     );
     expect(duplicates).toEqual([]);
-    expect(classified).toHaveLength(MEMBER_COUNT);
+    assertRatchetCount("write-pipeline:member-count", classified.length);
   });
 
   it("derives the ban from exactly the three write classes", () => {
@@ -465,33 +420,38 @@ describe("write-pipeline ratchet", () => {
     const nonPermanent = WRITE_PIPELINE_EXEMPTIONS.filter(
       (entry) => !entry.permanent,
     );
-    expect(nonPermanent.length).toBeLessThanOrEqual(
-      RATCHET.nonPermanentExemptions,
+    assertRatchetCount(
+      "write-pipeline:non-permanent-exemptions",
+      nonPermanent.length,
     );
+    expect(nonPermanent.length).toBeGreaterThanOrEqual(0);
   });
 
   it("does not grow the set of unsanctioned managed-write entry points", () => {
-    expect(countManagedWriteEntryPoints()).toBeLessThanOrEqual(
-      RATCHET.managedWriteEntryPoints,
-    );
+    const count = countManagedWriteEntryPoints();
+    assertRatchetCount("write-pipeline:managed-write-entry-points", count);
+    expect(count).toBeGreaterThanOrEqual(0);
   });
 
   it("does not grow the counted write-target widening escapes", () => {
     // Definition and re-export excluded: only CALLS are escapes.
-    expect(countWriteTargetWideningCallsInSourceTree()).toBeLessThanOrEqual(
-      RATCHET.unfencedTargetEscapes,
+    const treeTotal = countWriteTargetWideningCallsInSourceTree();
+    const perFileEntries = UNFENCED_TARGET_ESCAPE_INVENTORY.map(
+      (entry) =>
+        [
+          `write-pipeline:unfenced-escape:${entry.file}`,
+          countWriteTargetWideningCalls(path.join(SOURCE_ROOT, entry.file)),
+        ] as const,
     );
-    expect(
-      UNFENCED_TARGET_ESCAPE_INVENTORY.reduce(
-        (total, entry) => total + entry.count,
-        0,
-      ),
-    ).toBe(RATCHET.unfencedTargetEscapes);
-    for (const entry of UNFENCED_TARGET_ESCAPE_INVENTORY) {
-      expect(
-        countWriteTargetWideningCalls(path.join(SOURCE_ROOT, entry.file)),
-      ).toBe(entry.count);
-    }
+    const inventoriedTotal = perFileEntries.reduce(
+      (total, [, count]) => total + count,
+      0,
+    );
+    expect(treeTotal).toBe(inventoriedTotal);
+    assertRatchetCount("write-pipeline:unfenced-target-escapes", treeTotal);
+    assertRatchetCounts(Object.fromEntries(perFileEntries), {
+      prefixes: ["write-pipeline:unfenced-escape:"],
+    });
   });
 
   it("counts both sanctioned widening seam names", () => {
