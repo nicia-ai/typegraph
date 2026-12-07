@@ -176,7 +176,10 @@ async function main(): Promise<void> {
     const details = JSON.parse(
       fs.readFileSync(DETAIL_PATH, "utf8"),
     ) as Readonly<Record<string, Measurement>>;
-    if (instructionResult.status === "rejected") {
+    if (
+      instructionResult.status === "rejected" ||
+      instructionResult.value !== undefined
+    ) {
       for (const row of ROWS) {
         const actual = measurements[row];
         const previous = details[row];
