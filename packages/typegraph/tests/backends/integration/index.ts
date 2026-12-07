@@ -146,6 +146,7 @@ export { registerRecursiveRelevancePredicateIntegrationTests } from "./recursive
 export { registerRecursiveSharedIdIntegrationTests } from "./recursive-shared-ids";
 export { registerRecursiveStopExpansionIntegrationTests } from "./recursive-stop-expansion";
 export { registerRefusedCreateClaimIntegrationTests } from "./refused-create-claims";
+export { registerRefusedMemberTablesUnchangedIntegrationTests } from "./refused-member-tables-unchanged";
 export { registerRelationalCompositionIntegrationTests } from "./relational-composition";
 export { registerReleasedClaimLookupIntegrationTests } from "./released-claim-lookup";
 export { registerRemovalMaterializationIntegrationTests } from "./removal-materialization";
@@ -192,4 +193,5 @@ export { registerValidityLowerBoundIntegrationTests } from "./validity-lower-bou
 export { registerVectorSearchFreshSessionIntegrationTests } from "./vector-search-fresh-session";
 export { registerVersionComparisonRecipeTests } from "./version-comparison-recipe";
 export { registerWeightedShortestPathExtractionIntegrationTests } from "./weighted-shortest-path-extraction";
+export { registerWriteFaultInjectionIntegrationTests } from "./write-fault-injection";
 export { registerWriteFenceConformanceIntegrationTests } from "./write-fence-conformance";
