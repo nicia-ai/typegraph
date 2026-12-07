@@ -52,15 +52,15 @@ async function runProbe(): Promise<CallCountReport> {
 }
 
 describe("opener extent h1 claim call-count pin", () => {
-  // Mutant: eager startCall in withOpenerExtent raises totalCallsPerWrite
-  // by ~29 (above 3975 on the integrated tip) and startCallsPerWrite /
-  // endCallsPerWrite to 2.
-  it("keeps h1 claim writes within 3978 src calls with one startCall and one endCall per write", async () => {
+  // Mutant: eager startCall in withOpenerExtent raises startCallsPerWrite /
+  // endCallsPerWrite from 3 to 4.
+  it("keeps h1 claim writes within 3978 src calls with three startCall and three endCall per write", async () => {
     const report = await runProbe();
     expect(report.totalCallsPerWrite).toBeLessThanOrEqual(
       MAX_H1_SRC_CALLS_PER_WRITE,
     );
-    expect(report.startCallsPerWrite).toBe(1);
-    expect(report.endCallsPerWrite).toBe(1);
+    // Two withKernelStep step calls from createEdgeWithPlan's executeGraphCommand now run over the frame operation, plus the capture flush's lazy extent call.
+    expect(report.startCallsPerWrite).toBe(3);
+    expect(report.endCallsPerWrite).toBe(3);
   }, 60_000);
 });
