@@ -179,8 +179,8 @@ const ANNOTATED_RESIDUE_KEYS = [
   "backend/migrate-recorded-time.ts:178#executeStatement",
   "identity/sql-target.ts:75#executeStatement",
   "identity/sql-target.ts:129#executeStatement",
-  "store/recorded-capture/guards.ts:78#executeStatement",
-  "store/recorded-capture/guards.ts:99#executeStatement",
+  "store/recorded-capture/guards.ts:81#executeStatement",
+  "store/recorded-capture/guards.ts:102#executeStatement",
 ] as const;
 
 function rowKey(

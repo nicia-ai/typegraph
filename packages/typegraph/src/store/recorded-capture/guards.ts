@@ -17,8 +17,8 @@ import type { CaptureOverrideTable } from "../../backend/kernel/api";
 import {
   dispatch,
   hasStatement,
+  type KeyedSource,
   operationFacts,
-  type StatementSource,
 } from "../../backend/statements";
 import {
   type GraphBackend,
@@ -74,7 +74,10 @@ export function requireRecordedSchema(
  * `assertCapturableBackend` only validates the outer backend, and a custom
  * backend's transaction target can differ from it.
  */
-export function requireCaptureStatements(source: StatementSource): void {
+/** A source recorded capture sends only `executeStatement` through. */
+type CaptureStatementSource = KeyedSource<"executeStatement">;
+
+export function requireCaptureStatements(source: CaptureStatementSource): void {
   if (!hasStatement(source, "executeStatement")) {
     throw new ConfigurationError(
       "Recorded-time capture requires backend.executeStatement support on the transaction backend.",
@@ -92,7 +95,7 @@ export function requireCaptureStatements(source: StatementSource): void {
  * anchor) on `target`, marked as a write for the read-only write gate.
  */
 export async function executeStatement(
-  source: StatementSource,
+  source: CaptureStatementSource,
   query: SqlFragment,
 ): Promise<void> {
   requireCaptureStatements(source);
@@ -139,7 +142,7 @@ export function assertRequestedRecordedIsolation(
 }
 
 async function assertPostgresRecordedCaptureTransactionIsolation(
-  source: StatementSource,
+  source: KeyedSource<"execute">,
   dialect: SqlDialect,
   fenceSql: ReturnType<typeof operationFacts>["fenceSql"],
 ): Promise<void> {
@@ -171,7 +174,7 @@ async function assertPostgresRecordedCaptureTransactionIsolation(
 }
 
 export function assertRecordedCaptureTransactionIsolation(
-  source: StatementSource,
+  source: KeyedSource<"execute">,
   options?: TransactionOptions,
 ): Promise<void> | undefined {
   const facts = operationFacts(source);

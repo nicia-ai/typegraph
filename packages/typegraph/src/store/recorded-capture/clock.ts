@@ -33,6 +33,7 @@ import {
   type FenceTarget,
   fenceTargetOf,
   graphCommandPortOf,
+  type KeyedSource,
   type LegacyStatementSource,
   operationFacts,
   type StatementSource,
@@ -130,10 +131,13 @@ function portExecutor(target: Pick<GraphBackend, "execute">): RowsExecutor {
 }
 
 /** The executor for a statement source. */
-function sourceExecutor(source: StatementSource): RowsExecutor {
+function sourceExecutor(source: KeyedSource<"execute">): RowsExecutor {
   return <Row>(query: CompiledRowsSql) =>
     dispatch<Row>(source, "execute", query);
 }
+
+/** A source the recorded clock sends only `execute` / `executeStatement` through. */
+type RecordedClockSource = KeyedSource<"execute" | "executeStatement">;
 
 /** One clock/origin observation; presence is separate from persisted values. */
 async function runRecordedClockState(
@@ -1424,7 +1428,7 @@ export async function ensureRevisionOrigin(
  * base schema). The unique graph-id row still makes concurrent minters converge.
  */
 export async function ensureRevisionOriginRow(
-  target: StatementSource,
+  target: RecordedClockSource,
   schema: SqlSchema,
   graphId: string,
 ): Promise<string> {
@@ -1439,7 +1443,7 @@ export async function ensureRevisionOriginRow(
 
 /** Mint after an observed absence, then reread the winner of concurrent initialization. */
 async function initializeRevisionOriginRow(
-  target: StatementSource,
+  target: RecordedClockSource,
   schema: SqlSchema,
   graphId: string,
 ): Promise<string> {
@@ -1486,7 +1490,7 @@ async function initializeRevisionOriginRow(
  * one minted before the clear.
  */
 export async function resetRevisionOrigin(
-  target: StatementSource,
+  target: RecordedClockSource,
   schema: SqlSchema,
   graphId: string,
 ): Promise<void> {
@@ -1517,7 +1521,7 @@ export async function resetRevisionOrigin(
  * to resolve a bare `revision` against two candidate rows.
  */
 async function writeRecordedClock(
-  target: StatementSource,
+  target: RecordedClockSource,
   schema: SqlSchema,
   graphId: string,
   parts: RecordedClockParts,
@@ -1557,7 +1561,7 @@ async function writeRecordedClock(
  * that arm would put an unfalsifiable extra SELECT on every captured write.
  */
 async function assertRecordedClockAdvanced(
-  target: StatementSource,
+  target: RecordedClockSource,
   schema: SqlSchema,
   graphId: string,
   revision: number,
@@ -1579,7 +1583,7 @@ async function assertRecordedClockAdvanced(
 }
 
 async function lockRecordedClock(
-  source: StatementSource,
+  source: RecordedClockSource,
   schema: SqlSchema,
   graphId: string,
   ownsWriteLock: boolean,
@@ -1587,8 +1591,7 @@ async function lockRecordedClock(
   // Serialize the read/advance/write sequence per graph. Without this,
   // concurrent transactions can read the same previous clock value and
   // allocate the same recorded instant.
-  const target = fenceTargetOf(source);
-  const plan = resolveWriteFencePlan(target);
+  const plan = operationFacts(source).writeFencePlan;
   const fence = requireWriteFence(plan, "recorded clock allocation", "keyed");
   switch (fence.kind) {
     case "lock":
@@ -1659,7 +1662,7 @@ function requireTypeGraphClockParts(
 }
 
 async function allocateRecordedCommitInternal(
-  target: StatementSource,
+  target: RecordedClockSource,
   schema: SqlSchema,
   graphId: string,
   ownsWriteLock: boolean,
@@ -1731,7 +1734,7 @@ async function allocateRecordedCommitInternal(
  * remains one revision rather than being advanced twice.
  */
 export async function advanceRevisionClock(
-  target: StatementSource,
+  target: RecordedClockSource,
   schema: SqlSchema,
   graphId: string,
   ownsWriteLock: boolean,
@@ -1749,7 +1752,7 @@ export async function advanceRevisionClock(
 
 /** All allocator entry points translate missing upgraded relations consistently. */
 export function allocateRecordedCommit(
-  target: StatementSource,
+  target: RecordedClockSource,
   schema: SqlSchema,
   graphId: string,
   ownsWriteLock: boolean,

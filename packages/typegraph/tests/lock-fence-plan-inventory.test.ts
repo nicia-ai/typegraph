@@ -137,7 +137,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
   },
   {
     file: "store/recorded-capture/clock.ts",
-    line: "const plan = resolveWriteFencePlan(target);",
+    line: "const plan = operationFacts(source).writeFencePlan;",
     site: "J2",
     reason:
       "lockRecordedClock resolves the plan for TypeGraph-owned recorded-clock allocation.",
