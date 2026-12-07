@@ -241,7 +241,7 @@ run_pg() {
 
   echo "==> [verify:pg] running PostgreSQL suites (port=$parsed_port, maxWorkers=$workers)"
   TYPEGRAPH_PG_MAX_WORKERS="$workers" POSTGRES_URL="$POSTGRES_URL" \
-    "$REPO_ROOT/packages/typegraph/scripts/test-postgres.sh" "$@"
+    pnpm --dir "$REPO_ROOT/packages/typegraph" exec ./scripts/test-postgres.sh "$@"
 }
 
 if [[ "$#" -lt 1 ]]; then
