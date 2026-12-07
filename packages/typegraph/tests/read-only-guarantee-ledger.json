@@ -366,11 +366,7 @@
       "parameter": "backend",
       "line": 160,
       "droppedType": "Pick<GraphBackend, \"dialect\" | \"execute\" | \"getActiveSchema\">",
-      "members": [
-        "dialect",
-        "execute",
-        "getActiveSchema"
-      ],
+      "members": ["dialect", "execute", "getActiveSchema"],
       "narrowedType": "StatementSource"
     }
   ]

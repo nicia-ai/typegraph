@@ -1565,9 +1565,7 @@
         "v": 0,
         "b": 0
       },
-      "projectionMembers": [
-        "createHistoryStoreBackendProjection"
-      ]
+      "projectionMembers": ["createHistoryStoreBackendProjection"]
     },
     "src/store/insert-dispatch.ts": {
       "floor": {
@@ -2108,9 +2106,7 @@
         "v": 0,
         "b": 7
       },
-      "projectionMembers": [
-        "createRecordedBackend"
-      ]
+      "projectionMembers": ["createRecordedBackend"]
     },
     "src/store/recorded-capture/clock.ts": {
       "floor": {

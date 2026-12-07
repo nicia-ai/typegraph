@@ -4,7 +4,11 @@
  * Exports nodes and edges from a store to the interchange format.
  */
 import { serializedStreamRefusal } from "../backend/serialized-stream-refusal";
-import { dispatch, type KeyedSource, operationFacts } from "../backend/statements";
+import {
+  dispatch,
+  type KeyedSource,
+  operationFacts,
+} from "../backend/statements";
 import { acquireSerializedStreamLease } from "../backend/transaction-resource";
 import { type GraphBackend, rowPropsToObject } from "../backend/types";
 import {
