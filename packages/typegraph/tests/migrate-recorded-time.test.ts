@@ -37,6 +37,7 @@ import {
 import { recordedAnchorOwner } from "../src/store/recorded-anchor-origin";
 import { assertCurrentRecordedSchema } from "../src/store/recorded-capture";
 import { ensureRevisionOriginRow } from "../src/store/recorded-capture/clock";
+import { withBackendWrite } from "../src/store/statements";
 import { requireDefined } from "../src/utils/presence";
 import { createTestBackend, recordedRevisionFromDriver } from "./test-utils";
 
@@ -302,7 +303,9 @@ describe("migrateLegacyRecordedTime", () => {
     expect(recordedRevisionFromDriver(clocks[0]?.revision)).toBe(3);
 
     // The offline migration attests that these checkpoints belong to this allocation.
-    const origin = await ensureRevisionOriginRow(backend, schema, GRAPH_ID);
+    const origin = await withBackendWrite(backend, (operation) =>
+      ensureRevisionOriginRow(operation, schema, GRAPH_ID),
+    );
     const migratedAnchor = await migrateRecordedAnchor({
       backend,
       origin,

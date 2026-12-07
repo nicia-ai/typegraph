@@ -87,6 +87,7 @@ import {
   storeRuntime,
   type StoreRuntimeHandle,
 } from "../../../src/store/runtime-port";
+import { withBackendWrite } from "../../../src/store/statements";
 import type { StoreSearch } from "../../../src/store-entry";
 import { requireDefined } from "../../../src/utils/presence";
 import { createGate } from "../../concurrency-utils";
@@ -1015,39 +1016,41 @@ export function registerRecordedTimeIntegrationTests(
       const graphId = "recorded_clock_fence";
       const wallTime = "2026-06-03T00:00:00.000Z";
 
-      const seeded = await advanceRevisionClock(
-        backend,
-        schema,
-        graphId,
-        false,
-        createRecordedInstant(4, wallTime),
-      );
-      expect(parseRecordedInstant(seeded).revision).toBe(5);
-
-      await expect(
-        advanceRevisionClock(
-          backend,
+      await withBackendWrite(backend, async (operation) => {
+        const seeded = await advanceRevisionClock(
+          operation,
           schema,
           graphId,
           false,
-          createRecordedInstant(2, wallTime),
-        ),
-      ).rejects.toThrow(/moved the graph's revision clock backward/u);
+          createRecordedInstant(4, wallTime),
+        );
+        expect(parseRecordedInstant(seeded).revision).toBe(5);
 
-      const survived = requireRecordedInstant(
-        await readGraphRecordedClock(backend, schema, graphId),
-        "expected the fenced clock to survive the stale write",
-      );
-      expect(recordedInstantRevision(survived)).toBe(5);
+        await expect(
+          advanceRevisionClock(
+            operation,
+            schema,
+            graphId,
+            false,
+            createRecordedInstant(2, wallTime),
+          ),
+        ).rejects.toThrow(/moved the graph's revision clock backward/u);
 
-      const advanced = await advanceRevisionClock(
-        backend,
-        schema,
-        graphId,
-        false,
-        createRecordedInstant(6, wallTime),
-      );
-      expect(parseRecordedInstant(advanced).revision).toBe(7);
+        const survived = requireRecordedInstant(
+          await readGraphRecordedClock(backend, schema, graphId),
+          "expected the fenced clock to survive the stale write",
+        );
+        expect(recordedInstantRevision(survived)).toBe(5);
+
+        const advanced = await advanceRevisionClock(
+          operation,
+          schema,
+          graphId,
+          false,
+          createRecordedInstant(6, wallTime),
+        );
+        expect(parseRecordedInstant(advanced).revision).toBe(7);
+      });
     });
 
     it("rolls back live and recorded rows when create finalization fails", async () => {
@@ -1579,7 +1582,7 @@ export function registerRecordedTimeIntegrationTests(
                         )
                       ) {
                         await advanceRevisionClock(
-                          target,
+                          enterTransactionOperation(target),
                           store.revisionSchema,
                           store.graphId,
                           false,
@@ -1694,13 +1697,10 @@ export function registerRecordedTimeIntegrationTests(
         const reached = createGate();
         const release = createGate();
         const writing = base.transaction(async (target) => {
-          await lockRecordedGraphWrite(
-            enterTransactionOperation(target),
-            store.graphId,
-            undefined,
-          );
+          const operation = enterTransactionOperation(target);
+          await lockRecordedGraphWrite(operation, store.graphId, undefined);
           await advanceRevisionClock(
-            target,
+            operation,
             store.revisionSchema,
             store.graphId,
             false,

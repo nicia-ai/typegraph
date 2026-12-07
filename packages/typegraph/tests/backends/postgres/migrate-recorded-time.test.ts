@@ -17,6 +17,7 @@ import {
 import { createSqlSchema } from "../../../src/query/compiler/schema";
 import { recordedAnchorOwner } from "../../../src/store/recorded-anchor-origin";
 import { ensureRevisionOriginRow } from "../../../src/store/recorded-capture/clock";
+import { withBackendWrite } from "../../../src/store/statements";
 import { shortHash } from "../../../src/utils/hash";
 import { requireDefined } from "../../../src/utils/presence";
 import { provisionPostgresTestDatabase } from "../../postgres-test-database";
@@ -174,10 +175,12 @@ describe.runIf(process.env["POSTGRES_URL"])(
         { column_name: "revision", data_type: "bigint" },
       ]);
       await backend.ensureRevisionOriginsTable?.();
-      const origin = await ensureRevisionOriginRow(
-        backend,
-        createSqlSchema(backend.tableNames),
-        "pg-legacy",
+      const origin = await withBackendWrite(backend, (operation) =>
+        ensureRevisionOriginRow(
+          operation,
+          createSqlSchema(backend.tableNames),
+          "pg-legacy",
+        ),
       );
       await expect(
         migrateRecordedAnchor({

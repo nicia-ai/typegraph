@@ -112,6 +112,7 @@ import {
   lockRecordedGraphWrite,
 } from "../src/store/recorded-capture/clock";
 import { storeRuntime } from "../src/store/runtime-port";
+import { withBackendWrite } from "../src/store/statements";
 import {
   ADVISORY_ONLY_CAPABILITIES,
   createLoggedPostgresBackend,
@@ -741,7 +742,9 @@ describe("T15 — J2 lockRecordedClock (via allocateRecordedCommit)", () => {
     try {
       logged.reset();
       await expect(
-        allocateRecordedCommit(logged.backend, schema, "graph-b", false),
+        withBackendWrite(logged.backend, (operation) =>
+          allocateRecordedCommit(operation, schema, "graph-b", false),
+        ),
       ).resolves.toBeDefined();
       expect(
         advisoryLockIndices(logged.statements, RECORDED_CLOCK_ADVISORY_LOCK),
@@ -756,7 +759,9 @@ describe("T15 — J2 lockRecordedClock (via allocateRecordedCommit)", () => {
     try {
       logged.reset();
       await expect(
-        allocateRecordedCommit(logged.backend, schema, "graph-b", false),
+        withBackendWrite(logged.backend, (operation) =>
+          allocateRecordedCommit(operation, schema, "graph-b", false),
+        ),
       ).resolves.toBeDefined();
       expect(
         advisoryLockIndices(logged.statements, RECORDED_CLOCK_ADVISORY_LOCK),
@@ -773,7 +778,9 @@ describe("T15 — J2 lockRecordedClock (via allocateRecordedCommit)", () => {
     try {
       logged.reset();
       await expect(
-        allocateRecordedCommit(logged.backend, schema, "graph-b", false),
+        withBackendWrite(logged.backend, (operation) =>
+          allocateRecordedCommit(operation, schema, "graph-b", false),
+        ),
       ).resolves.toBeDefined();
       expect(
         advisoryLockIndices(logged.statements, RECORDED_CLOCK_ADVISORY_LOCK),
@@ -790,7 +797,9 @@ describe("T15 — J2 lockRecordedClock (via allocateRecordedCommit)", () => {
     try {
       logged.reset();
       await expect(
-        allocateRecordedCommit(logged.backend, schema, "graph-b", false),
+        withBackendWrite(logged.backend, (operation) =>
+          allocateRecordedCommit(operation, schema, "graph-b", false),
+        ),
       ).resolves.toBeDefined();
       expect(
         advisoryLockIndices(logged.statements, RECORDED_CLOCK_ADVISORY_LOCK),
@@ -807,7 +816,9 @@ describe("T15 — J2 lockRecordedClock (via allocateRecordedCommit)", () => {
     try {
       logged.reset();
       await expect(
-        allocateRecordedCommit(logged.backend, schema, "graph-b", false),
+        withBackendWrite(logged.backend, (operation) =>
+          allocateRecordedCommit(operation, schema, "graph-b", false),
+        ),
       ).resolves.toBeDefined();
       expect(
         rowFenceAcquireIndices(
@@ -833,11 +844,8 @@ describe("T15 — J2 lockRecordedClock (via allocateRecordedCommit)", () => {
       try {
         logged.reset();
         await expect(
-          allocateRecordedCommit(
-            logged.backend,
-            schema,
-            "graph-b",
-            ownsWriteLock,
+          withBackendWrite(logged.backend, (operation) =>
+            allocateRecordedCommit(operation, schema, "graph-b", ownsWriteLock),
           ),
         ).resolves.toBeDefined();
         expect(
@@ -868,7 +876,9 @@ describe("T15 — J2 lockRecordedClock (via allocateRecordedCommit)", () => {
       const target = overlayCapabilities(logged.backend, undeclared);
       logged.reset();
       await expect(
-        allocateRecordedCommit(target, schema, "graph-b", false),
+        withBackendWrite(target, (operation) =>
+          allocateRecordedCommit(operation, schema, "graph-b", false),
+        ),
       ).rejects.toThrow(
         expect.objectContaining({
           details: expect.objectContaining({
