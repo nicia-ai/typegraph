@@ -101,16 +101,16 @@
       "baseline": 4000
     },
     "perf:claim-h1:allocatedBytes": {
-      "floor": 464510,
-      "baseline": 464510
+      "floor": 449792,
+      "baseline": 449792
     },
     "perf:claim-h1:awaits": {
       "floor": 236004,
       "baseline": 236004
     },
     "perf:claim-h1:calls": {
-      "floor": 3711348,
-      "baseline": 3711348
+      "floor": 3688348,
+      "baseline": 3688348
     },
     "perf:claim-h1:statements": {
       "floor": 9000,
@@ -133,16 +133,16 @@
       "baseline": 3000
     },
     "perf:node-create-h1:allocatedBytes": {
-      "floor": 309935,
-      "baseline": 309935
+      "floor": 293493,
+      "baseline": 293493
     },
     "perf:node-create-h1:awaits": {
       "floor": 222004,
       "baseline": 222004
     },
     "perf:node-create-h1:calls": {
-      "floor": 3088000,
-      "baseline": 3088000
+      "floor": 3061000,
+      "baseline": 3061000
     },
     "perf:node-create-h1:statements": {
       "floor": 8000,
@@ -165,16 +165,16 @@
       "baseline": 4000
     },
     "perf:node-update-h1:allocatedBytes": {
-      "floor": 358890,
-      "baseline": 358890
+      "floor": 343785,
+      "baseline": 343785
     },
     "perf:node-update-h1:awaits": {
       "floor": 222004,
       "baseline": 222004
     },
     "perf:node-update-h1:calls": {
-      "floor": 3280000,
-      "baseline": 3280000
+      "floor": 3253000,
+      "baseline": 3253000
     },
     "perf:node-update-h1:statements": {
       "floor": 9000,

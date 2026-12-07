@@ -143,7 +143,7 @@ const INVENTORY: readonly InventoryEntry[] = [
     kind: "deriveBackend",
     ordinal: 1,
     fingerprint:
-      "deriveBackend(base, overrideTableMembers(base, table, restates))",
+      "deriveBackend(base, overrideTableMembers(base, table, restates, isCaptureOverrideTable(table) ? operationSession(operation) : undefined))",
     reason:
       "A transaction operation with an override table in front of its handle (the statement facade's withOverrides): a derivation of the call's own handle whose statements stay charged to the call.",
   },
@@ -152,7 +152,8 @@ const INVENTORY: readonly InventoryEntry[] = [
     symbol: "installSessionCaptureOverrides",
     kind: "deriveBackend",
     ordinal: 1,
-    fingerprint: "deriveBackend(held, overrideTableMembers(held, table, true))",
+    fingerprint:
+      "deriveBackend(held, overrideTableMembers(held, table, true, isCaptureOverrideTable(table) ? session : undefined))",
     reason:
       "A session capture table installed on the session's surface (recorded capture, the mutation witness): the derivation remains on the session, which openBoundTransactionSession never reassigns, restating capabilities.",
   },
