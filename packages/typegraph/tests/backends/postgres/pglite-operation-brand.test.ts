@@ -82,7 +82,7 @@ for (const engine of ["SQLite", "PGlite"] as const) {
       const foreignOperationName = { "typegraph.operation": true };
 
       await backend.transaction((transaction) => {
-        const session = openTransactionSession(transaction);
+        const session = openTransactionSession(transaction, "adopted");
         const rootOperation = enterOperation(session);
         const sessionOperation = enterOperation(session, rootOperation);
         withKernelStep(rootOperation, (stepSource) => {

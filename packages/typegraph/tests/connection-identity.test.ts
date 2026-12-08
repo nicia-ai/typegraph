@@ -282,13 +282,13 @@ describe("one connection is not one transaction", () => {
 
     const states = [
       await first.transactionWithNative((target) =>
-        Promise.resolve(openTransactionSession(target).native),
+        Promise.resolve(openTransactionSession(target, "adopted").native),
       ),
       await second.transactionWithNative((target) =>
-        Promise.resolve(openTransactionSession(target).native),
+        Promise.resolve(openTransactionSession(target, "adopted").native),
       ),
       await first.transactionWithNative((target) =>
-        Promise.resolve(openTransactionSession(target).native),
+        Promise.resolve(openTransactionSession(target, "adopted").native),
       ),
     ];
 
@@ -310,12 +310,16 @@ describe("one connection is not one transaction", () => {
     expect(sharesSerializedTransactionResource(owner, proxy)).toBe(true);
 
     const observed = await owner.transactionWithNative((target, native) => {
-      const opener = openTransactionSession(target).native;
+      const opener = openTransactionSession(target, "adopted").native;
       return Promise.resolve({
-        ownerJoin: openTransactionSession(owner.adoptTransaction(native))
-          .native,
-        proxyJoin: openTransactionSession(proxy.adoptTransaction(proxyDb))
-          .native,
+        ownerJoin: openTransactionSession(
+          owner.adoptTransaction(native),
+          "adopted",
+        ).native,
+        proxyJoin: openTransactionSession(
+          proxy.adoptTransaction(proxyDb),
+          "adopted",
+        ).native,
         opener,
       });
     });

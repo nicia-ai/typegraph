@@ -222,7 +222,7 @@
     },
     "raw:store": {
       "floor": 16,
-      "baseline": 29
+      "baseline": 30
     },
     "read-only-guarantee:rows": {
       "floor": 17,

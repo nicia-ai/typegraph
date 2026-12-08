@@ -96,6 +96,7 @@ describe("the write gateway over a PostgreSQL transaction session", () => {
       ).not.toEqual([]);
       const session = openTransactionSession(
         transaction as unknown as StoreTransactionBackend,
+        "adopted",
       );
       const operation = enterOperation(session);
       const layers = {
@@ -169,6 +170,7 @@ describe("the write gateway over a PostgreSQL transaction session", () => {
       local.backend.transaction(async (transaction) => {
         const session = openTransactionSession(
           transaction as unknown as StoreTransactionBackend,
+          "adopted",
         );
         const root = enterOperation(session);
 

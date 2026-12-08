@@ -206,7 +206,7 @@ export class ExecutableProjectionQuery<
     backend: GraphBackend | StoreTransactionBackend,
   ): Promise<readonly Result[]> {
     return this.#executeWithBracket((run) =>
-      runTargetRead(enterTargetOperation(backend), run),
+      runTargetRead(enterTargetOperation(backend, "adopted"), run),
     );
   }
   /**

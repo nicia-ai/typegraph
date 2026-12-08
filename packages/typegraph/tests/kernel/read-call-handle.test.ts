@@ -35,7 +35,7 @@ async function expectIndependentReadHandles(
   backend: GraphBackend,
 ): Promise<void> {
   await backend.transaction((transaction) => {
-    const session = openTransactionSession(transaction);
+    const session = openTransactionSession(transaction, "adopted");
     const observer = enterOperation(session);
     const first = enterReadCall(session);
     const second = enterReadCall(session);
@@ -65,7 +65,7 @@ async function expectIndependentQueryExecutions(
   backend: GraphBackend,
 ): Promise<void> {
   await backend.transaction(async (transaction) => {
-    const session = openTransactionSession(transaction);
+    const session = openTransactionSession(transaction, "adopted");
     const observer = enterOperation(session);
     const firstGate = gate();
     const secondGate = gate();

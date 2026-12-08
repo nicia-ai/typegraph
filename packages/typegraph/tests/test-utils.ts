@@ -658,7 +658,7 @@ export function matchingArray(items: unknown[]): unknown {
 export function enterTransactionOperation(
   transaction: StoreTransactionBackend,
 ): Operation {
-  return enterOperation(openTransactionSession(transaction));
+  return enterOperation(openTransactionSession(transaction, "adopted"));
 }
 
 /**

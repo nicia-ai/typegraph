@@ -14,7 +14,7 @@ describe("callback backend execution lifetime", () => {
     const sourceBackend = createTestBackend();
     const scope = scopeBackendExecution(
       sourceBackend,
-      openTransactionSession(sourceBackend),
+      openTransactionSession(sourceBackend, "adopted"),
     );
     const deferredRead = () =>
       scope.backend.getNode("graph", "Person", "missing");
@@ -33,7 +33,7 @@ describe("callback backend execution lifetime", () => {
     const sourceBackend = createTestBackend();
     const scope = scopeBackendExecution(
       sourceBackend,
-      openTransactionSession(sourceBackend),
+      openTransactionSession(sourceBackend, "adopted"),
     );
     const deferredWrite = () =>
       scope.backend.insertNode({

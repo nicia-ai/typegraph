@@ -76,7 +76,7 @@ describe("schema-fence lease savepoint checkpoint", () => {
     it(`a unit that rolls back takes back the lease it added (${scope})`, async () => {
       const backend = createTestBackend();
       const observed = await backend.transaction(async (transaction) => {
-        const session = openTransactionSession(transaction);
+        const session = openTransactionSession(transaction, "adopted");
         const operation = enterOperation(session);
         let leasedInsideUnit = false;
         let leasedAfterRollback = false;

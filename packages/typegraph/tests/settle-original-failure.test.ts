@@ -27,7 +27,9 @@ it("rethrows the work failure when boundary judgment also fails", async () => {
   const workFailure = new Error("work failed");
   const backend = createTestBackend();
   await backend.transaction(async (transaction) => {
-    const call = enterCall(enterOperation(openTransactionSession(transaction)));
+    const call = enterCall(
+      enterOperation(openTransactionSession(transaction, "adopted")),
+    );
     await expect(
       runSettledCall(call, () => Promise.reject(workFailure)),
     ).rejects.toBe(workFailure);

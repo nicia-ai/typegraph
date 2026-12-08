@@ -375,7 +375,7 @@ describe.each(ENGINES)("the Store's kernel registry on $name", (engine) => {
         Object.defineProperty(missing, "executeStatement", {
           value: undefined,
         });
-        const root = enterOperation(openTransactionSession(missing));
+        const root = enterOperation(openTransactionSession(missing, "adopted"));
         const operation = requireDefined(kernelOperationOf(root));
         let refusal: unknown;
         try {
@@ -504,7 +504,7 @@ describe.each(ENGINES)("the Store's kernel registry on $name", (engine) => {
             insertNode: () => Promise.reject(failure),
             getNode: () => Promise.reject(failure),
           });
-          const session = openTransactionSession(failing);
+          const session = openTransactionSession(failing, "adopted");
           const root = enterCall(enterOperation(session));
           const since = operationEffectMarks(root);
           const kernelSince = STORE_KERNEL.effectMark(
@@ -536,7 +536,9 @@ describe.each(ENGINES)("the Store's kernel registry on $name", (engine) => {
     it("does not reuse a prior kernel mark while a second opener extent is lazy", async () => {
       const backend = await engine.backend();
       await backend.transaction(async (transaction) => {
-        const root = enterOperation(openTransactionSession(transaction));
+        const root = enterOperation(
+          openTransactionSession(transaction, "adopted"),
+        );
         await withOpenerExtent(root, () =>
           root.backend.deleteNode({
             graphId: "lazy-mark",
@@ -693,7 +695,9 @@ describe.each(ENGINES)("the Store's kernel registry on $name", (engine) => {
         const missing = deriveBackend(transaction, {});
         Object.defineProperty(missing, "getNode", { value: undefined });
         Object.defineProperty(missing, "deleteNode", { value: undefined });
-        const operation = enterOperation(openTransactionSession(missing));
+        const operation = enterOperation(
+          openTransactionSession(missing, "adopted"),
+        );
         expect(hasStatement(operation, "getNode")).toBe(false);
         expect(hasStatement(operation, "deleteNode")).toBe(false);
         expect(statementMember(operation, "getNode")).toBeUndefined();
@@ -828,7 +832,7 @@ describe.each(ENGINES)("the Store's kernel registry on $name", (engine) => {
     it("refuses an invalid capture key at install in both Store and kernel", async () => {
       const backend = await engine.backend();
       await backend.transaction((transaction) => {
-        const session = openTransactionSession(transaction);
+        const session = openTransactionSession(transaction, "adopted");
         const invalid = {};
         Reflect.set(invalid, "getNode", () => Promise.resolve(undefined));
         Reflect.set(invalid, "getNodes", () => Promise.resolve(undefined));
@@ -881,7 +885,9 @@ describe.each(ENGINES)("the Store's kernel registry on $name", (engine) => {
             return original;
           },
         });
-        const operation = enterOperation(openTransactionSession(observed));
+        const operation = enterOperation(
+          openTransactionSession(observed, "adopted"),
+        );
         const overlaid = withOverrides(
           operation,
           { deleteNode: (next, ...args) => next(...args) },
@@ -911,7 +917,9 @@ describe.each(ENGINES)("the Store's kernel registry on $name", (engine) => {
             return original;
           },
         });
-        const operation = enterOperation(openTransactionSession(observed));
+        const operation = enterOperation(
+          openTransactionSession(observed, "adopted"),
+        );
         const overlaid = withOverrides(
           operation,
           { deleteNode: (next, ...args) => next(...args) },
@@ -931,7 +939,7 @@ describe.each(ENGINES)("the Store's kernel registry on $name", (engine) => {
       const graph = nextGraph();
       const backend = await engine.backend();
       await backend.transaction(async (transaction) => {
-        const session = openTransactionSession(transaction);
+        const session = openTransactionSession(transaction, "adopted");
         const root = enterOperation(session);
         const early = enterOperation(session, root);
         const earlySibling = enterOperation(session, root);

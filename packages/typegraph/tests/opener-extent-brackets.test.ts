@@ -1824,6 +1824,7 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
       await counterBackend.transaction(async (counterTx) => {
         const counterSession = openTransactionSession(
           counterTx as unknown as StoreTransactionBackend,
+          "adopted",
         );
 
         for (const endMode of ["ended", "aborted"] as const) {
@@ -2115,6 +2116,7 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
       await counterBackend.transaction(async (counterTx) => {
         const counterSession = openTransactionSession(
           counterTx as unknown as StoreTransactionBackend,
+          "adopted",
         );
 
         // 1. Site 5 lockSealed pre-dispatch throw: starts 0 kernel calls,
@@ -2669,6 +2671,7 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
         await counterBackend.transaction(async (counterTx) => {
           const counterSession = openTransactionSession(
             counterTx as unknown as StoreTransactionBackend,
+            "adopted",
           );
           let beforeFlushSeq = -1;
           try {
@@ -2894,6 +2897,7 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
               return enterOperation(
                 openTransactionSession(
                   atomicTarget as unknown as StoreTransactionBackend,
+                  "adopted",
                 ),
               );
             })()

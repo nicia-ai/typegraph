@@ -17,8 +17,10 @@ import { createTestBackend } from "../test-utils";
 
 async function expectLateInstallRefused(backend: GraphBackend): Promise<void> {
   await backend.transaction(async (transaction) => {
-    const { session } = await openBoundTransactionSession(transaction, () =>
-      Promise.resolve(),
+    const { session } = await openBoundTransactionSession(
+      transaction,
+      "adopted",
+      () => Promise.resolve(),
     );
     const call = enterCall(enterOperation(session));
     let captured = 0;
@@ -66,7 +68,7 @@ async function expectRejectedBinderEscaped(
   await backend.transaction(async (transaction) => {
     let opened: TransactionSession | undefined;
     await expect(
-      openBoundTransactionSession(transaction, (session) => {
+      openBoundTransactionSession(transaction, "adopted", (session) => {
         opened = session;
         installSessionCaptureOverrides(session, {});
         throw new Error("binder rejected");

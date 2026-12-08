@@ -90,7 +90,7 @@ const graph = defineGraph({
 });
 
 function stateOf(target: TransactionBackend): NativeTransactionState {
-  return openTransactionSession(target).native;
+  return openTransactionSession(target, "adopted").native;
 }
 
 type ObservedBind = Readonly<{
@@ -126,7 +126,8 @@ function stateOfAdoption(
   backend: AdapterBackend<AnySqliteDatabase>,
   handle: AnySqliteDatabase,
 ): NativeTransactionState {
-  return openTransactionSession(backend.adoptTransaction(handle)).native;
+  return openTransactionSession(backend.adoptTransaction(handle), "adopted")
+    .native;
 }
 
 /** What `run` rejects with, or `undefined` when it resolves. */
@@ -186,7 +187,7 @@ describe("engine binds on better-sqlite3", () => {
     const backend = createSqliteBackend(drizzle(client));
     const otherWrapper = drizzle(client);
     await backend.transactionWithNative((target) => {
-      const opener = openTransactionSession(target).native;
+      const opener = openTransactionSession(target, "adopted").native;
       expect(stateOfAdoption(backend, otherWrapper)).toBe(opener);
       return Promise.resolve();
     });
@@ -197,7 +198,7 @@ describe("engine binds on better-sqlite3", () => {
     const owner = createSqliteBackend(database);
     const rival = createSqliteBackend(database);
     await owner.transactionWithNative(async (target, native) => {
-      const opener = openTransactionSession(target).native;
+      const opener = openTransactionSession(target, "adopted").native;
       // The rival's queue is its own, so its BEGIN reaches the connection
       // while the owner's transaction is open, and SQLite refuses it.
       const rivalAttempt = rival

@@ -34,7 +34,7 @@ describe("narrowSessionSurface", () => {
   it("hands the narrowed surface to later operations of the same session, keeping earlier operations and the undecorated holding", async () => {
     const backend = createTestBackend();
     await backend.transaction((transaction: TransactionBackend) => {
-      const session = openTransactionSession(transaction);
+      const session = openTransactionSession(transaction, "adopted");
       const earlier = enterOperation(session);
       const guarded = deriveBackend(sessionSurface(session), {});
       expect(narrowSessionSurface(session, guarded)).toBe(session);
@@ -52,9 +52,9 @@ describe("narrowSessionSurface", () => {
   it("refuses a surface that is not derived from the current one", async () => {
     const backend = createTestBackend();
     await backend.transaction((transaction: TransactionBackend) => {
-      const session = openTransactionSession(transaction);
+      const session = openTransactionSession(transaction, "adopted");
       const unrelated = enterOperation(
-        openTransactionSession({} as TransactionBackend),
+        openTransactionSession({} as TransactionBackend, "adopted"),
       ).backend;
       expect(() => narrowSessionSurface(session, unrelated)).toThrow(
         new TypeError(
@@ -71,7 +71,7 @@ describe("narrowSessionSurface", () => {
   it("refuses a surface derived from one root call's write-gateway layer", async () => {
     const backend = createTestBackend();
     await backend.transaction((transaction: TransactionBackend) => {
-      const session = openTransactionSession(transaction);
+      const session = openTransactionSession(transaction, "adopted");
       const callLayer = enterOperation(session).backend;
       const overCallLayer = deriveBackend(callLayer, {});
       for (const surface of [callLayer, overCallLayer]) {
@@ -93,9 +93,9 @@ describe("narrowSessionSurface", () => {
     await backend.transaction((transaction: TransactionBackend) => {
       // An evolved transaction's session holds its schema-write call's handle.
       const adoptedCall = enterOperation(
-        openTransactionSession(transaction),
+        openTransactionSession(transaction, "adopted"),
       ).backend;
-      const session = openTransactionSession(adoptedCall);
+      const session = openTransactionSession(adoptedCall, "adopted");
       const guarded = deriveBackend(sessionSurface(session), {});
       expect(narrowSessionSurface(session, guarded)).toBe(session);
       expect(gatewaySessionBackend(enterOperation(session).backend)).toBe(

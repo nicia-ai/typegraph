@@ -623,7 +623,9 @@ export function registerSavepointRecoveryIntegrationTests(
       let scope: RecordedTransactionScope | undefined;
       let captured: OperationBackend | undefined;
       await backend.transaction(async (transaction) => {
-        const operation = enterOperation(openTransactionSession(transaction));
+        const operation = enterOperation(
+          openTransactionSession(transaction, "adopted"),
+        );
         await operation.backend.insertNode(savepointNote("kept-before"));
         await runRecordedTransactionSavepoint(
           operation,
@@ -686,7 +688,9 @@ export function registerSavepointRecoveryIntegrationTests(
       const before = await recordedCount();
       await expect(
         backend.transaction(async (transaction) => {
-          const operation = enterOperation(openTransactionSession(transaction));
+          const operation = enterOperation(
+            openTransactionSession(transaction, "adopted"),
+          );
           const scope = openScope(operation);
           const captured = withOverrides(
             operation,

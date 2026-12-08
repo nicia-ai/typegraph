@@ -132,7 +132,22 @@ const BOUNDARY_MINT_SITES = [
   },
   {
     file: MINT_MODULE,
+    function: "storeSchemaWriteTransaction",
+    route: "assertion",
+  },
+  {
+    file: MINT_MODULE,
     function: "storeCommitSchemaVersionWithPreflight",
+    route: "assertion",
+  },
+  {
+    file: MINT_MODULE,
+    function: "storeCommitSchemaVersionWithPreflight",
+    route: "assertion",
+  },
+  {
+    file: MINT_MODULE,
+    function: "storeSetActiveVersionWithPreflight",
     route: "assertion",
   },
   {
@@ -182,7 +197,7 @@ function executeEdgeCreate(
   edge: CreateEdgeInput,
   backend: StatementBackend,
 ): Promise<Edge> {
-  return executeEdgeCreateEntry(context, edge, enterTargetOperation(backend));
+  return executeEdgeCreateEntry(context, edge, enterTargetOperation(backend, "adopted"));
 }
 
 declare const raw: TransactionBackend;
@@ -921,7 +936,7 @@ const RAW_TRANSACTION_CASES: readonly RawTransactionCase[] = [
   },
   {
     route: "a transaction callback that receives the Store-facing type",
-    code: `export function narrowedCallback() { return root.transaction(async (tx: StoreTransactionBackend) => enterOperation(openTransactionSession(tx)).backend.getNode("graph", "Kind", "id")); }`,
+    code: `export function narrowedCallback() { return root.transaction(async (tx: StoreTransactionBackend) => enterOperation(openTransactionSession(tx, "begin")).backend.getNode("graph", "Kind", "id")); }`,
     typeErrors: [],
     scan: [],
     allowed:
@@ -968,20 +983,20 @@ const RAW_TRANSACTION_CASES: readonly RawTransactionCase[] = [
   },
   {
     route: "an assertion forging the engine type a Store transaction records",
-    code: `export async function forgedRecord() { await enterOperation(openTransactionSession<SchemaWriteTransactionBackend>(narrowed as StoreTransactionBackend<SchemaWriteTransactionBackend>)).backend.executeSchemaDdl("SELECT 1"); }`,
+    code: `export async function forgedRecord() { await enterOperation(openTransactionSession<SchemaWriteTransactionBackend>(narrowed as StoreTransactionBackend<SchemaWriteTransactionBackend>, "begin")).backend.executeSchemaDdl("SELECT 1"); }`,
     typeErrors: [],
     scan: ["assertion"],
   },
   {
     route:
       "an ordinary transaction callback annotated as the schema-write transaction",
-    code: `export function claimedSchemaWrite() { return root.transaction(async (tx: StoreTransactionBackend<SchemaWriteTransactionBackend>) => enterOperation(openTransactionSession<SchemaWriteTransactionBackend>(tx)).backend.executeSchemaDdl("SELECT 1")); }`,
+    code: `export function claimedSchemaWrite() { return root.transaction(async (tx: StoreTransactionBackend<SchemaWriteTransactionBackend>) => enterOperation(openTransactionSession<SchemaWriteTransactionBackend>(tx, "begin")).backend.executeSchemaDdl("SELECT 1")); }`,
     typeErrors: [2345],
     scan: [],
   },
   {
     route: "an ordinary transaction callback annotated as the preflight target",
-    code: `export function claimedPreflight() { return root.transaction(async (tx: StoreTransactionBackend<SchemaCommitPreflightBackend>) => enterOperation(openTransactionSession<SchemaCommitPreflightBackend>(tx)).backend.executeSchemaDdl?.("SELECT 1")); }`,
+    code: `export function claimedPreflight() { return root.transaction(async (tx: StoreTransactionBackend<SchemaCommitPreflightBackend>) => enterOperation(openTransactionSession<SchemaCommitPreflightBackend>(tx, "begin")).backend.executeSchemaDdl?.("SELECT 1")); }`,
     typeErrors: [2345],
     scan: [],
   },
@@ -1093,30 +1108,26 @@ const BOUNDARY_MINT_NAMES = Object.keys(
 ) as readonly (keyof typeof BOUNDARY_MINT_MEMBERS)[];
 
 /**
- * The session-opening calls in each boundary mint that hands its callback an
- * operation: one session opened over the transaction the engine passes, and
- * one operation entered from it. The schema routing instrument observes the
+ * The direct-session call in each boundary mint that hands its callback an
+ * operation. The schema routing instrument observes the
  * operation a mint's callback receives, not these calls (an intra-module call
  * never reaches a spy on the module's exports), so a second session opened
  * inside a mint is caught here.
  */
 const BOUNDARY_MINT_SESSION_CALLS = {
   storeSchemaWriteTransaction: [
-    "enterOperation(openTransactionSession<SchemaWriteTransactionBackend>(transaction))",
-    "openTransactionSession<SchemaWriteTransactionBackend>(transaction)",
+    "withDirectSession(transaction,(operation)=>fn(operationasOperation<SchemaWriteTransactionBackend>))",
   ],
   storeCommitSchemaVersionWithPreflight: [
-    "enterOperation(openTransactionSession<SchemaCommitPreflightBackend>(transaction))",
-    "openTransactionSession<SchemaCommitPreflightBackend>(transaction)",
+    "withDirectSession(transaction,(operation)=>preflight(operationasOperation<SchemaCommitPreflightBackend>))",
   ],
   storeSetActiveVersionWithPreflight: [
-    "enterOperation(openTransactionSession<SchemaCommitPreflightBackend>(transaction))",
-    "openTransactionSession<SchemaCommitPreflightBackend>(transaction)",
+    "withDirectSession(transaction,(operation)=>preflight(operationasOperation<SchemaCommitPreflightBackend>))",
   ],
 } as const;
 
 /**
- * Every `openTransactionSession` / `enterOperation` call in the body of the
+ * Every `withDirectSession` / `openTransactionSession` / `enterOperation` call in the body of the
  * mint module's function `name`, printed canonically without whitespace (so
  * formatting cannot move the pin).
  */
@@ -1135,7 +1146,8 @@ function sessionCallsIn(mintModule: ts.SourceFile, name: string): string[] {
       ts.isCallExpression(node) &&
       ts.isIdentifier(node.expression) &&
       (node.expression.text === "openTransactionSession" ||
-        node.expression.text === "enterOperation")
+        node.expression.text === "enterOperation" ||
+        node.expression.text === "withDirectSession")
     ) {
       calls.push(
         printer

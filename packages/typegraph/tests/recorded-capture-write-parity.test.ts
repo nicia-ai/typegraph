@@ -44,7 +44,7 @@ function buildWrappers(): {
   const base = createTestBackend();
   const schema = createSqlSchema(base.tableNames);
   // The root is the stand-in, held as a transaction session's handle.
-  const operation = enterOperation(openTransactionSession(base));
+  const operation = enterOperation(openTransactionSession(base, "adopted"));
   const scope = createRecordedTransactionScope(
     operation,
     operation.backend,
@@ -105,7 +105,9 @@ describe("recorded-capture write-surface parity", () => {
   it("keeps an empty direct resolved-update batch as a no-op", async () => {
     const backend = createTestBackend();
     await backend.transaction(async (target) => {
-      const captureOperation = enterOperation(openTransactionSession(target));
+      const captureOperation = enterOperation(
+        openTransactionSession(target, "adopted"),
+      );
       const scope = createRecordedTransactionScope(
         captureOperation,
         captureOperation.backend,
@@ -131,7 +133,9 @@ describe("recorded-capture write-surface parity", () => {
     if (!statementExecution.supported) return;
 
     await backend.transaction(async (target) => {
-      const captureOperation = enterOperation(openTransactionSession(target));
+      const captureOperation = enterOperation(
+        openTransactionSession(target, "adopted"),
+      );
       const scope = createRecordedTransactionScope(
         captureOperation,
         captureOperation.backend,
@@ -177,7 +181,9 @@ describe("recorded-capture write-surface parity", () => {
     if (!statementExecution.supported) return;
 
     await backend.transaction(async (target) => {
-      const captureOperation = enterOperation(openTransactionSession(target));
+      const captureOperation = enterOperation(
+        openTransactionSession(target, "adopted"),
+      );
       const scope = createRecordedTransactionScope(
         captureOperation,
         captureOperation.backend,
@@ -239,7 +245,7 @@ describe("recorded-capture write-surface parity", () => {
         },
       });
       const captureOperation = enterOperation(
-        openTransactionSession(releaseFailureTarget),
+        openTransactionSession(releaseFailureTarget, "adopted"),
       );
       const scope = createRecordedTransactionScope(
         captureOperation,
@@ -300,7 +306,9 @@ describe("recorded-capture write-surface parity", () => {
             await executeStatement(statement);
           },
         });
-        const operation = enterOperation(openTransactionSession(failing));
+        const operation = enterOperation(
+          openTransactionSession(failing, "adopted"),
+        );
         await runRecordedTransactionSavepoint(
           operation,
           operation.backend,
@@ -318,7 +326,7 @@ describe("recorded-capture write-surface parity", () => {
   });
 
   it("refuses a session whose recorded slot holds a value recorded capture did not bind, instead of reading it as unbound", () => {
-    const session = openTransactionSession(createTestBackend());
+    const session = openTransactionSession(createTestBackend(), "adopted");
     const operation = enterOperation(session);
     expect(recordedTransactionControlTarget(operation)).toBe(operation.backend);
     session.recorded.binding = { foreign: true };
@@ -344,7 +352,9 @@ describe("recorded-capture write-surface parity", () => {
       if (!statementExecution.supported)
         throw new Error("Fixture requires statement execution");
       return backend.transaction(async (target) => {
-        const captureOperation = enterOperation(openTransactionSession(target));
+        const captureOperation = enterOperation(
+          openTransactionSession(target, "adopted"),
+        );
         const scope = createRecordedTransactionScope(
           captureOperation,
           captureOperation.backend,
@@ -444,7 +454,7 @@ describe("recorded-capture write-surface parity", () => {
           },
         });
         const captureOperation = enterOperation(
-          openTransactionSession(countedTarget),
+          openTransactionSession(countedTarget, "adopted"),
         );
         const scope = createRecordedTransactionScope(
           captureOperation,

@@ -513,12 +513,17 @@ describe("a read enters its operation at execution", () => {
       expect(people).toHaveLength(2);
       expect(knowsFromAlice).toHaveLength(1);
       expect(aggregated).toEqual([{ people: 2 }]);
-      // The batch's own entry, then one per item.
+      // The batch opens one direct session; each item enters through executeOn.
+      const opened = openedSessions();
+      expect(opened).toHaveLength(1);
+      const [batchSession] = opened;
+      if (batchSession === undefined) throw new Error("no batch session");
+      expectEnteredFrom("batch", batchSession, 1);
       const sessions = targetEntries().map((entry) =>
         operationEntrySession(entry),
       );
-      expect(sessions).toHaveLength(4);
-      expect(new Set(sessions).size).toBe(4);
+      expect(sessions).toHaveLength(3);
+      expect(new Set([batchSession, ...sessions]).size).toBe(4);
       for (const session of sessions) expect(session).toBeDefined();
     });
   });

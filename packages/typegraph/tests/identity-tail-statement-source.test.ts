@@ -237,7 +237,7 @@ describe("I-tail-O-facade: identity facade reads and mutations route through the
         );
         const facade = createIdentityFacade({
           context: rootContext,
-          scope: openTransactionSession(overlaid.backend),
+          scope: openTransactionSession(overlaid.backend, "adopted"),
           callContext: (target) => ({ ...rootContext, backend: target }),
         });
 

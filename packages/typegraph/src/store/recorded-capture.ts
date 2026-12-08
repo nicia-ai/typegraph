@@ -65,7 +65,7 @@ import {
   runInsertBatchReturning,
   runInsertNoReturn,
 } from "./insert-dispatch";
-import { STORE_KERNEL } from "./kernel-binding";
+import { STORE_KERNEL, withDirectSession } from "./kernel-binding";
 import {
   assertNativeTransactionLive,
   doomNativeTransaction,
@@ -76,11 +76,10 @@ import {
   assertTransactionSessionOpen,
   closeOperationUnit,
   enterOperation,
+  finishSessionBinding,
   installSessionCaptureOverrides,
   kernelUnitParentOf,
-  openBoundTransactionSession,
   openOperationUnit,
-  openTransactionSession,
   type Operation,
   type OperationBackend,
   type OperationEntry,
@@ -1547,36 +1546,37 @@ async function runCapturedAutocommit<T>(
   return backend.transaction(async (transaction: StoreTransactionBackend) => {
     // The capture unit opened this transaction: its session opens here, and
     // the write and the flush run as one operation of it.
-    const opened = openTransactionSession(transaction);
-    const operation = enterOperation(opened);
-    const target = operation.backend;
-    const releaseGraphCapture =
-      graphId === undefined ? undefined : (
-        holdRecordedGraphCapture(operationSession(operation).native, graphId)
-      );
-    try {
-      await assertRecordedCaptureTransactionIsolation(target);
-      // The bundled transaction opened BEGIN IMMEDIATE, so it owns the writer slot.
-      const scope = createRecordedTransactionScope(
-        operation,
-        target,
-        batchPointRead,
-        schema,
-        true,
-        captureInstall,
-      );
-      installSessionCaptureOverrides(opened, scope.captureOverrides);
+    return withDirectSession(transaction, async (operation) => {
+      const opened = operationSession(operation);
+      const target = operation.backend;
+      const releaseGraphCapture =
+        graphId === undefined ? undefined : (
+          holdRecordedGraphCapture(opened.native, graphId)
+        );
       try {
-        const result = await fn(enterOperation(opened, operation).backend);
-        await scope.flush();
-        return result;
+        await assertRecordedCaptureTransactionIsolation(target);
+        // The bundled transaction opened BEGIN IMMEDIATE, so it owns the writer slot.
+        const scope = createRecordedTransactionScope(
+          operation,
+          target,
+          batchPointRead,
+          schema,
+          true,
+          captureInstall,
+        );
+        installSessionCaptureOverrides(opened, scope.captureOverrides);
+        try {
+          const result = await fn(enterOperation(opened, operation).backend);
+          await scope.flush();
+          return result;
+        } finally {
+          // Failing writes must withdraw the capture's savepoint checkpoint.
+          scope.release();
+        }
       } finally {
-        // Failing writes must withdraw the capture's savepoint checkpoint.
-        scope.release();
+        releaseGraphCapture?.();
       }
-    } finally {
-      releaseGraphCapture?.();
-    }
+    });
   }, options);
 }
 
@@ -1622,63 +1622,63 @@ export function createRecordedBackend(
     const backendOptions = stripRecordedFlushOptions(options);
     assertRequestedRecordedIsolation(backend, backendOptions);
     return backend.transaction(async (transaction: StoreTransactionBackend) => {
-      let releaseGraphCapture: (() => void) | undefined;
-      try {
-        const {
-          session,
-          binding: { operation, scope },
-        } = await openBoundTransactionSession(
-          transaction,
-          async (opened, held) => {
-            const operation = enterOperation(opened);
-            const readOnly = backendOptions?.accessMode === "read_only";
-            if (!readOnly && graphId !== undefined) {
-              releaseGraphCapture = holdRecordedGraphCapture(
-                opened.native,
-                graphId,
-              );
-            }
-            await withOpenerExtent(operation, () =>
-              assertRecordedCaptureTransactionIsolation(
-                operation,
-                backendOptions,
-              ),
-            );
-            const scope = createRecordedTransactionScope(
-              operation,
-              held,
-              batchPointRead,
-              schema,
-              !readOnly,
-              captureInstall,
-            );
-            installSessionCaptureOverrides(opened, scope.captureOverrides);
-            return { operation, scope };
-          },
-        );
-        // A callback or flush that fails leaves the scope unflushed. Its
-        // native savepoint checkpoint is withdrawn whichever way it settles.
+      return withDirectSession(transaction, async (operation) => {
+        const session = operationSession(operation);
+        let releaseGraphCapture: (() => void) | undefined;
         try {
-          const result = await fn(session);
-          // The owned transaction rolls back when a savepoint failure doomed
-          // it, even if the callback caught the original error.
-          assertNativeTransactionLive(session.native);
-          if (observer === undefined && firePreCommitHook === undefined) {
-            await withOpenerExtent(operation, scope.flush);
-          } else {
-            await withOpenerExtent(operation, async () => {
-              const instants = await scope.flush();
-              observer?.(instants);
-              await firePreCommitHook?.(operation);
-            });
+          const scope = await (async () => {
+            try {
+              const readOnly = backendOptions?.accessMode === "read_only";
+              if (!readOnly && graphId !== undefined) {
+                releaseGraphCapture = holdRecordedGraphCapture(
+                  session.native,
+                  graphId,
+                );
+              }
+              await withOpenerExtent(operation, () =>
+                assertRecordedCaptureTransactionIsolation(
+                  operation,
+                  backendOptions,
+                ),
+              );
+              const scope = createRecordedTransactionScope(
+                operation,
+                operation.control,
+                batchPointRead,
+                schema,
+                !readOnly,
+                captureInstall,
+              );
+              installSessionCaptureOverrides(session, scope.captureOverrides);
+              return scope;
+            } finally {
+              finishSessionBinding(session);
+            }
+          })();
+          // A callback or flush that fails leaves the scope unflushed. Its
+          // native savepoint checkpoint is withdrawn whichever way it settles.
+          try {
+            const result = await fn(session);
+            // The owned transaction rolls back when a savepoint failure doomed
+            // it, even if the callback caught the original error.
+            assertNativeTransactionLive(session.native);
+            if (observer === undefined && firePreCommitHook === undefined) {
+              await withOpenerExtent(operation, scope.flush);
+            } else {
+              await withOpenerExtent(operation, async () => {
+                const instants = await scope.flush();
+                observer?.(instants);
+                await firePreCommitHook?.(operation);
+              });
+            }
+            return result;
+          } finally {
+            scope.release();
           }
-          return result;
         } finally {
-          scope.release();
+          releaseGraphCapture?.();
         }
-      } finally {
-        releaseGraphCapture?.();
-      }
+      });
     }, backendOptions);
   }
 

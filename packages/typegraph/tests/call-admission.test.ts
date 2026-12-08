@@ -25,7 +25,7 @@ import {
 import { createTestBackend } from "./test-utils";
 
 function session() {
-  return openTransactionSession({} as TransactionBackend);
+  return openTransactionSession({} as TransactionBackend, "adopted");
 }
 
 /** What `enter` throws, as its constructor name and message. */
@@ -107,8 +107,8 @@ describe("admitCall", () => {
   // own: `resolveNativeTransactionState`.)
   it("refuses a doomed native transaction at every admission point, through every session of it", () => {
     const backend = {} as TransactionBackend;
-    const first = openTransactionSession(backend);
-    const second = openTransactionSession(backend);
+    const first = openTransactionSession(backend, "adopted");
+    const second = openTransactionSession(backend, "adopted");
     expect(second.native).toBe(first.native);
     const enteredBefore = enterOperation(second);
     const cause = new Error("the unit's recovery failed");

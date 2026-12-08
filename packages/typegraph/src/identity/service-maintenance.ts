@@ -10,10 +10,9 @@ import { type SqlSchema } from "../query/compiler/schema";
 import { sql } from "../query/sql-fragment";
 import { asCompiledSelectSql } from "../query/sql-intent";
 import { type KindRegistry } from "../registry/kind-registry";
+import { withDirectSession } from "../store/kernel-binding";
 import {
-  enterOperation,
   isRootBackend,
-  openTransactionSession,
   type Operation,
   type OperationEntry,
   type StoreTransactionBackend,
@@ -135,9 +134,9 @@ async function runOnTransactionIfSupported(
   fn: (operation: Operation) => Promise<void>,
 ): Promise<void> {
   if (isRootBackend(entry)) {
-    await entry.transaction(async (transaction: StoreTransactionBackend) => {
-      await fn(enterOperation(openTransactionSession(transaction)));
-    });
+    await entry.transaction((transaction: StoreTransactionBackend) =>
+      withDirectSession(transaction, fn),
+    );
     return;
   }
   await fn(entry);

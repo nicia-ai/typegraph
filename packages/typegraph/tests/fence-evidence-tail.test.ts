@@ -80,7 +80,9 @@ describe("tail fence evidence", () => {
     const { backend } = createLocalSqliteBackend();
     try {
       await backend.transaction(async (transaction) => {
-        const operation = enterOperation(openTransactionSession(transaction));
+        const operation = enterOperation(
+          openTransactionSession(transaction, "adopted"),
+        );
         const lock = requireDefined(
           await lockGraphWriteByCombinedFence(
             operation,
@@ -122,10 +124,10 @@ describe("tail fence evidence", () => {
           },
         });
         const operation = enterOperation(
-          openTransactionSession(recordingTransaction),
+          openTransactionSession(recordingTransaction, "adopted"),
         );
         const sibling = enterOperation(
-          openTransactionSession(recordingTransaction),
+          openTransactionSession(recordingTransaction, "adopted"),
         );
         const callsAtStatement: unknown[] = [];
         const callsAfterStatement: unknown[] = [];
@@ -199,7 +201,9 @@ describe("tail fence evidence", () => {
         vector: false,
       });
       await backend.transaction(async (transaction) => {
-        const operation = enterOperation(openTransactionSession(transaction));
+        const operation = enterOperation(
+          openTransactionSession(transaction, "adopted"),
+        );
         const actualBackend = operation.backend;
         const wrongBackend = deriveBackend(actualBackend, {
           lockSchemaVersionAndGraphWrite: () => {
@@ -240,7 +244,7 @@ describe("tail fence evidence", () => {
     const { backend } = createLocalSqliteBackend();
     try {
       await backend.transaction(async (transaction) => {
-        const session = openTransactionSession(transaction);
+        const session = openTransactionSession(transaction, "adopted");
         const operation = enterOperation(session);
         const memo = createRecordedGraphLockMemo(session);
         const lock: GraphWriteLock | undefined =

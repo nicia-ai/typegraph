@@ -15,9 +15,8 @@ import {
 import { recordedAnchorsTable, type SqlSchema } from "../query/compiler/schema";
 import { sql } from "../query/sql-fragment";
 import { generateId } from "../utils/id";
+import { withDirectSession } from "./kernel-binding";
 import {
-  enterOperation,
-  openTransactionSession,
   type StatementBackend,
   type StoreTransactionBackend,
 } from "./operation-scope";
@@ -91,39 +90,40 @@ export async function rotateGraphAllocationOwner(
         backend.transaction(async (transaction: StoreTransactionBackend) => {
           // This unit opened the transaction: its session opens here, and
           // the unit runs as one operation of it.
-          const operation = enterOperation(openTransactionSession(transaction));
-          const target = operation.backend;
-          await lockSchemaVersionForStoreWrite(
-            { graphId, schemaVersion },
-            operation,
-          );
-          // The session this unit opened itself: no capture scope is bound to
-          // it, so it has no memo.
-          await lockRecordedGraphWrite(target, graphId, undefined);
-          const previous = await readGraphAllocationOwner(
-            target,
-            schema,
-            graphId,
-          );
-          assertGraphAllocationOwner(expectedOwner, previous, { graphId });
-          const origin = generateId();
-          await executeStatement(
-            operation,
-            sql`UPDATE ${schema.revisionOriginsTable} SET origin=${origin} WHERE graph_id=${graphId} AND origin=${expectedOwner.origin}`,
-          );
-          const owner = await recordedAnchorOwner(schema, origin);
-          assertGraphAllocationOwner(
-            owner,
-            await readGraphAllocationOwner(target, schema, graphId),
-            { graphId },
-          );
-          if (backend.capabilities.recordedAnchorLookup === true)
+          return withDirectSession(transaction, async (operation) => {
+            const target = operation.backend;
+            await lockSchemaVersionForStoreWrite(
+              { graphId, schemaVersion },
+              operation,
+            );
+            // The session this unit opened itself: no capture scope is bound to
+            // it, so it has no memo.
+            await lockRecordedGraphWrite(target, graphId, undefined);
+            const previous = await readGraphAllocationOwner(
+              target,
+              schema,
+              graphId,
+            );
+            assertGraphAllocationOwner(expectedOwner, previous, { graphId });
+            const origin = generateId();
             await executeStatement(
               operation,
-              sql`UPDATE ${recordedAnchorsTable(schema)} SET origin=${origin} WHERE graph_id=${graphId} AND origin=${expectedOwner.origin}`,
+              sql`UPDATE ${schema.revisionOriginsTable} SET origin=${origin} WHERE graph_id=${graphId} AND origin=${expectedOwner.origin}`,
             );
-          // Durable operation evidence is deliberately not rebound: a fork cannot replay its parent's caller keys.
-          return owner;
+            const owner = await recordedAnchorOwner(schema, origin);
+            assertGraphAllocationOwner(
+              owner,
+              await readGraphAllocationOwner(target, schema, graphId),
+              { graphId },
+            );
+            if (backend.capabilities.recordedAnchorLookup === true)
+              await executeStatement(
+                operation,
+                sql`UPDATE ${recordedAnchorsTable(schema)} SET origin=${origin} WHERE graph_id=${graphId} AND origin=${expectedOwner.origin}`,
+              );
+            // Durable operation evidence is deliberately not rebound: a fork cannot replay its parent's caller keys.
+            return owner;
+          });
         }),
     ),
     { dialect: backend.dialect, surface: "rotate-allocation-owner" },

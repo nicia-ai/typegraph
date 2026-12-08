@@ -394,7 +394,7 @@ describe("engine-native recorded time: transaction receipts (PGlite)", () => {
     await backend.transaction((txBackend) => {
       capabilitiesSeen.push(txBackend.capabilities.execution.atomicBatch);
       const witness = createMutationWitness();
-      const session = openTransactionSession(txBackend);
+      const session = openTransactionSession(txBackend, "adopted");
       witness.install(session);
       const wrapped = enterOperation(session).backend;
       capabilitiesSeen.push(wrapped.capabilities.execution.atomicBatch);

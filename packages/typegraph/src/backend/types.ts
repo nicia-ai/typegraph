@@ -29,7 +29,7 @@ import { type SerializedSchema } from "../schema/types";
 // types from this file, but a type-only import is erased at runtime, so this
 // back-edge creates no value cycle.
 import { type EdgeCardinalityAxisRef } from "../store/claims/edge-claims";
-import type { ReadCall } from "../store/operation-scope";
+import type { ReadCall, SessionOrigin } from "../store/operation-scope";
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 
 // ============================================================
@@ -4885,6 +4885,7 @@ export async function runOptionallyInTransaction<T>(
   fn: (
     target: GraphBackend | TransactionBackend,
     execution: OptionalTransactionExecution,
+    origin: SessionOrigin,
   ) => Promise<T>,
   options?: RunOptionallyInTransactionOptions,
 ): Promise<T> {
@@ -4893,11 +4894,11 @@ export async function runOptionallyInTransaction<T>(
     backend.capabilities.execution.interactiveTransactions
   ) {
     return backend.transaction(
-      (tx) => fn(tx, { mode: "interactive-transaction" }),
+      (tx) => fn(tx, { mode: "interactive-transaction" }, "begin"),
       options?.transaction,
     );
   }
-  return fn(options?.fallback ?? backend, { mode: "sequential" });
+  return fn(options?.fallback ?? backend, { mode: "sequential" }, "adopted");
 }
 
 // ============================================================

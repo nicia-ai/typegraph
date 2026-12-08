@@ -421,7 +421,7 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
     try {
       await backend.transaction(async (rawTx) => {
         const op = enterOperation(
-          openTransactionSession(createKeyedAdvisoryTx(rawTx)),
+          openTransactionSession(createKeyedAdvisoryTx(rawTx), "adopted"),
         );
         const lock = await lockRecordedGraphWrite(op, "g1", undefined);
         expect(isKeyedGraphWriteLock(lock)).toBe(true);
@@ -476,8 +476,8 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
             if (coordination !== "none") coordinationSeen.push(coordination);
           },
         });
-        const session = openTransactionSession(keyedTx);
-        const siblingSession = openTransactionSession(keyedTx);
+        const session = openTransactionSession(keyedTx, "adopted");
+        const siblingSession = openTransactionSession(keyedTx, "adopted");
         const memo = createRecordedGraphLockMemo(session);
         const op = enterOperation(session);
         const siblingOp = enterOperation(siblingSession);
@@ -697,7 +697,7 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
             firstSessionAcquisitions += 1;
           },
         });
-        const session = openTransactionSession(keyedTx);
+        const session = openTransactionSession(keyedTx, "adopted");
         firstSessionMemo = createRecordedGraphLockMemo(session);
         await lockRecordedGraphWrite(
           enterOperation(session),
@@ -711,7 +711,7 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
             secondSessionAcquisitions += 1;
           },
         });
-        const session = openTransactionSession(keyedTx);
+        const session = openTransactionSession(keyedTx, "adopted");
         const operation = enterOperation(session);
         await lockRecordedGraphWrite(
           operation,
@@ -766,7 +766,10 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
       // Unbracketed opener: every E-core step ends its call before returning
       // and leaves `[SESSION_UNBRACKETED]` empty.
       await backend.transaction(async (rawTx) => {
-        const session = openTransactionSession(createKeyedAdvisoryTx(rawTx));
+        const session = openTransactionSession(
+          createKeyedAdvisoryTx(rawTx),
+          "adopted",
+        );
         const opener = enterOperation(session);
         const memo = createRecordedGraphLockMemo(session);
 
@@ -877,7 +880,10 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
     const { backend } = createLocalSqliteBackend();
     try {
       await backend.transaction(async (rawTx) => {
-        const session = openTransactionSession(createKeyedAdvisoryTx(rawTx));
+        const session = openTransactionSession(
+          createKeyedAdvisoryTx(rawTx),
+          "adopted",
+        );
         const op = enterOperation(session);
 
         // Direction 1: handle-minted -> Operation-presented.
@@ -945,7 +951,7 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
             observedCallCounts.push(requireDefined(view).calls.size);
           },
         });
-        const session = openTransactionSession(keyedTx);
+        const session = openTransactionSession(keyedTx, "adopted");
         const opener = enterOperation(session);
         activeOpener.current = opener;
         const memo = createRecordedGraphLockMemo(session);
@@ -975,7 +981,7 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
             observedCallCounts.push(requireDefined(view).calls.size);
           },
         });
-        const session = openTransactionSession(keyedTx);
+        const session = openTransactionSession(keyedTx, "adopted");
         const opener = enterOperation(session);
         activeOpener.current = opener;
 
@@ -1143,8 +1149,8 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
     try {
       await backend.transaction(async (rawTx) => {
         const keyedTx = createKeyedAdvisoryTx(rawTx);
-        const sessionOne = openTransactionSession(keyedTx);
-        const sessionTwo = openTransactionSession(keyedTx);
+        const sessionOne = openTransactionSession(keyedTx, "adopted");
+        const sessionTwo = openTransactionSession(keyedTx, "adopted");
         const opOne = enterOperation(sessionOne);
         const opTwo = enterOperation(sessionTwo);
 
@@ -1228,15 +1234,17 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
             hasFencesTable: true,
           });
 
-          const opA = enterOperation(openTransactionSession(txA));
+          const opA = enterOperation(openTransactionSession(txA, "adopted"));
           const opAStaleNoRow = enterOperation(
-            openTransactionSession(txAStaleNoRow),
+            openTransactionSession(txAStaleNoRow, "adopted"),
           );
           const opAStaleWithRow = enterOperation(
-            openTransactionSession(txAStaleWithRow),
+            openTransactionSession(txAStaleWithRow, "adopted"),
           );
-          const opACmd = enterOperation(openTransactionSession(txACmd));
-          const opB = enterOperation(openTransactionSession(txB));
+          const opACmd = enterOperation(
+            openTransactionSession(txACmd, "adopted"),
+          );
+          const opB = enterOperation(openTransactionSession(txB, "adopted"));
 
           const lockA = await lockRecordedGraphWrite(opA, "graph-a", undefined);
           const lockAStaleNoRow = await lockRecordedGraphWrite(
@@ -1491,7 +1499,7 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
       await backend.transaction(async (rawTx) => {
         const keyedTx = createKeyedAdvisoryTx(rawTx);
 
-        const session = openTransactionSession(keyedTx);
+        const session = openTransactionSession(keyedTx, "adopted");
         const op = enterOperation(session);
 
         let lockInsideSavepoint: GraphWriteLock | undefined;
@@ -1595,7 +1603,7 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
     try {
       await backend.transaction(async (rawTx) => {
         const keyedTx = createKeyedAdvisoryTx(rawTx);
-        const op = enterOperation(openTransactionSession(keyedTx));
+        const op = enterOperation(openTransactionSession(keyedTx, "adopted"));
         const port = graphCommandPortOf(op);
 
         for (const acquisition of staleAcquisitions) {
@@ -1696,7 +1704,7 @@ describe("kernel fence evidence unit oracles (C6b E-core)", () => {
           },
         });
 
-        const session = openTransactionSession(keyedTx);
+        const session = openTransactionSession(keyedTx, "adopted");
         const op = enterOperation(session);
 
         // The lock carries the acquisition; each command mints its own port token.

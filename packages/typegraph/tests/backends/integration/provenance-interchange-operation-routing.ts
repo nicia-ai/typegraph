@@ -223,10 +223,11 @@ function routeOperationsThroughRecordingHandles(): Recording {
     operations.push(routed);
     return routed;
   }
-  /** The operation a boundary mint handed its callback, as {@link recordingEntry} routes it. */
+  /** Route a boundary operation once, including when the direct helper reached the spy first. */
   function recordingMinted<Engine extends TransactionBackend>(
     operation: operationScope.Operation<Engine>,
   ): operationScope.Operation<Engine> {
+    if (operations.includes(operation)) return operation;
     return recordingEntry(operation) as operationScope.Operation<Engine>;
   }
   const stopRecordingDispatches = observeKernelDispatches((record) => {

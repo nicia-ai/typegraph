@@ -912,7 +912,7 @@ export class ExecutableQuery<
         "Query contains param() references. Use .prepare().execute({...}) instead of .execute().",
       );
     }
-    return runTargetRead(enterTargetOperation(backend), (target) =>
+    return runTargetRead(enterTargetOperation(backend, "adopted"), (target) =>
       this.#executeOnTarget(target, ast),
     );
   }

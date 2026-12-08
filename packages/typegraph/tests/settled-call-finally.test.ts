@@ -31,7 +31,7 @@ import { createTestBackend } from "./test-utils";
 it("exits a settled call when boundary judgment throws its original error", async () => {
   const backend = createTestBackend();
   await backend.transaction(async (transaction) => {
-    const root = enterOperation(openTransactionSession(transaction));
+    const root = enterOperation(openTransactionSession(transaction, "adopted"));
     const failure = new Error("boundary judgment failed");
     injection.failure = failure;
     injection.calls = 0;

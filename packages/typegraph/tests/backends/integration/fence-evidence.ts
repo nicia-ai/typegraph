@@ -444,7 +444,7 @@ export function registerFenceEvidenceIntegrationTests(
       const graphTwo = `fe-eo3-g2-${generateId()}`;
 
       await context.getBackend().transaction(async (tx) => {
-        const operation = enterOperation(openTransactionSession(tx));
+        const operation = enterOperation(openTransactionSession(tx, "adopted"));
         const lock = await lockRecordedGraphWrite(
           operation,
           graphOne,
@@ -505,8 +505,8 @@ export function registerFenceEvidenceIntegrationTests(
           },
         });
 
-        const session = openTransactionSession(recordingTx);
-        const siblingSession = openTransactionSession(recordingTx);
+        const session = openTransactionSession(recordingTx, "adopted");
+        const siblingSession = openTransactionSession(recordingTx, "adopted");
         const memo = createRecordedGraphLockMemo(session);
         const op = enterOperation(session);
         const siblingOp = enterOperation(siblingSession);
@@ -622,7 +622,7 @@ export function registerFenceEvidenceIntegrationTests(
         const recordingTx = wrapTxCountingKeyedFences(rawTx, () => {
           firstSessionAcquisitions += 1;
         });
-        const session = openTransactionSession(recordingTx);
+        const session = openTransactionSession(recordingTx, "adopted");
         firstSessionMemo = createRecordedGraphLockMemo(session);
         await lockRecordedGraphWrite(
           enterOperation(session),
@@ -634,7 +634,7 @@ export function registerFenceEvidenceIntegrationTests(
         const recordingTx = wrapTxCountingKeyedFences(rawTx, () => {
           secondSessionAcquisitions += 1;
         });
-        const session = openTransactionSession(recordingTx);
+        const session = openTransactionSession(recordingTx, "adopted");
         const operation = enterOperation(session);
         await lockRecordedGraphWrite(
           operation,
@@ -838,7 +838,7 @@ export function registerFenceEvidenceIntegrationTests(
       expect(verdict.supported).toBe(true);
       if (!verdict.supported) return;
       await context.getBackend().transaction(async (tx) => {
-        const session = openTransactionSession(tx);
+        const session = openTransactionSession(tx, "adopted");
         const op = enterOperation(session);
 
         let lockInsideSavepoint: GraphWriteLock | undefined;
@@ -914,8 +914,8 @@ export function registerFenceEvidenceIntegrationTests(
 
       const graphId = `fe-eo12-${generateId()}`;
       await context.getBackend().transaction(async (tx) => {
-        const sessionOne = openTransactionSession(tx);
-        const sessionTwo = openTransactionSession(tx);
+        const sessionOne = openTransactionSession(tx, "adopted");
+        const sessionTwo = openTransactionSession(tx, "adopted");
         const opOne = enterOperation(sessionOne);
         const opTwo = enterOperation(sessionTwo);
 

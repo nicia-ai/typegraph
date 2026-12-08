@@ -28,7 +28,7 @@ function kernelError(code: KernelRefusalCode): Error {
 async function expectNativeDoomMapped(backend: GraphBackend): Promise<void> {
   try {
     await backend.transaction((transaction) => {
-      const session = openTransactionSession(transaction);
+      const session = openTransactionSession(transaction, "adopted");
       const operation = enterOperation(session);
       const cause = new Error("native transaction doomed");
       doomNativeTransaction(session.native, cause);
@@ -51,7 +51,9 @@ async function expectKernelOnlyDriftKeepsError(
   backend: GraphBackend,
 ): Promise<void> {
   await backend.transaction((transaction) => {
-    const operation = enterOperation(openTransactionSession(transaction));
+    const operation = enterOperation(
+      openTransactionSession(transaction, "adopted"),
+    );
     const refusal = kernelError("GENERATION_DOOMED");
     const before = kernelDriftCounts().kernelOnly;
     expect(storeStatementError(refusal, operation, "getNode", [])).toBe(

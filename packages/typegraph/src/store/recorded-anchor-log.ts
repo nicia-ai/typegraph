@@ -33,11 +33,8 @@ import {
 import { validateCanonicalIsoDate } from "../utils/date";
 import { requireDefined } from "../utils/presence";
 import { withRecordedRelationsPrecondition } from "../utils/sql-errors";
-import {
-  enterOperation,
-  openTransactionSession,
-  type StoreTransactionBackend,
-} from "./operation-scope";
+import { withDirectSession } from "./kernel-binding";
+import { type StoreTransactionBackend } from "./operation-scope";
 import {
   recordedAnchorCandidate,
   recordedAnchorOrigin,
@@ -300,142 +297,146 @@ export async function pruneRecordedAnchors(
       backend.transaction(async (transaction: StoreTransactionBackend) => {
         // This unit opened the transaction: its session opens here, and
         // the unit runs as one operation of it.
-        const operation = enterOperation(openTransactionSession(transaction));
-        // The same transaction-scoped graph fence used by writers, clear, and owner rotation.
-        // The session this unit opened itself: no capture scope is bound to
-        // it, so it has no memo.
-        await lockRecordedGraphWrite(operation, graphId, undefined);
-        const row = await readRecordedAnchorSnapshot(
-          operation,
-          schema,
-          graphId,
-          before,
-          "prune-recorded-anchors",
-        );
-        if (row === undefined)
-          return {
-            deletedCount: 0,
-            retainedBoundary: undefined,
-            hasMore: false,
-          };
-        const previous = retentionState(row, graphId);
-        const candidate =
-          row.anchor_revision === undefined || row.anchor_revision === null ?
-            undefined
-          : Number(row.anchor_revision);
-        if (candidate === undefined && previous === undefined)
-          return {
-            deletedCount: 0,
-            retainedBoundary: undefined,
-            hasMore: false,
-          };
-        const advance =
-          candidate !== undefined &&
-          (previous === undefined || candidate > previous.retainedRevision);
-        const revision =
-          advance ? candidate : requireDefined(previous).retainedRevision;
-        const recordedAt =
-          advance ?
-            row.anchor_recorded_at
-          : requireDefined(previous).prunedBefore;
-        if (typeof row.origin !== "string" || typeof recordedAt !== "string")
-          throw new ConfigurationError(
-            "Recorded pruning has no valid allocation owner or boundary.",
-            { graphId },
+        return withDirectSession(transaction, async (operation) => {
+          // The same transaction-scoped graph fence used by writers, clear, and owner rotation.
+          // The session this unit opened itself: no capture scope is bound to
+          // it, so it has no memo.
+          await lockRecordedGraphWrite(operation, graphId, undefined);
+          const row = await readRecordedAnchorSnapshot(
+            operation,
+            schema,
+            graphId,
+            before,
+            "prune-recorded-anchors",
           );
-        const retainedBoundary = createRecordedInstant(
-          revision,
-          recordedAt,
-          await recordedAnchorOwner(schema, row.origin),
-        );
-        const first = firstAllocationAt(row, previous);
-        if (previous === undefined && typeof row.first_recorded_at !== "string")
-          throw new ConfigurationError(
-            "Recorded pruning has no logged coverage start.",
-            { graphId },
+          if (row === undefined)
+            return {
+              deletedCount: 0,
+              retainedBoundary: undefined,
+              hasMore: false,
+            };
+          const previous = retentionState(row, graphId);
+          const candidate =
+            row.anchor_revision === undefined || row.anchor_revision === null ?
+              undefined
+            : Number(row.anchor_revision);
+          if (candidate === undefined && previous === undefined)
+            return {
+              deletedCount: 0,
+              retainedBoundary: undefined,
+              hasMore: false,
+            };
+          const advance =
+            candidate !== undefined &&
+            (previous === undefined || candidate > previous.retainedRevision);
+          const revision =
+            advance ? candidate : requireDefined(previous).retainedRevision;
+          const recordedAt =
+            advance ?
+              row.anchor_recorded_at
+            : requireDefined(previous).prunedBefore;
+          if (typeof row.origin !== "string" || typeof recordedAt !== "string")
+            throw new ConfigurationError(
+              "Recorded pruning has no valid allocation owner or boundary.",
+              { graphId },
+            );
+          const retainedBoundary = createRecordedInstant(
+            revision,
+            recordedAt,
+            await recordedAnchorOwner(schema, row.origin),
           );
-        const batches = await dispatch<
-          Readonly<{
-            deleted_count: unknown;
-            first_revision: unknown;
-            last_revision: unknown;
-            has_more: unknown;
-          }>
-        >(
-          operation,
-          "execute",
-          asCompiledSelectSql(sql`
-            SELECT deletion_range.*, EXISTS (
-              SELECT 1 FROM ${recordedAnchorsTable(schema)} anchors
-              WHERE ${recordedAnchorScope(schema, graphId, row.origin)}
-                AND anchors.revision > deletion_range.last_revision AND anchors.revision < ${revision}
-            ) AS has_more
-            FROM (
-              SELECT COUNT(*) AS deleted_count, MIN(revision) AS first_revision, MAX(revision) AS last_revision
+          const first = firstAllocationAt(row, previous);
+          if (
+            previous === undefined &&
+            typeof row.first_recorded_at !== "string"
+          )
+            throw new ConfigurationError(
+              "Recorded pruning has no logged coverage start.",
+              { graphId },
+            );
+          const batches = await dispatch<
+            Readonly<{
+              deleted_count: unknown;
+              first_revision: unknown;
+              last_revision: unknown;
+              has_more: unknown;
+            }>
+          >(
+            operation,
+            "execute",
+            asCompiledSelectSql(sql`
+              SELECT deletion_range.*, EXISTS (
+                SELECT 1 FROM ${recordedAnchorsTable(schema)} anchors
+                WHERE ${recordedAnchorScope(schema, graphId, row.origin)}
+                  AND anchors.revision > deletion_range.last_revision AND anchors.revision < ${revision}
+              ) AS has_more
               FROM (
-                SELECT anchors.revision FROM ${recordedAnchorsTable(schema)} anchors
-                WHERE ${recordedAnchorScope(schema, graphId, row.origin)} AND anchors.revision < ${revision}
-                ORDER BY anchors.revision ASC LIMIT ${limit}
-              ) victims
-            ) deletion_range
-          `),
-        );
-        const batch = requireDefined(batches[0]);
-        const deletedCount = Number(batch.deleted_count);
-        if (advance) {
-          const state: RecordedAnchorRetentionState = {
-            version: RETENTION_STATE_VERSION,
-            loggedFromFirstAllocation: first !== undefined,
-            loggedFrom: previous?.loggedFrom ?? String(row.first_recorded_at),
-            prunedBefore: recordedAt,
-            retainedRevision: revision,
+                SELECT COUNT(*) AS deleted_count, MIN(revision) AS first_revision, MAX(revision) AS last_revision
+                FROM (
+                  SELECT anchors.revision FROM ${recordedAnchorsTable(schema)} anchors
+                  WHERE ${recordedAnchorScope(schema, graphId, row.origin)} AND anchors.revision < ${revision}
+                  ORDER BY anchors.revision ASC LIMIT ${limit}
+                ) victims
+              ) deletion_range
+            `),
+          );
+          const batch = requireDefined(batches[0]);
+          const deletedCount = Number(batch.deleted_count);
+          if (advance) {
+            const state: RecordedAnchorRetentionState = {
+              version: RETENTION_STATE_VERSION,
+              loggedFromFirstAllocation: first !== undefined,
+              loggedFrom: previous?.loggedFrom ?? String(row.first_recorded_at),
+              prunedBefore: recordedAt,
+              retainedRevision: revision,
+            };
+            // Publish the logical coverage floor in the SAME commit as this bounded deletion.
+            const written = await dispatch(
+              operation,
+              "execute",
+              asCompiledWriteRowsSql(sql`
+                UPDATE ${schema.recordedClockTable} SET ${sql.identifier(RECORDED_ANCHOR_RETENTION_COLUMN)}=${JSON.stringify(state)} WHERE graph_id=${graphId}
+                  AND revision>=${revision}
+                  AND ${recordedAnchorOrigin(schema, graphId)}=${row.origin}
+                RETURNING graph_id
+              `),
+            );
+            if (written.length !== 1)
+              throw new ConfigurationError(
+                "Recorded pruning could not persist its coverage watermark.",
+                { code: "RECORDED_RETENTION_WRITE_REFUSED", graphId },
+              );
+          }
+          if (deletedCount > 0) {
+            const firstRevision = Number(batch.first_revision);
+            const lastRevision = Number(batch.last_revision);
+            const deleted = await dispatch(
+              operation,
+              "execute",
+              asCompiledWriteRowsSql(sql`
+                DELETE FROM ${recordedAnchorsTable(schema)} AS anchors
+                WHERE ${recordedAnchorScope(schema, graphId, row.origin)}
+                  AND anchors.revision BETWEEN ${firstRevision} AND ${lastRevision}
+                RETURNING revision
+              `),
+            );
+            if (deleted.length !== deletedCount)
+              throw new ConfigurationError(
+                "Recorded pruning did not delete exactly its bounded allocation range.",
+                {
+                  code: "RECORDED_RETENTION_DELETE_REFUSED",
+                  graphId,
+                  expected: deletedCount,
+                  actual: deleted.length,
+                },
+              );
+          }
+          return {
+            deletedCount,
+            retainedBoundary,
+            hasMore: Number(batch.has_more) > 0,
           };
-          // Publish the logical coverage floor in the SAME commit as this bounded deletion.
-          const written = await dispatch(
-            operation,
-            "execute",
-            asCompiledWriteRowsSql(sql`
-              UPDATE ${schema.recordedClockTable} SET ${sql.identifier(RECORDED_ANCHOR_RETENTION_COLUMN)}=${JSON.stringify(state)} WHERE graph_id=${graphId}
-                AND revision>=${revision}
-                AND ${recordedAnchorOrigin(schema, graphId)}=${row.origin}
-              RETURNING graph_id
-            `),
-          );
-          if (written.length !== 1)
-            throw new ConfigurationError(
-              "Recorded pruning could not persist its coverage watermark.",
-              { code: "RECORDED_RETENTION_WRITE_REFUSED", graphId },
-            );
-        }
-        if (deletedCount > 0) {
-          const firstRevision = Number(batch.first_revision);
-          const lastRevision = Number(batch.last_revision);
-          const deleted = await dispatch(
-            operation,
-            "execute",
-            asCompiledWriteRowsSql(sql`
-              DELETE FROM ${recordedAnchorsTable(schema)} AS anchors
-              WHERE ${recordedAnchorScope(schema, graphId, row.origin)}
-                AND anchors.revision BETWEEN ${firstRevision} AND ${lastRevision}
-              RETURNING revision
-            `),
-          );
-          if (deleted.length !== deletedCount)
-            throw new ConfigurationError(
-              "Recorded pruning did not delete exactly its bounded allocation range.",
-              {
-                code: "RECORDED_RETENTION_DELETE_REFUSED",
-                graphId,
-                expected: deletedCount,
-                actual: deleted.length,
-              },
-            );
-        }
-        return {
-          deletedCount,
-          retainedBoundary,
-          hasMore: Number(batch.has_more) > 0,
-        };
+        });
       }),
   );
 }

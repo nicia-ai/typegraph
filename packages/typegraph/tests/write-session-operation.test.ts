@@ -358,7 +358,9 @@ describe.each([
         // eslint-disable-next-line unicorn/no-useless-undefined -- SavepointGuard requires an explicit absence of restoration work.
         return undefined;
       });
-      const frame = enterOperation(openTransactionSession(recording));
+      const frame = enterOperation(
+        openTransactionSession(recording, "adopted"),
+      );
       const context = { statementExecution };
       await expect(
         runWritesAsRollbackUnit(
