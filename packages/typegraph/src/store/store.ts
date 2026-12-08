@@ -2691,7 +2691,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       // the narrow statement projection an import frame is able to offer.
       this.#identityContext(this.#baseBackend),
       operation,
-      operation,
+      operationEntryBackend(operation),
       assertions,
       mode,
     );
