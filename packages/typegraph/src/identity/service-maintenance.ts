@@ -16,6 +16,7 @@ import {
   openTransactionSession,
   type Operation,
   type OperationEntry,
+  rootBackendOf,
   type StoreTransactionBackend,
 } from "../store/operation-scope";
 import {
@@ -135,9 +136,11 @@ async function runOnTransactionIfSupported(
   fn: (operation: Operation) => Promise<void>,
 ): Promise<void> {
   if (isRootBackend(entry)) {
-    await entry.transaction(async (transaction: StoreTransactionBackend) => {
-      await fn(enterOperation(openTransactionSession(transaction)));
-    });
+    await rootBackendOf(entry).transaction(
+      async (transaction: StoreTransactionBackend) => {
+        await fn(enterOperation(openTransactionSession(transaction)));
+      },
+    );
     return;
   }
   await fn(entry);

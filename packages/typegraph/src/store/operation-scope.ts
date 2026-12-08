@@ -97,6 +97,7 @@ import {
   resolveBoundTransactionHandle,
   usesObservedAdoptionInterval,
 } from "../backend/native-transaction-handle";
+import { bindRootDispatchBackend } from "../backend/root-dispatch-backend";
 import {
   executeOwnedSavepointCleanup,
   type SavepointDecision,
@@ -628,7 +629,7 @@ type OperationGatewayBinding = readonly [
  * root call allocates nothing), or an {@link Operation} of a transaction
  * session.
  */
-export type OperationEntry = GraphBackend | Operation;
+export type OperationEntry = GraphBackend | StatementOperation;
 
 /**
  * What a mint produced: an operation, a transaction surface an operation mint
@@ -1360,7 +1361,8 @@ export function kernelOperationOf(
 ): KernelOperation | undefined;
 export function kernelOperationOf(
   source: StatementSource,
-): SessionKernelOperation | undefined {
+): KernelOperation | undefined {
+  if (isRootOperation(source)) return source[ROOT_CALL].kernel;
   const operation = mintedOperations.get(source);
   if (operation === undefined) return undefined;
   const root = operation[OPERATION_ROOT];
@@ -2181,8 +2183,18 @@ export async function runTargetRead<T>(
  */
 export function isRootBackend(
   target: GraphBackend | StoreTransactionBackend | OperationEntry,
-): target is GraphBackend {
-  return "transaction" in target;
+  mode: "bare",
+): target is GraphBackend;
+export function isRootBackend(
+  target: GraphBackend | StoreTransactionBackend | OperationEntry,
+): target is GraphBackend | RootOperation;
+export function isRootBackend(
+  target: GraphBackend | StoreTransactionBackend | OperationEntry,
+  mode?: "bare",
+): target is GraphBackend | RootOperation {
+  return (
+    (mode === undefined && isRootOperation(target)) || "transaction" in target
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -2380,7 +2392,7 @@ export function isSessionStatementSurface(
 export function storeOperationOf(
   source: StatementOperation | LegacyStatementSource,
 ): Operation | undefined {
-  return mintedOperations.get(source);
+  return isRootOperation(source) ? undefined : mintedOperations.get(source);
 }
 
 /** The session `operation` belongs to. */
@@ -2394,7 +2406,9 @@ export function operationSession<Engine extends TransactionBackend>(
 export function operationEntrySession(
   entry: OperationEntry,
 ): TransactionSession | undefined {
-  return mintedOperations.get(entry)?.[OPERATION_SESSION];
+  return isRootOperation(entry) ? undefined : (
+      mintedOperations.get(entry)?.[OPERATION_SESSION]
+    );
 }
 
 /**
@@ -2604,7 +2618,9 @@ export function observeOperationEffectMarks(
  * pooled root, which has no gateway.
  */
 export function operationEffectMarks(entry: OperationEntry): number {
-  return mintedOperations.get(entry)?.[OPERATION_ROOT][OPERATION_MARKS] ?? 0;
+  return isRootOperation(entry) ? 0 : (
+      (mintedOperations.get(entry)?.[OPERATION_ROOT][OPERATION_MARKS] ?? 0)
+    );
 }
 
 /** The kernel's effect mark at a Store work boundary, when it has a session. */
@@ -2625,6 +2641,11 @@ export function operationKernelEffectMark(
 export function kernelViewOf(
   entry: OperationEntry,
 ): GenerationView | undefined {
+  if (isRootOperation(entry)) {
+    return STORE_KERNEL.view(
+      STORE_KERNEL.rootSession(entry[ROOT_CALL].backend),
+    );
+  }
   const operation = mintedOperations.get(entry);
   return operation === undefined ? undefined : (
       STORE_KERNEL.view(operation[OPERATION_SESSION][SESSION_KERNEL])
@@ -2640,7 +2661,11 @@ export function kernelSessionOf<Engine extends TransactionBackend>(
 
 /** What `entry`'s statements go through: the root, or the operation's handle. */
 export function operationEntryBackend(entry: OperationEntry): StatementBackend {
-  return isOperation(entry) ? entry.backend : entry;
+  return (
+    isRootOperation(entry) ? entry[ROOT_CALL].backend
+    : isOperation(entry) ? entry.backend
+    : entry
+  );
 }
 
 /**
@@ -2648,7 +2673,11 @@ export function operationEntryBackend(entry: OperationEntry): StatementBackend {
  * operation's {@link Operation.control}.
  */
 export function operationEntryControl(entry: OperationEntry): StatementBackend {
-  return isOperation(entry) ? entry.control : entry;
+  return (
+    isRootOperation(entry) ? entry[ROOT_CALL].backend
+    : isOperation(entry) ? entry.control
+    : entry
+  );
 }
 
 /**
@@ -2898,10 +2927,18 @@ export function storeAdoptSchemaWriteTransaction<TNativeTransaction>(
 
 // Declared only and never exported: only `rootStatementOperation` hands a
 // root backend out as a root call's operation.
-declare const ROOT_OPERATION: unique symbol;
+const ROOT_CALL: unique symbol = Symbol("typegraph.rootCall");
+const rootCallBackends = new WeakMap<object, GraphBackend>();
 
-/** The pooled root backend as the operation of one root read or write. */
-type RootOperation = GraphBackend & Readonly<{ [ROOT_OPERATION]: "root" }>;
+/** One call on a pooled root backend. */
+type RootOperation = Readonly<{
+  [ROOT_CALL]: Readonly<{ backend: GraphBackend; kernel: KernelOperation }>;
+}>;
+
+/** Checks the mint-owned root brand without observing backend Proxy traps. */
+function isRootOperation(source: object): source is RootOperation {
+  return rootCallBackends.has(source);
+}
 
 declare const STATEMENT_KEYS: unique symbol; // declared only: never exported, never present at run time
 
@@ -2951,8 +2988,22 @@ export function unkeyedSource(
  * The mint where a root Store call (`withRootRead` / `withRootWrite`) runs:
  * the root backend itself, as that call's operation.
  */
-export function rootStatementOperation(root: GraphBackend): RootOperation {
-  return root as RootOperation;
+export function rootStatementOperation(
+  root: GraphBackend,
+  call: KernelOperation,
+): RootOperation {
+  const operation: RootOperation = {
+    [ROOT_CALL]: { backend: root, kernel: call },
+  };
+  rootCallBackends.set(operation, root);
+  return operation;
+}
+
+/** The pooled backend behind a root operation or the pooled backend itself. */
+export function rootBackendOf(
+  source: GraphBackend | RootOperation,
+): GraphBackend {
+  return isRootOperation(source) ? source[ROOT_CALL].backend : source;
 }
 
 /**
@@ -2962,7 +3013,11 @@ export function rootStatementOperation(root: GraphBackend): RootOperation {
 export function statementHandle(
   source: StatementOperation | LegacyStatementSource,
 ): LegacyStatementSource {
-  return isOperation(source) ? source.backend : source;
+  return (
+    isRootOperation(source) ? source[ROOT_CALL].backend
+    : isOperation(source) ? source.backend
+    : source
+  );
 }
 
 /**
@@ -2977,14 +3032,25 @@ export function overlayStatementOperation(
   table: OverrideTable,
   restates: boolean,
 ): StatementOperation {
-  const minted = mintedOperations.get(operation);
-  if (minted === undefined) {
-    return deriveBackend(
-      operation,
-      overrideTableMembers(operation, table, restates),
+  if (isRootOperation(operation)) {
+    const base = operation[ROOT_CALL];
+    const kernel = STORE_KERNEL.withOverrides(
+      base.kernel,
+      table,
+      restates ? "restate" : "attenuate",
     );
+    const overlaid = rootStatementOperation(
+      deriveBackend(base.backend, { capabilities: kernel.capabilities }),
+      kernel,
+    );
+    bindRootDispatchBackend(kernel, overlaid[ROOT_CALL].backend);
+    rootCallBackends.set(
+      overlaid,
+      rootCallBackends.get(operation) ?? base.backend,
+    );
+    return overlaid;
   }
-  return overlayOperation(minted, table, restates);
+  return overlayOperation(operation, table, restates);
 }
 
 /** The same session operation with `table` over its statement backend. */
@@ -3022,6 +3088,18 @@ export function overlayOperation(
 export function unoverlaidStatementOperation(
   operation: StatementOperation,
 ): StatementOperation {
+  if (isRootOperation(operation)) {
+    const original = rootCallBackends.get(operation);
+    if (original === undefined) {
+      throw new CompilerInvariantError(
+        "A root call has no backend to restore.",
+      );
+    }
+    return rootStatementOperation(
+      original,
+      STORE_KERNEL.unoverlaid(operation[ROOT_CALL].kernel),
+    );
+  }
   const minted = mintedOperations.get(operation);
   return minted === undefined ? operation : (
       rebindOperation(minted, minted.control, {

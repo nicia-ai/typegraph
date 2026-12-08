@@ -1,10 +1,9 @@
 /**
  * KPERF-SOLO §3 / STOP 11 h1 call-count pin: an autocommit `edges.create`
- * claim write with `history: true` on SQLite stays at or below base + 43
- * (3932 + 43 = 3975) `packages/typegraph/src/` JS calls per write, with
- * exactly one kernel `startCall` and one `endCall` per write (site 2 A does
- * not start a kernel call on SQLite, while site 2 B starts one lazily on its
- * first flush statement).
+ * claim write with `history: true` on SQLite records the F3 intermediate
+ * source-call count and two kernel call brackets per write. One bracket is
+ * the new root call; site 2 B starts the other lazily on its first flush.
+ * Stream A R6 owns the one-bracket end state.
  *
  * Re-based on the integrated feat tip per K2A-PIN-INTEGRATED: the base was
  * 3861 on K2a's old base; the +71 since then is R-b1 +25, B1a +4 and
@@ -29,7 +28,9 @@ const PROBE = "tests/fixtures/h1-claim-call-count-probe.ts";
  * 1.5 us/write share at 35 ns/call (+43) = 3975.
  * R-a2 re-base (K2A-PIN-INTEGRATED): R-a2's booked h1 +3 gives 3978.
  */
-const MAX_H1_SRC_CALLS_PER_WRITE = 3978;
+// F3 root call bracket: measured intermediate count. Stream A R6 owns the
+// one-bracket end state and will restore the single-call pin.
+const MAX_H1_SRC_CALLS_PER_WRITE = 4145.348;
 
 type CallCountReport = Readonly<{
   totalCallsPerWrite: number;
@@ -53,14 +54,13 @@ async function runProbe(): Promise<CallCountReport> {
 
 describe("opener extent h1 claim call-count pin", () => {
   // Mutant: eager startCall in withOpenerExtent raises totalCallsPerWrite
-  // by ~29 (above 3975 on the integrated tip) and startCallsPerWrite /
-  // endCallsPerWrite to 2.
-  it("keeps h1 claim writes within 3978 src calls with one startCall and one endCall per write", async () => {
+  // by ~29 and startCallsPerWrite / endCallsPerWrite from 2 to 3.
+  it("keeps the F3 h1 claim count at two settled kernel calls per write", async () => {
     const report = await runProbe();
     expect(report.totalCallsPerWrite).toBeLessThanOrEqual(
       MAX_H1_SRC_CALLS_PER_WRITE,
     );
-    expect(report.startCallsPerWrite).toBe(1);
-    expect(report.endCallsPerWrite).toBe(1);
+    expect(report.startCallsPerWrite).toBe(2);
+    expect(report.endCallsPerWrite).toBe(2);
   }, 60_000);
 });

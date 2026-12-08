@@ -55,6 +55,7 @@ import {
   installSessionCaptureOverrides,
   openTransactionSession,
   sessionSurface,
+  statementHandle,
 } from "../src/store/operation-scope";
 import { withRootRead, withRootWrite } from "../src/store/statements";
 import { createInitializedStore } from "./test-utils";
@@ -319,24 +320,23 @@ describe("withOverrides and unoverlaid", () => {
       },
     });
     const store = await createInitializedStore(graph, withLineage);
-    const revision = await withRootRead(store, (operation) =>
-      dispatch(
-        withOverrides(
-          operation,
-          {
-            "lineage.revision": async (next, ...args) => {
-              expect(args).toEqual([]);
-              return `over:${await next()}` as EngineRevision;
-            },
+    const result = await withRootRead(store, async (operation) => {
+      const overlaid = withOverrides(
+        operation,
+        {
+          "lineage.revision": async (next, ...args) => {
+            expect(args).toEqual([]);
+            return `over:${await next()}` as EngineRevision;
           },
-          "restate",
-        ),
-        "lineage.revision",
-      ),
-    );
-    expect(revision).toBe("over:base");
+        },
+        "restate",
+      );
+      const revision = await dispatch(overlaid, "lineage.revision");
+      return { revision, handle: statementHandle(overlaid) };
+    });
+    expect(result.revision).toBe("over:base");
     expect(sessions).toHaveLength(1);
-    expect(sessions[0]).not.toBe(withLineage);
+    expect(sessions[0]).toBe(result.handle);
   });
 });
 

@@ -54,7 +54,7 @@ inventory, allowlist, or ledger. Categories:
 | `tests/base-schema-shape-ratchet.test.ts` | inventory | yes | Pins SHA-256 DDL shape digests of base schema contributions against `BASE_SCHEMA_RELEASES`. |
 | `tests/bundle-member-access.test.ts` | count ratchet | yes | Pins live optional-member access counts (`REASONED_FLOOR`, `DEFERRED_LIVE_TOTAL`, `TOTAL_ROW_COUNT`, etc.) and line-pinned residue keys (convert counts + symbol keys). |
 | `tests/caller-serialized-queue.test.ts` | behavioural | no | PGlite + SQLite behavioural suite for caller-serialized queue with an inline member totality check. |
-| `tests/capability-bundle-totality.test.ts` | count ratchet | yes | Pins bundled=16, unbundled=94, total=110, reasoned=43/161, deferred=51/282 counts over `bundle-registry.ts` (convert counts). |
+| `tests/capability-bundle-totality.test.ts` | count ratchet | yes | Pins bundled=16, unbundled=94, total=110, reasoned=43/157, deferred=51/282 counts over `bundle-registry.ts` (convert counts). |
 | `tests/capability-decision-threading.test.ts` | allowlist | yes | Contains the one-owner ratchet pinning `ONE_OWNER_MINTING_ALLOWLIST` `(file#name -> count)` across `src/store`, `src/interchange`, `src/provenance`. |
 | `tests/composition-cascade.test.ts` | behavioural | no | Tests composition cascade delete behaviour; comments mention `population` predicate. |
 | `tests/composition-reparent-instant.test.ts` | behavioural | no | Tests composition reparenting; uses `population: "one"` ontology option. |

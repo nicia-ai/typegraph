@@ -268,6 +268,11 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
     reason:
       "Maps each Operation constructed by this copy, including inherited step operations and registered backend derivations, to itself; it holds no transaction binding state.",
   },
+  "store/operation-scope.ts#rootCallBackends": {
+    keyedBy: "call-local",
+    reason:
+      "Remembers the original root backend for each per-call root operation, including its overlays; keyed by that root operation.",
+  },
   "store/operation-scope.ts#resolvedKernelOperations": {
     keyedBy: "other",
     reason:

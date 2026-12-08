@@ -1,33 +1,61 @@
 import { describe, expect, it } from "vitest";
+import { z } from "zod";
 
-import { deriveBackend } from "../src/backend/derive-backend";
+import { createStore, defineGraph, defineNode } from "../src";
+import {
+  backendDerivationRoot,
+  deriveBackend,
+} from "../src/backend/derive-backend";
 import { createLocalPgliteBackend } from "../src/backend/postgres/pglite";
-import { dispatch, fenceTargetOf } from "../src/backend/statements";
+import {
+  dispatch,
+  fenceTargetOf,
+  operationFacts,
+  rootBackendCapabilityFacts,
+  unoverlaid,
+  withOverrides,
+} from "../src/backend/statements";
 import type { GraphBackend } from "../src/backend/types";
+import { CompilerInvariantError } from "../src/errors";
 import { sql } from "../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../src/query/sql-intent";
+import { STORE_KERNEL } from "../src/store/kernel-binding";
 import {
   enterOperation,
   isRootBackend,
+  kernelOperationOf,
   openTransactionSession,
+  statementHandle,
 } from "../src/store/operation-scope";
+import { storeBackend } from "../src/store/runtime-port";
 import {
   entryOperation,
   withBackendRead,
   withBackendWrite,
   withEntryOperation,
+  withRootRead,
 } from "../src/store/statements";
 import { createTestBackend } from "./test-utils";
 
 async function assertEntryIdentity(backend: GraphBackend): Promise<void> {
-  const operation = entryOperation(backend);
-  expect(operation).toBe(backend);
-  expect(fenceTargetOf(operation)).toBe(backend);
+  expect(() => entryOperation(backend)).toThrow(CompilerInvariantError);
+  expect(STORE_KERNEL.view(STORE_KERNEL.rootSession(backend)).calls.size).toBe(
+    0,
+  );
+  expect(typeof rootBackendCapabilityFacts(backend).executeDdl).toBe("boolean");
+  expect(STORE_KERNEL.view(STORE_KERNEL.rootSession(backend)).calls.size).toBe(
+    0,
+  );
   await withEntryOperation(backend, (entered) => {
-    expect(entered).toBe(backend);
+    expect(entered).not.toBe(backend);
+    expect(isRootBackend(entered)).toBe(true);
+    expect(entryOperation(entered)).toBe(entered);
     expect(fenceTargetOf(entered)).toBe(backend);
     return Promise.resolve();
   });
+  expect(STORE_KERNEL.view(STORE_KERNEL.rootSession(backend)).calls.size).toBe(
+    0,
+  );
   await backend.transaction(async (transaction) => {
     const sessionOperation = enterOperation(
       openTransactionSession(transaction),
@@ -40,6 +68,96 @@ async function assertEntryIdentity(backend: GraphBackend): Promise<void> {
       return Promise.resolve();
     });
   });
+}
+
+async function assertRootCallLifecycle(backend: GraphBackend): Promise<void> {
+  const session = STORE_KERNEL.rootSession(backend);
+  await withBackendRead(backend, async (operation) => {
+    const second = await withBackendRead(backend, (sibling) => {
+      expect(sibling).not.toBe(operation);
+      expect(kernelOperationOf(sibling)).not.toBe(kernelOperationOf(operation));
+      expect(fenceTargetOf(sibling)).toBe(backend);
+      expect(STORE_KERNEL.view(session).calls.size).toBe(2);
+      return Promise.resolve(sibling);
+    });
+    expect(STORE_KERNEL.view(session).calls.size).toBe(1);
+    expect(kernelOperationOf(second)).toBeDefined();
+    const overlay = withOverrides(operation, {}, "restate");
+    expect(fenceTargetOf(overlay)).not.toBe(backend);
+    const overlayBackend = statementHandle(overlay);
+    expect(fenceTargetOf(overlay)).toBe(overlayBackend);
+    expect(operationFacts(overlay).capabilities).toBe(
+      overlayBackend.capabilities,
+    );
+    expect(operationFacts(overlay).compileSql).toBe(overlayBackend.compileSql);
+    expect(backendDerivationRoot(overlayBackend)).toBe(
+      backendDerivationRoot(backend),
+    );
+    expect(fenceTargetOf(unoverlaid(overlay))).toBe(backend);
+    expect(kernelOperationOf(overlay)).toBeDefined();
+    await dispatch(
+      operation,
+      "execute",
+      asCompiledRowsSql(sql`SELECT 1 AS one`),
+    );
+  });
+  expect(STORE_KERNEL.view(session).calls.size).toBe(0);
+  await expect(
+    withBackendWrite(backend, () => Promise.reject(new Error("root rejected"))),
+  ).rejects.toThrow("root rejected");
+  expect(STORE_KERNEL.view(session).calls.size).toBe(0);
+  await expect(
+    withBackendWrite(backend, () => {
+      throw new Error("root threw");
+    }),
+  ).rejects.toThrow("root threw");
+  expect(STORE_KERNEL.view(session).calls.size).toBe(0);
+  expect(() => entryOperation(backend)).toThrow(CompilerInvariantError);
+  expect(STORE_KERNEL.view(session).calls.size).toBe(0);
+}
+
+async function assertRootOverrideOnce(backend: GraphBackend): Promise<void> {
+  await withBackendRead(backend, async (operation) => {
+    let count = 0;
+    const overlay = withOverrides(
+      operation,
+      {
+        execute: (next, query) => {
+          count += 1;
+          return next(query);
+        },
+      },
+      "restate",
+    );
+    expect(kernelOperationOf(overlay)?.scope.call).toBe(
+      kernelOperationOf(operation)?.scope.call,
+    );
+    await dispatch(overlay, "execute", asCompiledRowsSql(sql`SELECT 1 AS one`));
+    expect(count).toBe(1);
+  });
+}
+
+const RootNode = defineNode("RootNode", { schema: z.object({}) });
+const ROOT_GRAPH = defineGraph({
+  id: "root_entry_brackets",
+  nodes: { RootNode: { type: RootNode } },
+  edges: {},
+});
+
+async function assertStoreRootCalls(backend: GraphBackend): Promise<void> {
+  const store = createStore(ROOT_GRAPH, backend);
+  const session = STORE_KERNEL.rootSession(storeBackend(store));
+  await withRootRead(store, async (first) => {
+    expect(STORE_KERNEL.view(session).calls.size).toBe(1);
+    await withRootRead(store, (second) => {
+      expect(first).not.toBe(second);
+      expect(kernelOperationOf(first)).not.toBe(kernelOperationOf(second));
+      expect(STORE_KERNEL.view(session).calls.size).toBe(2);
+      return Promise.resolve();
+    });
+    expect(STORE_KERNEL.view(session).calls.size).toBe(1);
+  });
+  expect(STORE_KERNEL.view(session).calls.size).toBe(0);
 }
 
 async function assertBackendEntries(backend: GraphBackend): Promise<void> {
@@ -68,6 +186,23 @@ async function assertBackendEntries(backend: GraphBackend): Promise<void> {
 }
 
 describe("root entry brackets", () => {
+  it("K2-O10 and K2-O11 keep SQLite sibling calls separate and settle them", async () => {
+    const backend = createTestBackend();
+    await assertRootCallLifecycle(backend);
+    await assertRootOverrideOnce(backend);
+    await assertStoreRootCalls(backend);
+  });
+
+  it("K2-O10 and K2-O11 keep PGlite sibling calls separate and settle them", async () => {
+    const local = await createLocalPgliteBackend({ vector: false });
+    try {
+      await assertRootCallLifecycle(local.backend);
+      await assertRootOverrideOnce(local.backend);
+      await assertStoreRootCalls(local.backend);
+    } finally {
+      await local.client.close();
+    }
+  });
   it("K2-O6 keeps SQLite root identity through both entry paths", async () => {
     await assertEntryIdentity(createTestBackend());
   });

@@ -88,7 +88,7 @@ describe("iterative algorithm source", () => {
     const end = source.indexOf("\n}", start);
     if (start === -1 || end === -1) throw new Error("Missing createOperation");
     const body = source.slice(start, end);
-    expect(body).toContain("const operation = entryOperation(backend);");
+    expect(body).toContain("const operation = backend;");
     expect(body).toContain("backend: operation,");
     expect(body).toContain("snapshotSource: operation,");
   });
@@ -106,7 +106,7 @@ describe("iterative algorithm source", () => {
     if (start === -1 || end === -1)
       throw new Error("Missing supportsTemporaryIteration");
     expect(source.slice(start, end)).toContain(
-      'hasStatement(entryOperation(ctx.backend), "executeTemporaryStatement")',
+      "rootBackendCapabilityFacts(ctx.backend).executeTemporaryStatement",
     );
   });
 

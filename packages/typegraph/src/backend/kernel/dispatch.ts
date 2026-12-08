@@ -11,6 +11,7 @@ import {
   type CaptureOverrideSession,
   isSessionCaptureOverride,
 } from "../capture-override-context";
+import { rootDispatchBackendOf } from "../root-dispatch-backend";
 import { dispatchStatementClass } from "../statement-class";
 import {
   callStatementMember,
@@ -134,10 +135,14 @@ function invokeBase(
   operation.unitRecord.pending += 1;
   let result: unknown;
   try {
+    const backend = rootDispatchBackendOf(operation) ?? operation.scope.backend;
     result =
-      typeof directMember === "function" ?
-        Reflect.apply(directMember, operation.scope.backend, args)
-      : callStatementMember(operation.scope.backend, key, args);
+      (
+        backend === operation.scope.backend &&
+        typeof directMember === "function"
+      ) ?
+        Reflect.apply(directMember, backend, args)
+      : callStatementMember(backend, key, args);
   } catch (error) {
     statementLeftFlight(operation);
     if (isMemberAbsentRefusal(error, key)) {

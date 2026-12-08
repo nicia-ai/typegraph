@@ -135,9 +135,9 @@ const INVENTORY: readonly InventoryEntry[] = [
     kind: "deriveBackend",
     ordinal: 1,
     fingerprint:
-      "deriveBackend(operation, overrideTableMembers(operation, table, restates))",
+      "deriveBackend(base.backend, { capabilities: kernel.capabilities })",
     reason:
-      "A root call's operation with an override table in front of the root (the statement facade's withOverrides): deriving keeps the root's connection, resource and audit records, and attenuates capabilities for the overridden keys unless the table restates them.",
+      "A root call's operation with a per-call backend identity for the facade overlay. The kernel owns the override table and capability decision; this derivation carries those facts and the root's resource and audit records without wrapping a statement member twice.",
   },
   {
     file: "store/operation-scope.ts",

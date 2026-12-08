@@ -16,8 +16,8 @@ import { asControlSql } from "../backend/statement-class";
 import {
   type BackendFactsSource,
   dispatch,
-  hasStatement,
   operationFacts,
+  rootBackendCapabilityFacts,
   type StatementSource,
 } from "../backend/statements";
 import type { GraphBackend } from "../backend/types";
@@ -48,11 +48,7 @@ import {
   type Operation,
   type StoreTransactionBackend,
 } from "../store/operation-scope";
-import {
-  entryOperation,
-  withBackendRead,
-  withBackendWrite,
-} from "../store/statements";
+import { withBackendRead, withBackendWrite } from "../store/statements";
 import { createStore, type Store } from "../store/store";
 import type { StoreOptions } from "../store/types";
 import { sha256Hex } from "../utils/hash";
@@ -863,7 +859,7 @@ export async function prepareNamespaceForkTarget<G extends GraphDef>(
   assertDefaultTables(targetBackend);
   assertMatchingVectorStorage(source.graph, sourceBackend, targetBackend);
   assertMatchingFulltextStorage(sourceBackend, targetBackend);
-  if (!hasStatement(entryOperation(targetBackend), "executeDdl"))
+  if (!rootBackendCapabilityFacts(targetBackend).executeDdl)
     throw new BranchError(
       "Namespace fork target does not support owner-side provisioning.",
     );

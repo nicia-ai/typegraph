@@ -36,6 +36,10 @@ import {
   type StatementSiteCounts,
   type StatementSiteLedgerFile,
 } from "./guards/ratchet-helper";
+import {
+  isRootCallBackendDeclaration,
+  rootCallSymbol,
+} from "./helpers/root-call-slot-scan";
 
 const PACKAGE_ROOT = path.resolve(import.meta.dirname, "..");
 const SOURCE_ROOT = path.join(PACKAGE_ROOT, "src");
@@ -96,7 +100,7 @@ function readLedger(): StatementSiteLedgerFile {
   return loadStatementSiteLedger(LEDGER_PATH);
 }
 
-function createSourceProgram(): ts.Program {
+function createSourceProgram(virtualSource?: string): ts.Program {
   const configPath = path.join(PACKAGE_ROOT, "tsconfig.json");
   const parsed = ts.getParsedCommandLineOfConfigFile(
     configPath,
@@ -111,11 +115,20 @@ function createSourceProgram(): ts.Program {
     },
   );
   if (parsed === undefined) throw new Error(`Could not read ${configPath}`);
+  const host = ts.createCompilerHost(parsed.options);
+  if (virtualSource !== undefined) {
+    const original = host.getSourceFile.bind(host);
+    host.getSourceFile = (file, languageVersion, onError, shouldCreate) =>
+      path.resolve(file) === OPERATION_SCOPE ?
+        ts.createSourceFile(file, virtualSource, languageVersion, true)
+      : original(file, languageVersion, onError, shouldCreate);
+  }
   return ts.createProgram({
     rootNames: parsed.fileNames.filter((file) =>
       file.startsWith(SOURCE_ROOT + path.sep),
     ),
     options: parsed.options,
+    host,
   });
 }
 
@@ -226,12 +239,18 @@ function functionName(node: ts.Node): string | undefined {
 }
 
 /** `symbol` is an operation's `backend` / `control` handle. */
-function isOperationHandle(symbol: ts.Symbol | undefined): boolean {
+function isOperationHandle(
+  symbol: ts.Symbol | undefined,
+  checker: ts.TypeChecker,
+  rootSymbol: ts.Symbol,
+): boolean {
   return (
     symbol !== undefined &&
     OPERATION_HANDLES.has(symbol.name) &&
     (symbol.declarations ?? []).some(
-      (declaration) => declaration.getSourceFile().fileName === OPERATION_SCOPE,
+      (declaration) =>
+        declaration.getSourceFile().fileName === OPERATION_SCOPE &&
+        !isRootCallBackendDeclaration(declaration, checker, rootSymbol),
     )
   );
 }
@@ -242,9 +261,12 @@ type SiteScan = Readonly<{
   functionNames: ReadonlyMap<string, ReadonlySet<string>>;
 }>;
 
-function scanStatementSites(ledger: StatementSiteLedgerFile): SiteScan {
-  const program = createSourceProgram();
+function scanStatementSites(
+  ledger: StatementSiteLedgerFile,
+  program: ts.Program = createSourceProgram(),
+): SiteScan {
   const checker = program.getTypeChecker();
+  const rootSymbol = rootCallSymbol(program, checker, OPERATION_SCOPE);
   const classify = backendMemberIndex(program, checker);
   const sites: Site[] = [];
   const functionNames = new Map<string, Set<string>>();
@@ -290,7 +312,10 @@ function scanStatementSites(ledger: StatementSiteLedgerFile): SiteScan {
         const member = classify(symbol);
         if (member !== undefined && member.kind !== "fact") {
           record(node, memberUseCategory(node));
-        } else if (member === undefined && isOperationHandle(symbol)) {
+        } else if (
+          member === undefined &&
+          isOperationHandle(symbol, checker, rootSymbol)
+        ) {
           record(node, "o");
         }
       } else if (
@@ -326,7 +351,8 @@ function scanStatementSites(ledger: StatementSiteLedgerFile): SiteScan {
           ts.isPropertySignature(node) ||
           ts.isPropertyDeclaration(node)) &&
         node.type !== undefined &&
-        isBackendTyped(node.type)
+        isBackendTyped(node.type) &&
+        !isRootCallBackendDeclaration(node, checker, rootSymbol)
       ) {
         record(node, "b");
       }
@@ -361,6 +387,83 @@ function sitesByFileAndCategory(
 }
 
 describe("statement-site ledger", () => {
+  it("counts genuine reads through the exact root slot and a raw backend", () => {
+    const original = readFileSync(OPERATION_SCOPE, "utf8");
+    const fixture = `
+export function scannerThroughRootSlot(value: RootOperation) {
+  return value[ROOT_CALL].backend.getNode("graph", "Kind", "id");
+}
+export function scannerThroughDestructuredSlot(value: RootOperation) {
+  const { backend } = value[ROOT_CALL];
+  return backend.getNode("graph", "Kind", "id");
+}
+export function scannerDirectRaw(value: GraphBackend) {
+  return value.getNode("graph", "Kind", "id");
+}
+`;
+    const firstLine = original.split("\n").length;
+    const sites = scanStatementSites(
+      readLedger(),
+      createSourceProgram(original + fixture),
+    ).sites.filter(
+      (site) =>
+        site.file === "src/store/operation-scope.ts" && site.line > firstLine,
+    );
+    const statementLines = fixture
+      .split("\n")
+      .flatMap((line, index) =>
+        line.includes(".getNode(") ? [firstLine + index] : [],
+      );
+    for (const line of statementLines) {
+      expect(sites).toContainEqual({
+        file: "src/store/operation-scope.ts",
+        line,
+        category: "s",
+      });
+    }
+    expect(statementLines).toHaveLength(3);
+  });
+  it("excludes only the private root slot while retaining operation handle reads", () => {
+    const program = createSourceProgram();
+    const source = program.getSourceFile(OPERATION_SCOPE);
+    if (source === undefined) throw new Error("operation scope not found");
+    const checker = program.getTypeChecker();
+    const rootSymbol = rootCallSymbol(program, checker, OPERATION_SCOPE);
+    const backendDeclarations: ts.PropertySignature[] = [];
+    function visit(node: ts.Node): void {
+      if (
+        ts.isPropertySignature(node) &&
+        ts.isIdentifier(node.name) &&
+        node.name.text === "backend"
+      ) {
+        backendDeclarations.push(node);
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(source);
+    expect(
+      backendDeclarations.some(
+        (declaration) =>
+          isRootCallBackendDeclaration(declaration, checker, rootSymbol) &&
+          !isOperationHandle(
+            checker.getSymbolAtLocation(declaration.name),
+            checker,
+            rootSymbol,
+          ),
+      ),
+    ).toBe(true);
+    expect(
+      backendDeclarations.some(
+        (declaration) =>
+          !isRootCallBackendDeclaration(declaration, checker, rootSymbol) &&
+          isOperationHandle(
+            checker.getSymbolAtLocation(declaration.name),
+            checker,
+            rootSymbol,
+          ),
+      ),
+    ).toBe(true);
+  });
   it("uses the shared brand skip", () => {
     expect(readFileSync(import.meta.filename, "utf8")).not.toContain(
       "BUNDLE" + "_BINDING",

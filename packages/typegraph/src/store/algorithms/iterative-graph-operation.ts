@@ -3,6 +3,7 @@ import {
   hasStatement,
   type KeyedSource,
   operationFacts,
+  rootBackendCapabilityFacts,
   type StatementSource,
 } from "../../backend/statements";
 import {
@@ -53,10 +54,9 @@ import {
   enterOperation,
   openRootTransaction,
   type Operation,
-  type OperationEntry,
   type StatementOperation,
 } from "../operation-scope";
-import { entryOperation, withBackendRead } from "../statements";
+import { withBackendRead } from "../statements";
 import type { AlgorithmContext, InternalTraversalOptions } from "./context";
 import { resolveReadSchema, resolveTemporalOptions } from "./context";
 import type { PathNode, TraversalDirection } from "./types";
@@ -980,7 +980,7 @@ function chunkValues<T>(
 function createOperation(
   ctx: AlgorithmContext,
   options: InternalTraversalOptions,
-  backend: OperationEntry,
+  backend: StatementOperation,
 ): IterativeGraphOperation {
   const temporal = resolveTemporalOptions(ctx, options);
   const currentTimestamp = currentReadInstant();
@@ -1052,7 +1052,7 @@ function createOperation(
     );
   }
 
-  const operation = entryOperation(backend);
+  const operation = backend;
   return {
     backend: operation,
     snapshotSource: operation,
@@ -1109,7 +1109,7 @@ export function supportsTemporaryIteration(ctx: AlgorithmContext): boolean {
     facts.capabilities.execution.interactiveTransactions &&
     facts.capabilities.graphAnalytics?.supported !== false &&
     facts.capabilities.returning !== false &&
-    hasStatement(entryOperation(ctx.backend), "executeTemporaryStatement")
+    rootBackendCapabilityFacts(ctx.backend).executeTemporaryStatement
   );
 }
 

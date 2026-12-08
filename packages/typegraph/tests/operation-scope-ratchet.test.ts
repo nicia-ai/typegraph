@@ -52,6 +52,7 @@
  * `forgeSites`, and linted with the real ESLint config — there is no second
  * implementation for a fixture to certify.
  */
+import { readFileSync } from "node:fs";
 import path from "node:path";
 
 import { ESLint } from "eslint";
@@ -1580,6 +1581,32 @@ describe("operation-scope ratchet", () => {
     expect(new Set(fixture.map((target) => target.family))).toEqual(
       new Set(["operations/edge"]),
     );
+  });
+
+  it("exempts only the exact private root slot, while counting reads through it", () => {
+    const mintSource = readFileSync(
+      path.join(PACKAGE_ROOT, MINT_MODULE),
+      "utf8",
+    );
+    const fixture = createScanProgram({
+      [MINT_MODULE]: `${mintSource}
+export function rootSlotOpaque(value: RootOperation): void { void value; }
+export function rootSlotThrough(value: RootOperation[typeof ROOT_CALL]["backend"]): void { void value; }
+`,
+      "src/store/operations/edge-root-slot.fixture.ts": `
+import type { TransactionBackend } from "../../backend/types";
+const ROOT_CALL = Symbol("same-name-control");
+export function sameNameSlot(value: { [ROOT_CALL]: { backend: TransactionBackend } }): void { void value; }
+export function directRaw(value: TransactionBackend): void { void value; }
+`,
+    });
+    const found = rawStatementTargets(fixture, [
+      path.join(PACKAGE_ROOT, MINT_MODULE),
+      path.join(PACKAGE_ROOT, "src/store/operations/edge-root-slot.fixture.ts"),
+    ]).map((target) => target.function);
+    expect(found).toContain("sameNameSlot");
+    expect(found).toContain("directRaw");
+    expect(found).not.toContain("rootSlotOpaque");
   });
 
   it(

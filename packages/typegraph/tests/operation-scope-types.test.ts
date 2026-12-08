@@ -103,7 +103,9 @@ function enteredFromEngineTransaction(transaction: TransactionBackend) {
 
 describe("operation-scoped statement targets", () => {
   it("recognizes only a root backend", async () => {
-    expectTypeOf(isRootBackend).guards.toEqualTypeOf<GraphBackend>();
+    expectTypeOf(isRootBackend).guards.toEqualTypeOf<
+      GraphBackend | Exclude<FacadeOperation, Operation>
+    >();
     const backend = createTestBackend();
     expect(isRootBackend(backend)).toBe(true);
     await backend.transaction((tx) => {

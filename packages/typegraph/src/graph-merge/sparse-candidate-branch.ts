@@ -1,4 +1,4 @@
-import { dispatch, hasStatement } from "../backend/statements";
+import { dispatch, rootBackendCapabilityFacts } from "../backend/statements";
 import type { EdgeRow } from "../backend/types";
 import type { GraphData } from "../interchange";
 import { validateImportProperties } from "../interchange/import";
@@ -9,7 +9,7 @@ import {
   edgeCardinalitySpec,
 } from "../store/claims/edge-claims";
 import { resolveEdgeMatchIdentityStorage } from "../store/edge-match-key";
-import { entryOperation, withRootRead } from "../store/statements";
+import { withRootRead } from "../store/statements";
 import {
   type CandidateIdentityScope,
   readCandidateIdentityClosure,
@@ -113,14 +113,14 @@ export function candidatePlanningScope<G extends GraphDef>(
   )
     return fullPlanningScope("target-side-cardinality");
   const backend = storeBackend(target);
-  const operation = entryOperation(backend);
+  const capabilities = rootBackendCapabilityFacts(backend);
   if (
-    !hasStatement(operation, "findActiveEdgesBySourceV1") &&
+    !capabilities.findActiveEdgesBySourceV1 &&
     edges.some((edge) => edge.cardinality === "oneActive")
   )
     return fullPlanningScope("missing-active-source-read");
   if (
-    !hasStatement(operation, "findEdgesByMatchIdentity") &&
+    !capabilities.findEdgesByMatchIdentity &&
     edges.some((edge) => edge.matchIdentity !== undefined)
   )
     return fullPlanningScope("missing-match-identity-read");
@@ -277,7 +277,7 @@ export function matchIdentityOwnerReader<G extends GraphDef>(
     ) => Promise<readonly EdgeRow[]>)
   | undefined {
   const backend = storeBackend(target);
-  return hasStatement(entryOperation(backend), "findEdgesByMatchIdentity") ?
+  return rootBackendCapabilityFacts(backend).findEdgesByMatchIdentity ?
       (identities) =>
         withRootRead(target, (operation) =>
           dispatch(operation, "findEdgesByMatchIdentity", {
@@ -396,7 +396,7 @@ async function sparseBaseDocument<G extends GraphDef>(
     ))
       relevantEdgesById.set(edge.id, edge);
   }
-  if (hasStatement(entryOperation(backend), "findActiveEdgesBySourceV1")) {
+  if (rootBackendCapabilityFacts(backend).findActiveEdgesBySourceV1) {
     for (const read of activeReads.values()) {
       for (const edge of await withRootRead(target, (operation) =>
         dispatch(operation, "findActiveEdgesBySourceV1", read),

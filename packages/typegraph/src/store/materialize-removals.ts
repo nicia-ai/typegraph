@@ -13,6 +13,7 @@ import { resolveBackendFulltext } from "../backend/capabilities/fulltext";
 import { ownSchemaDdl } from "../backend/native-transaction-release";
 import {
   dispatch,
+  fenceTargetOf,
   hasStatement,
   operationFacts,
   type StatementSource,
@@ -892,7 +893,8 @@ async function reclaimRemovedVectorFieldTables(
   // invalidates. Only fully-successful passes are cached (a failed drop must be
   // retried), and the cache is in-process so a fresh backend re-walks once.
   const cacheKey = `${graphId}\u0000${activeRow.version}`;
-  let perBackend = reclaimCache.get(backend);
+  const cacheTarget = fenceTargetOf(backend);
+  let perBackend = reclaimCache.get(cacheTarget);
   const cached = perBackend?.get(cacheKey);
   if (cached !== undefined) return cached;
 
@@ -1025,7 +1027,7 @@ async function reclaimRemovedVectorFieldTables(
   ) {
     if (perBackend === undefined) {
       perBackend = new Map();
-      reclaimCache.set(backend, perBackend);
+      reclaimCache.set(cacheTarget, perBackend);
     }
     perBackend.set(cacheKey, results);
   }
@@ -1038,7 +1040,7 @@ async function reclaimRemovedVectorFieldTables(
  * sound (the orphan set is a pure function of immutable history + the version).
  */
 const reclaimCache = new WeakMap<
-  GraphBackend,
+  object,
   Map<string, readonly ReclaimedVectorFieldEntry[]>
 >();
 

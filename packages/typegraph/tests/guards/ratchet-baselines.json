@@ -29,8 +29,8 @@
       "baseline": 282
     },
     "bundle-access:deferred-live-total": {
-      "floor": 253,
-      "baseline": 253
+      "floor": 251,
+      "baseline": 251
     },
     "bundle-access:excluded": {
       "floor": 5,
@@ -45,16 +45,16 @@
       "baseline": 0
     },
     "bundle-access:reasoned-floor": {
-      "floor": 161,
-      "baseline": 161
+      "floor": 157,
+      "baseline": 157
     },
     "bundle-access:statically-required": {
       "floor": 2,
       "baseline": 2
     },
     "bundle-access:total-rows": {
-      "floor": 428,
-      "baseline": 430
+      "floor": 422,
+      "baseline": 424
     },
     "bundle-totality:deferred-ceilings": {
       "floor": 282,
@@ -69,8 +69,8 @@
       "baseline": 16
     },
     "bundle-totality:reasoned-accesses": {
-      "floor": 161,
-      "baseline": 161
+      "floor": 157,
+      "baseline": 157
     },
     "bundle-totality:reasoned-entries": {
       "floor": 43,

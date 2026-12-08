@@ -7,6 +7,8 @@
 import type { Operation } from "../backend/statements";
 import type { GraphBackend } from "../backend/types";
 import type { GraphDef } from "../core/define-graph";
+import { CompilerInvariantError } from "../errors";
+import { STORE_KERNEL } from "./kernel-binding";
 import {
   isRootBackend,
   type OperationEntry,
@@ -28,7 +30,7 @@ export function withRootRead<T, G extends GraphDef>(
   store: StoreRoot<G>,
   fn: (operation: Operation) => Promise<T>,
 ): Promise<T> {
-  return fn(rootStatementOperation(storeBackend(store)));
+  return withRootCall(storeBackend(store), "read", fn);
 }
 
 /** Runs `fn` as one root write of `store`. */
@@ -36,23 +38,62 @@ export function withRootWrite<T, G extends GraphDef>(
   store: StoreRoot<G>,
   fn: (operation: Operation) => Promise<T>,
 ): Promise<T> {
-  return fn(rootStatementOperation(storeBackend(store)));
+  return withRootCall(storeBackend(store), "write", fn);
 }
 
 /** Runs `fn` as one read of a backend without a Store owner. */
 export function withBackendRead<T>(
-  backend: GraphBackend,
+  backend: GraphBackend | Operation,
   fn: (operation: Operation) => Promise<T>,
 ): Promise<T> {
-  return fn(rootStatementOperation(backend));
+  return isRootBackend(backend, "bare") ?
+      withRootCall(backend, "read", fn)
+    : fn(backend);
 }
 
 /** Runs `fn` as one write of a backend without a Store owner. */
 export function withBackendWrite<T>(
-  backend: GraphBackend,
+  backend: GraphBackend | Operation,
   fn: (operation: Operation) => Promise<T>,
 ): Promise<T> {
-  return fn(rootStatementOperation(backend));
+  return isRootBackend(backend, "bare") ?
+      withRootCall(backend, "write", fn)
+    : fn(backend);
+}
+
+async function withRootCall<T>(
+  backend: GraphBackend,
+  kind: "read" | "write",
+  fn: (operation: Operation) => Promise<T>,
+): Promise<T> {
+  const call = STORE_KERNEL.startCall(
+    STORE_KERNEL.rootSession(backend),
+    {
+      effect: () => {
+        // Root calls have no Store-side effect counter; the kernel owns the mark.
+      },
+    },
+    kind,
+  );
+  const since = STORE_KERNEL.effectMark(call);
+  const operation = rootStatementOperation(backend, call);
+  let result: T;
+  try {
+    result = await fn(operation);
+  } catch (error) {
+    STORE_KERNEL.endCallSettled(
+      call,
+      "threw",
+      STORE_KERNEL.effectMark(call) > since ? "yes" : "no",
+    );
+    throw error;
+  }
+  STORE_KERNEL.endCallSettled(
+    call,
+    "returned",
+    STORE_KERNEL.effectMark(call) > since ? "yes" : "no",
+  );
+  return result;
 }
 
 /**
@@ -64,10 +105,17 @@ export function withEntryOperation<T>(
   entry: OperationEntry,
   fn: (operation: Operation) => Promise<T>,
 ): Promise<T> {
-  return fn(entryOperation(entry));
+  return isRootBackend(entry, "bare") ?
+      withRootCall(entry, "write", fn)
+    : fn(entryOperation(entry));
 }
 
 /** Returns the operation already held by a session, or enters this root call. */
 export function entryOperation(entry: OperationEntry): Operation {
-  return isRootBackend(entry) ? rootStatementOperation(entry) : entry;
+  if (isRootBackend(entry, "bare")) {
+    throw new CompilerInvariantError(
+      "Enter a root call through withEntryOperation / withRoot* / withBackend*.",
+    );
+  }
+  return entry;
 }

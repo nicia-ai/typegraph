@@ -127,6 +127,7 @@ import {
   operationEntryBackend,
   operationEntrySession,
   operationKernelEffectMark,
+  rootBackendOf,
   runOperationUnit,
   type StatementBackend,
   type TransactionSession,
@@ -147,7 +148,7 @@ import {
   uncapturedGraphWriteLock,
 } from "../recorded-capture/clock";
 import { registerSavepointState } from "../savepoint-state";
-import { entryOperation, withEntryOperation } from "../statements";
+import { withEntryOperation } from "../statements";
 import {
   type OperationHookContext,
   type OperationOutcomeFacts,
@@ -642,7 +643,6 @@ export async function lockSchemaVersionForStoreWrite(
 ): Promise<void> {
   const expectedVersion = ctx.schemaVersion;
   if (expectedVersion === undefined) return;
-  const source = entryOperation(entry);
 
   markNativeTransactionLowerOrderLock(
     operationEntrySession(entry)?.native,
@@ -653,7 +653,9 @@ export async function lockSchemaVersionForStoreWrite(
   const existingLease = leases?.get(leaseKey);
   if (existingLease !== undefined) return existingLease;
 
-  const acquisition = lockSchemaVersionForStoreWriteUncached(ctx, source);
+  const acquisition = withEntryOperation(entry, (source) =>
+    lockSchemaVersionForStoreWriteUncached(ctx, source),
+  );
   leases?.set(leaseKey, acquisition);
   try {
     await acquisition;
@@ -934,8 +936,9 @@ function resolveWriteTransactionBoundary(
   source: BoundarySource,
 ): WriteTransactionBoundary {
   if (!isRootBackend(source)) return EXISTING_TRANSACTION_BOUNDARY;
-  return source.capabilities.execution.interactiveTransactions ?
-      { mode: "opened", root: source }
+  const root = rootBackendOf(source);
+  return root.capabilities.execution.interactiveTransactions ?
+      { mode: "opened", root }
     : NO_TRANSACTION_BOUNDARY;
 }
 

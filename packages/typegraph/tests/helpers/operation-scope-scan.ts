@@ -20,6 +20,7 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
 import { GRAPH_BACKEND_MEMBER_CLASSES } from "../../src/backend/member-classes";
+import { isRootCallSlotProperty, rootCallSymbol } from "./root-call-slot-scan";
 
 export const PACKAGE_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -974,6 +975,11 @@ export function rawStatementTargets(
   files: readonly string[],
 ): readonly RawStatementTarget[] {
   const { checker, program } = scan;
+  const rootSymbol = rootCallSymbol(
+    program,
+    checker,
+    path.join(SOURCE_ROOT, "store", "operation-scope.ts"),
+  );
   const backendTypes = program.getSourceFile(
     path.join(SOURCE_ROOT, "backend", "types.ts"),
   );
@@ -1011,6 +1017,9 @@ export function rawStatementTargets(
     return [
       ...checker
         .getPropertiesOfType(type)
+        .filter(
+          (property) => !isRootCallSlotProperty(property, checker, rootSymbol),
+        )
         .map((property) => checker.getTypeOfSymbol(property)),
       ...(element === undefined ? [] : [element]),
     ];

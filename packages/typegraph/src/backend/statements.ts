@@ -224,6 +224,30 @@ export function hasStatement<K extends DispatchKey>(
     : STORE_KERNEL.hasStatement(operation, key);
 }
 
+/** Presence facts on a pooled root, without entering a statement call. */
+export function rootBackendCapabilityFacts(backend: GraphBackend): Readonly<{
+  executeDdl: boolean;
+  executeTemporaryStatement: boolean;
+  findActiveEdgesBySourceV1: boolean;
+  findEdgesByMatchIdentity: boolean;
+}> {
+  return {
+    executeDdl: hasStatementMember(backend, "executeDdl"),
+    executeTemporaryStatement: hasStatementMember(
+      backend,
+      "executeTemporaryStatement",
+    ),
+    findActiveEdgesBySourceV1: hasStatementMember(
+      backend,
+      "findActiveEdgesBySourceV1",
+    ),
+    findEdgesByMatchIdentity: hasStatementMember(
+      backend,
+      "findEdgesByMatchIdentity",
+    ),
+  };
+}
+
 /** A plain, top-level member whose call needs no implicit session argument. */
 type BindableStatementKey = Exclude<PlainDispatchKey, PortKey>;
 

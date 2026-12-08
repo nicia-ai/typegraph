@@ -23,7 +23,7 @@ function rootEntry<G extends GraphDef>(
   if (!("transaction" in backend)) {
     throw new TypeError("A root identity call context goes through the root.");
   }
-  return backend;
+  return backend as GraphBackend;
 }
 
 /** The context of a root identity call on `store`. */

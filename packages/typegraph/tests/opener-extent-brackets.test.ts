@@ -82,6 +82,7 @@ import {
   enterTransactionOperation,
   type EntryScope,
   exitCall,
+  isRootBackend,
   kernelOperationOf,
   kernelViewOf,
   observeOperationEffectMarks,
@@ -1035,7 +1036,7 @@ describe.each(ENGINES)("opener extent brackets ($name)", (engine) => {
         });
 
         const restoreObserver = observeOperationEffectMarks((root) => {
-          if (activePhase === "site4-apply" && !("transaction" in root)) {
+          if (activePhase === "site4-apply" && !isRootBackend(root)) {
             site4Operation = root;
             marksAfterNodeWrite = operationEffectMarks(root);
           }

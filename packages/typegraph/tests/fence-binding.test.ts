@@ -113,6 +113,7 @@ describe("the keyed source's way back", () => {
 describe("the fence seam's resolvers", () => {
   it("are imported by the recorded clock and write transaction", () => {
     expect(importersOf(["fenceTargetOf", "graphCommandPortOf"])).toEqual([
+      "src/store/materialize-removals.ts",
       "src/store/operations/autocommit-single-statement.ts",
       "src/store/operations/node-row-locks.ts",
       "src/store/operations/write-transaction.ts",

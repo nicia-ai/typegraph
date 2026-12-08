@@ -17,6 +17,7 @@ import {
 } from "../src";
 import { deriveBackend } from "../src/backend/derive-backend";
 import type { AnySqliteDatabase } from "../src/backend/drizzle/execution";
+import type { KernelOperation } from "../src/backend/kernel/api";
 import type { SqliteTables } from "../src/backend/sqlite";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
 import {
@@ -39,6 +40,7 @@ import {
   IMMUTABLE_VALIDITY_LOWER_BOUND_CODE,
   INVERTED_VALIDITY_WINDOW_CODE,
 } from "../src/errors-entry";
+import { STORE_KERNEL } from "../src/store/kernel-binding";
 import {
   enterOperation,
   openTransactionSession,
@@ -51,6 +53,7 @@ import type { AdapterStore } from "../src/store-entry";
 import { requireDefined } from "../src/utils/presence";
 
 const backendsToClose: GraphBackend[] = [];
+const rootCallsToEnd: KernelOperation[] = [];
 
 /** A row carrying a validity window, as the backend returns it. */
 type ValidityWindowRow = Readonly<{
@@ -95,6 +98,13 @@ export function recordedInstantFromDriver(
 }
 
 async function closeCreatedTestBackends(): Promise<void> {
+  for (const call of rootCallsToEnd.splice(0)) {
+    STORE_KERNEL.endCallSettled(
+      call,
+      "returned",
+      STORE_KERNEL.effectMark(call) > 0 ? "yes" : "no",
+    );
+  }
   const current = backendsToClose.splice(0);
   await Promise.all(current.map((backend) => backend.close()));
 }
@@ -662,9 +672,19 @@ export function enterTransactionOperation(
 }
 
 /**
- * Transitional root-operation helper for tests until K2b-2 replaces root
- * operations with per-call brackets.
+ * Root-operation helper for tests whose call spans a synchronous fixture.
+ * The test cleanup ends every call it starts.
  */
 export function enterRootOperation(backend: GraphBackend): StatementOperation {
-  return rootStatementOperation(backend);
+  const call = STORE_KERNEL.startCall(
+    STORE_KERNEL.rootSession(backend),
+    {
+      effect: () => {
+        // Test root calls use the kernel's effect mark at cleanup.
+      },
+    },
+    "write",
+  );
+  rootCallsToEnd.push(call);
+  return rootStatementOperation(backend, call);
 }
