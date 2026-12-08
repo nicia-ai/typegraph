@@ -19,6 +19,7 @@
  * transaction context, before the object stops being extensible.
  */
 import { CompilerInvariantError } from "../errors";
+import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 
 /** One group: today's construction call for a set of members, run with one transaction's context. */
 export type LazyMemberGroup<Context> = Readonly<{
@@ -43,8 +44,19 @@ export type LazyGroupMembers<
   Groups extends readonly Readonly<{ build: (context: never) => object }>[],
 > = UnionToIntersection<ReturnType<Groups[number]["build"]>>;
 
+/**
+ * Non-enumerable binding mark stored on lazy transaction backends (and via
+ * `Object.defineProperty` on non-lazy backends) so transparent Proxy wrappers
+ * still resolve the exact same native transaction identity as the opener, while
+ * object-spread copies (`{ ...tx }`) do not inherit it.
+ */
+export const NATIVE_TRANSACTION_BINDING: unique symbol = typeGraphGlobalSymbol(
+  "native-transaction-binding-v1",
+);
+
 const LAZY_CONTEXT = Symbol("lazyBackendContext");
 const LAZY_BUILT_GROUPS = Symbol("lazyBackendBuiltGroups");
+const LAZY_META = Symbol("lazyBackendMeta");
 const LAZY_GATE_STATE = Symbol("lazyBackendGateState");
 const LAZY_GATE_HANDLER = Symbol("lazyBackendGateHandler");
 const LAZY_GATED_0 = Symbol("lazyBackendGated0");
@@ -52,9 +64,7 @@ const LAZY_GATED_1 = Symbol("lazyBackendGated1");
 const LAZY_GATED_2 = Symbol("lazyBackendGated2");
 const LAZY_GATED_3 = Symbol("lazyBackendGated3");
 const LAZY_GATED_EXTRA = Symbol("lazyBackendGatedExtra");
-const LAZY_SHAPE_TOKENS = new WeakMap<object, object>();
 const LAZY_TARGETS = new WeakMap<object, LazyTarget<unknown>>();
-const LAZY_DEFINED_KEYS = new WeakMap<object, ReadonlySet<string>>();
 
 /**
  * Singleton member gate handler attached alongside a per-transaction state
@@ -86,7 +96,9 @@ export interface LazyBackendGateHandler<State extends object = object> {
  * enumerating or materializing any member group.
  */
 export function getLazyBackendShapeToken(backend: object): object | undefined {
-  return LAZY_SHAPE_TOKENS.get(backend);
+  const target = LAZY_TARGETS.get(backend);
+  if (target === undefined) return undefined;
+  return target[LAZY_META]?.resolveShapeToken(target);
 }
 
 /** Returns the gate state attached in place to a lazy backend, if any. */
@@ -94,6 +106,21 @@ export function getAttachedLazyBackendGateState(
   backend: object,
 ): object | undefined {
   return LAZY_TARGETS.get(backend)?.[LAZY_GATE_STATE];
+}
+
+/**
+ * Attaches a native transaction binding mark directly to a lazy backend's
+ * pre-allocated private slot in O(1), avoiding `Object.defineProperty` on the
+ * Proxy. Returns `true` if `backend` is a lazy backend.
+ */
+export function attachLazyBackendBindingMark(
+  backend: object,
+  record: unknown,
+): boolean {
+  const target = LAZY_TARGETS.get(backend);
+  if (target === undefined) return false;
+  target[NATIVE_TRANSACTION_BINDING] = record;
+  return true;
 }
 
 /**
@@ -109,7 +136,7 @@ export function hasDefinedBackendMember(backend: object, key: string): boolean {
   if (Object.hasOwn(target, key)) {
     return target[key] !== undefined;
   }
-  return LAZY_DEFINED_KEYS.get(backend)?.has(key) === true;
+  return target[LAZY_META]?.definedKeys.has(key) === true;
 }
 
 /**
@@ -131,10 +158,17 @@ export function attachLazyBackendGate<State extends object>(
 /** One bit per group in {@link LAZY_BUILT_GROUPS}. */
 const MAX_LAZY_GROUPS = 31;
 
+type LazyFactoryMeta = Readonly<{
+  definedKeys: ReadonlySet<string>;
+  resolveShapeToken: (target: object) => object;
+}>;
+
 /** The private state is absent once every group is built and the object is no longer extensible. */
 type LazyTarget<Context> = Record<PropertyKey, unknown> & {
   [LAZY_CONTEXT]?: Context;
   [LAZY_BUILT_GROUPS]?: number;
+  [LAZY_META]?: LazyFactoryMeta;
+  [NATIVE_TRANSACTION_BINDING]?: unknown;
   [LAZY_GATE_STATE]?: object | undefined;
   [LAZY_GATE_HANDLER]?: LazyBackendGateHandler | undefined;
   [LAZY_GATED_0]?: number;
@@ -165,6 +199,8 @@ function isPrivateKey(key: PropertyKey): boolean {
   return (
     key === LAZY_CONTEXT ||
     key === LAZY_BUILT_GROUPS ||
+    key === LAZY_META ||
+    key === NATIVE_TRANSACTION_BINDING ||
     key === LAZY_GATE_STATE ||
     key === LAZY_GATE_HANDLER ||
     key === LAZY_GATED_0 ||
@@ -403,6 +439,8 @@ function createLazyHandler<Context>(
     }
     Reflect.deleteProperty(target, LAZY_CONTEXT);
     Reflect.deleteProperty(target, LAZY_BUILT_GROUPS);
+    Reflect.deleteProperty(target, LAZY_META);
+    Reflect.deleteProperty(target, NATIVE_TRANSACTION_BINDING);
     Reflect.deleteProperty(target, LAZY_GATE_STATE);
     Reflect.deleteProperty(target, LAZY_GATE_HANDLER);
     Reflect.deleteProperty(target, LAZY_GATED_0);
@@ -414,17 +452,49 @@ function createLazyHandler<Context>(
 
   return {
     get(target, key, receiver) {
-      if (!Object.hasOwn(target, key)) {
-        const index = pendingGroupOf(target, key);
-        if (index !== undefined) {
-          return gateValue(
-            target,
+      if (Object.hasOwn(target, key)) {
+        const value = target[key];
+        const state = target[LAZY_GATE_STATE];
+        if (state === undefined || typeof key !== "string") return value;
+        if (typeof value === "function") {
+          if (!claimGateBit(target, key)) return value;
+          const handler = target[LAZY_GATE_HANDLER];
+          if (handler === undefined) return value;
+          const wrapped = handler.wrapFunction(
+            state,
             key,
-            materialize(target, index, key as string),
+            value as (...fnArguments: readonly unknown[]) => unknown,
+            target,
           );
+          if (wrapped !== value) target[key] = wrapped;
+          return wrapped;
         }
+        if (
+          value !== null &&
+          typeof value === "object" &&
+          (key === "commands" ||
+            key === "catalog" ||
+            key === "lineage" ||
+            key === "recordedTime")
+        ) {
+          if (!claimGateBit(target, key)) return value;
+          const handler = target[LAZY_GATE_HANDLER];
+          if (handler === undefined) return value;
+          const wrapped = handler.wrapObject(state, key, value, target);
+          if (wrapped !== value) target[key] = wrapped;
+          return wrapped;
+        }
+        return value;
       }
-      return gateValue(target, key, Reflect.get(target, key, receiver));
+      const index = pendingGroupOf(target, key);
+      if (index !== undefined) {
+        return gateValue(
+          target,
+          key,
+          materialize(target, index, key as string),
+        );
+      }
+      return Reflect.get(target, key, receiver);
     },
     has(target, key) {
       if (isPrivateKey(key)) return false;
@@ -569,9 +639,34 @@ export function createLazyBackendFactory<Context, Backend extends object>(
     if (group.eager === true) eagerGroupsBuilt |= 1 << index;
   }
   const shapeTokens = new Map<string, object>();
+  const resolveShapeToken = (target: object): object => {
+    let shapeSignature = "";
+    if (eagerGroupsBuilt !== 0) {
+      const eagerKeys = eagerKeysOfTarget.get(target);
+      if (eagerKeys !== undefined) {
+        for (const groupKeys of eagerKeys) {
+          if (groupKeys !== undefined && groupKeys.length > 0) {
+            shapeSignature =
+              shapeSignature === "" ?
+                groupKeys.length === 1 ?
+                  (groupKeys[0] ?? "")
+                : groupKeys.join(",")
+              : `${shapeSignature}|${groupKeys.join(",")}`;
+          }
+        }
+      }
+    }
+    let shapeToken = shapeTokens.get(shapeSignature);
+    if (shapeToken === undefined) {
+      shapeToken = {};
+      shapeTokens.set(shapeSignature, shapeToken);
+    }
+    return shapeToken;
+  };
   let recorded:
     | Readonly<{
         keyMap: LazyKeyMap;
+        meta: LazyFactoryMeta;
         handler: ProxyHandler<LazyTarget<Context>>;
       }>
     | undefined;
@@ -580,6 +675,8 @@ export function createLazyBackendFactory<Context, Backend extends object>(
     const target = {
       [LAZY_CONTEXT]: context,
       [LAZY_BUILT_GROUPS]: eagerGroupsBuilt,
+      [LAZY_META]: recorded?.meta,
+      [NATIVE_TRANSACTION_BINDING]: undefined,
       [LAZY_GATE_STATE]: undefined,
       [LAZY_GATE_HANDLER]: undefined,
       [LAZY_GATED_0]: 0,
@@ -593,10 +690,16 @@ export function createLazyBackendFactory<Context, Backend extends object>(
         group.eager === true ? {} : runGroupBuild(group, context),
       );
       const keyMap = recordKeyMap(groups, builtGroups);
+      const meta: LazyFactoryMeta = {
+        definedKeys: keyMap.definedKeys,
+        resolveShapeToken,
+      };
       recorded = {
         keyMap,
+        meta,
         handler: createLazyHandler(groups, keyMap, eagerKeysOfTarget),
       };
+      target[LAZY_META] = meta;
       for (const members of builtGroups) defineMembers(target, members);
       target[LAZY_BUILT_GROUPS] = allGroupsBuilt;
     }
@@ -607,31 +710,10 @@ export function createLazyBackendFactory<Context, Backend extends object>(
       context,
     );
     if (eagerGroupsBuilt !== 0) eagerKeysOfTarget.set(target, eagerKeys);
-    // Compute a compact signature of eager keys to identify this shape in O(1).
-    let shapeSignature = "";
-    if (eagerGroupsBuilt !== 0) {
-      for (const groupKeys of eagerKeys) {
-        if (groupKeys !== undefined && groupKeys.length > 0) {
-          shapeSignature =
-            shapeSignature === "" ?
-              groupKeys.length === 1 ?
-                (groupKeys[0] ?? "")
-              : groupKeys.join(",")
-            : `${shapeSignature}|${groupKeys.join(",")}`;
-        }
-      }
-    }
-    let shapeToken = shapeTokens.get(shapeSignature);
-    if (shapeToken === undefined) {
-      shapeToken = {};
-      shapeTokens.set(shapeSignature, shapeToken);
-    }
     // Every member is reached through the handler's traps, which keep a plain
     // object's own-key semantics, so the proxy has the backend's shape.
     const proxy = new Proxy(target, recorded.handler) as unknown as Backend;
-    LAZY_SHAPE_TOKENS.set(proxy, shapeToken);
     LAZY_TARGETS.set(proxy, target);
-    LAZY_DEFINED_KEYS.set(proxy, recorded.keyMap.definedKeys);
     return proxy;
   };
 }

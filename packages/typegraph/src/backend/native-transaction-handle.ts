@@ -66,17 +66,12 @@
  * adoption boundaries use.
  */
 import { ConfigurationError, TransactionClosedError } from "../errors";
-import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 import { backendDerivationChain } from "./derive-backend";
+import {
+  attachLazyBackendBindingMark,
+  NATIVE_TRANSACTION_BINDING,
+} from "./lazy-backend";
 import { nativeTransactionRegistry } from "./native-transaction-registry";
-
-// Non-enumerable binding mark attached to transaction backends so transparent
-// Proxy wrappers (which are distinct WeakMap keys from their targets) still
-// resolve the exact same native transaction identity as the opener, while
-// object-spread copies (`{ ...tx }`) do not inherit it.
-const NATIVE_TRANSACTION_BINDING: unique symbol = typeGraphGlobalSymbol(
-  "native-transaction-binding-v1",
-);
 
 const BUNDLED_TRANSACTION_BACKENDS = new WeakSet<object>();
 const BUNDLED_GUARDED_EDGE_CLAIM_MARK: unique symbol = Symbol(
@@ -120,6 +115,7 @@ function attachBindingMark(
   backend: object,
   record: BoundTransactionRecord,
 ): void {
+  if (attachLazyBackendBindingMark(backend, record)) return;
   if (Object.isExtensible(backend)) {
     Object.defineProperty(backend, NATIVE_TRANSACTION_BINDING, {
       value: record,
@@ -129,20 +125,48 @@ function attachBindingMark(
   }
 }
 
+function readMarkedBindingRecord(
+  link: object,
+): BoundTransactionRecord | undefined {
+  const marked: unknown = Reflect.get(link, NATIVE_TRANSACTION_BINDING);
+  if (
+    typeof marked === "object" &&
+    marked !== null &&
+    "nativeTransaction" in marked
+  ) {
+    return marked as BoundTransactionRecord;
+  }
+  return undefined;
+}
+
 function readBoundTransactionRecord(
   backend: object,
 ): BoundTransactionRecord | undefined {
-  for (const link of backendDerivationChain(backend)) {
-    const direct = nativeTransactionRegistry.boundTransactions.get(link);
-    if (direct !== undefined) return direct;
-    const marked: unknown = Reflect.get(link, NATIVE_TRANSACTION_BINDING);
-    if (
-      typeof marked === "object" &&
-      marked !== null &&
-      "nativeTransaction" in marked
-    ) {
-      return marked as BoundTransactionRecord;
-    }
+  const boundTransactions = nativeTransactionRegistry.boundTransactions;
+  const direct = boundTransactions.get(backend);
+  if (direct !== undefined) return direct;
+  const directMark = readMarkedBindingRecord(backend);
+  if (directMark !== undefined) return directMark;
+
+  const derivationSources = nativeTransactionRegistry.derivationSources;
+  let current = derivationSources.get(backend);
+  if (current === undefined || current === backend) return undefined;
+  const parentBound = boundTransactions.get(current);
+  if (parentBound !== undefined) return parentBound;
+  const parentMark = readMarkedBindingRecord(current);
+  if (parentMark !== undefined) return parentMark;
+
+  let next = derivationSources.get(current);
+  if (next === undefined) return undefined;
+  const visited = new Set<object>([backend, current]);
+  while (next !== undefined && !visited.has(next)) {
+    const found = boundTransactions.get(next);
+    if (found !== undefined) return found;
+    const foundMark = readMarkedBindingRecord(next);
+    if (foundMark !== undefined) return foundMark;
+    visited.add(next);
+    current = next;
+    next = derivationSources.get(current);
   }
   return undefined;
 }

@@ -54,9 +54,10 @@ function recordBackendDerivation(derived: object, source: object): void {
 export function backendDerivationChain(
   backend: object,
 ): readonly [object, ...object[]] {
+  let source = nativeTransactionRegistry.derivationSources.get(backend);
+  if (source === undefined) return [backend];
   const chain: [object, ...object[]] = [backend];
   const visited = new Set<object>(chain);
-  let source = nativeTransactionRegistry.derivationSources.get(backend);
   while (source !== undefined && !visited.has(source)) {
     chain.push(source);
     visited.add(source);
