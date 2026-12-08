@@ -3,6 +3,7 @@ import { type BaseSQLiteDatabase } from "drizzle-orm/sqlite-core";
 
 import { CompilerInvariantError, ConfigurationError } from "../../../errors";
 import { isSqlFragment } from "../../../query/sql-fragment";
+import { RESOLVED_VOID_PROMISE } from "../../sync-promise";
 import {
   D1_MAX_BIND_PARAMETERS,
   DURABLE_OBJECT_MAX_BIND_PARAMETERS,
@@ -16,7 +17,6 @@ import {
   compileQueryWithDialect,
   type ExecutableSql,
   type PreparedSqlStatement,
-  RESOLVED_VOID_PROMISE,
   type SqlExecutionAdapter,
   toDrizzleSql,
 } from "./types";

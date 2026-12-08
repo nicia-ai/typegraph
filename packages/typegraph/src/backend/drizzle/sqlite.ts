@@ -153,6 +153,11 @@ import {
   withOwnedSqliteWriterSlot,
 } from "../sqlite-writer-slot";
 import {
+  markSyncFulfilledPromise,
+  rejectSyncError,
+  RESOLVED_VOID_PROMISE,
+} from "../sync-promise";
+import {
   type AdapterBackend,
   type AdoptedSchemaWriteTransaction,
   type BackendCapabilities,
@@ -193,13 +198,7 @@ import {
   type SqliteExecutionProfile,
   type SqliteExecutionProfileHints,
 } from "./execution/sqlite-execution";
-import {
-  type ExecutableSql,
-  markSyncFulfilledPromise,
-  rejectSyncError,
-  RESOLVED_VOID_PROMISE,
-  toDrizzleSql,
-} from "./execution/types";
+import { type ExecutableSql, toDrizzleSql } from "./execution/types";
 import {
   copyGraphTemplateContributionMarkersStatement,
   sqliteInstantiateGraphTemplateStatement,
@@ -1136,7 +1135,7 @@ function createSqliteOperationGroups(constants: SqliteOperationConstants) {
         Pick<TransactionBackend, "execute"> &
         Pick<GraphBackend, "hybridSearch"> => {
         const { executionAdapter, isClosed, serializedQueue } = context;
-        const { execAll, execGetSync, execRun } = context.helpers();
+        const { execAll, execGet, execGetSync, execRun } = context.helpers();
 
         async function lockSchemaVersionForWriteAsync(
           plan: ReturnType<typeof requireWriteFence>,
@@ -1153,7 +1152,11 @@ function createSqliteOperationGroups(constants: SqliteOperationConstants) {
               ),
             );
           }
-          const active = await context.self().getActiveSchema(params.graphId);
+          const row = await execGet<Record<string, unknown>>(
+            operationStrategy.buildGetActiveSchema(params.graphId),
+          );
+          const active =
+            row === undefined ? undefined : toSchemaVersionRow(row);
           assertActiveSchemaVersion(
             params.graphId,
             params.expectedVersion,

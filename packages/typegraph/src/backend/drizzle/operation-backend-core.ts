@@ -115,6 +115,11 @@ import { markBundledNodeSetUpdateMember } from "../node-set-update-bindings";
 import { resolvedNodeUpdateBatchFitsBindBudget } from "../resolved-node-update-batch";
 import { nowIso as defaultNowIso } from "../row-mappers";
 import { countSchemaKindRows } from "../schema-kind-emptiness";
+import {
+  markSyncFulfilledPromise,
+  rejectSyncError,
+  RESOLVED_VOID_PROMISE,
+} from "../sync-promise";
 import type {
   CheckUniqueBatchParams,
   CheckUniqueParams,
@@ -189,13 +194,7 @@ import type {
   UpdateNodeSetResult,
 } from "../types";
 import { edgeMatchIdentityUniqueIndexName } from "./ddl";
-import {
-  type CompiledSqlQuery,
-  type ExecutableSql,
-  markSyncFulfilledPromise,
-  rejectSyncError,
-  RESOLVED_VOID_PROMISE,
-} from "./execution/types";
+import { type CompiledSqlQuery, type ExecutableSql } from "./execution/types";
 import {
   type AtomicNodeClaimEntry,
   type AtomicNodeClaimOwnerRow,

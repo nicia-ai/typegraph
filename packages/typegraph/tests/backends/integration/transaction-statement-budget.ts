@@ -305,12 +305,9 @@ const BUDGETS = {
     },
   },
   "owned capture on an adapter store": {
-    // `lockSchemaVersionForWrite` reads the active schema through the
-    // transaction backend it belongs to, which is the object measured here.
     sqlite: {
       execute: 3,
       executeStatement: 4,
-      getActiveSchema: 1,
       insertNode: 10,
       lockSchemaVersionForWrite: 1,
     },

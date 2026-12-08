@@ -418,7 +418,6 @@ import {
   exitReadCall,
   failWriteCall,
   markOwnSchemaWriteAdoption,
-  openAdoptedTransactionSession,
   openBoundTransactionSession,
   openRootTransaction,
   openTransactionSession,
@@ -5573,7 +5572,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // refused while another call holds a savepoint unit open on it.
     return this.#buildTransactionContext(
       admitAdoptedSession(
-        openAdoptedTransactionSession(adopt, externalTx),
+        openTransactionSession(adoptTransactionWithCapture(adopt, externalTx)),
         this.#baseBackend,
         externalTx,
       ),
@@ -7866,7 +7865,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       const baselineOperation = enterCall(
         enterOperation(
           admitAdoptedSession(
-            openAdoptedTransactionSession(adopt, externalTx),
+            openTransactionSession(
+              adoptTransactionWithCapture(adopt, externalTx),
+            ),
             this.#baseBackend,
             externalTx,
           ),
@@ -7976,7 +7977,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     const preflight = enterCall(
       enterOperation(
         admitAdoptedSession(
-          openAdoptedTransactionSession(ordinaryAdopt, externalTx),
+          openTransactionSession(
+            adoptTransactionWithCapture(ordinaryAdopt, externalTx),
+          ),
           this.#baseBackend,
           externalTx,
         ),

@@ -434,21 +434,6 @@ export function adoptTransactionWithCapture<
 }
 
 /**
- * Invokes `adopt(externalTx)` while capturing its native transaction binding
- * even if an adapter wrapper or Proxy hides the returned transaction from
- * `boundTransactions`, then opens a session over the adopted transaction.
- */
-export function openAdoptedTransactionSession<
-  TNativeTransaction,
-  Engine extends TransactionBackend = TransactionBackend,
->(
-  adopt: (externalTx: TNativeTransaction) => StoreTransactionBackend<Engine>,
-  externalTx: TNativeTransaction,
-): TransactionSession<Engine> {
-  return openTransactionSession(adoptTransactionWithCapture(adopt, externalTx));
-}
-
-/**
  * What a binder hands {@link openBoundTransactionSession}: the statement
  * surface the session's later operations hand out, and whatever else the
  * binder built while binding, returned to its caller untouched.

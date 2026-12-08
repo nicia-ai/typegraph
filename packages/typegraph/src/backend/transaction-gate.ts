@@ -70,12 +70,6 @@ import {
 import { carryGraphCommandPortSessionMetadata } from "./command-contract";
 import { backendKeys, carryBackendEvidenceForGate } from "./derive-backend";
 import {
-  beginSyncFulfilledCapture,
-  clearSyncFulfilledCapture,
-  endSyncFulfilledCapture,
-  RESOLVED_VOID_PROMISE,
-} from "./drizzle/execution/types";
-import {
   attachLazyBackendGate,
   getAttachedLazyBackendGateState,
   getLazyBackendShapeToken,
@@ -100,6 +94,12 @@ import {
   isBundledNodeSetUpdateMember,
   markBundledNodeSetUpdateMember,
 } from "./node-set-update-bindings";
+import {
+  beginSyncFulfilledCapture,
+  clearSyncFulfilledCapture,
+  endSyncFulfilledCapture,
+  RESOLVED_VOID_PROMISE,
+} from "./sync-promise";
 import {
   type AdapterBackend,
   type GraphBackend,
