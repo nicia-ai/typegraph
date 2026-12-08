@@ -127,6 +127,44 @@ type BoundTransactionRecord = Readonly<{
   handle: object | undefined;
 }>;
 
+let activeAdoptionCapture:
+  | {
+      readonly expectedHandle: unknown;
+      record: BoundTransactionRecord | undefined;
+    }
+  | undefined;
+
+/**
+ * Runs a synchronous `adoptTransaction(externalTx)` call and, if a wrapper or
+ * Proxy around the adapter hid the returned backend from `boundTransactions`,
+ * preserves the native transaction binding recorded for that exact `externalTx`
+ * handle during the call. Does NOT mark the returned backend as bundled.
+ */
+export function captureAdoptedNativeTransaction<T extends object>(
+  externalTx: unknown,
+  adopt: () => T,
+): T {
+  const previous = activeAdoptionCapture;
+  const capture: {
+    readonly expectedHandle: unknown;
+    record: BoundTransactionRecord | undefined;
+  } = { expectedHandle: externalTx, record: undefined };
+  activeAdoptionCapture = capture;
+  let adopted: T;
+  try {
+    adopted = adopt();
+  } finally {
+    activeAdoptionCapture = previous;
+  }
+  if (
+    capture.record !== undefined &&
+    readBoundTransactionRecord(adopted) === undefined
+  ) {
+    nativeTransactionRegistry.boundTransactions.set(adopted, capture.record);
+  }
+  return adopted;
+}
+
 function readBoundTransactionRecord(
   backend: object,
 ): BoundTransactionRecord | undefined {
@@ -475,6 +513,9 @@ export function recordNativeTransactionHandle(
       handle: handle.handle,
     };
     nativeTransactionRegistry.boundTransactions.set(backend, record);
+    if (activeAdoptionCapture?.expectedHandle === handle.handle) {
+      activeAdoptionCapture.record = record;
+    }
   }
 }
 

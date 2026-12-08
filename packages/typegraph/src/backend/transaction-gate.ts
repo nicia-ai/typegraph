@@ -335,8 +335,11 @@ function isProvenNoChangeResolution(
     case "commands.execute": {
       if (typeof result !== "object" || result === null) return false;
       const outcome = (result as Readonly<{ outcome?: unknown }>).outcome;
-      if (outcome === "unsupported") return true;
-      return trustedBundled && (outcome === "rejected" || outcome === "found");
+      return (
+        outcome === "unsupported" ||
+        outcome === "rejected" ||
+        outcome === "found"
+      );
     }
     case "claimEdgeCardinality":
     case "claimEdgeCardinalityGuarded": {
@@ -384,19 +387,23 @@ type InsertRejectionContext = Readonly<{
   firstArgument: unknown;
 }>;
 
+function isUpdateNoRowError(member: PropertyKey, error: unknown): boolean {
+  return (
+    (member === "updateNode" || member === "updateEdge") &&
+    (isProvenZeroRowRejectionError(error) ||
+      (error instanceof DatabaseOperationError &&
+        error.details.operation === "update" &&
+        error.details.reason === "no_row_returned"))
+  );
+}
+
 function isProvenNoChangeRefusal(
   state: GateState,
   member: PropertyKey,
   error: unknown,
   insertContext: InsertRejectionContext | undefined,
 ): boolean {
-  if (
-    (member === "updateNode" || member === "updateEdge") &&
-    (isProvenZeroRowRejectionError(error) ||
-      (error instanceof DatabaseOperationError &&
-        error.details.operation === "update" &&
-        error.details.reason === "no_row_returned"))
-  ) {
+  if (state.trustedBundled && isUpdateNoRowError(member, error)) {
     return true;
   }
   if (member === "insertUnique" && isProvenZeroRowRejectionError(error)) {
@@ -414,8 +421,7 @@ function isProvenNoChangeRefusal(
         Array.isArray(insertContext.firstArgument) ?
           (insertContext.firstArgument as readonly InsertNodeParams[])
         : undefined
-      : insertContext.firstArgument === undefined ?
-        undefined
+      : insertContext.firstArgument === undefined ? undefined
       : ([
           insertContext.firstArgument as InsertNodeParams,
         ] as readonly InsertNodeParams[]);
@@ -606,7 +612,14 @@ function handleStatementRejection(
   //    `failWriteCall`/`exitCall` dooms the transaction before returning.
   if (kind === "effect") {
     if (!isProvenNoChangeRefusal(state, member, error, insertContext)) {
-      if (native.savepointFrames.length > 0 || ownerOp === undefined) {
+      if (!state.trustedBundled && isUpdateNoRowError(member, error)) {
+        // On a decorated/custom backend, a zero-row update error cannot prove
+        // the wrapper had no side effects if the Store call ultimately fails,
+        // so mark `hasEffect` without dooming mid-call: if the Store retries
+        // and succeeds the call resolves cleanly; if retries are exhausted,
+        // `failWriteCall` dooms the transaction with the call's error.
+        recordEffectApplied(native, ownerOp);
+      } else if (native.savepointFrames.length > 0 || ownerOp === undefined) {
         recordEffectFailure(native, error);
       } else {
         ownerOp.hasEffect = true;
