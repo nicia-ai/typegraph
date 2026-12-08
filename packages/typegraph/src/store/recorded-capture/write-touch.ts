@@ -29,7 +29,7 @@
  */
 import { assertCommandResultMatchesCommand } from "../../backend/command-contract";
 import { deriveBackend } from "../../backend/derive-backend";
-import { hasDefinedBackendMember } from "../../backend/lazy-backend";
+import { createDefinedMemberChecker } from "../../backend/lazy-backend";
 import { markBundledCommandsExecute } from "../../backend/native-transaction-handle";
 import { isTrustedBundledWriteTarget } from "../../backend/transaction-gate";
 import {
@@ -220,6 +220,7 @@ export function buildRecordedWriteMembers(
   sink: WriteTouchSink,
   hooks: WriteMemberHooks = {},
 ): RecordedWriteMembersOverlay {
+  const hasMember = createDefinedMemberChecker(target);
   let cachedNodeDispatch: ReturnType<typeof nodeInsertDispatch> | undefined;
   const getNodeDispatch = (): ReturnType<typeof nodeInsertDispatch> =>
     (cachedNodeDispatch ??= nodeInsertDispatch(target));
@@ -229,18 +230,20 @@ export function buildRecordedWriteMembers(
 
   return {
     async insertNode(params) {
-      await hooks.beforeOne?.(params.graphId);
+      if (hooks.beforeOne !== undefined) await hooks.beforeOne(params.graphId);
       const row = await target.insertNode(params);
       sink.touchNode(params.graphId, params.kind, params.id, row);
       return row;
     },
 
-    ...(hasDefinedBackendMember(target, "insertNodeIfAbsent") ?
+    ...(hasMember("insertNodeIfAbsent") ?
       {
         async insertNodeIfAbsent(
           params: InsertNodeParams,
         ): Promise<NodeRow | undefined> {
-          await hooks.beforeOne?.(params.graphId);
+          if (hooks.beforeOne !== undefined) {
+            await hooks.beforeOne(params.graphId);
+          }
           const row = await requireDefined(target.insertNodeIfAbsent)(params);
           if (row !== undefined) {
             sink.touchNode(params.graphId, params.kind, params.id, row);
@@ -257,7 +260,9 @@ export function buildRecordedWriteMembers(
           params: InsertNodeParams,
           schemaFence: SchemaWriteFenceParams,
         ): Promise<NodeRow | undefined> {
-          await hooks.beforeOne?.(params.graphId);
+          if (hooks.beforeOne !== undefined) {
+            await hooks.beforeOne(params.graphId);
+          }
           const row = await requireDefined(
             target.insertNodeIfAbsentWithSchemaFence,
           )(params, schemaFence);
@@ -275,7 +280,9 @@ export function buildRecordedWriteMembers(
           params: InsertNodeParams,
           schemaFence: SchemaWriteFenceParams,
         ): Promise<NodeRow | undefined> {
-          await hooks.beforeOne?.(params.graphId);
+          if (hooks.beforeOne !== undefined) {
+            await hooks.beforeOne(params.graphId);
+          }
           const row = await requireDefined(target.insertNodeWithSchemaFence)(
             params,
             schemaFence,
@@ -287,22 +294,24 @@ export function buildRecordedWriteMembers(
         },
       }),
 
-    ...(hasDefinedBackendMember(target, "insertNodeNoReturn") ?
+    ...(hasMember("insertNodeNoReturn") ?
       {
         async insertNodeNoReturn(params: InsertNodeParams): Promise<void> {
-          await hooks.beforeOne?.(params.graphId);
+          if (hooks.beforeOne !== undefined) {
+            await hooks.beforeOne(params.graphId);
+          }
           await runInsertNoReturn(getNodeDispatch(), params);
           sink.touchNode(params.graphId, params.kind, params.id);
         },
       }
     : {}),
 
-    ...(hasDefinedBackendMember(target, "insertNodesBatch") ?
+    ...(hasMember("insertNodesBatch") ?
       {
         async insertNodesBatch(
           params: readonly InsertNodeParams[],
         ): Promise<void> {
-          await hooks.beforeMany?.(params);
+          if (hooks.beforeMany !== undefined) await hooks.beforeMany(params);
           await runInsertBatch(getNodeDispatch(), params);
           for (const node of params) {
             sink.touchNode(node.graphId, node.kind, node.id);
@@ -311,12 +320,12 @@ export function buildRecordedWriteMembers(
       }
     : {}),
 
-    ...(hasDefinedBackendMember(target, "insertNodesBatchReturning") ?
+    ...(hasMember("insertNodesBatchReturning") ?
       {
         async insertNodesBatchReturning(
           params: readonly InsertNodeParams[],
         ): Promise<readonly NodeRow[]> {
-          await hooks.beforeMany?.(params);
+          if (hooks.beforeMany !== undefined) await hooks.beforeMany(params);
           const rows = await runInsertBatchReturning(getNodeDispatch(), params);
           const rowsByIdentity = new Map(
             rows.map((row) => [nodeRowIdentityKey(row), row] as const),
@@ -335,7 +344,7 @@ export function buildRecordedWriteMembers(
     : {}),
 
     async updateNode(params) {
-      await hooks.beforeOne?.(params.graphId);
+      if (hooks.beforeOne !== undefined) await hooks.beforeOne(params.graphId);
       const row = await target.updateNode(params);
       sink.touchNode(params.graphId, params.kind, params.id, row);
       return row;
@@ -347,7 +356,9 @@ export function buildRecordedWriteMembers(
         async upsertHeterogeneousNodes(
           params: HeterogeneousNodeUpsertParams,
         ): Promise<readonly NodeRow[]> {
-          await hooks.beforeOne?.(params.schemaFence.graphId);
+          if (hooks.beforeOne !== undefined) {
+            await hooks.beforeOne(params.schemaFence.graphId);
+          }
           const rows = await requireDefined(target.upsertHeterogeneousNodes)(
             params,
           );
@@ -358,12 +369,14 @@ export function buildRecordedWriteMembers(
         },
       }),
 
-    ...(hasDefinedBackendMember(target, "updateResolvedNodesBatch") ?
+    ...(hasMember("updateResolvedNodesBatch") ?
       {
         async updateResolvedNodesBatch(params) {
           if (params.entries.length === 0) return [];
           const first = requireDefined(params.entries[0]);
-          await hooks.beforeOne?.(first.graphId);
+          if (hooks.beforeOne !== undefined) {
+            await hooks.beforeOne(first.graphId);
+          }
           const rows = await requireDefined(target.updateResolvedNodesBatch)(
             params,
           );
@@ -375,10 +388,12 @@ export function buildRecordedWriteMembers(
       }
     : {}),
 
-    ...(hasDefinedBackendMember(target, "updateNodeSet") ?
+    ...(hasMember("updateNodeSet") ?
       {
         async updateNodeSet(params) {
-          await hooks.beforeOne?.(params.graphId);
+          if (hooks.beforeOne !== undefined) {
+            await hooks.beforeOne(params.graphId);
+          }
           const result = await requireDefined(target.updateNodeSet)(params);
           for (const row of result.rows) {
             sink.touchNode(row.graph_id, row.kind, row.id, row);
@@ -388,10 +403,12 @@ export function buildRecordedWriteMembers(
       }
     : {}),
 
-    ...(hasDefinedBackendMember(target, "compareAndSetNode") ?
+    ...(hasMember("compareAndSetNode") ?
       {
         async compareAndSetNode(params) {
-          await hooks.beforeOne?.(params.graphId);
+          if (hooks.beforeOne !== undefined) {
+            await hooks.beforeOne(params.graphId);
+          }
           const result = await requireDefined(target.compareAndSetNode)(params);
           for (const row of result.rows) {
             sink.touchNode(row.graph_id, row.kind, row.id, row);
@@ -402,13 +419,13 @@ export function buildRecordedWriteMembers(
     : {}),
 
     async deleteNode(params) {
-      await hooks.beforeOne?.(params.graphId);
+      if (hooks.beforeOne !== undefined) await hooks.beforeOne(params.graphId);
       await target.deleteNode(params);
       sink.touchNode(params.graphId, params.kind, params.id);
     },
 
     async hardDeleteNode(params) {
-      await hooks.beforeOne?.(params.graphId);
+      if (hooks.beforeOne !== undefined) await hooks.beforeOne(params.graphId);
       const connectedEdgeIds =
         (await hooks.connectedEdgeIdsForHardDelete?.(params)) ?? [];
       await target.hardDeleteNode(params);
@@ -421,12 +438,14 @@ export function buildRecordedWriteMembers(
     // The batch reports what it removed, so — unlike `hardDeleteNode` — no
     // connected-edge read precedes it: the removed incident edges are touched
     // from its own result.
-    ...(hasDefinedBackendMember(target, "hardDeleteNodesBatch") ?
+    ...(hasMember("hardDeleteNodesBatch") ?
       {
         async hardDeleteNodesBatch(
           params: HardDeleteNodesBatchParams,
         ): Promise<HardDeleteNodesBatchResult> {
-          await hooks.beforeOne?.(params.graphId);
+          if (hooks.beforeOne !== undefined) {
+            await hooks.beforeOne(params.graphId);
+          }
           const removed = await requireDefined(target.hardDeleteNodesBatch)(
             params,
           );
@@ -442,28 +461,30 @@ export function buildRecordedWriteMembers(
     : {}),
 
     async insertEdge(params) {
-      await hooks.beforeOne?.(params.graphId);
+      if (hooks.beforeOne !== undefined) await hooks.beforeOne(params.graphId);
       const row = await target.insertEdge(params);
       sink.touchEdge(params.graphId, params.id, row);
       return row;
     },
 
-    ...(hasDefinedBackendMember(target, "insertEdgeNoReturn") ?
+    ...(hasMember("insertEdgeNoReturn") ?
       {
         async insertEdgeNoReturn(params: InsertEdgeParams): Promise<void> {
-          await hooks.beforeOne?.(params.graphId);
+          if (hooks.beforeOne !== undefined) {
+            await hooks.beforeOne(params.graphId);
+          }
           await runInsertNoReturn(getEdgeDispatch(), params);
           sink.touchEdge(params.graphId, params.id);
         },
       }
     : {}),
 
-    ...(hasDefinedBackendMember(target, "insertEdgesBatch") ?
+    ...(hasMember("insertEdgesBatch") ?
       {
         async insertEdgesBatch(
           params: readonly InsertEdgeParams[],
         ): Promise<void> {
-          await hooks.beforeMany?.(params);
+          if (hooks.beforeMany !== undefined) await hooks.beforeMany(params);
           await runInsertBatch(getEdgeDispatch(), params);
           for (const edge of params) {
             sink.touchEdge(edge.graphId, edge.id);
@@ -472,12 +493,12 @@ export function buildRecordedWriteMembers(
       }
     : {}),
 
-    ...(hasDefinedBackendMember(target, "insertEdgesBatchReturning") ?
+    ...(hasMember("insertEdgesBatchReturning") ?
       {
         async insertEdgesBatchReturning(
           params: readonly InsertEdgeParams[],
         ): Promise<readonly EdgeRow[]> {
-          await hooks.beforeMany?.(params);
+          if (hooks.beforeMany !== undefined) await hooks.beforeMany(params);
           const rows = await runInsertBatchReturning(getEdgeDispatch(), params);
           const rowsByIdentity = new Map(
             rows.map((row) => [edgeRowIdentityKey(row), row] as const),
@@ -494,12 +515,12 @@ export function buildRecordedWriteMembers(
       }
     : {}),
 
-    ...(hasDefinedBackendMember(target, "insertEdgesDurableBatchReturning") ?
+    ...(hasMember("insertEdgesDurableBatchReturning") ?
       {
         async insertEdgesDurableBatchReturning(
           params: readonly InsertEdgeParams[],
         ): Promise<readonly EdgeRow[]> {
-          await hooks.beforeMany?.(params);
+          if (hooks.beforeMany !== undefined) await hooks.beforeMany(params);
           const rows = await requireDefined(
             target.insertEdgesDurableBatchReturning,
           )(params);
@@ -512,29 +533,31 @@ export function buildRecordedWriteMembers(
     : {}),
 
     async updateEdge(params) {
-      await hooks.beforeOne?.(params.graphId);
+      if (hooks.beforeOne !== undefined) await hooks.beforeOne(params.graphId);
       const row = await target.updateEdge(params);
       sink.touchEdge(params.graphId, params.id, row);
       return row;
     },
 
     async deleteEdge(params) {
-      await hooks.beforeOne?.(params.graphId);
+      if (hooks.beforeOne !== undefined) await hooks.beforeOne(params.graphId);
       await target.deleteEdge(params);
       sink.touchEdge(params.graphId, params.id);
     },
 
     async hardDeleteEdge(params) {
-      await hooks.beforeOne?.(params.graphId);
+      if (hooks.beforeOne !== undefined) await hooks.beforeOne(params.graphId);
       const removed = await target.hardDeleteEdge(params);
       sink.touchEdge(params.graphId, params.id);
       return removed;
     },
 
-    ...(hasDefinedBackendMember(target, "deleteEdgesBatch") ?
+    ...(hasMember("deleteEdgesBatch") ?
       {
         async deleteEdgesBatch(params: DeleteEdgesBatchParams): Promise<void> {
-          await hooks.beforeOne?.(params.graphId);
+          if (hooks.beforeOne !== undefined) {
+            await hooks.beforeOne(params.graphId);
+          }
           await requireDefined(target.deleteEdgesBatch)(params);
           for (const id of params.ids) {
             sink.touchEdge(params.graphId, id);
@@ -543,12 +566,14 @@ export function buildRecordedWriteMembers(
       }
     : {}),
 
-    ...(hasDefinedBackendMember(target, "hardDeleteEdgesBatch") ?
+    ...(hasMember("hardDeleteEdgesBatch") ?
       {
         async hardDeleteEdgesBatch(
           params: DeleteEdgesBatchParams,
         ): Promise<readonly string[]> {
-          await hooks.beforeOne?.(params.graphId);
+          if (hooks.beforeOne !== undefined) {
+            await hooks.beforeOne(params.graphId);
+          }
           const removedIds = await requireDefined(target.hardDeleteEdgesBatch)(
             params,
           );

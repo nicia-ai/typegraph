@@ -151,6 +151,36 @@ export function hasDefinedBackendMember(backend: object, key: string): boolean {
 }
 
 /**
+ * Returns a reusable {@link hasDefinedBackendMember} predicate bound to
+ * `backend`, resolving the lazy target once instead of per member check.
+ */
+export function createDefinedMemberChecker(
+  backend: object,
+): (key: string) => boolean {
+  const target = LAZY_TARGETS.get(backend);
+  if (target === undefined) {
+    return (key: string) => Reflect.get(backend, key) !== undefined;
+  }
+  const meta = target[LAZY_META];
+  return (key: string) => {
+    if (Object.hasOwn(target, key)) {
+      return target[key] !== undefined;
+    }
+    const rawGroups = target[LAZY_RAW_GROUPS];
+    if (rawGroups !== undefined) {
+      const index = meta?.groupOfKey.get(key);
+      if (index !== undefined) {
+        const rawGroup = rawGroups[index];
+        if (rawGroup !== undefined) {
+          return Object.hasOwn(rawGroup, key) && rawGroup[key] !== undefined;
+        }
+      }
+    }
+    return meta?.definedKeys.has(key) === true;
+  };
+}
+
+/**
  * Attaches `state` and singleton `handler` directly to a lazy backend's
  * underlying target in O(1). Returns `true` if `backend` is a lazy backend.
  */
