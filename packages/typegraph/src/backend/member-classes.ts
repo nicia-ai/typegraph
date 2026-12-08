@@ -57,9 +57,6 @@ const IDENTITY_MEMBERS = [
 const READ_MEMBERS = [
   "getNode",
   "getNodes",
-  // A read that row-locks what it returns. It writes no row: the lock is what
-  // an edge write's endpoint check and a delete's preflight pair on.
-  "lockNodes",
   "findNodesByKind",
   "findNodesAcrossKinds",
   "countNodesByKind",
@@ -205,9 +202,23 @@ const SCHEMA_MEMBERS = [
   "registerGraphTemplate",
   "setActiveVersion",
   "setActiveVersionWithPreflight",
+  "schemaWriteTransaction",
+] as const satisfies readonly (keyof GraphBackend)[];
+
+/**
+ * Control: locks and fences a write takes before it decides anything. A
+ * control member changes no graph, sidecar or history row; what it may write
+ * is the lock or fence relation itself (a fence-row advance), which is
+ * excluded from every no-change definition by construction. A refusal decided
+ * after a control statement and before any effect-bearing one leaves the
+ * transaction unchanged (`src/backend/statement-class.ts`).
+ */
+const CONTROL_MEMBERS = [
+  // A read that row-locks what it returns. It writes no graph row: the lock
+  // is what an edge write's endpoint check and a delete's preflight pair on.
+  "lockNodes",
   "lockSchemaVersionForWrite",
   "lockSchemaVersionAndGraphWrite",
-  "schemaWriteTransaction",
 ] as const satisfies readonly (keyof GraphBackend)[];
 
 /**
@@ -277,7 +288,7 @@ const LIFECYCLE_MEMBERS = [
 ] as const satisfies readonly (keyof GraphBackend)[];
 
 /**
- * The partition itself, as data: ten classes whose union is
+ * The partition itself, as data: eleven classes whose union is
  * `keyof GraphBackend` and whose pairwise intersections are empty. The two
  * properties are pinned at compile time below; this record is what lets a test
  * witness them at runtime as well, and what keeps a class from being written
@@ -286,6 +297,7 @@ const LIFECYCLE_MEMBERS = [
 export const GRAPH_BACKEND_MEMBER_CLASSES = {
   identity: IDENTITY_MEMBERS,
   read: READ_MEMBERS,
+  control: CONTROL_MEMBERS,
   entityWrite: ENTITY_WRITE_MEMBERS,
   sidecarWrite: SIDECAR_WRITE_MEMBERS,
   bulkWrite: BULK_WRITE_MEMBERS,
@@ -298,6 +310,7 @@ export const GRAPH_BACKEND_MEMBER_CLASSES = {
 
 type IdentityMember = (typeof IDENTITY_MEMBERS)[number];
 type ReadMember = (typeof READ_MEMBERS)[number];
+type ControlMember = (typeof CONTROL_MEMBERS)[number];
 type EntityWriteMember = (typeof ENTITY_WRITE_MEMBERS)[number];
 type SidecarWriteMember = (typeof SIDECAR_WRITE_MEMBERS)[number];
 type BulkWriteMember = (typeof BULK_WRITE_MEMBERS)[number];
@@ -311,6 +324,7 @@ type LifecycleMember = (typeof LIFECYCLE_MEMBERS)[number];
 type ClassifiedMember =
   | IdentityMember
   | ReadMember
+  | ControlMember
   | EntityWriteMember
   | SidecarWriteMember
   | BulkWriteMember
@@ -346,6 +360,7 @@ type _d1 = Assert<
   Disjoint<
     IdentityMember,
     | ReadMember
+    | ControlMember
     | EntityWriteMember
     | SidecarWriteMember
     | BulkWriteMember
@@ -359,6 +374,20 @@ type _d1 = Assert<
 type _d2 = Assert<
   Disjoint<
     ReadMember,
+    | ControlMember
+    | EntityWriteMember
+    | SidecarWriteMember
+    | BulkWriteMember
+    | MaintenanceMember
+    | SchemaMember
+    | ProvisioningMember
+    | RawSqlMember
+    | LifecycleMember
+  >
+>;
+type _dControl = Assert<
+  Disjoint<
+    ControlMember,
     | EntityWriteMember
     | SidecarWriteMember
     | BulkWriteMember

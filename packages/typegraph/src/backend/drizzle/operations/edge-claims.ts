@@ -757,7 +757,10 @@ function incumbentOrder(tables: Tables, dialect: SqlDialect): SQL {
   const { edges } = tables;
   const relation = getTableName(edges).replaceAll('"', '""');
   const column = edges.id.name.replaceAll('"', '""');
-  return codePointOrderKey(fragmentSql.raw(`"${relation}"."${column}"`), dialect);
+  return codePointOrderKey(
+    fragmentSql.raw(`"${relation}"."${column}"`),
+    dialect,
+  );
 }
 
 /**
@@ -802,32 +805,35 @@ export function buildReadEdgeClaimIncumbents(
 }
 
 /**
- * Single-row create-or-lock with an entity-relation guard in its RETURNING
- * projection. The upsert first establishes the cardinality-axis row lock; its
- * returned holder resolves concurrent claimants, while `incumbent_edge_id`
- * names the live edge already occupying the axis — including one imported or
- * written before the claim relation existed — ordered by id exactly as
- * {@link buildReadEdgeClaimIncumbents} reports it.
+ * Single-row create-or-lock, admitted only while no live edge OTHER than the
+ * proposed one occupies the axis — including one imported or written before
+ * the claim relation existed.
+ *
+ * The incumbent is read before the statement writes anything, as the fused
+ * node create reads its claim refusals: an occupied axis selects no row, so a
+ * refusal by an incumbent leaves the claim relation untouched. A returned row
+ * is the committed holder, which resolves concurrent claimants; its absence
+ * means an incumbent occupies the axis, and {@link buildReadEdgeClaimIncumbents}
+ * names it.
  *
  * A matching row with the proposed id is excluded. That is the legitimate
  * resurrection/reopen case: the same edge is reclaiming the same axis.
- * PostgreSQL's READ COMMITTED snapshot does not refresh this subquery after an
- * `ON CONFLICT` wait. Managed constrained writes consume the probe-folding
- * contract only while holding TypeGraph's graph advisory lock, so committed
- * preexisting rows are visible and peers cannot publish a claimless row during
- * this statement. Claim-aware writers outside that lock still serialize on the
- * returned claim holder. A direct writer that bypasses both TypeGraph's lock
- * and its claim relation is outside the enforceable cardinality contract.
+ * PostgreSQL's READ COMMITTED snapshot does not refresh the incumbent read
+ * after an `ON CONFLICT` wait. Managed constrained writes consume the
+ * probe-folding contract only while holding TypeGraph's graph advisory lock, so
+ * committed preexisting rows are visible and peers cannot publish a claimless
+ * row during this statement. Claim-aware writers outside that lock still
+ * serialize on the returned claim holder. A direct writer that bypasses both
+ * TypeGraph's lock and its claim relation is outside the enforceable
+ * cardinality contract.
  */
 export function buildLockEdgeClaimGuarded(
   tables: Tables,
-  dialect: SqlDialect,
   params: ClaimEdgeCardinalityParams,
   timestamp: string,
 ): SQL {
   const { edgeClaims, edges } = tables;
   const claimsName = getTableName(edgeClaims);
-  const edgesName = getTableName(edges);
   const target = edgeCardinalityClaimTarget(params);
 
   return sql`
@@ -837,8 +843,12 @@ export function buildLockEdgeClaimGuarded(
       ${sql.identifier(edgeClaims.key.name)},
       ${sql.identifier(edgeClaims.edgeId.name)},
       ${sql.identifier(edgeClaims.updatedAt.name)}
-    ) VALUES (
+    )
+    SELECT
       ${params.graphId}, ${target.axis}, ${target.key}, ${params.edgeId}, ${timestamp}
+    WHERE NOT EXISTS (
+      SELECT 1 FROM ${edges}
+      WHERE ${competingLiveEdgePredicate(tables, boundClaimValues(params), params)}
     )
     ON CONFLICT (
       ${sql.identifier(edgeClaims.graphId.name)},
@@ -847,13 +857,7 @@ export function buildLockEdgeClaimGuarded(
     ) DO UPDATE SET
       ${quotedColumn(edgeClaims.updatedAt)} = ${qualifiedColumn(claimsName, edgeClaims.updatedAt)}
     RETURNING
-      ${quotedColumn(edgeClaims.edgeId)} AS holder_edge_id,
-      (
-        SELECT ${qualifiedColumn(edgesName, edges.id)} FROM ${edges}
-        WHERE ${competingLiveEdgePredicate(tables, boundClaimValues(params), params)}
-        ORDER BY ${incumbentOrder(tables, dialect)}
-        LIMIT 1
-      ) AS incumbent_edge_id
+      ${quotedColumn(edgeClaims.edgeId)} AS holder_edge_id
   `;
 }
 
@@ -861,10 +865,13 @@ export function buildLockEdgeClaimGuarded(
  * Endpoint-dependent constrained edge write.
  *
  * The endpoint CTE is deliberately the dependency of the claim INSERT. An
- * unavailable endpoint therefore produces no claim row and no claim refresh.
- * A foreign claim is reported, not taken over: PostgreSQL data-modifying CTEs
- * share one snapshot, so stale-holder takeover remains a separate fresh
- * statement in the caller.
+ * unavailable endpoint, or an id a stored edge already holds (live or
+ * deleted), therefore produces no claim row and no claim refresh, and locks
+ * no endpoint: the statement selects no row, as for a dead endpoint, and the
+ * caller's diagnostics read the id after the endpoints. A foreign claim is
+ * reported, not taken over: PostgreSQL data-modifying CTEs share one
+ * snapshot, so stale-holder takeover remains a separate fresh statement in
+ * the caller.
  */
 export function buildInsertEdgeIfEndpointsLiveWithCardinalityClaim(
   tables: Tables,
@@ -886,6 +893,11 @@ export function buildInsertEdgeIfEndpointsLiveWithCardinalityClaim(
       FROM ${nodeTable} AS "from_node"
       CROSS JOIN ${nodeTable} AS "to_node"
       WHERE ${buildLiveEndpointPredicate(nodes, params)}
+        AND NOT EXISTS (
+          SELECT 1 FROM ${edges}
+          WHERE ${edges.graphId} = ${params.graphId}
+            AND ${edges.id} = ${params.id}
+        )
       ${endpointLock(liveEndpointLockOrder(params))}
     ),
     claimable_axis AS MATERIALIZED (

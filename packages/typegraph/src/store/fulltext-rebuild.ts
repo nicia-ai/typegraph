@@ -13,6 +13,13 @@ import { type z } from "zod";
 
 import { resolveBackendFulltext } from "../backend/capabilities/fulltext";
 import {
+  dispatch,
+  hasStatement,
+  type KeyedSource,
+  type Operation,
+  operationFacts,
+} from "../backend/statements";
+import {
   type GraphBackend,
   type NodeRow,
   rowPropsToObject,
@@ -26,14 +33,10 @@ import { type KindRegistry } from "../registry";
 import {
   assertFulltextMember,
   computeFulltextContent,
+  type FulltextMemberKey,
   getSearchableFields,
 } from "./fulltext-sync";
-import {
-  enterOperation,
-  openRootTransaction,
-  type OperationBackend,
-  type StatementBackend,
-} from "./operation-scope";
+import { enterOperation, openRootTransaction } from "./operation-scope";
 
 /**
  * Default page size. Fits under SQLite's ~32766 placeholder limit with
@@ -94,8 +97,13 @@ type RebuildContext = Readonly<{
   registry: KindRegistry;
 }>;
 
-/** Anything the rebuild can read nodes from and write fulltext rows to. */
-type FulltextRebuildTarget = StatementBackend;
+/** What the rebuild's paged reads and its availability checks go through. */
+type FulltextRebuildReadSource = KeyedSource<
+  "findNodesByKind" | "upsertFulltext" | "deleteFulltext"
+>;
+
+/** What one page's writes go through. */
+type FulltextPageWriteSource = KeyedSource<FulltextMemberKey>;
 
 /**
  * How the rebuild frames its writes. The paging, content computation, and
@@ -112,11 +120,11 @@ type FulltextRebuildTarget = StatementBackend;
  *   answers queries with nothing.
  */
 type FulltextRebuildDriver = Readonly<{
-  /** Backend the paged node reads go through. */
-  read: FulltextRebuildTarget;
+  /** Source the paged node reads go through. */
+  read: FulltextRebuildReadSource;
   /** Runs one page's writes under whatever framing the caller wants. */
   runPage: (
-    write: (target: FulltextRebuildTarget) => Promise<void>,
+    write: (target: FulltextPageWriteSource) => Promise<void>,
   ) => Promise<void>;
 }>;
 
@@ -170,9 +178,9 @@ export async function rebuildFulltextIndex(
       // surface that transaction hands out. Without interactive transactions
       // the page runs on the pooled root, which enters nothing.
       runPage: (write) =>
-        backend.capabilities.execution.interactiveTransactions ?
+        operationFacts(backend).capabilities.execution.interactiveTransactions ?
           openRootTransaction(backend, (session) =>
-            write(enterOperation(session).backend),
+            write(enterOperation(session)),
           )
         : write(backend),
     },
@@ -195,7 +203,7 @@ export async function rebuildFulltextIndex(
  */
 export async function repopulateFulltextInTransaction(
   ctx: Readonly<{ graphId: string; registry: KindRegistry }>,
-  target: OperationBackend,
+  target: Operation,
   options: RebuildFulltextOptions = {},
 ): Promise<RebuildFulltextResult> {
   return runFulltextRebuild(
@@ -219,17 +227,30 @@ async function runFulltextRebuild(
   // available on this backend" — the same one the write path consults.
   // A member missing past that point is a contract violation, asserted
   // separately below rather than folded into this availability check.
-  if (resolveBackendFulltext(backend) === false) {
+  const facts = operationFacts(backend);
+  if (resolveBackendFulltext(facts) === false) {
     throw new UnsupportedBackendCapabilityError(
       "rebuildFulltext()",
       "fulltext",
-      { backend: backend.dialect, reason: "fulltext_unsupported" },
+      { backend: facts.dialect, reason: "fulltext_unsupported" },
       "This backend declares no fulltext capability, so there is no " +
         "fulltext index to rebuild. Use a backend with fulltext support.",
     );
   }
-  assertFulltextMember(backend.upsertFulltext, "upsertFulltext", backend);
-  assertFulltextMember(backend.deleteFulltext, "deleteFulltext", backend);
+  if (!hasStatement(backend, "upsertFulltext")) {
+    assertFulltextMember(
+      false,
+      "upsertFulltext",
+      operationFacts(backend).dialect,
+    );
+  }
+  if (!hasStatement(backend, "deleteFulltext")) {
+    assertFulltextMember(
+      false,
+      "deleteFulltext",
+      operationFacts(backend).dialect,
+    );
+  }
 
   const pageSize = validatePageSize(options.pageSize);
   const maxSkippedIds = validateMaxSkippedIds(options.maxSkippedIds);
@@ -258,7 +279,7 @@ async function runFulltextRebuild(
     for (;;) {
       // Keyset pagination on id. Include soft-deleted nodes so their
       // stale fulltext rows get cleaned up by this rebuild.
-      const rows = await backend.findNodesByKind({
+      const rows = await dispatch(backend, "findNodesByKind", {
         graphId: ctx.graphId,
         kind,
         limit: pageSize,
@@ -276,18 +297,18 @@ async function runFulltextRebuild(
       }
 
       const writePage = async (
-        target: FulltextRebuildTarget,
+        target: FulltextPageWriteSource,
       ): Promise<void> => {
         if (pageResult.toUpsert.length > 0) {
-          if (target.upsertFulltextBatch) {
-            await target.upsertFulltextBatch({
+          if (hasStatement(target, "upsertFulltextBatch")) {
+            await dispatch(target, "upsertFulltextBatch", {
               graphId: ctx.graphId,
               nodeKind: kind,
               rows: pageResult.toUpsert,
             });
-          } else if (target.upsertFulltext) {
+          } else if (hasStatement(target, "upsertFulltext")) {
             for (const item of pageResult.toUpsert) {
-              await target.upsertFulltext({
+              await dispatch(target, "upsertFulltext", {
                 graphId: ctx.graphId,
                 nodeKind: kind,
                 nodeId: item.nodeId,
@@ -297,22 +318,22 @@ async function runFulltextRebuild(
             }
           } else {
             assertFulltextMember(
-              target.upsertFulltext,
+              hasStatement(target, "upsertFulltext"),
               "upsertFulltext",
-              target,
+              operationFacts(target).dialect,
             );
           }
         }
         if (pageResult.toDelete.length > 0) {
-          if (target.deleteFulltextBatch) {
-            await target.deleteFulltextBatch({
+          if (hasStatement(target, "deleteFulltextBatch")) {
+            await dispatch(target, "deleteFulltextBatch", {
               graphId: ctx.graphId,
               nodeKind: kind,
               nodeIds: pageResult.toDelete,
             });
-          } else if (target.deleteFulltext) {
+          } else if (hasStatement(target, "deleteFulltext")) {
             for (const nodeId of pageResult.toDelete) {
-              await target.deleteFulltext({
+              await dispatch(target, "deleteFulltext", {
                 graphId: ctx.graphId,
                 nodeKind: kind,
                 nodeId,
@@ -320,9 +341,9 @@ async function runFulltextRebuild(
             }
           } else {
             assertFulltextMember(
-              target.deleteFulltext,
+              hasStatement(target, "deleteFulltext"),
               "deleteFulltext",
-              target,
+              operationFacts(target).dialect,
             );
           }
         }

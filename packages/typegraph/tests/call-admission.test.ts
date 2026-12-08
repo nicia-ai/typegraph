@@ -91,8 +91,9 @@ describe("admitCall", () => {
       });
       expect(admitCall(shared, holder)).toEqual({ session: shared });
       expect(thrownBy(() => enterOperation(shared, holder))).toBe("admitted");
-      expect(thrownBy(() => enterReadCall(shared, holder))).toBe("admitted");
-      exitReadCall(shared, holder);
+      const read = enterReadCall(shared, holder);
+      expect(read.backend).toBeDefined();
+      exitReadCall(read);
     } finally {
       closeOperationUnit(holder);
     }

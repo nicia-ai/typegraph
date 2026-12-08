@@ -1,11 +1,13 @@
+import { dispatch } from "../../backend/statements";
 import { GraphAlgorithmWorkingSetLimitError } from "../../errors";
 import { compileKindFilter } from "../../query/compiler/predicate-utils";
 import { withPinnedReadInstant } from "../../query/compiler/temporal";
 import type { DialectAdapter } from "../../query/dialect/types";
 import { sql, type SqlFragment } from "../../query/sql-fragment";
-import { asCompiledRowsSql } from "../../query/sql-intent";
+import { asCompiledSelectSql } from "../../query/sql-intent";
 import { compareCodePoints } from "../../utils/compare";
 import { requireDefined } from "../../utils/presence";
+import { withBackendRead } from "../statements";
 import {
   type AlgorithmContext,
   assertEdgeKinds,
@@ -72,7 +74,9 @@ export async function loadDirectedWorkingGraph(
   const query = withPinnedReadInstant(() =>
     compileWorkingSet(ctx, options, maxWorkingSetSize + 1),
   );
-  const rows = await ctx.backend.execute<WorkingRow>(asCompiledRowsSql(query));
+  const rows = await withBackendRead(ctx.backend, (operation) =>
+    dispatch<WorkingRow>(operation, "execute", asCompiledSelectSql(query)),
+  );
   if (rows.length > maxWorkingSetSize) {
     throw new GraphAlgorithmWorkingSetLimitError(algorithm, maxWorkingSetSize);
   }

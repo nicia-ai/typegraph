@@ -19,15 +19,17 @@ import { asCompiledRowsSql } from "../../../src/query/sql-intent";
 import { createPgliteFixturePool } from "../../graph-merge/pglite-fixture-pool";
 import { openReopenablePgliteStorage } from "../../helpers/reopenable-storage";
 import { openTracedPgliteConnection } from "../../helpers/traced-connection";
-import type { IntegrationSuiteSlice } from "../integration-registrations";
-import { createIntegrationTestSuite } from "../integration-test-suite";
+import {
+  createIntegrationTestSuite,
+  type IntegrationSuiteSelection,
+} from "../integration-test-suite";
 import {
   setupSharedPgliteEngine,
   type SharedPgliteEngine,
 } from "./pglite-correctness-harness";
 
 export function registerPgliteIntegrationLane(
-  params: Readonly<{ slice: IntegrationSuiteSlice }>,
+  params: IntegrationSuiteSelection,
 ): void {
   const isolatedPool = createPgliteFixturePool();
   let engine: SharedPgliteEngine;
@@ -103,7 +105,7 @@ export function registerPgliteIntegrationLane(
       },
     }),
     {
-      slice: params.slice,
+      ...params,
       driver: "pglite",
       openTracedConnection: openTracedPgliteConnection,
       openReopenableStorage: openReopenablePgliteStorage,

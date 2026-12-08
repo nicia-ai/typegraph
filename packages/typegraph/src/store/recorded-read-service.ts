@@ -1,5 +1,10 @@
 import { deriveBackend, projectGraphBackend } from "../backend/derive-backend";
 import {
+  dispatch,
+  type KeyedSource,
+  operationFacts,
+} from "../backend/statements";
+import {
   type EdgeRow,
   type GraphBackend,
   type NodeRow,
@@ -31,14 +36,15 @@ import {
 } from "../query/compiler/temporal";
 import { decodeCursor, encodeCursor } from "../query/cursor";
 import { sql, type SqlFragment } from "../query/sql-fragment";
-import { asCompiledRowsSql, type CompiledRowsSql } from "../query/sql-intent";
+import { asCompiledSelectSql, type CompiledRowsSql } from "../query/sql-intent";
 import { chunk } from "../utils/array";
 import { requireDefined } from "../utils/presence";
 import { settleAll } from "../utils/settle-all";
 import { withRecordedRelationsPrecondition } from "../utils/sql-errors";
 import { type GraphAllocationOwnerRead } from "./allocation-owner";
 import {
-  enterOperation,
+  enterReadCall,
+  exitReadCall,
   narrowSessionSurface,
   openRootTransaction,
   type OperationBackend,
@@ -54,6 +60,7 @@ import {
 } from "./recorded-anchor-origin";
 import { recordedBindParamBudget } from "./recorded-capture/relations";
 import { rowToEdge, rowToNode } from "./row-mappers";
+import { withBackendRead } from "./statements";
 import {
   type Edge,
   type Node,
@@ -70,6 +77,7 @@ type RecordedReadServiceParams = Readonly<{
   graphId: string;
   backend: GraphBackend;
   recordedReadBinding: RecordedReadBinding | undefined;
+  // S owns the Store callback at store.ts:#readRecordedReadOwner.
   revisionOriginSession: (
     target: StatementBackend,
     execution: OptionalTransactionExecution,
@@ -150,20 +158,20 @@ export type RecordedReadService = Readonly<{
  * bound-parameter ceiling less the statement's fixed binds, so Postgres point
  * reads page thousands of ids per round-trip instead of a dialect-blind 900.
  */
-function recordedPointReadIdChunk(backend: GraphBackend): number {
-  const budget = recordedBindParamBudget(backend);
+function recordedPointReadIdChunk(backend: KeyedSource<never>): number {
+  const budget = recordedBindParamBudget(operationFacts(backend));
   return Math.max(1, budget - RECORDED_POINT_READ_FIXED_BIND_PARAMS);
 }
 
 function recordedRelationErrorDetails(
-  backend: Pick<GraphBackend, "dialect">,
+  backend: KeyedSource<never>,
   surface: string,
 ): Readonly<{ dialect: GraphBackend["dialect"]; surface: string }> {
-  return { dialect: backend.dialect, surface };
+  return { dialect: operationFacts(backend).dialect, surface };
 }
 
 function withRelationsPrecondition<T>(
-  backend: Pick<GraphBackend, "dialect">,
+  backend: KeyedSource<never>,
   promise: Promise<T>,
   surface: string,
 ): Promise<T> {
@@ -218,8 +226,9 @@ function createRecordedReadBackend(
   /**
    * The overlay's transaction: it opens the transaction with its one session
    * (`openRootTransaction`, the capture overlay's beneath a history Store),
-   * runs its origin checks as one operation of it, narrows the session to the
-   * guarded surface, and hands `fn` that session and surface. A caller that
+   * runs its origin checks as one read call of it, narrows the session to a
+   * guard built over the session's own surface (beneath every root call's
+   * write-gateway layer), and hands `fn` that session and surface. A caller that
    * opens through `openRootTransaction` (an iterative algorithm) receives the
    * session itself and opens no second one over the surface.
    */
@@ -231,11 +240,14 @@ function createRecordedReadBackend(
     const result = await openRootTransaction(
       backend,
       async (session) => {
-        const target = enterOperation(session).backend;
+        const read = enterReadCall(session);
+        const target = read.backend;
         // The owner read resolves snapshot evidence on THIS target. A confirmed
         // snapshot covers every subsequent read until this callback ends;
         // the root check below still rejects retirement outside that snapshot.
-        const pinned = await assertSnapshotOrigin(target);
+        const pinned = await assertSnapshotOrigin(target).finally(() => {
+          exitReadCall(read);
+        });
         const guarded = deriveBackend(
           target,
           recordedReadExecutionMembers(
@@ -497,24 +509,28 @@ export function createRecordedReadService(
     );
     const temporalFilter = recordedTemporalFilter(coordinate, alias, binding);
     const orderBy = recordedPointReadOrderBy(binding, aliasSql);
-    const chunkResults = await withRelationsPrecondition(
-      backend,
-      settleAll(
-        chunk(uniqueIds, recordedPointReadIdChunk(backend)).map(
-          (idChunk) => () =>
-            backend.execute<Record<string, unknown>>(
-              asCompiledRowsSql(sql`
-                SELECT * FROM ${table} ${aliasSql}
-                WHERE ${aliasSql}.graph_id = ${graphId}
-                  AND ${aliasSql}.kind = ${kind}
-                  AND ${aliasSql}.id IN (${sqlValueList(idChunk)})
-                  AND ${temporalFilter}
-                ${orderBy}
-              `),
-            ),
+    const chunkResults = await withBackendRead(backend, (operation) =>
+      withRelationsPrecondition(
+        operation,
+        settleAll(
+          chunk(uniqueIds, recordedPointReadIdChunk(operation)).map(
+            (idChunk) => () =>
+              dispatch<Record<string, unknown>>(
+                operation,
+                "execute",
+                asCompiledSelectSql(sql`
+                  SELECT * FROM ${table} ${aliasSql}
+                  WHERE ${aliasSql}.graph_id = ${graphId}
+                    AND ${aliasSql}.kind = ${kind}
+                    AND ${aliasSql}.id IN (${sqlValueList(idChunk)})
+                    AND ${temporalFilter}
+                  ${orderBy}
+                `),
+              ),
+          ),
         ),
+        "recorded-point-read",
       ),
-      "recorded-point-read",
     );
 
     await assertOrigin(coordinate);
@@ -555,20 +571,24 @@ export function createRecordedReadService(
     );
     const temporalFilter = recordedTemporalFilter(coordinate, alias, binding);
     const orderBy = recordedScanOrderBy(binding, aliasSql);
-    const rows = await withRelationsPrecondition(
-      backend,
-      backend.execute<Record<string, unknown>>(
-        asCompiledRowsSql(sql`
-          SELECT * FROM ${table} ${aliasSql}
-          WHERE ${aliasSql}.graph_id = ${graphId}
-            AND ${aliasSql}.kind = ${kind}
-            ${after === undefined ? sql.raw("") : sql`AND ${aliasSql}.id > ${after}`}
-            AND ${temporalFilter}
-          ${orderBy}
-          LIMIT ${limit + 1}
-        `),
+    const rows = await withBackendRead(backend, (operation) =>
+      withRelationsPrecondition(
+        operation,
+        dispatch<Record<string, unknown>>(
+          operation,
+          "execute",
+          asCompiledSelectSql(sql`
+            SELECT * FROM ${table} ${aliasSql}
+            WHERE ${aliasSql}.graph_id = ${graphId}
+              AND ${aliasSql}.kind = ${kind}
+              ${after === undefined ? sql.raw("") : sql`AND ${aliasSql}.id > ${after}`}
+              AND ${temporalFilter}
+            ${orderBy}
+            LIMIT ${limit + 1}
+          `),
+        ),
+        "recorded-scan",
       ),
-      "recorded-scan",
     );
     await assertOrigin(coordinate);
     const entities = rows.map((row) => toEntity(row));
@@ -679,17 +699,19 @@ export function createRecordedReadService(
 
   return {
     adjacency: (root, coordinate, edgeKinds, options) =>
-      readRecordedAdjacency({
-        graphId,
-        backend,
-        binding: recordedReadBinding,
-        origin: revisionOrigin,
-        root,
-        coordinate,
-        edgeKinds,
-        options,
-        toEdge: (row) => rowToEdge(mapRecordedEdgeRow(row)),
-      }),
+      withBackendRead(backend, (operation) =>
+        readRecordedAdjacency({
+          graphId,
+          backend: operation,
+          binding: recordedReadBinding,
+          origin: revisionOrigin,
+          root,
+          coordinate,
+          edgeKinds,
+          options,
+          toEdge: (row) => rowToEdge(mapRecordedEdgeRow(row)),
+        }),
+      ),
     backendForCoordinate(
       coordinate: ReadCoordinate,
       surface: string,

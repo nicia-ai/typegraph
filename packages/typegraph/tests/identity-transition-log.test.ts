@@ -25,6 +25,7 @@ import {
   statementExecutionVerdict,
 } from "../src/backend/capabilities/resolve";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
+import { withOverrides } from "../src/backend/statements";
 import {
   type RecordedInstant,
   recordedInstantRevision,
@@ -32,7 +33,7 @@ import {
 import { defineGraphExtension } from "../src/graph-extension";
 import { identityReferenceKey } from "../src/identity/reference";
 import { applyIdentityChangesForContext } from "../src/identity/service-interchange-write";
-import { type IdentityServiceContext } from "../src/identity/service-types";
+import { type IdentityCallContext } from "../src/identity/service-types";
 import { type PlainNodeRef } from "../src/identity/sql-target";
 import {
   advanceIdentityTransitionCut,
@@ -59,6 +60,7 @@ import {
   withRecordedIdentityMutationTarget,
 } from "../src/store/recorded-capture";
 import { storeRuntime } from "../src/store/runtime-port";
+import { withBackendRead, withBackendWrite } from "../src/store/statements";
 import { compareCodePoints } from "../src/utils/compare";
 import { generateId } from "../src/utils/id";
 import { requireDefined } from "../src/utils/presence";
@@ -91,7 +93,7 @@ function requireRecordedNow(
 }
 
 function readTransitions<G extends GraphDef>(
-  ctx: IdentityServiceContext<G>,
+  ctx: IdentityCallContext<G>,
   classReferences: readonly Readonly<{
     kind: string;
     id: string;
@@ -428,15 +430,20 @@ describe("identity transition log", () => {
         batchPointReadVerdict(backend),
         schema,
       );
+      const captured = withOverrides(
+        captureOperation,
+        scope.captureOverrides,
+        "restate",
+      ).backend;
       await runRecordedTransactionSavepoint(
         captureOperation,
-        scope.backend,
+        captured,
         statementExecution,
         "typegraph_identity_transition_checkpoint_test",
         async () => {
           await withRecordedIdentityMutationTarget(
             captureOperation,
-            scope.backend,
+            captured,
             (_rawTarget, _touch, noteTransition) => {
               noteTransition(graphId, rolledBackDraft);
               return Promise.resolve();
@@ -451,7 +458,7 @@ describe("identity transition log", () => {
       );
       await withRecordedIdentityMutationTarget(
         captureOperation,
-        scope.backend,
+        captured,
         (_rawTarget, _touch, noteTransition) => {
           noteTransition(graphId, releasedDraft);
           return Promise.resolve();
@@ -460,10 +467,12 @@ describe("identity transition log", () => {
       await scope.flush();
     });
 
-    const rows = await readIdentityTransitions(backend, schema, graphId, {
-      classRefs: [rolledBackDraft.classRef, releasedDraft.classRef],
-      limit: 200,
-    });
+    const rows = await withBackendRead(backend, (operation) =>
+      readIdentityTransitions(operation, schema, graphId, {
+        classRefs: [rolledBackDraft.classRef, releasedDraft.classRef],
+        limit: 200,
+      }),
+    );
     expect(rows.map((row) => row.class_id)).toEqual(["released"]);
   });
 
@@ -484,12 +493,17 @@ describe("identity transition log", () => {
         batchPointReadVerdict(backend),
         schema,
       );
+      const captured = withOverrides(
+        captureOperation,
+        scope.captureOverrides,
+        "restate",
+      ).backend;
       expect(
         hasPendingIdentityTransitionNotes(captureOperation, notedGraphId),
       ).toBe(false);
       await withRecordedIdentityMutationTarget(
         captureOperation,
-        scope.backend,
+        captured,
         (_rawTarget, _touch, noteTransition) => {
           noteTransition(notedGraphId, {
             cause: "fold",
@@ -541,12 +555,17 @@ describe("identity transition log", () => {
         batchPointReadVerdict(backend),
         schema,
       );
+      const captured = withOverrides(
+        captureOperation,
+        scope.captureOverrides,
+        "restate",
+      ).backend;
       await scope.flush();
       let caught: unknown;
       try {
         await withRecordedIdentityMutationTarget(
           captureOperation,
-          scope.backend,
+          captured,
           (_rawTarget, _touch, noteTransition) => {
             noteTransition(graphId, {
               cause: "fold",
@@ -684,19 +703,23 @@ describe("identity transition log", () => {
     });
     const ctx = storeRuntime(store).identityContext();
     const stored = () =>
-      readIdentityTransitionRetention(backend, ctx.schema, ctx.graphId);
+      withBackendRead(backend, (operation) =>
+        readIdentityTransitionRetention(operation, ctx.schema, ctx.graphId),
+      );
     const advance = (
       axis: "pruned" | "restored-pruned",
       revision: number,
       recordedAt: string,
     ) =>
-      advanceIdentityTransitionCut(
-        backend,
-        ctx.schema,
-        ctx.graphId,
-        axis,
-        { revision, recordedAt },
-        "transition-prune",
+      withBackendWrite(backend, (operation) =>
+        advanceIdentityTransitionCut(
+          operation,
+          ctx.schema,
+          ctx.graphId,
+          axis,
+          { revision, recordedAt },
+          "transition-prune",
+        ),
       );
 
     expect(await stored()).toEqual({});

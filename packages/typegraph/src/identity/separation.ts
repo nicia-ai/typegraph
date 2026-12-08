@@ -1,3 +1,4 @@
+import { dispatch } from "../backend/statements";
 /**
  * The identity SEPARATION relation: the `different` half of the assertion
  * ledger lifted from node pairs to whole identity classes, one row per
@@ -43,7 +44,7 @@ import {
 } from "../errors";
 import { type SqlSchema } from "../query/compiler/schema";
 import { sql, type SqlFragment } from "../query/sql-fragment";
-import { asCompiledRowsSql } from "../query/sql-intent";
+import { asCompiledSelectSql } from "../query/sql-intent";
 import { type KindRegistry } from "../registry/kind-registry";
 import { chunk } from "../utils/array";
 import { compareCodePoints } from "../utils/compare";
@@ -55,10 +56,10 @@ import {
   identitySqlCoordinate,
 } from "./historical-sql";
 import { identityActiveKinds } from "./service-components";
+import type { IdentityStatementSource } from "./sql-target";
 import {
   executeIdentityStatement,
   identityChunkSize,
-  type IdentityTarget,
   MAX_REFERENCE_CHUNK_SIZE,
   type PlainNodeRef,
 } from "./sql-target";
@@ -163,7 +164,7 @@ export function buildSeparationProjection(
 
 /** Drops every separation row for the graph, ahead of a full recompute. */
 export async function deleteSeparationForGraph(
-  target: IdentityTarget,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
 ): Promise<void> {
@@ -181,7 +182,7 @@ export async function deleteSeparationForGraph(
  * key's rows are only reachable by its own member key.
  */
 export async function deleteSeparationForClassKeys(
-  target: IdentityTarget,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   classKeys: readonly string[],
@@ -256,7 +257,7 @@ type RawSeparationRow = Readonly<{
  * probe reads does not exist, or exists without this graph's fill.
  */
 export async function bulkIsSeparated(
-  target: IdentityTarget,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   pairs: readonly Readonly<{ first: string; second: string }>[],
@@ -323,7 +324,7 @@ export async function bulkIsSeparated(
  * @see {@link bulkIsSeparated}, the arity-N owner this reduces to.
  */
 export async function isSeparated(
-  target: IdentityTarget,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   firstClassKey: string,
@@ -407,7 +408,7 @@ function separationReadinessProven(
  * memoizes, so finding one here records it.
  */
 export async function separationFactsEmpty(
-  target: IdentityTarget,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   registry: KindRegistry,
@@ -431,7 +432,7 @@ export async function separationFactsEmpty(
  * graph separates anything now.
  */
 async function emptySeparationRelationIsCorrect(
-  target: IdentityTarget,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   registry: KindRegistry,
@@ -481,7 +482,7 @@ const SEPARATION_PROBE_FIXED_PARAMETERS = 2;
  * single combined row the original probe returned.
  */
 async function probeSeparationPairs(
-  target: IdentityTarget,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   pairChunk: readonly SeparationPair[],
@@ -491,8 +492,10 @@ async function probeSeparationPairs(
       (pair) =>
         sql`(class_key_low = ${pair.low} AND class_key_high = ${pair.high})`,
     );
-    const rows = await target.execute<Readonly<Record<string, unknown>>>(
-      asCompiledRowsSql(sql`
+    const rows = await dispatch<Readonly<Record<string, unknown>>>(
+      target,
+      "execute",
+      asCompiledSelectSql(sql`
         SELECT graph_probe.graph_rows AS graph_rows,
                matched.class_key_low AS class_key_low,
                matched.class_key_high AS class_key_high
@@ -659,7 +662,7 @@ export function unexpectedSeparationError(
  * is neither. Under-answering leaves the relation under-reporting.
  */
 export async function separationRebuildRequired(
-  target: IdentityTarget,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   options: Readonly<{ relationExists: boolean; registry: KindRegistry }>,
@@ -674,12 +677,14 @@ export async function separationRebuildRequired(
 }
 
 async function hasSeparationRows(
-  target: IdentityTarget,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
 ): Promise<boolean> {
-  const rows = await target.execute<Readonly<Record<string, unknown>>>(
-    asCompiledRowsSql(sql`
+  const rows = await dispatch<Readonly<Record<string, unknown>>>(
+    target,
+    "execute",
+    asCompiledSelectSql(sql`
       SELECT 1 AS present
       FROM ${schema.identitySeparationTable}
       WHERE graph_id = ${graphId}
@@ -722,7 +727,7 @@ async function hasSeparationRows(
  * which the CHECK still refuses at the next fusing write.
  */
 async function hasLiveDifferentAssertions(
-  target: IdentityTarget,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   registry: KindRegistry,
@@ -769,12 +774,14 @@ const OWED_SEPARATION_PROBE_PARAMETERS = IDENTITY_SNAPSHOT_PARAMETERS + 2;
 
 /** The cheap half: does the graph hold ANY live `different` assertion. */
 async function probeAnyLiveDifferent(
-  target: IdentityTarget,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
 ): Promise<boolean> {
-  const rows = await target.execute<Readonly<Record<string, unknown>>>(
-    asCompiledRowsSql(sql`
+  const rows = await dispatch<Readonly<Record<string, unknown>>>(
+    target,
+    "execute",
+    asCompiledSelectSql(sql`
       SELECT 1 AS present
       FROM (${liveDifferentSource(schema, graphId)}) live_different
       LIMIT 1
@@ -792,13 +799,15 @@ async function probeAnyLiveDifferent(
  * with more than one member.
  */
 async function probeOwedSeparation(
-  target: IdentityTarget,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   kinds: readonly [readonly string[], readonly string[]],
 ): Promise<boolean> {
-  const rows = await target.execute<Readonly<Record<string, unknown>>>(
-    asCompiledRowsSql(sql`
+  const rows = await dispatch<Readonly<Record<string, unknown>>>(
+    target,
+    "execute",
+    asCompiledSelectSql(sql`
       SELECT 1 AS present
       FROM (${liveDifferentSource(schema, graphId)}) live_different
       LEFT JOIN ${schema.identityClosureTable} class_a
@@ -827,7 +836,7 @@ async function probeOwedSeparation(
  * How wide the kind lists may be in ONE owed-separation statement: a registry
  * that does not fit is asked about in chunks rather than silently truncated.
  */
-function owedProbeChunkSize(target: IdentityTarget): number {
+function owedProbeChunkSize(target: IdentityStatementSource): number {
   return identityChunkSize(target, {
     fixedParameters: OWED_SEPARATION_PROBE_PARAMETERS,
     maxItems: MAX_REFERENCE_CHUNK_SIZE,
@@ -853,12 +862,14 @@ function kindList(kinds: readonly string[]): SqlFragment {
 
 /** Every persisted separation pair for the graph. */
 export async function readSeparationForGraph(
-  target: IdentityTarget,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
 ): Promise<readonly SeparationPair[]> {
-  const rows = await target.execute<RawSeparationRow>(
-    asCompiledRowsSql(sql`
+  const rows = await dispatch<RawSeparationRow>(
+    target,
+    "execute",
+    asCompiledSelectSql(sql`
       SELECT class_key_low, class_key_high
       FROM ${schema.identitySeparationTable}
       WHERE graph_id = ${graphId}
@@ -882,7 +893,7 @@ export async function readSeparationForGraph(
  * contradiction commit.
  */
 export async function insertSeparationRows(
-  target: IdentityTarget,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   projection: SeparationProjection,

@@ -1,3 +1,10 @@
+import {
+  type BackendFactsSource,
+  dispatch,
+  hasStatement,
+  operationFacts,
+  type StatementSource,
+} from "../backend/statements";
 import type { GraphBackend, SchemaVersionRow } from "../backend/types";
 import { type GraphDef } from "../core/define-graph";
 import { resolveGraphVectorSlots } from "../core/embedding";
@@ -40,9 +47,10 @@ export async function registerGraphTemplate<G extends GraphDef>(
   backend: GraphBackend,
   params: Readonly<{ templateId: string; reconciled: ReconciledSchema<G> }>,
 ): Promise<GraphTemplate<G>> {
-  const register = backend.registerGraphTemplate;
-  if (register === undefined) throw graphTemplatesUnsupportedError(backend);
-  await backend.assertBaseSchemaCurrent?.();
+  if (!hasStatement(backend, "registerGraphTemplate"))
+    throw graphTemplatesUnsupportedError(backend);
+  if (hasStatement(backend, "assertBaseSchemaCurrent"))
+    await dispatch(backend, "assertBaseSchemaCurrent");
   const { reconciled } = params;
   if (reconciled.version === undefined || reconciled.hash === undefined) {
     throw new ConfigurationError(
@@ -52,7 +60,7 @@ export async function registerGraphTemplate<G extends GraphDef>(
   }
   if (
     resolveGraphVectorSlots(reconciled.graph).length > 0 &&
-    backend.capabilities.vector?.supported === true
+    operationFacts(backend).capabilities.vector?.supported === true
   ) {
     throw new ConfigurationError(
       "Graph templates do not support embedding fields because vector storage is graph-scoped and cannot be instantiated schema-only.",
@@ -74,7 +82,7 @@ export async function registerGraphTemplate<G extends GraphDef>(
       { code: "GRAPH_TEMPLATE_RECONCILED_HASH_MISMATCH" },
     );
   }
-  const stored = await register({
+  const stored = await dispatch(backend, "registerGraphTemplate", {
     templateId: params.templateId,
     schemaHash,
     schemaDoc: schemaDocument,
@@ -105,9 +113,10 @@ export async function instantiateGraphTemplate<G extends GraphDef>(
   backend: GraphBackend,
   params: Readonly<{ template: GraphTemplate<G>; graphId: string }>,
 ): Promise<InstantiateGraphTemplateResult<G>> {
-  const instantiate = backend.instantiateGraphTemplate;
-  if (instantiate === undefined) throw graphTemplatesUnsupportedError(backend);
-  await backend.assertBaseSchemaCurrent?.();
+  if (!hasStatement(backend, "instantiateGraphTemplate"))
+    throw graphTemplatesUnsupportedError(backend);
+  if (hasStatement(backend, "assertBaseSchemaCurrent"))
+    await dispatch(backend, "assertBaseSchemaCurrent");
   const sourceVersion = params.template.reconciled.version;
   const reconciledHash = params.template.reconciled.hash;
   if (sourceVersion === undefined || reconciledHash === undefined) {
@@ -135,7 +144,7 @@ export async function instantiateGraphTemplate<G extends GraphDef>(
   );
   const targetHash = await computeSchemaHash(serializeSchema(targetGraph, 1));
   const instantiateUnder = (schemaHash: string) =>
-    instantiate({
+    dispatch(backend, "instantiateGraphTemplate", {
       templateId: params.template.id,
       templateSchemaHash:
         params.template.registryHash ?? params.template.schemaHash,
@@ -192,11 +201,11 @@ export async function instantiateGraphTemplate<G extends GraphDef>(
  * release wrote it for exactly this target schema, otherwise `undefined`.
  */
 async function earlierReleaseTargetSchemaHash(
-  backend: GraphBackend,
+  source: StatementSource,
   graphId: string,
   targetHash: string,
 ): Promise<string | undefined> {
-  const active = await backend.getActiveSchema(graphId);
+  const active = await dispatch(source, "getActiveSchema", graphId);
   if (
     active?.version !== 1 ||
     active.schema_hash === targetHash ||
@@ -225,10 +234,11 @@ export function instantiateGraph<G extends GraphDef>(
 }
 
 function graphTemplatesUnsupportedError(
-  backend: GraphBackend,
+  source: BackendFactsSource,
 ): ConfigurationError {
+  const { dialect } = operationFacts(source);
   return new ConfigurationError(
-    `The ${backend.dialect} backend does not support durable graph templates.`,
-    { code: "GRAPH_TEMPLATES_UNSUPPORTED", dialect: backend.dialect },
+    `The ${dialect} backend does not support durable graph templates.`,
+    { code: "GRAPH_TEMPLATES_UNSUPPORTED", dialect },
   );
 }

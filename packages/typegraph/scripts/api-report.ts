@@ -12,6 +12,7 @@ import {
 } from "@microsoft/api-extractor";
 
 import { reportNameForExport } from "./api-report-names";
+import { normalizeZodEnumMemberOrder } from "./api-report-normalize";
 
 type PackageExport = Readonly<{ types: string }>;
 type PackageManifest = Readonly<{
@@ -89,24 +90,9 @@ const EMPTY_FORGOTTEN_EXPORT_DEBT: ForgottenExportDebt = {
  * member accessors) are either concrete values or types every caller needs
  * named directly, so API Extractor never needed to invent a name for them.
  *
- * Pilot rewiring batch (WS5 B8): seven entrypoints moved, +20 apiece
- * (`.`, `./interchange`, `./profiler`, `./graph-merge`, `./provenance`,
- * `./sqlite/local`, `./postgres/pglite`) — every entrypoint whose public type
- * graph reaches `Store`/`HistoryStore`'s `[STORE_RUNTIME]` property. B8 adds
- * `StoreRuntime.uniqueSidecarBatch: BundleVerdictOf<typeof UNIQUE_SIDECAR_BATCH>`
- * (`store/runtime-port.ts`) so `provenance/index.ts`'s fact close/reopen path
- * can build a `NodeClaimContext` from the store's already-resolved verdict
- * instead of re-minting one — the same reason `StoreRuntime.backend` is
- * exposed there rather than reconstructed, and the T13(c) one-owner ratchet's
- * reason `provenance/index.ts` has no `uniqueSidecarBatchVerdict` minting
- * site of its own. The one new field's full type graph (`GraduatedBundleVerdict`,
- * `ExtraVerdicts`, `ExtraVerdict`, `SpecOf`, `CapabilityExtraSpec`, and the
- * `uniqueSidecarBatch` extra-member type helpers) becomes newly reachable —
- * and, being reachable through an `@internal`, non-enumerable symbol property
- * that was already present before B8 (`StoreRuntime.backend` etc.), this is
- * the established cost of that existing pattern, not a new one. `./backend`
- * is unaffected: `bindExtraIfReachable` and `missingRequiredExtras` are named
- * exports every caller reaches directly, so neither needed a forgotten name.
+ * Pilot rewiring batch (WS5 B8) formerly made the internal bundle verdict
+ * reachable through the Store runtime port. The opaque handle below removed
+ * that historical declaration reachability while retaining the run-time port.
  *
  * Write-fence batch (WS5 B10, historical — `pessimisticLocks` and
  * `PessimisticLockCapabilities` were later deleted outright; see the removal
@@ -1148,6 +1134,25 @@ const EMPTY_FORGOTTEN_EXPORT_DEBT: ForgottenExportDebt = {
 // to the Store-bearing reports. All four are exported by ./store.
 // QueryBuilder exposes NonEmptyEdgeKindList and EdgeAliasProps at the twelve
 // Store-bearing entrypoints. Both types are exported directly from ./query.
+// Write gateway: `Operation` carries its effect marks and the gateway
+// bindings that charge them, typed `OperationGatewayBinding`. The twelve
+// entrypoints that render `StoreRuntime` reach it through `Operation`, itself
+// internal debt of the runtime port, and gain exactly that one name (+1 each).
+// It stays internal: exporting it would publish the gateway's plumbing.
+// Savepoint units: `Operation` records the units it opened, typed
+// `OperationUnit`, and `NativeTransactionState` the savepoints it established,
+// typed `EstablishedSavepoint`, so the write boundary can restore through the
+// innermost unit opened before the first effect. The same twelve entrypoints
+// reach both through the internal port types above (+2 each).
+// 2026-12-04 SR opaque runtime handles: the twelve Store-bearing entrypoints
+// shed declarations reachable only through the old runtime property types.
+// Old → new: . 1131→1100; ./store 736→705; ./schema 1034→1003;
+// ./identity 1002→976; ./interchange 1029→998;
+// ./graph-merge 1033→1003; ./provenance 1037→1006;
+// ./maintenance 1037→1006; ./profiler 1029→998;
+// ./sqlite/local 1037→1006; ./postgres/pglite 1035→1004;
+// ./adapters/drizzle/postgres/working-copy 1050→1019.
+// The other thirteen entrypoints retained their exact fingerprints.
 const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
   // Meta-edge removal: removing the public `InferenceType`
   // union (never re-exported from most entrypoints, only pulled in
@@ -1346,8 +1351,8 @@ const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
   // core types without re-exporting them pick up those names transitively.
   // The root exports `GraphEdgeForKinds` and `GraphNodeForKinds` (#1027).
   ".": {
-    count: 1128,
-    sha256: "1bba3266058a1db518750ade55fd488d8a5bb014aad4bb7a123746ee0753cfdb",
+    count: 1100,
+    sha256: "9cacacf843307f7eca1013c17f09f417b9c0e4eb02f1ecca06a9f20d8ad58e19",
   },
   // `CommonOperationStrategy.buildOwnerClaimKeys` takes
   // `OwnerClaimKeysParams` (the owner release's read for a constraint whose
@@ -1409,8 +1414,8 @@ const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
   // `./postgres/pglite` and `./sqlite/local` 972→975, `./profiler`
   // 968→971, `./provenance` 981→984).
   "./adapters/drizzle/postgres/working-copy": {
-    count: 1047,
-    sha256: "780051250b121e17025716c4f57207f22ac9deac27d5ab528b40315a4cee1cf2",
+    count: 1019,
+    sha256: "d06916d7985f869fa3e0c12cfada0044ac383c1f1d1d98b604ce9d375a5db23c",
   },
   "./adapters/drizzle/postgres/pglite": {
     count: 287,
@@ -1429,8 +1434,8 @@ const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
     sha256: "d2fc7586fff73581ec540b340c606c4a742bbe68622d3b7f7572986f36277787",
   },
   "./backend": {
-    count: 26,
-    sha256: "3d657aa71ed47e43904143825eb9a60e957194664a5e4d821f7256b822b350e9",
+    count: 22,
+    sha256: "b7522948c870b16cd59cc5aa8456136d93a6a0342fb0e6b1fbbf5af6cef4bc11",
   },
   "./core": {
     count: 76,
@@ -1462,36 +1467,36 @@ const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
   // Exact apply receipts expose TransactionReceipt as a named export here:
   // measured forgotten-export debt drops from 874 to 873, with no new symbols.
   "./graph-merge": {
-    count: 1030,
-    sha256: "31c467f9b5b55275f905b8a86c771b7a54b7ce38f302367eab6d99038f33e18e",
+    count: 1003,
+    sha256: "5f20f8c498d87fa1fa4d05475d228bcd24e66d790ad8fa73f9fad90cadc43b47",
   },
   "./identity": {
-    count: 999,
-    sha256: "b8f7d8c576d08261ead9121767d22f66614b98c8a602aba1cb7df277ce882ba1",
+    count: 976,
+    sha256: "ef8aed636d609e02dcdbbed1f75a1bb0906424ef7f2cd3cbd25f57dab7f39812",
   },
   "./indexes": {
     count: 33,
     sha256: "339e6eb6c177c4d3c0f5899493b783a882039a4614a3b91571828b39820f0a3a",
   },
   "./interchange": {
-    count: 1026,
-    sha256: "08339a297ca7d8d0111bb1e32e9e0bf536fd2f29d90695a5b790dded5f4b7ad7",
+    count: 998,
+    sha256: "a7347943d8a05d11daff1a195bc14a8424d24685210e287d67431d583e3df439",
   },
   "./maintenance": {
-    count: 1034,
-    sha256: "3bd9a31cd03fb02abf2e47bb6fd905945c59b565c2bbfb61d5679a54f8e02351",
+    count: 1006,
+    sha256: "1e29a3995b2748313fa536b4f974e2c6639bcfe6a180f69b1668f06a68861581",
   },
   "./postgres/pglite": {
-    count: 1032,
-    sha256: "64cff642b6a27d00ff0e63632a69162cecad26e5564035fa9d8d7135a3aeb5f9",
+    count: 1004,
+    sha256: "41aece46a4d16b97876b914127bcde3b542ea67b7993594ad4fe4531fa3b848f",
   },
   "./profiler": {
-    count: 1026,
-    sha256: "08339a297ca7d8d0111bb1e32e9e0bf536fd2f29d90695a5b790dded5f4b7ad7",
+    count: 998,
+    sha256: "a7347943d8a05d11daff1a195bc14a8424d24685210e287d67431d583e3df439",
   },
   "./provenance": {
-    count: 1034,
-    sha256: "7af3720a1954eaf5d5be54527a75b2940320ff57a9962b4d23f7d63167a98042",
+    count: 1006,
+    sha256: "92e05306e348c1a1983986eb311aa57ab5dd229ca56f706df6fcc2667f6c0e9c",
   },
   // Declared-alias fragments (#863): `QueryFragment`'s call signature and
   // brand, and `composeFragments`' signature, are typed by private helpers in
@@ -1519,18 +1524,18 @@ const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
   // signature does. +1, only on `./schema` — the sole entrypoint that
   // names `ensureSchema`.
   "./schema": {
-    count: 1031,
-    sha256: "e87ebbe4eb8647c2076c85378e8e060de84eccf322a727990375cbbe038b299f",
+    count: 1003,
+    sha256: "8218d0e2a0567035d08adc4abc4139d19cb876d2eceb3600e773b565ea8ec51a",
   },
   // The local interchange loader additionally reaches ImportOptions and
   // ImportOptionsSchema through its public options type.
   "./sqlite/local": {
-    count: 1034,
-    sha256: "789139bded9b9a4e32e432412819651112425f7fe69281674e3eb10a03f3e7ef",
+    count: 1006,
+    sha256: "1b4cc88d863bd439d40124a67001b621982accb54be57d45a0d3387a6fed0469",
   },
   "./store": {
-    count: 733,
-    sha256: "8b47ac18e0d865de808bc94c2317d6e2399ce874711351e5a95c09176ba16682",
+    count: 705,
+    sha256: "df8d625b9711c163fad853d3b0c5c035b05f247e0c861389d822f7c22c533f6b",
   },
 };
 
@@ -1578,7 +1583,26 @@ function stableApiReport(source: string): string {
   const appendixIndex = normalized.indexOf(DIAGNOSTIC_APPENDIX_MARKER);
   const report =
     appendixIndex === -1 ? normalized : normalized.slice(0, appendixIndex);
-  return `${report.trimEnd()}\n`;
+  // TypeScript can emit ZodEnum's object keys in a different order when
+  // unrelated source changes alter its type traversal. The keys and values
+  // are the API; their order is not, so compare simple lists canonically.
+  const stableEnums = report.replaceAll(
+    /z\.ZodEnum<\{((?:\n\s+[^{}\n]+;)+)\n(\s*)\}>/gu,
+    (match, members: string, indent: string) => {
+      const lines = members
+        .trim()
+        .split("\n")
+        .map((line) => line.trim());
+      if (!lines.every((line) => /^["\w-]+: "[^"]+";$/u.test(line))) {
+        return match;
+      }
+      return `z.ZodEnum<{\n${lines
+        .toSorted()
+        .map((line) => `${indent}    ${line}`)
+        .join("\n")}\n${indent}}>`;
+    },
+  );
+  return `${stableEnums.trimEnd()}\n`;
 }
 
 async function normalizeCheckedInReport(reportFileName: string): Promise<void> {
@@ -1592,8 +1616,8 @@ async function verifyReport(reportFileName: string): Promise<boolean> {
     readFile(path.join(REPORT_FOLDER, reportFileName), "utf8"),
     readFile(path.join(VERIFY_REPORT_FOLDER, reportFileName), "utf8"),
   ]);
-  const stableExpected = stableApiReport(expected);
-  const stableActual = stableApiReport(actual);
+  const stableExpected = normalizeZodEnumMemberOrder(stableApiReport(expected));
+  const stableActual = normalizeZodEnumMemberOrder(stableApiReport(actual));
   if (stableExpected === stableActual) return true;
   await printReportDifference(reportFileName, stableExpected, stableActual);
   return false;

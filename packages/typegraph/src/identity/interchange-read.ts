@@ -1,8 +1,10 @@
+import type { KeyedSource } from "../backend/statements";
+import { dispatch, operationFacts } from "../backend/statements";
 import { type GraphDef } from "../core/define-graph";
 import { ConfigurationError } from "../errors";
 import { getDialect } from "../query/dialect";
 import { sql, type SqlFragment } from "../query/sql-fragment";
-import { asCompiledRowsSql } from "../query/sql-intent";
+import { asCompiledSelectSql } from "../query/sql-intent";
 import { type StatementBackend } from "../store/operation-scope";
 import { chunk } from "../utils/array";
 import { compareCodePoints } from "../utils/compare";
@@ -16,13 +18,13 @@ import { referenceCondition } from "./service-read";
 import {
   type IdentityAssertionPage,
   type IdentityAssertionPageOptions,
+  type IdentityCallContext,
   type IdentityInterchangeReadOptions,
-  type IdentityServiceContext,
   type IdentityTransferAssertion,
 } from "./service-types";
+import type { IdentityStatementSource } from "./sql-target";
 import {
   identityChunkSize,
-  type IdentityTarget,
   MAX_REFERENCE_CHUNK_SIZE,
   type PlainNodeRef,
 } from "./sql-target";
@@ -31,8 +33,8 @@ import {
 export async function readIdentityAssertionsTouchingAtTarget<
   G extends GraphDef,
 >(
-  ctx: IdentityServiceContext<G>,
-  target: IdentityTarget,
+  ctx: IdentityCallContext<G>,
+  target: IdentityStatementSource,
   references: readonly PlainNodeRef[],
   mode: "state" | "archival",
   options?: Readonly<{ includeDeleted?: boolean }>,
@@ -62,8 +64,10 @@ export async function readIdentityAssertionsTouchingAtTarget<
       sql`identity_assertions.b_id`,
       referenceChunk,
     );
-    const rows = await target.execute<RawIdentityAssertionRow>(
-      asCompiledRowsSql(sql`
+    const rows = await dispatch<RawIdentityAssertionRow>(
+      target,
+      "execute",
+      asCompiledSelectSql(sql`
         SELECT ${interchangeIdentityAssertionProjection()}
         FROM ${ctx.schema.identityAssertionsTable} identity_assertions
         ${liveEndpointJoins(ctx, options)}
@@ -84,8 +88,8 @@ export async function readIdentityAssertionsTouchingAtTarget<
 
 /** Reads the interchange-visible rows matching the supplied assertion IDs. */
 export async function readIdentityAssertionsByIdsAtTarget<G extends GraphDef>(
-  ctx: IdentityServiceContext<G>,
-  target: IdentityTarget,
+  ctx: IdentityCallContext<G>,
+  target: IdentityStatementSource,
   ids: readonly string[],
   mode: "state" | "archival",
   options?: Readonly<{ includeDeleted?: boolean }>,
@@ -103,8 +107,10 @@ export async function readIdentityAssertionsByIdsAtTarget<G extends GraphDef>(
       idChunk.map((id) => sql`${id}`),
       sql`, `,
     );
-    const rows = await target.execute<RawIdentityAssertionRow>(
-      asCompiledRowsSql(sql`
+    const rows = await dispatch<RawIdentityAssertionRow>(
+      target,
+      "execute",
+      asCompiledSelectSql(sql`
         SELECT ${interchangeIdentityAssertionProjection()}
         FROM ${ctx.schema.identityAssertionsTable} identity_assertions
         ${liveEndpointJoins(ctx, options)}
@@ -134,7 +140,7 @@ function interchangeAssertionVisibility(
 }
 
 function liveEndpointJoins<G extends GraphDef>(
-  ctx: IdentityServiceContext<G>,
+  ctx: IdentityCallContext<G>,
   options: Readonly<{ includeDeleted?: boolean }> | undefined,
 ): SqlFragment {
   if (options?.includeDeleted !== false) return sql``;
@@ -199,13 +205,15 @@ function interchangeIdentityAssertionProjection(): SqlFragment {
  * for this (`COLLATE "C"` on PostgreSQL, identity on SQLite), so SQLite's
  * emitted SQL is unchanged.
  */
-function codePointOrderedAssertionId(target: IdentityTarget): SqlFragment {
-  return getDialect(target.dialect).binaryText(sql`identity_assertions.id`);
+function codePointOrderedAssertionId(target: KeyedSource<never>): SqlFragment {
+  return getDialect(operationFacts(target).dialect).binaryText(
+    sql`identity_assertions.id`,
+  );
 }
 
 export async function readIdentityAssertionPageAtTarget<G extends GraphDef>(
-  ctx: IdentityServiceContext<G>,
-  target: IdentityTarget,
+  ctx: IdentityCallContext<G>,
+  target: IdentityStatementSource,
   mode: "state" | "archival",
   options: IdentityAssertionPageOptions,
 ): Promise<IdentityAssertionPage> {
@@ -244,8 +252,10 @@ export async function readIdentityAssertionPageAtTarget<G extends GraphDef>(
       )})
     `;
   const assertionIdKey = codePointOrderedAssertionId(target);
-  const rows = await target.execute<RawIdentityAssertionRow>(
-    asCompiledRowsSql(sql`
+  const rows = await dispatch<RawIdentityAssertionRow>(
+    target,
+    "execute",
+    asCompiledSelectSql(sql`
       SELECT ${interchangeIdentityAssertionProjection()}
       FROM ${ctx.schema.identityAssertionsTable} identity_assertions
       ${liveEndpointJoins(ctx, options)}
@@ -282,7 +292,7 @@ export async function readIdentityAssertionPageAtTarget<G extends GraphDef>(
  * backend, or the operation handle of the call that reads them.
  */
 export async function readIdentityAssertionsForInterchange<G extends GraphDef>(
-  ctx: IdentityServiceContext<G>,
+  ctx: IdentityCallContext<G>,
   target: StatementBackend,
   mode: "state" | "archival",
   options?: IdentityInterchangeReadOptions,

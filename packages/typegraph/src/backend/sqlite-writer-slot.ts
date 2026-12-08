@@ -7,13 +7,16 @@ import {
 import { resolveNativeTransactionState } from "../store/native-transaction-state";
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 import { resolveNativeTransactionHandle } from "./native-transaction-handle";
+import { asControlSql } from "./statement-class";
 
 /** No graph row changes; its UPDATE still reserves the connection's slot. */
 export function engineSerializedWriterSlotStatement(
   nodesTable: SqlFragment,
 ): CompiledStatementSql {
-  return asCompiledWriteStatementSql(
-    sql`UPDATE ${nodesTable} SET graph_id = graph_id WHERE 0`,
+  return asControlSql(
+    asCompiledWriteStatementSql(
+      sql`UPDATE ${nodesTable} SET graph_id = graph_id WHERE 0`,
+    ),
   );
 }
 

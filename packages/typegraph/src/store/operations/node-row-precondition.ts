@@ -21,6 +21,7 @@
  * for every decision the write made, the row that was read, and the write is
  * correct on it.
  */
+import { operationFacts, type StatementSource } from "../../backend/statements";
 import {
   type BackendCapabilities,
   type NodeRow,
@@ -33,10 +34,8 @@ import {
   type ConstraintFenceReason,
   nodeWriteNeedsConstraintFence,
 } from "../constraints";
-import { type OperationEntry, type StatementBackend } from "../operation-scope";
 import {
   constraintFenceRefusal,
-  refuseWriteTransactionCommit,
   resolveWriteTransactionMode,
 } from "./write-transaction";
 
@@ -115,10 +114,10 @@ export function nodeUpdateClaimReads(
  * `"version-and-props"`.
  */
 export function assertNodeUpdatePreconditionSupported(
-  backend: StatementBackend,
+  backend: StatementSource,
   claimReads?: NodeUpdateClaimReads,
 ): void {
-  const declared = backend.capabilities.nodeUpdatePrecondition;
+  const declared = operationFacts(backend).capabilities.nodeUpdatePrecondition;
   if (declared === "version-and-props" || declared === "held-read") {
     if (claimReads !== undefined) {
       assertClaimReadsHeld(backend, declared, claimReads);
@@ -140,7 +139,7 @@ export function assertNodeUpdatePreconditionSupported(
 }
 
 function assertClaimReadsHeld(
-  backend: StatementBackend,
+  backend: StatementSource,
   declared: NonNullable<BackendCapabilities["nodeUpdatePrecondition"]>,
   claimReads: NodeUpdateClaimReads,
 ): void {
@@ -177,7 +176,7 @@ function assertClaimReadsHeld(
  * cannot apply it, so no statement of the write runs on one.
  */
 export function nodeRowPrecondition(
-  backend: StatementBackend,
+  backend: StatementSource,
   existing: NodeRow,
   claimReads?: NodeUpdateClaimReads,
 ): NodeRowPrecondition {
@@ -197,15 +196,11 @@ export function nodeRowPrecondition(
  * Called AFTER the claim transition completes, never inside its gated write:
  * the row has been written, and a refusal from inside the gate would make the
  * transition give back the claims for the props the row now holds. Raised
- * here, the row and its claims agree with each other, and the error rolls the
- * write's transaction back even when the caller catches it. It cannot see a
+ * here, the row and its claims agree with each other, and the error dooms the
+ * write's transaction at the frame's boundary even when the caller catches it. It cannot see a
  * backend that ignored only `expectedProps`; the declaration is the contract.
  */
-export function assertRowVersionHonored(
-  operation: OperationEntry,
-  existing: NodeRow,
-  row: NodeRow,
-): void {
+export function assertRowVersionHonored(existing: NodeRow, row: NodeRow): void {
   if (row.version === existing.version + 1) return;
   const error = new ConfigurationError(
     `The backend's updateNode wrote ${existing.kind} "${existing.id}" at version ${String(row.version)}, but the store planned the write from version ${String(existing.version)}: it declares capabilities.nodeUpdatePrecondition but did not apply UpdateNodeParams.expectedVersion, so the write may have replaced a newer row.`,
@@ -221,6 +216,5 @@ export function assertRowVersionHonored(
         "A backend that declares capabilities.nodeUpdatePrecondition must add `version = expectedVersion AND props = expectedProps` to its UPDATE's WHERE clause whenever they are present.",
     },
   );
-  refuseWriteTransactionCommit(operation, error);
   throw error;
 }

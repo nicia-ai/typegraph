@@ -39,6 +39,7 @@
  * retiring row has already left.
  */
 import { deriveBackend } from "../../backend/derive-backend";
+import { dispatch } from "../../backend/statements";
 import {
   type CountEdgesAtEndpointParams,
   type EdgeRow,
@@ -47,7 +48,7 @@ import {
   type NodeRow,
   type NodeRowLock,
 } from "../../backend/types";
-import { settleAll } from "../../utils/settle-all";
+import { compareCodePoints } from "../../utils/compare";
 import { encodeTupleKey } from "../../utils/tuple-key";
 import {
   axisCountsRow,
@@ -56,7 +57,6 @@ import {
   edgeCardinalitySpec,
   membershipCountsRow,
 } from "../claims/edge-claims";
-import { lockNodeRow, lockNodeRows } from "./node-row-locks";
 import { type WriteTarget } from "./write-session";
 
 function buildEdgeEndpointCacheKey(
@@ -148,20 +148,14 @@ export function createEdgeBatchValidationBackend(
   // Every cached endpoint row was read under the edge-endpoint lock — by the
   // batch's priming pass or by a miss below — so serving a later endpoint
   // check from the cache still answers it under a lock this transaction holds.
-  async function endpointRowCached(
-    graphId: string,
-    kind: string,
-    id: string,
-  ): Promise<Awaited<ReturnType<GraphBackend["getNode"]>>> {
-    const cacheKey = buildEdgeEndpointCacheKey(graphId, kind, id);
-    if (endpointCache.has(cacheKey)) {
-      return endpointCache.get(cacheKey);
-    }
-    const node = await lockNodeRow(backend, graphId, kind, id, "edgeEndpoint");
-    endpointCache.set(cacheKey, node);
-    return node;
-  }
-
+  //
+  // The overlay reaches the base at most once per invocation, on `lockNodes`
+  // alone. The endpoint ids no earlier read cached are locked in ONE call, in
+  // code-point order (the order every other locker takes rows in), and an id
+  // that call omits is cached as absent, so a later check of it locks nothing.
+  // Any other lock passes straight through: its `"update"` retry and miss
+  // forwarding belong to the caller's `lockNodeRows`, which already wraps
+  // this overlay, and applying them here too would apply one decision twice.
   async function lockNodesCached(
     graphId: string,
     kind: string,
@@ -169,12 +163,36 @@ export function createEdgeBatchValidationBackend(
     lock: NodeRowLock,
   ): Promise<readonly NodeRow[]> {
     if (lock !== "edgeEndpoint") {
-      return lockNodeRows(backend, graphId, kind, ids, lock);
+      return dispatch(backend, "lockNodes", graphId, kind, ids, lock);
     }
-    const rows = await settleAll(
-      ids.map((id) => () => endpointRowCached(graphId, kind, id)),
-    );
-    return rows.filter((row): row is NodeRow => row !== undefined);
+    const uncached = [...new Set(ids)]
+      .filter(
+        (id) =>
+          !endpointCache.has(buildEdgeEndpointCacheKey(graphId, kind, id)),
+      )
+      .toSorted((left, right) => compareCodePoints(left, right));
+    if (uncached.length > 0) {
+      const locked = await dispatch(
+        backend,
+        "lockNodes",
+        graphId,
+        kind,
+        uncached,
+        lock,
+      );
+      const lockedById = new Map(locked.map((row) => [row.id, row]));
+      for (const id of uncached) {
+        endpointCache.set(
+          buildEdgeEndpointCacheKey(graphId, kind, id),
+          lockedById.get(id),
+        );
+      }
+    }
+    return ids
+      .map((id) =>
+        endpointCache.get(buildEdgeEndpointCacheKey(graphId, kind, id)),
+      )
+      .filter((row): row is NodeRow => row !== undefined);
   }
 
   // Lets batch preparation prime the endpoint cache from one getNodes
@@ -200,7 +218,7 @@ export function createEdgeBatchValidationBackend(
     const cacheKey = buildCountEdgesAtEndpointCacheKey(params);
     let baseCount = countEdgesAtEndpointCache.get(cacheKey);
     if (baseCount === undefined) {
-      baseCount = await backend.countEdgesAtEndpoint(params);
+      baseCount = await dispatch(backend, "countEdgesAtEndpoint", params);
       countEdgesAtEndpointCache.set(cacheKey, baseCount);
     }
     const pendingCount = pendingByTarget.get(cacheKey) ?? 0;
@@ -224,7 +242,7 @@ export function createEdgeBatchValidationBackend(
     if (edgeExistsCache.has(cacheKey)) {
       return edgeExistsCache.get(cacheKey) ?? false;
     }
-    const exists = await backend.edgeExistsBetween(params);
+    const exists = await dispatch(backend, "edgeExistsBetween", params);
     edgeExistsCache.set(cacheKey, exists);
     return exists;
   }
@@ -466,7 +484,7 @@ export function createRetiringEdgeValidationBackend(
     countEdgesAtEndpoint: async (
       params: CountEdgesAtEndpointParams,
     ): Promise<number> => {
-      const count = await target.countEdgesAtEndpoint(params);
+      const count = await dispatch(target, "countEdgesAtEndpoint", params);
       const leaving = retiring.filter((edge) =>
         retireLeavesCount(params, edge),
       );
@@ -524,7 +542,11 @@ export function createEdgeTransitionValidationBackend(
     countEdgesAtEndpoint: async (
       params: CountEdgesAtEndpointParams,
     ): Promise<number> => {
-      const storedCount = await target.countEdgesAtEndpoint(params);
+      const storedCount = await dispatch(
+        target,
+        "countEdgesAtEndpoint",
+        params,
+      );
       const pendingDelta = [...transitions.values()].reduce(
         (delta, { stored, after }) =>
           delta -
@@ -552,7 +574,7 @@ export function createEdgeTransitionValidationBackend(
           return true;
         }
       }
-      return target.edgeExistsBetween(params);
+      return dispatch(target, "edgeExistsBetween", params);
     },
   } satisfies Partial<WriteTarget>);
 

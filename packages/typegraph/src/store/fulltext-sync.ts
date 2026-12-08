@@ -13,6 +13,13 @@ import { type z } from "zod";
 
 import { resolveBackendFulltext } from "../backend/capabilities/fulltext";
 import {
+  dispatch,
+  hasStatement,
+  type KeyedSource,
+  operationFacts,
+} from "../backend/statements";
+import {
+  type GraphBackend,
   type NodeFulltextSync,
   type NodeInsertProjection,
 } from "../backend/types";
@@ -26,15 +33,17 @@ import {
   UnsupportedBackendCapabilityError,
 } from "../errors";
 import { readOwnProperty } from "../utils/object";
-import type { StatementBackend } from "./operation-scope";
 
 export { getSearchableFields } from "../core/searchable";
+
+/** What a fulltext sync writes through: the fulltext members alone. */
+type FulltextSyncSource = KeyedSource<FulltextMemberKey>;
 
 export type FulltextSyncContext = Readonly<{
   graphId: string;
   nodeKind: string;
   nodeId: string;
-  backend: StatementBackend;
+  backend: FulltextSyncSource;
 }>;
 
 const FIELD_SEPARATOR = "\n";
@@ -54,40 +63,52 @@ const FIELD_SEPARATOR = "\n";
  * without duplicating its error shape.
  */
 export function refuseFulltextUnavailable(
-  backend: StatementBackend,
+  source: KeyedSource<never>,
   nodeKind: string,
 ): never {
   throw new UnsupportedBackendCapabilityError(
     `Node kind "${nodeKind}" declares searchable() fields`,
     "fulltext",
-    { backend: backend.dialect, nodeKind, reason: "fulltext_unsupported" },
+    {
+      backend: operationFacts(source).dialect,
+      nodeKind,
+      reason: "fulltext_unsupported",
+    },
     "This backend declares no fulltext capability. Remove the " +
       "searchable() declaration, or use a backend with fulltext support.",
   );
 }
 
+/** The fulltext members a write plan calls, as {@link assertFulltextMember} names them. */
+export type FulltextMemberKey =
+  | "upsertFulltext"
+  | "deleteFulltext"
+  | "upsertFulltextBatch"
+  | "deleteFulltextBatch";
+
 /**
- * Narrows an optional fulltext member to defined. Called only after
+ * Refuses a missing fulltext member. Called only after
  * `resolveBackendFulltext` has already confirmed the backend declares
  * fulltext support, so a member missing at this point is not an
  * availability decision but a backend contract violation — a bundled
  * backend never reaches this, and a third-party one that declares the
  * capability without the member gets a `ConfigurationError` naming exactly
  * which member is missing, not `refuseFulltextUnavailable`'s
- * capability-absent error.
+ * capability-absent error. Takes the caller's presence decision
+ * (`hasStatement(source, key)`) and the dialect, so it fits every source.
  */
-export function assertFulltextMember<T>(
-  member: T | undefined,
-  memberName: string,
-  backend: StatementBackend,
-): asserts member is T {
-  if (member !== undefined) return;
+export function assertFulltextMember(
+  present: boolean,
+  key: FulltextMemberKey,
+  dialect: GraphBackend["dialect"],
+): void {
+  if (present) return;
   throw new ConfigurationError(
-    `Backend declares a fulltext capability but is missing the "${memberName}" member`,
+    `Backend declares a fulltext capability but is missing the "${key}" member`,
     {
-      backend: backend.dialect,
+      backend: dialect,
       capability: "fulltext",
-      missingMember: memberName,
+      missingMember: key,
     },
   );
 }
@@ -184,15 +205,27 @@ export async function syncFulltext(
   // `resolveBackendFulltext` is the one decision for "is fulltext
   // available on this backend"; a missing member past that point is a
   // contract violation asserted separately below, never re-derived here.
-  if (resolveBackendFulltext(backend) === false) {
+  if (resolveBackendFulltext(operationFacts(backend)) === false) {
     refuseFulltextUnavailable(backend, ctx.nodeKind);
   }
-  assertFulltextMember(backend.upsertFulltext, "upsertFulltext", backend);
-  assertFulltextMember(backend.deleteFulltext, "deleteFulltext", backend);
+  if (!hasStatement(backend, "upsertFulltext")) {
+    assertFulltextMember(
+      false,
+      "upsertFulltext",
+      operationFacts(backend).dialect,
+    );
+  }
+  if (!hasStatement(backend, "deleteFulltext")) {
+    assertFulltextMember(
+      false,
+      "deleteFulltext",
+      operationFacts(backend).dialect,
+    );
+  }
 
   const sync = resolveNodeFulltextSync(schema, props, ctx);
   if (sync?.action === "upsert") {
-    await backend.upsertFulltext({
+    await dispatch(backend, "upsertFulltext", {
       graphId: ctx.graphId,
       nodeKind: ctx.nodeKind,
       nodeId: ctx.nodeId,
@@ -202,7 +235,7 @@ export async function syncFulltext(
     return;
   }
   if (sync === undefined) return;
-  await backend.deleteFulltext({
+  await dispatch(backend, "deleteFulltext", {
     graphId: ctx.graphId,
     nodeKind: ctx.nodeKind,
     nodeId: ctx.nodeId,
@@ -220,7 +253,7 @@ export async function syncFulltextBatchForKind(
   args: Readonly<{
     graphId: string;
     nodeKind: string;
-    backend: StatementBackend;
+    backend: FulltextSyncSource;
   }>,
   schema: z.ZodType,
   items: readonly Readonly<{
@@ -234,11 +267,23 @@ export async function syncFulltextBatchForKind(
   // `resolveBackendFulltext` is the one decision for "is fulltext
   // available on this backend"; a missing member past that point is a
   // contract violation asserted separately below, never re-derived here.
-  if (resolveBackendFulltext(backend) === false) {
+  if (resolveBackendFulltext(operationFacts(backend)) === false) {
     refuseFulltextUnavailable(backend, nodeKind);
   }
-  assertFulltextMember(backend.upsertFulltext, "upsertFulltext", backend);
-  assertFulltextMember(backend.deleteFulltext, "deleteFulltext", backend);
+  if (!hasStatement(backend, "upsertFulltext")) {
+    assertFulltextMember(
+      false,
+      "upsertFulltext",
+      operationFacts(backend).dialect,
+    );
+  }
+  if (!hasStatement(backend, "deleteFulltext")) {
+    assertFulltextMember(
+      false,
+      "deleteFulltext",
+      operationFacts(backend).dialect,
+    );
+  }
 
   // The bail-out above guarantees the schema has searchable fields for
   // every remaining line, so an item with no computed content always
@@ -259,9 +304,15 @@ export async function syncFulltextBatchForKind(
   }
 
   if (rows.length > 0) {
-    if (backend.upsertFulltextBatch === undefined) {
+    if (hasStatement(backend, "upsertFulltextBatch")) {
+      await dispatch(backend, "upsertFulltextBatch", {
+        graphId,
+        nodeKind,
+        rows,
+      });
+    } else {
       for (const row of rows) {
-        await backend.upsertFulltext({
+        await dispatch(backend, "upsertFulltext", {
           graphId,
           nodeKind,
           nodeId: row.nodeId,
@@ -269,22 +320,24 @@ export async function syncFulltextBatchForKind(
           language: row.language,
         });
       }
-    } else {
-      await backend.upsertFulltextBatch({ graphId, nodeKind, rows });
     }
   }
 
   if (emptyContentIds.length > 0) {
-    if (backend.deleteFulltextBatch === undefined) {
-      for (const nodeId of emptyContentIds) {
-        await backend.deleteFulltext({ graphId, nodeKind, nodeId });
-      }
-    } else {
-      await backend.deleteFulltextBatch({
+    if (hasStatement(backend, "deleteFulltextBatch")) {
+      await dispatch(backend, "deleteFulltextBatch", {
         graphId,
         nodeKind,
         nodeIds: emptyContentIds,
       });
+    } else {
+      for (const nodeId of emptyContentIds) {
+        await dispatch(backend, "deleteFulltext", {
+          graphId,
+          nodeKind,
+          nodeId,
+        });
+      }
     }
   }
 }
@@ -307,11 +360,17 @@ export async function deleteNodeFulltext(
   // removal against, so the delete is a no-op rather than a refusal. If
   // fulltext was active before this backend was reconfigured with
   // `fulltext: false`, an existing row is left in place, unmaintained.
-  if (resolveBackendFulltext(backend) === false) return;
+  if (resolveBackendFulltext(operationFacts(backend)) === false) return;
 
-  assertFulltextMember(backend.deleteFulltext, "deleteFulltext", backend);
+  if (!hasStatement(backend, "deleteFulltext")) {
+    assertFulltextMember(
+      false,
+      "deleteFulltext",
+      operationFacts(backend).dialect,
+    );
+  }
 
-  await backend.deleteFulltext({
+  await dispatch(backend, "deleteFulltext", {
     graphId: ctx.graphId,
     nodeKind: ctx.nodeKind,
     nodeId: ctx.nodeId,

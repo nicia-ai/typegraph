@@ -12,6 +12,11 @@ import {
   normalizeRequiredRowTimestamp,
   normalizeRowTimestamp,
 } from "../backend/row-mappers";
+import {
+  dispatch,
+  operationFacts,
+  type StatementSource,
+} from "../backend/statements";
 import type { GraphBackend } from "../backend/types";
 import { MAX_PG_IDENTIFIER_LENGTH } from "../constants";
 import type { EdgeKinds, GraphDef, NodeKinds } from "../core/define-graph";
@@ -32,8 +37,8 @@ import {
   registerOneStatementSharing,
 } from "../query/builder/one-statement-sharing";
 import {
-  enterQueryExecution,
-  exitQueryExecution,
+  queryOperationSourceOf,
+  runQueryExecution,
 } from "../query/builder/query-operation";
 import type { ExecutableOneStatementRead } from "../query/builder/types";
 import { compileKindFilter } from "../query/compiler/predicate-utils";
@@ -63,7 +68,7 @@ import {
   type SchemaIntrospector,
 } from "../query/schema-introspector";
 import { sql, type SqlFragment } from "../query/sql-fragment";
-import { asCompiledRowsSql, markForceCustomPlan } from "../query/sql-intent";
+import { asCompiledSelectSql, markForceCustomPlan } from "../query/sql-intent";
 import {
   compositionEdgeKindMembers,
   compositionViaKind,
@@ -100,6 +105,7 @@ import {
   rowToNode,
   rowToNodeMeta,
 } from "./row-mappers";
+import { withBackendRead } from "./statements";
 import type {
   Edge,
   EdgeMeta,
@@ -669,7 +675,7 @@ type SubgraphContext = Readonly<{
   dialect: DialectAdapter;
   schema: SqlSchema;
   recordedReadBinding: RecordedReadBinding | undefined;
-  backend: GraphBackend;
+  capabilities: GraphBackend["capabilities"];
   edgeWindows: Readonly<Record<string, EdgeReadWindow | undefined>> | undefined;
   /**
    * The composition edge kinds a composition read closes over and hydrates,
@@ -799,7 +805,7 @@ function buildSubgraphPlan<
       surface === "subgraph" ? "recorded-subgraph" : "recorded-subgraph-query",
     ),
     recordedReadBinding: params.recordedReadBinding,
-    backend: params.backend,
+    capabilities: operationFacts(params.backend).capabilities,
     edgeWindows:
       options.edgeWindows === undefined ?
         undefined
@@ -948,18 +954,10 @@ function buildSubgraphReachableCte(
     ...(ctx.recordedReadBinding === undefined ?
       {}
     : { recordedReadBinding: ctx.recordedReadBinding }),
-    recursiveTraversal: resolveRecursiveTraversal(ctx.backend.capabilities),
+    recursiveTraversal: resolveRecursiveTraversal(ctx.capabilities),
     operation: surface,
     ...(ctx.edgeWindows === undefined ? {} : { edgeWindows: ctx.edgeWindows }),
   });
-}
-
-/** `context` sending its statements through `backend`; itself when it already does. */
-function subgraphContextOn(
-  context: SubgraphContext,
-  backend: GraphBackend,
-): SubgraphContext {
-  return context.backend === backend ? context : { ...context, backend };
 }
 
 // ============================================================
@@ -979,13 +977,13 @@ export async function executeSubgraph<
   // Entered once the plan's refusals have run: every statement below (the
   // closure fetch, the composition walk, the node and edge fetches) goes
   // through this one execution's target.
-  const backend = enterQueryExecution(params);
-  try {
-    return await executeSubgraphPlan(params, plan, backend);
-  } finally {
-    // In flight from its admission until its last statement has settled.
-    exitQueryExecution(params);
-  }
+  const run = (source: StatementSource) =>
+    executeSubgraphPlan(params, plan, source);
+  if (queryOperationSourceOf(params) !== undefined)
+    return runQueryExecution({ ...params, backend: undefined }, run);
+  return withBackendRead(params.backend, (operation) =>
+    runQueryExecution({ ...params, backend: operation }, run),
+  );
 }
 
 /** {@link executeSubgraph}'s statements, through the call's entered target. */
@@ -998,20 +996,17 @@ async function executeSubgraphPlan<
 >(
   params: SubgraphExecutionParams<G, EK, NK, P, C>,
   plan: SubgraphPlan,
-  backend: GraphBackend,
+  source: StatementSource,
 ): Promise<SubgraphResult<G, NK, SubgraphResultEdgeKinds<G, EK, C>, P>> {
   const {
+    ctx,
+    readContext,
     reachableCte,
     includedIdsCte,
     nodeProjectionPlan,
     edgeProjectionPlan,
     baseSchema,
   } = plan;
-  const ctx = subgraphContextOn(plan.ctx, backend);
-  const readContext =
-    plan.readContext === plan.ctx ?
-      ctx
-    : subgraphContextOn(plan.readContext, backend);
 
   // The node and edge fetches both need the traversal closure. Embedding
   // the recursive CTE in each statement runs the BFS twice; on Postgres
@@ -1030,12 +1025,13 @@ async function executeSubgraphPlan<
   let membership: SubgraphMembership;
   if (readContext.compositionMembership.length > 0) {
     const baseMembers = await fetchIncludedNodes(
-      ctx,
+      source,
       reachableCte,
       includedIdsCte,
     );
     const compositionMembers = await fetchCompositionClosureNodes(
       readContext,
+      source,
       buildSubgraphCompositionReachableCte(params, readContext, baseSchema),
       includedIdsCte,
     );
@@ -1049,7 +1045,7 @@ async function executeSubgraphPlan<
     switch (membershipStrategy) {
       case "materialized-ids": {
         const members = await fetchIncludedNodes(
-          ctx,
+          source,
           reachableCte,
           includedIdsCte,
         );
@@ -1085,8 +1081,10 @@ async function executeSubgraphPlan<
   }
 
   const [nodeRows, edgeRows] = await settleAll([
-    () => fetchSubgraphNodes(readContext, membership, nodeProjectionPlan),
-    () => fetchSubgraphEdges(readContext, membership, edgeProjectionPlan),
+    () =>
+      fetchSubgraphNodes(readContext, source, membership, nodeProjectionPlan),
+    () =>
+      fetchSubgraphEdges(readContext, source, membership, edgeProjectionPlan),
   ]);
 
   return assembleSubgraphResult<G, NK, SubgraphResultEdgeKinds<G, EK, C>, P>(
@@ -1182,7 +1180,9 @@ function buildSubgraphCompositionReachableCte<
     ...(ctx.recordedReadBinding === undefined ?
       {}
     : { recordedReadBinding: ctx.recordedReadBinding }),
-    recursiveTraversal: resolveRecursiveTraversal(params.backend.capabilities),
+    recursiveTraversal: resolveRecursiveTraversal(
+      operationFacts(params.backend).capabilities,
+    ),
     operation: "subgraph",
   });
 }
@@ -1250,24 +1250,27 @@ export function createSubgraphRead<
       P
     >(ctx.root, rows as readonly OneStatementSubgraphRow[], nodePlan, edgePlan);
   }
+  const run = async (source: StatementSource) =>
+    mapRows(
+      await dispatch<OneStatementSubgraphRow>(
+        source,
+        "execute",
+        asCompiledSelectSql(query),
+      ),
+    );
   return {
-    execute: async () => {
-      const target = enterQueryExecution(params);
-      try {
-        return mapRows(
-          await target.execute<OneStatementSubgraphRow>(
-            asCompiledRowsSql(query),
-          ),
-        );
-      } finally {
-        exitQueryExecution(params);
-      }
+    execute: () => {
+      if (queryOperationSourceOf(params) !== undefined)
+        return runQueryExecution({ ...params, backend: undefined }, run);
+      return withBackendRead(params.backend, (operation) =>
+        runQueryExecution({ ...params, backend: operation }, run),
+      );
     },
     compileOneStatementBatchItem: () => {
       const item: OneStatementBatchItem<
         SubgraphResult<G, NK, SubgraphResultEdgeKinds<G, EK, C>, P>
       > = {
-        query: asCompiledRowsSql(query),
+        query: asCompiledSelectSql(query),
         provenance: {
           graphId: params.graphId,
           executionTarget: backendDerivationRoot(params.backend),
@@ -1400,7 +1403,7 @@ function combineSubgraphBatchItems(
   `;
   if (!sharePayloads) {
     return {
-      query: asCompiledRowsSql(sql`
+      query: asCompiledSelectSql(sql`
         ${commonCtes}
         SELECT ${sql.join(hydratedColumns, sql`, `)}, membership.request_id AS ${sql.identifier(SUBGRAPH_REQUEST_COLUMN)}
         FROM typegraph_shared_hydrated h
@@ -1423,7 +1426,7 @@ function combineSubgraphBatchItems(
       },
     };
   }
-  const query = asCompiledRowsSql(sql`
+  const query = asCompiledSelectSql(sql`
     ${commonCtes},
         typegraph_shared_ordered_membership AS (
           SELECT membership.*, request_id AS typegraph_shared_ordinal
@@ -1813,11 +1816,12 @@ function nodeListMembership(
  */
 async function fetchCompositionClosureNodes(
   ctx: SubgraphContext,
+  source: StatementSource,
   reachableCte: SqlFragment,
   includedIdsCte: SqlFragment,
 ): Promise<readonly SubgraphNodeKey[]> {
   try {
-    return await fetchIncludedNodes(ctx, reachableCte, includedIdsCte);
+    return await fetchIncludedNodes(source, reachableCte, includedIdsCte);
   } catch (error) {
     if (!isStatementCutShortError(error)) throw error;
     throw new CompositionConfigurationError(
@@ -1839,12 +1843,14 @@ async function fetchCompositionClosureNodes(
 
 /** Runs the traversal once and returns the (kind, id) pairs the read returns. */
 async function fetchIncludedNodes(
-  ctx: SubgraphContext,
+  source: StatementSource,
   reachableCte: SqlFragment,
   includedIdsCte: SqlFragment,
 ): Promise<readonly SubgraphNodeKey[]> {
-  return ctx.backend.execute<SubgraphNodeKey>(
-    asCompiledRowsSql(
+  return dispatch<SubgraphNodeKey>(
+    source,
+    "execute",
+    asCompiledSelectSql(
       sql`${reachableCte}${includedIdsCte} SELECT kind, id FROM included_ids`,
     ),
   );
@@ -2130,9 +2136,10 @@ function assembleSubgraphResult<
 
 async function fetchSubgraphNodes(
   ctx: SubgraphContext,
+  source: StatementSource,
   membership: SubgraphMembership,
   projectionPlan: ProjectionPlan,
-): Promise<SubgraphNodeFetchRow[]> {
+): Promise<readonly SubgraphNodeFetchRow[]> {
   const nodeTemporalFilter = compileTemporalFilter({
     mode: ctx.temporalMode,
     asOf: ctx.asOf,
@@ -2159,16 +2166,19 @@ async function fetchSubgraphNodes(
   const query = sql`${membership.prefix}SELECT ${sql.join(columns, sql`, `)} FROM ${ctx.schema.nodesTable} n WHERE n.graph_id = ${ctx.graphId} AND ${nodeTemporalFilter} AND ${membership.memberFilter(sql.raw("n.kind"), sql.raw("n.id"))}`;
   if (membership.parameterDependentPlan) markForceCustomPlan(query);
 
-  return ctx.backend.execute<SubgraphNodeFetchRow>(
-    asCompiledRowsSql(query),
-  ) as Promise<SubgraphNodeFetchRow[]>;
+  return dispatch<SubgraphNodeFetchRow>(
+    source,
+    "execute",
+    asCompiledSelectSql(query),
+  );
 }
 
 async function fetchSubgraphEdges(
   ctx: SubgraphContext,
+  source: StatementSource,
   membership: SubgraphMembership,
   projectionPlan: ProjectionPlan,
-): Promise<SubgraphEdgeFetchRow[]> {
+): Promise<readonly SubgraphEdgeFetchRow[]> {
   const edgeRowFilter = subgraphEdgeRowFilter(
     ctx,
     compileTemporalFilter({
@@ -2202,9 +2212,11 @@ async function fetchSubgraphEdges(
   const query = sql`${membership.prefix}SELECT ${sql.join(columns, sql`, `)} FROM ${edgesSource} e WHERE e.graph_id = ${ctx.graphId} AND ${edgeRowFilter} AND ${membership.memberFilter(sql.raw("e.from_kind"), sql.raw("e.from_id"))} AND ${membership.memberFilter(sql.raw("e.to_kind"), sql.raw("e.to_id"))}`;
   if (membership.parameterDependentPlan) markForceCustomPlan(query);
 
-  return ctx.backend.execute<SubgraphEdgeFetchRow>(
-    asCompiledRowsSql(query),
-  ) as Promise<SubgraphEdgeFetchRow[]>;
+  return dispatch<SubgraphEdgeFetchRow>(
+    source,
+    "execute",
+    asCompiledSelectSql(query),
+  );
 }
 
 function validateEdgeWindows(

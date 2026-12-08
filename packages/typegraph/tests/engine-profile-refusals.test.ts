@@ -23,7 +23,14 @@ import RealDatabase from "better-sqlite3";
 import { drizzle as drizzleSqlite } from "drizzle-orm/better-sqlite3";
 import { drizzle as drizzlePg } from "drizzle-orm/pglite";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 
+import {
+  createStore,
+  createStoreWithSchema,
+  defineGraph,
+  defineNode,
+} from "../src";
 import { isBundledRootAutocommitEligible } from "../src/backend/capabilities/autocommit-single-statement";
 import { requireCatalog } from "../src/backend/capabilities/catalog";
 import {
@@ -35,6 +42,10 @@ import {
   resolveWriteFencePlan,
   writeFenceDeclarationLine,
 } from "../src/backend/capabilities/write-fence";
+import {
+  deriveBackend,
+  projectBackendWithout,
+} from "../src/backend/derive-backend";
 import {
   createSqlBackend,
   deriveEngineProfile,
@@ -57,7 +68,19 @@ import { sqliteVecStrategy } from "../src/query/dialect/vector/sqlite-vec-strate
 import { buildVectorCapabilities } from "../src/query/dialect/vector-strategy";
 import { sql } from "../src/query/sql-fragment";
 import { assertRecordedCaptureTransactionIsolation } from "../src/store/recorded-capture/guards";
+import { withBackendRead } from "../src/store/statements";
 import { requireDefined } from "../src/utils/presence";
+import { createTestBackend, enterTransactionOperation } from "./test-utils";
+
+const Item = defineNode("Item", {
+  schema: z.object({ label: z.string() }),
+});
+
+const captureGraph = defineGraph({
+  id: "capture_statement_refusal",
+  nodes: { Item: { type: Item } },
+  edges: {},
+});
 
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -587,19 +610,23 @@ describe("bundled factories accept a declared writeFence", () => {
 
 describe("assertRecordedCaptureTransactionIsolation refusals", () => {
   it("refuses a postgres-dialect target with no fenceSql via the session-fact refusal, not the lock refusal", async () => {
-    // This target declares no `capabilities` at all — the extensibility
-    // case (a custom backend with an `engine-serialized` mechanism and no
-    // advisory locks) the lock-plan refusal's message would misdescribe by
-    // claiming `mechanism: "advisory"`.
-    const target = {
-      dialect: "postgres" as const,
-      fenceSql: undefined,
-      execute: () => Promise.reject(new Error("must not be called")),
-    };
+    // A real PostgreSQL backend with its `fenceSql` fact removed — the
+    // extensibility case (a custom backend with an `engine-serialized`
+    // mechanism and no advisory locks) the lock-plan refusal's message would
+    // misdescribe by claiming `mechanism: "advisory"`.
+    const target = deriveBackend(
+      createSqlBackend(await createRealPostgresProfile()),
+      {
+        fenceSql: undefined,
+        execute: () => Promise.reject(new Error("must not be called")),
+      },
+    );
 
     let thrown: unknown;
     try {
-      await assertRecordedCaptureTransactionIsolation(target);
+      await withBackendRead(target, async (operation) => {
+        await assertRecordedCaptureTransactionIsolation(operation);
+      });
     } catch (error) {
       thrown = error;
     }
@@ -612,6 +639,40 @@ describe("assertRecordedCaptureTransactionIsolation refusals", () => {
     expect(configurationError.message).not.toContain('mechanism: "advisory"');
     expect(configurationError.message).toContain("fenceSql");
     expect(configurationError.suggestion).toContain("postgresFenceSql");
+  });
+
+  it("returns undefined synchronously on SQLite and read-only PostgreSQL, and rejects unsupported PostgreSQL isolation", async () => {
+    const sqliteTarget = createSqlBackend(createRealSqliteProfile());
+    await withBackendRead(sqliteTarget, (operation) => {
+      const sqliteResult = assertRecordedCaptureTransactionIsolation(operation);
+      expect(sqliteResult).toBeUndefined();
+      expect(sqliteResult).not.toBeInstanceOf(Promise);
+      return Promise.resolve();
+    });
+
+    const postgresTarget = createSqlBackend(await createRealPostgresProfile());
+    await withBackendRead(postgresTarget, (operation) => {
+      const postgresReadOnlyResult = assertRecordedCaptureTransactionIsolation(
+        operation,
+        { accessMode: "read_only" },
+      );
+      expect(postgresReadOnlyResult).toBeUndefined();
+      expect(postgresReadOnlyResult).not.toBeInstanceOf(Promise);
+      return Promise.resolve();
+    });
+
+    await postgresTarget.transaction(
+      async (tx) => {
+        const unsupportedResult = assertRecordedCaptureTransactionIsolation(
+          enterTransactionOperation(tx),
+        );
+        expect(unsupportedResult).toBeInstanceOf(Promise);
+        await expect(unsupportedResult).rejects.toBeInstanceOf(
+          ConfigurationError,
+        );
+      },
+      { isolationLevel: "repeatable_read" },
+    );
   });
 });
 
@@ -738,5 +799,34 @@ describe("registerFirstPartyProfile freezes the bundled profile", () => {
     expect(Object.isFrozen(derivedProfile)).toBe(false);
     expect(derivedProfile.autocommit.singleStatementDurable).toBe(false);
     expect(baseProfile.autocommit.singleStatementDurable).toBe(true);
+  });
+});
+
+describe("recorded capture refuses a transaction target without executeStatement", () => {
+  it("refuses the capture scope with ConfigurationError before any statement", async () => {
+    const backend = createTestBackend();
+    const [rootStore] = await createStoreWithSchema(captureGraph, backend, {
+      history: true,
+    });
+    const withoutTransactionStatements = deriveBackend(backend, {
+      transaction: (fn, options) =>
+        backend.transaction(
+          (transaction) =>
+            fn(projectBackendWithout(transaction, ["executeStatement"])),
+          options,
+        ),
+    });
+    const store = createStore(captureGraph, withoutTransactionStatements, {
+      history: true,
+    });
+
+    const attempt = store.nodes.Item.create({ label: "refused" });
+
+    await expect(attempt).rejects.toBeInstanceOf(ConfigurationError);
+    await expect(attempt).rejects.toThrow(
+      "Recorded-time capture requires backend.executeStatement support on the transaction backend.",
+    );
+    await expect(rootStore.nodes.Item.count()).resolves.toBe(0);
+    await expect(rootStore.recordedNow()).resolves.toBeUndefined();
   });
 });

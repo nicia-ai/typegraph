@@ -1382,7 +1382,7 @@ export async function assertIdentityPeersStable<G extends GraphDef>(
     : (
         await loadIdentityWindowHistory(
           storeRuntime(target).identityContext(),
-          operation.backend,
+          operation,
           plan.identityAssertions,
           nowIso(),
         )

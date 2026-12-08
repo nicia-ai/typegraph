@@ -20,6 +20,7 @@ import { createSqlSchema } from "../src/query/compiler/schema";
 import { sql } from "../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../src/query/sql-intent";
 import { migrateSchema } from "../src/schema";
+import { withBackendRead } from "../src/store/statements";
 import { requireDefined } from "../src/utils/presence";
 import { createTestBackend } from "./test-utils";
 
@@ -80,17 +81,19 @@ async function dropTagKind(
 }
 
 async function kindDropHops(backend: GraphBackend): Promise<readonly string[]> {
-  const rows = await readIdentityTransitions(
-    backend,
-    createSqlSchema(backend.tableNames),
-    GRAPH_ID,
-    {
-      classRefs: [
-        { kind: "Person", id: "p" },
-        { kind: "Tag", id: "t" },
-      ],
-      limit: 50,
-    },
+  const rows = await withBackendRead(backend, (operation) =>
+    readIdentityTransitions(
+      operation,
+      createSqlSchema(backend.tableNames),
+      GRAPH_ID,
+      {
+        classRefs: [
+          { kind: "Person", id: "p" },
+          { kind: "Tag", id: "t" },
+        ],
+        limit: 50,
+      },
+    ),
   );
   return rows
     .filter((row) => row.cause === "kind-drop")

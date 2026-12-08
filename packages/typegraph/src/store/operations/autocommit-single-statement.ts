@@ -11,9 +11,15 @@ import { type z } from "zod";
 import { isBundledRootAutocommitEligible } from "../../backend/capabilities/autocommit-single-statement";
 import { supportsNodeInsertProjectionRequirements } from "../../backend/capabilities/node-insert-projections";
 import { isSchemaFencedInsertEligible } from "../../backend/capabilities/schema-fenced-insert";
+import {
+  fenceTargetOf,
+  hasStatement,
+  operationFacts,
+  type StatementSource,
+} from "../../backend/statements";
+import type { GraphBackend } from "../../backend/types";
 import { schemaHasEmbeddingFields } from "../embedding-sync";
 import { getSearchableFields } from "../fulltext-sync";
-import type { StatementBackend } from "../operation-scope";
 
 /** Internal signal that a zero-row autocommit attempt needs transactional recovery. */
 export class AutocommitWriteRequiresTransaction extends Error {
@@ -24,7 +30,7 @@ export class AutocommitWriteRequiresTransaction extends Error {
 }
 
 export type NodeAutocommitSingleStatementCandidate = Readonly<{
-  backend: StatementBackend;
+  backend: StatementSource;
   schemaVersion: number | undefined;
   historyEnabled: boolean;
   revisionTrackingEnabled: boolean;
@@ -37,7 +43,7 @@ export type NodeAutocommitSingleStatementCandidate = Readonly<{
 }>;
 
 export type EdgeAutocommitSingleStatementCandidate = Readonly<{
-  backend: StatementBackend;
+  backend: StatementSource;
   schemaVersion: number | undefined;
   historyEnabled: boolean;
   revisionTrackingEnabled: boolean;
@@ -64,6 +70,30 @@ export type AutocommitSingleStatementCandidate =
     }>;
 
 /**
+ * The bundled root `source`'s statements reach, when that exact root may run
+ * a managed write without an explicit transaction; otherwise `undefined`.
+ * The one source-typed owner of that decision: the origin evidence is keyed
+ * by the backend object, so it is read on `fenceTargetOf(source)` only.
+ */
+export function bundledRootAutocommitBackendOf(
+  source: StatementSource,
+): GraphBackend | undefined {
+  const target = fenceTargetOf(source);
+  return isBundledRootAutocommitEligible(target) ? target : undefined;
+}
+
+/**
+ * Whether `source`'s statements reach a backend whose fused schema-fenced
+ * INSERT a bundled factory proved. The one source-typed owner of that
+ * decision, read on `fenceTargetOf(source)` for the same reason.
+ */
+export function isSchemaFencedInsertEligibleSource(
+  source: StatementSource,
+): boolean {
+  return isSchemaFencedInsertEligible(fenceTargetOf(source));
+}
+
+/**
  * Whether the selected execution boundary can safely carry a schema fence in
  * the write statement. A root backend without interactive transactions may
  * use this only when its bundled-factory provenance proves the whole path is
@@ -71,12 +101,16 @@ export type AutocommitSingleStatementCandidate =
  * root autocommit; derived wrappers intentionally do not inherit that proof.
  */
 function canUseSchemaFenceAtExecutionBoundary(
-  backend: StatementBackend,
+  backend: StatementSource,
   rootAutocommitAllowed: boolean,
 ): boolean {
-  if (backend.commands.session === "transaction") return true;
-  if (backend.capabilities.execution.interactiveTransactions) return true;
-  return rootAutocommitAllowed && isBundledRootAutocommitEligible(backend);
+  const facts = operationFacts(backend);
+  if (facts.commandSession === "transaction") return true;
+  if (facts.capabilities.execution.interactiveTransactions) return true;
+  return (
+    rootAutocommitAllowed &&
+    bundledRootAutocommitBackendOf(backend) !== undefined
+  );
 }
 
 /**
@@ -102,9 +136,10 @@ export function canFuseSchemaFenceInFirstWrite(
           // regardless of which id it carries, so a batch-tier target
           // clears this gate for a supplied id too.
           candidate.idGenerated ||
-            candidate.backend.capabilities.execution.unitOfWork === "batch",
+            operationFacts(candidate.backend).capabilities.execution
+              .unitOfWork === "batch",
         ) &&
-        isSchemaFencedInsertEligible(candidate.backend) &&
+        isSchemaFencedInsertEligibleSource(candidate.backend) &&
         !candidate.historyEnabled &&
         !candidate.revisionTrackingEnabled &&
         (!candidate.identityEnabled || candidate.idGenerated) &&
@@ -112,8 +147,8 @@ export function canFuseSchemaFenceInFirstWrite(
         candidate.uniqueConstraintCount === 0 &&
         candidate.disjointKindCount === 0 &&
         (candidate.idGenerated ?
-          candidate.backend.insertNodeWithSchemaFence !== undefined
-        : candidate.backend.insertNodeIfAbsentWithSchemaFence !== undefined)
+          hasStatement(candidate.backend, "insertNodeWithSchemaFence")
+        : hasStatement(candidate.backend, "insertNodeIfAbsentWithSchemaFence"))
       );
     }
 
@@ -122,7 +157,7 @@ export function canFuseSchemaFenceInFirstWrite(
       return (
         candidate.schemaVersion !== undefined &&
         canUseSchemaFenceAtExecutionBoundary(candidate.backend, true) &&
-        isSchemaFencedInsertEligible(candidate.backend) &&
+        isSchemaFencedInsertEligibleSource(candidate.backend) &&
         !candidate.historyEnabled &&
         !candidate.revisionTrackingEnabled &&
         candidate.kindRegistered &&
@@ -161,8 +196,8 @@ export function isAutocommitSingleStatementWrite(
       const candidate = input.candidate;
       return (
         candidate.schemaVersion !== undefined &&
-        isBundledRootAutocommitEligible(candidate.backend) &&
-        isSchemaFencedInsertEligible(candidate.backend) &&
+        bundledRootAutocommitBackendOf(candidate.backend) !== undefined &&
+        isSchemaFencedInsertEligibleSource(candidate.backend) &&
         !candidate.historyEnabled &&
         !candidate.revisionTrackingEnabled &&
         !candidate.identityEnabled &&
@@ -187,7 +222,7 @@ export function isAutocommitSingleStatementWrite(
             embedding: schemaHasEmbeddingFields(candidate.schema),
             fulltext: getSearchableFields(candidate.schema).length > 0,
           })
-        : candidate.backend.insertNodeWithSchemaFence !== undefined)
+        : hasStatement(candidate.backend, "insertNodeWithSchemaFence"))
       );
     }
 
@@ -195,8 +230,8 @@ export function isAutocommitSingleStatementWrite(
       const candidate = input.candidate;
       return (
         candidate.schemaVersion !== undefined &&
-        isBundledRootAutocommitEligible(candidate.backend) &&
-        isSchemaFencedInsertEligible(candidate.backend) &&
+        bundledRootAutocommitBackendOf(candidate.backend) !== undefined &&
+        isSchemaFencedInsertEligibleSource(candidate.backend) &&
         !candidate.historyEnabled &&
         !candidate.revisionTrackingEnabled &&
         candidate.kindRegistered &&

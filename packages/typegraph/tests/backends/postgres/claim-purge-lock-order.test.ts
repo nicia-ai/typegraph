@@ -31,6 +31,7 @@ import {
   defineEdge,
   defineGraph,
   defineNode,
+  ValidationError,
 } from "../../../src";
 import { deriveBackend } from "../../../src/backend/derive-backend";
 import { generatePostgresMigrationSQL } from "../../../src/backend/drizzle/ddl";
@@ -41,9 +42,9 @@ import {
   type PurgeEdgeClaimsParams,
   type TransactionBackend,
 } from "../../../src/backend/types";
+import { ENTITY_ALREADY_EXISTS_CODE } from "../../../src/errors-entry";
 import { requireDefined } from "../../../src/utils/presence";
 import { readEdgeClaimRows } from "../../edge-claim-rows";
-import { expectObservation } from "../../helpers/known-defect";
 import { provisionPostgresTestDatabase } from "../../postgres-test-database";
 import { runServerSuiteSetup } from "./server-suite-setup";
 
@@ -426,27 +427,26 @@ function gatedPurgeBackend(
 }
 
 /**
- * KNOWN DEFECT (edge-id-reuse-purge-deadlock): a hard delete releases claims
- * after it removes the edge row, keyed by the ids the DELETE returned. A
- * concurrent create that reuses the removed edge's id from a surviving
- * constrained endpoint finds the claim row still naming that id, claims it as
- * its own (locking the row), then waits for the deleter's uncommitted DELETE
- * on the edges primary key — while the deleter's purge waits for that claim
- * row. PostgreSQL aborts one of the two with `40P01`.
+ * A hard delete releases claims after it removes the edge row, keyed by the
+ * ids the DELETE returned. A concurrent create that reuses the removed edge's
+ * id from a surviving constrained endpoint used to find the claim row still
+ * naming that id, claim it as its own (locking the row), then wait for the
+ * deleter's uncommitted DELETE on the edges primary key, while the deleter's
+ * purge waited for that claim row: PostgreSQL aborted one of the two with
+ * `40P01`.
  *
- * Present on main for an edge `hardDelete`, which is the path pinned here
- * (its purge is a separate member, so the gate can sit between the two
- * statements); a node hard delete's cascade has the same DELETE-then-release
- * order. The fix is outside the purge's lock order: either release before the
- * edge row goes (which a statement-returned key forbids) or have the create
- * take the edges primary-key wait before it locks a claim row whose holder
- * shares its id.
+ * A create now reads its caller-supplied id before its first write, and the
+ * row the deleter has not committed removing is still there to read, so the
+ * create refuses the taken id without locking anything and neither session
+ * waits on the other. The edge `hardDelete` is the path pinned here: its
+ * purge is a separate member, so the gate can sit between the DELETE and the
+ * release.
  */
 describe.runIf(process.env["POSTGRES_URL"])(
   "edge id reuse against a concurrent hard delete (PostgreSQL)",
   () => {
     it(
-      "a create reusing a hard-deleted edge's id while the delete releases its claims",
+      "refuses a create reusing a hard-deleted edge's id before it locks a claim the delete is releasing",
       { timeout: CASE_TIMEOUT_MS },
       async () => {
         const live = requirePools();
@@ -459,7 +459,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
         await setup.nodes.LoNode.create({ name: "z" }, { id: "z" });
         await setup.edges.loPairs.create(x, y, {}, { id: "e-r" });
         // Tombstoned: its claim rows survive until a hard delete releases
-        // them, and no live edge refuses the reusing create's probe.
+        // them, and its row holds the id until that delete commits.
         await setup.edges.loPairs.delete("e-r" as never);
 
         const reached = deferred();
@@ -483,36 +483,42 @@ describe.runIf(process.env["POSTGRES_URL"])(
           }),
         );
         await reached.promise;
+        let refusal: unknown;
         const creation = settle(
-          creator.transaction(async (tx) => {
-            await tx.edges.loPairs.create(
-              { kind: "LoNode", id: "x" } as never,
-              { kind: "LoNode", id: "z" } as never,
-              {},
-              { id: "e-r" },
-            );
-          }),
+          creator
+            .transaction(async (tx) => {
+              await tx.edges.loPairs.create(
+                { kind: "LoNode", id: "x" } as never,
+                { kind: "LoNode", id: "z" } as never,
+                {},
+                { id: "e-r" },
+              );
+            })
+            .catch((error: unknown) => {
+              refusal = error;
+              throw error;
+            }),
         );
         const creatorWhileGated = await queuedOrSettled(live.setup, creation);
         opened.resolve();
-        const outcomes = await Promise.all([deletion, creation]);
+        const [deletionOutcome, creationOutcome] = await Promise.all([
+          deletion,
+          creation,
+        ]);
 
-        expect(creatorWhileGated).toBe("queued");
-        expectObservation({
-          lane: { server: "postgresql" },
-          observed: {
-            deadlockVictims: outcomes.filter(
-              (outcome) => outcome !== "ok" && outcome.sqlState === "40P01",
-            ).length,
-          },
-          correct: { deadlockVictims: 0 },
-          defects: [
-            {
-              label: "edge-id-reuse-purge-deadlock",
-              on: {},
-              today: { deadlockVictims: 1 },
-            },
-          ],
+        expect({
+          creatorWhileGated,
+          deleter: deletionOutcome,
+          creator: creationOutcome,
+          refusalCodes:
+            refusal instanceof ValidationError ?
+              refusal.details.issues.map((issue) => issue.code)
+            : refusal,
+        }).toEqual({
+          creatorWhileGated: "settled",
+          deleter: "ok",
+          creator: { error: "ValidationError" },
+          refusalCodes: [ENTITY_ALREADY_EXISTS_CODE],
         });
       },
     );

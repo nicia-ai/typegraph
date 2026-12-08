@@ -55,11 +55,13 @@
 import path from "node:path";
 
 import { ESLint } from "eslint";
+import ts from "typescript";
 import { beforeAll, describe, expect, it } from "vitest";
 
 import { OPERATION_BRAND_RESTRICTIONS } from "../eslint.config.mjs";
-import type { BOUNDARY_MINT_MEMBERS } from "./helpers/operation-scope-scan";
+import { assertRatchetCounts } from "./guards/ratchet-helper";
 import {
+  BOUNDARY_MINT_MEMBERS,
   boundaryMintCalls,
   brandKeyDeclaration,
   countByFamily,
@@ -74,16 +76,14 @@ import {
   rawTransactionSites,
   type ScanProgram,
   storeFacingModules,
-  type StoreFamily,
   storeModules,
 } from "./helpers/operation-scope-scan";
 
 /**
- * Exported functions that accept a raw `TransactionBackend` for
- * statement-issuing work, per family. Each may only ever DECREASE, and the
- * change that narrows a parameter lowers its family here in the same commit.
- * The mint module is excluded: its mints accept a raw backend by
- * definition.
+ * Raw statement targets per store family are pinned in
+ * `tests/guards/ratchet-baselines.json` (`raw:<family>`), checked through the
+ * shared ratchet helper (`tests/guards/ratchet-helper.ts`). The mint module is
+ * excluded: its mints accept a raw backend by definition.
  *
  * What remains after Store code stopped holding the engine transaction type
  * (254 before that change) are parameters typed as a statement FRAGMENT —
@@ -92,23 +92,31 @@ import {
  * produce a raw transaction to pass them (invariant 3); narrowing each to the
  * handle is the family conversions' work.
  */
-const RAW_STATEMENT_TARGET_BASELINE = {
-  "operations/edge": 9,
-  "operations/node": 8,
-  "operations/composition": 15,
-  "operations/write": 2,
-  "recorded-capture": 26,
-  claims: 16,
-  "search-sync": 0,
-  collections: 0,
-  // Iterative algorithms hold a root or operation-scoped statement target.
-  store: 28,
-} as const satisfies Record<StoreFamily, number>;
 
-/** The forge sites `src` may contain: one assertion per mint. */
+/**
+ * The forge sites `src` may contain: one assertion per mint, and the keyed
+ * source's one way back to its unkeyed arm.
+ */
 const MINT_SITES = [
-  { file: MINT_MODULE, function: "openTransactionSession", route: "assertion" },
+  // This predicate is backed by the mint-owned WeakMap; it cannot accept an
+  // arbitrary value merely because the type checker sees a predicate return.
+  { file: MINT_MODULE, function: "isOperation", route: "type-predicate" },
+  { file: MINT_MODULE, function: "sessionGateway", route: "assertion" },
+  // The opaque transaction handle is widened for the operation's session carrier.
+  {
+    file: MINT_MODULE,
+    function: "enterTransactionOperation",
+    route: "generic-instantiation",
+  },
+  // The native-state read widens the same opaque session carrier.
+  {
+    file: MINT_MODULE,
+    function: "transactionContextNativeState",
+    route: "generic-instantiation",
+  },
   { file: MINT_MODULE, function: "scopeWriteFrameTarget", route: "assertion" },
+  { file: MINT_MODULE, function: "legacyBundleSource", route: "assertion" },
+  { file: MINT_MODULE, function: "unkeyedSource", route: "assertion" },
 ] as const;
 
 /**
@@ -324,6 +332,28 @@ export function forgeRenamedImport() { return executeEdgeCreate(ctx, input, raw 
     route: "as unknown as the brand",
     code: `export function forgeDoubleAssertion() { return executeEdgeCreate(ctx, input, raw as unknown as StatementBackend); }`,
     refusal: refusal([], ["brand-ban"], ["assertion"]),
+  },
+  {
+    route: "as, from a union every arm of which carries the brand",
+    code: `type SelectedHandle = OperationBackend;
+export function assertAmongBrands(either: OperationBackend | scope.OperationScoped<GraphBackend>) { return executeEdgeCreate(ctx, input, either as SelectedHandle); }`,
+    refusal: refusal([], [], []),
+    gap: "Not a forge: every arm of the operand already carries the brand, so the assertion only selects among branded values.",
+  },
+  {
+    route: "as, from a union one arm of which is unbranded",
+    code: `type MixedHandle = OperationBackend;
+export function forgeFromMixedUnion(mixed: OperationBackend | TransactionBackend) { return executeEdgeCreate(ctx, input, mixed as MixedHandle); }`,
+    refusal: refusal([], [], ["assertion"]),
+  },
+  {
+    route: "as, to a union one arm of which is the brand",
+    code: `type MaybeHandle = StatementBackend | undefined;
+export function forgeToMixedUnion() {
+  const handle: MaybeHandle = raw as MaybeHandle;
+  return handle === undefined ? undefined : executeEdgeCreate(ctx, input, handle);
+}`,
+    refusal: refusal([], [], ["assertion"]),
   },
   {
     route: "an any-typed value into a branded parameter",
@@ -957,7 +987,7 @@ const RAW_TRANSACTION_CASES: readonly RawTransactionCase[] = [
   },
   {
     route: "the schema-write transaction through its boundary mint",
-    code: `export function mintedSchemaWrite() { return storeSchemaWriteTransaction(root.schemaWriteTransaction)?.("graph", async (tx) => enterOperation(openTransactionSession<SchemaWriteTransactionBackend>(tx)).backend.executeSchemaDdl("SELECT 1")); }`,
+    code: `export function mintedSchemaWrite() { return storeSchemaWriteTransaction(root.schemaWriteTransaction)?.("graph", async (operation) => operation.backend.executeSchemaDdl("SELECT 1")); }`,
     typeErrors: [],
     scan: [],
     allowed:
@@ -965,7 +995,7 @@ const RAW_TRANSACTION_CASES: readonly RawTransactionCase[] = [
   },
   {
     route: "an ordinary opener asserted to the schema-write opener",
-    code: `export function forgedOpener() { return (root.transaction as unknown as StoreSchemaWriteTransaction)("graph", async (tx) => enterOperation(openTransactionSession<SchemaWriteTransactionBackend>(tx)).backend.executeSchemaDdl("SELECT 1")); }`,
+    code: `export function forgedOpener() { return (root.transaction as unknown as StoreSchemaWriteTransaction)("graph", async (operation) => operation.backend.executeSchemaDdl("SELECT 1")); }`,
     typeErrors: [],
     scan: ["assertion"],
   },
@@ -1054,15 +1084,70 @@ function rawCaseIndexOfLine(line: number): number {
 // ---------------------------------------------------------------------------
 
 /**
- * Each boundary mint's calls in `src`, by mint. Every one passes a read of
- * the mint's own engine member.
+ * Each boundary mint's calls in `src`, by mint, are pinned in
+ * `tests/guards/ratchet-baselines.json` (`boundary-mint:<mint>`). Every one
+ * passes a read of the mint's own engine member.
  */
-const BOUNDARY_MINT_CALLS = {
-  storeSchemaWriteTransaction: 4,
-  storeCommitSchemaVersionWithPreflight: 2,
-  storeSetActiveVersionWithPreflight: 1,
-  storeAdoptSchemaWriteTransaction: 1,
-} as const satisfies Record<keyof typeof BOUNDARY_MINT_MEMBERS, number>;
+const BOUNDARY_MINT_NAMES = Object.keys(
+  BOUNDARY_MINT_MEMBERS,
+) as readonly (keyof typeof BOUNDARY_MINT_MEMBERS)[];
+
+/**
+ * The session-opening calls in each boundary mint that hands its callback an
+ * operation: one session opened over the transaction the engine passes, and
+ * one operation entered from it. The schema routing instrument observes the
+ * operation a mint's callback receives, not these calls (an intra-module call
+ * never reaches a spy on the module's exports), so a second session opened
+ * inside a mint is caught here.
+ */
+const BOUNDARY_MINT_SESSION_CALLS = {
+  storeSchemaWriteTransaction: [
+    "enterOperation(openTransactionSession<SchemaWriteTransactionBackend>(transaction))",
+    "openTransactionSession<SchemaWriteTransactionBackend>(transaction)",
+  ],
+  storeCommitSchemaVersionWithPreflight: [
+    "enterOperation(openTransactionSession<SchemaCommitPreflightBackend>(transaction))",
+    "openTransactionSession<SchemaCommitPreflightBackend>(transaction)",
+  ],
+  storeSetActiveVersionWithPreflight: [
+    "enterOperation(openTransactionSession<SchemaCommitPreflightBackend>(transaction))",
+    "openTransactionSession<SchemaCommitPreflightBackend>(transaction)",
+  ],
+} as const;
+
+/**
+ * Every `openTransactionSession` / `enterOperation` call in the body of the
+ * mint module's function `name`, printed canonically without whitespace (so
+ * formatting cannot move the pin).
+ */
+function sessionCallsIn(mintModule: ts.SourceFile, name: string): string[] {
+  const declaration = mintModule.statements.find(
+    (statement): statement is ts.FunctionDeclaration =>
+      ts.isFunctionDeclaration(statement) && statement.name?.text === name,
+  );
+  if (declaration?.body === undefined) {
+    throw new Error(`${name} has no body in ${MINT_MODULE}`);
+  }
+  const printer = ts.createPrinter();
+  const calls: string[] = [];
+  const visit = (node: ts.Node): void => {
+    if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      (node.expression.text === "openTransactionSession" ||
+        node.expression.text === "enterOperation")
+    ) {
+      calls.push(
+        printer
+          .printNode(ts.EmitHint.Expression, node, mintModule)
+          .replaceAll(/\s/g, ""),
+      );
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(declaration.body);
+  return calls;
+}
 
 /** A path inside `src/store`, so the fixture resolves imports like a store module. */
 const BOUNDARY_ARGUMENT_FIXTURE =
@@ -1136,6 +1221,85 @@ function sortedUnique<T extends string>(values: readonly T[]): readonly T[] {
 }
 
 // ---------------------------------------------------------------------------
+
+const KERNEL_ROOT = path.join(PACKAGE_ROOT, "src", "backend", "kernel");
+const KERNEL_API = path.join(KERNEL_ROOT, "api");
+
+/**
+ * The modules that may import a value from the kernel (its `index.ts`, or any
+ * kernel file but the type-only `api.ts`) from outside it: the Store's one
+ * kernel. The statement facade joins them when operations dispatch through the
+ * kernel.
+ */
+const KERNEL_VALUE_IMPORTERS = ["src/store/kernel-binding.ts"] as const;
+
+/** Whether `specifier`, imported by `file`, names a kernel module other than `api.ts`. */
+function isKernelValueModule(file: string, specifier: string): boolean {
+  if (!specifier.startsWith(".")) return false;
+  const resolved = path.resolve(path.dirname(file), specifier);
+  const inKernel =
+    resolved === KERNEL_ROOT || resolved.startsWith(KERNEL_ROOT + path.sep);
+  return inKernel && resolved !== KERNEL_API && resolved !== `${KERNEL_API}.ts`;
+}
+
+/** Whether an import or re-export brings in a value, not only types. */
+function importsValue(
+  statement: ts.ImportDeclaration | ts.ExportDeclaration,
+): boolean {
+  if (ts.isExportDeclaration(statement)) {
+    if (statement.isTypeOnly) return false;
+    const clause = statement.exportClause;
+    return (
+      clause === undefined ||
+      !ts.isNamedExports(clause) ||
+      clause.elements.some((element) => !element.isTypeOnly)
+    );
+  }
+  const clause = statement.importClause;
+  if (clause === undefined) return true;
+  if (clause.phaseModifier === ts.SyntaxKind.TypeKeyword) return false;
+  if (clause.name !== undefined) return true;
+  const bindings = clause.namedBindings;
+  return (
+    bindings === undefined ||
+    ts.isNamespaceImport(bindings) ||
+    bindings.elements.some((element) => !element.isTypeOnly)
+  );
+}
+
+/** Every `src` module outside the kernel that imports a value from it. */
+function kernelValueImporters(scan: ScanProgram): readonly string[] {
+  return scan.sourceFiles
+    .filter((file) => !file.startsWith(KERNEL_ROOT + path.sep))
+    .filter((file) => {
+      const source = scan.program.getSourceFile(file);
+      if (source === undefined) throw new Error(`${file} is not in program`);
+      return source.statements.some(
+        (statement) =>
+          (ts.isImportDeclaration(statement) ||
+            ts.isExportDeclaration(statement)) &&
+          statement.moduleSpecifier !== undefined &&
+          ts.isStringLiteral(statement.moduleSpecifier) &&
+          isKernelValueModule(file, statement.moduleSpecifier.text) &&
+          importsValue(statement),
+      );
+    })
+    .map((file) => path.relative(PACKAGE_ROOT, file))
+    .toSorted();
+}
+
+/** Every `src` module whose source names the identifier `name`. */
+function modulesNaming(scan: ScanProgram, name: string): readonly string[] {
+  const spelled = new RegExp(String.raw`\b${name}\b`, "u");
+  return scan.sourceFiles
+    .filter((file) => {
+      const source = scan.program.getSourceFile(file);
+      if (source === undefined) throw new Error(`${file} is not in program`);
+      return spelled.test(source.text);
+    })
+    .map((file) => path.relative(PACKAGE_ROOT, file))
+    .toSorted();
+}
 
 describe("operation-scope ratchet", () => {
   let scan: ScanProgram;
@@ -1284,6 +1448,23 @@ describe("operation-scope ratchet", () => {
     expect(exporters).toEqual([]);
   });
 
+  it("only the Store's kernel binding imports a value from the kernel", () => {
+    expect(kernelValueImporters(scan)).toEqual([...KERNEL_VALUE_IMPORTERS]);
+  });
+
+  it("only the operation-scope module names the kernel view test seam", () => {
+    expect(modulesNaming(scan, "kernelViewOf")).toEqual([MINT_MODULE]);
+  });
+
+  // The statement facade joins it when operations dispatch through the
+  // kernel; every other caller reaches the kernel through `withKernelStep`.
+  it("only the facade and operation-scope module name the root call's kernel lookup", () => {
+    expect(modulesNaming(scan, "kernelOperationOf")).toEqual([
+      "src/backend/statements.ts",
+      MINT_MODULE,
+    ]);
+  });
+
   it(
     "src produces a specialised Store transaction only at the boundary mints",
     { timeout: 180_000 },
@@ -1308,12 +1489,32 @@ describe("operation-scope ratchet", () => {
           .filter((call) => call.argument !== "member-read")
           .map((call) => `${call.file}:${call.line} ${call.mint}`),
       ).toEqual([]);
-      const counts: Record<string, number> = {};
-      for (const call of calls)
-        counts[call.mint] = (counts[call.mint] ?? 0) + 1;
-      expect(counts).toEqual(BOUNDARY_MINT_CALLS);
+      const counts: Record<string, number> = Object.fromEntries(
+        BOUNDARY_MINT_NAMES.map((mint) => [`boundary-mint:${mint}`, 0]),
+      );
+      for (const call of calls) {
+        const key = `boundary-mint:${call.mint}`;
+        counts[key] = (counts[key] ?? 0) + 1;
+      }
+      assertRatchetCounts(counts, { prefixes: ["boundary-mint:"] });
     },
   );
+
+  it("each boundary mint opens one session per transaction and enters one operation of it", () => {
+    const mintModule = scan.program.getSourceFile(
+      path.join(PACKAGE_ROOT, MINT_MODULE),
+    );
+    if (mintModule === undefined) {
+      throw new Error(`${MINT_MODULE} is not in the program`);
+    }
+    const observed = Object.fromEntries(
+      Object.keys(BOUNDARY_MINT_SESSION_CALLS).map((name) => [
+        name,
+        sessionCallsIn(mintModule, name),
+      ]),
+    );
+    expect(observed).toEqual(BOUNDARY_MINT_SESSION_CALLS);
+  });
 
   it("refuses a boundary mint handed anything but its engine member", () => {
     // Every case compiles: the adapter is exactly the function no type refuses.
@@ -1337,7 +1538,23 @@ describe("operation-scope ratchet", () => {
     { timeout: 180_000 },
     () => {
       const targets = rawStatementTargets(scan, storeModules(scan));
-      expect(countByFamily(targets)).toEqual(RAW_STATEMENT_TARGET_BASELINE);
+      const measuredByFamily = Object.fromEntries(
+        Object.entries(countByFamily(targets)).map(([family, count]) => [
+          `raw:${family}`,
+          count,
+        ]),
+      );
+      const detailsByFamily: Record<string, string[]> = {};
+      for (const target of targets) {
+        const key = `raw:${target.family}`;
+        const list = detailsByFamily[key] ?? [];
+        list.push(`${target.file}#${target.function}`);
+        detailsByFamily[key] = list;
+      }
+      assertRatchetCounts(measuredByFamily, {
+        detailsByFamily,
+        prefixes: ["raw:"],
+      });
 
       const rawFunctions = new Set(targets.map((target) => target.function));
       expect(

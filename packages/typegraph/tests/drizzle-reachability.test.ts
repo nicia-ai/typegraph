@@ -18,7 +18,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   ADAPTER_ENTRYPOINTS,
@@ -38,8 +38,11 @@ import {
   sourceRootForEntrypoint,
 } from "../scripts/drizzle-reachability-scan";
 
+// Load-bound on shared CI hosts; passes alone well under this budget.
+vi.setConfig({ testTimeout: 60_000 });
+
 /** Headroom for the cold repository scan when V8 coverage instruments it. */
-const REPOSITORY_SCAN_TIMEOUT_MS = 30_000;
+const REPOSITORY_SCAN_TIMEOUT_MS = 60_000;
 
 /**
  * Recorded at HEAD by `node --import tsx

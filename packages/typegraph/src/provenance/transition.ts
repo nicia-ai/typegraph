@@ -1,3 +1,4 @@
+import { dispatch } from "../backend/statements";
 import {
   isLiveNodeRow,
   isTombstonedNodeRow,
@@ -7,16 +8,12 @@ import {
 } from "../backend/types";
 import type { GraphDef } from "../core/define-graph";
 import { ConfigurationError, NodeNotFoundError } from "../errors";
-import {
-  observeOperationEffectDispatch,
-  type Operation,
-  withOperationEffectBoundary,
-} from "../store/operation-scope";
+import { type Operation } from "../store/operation-scope";
 import { cascadeDeletionOrder } from "../store/operations/composition-cascade";
 import { type NodeDeletePolicy } from "../store/operations/node-write-pipeline";
 import {
-  transactionDeleteNodeWithPolicy,
-  transactionReviveNode,
+  type TransactionChildSurface,
+  transactionChildSurface,
 } from "../store/runtime-port";
 import type { HistoryStore } from "../store/store";
 import {
@@ -171,22 +168,19 @@ const FACT_CURRENCY_CLOSE_POLICY: NodeDeletePolicy = {
  * kinds — in the composition cascade's own leaf-first order
  * {@link cascadeDeletionOrder}), independent of configured fact-kind order.
  */
-async function closeFacts<G extends GraphDef>(
-  tx: TransactionContext<G>,
+async function closeFacts(
+  child: TransactionChildSurface,
   dependencies: CompositionExistenceDependencies,
   closing: ReadonlyMap<string, LiveNodeRow>,
-  markWritten: () => void,
 ): Promise<void> {
   const partsFirst = cascadeDeletionOrder(
     compositionDepthRounds(dependencies, closing),
   );
   for (const row of partsFirst) {
-    await transactionDeleteNodeWithPolicy(
-      tx,
+    await child.deleteNodeWithPolicy(
       { kind: row.kind, id: row.id },
       FACT_CURRENCY_CLOSE_POLICY,
     );
-    markWritten();
   }
 }
 
@@ -233,12 +227,11 @@ function withoutPartsOfClosedWholes<T extends NodeRow>(
  * close pass's leaf-first order. A required part whose whole stays closed
  * is excluded by {@link withoutPartsOfClosedWholes}.
  */
-async function reopenFacts<G extends GraphDef>(
-  tx: TransactionContext<G>,
+async function reopenFacts(
+  child: TransactionChildSurface,
   dependencies: CompositionExistenceDependencies,
   snapshot: SupportSnapshot,
   affected: ReadonlySet<string>,
-  markWritten: () => void,
 ): Promise<void> {
   const reopening = withoutPartsOfClosedWholes(
     snapshot,
@@ -254,16 +247,15 @@ async function reopenFacts<G extends GraphDef>(
     compositionDepthRounds(dependencies, reopening),
   ).toReversed();
   for (const row of wholesFirst) {
-    await transactionReviveNode(tx, { kind: row.kind, id: row.id });
-    markWritten();
+    await child.reviveNode({ kind: row.kind, id: row.id });
   }
 }
 
-function getTransactionNodeCollection<G extends GraphDef>(
-  tx: TransactionContext<G>,
+function getTransactionNodeCollection(
+  child: TransactionChildSurface,
   kind: string,
 ): DynamicNodeCollection {
-  const collection = tx.getNodeCollection(kind);
+  const collection = child.getNodeCollection(kind);
   if (collection !== undefined) return collection;
   throw new ConfigurationError(
     `Provenance source kind "${kind}" is not available on this transaction.`,
@@ -271,13 +263,13 @@ function getTransactionNodeCollection<G extends GraphDef>(
   );
 }
 
-async function setSourceRetractionState<G extends GraphDef>(
-  tx: TransactionContext<G>,
+async function setSourceRetractionState(
+  child: TransactionChildSurface,
   config: NormalizedConfig,
   source: ProvenanceNodeRef,
   retracted: boolean,
 ): Promise<void> {
-  const collection = getTransactionNodeCollection(tx, source.kind);
+  const collection = getTransactionNodeCollection(child, source.kind);
   await collection.update(source.id, { [config.retractedField]: retracted });
 }
 
@@ -410,7 +402,7 @@ async function transitionInTransaction<
   // The transition's own reads go through one operation of the session the
   // context carries: the session `store.transaction` opened for the
   // own-transaction form, the caller's for the caller-transaction form. The
-  // writes it makes through `tx` enter their own operations of that session.
+  // writes it makes enter as children of that operation.
   return runInProvenanceSection(
     tx,
     { graphId: scope.graphId, operation, mode: "exclusive" },
@@ -448,11 +440,18 @@ async function transitionInExclusiveSection<
   // transaction is refused there, before any statement, and a session whose
   // reads could miss a transition committed before the lock (a PostgreSQL
   // snapshot isolation) before the first read.
-  await acquireCapabilityWriteLocks(tx, operation);
+  await acquireCapabilityWriteLocks(tx, operation, transitionOperation);
   const { backend } = transitionOperation;
   const rows = await settleAll(
     uniqueSources.map(
-      (source) => () => backend.getNode(scope.graphId, source.kind, source.id),
+      (source) => () =>
+        dispatch(
+          transitionOperation,
+          "getNode",
+          scope.graphId,
+          source.kind,
+          source.id,
+        ),
     ),
   );
   const sourceRows = uniqueSources.map((source, index): SourceRow => {
@@ -500,21 +499,20 @@ async function transitionInExclusiveSection<
   const closing = closingFactRows(after, affected);
 
   const dependencies = supportGraph.compositionDependencies;
-  const markWritten = () => {
-    observeOperationEffectDispatch(transitionOperation);
-  };
-  return withOperationEffectBoundary(transitionOperation, async () => {
-    await closeFacts(tx, dependencies, closing, markWritten);
-    for (const { source } of flipping) {
-      await setSourceRetractionState(tx, config, source, retracted);
-      markWritten();
-    }
-    await reopenFacts(tx, dependencies, after, affected, markWritten);
-    return buildReport<G, FactKind, JustificationKind>(
-      before,
-      after,
-      affected,
-      closing,
-    );
-  });
+  // Every write of the transition is a child of its operation, so the
+  // statements belong to its root call, and a later leg failing after an
+  // earlier one wrote is judged where the section settles that call
+  // (`settleCall`).
+  const child = transactionChildSurface(tx, transitionOperation);
+  await closeFacts(child, dependencies, closing);
+  for (const { source } of flipping) {
+    await setSourceRetractionState(child, config, source, retracted);
+  }
+  await reopenFacts(child, dependencies, after, affected);
+  return buildReport<G, FactKind, JustificationKind>(
+    before,
+    after,
+    affected,
+    closing,
+  );
 }

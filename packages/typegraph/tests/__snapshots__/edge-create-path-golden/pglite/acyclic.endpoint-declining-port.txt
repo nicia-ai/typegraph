@@ -24,6 +24,8 @@ sql WITH RECURSIVE seed(origin_key, from_kind, from_id, to_kind, to_id) AS (VALU
 port transaction edge.create claims=0 -> declined endpointPredicate
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
     ["<graph1>","Item","item-b","item-c"]
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" IN ($2)
+    ["<graph1>","link-new"]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( $1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, $9, NULL, $10, $11 ) RETURNING *
     ["<graph1>","link-new","link","Item","item-b","Item","item-c","{\"label\":\"fresh\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql COMMIT
@@ -40,6 +42,8 @@ sql WITH RECURSIVE seed(origin_key, from_kind, from_id, to_kind, to_id) AS (VALU
 port transaction edge.create claims=0 -> declined endpointPredicate
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
     ["<graph1>","Item","item-b","item-c"]
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" IN ($2)
+    ["<graph1>","link-ended"]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( $1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, $9, $10, $11, $12 ) RETURNING *
     ["<graph1>","link-ended","link","Item","item-b","Item","item-c","{\"label\":\"ended\"}","<timestamp>","<timestamp>","<timestamp>","<timestamp>"]
 sql COMMIT
@@ -174,8 +178,8 @@ sql WITH RECURSIVE seed(origin_key, from_kind, from_id, to_kind, to_id) AS (VALU
 port transaction edge.create claims=0 -> declined endpointPredicate
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
     ["<graph1>","Item","item-b","item-c"]
-sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( $1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, $9, NULL, $10, $11 ) RETURNING *
-    ["<graph1>","link-live","link","Item","item-b","Item","item-c","{\"label\":\"fresh\"}","<timestamp>","<timestamp>","<timestamp>"]
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" IN ($2)
+    ["<graph1>","link-live"]
 sql ROLLBACK
 hook error create edge ValidationError[VALIDATION_ERROR]
 => ValidationError[VALIDATION_ERROR]

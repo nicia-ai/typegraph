@@ -1,10 +1,11 @@
 import { ConfigurationError } from "../errors";
 import {
+  CALL_SUCCEEDED,
+  callFailed,
   enterCall,
   enterTransactionOperation,
-  exitCall,
-  failWriteCall,
   type Operation,
+  settleCall,
   transactionContextNativeState,
 } from "../store/operation-scope";
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
@@ -91,14 +92,15 @@ export async function runInProvenanceSection<T>(
   };
   holders.operations.set(entry, call.operation);
   sections.set(call.graphId, holders);
+  let outcome = CALL_SUCCEEDED;
   try {
     return await fn(entry);
   } catch (error) {
-    if (call.mode === "exclusive") failWriteCall(entry, error);
+    outcome = callFailed(error);
     throw error;
   } finally {
     holders.operations.delete(entry);
     if (holders.operations.size === 0) sections.delete(call.graphId);
-    exitCall(entry);
+    settleCall(entry, outcome);
   }
 }

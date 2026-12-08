@@ -17,7 +17,19 @@ export function asCompiledRowsSql(query: SqlFragment): CompiledRowsSql {
   return query as CompiledRowsSql;
 }
 
+/**
+ * THE read brand: `query` is one `SELECT` (or `WITH … SELECT`) that takes no
+ * lock and calls no writing or locking function, so dispatching it is never
+ * an effect (`backend/statement-class.ts`). Never apply it to DML, with or
+ * without `RETURNING`, to a data-modifying CTE, to `SELECT … FOR UPDATE` /
+ * `FOR SHARE`, to a `SELECT` of `pg_advisory_*`, `nextval` or `set_config`,
+ * or to a generic seam that carries statements of more than one class. The
+ * brand rides on this fragment object only: a statement composed from it is a
+ * new fragment and starts unbranded.
+ */
 export function asCompiledSelectSql(query: SqlFragment): CompiledSelectSql {
+  readIntentQueries.add(query);
+  statementBrandObserver?.({ brand: "read", statement: query });
   return asCompiledRowsSql(query);
 }
 
@@ -31,12 +43,39 @@ export function asCompiledStatementSql(
  * Marks an internal statement that may write only connection-local temporary
  * state. This is intentionally separate from the public raw-statement intent:
  * history-enabled stores block arbitrary raw writes but iterative graph
- * operations still need to manage ephemeral working tables.
+ * operations still need to manage ephemeral working tables. Carries the
+ * scratch brand ({@link asCompiledScratchRowsSql}).
  */
 export function asCompiledTemporaryStatementSql(
   query: SqlFragment,
 ): CompiledTemporaryStatementSql {
+  markScratch(query);
   return query as CompiledTemporaryStatementSql;
+}
+
+/**
+ * The prefix every connection-local relation of an iterative graph operation
+ * is named under: its working table, the indexes on it, and a plan's
+ * auxiliary tables. A scratch-branded statement writes only relations so
+ * named, which the scratch brand's test-time soundness ratchet holds it to.
+ */
+export const SCRATCH_RELATION_PREFIX = "typegraph_iterative_";
+
+/**
+ * THE scratch brand for a statement that returns rows: `query` writes only
+ * a connection-local temporary working relation of an iterative graph
+ * operation (`INSERT … RETURNING`, `UPDATE … RETURNING` on the run's working
+ * table, named under {@link SCRATCH_RELATION_PREFIX}) and touches no graph,
+ * sidecar or history table. Never an effect.
+ */
+export function asCompiledScratchRowsSql(query: SqlFragment): CompiledRowsSql {
+  markScratch(query);
+  return asCompiledRowsSql(query);
+}
+
+function markScratch(query: SqlFragment): void {
+  scratchIntentQueries.add(query);
+  statementBrandObserver?.({ brand: "scratch", statement: query });
 }
 
 /**
@@ -56,6 +95,10 @@ type SqlIntentRegistry = Readonly<{
   annIndexScanQueries: WeakMap<SqlFragment, readonly string[]>;
   forceCustomPlanQueries: WeakSet<SqlFragment>;
   writeIntentQueries?: WeakSet<SqlFragment>;
+  readIntentQueries?: WeakSet<SqlFragment>;
+  scratchIntentQueries?: WeakSet<SqlFragment>;
+  readTemplates?: WeakSet<Readonly<{ sql: string }>>;
+  readTemplateTexts?: Map<string, number>;
 }>;
 
 const SQL_INTENT_REGISTRY: unique symbol = typeGraphGlobalSymbol(
@@ -130,6 +173,150 @@ export function hasWriteIntent(query: unknown): boolean {
     query !== null &&
     writeIntentQueries.has(query as SqlFragment)
   );
+}
+
+// The read and scratch brands, extended onto a registry another package
+// instance initialized, as above: a statement one copy compiled is classified
+// by another copy's gateway.
+const readIntentQueries =
+  sqlIntentRegistry.readIntentQueries ?? new WeakSet<SqlFragment>();
+if (sqlIntentRegistry.readIntentQueries === undefined)
+  Object.defineProperty(sqlIntentRegistry, "readIntentQueries", {
+    value: readIntentQueries,
+  });
+const scratchIntentQueries =
+  sqlIntentRegistry.scratchIntentQueries ?? new WeakSet<SqlFragment>();
+if (sqlIntentRegistry.scratchIntentQueries === undefined)
+  Object.defineProperty(sqlIntentRegistry, "scratchIntentQueries", {
+    value: scratchIntentQueries,
+  });
+
+/** Whether `query` carries the read brand ({@link asCompiledSelectSql}). */
+export function hasReadIntent(query: unknown): boolean {
+  return (
+    typeof query === "object" &&
+    query !== null &&
+    readIntentQueries.has(query as SqlFragment)
+  );
+}
+
+/**
+ * Whether `query` carries the scratch brand ({@link asCompiledScratchRowsSql},
+ * {@link asCompiledTemporaryStatementSql}).
+ */
+export function hasScratchIntent(query: unknown): boolean {
+  return (
+    typeof query === "object" &&
+    query !== null &&
+    scratchIntentQueries.has(query as SqlFragment)
+  );
+}
+
+/** A compiled template as {@link registerReadTemplate} brands it: its SQL text. */
+type ReadTemplate = Readonly<{ sql: string }>;
+
+// The templates minted with the read brand, extended onto a registry another
+// package instance initialized, as above.
+const readTemplates =
+  sqlIntentRegistry.readTemplates ?? new WeakSet<ReadTemplate>();
+if (sqlIntentRegistry.readTemplates === undefined)
+  Object.defineProperty(sqlIntentRegistry, "readTemplates", {
+    value: readTemplates,
+  });
+
+// The SQL text of every read template being executed, counted by its
+// executions in flight. `executeRaw` takes text, which no object brand can
+// ride on, so the read brand of a template is its exact text, and it holds
+// exactly while an execution of the template does: the compiled-template
+// caches keep a template as long as the query object that owns them, which
+// has no eviction point, so the execution is the template text's owner.
+const readTemplateTexts =
+  sqlIntentRegistry.readTemplateTexts ?? new Map<string, number>();
+if (sqlIntentRegistry.readTemplateTexts === undefined)
+  Object.defineProperty(sqlIntentRegistry, "readTemplateTexts", {
+    value: readTemplateTexts,
+  });
+
+/**
+ * Brands `template`, rendered by the backend from `compiled`, as a read
+ * template when `compiled` carries the read brand: while
+ * {@link executeReadTemplate} runs it, an `executeRaw` of its exact text is a
+ * read.
+ */
+export function registerReadTemplate(
+  compiled: SqlFragment,
+  template: ReadTemplate,
+): void {
+  if (!hasReadIntent(compiled)) return;
+  readTemplates.add(template);
+  statementBrandObserver?.({ brand: "read", statement: template.sql });
+}
+
+function registerReadTemplateText(text: string): void {
+  readTemplateTexts.set(text, (readTemplateTexts.get(text) ?? 0) + 1);
+}
+
+function unregisterReadTemplateText(text: string): void {
+  const count = readTemplateTexts.get(text) ?? 0;
+  if (count <= 1) readTemplateTexts.delete(text);
+  else readTemplateTexts.set(text, count - 1);
+}
+
+/**
+ * Runs `execute`, the `executeRaw` of `template`'s text, with that text
+ * registered as a read for exactly as long as the execution is in flight when
+ * `template` carries the read brand ({@link registerReadTemplate}). The text
+ * is unregistered when the execution settles, fulfilled or rejected, so the
+ * registry holds only the texts of executions in flight.
+ */
+export async function executeReadTemplate<Result>(
+  template: ReadTemplate,
+  execute: () => Promise<Result>,
+): Promise<Result> {
+  if (!readTemplates.has(template)) return execute();
+  registerReadTemplateText(template.sql);
+  try {
+    return await execute();
+  } finally {
+    unregisterReadTemplateText(template.sql);
+  }
+}
+
+/** Whether `text` is the exact SQL text of a read template being executed. */
+export function isReadTemplateText(text: unknown): boolean {
+  return typeof text === "string" && readTemplateTexts.has(text);
+}
+
+/** One statement as a brand constructor minted it, for {@link observeStatementBrands}. */
+export type StatementBrandMint = Readonly<{
+  brand: "read" | "scratch" | "control";
+  /** The branded fragment, or a read template's SQL text. */
+  statement: SqlFragment | string;
+}>;
+
+let statementBrandObserver: ((mint: StatementBrandMint) => void) | undefined;
+
+/**
+ * @internal Reports a statement a brand constructor outside this module
+ * (`asControlSql`) minted to {@link observeStatementBrands}.
+ */
+export function announceStatementBrand(mint: StatementBrandMint): void {
+  statementBrandObserver?.(mint);
+}
+
+/**
+ * @internal Test seam: `observer` sees every statement the read, scratch and
+ * control brands are minted on, until the returned restore is called, so a test-time
+ * ratchet can prove each brand sound for every statement the suite builds.
+ */
+export function observeStatementBrands(
+  observer: (mint: StatementBrandMint) => void,
+): () => void {
+  const enclosing = statementBrandObserver;
+  statementBrandObserver = observer;
+  return () => {
+    statementBrandObserver = enclosing;
+  };
 }
 
 export function markForceCustomPlan(query: SqlFragment): void {

@@ -17,8 +17,13 @@
 import type { CLAIMS } from "../../backend/capabilities/bundle-registry";
 import { type BundleVerdictOf } from "../../backend/capabilities/resolve";
 import {
+  type KeyedSource,
+  type StatementCallable,
+  statementMember,
+} from "../../backend/statements";
+import {
   type ClaimEdgeCardinalityParams,
-  type GraphBackend,
+  type EdgeClaimOutcome,
   type InsertEdgeParams,
 } from "../../backend/types";
 import { type Cardinality, type TargetCardinality } from "../../core/types";
@@ -38,7 +43,7 @@ import {
   COMPOSITION_RELATION_NAME,
   edgeCardinalityAxis,
 } from "./axis";
-import { claimSupport } from "./backing";
+import { type ClaimSupport, claimSupport } from "./backing";
 
 /** A cardinality that declares something — `many` declares nothing. */
 export type ConstrainedCardinality = Exclude<Cardinality, "many">;
@@ -680,13 +685,8 @@ async function withEdgeClaimRelationPrecondition<T>(
   }
 }
 
-type ClaimModeTarget = Readonly<
-  Partial<
-    Pick<
-      GraphBackend,
-      (typeof CLAIMS)["core"][number] | "claimEdgeCardinalityGuarded"
-    >
-  >
+type ClaimModeTarget = KeyedSource<
+  (typeof CLAIMS)["core"][number] | "claimEdgeCardinalityGuarded"
 >;
 
 /** The narrow backend facet an edge claim is written through. */
@@ -699,23 +699,34 @@ type ClaimTargetMembers = ClaimModeTarget;
  * bundle verdict proves the target can actually persist claims. Either absence
  * deliberately preserves the legacy probe-then-claim protocol.
  */
-export function edgeCardinalityClaimMode(
-  backend: ClaimModeTarget,
-  verdict: BundleVerdictOf<typeof CLAIMS>,
-):
+export type EdgeCardinalityClaimMode =
   | Readonly<{
       kind: "guarded";
-      claim: NonNullable<GraphBackend["claimEdgeCardinalityGuarded"]>;
+      claim: (params: ClaimEdgeCardinalityParams) => Promise<EdgeClaimOutcome>;
     }>
   | Readonly<{
       kind: "probeThenClaim";
       support: ReturnType<typeof claimSupport>;
-    }> {
-  const support = claimSupport(backend, verdict);
-  const guardedClaim = backend.claimEdgeCardinalityGuarded;
+    }>;
+
+function edgeCardinalityClaimMode(
+  support: ClaimSupport,
+  guardedClaim: StatementCallable<"claimEdgeCardinalityGuarded"> | undefined,
+): EdgeCardinalityClaimMode {
   return !support.supported || guardedClaim === undefined ?
       { kind: "probeThenClaim", support }
     : { kind: "guarded", claim: guardedClaim };
+}
+
+/** Resolve the guarded claim once for either claim write path. */
+export function resolveEdgeCardinalityClaimMode(
+  backend: ClaimModeTarget,
+  verdict: BundleVerdictOf<typeof CLAIMS>,
+): EdgeCardinalityClaimMode {
+  return edgeCardinalityClaimMode(
+    claimSupport(backend, verdict),
+    statementMember(backend, "claimEdgeCardinalityGuarded"),
+  );
 }
 
 /**
@@ -728,11 +739,9 @@ export function edgeCardinalityClaimMode(
  * new refusal.
  */
 async function claimEdgeCardinality(
-  backend: ClaimTargetMembers,
-  verdict: BundleVerdictOf<typeof CLAIMS>,
+  mode: EdgeCardinalityClaimMode,
   claim: ClaimEdgeCardinalityParams,
 ): Promise<void> {
-  const mode = edgeCardinalityClaimMode(backend, verdict);
   if (mode.kind === "guarded") {
     const outcome = await withEdgeClaimRelationPrecondition(claim.graphId, () =>
       mode.claim(claim),
@@ -765,9 +774,13 @@ export async function claimEdgeCardinalities(
   backend: ClaimTargetMembers,
   verdict: BundleVerdictOf<typeof CLAIMS>,
   claims: readonly ClaimEdgeCardinalityParams[],
+  resolvedMode?: EdgeCardinalityClaimMode,
 ): Promise<void> {
+  if (claims.length === 0) return;
+  const mode =
+    resolvedMode ?? resolveEdgeCardinalityClaimMode(backend, verdict);
   for (const claim of claims) {
-    await claimEdgeCardinality(backend, verdict, claim);
+    await claimEdgeCardinality(mode, claim);
   }
 }
 

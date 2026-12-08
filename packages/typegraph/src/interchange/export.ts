@@ -4,6 +4,11 @@
  * Exports nodes and edges from a store to the interchange format.
  */
 import { serializedStreamRefusal } from "../backend/serialized-stream-refusal";
+import {
+  dispatch,
+  type KeyedSource,
+  operationFacts,
+} from "../backend/statements";
 import { acquireSerializedStreamLease } from "../backend/transaction-resource";
 import { type GraphBackend, rowPropsToObject } from "../backend/types";
 import {
@@ -26,8 +31,6 @@ import {
   enterOperation,
   openRootTransaction,
   type OperationEntry,
-  operationEntryBackend,
-  type StatementBackend,
 } from "../store/operation-scope";
 import {
   anotherCopyInterchange,
@@ -327,7 +330,8 @@ async function* exportGraphStreamFromBackend<G extends GraphDef>(
         new ExportStreamIdleTimeoutError(
           store.graphId,
           idleTimeoutMs,
-          backend.capabilities.execution.interactiveTransactions,
+          operationFacts(backend).capabilities.execution
+            .interactiveTransactions,
         ),
       );
     }, idleTimeoutMs);
@@ -340,7 +344,7 @@ async function* exportGraphStreamFromBackend<G extends GraphDef>(
         "mid-stream",
         store.graphId,
         signal,
-        backend.capabilities.execution.interactiveTransactions,
+        operationFacts(backend).capabilities.execution.interactiveTransactions,
       ),
     );
   }
@@ -371,7 +375,7 @@ async function* exportGraphStreamFromBackend<G extends GraphDef>(
       "before-open",
       store.graphId,
       signal,
-      backend.capabilities.execution.interactiveTransactions,
+      operationFacts(backend).capabilities.execution.interactiveTransactions,
     );
   }
   const produce = async (entry: OperationEntry): Promise<void> => {
@@ -406,7 +410,7 @@ async function* exportGraphStreamFromBackend<G extends GraphDef>(
   const beginProducer = (): Promise<void> => {
     try {
       const releaseSnapshotExport =
-        backend.capabilities.execution.interactiveTransactions ?
+        operationFacts(backend).capabilities.execution.interactiveTransactions ?
           claimSnapshotExportLeaseOrRefuse(store.graphId, backend)
         : () => {
             // No snapshot transaction is opened here, so nothing was claimed:
@@ -415,7 +419,10 @@ async function* exportGraphStreamFromBackend<G extends GraphDef>(
           };
       try {
         const started =
-          backend.capabilities.execution.interactiveTransactions ?
+          (
+            operationFacts(backend).capabilities.execution
+              .interactiveTransactions
+          ) ?
             openRootTransaction(
               backend,
               // The export opened this snapshot transaction, with its one
@@ -505,7 +512,7 @@ type ExportAbortPhase = "before-open" | "mid-stream";
  * same vocabulary — one code, the signal's own reason as `cause`, and a message
  * that is true of the phase AND of the backend it describes.
  *
- * `framed` is `backend.capabilities.execution.interactiveTransactions`. A non-transactional export
+ * `framed` is `operationFacts(backend).capabilities.execution.interactiveTransactions`. A non-transactional export
  * opened no snapshot and claimed no lease, so telling its consumer that a
  * snapshot was rolled back and a connection released would describe work that
  * never happened — and would hide the thing that consumer actually needs to
@@ -599,11 +606,11 @@ async function produceExportChunks<G extends GraphDef>(
   options: ExportOptions_ & Readonly<{ batchSize: number }>,
   emit: (chunk: GraphInterchangeChunk) => Promise<void>,
 ): Promise<void> {
-  const backend = operationEntryBackend(entry);
+  const backend = entry;
   const graphId = store.graphId;
   const nodeKinds = options.nodeKinds ?? getNodeKinds(store.graph);
   const edgeKinds = options.edgeKinds ?? getEdgeKinds(store.graph);
-  const schemaVersion = await backend.getActiveSchema(graphId);
+  const schemaVersion = await dispatch(backend, "getActiveSchema", graphId);
   const archivalIdentityEnabled =
     store.graph.identity !== undefined && options.identityMode === "archival";
   // The cut below which the transitions section is missing pruned rows, so a
@@ -991,14 +998,14 @@ function createRendezvousChannel<T>(): RendezvousChannel<T> {
 // ============================================================
 
 async function* exportNodeChunks(
-  backend: StatementBackend,
+  backend: KeyedSource<"findNodesByKind">,
   graphId: string,
   kind: string,
   options: ExportOptions_ & Readonly<{ batchSize: number }>,
 ): AsyncIterable<GraphInterchangeChunk> {
   let after: string | undefined;
   for (;;) {
-    const rows = await backend.findNodesByKind({
+    const rows = await dispatch(backend, "findNodesByKind", {
       graphId,
       kind,
       excludeDeleted: !options.includeDeleted,
@@ -1052,14 +1059,14 @@ async function* exportNodeChunks(
 // ============================================================
 
 async function* exportEdgeChunks(
-  backend: StatementBackend,
+  backend: KeyedSource<"findEdgesByKind">,
   graphId: string,
   kind: string,
   options: ExportOptions_ & Readonly<{ batchSize: number }>,
 ): AsyncIterable<GraphInterchangeChunk> {
   let after: string | undefined;
   for (;;) {
-    const rows = await backend.findEdgesByKind({
+    const rows = await dispatch(backend, "findEdgesByKind", {
       graphId,
       kind,
       excludeDeleted: !options.includeDeleted,

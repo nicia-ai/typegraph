@@ -14,12 +14,12 @@ export { registerCapabilityBundleNoThrowIntegrationTests } from "./capability-bu
 export { registerCapabilityMemberDropMatrixIntegrationTests } from "./capability-member-drop-matrix";
 export { registerCapabilityPortBindingIntegrationTests } from "./capability-port-binding";
 export { registerCapabilityRefusalIntegrationTests } from "./capability-refusals";
-export { registerCaptureFlushOperationRoutingIntegrationTests } from "./capture-flush-operation-routing";
 export { registerClaimCompensationIntegrationTests } from "./claim-compensation";
 export { registerClaimKeyOwnerIntegrationTests } from "./claim-key-owner";
 export { registerClaimLookupPreferenceIntegrationTests } from "./claim-lookup-preference";
 export { registerClaimOwnerIdentityIntegrationTests } from "./claim-owner-identity";
 export { registerClearIntegrationTests } from "./clear";
+export { registerClearFenceGatewayIntegrationTests } from "./clear-fence-gateway";
 export { registerCoalesceUpsertIntegrationTests } from "./coalesce-upserts";
 export { registerCollectionAggregateIntegrationTests } from "./collection-aggregates";
 export { registerCompositionAttachmentIntegrationTests } from "./composition-attachment";
@@ -63,6 +63,7 @@ export { registerEdgeTargetCardinalityIntegrationTests } from "./edge-target-car
 export { registerEdgeTargetCardinalityTemporalIntegrationTests } from "./edge-target-cardinality-temporal";
 export { registerErasureAuditIntegrationTests } from "./erasure-audit";
 export { registerExpressionSubqueryQueryIntegrationTests } from "./expression-subquery-queries";
+export { registerFenceEvidenceIntegrationTests } from "./fence-evidence";
 export { registerFirstSchemaInstallIntegrationTests } from "./first-schema-install";
 export type { IntegrationStore } from "./fixtures";
 export { integrationTestGraph } from "./fixtures";
@@ -98,7 +99,6 @@ export { registerLineageConformanceIntegrationTests } from "./lineage-conformanc
 export { registerMatchResultFilteringIntegrationTests } from "./match-result-filtering";
 export { registerMatchResultRankingIntegrationTests } from "./match-result-ranking";
 export { registerMaterializeGraphIntegrationTests } from "./materialize-graph";
-export { registerMergeOperationRoutingIntegrationTests } from "./merge-operation-routing";
 export { registerMetadataPredicateIntegrationTests } from "./metadata-predicates";
 export { registerMigrateSchemaKindIntegrationTests } from "./migrate-schema-kinds";
 export { registerMixedCaseAliasIntegrationTests } from "./mixed-case-alias";
@@ -107,6 +107,7 @@ export { registerMultiRecursiveTraversalIntegrationTests } from "./multi-recursi
 export { registerMultiRootSubgraphBatchIntegrationTests } from "./multi-root-subgraph-batch";
 export { registerMutationPlanningIntegrationTests } from "./mutation-planning";
 export { registerNativeTransactionHandleProbeTests } from "./native-transaction-handle-probes";
+export { registerNoChangeReceiptIntegrationTests } from "./no-change-receipts";
 export { registerNodeBulkHardDeleteIntegrationTests } from "./node-bulk-hard-delete";
 export { registerPortableNodeCreateIntegrityTests } from "./node-create-portable-integrity";
 export { registerNodeHardDeleteClaimReleaseIntegrationTests } from "./node-hard-delete-claim-release";
@@ -125,7 +126,6 @@ export {
 } from "./plain-cursor-compatibility";
 export { registerPredicateIntegrationTests } from "./predicates";
 export { registerProvenanceIntegrationTests } from "./provenance";
-export { registerProvenanceInterchangeOperationRoutingIntegrationTests } from "./provenance-interchange-operation-routing";
 export { registerProvenanceRelationshipFactRecipeTests } from "./provenance-relationship-fact-recipe";
 export { registerQueryFragmentIntegrationTests } from "./query-fragments";
 export { registerQueryHookIntegrationTests } from "./query-hooks";
@@ -137,8 +137,10 @@ export { registerReadOperationRoutingIntegrationTests } from "./read-operation-r
 export { registerReadSetFenceIntegrationTests } from "./read-set-fence";
 export { registerReconciledSchemaIntegrationTests } from "./reconciled-schema";
 export { registerRecordedAdjacencyIntegrationTests } from "./recorded-adjacency";
+export { registerRecordedOverlayNoChangeIntegrationTests } from "./recorded-overlay-no-change";
 export { registerRecordedOwnershipStatementIntegrationTests } from "./recorded-ownership-statements";
 export { registerRecordedReadBindingIntegrationTests } from "./recorded-read-binding";
+export { registerRecordedSessionCaptureIntegrationTests } from "./recorded-session-capture";
 export { registerRecordedTimeIntegrationTests } from "./recorded-time";
 export { registerRecursiveIntegrationTests } from "./recursive";
 export { registerRecursiveDelimiterIdIntegrationTests } from "./recursive-delimiter-ids";
@@ -153,7 +155,6 @@ export { registerRemovedEndpointExistenceIntegrationTests } from "./removed-endp
 export { registerReservedAliasPrefixIntegrationTests } from "./reserved-alias-prefix";
 export { registerSavepointRecoveryIntegrationTests } from "./savepoint-recovery";
 export { registerSchemaCheckedReadIntegrationTests } from "./schema-checked-read";
-export { registerSchemaOperationRoutingIntegrationTests } from "./schema-operation-routing";
 export { registerSearchPaginationIntegrationTests } from "./search-pagination";
 export { registerSelectiveRetryIntegrationTests } from "./selective-retry";
 export { registerSetNodeMutationIntegrationTests } from "./set-node-mutation";
@@ -162,6 +163,7 @@ export { registerSetUpdateConcurrencyTests } from "./set-update-concurrency";
 export { registerSetUpdateRefusalIntegrationTests } from "./set-update-refusal";
 export { registerSharedNativeTransactionTests } from "./shared-native-transaction";
 export { registerSqlIdentifierIdentityIntegrationTests } from "./sql-identifier-identity";
+export { registerStatementFailureEvidenceIntegrationTests } from "./statement-failure-evidence";
 export { registerStoreAnalysisIntegrationTests } from "./store-analysis";
 export { registerStoreOperationIntegrationTests } from "./store-operation";
 export { registerStoreViewIntegrationTests } from "./store-view";

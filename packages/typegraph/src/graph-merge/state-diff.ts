@@ -24,8 +24,13 @@
  * Concurrency: P0 assumes quiesced (non-concurrent) forks per design §10.
  * Concurrent-write enumeration is a P1 concern.
  */
+import {
+  dispatch,
+  hasStatement,
+  type StatementSource,
+} from "../backend/statements";
 import { canonicalEqual } from "../schema/canonical";
-import type { StatementBackend } from "../store/operation-scope";
+import type { OperationEntry } from "../store/operation-scope";
 import { validityWindowsDiffer } from "../utils/date";
 import { requireDefined } from "../utils/presence";
 import { settleAll } from "../utils/settle-all";
@@ -351,14 +356,14 @@ export type StateDiffBaseReader = Readonly<{
  * do).
  */
 export async function enumerateAllNodes(
-  backend: StatementBackend,
+  source: StatementSource,
   graphId: string,
   kind: string,
 ): Promise<readonly NodeRow[]> {
   const collected: NodeRow[] = [];
   let after: string | undefined;
   for (;;) {
-    const page: readonly NodeRow[] = await backend.findNodesByKind({
+    const page: readonly NodeRow[] = await dispatch(source, "findNodesByKind", {
       graphId,
       kind,
       excludeDeleted: false,
@@ -386,14 +391,14 @@ export async function enumerateAllNodes(
  * {@link enumerateAllNodes}.
  */
 export async function enumerateAllEdges(
-  backend: StatementBackend,
+  source: StatementSource,
   graphId: string,
   kind: string,
 ): Promise<readonly EdgeRow[]> {
   const collected: EdgeRow[] = [];
   let after: string | undefined;
   for (;;) {
-    const page: readonly EdgeRow[] = await backend.findEdgesByKind({
+    const page: readonly EdgeRow[] = await dispatch(source, "findEdgesByKind", {
       graphId,
       kind,
       excludeDeleted: false,
@@ -414,14 +419,13 @@ export async function enumerateAllEdges(
 
 /** Enumerate declared kinds in graph-wide pages when the backend supports it. */
 export async function enumerateGraphNodes(
-  backend: StatementBackend,
+  backend: OperationEntry,
   graphId: string,
   kinds: readonly string[],
 ): Promise<ReadonlyMap<string, readonly NodeRow[]>> {
   const rowsByKind = new Map<string, NodeRow[]>();
   if (kinds.length === 0) return rowsByKind;
-  const readPage = backend.findNodesAcrossKinds;
-  if (readPage === undefined) {
+  if (!hasStatement(backend, "findNodesAcrossKinds")) {
     for (const kind of kinds) {
       rowsByKind.set(kind, [
         ...(await enumerateAllNodes(backend, graphId, kind)),
@@ -431,7 +435,7 @@ export async function enumerateGraphNodes(
   }
   let after: Readonly<{ kind: string; id: string }> | undefined;
   for (;;) {
-    const page = await readPage({
+    const page = await dispatch(backend, "findNodesAcrossKinds", {
       graphId,
       kinds,
       limit: ENUMERATION_PAGE_SIZE,
@@ -452,14 +456,13 @@ export async function enumerateGraphNodes(
 
 /** Edge counterpart of {@link enumerateGraphNodes}. */
 export async function enumerateGraphEdges(
-  backend: StatementBackend,
+  backend: OperationEntry,
   graphId: string,
   kinds: readonly string[],
 ): Promise<ReadonlyMap<string, readonly EdgeRow[]>> {
   const rowsByKind = new Map<string, EdgeRow[]>();
   if (kinds.length === 0) return rowsByKind;
-  const readPage = backend.findEdgesAcrossKinds;
-  if (readPage === undefined) {
+  if (!hasStatement(backend, "findEdgesAcrossKinds")) {
     for (const kind of kinds) {
       rowsByKind.set(kind, [
         ...(await enumerateAllEdges(backend, graphId, kind)),
@@ -469,7 +472,7 @@ export async function enumerateGraphEdges(
   }
   let after: Readonly<{ kind: string; id: string }> | undefined;
   for (;;) {
-    const page = await readPage({
+    const page = await dispatch(backend, "findEdgesAcrossKinds", {
       graphId,
       kinds,
       limit: ENUMERATION_PAGE_SIZE,
@@ -518,29 +521,29 @@ function createKindBatchReader<Row>(
 const ENUMERATION_KINDS_PER_BATCH = 8;
 
 export function createGraphNodeKindReader(
-  backend: StatementBackend,
+  backend: OperationEntry,
   graphId: string,
   kinds: readonly string[],
 ): (kind: string) => Promise<readonly NodeRow[]> {
   return createKindBatchReader(
     kinds,
-    backend.findNodesAcrossKinds === undefined ?
-      1
-    : ENUMERATION_KINDS_PER_BATCH,
+    hasStatement(backend, "findNodesAcrossKinds") ?
+      ENUMERATION_KINDS_PER_BATCH
+    : 1,
     (batchKinds) => enumerateGraphNodes(backend, graphId, batchKinds),
   );
 }
 
 export function createGraphEdgeKindReader(
-  backend: StatementBackend,
+  backend: OperationEntry,
   graphId: string,
   kinds: readonly string[],
 ): (kind: string) => Promise<readonly EdgeRow[]> {
   return createKindBatchReader(
     kinds,
-    backend.findEdgesAcrossKinds === undefined ?
-      1
-    : ENUMERATION_KINDS_PER_BATCH,
+    hasStatement(backend, "findEdgesAcrossKinds") ?
+      ENUMERATION_KINDS_PER_BATCH
+    : 1,
     (batchKinds) => enumerateGraphEdges(backend, graphId, batchKinds),
   );
 }

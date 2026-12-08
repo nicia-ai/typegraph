@@ -10,6 +10,7 @@ import {
   type SavepointDecision,
   SavepointRecoveryFailure,
 } from "../src/backend/session-savepoint";
+import { withOverrides } from "../src/backend/statements";
 import { CompilerInvariantError, TransactionDoomedError } from "../src/errors";
 import { createSqlSchema } from "../src/query/compiler/schema";
 import {
@@ -44,15 +45,21 @@ function buildWrappers(): {
   const schema = createSqlSchema(base.tableNames);
   // The root is the stand-in, held as a transaction session's handle.
   const operation = enterOperation(openTransactionSession(base));
+  const scope = createRecordedTransactionScope(
+    operation,
+    operation.backend,
+    batchPointReadVerdict(base),
+    schema,
+  );
+  const captured = withOverrides(
+    operation,
+    scope.captureOverrides,
+    "restate",
+  ).backend;
   return {
     base,
     autocommit: createRecordedBackend(base, schema),
-    transactional: createRecordedTransactionScope(
-      operation,
-      operation.backend,
-      batchPointReadVerdict(base),
-      schema,
-    ).backend,
+    transactional: captured,
   };
 }
 
@@ -105,8 +112,13 @@ describe("recorded-capture write-surface parity", () => {
         batchPointReadVerdict(backend),
         createSqlSchema(backend.tableNames),
       );
+      const captured = withOverrides(
+        captureOperation,
+        scope.captureOverrides,
+        "restate",
+      ).backend;
       await expect(
-        scope.backend.updateResolvedNodesBatch?.({ entries: [] }),
+        captured.updateResolvedNodesBatch?.({ entries: [] }),
       ).resolves.toEqual([]);
       expect(await scope.flush()).toEqual(new Map());
     });
@@ -126,13 +138,18 @@ describe("recorded-capture write-surface parity", () => {
         batchPointReadVerdict(backend),
         createSqlSchema(backend.tableNames),
       );
+      const captured = withOverrides(
+        captureOperation,
+        scope.captureOverrides,
+        "restate",
+      ).backend;
       await runRecordedTransactionSavepoint(
         captureOperation,
-        scope.backend,
+        captured,
         statementExecution,
         "typegraph_capture_restore_test",
         async () => {
-          await scope.backend.insertNode({
+          await captured.insertNode({
             graphId: "capture_restore",
             kind: "Person",
             id: "rolled-back",
@@ -167,14 +184,19 @@ describe("recorded-capture write-surface parity", () => {
         batchPointReadVerdict(backend),
         createSqlSchema(backend.tableNames),
       );
+      const captured = withOverrides(
+        captureOperation,
+        scope.captureOverrides,
+        "restate",
+      ).backend;
       await expect(
         runRecordedTransactionSavepoint(
           captureOperation,
-          scope.backend,
+          captured,
           statementExecution,
           "typegraph_capture_throw_test",
           async () => {
-            await scope.backend.insertNode({
+            await captured.insertNode({
               graphId: "capture_throw",
               kind: "Person",
               id: "rolled-back",
@@ -225,14 +247,19 @@ describe("recorded-capture write-surface parity", () => {
         batchPointReadVerdict(backend),
         createSqlSchema(backend.tableNames),
       );
+      const captured = withOverrides(
+        captureOperation,
+        scope.captureOverrides,
+        "restate",
+      ).backend;
       await expect(
         runRecordedTransactionSavepoint(
           captureOperation,
-          scope.backend,
+          captured,
           statementExecution,
           "typegraph_capture_release_test",
           async () => {
-            await scope.backend.insertNode({
+            await captured.insertNode({
               graphId: "capture_release",
               kind: "Person",
               id: "rolled-back",
@@ -249,6 +276,45 @@ describe("recorded-capture write-surface parity", () => {
       expect(await scope.flush()).toEqual(new Map());
     });
     await expect(outcome).rejects.toBeInstanceOf(TransactionDoomedError);
+  });
+
+  it("retains the original cause when the kernel rollback fails", async () => {
+    const backend = createTestBackend();
+    const statementExecution = statementExecutionVerdict(backend);
+    expect(statementExecution.supported).toBe(true);
+    if (!statementExecution.supported) return;
+    const cause = new Error("original unit failure");
+    const escaped = await backend
+      .transaction(async (target) => {
+        const executeStatement = target.executeStatement;
+        if (executeStatement === undefined)
+          throw new Error("Expected statement execution on the test target");
+        const failing = deriveBackend(target, {
+          async executeStatement(statement): Promise<void> {
+            const sql = statement.chunks
+              .filter((chunk) => chunk.kind === "text")
+              .map((chunk) => chunk.value)
+              .join("");
+            if (sql.startsWith("ROLLBACK TO SAVEPOINT"))
+              throw new Error("injected rollback failure");
+            await executeStatement(statement);
+          },
+        });
+        const operation = enterOperation(openTransactionSession(failing));
+        await runRecordedTransactionSavepoint(
+          operation,
+          operation.backend,
+          statementExecution,
+          "typegraph_capture_failed_rollback",
+          () =>
+            Promise.resolve({ action: "rollback", value: undefined, cause }),
+        );
+      })
+      .catch((error: unknown) => error);
+    expect(escaped).toBeInstanceOf(SavepointRecoveryFailure);
+    if (!(escaped instanceof SavepointRecoveryFailure)) return;
+    expect(escaped.errors[0]).toBe(cause);
+    expect(escaped.errors[1]).toMatchObject({ cause });
   });
 
   it("refuses a session whose recorded slot holds a value recorded capture did not bind, instead of reading it as unbound", () => {
@@ -285,10 +351,15 @@ describe("recorded-capture write-surface parity", () => {
           batchPointReadVerdict(backend),
           createSqlSchema(backend.tableNames),
         );
-        await units(scope.backend, (savepoint, fn) =>
+        const captured = withOverrides(
+          captureOperation,
+          scope.captureOverrides,
+          "restate",
+        ).backend;
+        await units(captured, (savepoint, fn) =>
           runRecordedTransactionSavepoint(
             captureOperation,
-            scope.backend,
+            captured,
             statementExecution,
             savepoint,
             fn,
@@ -381,14 +452,19 @@ describe("recorded-capture write-surface parity", () => {
           batchPointReadVerdict(backend),
           createSqlSchema(backend.tableNames),
         );
+        const captured = withOverrides(
+          captureOperation,
+          scope.captureOverrides,
+          "restate",
+        ).backend;
         await runRecordedTransactionSavepoint(
           captureOperation,
-          scope.backend,
+          captured,
           statementExecution,
           "typegraph_capture_lock_test",
           async () => {
             await lockRecordedGraphWrite(
-              scope.backend,
+              captured,
               "capture_lock",
               recordedGraphLockMemoOf(captureOperation),
             );
@@ -400,7 +476,7 @@ describe("recorded-capture write-surface parity", () => {
           },
         );
         await lockRecordedGraphWrite(
-          scope.backend,
+          captured,
           "capture_lock",
           recordedGraphLockMemoOf(captureOperation),
         );

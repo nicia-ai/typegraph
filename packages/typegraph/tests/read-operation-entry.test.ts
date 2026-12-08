@@ -27,8 +27,11 @@ import {
   param as parameter,
   partOf,
 } from "../src";
-import { projectBackendWithout } from "../src/backend/derive-backend";
-import type { GraphBackend } from "../src/backend/types";
+import {
+  deriveBackend,
+  projectBackendWithout,
+} from "../src/backend/derive-backend";
+import type { GraphBackend, TransactionBackend } from "../src/backend/types";
 import * as preparedQueryModule from "../src/query/builder/prepared-query";
 import type * as OperationScopeModule from "../src/store/operation-scope";
 import {
@@ -40,7 +43,7 @@ import {
   operationEntrySession,
   type TransactionSession,
 } from "../src/store/operation-scope";
-import { TRANSACTION_RUNTIME } from "../src/store/types";
+import { transactionRuntime } from "../src/store/operation-scope";
 import { requireDefined } from "../src/utils/presence";
 import { createTestBackend } from "./test-utils";
 
@@ -487,7 +490,7 @@ describe("a read enters its operation at execution", () => {
         );
         clearMints();
         expect(
-          await query.executeOn(tx[TRANSACTION_RUNTIME].backend),
+          await query.executeOn(requireDefined(transactionRuntime(tx)).backend),
         ).toContainEqual({ name: "Frank" });
         const [entry] = targetEntries();
         if (entry === undefined) throw new Error("no entry");
@@ -592,9 +595,11 @@ describe("a read enters its operation at execution", () => {
       });
       const [session] = opened;
       // Beneath the history Store's capture overlay: the overlay's own
-      // isolation check and flush, the recorded read's origin checks, then
-      // the algorithm's rounds, each one operation of that session.
-      expectEnteredFrom(label, requireDefined(session), 3);
+      // isolation check and flush, then the algorithm's rounds, each one
+      // operation of that session. The recorded read's origin check is a
+      // read call of the session, which enters no operation: its guard is
+      // built over the session's own surface, never one root call's layer.
+      expectEnteredFrom(label, requireDefined(session), 2);
     }
   });
 
@@ -946,5 +951,76 @@ describe("a read enters its operation at execution", () => {
       );
       expectEnteredFrom("composition subgraph", session, 1);
     });
+  });
+
+  it("a query that throws ends its read call", async () => {
+    let failNext = true;
+    const failingBackend = deriveBackend(backend, {
+      transaction: (callback, options) =>
+        backend.transaction((raw) => {
+          const wrapped: TransactionBackend = deriveBackend(raw, {
+            execute: (query) => {
+              if (failNext) {
+                failNext = false;
+                return Promise.reject(new Error("simulated SQL error"));
+              }
+              return raw.execute(query);
+            },
+            ...(raw.executeRaw === undefined ?
+              {}
+            : {
+                executeRaw: (sqlText, parameters) => {
+                  if (failNext) {
+                    failNext = false;
+                    return Promise.reject(new Error("simulated SQL error"));
+                  }
+                  const executeRaw = raw.executeRaw;
+                  if (executeRaw === undefined) {
+                    throw new Error("expected executeRaw");
+                  }
+                  return executeRaw(sqlText, parameters);
+                },
+              }),
+          });
+          return callback(wrapped);
+        }, options),
+    });
+    const failingStore = createStore(graph, failingBackend);
+
+    let inFlightAfterThrow = -1;
+    let inFlightAfterSecond = -1;
+    let secondRows: readonly Readonly<{ name: string }>[] = [];
+    await failingStore.transaction(async (tx) => {
+      const session = await sessionOf(() =>
+        tx.nodes.Person.create({ name: "Carol", age: 50 }),
+      );
+      const query = tx
+        .query()
+        .from("Person", "p")
+        .orderBy("p", "name")
+        .select((ctx) => ({ name: ctx.p.name }));
+
+      try {
+        clearMints();
+        await expect(query.execute()).rejects.toThrow("simulated SQL error");
+        expectEnteredFrom("throwing query", session, 1);
+        inFlightAfterThrow = session.native.calls.inFlight;
+
+        clearMints();
+        secondRows = await query.execute();
+        expectEnteredFrom("second query after throw", session, 1);
+        inFlightAfterSecond = session.native.calls.inFlight;
+      } finally {
+        expect(session.native.calls.inFlight).toBe(0);
+      }
+    });
+
+    expect(inFlightAfterThrow).toBe(0);
+    expect(inFlightAfterSecond).toBe(0);
+    expect(secondRows).toEqual([
+      { name: "Alice" },
+      { name: "Bob" },
+      { name: "Carol" },
+    ]);
   });
 });

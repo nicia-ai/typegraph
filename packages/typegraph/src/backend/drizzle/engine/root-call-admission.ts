@@ -66,7 +66,7 @@ import {
 import { backendMemberAccess } from "../../member-access";
 import { GRAPH_BACKEND_MEMBER_CLASSES } from "../../member-classes";
 import type { NativeHandle } from "../../native-transaction-handle";
-import { registerAdmittedNodeInsertMember } from "../../node-insert-refusal";
+import { registerAdmittedMember } from "../../no-change-receipt";
 import type {
   AdapterBackend,
   GraphCommandPort,
@@ -119,9 +119,18 @@ export type RootCallAdmission = Readonly<{
  */
 const STATEMENT_MEMBER_KEYS = ["execute"] as const;
 
+/**
+ * The control member admitted as a read: `lockNodes` locks the rows it reads
+ * and writes no row, so it runs beside other reads as a read does.
+ */
+const LOCKING_READ_MEMBER_KEYS = [
+  "lockNodes",
+] as const satisfies readonly (typeof GRAPH_BACKEND_MEMBER_CLASSES.control)[number][];
+
 /** Members admitted as reads (see the module comment). */
 const ROOT_READ_MEMBER_KEYS: ReadonlySet<string> = new Set<string>([
   ...GRAPH_BACKEND_MEMBER_CLASSES.read,
+  ...LOCKING_READ_MEMBER_KEYS,
   ...STATEMENT_MEMBER_KEYS,
 ]);
 
@@ -283,15 +292,18 @@ function holdBindingPort(
   const members = createDataKeyedBag<unknown>() as Record<PropertyKey, unknown>;
   for (const key of Reflect.ownKeys(port)) {
     const value: unknown = Reflect.get(port, key, port);
-    members[key] =
-      typeof value === "function" ?
-        (...args: readonly unknown[]) =>
-          holdBindingCall(
-            backend,
-            () => Reflect.apply(value, port, args),
-            writeOperation,
-          )
-      : value;
+    if (typeof value === "function") {
+      const held = (...args: readonly unknown[]) =>
+        holdBindingCall(
+          backend,
+          () => Reflect.apply(value, port, args),
+          writeOperation,
+        );
+      registerAdmittedMember(held, value);
+      members[key] = held;
+    } else {
+      members[key] = value;
+    }
   }
   return members;
 }
@@ -324,7 +336,7 @@ export function holdBindingMembers<Backend extends TransactionBackend>(
           () => Reflect.apply(value, backend, args),
           admittedWriteOperation(key, writeOperation, args),
         );
-      registerAdmittedNodeInsertMember(key, admitted, value);
+      registerAdmittedMember(admitted, value);
       overlay[key] = admitted;
     } else if (
       BINDING_MEMBER_PORTS.has(key) &&

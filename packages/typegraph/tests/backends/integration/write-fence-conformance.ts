@@ -96,8 +96,9 @@ import {
 } from "../../../src/backend/capabilities/write-fence";
 import {
   assertGraphCommandConvergenceIsolation,
-  graphCommandCoordinationAcquisition,
+  carryGraphCommandPortSessionMetadata,
   mintGraphCommandCoordination,
+  presentFenceEvidence,
 } from "../../../src/backend/command-contract";
 import { deriveBackend } from "../../../src/backend/derive-backend";
 import { generateVectorlessPostgresMigrationSQL } from "../../../src/backend/drizzle/ddl";
@@ -113,6 +114,8 @@ import {
   type AdapterBackend,
   type BackendCapabilities,
   type GraphBackend,
+  type GraphCommandCoordination,
+  type GraphCommandPort,
 } from "../../../src/backend/types";
 import {
   lockIdentityEnablementNodes,
@@ -126,9 +129,15 @@ import {
   registerGraphTemplate,
 } from "../../../src/schema/graph-templates";
 import { lockRecordedGraphWrite } from "../../../src/store/recorded-capture";
+import {
+  executeGraphCommand,
+  isKeyedGraphWriteLock,
+} from "../../../src/store/recorded-capture/clock";
+import { withBackendWrite } from "../../../src/store/statements";
 import { generateId } from "../../../src/utils/id";
 import { requireDefined } from "../../../src/utils/presence";
 import { createLoggedPgliteClient } from "../../lock-fence-test-utils";
+import { enterTransactionOperation } from "../../test-utils";
 import { type IntegrationTestContext } from "./test-context";
 
 function delay(milliseconds: number): Promise<void> {
@@ -433,8 +442,12 @@ export function registerWriteFenceConformanceIntegrationTests(
       const schema = createSqlSchema();
       const attempt =
         backend.dialect === "sqlite" ?
-          lockIdentityEnablementNodes(backend, schema)
-        : backend.transaction((tx) => lockIdentityEnablementNodes(tx, schema));
+          withBackendWrite(backend, (operation) =>
+            lockIdentityEnablementNodes(operation, schema),
+          )
+        : backend.transaction((tx) =>
+            lockIdentityEnablementNodes(enterTransactionOperation(tx), schema),
+          );
       await expect(attempt).resolves.toBeUndefined();
     });
 
@@ -464,7 +477,7 @@ export function registerWriteFenceConformanceIntegrationTests(
           fixture.statements.splice(0);
           const schema = createSqlSchema();
           await backend.transaction((tx) =>
-            lockIdentityEnablementNodes(tx, schema),
+            lockIdentityEnablementNodes(enterTransactionOperation(tx), schema),
           );
           expect(capturedLockTableStatement(fixture.statements)).toBe(false);
         } finally {
@@ -495,7 +508,7 @@ export function registerWriteFenceConformanceIntegrationTests(
           fixture.statements.splice(0);
           const schema = createSqlSchema();
           await backend.transaction((tx) =>
-            lockIdentityEnablementNodes(tx, schema),
+            lockIdentityEnablementNodes(enterTransactionOperation(tx), schema),
           );
           expect(
             fixture.statements.some(
@@ -536,7 +549,10 @@ export function registerWriteFenceConformanceIntegrationTests(
           const schema = createSqlSchema();
           await expect(
             backend.transaction((tx) =>
-              lockIdentityEnablementNodes(tx, schema),
+              lockIdentityEnablementNodes(
+                enterTransactionOperation(tx),
+                schema,
+              ),
             ),
           ).rejects.toEqual(
             expect.objectContaining({
@@ -574,18 +590,65 @@ export function registerWriteFenceConformanceIntegrationTests(
             );
             const graphId = `write-fence-conformance-${generateId()}`;
             await backend.transaction(async (tx) => {
-              const lock = await lockRecordedGraphWrite(tx, graphId, undefined);
+              let received: GraphCommandCoordination | undefined;
+              const realPort = requireDefined(tx.commands);
+              const port: GraphCommandPort = {
+                session: realPort.session,
+                execute(command, execution) {
+                  if (execution.coordination !== "none") {
+                    received = execution.coordination;
+                  }
+                  return realPort.execute(command, execution);
+                },
+              };
+              carryGraphCommandPortSessionMetadata(realPort, port);
+              const operation = enterTransactionOperation(
+                deriveBackend(tx, { commands: port }),
+              );
+              const lock = await lockRecordedGraphWrite(
+                operation,
+                graphId,
+                undefined,
+              );
+              await executeGraphCommand(
+                operation,
+                {
+                  kind: "node.create",
+                  plan: {
+                    entity: "node",
+                    params: {
+                      graphId,
+                      kind: "FenceProbe",
+                      id: "probe",
+                      props: {},
+                    },
+                    idGenerated: true,
+                    mode: { kind: "ordinary" },
+                    claims: [],
+                    projections: [],
+                  },
+                },
+                { graphId, lock },
+              );
               const coordination = requireDefined(
-                lock.coordination,
-                "an advisory-mechanism lock always mints coordination",
+                received,
+                "an advisory-mechanism command always receives coordination",
               );
               expect(
-                graphCommandCoordinationAcquisition(
-                  tx.commands,
+                presentFenceEvidence(
+                  realPort,
                   coordination,
                   graphId,
-                ).isolation,
-              ).toBe("read_committed");
+                  "post-fence-commits",
+                ),
+              ).toEqual(
+                expect.objectContaining({
+                  decision: "admitted",
+                  acquisition: expect.objectContaining({
+                    isolation: "read_committed",
+                  }) as unknown,
+                }),
+              );
             });
           } finally {
             await fixture.close();
@@ -601,13 +664,13 @@ export function registerWriteFenceConformanceIntegrationTests(
           );
           await backend.transaction(async (tx) => {
             const lock = await lockRecordedGraphWrite(
-              tx,
+              enterTransactionOperation(tx),
               `write-fence-conformance-${generateId()}`,
               undefined,
             );
             // No key was ever acquired, so there is nothing to certify: a
             // caller-serialized mechanism never mints a coordination token.
-            expect(lock.coordination).toBeUndefined();
+            expect(isKeyedGraphWriteLock(lock)).toBe(false);
           });
         } finally {
           await fixture.close();
@@ -734,7 +797,7 @@ export function registerWriteFenceConformanceIntegrationTests(
                 // The override must reach the transaction handle the lock
                 // site actually resolves, not only the root proxy.
                 expect(resolveWriteFencePlan(tx)).toMatchObject({ drain });
-                await lockIdentityGraph(tx, graphId);
+                await lockIdentityGraph(enterTransactionOperation(tx), graphId);
                 await tx.execute(
                   asCompiledRowsSql(sql`
                     INSERT INTO typegraph_nodes
@@ -755,7 +818,7 @@ export function registerWriteFenceConformanceIntegrationTests(
             await waitUntilHeld(held, holderTransaction);
 
             const readerTransaction = backendB.transaction(async (tx) => {
-              await lockIdentityGraph(tx, graphId);
+              await lockIdentityGraph(enterTransactionOperation(tx), graphId);
               const rows = await tx.execute<{ props: { marker: string } }>(
                 asCompiledRowsSql(sql`
                   SELECT props FROM typegraph_nodes
@@ -812,7 +875,10 @@ export function registerWriteFenceConformanceIntegrationTests(
           const { held, markHeld } = createHeldSignal();
           const holderTransaction = backendA
             .transaction(async (tx) => {
-              await lockIdentityEnablementNodes(tx, schema);
+              await lockIdentityEnablementNodes(
+                enterTransactionOperation(tx),
+                schema,
+              );
               markHeld();
               await holdLockOpen;
             })
@@ -893,7 +959,7 @@ export function registerWriteFenceConformanceIntegrationTests(
             const nodeId = generateId();
             const marker = generateId();
             await backend.transaction(async (tx) => {
-              await lockIdentityGraph(tx, graphId);
+              await lockIdentityGraph(enterTransactionOperation(tx), graphId);
               await tx.execute(
                 asCompiledRowsSql(sql`
                   INSERT INTO typegraph_nodes
@@ -904,7 +970,7 @@ export function registerWriteFenceConformanceIntegrationTests(
               );
             });
             const observedMarker = await backend.transaction(async (tx) => {
-              await lockIdentityGraph(tx, graphId);
+              await lockIdentityGraph(enterTransactionOperation(tx), graphId);
               const rows = await tx.execute<{ props: { marker: string } }>(
                 asCompiledRowsSql(sql`
                   SELECT props FROM typegraph_nodes
@@ -920,7 +986,10 @@ export function registerWriteFenceConformanceIntegrationTests(
             fixture.statements.splice(0);
             const schema = createSqlSchema();
             await backend.transaction((tx) =>
-              lockIdentityEnablementNodes(tx, schema),
+              lockIdentityEnablementNodes(
+                enterTransactionOperation(tx),
+                schema,
+              ),
             );
             expect(capturedLockTableStatement(fixture.statements)).toBe(false);
 
@@ -929,18 +998,65 @@ export function registerWriteFenceConformanceIntegrationTests(
             // mechanism's `isolationFactExpression` rides the SAME acquisition
             // statement `postgresFenceSql` already supplies.
             await backend.transaction(async (tx) => {
-              const lock = await lockRecordedGraphWrite(tx, graphId, undefined);
+              let received: GraphCommandCoordination | undefined;
+              const realPort = requireDefined(tx.commands);
+              const port: GraphCommandPort = {
+                session: realPort.session,
+                execute(command, execution) {
+                  if (execution.coordination !== "none") {
+                    received = execution.coordination;
+                  }
+                  return realPort.execute(command, execution);
+                },
+              };
+              carryGraphCommandPortSessionMetadata(realPort, port);
+              const operation = enterTransactionOperation(
+                deriveBackend(tx, { commands: port }),
+              );
+              const lock = await lockRecordedGraphWrite(
+                operation,
+                graphId,
+                undefined,
+              );
+              await executeGraphCommand(
+                operation,
+                {
+                  kind: "node.create",
+                  plan: {
+                    entity: "node",
+                    params: {
+                      graphId,
+                      kind: "FenceProbe",
+                      id: "probe",
+                      props: {},
+                    },
+                    idGenerated: true,
+                    mode: { kind: "ordinary" },
+                    claims: [],
+                    projections: [],
+                  },
+                },
+                { graphId, lock },
+              );
               const coordination = requireDefined(
-                lock.coordination,
-                "a row-mechanism lock always mints coordination",
+                received,
+                "a row-mechanism command always receives coordination",
               );
               expect(
-                graphCommandCoordinationAcquisition(
-                  tx.commands,
+                presentFenceEvidence(
+                  realPort,
                   coordination,
                   graphId,
-                ).isolation,
-              ).toBe("read_committed");
+                  "post-fence-commits",
+                ),
+              ).toEqual(
+                expect.objectContaining({
+                  decision: "admitted",
+                  acquisition: expect.objectContaining({
+                    isolation: "read_committed",
+                  }) as unknown,
+                }),
+              );
             });
           } finally {
             await fixture.close();
@@ -973,7 +1089,7 @@ export function registerWriteFenceConformanceIntegrationTests(
           const nodeId = generateId();
           const marker = generateId();
           await backend.transaction(async (tx) => {
-            await lockIdentityGraph(tx, graphId);
+            await lockIdentityGraph(enterTransactionOperation(tx), graphId);
             await tx.execute(
               asCompiledRowsSql(sql`
                 INSERT INTO typegraph_nodes
@@ -984,7 +1100,7 @@ export function registerWriteFenceConformanceIntegrationTests(
             );
           });
           const observedMarker = await backend.transaction(async (tx) => {
-            await lockIdentityGraph(tx, graphId);
+            await lockIdentityGraph(enterTransactionOperation(tx), graphId);
             const rows = await tx.execute<{ props: { marker: string } }>(
               asCompiledRowsSql(sql`
                 SELECT props FROM typegraph_nodes
@@ -998,23 +1114,73 @@ export function registerWriteFenceConformanceIntegrationTests(
           const schema = createSqlSchema();
           await expect(
             backend.transaction((tx) =>
-              lockIdentityEnablementNodes(tx, schema),
+              lockIdentityEnablementNodes(
+                enterTransactionOperation(tx),
+                schema,
+              ),
             ),
           ).resolves.toBeUndefined();
 
           await backend.transaction(async (tx) => {
-            const lock = await lockRecordedGraphWrite(tx, graphId, undefined);
+            let received: GraphCommandCoordination | undefined;
+            const realPort = requireDefined(tx.commands);
+            const port: GraphCommandPort = {
+              session: realPort.session,
+              execute(command, execution) {
+                if (execution.coordination !== "none") {
+                  received = execution.coordination;
+                }
+                return realPort.execute(command, execution);
+              },
+            };
+            carryGraphCommandPortSessionMetadata(realPort, port);
+            const operation = enterTransactionOperation(
+              deriveBackend(tx, { commands: port }),
+            );
+            const lock = await lockRecordedGraphWrite(
+              operation,
+              graphId,
+              undefined,
+            );
+            await executeGraphCommand(
+              operation,
+              {
+                kind: "node.create",
+                plan: {
+                  entity: "node",
+                  params: {
+                    graphId,
+                    kind: "FenceProbe",
+                    id: "probe",
+                    props: {},
+                  },
+                  idGenerated: true,
+                  mode: { kind: "ordinary" },
+                  claims: [],
+                  projections: [],
+                },
+              },
+              { graphId, lock },
+            );
             const coordination = requireDefined(
-              lock.coordination,
-              "a row-mechanism lock always mints coordination",
+              received,
+              "a row-mechanism command always receives coordination",
             );
             expect(
-              graphCommandCoordinationAcquisition(
-                tx.commands,
+              presentFenceEvidence(
+                realPort,
                 coordination,
                 graphId,
-              ).isolation,
-            ).toBe("read_committed");
+                "post-fence-commits",
+              ),
+            ).toEqual(
+              expect.objectContaining({
+                decision: "admitted",
+                acquisition: expect.objectContaining({
+                  isolation: "read_committed",
+                }) as unknown,
+              }),
+            );
           });
         } finally {
           await connection.close();
@@ -1054,7 +1220,9 @@ export function registerWriteFenceConformanceIntegrationTests(
             // replaced with a `DO NOTHING` that takes no row lock on an
             // existing row. Warming the row first forces the holder's
             // acquisition onto the `DO UPDATE` arm actually under test.
-            await backendA.transaction((tx) => lockIdentityGraph(tx, graphId));
+            await backendA.transaction((tx) =>
+              lockIdentityGraph(enterTransactionOperation(tx), graphId),
+            );
 
             let releaseHolder: (() => void) | undefined;
             const holdLockOpen = new Promise<void>((resolve) => {
@@ -1068,7 +1236,7 @@ export function registerWriteFenceConformanceIntegrationTests(
                   kind: "row",
                   conflict: "wait",
                 });
-                await lockIdentityGraph(tx, graphId);
+                await lockIdentityGraph(enterTransactionOperation(tx), graphId);
                 await tx.execute(
                   asCompiledRowsSql(sql`
                     INSERT INTO typegraph_nodes
@@ -1089,7 +1257,7 @@ export function registerWriteFenceConformanceIntegrationTests(
             await waitUntilHeld(held, holderTransaction);
 
             const readerTransaction = backendB.transaction(async (tx) => {
-              await lockIdentityGraph(tx, graphId);
+              await lockIdentityGraph(enterTransactionOperation(tx), graphId);
               const rows = await tx.execute<{ props: { marker: string } }>(
                 asCompiledRowsSql(sql`
                   SELECT props FROM typegraph_nodes

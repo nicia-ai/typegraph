@@ -12,13 +12,15 @@ import { openReopenableSqliteStorage } from "../../helpers/reopenable-storage";
 import { openTracedSqliteConnection } from "../../helpers/traced-connection";
 import { createTestDatabase } from "../../test-utils";
 import { refuseUnsupportedSerializedBackendCapabilities } from "../integration/test-context";
-import type { IntegrationSuiteSlice } from "../integration-registrations";
-import { createIntegrationTestSuite } from "../integration-test-suite";
+import {
+  createIntegrationTestSuite,
+  type IntegrationSuiteSelection,
+} from "../integration-test-suite";
 
 const LANE_NAME = "SQLite";
 
 export function registerSqliteIntegrationLane(
-  params: Readonly<{ slice: IntegrationSuiteSlice }>,
+  params: IntegrationSuiteSelection,
 ): void {
   createIntegrationTestSuite(
     LANE_NAME,
@@ -65,7 +67,7 @@ export function registerSqliteIntegrationLane(
       };
     },
     {
-      slice: params.slice,
+      ...params,
       driver: "better-sqlite3",
       openTracedConnection: openTracedSqliteConnection,
       openReopenableStorage: openReopenableSqliteStorage,

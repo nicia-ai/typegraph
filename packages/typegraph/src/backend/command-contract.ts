@@ -1,5 +1,10 @@
 import { CompilerInvariantError, ConfigurationError } from "../errors";
 import type {
+  EvidenceRefusal,
+  FenceDecision,
+  FenceQuestion,
+} from "./kernel/api";
+import type {
   EdgeConvergeCreateCommand,
   EdgeConvergeCreateCommandResult,
   EdgeCreateCommand,
@@ -139,18 +144,75 @@ const UNOBSERVED_FENCE_ACQUISITION: GraphWriteFenceAcquisition = {
   fenceRow: "none",
 };
 
+/**
+ * THE liveness check of `coordination` for a statement on `port` against
+ * `graphId`: minted on `port`'s command session (else
+ * `EVIDENCE_OTHER_GENERATION`), for `graphId` (else `EVIDENCE_OTHER_GRAPH`).
+ */
+function graphCommandCoordinationRefusal(
+  port: GraphCommandPort,
+  coordination: GraphCommandCoordination,
+  graphId: string,
+): EvidenceRefusal | undefined {
+  const binding = graphCommandCoordinationBindings.get(coordination);
+  if (binding?.sessionIdentity !== graphCommandPortSessionIdentity(port)) {
+    return { code: "EVIDENCE_OTHER_GENERATION", unit: undefined };
+  }
+  return binding.graphId === graphId ?
+      undefined
+    : { code: "EVIDENCE_OTHER_GRAPH", unit: undefined };
+}
+
 function boundGraphCommandCoordination(
   port: GraphCommandPort,
   coordination: GraphCommandCoordination,
   graphId: string,
 ) {
-  const binding = graphCommandCoordinationBindings.get(coordination);
   return (
-      binding?.sessionIdentity === graphCommandPortSessionIdentity(port) &&
-        binding.graphId === graphId
+      graphCommandCoordinationRefusal(port, coordination, graphId) === undefined
     ) ?
-      binding
+      graphCommandCoordinationBindings.get(coordination)
     : undefined;
+}
+
+/**
+ * The decision a consumer of a fence acquisition acts on: `coordination`'s
+ * liveness for `port` and `graphId`, then `question` answered by its one
+ * owner ({@link observesPostFenceCommits},
+ * {@link observesEveryEarlierFenceHolder}) over what the acquisition
+ * observed.
+ */
+export function presentFenceEvidence(
+  port: GraphCommandPort,
+  coordination: GraphCommandCoordination,
+  graphId: string,
+  question: FenceQuestion,
+): FenceDecision {
+  const refusal = graphCommandCoordinationRefusal(port, coordination, graphId);
+  if (refusal !== undefined) return { decision: "evidence-refused", refusal };
+  const acquisition = graphCommandCoordinationAcquisition(
+    port,
+    coordination,
+    graphId,
+  );
+  return answersFenceQuestion(acquisition, question) ?
+      { decision: "admitted", acquisition }
+    : { decision: "stale-snapshot", acquisition };
+}
+
+/**
+ * `question` answered by its one owner over what `acquisition` observed:
+ * {@link observesPostFenceCommits} or {@link observesEveryEarlierFenceHolder}.
+ * The one selection between them; every consumer of a fence acquisition
+ * (this port-level decision and the kernel's) calls it.
+ */
+export function answersFenceQuestion(
+  acquisition: GraphWriteFenceAcquisition,
+  question: FenceQuestion,
+): boolean {
+  return question === "post-fence-commits" ?
+      observesPostFenceCommits(acquisition)
+    : observesEveryEarlierFenceHolder(acquisition);
 }
 
 /**
@@ -158,7 +220,7 @@ function boundGraphCommandCoordination(
  * earned on this graph and transaction; an unobserved acquisition otherwise —
  * coordination minted for another graph or session is evidence of nothing.
  */
-export function graphCommandCoordinationAcquisition(
+function graphCommandCoordinationAcquisition(
   port: GraphCommandPort,
   coordination: GraphCommandCoordination,
   graphId: string,
@@ -212,7 +274,7 @@ export function observesEveryEarlierFenceHolder(
  *
  * THE one predicate every "must observe the earlier deciders" check consults:
  * match-key convergence ({@link assertGraphCommandConvergenceIsolation}) and
- * the lock-only reads of {@link assertFencedSnapshotIsFresh} both need "did
+ * the lock-only reads of {@link assertFenceAcquisitionIsFresh} both need "did
  * this session's snapshot start after the last decision under the fence", and
  * a second inline spelling of the isolation set is exactly the copy that
  * drifts. A holder that must observe EVERY earlier holder asks
@@ -245,36 +307,6 @@ const FRESH_SNAPSHOT_SUGGESTION =
   "graph-write fence advances the graph's fence row (`tableNames.fences`) " +
   "and reports the effective transaction isolation.";
 
-/**
- * THE fresh-snapshot guard of a decision the per-graph write fence alone
- * protects — a read with no claim row behind it, such as the edge-acyclicity
- * probe or a whole delete's parts closure. Such a read is only as good as the
- * snapshot it runs on, so the session that took the fence must observe what
- * committed while it waited.
- *
- * `coordination` is `undefined` exactly when the store's write-fence plan is
- * `engine-serialized` or `caller-serialized` (one writer at a time, nothing
- * to observe). Every frame of a transaction that holds a keyed fence carries
- * the coordination its acquisition minted, the nested and sibling frames
- * included, so this cannot be skipped by where in the transaction it runs.
- *
- * @throws ConfigurationError carrying `refusal.code`
- */
-export function assertFencedSnapshotIsFresh(
-  port: GraphCommandPort,
-  graphId: string,
-  coordination: GraphCommandCoordination | undefined,
-  refusal: Readonly<{ code: string; subject: string }>,
-): void {
-  if (coordination === undefined) return;
-  const acquisition = graphCommandCoordinationAcquisition(
-    port,
-    coordination,
-    graphId,
-  );
-  assertFenceAcquisitionIsFresh(graphId, acquisition, refusal);
-}
-
 /** Checks the isolation and fence row in one already-verified acquisition. */
 export function assertFenceAcquisitionIsFresh(
   graphId: string,
@@ -296,6 +328,26 @@ export function assertFenceAcquisitionIsFresh(
 }
 
 /**
+ * THE one constructor of `MATCH_KEY_CONVERGENCE_REQUIRES_FRESH_SNAPSHOT`:
+ * shared by the Store path (`assertGraphWriteLockConverges`) and the backend
+ * path (`assertGraphCommandConvergenceIsolation`).
+ */
+export function matchKeyConvergenceError(
+  acquisition: GraphWriteFenceAcquisition,
+): ConfigurationError {
+  return new ConfigurationError(
+    "Match-key convergence requires a transaction isolation that observes " +
+      "writes committed while this session waited for the per-graph write fence.",
+    {
+      code: "MATCH_KEY_CONVERGENCE_REQUIRES_FRESH_SNAPSHOT",
+      isolation: acquisition.isolation,
+      fenceRow: acquisition.fenceRow,
+    },
+    { suggestion: FRESH_SNAPSHOT_SUGGESTION },
+  );
+}
+
+/**
  * A match-key convergence must observe the winner after waiting for its graph
  * lock. A snapshot isolation can do that only when its acquisition advanced
  * the graph's fence row; adopted/custom transaction ports without an audited
@@ -306,21 +358,17 @@ export function assertGraphCommandConvergenceIsolation(
   graphId: string,
   coordination: GraphCommandCoordination,
 ): void {
-  const acquisition = graphCommandCoordinationAcquisition(
+  const decision = presentFenceEvidence(
     port,
     coordination,
     graphId,
+    "post-fence-commits",
   );
-  if (observesPostFenceCommits(acquisition)) return;
-  throw new ConfigurationError(
-    "Match-key convergence requires a transaction isolation that observes " +
-      "writes committed while this session waited for the per-graph write fence.",
-    {
-      code: "MATCH_KEY_CONVERGENCE_REQUIRES_FRESH_SNAPSHOT",
-      isolation: acquisition.isolation,
-      fenceRow: acquisition.fenceRow,
-    },
-    { suggestion: FRESH_SNAPSHOT_SUGGESTION },
+  if (decision.decision === "admitted") return;
+  throw matchKeyConvergenceError(
+    decision.decision === "stale-snapshot" ?
+      decision.acquisition
+    : UNOBSERVED_FENCE_ACQUISITION,
   );
 }
 

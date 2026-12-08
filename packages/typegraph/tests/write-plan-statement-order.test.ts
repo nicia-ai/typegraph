@@ -95,6 +95,7 @@ import { type Store } from "../src/store";
 import { planNodeCreateClaims } from "../src/store/claims/node-claims";
 import { runWritePlan } from "../src/store/operations/write-executor";
 import { nodeWritePlan } from "../src/store/operations/write-plan";
+import { enterTransactionOperation } from "./test-utils";
 
 const GRAPH_WRITE_NAMESPACE = "typegraph:recorded-graph-write";
 const IDENTITY_NAMESPACE = "typegraph:identity";
@@ -725,7 +726,7 @@ describe("the executor's own frame keeps that order", () => {
         // The real acquirer the node/edge contexts hand the executor.
         identityLock: async (target) => {
           identityLocks.push(statements.length);
-          await lockIdentityGraph(target, graph.id);
+          await lockIdentityGraph(enterTransactionOperation(target), graph.id);
         },
       },
       // A constrained plan with identity participation: the executor owns

@@ -9,6 +9,7 @@
  * Nothing here writes a graph row, a sidecar row, or a status row.
  */
 import { ConfigurationError } from "../../errors";
+import { type BackendFactsSource, operationFacts } from "../statements";
 import { type GraphBackend } from "../types";
 
 /**
@@ -190,32 +191,44 @@ export type BackendCatalogProbes = Readonly<{
  * store paths that gracefully degrade or branch on catalog availability do not
  * scatter direct `.catalog` reads across `src/`.
  */
-export function resolveCatalog(
+function resolveCatalog(
   backend: Pick<GraphBackend, "catalog">,
 ): BackendCatalogProbes | undefined {
   return backend.catalog;
 }
 
-/**
- * THE refusal for a store path that needs the backend's catalog probes and
- * finds them absent, naming the missing port so a caller can add it — or
- * switch to a bundled backend — instead of chasing a `TypeError` two calls
- * deep into `materializeIndexes` or a recorded-time migration.
- */
+/** THE refusal: the operation needs catalog probes the backend does not declare. */
+function refuseCatalogUnavailable(operation: string): never {
+  throw new ConfigurationError(
+    `${operation} requires the backend's catalog probes, but this backend declares no \`catalog\`.`,
+    { code: "CATALOG_UNAVAILABLE", operation },
+    {
+      suggestion:
+        "Implement `catalog` on this backend, or use a built-in SQLite or PostgreSQL backend.",
+    },
+  );
+}
+
+/** THE decision behind `CATALOG_UNAVAILABLE`: a declared catalog value, or the refusal. */
+function declaredCatalog<T>(declared: T | undefined, operation: string): T {
+  return declared ?? refuseCatalogUnavailable(operation);
+}
+
+/** The catalog facts declared by the backend behind a statement source. */
+export function assertCatalogAvailable(
+  source: BackendFactsSource,
+  operation: string,
+): CatalogIndexBehavior {
+  return declaredCatalog(
+    operationFacts(source).catalogIndexBehavior,
+    operation,
+  );
+}
+
+/** The catalog probes of a caller that holds a backend rather than a source. */
 export function requireCatalog(
   backend: Pick<GraphBackend, "catalog">,
   operation: string,
 ): BackendCatalogProbes {
-  const catalog = resolveCatalog(backend);
-  if (catalog === undefined) {
-    throw new ConfigurationError(
-      `${operation} requires the backend's catalog probes, but this backend declares no \`catalog\`.`,
-      { code: "CATALOG_UNAVAILABLE", operation },
-      {
-        suggestion:
-          "Implement `catalog` on this backend, or use a built-in SQLite or PostgreSQL backend.",
-      },
-    );
-  }
-  return catalog;
+  return declaredCatalog(resolveCatalog(backend), operation);
 }

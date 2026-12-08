@@ -1163,6 +1163,59 @@ export function registerTransactionSessionHazardTests(
       expect(await ids(() => store.nodes.HzNote.find())).toEqual(["after"]);
     });
 
+    it("row 5: a different failure on the same pending unit dooms the transaction", async () => {
+      const backend = context.getBackend();
+      const graph = buildGraph();
+      const firstFailure = new Error("first failure after tombstone");
+      const differentFailure = new Error("different failure on pending unit");
+      let armed = false;
+      const gated = gatedBackend(backend, {
+        after: {
+          deleteNode: () => {
+            if (armed) throw firstFailure;
+          },
+        },
+      });
+      const [store] = await createStoreWithSchema(graph, gated.backend);
+      const row = await store.nodes.HzItem.create({ label: "held" });
+
+      await expect(
+        store.transaction(async (tx) => {
+          const [operation, target] = savepointUnitEntry(tx);
+          await runRecordedTransactionSavepoint(
+            operation,
+            target,
+            savepointStatements(backend),
+            "hazard_row_5_distinct",
+            async () => {
+              const since = operationScope.operationEffectMarks(operation);
+              const kernelSince =
+                operationScope.operationKernelEffectMark(operation);
+              armed = true;
+              try {
+                const child = savepointUnitChild(tx, operation);
+                await expect(child.nodes.HzItem.delete(row.id)).rejects.toBe(
+                  firstFailure,
+                );
+              } finally {
+                armed = false;
+              }
+              operationScope.failAtBoundary(
+                operation,
+                since,
+                differentFailure,
+                kernelSince,
+              );
+              expect(
+                operationSession(operation).native.doom.failure?.cause,
+              ).toBe(differentFailure);
+              return { action: "release", value: undefined };
+            },
+          );
+        }),
+      ).rejects.toBe(firstFailure);
+    });
+
     it("row 5: a validation refusal has no effect and ordinary sibling writes can commit", async () => {
       const [store] = await createStoreWithSchema(
         buildGraph(),
@@ -2836,15 +2889,20 @@ export function registerTransactionSessionHazardTests(
         const statements = savepointStatements(backend);
         const [store] = await createStoreWithSchema(graph, backend);
         // The moment a call is released is the earliest a unit beside it can
-        // open: the sibling unit is opened there, synchronously, once the
-        // create's call releases the session, before anything else runs.
-        const exitCall = operationScope.exitCall;
+        // open: the sibling unit is opened there, once the create's call has
+        // settled and released the session (`runSettledCall`), in the first
+        // reaction to its settlement, before anything awaiting it runs.
+        const runSettledCall = operationScope.runSettledCall;
         let onRelease: (() => void) | undefined;
         const released = vi
-          .spyOn(operationScope, "exitCall")
-          .mockImplementation((entry) => {
-            exitCall(entry);
-            onRelease?.();
+          .spyOn(operationScope, "runSettledCall")
+          .mockImplementation((entry, run) => {
+            const settled = runSettledCall(entry, run);
+            settled.then(
+              () => onRelease?.(),
+              () => onRelease?.(),
+            );
+            return settled;
           });
         try {
           const { result, receipt } = await store.transactionWithReceipt(

@@ -4,11 +4,15 @@ import {
   batchPointReadVerdict,
   type BundleVerdictOf,
 } from "../backend/capabilities/resolve";
-import {
-  requireWriteFence,
-  resolveWriteFencePlan,
-} from "../backend/capabilities/write-fence";
+import { requireWriteFence } from "../backend/capabilities/write-fence";
 import { ownSchemaDdl } from "../backend/native-transaction-release";
+import { asControlSql } from "../backend/statement-class";
+import {
+  dispatch,
+  hasStatement,
+  type KeyedSource,
+  operationFacts,
+} from "../backend/statements";
 import {
   type GraphBackend,
   type IdentityTableNames,
@@ -22,14 +26,9 @@ import { type SqlSchema } from "../query/compiler/schema";
 import { asCompiledRowsSql } from "../query/sql-intent";
 import { type KindRegistry } from "../registry/kind-registry";
 import {
-  enterOperation,
-  openTransactionSession,
   type Operation,
-  type OperationBackend,
   type OperationEntry,
-  type OperationScoped,
   storeSchemaWriteTransaction,
-  type StoreTransactionBackend,
 } from "../store/operation-scope";
 import {
   createRecordedTransactionScope,
@@ -39,6 +38,7 @@ import {
   transactionOwnsSqliteWriteLock,
   withRecordedIdentityMutationTarget,
 } from "../store/recorded-capture";
+import { withBackendRead, withBackendWrite } from "../store/statements";
 import { nowIso } from "../utils/date";
 import {
   errorChain,
@@ -57,7 +57,6 @@ import {
   snapshotIdentityClosureClasses,
 } from "./service";
 import { noteClassTransitions } from "./service-mutation";
-import { type IdentityTarget } from "./sql-target";
 import { type IdentityAssertionStorageRow } from "./storage-types";
 
 /** The identity relations a schema transition reads, writes, and locks. */
@@ -91,7 +90,7 @@ const UPGRADEABLE_DERIVED_RELATIONS: ReadonlySet<string> = new Set([
  * transaction when the CREATE has to be published with the fill, the top-level
  * backend when the relation already exists and only its rows are owed.
  *
- * A write entry rather than {@link IdentityTarget}: the rebuild opens its own
+ * A write entry rather than an `IdentityTarget`: the rebuild opens its own
  * write frame on whatever it is handed, so it needs the pooled root to tell
  * "open one" from "already inside one" apart, and the session of a
  * transaction it is handed.
@@ -131,7 +130,7 @@ function identityDerivedStorageMissing(
  * same session before the existing commit preflight rebuilds the closure.
  */
 export async function inspectAdoptedIdentityStorage(
-  target: OperationScoped<SchemaWriteTransactionBackend>,
+  operation: Operation<SchemaWriteTransactionBackend>,
   schema: SqlSchema,
   options: Readonly<{
     graphId: string;
@@ -141,7 +140,8 @@ export async function inspectAdoptedIdentityStorage(
   const tableNames = identityTableNames(schema);
   const missingTables: string[] = [];
   for (const [logicalName, tableName] of Object.entries(tableNames)) {
-    if (!(await target.tableExists(tableName))) missingTables.push(logicalName);
+    if (!(await dispatch(operation, "tableExists", tableName)))
+      missingTables.push(logicalName);
   }
   if (!identityDerivedStorageMissing(options.graphId, missingTables))
     return NOTHING_OWED;
@@ -224,12 +224,18 @@ export async function ensureIdentitySchemaStorage(
     recomputeDerivedRelations?: RecomputeDerivedRelations;
   }>,
 ): Promise<IdentityStorageProvisioning> {
-  const ensureIdentityTables = backend.ensureIdentityTables;
-  if (ensureIdentityTables === undefined) return NOTHING_OWED;
   const tableNames = identityTableNames(schema);
-  const missingTables = await ensureIdentityTables(tableNames, {
-    provisionMissing: options.enablement,
-  });
+  const missingTables = await (
+    options.enablement ? withBackendWrite : withBackendRead)(
+    backend,
+    async (operation) => {
+      if (!hasStatement(operation, "ensureIdentityTables")) return;
+      return dispatch(operation, "ensureIdentityTables", tableNames, {
+        provisionMissing: options.enablement,
+      });
+    },
+  );
+  if (missingTables === undefined) return NOTHING_OWED;
   // Enablement provisions every relation up front: the commit preflight it is
   // always paired with reads the ledger before it can fill anything, and a
   // graph whose identity profile is not committed yet has no reader that could
@@ -239,23 +245,21 @@ export async function ensureIdentitySchemaStorage(
     options.graphId,
     missingTables,
   );
-  const rebuildRequired = await separationRebuildRequired(
-    backend,
-    schema,
-    options.graphId,
-    { relationExists: !separationMissing, registry: options.registry },
+  const rebuildRequired = await withBackendRead(backend, (operation) =>
+    separationRebuildRequired(operation, schema, options.graphId, {
+      relationExists: !separationMissing,
+      registry: options.registry,
+    }),
   );
   if (!separationMissing && !rebuildRequired) return NOTHING_OWED;
   const recompute = options.recomputeDerivedRelations;
   if (recompute === undefined) {
     return provisioningForCommit(backend, tableNames, options.graphId, {
-      ensureIdentityTables,
       separationMissing,
       rebuildRequired,
     });
   }
   await provisionDerivedRelations(backend, tableNames, options.graphId, {
-    ensureIdentityTables,
     recompute,
     separationMissing,
     rebuildRequired,
@@ -281,20 +285,29 @@ async function provisioningForCommit(
   tableNames: IdentityTableNames,
   graphId: string,
   input: Readonly<{
-    ensureIdentityTables: NonNullable<GraphBackend["ensureIdentityTables"]>;
     separationMissing: boolean;
     rebuildRequired: boolean;
   }>,
 ): Promise<IdentityStorageProvisioning> {
   if (!input.separationMissing) return NOTHING_OWED;
-  const identityTableDdl = backend.identityTableDdl;
-  if (identityTableDdl !== undefined) {
-    return { provisionInCommit: identityTableDdl(tableNames) };
+  const ddl = await withBackendRead(backend, (operation) =>
+    Promise.resolve(
+      hasStatement(operation, "identityTableDdl") ?
+        dispatch(operation, "identityTableDdl", tableNames)
+      : undefined,
+    ),
+  );
+  if (ddl !== undefined) {
+    return { provisionInCommit: ddl };
   }
   if (input.rebuildRequired) {
     throw identityDerivedUpgradeUnsupportedError(graphId, ["identityTableDdl"]);
   }
-  await input.ensureIdentityTables(tableNames, { provisionMissing: true });
+  await withBackendWrite(backend, (operation) =>
+    dispatch(operation, "ensureIdentityTables", tableNames, {
+      provisionMissing: true,
+    }),
+  );
   return NOTHING_OWED;
 }
 
@@ -322,7 +335,6 @@ async function provisionDerivedRelations(
   tableNames: IdentityTableNames,
   graphId: string,
   ports: Readonly<{
-    ensureIdentityTables: NonNullable<GraphBackend["ensureIdentityTables"]>;
     recompute: RecomputeDerivedRelations;
     separationMissing: boolean;
     rebuildRequired: boolean;
@@ -333,29 +345,34 @@ async function provisionDerivedRelations(
     return;
   }
   if (!ports.rebuildRequired) {
-    await ports.ensureIdentityTables(tableNames, { provisionMissing: true });
+    await withBackendWrite(backend, (operation) =>
+      dispatch(operation, "ensureIdentityTables", tableNames, {
+        provisionMissing: true,
+      }),
+    );
     return;
   }
   const fence = storeSchemaWriteTransaction(backend.schemaWriteTransaction);
-  const identityTableDdl = backend.identityTableDdl;
-  if (fence === undefined || identityTableDdl === undefined) {
+  const identityTableDdlAbsent = await withBackendRead(backend, (operation) =>
+    Promise.resolve(!hasStatement(operation, "identityTableDdl")),
+  );
+  if (fence === undefined || identityTableDdlAbsent) {
     throw identityDerivedUpgradeUnsupportedError(graphId, [
       ...(fence === undefined ? ["schemaWriteTransaction"] : []),
-      ...(identityTableDdl === undefined ? ["identityTableDdl"] : []),
+      ...(identityTableDdlAbsent ? ["identityTableDdl"] : []),
     ]);
   }
+  const ddlStatements = await withBackendRead(backend, (operation) =>
+    Promise.resolve(dispatch(operation, "identityTableDdl", tableNames)),
+  );
   await withIdentityDdlRaceRetry(async () =>
     fence(
       graphId,
-      async (
-        transaction: StoreTransactionBackend<SchemaWriteTransactionBackend>,
-      ) => {
-        const operation = enterOperation(openTransactionSession(transaction));
-        const target = operation.backend;
-        await lockIdentityDdl(target);
+      async (operation: Operation<SchemaWriteTransactionBackend>) => {
+        await lockIdentityDdl(operation);
         await executeIdentityDdl(
-          (ddl) => target.executeSchemaDdl(ddl),
-          identityTableDdl(tableNames),
+          (ddl) => dispatch(operation, "executeSchemaDdl", ddl),
+          ddlStatements,
         );
         await ports.recompute(operation);
       },
@@ -459,6 +476,9 @@ export async function withIdentityDdlRaceRetry<T>(
   }
 }
 
+/** What the identity DDL lock is taken through: the lock statement alone. */
+type IdentityDdlLockSource = KeyedSource<"execute">;
+
 /**
  * The DATABASE-scoped critical section for identity DDL.
  *
@@ -492,18 +512,22 @@ export async function withIdentityDdlRaceRetry<T>(
  * transitions run inside the backend's own schema-write transaction, so this
  * path is not reachable from an adopted frame today.
  *
- * Resolves a {@link resolveWriteFencePlan}: the `lock` arm takes the advisory
- * lock below, and the `engine-serialized` arm is the SQLite writer-slot case
- * this doc already describes.
+ * Reads the source's identity-bound `writeFencePlan`: the `lock` arm takes the
+ * advisory lock below, and the `engine-serialized` arm is the SQLite
+ * writer-slot case this doc already describes.
  */
-async function lockIdentityDdl(target: IdentityTarget): Promise<void> {
-  const plan = resolveWriteFencePlan(target);
+async function lockIdentityDdl(source: IdentityDdlLockSource): Promise<void> {
+  const plan = operationFacts(source).writeFencePlan;
   const fence = requireWriteFence(plan, "identity DDL", "keyed");
   switch (fence.kind) {
     case "lock":
     case "row": {
-      await target.execute(
-        asCompiledRowsSql(fence.sql.acquireKeyed(IDENTITY_DDL_LOCK_KEY, 0)),
+      await dispatch(
+        source,
+        "execute",
+        asControlSql(
+          asCompiledRowsSql(fence.sql.acquireKeyed(IDENTITY_DDL_LOCK_KEY, 0)),
+        ),
       );
       return;
     }
@@ -575,13 +599,24 @@ export async function identityKindCascadeNeeded(
   droppedNodeKinds: readonly string[],
 ): Promise<boolean> {
   if (droppedNodeKinds.length === 0) return false;
-  const ensureIdentityTables = backend.ensureIdentityTables;
-  if (ensureIdentityTables === undefined) return false;
-  const missingTables = await ensureIdentityTables(identityTableNames(schema), {
-    provisionMissing: false,
+  return withBackendRead(backend, async (operation) => {
+    if (!hasStatement(operation, "ensureIdentityTables")) return false;
+    const missingTables = await dispatch(
+      operation,
+      "ensureIdentityTables",
+      identityTableNames(schema),
+      {
+        provisionMissing: false,
+      },
+    );
+    if (missingTables.length > 0) return false;
+    return hasAssertionsTouchingKinds(
+      operation,
+      schema,
+      graphId,
+      droppedNodeKinds,
+    );
   });
-  if (missingTables.length > 0) return false;
-  return hasAssertionsTouchingKinds(backend, schema, graphId, droppedNodeKinds);
 }
 
 function assertIdentityStoragePresent(
@@ -660,19 +695,18 @@ async function bindSchemaCommitCapture<Engine extends TransactionBackend>(
   capture: SchemaCommitCapture | undefined,
 ): Promise<RecordedTransactionScope | undefined> {
   if (capture === undefined) return;
-  const target: OperationBackend = operation.backend;
   if (
     capture.source === "database" &&
-    !(await graphCapturesRecordedHistory(target, schema, graphId))
+    !(await graphCapturesRecordedHistory(operation, schema, graphId))
   ) {
     return;
   }
   return createRecordedTransactionScope(
     operation,
-    target,
+    operation.backend,
     capture.batchPointRead,
     schema,
-    transactionOwnsSqliteWriteLock(target),
+    transactionOwnsSqliteWriteLock(operation.backend),
   );
 }
 
@@ -699,7 +733,7 @@ async function bindSchemaCommitCapture<Engine extends TransactionBackend>(
  * fold scan and miss the closure.
  */
 export function identitySchemaCommitPreflight<G extends GraphDef>(
-  ctx: Omit<IdentityRebuildContext<G>, "backend">,
+  ctx: IdentityRebuildContext<G>,
   options: Readonly<{
     enablement: boolean;
     droppedNodeKinds?: readonly string[];
@@ -709,16 +743,15 @@ export function identitySchemaCommitPreflight<G extends GraphDef>(
   }>,
 ): (operation: Operation<SchemaCommitPreflightBackend>) => Promise<void> {
   return async (operation: Operation<SchemaCommitPreflightBackend>) => {
-    const target = operation.backend;
     await provisionDerivedRelationsInCommit(
-      target,
+      operation,
       ctx.graphId,
       options.provisionDerivedRelations ?? [],
     );
     // Taken before this step binds its capture scope, and on the transaction
     // itself: no memo of this session covers it yet.
-    await lockRecordedGraphWrite(target, ctx.graphId, undefined);
-    await lockIdentityGraph(target, ctx.graphId);
+    await lockRecordedGraphWrite(operation, ctx.graphId, undefined);
+    await lockIdentityGraph(operation, ctx.graphId);
     const captureScope = await bindSchemaCommitCapture(
       operation,
       ctx.schema,
@@ -736,12 +769,12 @@ export function identitySchemaCommitPreflight<G extends GraphDef>(
       // note to what actually changed rather than fabricating a boundary on a
       // commit that changed nothing.
       const before = await snapshotIdentityClosureClasses(
-        target,
+        operation,
         ctx.schema,
         ctx.graphId,
       );
       if (options.enablement) {
-        await lockIdentityEnablementNodes(target, ctx.schema);
+        await lockIdentityEnablementNodes(operation, ctx.schema);
         // Enablement must not ADOPT rows the rebuild below cannot see. A database
         // that was identity-enabled before, disabled, and then evolved can hold
         // assertions for kinds this schema never registers; they would stay
@@ -749,7 +782,7 @@ export function identitySchemaCommitPreflight<G extends GraphDef>(
         // On a true first enablement the ledger is empty and this is one scan.
         await withRecordedIdentityMutationTarget(
           operation,
-          target,
+          operation,
           (rawTarget, touch) =>
             purgeAssertionsWithUnregisteredKinds(
               rawTarget,
@@ -771,7 +804,7 @@ export function identitySchemaCommitPreflight<G extends GraphDef>(
         droppedNodeKinds.length > 0 ?
           await withRecordedIdentityMutationTarget(
             operation,
-            target,
+            operation,
             (rawTarget, touch) =>
               deleteAssertionsTouchingKinds(
                 rawTarget,
@@ -782,12 +815,9 @@ export function identitySchemaCommitPreflight<G extends GraphDef>(
               ),
           )
         : [];
-      await rebuildIdentityClosureForContext(
-        { ...ctx, backend: target },
-        operation,
-      );
+      await rebuildIdentityClosureForContext(ctx, operation);
       const transitions = await diffFullRebuildTransitions(
-        target,
+        operation,
         ctx,
         before,
         true,
@@ -795,7 +825,7 @@ export function identitySchemaCommitPreflight<G extends GraphDef>(
       if (transitions.length > 0) {
         await withRecordedIdentityMutationTarget(
           operation,
-          target,
+          operation,
           (_rawTarget, _touch, noteTransition) => {
             noteClassTransitions(ctx.graphId, noteTransition, transitions, {
               cause:
@@ -838,17 +868,19 @@ export function identitySchemaCommitPreflight<G extends GraphDef>(
  * (#445).
  */
 async function provisionDerivedRelationsInCommit(
-  target: OperationScoped<SchemaCommitPreflightBackend>,
+  operation: Operation<SchemaCommitPreflightBackend>,
   graphId: string,
   ddl: readonly string[],
 ): Promise<void> {
   if (ddl.length === 0) return;
-  const executeSchemaDdl = target.executeSchemaDdl;
-  if (executeSchemaDdl === undefined) {
+  if (!hasStatement(operation, "executeSchemaDdl")) {
     throw identityDerivedUpgradeUnsupportedError(graphId, ["executeSchemaDdl"]);
   }
-  await lockIdentityDdl(target);
-  await executeIdentityDdl((statement) => executeSchemaDdl(statement), ddl);
+  await lockIdentityDdl(operation);
+  await executeIdentityDdl(
+    (statement) => dispatch(operation, "executeSchemaDdl", statement),
+    ddl,
+  );
 }
 
 /**
@@ -876,11 +908,10 @@ export function identityKindCascadePreflight(
   return async <Engine extends TransactionBackend>(
     operation: Operation<Engine>,
   ) => {
-    const target: OperationBackend = operation.backend;
     // Taken before this step binds its capture scope, and on the transaction
     // itself: no memo of this session covers it yet.
-    await lockRecordedGraphWrite(target, ctx.graphId, undefined);
-    await lockIdentityGraph(target, ctx.graphId);
+    await lockRecordedGraphWrite(operation, ctx.graphId, undefined);
+    await lockIdentityGraph(operation, ctx.graphId);
     const captureScope = await bindSchemaCommitCapture(
       operation,
       ctx.schema,
@@ -893,7 +924,7 @@ export function identityKindCascadePreflight(
     try {
       await withRecordedIdentityMutationTarget(
         operation,
-        target,
+        operation,
         (rawTarget, touch) =>
           deleteAssertionsTouchingKinds(
             rawTarget,

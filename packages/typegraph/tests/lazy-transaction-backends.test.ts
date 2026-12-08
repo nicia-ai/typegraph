@@ -7,7 +7,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { backendKeys } from "../src/backend/derive-backend";
-import type { InternalOperationBackend } from "../src/backend/drizzle/operation-backend-core";
 import { createLocalPgliteBackend } from "../src/backend/postgres/pglite";
 import {
   resolveSchemaClearFence,
@@ -183,12 +182,9 @@ describe("PostgreSQL transaction-scoped clear fence", () => {
   it("checks table existence through the transaction backend it is registered on", async () => {
     const backend = await openPglite();
     const outcome = await backend.transaction(async (tx) => {
-      // The business transaction's object is the operation backend itself,
-      // which carries the schema-write member the clear fence reads.
-      const tableExists = vi.spyOn(
-        tx as unknown as InternalOperationBackend,
-        "tableExists",
-      );
+      // The clear fence probes the edge-claims relation through the catalog
+      // port of the transaction backend it is registered on.
+      const tableExists = vi.spyOn(requireDefined(tx.catalog), "tableExists");
       const fence = requireDefined(resolveSchemaClearFence(tx));
       const session = await fence(clearFenceParams(undefined));
       await session.drainWriters();

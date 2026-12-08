@@ -29,6 +29,7 @@ import { type SerializedSchema } from "../schema/types";
 // types from this file, but a type-only import is erased at runtime, so this
 // back-edge creates no value cycle.
 import { type EdgeCardinalityAxisRef } from "../store/claims/edge-claims";
+import type { ReadCall } from "../store/operation-scope";
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 
 // ============================================================
@@ -4544,8 +4545,8 @@ export type SchemaCommitPreflightBackend = TransactionBackend &
  * @internal
  */
 export type TransactionReadAdmission = Readonly<{
-  enter: () => TransactionBackend;
-  exit: () => void;
+  enter: () => ReadCall<TransactionBackend>;
+  exit: (read: ReadCall<TransactionBackend>) => void;
 }>;
 
 /**
@@ -4586,11 +4587,12 @@ export function createTransactionReadBackend(
       {}
     : { vectorStrategy: backend.vectorStrategy }),
     getNode: async (graphId, kind, id) => {
-      const transaction = reads.enter();
+      const read = reads.enter();
+      const transaction = read.backend;
       try {
         return await transaction.getNode(graphId, kind, id);
       } finally {
-        reads.exit();
+        reads.exit(read);
       }
     },
     ...(backend.getNodes === undefined ?
@@ -4601,7 +4603,8 @@ export function createTransactionReadBackend(
           kind: string,
           ids: readonly string[],
         ) => {
-          const transaction = reads.enter();
+          const read = reads.enter();
+          const transaction = read.backend;
           try {
             return await presentReadMember(transaction, "getNodes")(
               graphId,
@@ -4609,94 +4612,103 @@ export function createTransactionReadBackend(
               ids,
             );
           } finally {
-            reads.exit();
+            reads.exit(read);
           }
         },
       }),
     getEdge: async (graphId, id) => {
-      const transaction = reads.enter();
+      const read = reads.enter();
+      const transaction = read.backend;
       try {
         return await transaction.getEdge(graphId, id);
       } finally {
-        reads.exit();
+        reads.exit(read);
       }
     },
     ...(backend.getEdges === undefined ?
       {}
     : {
         getEdges: async (graphId: string, ids: readonly string[]) => {
-          const transaction = reads.enter();
+          const read = reads.enter();
+          const transaction = read.backend;
           try {
             return await presentReadMember(transaction, "getEdges")(
               graphId,
               ids,
             );
           } finally {
-            reads.exit();
+            reads.exit(read);
           }
         },
       }),
     countEdgesAtEndpoint: async (params) => {
-      const transaction = reads.enter();
+      const read = reads.enter();
+      const transaction = read.backend;
       try {
         return await transaction.countEdgesAtEndpoint(params);
       } finally {
-        reads.exit();
+        reads.exit(read);
       }
     },
     edgeExistsBetween: async (params) => {
-      const transaction = reads.enter();
+      const read = reads.enter();
+      const transaction = read.backend;
       try {
         return await transaction.edgeExistsBetween(params);
       } finally {
-        reads.exit();
+        reads.exit(read);
       }
     },
     findEdgesConnectedTo: async (params) => {
-      const transaction = reads.enter();
+      const read = reads.enter();
+      const transaction = read.backend;
       try {
         return await transaction.findEdgesConnectedTo(params);
       } finally {
-        reads.exit();
+        reads.exit(read);
       }
     },
     findNodesByKind: async (params) => {
-      const transaction = reads.enter();
+      const read = reads.enter();
+      const transaction = read.backend;
       try {
         return await transaction.findNodesByKind(params);
       } finally {
-        reads.exit();
+        reads.exit(read);
       }
     },
     ...(backend.findNodesAcrossKinds === undefined ?
       {}
     : {
         findNodesAcrossKinds: async (params: FindRowsAcrossKindsParams) => {
-          const transaction = reads.enter();
+          const read = reads.enter();
+          const transaction = read.backend;
           try {
             return await presentReadMember(
               transaction,
               "findNodesAcrossKinds",
             )(params);
           } finally {
-            reads.exit();
+            reads.exit(read);
           }
         },
       }),
     countNodesByKind: async (params) => {
-      const transaction = reads.enter();
+      const read = reads.enter();
+      const transaction = read.backend;
       try {
         return await transaction.countNodesByKind(params);
       } finally {
-        reads.exit();
+        reads.exit(read);
       }
     },
     findEdgesByKind: async (params) => {
-      const transaction = reads.enter();
+      const read = reads.enter();
+      const transaction = read.backend;
       try {
         return await transaction.findEdgesByKind(params);
       } finally {
-        reads.exit();
+        reads.exit(read);
       }
     },
     ...(backend.findActiveEdgesBySourceV1 === undefined ?
@@ -4705,14 +4717,15 @@ export function createTransactionReadBackend(
         findActiveEdgesBySourceV1: async (
           params: FindActiveEdgesBySourceV1Params,
         ) => {
-          const transaction = reads.enter();
+          const read = reads.enter();
+          const transaction = read.backend;
           try {
             return await presentReadMember(
               transaction,
               "findActiveEdgesBySourceV1",
             )(params);
           } finally {
-            reads.exit();
+            reads.exit(read);
           }
         },
       }),
@@ -4720,39 +4733,43 @@ export function createTransactionReadBackend(
       {}
     : {
         findEdgesAcrossKinds: async (params: FindRowsAcrossKindsParams) => {
-          const transaction = reads.enter();
+          const read = reads.enter();
+          const transaction = read.backend;
           try {
             return await presentReadMember(
               transaction,
               "findEdgesAcrossKinds",
             )(params);
           } finally {
-            reads.exit();
+            reads.exit(read);
           }
         },
       }),
     countEdgesByKind: async (params) => {
-      const transaction = reads.enter();
+      const read = reads.enter();
+      const transaction = read.backend;
       try {
         return await transaction.countEdgesByKind(params);
       } finally {
-        reads.exit();
+        reads.exit(read);
       }
     },
     getActiveSchema: async (graphId) => {
-      const transaction = reads.enter();
+      const read = reads.enter();
+      const transaction = read.backend;
       try {
         return await transaction.getActiveSchema(graphId);
       } finally {
-        reads.exit();
+        reads.exit(read);
       }
     },
     getSchemaVersion: async (graphId, version) => {
-      const transaction = reads.enter();
+      const read = reads.enter();
+      const transaction = read.backend;
       try {
         return await transaction.getSchemaVersion(graphId, version);
       } finally {
-        reads.exit();
+        reads.exit(read);
       }
     },
     ...(compileSql === undefined ?

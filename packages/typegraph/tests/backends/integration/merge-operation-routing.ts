@@ -17,8 +17,14 @@
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
-import { defineEdge, defineGraph, defineNode } from "../../../src";
+import {
+  createAdapterStoreWithSchema,
+  defineEdge,
+  defineGraph,
+  defineNode,
+} from "../../../src";
 import { deriveBackend } from "../../../src/backend/derive-backend";
+import type { UnitId } from "../../../src/backend/kernel/api";
 import type { GraphBackend } from "../../../src/backend/types";
 import {
   applyMergePlanInTransaction,
@@ -32,6 +38,12 @@ import { asBranchId } from "../../../src/graph-merge/types";
 import { storeOperationsTableName } from "../../../src/query/compiler/schema";
 import { renderSql, type SqlFragment } from "../../../src/query/sql-fragment";
 import * as operationScope from "../../../src/store/operation-scope";
+import { requireDefined } from "../../../src/utils/presence";
+import { prefixedTableNames } from "../../helpers/traced-connection";
+import {
+  isKernelDispatchInProgress,
+  observeKernelDispatches,
+} from "./kernel-routing-recorder";
 import type { IntegrationTestContext } from "./test-context";
 
 const Item = defineNode("Item", { schema: z.object({ name: z.string() }) });
@@ -58,6 +70,7 @@ function statementText(
   args: readonly unknown[],
   dialect: GraphBackend["dialect"],
 ): string | undefined {
+  if (member === "executeRaw" && typeof args[0] === "string") return args[0];
   if (member !== "execute" && member !== "executeStatement") return undefined;
   return renderSql(args[0] as SqlFragment, dialect).sql;
 }
@@ -72,9 +85,16 @@ function statementText(
 function routeOperationsThroughRecordingHandles(
   calls: RoutedCall[],
   entered: operationScope.TransactionSession[] = [],
+  runtimeOperations: operationScope.Operation[] = [],
+  dispatchedCalls: RoutedCall[] = [],
 ) {
   const enterOperation = operationScope.enterOperation;
   const enterTransactionOperation = operationScope.enterTransactionOperation;
+  const operationEntries: {
+    operation: operationScope.Operation;
+    session: operationScope.TransactionSession;
+    runtime: boolean;
+  }[] = [];
   // How many recorded calls are on the stack: a handle forwards to the handle
   // beneath it synchronously, so a call made while one is already running is
   // that call passing through a lower operation's handle, not a new one.
@@ -94,7 +114,7 @@ function routeOperationsThroughRecordingHandles(
         call: (...args: Arguments) => Result,
       ): (...args: Arguments) => Result {
         return (...args) => {
-          if (forwarding === 0) {
+          if (forwarding === 0 && !isKernelDispatchInProgress()) {
             calls.push({
               session,
               member,
@@ -143,13 +163,43 @@ function routeOperationsThroughRecordingHandles(
     // through this operation too: where it is a different object from the
     // handle (a history session's capture surface), its own derivation.
     const control = operationScope.operationEntryControl(entry) as GraphBackend;
-    const routed: object = {
-      ...entry,
-      backend: handle,
-      control: control === transaction ? handle : recordingHandle(control),
-    };
-    return routed as operationScope.OperationEntry;
+    const routed = deriveBackend(entry as operationScope.Operation, {
+      backend: handle as unknown as operationScope.OperationBackend,
+      control: (control === transaction ? handle : (
+        recordingHandle(control)
+      )) as unknown as operationScope.OperationBackend,
+    });
+    operationEntries.push({ operation: routed, session, runtime });
+    if (runtime) runtimeOperations.push(routed);
+    return routed;
   }
+  const stopRecordingDispatches = observeKernelDispatches((record) => {
+    const matched = operationEntries.filter((enteredOperation) => {
+      const view = operationScope.kernelViewOf(enteredOperation.operation);
+      return (
+        view?.calls.get(record.call) === "active" &&
+        operationScope.kernelSessionOf(enteredOperation.session).generation ===
+          record.generation &&
+        operationScope.kernelOperationOf(enteredOperation.operation).scope
+          .call === record.call
+      );
+    });
+    const enteredOperation =
+      matched.find((candidate) => candidate.runtime) ?? matched.at(-1);
+    if (enteredOperation === undefined) return;
+    const call = {
+      session: enteredOperation.session,
+      member: record.key,
+      runtime: enteredOperation.runtime,
+      sql: statementText(
+        record.key,
+        record.args,
+        enteredOperation.operation.backend.dialect,
+      ),
+    };
+    calls.push(call);
+    dispatchedCalls.push(call);
+  });
   const spies = [
     vi
       .spyOn(operationScope, "enterOperation")
@@ -168,6 +218,7 @@ function routeOperationsThroughRecordingHandles(
       ),
   ];
   return () => {
+    stopRecordingDispatches();
     for (const spy of spies) spy.mockRestore();
   };
 }
@@ -225,7 +276,13 @@ export function registerMergeOperationRoutingIntegrationTests(
 
       const calls: RoutedCall[] = [];
       const entered: operationScope.TransactionSession[] = [];
-      const restore = routeOperationsThroughRecordingHandles(calls, entered);
+      const dispatchedCalls: RoutedCall[] = [];
+      const restore = routeOperationsThroughRecordingHandles(
+        calls,
+        entered,
+        [],
+        dispatchedCalls,
+      );
       try {
         const observed = await target.transaction(async (tx) => {
           // A read learns the session: the apply refuses a transaction that
@@ -258,6 +315,7 @@ export function registerMergeOperationRoutingIntegrationTests(
           routedThroughItsOperation: true,
           ofThisSession: true,
         });
+        expect(dispatchedCalls.length).toBeGreaterThan(0);
       } finally {
         restore();
       }
@@ -270,143 +328,306 @@ export function registerMergeOperationRoutingIntegrationTests(
       expect(names).toEqual(["added", "kept"]);
     });
 
-    it("a durable Store operation sends its own statements through the operation it entered in the session it opened", async () => {
-      const store = await context.createHistoryStore(graph);
-      if (store.backend.capabilities.durableStoreOperations !== true) return;
-      const request = {
-        target: await captureStoreOperationTarget(store),
-        idempotencyKey: "routing",
-        metadata: { caller: "routing" },
-        mutation: { id: "created" },
-      };
-
-      const calls: RoutedCall[] = [];
-      const entered: operationScope.TransactionSession[] = [];
-      const restore = routeOperationsThroughRecordingHandles(calls, entered);
-      let observed: unknown;
-      let hostSession: operationScope.TransactionSession | undefined;
+    it("a durable Store operation routes its statements in its session, writing evidence on the firing layer's operation", async () => {
+      const traced = await context.openTracedConnection([
+        prefixedTableNames("durable_operation_routing"),
+      ]);
       try {
-        const outcome = unwrap(
-          await operateStore(store, request, async (tx) => {
-            // A read learns the session of the transaction the call opened.
-            const before = calls.length;
-            await tx
-              .query()
-              .from("Item", "item")
-              .select((ctx) => ctx.item.name)
-              .execute();
-            const session = calls[before]?.session;
-            if (session === undefined)
-              throw new Error("the read entered no operation of a session");
-            hostSession = session;
-            await tx.nodes.Item.create({ name: "created" }, { id: "created" });
-            observed = routing(calls, session);
-            return { id: "created" };
-          }),
+        const [store] = await createAdapterStoreWithSchema(
+          graph,
+          requireDefined(traced.backends[0]),
+          { history: true },
         );
-        expect(outcome.outcome).toBe("applied");
-      } finally {
-        restore();
-      }
-      expect(observed).toEqual({
-        routedThroughItsOperation: true,
-        ofThisSession: true,
-      });
-      // The evidence row is written at pre-commit, by the operation the
-      // durable call entered, beneath the capture surface of its session.
-      const ledger = storeOperationsTableName(store.revisionSchema);
-      expect({
-        evidenceInserts: calls
+        if (store.backend.capabilities.durableStoreOperations !== true) return;
+        const request = {
+          target: await captureStoreOperationTarget(store),
+          idempotencyKey: "routing",
+          metadata: { caller: "routing" },
+          mutation: { id: "created" },
+        };
+
+        const calls: RoutedCall[] = [];
+        const entered: operationScope.TransactionSession[] = [];
+        const dispatchedCalls: RoutedCall[] = [];
+        const restore = routeOperationsThroughRecordingHandles(
+          calls,
+          entered,
+          [],
+          dispatchedCalls,
+        );
+        traced.reset();
+        let observed: unknown;
+        let hostSession: operationScope.TransactionSession | undefined;
+        try {
+          const outcome = unwrap(
+            await operateStore(store, request, async (tx) => {
+              // A read learns the session of the transaction the call opened.
+              const before = calls.length;
+              await tx
+                .query()
+                .from("Item", "item")
+                .select((ctx) => ctx.item.name)
+                .execute();
+              const session = calls[before]?.session;
+              if (session === undefined)
+                throw new Error("the read entered no operation of a session");
+              hostSession = session;
+              await tx.nodes.Item.create(
+                { name: "created" },
+                { id: "created" },
+              );
+              observed = routing(calls, session);
+              return { id: "created" };
+            }),
+          );
+          expect(outcome.outcome).toBe("applied");
+        } finally {
+          restore();
+        }
+        expect(observed).toEqual({
+          routedThroughItsOperation: true,
+          ofThisSession: true,
+        });
+        expect(dispatchedCalls.length).toBeGreaterThan(0);
+        // K2a fires pre-commit evidence through another operation of the
+        // same session, beneath the capture surface.
+        const ledger = storeOperationsTableName(store.revisionSchema);
+        expect({
+          evidenceInserts: calls
+            .filter(
+              (call) =>
+                call.sql?.trimStart().startsWith("INSERT INTO ") === true &&
+                call.sql.includes(ledger),
+            )
+            .map((call) =>
+              hostSession === undefined ? "no session" : (
+                routeOf(call, hostSession)
+              ),
+            ),
+        }).toEqual({ evidenceInserts: ["another operation of its session"] });
+        const spyEvidenceSql = calls
           .filter(
             (call) =>
               call.sql?.trimStart().startsWith("INSERT INTO ") === true &&
               call.sql.includes(ledger),
           )
-          .map((call) =>
-            hostSession === undefined ? "no session" : (
-              routeOf(call, hostSession)
-            ),
-          ),
-      }).toEqual({ evidenceInserts: ["its operation"] });
+          .map((call) => requireDefined(call.sql));
+        const driverEvidenceSql = traced
+          .statements()
+          .filter(
+            (statement) =>
+              statement.text.trimStart().startsWith("INSERT INTO ") &&
+              statement.text.includes(ledger),
+          )
+          .map((statement) => statement.text);
+        expect(spyEvidenceSql).toEqual(driverEvidenceSql);
+        expect(driverEvidenceSql).toHaveLength(1);
+      } finally {
+        await traced.close();
+      }
     });
 
     it("a history-enabled adopted merge apply takes and releases its savepoint through the operation it entered", async () => {
-      const target = await context.createHistoryStore(graph);
-      await target.nodes.Item.create({ name: "kept" }, { id: "kept" });
-      const source = unwrap(
-        await branch(target, () => context.createIsolatedBackend(), {
-          id: asBranchId("routing-history"),
-        }),
-      );
-      await source.store.nodes.Item.create({ name: "added" }, { id: "added" });
-      const artifact = unwrap(await planMerge(target, [source]));
+      const traced = await context.openTracedConnection([
+        prefixedTableNames("merge_operation_routing"),
+      ]);
+      try {
+        const [target] = await createAdapterStoreWithSchema(
+          graph,
+          requireDefined(traced.backends[0]),
+          { history: true },
+        );
+        await target.nodes.Item.create({ name: "kept" }, { id: "kept" });
+        const source = unwrap(
+          await branch(target, () => context.createIsolatedBackend(), {
+            id: asBranchId("routing-history"),
+          }),
+        );
+        await source.store.nodes.Item.create(
+          { name: "added" },
+          { id: "added" },
+        );
+        const artifact = unwrap(await planMerge(target, [source]));
 
-      /** The savepoint statements a call sent through an operation handle. */
-      const savepointStatements = (
-        calls: readonly RoutedCall[],
-        session: operationScope.TransactionSession,
-      ) =>
-        calls
-          .filter(
-            (call) => call.sql?.includes("typegraph_merge_apply") === true,
-          )
-          .map((call) => ({
-            statement: call.sql?.split(" ")[0],
-            through: routeOf(call, session),
-          }));
+        /** The savepoint statements a call sent through an operation handle. */
+        const savepointStatements = (
+          calls: readonly RoutedCall[],
+          session: operationScope.TransactionSession,
+        ) =>
+          calls
+            .filter(
+              (call) => call.sql?.includes("typegraph_merge_apply") === true,
+            )
+            .map((call) => ({
+              statement: call.sql?.split(" ")[0],
+              through: routeOf(call, session),
+            }));
 
-      /** The session a read inside `tx` enters its operation from. */
-      const readSession = async (
-        tx: Parameters<Parameters<typeof target.transaction>[0]>[0],
-        calls: RoutedCall[],
-      ): Promise<operationScope.TransactionSession> => {
-        calls.length = 0;
-        await tx
+        /** The session a read inside `tx` enters its operation from. */
+        const readSession = async (
+          tx: Parameters<Parameters<typeof target.transaction>[0]>[0],
+          calls: RoutedCall[],
+        ): Promise<operationScope.TransactionSession> => {
+          calls.length = 0;
+          await tx
+            .query()
+            .from("Item", "item")
+            .select((ctx) => ctx.item.name)
+            .execute();
+          const session = calls[0]?.session;
+          if (session === undefined)
+            throw new Error("the read entered no operation of a session");
+          calls.length = 0;
+          return session;
+        };
+
+        const calls: RoutedCall[] = [];
+        const entered: operationScope.TransactionSession[] = [];
+        const runtimeOperations: operationScope.Operation[] = [];
+        const dispatchedCalls: RoutedCall[] = [];
+        const restore = routeOperationsThroughRecordingHandles(
+          calls,
+          entered,
+          runtimeOperations,
+          dispatchedCalls,
+        );
+        const unitIds = new Map<string, UnitId>();
+        const unitStatements: string[] = [];
+        let previousUnits = new Set<UnitId>();
+        function expectMergeUnitState(
+          enteredOperation: operationScope.Operation,
+          currentView: NonNullable<
+            ReturnType<typeof operationScope.kernelViewOf>
+          >,
+          controlKind: string | undefined,
+          name: string,
+        ): void {
+          const kernel = operationScope.kernelOperationOf(enteredOperation);
+          expect(currentView.gen).toBe("live");
+          expect(currentView.calls.get(kernel.scope.call)).toBe("active");
+          expect(kernel.scope.generation).toBe(
+            operationScope.kernelSessionOf(
+              operationScope.operationSession(enteredOperation),
+            ).generation,
+          );
+          function expectOpenedUnit(): void {
+            const generationUnitId = requireDefined(kernel.scope.path[0]).unit;
+            expect(currentView.units.get(generationUnitId)).toMatchObject({
+              parent: undefined,
+              holder: undefined,
+              state: "open",
+            });
+            const newlyOpened = [...currentView.units.keys()].filter(
+              (unitId) =>
+                unitId !== generationUnitId && !previousUnits.has(unitId),
+            );
+            expect(newlyOpened).toHaveLength(1);
+            const unitId = requireDefined(newlyOpened[0]);
+            expect(currentView.units.get(unitId)).toMatchObject({
+              state: "open",
+              holder: kernel.scope.call,
+            });
+            unitIds.set(name, unitId);
+          }
+          function expectReleasedUnit(): void {
+            const unitId = requireDefined(unitIds.get(name));
+            expect(currentView.units.get(unitId)).toMatchObject({
+              state: "open",
+              holder: kernel.scope.call,
+            });
+          }
+          if (controlKind === "SAVEPOINT") expectOpenedUnit();
+          else if (controlKind === "RELEASE") expectReleasedUnit();
+        }
+        traced.reset();
+        function watchNextStatement(): void {
+          traced.interleave(1, () => {
+            const statement = requireDefined(traced.statements().at(-1));
+            const operation = runtimeOperations.at(-1);
+            const view =
+              operation === undefined ? undefined : (
+                operationScope.kernelViewOf(operation)
+              );
+            const control =
+              /^(SAVEPOINT|RELEASE)(?: SAVEPOINT)?\s+"?([^"\s;]+)"?/i.exec(
+                statement.text.trim(),
+              );
+            const name = control?.[2];
+            if (name === "typegraph_merge_apply") {
+              const enteredOperation = requireDefined(operation);
+              const currentView = requireDefined(view);
+              expectMergeUnitState(
+                enteredOperation,
+                currentView,
+                control?.[1],
+                name,
+              );
+              unitStatements.push(statement.text);
+              calls.push({
+                session: operationScope.operationSession(enteredOperation),
+                member: "unit",
+                runtime: true,
+                sql: statement.text,
+              });
+            }
+            previousUnits = new Set(view?.units.keys());
+            watchNextStatement();
+          });
+        }
+        watchNextStatement();
+        try {
+          // Applied: the savepoint is taken and released.
+          const applied = await target.transaction(async (tx) => {
+            const session = await readSession(tx, calls);
+            const report = await applyMergePlanInTransaction(
+              target,
+              tx,
+              artifact,
+            );
+            return {
+              nodes: report.merged.nodes,
+              savepoint: savepointStatements(calls, session),
+            };
+          });
+          expect(applied.nodes).toBe(1);
+          // SAVEPOINT and RELEASE run beneath the capture surface, through the
+          // operation the apply entered.
+          expect(applied.savepoint).toEqual([
+            { statement: "SAVEPOINT", through: "its operation" },
+            { statement: "RELEASE", through: "its operation" },
+          ]);
+          expect(dispatchedCalls.length).toBeGreaterThan(0);
+          const driverStatements = traced
+            .statements()
+            .filter((statement) =>
+              statement.text.includes("typegraph_merge_apply"),
+            )
+            .map((statement) => statement.text);
+          expect(unitStatements).toEqual(driverStatements);
+          expect(unitStatements).toHaveLength(2);
+          const releasedUnit = requireDefined(
+            unitIds.get("typegraph_merge_apply"),
+          );
+          const finished = requireDefined(
+            operationScope.kernelViewOf(
+              requireDefined(runtimeOperations.at(-1)),
+            ),
+          );
+          expect(finished.units.has(releasedUnit)).toBe(false);
+          expect(finished.retiredUnits.has(releasedUnit)).toBe(false);
+        } finally {
+          restore();
+        }
+        const names = await target
           .query()
           .from("Item", "item")
+          .orderBy("item", "name")
           .select((ctx) => ctx.item.name)
           .execute();
-        const session = calls[0]?.session;
-        if (session === undefined)
-          throw new Error("the read entered no operation of a session");
-        calls.length = 0;
-        return session;
-      };
-
-      const calls: RoutedCall[] = [];
-      const entered: operationScope.TransactionSession[] = [];
-      const restore = routeOperationsThroughRecordingHandles(calls, entered);
-      try {
-        // Applied: the savepoint is taken and released.
-        const applied = await target.transaction(async (tx) => {
-          const session = await readSession(tx, calls);
-          const report = await applyMergePlanInTransaction(
-            target,
-            tx,
-            artifact,
-          );
-          return {
-            nodes: report.merged.nodes,
-            savepoint: savepointStatements(calls, session),
-          };
-        });
-        expect(applied.nodes).toBe(1);
-        // SAVEPOINT and RELEASE run beneath the capture surface, through the
-        // operation the apply entered.
-        expect(applied.savepoint).toEqual([
-          { statement: "SAVEPOINT", through: "its operation" },
-          { statement: "RELEASE", through: "its operation" },
-        ]);
+        expect(names).toEqual(["added", "kept"]);
       } finally {
-        restore();
+        await traced.close();
       }
-      const names = await target
-        .query()
-        .from("Item", "item")
-        .orderBy("item", "name")
-        .select((ctx) => ctx.item.name)
-        .execute();
-      expect(names).toEqual(["added", "kept"]);
     });
   });
 }

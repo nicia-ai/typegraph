@@ -19,7 +19,12 @@ import {
   recordedInstantRevision,
   recordedInstantWallTime,
 } from "../src/core/temporal";
-import { IdentityContradictionError, ValidationError } from "../src/errors";
+import {
+  IdentityContradictionError,
+  NodeNotFoundError,
+  TransactionDoomedError,
+  ValidationError,
+} from "../src/errors";
 import { type IdentityTransferAssertion } from "../src/identity/service";
 import { applyIdentityChangesForContext } from "../src/identity/service-interchange-write";
 import { pruneIdentityTransitions } from "../src/identity-entry";
@@ -2861,5 +2866,89 @@ describe("deleting a node without identity", () => {
       `),
     );
     expect(requireDefined(remaining[0]).total).toBe(0);
+  });
+});
+
+/**
+ * A backend whose transactions, once armed, raise a `NodeNotFoundError` — a
+ * failure the import reports per assertion — right after the statement that
+ * writes an identity assertion row has run.
+ */
+function failingAfterAssertionWriteBackend(): Readonly<{
+  backend: GraphBackend;
+  arm: () => void;
+}> {
+  const base = createTestBackend();
+  const assertionsTable = createSqlSchema(
+    base.tableNames,
+  ).identityAssertionsTable;
+  const tableName = requireDefined(
+    assertionsTable.chunks.find((chunk) => chunk.kind === "identifier"),
+  ).value;
+  let armed = false;
+
+  function failAfterAssertionWrite(
+    target: TransactionBackend,
+  ): TransactionBackend {
+    return new Proxy(target, {
+      get(source, property, receiver) {
+        const value: unknown = Reflect.get(source, property, receiver);
+        if (property !== "executeStatement" || typeof value !== "function") {
+          return value;
+        }
+        const method = value as (query: CompiledStatementSql) => Promise<void>;
+        return async (query: CompiledStatementSql) => {
+          await method.call(source, query);
+          const text = fragmentText(query);
+          if (armed && text.includes("INSERT") && text.includes(tableName)) {
+            armed = false;
+            throw new NodeNotFoundError("Person", "after-the-write");
+          }
+        };
+      },
+    });
+  }
+
+  const backend: GraphBackend = deriveBackend(base, {
+    transaction: (fn, options) =>
+      base.transaction((tx) => fn(failAfterAssertionWrite(tx)), options),
+  });
+  return {
+    backend,
+    arm: () => {
+      armed = true;
+    },
+  };
+}
+
+describe("an identity assertion that fails after its write", () => {
+  it("dooms the import rather than reporting the assertion and committing its row", async () => {
+    const source = await createInitializedStore(graph, createTestBackend());
+    const alice = await source.nodes.Person.create(
+      { name: "Alice" },
+      { id: "alice" },
+    );
+    const author = await source.nodes.Author.create(
+      { penName: "A." },
+      { id: "author" },
+    );
+    await source.identity.assertSame(alice, author);
+    const document = await exportGraph(source);
+
+    const { backend, arm } = failingAfterAssertionWriteBackend();
+    const target = await createInitializedStore(graph, backend);
+    arm();
+    const outcome = await importGraph(target, document, {
+      onConflict: "skip",
+    }).catch((error: unknown) => error);
+    console.info("import outcome after a failed assertion write", outcome);
+
+    // REVERT CHECK: with the coordinator catching the failure without
+    // `rowOutcome`, the import reports the assertion as failed and commits
+    // its row, with no closure behind it.
+    expect(outcome).toBeInstanceOf(TransactionDoomedError);
+    const restored = await exportGraph(target);
+    expect(restored.nodes).toEqual([]);
+    expect(restored.identity?.assertions ?? []).toEqual([]);
   });
 });

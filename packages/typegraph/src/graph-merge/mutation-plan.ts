@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { dispatch } from "../backend/statements";
 import {
   type EdgeRow,
   type LineageDelta,
@@ -21,6 +22,7 @@ import {
   assertEdgeIdentityMatches,
   edgeIdentityFromRow,
 } from "../store/operations/edge-identity";
+import { withRootRead } from "../store/statements";
 import {
   type PartialPropsInput,
   type PropsInput,
@@ -69,7 +71,7 @@ import {
   matchIdentityOwnersAreCloneVisible,
   sparseCandidateWorkingCopyStrategy,
 } from "./sparse-candidate-branch";
-import { type Store, storeBackend } from "./typegraph-internal";
+import { type Store } from "./typegraph-internal";
 import { asBranchId, type GraphBranch } from "./types";
 import { cloneWorkingCopyStrategy, type MakeBackend } from "./working-copy";
 
@@ -667,7 +669,6 @@ async function observe<G extends GraphDef>(
   candidate: GraphBranch<G>,
   steps: readonly Step[],
 ): Promise<Observation> {
-  const backend = storeBackend(candidate.store);
   const baseline = requireDefined(
     await candidate.store.lineageRevisionNow(),
     "Mutation staging requires changed-key lineage.",
@@ -688,15 +689,21 @@ async function observe<G extends GraphDef>(
         { details: { capability: "completeChangedKeys" } },
       );
     for (const ref of delta.nodes) {
-      const row = await backend.getNode(
-        candidate.store.graphId,
-        ref.kind,
-        ref.id,
+      const row = await withRootRead(candidate.store, (operation) =>
+        dispatch(
+          operation,
+          "getNode",
+          candidate.store.graphId,
+          ref.kind,
+          ref.id,
+        ),
       );
       if (row !== undefined && row.deleted_at === undefined) nodes.push(row);
     }
     for (const ref of delta.edges) {
-      const row = await backend.getEdge(candidate.store.graphId, ref.id);
+      const row = await withRootRead(candidate.store, (operation) =>
+        dispatch(operation, "getEdge", candidate.store.graphId, ref.id),
+      );
       if (row !== undefined && row.deleted_at === undefined) edges.push(row);
     }
     previous = requireDefined(await candidate.store.lineageRevisionNow());
@@ -713,12 +720,9 @@ async function validateFinalPostimages<G extends GraphDef>(
       "Mutation staging requires complete final changed keys.",
       { details: { capability: "completeChangedKeys" } },
     );
-  const backend = storeBackend(candidate.store);
   for (const ref of keys.nodes) {
-    const row = await backend.getNode(
-      candidate.store.graphId,
-      ref.kind,
-      ref.id,
+    const row = await withRootRead(candidate.store, (operation) =>
+      dispatch(operation, "getNode", candidate.store.graphId, ref.kind, ref.id),
     );
     if (row !== undefined && row.deleted_at === undefined)
       assertStableMergePostimage(
@@ -727,7 +731,9 @@ async function validateFinalPostimages<G extends GraphDef>(
       );
   }
   for (const ref of keys.edges) {
-    const row = await backend.getEdge(candidate.store.graphId, ref.id);
+    const row = await withRootRead(candidate.store, (operation) =>
+      dispatch(operation, "getEdge", candidate.store.graphId, ref.id),
+    );
     if (row !== undefined && row.deleted_at === undefined)
       assertStableMergePostimage(
         candidate.store.graph.edges[ref.kind]?.type.schema,
@@ -808,7 +814,6 @@ async function planMutationSteps<G extends GraphDef>(
       if (targetScope.scope === "full")
         throw new CandidatePlanningScopeError(targetScope);
     }
-    const backend = storeBackend(target);
     const edgeRows: EdgeRow[] = [];
     const writeSet: CandidateWriteSet = {
       formatVersion: 1,
@@ -828,14 +833,18 @@ async function planMutationSteps<G extends GraphDef>(
           });
           if (step.deletion)
             edgeRows.push(
-              ...(await backend.findEdgesConnectedTo({
-                graphId: target.graphId,
-                nodeKind: step.kind,
-                nodeId: step.id,
-              })),
+              ...(await withRootRead(target, (operation) =>
+                dispatch(operation, "findEdgesConnectedTo", {
+                  graphId: target.graphId,
+                  nodeKind: step.kind,
+                  nodeId: step.id,
+                }),
+              )),
             );
         } else {
-          const existing = await backend.getEdge(target.graphId, step.id);
+          const existing = await withRootRead(target, (operation) =>
+            dispatch(operation, "getEdge", target.graphId, step.id),
+          );
           // Tombstones are absent from staging but still own their edge kind.
           if (step.deletion && existing !== undefined)
             assertEdgeIdentityMatches(
@@ -915,12 +924,14 @@ async function planMutationSteps<G extends GraphDef>(
     const additionalNodes: MergePlanEntityRef[] = [];
     for (const group of probes)
       for (const key of group.keys) {
-        const owner = await backend.checkUnique({
-          graphId: target.graphId,
-          nodeKind: group.nodeKind,
-          constraintName: group.constraintName,
-          key,
-        });
+        const owner = await withRootRead(target, (operation) =>
+          dispatch(operation, "checkUnique", {
+            graphId: target.graphId,
+            nodeKind: group.nodeKind,
+            constraintName: group.constraintName,
+            key,
+          }),
+        );
         if (owner !== undefined)
           additionalNodes.push({
             kind: owner.concrete_kind,
@@ -1064,15 +1075,17 @@ async function planMutationSteps<G extends GraphDef>(
       );
       const nodeResurrections: MergePlanEntityRef[] = [];
       for (const [key, ref] of created) {
-        const original = await backend.getNode(
-          target.graphId,
-          ref.kind,
-          ref.id,
+        const original = await withRootRead(target, (operation) =>
+          dispatch(operation, "getNode", target.graphId, ref.kind, ref.id),
         );
-        const final = await storeBackend(strict.candidate.store).getNode(
-          strict.candidate.store.graphId,
-          ref.kind,
-          ref.id,
+        const final = await withRootRead(strict.candidate.store, (operation) =>
+          dispatch(
+            operation,
+            "getNode",
+            strict.candidate.store.graphId,
+            ref.kind,
+            ref.id,
+          ),
         );
         if (
           original === undefined ||

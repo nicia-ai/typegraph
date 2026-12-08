@@ -278,7 +278,7 @@ describe("postgres-js driver — coercion sanity", () => {
     const settings = await backend.transaction(async (tx) => {
       await requireDefined(tx.executeTemporaryStatement)(
         asCompiledTemporaryStatementSql(
-          portableSql`CREATE TEMP TABLE iterative_probe (value INTEGER)`,
+          portableSql`CREATE TEMP TABLE typegraph_iterative_probe (value INTEGER)`,
         ),
       );
       const rows = await tx.execute<
@@ -295,7 +295,7 @@ describe("postgres-js driver — coercion sanity", () => {
       );
       await requireDefined(tx.executeTemporaryStatement)(
         asCompiledTemporaryStatementSql(
-          portableSql`DROP TABLE iterative_probe`,
+          portableSql`DROP TABLE typegraph_iterative_probe`,
         ),
       );
       return rows;

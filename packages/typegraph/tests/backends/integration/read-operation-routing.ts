@@ -69,8 +69,10 @@ function routeOperationsThroughRecordingHandles(
       findNodesByKind: recorded("findNodesByKind", transaction.findNodesByKind),
       getActiveSchema: recorded("getActiveSchema", transaction.getActiveSchema),
     });
-    const routed: object = { ...entry, backend: handle };
-    return routed as operationScope.OperationEntry;
+    const routed = deriveBackend(entry as operationScope.Operation, {
+      backend: handle as unknown as operationScope.OperationBackend,
+    });
+    return routed;
   }
   return vi
     .spyOn(operationScope, "enterOperation")

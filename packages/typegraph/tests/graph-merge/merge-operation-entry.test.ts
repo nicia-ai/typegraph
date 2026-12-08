@@ -356,14 +356,6 @@ describe("the Store runtime port's statement targets", () => {
       if (session === undefined) throw new Error("no session entered");
       const calls: readonly (readonly [string, () => unknown])[] = [
         [
-          "queryBackend",
-          () => {
-            // A hookless Store answers with the handle it ran in: the
-            // caller's own, never the pooled root.
-            expect(runtime.queryBackend(operation)).toBe(operation.backend);
-          },
-        ],
-        [
           "liveNodesSharingIds",
           () => runtime.liveNodesSharingIds(["kept"], operation),
         ],
@@ -420,12 +412,12 @@ describe("the Store runtime port's statement targets", () => {
     });
 
     clearMints();
-    expect(runtime.queryBackend(root)).toBeDefined();
+    expect(runtime.queryBackend()).toBeDefined();
     await runtime.liveNodesSharingIds(["kept"], root);
     expect(openTransactionSessionSpy).not.toHaveBeenCalled();
     expect(
       portOperationEntrySpy.mock.calls.map(([argument]) => argument),
-    ).toEqual([root, root]);
+    ).toEqual([root]);
   });
 
   it("a member returns before it enters: a call that reads or writes nothing enters nothing", async () => {

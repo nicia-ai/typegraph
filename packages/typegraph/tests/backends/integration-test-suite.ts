@@ -50,6 +50,7 @@ import type {
   SerializedBackendOverrides,
 } from "./integration/test-context";
 import {
+  type IntegrationRegistration,
   type IntegrationSuiteSlice,
   selectIntegrationRegistrations,
 } from "./integration-registrations";
@@ -102,38 +103,39 @@ type IsolatedBackendFactory<TNativeTransaction> = () =>
 /**
  * Options for the integration test suite.
  */
-type IntegrationTestSuiteOptions<TIsolatedTransaction> = Readonly<{
-  /**
-   * Which part of the suite this file registers. Required: vitest parallelizes
-   * and shards by file, so a lane states its slices explicitly rather than
-   * falling back to the whole suite in one serial file.
-   */
-  slice: IntegrationSuiteSlice;
-  /** Skip tests that require specific dialect features */
-  skipDialectSpecific?: boolean;
-  /**
-   * Creates a physically isolated backend for concurrently live working
-   * copies. Defaults to the suite backend factory when that factory already
-   * owns independent storage (for example, in-memory SQLite).
-   */
-  createIsolatedBackend?: IsolatedBackendFactory<TIsolatedTransaction>;
-  /**
-   * Whether this lane's `createSerializedBackend` hands out genuinely
-   * independent physical connections — see
-   * {@link IntegrationTestContext.serverLaneConcurrency}. Defaults to
-   * `false`; only the two server-PostgreSQL lane registrations set it to
-   * `true`.
-   */
-  serverLaneConcurrency?: boolean;
-  /** The driver the lane runs on — see {@link IntegrationLaneDriver}. */
-  driver: IntegrationLaneDriver;
-  /** See {@link IntegrationTestContext.openTracedConnection}. */
-  openTracedConnection: (
-    tableNameSets: readonly TracedTableNames[],
-  ) => Promise<TracedConnection>;
-  /** See {@link IntegrationTestContext.openReopenableStorage}. */
-  openReopenableStorage: () => Promise<ReopenableStorage>;
-}>;
+export type IntegrationSuiteSelection = Readonly<
+  | { slice: IntegrationSuiteSlice; registrations?: never }
+  | { slice?: never; registrations: readonly IntegrationRegistration[] }
+>;
+
+type IntegrationTestSuiteOptions<TIsolatedTransaction> =
+  IntegrationSuiteSelection &
+    Readonly<{
+      /** Skip tests that require specific dialect features */
+      skipDialectSpecific?: boolean;
+      /**
+       * Creates a physically isolated backend for concurrently live working
+       * copies. Defaults to the suite backend factory when that factory already
+       * owns independent storage (for example, in-memory SQLite).
+       */
+      createIsolatedBackend?: IsolatedBackendFactory<TIsolatedTransaction>;
+      /**
+       * Whether this lane's `createSerializedBackend` hands out genuinely
+       * independent physical connections — see
+       * {@link IntegrationTestContext.serverLaneConcurrency}. Defaults to
+       * `false`; only the two server-PostgreSQL lane registrations set it to
+       * `true`.
+       */
+      serverLaneConcurrency?: boolean;
+      /** The driver the lane runs on — see {@link IntegrationLaneDriver}. */
+      driver: IntegrationLaneDriver;
+      /** See {@link IntegrationTestContext.openTracedConnection}. */
+      openTracedConnection: (
+        tableNameSets: readonly TracedTableNames[],
+      ) => Promise<TracedConnection>;
+      /** See {@link IntegrationTestContext.openReopenableStorage}. */
+      openReopenableStorage: () => Promise<ReopenableStorage>;
+    }>;
 
 /**
  * Creates an integration test suite for a backend implementation.
@@ -254,7 +256,9 @@ export function createIntegrationTestSuite<
       }
     });
 
-    for (const registration of selectIntegrationRegistrations(options.slice)) {
+    const registrations =
+      options.registrations ?? selectIntegrationRegistrations(options.slice);
+    for (const registration of registrations) {
       registration.register(context);
     }
   });

@@ -24,7 +24,8 @@
  * the backend's error propagate, and this wrapper is applied by the caller that
  * wants the store's reading of it.
  */
-import { type EdgeRow, type GraphReadBackend } from "../../backend/types";
+import { dispatch, type StatementSource } from "../../backend/statements";
+import { type EdgeRow } from "../../backend/types";
 import { DatabaseOperationError, EdgeNotFoundError } from "../../errors";
 import {
   assertEdgeIdentityMatches,
@@ -79,7 +80,7 @@ function isEdgeUpdateNoRowError(
  */
 export async function withUnmatchedEdgeUpdateRefusal(
   graphId: string,
-  target: Pick<GraphReadBackend, "getEdge">,
+  source: StatementSource,
   id: string,
   expected: EdgeIdentityExpectation,
   assertedValidFrom: boolean,
@@ -89,7 +90,7 @@ export async function withUnmatchedEdgeUpdateRefusal(
     return await write();
   } catch (error) {
     if (!isEdgeUpdateNoRowError(error)) throw error;
-    const current = await target.getEdge(graphId, id);
+    const current = await dispatch(source, "getEdge", graphId, id);
     if (current !== undefined) {
       assertEdgeIdentityMatches(
         id,

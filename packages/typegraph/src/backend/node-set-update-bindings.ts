@@ -123,6 +123,14 @@ const BUNDLED_NODE_SET_UPDATE = typeGraphGlobalSymbol(
   "bundled-node-set-update-v1",
 );
 
+/** The statement keys whose bundled member carries the set-update mark. */
+export const BUNDLED_NODE_SET_UPDATE_KEYS = [
+  "updateNodeSet",
+  "compareAndSetNode",
+] as const;
+export type BundledNodeSetUpdateKey =
+  (typeof BUNDLED_NODE_SET_UPDATE_KEYS)[number];
+
 export function markBundledNodeSetUpdateMember(member: object): void {
   Object.defineProperty(member, BUNDLED_NODE_SET_UPDATE, { value: true });
 }

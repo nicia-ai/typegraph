@@ -11,12 +11,14 @@ import type {
 import { createSqlSchema } from "../../../src/query/compiler/schema";
 import { sql } from "../../../src/query/sql-fragment";
 import {
+  asCompiledRowsSql,
   asCompiledStatementSql,
   type CompiledRowsSql,
 } from "../../../src/query/sql-intent";
 import { recordedRelation } from "../../../src/query-entry";
 import { advanceRevisionClock } from "../../../src/store/recorded-capture";
 import { requireDefined } from "../../../src/utils/presence";
+import { enterTransactionOperation } from "../../test-utils";
 import { integrationTestGraph } from "./fixtures";
 import { type IntegrationTestContext } from "./test-context";
 
@@ -170,7 +172,7 @@ export function registerRecordedOwnershipStatementIntegrationTests(
         async function allocate() {
           return observed.transaction((target) =>
             advanceRevisionClock(
-              target,
+              enterTransactionOperation(target),
               writer.revisionSchema,
               writer.graphId,
               false,
@@ -198,7 +200,22 @@ export function registerRecordedOwnershipStatementIntegrationTests(
 
     it("keeps guards when transaction() passes an autocommit target reporting repeatable read", async () => {
       const handle = await context.createSerializedBackend();
+      async function temporaryWorkingTableNames(): Promise<readonly string[]> {
+        const rows = await handle.backend.execute<{ relname: string }>(
+          asCompiledRowsSql(sql`
+            SELECT relname FROM pg_catalog.pg_class
+            WHERE relpersistence = 't'
+              AND relkind = 'r'
+              AND relname LIKE 'typegraph_iterative_%'
+          `),
+        );
+        return rows.map((row) => row.relname);
+      }
+      let priorWorkingTables: ReadonlySet<string> | undefined;
       try {
+        if (handle.backend.dialect === "postgres") {
+          priorWorkingTables = new Set(await temporaryWorkingTableNames());
+        }
         const [writer] = await createStoreWithSchema(
           integrationTestGraph,
           handle.backend,
@@ -250,7 +267,25 @@ export function registerRecordedOwnershipStatementIntegrationTests(
           ),
         ).toHaveLength(0);
       } finally {
-        await handle.close();
+        try {
+          if (priorWorkingTables !== undefined) {
+            // This backend reports a transaction but autocommits, so rollback
+            // cannot clean up temporary tables from the refused algorithm.
+            const executeStatement = requireDefined(
+              handle.backend.executeStatement,
+            );
+            for (const name of await temporaryWorkingTableNames()) {
+              if (priorWorkingTables.has(name)) continue;
+              await executeStatement(
+                asCompiledStatementSql(
+                  sql`DROP TABLE IF EXISTS ${sql.identifier(name)}`,
+                ),
+              );
+            }
+          }
+        } finally {
+          await handle.close();
+        }
       }
     });
 
@@ -276,7 +311,12 @@ export function registerRecordedOwnershipStatementIntegrationTests(
         );
         await expect(
           base.transaction((target) =>
-            advanceRevisionClock(target, schema, writer.graphId, false),
+            advanceRevisionClock(
+              enterTransactionOperation(target),
+              schema,
+              writer.graphId,
+              false,
+            ),
           ),
         ).rejects.toThrow(
           "Recorded clock row contained an invalid revision or wall time",

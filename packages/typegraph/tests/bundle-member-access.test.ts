@@ -16,11 +16,16 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 
+import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
 import {
+  classifyAccess,
   EXCLUDED_ACCESS_SITES,
+  GUARDED_FACADE_SITES,
+  isGuardedFacadeSite,
   NOT_AN_ACCESS_SITES,
+  rewiringKey,
   scanBundleMemberAccesses,
   STATICALLY_REQUIRED_SITES,
 } from "../scripts/bundle-member-access-scan";
@@ -28,97 +33,44 @@ import {
   type ReasonedUnbundledMember,
   UNBUNDLED_OPTIONAL_MEMBERS,
 } from "../src/backend/capabilities/bundle-registry";
+import { formatSymbolSiteKey } from "./guards/ast-symbol-key";
+import { assertRatchetCount } from "./guards/ratchet-helper";
 
-const PILOT_COUNT = 0;
-const ANNOTATED_RESIDUE_COUNT = 7;
-const ANNOTATED_RESIDUE_PAIR_COUNT = 3;
-const STATICALLY_REQUIRED_COUNT = 2;
-// Adopted identity evolution adds a Store DDL-factory handoff and a same-session
-// catalog-driven provisioning decision, both guarded before schema commit.
-// Exact-session heterogeneous node upserts add six guarded accesses across
-// Store dispatch and recorded wrappers: 96 -> 102.
-// Namespace forks inspect the backend's physical table names once before
-// creating an isolated schema, raising the reasoned floor to 103.
-// Readiness-first journal installation adds one guarded backend member access.
-// The managed PostgreSQL copy checks target names and guards five optional
-// schema-writing ports before handing its backend to a fixed-schema Store.
-// Candidate one-active and durable edge identity planning add four accesses.
-// The graph storage inventory resolves the graph-relation names once and reads
-// the session isolation expression once: 123 -> 125.
-// `rollbackSchema` reads the optional preflight flip once; edge acyclicity
-// and composition tightening add four table-name reads: 125 -> 130.
-// The managed PostgreSQL copy guards the preflight-carrying version flip
-// beside its five other schema-writing ports: 130 -> 131.
-// Reopening a durable working copy below the current base schema checks and
-// calls adoptBaseSchema (+2), and the tightening probe reads its acyclic and
-// composition relations through one table-name read (-1): 131 -> 132.
-// Recorded pruning requires one backend-owned base-schema assertion: 132 -> 133.
-// Lineage source selection reads the backend's own `lineage` once: 133 -> 132.
-// Node bulkHardDelete (#460) reads the optional `findEdgesConnectedToNodes`
-// once, in its connected-edge read: 132 -> 133.
-const REASONED_FLOOR = 133;
-// Cached projection/relation rows and scalar terminals use executeRaw through
-// the rawStatementReuse bundle; bulk import also adds one endpoint-set read.
-// Adopted vector evolution checks the root capability before fencing and
-// invokes the adopted same-session facet only when the plan owes a slot.
-// The resolved-node batch update reads its optional port at five guarded call
-// sites and reserves one additional access in its declared ceiling.
-// Namespace fork provisioning probes the fulltext/vector strategy and DDL
-// executor once each, within their existing declared ceilings.
-// IVFFlat materialization drops an unrecorded leftover index before building
-// it, one guarded dropVectorIndex read: 228 -> 229 live, 229 -> 230 declared.
-// The managed PostgreSQL copy uses its own ledger DDL executor, validates the
-// source and reopened allocation vector strategies, and verifies allocation
-// vector operations before exposing either copy.
-// Ledger creation and its legacy-column migration now use one transaction
-// session, removing two optional executeDdl accesses from the live scan. The
-// control backend no longer needs an executeDdl gate, removing a third.
-// The managed PostgreSQL copy decides "binds its allocation vector strategy"
-// in one predicate shared by clone, reopen, and makeBackend connections, so the
-// two inline copies collapse and makeBackend adds one disabled-vector probe.
-// The graph storage inventory and the namespace fork's fulltext provisioning
-// check each add one guarded strategy access: 236 -> 238 live, 241 -> 243
-// declared.
-// The composition cascade and unattached-part read each add one heterogeneous
-// endpoint-set read: 238 -> 240 live, 243 -> 245 declared.
-// Same-kind soft-delete sets go through one dispatcher, so the edge write
-// pipeline reads the optional `deleteEdgesBatch` once instead of twice:
-// 240 -> 239 live; its declared ceiling is unchanged.
-// Node bulkHardDelete (#460) adds `hardDeleteNodesBatch`: its one call site
-// in the node write pipeline plus a guard and a call in each recorded-capture
-// write overlay, declared at its live count: 239 -> 244 live, 245 -> 250
-// declared. Its batch embedding delete shares the batch sync's
-// `deleteEmbedding`/`deleteEmbeddingBatch` choice, so those counts hold.
-// Set updates share one sidecar preflight between entry and execution.
-// That removes one duplicate access to each of the four fulltext and four
-// vector members, without widening their individual ceilings.
-// The insert dispatcher captures each optional node insert member once and
-// calls that exact member for refusal proof: 236 -> 232 live.
-const DEFERRED_LIVE_TOTAL = 232;
-const DEFERRED_DECLARED_TOTAL = 250;
-const EXCLUDED_COUNT = 5;
-// Lineage source selection reads the backend's own `lineage` once instead of
-// twice (the read-set fence binds it for its key-delta filter): 387 -> 386.
-// One `deleteEdgesBatch` read left the edge write pipeline: 386 -> 385.
-// Node bulkHardDelete (#460): one `findEdgesConnectedToNodes` and five
-// `hardDeleteNodesBatch` reads: 385 -> 391.
-// The shared set-update preflight removes eight duplicate reads: 391 -> 383.
-// Capturing the four optional node insert members removes four duplicate reads.
-const TOTAL_ROW_COUNT = 379;
+/**
+ * Per-class and total counts (`bundle-access:*`) live in
+ * `tests/guards/ratchet-baselines.json` and are enforced through the shared
+ * ratchet helper (`tests/guards/ratchet-helper.ts`).
+ */
+const GUARDED_FACADE_KEYS = [
+  'store/operation-scope.ts#openSession/issueSessionGenerationStatement[executeStatement#1]=hasStatement(gateway, "executeStatement")',
+  'store/operation-scope.ts#openSession/issueSessionGenerationStatement[executeStatement#2]=dispatch(gateway, "executeStatement", query)',
+  'graph-merge/store-operation.ts#operateStore[executeStatement#1]=dispatch(control, "executeStatement", asCompiledWriteStatementSql(sql` INSERT INTO ${sql.identifier(storeOperationsTableName(store.revisionSchema))} (graph_id, origin, scope, idempotency_key, operation_digest, evidence) VALUES (${store.graphId}, ${request.target.owner.origin}, ${request.target.scope}, ${request.idempotencyKey}, ${operationDigest}, ${serialized}) `))',
+] as const;
 const ANNOTATED_RESIDUE_KEYS = [
-  "backend/migrate-recorded-time.ts:168#executeStatement",
-  "backend/migrate-recorded-time.ts:175#executeStatement",
-  "identity/sql-target.ts:101#executeStatement",
-  "identity/sql-target.ts:155#executeStatement",
-  "store/recorded-capture/guards.ts:78#executeStatement",
-  "store/recorded-capture/guards.ts:99#executeStatement",
-  "store/recorded-capture/guards.ts:244#executeStatement",
+  "backend/migrate-recorded-time.ts#requireStatements[executeStatement#1]=target.executeStatement === undefined",
+  "backend/migrate-recorded-time.ts#requireStatements[executeStatement#2]=return target.executeStatement;",
+  'identity/sql-target.ts#requireStatementTarget[executeStatement#1]=hasStatement(target, "executeStatement")',
+  'identity/sql-target.ts#executeIdentityStatement[executeStatement#1]=dispatch(target, "executeStatement", asCompiledWriteStatementSql(statement))',
+  'store/recorded-capture/guards.ts#requireCaptureStatements[executeStatement#1]=hasStatement(source, "executeStatement")',
+  'store/recorded-capture/guards.ts#executeStatement[executeStatement#1]=dispatch(source, "executeStatement", asCompiledWriteStatementSql(query))',
 ] as const;
 
 function rowKey(
-  row: Readonly<{ file: string; line: number; member: string }>,
+  row: Readonly<{
+    file: string;
+    symbol: string;
+    member: string;
+    ordinal: number;
+    fingerprint: string;
+  }>,
 ): string {
-  return `${row.file}:${row.line}#${row.member}`;
+  return formatSymbolSiteKey({
+    file: row.file,
+    symbol: row.symbol,
+    kind: row.member,
+    ordinal: row.ordinal,
+    fingerprint: row.fingerprint,
+  });
 }
 
 function pairKey(row: Readonly<{ file: string; member: string }>): string {
@@ -132,6 +84,29 @@ function readSourceFile(sourceRelativePath: string): string {
   );
 }
 
+function dispatchNode(sourceText: string): ts.CallExpression {
+  const source = ts.createSourceFile(
+    "guarded-facade-fixture.ts",
+    sourceText,
+    ts.ScriptTarget.Latest,
+    true,
+  );
+  let found: ts.CallExpression | undefined;
+  function visit(node: ts.Node): void {
+    if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === "dispatch"
+    ) {
+      found = node;
+    }
+    ts.forEachChild(node, visit);
+  }
+  ts.forEachChild(source, visit);
+  if (found === undefined) throw new Error("No dispatch in fixture");
+  return found;
+}
+
 describe("live bundle member access scan (I6, T21)", () => {
   // Resolved once, at collection time — the same pattern
   // `tests/backend-derivation-population.test.ts` uses for its own
@@ -141,22 +116,166 @@ describe("live bundle member access scan (I6, T21)", () => {
   // itself memoizes.
   const scan = scanBundleMemberAccesses();
 
+  it("counts a literal statementMember key but ignores a variable bundle key", () => {
+    const guardedClaimReads = scan.rows.filter(
+      (row) =>
+        row.file === "store/claims/edge-claims.ts" &&
+        row.member === "claimEdgeCardinalityGuarded",
+    );
+    expect(guardedClaimReads).toHaveLength(1);
+    expect(guardedClaimReads[0]?.arm).toBe("facade");
+
+    const bindingLine =
+      readSourceFile("backend/capabilities/bind.ts")
+        .split("\n")
+        .findIndex((line) => line.includes("statementMembers(source, names)")) +
+      1;
+    expect(bindingLine).toBeGreaterThan(0);
+    expect(
+      scan.rows.filter(
+        (row) =>
+          row.file === "backend/capabilities/bind.ts" &&
+          row.line === bindingLine,
+      ),
+    ).toEqual([]);
+  });
+
+  it("counts the two literal set-update accessor keys", () => {
+    expect(
+      scan.rows
+        .filter(
+          (row) =>
+            row.file === "store/operations/node-write-pipeline.ts" &&
+            (row.member === "updateNodeSet" ||
+              row.member === "compareAndSetNode"),
+        )
+        .map((row) => row.member),
+    ).toEqual(["compareAndSetNode", "updateNodeSet"]);
+  });
+
+  it("guards only declared facade sites whose enclosing function calls the guard", () => {
+    expect(GUARDED_FACADE_SITES).toEqual([
+      expect.objectContaining({
+        file: "graph-merge/store-operation.ts",
+        member: "executeStatement",
+        guard: "requireOperationStatementMembers",
+      }),
+      expect.objectContaining({
+        file: "store/operation-scope.ts",
+        member: "executeStatement",
+        guard: "hasStatement",
+      }),
+    ]);
+
+    const guarded = dispatchNode(
+      'function run(source: object) { requireOperationStatementMembers(source); dispatch(source, "executeStatement"); }',
+    );
+    const unguarded = dispatchNode(
+      'function run(source: object) { dispatch(source, "executeStatement"); }',
+    );
+    const guardInAnotherFunction = dispatchNode(
+      'function run(source: object) { function elsewhere() { requireOperationStatementMembers(source); } dispatch(source, "executeStatement"); }',
+    );
+    const file = "graph-merge/store-operation.ts";
+    expect(isGuardedFacadeSite(file, "executeStatement", guarded)).toBe(true);
+    expect(isGuardedFacadeSite(file, "executeStatement", unguarded)).toBe(
+      false,
+    );
+    expect(
+      isGuardedFacadeSite(file, "executeStatement", guardInAnotherFunction),
+    ).toBe(false);
+    expect(
+      isGuardedFacadeSite("store/other.ts", "executeStatement", guarded),
+    ).toBe(false);
+    expect(isGuardedFacadeSite(file, "executeRaw", guarded)).toBe(false);
+
+    const bundled = new Set(["executeStatement"]);
+    expect(
+      classifyAccess(
+        file,
+        "executeStatement",
+        "facade",
+        guarded,
+        bundled,
+        new Set(),
+      ),
+    ).toBe("guarded-facade");
+    expect(
+      classifyAccess(
+        file,
+        "executeStatement",
+        "facade",
+        unguarded,
+        bundled,
+        new Set(),
+      ),
+    ).toBe("pilot");
+
+    const guardedRows = scan.rows.filter(
+      (row) => row.class === "guarded-facade",
+    );
+    assertRatchetCount("bundle-access:guarded-facade", guardedRows.length);
+    expect(guardedRows.map((row) => rowKey(row))).toEqual(GUARDED_FACADE_KEYS);
+    expect(
+      guardedRows.every(
+        (row) =>
+          row.arm === "facade" &&
+          GUARDED_FACADE_SITES.some(
+            (site) => site.file === row.file && site.member === row.member,
+          ),
+      ),
+    ).toBe(true);
+  });
+
+  it("a listed pair keeps its class through the facade; an unlisted file does not inherit it", () => {
+    const facadeDispatch = dispatchNode(
+      'function run(source: object) { dispatch(source, "executeStatement"); }',
+    );
+    const bundled = new Set(["executeStatement"]);
+    const rewired = new Set([
+      rewiringKey("identity/sql-target.ts", "executeStatement"),
+    ]);
+    function facadeClass(file: string): string {
+      return classifyAccess(
+        file,
+        "executeStatement",
+        "facade",
+        facadeDispatch,
+        bundled,
+        rewired,
+      );
+    }
+    expect({
+      listedStaticallyRequiredPair: facadeClass(
+        "store/materialize-removals.ts",
+      ),
+      listedAnnotatedResiduePair: facadeClass("identity/sql-target.ts"),
+      sameMemberInAnUnlistedFile: facadeClass("store/unlisted.ts"),
+    }).toEqual({
+      listedStaticallyRequiredPair: "statically-required",
+      listedAnnotatedResiduePair: "annotated-residue",
+      sameMemberInAnUnlistedFile: "pilot",
+    });
+  });
+
   it("reports zero pilot-class accesses (I6 target, T22(d))", () => {
     const pilotRows = scan.rows.filter((row) => row.class === "pilot");
+    assertRatchetCount("bundle-access:pilot", scan.byClass.pilot, {
+      details: pilotRows.map((row) => rowKey(row)),
+    });
     expect(
       pilotRows.map((row) => rowKey(row)),
       "every pilot-class row must be rewired or annotated away; none remain",
     ).toEqual([]);
-    expect(scan.byClass.pilot).toBe(PILOT_COUNT);
   });
 
-  it("the annotated pilot residue is exactly 7 rows over 3 (file, member) pairs", () => {
+  it("the annotated pilot residue is exactly 6 rows over 3 (file, member) pairs", () => {
     const annotatedRows = scan.rows.filter(
       (row) => row.class === "annotated-residue",
     );
-    expect(annotatedRows.length).toBe(ANNOTATED_RESIDUE_COUNT);
     const pairs = new Set(annotatedRows.map((row) => pairKey(row)));
-    expect(pairs.size).toBe(ANNOTATED_RESIDUE_PAIR_COUNT);
+    assertRatchetCount("bundle-access:annotated-residue", annotatedRows.length);
+    assertRatchetCount("bundle-access:annotated-residue-pairs", pairs.size);
     expect([...pairs].toSorted()).toEqual(
       [
         "identity/sql-target.ts#executeStatement",
@@ -167,12 +286,18 @@ describe("live bundle member access scan (I6, T21)", () => {
     const liveKeys = new Set(annotatedRows.map((row) => rowKey(row)));
     expect(
       ANNOTATED_RESIDUE_KEYS.filter((key) => !liveKeys.has(key)),
-      "line-pinned annotated residue absent from the live scan",
+      "symbol-pinned annotated residue absent from the live scan",
+    ).toEqual([]);
+    const declaredKeys = new Set<string>(ANNOTATED_RESIDUE_KEYS);
+    expect(
+      annotatedRows
+        .map((row) => rowKey(row))
+        .filter((key) => !declaredKeys.has(key)),
+      "undeclared annotated residue present in the live scan",
     ).toEqual([]);
   });
 
   it("a name match on a non-port receiver is not an access", () => {
-    const scannedKeys = new Set(scan.rows.map((row) => rowKey(row)));
     for (const site of NOT_AN_ACCESS_SITES) {
       // (ii) the snippet still occurs verbatim in the file, so this assertion
       // cannot pass vacuously after an unrelated edit moves the line — and it
@@ -202,9 +327,12 @@ describe("live bundle member access scan (I6, T21)", () => {
     // The fixture row the accepted mutation forces into the scan: a
     // verdict-record receiver reported as pilot only when the receiver test
     // is broken (Mutation B). Under the real receiver test it must be absent.
-    expect(scannedKeys.has("store/store.ts:4373#verifyContributions")).toBe(
-      false,
-    );
+    expect(
+      scan.rows.some(
+        (row) =>
+          row.file === "store/store.ts" && row.member === "verifyContributions",
+      ),
+    ).toBe(false);
   });
 
   it("every reasoned member's live count equals its declared `accesses`", () => {
@@ -222,21 +350,26 @@ describe("live bundle member access scan (I6, T21)", () => {
       }
     }
     expect(mismatches).toEqual([]);
-    expect(reasonedTotal).toBe(REASONED_FLOOR);
-    expect(scan.byClass.reasoned).toBe(REASONED_FLOOR);
+    expect(scan.byClass.reasoned).toBe(reasonedTotal);
+    assertRatchetCount("bundle-access:reasoned-floor", reasonedTotal);
   });
 
-  it("counts each captured optional node insert member once", () => {
+  it("counts each optional node insert member's probe and dispatch through the facade", () => {
     const nodeInsertAccesses = scan.rows.filter(
       (row) =>
         row.file === "store/insert-dispatch.ts" &&
         row.class === "deferred" &&
         row.member.startsWith("insertNode"),
     );
+    expect(nodeInsertAccesses.every((row) => row.arm === "facade")).toBe(true);
     expect(nodeInsertAccesses.map((row) => row.member).toSorted()).toEqual([
       "insertNodeIfAbsent",
+      "insertNodeIfAbsent",
+      "insertNodeNoReturn",
       "insertNodeNoReturn",
       "insertNodesBatch",
+      "insertNodesBatch",
+      "insertNodesBatchReturning",
       "insertNodesBatchReturning",
     ]);
   });
@@ -261,9 +394,12 @@ describe("live bundle member access scan (I6, T21)", () => {
       }
     }
     expect(overages).toEqual([]);
-    expect(deferredLiveTotal).toBe(DEFERRED_LIVE_TOTAL);
-    expect(deferredDeclaredTotal).toBe(DEFERRED_DECLARED_TOTAL);
-    expect(scan.byClass.deferred).toBe(DEFERRED_LIVE_TOTAL);
+    expect(scan.byClass.deferred).toBe(deferredLiveTotal);
+    assertRatchetCount("bundle-access:deferred-live-total", deferredLiveTotal);
+    assertRatchetCount(
+      "bundle-access:deferred-declared-total",
+      deferredDeclaredTotal,
+    );
   });
 
   it("the class partition covers every scanned row", () => {
@@ -282,20 +418,25 @@ describe("live bundle member access scan (I6, T21)", () => {
         `expected at least one statically-required row for ${site.file}#${site.member} (${site.declaringType})`,
       ).toBeGreaterThan(0);
     }
-    expect(scan.byClass["statically-required"]).toBe(STATICALLY_REQUIRED_COUNT);
 
     const sum =
       scan.byClass.pilot +
+      scan.byClass["guarded-facade"] +
       scan.byClass["annotated-residue"] +
       scan.byClass["statically-required"] +
       scan.byClass.reasoned +
       scan.byClass.deferred +
       scan.byClass.excluded;
     expect(sum).toBe(scan.rows.length);
-    expect(scan.rows.length).toBe(TOTAL_ROW_COUNT);
+    assertRatchetCount(
+      "bundle-access:statically-required",
+      scan.byClass["statically-required"],
+    );
+    assertRatchetCount("bundle-access:total-rows", scan.rows.length);
 
     const knownClasses = new Set<string>([
       "pilot",
+      "guarded-facade",
       "annotated-residue",
       "statically-required",
       "reasoned",
@@ -307,16 +448,15 @@ describe("live bundle member access scan (I6, T21)", () => {
     );
     expect(
       unclassified.map((row) => rowKey(row)),
-      "every scanned row must fall into exactly one of the six classes",
+      "every scanned row must fall into exactly one declared class",
     ).toEqual([]);
   });
 
   it("the excluded-access inventory is exactly five sites, both directions", () => {
-    expect(EXCLUDED_ACCESS_SITES).toHaveLength(5);
-    expect(scan.byClass.excluded).toBe(EXCLUDED_COUNT);
-
     const excludedRows = scan.rows.filter((row) => row.class === "excluded");
-    expect(excludedRows).toHaveLength(EXCLUDED_COUNT);
+    expect(EXCLUDED_ACCESS_SITES).toHaveLength(excludedRows.length);
+    expect(scan.byClass.excluded).toBe(excludedRows.length);
+    assertRatchetCount("bundle-access:excluded", excludedRows.length);
 
     for (const site of EXCLUDED_ACCESS_SITES) {
       // (i) every inventory row's snippet occurs verbatim in the file (a
@@ -363,6 +503,6 @@ describe("live bundle member access scan (I6, T21)", () => {
       (sum, count) => sum + count,
       0,
     );
-    expect(perMemberTotal).toBe(TOTAL_ROW_COUNT - EXCLUDED_COUNT);
+    expect(perMemberTotal).toBe(scan.rows.length - excludedRows.length);
   });
 });

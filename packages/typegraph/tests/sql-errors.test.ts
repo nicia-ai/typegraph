@@ -356,6 +356,22 @@ describe("isPostgresConcurrentDdlRaceError", () => {
     ).toBe(true);
   });
 
+  it("detects the duplicate-table race a CREATE TABLE IF NOT EXISTS loses", () => {
+    // Seen on postgres-js in CI: the loser of two concurrent
+    // ensureKindRemovalsTable calls got 42P07, not 23505.
+    expect(
+      isPostgresConcurrentDdlRaceError(
+        drizzleQueryError(
+          'CREATE TABLE IF NOT EXISTS "typegraph_kind_removals"',
+          postgresJsLikeError(
+            'relation "typegraph_kind_removals" already exists',
+            "42P07",
+          ),
+        ),
+      ),
+    ).toBe(true);
+  });
+
   it("detects the duplicate-column race an ADD COLUMN IF NOT EXISTS loses", () => {
     // #445: two replicas booting at once run the same additive ALTER; the
     // loser sees 42701, not 23505.

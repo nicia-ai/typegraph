@@ -1,4 +1,11 @@
 import {
+  dispatch,
+  hasStatement,
+  type KeyedSource,
+  operationFacts,
+  type StatementSource,
+} from "../../backend/statements";
+import {
   settingScopeOfTransaction,
   withTransactionLocalSettings,
 } from "../../backend/transaction-local-settings";
@@ -29,7 +36,9 @@ import {
 } from "../../query/sql-fragment";
 import {
   asCompiledRowsSql,
+  asCompiledSelectSql,
   asCompiledTemporaryStatementSql,
+  SCRATCH_RELATION_PREFIX,
 } from "../../query/sql-intent";
 import { compareCodePoints, compareStrings } from "../../utils/compare";
 import { generateId } from "../../utils/id";
@@ -43,9 +52,11 @@ import {
 import {
   enterOperation,
   openRootTransaction,
-  type OperationBackend,
-  type StatementBackend,
+  type Operation,
+  type OperationEntry,
+  type StatementOperation,
 } from "../operation-scope";
+import { entryOperation, withBackendRead } from "../statements";
 import type { AlgorithmContext, InternalTraversalOptions } from "./context";
 import { resolveReadSchema, resolveTemporalOptions } from "./context";
 import type { PathNode, TraversalDirection } from "./types";
@@ -54,7 +65,8 @@ type WorkingTableIdentifier = ReturnType<typeof sql.identifier>;
 type CapturedFailure = Readonly<{ error: unknown }>;
 
 export type IterativeGraphOperation = Readonly<{
-  backend: StatementBackend;
+  backend: KeyedSource<"execute">;
+  snapshotSource: StatementOperation;
   ctx: AlgorithmContext;
   edgeKindChunks: readonly (readonly string[])[];
   direction: TraversalDirection;
@@ -87,16 +99,9 @@ export type NodeExpansion = Readonly<{
   weight?: number;
 }>;
 
-type TemporaryStatementBackend = OperationBackend &
-  Readonly<{
-    executeTemporaryStatement: NonNullable<
-      OperationBackend["executeTemporaryStatement"]
-    >;
-  }>;
-
 export type IterativeGraphRunContext = Readonly<{
   operation: IterativeGraphOperation;
-  backend: TemporaryStatementBackend;
+  backend: Operation;
   workingTable: WorkingTableIdentifier;
   graphId: string;
   runId: string;
@@ -107,11 +112,27 @@ export type IterativeGraphState = Readonly<{
   workingTableSize: number;
 }>;
 
+/**
+ * The identifier of one connection-local relation of run `runId` (its working
+ * table, an index on it, a plan's auxiliary table), named under
+ * {@link SCRATCH_RELATION_PREFIX}: `name` places the run token (the run id as
+ * identifier text) in the relation's own suffix.
+ */
+export function iterativeWorkingRelationIdentifier(
+  runId: string,
+  name: (runToken: string) => string,
+): ReturnType<typeof sql.identifier> {
+  return sql.identifier(
+    `${SCRATCH_RELATION_PREFIX}${name(runId.replaceAll("-", "_"))}`,
+  );
+}
+
 export function frontierIndexIdentifier(
   context: IterativeGraphRunContext,
 ): SqlFragment {
-  return sql.identifier(
-    `typegraph_iterative_${context.runId.replaceAll("-", "_")}_frontier`,
+  return iterativeWorkingRelationIdentifier(
+    context.runId,
+    (runToken) => `${runToken}_frontier`,
   );
 }
 
@@ -126,8 +147,10 @@ type WorkingTableNodeSeedColumn = Readonly<{
 export async function countWorkingTableRows(
   context: IterativeGraphRunContext,
 ): Promise<number> {
-  const rows = await context.backend.execute<WorkingTableCountRow>(
-    asCompiledRowsSql(sql`
+  const rows = await dispatch<WorkingTableCountRow>(
+    context.backend,
+    "execute",
+    asCompiledSelectSql(sql`
       SELECT COUNT(*) AS count
       FROM ${context.workingTable}
       WHERE graph_id = ${context.graphId} AND run_id = ${context.runId}
@@ -175,7 +198,7 @@ export async function seedWorkingTableFromNodes(
 
   const fixedStatement = compileSeedStatement(sql`TRUE`);
   const parameterLimit =
-    context.operation.backend.capabilities.maxBindParameters ??
+    operationFacts(context.operation.backend).capabilities.maxBindParameters ??
     DEFAULT_MAX_BIND_PARAMETERS;
   const fixedParameterCount = countSqlParameters(fixedStatement);
   // The full-graph seed carries no kind binds and only has to fit; a scoped
@@ -349,18 +372,22 @@ export async function withInlineIterativeGraphOperation<T>(
   options: InternalTraversalOptions,
   run: (operation: IterativeGraphOperation) => Promise<T>,
 ): Promise<T> {
-  if (ctx.backend.capabilities.execution.interactiveTransactions) {
+  if (
+    operationFacts(ctx.backend).capabilities.execution.interactiveTransactions
+  ) {
     return openRootTransaction(
       ctx.backend,
       async (session) =>
-        run(createOperation(ctx, options, enterOperation(session).backend)),
+        run(createOperation(ctx, options, enterOperation(session))),
       {
         isolationLevel: "repeatable_read",
         accessMode: "read_only",
       },
     );
   }
-  return run(createOperation(ctx, options, ctx.backend));
+  return withBackendRead(ctx.backend, (operation) =>
+    run(createOperation(ctx, options, operation)),
+  );
 }
 
 /**
@@ -377,10 +404,11 @@ export async function runIterativeGraphOperation<
   options: InternalTraversalOptions,
   plan: IterativeGraphPlan<State, Result>,
 ): Promise<Result> {
-  if (!ctx.backend.capabilities.execution.interactiveTransactions) {
+  const facts = operationFacts(ctx.backend);
+  if (!facts.capabilities.execution.interactiveTransactions) {
     throw new ConfigurationError(
       "Temporary-table graph iteration requires a transactional backend.",
-      { dialect: ctx.backend.dialect },
+      { dialect: facts.dialect },
     );
   }
 
@@ -403,7 +431,7 @@ export async function runIterativeGraphOperation<
           ctx,
           options,
           plan,
-          enterOperation(session).backend,
+          enterOperation(session),
         );
       },
       transactionOptions,
@@ -433,7 +461,7 @@ function temporaryTableCapabilityError(
     algorithm,
     "graphAnalytics",
     {
-      dialect: ctx.backend.dialect,
+      dialect: operationFacts(ctx.backend).dialect,
       supported: false,
       requirement: "transaction-local temporary tables",
       sqlState,
@@ -455,21 +483,24 @@ async function runWorkingTableRounds<State extends IterativeGraphState, Result>(
   ctx: AlgorithmContext,
   options: InternalTraversalOptions,
   plan: IterativeGraphPlan<State, Result>,
-  backend: OperationBackend,
+  operation: Operation,
 ): Promise<Result> {
-  const temporaryBackend = requireTemporaryStatements(backend);
+  requireTemporaryStatements(operation);
   const runId = generateId();
-  const workingTable = sql.identifier(
-    `typegraph_iterative_${runId.replaceAll("-", "_")}`,
+  const workingTable = iterativeWorkingRelationIdentifier(
+    runId,
+    (runToken) => runToken,
   );
   const context: IterativeGraphRunContext = {
-    operation: createOperation(ctx, options, temporaryBackend),
-    backend: temporaryBackend,
+    operation: createOperation(ctx, options, operation),
+    backend: operation,
     workingTable,
     graphId: ctx.graphId,
     runId,
     executeTemporary: async (query) => {
-      await temporaryBackend.executeTemporaryStatement(
+      await dispatch(
+        operation,
+        "executeTemporaryStatement",
         asCompiledTemporaryStatementSql(query),
       );
     },
@@ -489,9 +520,10 @@ async function runWorkingTableRounds<State extends IterativeGraphState, Result>(
   }
   return withTransactionLocalSettings(
     {
-      execute: (query) => temporaryBackend.execute(asCompiledRowsSql(query)),
+      execute: <Row>(query: SqlFragment) =>
+        dispatch<Row>(operation, "execute", asCompiledRowsSql(query)),
     },
-    settingScopeOfTransaction(backend),
+    settingScopeOfTransaction(operation.backend),
     async (settings) => {
       await settings.set(workingMemory);
       return runWorkingTableRoundsInContext(ctx, plan, context);
@@ -660,8 +692,10 @@ export async function fetchVisibleWorkingNodes(
   const nodes = new Map<NodeIdentityKey, PathNode>();
   for (const chunk of chunkValues(nodeIds, operation.maxWorkingSetSize)) {
     const query = sql`SELECT n.id, n.kind FROM ${operation.schema.nodesTable} n WHERE n.graph_id = ${operation.ctx.graphId} AND n.id IN (${sqlValueList(chunk)}) AND ${operation.nodeTemporalFilter}`;
-    const rows = await operation.backend.execute<VisibleNodeRow>(
-      asCompiledRowsSql(query),
+    const rows = await dispatch<VisibleNodeRow>(
+      operation.backend,
+      "execute",
+      asCompiledSelectSql(query),
     );
     for (const row of rows) nodes.set(nodeIdentityKey(row), row);
   }
@@ -685,8 +719,10 @@ export async function reduceExpandedWorkingSet<T>(
   const reduced = new Map<NodeIdentityKey, T>();
   for (const edgeKinds of operation.edgeKindChunks) {
     for (const chunk of chunkValues(workingSet, operation.maxWorkingSetSize)) {
-      const rows = await operation.backend.execute<ExpansionRow>(
-        asCompiledRowsSql(
+      const rows = await dispatch<ExpansionRow>(
+        operation.backend,
+        "execute",
+        asCompiledSelectSql(
           compileExpansionQuery(operation, chunk, direction, edgeKinds),
         ),
       );
@@ -944,7 +980,7 @@ function chunkValues<T>(
 function createOperation(
   ctx: AlgorithmContext,
   options: InternalTraversalOptions,
-  backend: StatementBackend,
+  backend: OperationEntry,
 ): IterativeGraphOperation {
   const temporal = resolveTemporalOptions(ctx, options);
   const currentTimestamp = currentReadInstant();
@@ -979,7 +1015,8 @@ function createOperation(
   const direction = options.direction ?? "out";
   const branchCount = direction === "both" ? 2 : 1;
   const parameterLimit =
-    backend.capabilities.maxBindParameters ?? DEFAULT_MAX_BIND_PARAMETERS;
+    operationFacts(backend).capabilities.maxBindParameters ??
+    DEFAULT_MAX_BIND_PARAMETERS;
   const reservedPerBranch =
     RESERVED_TEMPORAL_BIND_PARAMETERS_PER_BRANCH +
     (weightExpression === undefined ? 0 : (
@@ -1015,8 +1052,10 @@ function createOperation(
     );
   }
 
+  const operation = entryOperation(backend);
   return {
-    backend,
+    backend: operation,
+    snapshotSource: operation,
     ctx,
     edgeKindChunks,
     direction,
@@ -1065,26 +1104,24 @@ function compileWeightExpression(
  * chunked-`VALUES` fallback.
  */
 export function supportsTemporaryIteration(ctx: AlgorithmContext): boolean {
+  const facts = operationFacts(ctx.backend);
   return (
-    ctx.backend.capabilities.execution.interactiveTransactions &&
-    ctx.backend.capabilities.graphAnalytics?.supported !== false &&
-    ctx.backend.capabilities.returning !== false &&
-    ctx.backend.executeTemporaryStatement !== undefined
+    facts.capabilities.execution.interactiveTransactions &&
+    facts.capabilities.graphAnalytics?.supported !== false &&
+    facts.capabilities.returning !== false &&
+    hasStatement(entryOperation(ctx.backend), "executeTemporaryStatement")
   );
 }
 
-function requireTemporaryStatements(
-  backend: OperationBackend,
-): TemporaryStatementBackend {
-  if (backend.executeTemporaryStatement === undefined) {
+function requireTemporaryStatements(source: StatementSource): void {
+  if (!hasStatement(source, "executeTemporaryStatement")) {
     throw new ConfigurationError(
       "Iterative graph operations require temporary-statement support on the transaction backend.",
-      { dialect: backend.dialect },
+      { dialect: operationFacts(source).dialect },
       {
         suggestion:
           "Use a built-in SQLite/PostgreSQL backend or implement executeTemporaryStatement on the custom backend.",
       },
     );
   }
-  return backend as TemporaryStatementBackend;
 }

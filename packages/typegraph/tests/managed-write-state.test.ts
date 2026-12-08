@@ -16,6 +16,7 @@ import {
   defineGraph,
   defineNode,
 } from "../src";
+import { gatewaySessionBackend } from "../src/backend/transaction-gateway";
 import {
   applyMergePlanInTransaction,
   branch,
@@ -97,7 +98,9 @@ describe("managed write state on the transaction session", () => {
     const observed = await backend.transaction(async (transaction) => {
       const session = openTransactionSession(transaction);
       const first = enterOperation(session);
-      const fence = vi.spyOn(first.backend, "lockSchemaVersionForWrite");
+      // On the transaction itself: every session's write-gateway layers
+      // dispatch to it.
+      const fence = vi.spyOn(transaction, "lockSchemaVersionForWrite");
       return withWriteTransactionSession(
         session,
         first.backend,
@@ -118,7 +121,10 @@ describe("managed write state on the transaction session", () => {
           // binding of the transaction, as a target joining through a public
           // signature is.
           const other = enterOperation(openTransactionSession(transaction));
-          const sameObject = other.backend === first.backend;
+          // Beneath each root call's write-gateway layer.
+          const sameObject =
+            gatewaySessionBackend(other.backend) ===
+            gatewaySessionBackend(first.backend);
           const leasedForOther = hasLeasedSchemaFence(ctx, other);
           await lockSchemaVersionForStoreWrite(ctx, other);
           const afterOtherCall = fence.mock.calls.length;
@@ -173,7 +179,9 @@ describe("managed write state on the transaction session", () => {
             seeded,
           );
           const other = enterOperation(openTransactionSession(transaction));
-          expect(other.backend).toBe(first.backend);
+          expect(gatewaySessionBackend(other.backend)).toBe(
+            gatewaySessionBackend(first.backend),
+          );
           expect(
             managedWrite.managedWriteState(other)?.writeSession,
           ).toBeUndefined();
@@ -290,7 +298,6 @@ describe("managed write state on the transaction session", () => {
 function readerOf(stack: string): string {
   const named = [
     "ensureAdoptedWriterSlot",
-    "markWriteTransactionAborted",
     "hasPendingWriteTransactionRevision",
     "forceWriteTransactionRevision",
     "withWriteTransactionSession",

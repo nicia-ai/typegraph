@@ -1,3 +1,5 @@
+import type { KeyedSource } from "../backend/statements";
+import { dispatch, operationFacts } from "../backend/statements";
 import { type GraphDef } from "../core/define-graph";
 import {
   ConfigurationError,
@@ -6,13 +8,14 @@ import {
 } from "../errors";
 import { type SqlSchema } from "../query/compiler/schema";
 import { sql } from "../query/sql-fragment";
-import { asCompiledRowsSql } from "../query/sql-intent";
+import { asCompiledSelectSql } from "../query/sql-intent";
 import { type KindRegistry } from "../registry/kind-registry";
 import {
   enterOperation,
+  isRootBackend,
   openTransactionSession,
+  type Operation,
   type OperationEntry,
-  operationEntryBackend,
   type StoreTransactionBackend,
 } from "../store/operation-scope";
 import {
@@ -67,6 +70,7 @@ import {
   type IdentityCallContext,
   type IdentityServiceContext,
 } from "./service-types";
+import type { IdentityStatementSource } from "./sql-target";
 import {
   executeIdentityStatement,
   identityChunkSize,
@@ -87,7 +91,7 @@ import {
  */
 export type IdentityRebuildContext<G extends GraphDef> = Pick<
   IdentityCallContext<G>,
-  "backend" | "graphId" | "registry" | "schema" | "sameIdAcrossKinds"
+  "graphId" | "registry" | "schema" | "sameIdAcrossKinds"
 >;
 
 /**
@@ -100,9 +104,14 @@ export type IdentityRebuildContext<G extends GraphDef> = Pick<
  * {@link validateIdentityForContext} are also called by lower-level
  * preflights that do not go through `Store`'s constructor.
  */
-function requireAtomicIdentityBackend(backend: Backend, graphId: string): void {
-  if (!backend.capabilities.execution.interactiveTransactions) {
-    const verdict = resolveBatchWriteVerdict(backend, { needs: "identity" });
+function requireAtomicIdentityBackend(
+  backend: KeyedSource<never>,
+  graphId: string,
+): void {
+  if (!operationFacts(backend).capabilities.execution.interactiveTransactions) {
+    const verdict = resolveBatchWriteVerdict(operationFacts(backend), {
+      needs: "identity",
+    });
     throw new ConfigurationError(
       "Operational Identity requires atomic transaction support." +
         batchRefusalSuffix(verdict),
@@ -123,17 +132,15 @@ function requireAtomicIdentityBackend(backend: Backend, graphId: string): void {
  */
 async function runOnTransactionIfSupported(
   entry: OperationEntry,
-  fn: (operation: OperationEntry, target: Backend) => Promise<void>,
+  fn: (operation: Operation) => Promise<void>,
 ): Promise<void> {
-  const backend = operationEntryBackend(entry);
-  if ("transaction" in backend) {
-    await backend.transaction(async (transaction: StoreTransactionBackend) => {
-      const operation = enterOperation(openTransactionSession(transaction));
-      await fn(operation, operation.backend);
+  if (isRootBackend(entry)) {
+    await entry.transaction(async (transaction: StoreTransactionBackend) => {
+      await fn(enterOperation(openTransactionSession(transaction)));
     });
     return;
   }
-  await fn(entry, backend);
+  await fn(entry);
 }
 
 /**
@@ -144,19 +151,16 @@ async function runOnTransactionIfSupported(
  */
 export async function rebuildIdentityClosureForContext<G extends GraphDef>(
   ctx: IdentityRebuildContext<G>,
-  // Where `ctx.backend` came from: the root, or the operation whose handle it is.
+  // Where the rebuild enters: the root, or the operation of a transaction.
   entry: OperationEntry,
 ): Promise<void> {
-  requireAtomicIdentityBackend(ctx.backend, ctx.graphId);
+  requireAtomicIdentityBackend(entry, ctx.graphId);
 
-  async function rebuildAtTarget(
-    operation: OperationEntry,
-    target: Backend,
-  ): Promise<void> {
-    await lockIdentityGraph(target, ctx.graphId);
+  async function rebuildAtTarget(operation: Operation): Promise<void> {
+    await lockIdentityGraph(operation, ctx.graphId);
     await withRecordedIdentityMutationTarget(
       operation,
-      target,
+      operation,
       async (rawTarget) => {
         const activeKinds = identityActiveKinds(ctx.registry);
         const snapshot = await loadSnapshot(
@@ -179,8 +183,8 @@ export async function rebuildIdentityClosureForContext<G extends GraphDef>(
     );
   }
 
-  await runOnTransactionIfSupported(entry, async (operation, target) =>
-    rebuildAtTarget(operation, target),
+  await runOnTransactionIfSupported(entry, async (operation) =>
+    rebuildAtTarget(operation),
   );
 }
 
@@ -189,13 +193,13 @@ export async function validateIdentityForContext<G extends GraphDef>(
   // Where `ctx.backend` came from: the root, or the operation whose handle it is.
   entry: OperationEntry,
 ): Promise<void> {
-  requireAtomicIdentityBackend(ctx.backend, ctx.graphId);
+  requireAtomicIdentityBackend(entry, ctx.graphId);
 
-  async function validateAtTarget(target: Backend): Promise<void> {
-    await lockIdentityGraph(target, ctx.graphId);
+  async function validateAtTarget(operation: Operation): Promise<void> {
+    await lockIdentityGraph(operation, ctx.graphId);
     const activeKinds = identityActiveKinds(ctx.registry);
     const snapshot = await loadSnapshot(
-      target,
+      operation,
       ctx.schema,
       ctx.graphId,
       undefined,
@@ -204,22 +208,22 @@ export async function validateIdentityForContext<G extends GraphDef>(
     );
     validateSnapshotIntegrity(snapshot, ctx.registry, ctx.graphId);
     await assertClosureMatchesComponents(
-      target,
+      operation,
       ctx.schema,
       ctx.graphId,
       snapshot.components,
     );
     assertSeparationMatchesProjection(
       ctx.graphId,
-      await readSeparationForGraph(target, ctx.schema, ctx.graphId),
+      await readSeparationForGraph(operation, ctx.schema, ctx.graphId),
       buildSeparationProjection(snapshot.assertions, (ref) =>
         snapshotClassKey(snapshot, ref),
       ),
     );
   }
 
-  await runOnTransactionIfSupported(entry, async (_operation, target) =>
-    validateAtTarget(target),
+  await runOnTransactionIfSupported(entry, async (operation) =>
+    validateAtTarget(operation),
   );
 }
 
@@ -252,7 +256,7 @@ type AffectedIdentityClasses = Readonly<{
  */
 async function loadAffectedIdentityClasses<G extends GraphDef>(
   ctx: IdentityConsistencyContext<G>,
-  target: Backend,
+  target: IdentityStatementSource,
   seeds: readonly PlainNodeRef[],
 ): Promise<AffectedIdentityClasses> {
   const classes = await loadCurrentStructuralClassComponents(
@@ -317,7 +321,7 @@ function firstMemberOfKind(
  */
 async function findAffectedClassInconsistency<G extends GraphDef>(
   ctx: IdentityConsistencyContext<G>,
-  target: Backend,
+  target: IdentityStatementSource,
   seeds: readonly PlainNodeRef[],
 ): Promise<AffectedClassInconsistency | undefined> {
   const classes = await loadAffectedIdentityClasses(ctx, target, seeds);
@@ -503,7 +507,7 @@ export async function assertAffectedIdentityClassesConsistent<
  * @internal
  */
 export async function deleteAssertionsTouchingKinds(
-  target: Backend,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   kinds: readonly string[],
@@ -522,8 +526,10 @@ export async function deleteAssertionsTouchingKinds(
       kindChunk.map((kind) => sql`${kind}`),
       sql`, `,
     );
-    const rows = await target.execute<RawIdentityAssertionRow>(
-      asCompiledRowsSql(sql`
+    const rows = await dispatch<RawIdentityAssertionRow>(
+      target,
+      "execute",
+      asCompiledSelectSql(sql`
         SELECT ${IDENTITY_ASSERTION_COLUMNS}
         FROM ${schema.identityAssertionsTable}
         WHERE graph_id = ${graphId}
@@ -568,7 +574,7 @@ export async function deleteAssertionsTouchingKinds(
  * @internal
  */
 export async function hasAssertionsTouchingKinds(
-  target: Backend,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   kinds: readonly string[],
@@ -585,8 +591,10 @@ export async function hasAssertionsTouchingKinds(
       kindChunk.map((kind) => sql`${kind}`),
       sql`, `,
     );
-    const rows = await target.execute<Readonly<{ id: string }>>(
-      asCompiledRowsSql(sql`
+    const rows = await dispatch<Readonly<{ id: string }>>(
+      target,
+      "execute",
+      asCompiledSelectSql(sql`
         SELECT id
         FROM ${schema.identityAssertionsTable}
         WHERE graph_id = ${graphId}
@@ -610,16 +618,16 @@ export async function hasAssertionsTouchingKinds(
  * @internal
  */
 export async function purgeAssertionsWithUnregisteredKinds(
-  target: Backend,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   registeredKinds: ReadonlySet<string>,
   touch: (graphId: string, id: string) => void,
 ): Promise<void> {
-  const pairs = await target.execute<
-    Readonly<{ a_kind: string; b_kind: string }>
-  >(
-    asCompiledRowsSql(sql`
+  const pairs = await dispatch<Readonly<{ a_kind: string; b_kind: string }>>(
+    target,
+    "execute",
+    asCompiledSelectSql(sql`
       SELECT DISTINCT a_kind, b_kind
       FROM ${schema.identityAssertionsTable}
       WHERE graph_id = ${graphId}
@@ -649,7 +657,7 @@ export async function purgeAssertionsWithUnregisteredKinds(
  * on a hot write path.
  */
 export async function snapshotIdentityClosureClasses(
-  target: Backend,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
 ): Promise<ReadonlyMap<string, readonly PlainNodeRef[]>> {
@@ -738,7 +746,7 @@ function fillLiveSingletons(
  * enablement folding two previously-untouched singletons.
  */
 export async function diffFullRebuildTransitions(
-  target: Backend,
+  target: IdentityStatementSource,
   ctx: Pick<
     IdentityServiceContext<GraphDef>,
     "graphId" | "registry" | "schema"
@@ -769,7 +777,7 @@ export async function diffFullRebuildTransitions(
  * longer registers, whether or not identity is currently switched on.
  */
 export async function removeIdentityKindsForContext<G extends GraphDef>(
-  ctx: IdentityServiceContext<G>,
+  ctx: IdentityCallContext<G>,
   // Where the cascade enters the write executor; see `runIdentityMutation`.
   entry: OperationEntry,
   kinds: readonly string[],
@@ -838,7 +846,7 @@ export async function liveNodeKindsSharingIds(
     IdentityServiceContext<GraphDef>,
     "graphId" | "registry" | "schema"
   >,
-  target: Backend,
+  target: IdentityStatementSource,
   ids: readonly string[],
 ): Promise<ReadonlyMap<string, ReadonlySet<string>>> {
   const uniqueIds = [...new Set(ids)];
@@ -854,8 +862,10 @@ export async function liveNodeKindsSharingIds(
       idChunk.map((id) => sql`${id}`),
       sql`, `,
     );
-    const rows = await target.execute<Readonly<{ kind: string; id: string }>>(
-      asCompiledRowsSql(sql`
+    const rows = await dispatch<Readonly<{ kind: string; id: string }>>(
+      target,
+      "execute",
+      asCompiledSelectSql(sql`
         SELECT kind, id
         FROM ${ctx.schema.nodesTable}
         WHERE graph_id = ${ctx.graphId}
@@ -891,7 +901,7 @@ type FoldContext = Pick<
  */
 async function validateFoldPeers(
   ctx: FoldContext,
-  rawTarget: Backend,
+  rawTarget: IdentityStatementSource,
   references: readonly PlainNodeRef[],
 ): Promise<readonly PlainNodeRef[]> {
   const liveKindsById = await liveNodeKindsSharingIds(
@@ -1048,13 +1058,15 @@ async function writeIdentityFold(
  * a created node's own fold materializes at create time.
  */
 async function hasMaterializedIdentityClass(
-  target: Backend,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   ref: PlainNodeRef,
 ): Promise<boolean> {
-  const rows = await target.execute<RawClosureClassRow>(
-    asCompiledRowsSql(sql`
+  const rows = await dispatch<RawClosureClassRow>(
+    target,
+    "execute",
+    asCompiledSelectSql(sql`
       SELECT member_kind, member_id
       FROM ${schema.identityClosureTable}
       WHERE graph_id = ${graphId}
@@ -1080,13 +1092,15 @@ async function hasMaterializedIdentityClass(
  * their own instant.
  */
 async function readNodeDeletionInstant(
-  target: Backend,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   ref: PlainNodeRef,
 ): Promise<string | undefined> {
-  const rows = await target.execute<Readonly<{ deleted_at: unknown }>>(
-    asCompiledRowsSql(sql`
+  const rows = await dispatch<Readonly<{ deleted_at: unknown }>>(
+    target,
+    "execute",
+    asCompiledSelectSql(sql`
       SELECT deleted_at
       FROM ${schema.nodesTable}
       WHERE graph_id = ${graphId}
@@ -1103,13 +1117,15 @@ async function readNodeDeletionInstant(
 
 /** Reads a node's currently stored `valid_to`, as it stands BEFORE the write in progress applies it. */
 async function readNodeValidTo(
-  target: Backend,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   ref: PlainNodeRef,
 ): Promise<string | undefined> {
-  const rows = await target.execute<Readonly<{ valid_to: unknown }>>(
-    asCompiledRowsSql(sql`
+  const rows = await dispatch<Readonly<{ valid_to: unknown }>>(
+    target,
+    "execute",
+    asCompiledSelectSql(sql`
       SELECT valid_to
       FROM ${schema.nodesTable}
       WHERE graph_id = ${graphId}
@@ -1127,12 +1143,14 @@ async function readNodeValidTo(
 /** Refuses a finite node window end that an open or later-ending identity assertion touching `ref` would outlive. */
 async function refuseStrandedAssertionHistory(
   ctx: Pick<IdentityServiceContext<GraphDef>, "graphId" | "schema">,
-  rawTarget: Backend,
+  rawTarget: IdentityStatementSource,
   ref: PlainNodeRef,
   validTo: string,
 ): Promise<void> {
-  const rows = await rawTarget.execute<RawIdentityAssertionRow>(
-    asCompiledRowsSql(sql`
+  const rows = await dispatch<RawIdentityAssertionRow>(
+    rawTarget,
+    "execute",
+    asCompiledSelectSql(sql`
       SELECT ${IDENTITY_ASSERTION_COLUMNS}
       FROM ${ctx.schema.identityAssertionsTable}
       WHERE graph_id = ${ctx.graphId}
@@ -1272,8 +1290,10 @@ export async function detachIdentityForNode(
         mode === "hard" ?
           sql``
         : sql`AND valid_to IS NULL AND deleted_at IS NULL`;
-      const rows = await rawTarget.execute<RawIdentityAssertionRow>(
-        asCompiledRowsSql(sql`
+      const rows = await dispatch<RawIdentityAssertionRow>(
+        rawTarget,
+        "execute",
+        asCompiledSelectSql(sql`
           SELECT ${IDENTITY_ASSERTION_COLUMNS}
           FROM ${ctx.schema.identityAssertionsTable}
           WHERE graph_id = ${ctx.graphId}

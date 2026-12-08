@@ -1,16 +1,29 @@
-import { takeNodeInsertStatementRefusal } from "../backend/node-insert-refusal";
+import {
+  dispatch,
+  hasStatement,
+  type KeyedSource,
+} from "../backend/statements";
 import {
   type EdgeRow,
   type InsertEdgeParams,
   type InsertNodeParams,
   type NodeRow,
 } from "../backend/types";
-import { requireDefined } from "../utils/presence";
-import {
-  observeOperationEffectDispatch,
-  type OperationEntry,
-  type StatementBackend,
-} from "./operation-scope";
+
+type NodeInsertSource = KeyedSource<
+  | "insertNode"
+  | "insertNodeIfAbsent"
+  | "insertNodeNoReturn"
+  | "insertNodesBatch"
+  | "insertNodesBatchReturning"
+>;
+
+type EdgeInsertSource = KeyedSource<
+  | "insertEdge"
+  | "insertEdgeNoReturn"
+  | "insertEdgesBatch"
+  | "insertEdgesBatchReturning"
+>;
 
 export type InsertDispatch<Params, Row> = Readonly<{
   one: (params: Params) => Promise<Row>;
@@ -21,103 +34,27 @@ export type InsertDispatch<Params, Row> = Readonly<{
     ((params: readonly Params[]) => Promise<readonly Row[]>) | undefined;
 }>;
 
-type InsertBackend = StatementBackend;
-
-/**
- * A successful insert can be followed by a failing claim, projection, or
- * revision write. A lost reply can have the same effects. A classified
- * SQLite duplicate proves the refused statement left no row. A batch member
- * may already have written earlier chunks that still owe other writes.
- */
-export async function observeNodeInsert<T>(
-  operation: OperationEntry | undefined,
-  submitted: readonly InsertNodeParams[],
-  member: object,
-  insert: () => Promise<T>,
-  options?: Readonly<{
-    didWrite?: (result: T) => boolean;
-    completeEarlierRows?: boolean;
-    trackSuccessfulWrite?: boolean;
-  }>,
-): Promise<T> {
-  if (operation === undefined) return insert();
-  try {
-    const result = await insert();
-    if (
-      options?.trackSuccessfulWrite !== false &&
-      (options?.didWrite?.(result) ?? true)
-    )
-      observeOperationEffectDispatch(operation);
-    return result;
-  } catch (error) {
-    const refusal = takeNodeInsertStatementRefusal(error, submitted, member);
-    if (
-      refusal === undefined ||
-      (refusal === "failed-chunk" && options?.completeEarlierRows === false)
-    )
-      observeOperationEffectDispatch(operation);
-    throw error;
-  }
-}
-
 export function nodeInsertDispatch(
-  backend: InsertBackend,
-  operation?: OperationEntry,
-  trackSuccessfulWrite = true,
+  source: NodeInsertSource,
 ): InsertDispatch<InsertNodeParams, NodeRow> {
-  const {
-    insertNode,
-    insertNodeNoReturn,
-    insertNodeIfAbsent,
-    insertNodesBatch,
-    insertNodesBatchReturning,
-  } = backend;
-  function observeOne<T>(
-    params: InsertNodeParams,
-    member: (params: InsertNodeParams) => Promise<T>,
-  ): Promise<T> {
-    return observeNodeInsert(
-      operation,
-      [params],
-      member,
-      () => member(params),
-      { trackSuccessfulWrite },
-    );
-  }
-  function observeBatch<T>(
-    params: readonly InsertNodeParams[],
-    member: (params: readonly InsertNodeParams[]) => Promise<T>,
-  ): Promise<T> {
-    return observeNodeInsert(operation, params, member, () => member(params), {
-      completeEarlierRows: !trackSuccessfulWrite,
-      trackSuccessfulWrite,
-    });
-  }
   return {
-    one: (params) => observeOne(params, insertNode),
+    one: (params) => dispatch(source, "insertNode", params),
     ifAbsent:
-      insertNodeIfAbsent === undefined ? undefined : (
-        (params) =>
-          observeNodeInsert(
-            operation,
-            [params],
-            insertNodeIfAbsent,
-            () => insertNodeIfAbsent(params),
-            { didWrite: (row) => row !== undefined, trackSuccessfulWrite },
-          )
-      ),
+      hasStatement(source, "insertNodeIfAbsent") ?
+        (params) => dispatch(source, "insertNodeIfAbsent", params)
+      : undefined,
     oneNoReturn:
-      insertNodeNoReturn === undefined ? undefined : (
-        (params) => observeOne(params, insertNodeNoReturn)
-      ),
+      hasStatement(source, "insertNodeNoReturn") ?
+        (params) => dispatch(source, "insertNodeNoReturn", params)
+      : undefined,
     batch:
-      insertNodesBatch === undefined ? undefined : (
-        (params) => observeBatch(params, insertNodesBatch)
-      ),
+      hasStatement(source, "insertNodesBatch") ?
+        (params) => dispatch(source, "insertNodesBatch", params)
+      : undefined,
     batchReturning:
-      insertNodesBatchReturning === undefined ? undefined : (
-        (params) => observeBatch(params, insertNodesBatchReturning)
-      ),
+      hasStatement(source, "insertNodesBatchReturning") ?
+        (params) => dispatch(source, "insertNodesBatchReturning", params)
+      : undefined,
   };
 }
 
@@ -130,22 +67,22 @@ export async function runInsertIfAbsent<Params, Row>(
 }
 
 export function edgeInsertDispatch(
-  backend: InsertBackend,
+  source: EdgeInsertSource,
 ): InsertDispatch<InsertEdgeParams, EdgeRow> {
   return {
-    one: (params) => backend.insertEdge(params),
+    one: (params) => dispatch(source, "insertEdge", params),
     oneNoReturn:
-      backend.insertEdgeNoReturn === undefined ?
-        undefined
-      : (params) => requireDefined(backend.insertEdgeNoReturn)(params),
+      hasStatement(source, "insertEdgeNoReturn") ?
+        (params) => dispatch(source, "insertEdgeNoReturn", params)
+      : undefined,
     batch:
-      backend.insertEdgesBatch === undefined ?
-        undefined
-      : (params) => requireDefined(backend.insertEdgesBatch)(params),
+      hasStatement(source, "insertEdgesBatch") ?
+        (params) => dispatch(source, "insertEdgesBatch", params)
+      : undefined,
     batchReturning:
-      backend.insertEdgesBatchReturning === undefined ?
-        undefined
-      : (params) => requireDefined(backend.insertEdgesBatchReturning)(params),
+      hasStatement(source, "insertEdgesBatchReturning") ?
+        (params) => dispatch(source, "insertEdgesBatchReturning", params)
+      : undefined,
   };
 }
 

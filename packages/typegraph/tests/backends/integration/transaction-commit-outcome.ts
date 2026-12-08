@@ -78,16 +78,29 @@ const OutcomeNote = defineNode("OutcomeNote", {
   schema: z.object({ body: z.string() }),
 });
 const outcomeLink = defineEdge("outcomeLink", {
-  schema: z.object({}),
+  schema: z.object({ label: z.string() }),
 });
 
+/**
+ * `outcomeLink` carries a durable match identity so that a create naming a
+ * taken id reaches the engine: a create of a kind without one reads a
+ * caller-supplied id first and refuses it before any statement.
+ */
 const outcomeGraph = defineGraph({
   id: "transaction_commit_outcome",
   nodes: { OutcomeNote: { type: OutcomeNote } },
   edges: {
-    outcomeLink: { type: outcomeLink, from: [OutcomeNote], to: [OutcomeNote] },
+    outcomeLink: {
+      type: outcomeLink,
+      from: [OutcomeNote],
+      to: [OutcomeNote],
+      matchIdentity: { name: "outcome-label", fields: ["label"] },
+    },
   },
 });
+
+const SEEDED = { label: "seeded" } as const;
+const DUPLICATE = { label: "duplicate" } as const;
 
 /** A statement every engine refuses: the relation does not exist. */
 const MISSING_RELATION_SQL = "SELECT * FROM transaction_outcome_missing_table";
@@ -328,6 +341,16 @@ function usesSessionMarker(
   return backend.capabilities.execution.commitOutcome === "commit-reply";
 }
 
+/**
+ * Whether the driver itself refuses to commit a transaction in which a
+ * statement failed outside one of its own savepoint scopes: postgres-js rolls
+ * back and rejects with that failure, whatever the caller rolled back to
+ * through raw `SAVEPOINT` statements it never saw.
+ */
+function driverRefusesCommitAfterFailedStatement(driver: string): boolean {
+  return driver === "postgres-js";
+}
+
 async function noteBody(
   store: Readonly<{
     nodes: Readonly<{
@@ -384,7 +407,7 @@ export function registerTransactionCommitOutcomeIntegrationTests(
         const from = await store.nodes.OutcomeNote.create({ body: "from" });
         const to = await store.nodes.OutcomeNote.create({ body: "to" });
         const id = asEdgeId<typeof outcomeLink>("outcome-duplicate");
-        await store.edges.outcomeLink.create(from, to, {}, { id });
+        await store.edges.outcomeLink.create(from, to, SEEDED, { id });
 
         const doom = expect.any(TransactionDoomedError) as unknown;
         let refusalCause: unknown;
@@ -400,7 +423,7 @@ export function registerTransactionCommitOutcomeIntegrationTests(
           ).rejects.toBeInstanceOf(ValidationError);
           expect(await noteBody(tx, "outcome-earlier")).toBe("earlier");
           const duplicate = await tx.edges.outcomeLink
-            .create(from, to, {}, { id })
+            .create(from, to, DUPLICATE, { id })
             .catch((error: unknown) => error);
           expect(duplicate).toBeInstanceOf(ValidationError);
           expect(engineCodeOf(duplicate)).toBe(postgres ? "23505" : undefined);
@@ -465,7 +488,9 @@ export function registerTransactionCommitOutcomeIntegrationTests(
               savepointStatements(backend),
               "outcome_duplicate_recovery",
               async () => {
-                await child.edges.outcomeLink.create(from, to, {}, { id });
+                await child.edges.outcomeLink.create(from, to, DUPLICATE, {
+                  id,
+                });
                 return { action: "release", value: undefined };
               },
             ),
@@ -499,7 +524,7 @@ export function registerTransactionCommitOutcomeIntegrationTests(
           const from = await store.nodes.OutcomeNote.create({ body: "from" });
           const to = await store.nodes.OutcomeNote.create({ body: "to" });
           const id = asEdgeId<typeof outcomeLink>("nested-duplicate");
-          await store.edges.outcomeLink.create(from, to, {}, { id });
+          await store.edges.outcomeLink.create(from, to, SEEDED, { id });
           await root.transactionWithNative(async (_target, native) => {
             const enclosing = store.withTransaction(native);
             await enclosing.nodes.OutcomeNote.create(
@@ -527,7 +552,7 @@ export function registerTransactionCommitOutcomeIntegrationTests(
               ).rejects.toBeInstanceOf(TransactionCallRefusedError);
               expect(connection.statements().slice(mark)).toEqual([]);
               const duplicate = await tx.edges.outcomeLink
-                .create(from, to, {}, { id })
+                .create(from, to, DUPLICATE, { id })
                 .catch((error: unknown) => error);
               expect(duplicate).toBeInstanceOf(ValidationError);
               expect(engineCodeOf(duplicate)).toBe("23505");
@@ -922,6 +947,68 @@ export function registerTransactionCommitOutcomeIntegrationTests(
       // The conflict is in the attempt's evidence, yet the outcome is never
       // classified as one: the handle was read.
       expect(isSerializationFailure(rejection)).toBe(false);
+    });
+
+    it("commits once the caller's own savepoint rolled back a caught read failure that aborted the transaction", async () => {
+      const store = await context.createStore(outcomeGraph);
+      const marked = usesSessionMarker(store.backend);
+      const failingReadStore = createAdapterStore(
+        outcomeGraph,
+        adapterBackendWithReadRunning(
+          context.getBackend(),
+          MISSING_RELATION_SQL,
+        ),
+      );
+
+      const outcome = await outcomeOf(
+        failingReadStore.transaction(async (tx) => {
+          await tx.nodes.OutcomeNote.create(
+            { body: "written before the caller's savepoint" },
+            { id: "outcome-probe-before" },
+          );
+          const native = nativeHandleOf(tx);
+          await runNative(native, "SAVEPOINT caller_probe");
+          const failed = await tx.nodes.OutcomeNote.getById(
+            "missing" as never,
+          ).then(
+            () => "read",
+            (error: unknown) => engineCodeOf(error),
+          );
+          await runNative(native, "ROLLBACK TO SAVEPOINT caller_probe");
+          await runNative(native, "RELEASE SAVEPOINT caller_probe");
+          await tx.nodes.OutcomeNote.create(
+            { body: "written after the caller's rollback" },
+            { id: "outcome-probe-after" },
+          );
+          return failed;
+        }),
+      );
+
+      const observed = {
+        outcome,
+        before: await noteBody(store, "outcome-probe-before"),
+        after: await noteBody(store, "outcome-probe-after"),
+      };
+      expect(observed).toEqual(
+        driverRefusesCommitAfterFailedStatement(context.driver) ?
+          // The driver rolls back instead of committing, and a failure after
+          // the native handle was handed out is an unknown outcome: nothing
+          // of either side is saved.
+          {
+            outcome: outcomeUnknown("native-handle-released", "42P01"),
+            before: undefined,
+            after: undefined,
+          }
+          // TypeGraph cannot name the savepoint PostgreSQL aborted, so it
+          // probes the session before committing: the caller's rollback
+          // restored the transaction, and the work on both sides of it
+          // commits.
+        : {
+            outcome: { kind: "committed", value: marked ? "42P01" : undefined },
+            before: "written before the caller's savepoint",
+            after: "written after the caller's rollback",
+          },
+      );
     });
 
     it("retries a conflict that follows a caught client-side parameter error, and never makes that error the cause", async () => {
@@ -1579,12 +1666,9 @@ export function registerTransactionCommitOutcomeIntegrationTests(
       const marked = usesSessionMarker(store.backend);
       const from = await store.nodes.OutcomeNote.create({ body: "from" });
       const to = await store.nodes.OutcomeNote.create({ body: "to" });
-      await store.edges.outcomeLink.create(
-        from,
-        to,
-        {},
-        { id: asEdgeId("outcome-history-duplicate") },
-      );
+      await store.edges.outcomeLink.create(from, to, SEEDED, {
+        id: asEdgeId("outcome-history-duplicate"),
+      });
 
       const outcome = await outcomeOf(
         store
@@ -1594,12 +1678,9 @@ export function registerTransactionCommitOutcomeIntegrationTests(
               { id: "outcome-history-earlier" },
             );
             await expect(
-              tx.edges.outcomeLink.create(
-                from,
-                to,
-                {},
-                { id: asEdgeId("outcome-history-duplicate") },
-              ),
+              tx.edges.outcomeLink.create(from, to, DUPLICATE, {
+                id: asEdgeId("outcome-history-duplicate"),
+              }),
             ).rejects.toThrow();
             return "history callback returned";
           })

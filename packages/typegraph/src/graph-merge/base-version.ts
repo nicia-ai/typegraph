@@ -45,12 +45,10 @@
  * the real store surface.
  */
 
-import {
-  type Operation,
-  type OperationEntry,
-  operationEntryBackend,
-  type StatementBackend,
-} from "../store/operation-scope";
+import { dispatch, type StatementSource } from "../backend/statements";
+import { type Operation, type OperationEntry } from "../store/operation-scope";
+import { lineageSessionOf } from "../store/recorded-capture/lineage";
+import { withRootRead } from "../store/statements";
 import { canonicalizeProps, parseRowProps } from "./canonical-props";
 import { compareStrings } from "./node-key";
 import {
@@ -59,7 +57,6 @@ import {
 } from "./state-diff";
 import type {
   EngineRevision,
-  GraphBackend,
   GraphDef,
   IdentityTransferAssertion,
   LineageDelta,
@@ -72,8 +69,8 @@ import {
   ensureRevisionOrigin,
   ensureRevisionOriginRow,
   mintsOriginNamespacedAnchor,
-  readRecordedClock,
-  readRevisionOrigin,
+  readRecordedClockFrom,
+  readRevisionOriginFrom,
   recordedRelationsLineage,
   recordedRevisionOriginsVerdict,
   storeBackend,
@@ -137,10 +134,10 @@ function versionedSchemaComponent(schemaHash: string, version: number): string {
  * `GraphBackend` and a `TransactionBackend` satisfy.
  */
 export async function readActiveSchemaVersion(
-  backend: Pick<GraphBackend, "getActiveSchema">,
+  source: StatementSource,
   graphId: string,
 ): Promise<number> {
-  const active = await backend.getActiveSchema(graphId);
+  const active = await dispatch(source, "getActiveSchema", graphId);
   return active?.version ?? FALLBACK_SCHEMA_VERSION;
 }
 
@@ -165,9 +162,8 @@ export async function optionalActiveSchemaHash(
 export async function computeSchemaComponent<G extends GraphDef>(
   store: Store<G>,
 ): Promise<string> {
-  const version = await readActiveSchemaVersion(
-    storeBackend(store),
-    store.graphId,
+  const version = await withRootRead(store, (operation) =>
+    readActiveSchemaVersion(operation, store.graphId),
   );
   return computeSchemaHash(serializeSchema(store.graph, version));
 }
@@ -220,7 +216,7 @@ const CONTENT_FINGERPRINT_BYTES = 16;
  * the store genuinely holds no current assertions.
  */
 export async function computeContentComponent<G extends GraphDef>(
-  backend: StatementBackend,
+  backend: OperationEntry,
   graphId: string,
   graph: G,
   identityAssertions: readonly IdentityTransferAssertion[],
@@ -356,7 +352,7 @@ export async function computeBaseVersionAtTarget<G extends GraphDef>(
   return computeBaseVersionOn(
     store,
     operation,
-    targetAnchorReads(store, operation.backend),
+    targetAnchorReads(store, operation),
   );
 }
 
@@ -381,15 +377,15 @@ type TargetAnchorReads = RevisionAnchorReads &
  */
 function targetAnchorReads<G extends GraphDef>(
   store: Store<G>,
-  target: Operation["backend"],
+  target: Operation,
 ): TargetAnchorReads {
   return {
     mintOrigin: () =>
       ensureRevisionOriginRow(target, store.revisionSchema, store.graphId),
     readOrigin: () =>
-      readRevisionOrigin(target, store.revisionSchema, store.graphId),
+      readRevisionOriginFrom(target, store.revisionSchema, store.graphId),
     readRevision: () =>
-      readRecordedClock(target, store.revisionSchema, store.graphId),
+      readRecordedClockFrom(target, store.revisionSchema, store.graphId),
   };
 }
 
@@ -400,9 +396,9 @@ function targetAnchorReads<G extends GraphDef>(
  */
 async function readLiveSchemaHalf<G extends GraphDef>(
   store: Store<G>,
-  target: Pick<GraphBackend, "getActiveSchema">,
+  source: StatementSource,
 ): Promise<Readonly<{ activeVersion: number; schemaComponent: string }>> {
-  const activeVersion = await readActiveSchemaVersion(target, store.graphId);
+  const activeVersion = await readActiveSchemaVersion(source, store.graphId);
   const schemaComponent = await computeSchemaHash(
     serializeSchema(store.graph, activeVersion),
   );
@@ -419,7 +415,7 @@ async function readLiveContentComponent<G extends GraphDef>(
   entry: OperationEntry,
 ): Promise<string> {
   return computeContentComponent(
-    operationEntryBackend(entry),
+    entry,
     store.graphId,
     store.graph,
     await storeRuntime(store).identityAssertionsAtTarget(entry, "state"),
@@ -438,7 +434,6 @@ async function computeBaseVersionOn<G extends GraphDef>(
   entry: OperationEntry,
   reads: RevisionAnchorReads,
 ): Promise<BaseVersion> {
-  const target = operationEntryBackend(entry);
   // The document hash is deliberately version-blind, and the revision
   // clock does not advance on schema commits — so a schema ROUND-TRIP
   // (migrate away and back) would otherwise restore the exact token while
@@ -448,7 +443,7 @@ async function computeBaseVersionOn<G extends GraphDef>(
   // otherwise identical schema round-trip still changes the committed cut.
   const { activeVersion, schemaComponent } = await readLiveSchemaHalf(
     store,
-    target,
+    entry,
   );
   if (store.revisionTrackingEnabled) {
     const origin = await reads.mintOrigin();
@@ -533,10 +528,9 @@ export async function compareBaseVersionAtTarget<G extends GraphDef>(
   operation: Operation,
   expected: BaseVersion,
 ): Promise<BaseVersionTargetComparison> {
-  const target = operation.backend;
   const { activeVersion, schemaComponent } = await readLiveSchemaHalf(
     store,
-    target,
+    operation,
   );
   const liveSchema = versionedSchemaComponent(schemaComponent, activeVersion);
   const expectedSchema = schemaComponentOf(expected);
@@ -551,7 +545,7 @@ export async function compareBaseVersionAtTarget<G extends GraphDef>(
     };
   }
 
-  const reads = targetAnchorReads(store, target);
+  const reads = targetAnchorReads(store, operation);
   if (hasRevisionAnchor(expected)) {
     const originMatch = await revisionOriginMatch(reads.readOrigin, expected);
     if (!originMatch.matches) {
@@ -862,7 +856,7 @@ export async function lineageDeltaSinceAnchor<G extends GraphDef>(
     if (!storeCaptureEnabled(baseStore)) return undefined;
     const originMatch = await revisionOriginMatch(
       () =>
-        readRevisionOrigin(
+        readRevisionOriginFrom(
           storeBackend(baseStore),
           baseStore.revisionSchema,
           baseStore.graphId,
@@ -873,7 +867,7 @@ export async function lineageDeltaSinceAnchor<G extends GraphDef>(
       return undefined;
     }
     return recordedRelationsLineage(baseStore).changesSince(
-      storeBackend(baseStore),
+      lineageSessionOf(storeBackend(baseStore)),
       encodeRecordedLineageRevision(originMatch.liveOrigin, revisionAnchor),
       baseStore.graphId,
     );

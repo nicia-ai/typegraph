@@ -1,9 +1,13 @@
 import {
+  dispatch,
+  operationFacts,
+  type StatementSource,
+} from "../../backend/statements";
+import {
   ConfigurationError,
   SchemaChangedError,
   ValidationError,
 } from "../../errors";
-import type { StatementBackend } from "../../store/operation-scope";
 import type { QueryAst } from "../ast";
 import { buildStandardOrderBy } from "../compiler/emitter/standard-builders";
 import {
@@ -15,7 +19,7 @@ import { sql, type SqlFragment } from "../sql-fragment";
 import { asCompiledSelectSql, type CompiledSelectSql } from "../sql-intent";
 
 export type SchemaCheckedReadInput = Readonly<{
-  backend: StatementBackend;
+  source: StatementSource;
   ast: QueryAst;
   graphId: string;
   expectedVersion: number | undefined;
@@ -30,7 +34,8 @@ export type SchemaCheckedReadInput = Readonly<{
 export async function executeSchemaCheckedRead(
   input: SchemaCheckedReadInput,
 ): Promise<readonly Record<string, unknown>[]> {
-  const { backend, ast, graphId, expectedVersion } = input;
+  const { source, ast, graphId, expectedVersion } = input;
+  const facts = operationFacts(source);
   if (
     expectedVersion !== undefined &&
     (!Number.isSafeInteger(expectedVersion) || expectedVersion < 0)
@@ -44,7 +49,7 @@ export async function executeSchemaCheckedRead(
       },
     );
   }
-  const table = backend.tableNames?.schemaVersions;
+  const table = facts.tableNames?.schemaVersions;
   if (table === undefined) {
     throw new ConfigurationError(
       "Checked reads require backend.tableNames.schemaVersions",
@@ -66,7 +71,7 @@ export async function executeSchemaCheckedRead(
   // Every full-projection column contains the alias/field separator "_".
   // An envelope name without that separator cannot collide with data columns.
   const marker = "typegraphschemaversion";
-  const dialect = getDialect(backend.dialect);
+  const dialect = getDialect(facts.dialect);
   const orderBy =
     input.resultOrderBy ??
     buildStandardOrderBy({
@@ -84,7 +89,11 @@ export async function executeSchemaCheckedRead(
     FROM checked_version LEFT JOIN checked_rows ON 1 = 1
     ${orderBy ?? sql.raw("")}
   `);
-  const rows = await backend.execute<Record<string, unknown>>(query);
+  const rows = await dispatch<Record<string, unknown>>(
+    source,
+    "execute",
+    query,
+  );
   const rawVersion = rows[0]?.[marker];
   const actual =
     rawVersion === null || rawVersion === undefined ?

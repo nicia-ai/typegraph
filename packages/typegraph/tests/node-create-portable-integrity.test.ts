@@ -116,7 +116,11 @@ describe("portable node create effect boundary", () => {
     },
   );
 
-  it("rolls back an applied first row with a lost reply while accepting an ordinary duplicate", async () => {
+  // An ordinary duplicate keeps the transaction only through the bundled
+  // member's no-change receipt; this case's members are decorated, so its
+  // duplicate would doom the transaction too. The bundled-member duplicate is
+  // the caller-owned SQLite case below.
+  it("rolls back an applied first row with a lost reply", async () => {
     const failure = new Error("lost node reply");
     let armed = false;
     let insertApplied = false;
@@ -137,9 +141,6 @@ describe("portable node create effect boundary", () => {
     await store.nodes.Note.create({ text: "incumbent" }, { id: "occupied" });
     await expect(
       store.transaction(async (tx) => {
-        await expect(
-          tx.nodes.Note.create({ text: "duplicate" }, { id: "occupied" }),
-        ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
         await tx.nodes.Note.create(
           { text: "before failure" },
           { id: "before" },
@@ -209,7 +210,7 @@ describe("portable node create effect boundary", () => {
       if (receipt === "throwing") {
         Object.defineProperty(
           counterfeit,
-          typeGraphGlobalSymbol("node-insert-statement-refusal-v3"),
+          typeGraphGlobalSymbol("no-change-receipt-v1"),
           {
             value() {
               throw new Error("receipt unavailable");
@@ -248,9 +249,11 @@ describe("portable node create effect boundary", () => {
     },
   );
 
-  it("keeps a complete row-only prefix after an engine-classified later refusal", async () => {
+  it("dooms the caller's transaction when an engine-classified refusal follows a written prefix", async () => {
     // The adapter budgets nine parameters per row. Sixteen binds split a
     // returning batch of two rows into two actual SQLite INSERT statements.
+    // The second statement's duplicate key changed nothing, but the first
+    // wrote a row, so the refusal is a failure after an effect.
     const { backend: root } = createLocalSqliteBackend({
       capabilities: { maxBindParameters: 16 },
     });
@@ -284,36 +287,42 @@ describe("portable node create effect boundary", () => {
         },
       });
       const store = createStore(graph, backend);
-      await store.transaction(async (tx) => {
-        await expect(
-          tx.nodes.Note.bulkCreate([
-            { id: "prefix", props: { text: "complete first row" } },
-            { id: "later", props: { text: "refused second row" } },
-          ]),
-        ).rejects.toMatchObject({
-          code: "VALIDATION_ERROR",
-          cause: {
-            details: {
-              reason: "duplicate_key",
-              attempted: [{ kind: "Note", id: "later" }],
-            },
+      const refusal = {
+        code: "VALIDATION_ERROR",
+        cause: {
+          details: {
+            reason: "duplicate_key",
+            attempted: [{ kind: "Note", id: "later" }],
           },
-        });
-        await tx.nodes.Note.create(
-          { text: "healthy continuation" },
-          { id: "continued" },
-        );
-      });
+        },
+      };
+      await expect(
+        store.transaction(async (tx) => {
+          await expect(
+            tx.nodes.Note.bulkCreate([
+              { id: "prefix", props: { text: "complete first row" } },
+              { id: "later", props: { text: "refused second row" } },
+            ]),
+          ).rejects.toMatchObject(refusal);
+          await expect(
+            tx.nodes.Note.create(
+              { text: "refused continuation" },
+              { id: "continued" },
+            ),
+          ).rejects.toMatchObject({
+            code: "TRANSACTION_DOOMED",
+            cause: refusal,
+          });
+        }),
+      ).rejects.toMatchObject({ code: "TRANSACTION_DOOMED", cause: refusal });
       expect(incumbentHidden).toBe(true);
-      expect(await seed.nodes.Note.getById(asNodeId("prefix"))).toMatchObject({
-        text: "complete first row",
-      });
+      expect(await seed.nodes.Note.getById(asNodeId("prefix"))).toBeUndefined();
       expect(await seed.nodes.Note.getById(asNodeId("later"))).toMatchObject({
         text: "incumbent",
       });
       expect(
         await seed.nodes.Note.getById(asNodeId("continued")),
-      ).toMatchObject({ text: "healthy continuation" });
+      ).toBeUndefined();
     } finally {
       await root.close();
     }

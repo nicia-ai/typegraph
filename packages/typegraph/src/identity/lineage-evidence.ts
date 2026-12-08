@@ -1,3 +1,4 @@
+import { dispatch } from "../backend/statements";
 /**
  * The recorded evidence that ties a node reference to the identity classes it
  * has ever belonged to, read from the recorded relations rather than from the
@@ -16,12 +17,12 @@
  */
 import { type SqlSchema } from "../query/compiler/schema";
 import { sql } from "../query/sql-fragment";
-import { asCompiledRowsSql } from "../query/sql-intent";
+import { asCompiledSelectSql } from "../query/sql-intent";
 import { chunk } from "../utils/array";
 import { referenceCondition, refKey } from "./service-read";
+import type { IdentityStatementSource } from "./sql-target";
 import {
   identityChunkSize,
-  type IdentityTarget,
   MAX_REFERENCE_CHUNK_SIZE,
   type PlainNodeRef,
 } from "./sql-target";
@@ -43,7 +44,7 @@ type RawNodeReferenceRow = Readonly<{ kind: string; id: string }>;
  * or deleted — that ever named one of `references`.
  */
 async function readEverAssertedSameEndpoints(
-  target: IdentityTarget,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   references: readonly PlainNodeRef[],
@@ -55,8 +56,10 @@ async function readEverAssertedSameEndpoints(
   });
   const endpoints: PlainNodeRef[] = [];
   for (const referenceChunk of chunk(references, chunkSize)) {
-    const rows = await target.execute<RawAssertionEndpointsRow>(
-      asCompiledRowsSql(sql`
+    const rows = await dispatch<RawAssertionEndpointsRow>(
+      target,
+      "execute",
+      asCompiledSelectSql(sql`
         SELECT DISTINCT a_kind, a_id, b_kind, b_id
         FROM ${schema.recordedIdentityAssertionsTable}
         WHERE graph_id = ${graphId}
@@ -79,7 +82,7 @@ async function readEverAssertedSameEndpoints(
 
 /** Every node version that ever shared an id with one of `references`, whatever its kind. */
 async function readEverRecordedSameIdReferences(
-  target: IdentityTarget,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   references: readonly PlainNodeRef[],
@@ -96,8 +99,10 @@ async function readEverRecordedSameIdReferences(
       idChunk.map((id) => sql`${id}`),
       sql`, `,
     );
-    const rows = await target.execute<RawNodeReferenceRow>(
-      asCompiledRowsSql(sql`
+    const rows = await dispatch<RawNodeReferenceRow>(
+      target,
+      "execute",
+      asCompiledSelectSql(sql`
         SELECT DISTINCT kind, id
         FROM ${schema.recordedNodesTable}
         WHERE graph_id = ${graphId} AND id IN (${idList})
@@ -115,7 +120,7 @@ async function readEverRecordedSameIdReferences(
  * fixed point.
  */
 export async function readIdentityEvidenceNeighbours(
-  target: IdentityTarget,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   references: readonly PlainNodeRef[],
@@ -140,7 +145,7 @@ export async function readIdentityEvidenceNeighbours(
 
 /** The references among `references` that have at least one recorded node version. */
 export async function readEverRecordedReferences(
-  target: IdentityTarget,
+  target: IdentityStatementSource,
   schema: SqlSchema,
   graphId: string,
   references: readonly PlainNodeRef[],

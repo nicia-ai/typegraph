@@ -108,6 +108,15 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
+import {
+  assignSymbolOrdinals,
+  diffSymbolInventory,
+  enclosingSymbolPath,
+  formatSymbolSiteKey,
+  normalizeAstNodeText,
+  normalizeTextFragment,
+} from "./guards/ast-symbol-key";
+
 const RECURSION_PHRASE = "WITH RECURSIVE";
 /**
  * Matches `WITH` and `RECURSIVE` separated by any run of whitespace
@@ -136,8 +145,16 @@ const SOURCE_ROOT = path.resolve(
 type FoundSite = Readonly<{
   /** Path relative to `packages/typegraph/src`. */
   file: string;
+  /** Enclosing AST symbol path (outermost to innermost, `/`-joined). */
+  symbol: string;
+  /** Site kind within the enclosing symbol. */
+  kind: string;
+  /** 1-based ordinal within `(file, symbol, kind)` in source order. */
+  ordinal: number;
+  /** Normalized source text fingerprint. */
+  fingerprint: string;
   lineNumber: number;
-  /** The site's own source line, trimmed. */
+  /** The site's own source line, trimmed (for diagnostics and fixtures). */
   line: string;
 }>;
 
@@ -145,88 +162,120 @@ type FoundSite = Readonly<{
 type InventoryEntry = Readonly<{
   /** Path relative to `packages/typegraph/src`. */
   file: string;
-  /** The site's own source line, trimmed. */
-  line: string;
+  /** Enclosing AST symbol path (outermost to innermost, `/`-joined). */
+  symbol: string;
+  /** Site kind within the enclosing symbol. */
+  kind: string;
+  /** 1-based ordinal within `(file, symbol, kind)` in source order. */
+  ordinal: number;
+  /** Normalized source text fingerprint. */
+  fingerprint: string;
   /** "A".."J" for an emission site, "compileQuery default" for the assume call. */
   site: string;
   /** What emits here, or why the assumption is sound here. Mandatory. */
   reason: string;
 }>;
 
-/**
- * The ten `WITH RECURSIVE` emission sites, measured on this branch (reproduced from `grep -rn "WITH RECURSIVE" src
- * --include=*.ts`) — sites G onward were added after that batch: site H (the
- * composition closure's exhaustive, set-semantics walk) in place of the
- * hop-bounded directed builder it replaced, site I (the acyclicity probe),
- * and site J (the graph-storage distinct graph id walk).
- */
 const EMISSION_SITES: readonly InventoryEntry[] = [
   {
     file: "query/compiler/emitter/recursive.ts",
-    line: "sql`WITH RECURSIVE`,",
+    symbol: "emitRecursiveQuerySql",
+    kind: "with-recursive",
+    ordinal: 1,
+    fingerprint: "sql`WITH RECURSIVE`,",
     site: "A",
     reason:
       "emitRecursiveQuerySql assembles the top-level SELECT over the compiled recursive CTE list.",
   },
   {
     file: "store/recursive-cte.ts",
-    line: "return sql`WITH RECURSIVE reachable AS (${prepared.baseCase} UNION ALL ${recursiveCase})`;",
+    symbol: "buildReachableCte",
+    kind: "with-recursive",
+    ordinal: 1,
+    fingerprint:
+      "return sql`WITH RECURSIVE reachable AS (${prepared.baseCase} UNION ALL ${recursiveCase})`;",
     site: "B",
     reason:
       "buildReachableCte compiles a fixed/variable-length traversal into a bounded reachable set.",
   },
   {
     file: "store/recursive-cte.ts",
-    line: "return sql`WITH RECURSIVE reachable(id, kind) AS (${prepared.baseCase} UNION ${recursiveCase})`;",
+    symbol: "buildExhaustiveDirectedReachableCte",
+    kind: "with-recursive",
+    ordinal: 1,
+    fingerprint:
+      "return sql`WITH RECURSIVE reachable(id, kind) AS (${prepared.baseCase} UNION ${recursiveCase})`;",
     site: "H",
     reason:
       "buildExhaustiveDirectedReachableCte compiles the composition closure subgraph({ composition: true }) reads as a SET-SEMANTICS walk: `UNION` over an (id, kind) frontier, bounded by its visited set with no hop ceiling, because a truncated prefix of a part tree is not an owned unit. Shares its node and kind filters with the hop-bounded builders via prepareReachableFilters, and reads its edge rows by composition membership rather than the read's validity window.",
   },
   {
     file: "identity/service-read.ts",
-    line: "WITH RECURSIVE",
+    symbol: "loadHistoricalClasses",
+    kind: "with-recursive",
+    ordinal: 1,
+    fingerprint: "WITH RECURSIVE",
     site: "C",
     reason:
       "loadHistoricalClasses reconstructs identity classes as of a historical read coordinate.",
   },
   {
     file: "identity/historical-sql.ts",
-    line: "WITH RECURSIVE",
+    symbol: "historicalIdentityPeerClassQuery",
+    kind: "with-recursive",
+    ordinal: 1,
+    fingerprint: "WITH RECURSIVE",
     site: "D",
     reason:
       "historicalIdentityPeerClassQuery expands one seed's peer class for a historical identity read.",
   },
   {
     file: "store/algorithms/weighted-shortest-path.ts",
-    line: "WITH RECURSIVE chain AS (",
+    symbol: "extractPathFromWorkingTable",
+    kind: "with-recursive",
+    ordinal: 1,
+    fingerprint: "WITH RECURSIVE chain AS (",
     site: "E",
     reason:
       "extractPathFromWorkingTable walks predecessor pointers back to the source through a bounded chain.",
   },
   {
     file: "identity/service-mutation.ts",
-    line: "WITH RECURSIVE",
+    symbol: "loadIdentityWindowLedger",
+    kind: "with-recursive",
+    ordinal: 1,
+    fingerprint: "WITH RECURSIVE",
     site: "F",
     reason:
       "loadIdentityWindowLedger reconstructs the identity component ledger across a mutation's window.",
   },
   {
     file: "store/recursive-cte.ts",
-    line: "return sql`WITH RECURSIVE ${sql.raw(WINDOWED_EDGES_CTE)} AS (${windowedEdges}), reachable AS (${prepared.baseCase} UNION ALL ${recursiveCase})`;",
+    symbol: "buildReachableCte",
+    kind: "with-recursive",
+    ordinal: 2,
+    fingerprint:
+      "return sql`WITH RECURSIVE ${sql.raw(WINDOWED_EDGES_CTE)} AS (${windowedEdges}), reachable AS (${prepared.baseCase} UNION ALL ${recursiveCase})`;",
     site: "G",
     reason:
       "buildReachableCte ranks each requested edge kind before expanding the bounded reachable set.",
   },
   {
     file: "store/recursive-cte.ts",
-    line: "return sql`WITH RECURSIVE ${body}`;",
+    symbol: "buildEdgeAcyclicityProbe",
+    kind: "with-recursive",
+    ordinal: 1,
+    fingerprint: "return sql`WITH RECURSIVE ${body}`;",
     site: "I",
     reason:
       "buildEdgeAcyclicityProbe runs the exhaustive, set-semantics reachability walk an acyclic edge kind's write path, audit, and merge plan-time preview all probe.",
   },
   {
     file: "backend/graph-storage.ts",
-    line: "WITH RECURSIVE graph_ids(${graphId}, ${step}) AS (",
+    symbol: "distinctGraphIds",
+    kind: "with-recursive",
+    ordinal: 1,
+    fingerprint: "WITH RECURSIVE graph_ids(${graphId}, ${step}) AS (",
     site: "J",
     reason:
       "distinctGraphIds walks the distinct graph ids of the anchor tables by index seek (bounded to the page where the dialect keeps text indexes in byte order), and selects a de-duplicating scan instead when the verdict says the engine cannot recurse.",
@@ -237,7 +286,11 @@ const EMISSION_SITES: readonly InventoryEntry[] = [
 const ASSUME_CALL_SITES: readonly InventoryEntry[] = [
   {
     file: "query/compiler/index.ts",
-    line: 'assumeRecursiveTraversalSupported("compileQuery called without a backend");',
+    symbol: "COMPILER_DEFAULT_RECURSIVE_TRAVERSAL",
+    kind: "assume-call",
+    ordinal: 1,
+    fingerprint:
+      'assumeRecursiveTraversalSupported("compileQuery called without a backend")',
     site: "compileQuery default",
     reason:
       "compileQuery's public entry point takes no backend, so it has no capabilities to resolve a verdict from.",
@@ -262,11 +315,11 @@ function scanForRecursionEmissions(
     file,
     source,
     ts.ScriptTarget.Latest,
-    /* setParentNodes */ false,
+    /* setParentNodes */ true,
     ts.ScriptKind.TS,
   );
   const lines = source.split("\n");
-  const sites: FoundSite[] = [];
+  const rawSites: Omit<FoundSite, "ordinal">[] = [];
 
   const LITERAL_KINDS = new Set<ts.SyntaxKind>([
     ts.SyntaxKind.StringLiteral,
@@ -285,8 +338,16 @@ function scanForRecursionEmissions(
         const { line } = parsed.getLineAndCharacterOfPosition(
           start + foundIndex,
         );
-        sites.push({
+        const endLine = parsed.getLineAndCharacterOfPosition(
+          start + foundIndex + match[0].length,
+        ).line;
+        rawSites.push({
           file,
+          symbol: enclosingSymbolPath(node, parsed),
+          kind: "with-recursive",
+          fingerprint: normalizeTextFragment(
+            lines.slice(line, endLine + 1).join(" "),
+          ),
           lineNumber: line + 1,
           line: (lines[line] ?? "").trim(),
         });
@@ -298,7 +359,7 @@ function scanForRecursionEmissions(
   }
 
   visit(parsed);
-  return sites;
+  return assignSymbolOrdinals(rawSites);
 }
 
 /**
@@ -316,11 +377,11 @@ function scanForAssumeCalls(
     file,
     source,
     ts.ScriptTarget.Latest,
-    /* setParentNodes */ false,
+    /* setParentNodes */ true,
     ts.ScriptKind.TS,
   );
   const lines = source.split("\n");
-  const sites: FoundSite[] = [];
+  const rawSites: Omit<FoundSite, "ordinal">[] = [];
 
   function visit(node: ts.Node): void {
     if (
@@ -330,8 +391,11 @@ function scanForAssumeCalls(
     ) {
       const start = node.expression.getStart(parsed);
       const { line } = parsed.getLineAndCharacterOfPosition(start);
-      sites.push({
+      rawSites.push({
         file,
+        symbol: enclosingSymbolPath(node, parsed),
+        kind: "assume-call",
+        fingerprint: normalizeAstNodeText(node, parsed),
         lineNumber: line + 1,
         line: (lines[line] ?? "").trim(),
       });
@@ -342,21 +406,15 @@ function scanForAssumeCalls(
   }
 
   visit(parsed);
-  return sites;
+  return assignSymbolOrdinals(rawSites);
 }
 
-/**
- * The naive, round-1 formulation this file replaces: every line whose
- * trimmed text contains {@link RECURSION_PHRASE}, comment or code alike.
- * Kept only so the contrast with {@link scanForRecursionEmissions} can be
- * asserted (the "records the file-set formulation this replaces" row) —
- * never used to compute the live inventory.
- */
 function scanRawPhraseLines(
   file: string,
   source: string,
-): readonly FoundSite[] {
-  const sites: FoundSite[] = [];
+): readonly Readonly<{ file: string; lineNumber: number; line: string }>[] {
+  const sites: Readonly<{ file: string; lineNumber: number; line: string }>[] =
+    [];
   for (const [index, rawLine] of source.split("\n").entries()) {
     const line = rawLine.trim();
     if (!line.includes(RECURSION_PHRASE)) continue;
@@ -390,23 +448,7 @@ function scanSourceTree<T>(
   );
 }
 
-/**
- * `file` and `line` joined on a separator neither can contain, written as the
- * six-character escape and never as the byte: a literal NUL makes the file
- * binary to Git, which then hides every future edit to this ratchet from
- * review.
- */
-function siteKey(site: Readonly<{ file: string; line: string }>): string {
-  return `${site.file}\u0000${site.line}`;
-}
-
-/**
- * Compares `found` against `declared` as MULTISETS of {@link siteKey}, not
- * as `Set`s: a `found` key occurring twice against a `declared` entry
- * naming it once leaves one occurrence unmatched, which is reported as
- * `undeclared` rather than silently accepted because the key is "present".
- * Checked both directions in one pass over two sorted copies.
- */
+/** Both-directions diff by AST symbol identity `(file, symbol, kind, ordinal)`. */
 function diffAgainstInventory(
   found: readonly FoundSite[],
   declared: readonly InventoryEntry[],
@@ -414,25 +456,7 @@ function diffAgainstInventory(
   undeclared: readonly FoundSite[];
   stale: readonly InventoryEntry[];
 }> {
-  const remainingDeclaredKeys = declared
-    .map((entry) => siteKey(entry))
-    .toSorted();
-  const undeclared = found.filter((site) => {
-    const index = remainingDeclaredKeys.indexOf(siteKey(site));
-    if (index === -1) return true;
-    remainingDeclaredKeys.splice(index, 1);
-    return false;
-  });
-
-  const remainingFoundKeys = found.map((site) => siteKey(site)).toSorted();
-  const stale = declared.filter((entry) => {
-    const index = remainingFoundKeys.indexOf(siteKey(entry));
-    if (index === -1) return true;
-    remainingFoundKeys.splice(index, 1);
-    return false;
-  });
-
-  return { undeclared, stale };
+  return diffSymbolInventory(found, declared);
 }
 
 /**
@@ -470,7 +494,8 @@ describe("recursion inventory ratchet", () => {
 
   it("has no WITH RECURSIVE emission site in src outside the inventory", () => {
     const reported = emissionDiff.undeclared.map(
-      (site) => `${site.file}:${String(site.lineNumber)}  ${site.line}`,
+      (site) =>
+        `${formatSymbolSiteKey(site)} (${site.file}:${String(site.lineNumber)})  ${site.line}`,
     );
     if (reported.length > 0) {
       throw new Error(
@@ -483,7 +508,7 @@ describe("recursion inventory ratchet", () => {
 
   it("has no stale emission-site inventory entry", () => {
     const reported = emissionDiff.stale.map(
-      (entry) => `${entry.file}  ${entry.line}`,
+      (entry) => `${formatSymbolSiteKey(entry)} (${entry.site})`,
     );
     if (reported.length > 0) {
       throw new Error(
@@ -495,7 +520,8 @@ describe("recursion inventory ratchet", () => {
 
   it("has exactly one assumeRecursiveTraversalSupported call site in src, and the inventory names it", () => {
     const reported = assumeDiff.undeclared.map(
-      (site) => `${site.file}:${String(site.lineNumber)}  ${site.line}`,
+      (site) =>
+        `${formatSymbolSiteKey(site)} (${site.file}:${String(site.lineNumber)})  ${site.line}`,
     );
     if (reported.length > 0) {
       throw new Error(
@@ -508,7 +534,7 @@ describe("recursion inventory ratchet", () => {
 
   it("has no stale assume-call-site inventory entry", () => {
     const reported = assumeDiff.stale.map(
-      (entry) => `${entry.file}  ${entry.line}`,
+      (entry) => `${formatSymbolSiteKey(entry)} (${entry.site})`,
     );
     if (reported.length > 0) {
       throw new Error(
@@ -624,16 +650,35 @@ describe("recursion inventory ratchet", () => {
   it("reports a duplicate emission site the inventory declares only once", () => {
     const duplicateLine = "sql`WITH RECURSIVE dup AS (SELECT 1)`;";
     const found: readonly FoundSite[] = [
-      { file: "scratch/duplicate.ts", lineNumber: 10, line: duplicateLine },
-      { file: "scratch/duplicate.ts", lineNumber: 25, line: duplicateLine },
+      {
+        file: "scratch/duplicate.ts",
+        symbol: "emitDuplicate",
+        kind: "with-recursive",
+        ordinal: 1,
+        fingerprint: duplicateLine,
+        lineNumber: 10,
+        line: duplicateLine,
+      },
+      {
+        file: "scratch/duplicate.ts",
+        symbol: "emitDuplicate",
+        kind: "with-recursive",
+        ordinal: 2,
+        fingerprint: duplicateLine,
+        lineNumber: 25,
+        line: duplicateLine,
+      },
     ];
     const declared: readonly InventoryEntry[] = [
       {
         file: "scratch/duplicate.ts",
-        line: duplicateLine,
+        symbol: "emitDuplicate",
+        kind: "with-recursive",
+        ordinal: 1,
+        fingerprint: duplicateLine,
         site: "scratch",
         reason:
-          "A synthetic single-entry inventory used only to exercise the multiset diff.",
+          "A synthetic single-entry inventory used only to exercise the symbol-keyed diff.",
       },
     ];
 

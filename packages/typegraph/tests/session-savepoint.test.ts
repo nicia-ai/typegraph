@@ -46,6 +46,21 @@ function createRecordingSession(
 
 const passThroughDriverScope: DriverSavepointScope = (scope) => scope();
 
+/**
+ * A driver scope that, like postgres-js's, rolls itself back and rejects with
+ * a failure its scope caught even when the scope resolved.
+ */
+function overridingDriverScope(
+  events: string[],
+  caught: Error,
+): DriverSavepointScope {
+  return async (scope) => {
+    await scope();
+    events.push("driver scope rolled back");
+    throw caught;
+  };
+}
+
 describe("session savepoints", () => {
   it("opens the driver scope inside the savepoint whose release also releases it", async () => {
     const { events, port } = createRecordingSession();
@@ -150,6 +165,64 @@ describe("session savepoints", () => {
       "RELEASE SAVEPOINT sp_release_failure",
       "ROLLBACK TO SAVEPOINT sp_release_failure",
       "RELEASE SAVEPOINT sp_release_failure",
+    ]);
+  });
+
+  it("still sends a release the driver overrode, and rolls back when it is refused", async () => {
+    const events: string[] = [];
+    const caught = new Error("statement the scope caught");
+    const refusal = new Error("release refused");
+    let releases = 0;
+
+    await expect(
+      runSessionSavepoint(
+        {
+          executeControl: (statement) => {
+            events.push(statement);
+            return Promise.resolve();
+          },
+          executeCleanup: (statement, cleanup) => {
+            events.push(`${cleanup}: ${statement}`);
+            return cleanup === "release" && releases++ === 0 ?
+                Promise.reject(refusal)
+              : Promise.resolve();
+          },
+          enterDriverScope: overridingDriverScope(events, caught),
+        },
+        "sp_overridden",
+        () => Promise.resolve({ action: "release", value: "kept" }),
+      ),
+    ).rejects.toBe(refusal);
+    expect(events).toEqual([
+      "SAVEPOINT sp_overridden",
+      "driver scope rolled back",
+      "release: RELEASE SAVEPOINT sp_overridden",
+      "rollback: ROLLBACK TO SAVEPOINT sp_overridden",
+      "release: RELEASE SAVEPOINT sp_overridden",
+    ]);
+  });
+
+  it("rethrows the driver's failure when a release it overrode is accepted", async () => {
+    const events: string[] = [];
+    const caught = new Error("statement the scope caught");
+
+    await expect(
+      runSessionSavepoint(
+        {
+          executeControl: (statement) => {
+            events.push(statement);
+            return Promise.resolve();
+          },
+          enterDriverScope: overridingDriverScope(events, caught),
+        },
+        "sp_overridden_released",
+        () => Promise.resolve({ action: "release", value: "kept" }),
+      ),
+    ).rejects.toBe(caught);
+    expect(events).toEqual([
+      "SAVEPOINT sp_overridden_released",
+      "driver scope rolled back",
+      "RELEASE SAVEPOINT sp_overridden_released",
     ]);
   });
 

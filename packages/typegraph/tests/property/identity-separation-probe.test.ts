@@ -38,6 +38,7 @@ import {
   type CompiledRowsSql,
 } from "../../src/query/sql-intent";
 import { storeRuntime } from "../../src/store/runtime-port";
+import { withBackendRead } from "../../src/store/statements";
 import { type Store } from "../../src/store/store";
 import { compareCodePoints } from "../../src/utils/compare";
 import { requireDefined } from "../../src/utils/presence";
@@ -133,11 +134,13 @@ async function currentClassMembers(
   probe: Probe,
   references: readonly Ref[],
 ): Promise<(reference: Ref) => ReadonlySet<string>> {
-  const classes = await loadCurrentStructuralClasses(
-    probe.backend,
-    createSqlSchema(probe.backend.tableNames),
-    probe.graphId,
-    references,
+  const classes = await withBackendRead(probe.backend, (operation) =>
+    loadCurrentStructuralClasses(
+      operation,
+      createSqlSchema(probe.backend.tableNames),
+      probe.graphId,
+      references,
+    ),
   );
   return (reference: Ref) =>
     new Set(

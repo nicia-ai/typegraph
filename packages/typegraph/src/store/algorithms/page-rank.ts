@@ -1,7 +1,8 @@
+import { dispatch, operationFacts } from "../../backend/statements";
 import type { GraphDef } from "../../core/define-graph";
 import { ConfigurationError } from "../../errors";
 import { sql, type SqlFragment } from "../../query/sql-fragment";
-import { asCompiledRowsSql } from "../../query/sql-intent";
+import { asCompiledSelectSql } from "../../query/sql-intent";
 import {
   type AlgorithmContext,
   assertEdgeKinds,
@@ -351,7 +352,7 @@ async function initializePersonalization(
   seeds: readonly NormalizedSeed[],
 ): Promise<void> {
   const parameterLimit =
-    context.operation.backend.capabilities.maxBindParameters ??
+    operationFacts(context.operation.backend).capabilities.maxBindParameters ??
     DEFAULT_MAX_BIND_PARAMETERS;
   const seedChunkSize = Math.floor(
     (parameterLimit - RESERVED_SEED_STATEMENT_BIND_PARAMETERS) /
@@ -386,8 +387,10 @@ async function initializePersonalization(
     `);
   }
 
-  const matchedRows = await context.backend.execute<IdentityRow>(
-    asCompiledRowsSql(sql`
+  const matchedRows = await dispatch<IdentityRow>(
+    context.backend,
+    "execute",
+    asCompiledSelectSql(sql`
       SELECT node_id, node_kind
       FROM ${context.workingTable}
       WHERE graph_id = ${context.graphId}
@@ -623,8 +626,10 @@ async function readMaximumChange(
 ): Promise<number> {
   const sourceScore = sql.identifier(sourceScoreColumn);
   const targetScore = sql.identifier(targetScoreColumn);
-  const rows = await context.backend.execute<MetricRow>(
-    asCompiledRowsSql(sql`
+  const rows = await dispatch<MetricRow>(
+    context.backend,
+    "execute",
+    asCompiledSelectSql(sql`
       SELECT COALESCE(MAX(ABS(${targetScore} - ${sourceScore})), 0.0) AS value
       FROM ${context.workingTable}
       WHERE graph_id = ${context.graphId} AND run_id = ${context.runId}
@@ -642,8 +647,10 @@ async function extractScores(
   const nodeId = context.operation.ctx.dialect.binaryText(sql`node_id`);
   const nodeKind = context.operation.ctx.dialect.binaryText(sql`node_kind`);
   const limitClause = topK === undefined ? sql.empty() : sql`LIMIT ${topK}`;
-  const rows = await context.backend.execute<ScoreRow>(
-    asCompiledRowsSql(sql`
+  const rows = await dispatch<ScoreRow>(
+    context.backend,
+    "execute",
+    asCompiledSelectSql(sql`
       SELECT node_id, node_kind, ${score} AS score
       FROM ${context.workingTable}
       WHERE graph_id = ${context.graphId} AND run_id = ${context.runId}

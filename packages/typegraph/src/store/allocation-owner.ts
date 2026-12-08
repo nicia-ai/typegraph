@@ -3,6 +3,7 @@ import {
   sessionIsolationExpression,
   sessionReadsShareOneSnapshot,
 } from "../backend/graph-storage";
+import { type StatementSource } from "../backend/statements";
 import {
   type GraphBackend,
   type OptionalTransactionExecution,
@@ -24,10 +25,12 @@ import { lockSchemaVersionForStoreWrite } from "./operations/write-transaction";
 import { recordedAnchorOwner } from "./recorded-anchor-origin";
 import {
   lockRecordedGraphWrite,
-  readRevisionOrigin,
   withRecordedRelationsPrecondition,
 } from "./recorded-capture";
-import { readRevisionOriginState } from "./recorded-capture/clock";
+import {
+  readRevisionOriginFrom,
+  readRevisionOriginState,
+} from "./recorded-capture/clock";
 import { executeStatement } from "./recorded-capture/guards";
 
 export type GraphAllocationOwnerRead = Readonly<{
@@ -65,11 +68,11 @@ async function allocationOwnerFromOrigin(
 }
 
 export async function readGraphAllocationOwner(
-  target: Pick<GraphBackend, "execute">,
+  target: StatementSource,
   schema: SqlSchema,
   graphId: string,
 ): Promise<GraphAllocationOwner | undefined> {
-  const origin = await readRevisionOrigin(target, schema, graphId);
+  const origin = await readRevisionOriginFrom(target, schema, graphId);
   return allocationOwnerFromOrigin(schema, origin);
 }
 
@@ -105,7 +108,7 @@ export async function rotateGraphAllocationOwner(
           assertGraphAllocationOwner(expectedOwner, previous, { graphId });
           const origin = generateId();
           await executeStatement(
-            target,
+            operation,
             sql`UPDATE ${schema.revisionOriginsTable} SET origin=${origin} WHERE graph_id=${graphId} AND origin=${expectedOwner.origin}`,
           );
           const owner = await recordedAnchorOwner(schema, origin);
@@ -116,7 +119,7 @@ export async function rotateGraphAllocationOwner(
           );
           if (backend.capabilities.recordedAnchorLookup === true)
             await executeStatement(
-              target,
+              operation,
               sql`UPDATE ${recordedAnchorsTable(schema)} SET origin=${origin} WHERE graph_id=${graphId} AND origin=${expectedOwner.origin}`,
             );
           // Durable operation evidence is deliberately not rebound: a fork cannot replay its parent's caller keys.

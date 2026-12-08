@@ -3,13 +3,18 @@ import {
   normalizeRequiredRowTimestamp,
   normalizeRowTimestamp,
 } from "../backend/row-mappers";
+import {
+  dispatch,
+  operationFacts,
+  type StatementSource,
+} from "../backend/statements";
 import type { GraphBackend, RowProps } from "../backend/types";
 import type { AllNodeTypes, EdgeKinds, GraphDef } from "../core/define-graph";
 import type { TemporalMode } from "../core/types";
 import { ValidationError } from "../errors";
 import {
-  enterQueryExecution,
-  exitQueryExecution,
+  queryOperationSourceOf,
+  runQueryExecution,
 } from "../query/builder/query-operation";
 import type { ExecutableOneStatementRead } from "../query/builder/types";
 import { compileKindFilter } from "../query/compiler/predicate-utils";
@@ -24,9 +29,10 @@ import { jsonPointer } from "../query/json-pointer";
 import type { FieldTypeInfo } from "../query/schema-introspector";
 import { createSchemaIntrospector } from "../query/schema-introspector";
 import { sql, type SqlFragment } from "../query/sql-fragment";
-import { asCompiledRowsSql } from "../query/sql-intent";
+import { asCompiledSelectSql } from "../query/sql-intent";
 import type { KindRegistry } from "../registry";
 import { rowToEdge, rowToNode } from "./row-mappers";
+import { withBackendRead } from "./statements";
 import type {
   Edge,
   GraphEdgeForKinds,
@@ -147,20 +153,21 @@ export function createNeighborRead<G extends GraphDef, K extends EdgeKinds<G>>(
       node: mapNode(row) as Node<AllNodeTypes<G>>,
     }));
   }
+  const run = (source: StatementSource) =>
+    dispatch<NeighborRow>(source, "execute", asCompiledSelectSql(query)).then(
+      (rows) => mapRows(rows),
+    );
   return {
     execute: async () => {
       if (options.edges.length === 0) return [];
-      const target = enterQueryExecution(ctx);
-      try {
-        return mapRows(
-          await target.execute<NeighborRow>(asCompiledRowsSql(query)),
-        );
-      } finally {
-        exitQueryExecution(ctx);
-      }
+      if (queryOperationSourceOf(ctx) !== undefined)
+        return runQueryExecution({ ...ctx, backend: undefined }, run);
+      return withBackendRead(ctx.backend, (operation) =>
+        runQueryExecution({ ...ctx, backend: operation }, run),
+      );
     },
     compileOneStatementBatchItem: () => ({
-      query: asCompiledRowsSql(query),
+      query: asCompiledSelectSql(query),
       provenance: {
         graphId: ctx.graphId,
         executionTarget: backendDerivationRoot(ctx.backend),
@@ -201,20 +208,21 @@ export function createNeighborCountRead<
 ): ExecutableOneStatementRead<number> {
   validateEdgeReadBounds(options, "countNeighbors");
   const query = buildNeighborQuery(ctx, source, options, true);
+  const run = (source: StatementSource) =>
+    dispatch<NeighborRow>(source, "execute", asCompiledSelectSql(query)).then(
+      (rows) => mapNeighborCountRows(rows),
+    );
   return {
     execute: async () => {
       if (options.edges.length === 0) return 0;
-      const target = enterQueryExecution(ctx);
-      try {
-        return mapNeighborCountRows(
-          await target.execute<NeighborRow>(asCompiledRowsSql(query)),
-        );
-      } finally {
-        exitQueryExecution(ctx);
-      }
+      if (queryOperationSourceOf(ctx) !== undefined)
+        return runQueryExecution({ ...ctx, backend: undefined }, run);
+      return withBackendRead(ctx.backend, (operation) =>
+        runQueryExecution({ ...ctx, backend: operation }, run),
+      );
     },
     compileOneStatementBatchItem: () => ({
-      query: asCompiledRowsSql(query),
+      query: asCompiledSelectSql(query),
       provenance: {
         graphId: ctx.graphId,
         executionTarget: backendDerivationRoot(ctx.backend),
@@ -326,7 +334,7 @@ function buildOrderValue(
   }
   return compileTypedJsonExtract({
     column: sql.raw("n.props"),
-    dialect: getDialect(ctx.backend.dialect),
+    dialect: getDialect(operationFacts(ctx.backend).dialect),
     fallback: "text",
     pointer: jsonPointer([orderBy.field]),
     valueType: resolveNodeOrderFieldType(ctx, orderBy.field)?.valueType,

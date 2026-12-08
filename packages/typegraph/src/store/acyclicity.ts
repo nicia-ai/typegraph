@@ -31,7 +31,11 @@
  * (`compileEdgeMembershipFilters`, `src/query/compiler/temporal.ts`).
  */
 import { resolveRecursiveTraversal } from "../backend/capabilities/recursive-traversal";
-import { type GraphBackend } from "../backend/types";
+import {
+  dispatch,
+  operationFacts,
+  type StatementSource,
+} from "../backend/statements";
 import { type GraphDef } from "../core/define-graph";
 import {
   ConfigurationError,
@@ -43,7 +47,7 @@ import { type SqlSchema } from "../query/compiler/schema";
 import { getDialect } from "../query/dialect";
 import { type DialectAdapter } from "../query/dialect/types";
 import { countSqlParameters, type SqlFragment } from "../query/sql-fragment";
-import { asCompiledRowsSql } from "../query/sql-intent";
+import { asCompiledSelectSql } from "../query/sql-intent";
 import { compositionEdgeKindMembers } from "../registry/composition-relation";
 import { type KindRegistry } from "../registry/kind-registry";
 import { type RowMembership } from "../registry/row-membership";
@@ -513,9 +517,8 @@ export type EdgeAcyclicityViolation = Readonly<{
   edgeIds: readonly string[];
 }>;
 
-export type AcyclicityProbeContext = Readonly<{
+export type AcyclicityAuditContext = Readonly<{
   graphId: string;
-  graph: GraphDef;
   /**
    * Needed alongside `graph`: whether an edge kind is IN an acyclic relation,
    * and which one, depends on the composition relation too — a fact `graph`
@@ -524,16 +527,18 @@ export type AcyclicityProbeContext = Readonly<{
   registry: KindRegistry;
   schema: SqlSchema;
   dialect: DialectAdapter;
-  /** The transaction target the frame's row work runs on. */
-  target: Pick<
-    GraphBackend,
-    "capabilities" | "commands" | "dialect" | "execute"
-  >;
-  /** Compile-time evidence the per-graph fence was taken before any read. */
-  lock: GraphWriteLock;
+  /** The statement source the probe runs on. */
+  target: StatementSource;
   /** Echoed in every refusal's `details.operation`. */
   operation: string;
 }>;
+
+export type AcyclicityProbeContext = AcyclicityAuditContext &
+  Readonly<{
+    graph: GraphDef;
+    /** Compile-time evidence the per-graph fence was taken before any read. */
+    lock: GraphWriteLock;
+  }>;
 
 /**
  * The probe context for an acyclicity assertion run on `target`. The dialect
@@ -542,20 +547,11 @@ export type AcyclicityProbeContext = Readonly<{
 export function acyclicityProbeContext(
   params: Omit<AcyclicityProbeContext, "dialect">,
 ): AcyclicityProbeContext {
-  return { ...params, dialect: getDialect(params.target.dialect) };
+  return {
+    ...params,
+    dialect: getDialect(operationFacts(params.target).dialect),
+  };
 }
-
-/**
- * What the audit reader needs — `AcyclicityProbeContext` minus `lock` (no
- * write to fence) and `graph` (the relations to probe are passed
- * explicitly, so a caller working from a SERIALIZED schema document rather
- * than a runtime `GraphDef` — the schema-tightening preflight — need not
- * fabricate one just to satisfy this type).
- */
-export type AcyclicityAuditContext = Omit<
-  AcyclicityProbeContext,
-  "lock" | "graph"
->;
 
 function acyclicityProbeStatement(
   ctx: AcyclicityAuditContext,
@@ -570,7 +566,9 @@ function acyclicityProbeStatement(
     seed,
     dialect: ctx.dialect,
     schema: ctx.schema,
-    recursiveTraversal: resolveRecursiveTraversal(ctx.target.capabilities),
+    recursiveTraversal: resolveRecursiveTraversal(
+      operationFacts(ctx.target).capabilities,
+    ),
     operation: ctx.operation,
     excludedEdgeIds,
     witnessEdges,
@@ -596,7 +594,8 @@ function acyclicityProbeRowBudget(
   excludedEdgeIds: readonly string[],
   witnessEdges = false,
 ): number | undefined {
-  const maxBindParameters = ctx.target.capabilities.maxBindParameters;
+  const maxBindParameters = operationFacts(ctx.target).capabilities
+    .maxBindParameters;
   if (maxBindParameters === undefined) return undefined;
   const oneRowStatement = acyclicityProbeStatement(
     ctx,
@@ -746,7 +745,11 @@ async function runAcyclicityProbe<Row extends Readonly<{ origin_key: string }>>(
     witnessEdges,
   );
   try {
-    return await ctx.target.execute<Row>(asCompiledRowsSql(fragment));
+    return await dispatch<Row>(
+      ctx.target,
+      "execute",
+      asCompiledSelectSql(fragment),
+    );
   } catch (error) {
     if (!isStatementCutShortError(error)) throw error;
     throw new EdgeAcyclicityIndeterminateError(

@@ -23,10 +23,12 @@
  * `Backend` denotes a whole backend object; a members fragment is named
  * `*Members`.
  */
+import { createDataKeyedBag } from "../utils/object";
 import { carrySerializationFailureClassifier } from "../utils/sql-errors";
 import { downgradeAtomicBatch } from "./capabilities/execution";
 import { carrySchemaFencedInsertEligibility } from "./capabilities/schema-fenced-insert";
 import { carryFirstPartyFactoryMark } from "./capabilities/write-fence";
+import { capabilitiesUnderOverrides } from "./capability-attenuation";
 import { carryGraphCommandPortSessionMetadata } from "./command-contract";
 import {
   GRAPH_BACKEND_PROJECTION_KEYS,
@@ -44,6 +46,15 @@ import {
 
 function recordBackendDerivation(derived: object, source: object): void {
   nativeTransactionRegistry.derivationSources.set(derived, source);
+}
+
+const inheritedBackendBrands = new Set<WeakMap<object, object>>();
+
+/** Register a mint-owned brand that derived backends inherit from their base. */
+export function registerInheritedBackendBrand<T extends object>(
+  brand: WeakMap<object, T>,
+): void {
+  inheritedBackendBrands.add(brand);
 }
 
 /**
@@ -66,6 +77,14 @@ export function backendDerivationChain(
 }
 
 /** Returns whether `candidate` was built from `source` through this seam. */
+export function isBackendDerivedFrom(
+  candidate: GraphBackend,
+  source: GraphBackend,
+): boolean;
+export function isBackendDerivedFrom<S extends object>(
+  candidate: object,
+  source: S,
+): candidate is S;
 export function isBackendDerivedFrom(
   candidate: object,
   source: object,
@@ -118,63 +137,6 @@ function resolveDerivedCapabilities(
     : downgradeAtomicBatch(typed);
 }
 
-/**
- * The members whose replacement must restate
- * `capabilities.nodeUpdatePrecondition`: the node row writes that declaration
- * is a promise about.
- */
-const NODE_UPDATE_PRECONDITION_MEMBERS = [
-  "updateNode",
-  "updateResolvedNodesBatch",
-] as const;
-
-/**
- * The member whose replacement must restate the `"held-read"` level of
- * `capabilities.nodeUpdatePrecondition`: the lock that holds the read.
- */
-const NODE_UPDATE_HELD_READ_MEMBER = "lockNodes";
-
-/**
- * Withdraws `nodeUpdatePrecondition` from a derivation whose overlay replaces
- * a node row write without restating `capabilities`, and lowers `"held-read"`
- * to `"version-and-props"` from one whose overlay replaces `lockNodes`. The
- * declaration says the write applies the read-row predicate and, at its
- * higher level, that the read is held to the write; a replacement may do
- * neither, and a promise about a member the overlay swapped out is not the
- * base's to make. An overlay that upholds it restates it by overriding
- * `capabilities` as well.
- */
-function withdrawUnrestatedNodeUpdatePrecondition(
-  capabilities: unknown,
-  overrides: object,
-  overridesCapabilities: boolean,
-): unknown {
-  if (overridesCapabilities) return capabilities;
-  if (typeof capabilities !== "object" || capabilities === null) {
-    return capabilities;
-  }
-  if (!("nodeUpdatePrecondition" in capabilities)) return capabilities;
-  const typed = capabilities as BackendCapabilities;
-  if (
-    NODE_UPDATE_PRECONDITION_MEMBERS.some((member) =>
-      Object.hasOwn(overrides, member),
-    )
-  ) {
-    const { nodeUpdatePrecondition: _withdrawn, ...withdrawn } = typed;
-    return Object.freeze(withdrawn);
-  }
-  if (
-    typed.nodeUpdatePrecondition === "held-read" &&
-    Object.hasOwn(overrides, NODE_UPDATE_HELD_READ_MEMBER)
-  ) {
-    return Object.freeze({
-      ...typed,
-      nodeUpdatePrecondition: "version-and-props",
-    } satisfies BackendCapabilities);
-  }
-  return capabilities;
-}
-
 function deriveExecutionCapabilities(
   base: object,
   overrides: object,
@@ -193,9 +155,9 @@ function deriveExecutionCapabilities(
   // arguments, so its admission bookkeeping leaves the base evidence intact.
   if (preserveAtomicSession && !overridesCapabilities) return resolved;
   const source = resolved ?? capabilities;
-  const derived = withdrawUnrestatedNodeUpdatePrecondition(
+  const derived = capabilitiesUnderOverrides(
     source,
-    overrides,
+    (key) => Object.hasOwn(overrides, key),
     overridesCapabilities,
   );
   // Nothing withdrawn: `resolved` as before, where `undefined` keeps the proxy
@@ -214,8 +176,20 @@ function carryDerivedCommandPortMetadata(
   overrides: object,
 ): void {
   if (!Object.hasOwn(overrides, "commands")) return;
-  const baseCommands: unknown = Reflect.get(base, "commands");
-  const overrideCommands: unknown = Reflect.get(overrides, "commands");
+  carryCommandPortMetadata(
+    Reflect.get(base, "commands"),
+    Reflect.get(overrides, "commands"),
+  );
+}
+
+/**
+ * {@link carryDerivedCommandPortMetadata} for a base port already read: the
+ * port the override replaces, as the derivation read it.
+ */
+function carryCommandPortMetadata(
+  baseCommands: unknown,
+  overrideCommands: unknown,
+): void {
   if (
     isGraphCommandPort(baseCommands) &&
     isGraphCommandPort(overrideCommands) &&
@@ -224,6 +198,119 @@ function carryDerivedCommandPortMetadata(
     carryGraphCommandPortSessionMetadata(baseCommands, overrideCommands);
   }
 }
+
+/** What one derivation's traps read: see {@link deriveBackendInternal}. */
+type Derivation = Readonly<{
+  base: object;
+  overrides: object;
+  derivedCapabilities: unknown;
+  memberOverlay: MemberOverlay | undefined;
+}>;
+
+// Each derivation's state rides on its own decoration shell, so every
+// derivation shares the one trap set below instead of allocating its own.
+const DERIVATION: unique symbol = Symbol("typegraph.derivation");
+
+type DecorationShell = Readonly<{ [DERIVATION]: Derivation }>;
+
+function hasOverlayProperty(
+  derivation: Derivation,
+  property: PropertyKey,
+): boolean {
+  derivation.memberOverlay?.resolve(property);
+  return Object.hasOwn(derivation.overrides, property);
+}
+
+const DERIVED_BACKEND_TRAPS: ProxyHandler<DecorationShell> = {
+  get(shell, property): unknown {
+    const { base, overrides, derivedCapabilities, memberOverlay } =
+      shell[DERIVATION];
+    if (property === "capabilities" && derivedCapabilities !== undefined) {
+      return derivedCapabilities;
+    }
+    if (memberOverlay !== undefined) return memberOverlay.resolve(property);
+    if (Object.hasOwn(overrides, property)) {
+      return Reflect.get(overrides, property, overrides) as unknown;
+    }
+    return Reflect.get(base, property, base) as unknown;
+  },
+
+  has(shell, property) {
+    const derivation = shell[DERIVATION];
+    return (
+      hasOverlayProperty(derivation, property) ||
+      Reflect.has(derivation.base, property)
+    );
+  },
+
+  ownKeys(shell) {
+    const { base, overrides, memberOverlay } = shell[DERIVATION];
+    const baseKeys = Reflect.ownKeys(base);
+    if (memberOverlay !== undefined) {
+      for (const key of baseKeys) memberOverlay.resolve(key);
+    }
+    return [...new Set([...baseKeys, ...Reflect.ownKeys(overrides)])];
+  },
+
+  getOwnPropertyDescriptor(shell, property) {
+    const derivation = shell[DERIVATION];
+    const { base, overrides, derivedCapabilities } = derivation;
+    if (property === "capabilities" && derivedCapabilities !== undefined) {
+      const source =
+        hasOverlayProperty(derivation, property) ? overrides : base;
+      const descriptor = Reflect.getOwnPropertyDescriptor(source, property);
+      return descriptor === undefined ? undefined : (
+          {
+            configurable: true,
+            enumerable: descriptor.enumerable ?? false,
+            value: derivedCapabilities,
+            writable: "writable" in descriptor ? descriptor.writable : false,
+          }
+        );
+    }
+    if (hasOverlayProperty(derivation, property)) {
+      const descriptor = Reflect.getOwnPropertyDescriptor(overrides, property);
+      if (descriptor === undefined) return;
+      return { ...descriptor, configurable: true };
+    }
+    const descriptor = Reflect.getOwnPropertyDescriptor(base, property);
+    return descriptor === undefined ? undefined : (
+        { ...descriptor, configurable: true }
+      );
+  },
+
+  set(shell, property, value) {
+    const derivation = shell[DERIVATION];
+    if (hasOverlayProperty(derivation, property)) {
+      derivation.memberOverlay?.written(property);
+      return Reflect.set(
+        derivation.overrides,
+        property,
+        value,
+        derivation.overrides,
+      );
+    }
+    return Reflect.set(derivation.base, property, value, derivation.base);
+  },
+
+  defineProperty(shell, property, attributes) {
+    const derivation = shell[DERIVATION];
+    if (hasOverlayProperty(derivation, property)) {
+      derivation.memberOverlay?.written(property);
+      return Reflect.defineProperty(derivation.overrides, property, attributes);
+    }
+    return Reflect.defineProperty(derivation.base, property, attributes);
+  },
+
+  deleteProperty(shell, property) {
+    const derivation = shell[DERIVATION];
+    if (hasOverlayProperty(derivation, property)) {
+      derivation.memberOverlay?.written(property);
+      return Reflect.deleteProperty(derivation.overrides, property);
+    }
+    return Reflect.deleteProperty(derivation.base, property);
+  },
+};
 
 /**
  * Decorates a backend with overlay members without copying it.
@@ -251,6 +338,7 @@ function deriveBackendInternal<
   base: T,
   overrides: ExactBackendOverlay<T, O>,
   preserveAtomicSession: boolean,
+  memberOverlay?: MemberOverlay,
 ): T {
   const derivedCapabilities = deriveExecutionCapabilities(
     base,
@@ -261,89 +349,37 @@ function deriveBackendInternal<
   // non-configurable data property on its target. Bundled backends are often
   // frozen at public boundaries, so proxying `base` directly makes a valid
   // overlay throw before it can forward anything. The extensible shell owns
-  // no backend members; every operation below still delegates to `base` or
-  // `overrides`, preserving getters and the no-copy decoration contract.
-  const decorationShell = Object.create(Reflect.getPrototypeOf(base)) as T;
-
-  function hasOverlayProperty(property: PropertyKey): boolean {
-    return Object.hasOwn(overrides, property);
-  }
-
-  const decoratedBackend = new Proxy(decorationShell, {
-    get(_targetObject, property) {
-      if (property === "capabilities" && derivedCapabilities !== undefined) {
-        return derivedCapabilities;
-      }
-      if (hasOverlayProperty(property)) {
-        return Reflect.get(overrides, property, overrides);
-      }
-      return Reflect.get(base, property, base);
-    },
-
-    has(_targetObject, property) {
-      return hasOverlayProperty(property) || Reflect.has(base, property);
-    },
-
-    ownKeys() {
-      return [
-        ...new Set([...Reflect.ownKeys(base), ...Reflect.ownKeys(overrides)]),
-      ];
-    },
-
-    getOwnPropertyDescriptor(_targetObject, property) {
-      if (property === "capabilities" && derivedCapabilities !== undefined) {
-        const source = hasOverlayProperty(property) ? overrides : base;
-        const descriptor = Reflect.getOwnPropertyDescriptor(source, property);
-        return descriptor === undefined ? undefined : (
-            {
-              configurable: true,
-              enumerable: descriptor.enumerable ?? false,
-              value: derivedCapabilities,
-              writable: "writable" in descriptor ? descriptor.writable : false,
-            }
-          );
-      }
-      if (hasOverlayProperty(property)) {
-        const descriptor = Reflect.getOwnPropertyDescriptor(
-          overrides,
-          property,
-        );
-        if (descriptor === undefined) return;
-        return { ...descriptor, configurable: true };
-      }
-      const descriptor = Reflect.getOwnPropertyDescriptor(base, property);
-      return descriptor === undefined ? undefined : (
-          { ...descriptor, configurable: true }
-        );
-    },
-
-    set(_targetObject, property, value) {
-      if (hasOverlayProperty(property)) {
-        return Reflect.set(overrides, property, value, overrides);
-      }
-      return Reflect.set(base, property, value, base);
-    },
-
-    defineProperty(_targetObject, property, attributes) {
-      if (hasOverlayProperty(property)) {
-        return Reflect.defineProperty(overrides, property, attributes);
-      }
-      return Reflect.defineProperty(base, property, attributes);
-    },
-
-    deleteProperty(_targetObject, property) {
-      if (hasOverlayProperty(property)) {
-        return Reflect.deleteProperty(overrides, property);
-      }
-      return Reflect.deleteProperty(base, property);
-    },
+  // no backend members (only the derivation's own state, which no trap
+  // reports); every trap delegates to `base` or `overrides`, preserving
+  // getters and the no-copy decoration contract.
+  const decorationShell = Object.create(Reflect.getPrototypeOf(base)) as {
+    [DERIVATION]: Derivation;
+  };
+  // Defined, not assigned: an assignment would run the `set` of a derivation
+  // on the shell's prototype chain (a backend built over a derived one).
+  // Configurable, so no trap invariant ties what the traps report to it.
+  Object.defineProperty(decorationShell, DERIVATION, {
+    configurable: true,
+    value: {
+      base,
+      overrides,
+      derivedCapabilities,
+      memberOverlay,
+    } satisfies Derivation,
   });
+  const decoratedBackend = new Proxy(
+    decorationShell,
+    DERIVED_BACKEND_TRAPS,
+  ) as unknown as T;
   carryBackendResourceAudit(decoratedBackend, base);
   carryFirstPartyFactoryMark(decoratedBackend, base);
   carrySchemaFencedInsertEligibility(decoratedBackend, base);
   carrySerializationFailureClassifier(decoratedBackend, base);
   carryDerivedCommandPortMetadata(base, overrides);
-  recordBackendDerivation(decoratedBackend, base);
+  recordBackendDerivation(decoratedBackend, memberOverlay?.lineage ?? base);
+  for (const brand of inheritedBackendBrands) {
+    if (brand.has(base)) brand.set(decoratedBackend, decoratedBackend);
+  }
   return decoratedBackend;
 }
 
@@ -370,6 +406,94 @@ export function deriveTransactionSessionBackend<
   const O extends Partial<T> = Partial<T>,
 >(base: T, overrides: ExactBackendOverlay<T, O>): T {
   return deriveBackendInternal(base, overrides, true);
+}
+
+/**
+ * How a by-member derivation ({@link deriveTransactionSessionBackendByMember})
+ * computes its overlay as each member is reached.
+ */
+type MemberOverlay = Readonly<{
+  /**
+   * Brings `property`'s overlay up to date with the base's current member and
+   * returns the member the derivation hands out for it.
+   */
+  resolve: (property: PropertyKey) => unknown;
+  /** Records that a trap wrote `property` of the overrides directly. */
+  written: (property: PropertyKey) => void;
+  /** The backend the derivation is recorded as derived from. */
+  lineage: object;
+}>;
+
+/**
+ * {@link deriveTransactionSessionBackend} whose overlay is computed member by
+ * member as each is reached: `overlayMember` receives a key of `base` and its
+ * value, and returns the member the derivation hands out in its place (the
+ * value itself to forward it unchanged). For a derivation that wraps every
+ * member of a session and is minted per call, so a call pays for the members
+ * it reaches rather than for the whole surface. `base`'s member is read once
+ * on every access, as any derivation reads it (a getter still runs each time),
+ * and the overlay is recomputed only when that value changes. A `commands`
+ * overlay has its command session metadata carried as it is computed, before
+ * it is handed out, as for any overlay that replaces it. The same contract
+ * binds `overlayMember`: forward the underlying predicate and lock arguments
+ * unchanged.
+ *
+ * `lineage` is the backend the derivation is recorded as derived from, when
+ * that is a derivation of `base` whose overlay this one restates from `base`
+ * directly (default `base`): the derivation chain then runs through `lineage`
+ * while each member read stays one hop.
+ *
+ * @internal
+ */
+export function deriveTransactionSessionBackendByMember<
+  T extends TransactionBackend,
+>(
+  base: T,
+  overlayMember: (key: PropertyKey, value: unknown) => unknown,
+  lineage: object = base,
+): T {
+  const members = createDataKeyedBag<unknown>() as Record<PropertyKey, unknown>;
+  // Per member reached: the base value its overlay was computed from, and the
+  // member handed out for it, until a trap writes the overrides directly.
+  const overlaid = new Map<PropertyKey, OverlaidMember>();
+  function resolve(property: PropertyKey): unknown {
+    const value: unknown = Reflect.get(base, property, base);
+    const entry = overlaid.get(property);
+    if (entry !== undefined && entry.value === value) {
+      if (entry.member !== WRITTEN_DIRECTLY) return entry.member;
+      return Object.hasOwn(members, property) ? members[property] : value;
+    }
+    // A member `base` does not have is forwarded as read, whatever a getter
+    // or proxy hands out for it.
+    const member =
+      Reflect.has(base, property) ? overlayMember(property, value) : value;
+    if (member === value) {
+      Reflect.deleteProperty(members, property);
+    } else {
+      members[property] = member;
+      if (property === "commands") carryCommandPortMetadata(value, member);
+    }
+    overlaid.set(property, { value, member });
+    return member;
+  }
+  function written(property: PropertyKey): void {
+    const entry = overlaid.get(property);
+    if (entry !== undefined) entry.member = WRITTEN_DIRECTLY;
+  }
+  return deriveBackendInternal(base, members as T, true, {
+    resolve,
+    written,
+    lineage,
+  });
+}
+
+// What an overlaid member is handed out as once a trap wrote it directly: the
+// overrides themselves, read as any derivation reads them.
+const WRITTEN_DIRECTLY: unique symbol = Symbol("typegraph.writtenDirectly");
+
+interface OverlaidMember {
+  readonly value: unknown;
+  member: unknown;
 }
 
 /** Public name for the audited, decoration-only backend derivation seam. */

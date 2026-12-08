@@ -17,6 +17,18 @@ const config: KnipConfig = {
         // Run in a child process by lazy-backend-heap.test.ts, so its heap
         // is measured apart from the test runner's; never imported.
         "tests/fixtures/lazy-backend-heap-probe.ts",
+        // Run in a child process by opener-extent-call-count.test.ts, so V8
+        // precise coverage runs apart from the test runner; never imported.
+        "tests/fixtures/h1-claim-call-count-probe.ts",
+        // Run in a child process by kernel-heap.test.ts, so its heap is
+        // measured apart from the test runner's; never imported.
+        "tests/kernel/kernel-heap-child.ts",
+        // Opt-in KT-4 model walk and its spawned corpus builder.
+        "tests/kernel/kt4-exhaustive.ts",
+        "tests/kernel/kt4-corpus.ts",
+        "scripts/perf-counts/check.ts",
+        "scripts/perf-counts/measure.mts",
+        "scripts/perf-counts/instructions-workload.mjs",
       ],
       // `cloudflare:test` / `cloudflare:workers` are workerd virtual
       // modules provided by the pool at runtime, not npm packages.

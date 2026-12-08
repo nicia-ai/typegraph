@@ -169,6 +169,11 @@ import {
   REVISION_JOURNAL_ENTITY,
 } from "../../backend/revision-journal";
 import {
+  dispatch,
+  type KeyedSource,
+  operationFacts,
+} from "../../backend/statements";
+import {
   type EngineRevision,
   type EntityKey,
   type LineageDelta,
@@ -201,7 +206,10 @@ import {
   sql,
   type SqlFragment,
 } from "../../query/sql-fragment";
-import { asCompiledRowsSql } from "../../query/sql-intent";
+import {
+  asCompiledSelectSql,
+  type CompiledRowsSql,
+} from "../../query/sql-intent";
 import { groupBy } from "../../utils/array";
 import { compareCodePoints } from "../../utils/compare";
 import { settleAll } from "../../utils/settle-all";
@@ -212,7 +220,7 @@ import {
   type STORE_RUNTIME,
   storeBackend,
   storeCaptureEnabled,
-  type StoreRuntime,
+  type StoreRuntimeHandle,
 } from "../runtime-port";
 import { readRecordedClock, readRevisionOrigin } from "./clock";
 import { recordedBindParamBudget } from "./relations";
@@ -251,7 +259,7 @@ export type RecordedLineageStore<G extends GraphDef = GraphDef> = Readonly<{
    * reason that has nothing to do with this row.
    */
   allocationOwner: () => Promise<GraphAllocationOwner>;
-  [STORE_RUNTIME]?: StoreRuntime<G>;
+  [STORE_RUNTIME]?: StoreRuntimeHandle<G>;
 }>;
 
 /**
@@ -386,7 +394,7 @@ async function evidencedRevisionCount(
   const rows = await session.execute<
     Readonly<{ evidenced: bigint | number | string | null }>
   >(
-    asCompiledRowsSql(sql`
+    asCompiledSelectSql(sql`
       SELECT COUNT(DISTINCT rev) AS evidenced FROM (
         SELECT recorded_from AS rev FROM ${schema.recordedNodesTable}
           WHERE graph_id = ${graphId} AND recorded_from > ${sinceRevision} AND recorded_from <= ${currentRevision}
@@ -463,7 +471,7 @@ async function changedEntityKeys(
   sinceRevision: number,
 ): Promise<readonly EntityKey[]> {
   const rows = await session.execute<Readonly<{ kind: string; id: string }>>(
-    asCompiledRowsSql(sql`
+    asCompiledSelectSql(sql`
       ${changedKeysSelect(table, graphId, sinceRevision)}
       ORDER BY kind, id
     `),
@@ -492,7 +500,7 @@ async function recordedIdentityChangedSince<G extends GraphDef>(
   const parsed = parseLineageRevision(since);
   if (parsed === undefined) return true;
   const rows = await session.execute<Readonly<{ changed: unknown }>>(
-    asCompiledRowsSql(sql`
+    asCompiledSelectSql(sql`
       SELECT 1 AS changed
       FROM ${store.revisionSchema.recordedIdentityAssertionsTable}
       WHERE graph_id = ${store.graphId}
@@ -518,6 +526,33 @@ export type ReadSetRegion = Readonly<{ index: number }> &
  */
 export type ReadSetSession = LineageSession &
   Pick<OperationBackend, "capabilities" | "dialect">;
+
+/** What a lineage session sends its statements through: the two executes alone. */
+type LineageSessionSource = KeyedSource<"execute" | "executeRaw">;
+
+/** The session a lineage port member reads on, sent through `source`. */
+export function lineageSessionOf(source: LineageSessionSource): LineageSession {
+  return {
+    execute: <Row>(query: CompiledRowsSql) =>
+      dispatch<Row>(source, "execute", query),
+    executeRaw: <Row>(sqlText: string, params: readonly unknown[]) =>
+      dispatch<Row>(source, "executeRaw", sqlText, params),
+  };
+}
+
+/** A read-set session over `source`: its statements and its facts. */
+export function readSetSessionOf(source: LineageSessionSource): ReadSetSession {
+  const facts = operationFacts(source);
+  return {
+    ...lineageSessionOf(source),
+    get dialect() {
+      return facts.dialect;
+    },
+    get capabilities() {
+      return facts.capabilities;
+    },
+  };
+}
 
 /**
  * The most keys a read-set refusal reports per changed scope, for its nodes
@@ -768,7 +803,7 @@ async function recordedRelationRegionKeys(
     const batchRows = await session.execute<
       Readonly<{ scope_index: number | string; kind: string; id: string }>
     >(
-      asCompiledRowsSql(sql`
+      asCompiledSelectSql(sql`
         SELECT scope_index, kind, id FROM (
           ${sql.join(batch, sql` UNION ALL `)}
         ) AS read_set_changed_keys
@@ -1179,7 +1214,7 @@ function revisionJournalSource<G extends GraphDef>(
         id: unknown;
       }>
     >(
-      asCompiledRowsSql(sql`
+      asCompiledSelectSql(sql`
         WITH changes AS (
           SELECT revision, entity, kind, id, complete
           FROM ${sql.identifier(resolveRevisionChangesTableName(schema.tables))}

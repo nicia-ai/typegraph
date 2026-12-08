@@ -78,6 +78,7 @@ import type {
   RECORDED_POINT_READ_NAMES,
 } from "./collection-surface";
 import type { NeighborReadOptions, NeighborResult } from "./neighbors";
+import type { TransactionRuntimeHandle } from "./operation-scope";
 import type { NodeDeletePolicy } from "./operations/node-write-pipeline";
 import type { ReadSetScope } from "./read-set";
 import type {
@@ -3301,7 +3302,7 @@ export type TransactionRuntime = Readonly<{
  * ```
  */
 export type TransactionCollections<G extends GraphDef> = Readonly<{
-  [TRANSACTION_RUNTIME]: TransactionRuntime;
+  [TRANSACTION_RUNTIME]: TransactionRuntimeHandle;
   nodes: GraphNodeCollections<G>;
   edges: GraphEdgeCollections<G>;
   /** Runtime endpoint validation with the selected edge's property schema retained. */

@@ -1964,6 +1964,12 @@ describe.each(backendMatrix())("identity merge laws [$name]", (entry) => {
   for (const lane of MODEL_LANES) {
     it(`merges random identity and deletion ${lane.name} histories as the reference model predicts, whatever the branch order`, async () => {
       const tally: ModelTally = { merged: 0, refused: 0, undetermined: 0 };
+      // The earlier laws use real time. Close their idle PGlite engines before
+      // moving Date, then keep this pool on one clock until it is disposed.
+      if (entry.name === "PGlite") await pglitePool.dispose();
+      const modelPool =
+        entry.name === "PGlite" ? createPgliteFixturePool() : undefined;
+      vi.useFakeTimers({ toFake: ["Date"] });
       await assertProperty(
         fc.asyncProperty(
           modelScenarioArb(lane.incremental),
@@ -1971,13 +1977,12 @@ describe.each(backendMatrix())("identity merge laws [$name]", (entry) => {
             const cleanups: (() => Promise<void>)[] = [];
             async function makeBackend(): Promise<GraphBackend> {
               const fixture =
-                entry.name === "PGlite" ?
-                  await pglitePool.makeFixture()
-                : await entry.make();
+                modelPool === undefined ?
+                  await entry.make()
+                : await modelPool.makeFixture();
               cleanups.push(fixture.cleanup);
               return fixture.backend;
             }
-            vi.useFakeTimers({ toFake: ["Date"] });
             vi.setSystemTime(MODEL_CLOCK_START);
             try {
               const [forkPoint] = await createStoreWithSchema(
@@ -2099,7 +2104,6 @@ describe.each(backendMatrix())("identity merge laws [$name]", (entry) => {
                 tally,
               });
             } finally {
-              vi.useRealTimers();
               for (const cleanup of cleanups.reverse()) await cleanup();
             }
           },
@@ -2108,7 +2112,13 @@ describe.each(backendMatrix())("identity merge laws [$name]", (entry) => {
           lane.examples.map((example) => [example] as const),
           entry.name === "PGlite" ? PGLITE_MODEL_RUNS : MODEL_RUNS,
         ),
-      );
+      ).finally(async () => {
+        try {
+          await modelPool?.dispose();
+        } finally {
+          vi.useRealTimers();
+        }
+      });
       console.info(`identity model lane ${lane.name} [${entry.name}]`, tally);
       expect(tally.merged, "no scenario merged").toBeGreaterThan(0);
     }, 300_000);

@@ -56,7 +56,6 @@ import {
   type AtomicNodeResolvedUpdateBatchExecutor,
   supportsAtomicNodeClaims,
 } from "../../backend/capabilities/atomic-mutation-program";
-import { isBundledRootAutocommitEligible } from "../../backend/capabilities/autocommit-single-statement";
 import { bindExtraIfReachable } from "../../backend/capabilities/bind";
 import {
   BATCH_POINT_READ,
@@ -73,13 +72,16 @@ import {
   type ClaimsVerdictThunk,
   missingRequiredExtras,
 } from "../../backend/capabilities/resolve";
-import { isSchemaFencedInsertEligible } from "../../backend/capabilities/schema-fenced-insert";
-import {
-  resolveWriteFencePlan,
-  serializesWriters,
-} from "../../backend/capabilities/write-fence";
+import { serializesWriters } from "../../backend/capabilities/write-fence";
 import { deriveBackend } from "../../backend/derive-backend";
 import { resolvedNodeUpdateBatchFitsBindBudget } from "../../backend/resolved-node-update-batch";
+import {
+  dispatch,
+  hasStatement,
+  type Operation,
+  operationFacts,
+  type StatementSource,
+} from "../../backend/statements";
 import {
   type EdgeRow as BackendEdgeRow,
   type GraphBackend,
@@ -153,7 +155,7 @@ import { type DialectAdapter } from "../../query/dialect/types";
 import { type JsonPointer, resolveJsonPointer } from "../../query/json-pointer";
 import { sql, type SqlFragment } from "../../query/sql-fragment";
 import type { CompiledSelectSql } from "../../query/sql-intent";
-import { asCompiledRowsSql } from "../../query/sql-intent";
+import { asCompiledSelectSql } from "../../query/sql-intent";
 import { compositionViaKind } from "../../registry/composition-relation";
 import { type KindRegistry } from "../../registry/kind-registry";
 import { canonicalEqual } from "../../schema/canonical";
@@ -219,6 +221,7 @@ import {
 import { resolveNodeFulltextProjection } from "../fulltext-sync";
 import { getNodeRowsByIds } from "../node-fetch";
 import {
+  isRootBackend,
   type OperationEntry,
   operationEntryBackend,
   type OperationScoped,
@@ -237,6 +240,7 @@ import {
   unsupportedResolvedMutationSet,
 } from "../resolved-mutation-set";
 import { type NodeRow, rowToEdge, rowToNode } from "../row-mappers";
+import { withBackendWrite } from "../statements";
 import {
   encodeStoredDatesFor,
   reviveStoredDateProps,
@@ -283,8 +287,10 @@ import {
 } from "./atomic-mutation-program";
 import {
   AutocommitWriteRequiresTransaction,
+  bundledRootAutocommitBackendOf,
   canFuseSchemaFenceInFirstWrite,
   isAutocommitSingleStatementWrite,
+  isSchemaFencedInsertEligibleSource,
 } from "./autocommit-single-statement";
 import {
   cascadedPartReferences,
@@ -396,7 +402,6 @@ import {
   runBulkHardDeleteWrites,
   runFrameWriteCall,
   runOwnedMutationSetTransaction,
-  runRefusingCommitOnFailure,
   type WriteTransactionMode,
 } from "./write-transaction";
 
@@ -639,7 +644,7 @@ function nodeKindsClaimReads<G extends GraphDef>(
 export function assertNodeKindUpdateSupported<G extends GraphDef>(
   ctx: Pick<NodeOperationContext<G>, "graph" | "graphId" | "registry">,
   kind: string,
-  backend: StatementBackend,
+  backend: StatementSource,
 ): void {
   assertNodeUpdatePreconditionSupported(
     backend,
@@ -756,7 +761,7 @@ async function deleteNodeRowInFrame<G extends GraphDef>(
   ctx: NodeOperationContext<G>,
   session: NodeWriteSession,
   frame: OperationEntry,
-  target: WriteTarget,
+  target: StatementSource,
   mode: NodeDeleteMode,
   kind: string,
   id: string,
@@ -765,7 +770,8 @@ async function deleteNodeRowInFrame<G extends GraphDef>(
 ): Promise<boolean> {
   const registration = getNodeRegistration(ctx.graph, kind);
   if (mode === "soft") {
-    const preflight = existing ?? (await target.getNode(ctx.graphId, kind, id));
+    const preflight =
+      existing ?? (await dispatch(target, "getNode", ctx.graphId, kind, id));
     if (!isLiveNodeRowPresent(preflight)) return false;
     await session.retireNode(
       {
@@ -808,7 +814,7 @@ async function reviveNodeRowInFrame<G extends GraphDef>(
   ctx: NodeOperationContext<G>,
   session: NodeWriteSession,
   frame: OperationEntry,
-  target: WriteTarget,
+  target: StatementSource,
   existing: TombstonedNodeRow,
 ): Promise<void> {
   const registration = getNodeRegistration(ctx.graph, existing.kind);
@@ -905,7 +911,7 @@ async function planCascadingNodeDelete<G extends GraphDef>(
         id: node.id,
         onDelete: getNodeRegistration(ctx.graph, node.kind).onDelete,
       },
-      target,
+      (params) => dispatch(target, "findEdgesConnectedTo", params),
       withCascadeConsumedEdges(nodePolicy, effects.removedEdgeIds),
     );
     for (const edgeId of verdict.removedEdgeIds) {
@@ -943,7 +949,7 @@ function lockCascadeMembers<G extends GraphDef>(
   ctx: NodeOperationContext<G>,
   target: WriteTarget,
 ): CascadeMemberRowReader {
-  if (serializesWriters(resolveWriteFencePlan(target))) {
+  if (serializesWriters(operationFacts(target).writeFencePlan)) {
     return readCascadeMemberRows(ctx, target);
   }
   return async (members) => {
@@ -1042,7 +1048,7 @@ function cascadeMemberDeletePolicy(
 async function applyCompositionCascade<G extends GraphDef>(
   ctx: NodeOperationContext<G>,
   plan: CompositionCascadePlan,
-  target: WriteTarget,
+  target: StatementSource,
   mode: NodeDeleteMode,
   session: NodeWriteSession,
   frame: OperationEntry,
@@ -1104,7 +1110,7 @@ async function deleteRootWithCascade<G extends GraphDef>(
   ctx: NodeOperationContext<G>,
   session: NodeWriteSession,
   frame: OperationEntry,
-  target: WriteTarget,
+  target: StatementSource,
   mode: NodeDeleteMode,
   root: Readonly<{ kind: string; id: string }>,
   policy: NodeDeletePolicy | undefined,
@@ -1383,7 +1389,13 @@ export function createNodeBatchValidationSeams(
     const pendingNode = pendingNodes.get(cacheKey);
     if (pendingNode !== undefined) return pendingNode;
     if (nodeCache.has(cacheKey)) return nodeCache.get(cacheKey);
-    const existing = await backend.getNode(lookupGraphId, kind, id);
+    const existing = await dispatch(
+      backend,
+      "getNode",
+      lookupGraphId,
+      kind,
+      id,
+    );
     nodeCache.set(cacheKey, existing);
     return existing;
   }
@@ -1415,7 +1427,7 @@ export function createNodeBatchValidationSeams(
       );
     }
     if (uniqueCache.has(cacheKey)) return uniqueCache.get(cacheKey);
-    const existing = await backend.checkUnique(params);
+    const existing = await dispatch(backend, "checkUnique", params);
     uniqueCache.set(cacheKey, existing);
     return existing;
   }
@@ -1564,7 +1576,7 @@ export function createNodeBatchValidationSeams(
     readProps: Record<string, unknown>,
     constraints: readonly UniqueConstraint[],
   ): Promise<void> {
-    const current = await backend.getNode(graphId, kind, id);
+    const current = await dispatch(backend, "getNode", graphId, kind, id);
     nodeCache.set(buildNodeCacheKey(graphId, kind, id), current);
     registerAppliedNodeUpdate(
       kind,
@@ -1772,7 +1784,7 @@ function draftNodeCreate<G extends GraphDef>(
 async function finishNodeCreatePreparation<G extends GraphDef>(
   ctx: NodeOperationContext<G>,
   draft: NodeCreateDraft,
-  backend: WriteTarget,
+  backend: StatementSource,
   allowInsertIfAbsent = true,
   mode: NodeCreatePreparationMode = "probe",
   preparedClaimPlan?: NodeCreateClaimPlan,
@@ -1792,7 +1804,7 @@ async function finishNodeCreatePreparation<G extends GraphDef>(
   const insertIfAbsent =
     allowInsertIfAbsent &&
     draft.idProvided &&
-    backend.insertNodeIfAbsent !== undefined &&
+    hasStatement(backend, "insertNodeIfAbsent") &&
     claimPlan.entries.length === 0;
 
   // Generated ids are fresh by construction on the ordinary path. The atomic
@@ -1801,7 +1813,7 @@ async function finishNodeCreatePreparation<G extends GraphDef>(
   const existingNode =
     mode === "atomic-batch" ? undefined
     : draft.idProvided && !insertIfAbsent ?
-      await backend.getNode(ctx.graphId, kind, id)
+      await dispatch(backend, "getNode", ctx.graphId, kind, id)
     : undefined;
   if (existingNode && !existingNode.deleted_at) {
     throw createAlreadyExistsError("node", kind, id);
@@ -1967,7 +1979,7 @@ type PreparedNodeFold = (cause: "fold" | "restore") => Promise<void>;
 async function prepareNodeFold<G extends GraphDef>(
   ctx: NodeOperationContext<G>,
   frame: OperationEntry,
-  target: WriteTarget,
+  target: StatementSource,
   references: readonly Readonly<{ kind: string; id: string }>[],
 ): Promise<PreparedNodeFold> {
   const identity = ctx.identity;
@@ -1984,7 +1996,7 @@ async function prepareNodeFold<G extends GraphDef>(
 function prepareNodeCreatesFold<G extends GraphDef>(
   ctx: NodeOperationContext<G>,
   frame: OperationEntry,
-  target: WriteTarget,
+  target: StatementSource,
   preparedCreates: readonly NodeCreatePrepared[],
 ): Promise<PreparedNodeFold> {
   return prepareNodeFold(ctx, frame, target, foldReferences(preparedCreates));
@@ -2389,7 +2401,13 @@ async function performNodeUpdateWithResurrectionRecovery<G extends GraphDef>(
       if (!isNodeUpdateNoRowError(error) || attempt === NODE_UPDATE_ATTEMPTS) {
         throw nodeUpdateRaceError(input, error);
       }
-      const current = await target.getNode(ctx.graphId, input.kind, input.id);
+      const current = await dispatch(
+        target,
+        "getNode",
+        ctx.graphId,
+        input.kind,
+        input.id,
+      );
       if (current === undefined) {
         throw new NodeNotFoundError(input.kind, input.id);
       }
@@ -2647,7 +2665,13 @@ async function writeNodeUpdateSet<G extends GraphDef>(
       const moved = requireDefined(entries[movedIndex]).input;
       if (retriedEntries.has(movedIndex))
         throw nodeUpdateRaceError(moved, error);
-      const current = await target.getNode(ctx.graphId, moved.kind, moved.id);
+      const current = await dispatch(
+        target,
+        "getNode",
+        ctx.graphId,
+        moved.kind,
+        moved.id,
+      );
       const resurrects = requireDefined(entries[movedIndex]).clearDeleted;
       if (
         current === undefined ||
@@ -2889,7 +2913,7 @@ async function prepareBatchCreates<G extends GraphDef>(
 async function prepareAtomicBatchCreates<G extends GraphDef>(
   ctx: NodeOperationContext<G>,
   inputs: readonly CreateNodeInput[],
-  backend: WriteTarget,
+  backend: StatementSource,
   options?: NodeCreateInternalOptions,
 ): Promise<readonly NodeCreatePrepared[]> {
   const drafts = inputs.map((input) =>
@@ -3230,7 +3254,7 @@ async function runAtomicNodeClaimDiagnosticGroups<T>(
 
 async function diagnoseAtomicNodeIdentity<G extends GraphDef>(
   ctx: NodeOperationContext<G>,
-  backend: StatementBackend,
+  backend: StatementSource,
   preparedCreates: readonly NodeCreatePrepared[],
 ): Promise<readonly AtomicNodeClaimDiagnosticVerdict[]> {
   const boundGetNodes = bindExtraIfReachable(
@@ -3242,7 +3266,9 @@ async function diagnoseAtomicNodeIdentity<G extends GraphDef>(
     return captureAtomicNodeClaimDiagnosticVerdicts(
       preparedCreates,
       async (prepared) => {
-        const existing = await backend.getNode(
+        const existing = await dispatch(
+          backend,
+          "getNode",
           ctx.graphId,
           prepared.kind,
           prepared.id,
@@ -3291,7 +3317,7 @@ async function diagnoseAtomicNodeIdentity<G extends GraphDef>(
 
 async function diagnoseAtomicNodeDisjointness<G extends GraphDef>(
   ctx: NodeOperationContext<G>,
-  backend: StatementBackend,
+  backend: StatementSource,
   preparedCreates: readonly NodeCreatePrepared[],
 ): Promise<readonly AtomicNodeClaimDiagnosticVerdict[]> {
   const boundGetNodes = bindExtraIfReachable(
@@ -3362,7 +3388,7 @@ async function diagnoseAtomicNodeDisjointness<G extends GraphDef>(
 
 async function diagnoseAtomicNodeUniqueness<G extends GraphDef>(
   ctx: NodeOperationContext<G>,
-  backend: StatementBackend,
+  backend: StatementSource,
   preparedCreates: readonly NodeCreatePrepared[],
 ): Promise<readonly AtomicNodeClaimDiagnosticVerdict[]> {
   const boundCheckUniqueBatch = bindExtraIfReachable(
@@ -3768,7 +3794,9 @@ async function resurrectPreparedNodeOnce<G extends GraphDef>(
     // The UPDATE itself has a tombstone predicate, closing the remaining gap
     // between the re-read and write. Translate a peer resurrection into the
     // create API's stable duplicate error instead of leaking a 0-row update.
-    const afterFailure = await target.getNode(
+    const afterFailure = await dispatch(
+      target,
+      "getNode",
       ctx.graphId,
       prepared.kind,
       prepared.id,
@@ -3830,7 +3858,7 @@ function orderClaimCandidates(
 }
 
 async function findClaimCandidatesAcrossKinds(
-  backend: WriteTarget,
+  source: StatementSource,
   graphId: string,
   constraintName: string,
   key: string,
@@ -3839,7 +3867,7 @@ async function findClaimCandidatesAcrossKinds(
 ): Promise<readonly ClaimCandidate[]> {
   const candidates: ClaimCandidate[] = [];
   for (const kindToCheck of kindsToCheck) {
-    const row = await backend.checkUnique({
+    const row = await dispatch(source, "checkUnique", {
       graphId,
       nodeKind: kindToCheck,
       constraintName,
@@ -3854,7 +3882,7 @@ async function findClaimCandidatesAcrossKinds(
 }
 
 async function batchFindClaimCandidatesAcrossKinds(
-  backend: WriteTarget,
+  backend: StatementSource,
   uniqueSidecarBatch: BundleVerdictOf<typeof UNIQUE_SIDECAR_BATCH>,
   graphId: string,
   constraintName: string,
@@ -3878,7 +3906,7 @@ async function batchFindClaimCandidatesAcrossKinds(
   for (const kindToCheck of kindsToCheck) {
     if (boundCheckUniqueBatch === undefined) {
       for (const key of uniqueKeys) {
-        const row = await backend.checkUnique({
+        const row = await dispatch(backend, "checkUnique", {
           graphId,
           nodeKind: kindToCheck,
           constraintName,
@@ -3999,7 +4027,7 @@ function claimedNodeRow<G extends GraphDef>(
  */
 async function resolveClaimedNode<G extends GraphDef>(
   ctx: NodeOperationContext<G>,
-  backend: WriteTarget,
+  source: StatementSource,
   candidates: readonly ClaimCandidate[],
   constraintName: string,
   key: string,
@@ -4012,7 +4040,9 @@ async function resolveClaimedNode<G extends GraphDef>(
     const node = claimedNodeRow(
       ctx,
       candidate,
-      await backend.getNode(
+      await dispatch(
+        source,
+        "getNode",
         ctx.graphId,
         candidate.claim.concrete_kind,
         candidate.claim.node_id,
@@ -4232,7 +4262,9 @@ async function prepareCompositionEdgeForCreate<G extends GraphDef>(
           { source: "wholeInFrame" }
         : {
             source: "primedWhole",
-            wholeRow: await target.getNode(
+            wholeRow: await dispatch(
+              target,
+              "getNode",
               ctx.graphId,
               work.whole.kind,
               work.whole.id,
@@ -4415,11 +4447,11 @@ type AttachmentApplyResult = Readonly<{
 }>;
 
 async function readHeldEdge(
-  target: WriteTarget,
+  source: StatementSource,
   graphId: string,
   id: string,
 ): Promise<Edge> {
-  const row = await target.getEdge(graphId, id);
+  const row = await dispatch(source, "getEdge", graphId, id);
   return rowToEdge(
     requireDefined(
       row,
@@ -5377,7 +5409,13 @@ async function assertGetOrCreateBatchApplicable<G extends GraphDef>(
         const { kind, id } = existing;
         // Re-read under the lock: the row the leg was resolved from was read
         // lock-free.
-        const current = await target.getNode(ctx.graphId, kind, id);
+        const current = await dispatch(
+          target,
+          "getNode",
+          ctx.graphId,
+          kind,
+          id,
+        );
         const restoresRow = leg.leg === "revise" && leg.restoresRow;
         if (current === undefined || (!restoresRow && !isLiveNodeRow(current)))
           throw new NodeNotFoundError(kind, id);
@@ -5721,12 +5759,12 @@ export async function executeNodeReparentBatch<G extends GraphDef>(
  * lock-free gate and at the re-read under the lock.
  */
 async function assertLiveNodeRow(
-  reader: Readonly<Pick<GraphBackend, "getNode">>,
+  source: StatementSource,
   graphId: string,
   kind: string,
   id: string,
 ): Promise<void> {
-  const row = await reader.getNode(graphId, kind, id);
+  const row = await dispatch(source, "getNode", graphId, kind, id);
   if (!isLiveNodeRowPresent(row)) throw new NodeNotFoundError(kind, id);
 }
 
@@ -5929,7 +5967,20 @@ async function executeNodeCreateInternal<G extends GraphDef>(
   entry: OperationEntry,
   options?: Readonly<{ returnRow?: boolean }> & NodeCreateInternalOptions,
 ): Promise<Node | undefined> {
-  const backend = operationEntryBackend(entry);
+  return isRootBackend(entry) ?
+      withBackendWrite(entry, (operation) =>
+        executeNodeCreateInternalOnOperation(ctx, input, operation, options),
+      )
+    : executeNodeCreateInternalOnOperation(ctx, input, entry, options);
+}
+
+async function executeNodeCreateInternalOnOperation<G extends GraphDef>(
+  ctx: NodeOperationContext<G>,
+  input: CreateNodeInput,
+  entry: Operation,
+  options?: Readonly<{ returnRow?: boolean }> & NodeCreateInternalOptions,
+): Promise<Node | undefined> {
+  const backend = entry;
   const kind = input.kind;
   const id = input.id ?? generateId();
   // Synchronous and read-free — throws BEFORE any row is touched
@@ -5939,12 +5990,11 @@ async function executeNodeCreateInternal<G extends GraphDef>(
   const compositionWork = resolveCompositionCreate(
     ctx.registry,
     input,
-    backend,
+    operationEntryBackend(entry),
   );
   const opContext = ctx.createOperationContext("create", "node", kind, id);
   const shouldReturnRow = options?.returnRow ?? true;
-  const autocommitBackend =
-    isBundledRootAutocommitEligible(backend) ? backend : undefined;
+  const autocommitBackend = bundledRootAutocommitBackendOf(backend);
   const registeredKind =
     hasOwnKey(ctx.graph.nodes, kind) ?
       getNodeRegistration(ctx.graph, kind)
@@ -6017,7 +6067,7 @@ async function executeNodeCreateInternal<G extends GraphDef>(
     const fuseSchemaFenceInFirstWrite =
       compositionWork === undefined &&
       schemaFenceInFirstWrite &&
-      isSchemaFencedInsertEligible(targetBackend) &&
+      isSchemaFencedInsertEligibleSource(target) &&
       !hasLeasedSchemaFence(ctx, frame);
     if (schemaFenceInFirstWrite && !fuseSchemaFenceInFirstWrite) {
       await lockSchemaVersionForStoreWrite(ctx, frame);
@@ -6151,7 +6201,8 @@ async function executeNodeCreateInternal<G extends GraphDef>(
       const directInteractiveAutocommit =
         autocommitSingleStatement &&
         transactionMode === "none" &&
-        targetBackend.capabilities.execution.interactiveTransactions;
+        operationFacts(targetBackend).capabilities.execution
+          .interactiveTransactions;
       if (directInteractiveAutocommit) {
         throw new AutocommitWriteRequiresTransaction();
       }
@@ -6205,7 +6256,9 @@ async function executeNodeCreateInternal<G extends GraphDef>(
       // `ON CONFLICT DO NOTHING` leaves PostgreSQL's transaction usable. A
       // single read now classifies the occupied slot, rather than paying it
       // on every successful caller-supplied-id create.
-      const occupied = await target.getNode(
+      const occupied = await dispatch(
+        target,
+        "getNode",
         ctx.graphId,
         prepared.kind,
         prepared.id,
@@ -6292,7 +6345,7 @@ async function executeNodeCreateInternal<G extends GraphDef>(
       plan,
       autocommitBackend,
       rowWork,
-      { trackEffectDispatch: true, didWrite: writeResultAlwaysChanges },
+      { didWrite: writeResultAlwaysChanges },
     );
   }
   return runHookedWritePlan(
@@ -6303,7 +6356,6 @@ async function executeNodeCreateInternal<G extends GraphDef>(
     rowWork,
     {
       schemaFenceInFirstWrite,
-      trackEffectDispatch: true,
       didWrite: writeResultAlwaysChanges,
     },
   );
@@ -6481,10 +6533,6 @@ export async function executeNodeCreateNoReturnBatch<G extends GraphDef>(
       await withAlreadyExistsTranslation("node", () =>
         session.createNodesNoReturn(
           partition.inserts.map((prepared) => nodeCreateWork(prepared)),
-          ctx.identity !== undefined ||
-            ctx.revisionTrackingEnabled ||
-            partition.resurrections.length > 0 ||
-            preparedCompositionEdges.length > 0,
         ),
       );
       for (const prepared of partition.resurrections) {
@@ -6498,7 +6546,7 @@ export async function executeNodeCreateNoReturnBatch<G extends GraphDef>(
         preparedCompositionEdges,
       );
     },
-    { trackEffectDispatch: true, didWrite: writeResultAlwaysChanges },
+    { didWrite: writeResultAlwaysChanges },
   );
 }
 
@@ -6686,11 +6734,6 @@ export async function executeNodeCreateBatch<G extends GraphDef>(
       const inserted = await withAlreadyExistsTranslation("node", () =>
         session.createNodes(
           partition.inserts.map((prepared) => nodeCreateWork(prepared)),
-          ctx.identity !== undefined ||
-            ctx.revisionTrackingEnabled ||
-            partition.resurrections.length > 0 ||
-            preparedCompositionEdges.length > 0 ||
-            pairedUpdates.length > 0,
         ),
       );
       const resurrected: BackendNodeRow[] = [];
@@ -6721,7 +6764,7 @@ export async function executeNodeCreateBatch<G extends GraphDef>(
 
       return rows.map((row) => rowToNode(row));
     },
-    { trackEffectDispatch: true, didWrite: writeResultAlwaysChanges },
+    { didWrite: writeResultAlwaysChanges },
   );
 }
 
@@ -6952,7 +6995,7 @@ export async function executeNodeUpdate<G extends GraphDef>(
       await foldRestored?.("restore");
       return node;
     },
-    { trackEffectDispatch: true, didWrite: writeResultAlwaysChanges },
+    { didWrite: writeResultAlwaysChanges },
   );
 }
 
@@ -7174,7 +7217,7 @@ export async function executeNodeSetUpdate<G extends GraphDef>(
   const schema = registration.type.schema;
   const uniqueConstraints = registration.unique ?? [];
 
-  if (!backend.capabilities.execution.interactiveTransactions) {
+  if (!operationFacts(backend).capabilities.execution.interactiveTransactions) {
     throw new ConfigurationError(
       `${operation}() requires a transactional backend so validation and sidecars are atomic`,
       { code: "SET_UPDATE_TRANSACTIONS_REQUIRED", kind },
@@ -7182,7 +7225,7 @@ export async function executeNodeSetUpdate<G extends GraphDef>(
   }
   const unitRefusal = resolveWriteUnitRefusal(ctx, backend);
   if (unitRefusal !== undefined) refuseNodeSetUpdateUnit(kind, unitRefusal);
-  if (operation === "updateWhere" && backend.updateNodeSet === undefined) {
+  if (operation === "updateWhere" && !hasStatement(backend, "updateNodeSet")) {
     throw new ConfigurationError(
       "This backend does not support set-based node updates",
       { code: "SET_UPDATE_UNSUPPORTED", kind },
@@ -7190,7 +7233,7 @@ export async function executeNodeSetUpdate<G extends GraphDef>(
   }
   if (
     operation === "compareAndSet" &&
-    backend.compareAndSetNode === undefined
+    !hasStatement(backend, "compareAndSetNode")
   ) {
     throw new ConfigurationError(
       "This backend does not support node compare-and-set",
@@ -7344,7 +7387,34 @@ export async function executeNodeUpsertUpdate<G extends GraphDef>(
     compositionAttachment?: CompositionAttachmentRequest;
   }>,
 ): Promise<Node> {
-  const backend = operationEntryBackend(entry);
+  return isRootBackend(entry) ?
+      withBackendWrite(entry, (operation) =>
+        executeNodeUpsertUpdateOnOperation(ctx, input, operation, options),
+      )
+    : executeNodeUpsertUpdateOnOperation(ctx, input, entry, options);
+}
+
+async function executeNodeUpsertUpdateOnOperation<G extends GraphDef>(
+  ctx: NodeOperationContext<G>,
+  input: UpsertUpdateNodeInput,
+  entry: Operation,
+  options?: Readonly<{
+    clearDeleted?: boolean;
+    /**
+     * Present only from the get-or-create entries' existing-row
+     * leg (`executeNodeGetOrCreateByConstraint` and its bulk twin): the
+     * stated `partOf` is decided, prepared, and written in the SAME
+     * transaction as this property update, reads first and writes last
+     * (decide, prepare, update, insert). A refusal from any read leaves
+     * nothing written, and a refused update never reaches the insert — see
+     * {@link prepareCompositionAttachmentDecision} for why the order is
+     * load-bearing. The request is resolved with `onIncumbent: "refuse"`, so
+     * this leg attaches or is satisfied; a move is `reparent`'s decision.
+     */
+    compositionAttachment?: CompositionAttachmentRequest;
+  }>,
+): Promise<Node> {
+  const backend = entry;
   assertNodeUpdatePreconditionSupported(
     backend,
     nodeKindsClaimReads(ctx, [input.kind]),
@@ -7638,9 +7708,10 @@ export async function executeNodeUpsertUpdateBatch<G extends GraphDef>(
       // first write (`prepareNodeUpdateSet`).
       // The set's planning read, every row locked in id order until the
       // write transaction ends (`lockNodeRowsById`).
+      const targetFacts = operationFacts(target);
       const resolvedRows =
         (
-          target.capabilities.execution.interactiveTransactions &&
+          targetFacts.capabilities.execution.interactiveTransactions &&
           distinctIds.size === entries.length
         ) ?
           await lockNodeRowsById(
@@ -7664,7 +7735,7 @@ export async function executeNodeUpsertUpdateBatch<G extends GraphDef>(
         resolvedRows !== undefined &&
         resolvedNodeUpdateBatchFitsBindBudget(
           entries.length,
-          target.capabilities.maxBindParameters,
+          targetFacts.capabilities.maxBindParameters,
         ) &&
         entries.every(
           (entry) =>
@@ -7958,7 +8029,7 @@ export async function executeNodeDelete<G extends GraphDef>(
   // one closed program. The portable cascade re-reads inside its transaction,
   // so a node concurrently deleted between this gate and the write lock is
   // still handled correctly.
-  const gate = await backend.getNode(ctx.graphId, kind, id);
+  const gate = await dispatch(backend, "getNode", ctx.graphId, kind, id);
   if (!gate || gate.deleted_at) {
     if (expect !== undefined) {
       assertNodeDeletePlanExpected({ kind, id }, expect, undefined);
@@ -8087,7 +8158,6 @@ export async function executeNodeDelete<G extends GraphDef>(
       };
     },
     {
-      trackEffectDispatch: true,
       didWrite: nodeDeleteWrote,
       operationFacts: nodeDeleteOperationFacts,
     },
@@ -8157,7 +8227,7 @@ async function planLiveNodeDelete<G extends GraphDef>(
   target: WriteTarget,
   lock: GraphWriteLock,
 ): Promise<NodeDeletePlan | undefined> {
-  const existing = await target.getNode(ctx.graphId, kind, id);
+  const existing = await dispatch(target, "getNode", ctx.graphId, kind, id);
   if (!isLiveNodeRowPresent(existing)) return undefined;
   const effects = noPlannedDeleteEffects();
   const cascadePlan = await planCascadingNodeDelete(
@@ -8205,7 +8275,20 @@ export async function executeNodeRevive<G extends GraphDef>(
   id: string,
   entry: OperationEntry,
 ): Promise<void> {
-  const backend = operationEntryBackend(entry);
+  return isRootBackend(entry) ?
+      withBackendWrite(entry, (operation) =>
+        executeNodeReviveOnOperation(ctx, kind, id, operation),
+      )
+    : executeNodeReviveOnOperation(ctx, kind, id, entry);
+}
+
+async function executeNodeReviveOnOperation<G extends GraphDef>(
+  ctx: NodeOperationContext<G>,
+  kind: string,
+  id: string,
+  entry: Operation,
+): Promise<void> {
+  const backend = entry;
   // Every write this entry point makes is a node update planned from a read
   // row: refused before any statement on a backend that cannot bind it to
   // that row, or cannot hold the read a claimed kind's plan is decided from
@@ -8214,7 +8297,7 @@ export async function executeNodeRevive<G extends GraphDef>(
     backend,
     nodeKindsClaimReads(ctx, [kind]),
   );
-  const gate = await backend.getNode(ctx.graphId, kind, id);
+  const gate = await dispatch(backend, "getNode", ctx.graphId, kind, id);
   if (gate === undefined || !isTombstonedNodeRow(gate)) return;
 
   await runHookedWritePlan(
@@ -8265,7 +8348,7 @@ export async function executeNodeRevive<G extends GraphDef>(
         }
       }
     },
-    { trackEffectDispatch: true, didWrite: (revived) => revived },
+    { didWrite: (revived) => revived },
   );
 }
 
@@ -8273,10 +8356,9 @@ async function findConnectedEdgesForNodeBatch<G extends GraphDef>(
   ctx: NodeOperationContext<G>,
   kind: string,
   ids: readonly string[],
-  backend: StatementBackend,
+  backend: StatementSource,
 ): Promise<ReadonlyMap<string, readonly BackendEdgeRow[]> | undefined> {
-  const setRead = backend.findEdgesByHeterogeneousEndpointSet;
-  if (setRead === undefined) return;
+  if (!hasStatement(backend, "findEdgesByHeterogeneousEndpointSet")) return;
 
   const uniqueIds = [...new Set(ids)];
   const edgeKinds = Object.keys(ctx.graph.edges);
@@ -8287,7 +8369,7 @@ async function findConnectedEdgesForNodeBatch<G extends GraphDef>(
   const endpoints = uniqueIds.map((id) => ({ kind, id }));
   const [fromRows, toRows] = await settleAll([
     () =>
-      setRead({
+      dispatch(backend, "findEdgesByHeterogeneousEndpointSet", {
         graphId: ctx.graphId,
         side: "from",
         endpoints,
@@ -8295,7 +8377,7 @@ async function findConnectedEdgesForNodeBatch<G extends GraphDef>(
         excludeDeleted: true,
       }),
     () =>
-      setRead({
+      dispatch(backend, "findEdgesByHeterogeneousEndpointSet", {
         graphId: ctx.graphId,
         side: "to",
         endpoints,
@@ -8461,7 +8543,6 @@ export async function executeNodeDeleteBatch<G extends GraphDef>(
       return { affectedCount, cascadedParts };
     },
     {
-      trackEffectDispatch: true,
       didWrite: (result) => result.affectedCount > 0,
     },
   );
@@ -8503,7 +8584,7 @@ async function executeAtomicNodeDeletes<G extends GraphDef>(
     for (const id of ids) {
       const connectedEdges =
         connectedById?.get(id) ??
-        (await backend.findEdgesConnectedTo({
+        (await dispatch(backend, "findEdgesConnectedTo", {
           graphId: ctx.graphId,
           nodeKind: kind,
           nodeId: id,
@@ -8542,11 +8623,25 @@ export async function executeNodeHardDelete<G extends GraphDef>(
   entry: OperationEntry,
   policy?: NodeDeletePolicy,
 ): Promise<void> {
-  const backend = operationEntryBackend(entry);
+  return isRootBackend(entry) ?
+      withBackendWrite(entry, (operation) =>
+        executeNodeHardDeleteOnOperation(ctx, kind, id, operation, policy),
+      )
+    : executeNodeHardDeleteOnOperation(ctx, kind, id, entry, policy);
+}
+
+async function executeNodeHardDeleteOnOperation<G extends GraphDef>(
+  ctx: NodeOperationContext<G>,
+  kind: string,
+  id: string,
+  entry: Operation,
+  policy?: NodeDeletePolicy,
+): Promise<void> {
+  const backend = entry;
   // Gate outside hooks and transaction so an absent node neither fires hooks
   // nor opens an empty transaction (see executeNodeDelete). The cascade
   // re-reads inside the transaction.
-  const gate = await backend.getNode(ctx.graphId, kind, id);
+  const gate = await dispatch(backend, "getNode", ctx.graphId, kind, id);
   if (!gate) return;
 
   const opContext = ctx.createOperationContext("delete", "node", kind, id);
@@ -8586,7 +8681,7 @@ export async function executeNodeHardDelete<G extends GraphDef>(
       // removed between the gate and the write lock makes each statement
       // a 0-row no-op. A backend whose declared write fence admits one
       // writer has nothing to lock, so it pays no statement for it.
-      if (!serializesWriters(resolveWriteFencePlan(target))) {
+      if (!serializesWriters(operationFacts(target).writeFencePlan)) {
         await lockNodeRow(target, ctx.graphId, kind, id, "delete");
       }
 
@@ -8620,7 +8715,7 @@ export async function executeNodeHardDelete<G extends GraphDef>(
     // No `didWrite`: a hard delete reports no authoritative mutation verdict
     // (its statements are id-keyed and idempotent), so `onOperationEnd`'s
     // outcome stays `"unknown"` exactly as it always has.
-    { trackEffectDispatch: true, operationFacts: nodeDeleteOperationFacts },
+    { operationFacts: nodeDeleteOperationFacts },
   );
   ctx.recordCascadedParts?.(outcome.cascadedParts);
 }
@@ -8858,7 +8953,7 @@ async function applyPlannedNodeHardDeletes<G extends GraphDef>(
   ctx: NodeOperationContext<G>,
   session: NodeWriteSession,
   frame: OperationEntry,
-  target: WriteTarget,
+  target: StatementSource,
   kind: string,
   planned: readonly PlannedNodeHardDelete[],
 ): Promise<readonly CompositionCascadedPart[]> {
@@ -8942,7 +9037,38 @@ export async function executeNodeGetOrCreateByConstraint<G extends GraphDef>(
   entry: OperationEntry,
   options?: NodeGetOrCreateByConstraintOptions,
 ): Promise<Readonly<{ node: Node; action: GetOrCreateAction }>> {
-  const backend = operationEntryBackend(entry);
+  return isRootBackend(entry) ?
+      withBackendWrite(entry, (operation) =>
+        executeNodeGetOrCreateByConstraintOnOperation(
+          ctx,
+          kind,
+          constraintName,
+          props,
+          operation,
+          options,
+        ),
+      )
+    : executeNodeGetOrCreateByConstraintOnOperation(
+        ctx,
+        kind,
+        constraintName,
+        props,
+        entry,
+        options,
+      );
+}
+
+async function executeNodeGetOrCreateByConstraintOnOperation<
+  G extends GraphDef,
+>(
+  ctx: NodeOperationContext<G>,
+  kind: string,
+  constraintName: string,
+  props: Record<string, unknown>,
+  entry: Operation,
+  options?: NodeGetOrCreateByConstraintOptions,
+): Promise<Readonly<{ node: Node; action: GetOrCreateAction }>> {
+  const backend = entry;
   const ifExists = options?.ifExists ?? "return";
   const partOf = options?.partOf;
 
@@ -9037,7 +9163,7 @@ export async function executeNodeFindByConstraint<G extends GraphDef>(
   kind: string,
   constraintName: string,
   props: Record<string, unknown>,
-  backend: StatementBackend,
+  backend: StatementSource,
 ): Promise<Node | undefined> {
   const registration = getNodeRegistration(ctx.graph, kind);
   const nodeKind = registration.type;
@@ -9136,7 +9262,7 @@ export async function executeNodeBulkFindByConstraint<G extends GraphDef>(
   kind: string,
   constraintName: string,
   items: readonly Readonly<{ props: Record<string, unknown> }>[],
-  backend: StatementBackend,
+  backend: StatementSource,
 ): Promise<(Node | undefined)[]> {
   if (items.length === 0) return [];
 
@@ -9420,7 +9546,8 @@ export async function executeNodeBulkFindByIndex<G extends GraphDef>(
     );
   }
 
-  const adapter = getDialect(backend.dialect);
+  const backendFacts = operationFacts(backend);
+  const adapter = getDialect(backendFacts.dialect);
 
   // 1. Extract + validate each input's indexed-field probe tuple.
   const probes: unknown[][] = items.map((item) =>
@@ -9449,11 +9576,11 @@ export async function executeNodeBulkFindByIndex<G extends GraphDef>(
 
   // 3. Build probe predicates shared by the CASE selector and WHERE filter.
   const schema =
-    backend.tableNames ?
-      createSqlSchema(backend.tableNames)
+    backendFacts.tableNames ?
+      createSqlSchema(backendFacts.tableNames)
     : DEFAULT_SQL_SCHEMA;
   const compileContext: IndexCompilationContext = {
-    dialect: backend.dialect,
+    dialect: backendFacts.dialect,
     propsColumn: sql.raw(`"props"`),
     systemColumn: (column) => sql.raw(`"${column}"`),
   };
@@ -9504,7 +9631,7 @@ export async function executeNodeBulkFindByIndex<G extends GraphDef>(
   // degrade gracefully: fetch all matching ids and cap per group in JS before
   // hydration — the cap stays correct, only the id transfer is unbounded.
   const capInSql =
-    limitPerInput !== undefined && backend.capabilities.windowFunctions;
+    limitPerInput !== undefined && backendFacts.capabilities.windowFunctions;
 
   const query =
     capInSql ?
@@ -9512,8 +9639,10 @@ export async function executeNodeBulkFindByIndex<G extends GraphDef>(
     : sql`${probedSelect} ORDER BY probe_idx, "id"`;
 
   // 4. Execute, hydrate matched nodes, and group back to input positions.
-  const rawMatches = await backend.execute<ProbeMatch>(
-    asCompiledRowsSql(query),
+  const rawMatches = await dispatch<ProbeMatch>(
+    backend,
+    "execute",
+    asCompiledSelectSql(query),
   );
   const matches =
     limitPerInput !== undefined && !capInSql ?
@@ -9603,7 +9732,40 @@ export async function executeNodeBulkGetOrCreateByConstraint<
   entry: OperationEntry,
   options?: NodeBulkGetOrCreateByConstraintOptions,
 ): Promise<Readonly<{ node: Node; action: GetOrCreateAction }>[]> {
-  const backend = operationEntryBackend(entry);
+  return isRootBackend(entry) ?
+      withBackendWrite(entry, (operation) =>
+        executeNodeBulkGetOrCreateByConstraintOnOperation(
+          ctx,
+          kind,
+          constraintName,
+          items,
+          operation,
+          options,
+        ),
+      )
+    : executeNodeBulkGetOrCreateByConstraintOnOperation(
+        ctx,
+        kind,
+        constraintName,
+        items,
+        entry,
+        options,
+      );
+}
+
+async function executeNodeBulkGetOrCreateByConstraintOnOperation<
+  G extends GraphDef,
+>(
+  ctx: NodeOperationContext<G>,
+  kind: string,
+  constraintName: string,
+  items: readonly NodeBulkGetOrCreateByConstraintItem<
+    Record<string, unknown>
+  >[],
+  entry: Operation,
+  options?: NodeBulkGetOrCreateByConstraintOptions,
+): Promise<Readonly<{ node: Node; action: GetOrCreateAction }>[]> {
+  const backend = entry;
   if (items.length === 0) return [];
 
   assertBulkGetOrCreateOptionKeys(kind, options);
@@ -9788,15 +9950,14 @@ export async function executeNodeBulkGetOrCreateByConstraint<
       };
     }
     // A refusal that follows a write of this batch (a key or a row another
-    // writer the fence does not exclude took in between) refuses the
-    // caller's commit, so a caught refusal commits none of the batch
-    // (`runRefusingCommitOnFailure`); before the first write nothing needs
-    // taking back.
-    const afterWrites = <T>(write: () => Promise<T>): Promise<T> =>
-      progress.wrote ? runRefusingCommitOnFailure(frame, write) : write();
+    // writer the fence does not exclude took in between) dooms the caller's
+    // transaction at the frame's boundary (`failAtBoundary`), so a caught
+    // refusal commits none of the batch.
     for (const match of owed) {
-      results[match.index] = await afterWrites(() =>
-        writeOwedExistingGetOrCreateLeg(ctx, frame, match),
+      results[match.index] = await writeOwedExistingGetOrCreateLeg(
+        ctx,
+        frame,
+        match,
       );
       progress.wrote = true;
     }
@@ -9809,10 +9970,11 @@ export async function executeNodeBulkGetOrCreateByConstraint<
     // keys, their attachments), so none of them is raised here after the
     // matched items wrote.
     if (createInputs.length > 0) {
-      const createdNodes = await afterWrites(() =>
-        executeNodeCreateBatch(ctx, createInputs, frame, {
-          propsPreValidated: true,
-        }),
+      const createdNodes = await executeNodeCreateBatch(
+        ctx,
+        createInputs,
+        frame,
+        { propsPreValidated: true },
       );
       for (const [batchIndex, entry] of toCreate.entries()) {
         results[entry.index] = {

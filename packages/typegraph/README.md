@@ -227,6 +227,13 @@ Example: [Provenance Retraction](https://typegraph.dev/examples/provenance-retra
 
 ## Performance Smoke Check
 
+The per-write count harness (`pnpm test:perf-counts`) records six rows and their
+stored-baseline deltas by default. Ratchet decisions print as `RECORD-ONLY:`
+and do not fail the command. Set `TYPEGRAPH_PERF_RECORD=<path>` for a JSON record,
+or `TYPEGRAPH_PERF_GATE=enforce` to restore the ratchet exit behavior. Paired
+instructions require `TYPEGRAPH_PERF_INSTRUCTIONS=1` and a clean
+`TYPEGRAPH_PERF_BASE_TREE`; otherwise they are reported as unavailable.
+
 The perf harness lives in `@nicia-ai/typegraph-benchmarks`; these commands delegate to it.
 
 Run a deterministic SQLite perf sanity suite with guardrails:

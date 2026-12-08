@@ -1,5 +1,5 @@
 import { statementExecutionVerdict } from "../backend/capabilities/resolve";
-import { resolveWriteFencePlan } from "../backend/capabilities/write-fence";
+import { operationFacts } from "../backend/statements";
 import type { GraphDef } from "../core/define-graph";
 import { type Operation } from "../store/operation-scope";
 import {
@@ -19,7 +19,6 @@ export async function assertMergeTransactionPristine<G extends GraphDef>(
   target: Store<G>,
   operation: Operation,
 ): Promise<void> {
-  const txBackend = operation.backend;
   if (
     hasPendingRecordedGraphWrites(operation, target.graphId) ||
     hasPendingWriteTransactionRevision(operation)
@@ -29,7 +28,9 @@ export async function assertMergeTransactionPristine<G extends GraphDef>(
       { details: { capability: "mergeTransactionPristine" } },
     );
   }
-  if (resolveWriteFencePlan(txBackend).kind !== "engine-serialized") return;
+  if (operationFacts(operation).writeFencePlan.kind !== "engine-serialized") {
+    return;
+  }
   const statements = statementExecutionVerdict(storeBackend(target));
   if (!statements.supported) {
     throw new MergePlanCapabilityError(

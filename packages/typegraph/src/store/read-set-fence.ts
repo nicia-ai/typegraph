@@ -23,10 +23,12 @@ import {
   UnsupportedBackendCapabilityError,
 } from "../errors";
 import {
+  CALL_SUCCEEDED,
+  callFailed,
   enterCall,
   enterOperation,
-  exitCall,
   type OperationBackend,
+  settleCall,
   type TransactionSession,
 } from "./operation-scope";
 import { lockStoreWriteFence } from "./operations/write-fence-prelude";
@@ -42,6 +44,7 @@ import {
   type RecordedLineageStore,
   resolveLineage,
 } from "./recorded-capture";
+import { readSetSessionOf } from "./recorded-capture/lineage";
 import {
   assertRegisteredEdgeKinds,
   assertRegisteredNodeKinds,
@@ -153,6 +156,7 @@ export async function assertReadSetUnchangedSince<G extends GraphDef>(
   // unit is open, and in flight until its last statement has settled.
   const operation = enterCall(enterOperation(session));
   let delta: Awaited<ReturnType<typeof changesInReadSet>>;
+  let outcome = CALL_SUCCEEDED;
   try {
     const txBackend = operation.backend;
     // The open engine callback must have reserved the writer slot. A plan or
@@ -185,12 +189,15 @@ export async function assertReadSetUnchangedSince<G extends GraphDef>(
     });
     delta = await changesInReadSet(
       ctx.lineageStore,
-      operation.backend,
+      readSetSessionOf(operation),
       anchor,
       regions,
     );
+  } catch (error) {
+    outcome = callFailed(error);
+    throw error;
   } finally {
-    exitCall(operation);
+    settleCall(operation, outcome);
   }
   if (delta.kind === "unbounded") {
     throw new ReadSetUnverifiableError({ graphId, anchor });

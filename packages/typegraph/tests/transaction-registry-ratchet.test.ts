@@ -27,6 +27,7 @@ import path from "node:path";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
+import { assertRatchetCount } from "./guards/ratchet-helper";
 import {
   createScanProgram,
   PACKAGE_ROOT,
@@ -247,6 +248,46 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
     keyedBy: "other",
     reason: "Cycle guard over Zod schemas.",
   },
+  "store/operation-scope.ts#handedOutSessions": {
+    keyedBy: "other",
+    reason:
+      "Marks a TransactionSession whose surface sessionSurface handed out, so installSessionCaptureOverrides refuses a later install (SESSION_SURFACE_HANDED_OUT). Keyed by the session object itself, never by a backend or target.",
+  },
+  "store/operation-scope.ts#activeKernelUnits": {
+    keyedBy: "other",
+    reason:
+      "K1b savepoint scope: the active kernel child unit of one Operation root while its Store-owned savepoint body runs. Weakly keyed by the root and restored on scope exit.",
+  },
+  "store/operation-scope.ts#judgedUnitFailures": {
+    keyedBy: "other",
+    reason:
+      "The exact failure already judged inside an open Operation savepoint unit. Weakly keyed by the unit, never a backend or transaction binding.",
+  },
+  "store/operation-scope.ts#mintedOperations": {
+    keyedBy: "other",
+    reason:
+      "Maps each Operation constructed by this copy, including inherited step operations and registered backend derivations, to itself; it holds no transaction binding state.",
+  },
+  "store/operation-scope.ts#resolvedKernelOperations": {
+    keyedBy: "other",
+    reason:
+      "K1b kernel overlay cache: a per-operation resolved kernel overlay, weakly keyed by Operation and never iterated.",
+  },
+  "store/operation-scope.ts#sessionCaptureTables": {
+    keyedBy: "other",
+    reason:
+      "K1b session capture snapshot: tables installed on one TransactionSession, weakly keyed by that session and never iterated across sessions; each operation records the count present when it entered.",
+  },
+  "store/operation-scope.ts#settledBoundSessions": {
+    keyedBy: "other",
+    reason:
+      "Marks the TransactionSession whose bound-session binder settled, even on rejection, so a capture table cannot be installed after the session escaped that binder. Keyed by the session itself, never by a backend or native handle.",
+  },
+  "store/operation-scope.ts#session": {
+    keyedBy: "other",
+    reason:
+      "A TransactionSession's root calls whose kernel call no bracket started (SESSION_UNBRACKETED): held on the session itself and keyed by the kernel call objects, so the session's generation end can end them. No backend, target or native handle keys it.",
+  },
   "store/savepoint-state.ts#checkpoints": {
     keyedBy: "other",
     reason:
@@ -276,16 +317,11 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
 };
 
 /**
- * Construction sites keyed by a transaction binding, as the scan finds them.
- * May only decrease: lower it when a registry moves onto state the
- * transaction carries explicitly.
+ * Baseline counts (`registry:transaction-binding-keyed`,
+ * `registry:transaction-member-probes`) live in
+ * `tests/guards/ratchet-baselines.json` and are enforced through the shared
+ * ratchet helper (`tests/guards/ratchet-helper.ts`).
  */
-const TRANSACTION_BINDING_KEYED_BASELINE = 2;
-
-/** `"transaction" in x` probes in the Store layers. May only decrease. */
-// Portable node creation now takes its transaction disposition from the
-// admitted write frame rather than probing the backend surface.
-const TRANSACTION_MEMBER_PROBE_BASELINE = 4;
 
 const PRIMITIVE_FLAGS =
   ts.TypeFlags.StringLike |
@@ -447,17 +483,14 @@ describe("transaction registry ratchet", () => {
             OBJECT_KEYED_COLLECTIONS[label]?.keyedBy === "transaction-binding",
         )
         .reduce((total, [, sites]) => total + sites, 0);
-      expect(
-        count,
-        "Lower TRANSACTION_BINDING_KEYED_BASELINE when a registry moves onto state the transaction carries explicitly; never raise it.",
-      ).toBe(TRANSACTION_BINDING_KEYED_BASELINE);
+      assertRatchetCount("registry:transaction-binding-keyed", count);
+      expect(count).toBeGreaterThanOrEqual(0);
     },
   );
 
   it('"transaction" in probes only decrease', { timeout: 180_000 }, () => {
-    expect(
-      scanned().transactionProbes,
-      "Lower TRANSACTION_MEMBER_PROBE_BASELINE when a probe is replaced; never raise it.",
-    ).toBe(TRANSACTION_MEMBER_PROBE_BASELINE);
+    const probes = scanned().transactionProbes;
+    assertRatchetCount("registry:transaction-member-probes", probes);
+    expect(probes).toBeGreaterThanOrEqual(0);
   });
 });

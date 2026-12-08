@@ -34,6 +34,11 @@ import {
   recordedClockAdvisoryLockSql,
   recordedGraphWriteAdvisoryLockSql,
 } from "../src/store/recorded-capture";
+import {
+  readRevisionOriginState,
+  readRevisionOriginStateFrom,
+} from "../src/store/recorded-capture/clock";
+import { withBackendRead, withBackendWrite } from "../src/store/statements";
 import { createTestBackend, recordedRevisionFromDriver } from "./test-utils";
 
 const Item = defineNode("Item", {
@@ -298,53 +303,86 @@ describe("recorded commit clock", () => {
     const schema = createSqlSchema(backend.tableNames);
     const wallTime = "2026-06-03T00:00:00.000Z";
 
-    // Seed the clock at revision 5 by allocating the successor of revision 4.
-    const seeded = await advanceRevisionClock(
-      backend,
-      schema,
-      clockGraph.id,
-      false,
-      createRecordedInstant(4, wallTime),
-    );
-    expect(parseRecordedInstant(seeded).revision).toBe(5);
-
-    // A caller whose value predates the live clock allocates revision 3. The
-    // UPSERT declines it, so the clock still reads 5 — and the caller is told
-    // rather than handed an instant the clock never reached.
-    await expect(
-      advanceRevisionClock(
-        backend,
+    await withBackendWrite(backend, async (operation) => {
+      // Seed the clock at revision 5 by allocating the successor of revision 4.
+      const seeded = await advanceRevisionClock(
+        operation,
         schema,
         clockGraph.id,
         false,
-        createRecordedInstant(2, wallTime),
-      ),
-    ).rejects.toThrow(/moved the graph's revision clock backward/u);
-    expect(
-      recordedInstantRevision(
-        requireRecordedInstant(
-          await readRecordedClock(backend, schema, clockGraph.id),
-          "expected the fenced clock to survive the stale write",
-        ),
-      ),
-    ).toBe(5);
+        createRecordedInstant(4, wallTime),
+      );
+      expect(parseRecordedInstant(seeded).revision).toBe(5);
 
-    // A forward value still advances: the fence blocks regression, not motion.
-    const advanced = await advanceRevisionClock(
-      backend,
-      schema,
-      clockGraph.id,
-      false,
-      createRecordedInstant(6, wallTime),
-    );
-    expect(parseRecordedInstant(advanced).revision).toBe(7);
-    expect(
-      recordedInstantRevision(
-        requireRecordedInstant(
-          await readRecordedClock(backend, schema, clockGraph.id),
-          "expected the forward write to land",
+      // A caller whose value predates the live clock allocates revision 3. The
+      // UPSERT declines it, so the clock still reads 5 — and the caller is told
+      // rather than handed an instant the clock never reached.
+      await expect(
+        advanceRevisionClock(
+          operation,
+          schema,
+          clockGraph.id,
+          false,
+          createRecordedInstant(2, wallTime),
         ),
-      ),
-    ).toBe(7);
+      ).rejects.toThrow(/moved the graph's revision clock backward/u);
+      expect(
+        recordedInstantRevision(
+          requireRecordedInstant(
+            await readRecordedClock(backend, schema, clockGraph.id),
+            "expected the fenced clock to survive the stale write",
+          ),
+        ),
+      ).toBe(5);
+
+      // A forward value still advances: the fence blocks regression, not motion.
+      const advanced = await advanceRevisionClock(
+        operation,
+        schema,
+        clockGraph.id,
+        false,
+        createRecordedInstant(6, wallTime),
+      );
+      expect(parseRecordedInstant(advanced).revision).toBe(7);
+      expect(
+        recordedInstantRevision(
+          requireRecordedInstant(
+            await readRecordedClock(backend, schema, clockGraph.id),
+            "expected the forward write to land",
+          ),
+        ),
+      ).toBe(7);
+    });
+  });
+
+  it("refuses an empty persisted revision origin through the port and the source entry alike", async () => {
+    const backend = createTestBackend();
+    await createStoreWithSchema(clockGraph, backend, {
+      revisionTracking: true,
+    });
+    if (backend.executeStatement === undefined) {
+      throw new Error("test backend must execute statements");
+    }
+    const schema = createSqlSchema(backend.tableNames);
+    await backend.executeStatement(
+      asCompiledStatementSql(sql`
+        DELETE FROM ${schema.revisionOriginsTable} WHERE graph_id = ${clockGraph.id}
+      `),
+    );
+    await backend.executeStatement(
+      asCompiledStatementSql(sql`
+        INSERT INTO ${schema.revisionOriginsTable} (graph_id, origin)
+        VALUES (${clockGraph.id}, ${""})
+      `),
+    );
+
+    await expect(
+      readRevisionOriginStateFrom(backend, schema, clockGraph.id),
+    ).rejects.toThrow("Revision origin row contained an invalid origin");
+    await withBackendRead(backend, async (operation) => {
+      await expect(
+        readRevisionOriginState(operation, schema, clockGraph.id),
+      ).rejects.toThrow("Revision origin row contained an invalid origin");
+    });
   });
 });
