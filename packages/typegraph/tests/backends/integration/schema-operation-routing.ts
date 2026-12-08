@@ -241,8 +241,8 @@ function recordSchemaChannel(base: AdapterBackend<unknown>) {
   const openTransactionSession = operationScope.openTransactionSession;
   const opened = vi
     .spyOn(operationScope, "openTransactionSession")
-    .mockImplementation((transaction) => {
-      const session = openTransactionSession(transaction, "adopted");
+    .mockImplementation((transaction, origin) => {
+      const session = openTransactionSession(transaction, origin);
       recording.opened.push({ transaction, session });
       return session;
     });
@@ -286,11 +286,9 @@ function recordSchemaChannel(base: AdapterBackend<unknown>) {
     );
 
   /**
-   * The operation a boundary mint handed the Store's callback, recorded as
-   * the mint opened and entered it: its session, opened over the
-   * transaction the engine passed (checked by identity, so a session over
-   * anything else records none), and the operation routed as
-   * `enterOperation` routes every other.
+   * The operation a boundary mint handed the Store's callback. The direct
+   * helper can already have exposed its session and operation to the spies;
+   * record each object once while retaining distinct sessions and entries.
    */
   function mintedOperation<Entry extends operationScope.OperationEntry>(
     operation: Entry,
@@ -301,16 +299,14 @@ function recordSchemaChannel(base: AdapterBackend<unknown>) {
     if (
       lastHanded !== undefined &&
       operationScope.isSessionStatementSurface(session, lastHanded)
-    ) {
-      recording.opened.push({ transaction: lastHanded, session });
-    }
+     && !recording.opened.some((opened) => opened.session === session))
+        recording.opened.push({ transaction: lastHanded, session });
+    if (recording.entered.some((entered) => entered.operation === operation))
+      return operation;
     return routeEntry(operation);
   }
-  // The boundary mints open their session and enter its operation inside
-  // `operation-scope.ts`, where a spy on the module's exports cannot see
-  // them; the callback each mint hands the Store is observed instead. That
-  // each mint opens exactly one session per transaction is pinned on its
-  // source by the operation-scope ratchet.
+  // Observe the operation each boundary mint hands the Store. The ratchet
+  // pins one direct-session call per mint in source.
   const storeSchemaWriteTransaction =
     operationScope.storeSchemaWriteTransaction;
   const mintedSchemaWrite = vi

@@ -132,7 +132,22 @@ const BOUNDARY_MINT_SITES = [
   },
   {
     file: MINT_MODULE,
+    function: "storeSchemaWriteTransaction",
+    route: "assertion",
+  },
+  {
+    file: MINT_MODULE,
     function: "storeCommitSchemaVersionWithPreflight",
+    route: "assertion",
+  },
+  {
+    file: MINT_MODULE,
+    function: "storeCommitSchemaVersionWithPreflight",
+    route: "assertion",
+  },
+  {
+    file: MINT_MODULE,
+    function: "storeSetActiveVersionWithPreflight",
     route: "assertion",
   },
   {
@@ -1093,30 +1108,26 @@ const BOUNDARY_MINT_NAMES = Object.keys(
 ) as readonly (keyof typeof BOUNDARY_MINT_MEMBERS)[];
 
 /**
- * The session-opening calls in each boundary mint that hands its callback an
- * operation: one session opened over the transaction the engine passes, and
- * one operation entered from it. The schema routing instrument observes the
+ * The direct-session call in each boundary mint that hands its callback an
+ * operation. The schema routing instrument observes the
  * operation a mint's callback receives, not these calls (an intra-module call
  * never reaches a spy on the module's exports), so a second session opened
  * inside a mint is caught here.
  */
 const BOUNDARY_MINT_SESSION_CALLS = {
   storeSchemaWriteTransaction: [
-    'enterOperation(openTransactionSession<SchemaWriteTransactionBackend>(transaction,"begin"))',
-    'openTransactionSession<SchemaWriteTransactionBackend>(transaction,"begin")',
+    "withDirectSession(transaction,(operation)=>fn(operationasOperation<SchemaWriteTransactionBackend>))",
   ],
   storeCommitSchemaVersionWithPreflight: [
-    'enterOperation(openTransactionSession<SchemaCommitPreflightBackend>(transaction,"begin"))',
-    'openTransactionSession<SchemaCommitPreflightBackend>(transaction,"begin")',
+    "withDirectSession(transaction,(operation)=>preflight(operationasOperation<SchemaCommitPreflightBackend>))",
   ],
   storeSetActiveVersionWithPreflight: [
-    'enterOperation(openTransactionSession<SchemaCommitPreflightBackend>(transaction,"begin"))',
-    'openTransactionSession<SchemaCommitPreflightBackend>(transaction,"begin")',
+    "withDirectSession(transaction,(operation)=>preflight(operationasOperation<SchemaCommitPreflightBackend>))",
   ],
 } as const;
 
 /**
- * Every `openTransactionSession` / `enterOperation` call in the body of the
+ * Every `withDirectSession` / `openTransactionSession` / `enterOperation` call in the body of the
  * mint module's function `name`, printed canonically without whitespace (so
  * formatting cannot move the pin).
  */
@@ -1135,7 +1146,8 @@ function sessionCallsIn(mintModule: ts.SourceFile, name: string): string[] {
       ts.isCallExpression(node) &&
       ts.isIdentifier(node.expression) &&
       (node.expression.text === "openTransactionSession" ||
-        node.expression.text === "enterOperation")
+        node.expression.text === "enterOperation" ||
+        node.expression.text === "withDirectSession")
     ) {
       calls.push(
         printer

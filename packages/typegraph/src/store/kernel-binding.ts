@@ -33,16 +33,29 @@ import {
 import type { NativeTransactionState } from "./native-transaction-state";
 import { recordNativeGenerationEnd } from "./native-transaction-state";
 import {
+  enterOperation,
   kernelSessionOf,
+  openTransactionSession,
   type Operation,
   operationCallRefusal,
   operationSession,
   sessionBackendForNarrowing,
   type SessionKernelOperation,
+  type StoreTransactionBackend,
   type TransactionSession,
 } from "./operation-scope";
 
 export const STORE_KERNEL: Kernel = createKernel();
+
+/** Runs one direct callback in the transaction's own operation. */
+export async function withDirectSession<T>(
+  transaction: StoreTransactionBackend,
+  run: (operation: Operation) => Promise<T>,
+): Promise<T> {
+  const session = openTransactionSession(transaction, "begin");
+  const operation = enterOperation(session);
+  return run(operation);
+}
 
 /** A refused step already has a kernel decision; the Store keeps the original failure. */
 export function failStoreStep(

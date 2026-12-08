@@ -156,6 +156,7 @@ import {
   rootCallCharge,
   STORE_KERNEL,
   storeGenerationStatements,
+  withDirectSession,
 } from "./kernel-binding";
 import {
   assertNativeTransactionLive,
@@ -799,8 +800,13 @@ export async function openBoundTransactionSession<
     const binding = await bind(session, session[SESSION_TRANSACTION]);
     return { session, binding };
   } finally {
-    settledBoundSessions.add(session);
+    finishSessionBinding(session);
   }
+}
+
+/** Completes a session's binder before its callback can install another table. */
+export function finishSessionBinding(session: TransactionSession): void {
+  settledBoundSessions.add(session);
 }
 
 // Module-private: only `withSessionOpener` puts an opener on a backend's
@@ -2777,22 +2783,19 @@ export function storeSchemaWriteTransaction(
   /* eslint-disable no-restricted-syntax -- This module is the mint: the schema-write specialisation is granted here, at the engine member that opens that transaction, and nowhere else. */
   const granted = open as GrantedSchemaWriteTransaction | undefined;
   /* eslint-enable no-restricted-syntax */
+  /* eslint-disable no-restricted-syntax -- This boundary grants the engine's schema-write operation its specialised target. */
   return granted === undefined ? undefined : (
       (graphId, fn, options) =>
         granted(
           graphId,
           (transaction) =>
-            fn(
-              enterOperation(
-                openTransactionSession<SchemaWriteTransactionBackend>(
-                  transaction,
-                  "begin",
-                ),
-              ),
+            withDirectSession(transaction, (operation) =>
+              fn(operation as Operation<SchemaWriteTransactionBackend>),
             ),
           options,
         )
     );
+  /* eslint-enable no-restricted-syntax */
 }
 
 /**
@@ -2820,19 +2823,16 @@ export function storeCommitSchemaVersionWithPreflight(
   /* eslint-disable no-restricted-syntax -- This module is the mint: the preflight specialisation is granted here, at the engine member that runs the preflight, and nowhere else. */
   const granted = commit as GrantedCommitSchemaVersionWithPreflight | undefined;
   /* eslint-enable no-restricted-syntax */
+  /* eslint-disable no-restricted-syntax -- This boundary grants the engine's preflight operation its specialised target. */
   return granted === undefined ? undefined : (
       (params, preflight) =>
         granted(params, (transaction) =>
-          preflight(
-            enterOperation(
-              openTransactionSession<SchemaCommitPreflightBackend>(
-                transaction,
-                "begin",
-              ),
-            ),
+          withDirectSession(transaction, (operation) =>
+            preflight(operation as Operation<SchemaCommitPreflightBackend>),
           ),
         )
     );
+  /* eslint-enable no-restricted-syntax */
 }
 
 /**
@@ -2855,19 +2855,16 @@ export function storeSetActiveVersionWithPreflight(
   /* eslint-disable no-restricted-syntax -- This module is the mint: the preflight specialisation is granted here, at the engine member that runs the preflight, and nowhere else. */
   const granted = activate as GrantedSetActiveVersionWithPreflight | undefined;
   /* eslint-enable no-restricted-syntax */
+  /* eslint-disable no-restricted-syntax -- This boundary grants the engine's preflight operation its specialised target. */
   return granted === undefined ? undefined : (
       (params, preflight) =>
         granted(params, (transaction) =>
-          preflight(
-            enterOperation(
-              openTransactionSession<SchemaCommitPreflightBackend>(
-                transaction,
-                "begin",
-              ),
-            ),
+          withDirectSession(transaction, (operation) =>
+            preflight(operation as Operation<SchemaCommitPreflightBackend>),
           ),
         )
     );
+  /* eslint-enable no-restricted-syntax */
 }
 
 /**

@@ -39,6 +39,10 @@ function applied(edit: Edit): string {
 
 const ALLOCATION_OWNER = "src/store/allocation-owner.ts";
 const ALLOCATION_OWNER_CALLBACK = `backend.transaction(async (transaction: StoreTransactionBackend) => {`;
+const SESSION_MINT_IMPORT = [
+  'import { withDirectSession } from "./kernel-binding";',
+  'import { withDirectSession } from "./kernel-binding";\nimport { enterOperation, openTransactionSession } from "./operation-scope";',
+] as const;
 
 /**
  * P2: an ordinary transaction callback annotated as the schema-write
@@ -47,6 +51,7 @@ const ALLOCATION_OWNER_CALLBACK = `backend.transaction(async (transaction: Store
 const SCHEMA_WRITE_ANNOTATION: Edit = {
   file: ALLOCATION_OWNER,
   replacements: [
+    SESSION_MINT_IMPORT,
     [
       ALLOCATION_OWNER_CALLBACK,
       `backend.transaction(async (transaction: StoreTransactionBackend<import("../backend/types").SchemaWriteTransactionBackend>) => {
@@ -59,6 +64,7 @@ const SCHEMA_WRITE_ANNOTATION: Edit = {
 const PREFLIGHT_ANNOTATION: Edit = {
   file: ALLOCATION_OWNER,
   replacements: [
+    SESSION_MINT_IMPORT,
     [
       ALLOCATION_OWNER_CALLBACK,
       `backend.transaction(async (transaction: StoreTransactionBackend<import("../backend/types").SchemaCommitPreflightBackend>) => {
@@ -71,6 +77,7 @@ const PREFLIGHT_ANNOTATION: Edit = {
 const PREFLIGHT_HANDLE_ANNOTATION: Edit = {
   file: ALLOCATION_OWNER,
   replacements: [
+    SESSION_MINT_IMPORT,
     [
       ALLOCATION_OWNER_CALLBACK,
       `backend.transaction(async (transaction: StoreTransactionBackend) => {

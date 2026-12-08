@@ -32,7 +32,6 @@ import {
   enterOperation,
   enterTransactionOperation,
   type EntryScope,
-  openBoundTransactionSession,
   openTransactionSession,
   operationEntrySession,
   type TransactionSession,
@@ -69,14 +68,12 @@ vi.mock("../src/store/operation-scope", async (importOriginal) => {
           options,
         ),
     ),
-    openBoundTransactionSession: vi.fn(actual.openBoundTransactionSession),
   };
 });
 
 const enterOperationSpy = vi.mocked(enterOperation);
 const enterTransactionOperationSpy = vi.mocked(enterTransactionOperation);
 const openTransactionSessionSpy = vi.mocked(openTransactionSession);
-const openBoundTransactionSessionSpy = vi.mocked(openBoundTransactionSession);
 
 const Source = defineNode("Source", {
   schema: z.object({
@@ -127,34 +124,22 @@ function enteredScopes(): readonly EntryScope[] {
 }
 
 /**
- * What each `openTransactionSession` call since the last clear returned, then
- * each session an `openRootTransaction` call handed its callback.
+ * Distinct sessions observed by the direct opener and the root transaction.
+ * Both observers can see the same session after the direct-session route.
  */
 function openedSessions(): readonly TransactionSession[] {
   return [
-    ...openTransactionSessionSpy.mock.results.map((result) => {
-      if (result.type !== "return") throw new Error("mint threw");
-      const session: TransactionSession = result.value;
-      return session;
-    }),
-    ...rootTransactionSessions.map((session) => session as TransactionSession),
+    ...new Set([
+      ...openTransactionSessionSpy.mock.results.map((result) => {
+        if (result.type !== "return") throw new Error("mint threw");
+        const session: TransactionSession = result.value;
+        return session;
+      }),
+      ...rootTransactionSessions.map(
+        (session) => session as TransactionSession,
+      ),
+    ]),
   ];
-}
-
-/**
- * The session each `openBoundTransactionSession` call since the last clear
- * opened: where `store.transaction` opens its session over the transaction
- * whose writes go through a surface it binds. It opens that session inside
- * the mint module, where the `openTransactionSession` spy cannot see.
- */
-async function boundSessions(): Promise<readonly TransactionSession[]> {
-  return Promise.all(
-    openBoundTransactionSessionSpy.mock.results.map(async (result) => {
-      if (result.type !== "return") throw new Error("mint threw");
-      const { session } = await result.value;
-      return session;
-    }),
-  );
 }
 
 function clearMints(): void {
@@ -162,7 +147,6 @@ function clearMints(): void {
   enterTransactionOperationSpy.mockClear();
   openTransactionSessionSpy.mockClear();
   rootTransactionSessions.length = 0;
-  openBoundTransactionSessionSpy.mockClear();
 }
 
 /** The session a transaction's own writes enter their operations from. */
@@ -249,7 +233,6 @@ describe("a transaction-bound internal enters an operation of its transaction's 
     await provenance.holding();
     const [holdingSession] = openedSessions();
     expect(openedSessions()).toHaveLength(1);
-    expect(await boundSessions()).toEqual([holdingSession]);
     // The overlay's operation, the transaction's opener and its context, and
     // holding()'s one operation, which the lock and the read share.
     expect({
@@ -266,7 +249,6 @@ describe("a transaction-bound internal enters an operation of its transaction's 
     await provenance.retract(source);
     const [retractSession] = openedSessions();
     expect(openedSessions()).toHaveLength(1);
-    expect(await boundSessions()).toEqual([retractSession]);
     // The overlay's operation, the transaction's opener and its context, the
     // fences, the transition's reads, the source update and the fact's
     // close: one operation each, all of the transaction's one session.

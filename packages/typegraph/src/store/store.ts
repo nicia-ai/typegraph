@@ -365,6 +365,7 @@ import {
   type HistoryStoreBackend,
 } from "./history-store-backend";
 import { introspectSchema, type SchemaIntrospection } from "./introspect";
+import { withDirectSession } from "./kernel-binding";
 import {
   backendSupportsIndexMaterialization,
   computeIndexSignature,
@@ -417,6 +418,7 @@ import {
   exitCall,
   exitReadCall,
   installSessionCaptureOverrides,
+  isRootBackend,
   markOwnSchemaWriteAdoption,
   narrowSessionSurface,
   openBoundTransactionSession,
@@ -4448,15 +4450,20 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         _execution,
         origin,
       ) => {
-        const queryBackend = this.#createHookedQueryBackend(
-          operationEntryBackend(enterTargetOperation(target, origin)),
-        );
-        const results: unknown[] = [];
-        for (const query of queries) {
-          const result = await query.executeOn(queryBackend);
-          results.push(result);
-        }
-        return results as BatchResults<Queries>;
+        const runBatch = async (entry: OperationEntry) => {
+          const queryBackend = this.#createHookedQueryBackend(
+            operationEntryBackend(entry),
+          );
+          const results: unknown[] = [];
+          for (const query of queries) {
+            const result = await query.executeOn(queryBackend);
+            results.push(result);
+          }
+          return results as BatchResults<Queries>;
+        };
+        if (origin === "begin" && !isRootBackend(target))
+          return withDirectSession(target, runBatch);
+        return runBatch(enterTargetOperation(target, origin));
       },
     );
   }
@@ -7242,10 +7249,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           ({ clearedVectorsInTransaction } =
             await this.#baseBackend.transaction(
               async (tx: StoreTransactionBackend) =>
-                this.#executeClearGraph(
-                  enterOperation(openTransactionSession(tx, "begin")),
-                  options,
-                  {
+                withDirectSession(tx, (operation) =>
+                  this.#executeClearGraph(operation, options, {
                     mode: "root",
                     ownsWriteLock: true,
                     schemaVersion: undefined,
@@ -7253,7 +7258,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
                     onDrainWaiter: (waiter) => {
                       waitForContendedDrain = waiter;
                     },
-                  },
+                  }),
                 ),
               { isolationLevel: "read_committed" },
             ));
@@ -9348,16 +9353,20 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         }
         // The engine opened this transaction for the rebuild: its session
         // opens here, and the refill is its one operation.
-        const result = await repopulateFulltextInTransaction(
-          { graphId, registry },
-          enterOperation(openTransactionSession(transaction, "begin")),
-          options?.pageSize === undefined ? {} : { pageSize: options.pageSize },
-        );
-        return {
-          processed: result.processed,
-          repopulated: result.upserted,
-          skipped: result.skipped,
-        };
+        return withDirectSession(transaction, async (operation) => {
+          const result = await repopulateFulltextInTransaction(
+            { graphId, registry },
+            operation,
+            options?.pageSize === undefined ?
+              {}
+            : { pageSize: options.pageSize },
+          );
+          return {
+            processed: result.processed,
+            repopulated: result.upserted,
+            skipped: result.skipped,
+          };
+        });
       },
     );
   }

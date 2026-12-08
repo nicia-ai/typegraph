@@ -36,6 +36,7 @@ import {
 } from "../query/dialect/vector-strategy";
 import { sql, type SqlFragment } from "../query/sql-fragment";
 import { asCompiledRowsSql } from "../query/sql-intent";
+import { withDirectSession } from "../store/kernel-binding";
 import {
   ensureTrigramExtension,
   indexMaterializationStatusKey,
@@ -43,8 +44,6 @@ import {
   vectorIndexParams,
 } from "../store/materialize-indexes";
 import {
-  enterOperation,
-  openTransactionSession,
   type Operation,
   type StoreTransactionBackend,
 } from "../store/operation-scope";
@@ -749,61 +748,60 @@ function namespaceForkResult<G extends GraphDef>(
     abort: async () => {
       await targetBackend.transaction(
         async (targetTransaction: StoreTransactionBackend) => {
-          const targetTx = enterOperation(
-            openTransactionSession(targetTransaction, "begin"),
-          );
-          const ledger = await queryRows<LedgerRow>(
-            targetTx,
-            sql`SELECT graph_id, source_base, content_digest, copied_at::text FROM ${sql.identifier(FORK_LEDGER)} WHERE operation_key = ${proof.operationKey} FOR UPDATE`,
-          );
-          if (ledger[0] === undefined) {
-            await assertEmpty(targetTx, store.graph, relationTables);
-            return;
-          }
-          const ledgerProof = proofFromLedger(ledger[0], proof.operationKey);
-          if (
-            ledger[0].graph_id !== proof.graphId ||
-            ledgerProof.sourceBase !== proof.sourceBase ||
-            ledger[0].content_digest !== proof.contentDigest ||
-            !(await matchesRecordedDigest(
+          return withDirectSession(targetTransaction, async (targetTx) => {
+            const ledger = await queryRows<LedgerRow>(
               targetTx,
-              store.graph,
+              sql`SELECT graph_id, source_base, content_digest, copied_at::text FROM ${sql.identifier(FORK_LEDGER)} WHERE operation_key = ${proof.operationKey} FOR UPDATE`,
+            );
+            if (ledger[0] === undefined) {
+              await assertEmpty(targetTx, store.graph, relationTables);
+              return;
+            }
+            const ledgerProof = proofFromLedger(ledger[0], proof.operationKey);
+            if (
+              ledger[0].graph_id !== proof.graphId ||
+              ledgerProof.sourceBase !== proof.sourceBase ||
+              ledger[0].content_digest !== proof.contentDigest ||
+              !(await matchesRecordedDigest(
+                targetTx,
+                store.graph,
+                relationTables,
+                proof.contentDigest,
+              ))
+            ) {
+              throw new BranchError(
+                "Namespace fork abort found a changed target namespace.",
+              );
+            }
+            for (const table of await presentRelations(
+              targetTx,
+              vectorRelations(store.graph),
+            )) {
+              await queryRows(
+                targetTx,
+                sql`DELETE FROM ${sql.identifier(table)} WHERE graph_id = ${proof.graphId}`,
+              );
+            }
+            const journal = REVISION_CHANGES_TABLE;
+            for (const table of await provisionedRelationTables(
+              targetTx,
               relationTables,
-              proof.contentDigest,
-            ))
-          ) {
-            throw new BranchError(
-              "Namespace fork abort found a changed target namespace.",
-            );
-          }
-          for (const table of await presentRelations(
-            targetTx,
-            vectorRelations(store.graph),
-          )) {
+            )) {
+              if (table === journal) continue;
+              await queryRows(
+                targetTx,
+                sql`DELETE FROM ${sql.identifier(table)} WHERE graph_id = ${proof.graphId}`,
+              );
+            }
             await queryRows(
               targetTx,
-              sql`DELETE FROM ${sql.identifier(table)} WHERE graph_id = ${proof.graphId}`,
+              sql`DELETE FROM ${sql.identifier(journal)} WHERE graph_id = ${proof.graphId}`,
             );
-          }
-          const journal = REVISION_CHANGES_TABLE;
-          for (const table of await provisionedRelationTables(
-            targetTx,
-            relationTables,
-          )) {
-            if (table === journal) continue;
             await queryRows(
               targetTx,
-              sql`DELETE FROM ${sql.identifier(table)} WHERE graph_id = ${proof.graphId}`,
+              sql`DELETE FROM ${sql.identifier(FORK_LEDGER)} WHERE operation_key = ${proof.operationKey}`,
             );
-          }
-          await queryRows(
-            targetTx,
-            sql`DELETE FROM ${sql.identifier(journal)} WHERE graph_id = ${proof.graphId}`,
-          );
-          await queryRows(
-            targetTx,
-            sql`DELETE FROM ${sql.identifier(FORK_LEDGER)} WHERE operation_key = ${proof.operationKey}`,
-          );
+          });
         },
       );
     },
@@ -824,20 +822,19 @@ async function assertIndependentDatabase(
   );
   await targetBackend.transaction(
     async (targetTransaction: StoreTransactionBackend) => {
-      const targetTx = enterOperation(
-        openTransactionSession(targetTransaction, "begin"),
-      );
-      const aliasProbe = await queryRows<LockRow>(
-        targetTx,
-        asControlSql(
-          sql`SELECT pg_try_advisory_xact_lock(hashtext(${graphId}), hashtext(${aliasKey})) AS acquired`,
-        ),
-      );
-      if (aliasProbe[0]?.acquired !== true) {
-        throw new BranchError(
-          "Namespace fork target connects to the source database; allocate an independent database.",
+      return withDirectSession(targetTransaction, async (targetTx) => {
+        const aliasProbe = await queryRows<LockRow>(
+          targetTx,
+          asControlSql(
+            sql`SELECT pg_try_advisory_xact_lock(hashtext(${graphId}), hashtext(${aliasKey})) AS acquired`,
+          ),
         );
-      }
+        if (aliasProbe[0]?.acquired !== true) {
+          throw new BranchError(
+            "Namespace fork target connects to the source database; allocate an independent database.",
+          );
+        }
+      });
     },
   );
 }
@@ -987,10 +984,12 @@ export async function forkGraphNamespace<G extends GraphDef>(
   // Run the physical alias probe before creating even the operation ledger.
   await sourceBackend.transaction(
     async (sourceTx: StoreTransactionBackend) =>
-      assertIndependentDatabase(
-        enterOperation(openTransactionSession(sourceTx, "begin")),
-        targetBackend,
-        source.graphId,
+      withDirectSession(sourceTx, (sourceOperation) =>
+        assertIndependentDatabase(
+          sourceOperation,
+          targetBackend,
+          source.graphId,
+        ),
       ),
     { accessMode: "read_only" },
   );
@@ -1007,37 +1006,36 @@ export async function forkGraphNamespace<G extends GraphDef>(
   if (existing[0] !== undefined) {
     const ledgerProof = await targetBackend.transaction(
       async (targetTransaction: StoreTransactionBackend) => {
-        const targetOp = enterOperation(
-          openTransactionSession(targetTransaction, "begin"),
-        );
-        const locked = await queryRows<LedgerRow>(
-          targetOp,
-          sql`SELECT graph_id, source_base, content_digest, copied_at::text FROM ${sql.identifier(FORK_LEDGER)} WHERE operation_key = ${operationKey} FOR UPDATE`,
-        );
-        const row = locked[0];
-        if (row?.graph_id !== source.graphId)
-          throw new BranchError(
-            "Namespace fork operation key no longer belongs to this graph.",
-          );
-        const proof = proofFromLedger(row, operationKey);
-        await assertRecordedAnchor(
-          targetOp,
-          targetStore,
-          proof.sourceBase,
-          "Namespace fork retry found an invalid source base token on target.",
-        );
-        if (
-          !(await matchesRecordedDigest(
+        return withDirectSession(targetTransaction, async (targetOp) => {
+          const locked = await queryRows<LedgerRow>(
             targetOp,
-            source.graph,
-            relationTables,
-            proof.contentDigest,
-          ))
-        )
-          throw new BranchError(
-            "Namespace fork retry found a changed target namespace.",
+            sql`SELECT graph_id, source_base, content_digest, copied_at::text FROM ${sql.identifier(FORK_LEDGER)} WHERE operation_key = ${operationKey} FOR UPDATE`,
           );
-        return proof;
+          const row = locked[0];
+          if (row?.graph_id !== source.graphId)
+            throw new BranchError(
+              "Namespace fork operation key no longer belongs to this graph.",
+            );
+          const proof = proofFromLedger(row, operationKey);
+          await assertRecordedAnchor(
+            targetOp,
+            targetStore,
+            proof.sourceBase,
+            "Namespace fork retry found an invalid source base token on target.",
+          );
+          if (
+            !(await matchesRecordedDigest(
+              targetOp,
+              source.graph,
+              relationTables,
+              proof.contentDigest,
+            ))
+          )
+            throw new BranchError(
+              "Namespace fork retry found a changed target namespace.",
+            );
+          return proof;
+        });
       },
       { isolationLevel: "repeatable_read" },
     );
@@ -1053,96 +1051,109 @@ export async function forkGraphNamespace<G extends GraphDef>(
       // Two native transactions are open at once below — this one on the
       // source and one on the target — so each opens its own session where
       // it opens, and the fork enters one operation of each.
-      const sourceOp = enterOperation(
-        openTransactionSession(sourceTransaction, "begin"),
-      );
-      const isolation = await queryRows<IsolationRow>(
-        sourceOp,
-        sql`SHOW transaction_isolation`,
-      );
-      if (
-        isolation[0]?.transaction_isolation !== "repeatable read" &&
-        isolation[0]?.transaction_isolation !== "serializable"
-      ) {
-        throw new BranchError(
-          "Namespace fork source transaction did not obtain repeatable-read isolation.",
+      return withDirectSession(sourceTransaction, async (sourceOp) => {
+        const isolation = await queryRows<IsolationRow>(
+          sourceOp,
+          sql`SHOW transaction_isolation`,
         );
-      }
-      await assertRecordedAnchor(
-        sourceOp,
-        source,
-        stampedBase,
-        "Source advanced before the namespace fork snapshot; retry with the same operation key.",
-      );
-      await assertIndependentDatabase(sourceOp, targetBackend, source.graphId);
-      return targetBackend.transaction(
-        async (targetTransaction: StoreTransactionBackend) => {
-          const targetTx = enterOperation(
-            openTransactionSession(targetTransaction, "begin"),
+        if (
+          isolation[0]?.transaction_isolation !== "repeatable read" &&
+          isolation[0]?.transaction_isolation !== "serializable"
+        ) {
+          throw new BranchError(
+            "Namespace fork source transaction did not obtain repeatable-read isolation.",
           );
-          await assertEmpty(targetTx, source.graph, relationTables);
-          const copiedRows = new Map<string, readonly JsonRow[]>();
-          for (const table of relationTables) {
-            if (table === REVISION_CHANGES_TABLE) continue;
-            const rows = forkedRows(
-              source.graph,
-              table,
-              await graphRows(sourceOp, table, source.graphId),
-            );
-            if (table === CONTRIBUTION_MATERIALIZATIONS_TABLE)
-              await assertSupportedContributions(targetTx, source.graph, rows);
-            if (table === INDEX_MATERIALIZATIONS_TABLE)
-              await assertPhysicalIndexes(targetTx, source.graph, rows);
-            copiedRows.set(table, rows);
-            await insertRows(targetTx, table, rows);
-          }
-          // The destination triggers may have journaled the copied node, edge,
-          // and identity rows. Replace those mechanical entries with the exact
-          // source journal snapshot before checking the digest.
-          await queryRows(
-            targetTx,
-            sql`DELETE FROM ${sql.identifier(REVISION_CHANGES_TABLE)} WHERE graph_id = ${source.graphId}`,
-          );
-          const sourceJournalRows = await graphRows(
-            sourceOp,
-            REVISION_CHANGES_TABLE,
-            source.graphId,
-          );
-          copiedRows.set(REVISION_CHANGES_TABLE, sourceJournalRows);
-          await insertRows(targetTx, REVISION_CHANGES_TABLE, sourceJournalRows);
-          const copiedVectors = await vectorGraphRows(
-            sourceOp,
-            vectorRelations(source.graph),
-            source.graphId,
-          );
-          for (const [table, rows] of copiedVectors) {
-            await insertRows(targetTx, table, rows);
-          }
-          const snapshotDigest = await forkContentDigest(
-            relationTables.map((table) => [table, copiedRows.get(table) ?? []]),
-            copiedVectors,
-          );
-          const targetDigest = await digestGraph(
-            targetTx,
-            source.graph,
-            relationTables,
-          );
-          if (targetDigest !== snapshotDigest)
-            throw new BranchError(
-              "Namespace fork target validation disagrees with the source snapshot.",
-            );
-          const copied = await queryRows<LedgerRow>(
-            targetTx,
-            sql`INSERT INTO ${sql.identifier(FORK_LEDGER)} (operation_key, graph_id, source_base, content_digest) VALUES (${operationKey}, ${source.graphId}, ${JSON.stringify(stampedBase)}, ${snapshotDigest}) RETURNING graph_id, source_base, content_digest, copied_at::text`,
-          );
-          const entry = copied[0];
-          if (entry === undefined)
-            throw new BranchError(
-              "Namespace fork operation ledger did not return its proof.",
-            );
-          return proofFromLedger(entry, operationKey);
-        },
-      );
+        }
+        await assertRecordedAnchor(
+          sourceOp,
+          source,
+          stampedBase,
+          "Source advanced before the namespace fork snapshot; retry with the same operation key.",
+        );
+        await assertIndependentDatabase(
+          sourceOp,
+          targetBackend,
+          source.graphId,
+        );
+        return targetBackend.transaction(
+          async (targetTransaction: StoreTransactionBackend) => {
+            return withDirectSession(targetTransaction, async (targetTx) => {
+              await assertEmpty(targetTx, source.graph, relationTables);
+              const copiedRows = new Map<string, readonly JsonRow[]>();
+              for (const table of relationTables) {
+                if (table === REVISION_CHANGES_TABLE) continue;
+                const rows = forkedRows(
+                  source.graph,
+                  table,
+                  await graphRows(sourceOp, table, source.graphId),
+                );
+                if (table === CONTRIBUTION_MATERIALIZATIONS_TABLE)
+                  await assertSupportedContributions(
+                    targetTx,
+                    source.graph,
+                    rows,
+                  );
+                if (table === INDEX_MATERIALIZATIONS_TABLE)
+                  await assertPhysicalIndexes(targetTx, source.graph, rows);
+                copiedRows.set(table, rows);
+                await insertRows(targetTx, table, rows);
+              }
+              // The destination triggers may have journaled the copied node, edge,
+              // and identity rows. Replace those mechanical entries with the exact
+              // source journal snapshot before checking the digest.
+              await queryRows(
+                targetTx,
+                sql`DELETE FROM ${sql.identifier(REVISION_CHANGES_TABLE)} WHERE graph_id = ${source.graphId}`,
+              );
+              const sourceJournalRows = await graphRows(
+                sourceOp,
+                REVISION_CHANGES_TABLE,
+                source.graphId,
+              );
+              copiedRows.set(REVISION_CHANGES_TABLE, sourceJournalRows);
+              await insertRows(
+                targetTx,
+                REVISION_CHANGES_TABLE,
+                sourceJournalRows,
+              );
+              const copiedVectors = await vectorGraphRows(
+                sourceOp,
+                vectorRelations(source.graph),
+                source.graphId,
+              );
+              for (const [table, rows] of copiedVectors) {
+                await insertRows(targetTx, table, rows);
+              }
+              const snapshotDigest = await forkContentDigest(
+                relationTables.map((table) => [
+                  table,
+                  copiedRows.get(table) ?? [],
+                ]),
+                copiedVectors,
+              );
+              const targetDigest = await digestGraph(
+                targetTx,
+                source.graph,
+                relationTables,
+              );
+              if (targetDigest !== snapshotDigest)
+                throw new BranchError(
+                  "Namespace fork target validation disagrees with the source snapshot.",
+                );
+              const copied = await queryRows<LedgerRow>(
+                targetTx,
+                sql`INSERT INTO ${sql.identifier(FORK_LEDGER)} (operation_key, graph_id, source_base, content_digest) VALUES (${operationKey}, ${source.graphId}, ${JSON.stringify(stampedBase)}, ${snapshotDigest}) RETURNING graph_id, source_base, content_digest, copied_at::text`,
+              );
+              const entry = copied[0];
+              if (entry === undefined)
+                throw new BranchError(
+                  "Namespace fork operation ledger did not return its proof.",
+                );
+              return proofFromLedger(entry, operationKey);
+            });
+          },
+        );
+      });
     },
     { isolationLevel: "repeatable_read", accessMode: "read_only" },
   );
