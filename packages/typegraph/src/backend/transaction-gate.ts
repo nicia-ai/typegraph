@@ -486,7 +486,7 @@ async function runLivenessProbe(state: GateState): Promise<void> {
     const rawExecute =
       (raw.execute as { [GATE_RAW_FN]?: typeof raw.execute })[GATE_RAW_FN] ??
       raw.execute;
-    await rawExecute.call(raw, asCompiledControlRowsSql(sql`SELECT 1`));
+    await rawExecute(asCompiledControlRowsSql(sql`SELECT 1`));
     clearNativeTransactionNeedsProbe(native);
   } catch (probeError) {
     const cause = originalCause ?? probeError;
