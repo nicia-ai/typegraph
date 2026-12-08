@@ -71,6 +71,7 @@ import { nativeTransactionRegistry } from "./native-transaction-registry";
 
 const BUNDLED_TRANSACTION_BACKENDS = new WeakSet<object>();
 const PROVEN_ZERO_ROW_REJECTIONS = new WeakSet<object>();
+const SAVEPOINT_RECOVERED_ERRORS = new WeakSet<object>();
 const BUNDLED_GUARDED_EDGE_CLAIM_MARK: unique symbol = Symbol(
   "typegraph.bundledGuardedEdgeClaim",
 );
@@ -119,6 +120,26 @@ export function isProvenZeroRowRejectionError(error: unknown): boolean {
     typeof error === "object" &&
     error !== null &&
     PROVEN_ZERO_ROW_REJECTIONS.has(error)
+  );
+}
+
+/**
+ * Marks an error thrown after an engine-internal savepoint (`runSessionSavepoint`)
+ * already rolled back cleanly, so the outer transaction stays live even when the
+ * error carries a PostgreSQL SQLSTATE.
+ */
+export function markSavepointRecoveredError(error: unknown): void {
+  if (typeof error === "object" && error !== null) {
+    SAVEPOINT_RECOVERED_ERRORS.add(error);
+  }
+}
+
+/** Whether `error` was already recovered by an engine-internal savepoint rollback. */
+export function isSavepointRecoveredError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    SAVEPOINT_RECOVERED_ERRORS.has(error)
   );
 }
 

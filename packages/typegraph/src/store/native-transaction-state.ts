@@ -308,6 +308,14 @@ export type NativeTransactionState = Readonly<{
   engine: {
     status: "live" | "needs-probe" | "aborted" | "ended";
     failure: Readonly<{ cause: unknown }> | undefined;
+    /**
+     * Set by a top-level bundled PostgreSQL transaction whose COMMIT settlement
+     * is classified by `postgres-commit-outcome.ts`: when a read/control
+     * SQLSTATE put PostgreSQL in the aborted state (with no write doom), commit
+     * settlement lets `postgres-commit-outcome.ts` emit `TransactionRolledBackError`
+     * (including retryable `40001` conflicts) or `TransactionOutcomeUnknownError`.
+     */
+    commitOutcomeManaged: boolean;
   };
   /** Stack of currently open TypeGraph-owned savepoint frames. */
   savepointFrames: SavepointFrame[];
@@ -331,7 +339,7 @@ function createNativeTransactionState(): NativeTransactionState {
     schemaWriteAdoptingCalls: [],
     bindingStatementsInFlight: [],
     doom: { failure: undefined },
-    engine: { status: "live", failure: undefined },
+    engine: { status: "live", failure: undefined, commitOutcomeManaged: false },
     savepointFrames: [],
   };
 }
@@ -375,9 +383,21 @@ export function markNativeTransactionEngineEnded(
 }
 
 /**
+ * Marks that this native transaction's COMMIT settlement is owned by
+ * `postgres-commit-outcome.ts` (a top-level bundled PostgreSQL transaction).
+ */
+export function markCommitOutcomeManaged(transaction: object): void {
+  resolveNativeTransactionState(transaction).engine.commitOutcomeManaged = true;
+}
+
+/**
  * Records that the database engine put this native transaction into an aborted
  * state outside any savepoint unit (PostgreSQL statement error). No further
- * SQL may be sent and the transaction is doomed.
+ * SQL may be sent. Does NOT set `doom.failure` on its own — effect-bearing
+ * failures also call `doomNativeTransaction`, while read/control SQLSTATE
+ * aborts on commit-outcome-managed PostgreSQL transactions settle through
+ * `postgres-commit-outcome.ts` (`TransactionRolledBackError` /
+ * `TransactionOutcomeUnknownError`).
  */
 export function markNativeTransactionEngineAborted(
   native: NativeTransactionState,
@@ -387,7 +407,6 @@ export function markNativeTransactionEngineAborted(
     native.engine.status = "aborted";
     native.engine.failure ??= { cause };
   }
-  doomNativeTransaction(native, cause);
 }
 
 /**
@@ -452,6 +471,30 @@ export function assertNativeTransactionLive(
 ): void {
   const refusal = nativeTransactionDoomRefusal(native);
   if (refusal !== undefined) throw refusal;
+}
+
+/**
+ * Commit-settlement gate: refuses commit with `TransactionDoomedError` whenever
+ * the transaction is explicitly doomed (`doom.failure`) or ended by the engine,
+ * or aborted on a backend without PostgreSQL commit-outcome classification.
+ * When a top-level bundled PostgreSQL transaction was aborted only by a caught
+ * read/control SQLSTATE (no write doom), lets `postgres-commit-outcome.ts`
+ * classify the rollback as `TransactionRolledBackError` / retryable conflict /
+ * `TransactionOutcomeUnknownError` per G4.
+ */
+export function assertCommitNotDoomed(native: NativeTransactionState): void {
+  const failure =
+    native.doom.failure ??
+    native.engineSavepointRecoveries.at(-1)?.failure ??
+    (native.engine.status === "ended" ? native.engine.failure
+    : (
+      native.engine.status === "aborted" && !native.engine.commitOutcomeManaged
+    ) ?
+      native.engine.failure
+    : undefined);
+  if (failure !== undefined) {
+    throw new TransactionDoomedError({ cause: failure.cause });
+  }
 }
 
 /** Whether the native owner has closed the transaction to new Store calls. */
@@ -539,7 +582,7 @@ export async function refuseDoomedCommit<T>(
     if (draining !== undefined) await draining;
     if (endStatements !== undefined) await endStatements();
   }
-  assertNativeTransactionLive(native);
+  assertCommitNotDoomed(native);
   return result;
 }
 
@@ -555,6 +598,7 @@ export function nativeTransactionDoomRefusal(
 ): TransactionDoomedError | undefined {
   const failure =
     native.doom.failure ??
+    native.engineSavepointRecoveries.at(-1)?.failure ??
     (native.engine.status === "aborted" || native.engine.status === "ended" ?
       native.engine.failure
     : undefined);

@@ -70,11 +70,13 @@ import {
   isBackendDerivedFrom,
 } from "../backend/derive-backend";
 import {
+  captureAdoptedNativeTransaction,
   resolveBoundTransactionHandle,
   usesObservedAdoptionInterval,
 } from "../backend/native-transaction-handle";
 import {
   bindOperationGateTarget,
+  unwrapTransactionGate,
   wrapTransactionWithGate,
 } from "../backend/transaction-gate";
 import type {
@@ -91,6 +93,7 @@ import { TransactionClosedError, TransactionDoomedError } from "../errors";
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 import {
   activeSavepointFrame,
+  assertCommitNotDoomed,
   assertNativeTransactionLive,
   closeNativeTransactionCalls,
   doomNativeTransaction,
@@ -416,6 +419,36 @@ export function openTransactionSession<
 }
 
 /**
+ * Invokes `adopt(externalTx)` while capturing its native transaction binding
+ * even if an adapter wrapper or Proxy hides the returned transaction from
+ * `boundTransactions`.
+ */
+export function adoptTransactionWithCapture<
+  TNativeTransaction,
+  Engine extends TransactionBackend = TransactionBackend,
+>(
+  adopt: (externalTx: TNativeTransaction) => StoreTransactionBackend<Engine>,
+  externalTx: TNativeTransaction,
+): StoreTransactionBackend<Engine> {
+  return captureAdoptedNativeTransaction(externalTx, () => adopt(externalTx));
+}
+
+/**
+ * Invokes `adopt(externalTx)` while capturing its native transaction binding
+ * even if an adapter wrapper or Proxy hides the returned transaction from
+ * `boundTransactions`, then opens a session over the adopted transaction.
+ */
+export function openAdoptedTransactionSession<
+  TNativeTransaction,
+  Engine extends TransactionBackend = TransactionBackend,
+>(
+  adopt: (externalTx: TNativeTransaction) => StoreTransactionBackend<Engine>,
+  externalTx: TNativeTransaction,
+): TransactionSession<Engine> {
+  return openTransactionSession(adoptTransactionWithCapture(adopt, externalTx));
+}
+
+/**
  * What a binder hands {@link openBoundTransactionSession}: the statement
  * surface the session's later operations hand out, and whatever else the
  * binder built while binding, returned to its caller untouched.
@@ -552,7 +585,7 @@ export function openRootTransaction<T>(
   // failure and returned.
   const run = async (session: TransactionSession): Promise<T> => {
     const result = await fn(session);
-    assertNativeTransactionLive(session.native);
+    assertCommitNotDoomed(session.native);
     return result;
   };
   if (opener !== undefined) return opener(run, options);
@@ -725,7 +758,7 @@ export async function settleStoreTransactionCallback<T>(
       });
     }
   }
-  assertNativeTransactionLive(session.native);
+  assertCommitNotDoomed(session.native);
   return result;
 }
 
@@ -744,7 +777,12 @@ export function failWriteCall(entry: OperationEntry, failure: unknown): void {
     const doomCause = root.unprovedEffectFailure?.cause ?? failure;
     const frame = activeSavepointFrame(session.native);
     if (frame === undefined) {
-      doomNativeTransaction(session.native, doomCause);
+      const engineSavepoint = session.native.engineSavepointRecoveries.at(-1);
+      if (engineSavepoint === undefined) {
+        doomNativeTransaction(session.native, doomCause);
+      } else {
+        engineSavepoint.failure ??= { cause: doomCause };
+      }
     } else {
       if (frame.status === "open") frame.status = "pending";
       frame.hasEffect = true;
@@ -771,7 +809,12 @@ export function exitCall(entry: OperationEntry): void {
   if (root.unprovedEffectFailure !== undefined) {
     const frame = activeSavepointFrame(session.native);
     if (frame === undefined) {
-      doomNativeTransaction(session.native, root.unprovedEffectFailure.cause);
+      const engineSavepoint = session.native.engineSavepointRecoveries.at(-1);
+      if (engineSavepoint === undefined) {
+        doomNativeTransaction(session.native, root.unprovedEffectFailure.cause);
+      } else {
+        engineSavepoint.failure ??= root.unprovedEffectFailure;
+      }
     } else {
       if (frame.status === "open") frame.status = "pending";
       frame.hasEffect = true;
@@ -1450,9 +1493,15 @@ export function isSessionStatementSurface(
 ): boolean {
   if (surfaceSession(target) === session) return true;
   const chain: readonly object[] = backendDerivationChain(target);
+  const control = session[SESSION_CONTROL];
+  const transaction = session[SESSION_TRANSACTION];
+  const rawControl = unwrapTransactionGate(control);
+  const rawTransaction = unwrapTransactionGate(transaction);
   return (
-    chain.includes(session[SESSION_CONTROL]) ||
-    chain.includes(session[SESSION_TRANSACTION])
+    chain.includes(control) ||
+    chain.includes(transaction) ||
+    chain.includes(rawControl) ||
+    chain.includes(rawTransaction)
   );
 }
 

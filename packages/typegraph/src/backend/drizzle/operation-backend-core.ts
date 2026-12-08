@@ -5039,14 +5039,16 @@ export function createCommonOperationFamilies(
         conflictingClaim?.verdict.kind === "uniqueness" ?
           conflictingClaim.verdict.fields
         : [];
-      throw new UniquenessError({
-        constraintName,
-        kind: holderKind,
-        existingId: holderId,
-        newId: params.id,
-        fields,
-        axis,
-      });
+      throw markProvenZeroRowRejection(
+        new UniquenessError({
+          constraintName,
+          kind: holderKind,
+          existingId: holderId,
+          newId: params.id,
+          fields,
+          axis,
+        }),
+      );
     }
     if (row === undefined && executablePlan.mode.kind === "ordinary") {
       throw new DatabaseOperationError(

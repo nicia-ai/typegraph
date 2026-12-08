@@ -102,6 +102,7 @@ import {
 } from "../../query/sql-intent";
 import {
   doomNativeTransaction,
+  markCommitOutcomeManaged,
   refuseDoomedCommit,
   resolveNativeTransactionState,
   resolveNativeTransactionStateOfHandle,
@@ -2998,6 +2999,7 @@ function buildPostgresEngineProfileInternal(
             // nothing and the unit restores what it changes.
             if (!isPostgresTransactionHandle(db)) {
               recordTypeGraphOwnedTransaction(txBackend);
+              markCommitOutcomeManaged(txBackend);
             }
             const target =
               options?.accessMode === "read_only" ?

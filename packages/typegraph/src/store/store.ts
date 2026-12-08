@@ -68,7 +68,6 @@ import {
   heterogeneousNodeUpsertBatchBindParameterCount,
   heterogeneousNodeUpsertBatchFitsBindBudget,
 } from "../backend/heterogeneous-node-upsert-batch";
-import { captureAdoptedNativeTransaction } from "../backend/native-transaction-handle";
 import {
   deferNativeHandle,
   releaseNativeTransaction,
@@ -405,6 +404,7 @@ import {
 import { readNodeByReference } from "./node-reference-read";
 import {
   admitAdoptedSession,
+  adoptTransactionWithCapture,
   assertTransactionSessionAdmitting,
   assertTransactionSessionOpen,
   countReadCall,
@@ -418,6 +418,7 @@ import {
   exitReadCall,
   failWriteCall,
   markOwnSchemaWriteAdoption,
+  openAdoptedTransactionSession,
   openBoundTransactionSession,
   openRootTransaction,
   openTransactionSession,
@@ -5572,9 +5573,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // refused while another call holds a savepoint unit open on it.
     return this.#buildTransactionContext(
       admitAdoptedSession(
-        openTransactionSession(
-          captureAdoptedNativeTransaction(externalTx, () => adopt(externalTx)),
-        ),
+        openAdoptedTransactionSession(adopt, externalTx),
         this.#baseBackend,
         externalTx,
       ),
@@ -5708,7 +5707,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     }
     return withAdoptedTransactionScope(this.#baseBackend, externalTx, () =>
       this.#runAdoptedRecordedTransaction(
-        captureAdoptedNativeTransaction(externalTx, () => adopt(externalTx)),
+        adoptTransactionWithCapture(adopt, externalTx),
         externalTx,
         fn,
       ),
@@ -7867,11 +7866,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       const baselineOperation = enterCall(
         enterOperation(
           admitAdoptedSession(
-            openTransactionSession(
-              captureAdoptedNativeTransaction(externalTx, () =>
-                adopt(externalTx),
-              ),
-            ),
+            openAdoptedTransactionSession(adopt, externalTx),
             this.#baseBackend,
             externalTx,
           ),
@@ -7981,11 +7976,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     const preflight = enterCall(
       enterOperation(
         admitAdoptedSession(
-          openTransactionSession(
-            captureAdoptedNativeTransaction(externalTx, () =>
-              ordinaryAdopt(externalTx),
-            ),
-          ),
+          openAdoptedTransactionSession(ordinaryAdopt, externalTx),
           this.#baseBackend,
           externalTx,
         ),

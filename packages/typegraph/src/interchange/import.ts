@@ -2541,6 +2541,7 @@ async function catchEdgeCreateRefusalWithSavepoint<T>(
     | "statementExecution"
   >,
   fn: () => T | Promise<T>,
+  options?: Readonly<{ allowDoomedBatchRefusal?: boolean }>,
 ): Promise<EdgeCreateGuardAttempt<T>> {
   const { target } = frame;
   if (frame.transactionMode === "none") {
@@ -2552,7 +2553,9 @@ async function catchEdgeCreateRefusalWithSavepoint<T>(
   if (!frame.statementExecution.supported || isSavepointlessSession(target)) {
     // Preserve compatibility for transactional backends without savepoints or
     // raw statement execution. A successful row remains successful; a refusal
-    // after an unrolled-back effect or on a doomed transaction always throws.
+    // after an unrolled-back effect or on a doomed transaction always throws
+    // (except for durable-batch callers that immediately throw
+    // `IMPORT_EDGE_BATCH_RETRY_REQUIRES_SAVEPOINT` on `rollbackProtection: "none"`).
     try {
       return {
         result: { ok: true, value: await fn() },
@@ -2560,7 +2563,8 @@ async function catchEdgeCreateRefusalWithSavepoint<T>(
       };
     } catch (error) {
       if (
-        !isOperationDoomed(frame.operation) &&
+        (options?.allowDoomedBatchRefusal === true ||
+          !isOperationDoomed(frame.operation)) &&
         isEdgeMatchIdentityValueRefusal(error)
       ) {
         return {
@@ -5957,6 +5961,7 @@ async function createEdgeSlice(
       const batchAttempt = await catchEdgeCreateRefusalWithSavepoint(
         frame,
         async () => frame.session.createEdgesNoReturn(acceptedWork),
+        { allowDoomedBatchRefusal: true },
       );
       const batchResult = batchAttempt.result;
       if (batchResult.ok) {

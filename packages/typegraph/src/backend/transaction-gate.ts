@@ -82,6 +82,7 @@ import {
   isBundledTransactionBackend,
   isNativeTransactionEndedByEngine,
   isProvenZeroRowRejectionError,
+  isSavepointRecoveredError,
   markBundledCommandsExecute,
   markBundledGuardedEdgeClaim,
 } from "./native-transaction-handle";
@@ -311,6 +312,10 @@ const NO_CHANGE_RESOLUTION_MEMBERS: ReadonlySet<PropertyKey> = new Set([
   "updateNodeSet",
   "hardDeleteEdge",
   "hardDeleteEdgesBatch",
+  "atomicMutationProgram.createNodes",
+  "atomicMutationProgram.replaceNodes",
+  "atomicMutationProgram.mutateNodes",
+  "atomicMutationProgram.mutateEdges",
 ]);
 
 function isProvenNoChangeResolution(
@@ -368,6 +373,22 @@ function isProvenNoChangeResolution(
     case "hardDeleteEdgesBatch": {
       return trustedBundled && Array.isArray(result) && result.length === 0;
     }
+    case "atomicMutationProgram.createNodes":
+    case "atomicMutationProgram.replaceNodes": {
+      return (
+        trustedBundled &&
+        (result === 0 || (Array.isArray(result) && result.length === 0))
+      );
+    }
+    case "atomicMutationProgram.mutateNodes":
+    case "atomicMutationProgram.mutateEdges": {
+      return (
+        trustedBundled &&
+        typeof result === "object" &&
+        result !== null &&
+        (result as Readonly<{ supported?: unknown }>).supported === false
+      );
+    }
     default: {
       return false;
     }
@@ -406,7 +427,10 @@ function isProvenNoChangeRefusal(
   if (state.trustedBundled && isUpdateNoRowError(member, error)) {
     return true;
   }
-  if (member === "insertUnique" && isProvenZeroRowRejectionError(error)) {
+  if (
+    (member === "insertUnique" || member === "commands.execute") &&
+    isProvenZeroRowRejectionError(error)
+  ) {
     return true;
   }
   if (
@@ -493,6 +517,11 @@ function recordEffectFailure(
     frame.failure ??= { cause };
     return;
   }
+  const engineSavepoint = native.engineSavepointRecoveries.at(-1);
+  if (engineSavepoint !== undefined) {
+    engineSavepoint.failure ??= { cause };
+    return;
+  }
   doomNativeTransaction(native, cause);
 }
 
@@ -504,6 +533,11 @@ function recordEngineSqlStateAbort(
   if (frame !== undefined) {
     frame.status = "aborted";
     frame.failure ??= { cause };
+    return;
+  }
+  const engineSavepoint = native.engineSavepointRecoveries.at(-1);
+  if (engineSavepoint !== undefined) {
+    engineSavepoint.failure ??= { cause };
     return;
   }
   markNativeTransactionEngineAborted(native, cause);
@@ -518,6 +552,13 @@ function checkPreStatementSync(
     throw new TransactionDoomedError({
       cause: native.engine.failure?.cause ?? native.doom.failure?.cause,
     });
+  }
+  if (cleanup === undefined) {
+    const engineSavepointFailure =
+      native.engineSavepointRecoveries.at(-1)?.failure;
+    if (engineSavepointFailure !== undefined) {
+      throw new TransactionDoomedError({ cause: engineSavepointFailure.cause });
+    }
   }
   if (cleanup !== undefined) {
     if (cleanup.kind === "rollback") {
@@ -598,9 +639,20 @@ function handleStatementRejection(
   }
 
   // 3. PostgreSQL server statement error (SQLSTATE): aborts the active
-  //    savepoint frame (if one is open) or the entire native transaction.
-  if (carriesEngineSqlState(error)) {
+  //    savepoint frame (if one is open) or the entire native transaction,
+  //    unless an engine-internal savepoint (`runSessionSavepoint`) already
+  //    rolled back cleanly. Effect-bearing aborts outside a savepoint also
+  //    set `doom.failure` so commit settlement refuses with
+  //    `TransactionDoomedError` before any capture flush.
+  if (carriesEngineSqlState(error) && !isSavepointRecoveredError(error)) {
     recordEngineSqlStateAbort(native, error);
+    if (
+      kind === "effect" &&
+      native.savepointFrames.length === 0 &&
+      native.engineSavepointRecoveries.length === 0
+    ) {
+      doomNativeTransaction(native, error);
+    }
     throw error;
   }
 
@@ -849,7 +901,7 @@ function createGatedCommandPort(
   ) {
     markBundledCommandsExecute(gatedPort.execute);
   }
-  carryGraphCommandPortSessionMetadata(gatedPort, rawPort);
+  carryGraphCommandPortSessionMetadata(rawPort, gatedPort);
   return gatedPort;
 }
 
@@ -1839,4 +1891,18 @@ export function bindOperationGateTarget<Engine extends TransactionBackend>(
   }
   carryBackendEvidenceForGate(bound, gated);
   return bound;
+}
+
+/** Returns the unwrapped raw transaction backend behind a gated target, if any. */
+export function unwrapTransactionGate(target: object): object {
+  const raw = (target as Partial<GatedCarrier>)[GATE_RAW];
+  if (raw !== undefined) {
+    return raw;
+  }
+  const attachedLazyState = getAttachedLazyBackendGateState(target) as
+    GateState | undefined;
+  if (attachedLazyState !== undefined) {
+    return attachedLazyState.raw;
+  }
+  return target;
 }

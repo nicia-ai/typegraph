@@ -93,7 +93,7 @@ import { isSqliteStaleSnapshotError } from "../../utils/sql-errors";
 import { CONSTRAINT_FENCE_DECIDES_UNDER_LOCK_ONLY } from "../claims/backing";
 import { type ConstraintFenceReason } from "../constraints";
 import {
-  assertNativeTransactionLive,
+  assertCommitNotDoomed,
   markNativeTransactionLowerOrderLock,
   transactionWriteAccessRefusal,
 } from "../native-transaction-state";
@@ -574,7 +574,7 @@ export async function withWriteTransactionSession<T>(
     // A unit whose savepoint could not be rolled back doomed the transaction:
     // the callback may have caught that failure, but the transaction must not
     // commit what the unit left applied.
-    assertNativeTransactionLive(transactionSession.native);
+    assertCommitNotDoomed(transactionSession.native);
     if (session.wrote && ctx.revisionTrackingEnabled && !ctx.historyEnabled) {
       await advanceRevisionClock(opener, ctx.revisionSchema, ctx.graphId, true);
     }

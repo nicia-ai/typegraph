@@ -3,6 +3,7 @@ import type {
   AtomicSqlBatchExecutor,
   CompiledAtomicSqlStatement,
 } from "../../capabilities/atomic-sql-program";
+import { markSavepointRecoveredError } from "../../native-transaction-handle";
 import {
   type DriverSavepointScope,
   runSessionSavepoint,
@@ -93,6 +94,7 @@ export function createSessionAtomicBatchAdapter(
               { cause: error },
             );
           }
+          markSavepointRecoveredError(error);
           throw error;
         }
       });
