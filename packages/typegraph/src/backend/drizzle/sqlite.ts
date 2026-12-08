@@ -193,7 +193,13 @@ import {
   type SqliteExecutionProfile,
   type SqliteExecutionProfileHints,
 } from "./execution/sqlite-execution";
-import { type ExecutableSql, toDrizzleSql } from "./execution/types";
+import {
+  type ExecutableSql,
+  markSyncFulfilledPromise,
+  rejectSyncError,
+  RESOLVED_VOID_PROMISE,
+  toDrizzleSql,
+} from "./execution/types";
 import {
   copyGraphTemplateContributionMarkersStatement,
   sqliteInstantiateGraphTemplateStatement,
@@ -884,6 +890,7 @@ type CreateSqliteTransactionBackendOptions = Readonly<{
 /** The statement primitives one operation backend's members execute through. */
 type SqliteExecutionHelpers = Readonly<{
   execGet: <T>(query: ExecutableSql) => Promise<T | undefined>;
+  execGetSync?: <T>(query: ExecutableSql) => T | undefined;
   execAll: <T>(query: ExecutableSql) => Promise<T[]>;
   execRun: (query: ExecutableSql) => Promise<void>;
 }>;
@@ -915,11 +922,6 @@ function createSqliteOperationContext(
   };
 }
 
-// eslint-disable-next-line @typescript-eslint/require-await -- converts a synchronous driver throw into a rejected Promise preserving the exact thrown value
-async function rejectSyncError(error: unknown): Promise<never> {
-  throw error;
-}
-
 function createSqliteExecutionHelpers({
   db,
   executionAdapter,
@@ -935,7 +937,14 @@ function createSqliteExecutionHelpers({
   // have no statement cache and keep the drizzle fallback.
   const compiledExecute = executionAdapter.executeCompiled;
   const compiledGet = executionAdapter.executeCompiledGet;
+  const compiledGetSync = executionAdapter.executeCompiledGetSync;
   const compiledRun = executionAdapter.executeCompiledRun;
+
+  const execGetSync =
+    serializedQueue === undefined && compiledGetSync !== undefined ?
+      <T>(query: ExecutableSql): T | undefined =>
+        compiledGetSync<T>(executionAdapter.compile(query))
+    : undefined;
 
   function execGet<T>(query: ExecutableSql): Promise<T | undefined> {
     if (serializedQueue === undefined && compiledGet !== undefined) {
@@ -1003,7 +1012,12 @@ function createSqliteExecutionHelpers({
     );
   }
 
-  return { execGet, execAll, execRun };
+  return {
+    execGet,
+    ...(execGetSync === undefined ? {} : { execGetSync }),
+    execAll,
+    execRun,
+  };
 }
 
 /**
@@ -1033,7 +1047,7 @@ function createSqliteOperationGroups(constants: SqliteOperationConstants) {
   const coreFamiliesOf = memoizeForContext(
     (context: SqliteOperationContext) => {
       const { executionAdapter } = context;
-      const { execAll, execGet, execRun } = context.helpers();
+      const { execAll, execGet, execGetSync, execRun } = context.helpers();
       return createCommonOperationFamilies(
         buildCommonOperationOptions({
           batchConfig,
@@ -1042,6 +1056,7 @@ function createSqliteOperationGroups(constants: SqliteOperationConstants) {
             compile: executionAdapter.compile,
             execAll,
             execGet,
+            ...(execGetSync === undefined ? {} : { execGetSync }),
             execRun,
           },
           atomicSqlProgramExecutor,
@@ -1098,7 +1113,7 @@ function createSqliteOperationGroups(constants: SqliteOperationConstants) {
         Pick<TransactionBackend, "execute"> &
         Pick<GraphBackend, "hybridSearch"> => {
         const { executionAdapter, serializedQueue } = context;
-        const { execAll, execRun } = context.helpers();
+        const { execAll, execGetSync, execRun } = context.helpers();
 
         /**
          * The write-fence half of a managed write on SQLite.
@@ -1124,40 +1139,67 @@ function createSqliteOperationGroups(constants: SqliteOperationConstants) {
          * `"row"` mechanism actually apply instead of silently being dropped at
          * this site.
          */
-        async function lockSchemaVersionForWrite(
+        function lockSchemaVersionForWrite(
           params: LockSchemaVersionForWriteParams,
         ): Promise<void> {
           if (!transactionScoped) {
-            throw new ConfigurationError(
-              "The schema write fence requires an explicit SQLite transaction.",
-              {
-                code: "SCHEMA_WRITE_FENCE_TRANSACTION_REQUIRED",
-                graphId: params.graphId,
-              },
-            );
-          }
-          const plan = requireWriteFence(
-            resolveWriteFencePlan(fenceTarget),
-            "The SQLite schema write fence",
-            "keyed",
-          );
-          if (plan.kind === "row") {
-            await execRun(
-              toDrizzleSql(
-                plan.sql.acquireKeyed(
-                  SCHEMA_COMMIT_FENCE_NAMESPACE,
-                  params.graphId,
-                ),
-                "sqlite",
+            return rejectSyncError(
+              new ConfigurationError(
+                "The schema write fence requires an explicit SQLite transaction.",
+                {
+                  code: "SCHEMA_WRITE_FENCE_TRANSACTION_REQUIRED",
+                  graphId: params.graphId,
+                },
               ),
             );
           }
-          const active = await context.self().getActiveSchema(params.graphId);
-          assertActiveSchemaVersion(
-            params.graphId,
-            params.expectedVersion,
-            active?.version ?? 0,
-          );
+          let plan: ReturnType<typeof requireWriteFence>;
+          try {
+            plan = requireWriteFence(
+              resolveWriteFencePlan(fenceTarget),
+              "The SQLite schema write fence",
+              "keyed",
+            );
+          } catch (error) {
+            return rejectSyncError(error);
+          }
+          if (plan.kind !== "row" && execGetSync !== undefined) {
+            try {
+              const query = operationStrategy.buildGetActiveSchema(
+                params.graphId,
+              );
+              const row = execGetSync<Record<string, unknown>>(query);
+              const active =
+                row === undefined ? undefined : toSchemaVersionRow(row);
+              assertActiveSchemaVersion(
+                params.graphId,
+                params.expectedVersion,
+                active?.version ?? 0,
+              );
+              return RESOLVED_VOID_PROMISE;
+            } catch (error) {
+              return rejectSyncError(error);
+            }
+          }
+          return (async () => {
+            if (plan.kind === "row") {
+              await execRun(
+                toDrizzleSql(
+                  plan.sql.acquireKeyed(
+                    SCHEMA_COMMIT_FENCE_NAMESPACE,
+                    params.graphId,
+                  ),
+                  "sqlite",
+                ),
+              );
+            }
+            const active = await context.self().getActiveSchema(params.graphId);
+            assertActiveSchemaVersion(
+              params.graphId,
+              params.expectedVersion,
+              active?.version ?? 0,
+            );
+          })();
         }
 
         // `hybridSearch` is the one embedding-adjacent member NOT shared with
@@ -1267,7 +1309,17 @@ function createSqliteOperationGroups(constants: SqliteOperationConstants) {
             fulltextStrategy,
             ...(vectorStrategy === undefined ? {} : { vectorStrategy }),
           }),
-          async execute<T>(query: CompiledRowsSql): Promise<readonly T[]> {
+          execute<T>(query: CompiledRowsSql): Promise<readonly T[]> {
+            const executeCompiled = executionAdapter.executeCompiled;
+            if (serializedQueue === undefined && executeCompiled !== undefined) {
+              try {
+                return markSyncFulfilledPromise(
+                  executeCompiled<T>(executionAdapter.compile(query)),
+                );
+              } catch (error) {
+                return rejectSyncError(error);
+              }
+            }
             return runWithSerializedQueue(serializedQueue, async () =>
               executionAdapter.execute<T>(query),
             );
@@ -1294,6 +1346,15 @@ function createSqliteOperationGroups(constants: SqliteOperationConstants) {
                 sqlText: string,
                 params: readonly unknown[],
               ): Promise<readonly T[]> {
+                if (serializedQueue === undefined) {
+                  try {
+                    return markSyncFulfilledPromise(
+                      executeCompiled<T>({ params, sql: sqlText }),
+                    );
+                  } catch (error) {
+                    return rejectSyncError(error);
+                  }
+                }
                 return runWithSerializedQueue(serializedQueue, async () =>
                   executeCompiled<T>({ params, sql: sqlText }),
                 );

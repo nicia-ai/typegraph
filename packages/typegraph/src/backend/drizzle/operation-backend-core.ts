@@ -189,7 +189,13 @@ import type {
   UpdateNodeSetResult,
 } from "../types";
 import { edgeMatchIdentityUniqueIndexName } from "./ddl";
-import { type CompiledSqlQuery, type ExecutableSql } from "./execution/types";
+import {
+  type CompiledSqlQuery,
+  type ExecutableSql,
+  markSyncFulfilledPromise,
+  rejectSyncError,
+  RESOLVED_VOID_PROMISE,
+} from "./execution/types";
 import {
   type AtomicNodeClaimEntry,
   type AtomicNodeClaimOwnerRow,
@@ -979,6 +985,7 @@ type OperationBackendExecution = Readonly<{
   compile: (query: ExecutableSql) => CompiledSqlQuery;
   execAll: <TRow>(query: ExecutableSql) => Promise<readonly TRow[]>;
   execGet: <TRow>(query: ExecutableSql) => Promise<TRow | undefined>;
+  execGetSync?: <TRow>(query: ExecutableSql) => TRow | undefined;
   execRun: (query: ExecutableSql) => Promise<void>;
 }>;
 
@@ -5735,14 +5742,30 @@ export function createCommonOperationFamilies(
     }),
     nodeMutation: () => {
       const members = {
-        async getNode(
+        getNode(
           graphId: string,
           kind: string,
           id: string,
         ): Promise<NodeRow | undefined> {
           const query = operationStrategy.buildGetNode(graphId, kind, id);
-          const row = await execution.execGet<Record<string, unknown>>(query);
-          return row ? rowMappers.toNodeRow(row) : undefined;
+          const execGetSync = execution.execGetSync;
+          if (execGetSync !== undefined) {
+            try {
+              const row = execGetSync<Record<string, unknown>>(query);
+              if (row === undefined) {
+                return RESOLVED_VOID_PROMISE as Promise<undefined>;
+              }
+              return markSyncFulfilledPromise(
+                Promise.resolve(rowMappers.toNodeRow(row)),
+              );
+            } catch (error) {
+              return rejectSyncError(error);
+            }
+          }
+          return (async () => {
+            const row = await execution.execGet<Record<string, unknown>>(query);
+            return row ? rowMappers.toNodeRow(row) : undefined;
+          })();
         },
 
         async getNodes(
@@ -5798,22 +5821,49 @@ export function createCommonOperationFamilies(
           return allRows;
         },
 
-        async updateNode(params: UpdateNodeParams): Promise<NodeRow> {
+        updateNode(params: UpdateNodeParams): Promise<NodeRow> {
           const timestamp = nowIso();
           const query = operationStrategy.buildUpdateNode(params, timestamp);
-          const row = await execution.execGet<Record<string, unknown>>(query);
-          if (!row)
-            throw markProvenZeroRowRejection(
-              new DatabaseOperationError(
-                "Update node failed: no row returned",
-                {
-                  operation: "update",
-                  entity: "node",
-                  reason: "no_row_returned",
-                },
-              ),
-            );
-          return rowMappers.toNodeRow(row);
+          const execGetSync = execution.execGetSync;
+          if (execGetSync !== undefined) {
+            try {
+              const row = execGetSync<Record<string, unknown>>(query);
+              if (!row) {
+                return rejectSyncError(
+                  markProvenZeroRowRejection(
+                    new DatabaseOperationError(
+                      "Update node failed: no row returned",
+                      {
+                        operation: "update",
+                        entity: "node",
+                        reason: "no_row_returned",
+                      },
+                    ),
+                  ),
+                );
+              }
+              return markSyncFulfilledPromise(
+                Promise.resolve(rowMappers.toNodeRow(row)),
+              );
+            } catch (error) {
+              return rejectSyncError(error);
+            }
+          }
+          return (async () => {
+            const row = await execution.execGet<Record<string, unknown>>(query);
+            if (!row)
+              throw markProvenZeroRowRejection(
+                new DatabaseOperationError(
+                  "Update node failed: no row returned",
+                  {
+                    operation: "update",
+                    entity: "node",
+                    reason: "no_row_returned",
+                  },
+                ),
+              );
+            return rowMappers.toNodeRow(row);
+          })();
         },
 
         async updateResolvedNodesBatch(
@@ -6657,12 +6707,28 @@ export function createCommonOperationFamilies(
       },
     }),
     schema: (): CommonOperationFamily<"schema"> => ({
-      async getActiveSchema(
+      getActiveSchema(
         graphId: string,
       ): Promise<SchemaVersionRow | undefined> {
         const query = operationStrategy.buildGetActiveSchema(graphId);
-        const row = await execution.execGet<Record<string, unknown>>(query);
-        return row ? rowMappers.toSchemaVersionRow(row) : undefined;
+        const execGetSync = execution.execGetSync;
+        if (execGetSync !== undefined) {
+          try {
+            const row = execGetSync<Record<string, unknown>>(query);
+            if (row === undefined) {
+              return RESOLVED_VOID_PROMISE as Promise<undefined>;
+            }
+            return markSyncFulfilledPromise(
+              Promise.resolve(rowMappers.toSchemaVersionRow(row)),
+            );
+          } catch (error) {
+            return rejectSyncError(error);
+          }
+        }
+        return (async () => {
+          const row = await execution.execGet<Record<string, unknown>>(query);
+          return row ? rowMappers.toSchemaVersionRow(row) : undefined;
+        })();
       },
 
       async getSchemaVersion(

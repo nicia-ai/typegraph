@@ -16,6 +16,7 @@ import {
   compileQueryWithDialect,
   type ExecutableSql,
   type PreparedSqlStatement,
+  RESOLVED_VOID_PROMISE,
   type SqlExecutionAdapter,
   toDrizzleSql,
 } from "./types";
@@ -143,9 +144,6 @@ export type SqliteExecutionProfile = Readonly<{
   transactionMode: SqliteTransactionMode;
 }>;
 
-/** Shared fulfilled void promise returned by synchronous compiled run paths. */
-export const RESOLVED_VOID_PROMISE: Promise<void> = Promise.resolve();
-
 export type SqliteExecutionAdapter = Readonly<
   SqlExecutionAdapter & {
     clearStatementCache: () => void;
@@ -154,6 +152,10 @@ export type SqliteExecutionAdapter = Readonly<
     executeCompiledGet?: <TRow>(
       compiledQuery: CompiledSqlQuery,
     ) => Promise<TRow | undefined>;
+    /** Synchronously executes a compiled single-row query through the prepared-statement cache. */
+    executeCompiledGetSync?: <TRow>(
+      compiledQuery: CompiledSqlQuery,
+    ) => TRow | undefined;
     /**
      * Executes a compiled statement that returns no rows through the
      * prepared-statement cache. Present only on synchronous drivers with a
@@ -676,9 +678,9 @@ export function createSqliteExecutionAdapter(
       return Promise.resolve(rows as readonly TRow[]);
     }
 
-    function executeCompiledGet<TRow>(
+    function executeCompiledGetSync<TRow>(
       compiledQuery: CompiledSqlQuery,
-    ): Promise<TRow | undefined> {
+    ): TRow | undefined {
       const preparedStatement = getOrCreatePreparedStatement(
         statementCache,
         client,
@@ -686,7 +688,13 @@ export function createSqliteExecutionAdapter(
         statementCacheMax,
       );
       const rows = preparedStatement.all(...compiledQuery.params);
-      return Promise.resolve(rows[0] as TRow | undefined);
+      return rows[0] as TRow | undefined;
+    }
+
+    function executeCompiledGet<TRow>(
+      compiledQuery: CompiledSqlQuery,
+    ): Promise<TRow | undefined> {
+      return Promise.resolve(executeCompiledGetSync<TRow>(compiledQuery));
     }
 
     function executeCompiledRun(
@@ -745,6 +753,7 @@ export function createSqliteExecutionAdapter(
       },
       executeCompiled,
       executeCompiledGet,
+      executeCompiledGetSync,
       executeCompiledRun,
       executePreparedRunBatch,
       ...(executeAtomicBatch === undefined ? {} : { executeAtomicBatch }),

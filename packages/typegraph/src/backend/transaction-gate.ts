@@ -69,7 +69,12 @@ import {
 } from "./capabilities/atomic-sql-program";
 import { carryGraphCommandPortSessionMetadata } from "./command-contract";
 import { backendKeys, carryBackendEvidenceForGate } from "./derive-backend";
-import { RESOLVED_VOID_PROMISE } from "./drizzle/execution/sqlite-execution";
+import {
+  beginSyncFulfilledCapture,
+  clearSyncFulfilledCapture,
+  endSyncFulfilledCapture,
+  RESOLVED_VOID_PROMISE,
+} from "./drizzle/execution/types";
 import {
   attachLazyBackendGate,
   getAttachedLazyBackendGateState,
@@ -1511,13 +1516,18 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
           const onReject =
             statementKind === "read" ? onRejectRead : onRejectControl;
           try {
+            beginSyncFulfilledCapture();
             const result = invokeDirect(fn, target, argc, a0, a1, a2, rest);
-            if (result === RESOLVED_VOID_PROMISE) return result;
+            const syncFulfilled = endSyncFulfilledCapture(result);
+            if (result === RESOLVED_VOID_PROMISE || syncFulfilled) {
+              return result;
+            }
             if (result instanceof Promise) {
               return result.then(undefined, onReject);
             }
             return result;
           } catch (syncError) {
+            clearSyncFulfilledCapture();
             handleStatementRejection(
               state,
               key,
@@ -1535,8 +1545,10 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
         const ownerOp =
           receiverHasOwner ? (this as GatedCarrier)[GATE_OWNER_OP] : undefined;
         try {
+          beginSyncFulfilledCapture();
           const result = invokeDirect(fn, target, argc, a0, a1, a2, rest);
-          if (result === RESOLVED_VOID_PROMISE) {
+          const syncFulfilled = endSyncFulfilledCapture(result);
+          if (result === RESOLVED_VOID_PROMISE || syncFulfilled) {
             const targetOwner =
               receiverHasOwner ? ownerOp : (
                 (native.calls.activeRoot as OperationEffectOwner | undefined)
@@ -1562,6 +1574,7 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
           if (targetOwner !== undefined) targetOwner.hasEffect = true;
           return result;
         } catch (syncError) {
+          clearSyncFulfilledCapture();
           handleStatementRejection(state, key, "effect", false, syncError);
         }
       };
@@ -1605,13 +1618,16 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
           );
         }
         try {
+          beginSyncFulfilledCapture();
           const result = invokeDirect(fn, target, argc, a0, a1, a2, rest);
-          if (result === RESOLVED_VOID_PROMISE) return result;
+          const syncFulfilled = endSyncFulfilledCapture(result);
+          if (result === RESOLVED_VOID_PROMISE || syncFulfilled) return result;
           if (result instanceof Promise) {
             return result.then(undefined, onReject);
           }
           return result;
         } catch (syncError) {
+          clearSyncFulfilledCapture();
           handleStatementRejection(state, key, memberClass, false, syncError);
         }
       };
@@ -1693,8 +1709,13 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
           (native.calls.activeRoot as OperationEffectOwner | undefined)
         );
       try {
+        beginSyncFulfilledCapture();
         const result = invokeDirect(fn, target, argc, a0, a1, a2, rest);
-        if (result === RESOLVED_VOID_PROMISE) {
+        const syncFulfilled = endSyncFulfilledCapture(result);
+        if (
+          result === RESOLVED_VOID_PROMISE ||
+          (syncFulfilled && !canResolveNoChange)
+        ) {
           if (targetOwner !== undefined) {
             targetOwner.hasEffect = true;
           }
@@ -1743,6 +1764,7 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
         }
         return result;
       } catch (syncError) {
+        clearSyncFulfilledCapture();
         handleStatementRejection(
           state,
           key,
