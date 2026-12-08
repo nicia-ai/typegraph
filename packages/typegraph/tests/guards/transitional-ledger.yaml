@@ -266,9 +266,9 @@ rows:
   - id: k1-4-recorded-control-no-binding-frame
     family: none
     count: 0
-    owner: K1-4
+    owner: tg-u9nv C7
     stage: C7
-    reason: "K1-4 stage: recordedControlStatementTarget no-binding acquisition arm; kernel branch A2 owns removal before C7"
+    reason: "C7 stage: recordedControlStatementTarget no-binding acquisition arm retires with clear-graph conversion"
     removal:
       kind: pattern-absent
       pattern: "at [r]ecordedControlStatementTarget \\(src/store/recorded-capture.ts:"

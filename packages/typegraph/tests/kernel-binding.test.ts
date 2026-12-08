@@ -14,6 +14,7 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import { UniquenessError } from "../src";
+import { statementExecutionVerdict } from "../src/backend/capabilities/resolve";
 import {
   deriveBackend,
   projectGraphBackend,
@@ -79,6 +80,7 @@ import {
   withKernelStep,
   withOpenerExtent,
 } from "../src/store/operation-scope";
+import { runRecordedTransactionSavepoint } from "../src/store/recorded-capture";
 import { requireDefined } from "../src/utils/presence";
 import { faultGatedBackend } from "./helpers/write-fault-gate";
 import { createInitializedStore, createTestBackend } from "./test-utils";
@@ -1143,6 +1145,60 @@ describe.each(ENGINES)("the Store's kernel registry on $name", (engine) => {
       expect(seen.ok).toBe(false);
       expect(seen.whileBracketed).toEqual([seen.own]);
       expect(registeredCalls(seen.call)).toEqual([]);
+    });
+
+    it("keeps a caught row failure harmless after a savepoint rolls back an effect", async () => {
+      const backend = await engine.backend();
+      const graph = nextGraph();
+      const store = await createInitializedStore(graph, backend);
+      const statements = statementExecutionVerdict(backend);
+      expect(statements.supported).toBe(true);
+      if (!statements.supported) return;
+
+      await store.transaction(async (tx) => {
+        const root = enterTransactionOperation(tx);
+        const before = operationEffectMarks(root);
+        await runRecordedTransactionSavepoint(
+          root,
+          root,
+          statements,
+          "row_outcome_rewind",
+          async () => {
+            await dispatch(root, "insertNode", {
+              graphId: graph.id,
+              kind: "Person",
+              id: "rolled-back",
+              props: { name: "Rolled back" },
+            });
+            return {
+              action: "rollback" as const,
+              value: undefined,
+              cause: new Error("test rollback"),
+            };
+          },
+        );
+        expect(operationEffectMarks(root)).toBe(before);
+        const outcome = await rowOutcome(
+          root,
+          () => Promise.reject(new RowFailure("caught row failure")),
+          isRowFailure,
+        );
+        expect(outcome.ok).toBe(false);
+        expect(requireDefined(kernelViewOf(root)).doomed).toBe(false);
+        await dispatch(root, "insertNode", {
+          graphId: graph.id,
+          kind: "Person",
+          id: "committed",
+          props: { name: "Committed" },
+        });
+      });
+
+      await expect(
+        store.nodes.Person.getById(asNodeId<typeof Person>("rolled-back")),
+      ).resolves.toBeUndefined();
+      await expect(
+        store.nodes.Person.getById(asNodeId<typeof Person>("committed")),
+      ).resolves.toMatchObject({ name: "Committed" });
     });
 
     it("adopts a lazily started call into the bracket, and re-arms a resumed bracket with a fresh call", async () => {
