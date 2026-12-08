@@ -48,6 +48,7 @@ import {
   type ClaimsVerdictThunk,
 } from "../../backend/capabilities/resolve";
 import { executeAuthoritativeGraphCommand } from "../../backend/command-contract";
+import { isBundledCommandsExecute } from "../../backend/native-transaction-handle";
 import type { UpdateNodeSetResult } from "../../backend/types";
 import {
   type BackendIdentity,
@@ -90,6 +91,7 @@ import {
   claimEdgeCardinalityBatch,
 } from "../claims/edge-claims";
 import {
+  checkUniquenessConstraints,
   type NodeClaimItem,
   type NodeCreateClaimPlan,
   planNodeCreateClaims,
@@ -643,6 +645,23 @@ export function createWriteSession(
       > => {
         if (!insertPlanFused) {
           return { row: await insertPortableNode(), projectionsFused: false };
+        }
+        if (
+          work.claim.constraints.length > 0 &&
+          !isBundledCommandsExecute(target.commands.execute)
+        ) {
+          await checkUniquenessConstraints(
+            {
+              graph: ctx.graph,
+              graphId: ctx.graphId,
+              registry: ctx.registry,
+              backend: target,
+            },
+            work.claim.kind,
+            work.claim.id,
+            work.claim.props,
+            work.claim.constraints,
+          );
         }
         try {
           const command: NodeCreateCommand = {

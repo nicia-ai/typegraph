@@ -102,7 +102,10 @@ import {
   resolveEdgeEndpointIds,
   resolveHeterogeneousEdgeRead,
 } from "../edge-endpoint-sets";
-import { markBundledGuardedEdgeClaim } from "../native-transaction-handle";
+import {
+  markBundledCommandsExecute,
+  markBundledGuardedEdgeClaim,
+} from "../native-transaction-handle";
 import {
   type NativeNodeInsertAttempt,
   recordNodeInsertStatementRefusal,
@@ -5335,6 +5338,7 @@ export function createCommonOperationFamilies(
     }
   }
 
+  markBundledCommandsExecute(executeCommand);
   const commandsPort = { session: commandSession, execute: executeCommand };
 
   async function executeNodeSetUpdate(

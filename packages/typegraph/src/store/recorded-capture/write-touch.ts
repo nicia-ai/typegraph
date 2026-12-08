@@ -30,6 +30,10 @@
 import { assertCommandResultMatchesCommand } from "../../backend/command-contract";
 import { deriveBackend } from "../../backend/derive-backend";
 import {
+  isBundledCommandsExecute,
+  markBundledCommandsExecute,
+} from "../../backend/native-transaction-handle";
+import {
   type DeleteEdgesBatchParams,
   type EdgeRow,
   type GraphCommand,
@@ -565,33 +569,37 @@ export function buildRecordedCommandsPort(
   sink: WriteTouchSink,
   hooks: WriteMemberHooks = {},
 ): GraphCommandPort {
+  const execute: GraphCommandPort["execute"] = async (
+    command: GraphCommand,
+    context: GraphCommandExecutionContext,
+  ): Promise<GraphCommandResult> => {
+    await hooks.beforeOne?.(command.plan.params.graphId);
+    const result = await target.commands.execute(command, context);
+    assertCommandResultMatchesCommand(command, result);
+    if (result.outcome === "created") {
+      if (result.entity === "node") {
+        sink.touchNode(
+          command.plan.params.graphId,
+          command.plan.params.kind,
+          command.plan.params.id,
+          result.row,
+        );
+      } else {
+        sink.touchEdge(
+          command.plan.params.graphId,
+          command.plan.params.id,
+          result.row,
+        );
+      }
+    }
+    return result;
+  };
+  if (isBundledCommandsExecute(target.commands.execute)) {
+    markBundledCommandsExecute(execute);
+  }
   return {
     session: target.commands.session,
-    execute: async (
-      command: GraphCommand,
-      context: GraphCommandExecutionContext,
-    ): Promise<GraphCommandResult> => {
-      await hooks.beforeOne?.(command.plan.params.graphId);
-      const result = await target.commands.execute(command, context);
-      assertCommandResultMatchesCommand(command, result);
-      if (result.outcome === "created") {
-        if (result.entity === "node") {
-          sink.touchNode(
-            command.plan.params.graphId,
-            command.plan.params.kind,
-            command.plan.params.id,
-            result.row,
-          );
-        } else {
-          sink.touchEdge(
-            command.plan.params.graphId,
-            command.plan.params.id,
-            result.row,
-          );
-        }
-      }
-      return result;
-    },
+    execute,
   };
 }
 

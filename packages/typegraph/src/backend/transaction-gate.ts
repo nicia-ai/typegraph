@@ -71,9 +71,11 @@ import { carryGraphCommandPortSessionMetadata } from "./command-contract";
 import { carryBackendEvidenceForGate } from "./derive-backend";
 import { GRAPH_BACKEND_MEMBER_CLASSES } from "./member-classes";
 import {
+  isBundledCommandsExecute,
   isBundledGuardedEdgeClaim,
   isBundledTransactionBackend,
   isNativeTransactionEndedByEngine,
+  markBundledCommandsExecute,
   markBundledGuardedEdgeClaim,
 } from "./native-transaction-handle";
 import {
@@ -606,6 +608,12 @@ function createGatedCommandPort(
       ) as ReturnType<GraphCommandPort["execute"]>;
     },
   };
+  if (
+    carrier[GATE_STATE].trustedBundled &&
+    isBundledCommandsExecute(rawPort.execute)
+  ) {
+    markBundledCommandsExecute(gatedPort.execute);
+  }
   carryGraphCommandPortSessionMetadata(gatedPort, rawPort);
   return gatedPort;
 }

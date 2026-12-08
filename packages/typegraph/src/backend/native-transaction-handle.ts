@@ -80,6 +80,7 @@ const NATIVE_TRANSACTION_BINDING: unique symbol = typeGraphGlobalSymbol(
 
 const BUNDLED_TRANSACTION_BACKENDS = new WeakSet<object>();
 const BUNDLED_GUARDED_EDGE_CLAIMS = new WeakSet<object>();
+const BUNDLED_COMMANDS_EXECUTES = new WeakSet<object>();
 const INTERVAL_PROBES = new WeakMap<object, () => boolean>();
 
 /** Marks a bundled `claimEdgeCardinalityGuarded` function as trusted no-change on refusal. */
@@ -90,6 +91,16 @@ export function markBundledGuardedEdgeClaim(member: object): void {
 /** Whether `member` is a bundled, undecorated `claimEdgeCardinalityGuarded` implementation. */
 export function isBundledGuardedEdgeClaim(member: object): boolean {
   return BUNDLED_GUARDED_EDGE_CLAIMS.has(member);
+}
+
+/** Marks a bundled `commands.execute` function as trusted no-change on claim conflict refusal. */
+export function markBundledCommandsExecute(member: object): void {
+  BUNDLED_COMMANDS_EXECUTES.add(member);
+}
+
+/** Whether `member` is a bundled, undecorated `commands.execute` implementation. */
+export function isBundledCommandsExecute(member: object): boolean {
+  return BUNDLED_COMMANDS_EXECUTES.has(member);
 }
 
 type BoundTransactionRecord = Readonly<{
