@@ -298,9 +298,10 @@ function recordSchemaChannel(base: AdapterBackend<unknown>) {
     );
     if (
       lastHanded !== undefined &&
-      operationScope.isSessionStatementSurface(session, lastHanded)
-     && !recording.opened.some((opened) => opened.session === session))
-        recording.opened.push({ transaction: lastHanded, session });
+      operationScope.isSessionStatementSurface(session, lastHanded) &&
+      !recording.opened.some((opened) => opened.session === session)
+    )
+      recording.opened.push({ transaction: lastHanded, session });
     if (recording.entered.some((entered) => entered.operation === operation))
       return operation;
     return routeEntry(operation);
