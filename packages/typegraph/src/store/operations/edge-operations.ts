@@ -2192,7 +2192,7 @@ function assertBatchSuppliedEdgeIds(inputs: readonly CreateEdgeInput[]): void {
 async function assertSuppliedEdgeIdsAvailable<G extends GraphDef>(
   ctx: EdgeOperationContext<G>,
   inputs: readonly CreateEdgeInput[],
-  backend: Readonly<Pick<GraphReadBackend, "getEdge" | "getEdges">>,
+  backend: Parameters<typeof getEdgeRowsByIds>[0],
 ): Promise<void> {
   const supplied: { id: string; kind: string }[] = [];
   for (const input of inputs) {

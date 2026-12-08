@@ -103,7 +103,7 @@ import type { ManagedWriteState } from "./operations/managed-write-state";
 import type { GraphWriteLock } from "./recorded-capture/clock";
 import type { RecordedSessionState } from "./recorded-capture/session-state";
 import { nativeTransactionStartRefusal } from "./root-savepoint-units";
-import { TRANSACTION_RUNTIME } from "./types";
+import { TRANSACTION_RUNTIME, type TransactionRuntime } from "./types";
 
 // Declared only and never exported: the brand cannot be spelled outside this
 // module. The ratchet test asserts both properties.
@@ -1164,18 +1164,69 @@ function isRootBackend(
 // ---------------------------------------------------------------------------
 
 // Module-private: only `transactionRuntimeSession` puts a session on a
-// transaction context's runtime, and only `enterTransactionOperation` and
-// `transactionContextNativeState` read one back.
+// transaction context's internal runtime record, and only
+// `enterTransactionOperation` and `transactionContextNativeState` read it back.
 const RUNTIME_SESSION: unique symbol = Symbol("typegraph.runtimeSession");
 
+type SessionCarryingRuntime = Readonly<{
+  backend: StoreTransactionBackend;
+  [RUNTIME_SESSION]?: TransactionSession;
+}>;
+
+const TRANSACTION_RUNTIME_RECORDS: unique symbol = typeGraphGlobalSymbol(
+  "transaction-runtime-records-v1",
+);
+const globalWithTransactionRuntimeRecords = globalThis as typeof globalThis &
+  Readonly<{
+    [TRANSACTION_RUNTIME_RECORDS]?: WeakMap<object, SessionCarryingRuntime>;
+  }>;
+const transactionRuntimeRecords =
+  globalWithTransactionRuntimeRecords[TRANSACTION_RUNTIME_RECORDS] ??
+  (() => {
+    const transactionRuntimeRegistry = new WeakMap<
+      object,
+      SessionCarryingRuntime
+    >();
+    Object.defineProperty(
+      globalWithTransactionRuntimeRecords,
+      TRANSACTION_RUNTIME_RECORDS,
+      {
+        configurable: false,
+        enumerable: false,
+        value: transactionRuntimeRegistry,
+        writable: false,
+      },
+    );
+    return transactionRuntimeRegistry;
+  })();
+
 /**
- * THE refusal of a transaction context that carries no runtime port: a
- * context this copy of TypeGraph cannot read at all.
+ * Mints an opaque frozen {@link TransactionRuntime} handle backed by `record`
+ * in the internal runtime registry, exposing no properties on the handle.
  */
-export function requireTransactionRuntime<Runtime>(
-  transaction: Readonly<{ [TRANSACTION_RUNTIME]?: Runtime }>,
-): Runtime {
-  const runtime = transaction[TRANSACTION_RUNTIME];
+export function createTransactionRuntimeHandle<
+  Record extends SessionCarryingRuntime,
+>(record: Record): TransactionRuntime {
+  const handle = Object.freeze({}) as unknown as TransactionRuntime;
+  transactionRuntimeRecords.set(handle, record);
+  return handle;
+}
+
+/** Whether `handle` is a minted transaction runtime handle. */
+export function hasTransactionRuntimeRecord(handle: object): boolean {
+  return transactionRuntimeRecords.has(handle);
+}
+
+/**
+ * Non-generic internal lookup for the runtime record attached to a transaction
+ * handle, avoiding generic instantiation over the branded `TransactionSession`.
+ */
+function lookupTransactionRuntime(
+  transaction: Readonly<{ [TRANSACTION_RUNTIME]?: TransactionRuntime }>,
+): SessionCarryingRuntime {
+  const handle = transaction[TRANSACTION_RUNTIME];
+  const runtime =
+    handle === undefined ? undefined : transactionRuntimeRecords.get(handle);
   if (runtime === undefined) {
     throw new TypeError(
       "Cannot access this transaction's runtime port. The transaction may come from an incompatible TypeGraph version.",
@@ -1185,12 +1236,19 @@ export function requireTransactionRuntime<Runtime>(
 }
 
 /**
- * What a transaction context's runtime carries for its session, spread into
- * the runtime where the context is built: `session`, under a module-private
- * key. The runtime's public type names one `backend` and is spelled by the
- * API report, so the session travels beside it the way a query's operation
- * source travels beside its configuration; nothing is looked up from the
- * object.
+ * THE refusal of a transaction context that carries no recognised runtime
+ * handle: a context this copy of TypeGraph cannot read at all.
+ */
+export function requireTransactionRuntime<Runtime>(
+  transaction: Readonly<{ [TRANSACTION_RUNTIME]?: TransactionRuntime }>,
+): Runtime {
+  return lookupTransactionRuntime(transaction) as unknown as Runtime;
+}
+
+/**
+ * What a transaction context's internal runtime record carries for its
+ * session, spread into the record where the context is built: `session`,
+ * under a module-private key.
  */
 export function transactionRuntimeSession(
   session: TransactionSession,
@@ -1199,15 +1257,10 @@ export function transactionRuntimeSession(
 }
 
 /**
- * A transaction context as {@link enterTransactionOperation} reads it: its
- * runtime's transaction, in the Store form, and the session the runtime
- * carries when this module's carrier put one there.
+ * A transaction context as {@link enterTransactionOperation} accepts it.
  */
 type SessionCarryingContext = Readonly<{
-  [TRANSACTION_RUNTIME]?: Readonly<{
-    backend: StoreTransactionBackend;
-    [RUNTIME_SESSION]?: TransactionSession;
-  }>;
+  [TRANSACTION_RUNTIME]?: TransactionRuntime;
 }>;
 
 /**
@@ -1225,7 +1278,7 @@ type SessionCarryingContext = Readonly<{
 export function enterTransactionOperation(
   transaction: SessionCarryingContext,
 ): Operation {
-  const runtime = requireTransactionRuntime(transaction);
+  const runtime = lookupTransactionRuntime(transaction);
   return enterOperation(
     runtime[RUNTIME_SESSION] ?? openTransactionSession(runtime.backend),
   );
@@ -1243,7 +1296,7 @@ export function enterTransactionOperation(
 export function transactionContextNativeState(
   transaction: SessionCarryingContext,
 ): NativeTransactionState {
-  const runtime = requireTransactionRuntime(transaction);
+  const runtime = lookupTransactionRuntime(transaction);
   return (
     runtime[RUNTIME_SESSION]?.native ??
     resolveNativeTransactionState(runtime.backend)

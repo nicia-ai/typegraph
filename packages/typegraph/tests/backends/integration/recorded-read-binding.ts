@@ -9,7 +9,7 @@ import {
 import { sql } from "../../../src/query/sql-fragment";
 import { asCompiledStatementSql } from "../../../src/query/sql-intent";
 import { createSqlSchema, recordedRelation } from "../../../src/query-entry";
-import { STORE_RUNTIME } from "../../../src/store/runtime-port";
+import { storeRuntime } from "../../../src/store/runtime-port";
 import { type HistoryIntegrationStore, integrationTestGraph } from "./fixtures";
 import { type IntegrationTestContext } from "./test-context";
 
@@ -318,9 +318,7 @@ export function registerRecordedReadBindingIntegrationTests(
       );
 
       await expect(
-        context
-          .getStore()
-          [STORE_RUNTIME].recordedNodeGetById(
+        storeRuntime(context.getStore()).recordedNodeGetById(
             "Person",
             "missing" as NodeId<PersonType>,
             coordinate,

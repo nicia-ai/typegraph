@@ -8,7 +8,6 @@ import {
   type EdgeRow,
   type EngineRevision,
   type NodeRow,
-  type TransactionBackend,
   type TransactionReadBackend,
 } from "../backend/types";
 import {
@@ -78,7 +77,6 @@ import type {
   RECORDED_POINT_READ_NAMES,
 } from "./collection-surface";
 import type { NeighborReadOptions, NeighborResult } from "./neighbors";
-import type { NodeDeletePolicy } from "./operations/node-write-pipeline";
 import type { ReadSetScope } from "./read-set";
 import type {
   BatchReadBuilder,
@@ -3178,108 +3176,17 @@ export type AdapterTransactionSqlAccess<TNativeTransaction> =
     }>;
 
 export const TRANSACTION_RUNTIME: unique symbol = typeGraphGlobalSymbol(
-  "transaction-runtime-v1",
+  "transaction-runtime-v2",
 );
 
+declare const TRANSACTION_RUNTIME_HANDLE: unique symbol;
+
+/**
+ * Opaque handle carried under {@link TRANSACTION_RUNTIME} on a transaction
+ * context. Exposes no backend, session, or native transaction members.
+ */
 export type TransactionRuntime = Readonly<{
-  backend: TransactionBackend;
-  /**
-   * Soft-deletes one node under an explicit {@link NodeDeletePolicy} through
-   * this SAME transaction's node-operation context — the buffered hook
-   * runner and attempt number `#buildTransactionContext` already built for
-   * `nodes`/`edges` on this context, not a freshly-minted immediate-hook
-   * context. `StoreRuntime.deleteNodeWithPolicy` builds exactly such a fresh
-   * context and is correct only OUTSIDE a `store.transaction` callback; a
-   * caller invoking that Store-scoped variant from inside one (as
-   * `graph-merge`'s merge apply once did) would report `onOperationEnd` for a
-   * delete the instant it runs, even when the transaction it is part of
-   * later rolls back. A caller already inside a `store.transaction` callback
-   * — today, merge apply — reaches this transaction-scoped variant instead,
-   * via {@link file://./runtime-port.ts transactionDeleteNodeWithPolicy}.
-   *
-   * On resolution it counts one node write of `work.kind` in every receipt
-   * this context's writes count in (its transaction's and each enclosing
-   * `tx.measure` scope's), as a collection `delete` would; a rejected
-   * delete counts 0.
-   */
-  deleteNodeWithPolicy: (
-    work: Readonly<{ kind: string; id: string }>,
-    policy?: NodeDeletePolicy,
-  ) => Promise<void>;
-  /**
-   * Revives one soft-deleted node with its stored props through this SAME
-   * transaction's node-operation context — the inverse of a soft delete via
-   * {@link file://./runtime-port.ts transactionReviveNode}. Counted in this
-   * context's receipts exactly as {@link deleteNodeWithPolicy} is.
-   */
-  reviveNode: (work: Readonly<{ kind: string; id: string }>) => Promise<void>;
-  /**
-   * Takes the fences a managed write on this transaction takes, in the write
-   * path's own order and through its own frame, without writing: the
-   * schema-version fence, then the per-graph write lock. For a caller that
-   * must read under those fences BEFORE its first write, or that reads and
-   * never writes — today, provenance's retraction transitions and its
-   * commit-time assert. Taking the graph lock alone and writing afterwards
-   * would acquire the two in the reverse order.
-   *
-   * A transaction opened with `accessMode: "read_only"` cannot hold the schema
-   * fence, so it is refused before any statement, naming `refusal.operation`
-   * and offering `refusal.suggestion`.
-   *
-   * The caller decides from what it reads under these fences, so the graph
-   * lock's own acquisition must also prove that every read after it observes
-   * every earlier holder of the lock (a serialized engine, or a keyed
-   * acquisition that observed read committed on this session). A session that
-   * cannot — a PostgreSQL transaction at repeatable read or serializable,
-   * whose snapshot can predate a writer the lock waited for — is refused with
-   * `UnsupportedBackendCapabilityError` (`observedReadCommittedIsolation`),
-   * naming `refusal.operation`, before the caller's first read.
-   */
-  acquireWriteFences: (
-    refusal: Readonly<{ operation: string; suggestion: string }>,
-  ) => Promise<void>;
-  /**
-   * The refusal {@link acquireWriteFences} makes first, on its own and
-   * synchronously: throws, naming `refusal.operation` and offering
-   * `refusal.suggestion`, when the transaction was opened with
-   * `accessMode: "read_only"`; otherwise returns. For a caller that takes
-   * the fences inside a call it enters itself and must be refused before it
-   * enters anything — today, provenance's commit-time assert. Optional: a
-   * runtime without it still refuses in {@link acquireWriteFences}, after the
-   * caller's own call has been entered.
-   */
-  refuseReadOnlyWriteFences?: (
-    refusal: Readonly<{ operation: string; suggestion: string }>,
-  ) => void;
-  /**
-   * Takes the fences a multi-statement read on this transaction needs so no
-   * graph write commits between its statements, without writing. In a
-   * transaction that can write, these are {@link acquireWriteFences}'s
-   * fences, in their order, so a write that follows the read cannot take the
-   * schema-version fence after the graph lock. In a transaction opened with
-   * `accessMode: "read_only"`, which never writes and cannot hold the schema
-   * fence, it is the per-graph write lock alone; under a `row` write fence
-   * that lock is a fence-row upsert, so it is refused there, naming
-   * `operation`, before any statement (`recordedGraphWriteLockWrites`). The transaction's own
-   * read-only flag decides, so no caller re-derives it — today's caller is
-   * provenance's `holding(tx)`.
-   *
-   * A transaction that can write may decide a write from the read, so it
-   * carries {@link acquireWriteFences}'s proof that the read observes every
-   * earlier holder of the graph lock, refused naming `operation` otherwise.
-   * A read-only transaction decides no write: at a snapshot isolation its
-   * statements share one snapshot, which is already a consistent view.
-   */
-  acquireReadFences: (operation: string) => Promise<void>;
-  /**
-   * The write gate every write on this transaction's collections and
-   * identity facade passes first (the receipt recorder's `assertWritable`),
-   * for a caller that writes through the transaction's backend directly —
-   * today, `applyMergePlanInTransaction`. Refuses, naming `operation`,
-   * a transaction opened with `accessMode: "read_only"` and one whose
-   * callback has returned; issues no statement either way.
-   */
-  assertWritable: (operation: string) => void;
+  [TRANSACTION_RUNTIME_HANDLE]: true;
 }>;
 
 /**
@@ -3287,9 +3194,7 @@ export type TransactionRuntime = Readonly<{
  * while exposing only a read-only backend projection bound to the transaction.
  * Adapter-native handles are available only through
  * {@link AdapterTransactionContext}; arbitrary backend writes are absent from
- * every public transaction context. TypeGraph's non-enumerable symbol port is
- * an unsupported implementation detail, not a JavaScript security boundary:
- * reflective code can still discover symbol properties.
+ * every public transaction context.
  *
  * @example
  * ```typescript

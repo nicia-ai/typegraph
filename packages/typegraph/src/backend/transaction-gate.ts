@@ -65,7 +65,7 @@ import {
 import {
   type AtomicSqlBatchExecutor,
   registerAtomicSqlProgram,
-  resolveAtomicSqlProgramExecutor,
+  resolveRegisteredAtomicSqlBatchExecutor,
 } from "./capabilities/atomic-sql-program";
 import { carryGraphCommandPortSessionMetadata } from "./command-contract";
 import { carryBackendEvidenceForGate } from "./derive-backend";
@@ -650,17 +650,19 @@ function registerGatedAtomicPrograms(
   carrier: GatedCarrier,
   raw: TransactionBackend,
 ): void {
-  const sqlExecutor = resolveAtomicSqlProgramExecutor(raw);
-  if (sqlExecutor !== undefined) {
-    const gatedBatchExecutor: AtomicSqlBatchExecutor = (statements) =>
+  const sqlBatchExecutor = resolveRegisteredAtomicSqlBatchExecutor(raw);
+  if (sqlBatchExecutor !== undefined) {
+    const gatedBatchExecutor: AtomicSqlBatchExecutor = <TRow>(
+      statements: Parameters<AtomicSqlBatchExecutor>[0],
+    ): Promise<readonly (readonly TRow[])[]> =>
       executeGatedCall(
         carrier,
         "atomicSqlProgram.executeAtomicBatch",
         "effect",
-        () => sqlExecutor(statements),
+        () => sqlBatchExecutor<TRow>(statements),
         undefined,
         true,
-      ) as ReturnType<AtomicSqlBatchExecutor>;
+      ) as Promise<readonly (readonly TRow[])[]>;
     registerAtomicSqlProgram(gated, {
       executeAtomicBatch: gatedBatchExecutor,
     });
@@ -1085,6 +1087,10 @@ export function wrapTransactionWithGate<Engine extends TransactionBackend>(
   raw: Engine,
   native: NativeTransactionState,
 ): Engine {
+  const existingCarrier = raw as unknown as Partial<GatedCarrier>;
+  if (existingCarrier[GATE_STATE]?.native === native) {
+    return raw;
+  }
   const trustedBundled = isBundledTransactionBackend(raw);
   const state: GateState = {
     raw,

@@ -102,7 +102,7 @@ const RAW_STATEMENT_TARGET_BASELINE = {
   "search-sync": 0,
   collections: 0,
   // Iterative algorithms hold a root or operation-scoped statement target.
-  store: 28,
+  store: 16,
 } as const satisfies Record<StoreFamily, number>;
 
 /** The forge sites `src` may contain: one assertion per mint. */
@@ -814,12 +814,6 @@ const RAW_TRANSACTION_DECLARATIONS: Readonly<
       reason:
         "The public overload of `executeOn`. The implementation receives the Store-facing transaction and runs the relation's `executeOn` work on it (`executeRelationOn`), which enters the target's read call once (`enterTargetRead`).",
     },
-  "src/store/types.ts#TransactionRuntime": {
-    sites: 1,
-    route: "property",
-    reason:
-      "`TransactionRuntime.backend` appears in the store reports. A property has one type for every reader and no overload, so the type checker cannot narrow it for Store code; each read is checked by this scan instead. Its one reader, `transactionBackend()`, returns `StoreTransactionBackend`.",
-  },
   "src/identity/service-types.ts#IdentityServiceContext": {
     sites: 1,
     route: "property",
