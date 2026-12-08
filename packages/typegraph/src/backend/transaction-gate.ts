@@ -81,9 +81,14 @@ import {
   isBundledGuardedEdgeClaim,
   isBundledTransactionBackend,
   isNativeTransactionEndedByEngine,
+  isProvenZeroRowRejectionError,
   markBundledCommandsExecute,
   markBundledGuardedEdgeClaim,
 } from "./native-transaction-handle";
+import {
+  registerAdmittedNodeInsertMember,
+  takeNodeInsertStatementRefusal,
+} from "./node-insert-refusal";
 import {
   isBundledNodeSetUpdateMember,
   markBundledNodeSetUpdateMember,
@@ -92,6 +97,7 @@ import {
   type AdapterBackend,
   type GraphBackend,
   type GraphCommandPort,
+  type InsertNodeParams,
   type SchemaWriteTransactionBackend,
   type TransactionBackend,
 } from "./types";
@@ -99,6 +105,7 @@ import {
 /** Minimal interface implemented by a root `Operation` to track its own effect state. */
 export interface OperationEffectOwner {
   hasEffect: boolean;
+  unprovedEffectFailure: Readonly<{ cause: unknown }> | undefined;
 }
 
 const GATE_RAW: unique symbol = Symbol("typegraph.gateRaw");
@@ -233,8 +240,11 @@ function classifyRawCall(
   if (member === "executeRaw") {
     return "effect";
   }
-  // `executeTemporaryStatement` writes session-local tables and can abort PG.
-  return "effect";
+  // `executeTemporaryStatement` manages connection-local scratch tables for
+  // iterative algorithms (not graph tables). On PostgreSQL any SQL error still
+  // aborts via `carriesEngineSqlState`; on SQLite a temp-table cleanup hook
+  // failure must not block dropping the remaining scratch table in `finally`.
+  return "control";
 }
 
 // ---------------------------------------------------------------------------
@@ -308,40 +318,11 @@ function isProvenNoChangeResolution(
   member: PropertyKey,
   result: unknown,
 ): boolean {
-  if (!trustedBundled) return false;
   switch (member) {
     case "insertNodeIfAbsent":
     case "insertNodeIfAbsentWithSchemaFence":
     case "insertNodeWithSchemaFence": {
       return result === undefined;
-    }
-    case "claimEdgeCardinality":
-    case "claimEdgeCardinalityGuarded": {
-      return (
-        typeof result === "object" &&
-        result !== null &&
-        (result as Readonly<{ status?: unknown }>).status === "refused"
-      );
-    }
-    case "claimEdgeCardinalityBatch": {
-      return (
-        Array.isArray(result) &&
-        result.every(
-          (entry) =>
-            typeof entry === "object" &&
-            entry !== null &&
-            (entry as Readonly<{ status?: unknown }>).status === "refused",
-        )
-      );
-    }
-    case "commands.execute": {
-      if (typeof result !== "object" || result === null) return false;
-      const outcome = (result as Readonly<{ outcome?: unknown }>).outcome;
-      return (
-        outcome === "unsupported" ||
-        outcome === "rejected" ||
-        outcome === "found"
-      );
     }
     case "compareAndSetNode":
     case "updateNodeSet": {
@@ -351,16 +332,102 @@ function isProvenNoChangeResolution(
         (result as Readonly<{ affectedCount?: unknown }>).affectedCount === 0
       );
     }
+    case "commands.execute": {
+      if (typeof result !== "object" || result === null) return false;
+      const outcome = (result as Readonly<{ outcome?: unknown }>).outcome;
+      if (outcome === "unsupported") return true;
+      return trustedBundled && (outcome === "rejected" || outcome === "found");
+    }
+    case "claimEdgeCardinality":
+    case "claimEdgeCardinalityGuarded": {
+      return (
+        trustedBundled &&
+        typeof result === "object" &&
+        result !== null &&
+        (result as Readonly<{ status?: unknown }>).status === "refused"
+      );
+    }
+    case "claimEdgeCardinalityBatch": {
+      return (
+        trustedBundled &&
+        Array.isArray(result) &&
+        result.every(
+          (entry) =>
+            typeof entry === "object" &&
+            entry !== null &&
+            (entry as Readonly<{ status?: unknown }>).status === "refused",
+        )
+      );
+    }
     case "hardDeleteEdge": {
-      return result === false;
+      return trustedBundled && result === false;
     }
     case "hardDeleteEdgesBatch": {
-      return Array.isArray(result) && result.length === 0;
+      return trustedBundled && Array.isArray(result) && result.length === 0;
     }
     default: {
       return false;
     }
   }
+}
+
+const NODE_INSERT_RECEIPT_MEMBERS: ReadonlySet<PropertyKey> = new Set([
+  "insertNode",
+  "insertNodeNoReturn",
+  "insertNodeWithSchemaFence",
+  "insertNodesBatch",
+  "insertNodesBatchReturning",
+]);
+
+type InsertRejectionContext = Readonly<{
+  member: object;
+  firstArgument: unknown;
+}>;
+
+function isProvenNoChangeRefusal(
+  state: GateState,
+  member: PropertyKey,
+  error: unknown,
+  insertContext: InsertRejectionContext | undefined,
+): boolean {
+  if (
+    (member === "updateNode" || member === "updateEdge") &&
+    (isProvenZeroRowRejectionError(error) ||
+      (error instanceof DatabaseOperationError &&
+        error.details.operation === "update" &&
+        error.details.reason === "no_row_returned"))
+  ) {
+    return true;
+  }
+  if (member === "insertUnique" && isProvenZeroRowRejectionError(error)) {
+    return true;
+  }
+  if (
+    insertContext !== undefined &&
+    NODE_INSERT_RECEIPT_MEMBERS.has(member) &&
+    error instanceof DatabaseOperationError &&
+    error.details.operation === "insert" &&
+    error.details.reason === "duplicate_key"
+  ) {
+    const submitted =
+      member === "insertNodesBatch" || member === "insertNodesBatchReturning" ?
+        Array.isArray(insertContext.firstArgument) ?
+          (insertContext.firstArgument as readonly InsertNodeParams[])
+        : undefined
+      : insertContext.firstArgument === undefined ?
+        undefined
+      : ([
+          insertContext.firstArgument as InsertNodeParams,
+        ] as readonly InsertNodeParams[]);
+    if (
+      submitted !== undefined &&
+      takeNodeInsertStatementRefusal(error, submitted, insertContext.member) ===
+        "whole-submission"
+    ) {
+      return true;
+    }
+  }
+  return isProvenBundledNoChangeRefusal(state.trustedBundled, member, error);
 }
 
 function isProvenBundledNoChangeRefusal(
@@ -377,6 +444,7 @@ function isProvenBundledNoChangeRefusal(
   }
   if (
     SINGLE_ROW_INSERT_MEMBERS.has(member) &&
+    !NODE_INSERT_RECEIPT_MEMBERS.has(member) &&
     error instanceof DatabaseOperationError &&
     error.details.operation === "insert" &&
     error.details.reason === "duplicate_key"
@@ -500,6 +568,8 @@ function handleStatementRejection(
   kind: StatementKind,
   isAtomicProgram: boolean,
   error: unknown,
+  ownerOp?: OperationEffectOwner,
+  insertContext?: InsertRejectionContext,
 ): never {
   const { raw, native, trustedBundled } = state;
 
@@ -528,12 +598,20 @@ function handleStatementRejection(
     throw error;
   }
 
-  // 4. Effect-bearing statement failure: unless it is a verified bundled
-  //    no-change refusal, we cannot prove tables are unchanged, so mark the
-  //    active savepoint frame pending or doom the transaction.
+  // 4. Effect-bearing statement failure: unless it is a proven no-change
+  //    refusal, we cannot prove tables are unchanged. Inside a savepoint frame
+  //    mark the frame pending immediately; outside a frame, when an active
+  //    Store operation owns this call and the engine is still live, record
+  //    the unproved effect on the owner so in-call cleanup can finish before
+  //    `failWriteCall`/`exitCall` dooms the transaction before returning.
   if (kind === "effect") {
-    if (!isProvenBundledNoChangeRefusal(trustedBundled, member, error)) {
-      recordEffectFailure(native, error);
+    if (!isProvenNoChangeRefusal(state, member, error, insertContext)) {
+      if (native.savepointFrames.length > 0 || ownerOp === undefined) {
+        recordEffectFailure(native, error);
+      } else {
+        ownerOp.hasEffect = true;
+        ownerOp.unprovedEffectFailure ??= { cause: error };
+      }
     }
     throw error;
   }
@@ -584,6 +662,10 @@ function executeGatedMethod(
       }
     }
     const ownerOp = resolveOwnerOperation(carrier, native);
+    const insertContext =
+      NODE_INSERT_RECEIPT_MEMBERS.has(member) ?
+        { member: fn, firstArgument: args[0] }
+      : undefined;
     try {
       const result: unknown = Reflect.apply(fn, target, args);
       if (result instanceof Promise) {
@@ -603,7 +685,15 @@ function executeGatedMethod(
             return resolved;
           },
           (error: unknown) =>
-            handleStatementRejection(state, member, "effect", false, error),
+            handleStatementRejection(
+              state,
+              member,
+              "effect",
+              false,
+              error,
+              ownerOp,
+              insertContext,
+            ),
         );
       }
       if (
@@ -615,7 +705,15 @@ function executeGatedMethod(
       }
       return result;
     } catch (syncError) {
-      handleStatementRejection(state, member, "effect", false, syncError);
+      handleStatementRejection(
+        state,
+        member,
+        "effect",
+        false,
+        syncError,
+        ownerOp,
+        insertContext,
+      );
     }
   }
 
@@ -626,6 +724,9 @@ function executeGatedMethod(
     () => Reflect.apply(fn, target, args),
     cleanup,
     false,
+    NODE_INSERT_RECEIPT_MEMBERS.has(member) ?
+      { member: fn, firstArgument: args[0] }
+    : undefined,
   );
 }
 
@@ -636,6 +737,7 @@ function executeGatedCall(
   invoke: () => unknown,
   cleanup: Readonly<{ kind: "rollback" | "release" }> | undefined,
   isAtomicProgram: boolean,
+  insertContext?: InsertRejectionContext,
 ): unknown {
   const state = carrier[GATE_STATE];
   let preCheck: "ok" | "needs-probe";
@@ -654,7 +756,15 @@ function executeGatedCall(
     try {
       result = invoke();
     } catch (syncError) {
-      handleStatementRejection(state, member, kind, isAtomicProgram, syncError);
+      handleStatementRejection(
+        state,
+        member,
+        kind,
+        isAtomicProgram,
+        syncError,
+        ownerOp,
+        insertContext,
+      );
     }
     if (
       typeof result === "object" &&
@@ -673,7 +783,15 @@ function executeGatedCall(
           return resolved;
         },
         (error: unknown) =>
-          handleStatementRejection(state, member, kind, isAtomicProgram, error),
+          handleStatementRejection(
+            state,
+            member,
+            kind,
+            isAtomicProgram,
+            error,
+            ownerOp,
+            insertContext,
+          ),
       );
     }
     if (
@@ -782,7 +900,10 @@ function registerGatedAtomicPrograms(
 
   const profile = resolveAtomicMutationPrograms(raw);
   if (profile !== undefined) {
-    const wrappedProfile: Record<string, unknown> = {};
+    const wrappedProfile = Object.create(Object.prototype) as Record<
+      string,
+      unknown
+    >;
     for (const [key, value] of Object.entries(profile)) {
       if (typeof value === "function") {
         const fn = value as (...args: readonly unknown[]) => unknown;
@@ -918,6 +1039,7 @@ function bindBundledMemberMethod(
   if (key === "claimEdgeCardinalityGuarded" && isBundledGuardedEdgeClaim(fn)) {
     markBundledGuardedEdgeClaim(bound);
   }
+  registerAdmittedNodeInsertMember(key, bound, fn);
   cache[key] = bound;
   return bound;
 }
@@ -943,7 +1065,7 @@ function buildBundledGatePrototype(raw: TransactionBackend): object {
     if (cachedByKey !== undefined) return cachedByKey;
   }
 
-  const proto: Record<PropertyKey, unknown> = {};
+  const proto = Object.create(Object.prototype) as Record<PropertyKey, unknown>;
 
   for (const key of keys) {
     if (typeof key === "symbol") {
@@ -1128,6 +1250,7 @@ function wrapCustomTransactionWithProxy<Engine extends TransactionBackend>(
       };
     }
     const statementKind: StatementKind = memberClass;
+    const isInsertReceiptMember = NODE_INSERT_RECEIPT_MEMBERS.has(property);
     const wrappedFunction = (...args: readonly unknown[]) =>
       executeGatedCall(
         ownerCarrier,
@@ -1136,6 +1259,9 @@ function wrapCustomTransactionWithProxy<Engine extends TransactionBackend>(
         () => Reflect.apply(fn, raw, args),
         undefined,
         false,
+        isInsertReceiptMember ?
+          { member: fn, firstArgument: args[0] }
+        : undefined,
       );
     if (isBundledNodeSetUpdateMember(fn)) {
       markBundledNodeSetUpdateMember(wrappedFunction);
@@ -1143,6 +1269,7 @@ function wrapCustomTransactionWithProxy<Engine extends TransactionBackend>(
     if (isBundledGuardedEdgeClaim(fn)) {
       markBundledGuardedEdgeClaim(wrappedFunction);
     }
+    registerAdmittedNodeInsertMember(property, wrappedFunction, fn);
     return wrappedFunction;
   }
 
@@ -1251,6 +1378,9 @@ function runSlowInPlace(
     () => invokeDirect(fn, target, argc, a0, a1, a2, rest),
     cleanup,
     false,
+    NODE_INSERT_RECEIPT_MEMBERS.has(member) ?
+      { member: fn, firstArgument: a0 }
+    : undefined,
   );
 }
 
@@ -1411,8 +1541,16 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
       };
     }
     const canResolveNoChange = NO_CHANGE_RESOLUTION_MEMBERS.has(key);
+    const isInsertReceiptMember = NODE_INSERT_RECEIPT_MEMBERS.has(key);
     const onReject = (error: unknown): never =>
-      handleStatementRejection(state, key, "effect", false, error);
+      handleStatementRejection(
+        state,
+        key,
+        "effect",
+        false,
+        error,
+        native.calls.activeRoot as OperationEffectOwner | undefined,
+      );
     const onFulfill =
       canResolveNoChange ?
         (resolved: unknown): unknown => {
@@ -1474,6 +1612,12 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
         Object.hasOwn(this, GATE_OWNER_OP);
       const ownerOp =
         receiverHasOwner ? (this as GatedCarrier)[GATE_OWNER_OP] : undefined;
+      const targetOwner =
+        receiverHasOwner ? ownerOp : (
+          (native.calls.activeRoot as OperationEffectOwner | undefined)
+        );
+      const insertContext =
+        isInsertReceiptMember ? { member: fn, firstArgument: a0 } : undefined;
       try {
         const result = invokeDirect(fn, target, argc, a0, a1, a2, rest);
         if (result instanceof Promise) {
@@ -1494,13 +1638,20 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
                 return resolved;
               }
             : onFulfill,
-            onReject,
+            receiverHasOwner || isInsertReceiptMember ?
+              (error: unknown) =>
+                handleStatementRejection(
+                  state,
+                  key,
+                  "effect",
+                  false,
+                  error,
+                  targetOwner,
+                  insertContext,
+                )
+            : onReject,
           );
         }
-        const targetOwner =
-          receiverHasOwner ? ownerOp : (
-            (native.calls.activeRoot as OperationEffectOwner | undefined)
-          );
         if (
           targetOwner !== undefined &&
           (!canResolveNoChange ||
@@ -1510,7 +1661,15 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
         }
         return result;
       } catch (syncError) {
-        handleStatementRejection(state, key, "effect", false, syncError);
+        handleStatementRejection(
+          state,
+          key,
+          "effect",
+          false,
+          syncError,
+          targetOwner,
+          insertContext,
+        );
       }
     };
     if (
@@ -1525,6 +1684,7 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
     ) {
       markBundledGuardedEdgeClaim(bound);
     }
+    registerAdmittedNodeInsertMember(key, bound, fn);
     return bound;
   },
   wrapObject(state, key, value) {
@@ -1634,9 +1794,10 @@ export function bindOperationGateTarget<Engine extends TransactionBackend>(
       [GATE_OWNER_OP]: ownerOp,
     };
     const boundMethodCache = new Map<PropertyKey, unknown>();
-    bound = new Proxy(gated, {
-      get(target, property) {
-        const value: unknown = Reflect.get(target, property, target);
+    const shell = Object.create(Reflect.getPrototypeOf(gated)) as Engine;
+    bound = new Proxy(shell, {
+      get(_target, property) {
+        const value: unknown = Reflect.get(gated, property, gated);
         if (typeof value !== "function") return value;
         let cached = boundMethodCache.get(property);
         if (cached === undefined) {
@@ -1646,6 +1807,17 @@ export function bindOperationGateTarget<Engine extends TransactionBackend>(
           boundMethodCache.set(property, cached);
         }
         return cached;
+      },
+      has(_target, property) {
+        return Reflect.has(gated, property);
+      },
+      ownKeys() {
+        return [...backendKeys(gated)] as (string | symbol)[];
+      },
+      getOwnPropertyDescriptor(_target, property) {
+        const descriptor = Reflect.getOwnPropertyDescriptor(gated, property);
+        if (descriptor === undefined) return;
+        return { ...descriptor, configurable: true };
       },
     });
   }

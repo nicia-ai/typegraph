@@ -105,6 +105,7 @@ import {
 import {
   markBundledCommandsExecute,
   markBundledGuardedEdgeClaim,
+  markProvenZeroRowRejection,
 } from "../native-transaction-handle";
 import {
   type NativeNodeInsertAttempt,
@@ -5800,13 +5801,15 @@ export function createCommonOperationFamilies(
           const query = operationStrategy.buildUpdateNode(params, timestamp);
           const row = await execution.execGet<Record<string, unknown>>(query);
           if (!row)
-            throw new DatabaseOperationError(
-              "Update node failed: no row returned",
-              {
-                operation: "update",
-                entity: "node",
-                reason: "no_row_returned",
-              },
+            throw markProvenZeroRowRejection(
+              new DatabaseOperationError(
+                "Update node failed: no row returned",
+                {
+                  operation: "update",
+                  entity: "node",
+                  reason: "no_row_returned",
+                },
+              ),
             );
           return rowMappers.toNodeRow(row);
         },
@@ -6086,13 +6089,12 @@ export function createCommonOperationFamilies(
         const query = operationStrategy.buildUpdateEdge(params, timestamp);
         const row = await execution.execGet<Record<string, unknown>>(query);
         if (!row)
-          throw new DatabaseOperationError(
-            "Update edge failed: no row returned",
-            {
+          throw markProvenZeroRowRejection(
+            new DatabaseOperationError("Update edge failed: no row returned", {
               operation: "update",
               entity: "edge",
               reason: "no_row_returned",
-            },
+            }),
           );
         return rowMappers.toEdgeRow(row);
       },
@@ -6328,20 +6330,22 @@ export function createCommonOperationFamilies(
             claimOwnerOf(params),
           )
         ) {
-          throw new UniquenessError({
-            constraintName: params.constraintName,
-            // The holder's own kind, never `nodeKind`: that column carries the
-            // claim AXIS, which a shared scope folds across kinds, so it need not
-            // be the holder's kind and usually is not.
-            kind: result.concrete_kind,
-            existingId: result.node_id,
-            newId: params.nodeId,
-            fields: [],
-            // The axis THIS statement attempted — `mapClaimRefusal`'s only way to
-            // tell two disjoint pairs (or two scoped constraints) sharing a key
-            // apart, since `constraintName` alone does not.
-            axis: params.nodeKind,
-          });
+          throw markProvenZeroRowRejection(
+            new UniquenessError({
+              constraintName: params.constraintName,
+              // The holder's own kind, never `nodeKind`: that column carries the
+              // claim AXIS, which a shared scope folds across kinds, so it need not
+              // be the holder's kind and usually is not.
+              kind: result.concrete_kind,
+              existingId: result.node_id,
+              newId: params.nodeId,
+              fields: [],
+              // The axis THIS statement attempted — `mapClaimRefusal`'s only way to
+              // tell two disjoint pairs (or two scoped constraints) sharing a key
+              // apart, since `constraintName` alone does not.
+              axis: params.nodeKind,
+            }),
+          );
         }
       },
 

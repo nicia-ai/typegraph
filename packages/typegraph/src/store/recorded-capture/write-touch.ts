@@ -250,8 +250,9 @@ export function buildRecordedWriteMembers(
       }
     : {}),
 
-    ...(hasDefinedBackendMember(target, "insertNodeIfAbsentWithSchemaFence") ?
-      {
+    ...(target.insertNodeIfAbsentWithSchemaFence === undefined ?
+      {}
+    : {
         async insertNodeIfAbsentWithSchemaFence(
           params: InsertNodeParams,
           schemaFence: SchemaWriteFenceParams,
@@ -265,11 +266,11 @@ export function buildRecordedWriteMembers(
           }
           return row;
         },
-      }
-    : {}),
+      }),
 
-    ...(hasDefinedBackendMember(target, "insertNodeWithSchemaFence") ?
-      {
+    ...(target.insertNodeWithSchemaFence === undefined ?
+      {}
+    : {
         async insertNodeWithSchemaFence(
           params: InsertNodeParams,
           schemaFence: SchemaWriteFenceParams,
@@ -284,8 +285,7 @@ export function buildRecordedWriteMembers(
           }
           return row;
         },
-      }
-    : {}),
+      }),
 
     ...(hasDefinedBackendMember(target, "insertNodeNoReturn") ?
       {
@@ -341,8 +341,9 @@ export function buildRecordedWriteMembers(
       return row;
     },
 
-    ...(hasDefinedBackendMember(target, "upsertHeterogeneousNodes") ?
-      {
+    ...(target.upsertHeterogeneousNodes === undefined ?
+      {}
+    : {
         async upsertHeterogeneousNodes(
           params: HeterogeneousNodeUpsertParams,
         ): Promise<readonly NodeRow[]> {
@@ -355,8 +356,7 @@ export function buildRecordedWriteMembers(
           }
           return rows;
         },
-      }
-    : {}),
+      }),
 
     ...(hasDefinedBackendMember(target, "updateResolvedNodesBatch") ?
       {

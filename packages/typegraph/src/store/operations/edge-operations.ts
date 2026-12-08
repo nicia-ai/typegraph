@@ -1306,10 +1306,38 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
     if (
       input.id !== undefined &&
       convergeOn === undefined &&
-      !durableIdentityArbitratedCreate &&
-      !(autocommitSingleStatement && transactionMode === "none")
+      !(autocommitSingleStatement && transactionMode === "none") &&
+      (await target.getEdge(ctx.graphId, input.id)) !== undefined
     ) {
-      await assertSuppliedEdgeIdsAvailable(ctx, [input], target);
+      if (canFuseEndpointCheck || !probesCardinalityBeforeWrite) {
+        await validateAndPrepareEdgeCreate(ctx, input, id, target, {
+          endpoints: "read",
+          validateCardinality: constrainedAxisCount > 0,
+          validateRelations: false,
+        });
+      }
+      const matchIdentity = prepared.insertParams.matchIdentity;
+      if (durableIdentityArbitratedCreate && matchIdentity !== undefined) {
+        const candidates = await target.findEdgesByKind({
+          graphId: ctx.graphId,
+          kind,
+          fromKind: prepared.insertParams.fromKind,
+          fromId: prepared.insertParams.fromId,
+          toKind: prepared.insertParams.toKind,
+          toId: prepared.insertParams.toId,
+        });
+        const conflict = candidates.find(
+          (row) =>
+            row.match_identity_name === matchIdentity.name &&
+            row.match_identity_key === matchIdentity.key,
+        );
+        if (conflict !== undefined) {
+          throw new EdgeMatchIdentityConflictError({
+            attempted: [{ id, identityName: matchIdentity.name, kind }],
+          });
+        }
+      }
+      throw createAlreadyExistsError("edge", input.kind, input.id);
     }
 
     // A converging create owns both the match-key read and the endpoint
@@ -1802,6 +1830,7 @@ async function prepareAtomicEdgeBatchCreates<G extends GraphDef>(
   ctx: EdgeOperationContext<G>,
   inputs: readonly CreateEdgeInput[],
   backend: WriteTarget,
+  options?: Readonly<{ suppliedIdsVerifiedAbsent?: boolean }>,
 ): Promise<AtomicEdgeBatchPreparation> {
   const preparedCreates: EdgeCreatePrepared[] = [];
   const claims: ClaimEdgeCardinalityParams[] = [];
@@ -1846,7 +1875,9 @@ async function prepareAtomicEdgeBatchCreates<G extends GraphDef>(
       Promise.reject(repeatRefusal),
     );
   }
-  await assertSuppliedEdgeIdsAvailable(ctx, inputs, backend);
+  if (options?.suppliedIdsVerifiedAbsent !== true) {
+    await assertSuppliedEdgeIdsAvailable(ctx, inputs, backend);
+  }
   return { claims: sortedByClaimTarget(claims), preparedCreates };
 }
 
@@ -3981,6 +4012,7 @@ export async function executeEdgeResolvedMutationSet<G extends GraphDef>(
     ctx,
     creates,
     backend,
+    { suppliedIdsVerifiedAbsent: true },
   );
   if (preparation.claims.length > 0) {
     throw new CompilerInvariantError(

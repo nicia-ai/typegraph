@@ -62,6 +62,7 @@ import {
   type GraphEntityReadBackend,
   type InsertEdgeParams,
   type InsertNodeParams,
+  isLiveNodeRowPresent,
   type LiveNodeRow,
   type NodeCreateCommand,
   type NodeInsertProjection,
@@ -565,6 +566,21 @@ type _sessionNamesAreDisjointFromTheBan = Assert<
  * and `revisionAdvance` the frame's revision-clock advance, which such a
  * write runs as the last step inside its unit.
  */
+async function areEdgeEndpointsLive(
+  target: WriteTarget,
+  graphId: string,
+  fromKind: string,
+  fromId: string,
+  toKind: string,
+  toId: string,
+): Promise<boolean> {
+  if (!isLiveNodeRowPresent(await target.getNode(graphId, fromKind, fromId))) {
+    return false;
+  }
+  if (fromKind === toKind && fromId === toId) return true;
+  return isLiveNodeRowPresent(await target.getNode(graphId, toKind, toId));
+}
+
 export function createWriteSession(
   ctx: WriteSessionContext &
     Pick<WriteTransactionContext, "statementExecution">,
@@ -950,6 +966,19 @@ export function createWriteSession(
         command.plan.schemaFence === undefined &&
         claims.length > 0
       ) {
+        const { graphId, fromKind, fromId, toKind, toId } = command.plan.params;
+        if (
+          !(await areEdgeEndpointsLive(
+            target,
+            graphId,
+            fromKind,
+            fromId,
+            toKind,
+            toId,
+          ))
+        ) {
+          return { outcome: "rejected", entity: "edge", reason: "unknown" };
+        }
         await claimEdgeCardinalities(target, ctx.claimsVerdict(), claims);
         const retryCommand: EdgeCreateCommand = {
           kind: "edge.create",

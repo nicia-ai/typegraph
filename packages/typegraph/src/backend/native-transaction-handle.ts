@@ -67,13 +67,10 @@
  */
 import { ConfigurationError, TransactionClosedError } from "../errors";
 import { backendDerivationChain } from "./derive-backend";
-import {
-  attachLazyBackendBindingMark,
-  NATIVE_TRANSACTION_BINDING,
-} from "./lazy-backend";
 import { nativeTransactionRegistry } from "./native-transaction-registry";
 
 const BUNDLED_TRANSACTION_BACKENDS = new WeakSet<object>();
+const PROVEN_ZERO_ROW_REJECTIONS = new WeakSet<object>();
 const BUNDLED_GUARDED_EDGE_CLAIM_MARK: unique symbol = Symbol(
   "typegraph.bundledGuardedEdgeClaim",
 );
@@ -106,38 +103,29 @@ export function isBundledCommandsExecute(member: object): boolean {
   return Object.hasOwn(member, BUNDLED_COMMANDS_EXECUTE_MARK);
 }
 
+/**
+ * Marks an error minted by TypeGraph's bundled `UPDATE ... RETURNING *`
+ * implementation when zero rows matched (`!row`), proving no row changed and
+ * the database transaction stayed live.
+ */
+export function markProvenZeroRowRejection<E extends object>(error: E): E {
+  PROVEN_ZERO_ROW_REJECTIONS.add(error);
+  return error;
+}
+
+/** Whether `error` carries the unforgeable zero-row `UPDATE ... RETURNING *` mark. */
+export function isProvenZeroRowRejectionError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    PROVEN_ZERO_ROW_REJECTIONS.has(error)
+  );
+}
+
 type BoundTransactionRecord = Readonly<{
   nativeTransaction: object;
   handle: object | undefined;
 }>;
-
-function attachBindingMark(
-  backend: object,
-  record: BoundTransactionRecord,
-): void {
-  if (attachLazyBackendBindingMark(backend, record)) return;
-  if (Object.isExtensible(backend)) {
-    Object.defineProperty(backend, NATIVE_TRANSACTION_BINDING, {
-      value: record,
-      enumerable: false,
-      configurable: true,
-    });
-  }
-}
-
-function readMarkedBindingRecord(
-  link: object,
-): BoundTransactionRecord | undefined {
-  const marked: unknown = Reflect.get(link, NATIVE_TRANSACTION_BINDING);
-  if (
-    typeof marked === "object" &&
-    marked !== null &&
-    "nativeTransaction" in marked
-  ) {
-    return marked as BoundTransactionRecord;
-  }
-  return undefined;
-}
 
 function readBoundTransactionRecord(
   backend: object,
@@ -145,16 +133,12 @@ function readBoundTransactionRecord(
   const boundTransactions = nativeTransactionRegistry.boundTransactions;
   const direct = boundTransactions.get(backend);
   if (direct !== undefined) return direct;
-  const directMark = readMarkedBindingRecord(backend);
-  if (directMark !== undefined) return directMark;
 
   const derivationSources = nativeTransactionRegistry.derivationSources;
   let current = derivationSources.get(backend);
   if (current === undefined || current === backend) return undefined;
   const parentBound = boundTransactions.get(current);
   if (parentBound !== undefined) return parentBound;
-  const parentMark = readMarkedBindingRecord(current);
-  if (parentMark !== undefined) return parentMark;
 
   let next = derivationSources.get(current);
   if (next === undefined) return undefined;
@@ -162,8 +146,6 @@ function readBoundTransactionRecord(
   while (next !== undefined && !visited.has(next)) {
     const found = boundTransactions.get(next);
     if (found !== undefined) return found;
-    const foundMark = readMarkedBindingRecord(next);
-    if (foundMark !== undefined) return foundMark;
     visited.add(next);
     current = next;
     next = derivationSources.get(current);
@@ -493,7 +475,6 @@ export function recordNativeTransactionHandle(
       handle: handle.handle,
     };
     nativeTransactionRegistry.boundTransactions.set(backend, record);
-    attachBindingMark(backend, record);
   }
 }
 
@@ -540,7 +521,6 @@ export function recordOpenedNativeTransaction(
     handle: undefined,
   };
   nativeTransactionRegistry.boundTransactions.set(backend, record);
-  attachBindingMark(backend, record);
 }
 
 /**

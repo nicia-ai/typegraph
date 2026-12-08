@@ -19,7 +19,6 @@
  * transaction context, before the object stops being extensible.
  */
 import { CompilerInvariantError } from "../errors";
-import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 
 /** One group: today's construction call for a set of members, run with one transaction's context. */
 export type LazyMemberGroup<Context> = Readonly<{
@@ -44,16 +43,6 @@ export type LazyGroupMembers<
   Groups extends readonly Readonly<{ build: (context: never) => object }>[],
 > = UnionToIntersection<ReturnType<Groups[number]["build"]>>;
 
-/**
- * Non-enumerable binding mark stored on lazy transaction backends (and via
- * `Object.defineProperty` on non-lazy backends) so transparent Proxy wrappers
- * still resolve the exact same native transaction identity as the opener, while
- * object-spread copies (`{ ...tx }`) do not inherit it.
- */
-export const NATIVE_TRANSACTION_BINDING: unique symbol = typeGraphGlobalSymbol(
-  "native-transaction-binding-v1",
-);
-
 const LAZY_CONTEXT = Symbol("lazyBackendContext");
 const LAZY_BUILT_GROUPS = Symbol("lazyBackendBuiltGroups");
 const LAZY_META = Symbol("lazyBackendMeta");
@@ -65,6 +54,47 @@ const LAZY_GATED_2 = Symbol("lazyBackendGated2");
 const LAZY_GATED_3 = Symbol("lazyBackendGated3");
 const LAZY_GATED_EXTRA = Symbol("lazyBackendGatedExtra");
 const LAZY_TARGETS = new WeakMap<object, LazyTarget<unknown>>();
+const LAZY_READONLY_GATE_CACHE = new WeakMap<object, Map<string, unknown>>();
+let readonlyGateCacheUsed = false;
+
+function storeGatedMember(
+  target: LazyTarget<unknown>,
+  key: string,
+  original: unknown,
+  wrapped: unknown,
+): unknown {
+  try {
+    target[key] = wrapped;
+    return wrapped;
+  } catch {
+    const descriptor = Object.getOwnPropertyDescriptor(target, key);
+    if (
+      descriptor !== undefined &&
+      !descriptor.configurable &&
+      !descriptor.writable &&
+      "value" in descriptor
+    ) {
+      return original;
+    }
+    readonlyGateCacheUsed = true;
+    let cache = LAZY_READONLY_GATE_CACHE.get(target);
+    if (cache === undefined) {
+      cache = new Map();
+      LAZY_READONLY_GATE_CACHE.set(target, cache);
+    }
+    cache.set(key, wrapped);
+    return wrapped;
+  }
+}
+
+function readCachedGatedMember(
+  target: LazyTarget<unknown>,
+  key: string,
+  fallback: unknown,
+): unknown {
+  if (!readonlyGateCacheUsed) return fallback;
+  return LAZY_READONLY_GATE_CACHE.get(target)?.get(key) ?? fallback;
+}
 
 /**
  * Singleton member gate handler attached alongside a per-transaction state
@@ -109,21 +139,6 @@ export function getAttachedLazyBackendGateState(
 }
 
 /**
- * Attaches a native transaction binding mark directly to a lazy backend's
- * pre-allocated private slot in O(1), avoiding `Object.defineProperty` on the
- * Proxy. Returns `true` if `backend` is a lazy backend.
- */
-export function attachLazyBackendBindingMark(
-  backend: object,
-  record: unknown,
-): boolean {
-  const target = LAZY_TARGETS.get(backend);
-  if (target === undefined) return false;
-  target[NATIVE_TRANSACTION_BINDING] = record;
-  return true;
-}
-
-/**
  * Checks whether `backend` has a non-undefined member named `key` WITHOUT
  * materializing a lazy backend's member group or triggering gate wrapping.
  * Falls back to `Reflect.get(backend, key) !== undefined` on non-lazy backends.
@@ -149,7 +164,7 @@ export function attachLazyBackendGate<State extends object>(
   handler: LazyBackendGateHandler<State>,
 ): boolean {
   const target = LAZY_TARGETS.get(backend);
-  if (target === undefined) return false;
+  if (target === undefined || !Object.isExtensible(target)) return false;
   target[LAZY_GATE_STATE] = state;
   target[LAZY_GATE_HANDLER] = handler as LazyBackendGateHandler;
   return true;
@@ -168,7 +183,6 @@ type LazyTarget<Context> = Record<PropertyKey, unknown> & {
   [LAZY_CONTEXT]?: Context;
   [LAZY_BUILT_GROUPS]?: number;
   [LAZY_META]?: LazyFactoryMeta;
-  [NATIVE_TRANSACTION_BINDING]?: unknown;
   [LAZY_GATE_STATE]?: object | undefined;
   [LAZY_GATE_HANDLER]?: LazyBackendGateHandler | undefined;
   [LAZY_GATED_0]?: number;
@@ -200,7 +214,6 @@ function isPrivateKey(key: PropertyKey): boolean {
     key === LAZY_CONTEXT ||
     key === LAZY_BUILT_GROUPS ||
     key === LAZY_META ||
-    key === NATIVE_TRANSACTION_BINDING ||
     key === LAZY_GATE_STATE ||
     key === LAZY_GATE_HANDLER ||
     key === LAZY_GATED_0 ||
@@ -398,14 +411,18 @@ function createLazyHandler<Context>(
     const handler = target[LAZY_GATE_HANDLER];
     if (handler === undefined) return value;
     if (typeof value === "function") {
-      if (!claimGateBit(target, key)) return value;
+      if (!claimGateBit(target, key)) {
+        return readCachedGatedMember(target, key, value);
+      }
       const wrapped = handler.wrapFunction(
         state,
         key,
         value as (...fnArguments: readonly unknown[]) => unknown,
         target,
       );
-      if (wrapped !== value) target[key] = wrapped;
+      if (wrapped !== value) {
+        return storeGatedMember(target, key, value, wrapped);
+      }
       return wrapped;
     }
     if (typeof value === "object" && value !== null) {
@@ -417,9 +434,13 @@ function createLazyHandler<Context>(
       ) {
         return value;
       }
-      if (!claimGateBit(target, key)) return value;
+      if (!claimGateBit(target, key)) {
+        return readCachedGatedMember(target, key, value);
+      }
       const wrapped = handler.wrapObject(state, key, value, target);
-      if (wrapped !== value) target[key] = wrapped;
+      if (wrapped !== value) {
+        return storeGatedMember(target, key, value, wrapped);
+      }
       return wrapped;
     }
     return value;
@@ -440,7 +461,6 @@ function createLazyHandler<Context>(
     Reflect.deleteProperty(target, LAZY_CONTEXT);
     Reflect.deleteProperty(target, LAZY_BUILT_GROUPS);
     Reflect.deleteProperty(target, LAZY_META);
-    Reflect.deleteProperty(target, NATIVE_TRANSACTION_BINDING);
     Reflect.deleteProperty(target, LAZY_GATE_STATE);
     Reflect.deleteProperty(target, LAZY_GATE_HANDLER);
     Reflect.deleteProperty(target, LAZY_GATED_0);
@@ -457,7 +477,9 @@ function createLazyHandler<Context>(
         const state = target[LAZY_GATE_STATE];
         if (state === undefined || typeof key !== "string") return value;
         if (typeof value === "function") {
-          if (!claimGateBit(target, key)) return value;
+          if (!claimGateBit(target, key)) {
+            return readCachedGatedMember(target, key, value);
+          }
           const handler = target[LAZY_GATE_HANDLER];
           if (handler === undefined) return value;
           const wrapped = handler.wrapFunction(
@@ -466,7 +488,9 @@ function createLazyHandler<Context>(
             value as (...fnArguments: readonly unknown[]) => unknown,
             target,
           );
-          if (wrapped !== value) target[key] = wrapped;
+          if (wrapped !== value) {
+            return storeGatedMember(target, key, value, wrapped);
+          }
           return wrapped;
         }
         if (
@@ -477,11 +501,15 @@ function createLazyHandler<Context>(
             key === "lineage" ||
             key === "recordedTime")
         ) {
-          if (!claimGateBit(target, key)) return value;
+          if (!claimGateBit(target, key)) {
+            return readCachedGatedMember(target, key, value);
+          }
           const handler = target[LAZY_GATE_HANDLER];
           if (handler === undefined) return value;
           const wrapped = handler.wrapObject(state, key, value, target);
-          if (wrapped !== value) target[key] = wrapped;
+          if (wrapped !== value) {
+            return storeGatedMember(target, key, value, wrapped);
+          }
           return wrapped;
         }
         return value;
@@ -658,7 +686,7 @@ export function createLazyBackendFactory<Context, Backend extends object>(
     }
     let shapeToken = shapeTokens.get(shapeSignature);
     if (shapeToken === undefined) {
-      shapeToken = {};
+      shapeToken = Object.create(null) as object;
       shapeTokens.set(shapeSignature, shapeToken);
     }
     return shapeToken;
@@ -676,7 +704,6 @@ export function createLazyBackendFactory<Context, Backend extends object>(
       [LAZY_CONTEXT]: context,
       [LAZY_BUILT_GROUPS]: eagerGroupsBuilt,
       [LAZY_META]: recorded?.meta,
-      [NATIVE_TRANSACTION_BINDING]: undefined,
       [LAZY_GATE_STATE]: undefined,
       [LAZY_GATE_HANDLER]: undefined,
       [LAZY_GATED_0]: 0,

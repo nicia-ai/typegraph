@@ -341,6 +341,13 @@ export type Operation<Engine extends TransactionBackend = TransactionBackend> =
        * `transaction-gate.ts` and savepoint release propagation).
        */
       hasEffect: boolean;
+      /**
+       * First unproved effect-bearing statement rejection observed while this
+       * call ran on a live engine outside a savepoint frame, so in-call
+       * compensation can complete before the call boundary dooms the
+       * transaction on exit or failure.
+       */
+      unprovedEffectFailure: Readonly<{ cause: unknown }> | undefined;
     } & Readonly<{
       [OPERATION_SESSION]: TransactionSession<Engine>;
       /**
@@ -603,6 +610,7 @@ export function enterOperation(
     [OPERATION_PARENT]: parent,
     [OPERATION_IN_FLIGHT]: false,
     hasEffect: false,
+    unprovedEffectFailure: undefined,
     backend: parent?.backend ?? session[SESSION_TRANSACTION],
     control: parent?.control ?? session[SESSION_CONTROL],
   } as unknown as MintedOperation;
@@ -732,14 +740,15 @@ export function failWriteCall(entry: OperationEntry, failure: unknown): void {
   }
   const root = entry[OPERATION_ROOT];
   const session: SessionCallbackView = entry[OPERATION_SESSION];
-  if (root.hasEffect) {
+  if (root.hasEffect || root.unprovedEffectFailure !== undefined) {
+    const doomCause = root.unprovedEffectFailure?.cause ?? failure;
     const frame = activeSavepointFrame(session.native);
     if (frame === undefined) {
-      doomNativeTransaction(session.native, failure);
+      doomNativeTransaction(session.native, doomCause);
     } else {
       if (frame.status === "open") frame.status = "pending";
       frame.hasEffect = true;
-      frame.failure ??= { cause: failure };
+      frame.failure ??= { cause: doomCause };
     }
   }
   if (
@@ -759,6 +768,16 @@ export function exitCall(entry: OperationEntry): void {
   if (!root[OPERATION_IN_FLIGHT]) return;
   root[OPERATION_IN_FLIGHT] = false;
   const session = entry[OPERATION_SESSION];
+  if (root.unprovedEffectFailure !== undefined) {
+    const frame = activeSavepointFrame(session.native);
+    if (frame === undefined) {
+      doomNativeTransaction(session.native, root.unprovedEffectFailure.cause);
+    } else {
+      if (frame.status === "open") frame.status = "pending";
+      frame.hasEffect = true;
+      frame.failure ??= root.unprovedEffectFailure;
+    }
+  }
   if (session.native.calls.activeRoot === root) {
     session.native.calls.activeRoot = undefined;
   }
