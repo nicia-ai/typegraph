@@ -354,9 +354,13 @@ describe("guarded edge cardinality claim", () => {
     const statements = edgeEntityStatements(
       fixture.statements.map((statement) => statement.query),
     );
-    expect(statements).toHaveLength(2);
-    expect(statements[0]).toMatch(/insert into "typegraph_edge_claims"/iu);
-    expect(statements[1]).toMatch(/insert into "typegraph_edges"/iu);
+    // Fallback verifies both endpoints are live before writing the claim row
+    // so a dead endpoint cannot leave an orphan claim row behind (G1).
+    expect(statements).toHaveLength(4);
+    expect(statements[0]).toMatch(/select \* from "typegraph_nodes"/iu);
+    expect(statements[1]).toMatch(/select \* from "typegraph_nodes"/iu);
+    expect(statements[2]).toMatch(/insert into "typegraph_edge_claims"/iu);
+    expect(statements[3]).toMatch(/insert into "typegraph_edges"/iu);
   });
 
   it("returns created and rejected outcomes from the planned edge executor", async () => {

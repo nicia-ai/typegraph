@@ -235,6 +235,33 @@ function adapterBackendWithReads(
 }
 
 /**
+ * Simulates a concurrent writer inserting `edgeId` between TypeGraph's G1
+ * pre-insert supplied-ID probe (`getEdge`) and the subsequent `INSERT` so
+ * PostgreSQL's real `23505` duplicate-key abort path is exercised.
+ */
+function adapterBackendWithMissedEdgeProbe<TNative>(
+  backend: AdapterBackend<TNative>,
+  edgeId: string,
+): AdapterBackend<TNative> {
+  const wrapTarget = (target: TransactionBackend): TransactionBackend =>
+    deriveBackend(target, {
+      getEdge: (graphId, id) =>
+        id === edgeId ?
+          Promise.resolve(undefined)
+        : target.getEdge(graphId, id),
+    });
+  return deriveBackend(backend, {
+    transaction: (run, options) =>
+      backend.transaction((target) => run(wrapTarget(target)), options),
+    transactionWithNative: (run, options) =>
+      backend.transactionWithNative(
+        (target, native) => run(wrapTarget(target), native),
+        options,
+      ),
+  });
+}
+
+/**
  * {@link backendWithReadRunning} for an adapter backend, whose Store
  * transactions also hand the callback the native `tx.sql` handle.
  */
@@ -376,14 +403,14 @@ export function registerTransactionCommitOutcomeIntegrationTests(
       ]);
       const backend = requireDefined(connection.backends[0]);
       try {
+        const postgres = usesSessionMarker(backend);
+        const id = asEdgeId<typeof outcomeLink>("outcome-duplicate");
         const [store] = await createAdapterStoreWithSchema(
           outcomeGraph,
-          backend,
+          postgres ? adapterBackendWithMissedEdgeProbe(backend, id) : backend,
         );
-        const postgres = usesSessionMarker(backend);
         const from = await store.nodes.OutcomeNote.create({ body: "from" });
         const to = await store.nodes.OutcomeNote.create({ body: "to" });
-        const id = asEdgeId<typeof outcomeLink>("outcome-duplicate");
         await store.edges.outcomeLink.create(from, to, {}, { id });
 
         const doom = expect.any(TransactionDoomedError) as unknown;
@@ -508,9 +535,12 @@ export function registerTransactionCommitOutcomeIntegrationTests(
             );
             const nested = createAdapterStore(
               outcomeGraph,
-              createPostgresTransactionBackend(native as never, {
-                tables: createPostgresTables(names),
-              }),
+              adapterBackendWithMissedEdgeProbe(
+                createPostgresTransactionBackend(native as never, {
+                  tables: createPostgresTables(names),
+                }),
+                id,
+              ),
             );
             let firstCause: unknown;
             const unit = nested.transaction(async (tx) => {
@@ -1575,16 +1605,21 @@ export function registerTransactionCommitOutcomeIntegrationTests(
     });
 
     it("rejects a history store's transaction before its capture flush, with no receipt", async () => {
-      const store = await context.createHistoryStore(outcomeGraph);
-      const marked = usesSessionMarker(store.backend);
+      const baseBackend = context.getBackend();
+      const marked = usesSessionMarker(baseBackend);
+      const duplicateId = asEdgeId<typeof outcomeLink>(
+        "outcome-history-duplicate",
+      );
+      const [store] = await createAdapterStoreWithSchema(
+        outcomeGraph,
+        marked ?
+          adapterBackendWithMissedEdgeProbe(baseBackend, duplicateId)
+        : baseBackend,
+        { history: true },
+      );
       const from = await store.nodes.OutcomeNote.create({ body: "from" });
       const to = await store.nodes.OutcomeNote.create({ body: "to" });
-      await store.edges.outcomeLink.create(
-        from,
-        to,
-        {},
-        { id: asEdgeId("outcome-history-duplicate") },
-      );
+      await store.edges.outcomeLink.create(from, to, {}, { id: duplicateId });
 
       const outcome = await outcomeOf(
         store
