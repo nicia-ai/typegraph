@@ -1592,6 +1592,8 @@ describe("operation-scope ratchet", () => {
       [MINT_MODULE]: `${mintSource}
 export function rootSlotOpaque(value: RootOperation): void { void value; }
 export function rootSlotThrough(value: RootOperation[typeof ROOT_CALL]["backend"]): void { void value; }
+export function rootSlotPair(value: RootOperation[typeof ROOT_CALL]): void { void value; }
+export function rootSlotRead(value: RootOperation): void { void value[ROOT_CALL].backend.getNode("graph", "Kind", "id"); }
 `,
       "src/store/operations/edge-root-slot.fixture.ts": `
 import type { TransactionBackend } from "../../backend/types";
@@ -1606,6 +1608,9 @@ export function directRaw(value: TransactionBackend): void { void value; }
     ]).map((target) => target.function);
     expect(found).toContain("sameNameSlot");
     expect(found).toContain("directRaw");
+    expect(found).toContain("rootSlotThrough");
+    expect(found).toContain("rootSlotPair");
+    expect(found).toContain("rootSlotRead");
     expect(found).not.toContain("rootSlotOpaque");
   });
 

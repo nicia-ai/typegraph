@@ -2112,7 +2112,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             : operationEntryBackend(admitted);
           const liveKindsById = await liveNodeKindsSharingIds(
             this.#identityContext(backend),
-            backend,
+            admitted ?? this.#baseBackend,
             ids,
           );
           const peers: Readonly<{ kind: string; id: string }>[] = [];
@@ -2135,7 +2135,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             : operationEntryBackend(admitted);
           const ctx = this.#identityContext(backend);
           const rows = await loadAssertionsByIds(
-            backend,
+            admitted ?? this.#baseBackend,
             ctx.schema,
             this.graphId,
             ids,
@@ -2161,7 +2161,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             : operationEntryBackend(admitted);
           const ctx = this.#identityContext(backend);
           return loadCurrentStructuralClasses(
-            backend,
+            admitted ?? this.#baseBackend,
             ctx.schema,
             this.graphId,
             references,
@@ -2202,7 +2202,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           const target = operationEntryBackend(admitted);
           return readIdentityAssertionsByIdsAtTarget(
             this.#identityContext(target),
-            target,
+            admitted,
             ids,
             mode,
             options,
@@ -2575,7 +2575,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     const target = operationEntryBackend(transaction);
     return readIdentityAssertionsTouchingAtTarget(
       this.#identityContext(target),
-      target,
+      transaction,
       references,
       mode,
       options,
@@ -2599,7 +2599,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     const target = operationEntryBackend(transaction);
     return readIdentityAssertionPageAtTarget(
       this.#identityContext(target),
-      target,
+      transaction,
       mode,
       options,
     );
@@ -2635,7 +2635,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         schema: this.#sqlSchema(),
       },
       entry,
-      operationEntryBackend(entry),
+      entry,
       references,
       "fold",
     );
@@ -2662,7 +2662,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         schema: this.#sqlSchema(),
       },
       entry,
-      operationEntryBackend(entry),
+      entry,
       reference,
       "hard",
     );
@@ -2691,7 +2691,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       // the narrow statement projection an import frame is able to offer.
       this.#identityContext(this.#baseBackend),
       operation,
-      operationEntryBackend(operation),
+      operation,
       assertions,
       mode,
     );
@@ -2712,7 +2712,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       return { transitions: [], done: true };
     }
     const page = await readIdentityTransitionPageForInterchange(
-      operationEntryBackend(transaction),
+      transaction,
       this.#sqlSchema(),
       this.graphId,
       options,
@@ -2730,7 +2730,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   ): Promise<IdentityTransitionRetention> {
     if (this.#graph.identity === undefined) return Promise.resolve({});
     return readIdentityTransitionRetention(
-      operationEntryBackend(transaction),
+      transaction,
       this.#sqlSchema(),
       this.graphId,
     );
@@ -2780,7 +2780,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     return importIdentityTransitionsIntoTarget(
       { graphId: this.graphId, schema: this.#sqlSchema() },
       operation,
-      operationEntryBackend(operation),
+      operation,
       transitions,
       carriedCut,
     );
@@ -2803,7 +2803,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     return assertAffectedIdentityClassesConsistent(
       this.#identityContext(target),
       operation,
-      target,
+      operation,
       seeds,
     );
   }

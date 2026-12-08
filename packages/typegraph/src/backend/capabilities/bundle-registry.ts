@@ -881,7 +881,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "reasoned",
     reason:
       "Versioned active-only source read for bounded oneActive candidate planning. Custom backends without it keep the complete-clone path.",
-    accesses: 1,
+    accesses: 2,
   },
   findNodesAcrossKinds: {
     kind: "reasoned",
@@ -905,7 +905,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "reasoned",
     reason:
       "Optional exact lookup for durable edge identity owners, including tombstones. Candidate planning uses it to seed active owners and falls back to full clone when the capability is absent or the owner is tombstoned.",
-    accesses: 1,
+    accesses: 2,
   },
   clearGraphPreservingContributionMaterializations: {
     kind: "reasoned",

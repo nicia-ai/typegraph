@@ -114,7 +114,7 @@ describe("capability bundle totality (T9)", () => {
     }
   });
 
-  it("43 reasoned entries sum to 157 accesses; 51 deferred entries sum to 282", () => {
+  it("43 reasoned entries sum to 159 accesses; 51 deferred entries sum to 282", () => {
     const entries = Object.values(UNBUNDLED_OPTIONAL_MEMBERS);
     const reasoned = entries.filter((entry) => entry.kind === "reasoned");
     const deferred = entries.filter((entry) => entry.kind === "deferred");

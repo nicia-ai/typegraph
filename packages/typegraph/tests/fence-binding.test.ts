@@ -130,6 +130,14 @@ describe("the bundled statement resolver", () => {
   });
 });
 
+describe("the root dispatch overlay binding", () => {
+  it("is imported by the operation mint alone", () => {
+    expect(importersOf(["bindRootDispatchBackend"])).toEqual([
+      "src/store/operation-scope.ts",
+    ]);
+  });
+});
+
 describe("a graph-write fence over a source without a command port", () => {
   it("acquires without a port and refuses the first command before another statement", async () => {
     const logged = await createLoggedPostgresBackend();

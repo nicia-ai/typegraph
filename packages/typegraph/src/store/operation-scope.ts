@@ -2642,9 +2642,11 @@ export function kernelViewOf(
   entry: OperationEntry,
 ): GenerationView | undefined {
   if (isRootOperation(entry)) {
-    return STORE_KERNEL.view(
-      STORE_KERNEL.rootSession(entry[ROOT_CALL].backend),
-    );
+    const root = rootCallBackends.get(entry);
+    if (root === undefined) {
+      throw new CompilerInvariantError("A root call has no original backend.");
+    }
+    return STORE_KERNEL.view(STORE_KERNEL.rootSession(root));
   }
   const operation = mintedOperations.get(entry);
   return operation === undefined ? undefined : (
@@ -2993,8 +2995,9 @@ export function rootStatementOperation(
   call: KernelOperation,
 ): RootOperation {
   const operation: RootOperation = {
-    [ROOT_CALL]: { backend: root, kernel: call },
+    [ROOT_CALL]: Object.freeze({ backend: root, kernel: call }),
   };
+  Object.freeze(operation);
   rootCallBackends.set(operation, root);
   return operation;
 }

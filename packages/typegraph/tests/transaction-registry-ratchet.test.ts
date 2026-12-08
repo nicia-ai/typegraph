@@ -273,6 +273,11 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
     reason:
       "Remembers the original root backend for each per-call root operation, including its overlays; keyed by that root operation.",
   },
+  "backend/root-dispatch-backend.ts#ROOT_DISPATCH_BACKENDS": {
+    keyedBy: "other",
+    reason:
+      "One root call overlay's kernel operation selects its derived member target inside invokeBase.",
+  },
   "store/operation-scope.ts#resolvedKernelOperations": {
     keyedBy: "other",
     reason:
@@ -412,9 +417,17 @@ function scanStoreLayers(scan: ScanProgram): ScanResult {
     (layer) => path.join(PACKAGE_ROOT, "src", layer) + path.sep,
   );
   const collections = new Map<string, number>();
+  const rootDispatchFile = path.join(
+    PACKAGE_ROOT,
+    "src/backend/root-dispatch-backend.ts",
+  );
   let transactionProbes = 0;
   for (const file of scan.sourceFiles) {
-    if (!roots.some((root) => file.startsWith(root))) continue;
+    if (
+      !roots.some((root) => file.startsWith(root)) &&
+      file !== rootDispatchFile
+    )
+      continue;
     const source = scan.program.getSourceFile(file);
     if (source === undefined) continue;
     const relative = path

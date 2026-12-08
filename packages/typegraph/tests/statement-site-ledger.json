@@ -1565,9 +1565,7 @@
         "v": 0,
         "b": 0
       },
-      "projectionMembers": [
-        "createHistoryStoreBackendProjection"
-      ]
+      "projectionMembers": ["createHistoryStoreBackendProjection"]
     },
     "src/store/insert-dispatch.ts": {
       "floor": {
@@ -1720,7 +1718,7 @@
         "d": 0,
         "o": 9,
         "v": 3,
-        "b": 18
+        "b": 21
       },
       "baseline": {
         "s": 2,
@@ -1728,7 +1726,7 @@
         "d": 0,
         "o": 9,
         "v": 3,
-        "b": 18
+        "b": 21
       }
     },
     "src/store/operations/atomic-mutation-program.ts": {
@@ -2108,9 +2106,7 @@
         "v": 0,
         "b": 7
       },
-      "projectionMembers": [
-        "createRecordedBackend"
-      ]
+      "projectionMembers": ["createRecordedBackend"]
     },
     "src/store/recorded-capture/clock.ts": {
       "floor": {
@@ -2375,7 +2371,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 1
+        "b": 3
       },
       "baseline": {
         "s": 0,
@@ -2383,7 +2379,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 1
+        "b": 3
       }
     },
     "src/store/store-analysis.ts": {

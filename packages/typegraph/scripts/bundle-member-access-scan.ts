@@ -705,6 +705,28 @@ function isStatementFacadeCall(
   );
 }
 
+/** Four non-call root capability probes still read optional statement members. */
+function isRootCapabilityFactCall(
+  sourceFile: ts.SourceFile,
+  node: ts.CallExpression,
+): boolean {
+  if (
+    sourceFile.fileName !== STATEMENT_FACADE_FILE ||
+    !ts.isIdentifier(node.expression) ||
+    node.expression.text !== "hasStatementMember"
+  ) {
+    return false;
+  }
+  let enclosing: ts.Node = node.parent;
+  while (!ts.isSourceFile(enclosing)) {
+    if (ts.isFunctionDeclaration(enclosing)) {
+      return enclosing.name?.text === "rootBackendCapabilityFacts";
+    }
+    enclosing = enclosing.parent;
+  }
+  return false;
+}
+
 function lineOf(sourceFile: ts.SourceFile, node: ts.Node): number {
   return sourceFile.getLineAndCharacterOfPosition(node.getStart()).line + 1;
 }
@@ -767,7 +789,11 @@ function candidateFromNode(
   // resolution does. The key is a string literal (enforced for dispatch and
   // hasStatement by STATEMENT_KEY_RESTRICTIONS in eslint.config.mjs); a bag key
   // ("catalog.listIndexes") reads its bag.
-  if (ts.isCallExpression(node) && isStatementFacadeCall(checker, node)) {
+  if (
+    ts.isCallExpression(node) &&
+    (isStatementFacadeCall(checker, node) ||
+      isRootCapabilityFactCall(sourceFile, node))
+  ) {
     const [receiver, key] = node.arguments;
     if (receiver === undefined || key === undefined) return undefined;
     if (!ts.isStringLiteralLike(key)) return undefined;

@@ -24,6 +24,7 @@ import {
   enterOperation,
   isRootBackend,
   kernelOperationOf,
+  kernelViewOf,
   openTransactionSession,
   statementHandle,
 } from "../src/store/operation-scope";
@@ -73,6 +74,19 @@ async function assertEntryIdentity(backend: GraphBackend): Promise<void> {
 async function assertRootCallLifecycle(backend: GraphBackend): Promise<void> {
   const session = STORE_KERNEL.rootSession(backend);
   await withBackendRead(backend, async (operation) => {
+    const rootSlot = Object.getOwnPropertySymbols(operation).at(0);
+    if (rootSlot === undefined) throw new Error("Root call has no slot");
+    const slotValue = Reflect.get(operation, rootSlot) as object;
+    expect(Object.isFrozen(operation)).toBe(true);
+    expect(Object.isFrozen(slotValue)).toBe(true);
+    expect(Reflect.set(operation, rootSlot, { backend })).toBe(false);
+    expect(Reflect.set(slotValue, "backend", {})).toBe(false);
+    expect(statementHandle(operation)).toBe(backend);
+    await withBackendWrite(operation, (passedThrough) => {
+      expect(passedThrough).toBe(operation);
+      expect(kernelOperationOf(passedThrough)?.scope.kind).toBe("read");
+      return Promise.resolve();
+    });
     const second = await withBackendRead(backend, (sibling) => {
       expect(sibling).not.toBe(operation);
       expect(kernelOperationOf(sibling)).not.toBe(kernelOperationOf(operation));
@@ -83,6 +97,7 @@ async function assertRootCallLifecycle(backend: GraphBackend): Promise<void> {
     expect(STORE_KERNEL.view(session).calls.size).toBe(1);
     expect(kernelOperationOf(second)).toBeDefined();
     const overlay = withOverrides(operation, {}, "restate");
+    expect(Object.isFrozen(overlay)).toBe(true);
     expect(fenceTargetOf(overlay)).not.toBe(backend);
     const overlayBackend = statementHandle(overlay);
     expect(fenceTargetOf(overlay)).toBe(overlayBackend);
@@ -95,6 +110,7 @@ async function assertRootCallLifecycle(backend: GraphBackend): Promise<void> {
     );
     expect(fenceTargetOf(unoverlaid(overlay))).toBe(backend);
     expect(kernelOperationOf(overlay)).toBeDefined();
+    expect(kernelViewOf(overlay)?.calls.size).toBe(1);
     await dispatch(
       operation,
       "execute",
@@ -114,6 +130,23 @@ async function assertRootCallLifecycle(backend: GraphBackend): Promise<void> {
   expect(STORE_KERNEL.view(session).calls.size).toBe(0);
   expect(() => entryOperation(backend)).toThrow(CompilerInvariantError);
   expect(STORE_KERNEL.view(session).calls.size).toBe(0);
+}
+
+async function assertOriginalFailureSurvivesSettlementFailure(
+  backend: GraphBackend,
+): Promise<void> {
+  const original = new Error("body failure");
+  await expect(
+    withBackendRead(backend, (operation) => {
+      const call = kernelOperationOf(operation);
+      if (call === undefined) throw new Error("Root call is missing");
+      STORE_KERNEL.endCallSettled(call, "returned", "no");
+      return Promise.reject(original);
+    }),
+  ).rejects.toBe(original);
+  expect(STORE_KERNEL.view(STORE_KERNEL.rootSession(backend)).calls.size).toBe(
+    0,
+  );
 }
 
 async function assertRootOverrideOnce(backend: GraphBackend): Promise<void> {
@@ -186,6 +219,10 @@ async function assertBackendEntries(backend: GraphBackend): Promise<void> {
 }
 
 describe("root entry brackets", () => {
+  it("keeps the body error when settling the root call also throws", async () => {
+    await assertOriginalFailureSurvivesSettlementFailure(createTestBackend());
+  });
+
   it("K2-O10 and K2-O11 keep SQLite sibling calls separate and settle them", async () => {
     const backend = createTestBackend();
     await assertRootCallLifecycle(backend);

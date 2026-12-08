@@ -35,6 +35,8 @@ import {
   createLocalSqliteBackend,
   type LocalSqliteBackendResult,
 } from "../src/backend/sqlite/local";
+import { withOverrides } from "../src/backend/statements";
+import { CompilerInvariantError } from "../src/errors";
 import { ensureIdentitySchemaStorage } from "../src/identity/schema-transition";
 import { rebuildIdentityClosureForContext } from "../src/identity/service";
 import {
@@ -51,6 +53,7 @@ import {
 } from "../src/schema";
 import { type OperationEntry } from "../src/store/operation-scope";
 import { storeRuntime } from "../src/store/runtime-port";
+import { withBackendRead } from "../src/store/statements";
 import { requireDefined } from "../src/utils/presence";
 import { matchingObject } from "./test-utils";
 
@@ -185,6 +188,20 @@ function backendWithoutPort(
 }
 
 describe("Operational Identity provisioning + enablement gating", () => {
+  it("refuses an overlaid root call before opening identity maintenance", async () => {
+    const result = createLocalSqliteBackend();
+    try {
+      await withBackendRead(result.backend, async (operation) => {
+        const overlay = withOverrides(operation, {}, "restate");
+        await expect(
+          rebuildSeparationFromLedger(result, overlay),
+        ).rejects.toThrow(CompilerInvariantError);
+      });
+    } finally {
+      await result.backend.close();
+    }
+  });
+
   it("provisions identity tables and folds same-id pairs when enabling on an existing DB", async () => {
     const result = createLocalSqliteBackend();
     try {

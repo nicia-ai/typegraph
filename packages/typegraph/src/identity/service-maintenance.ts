@@ -1,7 +1,8 @@
 import type { KeyedSource } from "../backend/statements";
-import { dispatch, operationFacts } from "../backend/statements";
+import { dispatch, operationFacts, unoverlaid } from "../backend/statements";
 import { type GraphDef } from "../core/define-graph";
 import {
+  CompilerInvariantError,
   ConfigurationError,
   IdentityContradictionError,
   IdentityEndpointValidityError,
@@ -16,6 +17,7 @@ import {
   openTransactionSession,
   type Operation,
   type OperationEntry,
+  operationEntryBackend,
   rootBackendOf,
   type StoreTransactionBackend,
 } from "../store/operation-scope";
@@ -25,6 +27,7 @@ import {
   resolveBatchWriteVerdict,
 } from "../store/operations/write-transaction";
 import { withRecordedIdentityMutationTarget } from "../store/recorded-capture";
+import { entryOperation } from "../store/statements";
 import { chunk, groupBy } from "../utils/array";
 import { nowIso } from "../utils/date";
 import { requireDefined } from "../utils/presence";
@@ -136,11 +139,18 @@ async function runOnTransactionIfSupported(
   fn: (operation: Operation) => Promise<void>,
 ): Promise<void> {
   if (isRootBackend(entry)) {
-    await rootBackendOf(entry).transaction(
-      async (transaction: StoreTransactionBackend) => {
-        await fn(enterOperation(openTransactionSession(transaction)));
-      },
-    );
+    const backend = rootBackendOf(entry);
+    if (
+      !isRootBackend(entry, "bare") &&
+      backend !== operationEntryBackend(unoverlaid(entryOperation(entry)))
+    ) {
+      throw new CompilerInvariantError(
+        "An overlaid root call cannot open an identity transaction.",
+      );
+    }
+    await backend.transaction(async (transaction: StoreTransactionBackend) => {
+      await fn(enterOperation(openTransactionSession(transaction)));
+    });
     return;
   }
   await fn(entry);

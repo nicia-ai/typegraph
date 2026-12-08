@@ -272,7 +272,8 @@ function scanStatementSites(
   const functionNames = new Map<string, Set<string>>();
 
   function isBackendTyped(typeNode: ts.TypeNode): boolean {
-    const constituents = ts.isUnionTypeNode(typeNode) ? typeNode.types : [typeNode];
+    const constituents =
+      ts.isUnionTypeNode(typeNode) ? typeNode.types : [typeNode];
     return constituents.some((constituent) => {
       const type = checker.getTypeAtLocation(constituent);
       const probe = BACKEND_PROBE_MEMBERS.map((name) =>

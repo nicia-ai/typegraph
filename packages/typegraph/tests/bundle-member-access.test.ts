@@ -153,6 +153,23 @@ describe("live bundle member access scan (I6, T21)", () => {
     ).toEqual(["compareAndSetNode", "updateNodeSet"]);
   });
 
+  it("counts all four keyed root capability facts", () => {
+    expect(
+      scan.rows
+        .filter(
+          (row) =>
+            row.file === "backend/statements.ts" &&
+            row.symbol === "rootBackendCapabilityFacts",
+        )
+        .map((row) => [row.member, row.class, row.arm]),
+    ).toEqual([
+      ["executeDdl", "deferred", "facade"],
+      ["executeTemporaryStatement", "deferred", "facade"],
+      ["findActiveEdgesBySourceV1", "reasoned", "facade"],
+      ["findEdgesByMatchIdentity", "reasoned", "facade"],
+    ]);
+  });
+
   it("guards only declared facade sites whose enclosing function calls the guard", () => {
     expect(GUARDED_FACADE_SITES).toEqual([
       expect.objectContaining({

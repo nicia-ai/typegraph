@@ -336,6 +336,7 @@ describe("withOverrides and unoverlaid", () => {
     });
     expect(result.revision).toBe("over:base");
     expect(sessions).toHaveLength(1);
+    expect(sessions[0]).not.toBe(withLineage);
     expect(sessions[0]).toBe(result.handle);
   });
 });

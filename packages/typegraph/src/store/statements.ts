@@ -25,6 +25,12 @@ export type StoreRoot<G extends GraphDef = GraphDef> = Readonly<{
   [STORE_RUNTIME]?: StoreRuntimeHandle<G>;
 }>;
 
+const ROOT_CALL_CHARGE = Object.freeze({
+  effect: () => {
+    // Root calls have no Store-side effect counter; the kernel owns the mark.
+  },
+});
+
 /** Runs `fn` as one root read of `store`. */
 export function withRootRead<T, G extends GraphDef>(
   store: StoreRoot<G>,
@@ -68,11 +74,7 @@ async function withRootCall<T>(
 ): Promise<T> {
   const call = STORE_KERNEL.startCall(
     STORE_KERNEL.rootSession(backend),
-    {
-      effect: () => {
-        // Root calls have no Store-side effect counter; the kernel owns the mark.
-      },
-    },
+    ROOT_CALL_CHARGE,
     kind,
   );
   const since = STORE_KERNEL.effectMark(call);
@@ -81,11 +83,21 @@ async function withRootCall<T>(
   try {
     result = await fn(operation);
   } catch (error) {
-    STORE_KERNEL.endCallSettled(
-      call,
-      "threw",
-      STORE_KERNEL.effectMark(call) > since ? "yes" : "no",
-    );
+    try {
+      STORE_KERNEL.endCallSettled(
+        call,
+        "threw",
+        STORE_KERNEL.effectMark(call) > since ? "yes" : "no",
+      );
+    } catch (settlementError) {
+      if (error instanceof Error && error.cause === undefined) {
+        try {
+          error.cause = settlementError;
+        } catch {
+          // A frozen error still takes precedence over settlement failure.
+        }
+      }
+    }
     throw error;
   }
   STORE_KERNEL.endCallSettled(

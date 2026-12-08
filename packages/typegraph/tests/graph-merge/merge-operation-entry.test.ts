@@ -30,6 +30,7 @@ import {
   type Store,
 } from "../../src";
 import { createLocalSqliteBackend } from "../../src/backend/sqlite/local";
+import { withOverrides } from "../../src/backend/statements";
 import type { GraphBackend } from "../../src/backend/types";
 import {
   branch,
@@ -58,6 +59,7 @@ import {
   type TransactionSession,
 } from "../../src/store/operation-scope";
 import { storeRuntime } from "../../src/store/runtime-port";
+import { withRootRead } from "../../src/store/statements";
 
 vi.mock("../../src/store/operation-scope", async (importOriginal) => {
   const actual: typeof OperationScopeModule = await importOriginal();
@@ -344,6 +346,27 @@ type AnyRuntime =
   | ReturnType<typeof storeRuntime<typeof identityGraph>>;
 
 describe("the Store runtime port's statement targets", () => {
+  it("dispatches a root overlay's live-node probe in its existing call", async () => {
+    const target = await createIdentityTarget();
+    const runtime = storeRuntime(target);
+    await withRootRead(target, async (operation) => {
+      let overrideCalls = 0;
+      const overlay = withOverrides(
+        operation,
+        {
+          execute: (next, query) => {
+            overrideCalls += 1;
+            return next(query);
+          },
+        },
+        "restate",
+      );
+      const peers = await runtime.liveNodesSharingIds(["kept"], overlay);
+      expect(peers).toEqual([{ kind: "Item", id: "kept" }]);
+      expect(overrideCalls).toBe(1);
+    });
+  });
+
   it("a member runs in the operation its caller hands it, and the root as itself", async () => {
     const target = await createIdentityTarget();
     const runtime = storeRuntime(target);

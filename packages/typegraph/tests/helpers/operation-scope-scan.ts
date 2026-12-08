@@ -1044,13 +1044,64 @@ export function rawStatementTargets(
     return result;
   }
 
+  function hasExactRootSlotReference(node: ts.Node): boolean {
+    if (
+      ts.isTypeQueryNode(node) &&
+      ts.isIdentifier(node.exprName) &&
+      checker.getSymbolAtLocation(node.exprName) === rootSymbol
+    ) {
+      return true;
+    }
+    return (
+      ts.forEachChild(node, (child) =>
+        hasExactRootSlotReference(child) ? true : undefined,
+      ) === true
+    );
+  }
+
+  function exposesStatementMember(type: ts.Type, depth: number): boolean {
+    if (depth < 0) return false;
+    return checker.getPropertiesOfType(type).some((property) => {
+      if (STATEMENT_MEMBER_NAMES.has(property.name)) return true;
+      if (property.name !== "backend") return false;
+      return exposesStatementMember(
+        checker.getTypeOfSymbol(property),
+        depth - 1,
+      );
+    });
+  }
+
+  function readsThroughRootSlot(body: ts.Node): boolean {
+    function visit(node: ts.Node): boolean {
+      if (
+        ts.isPropertyAccessExpression(node) &&
+        STATEMENT_MEMBER_NAMES.has(node.name.text) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "backend" &&
+        ts.isElementAccessExpression(node.expression.expression) &&
+        checker.getSymbolAtLocation(
+          node.expression.expression.argumentExpression,
+        ) === rootSymbol
+      ) {
+        return true;
+      }
+      return (
+        ts.forEachChild(node, (child) => (visit(child) ? true : undefined)) ===
+        true
+      );
+    }
+    return visit(body);
+  }
+
   function exportedFunctions(source: ts.SourceFile): readonly Readonly<{
     name: string;
     parameters: readonly ts.ParameterDeclaration[];
+    body: ts.Node;
   }>[] {
     const functions: {
       name: string;
       parameters: readonly ts.ParameterDeclaration[];
+      body: ts.Node;
     }[] = [];
     for (const statement of source.statements) {
       if (!hasModifier(statement, ts.SyntaxKind.ExportKeyword)) continue;
@@ -1062,6 +1113,7 @@ export function rawStatementTargets(
         functions.push({
           name: statement.name.text,
           parameters: statement.parameters,
+          body: statement.body,
         });
       }
       if (ts.isVariableStatement(statement)) {
@@ -1076,6 +1128,7 @@ export function rawStatementTargets(
             functions.push({
               name: declaration.name.text,
               parameters: initializer.parameters,
+              body: initializer.body,
             });
           }
         }
@@ -1090,13 +1143,18 @@ export function rawStatementTargets(
     if (source === undefined) throw new Error(`${file} is not in program`);
     for (const exported of exportedFunctions(source)) {
       if (
-        exported.parameters.some((parameter) =>
-          accepts(
-            checker.getTypeAtLocation(parameter),
-            MEMBER_DEPTH,
-            new Set(),
-          ),
-        )
+        exported.parameters.some(
+          (parameter) =>
+            accepts(
+              checker.getTypeAtLocation(parameter),
+              MEMBER_DEPTH,
+              new Set(),
+            ) ||
+            (parameter.type !== undefined &&
+              hasExactRootSlotReference(parameter.type) &&
+              exposesStatementMember(checker.getTypeAtLocation(parameter), 1)),
+        ) ||
+        readsThroughRootSlot(exported.body)
       ) {
         found.push({
           family: storeFamilyOf(file),
