@@ -94,7 +94,9 @@ const REASONED_FLOOR = 133;
 // vector members, without widening their individual ceilings.
 // The insert dispatcher captures each optional node insert member once and
 // calls that exact member for refusal proof: 236 -> 232 live.
-const DEFERRED_LIVE_TOTAL = 232;
+// Recorded write overlay checks member presence via `hasDefinedBackendMember`
+// instead of reading optional members eagerly: 232 -> 218 live.
+const DEFERRED_LIVE_TOTAL = 218;
 const DEFERRED_DECLARED_TOTAL = 250;
 const EXCLUDED_COUNT = 5;
 // Lineage source selection reads the backend's own `lineage` once instead of
@@ -104,7 +106,9 @@ const EXCLUDED_COUNT = 5;
 // `hardDeleteNodesBatch` reads: 385 -> 391.
 // The shared set-update preflight removes eight duplicate reads: 391 -> 383.
 // Capturing the four optional node insert members removes four duplicate reads.
-const TOTAL_ROW_COUNT = 379;
+// Recorded write overlay uses `hasDefinedBackendMember` for deferred optional
+// members, removing 14 eager reads: 379 -> 365.
+const TOTAL_ROW_COUNT = 365;
 const ANNOTATED_RESIDUE_KEYS = [
   "backend/migrate-recorded-time.ts:168#executeStatement",
   "backend/migrate-recorded-time.ts:175#executeStatement",

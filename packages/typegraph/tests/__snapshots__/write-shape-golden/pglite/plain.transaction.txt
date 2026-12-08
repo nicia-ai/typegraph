@@ -559,6 +559,8 @@ sql BEGIN
 hook start create edge:link link-dead
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = $2
     ["<graph1>","link-dead"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+    ["<graph1>","Item","item-a","item-c"]
 hook error create edge ValidationError[VALIDATION_ERROR]
 sql ROLLBACK
 => ValidationError[VALIDATION_ERROR]
@@ -568,6 +570,8 @@ sql BEGIN
 hook start create edge:link link-live
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = $2
     ["<graph1>","link-live"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+    ["<graph1>","Item","item-b","item-c"]
 hook error create edge ValidationError[VALIDATION_ERROR]
 sql ROLLBACK
 => ValidationError[VALIDATION_ERROR]
@@ -762,8 +766,6 @@ sql COMMIT
 sql BEGIN
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" IN ($2, $3)
     ["<graph1>","link-live","link-new"]
-sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = $2
-    ["<graph1>","link-new"]
 sql SAVEPOINT typegraph_atomic_program
 sql WITH "schema_fence" AS ( SELECT "typegraph_schema_versions"."version" FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."version" = $2 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE ), "input_rows" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") AS ( VALUES ( CAST($3 AS text), CAST($4 AS text), CAST($5 AS text), CAST($6 AS text), CAST($7 AS text), CAST($8 AS text), CAST($9 AS text), CAST($10 AS jsonb), CAST(NULL AS text), CAST(NULL AS text), CAST($11 AS timestamp with time zone), CAST(NULL AS timestamp with time zone), CAST($12 AS timestamp with time zone), CAST($13 AS timestamp with time zone) ) ), "valid_rows" AS ( SELECT "input_rows".* FROM "input_rows" CROSS JOIN "schema_fence" WHERE EXISTS ( SELECT 1 FROM "typegraph_nodes" AS "from_node" WHERE "from_node"."graph_id" = "input_rows"."graph_id" AND "from_node"."kind" = "input_rows"."from_kind" AND "from_node"."id" = "input_rows"."from_id" AND "from_node"."deleted_at" IS NULL FOR KEY SHARE OF "from_node" ) AND EXISTS ( SELECT 1 FROM "typegraph_nodes" AS "to_node" WHERE "to_node"."graph_id" = "input_rows"."graph_id" AND "to_node"."kind" = "input_rows"."to_kind" AND "to_node"."id" = "input_rows"."to_id" AND "to_node"."deleted_at" IS NULL FOR KEY SHARE OF "to_node" ) ), "invalid_endpoint" AS ( SELECT 1 AS "present" FROM "input_rows" CROSS JOIN "schema_fence" WHERE (SELECT COUNT(*) FROM "valid_rows") <> (SELECT COUNT(*) FROM "input_rows") LIMIT 1 ) INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") SELECT "valid_rows"."graph_id", "valid_rows"."id", "valid_rows"."kind", "valid_rows"."from_kind", "valid_rows"."from_id", "valid_rows"."to_kind", "valid_rows"."to_id", "valid_rows"."props", "valid_rows"."match_identity_name", "valid_rows"."match_identity_key", "valid_rows"."valid_from", "valid_rows"."valid_to", "valid_rows"."created_at", "valid_rows"."updated_at" FROM "valid_rows" UNION ALL SELECT "input_rows"."graph_id", CAST(NULL AS text), "input_rows"."kind", "input_rows"."from_kind", "input_rows"."from_id", "input_rows"."to_kind", "input_rows"."to_id", "input_rows"."props", "input_rows"."match_identity_name", "input_rows"."match_identity_key", "input_rows"."valid_from", "input_rows"."valid_to", "input_rows"."created_at", "input_rows"."updated_at" FROM "input_rows" CROSS JOIN "invalid_endpoint" LIMIT (SELECT COUNT(*) FROM "valid_rows") + (SELECT COUNT(*) FROM "invalid_endpoint") RETURNING *
     ["<graph1>",1,"<graph1>","link-new","link","Item","item-c","Item","item-b","{\"label\":\"new\"}","<timestamp>","<timestamp>","<timestamp>"]

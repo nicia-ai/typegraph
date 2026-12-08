@@ -24,6 +24,7 @@ import {
   defineGraph,
   defineNode,
 } from "../src";
+import { isBackendDerivedFrom } from "../src/backend/derive-backend";
 import { UnsupportedBackendCapabilityError } from "../src/errors";
 import { createRetractionCapability } from "../src/provenance";
 import type * as OperationScopeModule from "../src/store/operation-scope";
@@ -328,7 +329,10 @@ describe("a transaction-bound internal enters an operation of its transaction's 
       const operation = enterTransactionOperation(foreign);
       const joined = requireDefined(operationEntrySession(operation));
       expect(joined).not.toBe(session);
-      expect(operation.backend).toBe(transactionBackend(tx));
+      expect(
+        operation.backend === transactionBackend(tx) ||
+          isBackendDerivedFrom(operation.backend, transactionBackend(tx)),
+      ).toBe(true);
       // Two entries from the foreign context are two operations of two
       // bindings: nothing is looked up from the transaction object.
       const again = enterTransactionOperation(foreign);

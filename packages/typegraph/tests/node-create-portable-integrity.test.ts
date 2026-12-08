@@ -248,7 +248,7 @@ describe("portable node create effect boundary", () => {
     },
   );
 
-  it("keeps a complete row-only prefix after an engine-classified later refusal", async () => {
+  it("dooms the transaction and rolls back a partial row-only prefix after a later chunk refusal", async () => {
     // The adapter budgets nine parameters per row. Sixteen binds split a
     // returning batch of two rows into two actual SQLite INSERT statements.
     const { backend: root } = createLocalSqliteBackend({
@@ -284,36 +284,38 @@ describe("portable node create effect boundary", () => {
         },
       });
       const store = createStore(graph, backend);
-      await store.transaction(async (tx) => {
-        await expect(
-          tx.nodes.Note.bulkCreate([
-            { id: "prefix", props: { text: "complete first row" } },
-            { id: "later", props: { text: "refused second row" } },
-          ]),
-        ).rejects.toMatchObject({
-          code: "VALIDATION_ERROR",
-          cause: {
-            details: {
-              reason: "duplicate_key",
-              attempted: [{ kind: "Note", id: "later" }],
+      await expect(
+        store.transaction(async (tx) => {
+          await expect(
+            tx.nodes.Note.bulkCreate([
+              { id: "prefix", props: { text: "complete first row" } },
+              { id: "later", props: { text: "refused second row" } },
+            ]),
+          ).rejects.toMatchObject({
+            code: "VALIDATION_ERROR",
+            cause: {
+              details: {
+                reason: "duplicate_key",
+                attempted: [{ kind: "Note", id: "later" }],
+              },
             },
-          },
-        });
-        await tx.nodes.Note.create(
-          { text: "healthy continuation" },
-          { id: "continued" },
-        );
-      });
+          });
+          await expect(
+            tx.nodes.Note.create(
+              { text: "healthy continuation" },
+              { id: "continued" },
+            ),
+          ).rejects.toMatchObject({ code: "TRANSACTION_DOOMED" });
+        }),
+      ).rejects.toMatchObject({ code: "TRANSACTION_DOOMED" });
       expect(incumbentHidden).toBe(true);
-      expect(await seed.nodes.Note.getById(asNodeId("prefix"))).toMatchObject({
-        text: "complete first row",
-      });
+      expect(await seed.nodes.Note.getById(asNodeId("prefix"))).toBeUndefined();
       expect(await seed.nodes.Note.getById(asNodeId("later"))).toMatchObject({
         text: "incumbent",
       });
       expect(
         await seed.nodes.Note.getById(asNodeId("continued")),
-      ).toMatchObject({ text: "healthy continuation" });
+      ).toBeUndefined();
     } finally {
       await root.close();
     }

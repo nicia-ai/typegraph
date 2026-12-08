@@ -501,39 +501,42 @@ describe("store update verdict fence", () => {
       { kind: "Person", id: NODE_ID },
       { note: "original" },
     );
-    spoofRowBounds(backend, [second.id, third.id], 2);
+    const written = spoofRowBounds(backend, [second.id, third.id], 2);
 
     let caught: unknown;
-    await store.transaction(async (tx) => {
-      try {
-        await tx.edges.knows.bulkUpsertById([
-          {
-            id: edgeId,
-            from: { kind: "Person", id: NODE_ID },
-            to: { kind: "Person", id: OTHER_ID },
-            props: { note: "first" },
-          },
-          {
-            id: second.id,
-            from: { kind: "Person", id: OTHER_ID },
-            to: { kind: "Person", id: NODE_ID },
-            props: { note: "second" },
-            validTo: FUTURE_BOUND,
-          },
-          {
-            id: third.id,
-            from: { kind: "Person", id: NODE_ID },
-            to: { kind: "Person", id: NODE_ID },
-            props: { note: "third" },
-            validTo: MIDDLE_BOUND,
-          },
-        ]);
-      } catch (error) {
-        caught = error;
-      }
-    });
+    await expect(
+      store.transaction(async (tx) => {
+        try {
+          await tx.edges.knows.bulkUpsertById([
+            {
+              id: edgeId,
+              from: { kind: "Person", id: NODE_ID },
+              to: { kind: "Person", id: OTHER_ID },
+              props: { note: "first" },
+            },
+            {
+              id: second.id,
+              from: { kind: "Person", id: OTHER_ID },
+              to: { kind: "Person", id: NODE_ID },
+              props: { note: "second" },
+              validTo: FUTURE_BOUND,
+            },
+            {
+              id: third.id,
+              from: { kind: "Person", id: NODE_ID },
+              to: { kind: "Person", id: NODE_ID },
+              props: { note: "third" },
+              validTo: MIDDLE_BOUND,
+            },
+          ]);
+        } catch (error) {
+          caught = error;
+        }
+      }),
+    ).rejects.toMatchObject({ code: "TRANSACTION_DOOMED" });
 
     expect(caught).toBeInstanceOf(ValidationError);
+    expect(written.filter((id) => id === second.id)).toEqual([]);
     const secondAfter = await edgeRow(backend, second.id);
     expect(rowPropsToObject(secondAfter.props)["note"]).toBe("original");
     expect(secondAfter.valid_to).toBeUndefined();
@@ -555,33 +558,36 @@ describe("store update verdict fence", () => {
       name: "Carol",
       email: "carol@example.com",
     });
-    spoofRowBounds(backend, [OTHER_ID, third.id], 2);
+    const written = spoofRowBounds(backend, [OTHER_ID, third.id], 2);
 
     let caught: unknown;
-    await store.transaction(async (tx) => {
-      try {
-        await tx.nodes.Person.bulkUpsertById([
-          {
-            id: NODE_ID,
-            props: { name: "Alice First", email: "alice@example.com" },
-          },
-          {
-            id: OTHER_ID,
-            props: { name: "Bob Second", email: "bob@example.com" },
-            validTo: FUTURE_BOUND,
-          },
-          {
-            id: third.id,
-            props: { name: "Carol Third", email: "carol@example.com" },
-            validTo: MIDDLE_BOUND,
-          },
-        ]);
-      } catch (error) {
-        caught = error;
-      }
-    });
+    await expect(
+      store.transaction(async (tx) => {
+        try {
+          await tx.nodes.Person.bulkUpsertById([
+            {
+              id: NODE_ID,
+              props: { name: "Alice First", email: "alice@example.com" },
+            },
+            {
+              id: OTHER_ID,
+              props: { name: "Bob Second", email: "bob@example.com" },
+              validTo: FUTURE_BOUND,
+            },
+            {
+              id: third.id,
+              props: { name: "Carol Third", email: "carol@example.com" },
+              validTo: MIDDLE_BOUND,
+            },
+          ]);
+        } catch (error) {
+          caught = error;
+        }
+      }),
+    ).rejects.toMatchObject({ code: "TRANSACTION_DOOMED" });
 
     expect(caught).toBeInstanceOf(ValidationError);
+    expect(written.filter((id) => id === OTHER_ID)).toEqual([]);
     const second = await backend.getNode(graph.id, "Person", OTHER_ID);
     expect(rowPropsToObject(requireDefined(second).props)["name"]).toBe("Bob");
     expect(second?.valid_to).toBeUndefined();
