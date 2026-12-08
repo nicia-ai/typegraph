@@ -101,10 +101,7 @@ export function getAttachedLazyBackendGateState(
  * materializing a lazy backend's member group or triggering gate wrapping.
  * Falls back to `Reflect.get(backend, key) !== undefined` on non-lazy backends.
  */
-export function hasDefinedBackendMember(
-  backend: object,
-  key: string,
-): boolean {
+export function hasDefinedBackendMember(backend: object, key: string): boolean {
   const target = LAZY_TARGETS.get(backend);
   if (target === undefined) {
     return Reflect.get(backend, key) !== undefined;
@@ -376,6 +373,14 @@ function createLazyHandler<Context>(
       return wrapped;
     }
     if (typeof value === "object" && value !== null) {
+      if (
+        key !== "commands" &&
+        key !== "catalog" &&
+        key !== "lineage" &&
+        key !== "recordedTime"
+      ) {
+        return value;
+      }
       if (!claimGateBit(target, key)) return value;
       const wrapped = handler.wrapObject(state, key, value, target);
       if (wrapped !== value) target[key] = wrapped;
@@ -412,7 +417,11 @@ function createLazyHandler<Context>(
       if (!Object.hasOwn(target, key)) {
         const index = pendingGroupOf(target, key);
         if (index !== undefined) {
-          return gateValue(target, key, materialize(target, index, key as string));
+          return gateValue(
+            target,
+            key,
+            materialize(target, index, key as string),
+          );
         }
       }
       return gateValue(target, key, Reflect.get(target, key, receiver));

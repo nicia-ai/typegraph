@@ -68,10 +68,7 @@ import {
   resolveRegisteredAtomicSqlBatchExecutor,
 } from "./capabilities/atomic-sql-program";
 import { carryGraphCommandPortSessionMetadata } from "./command-contract";
-import {
-  backendKeys,
-  carryBackendEvidenceForGate,
-} from "./derive-backend";
+import { backendKeys, carryBackendEvidenceForGate } from "./derive-backend";
 import {
   attachLazyBackendGate,
   getAttachedLazyBackendGateState,
@@ -516,7 +513,11 @@ function handleStatementRejection(
   // 2. A bundled atomic mutation program wraps its own SQL in an internal
   //    savepoint; its typed refusal classes are thrown only after that
   //    savepoint rolled back cleanly.
-  if (isAtomicProgram && trustedBundled && isBundledAtomicProgramRefusal(error)) {
+  if (
+    isAtomicProgram &&
+    trustedBundled &&
+    isBundledAtomicProgramRefusal(error)
+  ) {
     throw error;
   }
 
@@ -1148,10 +1149,12 @@ function wrapCustomTransactionWithProxy<Engine extends TransactionBackend>(
   const proxy = new Proxy(shell, {
     get(_target, property, receiver) {
       const ownerCarrier =
-        receiver !== proxy &&
-        typeof receiver === "object" &&
-        receiver !== null &&
-        GATE_OWNER_OP in receiver ?
+        (
+          receiver !== proxy &&
+          typeof receiver === "object" &&
+          receiver !== null &&
+          GATE_OWNER_OP in receiver
+        ) ?
           (receiver as GatedCarrier)
         : carrier;
       return resolveProperty(
@@ -1189,93 +1192,46 @@ function wrapCustomTransactionWithProxy<Engine extends TransactionBackend>(
 // Public entry points for `operation-scope.ts`
 // ---------------------------------------------------------------------------
 
-function ownerOpFromReceiver(
-  receiver: unknown,
-  native: NativeTransactionState,
-): OperationEffectOwner | undefined {
-  if (
-    typeof receiver === "object" &&
-    receiver !== null &&
-    GATE_OWNER_OP in receiver
-  ) {
-    return (receiver as GatedCarrier)[GATE_OWNER_OP];
+function invokeDirect(
+  fn: (...fnArguments: readonly unknown[]) => unknown,
+  target: object,
+  argc: number,
+  a0: unknown,
+  a1: unknown,
+  a2: unknown,
+  rest: readonly unknown[] | undefined,
+): unknown {
+  if (rest !== undefined) return Reflect.apply(fn, target, rest);
+  switch (argc) {
+    case 0: {
+      return fn.call(target);
+    }
+    case 1: {
+      return fn.call(target, a0);
+    }
+    case 2: {
+      return fn.call(target, a0, a1);
+    }
+    default: {
+      return fn.call(target, a0, a1, a2);
+    }
   }
-  const active = native.calls.activeRoot;
-  return active !== undefined && "hasEffect" in active ?
-      (active as OperationEffectOwner)
-    : undefined;
 }
 
-function executeInPlaceFast(
+function runSlowInPlace(
   state: GateState,
   receiver: unknown,
   member: string,
   kind: StatementKind,
   fn: (...fnArguments: readonly unknown[]) => unknown,
   target: object,
-  args: IArguments | readonly unknown[],
+  argc: number,
+  a0: unknown,
+  a1: unknown,
+  a2: unknown,
+  rest: readonly unknown[] | undefined,
   cleanup: Readonly<{ kind: "rollback" | "release" }> | undefined,
-  canResolveNoChange: boolean,
 ): unknown {
-  if (state.probing) {
-    return Reflect.apply(fn, target, args);
-  }
-  const native = state.native;
-  if (
-    cleanup === undefined &&
-    native.doom.failure === undefined &&
-    native.engine.status === "live" &&
-    native.savepointFrames.length === 0
-  ) {
-    if (kind !== "effect") {
-      try {
-        const result: unknown = Reflect.apply(fn, target, args);
-        if (result instanceof Promise) {
-          return result.then(undefined, (error: unknown) =>
-            handleStatementRejection(state, member, kind, false, error),
-          );
-        }
-        return result;
-      } catch (syncError) {
-        handleStatementRejection(state, member, kind, false, syncError);
-      }
-    }
-    const ownerOp = ownerOpFromReceiver(receiver, native);
-    try {
-      const result: unknown = Reflect.apply(fn, target, args);
-      if (result instanceof Promise) {
-        return result.then(
-          (resolved: unknown) => {
-            if (
-              ownerOp !== undefined &&
-              (!canResolveNoChange ||
-                !isProvenNoChangeResolution(
-                  state.trustedBundled,
-                  member,
-                  resolved,
-                ))
-            ) {
-              ownerOp.hasEffect = true;
-            }
-            return resolved;
-          },
-          (error: unknown) =>
-            handleStatementRejection(state, member, "effect", false, error),
-        );
-      }
-      if (
-        ownerOp !== undefined &&
-        (!canResolveNoChange ||
-          !isProvenNoChangeResolution(state.trustedBundled, member, result))
-      ) {
-        ownerOp.hasEffect = true;
-      }
-      return result;
-    } catch (syncError) {
-      handleStatementRejection(state, member, "effect", false, syncError);
-    }
-  }
-
   const carrier: GatedCarrier = {
     [GATE_RAW]: state.raw,
     [GATE_STATE]: state,
@@ -1292,7 +1248,7 @@ function executeInPlaceFast(
     carrier,
     member,
     kind,
-    () => Reflect.apply(fn, target, args),
+    () => invokeDirect(fn, target, argc, a0, a1, a2, rest),
     cleanup,
     false,
   );
@@ -1302,56 +1258,260 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
   wrapFunction(state, key, fn, target) {
     const memberClass = classifyMember(key);
     if (memberClass === "identity") return fn;
+    const native = state.native;
     if (memberClass === "raw") {
-      const native = state.native;
-      return function gatedRaw(this: unknown, ...args: readonly unknown[]) {
-        return executeInPlaceFast(
-          state,
-          this,
-          key,
-          classifyRawCall(key, args[0]),
-          fn,
-          target,
-          args,
-          resolveRawCleanup(key, args[0], native),
-          false,
-        );
+      const onRejectRead = (error: unknown): never =>
+        handleStatementRejection(state, key, "read", false, error);
+      const onRejectControl = (error: unknown): never =>
+        handleStatementRejection(state, key, "control", false, error);
+      const onRejectEffect = (error: unknown): never =>
+        handleStatementRejection(state, key, "effect", false, error);
+      const onFulfillEffect = (resolved: unknown): unknown => {
+        const active = native.calls.activeRoot;
+        if (active !== undefined) {
+          (active as OperationEffectOwner).hasEffect = true;
+        }
+        return resolved;
+      };
+      return function gatedRaw(
+        this: unknown,
+        a0?: unknown,
+        a1?: unknown,
+        a2?: unknown,
+      ) {
+        const argc = arguments.length;
+        const rest =
+          argc > 3 ?
+            // eslint-disable-next-line prefer-rest-params -- avoid rest-array allocation on the 0-3 arg hot path
+            (Array.prototype.slice.call(arguments) as unknown[])
+          : undefined;
+        if (state.probing) {
+          return invokeDirect(fn, target, argc, a0, a1, a2, rest);
+        }
+        const statementKind = classifyRawCall(key, a0);
+        const cleanup = resolveRawCleanup(key, a0, native);
+        if (
+          cleanup !== undefined ||
+          native.doom.failure !== undefined ||
+          native.engine.status !== "live" ||
+          native.savepointFrames.length > 0
+        ) {
+          return runSlowInPlace(
+            state,
+            this,
+            key,
+            statementKind,
+            fn,
+            target,
+            argc,
+            a0,
+            a1,
+            a2,
+            rest,
+            cleanup,
+          );
+        }
+        if (statementKind !== "effect") {
+          const onReject =
+            statementKind === "read" ? onRejectRead : onRejectControl;
+          try {
+            const result = invokeDirect(fn, target, argc, a0, a1, a2, rest);
+            if (result instanceof Promise) {
+              return result.then(undefined, onReject);
+            }
+            return result;
+          } catch (syncError) {
+            handleStatementRejection(
+              state,
+              key,
+              statementKind,
+              false,
+              syncError,
+            );
+          }
+        }
+        const receiverHasOwner =
+          this !== state.raw &&
+          typeof this === "object" &&
+          this !== null &&
+          Object.hasOwn(this, GATE_OWNER_OP);
+        const ownerOp =
+          receiverHasOwner ? (this as GatedCarrier)[GATE_OWNER_OP] : undefined;
+        try {
+          const result = invokeDirect(fn, target, argc, a0, a1, a2, rest);
+          if (result instanceof Promise) {
+            return result.then(
+              receiverHasOwner ?
+                (resolved: unknown) => {
+                  if (ownerOp !== undefined) ownerOp.hasEffect = true;
+                  return resolved;
+                }
+              : onFulfillEffect,
+              onRejectEffect,
+            );
+          }
+          const targetOwner =
+            receiverHasOwner ? ownerOp : (
+              (native.calls.activeRoot as OperationEffectOwner | undefined)
+            );
+          if (targetOwner !== undefined) targetOwner.hasEffect = true;
+          return result;
+        } catch (syncError) {
+          handleStatementRejection(state, key, "effect", false, syncError);
+        }
       };
     }
     if (memberClass === "read" || memberClass === "control") {
+      const onReject = (error: unknown): never =>
+        handleStatementRejection(state, key, memberClass, false, error);
       return function gatedReadOrControl(
         this: unknown,
-        ...args: readonly unknown[]
+        a0?: unknown,
+        a1?: unknown,
+        a2?: unknown,
       ) {
-        return executeInPlaceFast(
-          state,
-          this,
-          key,
-          memberClass,
-          fn,
-          target,
-          args,
-          undefined,
-          false,
-        );
+        const argc = arguments.length;
+        const rest =
+          argc > 3 ?
+            // eslint-disable-next-line prefer-rest-params -- avoid rest-array allocation on the 0-3 arg hot path
+            (Array.prototype.slice.call(arguments) as unknown[])
+          : undefined;
+        if (state.probing) {
+          return invokeDirect(fn, target, argc, a0, a1, a2, rest);
+        }
+        if (
+          native.doom.failure !== undefined ||
+          native.engine.status !== "live" ||
+          native.savepointFrames.length > 0
+        ) {
+          return runSlowInPlace(
+            state,
+            this,
+            key,
+            memberClass,
+            fn,
+            target,
+            argc,
+            a0,
+            a1,
+            a2,
+            rest,
+            undefined,
+          );
+        }
+        try {
+          const result = invokeDirect(fn, target, argc, a0, a1, a2, rest);
+          if (result instanceof Promise) {
+            return result.then(undefined, onReject);
+          }
+          return result;
+        } catch (syncError) {
+          handleStatementRejection(state, key, memberClass, false, syncError);
+        }
       };
     }
     const canResolveNoChange = NO_CHANGE_RESOLUTION_MEMBERS.has(key);
+    const onReject = (error: unknown): never =>
+      handleStatementRejection(state, key, "effect", false, error);
+    const onFulfill =
+      canResolveNoChange ?
+        (resolved: unknown): unknown => {
+          const active = native.calls.activeRoot;
+          if (
+            active !== undefined &&
+            !isProvenNoChangeResolution(state.trustedBundled, key, resolved)
+          ) {
+            (active as OperationEffectOwner).hasEffect = true;
+          }
+          return resolved;
+        }
+      : (resolved: unknown): unknown => {
+          const active = native.calls.activeRoot;
+          if (active !== undefined) {
+            (active as OperationEffectOwner).hasEffect = true;
+          }
+          return resolved;
+        };
     const bound = function gatedEffect(
       this: unknown,
-      ...args: readonly unknown[]
+      a0?: unknown,
+      a1?: unknown,
+      a2?: unknown,
     ) {
-      return executeInPlaceFast(
-        state,
-        this,
-        key,
-        "effect",
-        fn,
-        target,
-        args,
-        undefined,
-        canResolveNoChange,
-      );
+      const argc = arguments.length;
+      const rest =
+        argc > 3 ?
+          // eslint-disable-next-line prefer-rest-params -- avoid rest-array allocation on the 0-3 arg hot path
+          (Array.prototype.slice.call(arguments) as unknown[])
+        : undefined;
+      if (state.probing) {
+        return invokeDirect(fn, target, argc, a0, a1, a2, rest);
+      }
+      if (
+        native.doom.failure !== undefined ||
+        native.engine.status !== "live" ||
+        native.savepointFrames.length > 0
+      ) {
+        return runSlowInPlace(
+          state,
+          this,
+          key,
+          "effect",
+          fn,
+          target,
+          argc,
+          a0,
+          a1,
+          a2,
+          rest,
+          undefined,
+        );
+      }
+      const receiverHasOwner =
+        this !== state.raw &&
+        typeof this === "object" &&
+        this !== null &&
+        Object.hasOwn(this, GATE_OWNER_OP);
+      const ownerOp =
+        receiverHasOwner ? (this as GatedCarrier)[GATE_OWNER_OP] : undefined;
+      try {
+        const result = invokeDirect(fn, target, argc, a0, a1, a2, rest);
+        if (result instanceof Promise) {
+          return result.then(
+            receiverHasOwner ?
+              (resolved: unknown) => {
+                if (
+                  ownerOp !== undefined &&
+                  (!canResolveNoChange ||
+                    !isProvenNoChangeResolution(
+                      state.trustedBundled,
+                      key,
+                      resolved,
+                    ))
+                ) {
+                  ownerOp.hasEffect = true;
+                }
+                return resolved;
+              }
+            : onFulfill,
+            onReject,
+          );
+        }
+        const targetOwner =
+          receiverHasOwner ? ownerOp : (
+            (native.calls.activeRoot as OperationEffectOwner | undefined)
+          );
+        if (
+          targetOwner !== undefined &&
+          (!canResolveNoChange ||
+            !isProvenNoChangeResolution(state.trustedBundled, key, result))
+        ) {
+          targetOwner.hasEffect = true;
+        }
+        return result;
+      } catch (syncError) {
+        handleStatementRejection(state, key, "effect", false, syncError);
+      }
     };
     if (
       (key === "compareAndSetNode" || key === "updateNodeSet") &&
@@ -1359,7 +1519,10 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
     ) {
       markBundledNodeSetUpdateMember(bound);
     }
-    if (key === "claimEdgeCardinalityGuarded" && isBundledGuardedEdgeClaim(fn)) {
+    if (
+      key === "claimEdgeCardinalityGuarded" &&
+      isBundledGuardedEdgeClaim(fn)
+    ) {
       markBundledGuardedEdgeClaim(bound);
     }
     return bound;
@@ -1394,8 +1557,7 @@ export function wrapTransactionWithGate<Engine extends TransactionBackend>(
   native: NativeTransactionState,
 ): Engine {
   const existingLazyState = getAttachedLazyBackendGateState(raw) as
-    | GateState
-    | undefined;
+    GateState | undefined;
   if (existingLazyState?.native === native) {
     return raw;
   }
@@ -1453,8 +1615,7 @@ export function bindOperationGateTarget<Engine extends TransactionBackend>(
   ownerOp: OperationEffectOwner,
 ): Engine {
   const attachedLazyState = getAttachedLazyBackendGateState(gated) as
-    | GateState
-    | undefined;
+    GateState | undefined;
   let bound: Engine;
   if (attachedLazyState === undefined) {
     const source = gated as unknown as GatedCarrier;
