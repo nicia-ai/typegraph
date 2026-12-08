@@ -48,52 +48,37 @@ const LAZY_BUILT_GROUPS = Symbol("lazyBackendBuiltGroups");
 const LAZY_META = Symbol("lazyBackendMeta");
 const LAZY_GATE_STATE = Symbol("lazyBackendGateState");
 const LAZY_GATE_HANDLER = Symbol("lazyBackendGateHandler");
-const LAZY_GATED_0 = Symbol("lazyBackendGated0");
-const LAZY_GATED_1 = Symbol("lazyBackendGated1");
-const LAZY_GATED_2 = Symbol("lazyBackendGated2");
-const LAZY_GATED_3 = Symbol("lazyBackendGated3");
-const LAZY_GATED_EXTRA = Symbol("lazyBackendGatedExtra");
+const LAZY_RAW_GROUPS = Symbol("lazyBackendRawGroups");
 const LAZY_TARGETS = new WeakMap<object, LazyTarget<unknown>>();
-const LAZY_READONLY_GATE_CACHE = new WeakMap<object, Map<string, unknown>>();
-let readonlyGateCacheUsed = false;
 
-function storeGatedMember(
-  target: LazyTarget<unknown>,
-  key: string,
-  original: unknown,
-  wrapped: unknown,
-): unknown {
-  try {
-    target[key] = wrapped;
-    return wrapped;
-  } catch {
-    const descriptor = Object.getOwnPropertyDescriptor(target, key);
-    if (
-      descriptor !== undefined &&
-      !descriptor.configurable &&
-      !descriptor.writable &&
-      "value" in descriptor
-    ) {
-      return original;
-    }
-    readonlyGateCacheUsed = true;
-    let cache = LAZY_READONLY_GATE_CACHE.get(target);
-    if (cache === undefined) {
-      cache = new Map();
-      LAZY_READONLY_GATE_CACHE.set(target, cache);
-    }
-    cache.set(key, wrapped);
-    return wrapped;
-  }
+function isGatedSubObjectKey(key: string): boolean {
+  return (
+    key === "commands" ||
+    key === "catalog" ||
+    key === "lineage" ||
+    key === "recordedTime"
+  );
 }
 
-function readCachedGatedMember(
-  target: LazyTarget<unknown>,
+function wrapGatedMember(
+  state: object,
+  handler: LazyBackendGateHandler,
   key: string,
-  fallback: unknown,
+  value: unknown,
+  target: object,
 ): unknown {
-  if (!readonlyGateCacheUsed) return fallback;
-  return LAZY_READONLY_GATE_CACHE.get(target)?.get(key) ?? fallback;
+  if (typeof value === "function") {
+    return handler.wrapFunction(
+      state,
+      key,
+      value as (...fnArguments: readonly unknown[]) => unknown,
+      target,
+    );
+  }
+  if (typeof value === "object" && value !== null && isGatedSubObjectKey(key)) {
+    return handler.wrapObject(state, key, value, target);
+  }
+  return value;
 }
 
 /**
@@ -151,6 +136,17 @@ export function hasDefinedBackendMember(backend: object, key: string): boolean {
   if (Object.hasOwn(target, key)) {
     return target[key] !== undefined;
   }
+  const rawGroups = target[LAZY_RAW_GROUPS];
+  if (rawGroups !== undefined) {
+    const meta = target[LAZY_META];
+    const index = meta?.groupOfKey.get(key);
+    if (index !== undefined) {
+      const rawGroup = rawGroups[index];
+      if (rawGroup !== undefined) {
+        return Object.hasOwn(rawGroup, key) && rawGroup[key] !== undefined;
+      }
+    }
+  }
   return target[LAZY_META]?.definedKeys.has(key) === true;
 }
 
@@ -165,8 +161,24 @@ export function attachLazyBackendGate<State extends object>(
 ): boolean {
   const target = LAZY_TARGETS.get(backend);
   if (target === undefined || !Object.isExtensible(target)) return false;
+  const typedHandler = handler as LazyBackendGateHandler;
+  // Wrap any already-present own members (typically only eager `executeRaw`)
+  // in place so every own property on `target` is guaranteed gated and the
+  // hot `get` trap can return `target[key]` directly without per-read checks.
+  for (const key of Object.keys(target)) {
+    const value = target[key];
+    const wrapped = wrapGatedMember(state, typedHandler, key, value, target);
+    if (wrapped === value) continue;
+    const descriptor = Object.getOwnPropertyDescriptor(target, key);
+    if (descriptor !== undefined && !descriptor.writable) {
+      if (!descriptor.configurable) continue;
+      Object.defineProperty(target, key, { ...descriptor, value: wrapped });
+    } else {
+      target[key] = wrapped;
+    }
+  }
   target[LAZY_GATE_STATE] = state;
-  target[LAZY_GATE_HANDLER] = handler as LazyBackendGateHandler;
+  target[LAZY_GATE_HANDLER] = typedHandler;
   return true;
 }
 
@@ -175,6 +187,7 @@ const MAX_LAZY_GROUPS = 31;
 
 type LazyFactoryMeta = Readonly<{
   definedKeys: ReadonlySet<string>;
+  groupOfKey: ReadonlyMap<string, number>;
   resolveShapeToken: (target: object) => object;
 }>;
 
@@ -185,11 +198,7 @@ type LazyTarget<Context> = Record<PropertyKey, unknown> & {
   [LAZY_META]?: LazyFactoryMeta;
   [LAZY_GATE_STATE]?: object | undefined;
   [LAZY_GATE_HANDLER]?: LazyBackendGateHandler | undefined;
-  [LAZY_GATED_0]?: number;
-  [LAZY_GATED_1]?: number;
-  [LAZY_GATED_2]?: number;
-  [LAZY_GATED_3]?: number;
-  [LAZY_GATED_EXTRA]?: Set<string> | undefined;
+  [LAZY_RAW_GROUPS]?: (Record<string, unknown> | undefined)[] | undefined;
 };
 
 /** Key strings only, never a member: a recorded map pins no transaction. */
@@ -197,8 +206,6 @@ type LazyKeyMap = Readonly<{
   groupOfKey: ReadonlyMap<string, number>;
   /** Each group's keys in build order; empty for an eager group, whose keys are recorded per object. */
   keysOfGroup: readonly (readonly string[])[];
-  /** Dense integer IDs (0..N) for O(1) bitmask tracking of gated keys. */
-  keyIdOfKey: Map<string, number>;
   /** Lazy keys whose recorded member value was not `undefined`. */
   definedKeys: ReadonlySet<string>;
 }>;
@@ -216,11 +223,7 @@ function isPrivateKey(key: PropertyKey): boolean {
     key === LAZY_META ||
     key === LAZY_GATE_STATE ||
     key === LAZY_GATE_HANDLER ||
-    key === LAZY_GATED_0 ||
-    key === LAZY_GATED_1 ||
-    key === LAZY_GATED_2 ||
-    key === LAZY_GATED_3 ||
-    key === LAZY_GATED_EXTRA
+    key === LAZY_RAW_GROUPS
   );
 }
 
@@ -267,7 +270,6 @@ function recordKeyMap<Context>(
   builtGroups: readonly Readonly<Record<string, unknown>>[],
 ): LazyKeyMap {
   const groupOfKey = new Map<string, number>();
-  const keyIdOfKey = new Map<string, number>();
   const definedKeys = new Set<string>();
   const keysOfGroup: string[][] = [];
   for (const [index, members] of builtGroups.entries()) {
@@ -277,11 +279,10 @@ function recordKeyMap<Context>(
       const prior = groupOfKey.get(key);
       if (prior !== undefined) refuseSharedKey(groups, key, [prior, index]);
       groupOfKey.set(key, index);
-      keyIdOfKey.set(key, keyIdOfKey.size);
       if (members[key] !== undefined) definedKeys.add(key);
     }
   }
-  return { groupOfKey, keysOfGroup, keyIdOfKey, definedKeys };
+  return { groupOfKey, keysOfGroup, definedKeys };
 }
 
 function defineMembers(
@@ -304,22 +305,11 @@ function createLazyHandler<Context>(
   keyMap: LazyKeyMap,
   eagerKeysOfTarget: WeakMap<object, EagerKeysByGroup>,
 ): ProxyHandler<LazyTarget<Context>> {
-  function pendingGroupOf(
-    target: LazyTarget<Context>,
-    key: PropertyKey,
-  ): number | undefined {
-    if (typeof key !== "string") return undefined;
-    const index = keyMap.groupOfKey.get(key);
-    const built = target[LAZY_BUILT_GROUPS];
-    if (index === undefined || built === undefined) return undefined;
-    return (built & (1 << index)) === 0 ? index : undefined;
-  }
-
-  function materialize(
+  function buildGroupMembers(
     target: LazyTarget<Context>,
     index: number,
     key: string,
-  ): unknown {
+  ): Readonly<Record<string, unknown>> {
     const group = groupAt(groups, index);
     if (buildingGroupName !== undefined) {
       throw new CompilerInvariantError(
@@ -346,116 +336,74 @@ function createLazyHandler<Context>(
       );
     }
     target[LAZY_BUILT_GROUPS] = built | (1 << index);
-    defineMembers(target, members);
-    return target[key];
+    return members;
+  }
+
+  function hasPendingOrStashed(
+    target: LazyTarget<Context>,
+    key: PropertyKey,
+  ): boolean {
+    if (typeof key !== "string") return false;
+    const index = keyMap.groupOfKey.get(key);
+    const built = target[LAZY_BUILT_GROUPS];
+    if (index === undefined || built === undefined) return false;
+    if ((built & (1 << index)) === 0) return true;
+    const rawGroup = target[LAZY_RAW_GROUPS]?.[index];
+    return rawGroup !== undefined && Object.hasOwn(rawGroup, key);
+  }
+
+  function materialize(
+    target: LazyTarget<Context>,
+    index: number,
+    key: string,
+  ): unknown {
+    const state = target[LAZY_GATE_STATE];
+    if (state === undefined) {
+      const members = buildGroupMembers(target, index, key);
+      defineMembers(target, members);
+      return target[key];
+    }
+    let rawGroups = target[LAZY_RAW_GROUPS];
+    let rawGroup = rawGroups?.[index];
+    if (rawGroup === undefined) {
+      rawGroup = buildGroupMembers(target, index, key);
+      if (rawGroups === undefined) {
+        rawGroups = [];
+        target[LAZY_RAW_GROUPS] = rawGroups;
+      }
+      rawGroups[index] = rawGroup;
+    }
+    if (!Object.hasOwn(rawGroup, key)) return undefined;
+    const rawValue = rawGroup[key];
+    const handler = target[LAZY_GATE_HANDLER];
+    const value =
+      handler === undefined ? rawValue : (
+        wrapGatedMember(state, handler, key, rawValue, target)
+      );
+    target[key] = value;
+    return value;
   }
 
   function readMember(target: LazyTarget<Context>, key: PropertyKey): unknown {
-    const index = pendingGroupOf(target, key);
-    return index === undefined || typeof key !== "string" ?
-        target[key]
-      : materialize(target, index, key);
-  }
-
-  function claimGateBit(target: LazyTarget<Context>, key: string): boolean {
-    let keyId = keyMap.keyIdOfKey.get(key);
-    if (keyId === undefined) {
-      keyId = keyMap.keyIdOfKey.size;
-      keyMap.keyIdOfKey.set(key, keyId);
+    if (Object.hasOwn(target, key)) return target[key];
+    if (typeof key !== "string") return target[key];
+    const index = keyMap.groupOfKey.get(key);
+    const built = target[LAZY_BUILT_GROUPS];
+    if (index === undefined || built === undefined) return target[key];
+    if ((built & (1 << index)) === 0) {
+      return materialize(target, index, key);
     }
-    if (keyId < 124) {
-      const slot = keyId >>> 5;
-      const bit = 1 << (keyId & 31);
-      if (slot === 0) {
-        const mask = target[LAZY_GATED_0] ?? 0;
-        if ((mask & bit) !== 0) return false;
-        target[LAZY_GATED_0] = mask | bit;
-        return true;
-      }
-      if (slot === 1) {
-        const mask = target[LAZY_GATED_1] ?? 0;
-        if ((mask & bit) !== 0) return false;
-        target[LAZY_GATED_1] = mask | bit;
-        return true;
-      }
-      if (slot === 2) {
-        const mask = target[LAZY_GATED_2] ?? 0;
-        if ((mask & bit) !== 0) return false;
-        target[LAZY_GATED_2] = mask | bit;
-        return true;
-      }
-      const mask = target[LAZY_GATED_3] ?? 0;
-      if ((mask & bit) !== 0) return false;
-      target[LAZY_GATED_3] = mask | bit;
-      return true;
+    const rawGroup = target[LAZY_RAW_GROUPS]?.[index];
+    if (rawGroup !== undefined && Object.hasOwn(rawGroup, key)) {
+      return materialize(target, index, key);
     }
-    let extra = target[LAZY_GATED_EXTRA];
-    if (extra === undefined) {
-      extra = new Set<string>();
-      target[LAZY_GATED_EXTRA] = extra;
-    }
-    if (extra.has(key)) return false;
-    extra.add(key);
-    return true;
-  }
-
-  function gateValue(
-    target: LazyTarget<Context>,
-    key: PropertyKey,
-    value: unknown,
-  ): unknown {
-    const state = target[LAZY_GATE_STATE];
-    if (state === undefined || typeof key !== "string" || value === undefined) {
-      return value;
-    }
-    const handler = target[LAZY_GATE_HANDLER];
-    if (handler === undefined) return value;
-    if (typeof value === "function") {
-      if (!claimGateBit(target, key)) {
-        return readCachedGatedMember(target, key, value);
-      }
-      const wrapped = handler.wrapFunction(
-        state,
-        key,
-        value as (...fnArguments: readonly unknown[]) => unknown,
-        target,
-      );
-      if (wrapped !== value) {
-        return storeGatedMember(target, key, value, wrapped);
-      }
-      return wrapped;
-    }
-    if (typeof value === "object" && value !== null) {
-      if (
-        key !== "commands" &&
-        key !== "catalog" &&
-        key !== "lineage" &&
-        key !== "recordedTime"
-      ) {
-        return value;
-      }
-      if (!claimGateBit(target, key)) {
-        return readCachedGatedMember(target, key, value);
-      }
-      const wrapped = handler.wrapObject(state, key, value, target);
-      if (wrapped !== value) {
-        return storeGatedMember(target, key, value, wrapped);
-      }
-      return wrapped;
-    }
-    return value;
+    return target[key];
   }
 
   function materializeAll(target: LazyTarget<Context>): void {
     for (const keys of keyMap.keysOfGroup) {
       for (const key of keys) {
-        const value = readMember(target, key);
-        gateValue(target, key, value);
-      }
-    }
-    if (target[LAZY_GATE_STATE] !== undefined) {
-      for (const key of Object.keys(target)) {
-        gateValue(target, key, target[key]);
+        readMember(target, key);
       }
     }
     Reflect.deleteProperty(target, LAZY_CONTEXT);
@@ -463,80 +411,41 @@ function createLazyHandler<Context>(
     Reflect.deleteProperty(target, LAZY_META);
     Reflect.deleteProperty(target, LAZY_GATE_STATE);
     Reflect.deleteProperty(target, LAZY_GATE_HANDLER);
-    Reflect.deleteProperty(target, LAZY_GATED_0);
-    Reflect.deleteProperty(target, LAZY_GATED_1);
-    Reflect.deleteProperty(target, LAZY_GATED_2);
-    Reflect.deleteProperty(target, LAZY_GATED_3);
-    Reflect.deleteProperty(target, LAZY_GATED_EXTRA);
+    Reflect.deleteProperty(target, LAZY_RAW_GROUPS);
   }
 
   return {
     get(target, key, receiver) {
-      if (Object.hasOwn(target, key)) {
-        const value = target[key];
-        const state = target[LAZY_GATE_STATE];
-        if (state === undefined || typeof key !== "string") return value;
-        if (typeof value === "function") {
-          if (!claimGateBit(target, key)) {
-            return readCachedGatedMember(target, key, value);
+      if (Object.hasOwn(target, key)) return target[key];
+      if (typeof key === "string") {
+        const index = keyMap.groupOfKey.get(key);
+        const built = target[LAZY_BUILT_GROUPS];
+        if (index !== undefined && built !== undefined) {
+          if ((built & (1 << index)) === 0) {
+            return materialize(target, index, key);
           }
-          const handler = target[LAZY_GATE_HANDLER];
-          if (handler === undefined) return value;
-          const wrapped = handler.wrapFunction(
-            state,
-            key,
-            value as (...fnArguments: readonly unknown[]) => unknown,
-            target,
-          );
-          if (wrapped !== value) {
-            return storeGatedMember(target, key, value, wrapped);
+          const rawGroup = target[LAZY_RAW_GROUPS]?.[index];
+          if (rawGroup !== undefined && Object.hasOwn(rawGroup, key)) {
+            return materialize(target, index, key);
           }
-          return wrapped;
         }
-        if (
-          value !== null &&
-          typeof value === "object" &&
-          (key === "commands" ||
-            key === "catalog" ||
-            key === "lineage" ||
-            key === "recordedTime")
-        ) {
-          if (!claimGateBit(target, key)) {
-            return readCachedGatedMember(target, key, value);
-          }
-          const handler = target[LAZY_GATE_HANDLER];
-          if (handler === undefined) return value;
-          const wrapped = handler.wrapObject(state, key, value, target);
-          if (wrapped !== value) {
-            return storeGatedMember(target, key, value, wrapped);
-          }
-          return wrapped;
-        }
-        return value;
-      }
-      const index = pendingGroupOf(target, key);
-      if (index !== undefined) {
-        return gateValue(
-          target,
-          key,
-          materialize(target, index, key as string),
-        );
       }
       return Reflect.get(target, key, receiver);
     },
     has(target, key) {
       if (isPrivateKey(key)) return false;
-      return pendingGroupOf(target, key) !== undefined || key in target;
+      return (
+        Object.hasOwn(target, key) ||
+        hasPendingOrStashed(target, key) ||
+        key in target
+      );
     },
     ownKeys(target) {
       const eagerKeys = eagerKeysOfTarget.get(target);
       const keys: (string | symbol)[] = [];
       for (const [index, recordedKeys] of keyMap.keysOfGroup.entries()) {
         for (const key of eagerKeys?.[index] ?? recordedKeys) {
-          if (
-            Object.hasOwn(target, key) ||
-            pendingGroupOf(target, key) !== undefined
-          ) {
+          if (Object.hasOwn(target, key) || hasPendingOrStashed(target, key)) {
             keys.push(key);
           }
         }
@@ -555,6 +464,15 @@ function createLazyHandler<Context>(
     },
     deleteProperty(target, key) {
       readMember(target, key);
+      if (typeof key === "string") {
+        const index = keyMap.groupOfKey.get(key);
+        if (index !== undefined) {
+          const rawGroup = target[LAZY_RAW_GROUPS]?.[index];
+          if (rawGroup !== undefined && Object.hasOwn(rawGroup, key)) {
+            Reflect.deleteProperty(rawGroup, key);
+          }
+        }
+      }
       return Reflect.deleteProperty(target, key);
     },
     preventExtensions(target) {
@@ -564,7 +482,7 @@ function createLazyHandler<Context>(
     getOwnPropertyDescriptor(target, key) {
       if (isPrivateKey(key)) return;
       const own = Reflect.getOwnPropertyDescriptor(target, key);
-      if (own !== undefined || pendingGroupOf(target, key) === undefined) {
+      if (own !== undefined || !hasPendingOrStashed(target, key)) {
         return own;
       }
       return {
@@ -706,11 +624,7 @@ export function createLazyBackendFactory<Context, Backend extends object>(
       [LAZY_META]: recorded?.meta,
       [LAZY_GATE_STATE]: undefined,
       [LAZY_GATE_HANDLER]: undefined,
-      [LAZY_GATED_0]: 0,
-      [LAZY_GATED_1]: 0,
-      [LAZY_GATED_2]: 0,
-      [LAZY_GATED_3]: 0,
-      [LAZY_GATED_EXTRA]: undefined,
+      [LAZY_RAW_GROUPS]: undefined,
     } as LazyTarget<Context>;
     if (recorded === undefined) {
       const builtGroups = groups.map((group) =>
@@ -719,6 +633,7 @@ export function createLazyBackendFactory<Context, Backend extends object>(
       const keyMap = recordKeyMap(groups, builtGroups);
       const meta: LazyFactoryMeta = {
         definedKeys: keyMap.definedKeys,
+        groupOfKey: keyMap.groupOfKey,
         resolveShapeToken,
       };
       recorded = {

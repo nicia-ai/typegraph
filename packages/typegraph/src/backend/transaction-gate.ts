@@ -1461,19 +1461,10 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
     if (memberClass === "identity") return fn;
     const native = state.native;
     if (memberClass === "raw") {
-      const onRejectRead = (error: unknown): never =>
-        handleStatementRejection(state, key, "read", false, error);
-      const onRejectControl = (error: unknown): never =>
-        handleStatementRejection(state, key, "control", false, error);
-      const onRejectEffect = (error: unknown): never =>
-        handleStatementRejection(state, key, "effect", false, error);
-      const onFulfillEffect = (resolved: unknown): unknown => {
-        const active = native.calls.activeRoot;
-        if (active !== undefined) {
-          (active as OperationEffectOwner).hasEffect = true;
-        }
-        return resolved;
-      };
+      let onRejectRead: ((error: unknown) => never) | undefined;
+      let onRejectControl: ((error: unknown) => never) | undefined;
+      let onRejectEffect: ((error: unknown) => never) | undefined;
+      let onFulfillEffect: ((resolved: unknown) => unknown) | undefined;
       return function gatedRaw(
         this: unknown,
         a0?: unknown,
@@ -1513,8 +1504,6 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
           );
         }
         if (statementKind !== "effect") {
-          const onReject =
-            statementKind === "read" ? onRejectRead : onRejectControl;
           try {
             beginSyncFulfilledCapture();
             const result = invokeDirect(fn, target, argc, a0, a1, a2, rest);
@@ -1523,6 +1512,18 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
               return result;
             }
             if (result instanceof Promise) {
+              const onReject =
+                statementKind === "read" ?
+                  (onRejectRead ??= (error: unknown): never =>
+                    handleStatementRejection(state, key, "read", false, error))
+                : (onRejectControl ??= (error: unknown): never =>
+                    handleStatementRejection(
+                      state,
+                      key,
+                      "control",
+                      false,
+                      error,
+                    ));
               return result.then(undefined, onReject);
             }
             return result;
@@ -1563,8 +1564,15 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
                   if (ownerOp !== undefined) ownerOp.hasEffect = true;
                   return resolved;
                 }
-              : onFulfillEffect,
-              onRejectEffect,
+              : (onFulfillEffect ??= (resolved: unknown): unknown => {
+                  const active = native.calls.activeRoot;
+                  if (active !== undefined) {
+                    (active as OperationEffectOwner).hasEffect = true;
+                  }
+                  return resolved;
+                }),
+              (onRejectEffect ??= (error: unknown): never =>
+                handleStatementRejection(state, key, "effect", false, error)),
             );
           }
           const targetOwner =
@@ -1580,8 +1588,7 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
       };
     }
     if (memberClass === "read" || memberClass === "control") {
-      const onReject = (error: unknown): never =>
-        handleStatementRejection(state, key, memberClass, false, error);
+      let onReject: ((error: unknown) => never) | undefined;
       return function gatedReadOrControl(
         this: unknown,
         a0?: unknown,
@@ -1623,7 +1630,17 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
           const syncFulfilled = endSyncFulfilledCapture(result);
           if (result === RESOLVED_VOID_PROMISE || syncFulfilled) return result;
           if (result instanceof Promise) {
-            return result.then(undefined, onReject);
+            return result.then(
+              undefined,
+              (onReject ??= (error: unknown): never =>
+                handleStatementRejection(
+                  state,
+                  key,
+                  memberClass,
+                  false,
+                  error,
+                )),
+            );
           }
           return result;
         } catch (syncError) {
@@ -1634,34 +1651,8 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
     }
     const canResolveNoChange = NO_CHANGE_RESOLUTION_MEMBERS.has(key);
     const isInsertReceiptMember = NODE_INSERT_RECEIPT_MEMBERS.has(key);
-    const onReject = (error: unknown): never =>
-      handleStatementRejection(
-        state,
-        key,
-        "effect",
-        false,
-        error,
-        native.calls.activeRoot as OperationEffectOwner | undefined,
-      );
-    const onFulfill =
-      canResolveNoChange ?
-        (resolved: unknown): unknown => {
-          const active = native.calls.activeRoot;
-          if (
-            active !== undefined &&
-            !isProvenNoChangeResolution(state.trustedBundled, key, resolved)
-          ) {
-            (active as OperationEffectOwner).hasEffect = true;
-          }
-          return resolved;
-        }
-      : (resolved: unknown): unknown => {
-          const active = native.calls.activeRoot;
-          if (active !== undefined) {
-            (active as OperationEffectOwner).hasEffect = true;
-          }
-          return resolved;
-        };
+    let onReject: ((error: unknown) => never) | undefined;
+    let onFulfill: ((resolved: unknown) => unknown) | undefined;
     const bound = function gatedEffect(
       this: unknown,
       a0?: unknown,
@@ -1738,7 +1729,29 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
                 }
                 return resolved;
               }
-            : onFulfill,
+            : (onFulfill ??=
+                canResolveNoChange ?
+                  (resolved: unknown): unknown => {
+                    const active = native.calls.activeRoot;
+                    if (
+                      active !== undefined &&
+                      !isProvenNoChangeResolution(
+                        state.trustedBundled,
+                        key,
+                        resolved,
+                      )
+                    ) {
+                      (active as OperationEffectOwner).hasEffect = true;
+                    }
+                    return resolved;
+                  }
+                : (resolved: unknown): unknown => {
+                    const active = native.calls.activeRoot;
+                    if (active !== undefined) {
+                      (active as OperationEffectOwner).hasEffect = true;
+                    }
+                    return resolved;
+                  }),
             receiverHasOwner || isInsertReceiptMember ?
               (error: unknown) =>
                 handleStatementRejection(
@@ -1752,7 +1765,15 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
                     { member: fn, firstArgument: a0 }
                   : undefined,
                 )
-            : onReject,
+            : (onReject ??= (error: unknown): never =>
+                handleStatementRejection(
+                  state,
+                  key,
+                  "effect",
+                  false,
+                  error,
+                  native.calls.activeRoot as OperationEffectOwner | undefined,
+                )),
           );
         }
         if (
