@@ -72,7 +72,12 @@ import {
   backendKeys,
   carryBackendEvidenceForGate,
 } from "./derive-backend";
-import { getLazyBackendShapeToken } from "./lazy-backend";
+import {
+  attachLazyBackendGate,
+  getAttachedLazyBackendGate,
+  getLazyBackendShapeToken,
+  type LazyBackendGate,
+} from "./lazy-backend";
 import { GRAPH_BACKEND_MEMBER_CLASSES } from "./member-classes";
 import {
   isBundledCommandsExecute,
@@ -105,6 +110,7 @@ const GATE_OWNER_OP: unique symbol = Symbol("typegraph.gateOwnerOp");
 const GATE_COMMANDS_CACHE: unique symbol = Symbol("typegraph.gateCommands");
 const GATE_SUB_OBJECT_CACHE: unique symbol = Symbol("typegraph.gateSubObjects");
 const GATE_BOUND_CACHE: unique symbol = Symbol("typegraph.gateBound");
+const GATE_RAW_FN: unique symbol = Symbol("typegraph.gateRawFn");
 
 /** Tracks gated targets whose underlying raw backend is an undecorated bundled tx. */
 const TRUSTED_BUNDLED_TARGETS = new WeakSet<object>();
@@ -477,7 +483,10 @@ async function runLivenessProbe(state: GateState): Promise<void> {
   const originalCause = native.engine.failure?.cause;
   state.probing = true;
   try {
-    await raw.execute(asCompiledControlRowsSql(sql`SELECT 1`));
+    const rawExecute =
+      (raw.execute as { [GATE_RAW_FN]?: typeof raw.execute })[GATE_RAW_FN] ??
+      raw.execute;
+    await rawExecute.call(raw, asCompiledControlRowsSql(sql`SELECT 1`));
     clearNativeTransactionNeedsProbe(native);
   } catch (probeError) {
     const cause = originalCause ?? probeError;
@@ -847,6 +856,18 @@ function getBoundCache(carrier: GatedCarrier): Record<string, unknown> {
   return cache;
 }
 
+function unwrapGateRawFunction(
+  fn: (...fnArguments: readonly unknown[]) => unknown,
+): (...fnArguments: readonly unknown[]) => unknown {
+  return (
+    (
+      fn as {
+        [GATE_RAW_FN]?: (...fnArguments: readonly unknown[]) => unknown;
+      }
+    )[GATE_RAW_FN] ?? fn
+  );
+}
+
 function bindBundledRawMethod(carrier: GatedCarrier, key: string): unknown {
   const cache = getBoundCache(carrier);
   if (key in cache) return cache[key];
@@ -856,7 +877,9 @@ function bindBundledRawMethod(carrier: GatedCarrier, key: string): unknown {
     cache[key] = rawValue;
     return rawValue;
   }
-  const fn = rawValue as (...fnArguments: readonly unknown[]) => unknown;
+  const fn = unwrapGateRawFunction(
+    rawValue as (...fnArguments: readonly unknown[]) => unknown,
+  );
   const native = carrier[GATE_STATE].native;
   const bound = (...args: readonly unknown[]) => {
     const statementKind = classifyRawCall(key, args[0]);
@@ -889,7 +912,9 @@ function bindBundledMemberMethod(
     cache[key] = rawValue;
     return rawValue;
   }
-  const fn = rawValue as (...fnArguments: readonly unknown[]) => unknown;
+  const fn = unwrapGateRawFunction(
+    rawValue as (...fnArguments: readonly unknown[]) => unknown,
+  );
   const canResolveNoChange =
     statementKind === "effect" && NO_CHANGE_RESOLUTION_MEMBERS.has(key);
   const bound = (...args: readonly unknown[]) =>
@@ -903,8 +928,15 @@ function bindBundledMemberMethod(
       undefined,
       canResolveNoChange,
     );
-  if (isBundledNodeSetUpdateMember(fn)) markBundledNodeSetUpdateMember(bound);
-  if (isBundledGuardedEdgeClaim(fn)) markBundledGuardedEdgeClaim(bound);
+  if (
+    (key === "compareAndSetNode" || key === "updateNodeSet") &&
+    isBundledNodeSetUpdateMember(fn)
+  ) {
+    markBundledNodeSetUpdateMember(bound);
+  }
+  if (key === "claimEdgeCardinalityGuarded" && isBundledGuardedEdgeClaim(fn)) {
+    markBundledGuardedEdgeClaim(bound);
+  }
   cache[key] = bound;
   return bound;
 }
@@ -1177,6 +1209,91 @@ function wrapCustomTransactionWithProxy<Engine extends TransactionBackend>(
 // Public entry points for `operation-scope.ts`
 // ---------------------------------------------------------------------------
 
+function createInPlaceLazyGate(
+  raw: TransactionBackend,
+  state: GateState,
+): LazyBackendGate {
+  const carrier: GatedCarrier = {
+    [GATE_RAW]: raw,
+    [GATE_STATE]: state,
+    [GATE_OWNER_OP]: undefined,
+  };
+  const native = state.native;
+  return {
+    state,
+    wrapFunction(key, fn, target) {
+      const memberClass = classifyMember(key);
+      if (memberClass === "identity") return fn;
+      let bound: (...fnArguments: readonly unknown[]) => unknown;
+      if (memberClass === "raw") {
+        bound = (...args: readonly unknown[]) =>
+          executeGatedMethod(
+            carrier,
+            key,
+            classifyRawCall(key, args[0]),
+            fn,
+            target,
+            args,
+            resolveRawCleanup(key, args[0], native),
+            false,
+          );
+      } else if (memberClass === "read" || memberClass === "control") {
+        bound = (...args: readonly unknown[]) =>
+          executeGatedMethod(
+            carrier,
+            key,
+            memberClass,
+            fn,
+            target,
+            args,
+            undefined,
+            false,
+          );
+      } else {
+        const canResolveNoChange = NO_CHANGE_RESOLUTION_MEMBERS.has(key);
+        bound = (...args: readonly unknown[]) =>
+          executeGatedMethod(
+            carrier,
+            key,
+            "effect",
+            fn,
+            target,
+            args,
+            undefined,
+            canResolveNoChange,
+          );
+        if (
+          (key === "compareAndSetNode" || key === "updateNodeSet") &&
+          isBundledNodeSetUpdateMember(fn)
+        ) {
+          markBundledNodeSetUpdateMember(bound);
+        }
+        if (
+          key === "claimEdgeCardinalityGuarded" &&
+          isBundledGuardedEdgeClaim(fn)
+        ) {
+          markBundledGuardedEdgeClaim(bound);
+        }
+      }
+      (
+        bound as {
+          [GATE_RAW_FN]?: (...fnArguments: readonly unknown[]) => unknown;
+        }
+      )[GATE_RAW_FN] = fn;
+      return bound;
+    },
+    wrapObject(key, value) {
+      if (key === "commands") {
+        return createGatedCommandPort(carrier, value as GraphCommandPort);
+      }
+      if (key === "catalog" || key === "lineage" || key === "recordedTime") {
+        return createGatedSubObject(carrier, value, key);
+      }
+      return value;
+    },
+  };
+}
+
 /**
  * Wraps a transaction backend with the Store's unified statement gate.
  * Called once per `TransactionSession` in `openTransactionSession`.
@@ -1185,6 +1302,10 @@ export function wrapTransactionWithGate<Engine extends TransactionBackend>(
   raw: Engine,
   native: NativeTransactionState,
 ): Engine {
+  const existingLazyGate = getAttachedLazyBackendGate(raw);
+  if ((existingLazyGate?.state as GateState | undefined)?.native === native) {
+    return raw;
+  }
   const existingCarrier = raw as unknown as Partial<GatedCarrier>;
   if (existingCarrier[GATE_STATE]?.native === native) {
     return raw;
@@ -1199,6 +1320,18 @@ export function wrapTransactionWithGate<Engine extends TransactionBackend>(
 
   if (!trustedBundled) {
     return wrapCustomTransactionWithProxy(raw, state);
+  }
+
+  // Fast in-place path for bundled lazy transaction backends without registered
+  // atomic programs (100% of SQLite transactions): attaches the gate directly
+  // to the lazy target with zero wrapper objects and zero WeakMap copies.
+  if (
+    existingLazyGate === undefined &&
+    resolveRegisteredAtomicSqlBatchExecutor(raw) === undefined &&
+    resolveAtomicMutationPrograms(raw) === undefined &&
+    attachLazyBackendGate(raw, createInPlaceLazyGate(raw, state))
+  ) {
+    return raw;
   }
 
   const proto = buildBundledGatePrototype(raw);
@@ -1225,15 +1358,25 @@ export function bindOperationGateTarget<Engine extends TransactionBackend>(
   gated: Engine,
   ownerOp: OperationEffectOwner,
 ): Engine {
-  const source = gated as unknown as GatedCarrier;
-  const bound = Object.create(gated) as Engine & GatedCarrier;
-  bound[GATE_RAW] = source[GATE_RAW];
-  bound[GATE_STATE] = source[GATE_STATE];
+  const attachedLazyGate = getAttachedLazyBackendGate(gated);
+  const bound = (
+    attachedLazyGate === undefined ?
+      Object.create(gated)
+    : Object.create(buildBundledGatePrototype(gated))
+  ) as Engine & GatedCarrier;
+  if (attachedLazyGate === undefined) {
+    const source = gated as unknown as GatedCarrier;
+    bound[GATE_RAW] = source[GATE_RAW];
+    bound[GATE_STATE] = source[GATE_STATE];
+  } else {
+    bound[GATE_RAW] = gated;
+    bound[GATE_STATE] = attachedLazyGate.state as GateState;
+  }
   bound[GATE_OWNER_OP] = ownerOp;
   bound[GATE_COMMANDS_CACHE] = undefined;
   bound[GATE_SUB_OBJECT_CACHE] = undefined;
   bound[GATE_BOUND_CACHE] = undefined;
-  if (TRUSTED_BUNDLED_TARGETS.has(gated)) {
+  if (TRUSTED_BUNDLED_TARGETS.has(gated) || attachedLazyGate !== undefined) {
     TRUSTED_BUNDLED_TARGETS.add(bound);
   }
   carryBackendEvidenceForGate(bound, gated);

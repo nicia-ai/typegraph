@@ -316,7 +316,12 @@ export type NativeTransactionState = Readonly<{
 function createNativeTransactionState(): NativeTransactionState {
   return {
     [NATIVE_TRANSACTION_STATE]: true,
-    calls: { inFlight: 0, unitDepth: 0, unitRoot: undefined },
+    calls: {
+      inFlight: 0,
+      unitDepth: 0,
+      unitRoot: undefined,
+      activeRoot: undefined,
+    },
     savepoints: createSavepointRegistry(),
     engineSavepointLevels: [],
     engineSavepointRecoveries: [],

@@ -45,7 +45,26 @@ export type LazyGroupMembers<
 
 const LAZY_CONTEXT = Symbol("lazyBackendContext");
 const LAZY_BUILT_GROUPS = Symbol("lazyBackendBuiltGroups");
+const LAZY_GATE = Symbol("lazyBackendGate");
+const LAZY_GATE_WRAPPED = Symbol("lazyBackendGateWrapped");
 const LAZY_SHAPE_TOKENS = new WeakMap<object, object>();
+const LAZY_TARGETS = new WeakMap<object, LazyTarget<unknown>>();
+
+/**
+ * In-place member gate attached to a lazy transaction backend by
+ * `transaction-gate.ts`. Wraps each accessed member once on first read and
+ * caches it directly on the lazy target without creating a second wrapper
+ * object or copying derivation WeakMaps.
+ */
+export interface LazyBackendGate {
+  readonly state: object;
+  wrapFunction: (
+    key: string,
+    fn: (...fnArguments: readonly unknown[]) => unknown,
+    target: object,
+  ) => (...fnArguments: readonly unknown[]) => unknown;
+  wrapObject: (key: string, value: object, target: object) => object;
+}
 
 /**
  * Returns an opaque per-shape identity token for a lazy backend built by
@@ -58,6 +77,27 @@ export function getLazyBackendShapeToken(backend: object): object | undefined {
   return LAZY_SHAPE_TOKENS.get(backend);
 }
 
+/** Returns the gate attached in place to a lazy backend, if any. */
+export function getAttachedLazyBackendGate(
+  backend: object,
+): LazyBackendGate | undefined {
+  return LAZY_TARGETS.get(backend)?.[LAZY_GATE];
+}
+
+/**
+ * Attaches `gate` directly to a lazy backend's underlying target in O(1).
+ * Returns `true` if `backend` is a lazy backend built by this module.
+ */
+export function attachLazyBackendGate(
+  backend: object,
+  gate: LazyBackendGate,
+): boolean {
+  const target = LAZY_TARGETS.get(backend);
+  if (target === undefined) return false;
+  target[LAZY_GATE] = gate;
+  return true;
+}
+
 /** One bit per group in {@link LAZY_BUILT_GROUPS}. */
 const MAX_LAZY_GROUPS = 31;
 
@@ -65,6 +105,7 @@ const MAX_LAZY_GROUPS = 31;
 type LazyTarget<Context> = Record<PropertyKey, unknown> & {
   [LAZY_CONTEXT]?: Context;
   [LAZY_BUILT_GROUPS]?: number;
+  [LAZY_GATE]?: LazyBackendGate | undefined;
 };
 
 /** Key strings only, never a member: a recorded map pins no transaction. */
@@ -81,7 +122,7 @@ type EagerKeysByGroup = readonly (readonly string[] | undefined)[];
 let buildingGroupName: string | undefined;
 
 function isPrivateKey(key: PropertyKey): boolean {
-  return key === LAZY_CONTEXT || key === LAZY_BUILT_GROUPS;
+  return key === LAZY_CONTEXT || key === LAZY_BUILT_GROUPS || key === LAZY_GATE;
 }
 
 function groupAt<Context>(
@@ -213,22 +254,82 @@ function createLazyHandler<Context>(
       : materialize(target, index, key);
   }
 
+  function gateValue(
+    target: LazyTarget<Context>,
+    key: PropertyKey,
+    value: unknown,
+  ): unknown {
+    const gate = target[LAZY_GATE];
+    if (gate === undefined || typeof key !== "string" || value === undefined) {
+      return value;
+    }
+    if (typeof value === "function") {
+      if (
+        (value as { [LAZY_GATE_WRAPPED]?: LazyBackendGate })[
+          LAZY_GATE_WRAPPED
+        ] === gate
+      ) {
+        return value;
+      }
+      const wrapped = gate.wrapFunction(
+        key,
+        value as (...fnArguments: readonly unknown[]) => unknown,
+        target,
+      );
+      if (wrapped !== value) {
+        (wrapped as { [LAZY_GATE_WRAPPED]?: LazyBackendGate })[
+          LAZY_GATE_WRAPPED
+        ] = gate;
+        target[key] = wrapped;
+      }
+      return wrapped;
+    }
+    if (typeof value === "object" && value !== null) {
+      if (
+        (value as { [LAZY_GATE_WRAPPED]?: LazyBackendGate })[
+          LAZY_GATE_WRAPPED
+        ] === gate
+      ) {
+        return value;
+      }
+      const wrapped = gate.wrapObject(key, value, target);
+      if (wrapped !== value) {
+        (wrapped as { [LAZY_GATE_WRAPPED]?: LazyBackendGate })[
+          LAZY_GATE_WRAPPED
+        ] = gate;
+        target[key] = wrapped;
+      }
+      return wrapped;
+    }
+    return value;
+  }
+
   function materializeAll(target: LazyTarget<Context>): void {
     for (const keys of keyMap.keysOfGroup) {
-      for (const key of keys) readMember(target, key);
+      for (const key of keys) {
+        const value = readMember(target, key);
+        gateValue(target, key, value);
+      }
+    }
+    if (target[LAZY_GATE] !== undefined) {
+      for (const key of Object.keys(target)) {
+        gateValue(target, key, target[key]);
+      }
     }
     Reflect.deleteProperty(target, LAZY_CONTEXT);
     Reflect.deleteProperty(target, LAZY_BUILT_GROUPS);
+    Reflect.deleteProperty(target, LAZY_GATE);
   }
 
   return {
     get(target, key, receiver) {
       if (!Object.hasOwn(target, key)) {
         const index = pendingGroupOf(target, key);
-        if (index !== undefined)
-          return materialize(target, index, key as string);
+        if (index !== undefined) {
+          return gateValue(target, key, materialize(target, index, key as string));
+        }
       }
-      return Reflect.get(target, key, receiver);
+      return gateValue(target, key, Reflect.get(target, key, receiver));
     },
     has(target, key) {
       if (isPrivateKey(key)) return false;
@@ -384,6 +485,7 @@ export function createLazyBackendFactory<Context, Backend extends object>(
     const target = {
       [LAZY_CONTEXT]: context,
       [LAZY_BUILT_GROUPS]: eagerGroupsBuilt,
+      [LAZY_GATE]: undefined,
     } as LazyTarget<Context>;
     if (recorded === undefined) {
       const builtGroups = groups.map((group) =>
@@ -427,6 +529,7 @@ export function createLazyBackendFactory<Context, Backend extends object>(
     // object's own-key semantics, so the proxy has the backend's shape.
     const proxy = new Proxy(target, recorded.handler) as unknown as Backend;
     LAZY_SHAPE_TOKENS.set(proxy, shapeToken);
+    LAZY_TARGETS.set(proxy, target);
     return proxy;
   };
 }

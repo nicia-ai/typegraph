@@ -79,28 +79,36 @@ const NATIVE_TRANSACTION_BINDING: unique symbol = typeGraphGlobalSymbol(
 );
 
 const BUNDLED_TRANSACTION_BACKENDS = new WeakSet<object>();
-const BUNDLED_GUARDED_EDGE_CLAIMS = new WeakSet<object>();
-const BUNDLED_COMMANDS_EXECUTES = new WeakSet<object>();
+const BUNDLED_GUARDED_EDGE_CLAIM_MARK: unique symbol = Symbol(
+  "typegraph.bundledGuardedEdgeClaim",
+);
+const BUNDLED_COMMANDS_EXECUTE_MARK: unique symbol = Symbol(
+  "typegraph.bundledCommandsExecute",
+);
 const INTERVAL_PROBES = new WeakMap<object, () => boolean>();
 
 /** Marks a bundled `claimEdgeCardinalityGuarded` function as trusted no-change on refusal. */
 export function markBundledGuardedEdgeClaim(member: object): void {
-  BUNDLED_GUARDED_EDGE_CLAIMS.add(member);
+  (member as { [BUNDLED_GUARDED_EDGE_CLAIM_MARK]?: true })[
+    BUNDLED_GUARDED_EDGE_CLAIM_MARK
+  ] = true;
 }
 
 /** Whether `member` is a bundled, undecorated `claimEdgeCardinalityGuarded` implementation. */
 export function isBundledGuardedEdgeClaim(member: object): boolean {
-  return BUNDLED_GUARDED_EDGE_CLAIMS.has(member);
+  return Object.hasOwn(member, BUNDLED_GUARDED_EDGE_CLAIM_MARK);
 }
 
 /** Marks a bundled `commands.execute` function as trusted no-change on claim conflict refusal. */
 export function markBundledCommandsExecute(member: object): void {
-  BUNDLED_COMMANDS_EXECUTES.add(member);
+  (member as { [BUNDLED_COMMANDS_EXECUTE_MARK]?: true })[
+    BUNDLED_COMMANDS_EXECUTE_MARK
+  ] = true;
 }
 
 /** Whether `member` is a bundled, undecorated `commands.execute` implementation. */
 export function isBundledCommandsExecute(member: object): boolean {
-  return BUNDLED_COMMANDS_EXECUTES.has(member);
+  return Object.hasOwn(member, BUNDLED_COMMANDS_EXECUTE_MARK);
 }
 
 type BoundTransactionRecord = Readonly<{
