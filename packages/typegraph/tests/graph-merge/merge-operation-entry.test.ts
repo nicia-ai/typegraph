@@ -59,7 +59,7 @@ import {
   type TransactionSession,
 } from "../../src/store/operation-scope";
 import { storeRuntime } from "../../src/store/runtime-port";
-import { withRootRead } from "../../src/store/statements";
+import { withRootRead, withRootWrite } from "../../src/store/statements";
 
 vi.mock("../../src/store/operation-scope", async (importOriginal) => {
   const actual: typeof OperationScopeModule = await importOriginal();
@@ -363,6 +363,30 @@ describe("the Store runtime port's statement targets", () => {
       );
       const peers = await runtime.liveNodesSharingIds(["kept"], overlay);
       expect(peers).toEqual([{ kind: "Item", id: "kept" }]);
+      expect(overrideCalls).toBe(1);
+    });
+  });
+
+  it("dispatches a root overlay's node delete gate in its existing call", async () => {
+    const target = await createIdentityTarget();
+    const runtime = storeRuntime(target);
+    await withRootWrite(target, async (operation) => {
+      let overrideCalls = 0;
+      const overlay = withOverrides(
+        operation,
+        {
+          getNode: (next, graphId, kind, id) => {
+            overrideCalls += 1;
+            return next(graphId, kind, id);
+          },
+        },
+        "restate",
+      );
+      await runtime.deleteNodeWithPolicy(
+        overlay,
+        { kind: "Item", id: "kept" },
+        { enforceDeleteBehavior: false },
+      );
       expect(overrideCalls).toBe(1);
     });
   });

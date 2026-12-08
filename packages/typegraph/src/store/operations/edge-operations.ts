@@ -3801,7 +3801,7 @@ export async function executeEdgeUpdate<G extends GraphDef>(
   // bind this preimage to one guarded atomic program. The portable body
   // re-reads inside its transaction, so a concurrent delete between this gate
   // and the write lock is still handled correctly.
-  const gate = await dispatch(backend, "getEdge", ctx.graphId, id);
+  const gate = await dispatch(entry, "getEdge", ctx.graphId, id);
   if (!gate || gate.deleted_at) {
     throw new EdgeNotFoundError(input.identity.kind, id);
   }
@@ -4405,7 +4405,7 @@ export async function executeEdgeDelete<G extends GraphDef>(
   // submits a write; the gate row also supplies and verifies the hook kind.
   // Eligible deletes then carry that kind into one atomic program. Other
   // shapes retain the ordinary transaction path.
-  const gate = await dispatch(backend, "getEdge", ctx.graphId, id);
+  const gate = await dispatch(entry, "getEdge", ctx.graphId, id);
   if (!gate) return;
   assertEdgeIdentityMatches(
     id,

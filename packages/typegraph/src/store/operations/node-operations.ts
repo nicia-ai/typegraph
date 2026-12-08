@@ -8029,7 +8029,7 @@ export async function executeNodeDelete<G extends GraphDef>(
   // one closed program. The portable cascade re-reads inside its transaction,
   // so a node concurrently deleted between this gate and the write lock is
   // still handled correctly.
-  const gate = await dispatch(backend, "getNode", ctx.graphId, kind, id);
+  const gate = await dispatch(entry, "getNode", ctx.graphId, kind, id);
   if (!gate || gate.deleted_at) {
     if (expect !== undefined) {
       assertNodeDeletePlanExpected({ kind, id }, expect, undefined);
