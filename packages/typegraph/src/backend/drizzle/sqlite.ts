@@ -915,6 +915,11 @@ function createSqliteOperationContext(
   };
 }
 
+// eslint-disable-next-line @typescript-eslint/require-await -- converts a synchronous driver throw into a rejected Promise preserving the exact thrown value
+async function rejectSyncError(error: unknown): Promise<never> {
+  throw error;
+}
+
 function createSqliteExecutionHelpers({
   db,
   executionAdapter,
@@ -929,9 +934,17 @@ function createSqliteExecutionHelpers({
   // drizzle's session on every call. Async drivers (remote libsql, D1)
   // have no statement cache and keep the drizzle fallback.
   const compiledExecute = executionAdapter.executeCompiled;
+  const compiledGet = executionAdapter.executeCompiledGet;
   const compiledRun = executionAdapter.executeCompiledRun;
 
   function execGet<T>(query: ExecutableSql): Promise<T | undefined> {
+    if (serializedQueue === undefined && compiledGet !== undefined) {
+      try {
+        return compiledGet<T>(executionAdapter.compile(query));
+      } catch (error) {
+        return rejectSyncError(error);
+      }
+    }
     // Fallback uses db.all()[0], not db.get(): drizzle-team/drizzle-orm#1049
     // — db.get() crashes with the libsql driver when no rows match
     // (normalizeRow receives undefined).
@@ -950,6 +963,15 @@ function createSqliteExecutionHelpers({
   }
 
   function execAll<T>(query: ExecutableSql): Promise<T[]> {
+    if (serializedQueue === undefined && compiledExecute !== undefined) {
+      try {
+        return compiledExecute<T>(executionAdapter.compile(query)) as Promise<
+          T[]
+        >;
+      } catch (error) {
+        return rejectSyncError(error);
+      }
+    }
     return runWithSerializedQueue(serializedQueue, async () => {
       if (compiledExecute === undefined) {
         return [...(await executionAdapter.execute<T>(query))];
@@ -959,6 +981,13 @@ function createSqliteExecutionHelpers({
   }
 
   function execRun(query: ExecutableSql): Promise<void> {
+    if (serializedQueue === undefined && compiledRun !== undefined) {
+      try {
+        return compiledRun(executionAdapter.compile(query));
+      } catch (error) {
+        return rejectSyncError(error);
+      }
+    }
     return runWithSerializedQueue(
       serializedQueue,
       async () => {
@@ -2199,13 +2228,20 @@ export function buildSqliteEngineProfile(
      * write is its own transaction). Local libsql also uses "sql" transaction
      * mode but is async (no compiled path) and keeps the drizzle fallback.
      */
-    async function runFrameStatement(query: SQL): Promise<void> {
+    async function runDrizzleFrameStatement(query: SQL): Promise<void> {
+      await db.run(query);
+    }
+
+    function runFrameStatement(query: SQL): Promise<void> {
       const compiledRun = executionAdapter.executeCompiledRun;
       if (compiledRun === undefined) {
-        await db.run(query);
-        return;
+        return runDrizzleFrameStatement(query);
       }
-      await compiledRun(executionAdapter.compile(query));
+      try {
+        return compiledRun(executionAdapter.compile(query));
+      } catch (error) {
+        return rejectSyncError(error);
+      }
     }
 
     /**

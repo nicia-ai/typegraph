@@ -143,10 +143,17 @@ export type SqliteExecutionProfile = Readonly<{
   transactionMode: SqliteTransactionMode;
 }>;
 
+/** Shared fulfilled void promise returned by synchronous compiled run paths. */
+export const RESOLVED_VOID_PROMISE: Promise<void> = Promise.resolve();
+
 export type SqliteExecutionAdapter = Readonly<
   SqlExecutionAdapter & {
     clearStatementCache: () => void;
     profile: SqliteExecutionProfile;
+    /** Executes a compiled single-row query through the prepared-statement cache. */
+    executeCompiledGet?: <TRow>(
+      compiledQuery: CompiledSqlQuery,
+    ) => Promise<TRow | undefined>;
     /**
      * Executes a compiled statement that returns no rows through the
      * prepared-statement cache. Present only on synchronous drivers with a
@@ -669,6 +676,19 @@ export function createSqliteExecutionAdapter(
       return Promise.resolve(rows as readonly TRow[]);
     }
 
+    function executeCompiledGet<TRow>(
+      compiledQuery: CompiledSqlQuery,
+    ): Promise<TRow | undefined> {
+      const preparedStatement = getOrCreatePreparedStatement(
+        statementCache,
+        client,
+        compiledQuery.sql,
+        statementCacheMax,
+      );
+      const rows = preparedStatement.all(...compiledQuery.params);
+      return Promise.resolve(rows[0] as TRow | undefined);
+    }
+
     function executeCompiledRun(
       compiledQuery: CompiledSqlQuery,
     ): Promise<void> {
@@ -690,7 +710,7 @@ export function createSqliteExecutionAdapter(
       } else {
         preparedStatement.run(...compiledQuery.params);
       }
-      return Promise.resolve();
+      return RESOLVED_VOID_PROMISE;
     }
 
     function executePreparedRunBatch(
@@ -724,6 +744,7 @@ export function createSqliteExecutionAdapter(
         return executeCompiled<TRow>(compiledQuery);
       },
       executeCompiled,
+      executeCompiledGet,
       executeCompiledRun,
       executePreparedRunBatch,
       ...(executeAtomicBatch === undefined ? {} : { executeAtomicBatch }),

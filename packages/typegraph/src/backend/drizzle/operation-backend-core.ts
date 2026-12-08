@@ -5462,14 +5462,14 @@ export function createCommonOperationFamilies(
         await execution.execRun(asCompiledStatementSql(sql.raw(ddl)));
       },
 
-      async executeStatement(query: CompiledStatementSql): Promise<void> {
-        await execution.execRun(query);
+      executeStatement(query: CompiledStatementSql): Promise<void> {
+        return execution.execRun(query);
       },
 
-      async executeTemporaryStatement(
+      executeTemporaryStatement(
         query: CompiledTemporaryStatementSql,
       ): Promise<void> {
-        await execution.execRun(query);
+        return execution.execRun(query);
       },
     }),
     atomic: (): CommonOperationFamily<"atomic"> => ({

@@ -69,6 +69,7 @@ import {
 } from "./capabilities/atomic-sql-program";
 import { carryGraphCommandPortSessionMetadata } from "./command-contract";
 import { backendKeys, carryBackendEvidenceForGate } from "./derive-backend";
+import { RESOLVED_VOID_PROMISE } from "./drizzle/execution/sqlite-execution";
 import {
   attachLazyBackendGate,
   getAttachedLazyBackendGateState,
@@ -1511,6 +1512,7 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
             statementKind === "read" ? onRejectRead : onRejectControl;
           try {
             const result = invokeDirect(fn, target, argc, a0, a1, a2, rest);
+            if (result === RESOLVED_VOID_PROMISE) return result;
             if (result instanceof Promise) {
               return result.then(undefined, onReject);
             }
@@ -1534,6 +1536,14 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
           receiverHasOwner ? (this as GatedCarrier)[GATE_OWNER_OP] : undefined;
         try {
           const result = invokeDirect(fn, target, argc, a0, a1, a2, rest);
+          if (result === RESOLVED_VOID_PROMISE) {
+            const targetOwner =
+              receiverHasOwner ? ownerOp : (
+                (native.calls.activeRoot as OperationEffectOwner | undefined)
+              );
+            if (targetOwner !== undefined) targetOwner.hasEffect = true;
+            return result;
+          }
           if (result instanceof Promise) {
             return result.then(
               receiverHasOwner ?
@@ -1596,6 +1606,7 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
         }
         try {
           const result = invokeDirect(fn, target, argc, a0, a1, a2, rest);
+          if (result === RESOLVED_VOID_PROMISE) return result;
           if (result instanceof Promise) {
             return result.then(undefined, onReject);
           }
@@ -1683,6 +1694,12 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
         );
       try {
         const result = invokeDirect(fn, target, argc, a0, a1, a2, rest);
+        if (result === RESOLVED_VOID_PROMISE) {
+          if (targetOwner !== undefined) {
+            targetOwner.hasEffect = true;
+          }
+          return result;
+        }
         if (result instanceof Promise) {
           return result.then(
             receiverHasOwner ?
