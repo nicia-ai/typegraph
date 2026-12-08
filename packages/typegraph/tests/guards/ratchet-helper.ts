@@ -12,9 +12,8 @@
  *   caller to revert or add a ledger row. Update mode NEVER raises anything.
  * - measured < baseline: fails in normal mode with the exact update command
  *   (`pnpm --filter @nicia-ai/typegraph guards:update`). Under update mode
- *   (`TYPEGRAPH_RATCHET_UPDATE=1`), rewrites the data down in documented order:
- *     1. Shrink transitional ledger rows for the family in reverse declaration
- *        order (LIFO — newest row first), deleting rows whose count hits 0.
+ *   (`TYPEGRAPH_RATCHET_UPDATE=1`), shrinks the sole row or explicitly
+ *   attributed rows, deleting rows whose count hits 0.
  *     2. Apply any remaining decrease to the family's floor.
  *     3. Recompute baseline = floor + sum(remaining row counts) === measured.
  *
@@ -47,6 +46,7 @@ const DEFAULT_STATEMENT_SITE_LEDGER_PATH = path.join(
 );
 
 const UPDATE_ENV_VAR = "TYPEGRAPH_RATCHET_UPDATE";
+const ATTRIBUTE_ENV_VAR = "TYPEGRAPH_RATCHET_ATTRIBUTE";
 const LEDGER_STAGE_ENV_VAR = "TYPEGRAPH_LEDGER_STAGE";
 export const UPDATE_COMMAND = "pnpm --filter @nicia-ai/typegraph guards:update";
 
@@ -324,7 +324,71 @@ export function writeTransitionalLedger(
   ledger: TransitionalLedger,
   ledgerPath: string = DEFAULT_LEDGER_PATH,
 ): void {
-  fs.writeFileSync(ledgerPath, serializeTransitionalLedger(ledger), "utf8");
+  if (!fs.existsSync(ledgerPath)) {
+    fs.writeFileSync(ledgerPath, serializeTransitionalLedger(ledger), "utf8");
+    return;
+  }
+  const original = fs.readFileSync(ledgerPath, "utf8");
+  const previous = parseTransitionalLedger(original);
+  const rowStarts = [...original.matchAll(/^ {2}- id: /gmu)].map(
+    (match) => match.index,
+  );
+  if (rowStarts.length !== previous.rows.length)
+    throw new Error("Ledger row layout is unsupported");
+  const header =
+    rowStarts.length === 0 ? original : original.slice(0, rowStarts[0]);
+  const nextById = new Map(ledger.rows.map((row) => [row.id, row]));
+  const rowTexts = new Map<string, string>();
+  for (let index = 0; index < previous.rows.length; index += 1) {
+    const oldRow = previous.rows[index];
+    if (oldRow === undefined) continue;
+    const nextRow = nextById.get(oldRow.id);
+    if (nextRow === undefined) continue;
+    const start = rowStarts[index];
+    if (start === undefined) throw new Error("Missing ledger row offset");
+    const oldText = original.slice(
+      start,
+      rowStarts[index + 1] ?? original.length,
+    );
+    const { count: oldCount, ...oldOther } = oldRow;
+    const { count: nextCount, ...nextOther } = nextRow;
+    const sameOther = JSON.stringify(oldOther) === JSON.stringify(nextOther);
+    const nextText =
+      sameOther ?
+        oldText.replace(/^( {4}count: )\d+/mu, `$1${nextCount}`)
+      : stringifyYaml({ rows: [nextRow] }, { lineWidth: 0 }).replace(
+          /^rows:\n/u,
+          "",
+        );
+    if (sameOther && oldCount !== nextCount && nextText === oldText)
+      throw new Error(`Missing count for row ${oldRow.id}`);
+    rowTexts.set(oldRow.id, nextText);
+    nextById.delete(oldRow.id);
+  }
+  for (const row of nextById.values()) {
+    rowTexts.set(
+      row.id,
+      stringifyYaml({ rows: [row] }, { lineWidth: 0 }).replace(/^rows:\n/u, ""),
+    );
+  }
+  const rowBody = ledger.rows.map((row) => rowTexts.get(row.id) ?? "").join("");
+  const headerChanged =
+    JSON.stringify(previous.later_than_L) !==
+    JSON.stringify(ledger.later_than_L);
+  const sourceHeader =
+    headerChanged ?
+      serializeTransitionalLedger({ ...ledger, rows: [] })
+    : header;
+  const nextHeader =
+    ledger.rows.length === 0 ?
+      sourceHeader.replace(/rows:\s*$/u, "rows: []\n")
+    : sourceHeader.replace(/rows: \[\]\n$/u, "rows:\n");
+  const output = nextHeader + rowBody;
+  if (
+    JSON.stringify(parseTransitionalLedger(output)) !== JSON.stringify(ledger)
+  )
+    throw new Error("Ledger write failed round-trip validation");
+  if (output !== original) fs.writeFileSync(ledgerPath, output, "utf8");
 }
 
 function parseRatchetBaselines(jsonText: string): RatchetBaselinesFile {
@@ -930,9 +994,7 @@ export function resolveLedgerStageFromEnv(
  * Pure update step for shrinking a single family's committed numbers down to
  * `measured`. Never raises anything.
  *
- * Shrinking order (documented):
- *   1. Transitional ledger rows targeting `family`, in reverse declaration
- *      order (LIFO — newest row first). A row whose count reaches 0 is deleted.
+ * Shrink the sole row, or only rows explicitly named by unique row id.
  *   2. Any remaining decrease lowers the family's floor.
  *   3. Baseline is recomputed as `floor + sum(remaining row counts)` === `measured`.
  */
@@ -941,6 +1003,7 @@ function shrinkFamilyLedgerAndFloor(
   entry: RatchetEntry,
   measured: number,
   ledger: TransitionalLedger,
+  attribution: ReadonlyMap<string, readonly string[]>,
 ): Readonly<{
   entry: RatchetEntry;
   ledger: TransitionalLedger;
@@ -960,14 +1023,30 @@ function shrinkFamilyLedgerAndFloor(
   let remaining = entry.baseline - measured;
   let ledgerChanged = false;
   const updatedRows: TransitionalLedgerRow[] = [...ledger.rows];
-
-  for (
-    let index = updatedRows.length - 1;
-    index >= 0 && remaining > 0;
-    index -= 1
-  ) {
+  const familyRows = ledger.rows.filter((row) => row.family === family);
+  const namedIds = attribution.get(family);
+  if (familyRows.length >= 2 && namedIds === undefined) {
+    const listing = familyRows
+      .map(
+        (row) =>
+          `${row.id} (owner ${row.owner}, count ${row.count}, removal ${JSON.stringify(row.removal)})`,
+      )
+      .join("; ");
+    throw new Error(
+      `Ratchet "${family}": measured decrease ${remaining} has multiple rows: ${listing}. Set ${ATTRIBUTE_ENV_VAR}=${family}=<row-id>[,${family}=<row-id>…] or edit the ledger by hand.`,
+    );
+  }
+  const selectedIds = namedIds ?? familyRows.map((row) => row.id);
+  for (const id of selectedIds) {
+    const index = updatedRows.findIndex(
+      (row) => row.id === id && row.family === family,
+    );
+    if (index === -1)
+      throw new Error(
+        `Attribution row "${id}" does not belong to family "${family}"`,
+      );
     const row = updatedRows[index];
-    if (row?.family !== family) continue;
+    if (row === undefined || remaining === 0) break;
     const reduction = Math.min(row.count, remaining);
     remaining -= reduction;
     ledgerChanged = true;
@@ -997,6 +1076,29 @@ function shrinkFamilyLedgerAndFloor(
     ledger: nextLedger,
     ledgerChanged,
   };
+}
+
+function parseAttribution(
+  raw: string | undefined,
+): ReadonlyMap<string, readonly string[]> {
+  const result = new Map<string, string[]>();
+  if (raw === undefined || raw === "") return result;
+  for (const pair of raw.split(",")) {
+    const separator = pair.lastIndexOf("=");
+    if (separator <= 0 || separator === pair.length - 1) {
+      throw new Error(
+        `${ATTRIBUTE_ENV_VAR} must contain <family>=<row-id> entries`,
+      );
+    }
+    const family = pair.slice(0, separator);
+    const id = pair.slice(separator + 1);
+    const ids = result.get(family) ?? [];
+    if (ids.includes(id))
+      throw new Error(`Duplicate attribution for row "${id}"`);
+    ids.push(id);
+    result.set(family, ids);
+  }
+  return result;
 }
 
 function familyPrefixOf(family: string): string {
@@ -1035,6 +1137,7 @@ function assertRatchetEntriesInternal(
 ): void {
   const paths = options.paths ?? {};
   const updateMode = options.updateMode ?? isRatchetUpdateMode();
+  const attribution = parseAttribution(process.env[ATTRIBUTE_ENV_VAR]);
   const detailsByFamily = options.detailsByFamily ?? {};
 
   const baselines = loadRatchetBaselines(paths.baselinesPath);
@@ -1103,21 +1206,24 @@ function assertRatchetEntriesInternal(
         );
         continue;
       }
-      const shrunk = shrinkFamilyLedgerAndFloor(
-        family,
-        entry,
-        measured,
-        ledger,
-      );
+      let shrunk: ReturnType<typeof shrinkFamilyLedgerAndFloor>;
+      try {
+        shrunk = shrinkFamilyLedgerAndFloor(
+          family,
+          entry,
+          measured,
+          ledger,
+          attribution,
+        );
+      } catch (error) {
+        failures.push(error instanceof Error ? error.message : String(error));
+        continue;
+      }
       nextFamilies[family] = shrunk.entry;
       ledger = shrunk.ledger;
       baselinesDirty = true;
       if (shrunk.ledgerChanged) ledgerDirty = true;
     }
-  }
-
-  if (failures.length > 0) {
-    throw new Error(failures.join("\n\n"));
   }
 
   if (baselinesDirty) {
@@ -1126,6 +1232,7 @@ function assertRatchetEntriesInternal(
   if (ledgerDirty) {
     writeTransitionalLedger(ledger, paths.ledgerPath);
   }
+  if (failures.length > 0) throw new Error(failures.join("\n\n"));
 }
 
 /**
@@ -1187,6 +1294,7 @@ export function assertStatementSiteRatchet(
 ): void {
   const paths = options.paths ?? {};
   const updateMode = options.updateMode ?? isRatchetUpdateMode();
+  const attribution = parseAttribution(process.env[ATTRIBUTE_ENV_VAR]);
   const statementLedger = loadStatementSiteLedger(
     paths.statementSiteLedgerPath,
   );
@@ -1274,12 +1382,19 @@ export function assertStatementSiteRatchet(
           );
           continue;
         }
-        const shrunk = shrinkFamilyLedgerAndFloor(
-          family,
-          entry,
-          actual,
-          transitionalLedger,
-        );
+        let shrunk: ReturnType<typeof shrinkFamilyLedgerAndFloor>;
+        try {
+          shrunk = shrinkFamilyLedgerAndFloor(
+            family,
+            entry,
+            actual,
+            transitionalLedger,
+            attribution,
+          );
+        } catch (error) {
+          failures.push(error instanceof Error ? error.message : String(error));
+          continue;
+        }
         nextFloor[category] = shrunk.entry.floor;
         nextBaseline[category] = shrunk.entry.baseline;
         transitionalLedger = shrunk.ledger;
@@ -1310,10 +1425,6 @@ export function assertStatementSiteRatchet(
     }
   }
 
-  if (failures.length > 0) {
-    throw new Error(failures.join("\n"));
-  }
-
   if (statementLedgerDirty) {
     writeStatementSiteLedger(
       { files: nextFiles },
@@ -1323,4 +1434,5 @@ export function assertStatementSiteRatchet(
   if (transitionalLedgerDirty) {
     writeTransitionalLedger(transitionalLedger, paths.ledgerPath);
   }
+  if (failures.length > 0) throw new Error(failures.join("\n"));
 }

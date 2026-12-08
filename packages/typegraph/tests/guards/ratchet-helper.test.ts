@@ -6,7 +6,7 @@
  * - rise without a ledger row fails naming the family and "add a ledger row"
  * - update mode never raises anything
  * - decrease fails in normal mode naming the exact update command
- * - decrease in update mode shrinks ledger rows first (LIFO), then the floor,
+ * - decrease in update mode shrinks only attributed ledger rows, then the floor,
  *   and a subsequent normal-mode run passes
  * - accounting mismatches (`baseline !== floor + Σ row.count`), unknown
  *   families, and malformed rows (missing owner/stage/removal) fail loudly
@@ -145,7 +145,7 @@ describe("shared ratchet helper", () => {
     ).toEqual({ floor: 16, baseline: 16 });
   });
 
-  it("fails on a decrease in normal mode with the exact update command, then tightens in update mode (rows LIFO first, then floor)", () => {
+  it("refuses a two-row decrease without attribution, then shrinks only named rows", () => {
     const dir = createFixtureDir();
     const paths = createFixturePaths(dir);
     writeRatchetBaselines(
@@ -184,8 +184,23 @@ describe("shared ratchet helper", () => {
       assertRatchetCounts({ "raw:store": 18 }, { paths, updateMode: false });
     }).toThrow(UPDATE_COMMAND);
 
-    // Update mode shrinks the newest row (row-second: 2 -> 1) first.
-    assertRatchetCounts({ "raw:store": 18 }, { paths, updateMode: true });
+    const originalLedger = fs.readFileSync(paths.ledgerPath, "utf8");
+    expect(() => {
+      assertRatchetCounts({ "raw:store": 18 }, { paths, updateMode: true });
+    }).toThrow(
+      /measured decrease 1.*row-first.*owner L.*count 1.*removal.*row-second.*TYPEGRAPH_RATCHET_ATTRIBUTE=raw:store=<row-id>/s,
+    );
+    expect(fs.readFileSync(paths.ledgerPath, "utf8")).toBe(originalLedger);
+    expect(
+      loadRatchetBaselines(paths.baselinesPath).families["raw:store"],
+    ).toEqual({ floor: 16, baseline: 19 });
+
+    process.env["TYPEGRAPH_RATCHET_ATTRIBUTE"] = "raw:store=row-first";
+    try {
+      assertRatchetCounts({ "raw:store": 18 }, { paths, updateMode: true });
+    } finally {
+      delete process.env["TYPEGRAPH_RATCHET_ATTRIBUTE"];
+    }
     expect(
       loadRatchetBaselines(paths.baselinesPath).families["raw:store"],
     ).toEqual({ floor: 16, baseline: 18 });
@@ -194,17 +209,14 @@ describe("shared ratchet helper", () => {
         id: row.id,
         count: row.count,
       })),
-    ).toEqual([
-      { id: "row-first", count: 1 },
-      { id: "row-second", count: 1 },
-    ]);
+    ).toEqual([{ id: "row-second", count: 2 }]);
 
     // Re-running normal mode at 18 now passes.
     expect(() => {
       assertRatchetCounts({ "raw:store": 18 }, { paths, updateMode: false });
     }).not.toThrow();
 
-    // Shrinking further past all ledger rows (18 -> 14) deletes both rows and lowers the floor (16 -> 14).
+    // The remaining sole row shrinks, then the floor.
     assertRatchetCounts({ "raw:store": 14 }, { paths, updateMode: true });
     expect(
       loadRatchetBaselines(paths.baselinesPath).families["raw:store"],
@@ -213,6 +225,83 @@ describe("shared ratchet helper", () => {
     expect(() => {
       assertRatchetCounts({ "raw:store": 14 }, { paths, updateMode: false });
     }).not.toThrow();
+  });
+
+  it("keeps quoted reason and pattern values byte-identical when a row count changes", () => {
+    const paths = createFixturePaths(createFixtureDir());
+    writeRatchetBaselines(
+      { families: { "raw:quoted": { floor: 2, baseline: 4 } } },
+      paths.baselinesPath,
+    );
+    const original =
+      'version: 1\nlater_than_L: []\nrows:\n  - id: quoted\n    family: raw:quoted\n    count: 2\n    owner: L\n    stage: L\n    reason: "quoted: reason"\n    removal:\n      kind: pattern-absent\n      pattern: "quoted: pattern"\n      paths: [src/example.ts]\n';
+    fs.writeFileSync(paths.ledgerPath, original);
+    assertRatchetCount("raw:quoted", 3, { paths, updateMode: true });
+    expect(fs.readFileSync(paths.ledgerPath, "utf8")).toBe(
+      original.replace("count: 2", "count: 1"),
+    );
+  });
+
+  it("lowers the floor for a family with no rows while another family refuses attribution", () => {
+    const paths = createFixturePaths(createFixtureDir());
+    writeRatchetBaselines(
+      {
+        families: {
+          "raw:free": { floor: 3, baseline: 3 },
+          "raw:busy": { floor: 1, baseline: 3 },
+        },
+      },
+      paths.baselinesPath,
+    );
+    writeTransitionalLedger(
+      {
+        version: 1,
+        later_than_L: [],
+        rows: [
+          {
+            id: "first",
+            family: "raw:busy",
+            count: 1,
+            owner: "L",
+            stage: "L",
+            reason: "first",
+            removal: { kind: "family-at-or-below-floor", family: "raw:busy" },
+          },
+          {
+            id: "second",
+            family: "raw:busy",
+            count: 1,
+            owner: "L",
+            stage: "L",
+            reason: "second",
+            removal: { kind: "family-at-or-below-floor", family: "raw:busy" },
+          },
+        ],
+      },
+      paths.ledgerPath,
+    );
+    expect(() => {
+      assertRatchetCounts(
+        { "raw:free": 2, "raw:busy": 2 },
+        { paths, updateMode: true },
+      );
+    }).toThrow("TYPEGRAPH_RATCHET_ATTRIBUTE");
+    expect(loadRatchetBaselines(paths.baselinesPath).families).toEqual({
+      "raw:free": { floor: 2, baseline: 2 },
+      "raw:busy": { floor: 1, baseline: 3 },
+    });
+  });
+
+  it("round trips the committed ledger byte-for-byte", () => {
+    const ledgerPath = path.join(
+      import.meta.dirname,
+      "transitional-ledger.yaml",
+    );
+    const copyPath = createFixturePaths(createFixtureDir()).ledgerPath;
+    const original = fs.readFileSync(ledgerPath, "utf8");
+    fs.writeFileSync(copyPath, original);
+    writeTransitionalLedger(loadTransitionalLedger(copyPath), copyPath);
+    expect(fs.readFileSync(copyPath, "utf8")).toBe(original);
   });
 
   it("enforces baseline == floor + sum(row.count) and rejects unknown families and malformed rows", () => {
