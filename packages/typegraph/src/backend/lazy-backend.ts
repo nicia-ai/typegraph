@@ -54,6 +54,7 @@ const LAZY_GATED_3 = Symbol("lazyBackendGated3");
 const LAZY_GATED_EXTRA = Symbol("lazyBackendGatedExtra");
 const LAZY_SHAPE_TOKENS = new WeakMap<object, object>();
 const LAZY_TARGETS = new WeakMap<object, LazyTarget<unknown>>();
+const LAZY_DEFINED_KEYS = new WeakMap<object, ReadonlySet<string>>();
 
 /**
  * Singleton member gate handler attached alongside a per-transaction state
@@ -96,6 +97,25 @@ export function getAttachedLazyBackendGateState(
 }
 
 /**
+ * Checks whether `backend` has a non-undefined member named `key` WITHOUT
+ * materializing a lazy backend's member group or triggering gate wrapping.
+ * Falls back to `Reflect.get(backend, key) !== undefined` on non-lazy backends.
+ */
+export function hasDefinedBackendMember(
+  backend: object,
+  key: string,
+): boolean {
+  const target = LAZY_TARGETS.get(backend);
+  if (target === undefined) {
+    return Reflect.get(backend, key) !== undefined;
+  }
+  if (Object.hasOwn(target, key)) {
+    return target[key] !== undefined;
+  }
+  return LAZY_DEFINED_KEYS.get(backend)?.has(key) === true;
+}
+
+/**
  * Attaches `state` and singleton `handler` directly to a lazy backend's
  * underlying target in O(1). Returns `true` if `backend` is a lazy backend.
  */
@@ -134,6 +154,8 @@ type LazyKeyMap = Readonly<{
   keysOfGroup: readonly (readonly string[])[];
   /** Dense integer IDs (0..N) for O(1) bitmask tracking of gated keys. */
   keyIdOfKey: Map<string, number>;
+  /** Lazy keys whose recorded member value was not `undefined`. */
+  definedKeys: ReadonlySet<string>;
 }>;
 
 /** One object's eager-group keys, indexed by group; `undefined` for a lazy group. */
@@ -200,6 +222,7 @@ function recordKeyMap<Context>(
 ): LazyKeyMap {
   const groupOfKey = new Map<string, number>();
   const keyIdOfKey = new Map<string, number>();
+  const definedKeys = new Set<string>();
   const keysOfGroup: string[][] = [];
   for (const [index, members] of builtGroups.entries()) {
     const keys = Object.keys(members);
@@ -209,9 +232,10 @@ function recordKeyMap<Context>(
       if (prior !== undefined) refuseSharedKey(groups, key, [prior, index]);
       groupOfKey.set(key, index);
       keyIdOfKey.set(key, keyIdOfKey.size);
+      if (members[key] !== undefined) definedKeys.add(key);
     }
   }
-  return { groupOfKey, keysOfGroup, keyIdOfKey };
+  return { groupOfKey, keysOfGroup, keyIdOfKey, definedKeys };
 }
 
 function defineMembers(
@@ -598,6 +622,7 @@ export function createLazyBackendFactory<Context, Backend extends object>(
     const proxy = new Proxy(target, recorded.handler) as unknown as Backend;
     LAZY_SHAPE_TOKENS.set(proxy, shapeToken);
     LAZY_TARGETS.set(proxy, target);
+    LAZY_DEFINED_KEYS.set(proxy, recorded.keyMap.definedKeys);
     return proxy;
   };
 }
