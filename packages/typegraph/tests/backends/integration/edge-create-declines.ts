@@ -123,21 +123,6 @@ function fusedFence(receiver: CaseReceiver): string {
 }
 
 /**
- * D2: the session's claim-then-retry continuation issues the claim before
- * the retry finds the endpoint dead, so with the error caught inside
- * `store.transaction` the claim commits — on every lane once a port declines
- * the claim, not only on SQLite.
- */
-const D2_CLAIM_RESIDUE: CreateDefect = {
-  label: "D2",
-  on: { receiver: ["transaction"] },
-  today: {
-    error: ENDPOINT,
-    added: { edges: [], claims: ['one:mxSource ["MxItem","c"] -> new'] },
-  },
-};
-
-/**
  * Plants, on the dispatch's own session, a live `mxIdentitySource` edge
  * `intruder` c->a with its source claim: a writer that bypassed the graph
  * fence after the Store's cardinality probe passed, which is the one state
@@ -173,30 +158,6 @@ async function plantSourceClaimHolder(
     throw new Error(`planting the intruder's claim was ${outcome.status}`);
   }
 }
-
-/** What the plant leaves when the transaction that ran it commits. */
-const INTRUDER: EdgeCreatePathDelta = {
-  edges: ["mxIdentitySource:intruder c->a live"],
-  claims: ['one:mxIdentitySource ["MxItem","c"] -> intruder'],
-};
-
-/**
- * D6: a durable create claims its cardinality only after the converge
- * command wrote its row. When that claim is refused and the caller catches
- * the error inside `store.transaction`, the row commits without its claim,
- * beside the plant.
- */
-const D6_ROW_BEFORE_CLAIM: CreateDefect = {
-  label: "D6",
-  on: { receiver: ["transaction"] },
-  today: {
-    error: cardinality("source", "intruder"),
-    added: {
-      edges: [...INTRUDER.edges, "mxIdentitySource:new c->d live"],
-      claims: INTRUDER.claims,
-    },
-  },
-};
 
 type PerDialect<T> = Readonly<{ sqlite: T; postgres: T }>;
 type PerReceiver<T> = Readonly<{ root: T; transaction: T }>;
@@ -287,11 +248,7 @@ const DECLINE_CASES: readonly DeclineCase[] = [
     script: () => ({ "edge.create": [decline("cardinalityClaim")] }),
     run: createSource(ITEM.c, ITEM.dead),
     correct: { error: ENDPOINT },
-    dispatches: () => [
-      create(1, "declined cardinalityClaim"),
-      create(0, "rejected"),
-    ],
-    defects: [D2_CLAIM_RESIDUE],
+    dispatches: () => [create(1, "declined cardinalityClaim")],
   },
   {
     name: "one axis, cardinalityClaim declined, dead target on a taken source axis",
@@ -513,19 +470,19 @@ const DECLINE_CASES: readonly DeclineCase[] = [
         { label: "cd" },
         { id: "new" },
       ),
-    // The plant runs inside the attempt: a root attempt's rollback discards
-    // it, while a caught refusal inside `store.transaction` lets it commit —
-    // and only it.
+    // The converge command wrote its row before the post-row claim was refused;
+    // under G2 a caught failure after an unrolled-back write dooms the outer
+    // transaction so neither the orphan row nor the sentinel commits.
     correct: {
       root: { error: cardinality("source", "intruder") },
       transaction: {
         error: cardinality("source", "intruder"),
-        added: INTRUDER,
+        commit: "TransactionDoomedError[TRANSACTION_DOOMED]",
+        sentinel: "lost",
       },
     },
     // A constrained kind takes the portable schema fence: no plan carries it.
     dispatches: () => [converge("durable", "planted, then created")],
-    defects: [D6_ROW_BEFORE_CLAIM],
   },
 ];
 

@@ -437,8 +437,8 @@ function registerDuplicateIdentityTests(context: IntegrationTestContext): void {
       expect(validation.details.entityType).toBe("edge");
       expect(validation.details.kind).toBe("knows");
       expect(validation.details.operation).toBe("create");
-      expect(validation.details.id).toBeUndefined();
-      expect(validation.message).toContain("one of the 2 knows ids");
+      expect(validation.details.id).toBe(taken.id);
+      expect(validation.message).toContain(taken.id);
     });
   });
 }
