@@ -5460,6 +5460,67 @@ export function createCommonOperationFamilies(
   const buildFindActiveEdgesBySourceV1 =
     operationStrategy.buildFindActiveEdgesBySourceV1;
 
+  async function insertNodeAsync(
+    member: (...args: readonly never[]) => unknown,
+    params: InsertNodeParams,
+    query: ExecutableSql,
+  ): Promise<NodeRow> {
+    const row = await withDuplicateKeyClassification(
+      () => execution.execGet<Record<string, unknown>>(query),
+      {
+        entity: "node",
+        relation: operationStrategy.primaryKeyConstraints.nodes,
+        attempted: attemptedInserts([params]),
+        nodeInsertAttempt: { member, params: [params] },
+      },
+    );
+    if (!row)
+      throw new DatabaseOperationError("Insert node failed: no row returned", {
+        operation: "insert",
+        entity: "node",
+        reason: "no_row_returned",
+      });
+    return rowMappers.toNodeRow(row);
+  }
+
+  function classifyInsertNodeFailure(
+    member: (...args: readonly never[]) => unknown,
+    params: InsertNodeParams,
+    failed: Promise<Record<string, unknown> | undefined>,
+  ): Promise<NodeRow> {
+    return withDuplicateKeyClassification(() => failed, {
+      entity: "node",
+      relation: operationStrategy.primaryKeyConstraints.nodes,
+      attempted: attemptedInserts([params]),
+      nodeInsertAttempt: { member, params: [params] },
+    }) as Promise<NodeRow>;
+  }
+
+  async function getNodeAsync(query: ExecutableSql): Promise<NodeRow | undefined> {
+    const row = await execution.execGet<Record<string, unknown>>(query);
+    return row ? rowMappers.toNodeRow(row) : undefined;
+  }
+
+  async function updateNodeAsync(query: ExecutableSql): Promise<NodeRow> {
+    const row = await execution.execGet<Record<string, unknown>>(query);
+    if (!row)
+      throw markProvenZeroRowRejection(
+        new DatabaseOperationError("Update node failed: no row returned", {
+          operation: "update",
+          entity: "node",
+          reason: "no_row_returned",
+        }),
+      );
+    return rowMappers.toNodeRow(row);
+  }
+
+  async function getActiveSchemaAsync(
+    query: ExecutableSql,
+  ): Promise<SchemaVersionRow | undefined> {
+    const row = await execution.execGet<Record<string, unknown>>(query);
+    return row ? rowMappers.toSchemaVersionRow(row) : undefined;
+  }
+
   return {
     statements: (): CommonOperationFamily<"statements"> => ({
       tableExists,
@@ -5492,30 +5553,39 @@ export function createCommonOperationFamilies(
       ...schemaGraphWriteFenceMembers,
     }),
     insert: (): CommonOperationFamily<"insert"> => ({
-      insertNode: async function insertNode(
+      insertNode: function insertNode(
         params: InsertNodeParams,
       ): Promise<NodeRow> {
         const timestamp = nowIso();
         const query = operationStrategy.buildInsertNode(params, timestamp);
-        const row = await withDuplicateKeyClassification(
-          () => execution.execGet<Record<string, unknown>>(query),
-          {
-            entity: "node",
-            relation: operationStrategy.primaryKeyConstraints.nodes,
-            attempted: attemptedInserts([params]),
-            nodeInsertAttempt: { member: insertNode, params: [params] },
-          },
-        );
-        if (!row)
-          throw new DatabaseOperationError(
-            "Insert node failed: no row returned",
-            {
-              operation: "insert",
-              entity: "node",
-              reason: "no_row_returned",
-            },
-          );
-        return rowMappers.toNodeRow(row);
+        const execGetSync = execution.execGetSync;
+        if (execGetSync !== undefined) {
+          try {
+            const row = execGetSync<Record<string, unknown>>(query);
+            if (!row) {
+              return rejectSyncError(
+                new DatabaseOperationError(
+                  "Insert node failed: no row returned",
+                  {
+                    operation: "insert",
+                    entity: "node",
+                    reason: "no_row_returned",
+                  },
+                ),
+              );
+            }
+            return markSyncFulfilledPromise(
+              Promise.resolve(rowMappers.toNodeRow(row)),
+            );
+          } catch (error) {
+            return classifyInsertNodeFailure(
+              insertNode,
+              params,
+              rejectSyncError(error),
+            );
+          }
+        }
+        return insertNodeAsync(insertNode, params, query);
       },
 
       async insertNodeIfAbsent(
@@ -5762,10 +5832,7 @@ export function createCommonOperationFamilies(
               return rejectSyncError(error);
             }
           }
-          return (async () => {
-            const row = await execution.execGet<Record<string, unknown>>(query);
-            return row ? rowMappers.toNodeRow(row) : undefined;
-          })();
+          return getNodeAsync(query);
         },
 
         async getNodes(
@@ -5849,21 +5916,7 @@ export function createCommonOperationFamilies(
               return rejectSyncError(error);
             }
           }
-          return (async () => {
-            const row = await execution.execGet<Record<string, unknown>>(query);
-            if (!row)
-              throw markProvenZeroRowRejection(
-                new DatabaseOperationError(
-                  "Update node failed: no row returned",
-                  {
-                    operation: "update",
-                    entity: "node",
-                    reason: "no_row_returned",
-                  },
-                ),
-              );
-            return rowMappers.toNodeRow(row);
-          })();
+          return updateNodeAsync(query);
         },
 
         async updateResolvedNodesBatch(
@@ -6725,10 +6778,7 @@ export function createCommonOperationFamilies(
             return rejectSyncError(error);
           }
         }
-        return (async () => {
-          const row = await execution.execGet<Record<string, unknown>>(query);
-          return row ? rowMappers.toSchemaVersionRow(row) : undefined;
-        })();
+        return getActiveSchemaAsync(query);
       },
 
       async getSchemaVersion(

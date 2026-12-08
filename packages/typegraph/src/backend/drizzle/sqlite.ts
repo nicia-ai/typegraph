@@ -904,6 +904,8 @@ type SqliteOperationContext = Readonly<{
   db: AnySqliteDatabase;
   executionAdapter: SqliteExecutionAdapter;
   serializedQueue: SerializedExecutionQueue | undefined;
+  /** Present on opened transactions whose statement lifetime does not route through `serializedQueue`. */
+  isClosed?: () => boolean;
   /** The fulltext point-of-use gate this binding applies; absent on an ungated path. */
   fulltextGate: FulltextGate | undefined;
   /** The object these members are built for. */
@@ -926,9 +928,10 @@ function createSqliteExecutionHelpers({
   db,
   executionAdapter,
   serializedQueue,
+  isClosed,
 }: Pick<
   SqliteOperationContext,
-  "db" | "executionAdapter" | "serializedQueue"
+  "db" | "executionAdapter" | "serializedQueue" | "isClosed"
 >): SqliteExecutionHelpers {
   // CRUD statements route through the execution adapter's compiled path on
   // synchronous drivers so a repeated operation shape re-binds parameters
@@ -942,18 +945,14 @@ function createSqliteExecutionHelpers({
 
   const execGetSync =
     serializedQueue === undefined && compiledGetSync !== undefined ?
-      <T>(query: ExecutableSql): T | undefined =>
-        compiledGetSync<T>(executionAdapter.compile(query))
+      <T>(query: ExecutableSql): T | undefined => {
+        if (isClosed?.()) throw new TransactionClosedError();
+        return compiledGetSync<T>(executionAdapter.compile(query));
+      }
     : undefined;
 
-  function execGet<T>(query: ExecutableSql): Promise<T | undefined> {
-    if (serializedQueue === undefined && compiledGet !== undefined) {
-      try {
-        return compiledGet<T>(executionAdapter.compile(query));
-      } catch (error) {
-        return rejectSyncError(error);
-      }
-    }
+  function execGetFallback<T>(query: ExecutableSql): Promise<T | undefined> {
+    if (isClosed?.()) return rejectSyncError(new TransactionClosedError());
     // Fallback uses db.all()[0], not db.get(): drizzle-team/drizzle-orm#1049
     // — db.get() crashes with the libsql driver when no rows match
     // (normalizeRow receives undefined).
@@ -971,16 +970,20 @@ function createSqliteExecutionHelpers({
     });
   }
 
-  function execAll<T>(query: ExecutableSql): Promise<T[]> {
-    if (serializedQueue === undefined && compiledExecute !== undefined) {
+  function execGet<T>(query: ExecutableSql): Promise<T | undefined> {
+    if (serializedQueue === undefined && compiledGet !== undefined) {
+      if (isClosed?.()) return rejectSyncError(new TransactionClosedError());
       try {
-        return compiledExecute<T>(executionAdapter.compile(query)) as Promise<
-          T[]
-        >;
+        return compiledGet<T>(executionAdapter.compile(query));
       } catch (error) {
         return rejectSyncError(error);
       }
     }
+    return execGetFallback<T>(query);
+  }
+
+  function execAllFallback<T>(query: ExecutableSql): Promise<T[]> {
+    if (isClosed?.()) return rejectSyncError(new TransactionClosedError());
     return runWithSerializedQueue(serializedQueue, async () => {
       if (compiledExecute === undefined) {
         return [...(await executionAdapter.execute<T>(query))];
@@ -989,14 +992,22 @@ function createSqliteExecutionHelpers({
     });
   }
 
-  function execRun(query: ExecutableSql): Promise<void> {
-    if (serializedQueue === undefined && compiledRun !== undefined) {
+  function execAll<T>(query: ExecutableSql): Promise<T[]> {
+    if (serializedQueue === undefined && compiledExecute !== undefined) {
+      if (isClosed?.()) return rejectSyncError(new TransactionClosedError());
       try {
-        return compiledRun(executionAdapter.compile(query));
+        return compiledExecute<T>(executionAdapter.compile(query)) as Promise<
+          T[]
+        >;
       } catch (error) {
         return rejectSyncError(error);
       }
     }
+    return execAllFallback<T>(query);
+  }
+
+  function execRunFallback(query: ExecutableSql): Promise<void> {
+    if (isClosed?.()) return rejectSyncError(new TransactionClosedError());
     return runWithSerializedQueue(
       serializedQueue,
       async () => {
@@ -1010,6 +1021,18 @@ function createSqliteExecutionHelpers({
       },
       query,
     );
+  }
+
+  function execRun(query: ExecutableSql): Promise<void> {
+    if (serializedQueue === undefined && compiledRun !== undefined) {
+      if (isClosed?.()) return rejectSyncError(new TransactionClosedError());
+      try {
+        return compiledRun(executionAdapter.compile(query));
+      } catch (error) {
+        return rejectSyncError(error);
+      }
+    }
+    return execRunFallback(query);
   }
 
   return {
@@ -1112,8 +1135,40 @@ function createSqliteOperationGroups(constants: SqliteOperationConstants) {
       ): EngineInlineMembers &
         Pick<TransactionBackend, "execute"> &
         Pick<GraphBackend, "hybridSearch"> => {
-        const { executionAdapter, serializedQueue } = context;
+        const { executionAdapter, isClosed, serializedQueue } = context;
         const { execAll, execGetSync, execRun } = context.helpers();
+
+        async function lockSchemaVersionForWriteAsync(
+          plan: ReturnType<typeof requireWriteFence>,
+          params: LockSchemaVersionForWriteParams,
+        ): Promise<void> {
+          if (plan.kind === "row") {
+            await execRun(
+              toDrizzleSql(
+                plan.sql.acquireKeyed(
+                  SCHEMA_COMMIT_FENCE_NAMESPACE,
+                  params.graphId,
+                ),
+                "sqlite",
+              ),
+            );
+          }
+          const active = await context.self().getActiveSchema(params.graphId);
+          assertActiveSchemaVersion(
+            params.graphId,
+            params.expectedVersion,
+            active?.version ?? 0,
+          );
+        }
+
+        function executeFallback<T>(
+          query: CompiledRowsSql,
+        ): Promise<readonly T[]> {
+          if (isClosed?.()) return rejectSyncError(new TransactionClosedError());
+          return runWithSerializedQueue(serializedQueue, async () =>
+            executionAdapter.execute<T>(query),
+          );
+        }
 
         /**
          * The write-fence half of a managed write on SQLite.
@@ -1181,25 +1236,7 @@ function createSqliteOperationGroups(constants: SqliteOperationConstants) {
               return rejectSyncError(error);
             }
           }
-          return (async () => {
-            if (plan.kind === "row") {
-              await execRun(
-                toDrizzleSql(
-                  plan.sql.acquireKeyed(
-                    SCHEMA_COMMIT_FENCE_NAMESPACE,
-                    params.graphId,
-                  ),
-                  "sqlite",
-                ),
-              );
-            }
-            const active = await context.self().getActiveSchema(params.graphId);
-            assertActiveSchemaVersion(
-              params.graphId,
-              params.expectedVersion,
-              active?.version ?? 0,
-            );
-          })();
+          return lockSchemaVersionForWriteAsync(plan, params);
         }
 
         // `hybridSearch` is the one embedding-adjacent member NOT shared with
@@ -1312,6 +1349,9 @@ function createSqliteOperationGroups(constants: SqliteOperationConstants) {
           execute<T>(query: CompiledRowsSql): Promise<readonly T[]> {
             const executeCompiled = executionAdapter.executeCompiled;
             if (serializedQueue === undefined && executeCompiled !== undefined) {
+              if (isClosed?.()) {
+                return rejectSyncError(new TransactionClosedError());
+              }
               try {
                 return markSyncFulfilledPromise(
                   executeCompiled<T>(executionAdapter.compile(query)),
@@ -1320,9 +1360,7 @@ function createSqliteOperationGroups(constants: SqliteOperationConstants) {
                 return rejectSyncError(error);
               }
             }
-            return runWithSerializedQueue(serializedQueue, async () =>
-              executionAdapter.execute<T>(query),
-            );
+            return executeFallback<T>(query);
           },
           ...vectorEmbeddingMethods,
         };
@@ -1336,30 +1374,41 @@ function createSqliteOperationGroups(constants: SqliteOperationConstants) {
       eager: true,
       build: ({
         executionAdapter,
+        isClosed,
         serializedQueue,
       }: SqliteOperationContext): Pick<TransactionBackend, "executeRaw"> => {
         const executeCompiled = executionAdapter.executeCompiled;
-        return executeCompiled === undefined ?
-            {}
-          : {
-              executeRaw<T>(
-                sqlText: string,
-                params: readonly unknown[],
-              ): Promise<readonly T[]> {
-                if (serializedQueue === undefined) {
-                  try {
-                    return markSyncFulfilledPromise(
-                      executeCompiled<T>({ params, sql: sqlText }),
-                    );
-                  } catch (error) {
-                    return rejectSyncError(error);
-                  }
-                }
-                return runWithSerializedQueue(serializedQueue, async () =>
-                  executeCompiled<T>({ params, sql: sqlText }),
+        if (executeCompiled === undefined) return {};
+        const compiled = executeCompiled;
+        function executeRawFallback<T>(
+          sqlText: string,
+          params: readonly unknown[],
+        ): Promise<readonly T[]> {
+          if (isClosed?.()) return rejectSyncError(new TransactionClosedError());
+          return runWithSerializedQueue(serializedQueue, async () =>
+            compiled<T>({ params, sql: sqlText }),
+          );
+        }
+        return {
+          executeRaw<T>(
+            sqlText: string,
+            params: readonly unknown[],
+          ): Promise<readonly T[]> {
+            if (serializedQueue === undefined) {
+              if (isClosed?.()) {
+                return rejectSyncError(new TransactionClosedError());
+              }
+              try {
+                return markSyncFulfilledPromise(
+                  compiled<T>({ params, sql: sqlText }),
                 );
-              },
-            };
+              } catch (error) {
+                return rejectSyncError(error);
+              }
+            }
+            return executeRawFallback<T>(sqlText, params);
+          },
+        };
       },
     },
     {
@@ -3124,26 +3173,37 @@ function createTransactionBackend(
   // running until it settles (`admitBindingStatement`,
   // `root-savepoint-units.ts`). It serializes nothing.
   let closed = false;
+  function isClosed(): boolean {
+    return closed;
+  }
   function statementRefusal(): TransactionClosedError | undefined {
     return closed ? new TransactionClosedError() : undefined;
   }
-  const bindingStatements: SerializedExecutionQueue = {
-    dispose: () => {
-      // Owns no queue.
-    },
-    runExclusive: (task, query) => {
-      const refusal = statementRefusal();
-      return refusal === undefined ?
-          admitBindingStatement(txBackend, task, query)
-        : Promise.reject(refusal);
-    },
-  };
+  // An opened transaction (`options.nativeTransaction !== undefined`) is never
+  // bound over a caller's transaction handle, so `admitBindingStatement` would
+  // always be a no-op; checking `isClosed` directly lets sync SQLite drivers
+  // stay on their zero-extra-promise compiled fast path.
+  const bindingStatements: SerializedExecutionQueue | undefined =
+    options.nativeTransaction === undefined ?
+      {
+        dispose: () => {
+          // Owns no queue.
+        },
+        runExclusive: (task, query) => {
+          const refusal = statementRefusal();
+          return refusal === undefined ?
+              admitBindingStatement(txBackend, task, query)
+            : Promise.reject(refusal);
+        },
+      }
+    : undefined;
   const { contributionMaterializer } = options;
   const txBackend: InternalOperationBackend = options.factory(
     createSqliteOperationContext({
       db: options.db,
       executionAdapter: txExecutionAdapter,
       serializedQueue: bindingStatements,
+      ...(bindingStatements === undefined ? { isClosed } : {}),
       fulltextGate:
         options.gateFulltext ?
           {
