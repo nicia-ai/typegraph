@@ -7,6 +7,7 @@ import {
   defineNode,
   UniquenessError,
 } from "../src";
+import { executeAuthoritativeGraphCommand } from "../src/backend/command-contract";
 import { deriveBackend } from "../src/backend/derive-backend";
 import { markProvenZeroRowRejection } from "../src/backend/native-transaction-handle";
 import {
@@ -14,8 +15,13 @@ import {
   doesStatementOutcomeCountAsEffect,
 } from "../src/backend/transaction-gate";
 import { DatabaseOperationError } from "../src/errors";
+import { sql } from "../src/query/sql-fragment";
+import { asCompiledRowsSql } from "../src/query/sql-intent";
 import {
+  enterCall,
   enterOperation,
+  exitCall,
+  failWriteCall,
   openTransactionSession,
 } from "../src/store/operation-scope";
 import { requireDefined } from "../src/utils/presence";
@@ -435,6 +441,410 @@ describe("non-bundled refusal and sub-object fail-closed behavior", () => {
     expect(commitOutcome).toMatchObject({ code: "TRANSACTION_DOOMED" });
     expect(
       await root.getNode(gateGraph.id, "Note", "lineage-side-row"),
+    ).toBeUndefined();
+  });
+});
+
+describe("liveness probe serialization for overlapping sibling calls", () => {
+  it("holds sibling calls until an in-flight probe settles and refuses them when the probe detects an abort", async () => {
+    const root = createTestBackend();
+    await createStoreWithSchema(gateGraph, root);
+
+    let failFirstGet = true;
+    let probeStarted!: () => void;
+    const probeStartedPromise = new Promise<void>((resolve) => {
+      probeStarted = resolve;
+    });
+    let rejectProbe!: (error: Error) => void;
+    const probeDeferred = new Promise<never>((_resolve, reject) => {
+      rejectProbe = reject;
+    });
+    let siblingDispatchedDuringProbe = 0;
+    let probeInFlight = false;
+
+    let siblingDispatchedBeforeProbeSettled = -1;
+    let errA: unknown;
+    let errBRead: unknown;
+    let errBRaw: unknown;
+    let commitOutcome: unknown = "committed";
+
+    await root
+      .transaction(async (raw) => {
+        const decorated = deriveBackend(raw, {
+          getNode(graphId: string, kind: string, id: string) {
+            if (failFirstGet) {
+              failFirstGet = false;
+              return Promise.reject(new Error("driver error without sqlstate"));
+            }
+            if (probeInFlight) {
+              siblingDispatchedDuringProbe += 1;
+            }
+            return raw.getNode(graphId, kind, id);
+          },
+          execute(_query: Parameters<typeof raw.execute>[0]) {
+            if (probeInFlight) {
+              siblingDispatchedDuringProbe += 1;
+            }
+            probeInFlight = true;
+            probeStarted();
+            return probeDeferred;
+          },
+        });
+
+        const session = openTransactionSession(decorated);
+        const opInitial = enterCall(enterOperation(session));
+        const initialError = await opInitial.backend
+          .getNode(gateGraph.id, "Note", "missing")
+          .catch((error: unknown) => error);
+        exitCall(opInitial);
+        expect(initialError).toBeInstanceOf(Error);
+
+        // Call A triggers the liveness probe (SELECT 1), which stays pending.
+        const opA = enterCall(enterOperation(session));
+        const opB = enterCall(enterOperation(session));
+        try {
+          const callA = opA.backend
+            .getNode(gateGraph.id, "Note", "a")
+            .catch((error: unknown) => error);
+          await probeStartedPromise;
+
+          // While the probe is in flight, sibling Call B attempts a read and a raw call.
+          const callBRead = opB.backend
+            .getNode(gateGraph.id, "Note", "b")
+            .catch((error: unknown) => error);
+          const callBRaw = opB.backend
+            .execute(asCompiledRowsSql(sql`SELECT 1`))
+            .catch((error: unknown) => error);
+
+          // Give microtasks a chance to run; neither sibling statement may reach the driver.
+          await Promise.resolve();
+          await Promise.resolve();
+          siblingDispatchedBeforeProbeSettled = siblingDispatchedDuringProbe;
+
+          // Complete the probe as aborted; all waiting calls must get TransactionDoomedError.
+          probeInFlight = false;
+          rejectProbe(new Error("transaction is aborted"));
+
+          [errA, errBRead, errBRaw] = await Promise.all([
+            callA,
+            callBRead,
+            callBRaw,
+          ]);
+        } finally {
+          exitCall(opB);
+          exitCall(opA);
+        }
+      })
+      .catch((error: unknown) => {
+        commitOutcome = error;
+      });
+
+    expect(siblingDispatchedBeforeProbeSettled).toBe(0);
+    expect(siblingDispatchedDuringProbe).toBe(0);
+    expect(errA).toMatchObject({ code: "TRANSACTION_DOOMED" });
+    expect(errBRead).toMatchObject({ code: "TRANSACTION_DOOMED" });
+    expect(errBRaw).toMatchObject({ code: "TRANSACTION_DOOMED" });
+    expect(commitOutcome).toMatchObject({ code: "TRANSACTION_DOOMED" });
+  });
+
+  it("serializes siblings on the in-place lazy gate while a probe is in flight", async () => {
+    const root = createTestBackend();
+    await createStoreWithSchema(gateGraph, root);
+
+    let probeStarted!: () => void;
+    const probeStartedPromise = new Promise<void>((resolve) => {
+      probeStarted = resolve;
+    });
+    let rejectProbe!: (error: Error) => void;
+    const probeDeferred = new Promise<never>((_resolve, reject) => {
+      rejectProbe = reject;
+    });
+    let probeInFlight = false;
+    let siblingDispatchedDuringProbe = 0;
+    let siblingDispatchedBeforeProbeSettled = -1;
+    let errA: unknown;
+    let errB: unknown;
+    let commitOutcome: unknown = "committed";
+
+    await root
+      .transaction(async (raw) => {
+        // Intercept directly on the bundled lazy backend before the gate attaches
+        // so `wrapTransactionWithGate` takes the in-place lazy path.
+        const origGetNode = raw.getNode;
+        let failFirstGet = true;
+        Object.defineProperty(raw, "getNode", {
+          configurable: true,
+          writable: true,
+          value: (graphId: string, kind: string, id: string) => {
+            if (failFirstGet) {
+              failFirstGet = false;
+              return Promise.reject(new Error("stripped driver error"));
+            }
+            if (probeInFlight) {
+              siblingDispatchedDuringProbe += 1;
+            }
+            return origGetNode(graphId, kind, id);
+          },
+        });
+        Object.defineProperty(raw, "execute", {
+          configurable: true,
+          writable: true,
+          value: () => {
+            if (probeInFlight) {
+              siblingDispatchedDuringProbe += 1;
+            }
+            probeInFlight = true;
+            probeStarted();
+            return probeDeferred;
+          },
+        });
+
+        const session = openTransactionSession(raw);
+        const opInitial = enterCall(enterOperation(session));
+        const initialError = await opInitial.backend
+          .getNode(gateGraph.id, "Note", "missing")
+          .catch((error: unknown) => error);
+        exitCall(opInitial);
+        expect(initialError).toBeInstanceOf(Error);
+
+        const opA = enterCall(enterOperation(session));
+        const opB = enterCall(enterOperation(session));
+        try {
+          const callA = opA.backend
+            .getNode(gateGraph.id, "Note", "a")
+            .catch((error: unknown) => error);
+          await probeStartedPromise;
+
+          const callB = opB.backend
+            .getNode(gateGraph.id, "Note", "b")
+            .catch((error: unknown) => error);
+
+          await Promise.resolve();
+          await Promise.resolve();
+          siblingDispatchedBeforeProbeSettled = siblingDispatchedDuringProbe;
+
+          probeInFlight = false;
+          rejectProbe(new Error("aborted"));
+
+          [errA, errB] = await Promise.all([callA, callB]);
+        } finally {
+          exitCall(opB);
+          exitCall(opA);
+        }
+      })
+      .catch((error: unknown) => {
+        commitOutcome = error;
+      });
+
+    expect(siblingDispatchedBeforeProbeSettled).toBe(0);
+    expect(siblingDispatchedDuringProbe).toBe(0);
+    expect(errA).toMatchObject({ code: "TRANSACTION_DOOMED" });
+    expect(errB).toMatchObject({ code: "TRANSACTION_DOOMED" });
+    expect(commitOutcome).toMatchObject({ code: "TRANSACTION_DOOMED" });
+  });
+
+  it("lets waiting siblings proceed normally when the liveness probe succeeds", async () => {
+    const root = createTestBackend();
+    await createStoreWithSchema(gateGraph, root);
+
+    let failFirstGet = true;
+    let probeStarted!: () => void;
+    const probeStartedPromise = new Promise<void>((resolve) => {
+      probeStarted = resolve;
+    });
+    let resolveProbe!: () => void;
+    const probeDeferred = new Promise<readonly unknown[]>((resolve) => {
+      resolveProbe = () => {
+        resolve([{ "1": 1 }]);
+      };
+    });
+
+    await root.transaction(async (raw) => {
+      const decorated = deriveBackend(raw, {
+        getNode(graphId: string, kind: string, id: string) {
+          if (failFirstGet) {
+            failFirstGet = false;
+            return Promise.reject(new Error("transient read error"));
+          }
+          return raw.getNode(graphId, kind, id);
+        },
+        execute<T>(query: Parameters<typeof raw.execute>[0]) {
+          void query;
+          probeStarted();
+          return probeDeferred as Promise<readonly T[]>;
+        },
+      });
+
+      const session = openTransactionSession(decorated);
+      const opInitial = enterCall(enterOperation(session));
+      await expect(
+        opInitial.backend.getNode(gateGraph.id, "Note", "missing"),
+      ).rejects.toThrow("transient read error");
+      exitCall(opInitial);
+
+      const opA = enterCall(enterOperation(session));
+      const callA = opA.backend.getNode(gateGraph.id, "Note", "a");
+      await probeStartedPromise;
+
+      const opB = enterCall(enterOperation(session));
+      const callB = opB.backend.getNode(gateGraph.id, "Note", "b");
+
+      resolveProbe();
+      const [resultA, resultB] = await Promise.all([callA, callB]);
+      exitCall(opB);
+      exitCall(opA);
+
+      expect(resultA).toBeUndefined();
+      expect(resultB).toBeUndefined();
+    });
+  });
+});
+
+describe("lazy-gate port owner attribution across overlapping sibling calls", () => {
+  it("attributes a sibling's command-port effect to that sibling and dooms when it fails", async () => {
+    const root = createTestBackend();
+    await createStoreWithSchema(gateGraph, root);
+
+    let commitOutcome: unknown = "committed";
+    let laterCall: unknown;
+    let commandsShared = true;
+    let catalogShared = true;
+    let commandOutcome: string | undefined;
+    let opAHasEffect = true;
+    let opBHasEffect = false;
+
+    await root
+      .transaction(async (raw) => {
+        const session = openTransactionSession(raw);
+
+        // Call A enters first (activeRoot = opA), then overlapping sibling B enters.
+        const opA = enterCall(enterOperation(session));
+        const opB = enterCall(enterOperation(session));
+        try {
+          commandsShared = opB.backend.commands === opA.backend.commands;
+          catalogShared = opB.backend.catalog === opA.backend.catalog;
+
+          // Sibling B writes through its command port.
+          const result = await executeAuthoritativeGraphCommand(
+            opB.backend.commands,
+            {
+              kind: "node.create",
+              plan: {
+                entity: "node",
+                params: {
+                  graphId: gateGraph.id,
+                  kind: "Note",
+                  id: "cmd-sibling-b",
+                  props: { text: "from-b" },
+                },
+                idGenerated: false,
+                mode: { kind: "ordinary" },
+                claims: [],
+                projections: [],
+              },
+            },
+          );
+          commandOutcome = result.outcome;
+          opAHasEffect = opA.hasEffect;
+          opBHasEffect = opB.hasEffect;
+
+          // Sibling B fails after its effect; Call A completes normally.
+          // If B's command-port effect were misattributed to activeRoot (opA),
+          // failWriteCall(opB) would see hasEffect === false and allow commit.
+          failWriteCall(opB, new Error("sibling B failed after command write"));
+        } finally {
+          exitCall(opB);
+          exitCall(opA);
+        }
+
+        let opAfter: ReturnType<typeof enterOperation> | undefined;
+        try {
+          opAfter = enterCall(enterOperation(session));
+          laterCall = await opAfter.backend.getNode(
+            gateGraph.id,
+            "Note",
+            "cmd-sibling-b",
+          );
+        } catch (error) {
+          laterCall = error;
+        } finally {
+          if (opAfter !== undefined) exitCall(opAfter);
+        }
+      })
+      .catch((error: unknown) => {
+        commitOutcome = error;
+      });
+
+    expect(commandOutcome).toBe("created");
+    expect(opBHasEffect).toBe(true);
+    expect(opAHasEffect).toBe(false);
+    expect(laterCall).toMatchObject({ code: "TRANSACTION_DOOMED" });
+    expect(commitOutcome).toMatchObject({ code: "TRANSACTION_DOOMED" });
+    expect(
+      await root.getNode(gateGraph.id, "Note", "cmd-sibling-b"),
+    ).toBeUndefined();
+    expect(commandsShared).toBe(false);
+    expect(catalogShared).toBe(false);
+  });
+
+  it("dooms when call A makes a command-port effect and overlapping sibling B refuses cleanly", async () => {
+    const root = createTestBackend();
+    await createStoreWithSchema(gateGraph, root);
+
+    let commitOutcome: unknown = "committed";
+    let commandOutcome: string | undefined;
+    let opAHasEffect = false;
+    let opBHasEffect = true;
+
+    await root
+      .transaction(async (raw) => {
+        const session = openTransactionSession(raw);
+
+        const opA = enterCall(enterOperation(session));
+        const opB = enterCall(enterOperation(session));
+        try {
+          // Call A writes via its command port while sibling B is active.
+          const result = await executeAuthoritativeGraphCommand(
+            opA.backend.commands,
+            {
+              kind: "node.create",
+              plan: {
+                entity: "node",
+                params: {
+                  graphId: gateGraph.id,
+                  kind: "Note",
+                  id: "cmd-sibling-a",
+                  props: { text: "from-a" },
+                },
+                idGenerated: false,
+                mode: { kind: "ordinary" },
+                claims: [],
+                projections: [],
+              },
+            },
+          );
+          commandOutcome = result.outcome;
+          opAHasEffect = opA.hasEffect;
+          opBHasEffect = opB.hasEffect;
+
+          // Sibling B refuses cleanly; Call A then fails after its effect.
+          failWriteCall(opB, new Error("sibling B clean refusal"));
+          failWriteCall(opA, new Error("call A failed after command write"));
+        } finally {
+          exitCall(opB);
+          exitCall(opA);
+        }
+      })
+      .catch((error: unknown) => {
+        commitOutcome = error;
+      });
+
+    expect(commandOutcome).toBe("created");
+    expect(opAHasEffect).toBe(true);
+    expect(opBHasEffect).toBe(false);
+    expect(commitOutcome).toMatchObject({ code: "TRANSACTION_DOOMED" });
+    expect(
+      await root.getNode(gateGraph.id, "Note", "cmd-sibling-a"),
     ).toBeUndefined();
   });
 });

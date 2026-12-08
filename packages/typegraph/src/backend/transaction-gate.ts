@@ -125,6 +125,9 @@ const GATE_BOUND_CACHE: unique symbol = Symbol("typegraph.gateBound");
 /** Tracks gated targets whose underlying raw backend is an undecorated bundled tx. */
 const TRUSTED_BUNDLED_TARGETS = new WeakSet<object>();
 
+/** Maps gated command/sub-object ports back to their raw underlying port for per-operation binding. */
+const GATED_PORT_RAW = new WeakMap<object, object>();
+
 /** Tracks owned savepoint cleanup SQL objects granted by `runRecordedTransactionSavepoint`. */
 const OWNED_SAVEPOINT_CLEANUP = new WeakMap<
   object,
@@ -262,7 +265,8 @@ interface GateState {
   readonly raw: TransactionBackend;
   readonly native: NativeTransactionState;
   readonly trustedBundled: boolean;
-  probing: boolean;
+  probePromise: Promise<void> | undefined;
+  probeDispatchQuery: object | undefined;
 }
 
 interface GatedCarrier {
@@ -620,30 +624,49 @@ function checkPreStatementSync(
   if (frame !== undefined && frame.status !== "open") {
     throw new TransactionDoomedError({ cause: frame.failure?.cause });
   }
-  if (native.engine.status === "needs-probe" && !state.probing) {
+  if (
+    native.engine.status === "needs-probe" ||
+    state.probePromise !== undefined
+  ) {
     return "needs-probe";
   }
   return "ok";
 }
 
-async function runLivenessProbe(state: GateState): Promise<void> {
+function startOrJoinLivenessProbe(state: GateState): Promise<void> {
+  if (state.probePromise !== undefined) {
+    return state.probePromise;
+  }
   const { raw, native } = state;
   const originalCause = native.engine.failure?.cause;
-  state.probing = true;
-  try {
-    await raw.execute(asCompiledControlRowsSql(sql`SELECT 1`));
-    clearNativeTransactionNeedsProbe(native);
-  } catch (probeError) {
-    const cause = originalCause ?? probeError;
-    if (isNativeTransactionEndedByEngine(raw)) {
-      markNativeTransactionEngineEnded(native, cause);
-    } else {
-      markNativeTransactionEngineAborted(native, cause);
+  const probeQuery = asCompiledControlRowsSql(sql`SELECT 1`);
+  const probe = Promise.resolve().then(async () => {
+    try {
+      let execution: Promise<unknown>;
+      state.probeDispatchQuery = probeQuery;
+      try {
+        execution = raw.execute(probeQuery);
+      } finally {
+        state.probeDispatchQuery = undefined;
+      }
+      await execution;
+      clearNativeTransactionNeedsProbe(native);
+    } catch (probeError) {
+      const cause = originalCause ?? probeError;
+      if (isNativeTransactionEndedByEngine(raw)) {
+        markNativeTransactionEngineEnded(native, cause);
+      } else {
+        markNativeTransactionEngineAborted(native, cause);
+      }
+      throw new TransactionDoomedError({ cause });
+    } finally {
+      if (state.probePromise === probe) {
+        state.probePromise = undefined;
+      }
     }
-    throw new TransactionDoomedError({ cause });
-  } finally {
-    state.probing = false;
-  }
+  });
+  state.probePromise = probe;
+  return probe;
 }
 
 function handleStatementRejection(
@@ -751,6 +774,7 @@ function executeGatedMethod(
   const native = state.native;
   if (
     cleanup === undefined &&
+    state.probePromise === undefined &&
     native.doom.failure === undefined &&
     native.engine.status === "live" &&
     native.savepointFrames.length === 0
@@ -886,7 +910,13 @@ function executeGatedCall(
   };
 
   if (preCheck === "needs-probe") {
-    return runLivenessProbe(state).then(() => runAfterProbe());
+    return startOrJoinLivenessProbe(state).then(() => {
+      const postCheck = checkPreStatementSync(state, cleanup);
+      if (postCheck === "needs-probe") {
+        return startOrJoinLivenessProbe(state).then(() => runAfterProbe());
+      }
+      return runAfterProbe();
+    });
   }
   return runAfterProbe();
 }
@@ -919,6 +949,7 @@ function createGatedCommandPort(
     markBundledCommandsExecute(gatedPort.execute);
   }
   carryGraphCommandPortSessionMetadata(rawPort, gatedPort);
+  GATED_PORT_RAW.set(gatedPort, rawPort);
   return gatedPort;
 }
 
@@ -952,7 +983,7 @@ function createGatedSubObject(
   memberName: string,
 ): object {
   const shell = Object.create(Reflect.getPrototypeOf(subObject)) as object;
-  return new Proxy(shell, {
+  const wrapped = new Proxy(shell, {
     get(_target, property) {
       const value: unknown = Reflect.get(subObject, property, subObject);
       if (typeof value !== "function") return value;
@@ -984,6 +1015,8 @@ function createGatedSubObject(
       return { ...descriptor, configurable: true };
     },
   });
+  GATED_PORT_RAW.set(wrapped, subObject);
+  return wrapped;
 }
 
 function registerGatedAtomicPrograms(
@@ -1513,13 +1546,17 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
             // eslint-disable-next-line prefer-rest-params -- avoid rest-array allocation on the 0-3 arg hot path
             (Array.prototype.slice.call(arguments) as unknown[])
           : undefined;
-        if (state.probing) {
+        if (
+          state.probeDispatchQuery !== undefined &&
+          a0 === state.probeDispatchQuery
+        ) {
           return invokeDirect(fn, target, argc, a0, a1, a2, rest);
         }
         const statementKind = classifyRawCall(key, a0);
         const cleanup = resolveRawCleanup(key, a0, native);
         if (
           cleanup !== undefined ||
+          state.probePromise !== undefined ||
           native.doom.failure !== undefined ||
           native.engine.status !== "live" ||
           native.savepointFrames.length > 0
@@ -1666,10 +1703,8 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
             // eslint-disable-next-line prefer-rest-params -- avoid rest-array allocation on the 0-3 arg hot path
             (Array.prototype.slice.call(arguments) as unknown[])
           : undefined;
-        if (state.probing) {
-          return invokeDirect(fn, target, argc, a0, a1, a2, rest);
-        }
         if (
+          state.probePromise !== undefined ||
           native.doom.failure !== undefined ||
           native.engine.status !== "live" ||
           native.savepointFrames.length > 0
@@ -1730,10 +1765,8 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
           // eslint-disable-next-line prefer-rest-params -- avoid rest-array allocation on the 0-3 arg hot path
           (Array.prototype.slice.call(arguments) as unknown[])
         : undefined;
-      if (state.probing) {
-        return invokeDirect(fn, target, argc, a0, a1, a2, rest);
-      }
       if (
+        state.probePromise !== undefined ||
         native.doom.failure !== undefined ||
         native.engine.status !== "live" ||
         native.savepointFrames.length > 0
@@ -1889,7 +1922,8 @@ export function wrapTransactionWithGate<Engine extends TransactionBackend>(
     raw,
     native,
     trustedBundled,
-    probing: false,
+    probePromise: undefined,
+    probeDispatchQuery: undefined,
   };
 
   if (!trustedBundled) {
@@ -1956,6 +1990,42 @@ export function bindOperationGateTarget<Engine extends TransactionBackend>(
     const shell = Object.create(Reflect.getPrototypeOf(gated)) as Engine;
     bound = new Proxy(shell, {
       get(_target, property) {
+        if (property === "commands") {
+          let cachedPort = ownerCarrier[GATE_COMMANDS_CACHE];
+          if (cachedPort === undefined) {
+            const gatedPort: unknown = Reflect.get(gated, property, gated);
+            if (typeof gatedPort !== "object" || gatedPort === null) {
+              return gatedPort;
+            }
+            const rawPort = (GATED_PORT_RAW.get(gatedPort) ??
+              gatedPort) as GraphCommandPort;
+            cachedPort = createGatedCommandPort(ownerCarrier, rawPort);
+            ownerCarrier[GATE_COMMANDS_CACHE] = cachedPort;
+          }
+          return cachedPort;
+        }
+        if (
+          property === "catalog" ||
+          property === "lineage" ||
+          property === "recordedTime"
+        ) {
+          let map = ownerCarrier[GATE_SUB_OBJECT_CACHE];
+          if (map === undefined) {
+            map = new Map();
+            ownerCarrier[GATE_SUB_OBJECT_CACHE] = map;
+          }
+          let wrapped = map.get(property);
+          if (wrapped === undefined) {
+            const gatedSub: unknown = Reflect.get(gated, property, gated);
+            if (typeof gatedSub !== "object" || gatedSub === null) {
+              return gatedSub;
+            }
+            const rawSub = GATED_PORT_RAW.get(gatedSub) ?? gatedSub;
+            wrapped = createGatedSubObject(ownerCarrier, rawSub, property);
+            map.set(property, wrapped);
+          }
+          return wrapped;
+        }
         const value: unknown = Reflect.get(gated, property, gated);
         if (typeof value !== "function") return value;
         let cached = boundMethodCache.get(property);
@@ -1984,6 +2054,14 @@ export function bindOperationGateTarget<Engine extends TransactionBackend>(
     TRUSTED_BUNDLED_TARGETS.add(bound);
   }
   carryBackendEvidenceForGate(bound, gated);
+  if (attachedLazyState === undefined) {
+    const source = gated as unknown as GatedCarrier;
+    registerGatedAtomicPrograms(
+      bound,
+      bound as unknown as GatedCarrier,
+      source[GATE_RAW],
+    );
+  }
   return bound;
 }
 
