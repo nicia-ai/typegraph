@@ -68,7 +68,11 @@ import {
   resolveRegisteredAtomicSqlBatchExecutor,
 } from "./capabilities/atomic-sql-program";
 import { carryGraphCommandPortSessionMetadata } from "./command-contract";
-import { carryBackendEvidenceForGate } from "./derive-backend";
+import {
+  backendKeys,
+  carryBackendEvidenceForGate,
+} from "./derive-backend";
+import { getLazyBackendShapeToken } from "./lazy-backend";
 import { GRAPH_BACKEND_MEMBER_CLASSES } from "./member-classes";
 import {
   isBundledCommandsExecute,
@@ -100,6 +104,7 @@ const GATE_STATE: unique symbol = Symbol("typegraph.gateState");
 const GATE_OWNER_OP: unique symbol = Symbol("typegraph.gateOwnerOp");
 const GATE_COMMANDS_CACHE: unique symbol = Symbol("typegraph.gateCommands");
 const GATE_SUB_OBJECT_CACHE: unique symbol = Symbol("typegraph.gateSubObjects");
+const GATE_BOUND_CACHE: unique symbol = Symbol("typegraph.gateBound");
 
 /** Tracks gated targets whose underlying raw backend is an undecorated bundled tx. */
 const TRUSTED_BUNDLED_TARGETS = new WeakSet<object>();
@@ -247,6 +252,7 @@ interface GatedCarrier {
   [GATE_OWNER_OP]: OperationEffectOwner | undefined;
   [GATE_COMMANDS_CACHE]?: GraphCommandPort | undefined;
   [GATE_SUB_OBJECT_CACHE]?: Map<PropertyKey, object> | undefined;
+  [GATE_BOUND_CACHE]?: Record<string, unknown> | undefined;
 }
 
 function resolveOwnerOperation(
@@ -279,6 +285,20 @@ const SINGLE_ROW_INSERT_MEMBERS: ReadonlySet<PropertyKey> = new Set([
   "insertNodeWithSchemaFence",
   "insertEdge",
   "insertEdgeNoReturn",
+]);
+
+const NO_CHANGE_RESOLUTION_MEMBERS: ReadonlySet<PropertyKey> = new Set([
+  "insertNodeIfAbsent",
+  "insertNodeIfAbsentWithSchemaFence",
+  "insertNodeWithSchemaFence",
+  "claimEdgeCardinality",
+  "claimEdgeCardinalityGuarded",
+  "claimEdgeCardinalityBatch",
+  "commands.execute",
+  "compareAndSetNode",
+  "updateNodeSet",
+  "hardDeleteEdge",
+  "hardDeleteEdgesBatch",
 ]);
 
 function isProvenNoChangeResolution(
@@ -525,6 +545,84 @@ function handleStatementRejection(
   throw error;
 }
 
+function executeGatedMethod(
+  carrier: GatedCarrier,
+  member: PropertyKey,
+  kind: StatementKind,
+  fn: (...fnArguments: readonly unknown[]) => unknown,
+  target: object,
+  args: readonly unknown[],
+  cleanup: Readonly<{ kind: "rollback" | "release" }> | undefined,
+  canResolveNoChange: boolean,
+): unknown {
+  const state = carrier[GATE_STATE];
+  const native = state.native;
+  if (
+    cleanup === undefined &&
+    native.doom.failure === undefined &&
+    native.engine.status === "live" &&
+    native.savepointFrames.length === 0
+  ) {
+    // Fast path: live transaction, no open savepoint frame, not a cleanup call.
+    if (kind !== "effect") {
+      try {
+        const result = Reflect.apply(fn, target, args);
+        if (result instanceof Promise) {
+          return result.then(undefined, (error: unknown) =>
+            handleStatementRejection(state, member, kind, false, error),
+          );
+        }
+        return result;
+      } catch (syncError) {
+        handleStatementRejection(state, member, kind, false, syncError);
+      }
+    }
+    const ownerOp = resolveOwnerOperation(carrier, native);
+    try {
+      const result = Reflect.apply(fn, target, args);
+      if (result instanceof Promise) {
+        return result.then(
+          (resolved: unknown) => {
+            if (
+              ownerOp !== undefined &&
+              (!canResolveNoChange ||
+                !isProvenNoChangeResolution(
+                  state.trustedBundled,
+                  member,
+                  resolved,
+                ))
+            ) {
+              ownerOp.hasEffect = true;
+            }
+            return resolved;
+          },
+          (error: unknown) =>
+            handleStatementRejection(state, member, "effect", false, error),
+        );
+      }
+      if (
+        ownerOp !== undefined &&
+        (!canResolveNoChange ||
+          !isProvenNoChangeResolution(state.trustedBundled, member, result))
+      ) {
+        ownerOp.hasEffect = true;
+      }
+      return result;
+    } catch (syncError) {
+      handleStatementRejection(state, member, "effect", false, syncError);
+    }
+  }
+
+  return executeGatedCall(
+    carrier,
+    member,
+    kind,
+    () => Reflect.apply(fn, target, args),
+    cleanup,
+    false,
+  );
+}
+
 function executeGatedCall(
   carrier: GatedCarrier,
   member: PropertyKey,
@@ -737,34 +835,44 @@ function resolveRawCleanup(
 // Fast cached prototype for undecorated bundled transaction backends
 // ---------------------------------------------------------------------------
 
+const BUNDLED_GATE_PROTOTYPES_BY_TOKEN = new WeakMap<object, object>();
 const BUNDLED_GATE_PROTOTYPES = new Map<string, object>();
 
-function bindBundledRawMethod(
-  carrier: GatedCarrier,
-  key: string,
-): (...args: readonly unknown[]) => unknown {
+function getBoundCache(carrier: GatedCarrier): Record<string, unknown> {
+  let cache = carrier[GATE_BOUND_CACHE];
+  if (cache === undefined) {
+    cache = Object.create(null) as Record<string, unknown>;
+    carrier[GATE_BOUND_CACHE] = cache;
+  }
+  return cache;
+}
+
+function bindBundledRawMethod(carrier: GatedCarrier, key: string): unknown {
+  const cache = getBoundCache(carrier);
+  if (key in cache) return cache[key];
   const target = carrier[GATE_RAW];
-  const fn = Reflect.get(target, key, target) as (
-    ...fnArguments: readonly unknown[]
-  ) => unknown;
+  const rawValue: unknown = Reflect.get(target, key, target);
+  if (typeof rawValue !== "function") {
+    cache[key] = rawValue;
+    return rawValue;
+  }
+  const fn = rawValue as (...fnArguments: readonly unknown[]) => unknown;
   const native = carrier[GATE_STATE].native;
   const bound = (...args: readonly unknown[]) => {
     const statementKind = classifyRawCall(key, args[0]);
     const cleanup = resolveRawCleanup(key, args[0], native);
-    return executeGatedCall(
+    return executeGatedMethod(
       carrier,
       key,
       statementKind,
-      () => Reflect.apply(fn, target, args),
+      fn,
+      target,
+      args,
       cleanup,
       false,
     );
   };
-  Object.defineProperty(carrier, key, {
-    value: bound,
-    enumerable: true,
-    configurable: true,
-  });
+  cache[key] = bound;
   return bound;
 }
 
@@ -772,53 +880,59 @@ function bindBundledMemberMethod(
   carrier: GatedCarrier,
   key: string,
   statementKind: StatementKind,
-  isBundledSetUpdate: boolean,
-  isBundledGuardedClaim: boolean,
-): (...args: readonly unknown[]) => unknown {
+): unknown {
+  const cache = getBoundCache(carrier);
+  if (key in cache) return cache[key];
   const target = carrier[GATE_RAW];
-  const fn = Reflect.get(target, key, target) as (
-    ...fnArguments: readonly unknown[]
-  ) => unknown;
+  const rawValue: unknown = Reflect.get(target, key, target);
+  if (typeof rawValue !== "function") {
+    cache[key] = rawValue;
+    return rawValue;
+  }
+  const fn = rawValue as (...fnArguments: readonly unknown[]) => unknown;
+  const canResolveNoChange =
+    statementKind === "effect" && NO_CHANGE_RESOLUTION_MEMBERS.has(key);
   const bound = (...args: readonly unknown[]) =>
-    executeGatedCall(
+    executeGatedMethod(
       carrier,
       key,
       statementKind,
-      () => Reflect.apply(fn, target, args),
+      fn,
+      target,
+      args,
       undefined,
-      false,
+      canResolveNoChange,
     );
-  if (isBundledSetUpdate) markBundledNodeSetUpdateMember(bound);
-  if (isBundledGuardedClaim) markBundledGuardedEdgeClaim(bound);
-  Object.defineProperty(carrier, key, {
-    value: bound,
-    enumerable: true,
-    configurable: true,
-  });
+  if (isBundledNodeSetUpdateMember(fn)) markBundledNodeSetUpdateMember(bound);
+  if (isBundledGuardedEdgeClaim(fn)) markBundledGuardedEdgeClaim(bound);
+  cache[key] = bound;
   return bound;
 }
 
 function buildBundledGatePrototype(raw: TransactionBackend): object {
-  const ownKeys = Reflect.ownKeys(raw);
-  const shapeParts: string[] = [];
-  for (const key of ownKeys) {
-    const sample: unknown = Reflect.get(raw, key, raw);
-    const kindTag =
-      sample === undefined ? "u"
-      : typeof sample === "function" ?
-        isBundledNodeSetUpdateMember(sample) ? "fb"
-        : isBundledGuardedEdgeClaim(sample) ? "fg"
-        : "f"
-      : "v";
-    shapeParts.push(`${typeof key === "symbol" ? String(key) : key}:${kindTag}`);
+  const shapeToken = getLazyBackendShapeToken(raw);
+  if (shapeToken !== undefined) {
+    const cachedByToken = BUNDLED_GATE_PROTOTYPES_BY_TOKEN.get(shapeToken);
+    if (cachedByToken !== undefined) return cachedByToken;
   }
-  const shapeKey = shapeParts.join("\u0000");
-  const cached = BUNDLED_GATE_PROTOTYPES.get(shapeKey);
-  if (cached !== undefined) return cached;
+
+  // Enumerate keys through `backendKeys` without reading any property value so
+  // lazy transaction backend groups are never materialized up front.
+  const keys = backendKeys(raw) as readonly PropertyKey[];
+  let shapeKey: string | undefined;
+  if (shapeToken === undefined) {
+    const parts: string[] = [];
+    for (const key of keys) {
+      parts.push(typeof key === "symbol" ? String(key) : String(key));
+    }
+    shapeKey = parts.join("\u0000");
+    const cachedByKey = BUNDLED_GATE_PROTOTYPES.get(shapeKey);
+    if (cachedByKey !== undefined) return cachedByKey;
+  }
 
   const proto: Record<PropertyKey, unknown> = {};
 
-  for (const key of ownKeys) {
+  for (const key of keys) {
     if (typeof key === "symbol") {
       Object.defineProperty(proto, key, {
         enumerable: false,
@@ -829,23 +943,22 @@ function buildBundledGatePrototype(raw: TransactionBackend): object {
       });
       continue;
     }
-    const memberClass = classifyMember(key);
-    const sample: unknown = Reflect.get(raw, key, raw);
-    if (sample === undefined) continue;
+    const name = String(key);
+    const memberClass = classifyMember(name);
 
     switch (memberClass) {
       case "identity": {
-        Object.defineProperty(proto, key, {
+        Object.defineProperty(proto, name, {
           enumerable: true,
           configurable: true,
           get(this: GatedCarrier) {
-            return Reflect.get(this[GATE_RAW], key, this[GATE_RAW]) as unknown;
+            return Reflect.get(this[GATE_RAW], name, this[GATE_RAW]) as unknown;
           },
         });
         break;
       }
       case "commands": {
-        Object.defineProperty(proto, key, {
+        Object.defineProperty(proto, name, {
           enumerable: true,
           configurable: true,
           get(this: GatedCarrier) {
@@ -853,9 +966,10 @@ function buildBundledGatePrototype(raw: TransactionBackend): object {
             if (cachedPort === undefined) {
               const rawPort = Reflect.get(
                 this[GATE_RAW],
-                key,
+                name,
                 this[GATE_RAW],
-              ) as GraphCommandPort;
+              ) as GraphCommandPort | undefined;
+              if (rawPort === undefined) return;
               cachedPort = createGatedCommandPort(this, rawPort);
               this[GATE_COMMANDS_CACHE] = cachedPort;
             }
@@ -865,13 +979,13 @@ function buildBundledGatePrototype(raw: TransactionBackend): object {
         break;
       }
       case "sub-object": {
-        Object.defineProperty(proto, key, {
+        Object.defineProperty(proto, name, {
           enumerable: true,
           configurable: true,
           get(this: GatedCarrier) {
             const rawSub: unknown = Reflect.get(
               this[GATE_RAW],
-              key,
+              name,
               this[GATE_RAW],
             );
             if (typeof rawSub !== "object" || rawSub === null) return rawSub;
@@ -880,10 +994,10 @@ function buildBundledGatePrototype(raw: TransactionBackend): object {
               map = new Map();
               this[GATE_SUB_OBJECT_CACHE] = map;
             }
-            let wrapped = map.get(key);
+            let wrapped = map.get(name);
             if (wrapped === undefined) {
-              wrapped = createGatedSubObject(this, rawSub, key);
-              map.set(key, wrapped);
+              wrapped = createGatedSubObject(this, rawSub, name);
+              map.set(name, wrapped);
             }
             return wrapped;
           },
@@ -891,21 +1005,11 @@ function buildBundledGatePrototype(raw: TransactionBackend): object {
         break;
       }
       case "raw": {
-        if (typeof sample !== "function") {
-          Object.defineProperty(proto, key, {
-            enumerable: true,
-            configurable: true,
-            get(this: GatedCarrier) {
-              return Reflect.get(this[GATE_RAW], key, this[GATE_RAW]) as unknown;
-            },
-          });
-          break;
-        }
-        Object.defineProperty(proto, key, {
+        Object.defineProperty(proto, name, {
           enumerable: true,
           configurable: true,
           get(this: GatedCarrier) {
-            return bindBundledRawMethod(this, key);
+            return bindBundledRawMethod(this, name);
           },
         });
         break;
@@ -913,30 +1017,12 @@ function buildBundledGatePrototype(raw: TransactionBackend): object {
       case "read":
       case "control":
       case "effect": {
-        if (typeof sample !== "function") {
-          Object.defineProperty(proto, key, {
-            enumerable: true,
-            configurable: true,
-            get(this: GatedCarrier) {
-              return Reflect.get(this[GATE_RAW], key, this[GATE_RAW]) as unknown;
-            },
-          });
-          break;
-        }
         const statementKind: StatementKind = memberClass;
-        const isBundledSetUpdate = isBundledNodeSetUpdateMember(sample);
-        const isBundledGuardedClaim = isBundledGuardedEdgeClaim(sample);
-        Object.defineProperty(proto, key, {
+        Object.defineProperty(proto, name, {
           enumerable: true,
           configurable: true,
           get(this: GatedCarrier) {
-            return bindBundledMemberMethod(
-              this,
-              key,
-              statementKind,
-              isBundledSetUpdate,
-              isBundledGuardedClaim,
-            );
+            return bindBundledMemberMethod(this, name, statementKind);
           },
         });
         break;
@@ -944,7 +1030,11 @@ function buildBundledGatePrototype(raw: TransactionBackend): object {
     }
   }
 
-  BUNDLED_GATE_PROTOTYPES.set(shapeKey, proto);
+  if (shapeToken !== undefined) {
+    BUNDLED_GATE_PROTOTYPES_BY_TOKEN.set(shapeToken, proto);
+  } else if (shapeKey !== undefined) {
+    BUNDLED_GATE_PROTOTYPES.set(shapeKey, proto);
+  }
   return proto;
 }
 
@@ -1062,7 +1152,7 @@ function wrapCustomTransactionWithProxy<Engine extends TransactionBackend>(
       return Reflect.has(raw, property);
     },
     ownKeys() {
-      return Reflect.ownKeys(raw);
+      return [...backendKeys(raw)] as (string | symbol)[];
     },
     getOwnPropertyDescriptor(_target, property) {
       const descriptor = Reflect.getOwnPropertyDescriptor(raw, property);
@@ -1116,6 +1206,9 @@ export function wrapTransactionWithGate<Engine extends TransactionBackend>(
   gated[GATE_RAW] = raw;
   gated[GATE_STATE] = state;
   gated[GATE_OWNER_OP] = undefined;
+  gated[GATE_COMMANDS_CACHE] = undefined;
+  gated[GATE_SUB_OBJECT_CACHE] = undefined;
+  gated[GATE_BOUND_CACHE] = undefined;
 
   TRUSTED_BUNDLED_TARGETS.add(gated);
   carryBackendEvidenceForGate(gated, raw);
@@ -1139,6 +1232,7 @@ export function bindOperationGateTarget<Engine extends TransactionBackend>(
   bound[GATE_OWNER_OP] = ownerOp;
   bound[GATE_COMMANDS_CACHE] = undefined;
   bound[GATE_SUB_OBJECT_CACHE] = undefined;
+  bound[GATE_BOUND_CACHE] = undefined;
   if (TRUSTED_BUNDLED_TARGETS.has(gated)) {
     TRUSTED_BUNDLED_TARGETS.add(bound);
   }

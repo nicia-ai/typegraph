@@ -45,6 +45,18 @@ export type LazyGroupMembers<
 
 const LAZY_CONTEXT = Symbol("lazyBackendContext");
 const LAZY_BUILT_GROUPS = Symbol("lazyBackendBuiltGroups");
+const LAZY_SHAPE_TOKENS = new WeakMap<object, object>();
+
+/**
+ * Returns an opaque per-shape identity token for a lazy backend built by
+ * {@link createLazyBackendFactory}, or `undefined` for any other object. Two
+ * lazy backends from the same factory with the same eager-group key set share
+ * the exact same token, allowing O(1) prototype cache lookup without
+ * enumerating or materializing any member group.
+ */
+export function getLazyBackendShapeToken(backend: object): object | undefined {
+  return LAZY_SHAPE_TOKENS.get(backend);
+}
 
 /** One bit per group in {@link LAZY_BUILT_GROUPS}. */
 const MAX_LAZY_GROUPS = 31;
@@ -360,6 +372,7 @@ export function createLazyBackendFactory<Context, Backend extends object>(
   for (const [index, group] of groups.entries()) {
     if (group.eager === true) eagerGroupsBuilt |= 1 << index;
   }
+  const shapeTokens = new Map<string, object>();
   let recorded:
     | Readonly<{
         keyMap: LazyKeyMap;
@@ -391,8 +404,29 @@ export function createLazyBackendFactory<Context, Backend extends object>(
       context,
     );
     if (eagerGroupsBuilt !== 0) eagerKeysOfTarget.set(target, eagerKeys);
+    // Compute a compact signature of eager keys to identify this shape in O(1).
+    let shapeSignature = "";
+    if (eagerGroupsBuilt !== 0) {
+      for (const groupKeys of eagerKeys) {
+        if (groupKeys !== undefined && groupKeys.length > 0) {
+          shapeSignature =
+            shapeSignature === "" ?
+              groupKeys.length === 1 ?
+                (groupKeys[0] ?? "")
+              : groupKeys.join(",")
+            : `${shapeSignature}|${groupKeys.join(",")}`;
+        }
+      }
+    }
+    let shapeToken = shapeTokens.get(shapeSignature);
+    if (shapeToken === undefined) {
+      shapeToken = {};
+      shapeTokens.set(shapeSignature, shapeToken);
+    }
     // Every member is reached through the handler's traps, which keep a plain
     // object's own-key semantics, so the proxy has the backend's shape.
-    return new Proxy(target, recorded.handler) as unknown as Backend;
+    const proxy = new Proxy(target, recorded.handler) as unknown as Backend;
+    LAZY_SHAPE_TOKENS.set(proxy, shapeToken);
+    return proxy;
   };
 }
