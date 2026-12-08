@@ -89,6 +89,7 @@ import {
   operationMarksCheckpoint,
   operationSession,
   runOperationSavepointScope,
+  sessionBackendForNarrowing,
   type SessionKernelOperation,
   sessionSurface,
   type StatementBackend,
@@ -1643,7 +1644,7 @@ export function createRecordedBackend(
               );
               const scope = createRecordedTransactionScope(
                 operation,
-                operation.control,
+                sessionBackendForNarrowing(session),
                 batchPointRead,
                 schema,
                 !readOnly,

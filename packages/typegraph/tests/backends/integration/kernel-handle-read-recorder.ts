@@ -192,7 +192,7 @@ export function allowedHandleStatementRead(
 ): "flushTarget" | "auditConstraintFences" | undefined {
   if (
     read.acquisition.includes("createRecordedTransactionScope") &&
-    read.acquisition.includes("src/store/recorded-capture.ts:1405")
+    read.acquisition.includes("src/store/recorded-capture.ts:1406")
   )
     return "flushTarget";
   if (read.frame.includes("/src/store/claims/verify.ts:"))
