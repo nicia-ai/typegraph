@@ -6616,13 +6616,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         const call = enterCall(enterOperation(session, parent));
         try {
           await runBeforeWrite(transactionWriteHook, call, () =>
-            executeNodeDelete(
-              nodeOperationContext,
-              work.kind,
-              work.id,
-              call,
-              { policy },
-            ),
+            executeNodeDelete(nodeOperationContext, work.kind, work.id, call, {
+              policy,
+            }),
           );
           recordPortNodeWrite(receiptRecorders, work.kind);
         } catch (error) {
@@ -6641,12 +6637,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           const call = enterCall(enterOperation(session, parent));
           try {
             await runBeforeWrite(transactionWriteHook, call, () =>
-              executeNodeRevive(
-                nodeOperationContext,
-                work.kind,
-                work.id,
-                call,
-              ),
+              executeNodeRevive(nodeOperationContext, work.kind, work.id, call),
             );
             recordPortNodeWrite(receiptRecorders, work.kind);
           } catch (error) {
@@ -6685,10 +6676,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             // branch below is.
             const call = enterCall(enterOperation(session, parent));
             try {
-              markNativeTransactionLowerOrderLock(
-                session.native,
-                this.graphId,
-              );
+              markNativeTransactionLowerOrderLock(session.native, this.graphId);
               await lockRecordedGraphWrite(
                 operationEntryBackend(call),
                 this.graphId,

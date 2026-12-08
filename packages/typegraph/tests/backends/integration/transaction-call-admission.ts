@@ -48,8 +48,8 @@ import type {
 } from "../../../src/backend/types";
 import { defineNodeIndex } from "../../../src/indexes";
 import { createRetractionCapability } from "../../../src/provenance";
-import { requireTransactionRuntime } from "../../../src/store/operation-scope";
 import { runRecordedTransactionSavepoint } from "../../../src/store/recorded-capture";
+import { transactionBackend } from "../../../src/store/runtime-port";
 import type { MeasurableHistoryTransactionContext } from "../../../src/store/types";
 import { requireDefined } from "../../../src/utils/presence";
 import { createGate } from "../../concurrency-utils";
@@ -162,10 +162,7 @@ function items(tx: AdContext) {
  * state every session of that transaction shares.
  */
 function heldTransaction(tx: AdContext): TransactionBackend {
-  const runtime = requireTransactionRuntime(
-    tx as Parameters<typeof requireTransactionRuntime>[0],
-  ) as Readonly<{ backend: unknown }>;
-  return runtime.backend as TransactionBackend;
+  return transactionBackend(tx) as TransactionBackend;
 }
 
 function selected(tx: AdContext) {

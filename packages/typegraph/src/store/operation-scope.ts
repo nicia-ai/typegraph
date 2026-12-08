@@ -608,7 +608,6 @@ export function enterOperation(
   } as unknown as MintedOperation;
   operation[OPERATION_ROOT] = parent?.[OPERATION_ROOT] ?? operation;
   if (parent === undefined && session.native.calls.inFlight > 0) {
-     
     operation.backend = bindOperationGateTarget(
       session[SESSION_TRANSACTION],
       operation,
@@ -617,7 +616,6 @@ export function enterOperation(
       session[SESSION_CONTROL],
       operation,
     );
-     
   }
   return operation;
 }

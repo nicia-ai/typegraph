@@ -598,11 +598,7 @@ async function readRecordedClock(
     await recordedAnchorOwner(
       schema,
       requireDefined(
-        await readRevisionOrigin(
-          storeBackend(store),
-          schema,
-          store.graphId,
-        ),
+        await readRevisionOrigin(storeBackend(store), schema, store.graphId),
       ),
     ),
   );
@@ -3023,13 +3019,12 @@ export function registerRecordedTimeIntegrationTests(
       };
 
       await expect(
-        storeRuntime(store).algorithmsAtCoordinate(invalidCoordinate).degree(
-          alice.id,
-          {
+        storeRuntime(store)
+          .algorithmsAtCoordinate(invalidCoordinate)
+          .degree(alice.id, {
             edges: ["knows"],
             recordedAsOf: RECORDED_MAX_REVISION as unknown as RecordedInstant,
-          } as never,
-        ),
+          } as never),
       ).rejects.toThrow("canonical versioned recorded instant");
     });
 
@@ -3524,8 +3519,7 @@ export function registerRecordedTimeIntegrationTests(
           .execute(),
       ).rejects.toThrow("Recorded-time queries cannot use vector or fulltext");
 
-      if (storeBackend(store).capabilities.vector?.supported !== true)
-        return;
+      if (storeBackend(store).capabilities.vector?.supported !== true) return;
 
       await expect(
         recorded
@@ -3571,8 +3565,7 @@ export function registerRecordedTimeIntegrationTests(
           .execute(),
       ).rejects.toThrow("Recorded-time queries cannot use vector or fulltext");
 
-      if (storeBackend(store).capabilities.vector?.supported !== true)
-        return;
+      if (storeBackend(store).capabilities.vector?.supported !== true) return;
 
       await expect(
         recorded

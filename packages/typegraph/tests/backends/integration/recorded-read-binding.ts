@@ -319,10 +319,10 @@ export function registerRecordedReadBindingIntegrationTests(
 
       await expect(
         storeRuntime(context.getStore()).recordedNodeGetById(
-            "Person",
-            "missing" as NodeId<PersonType>,
-            coordinate,
-          ),
+          "Person",
+          "missing" as NodeId<PersonType>,
+          coordinate,
+        ),
       ).rejects.toThrow("Recorded-time reads require a recorded read relation");
     });
   });
