@@ -128,15 +128,6 @@ rows:
     removal:
       kind: family-at-or-below-floor
       family: raw:store
-  - id: raw-store-direct-session-transition
-    family: raw:store
-    count: 1
-    owner: L
-    stage: L
-    reason: "The direct-session helper takes a transaction until legacy source arms leave the raw store family"
-    removal:
-      kind: family-at-or-below-floor
-      family: raw:store
   - id: stop8-overlay
     family: none
     count: 0
@@ -277,9 +268,9 @@ rows:
     count: 0
     owner: K1-4
     stage: C7
-    reason: "K1-4 stage: recordedControlStatementTarget:831 no-binding acquisition arm; kernel branch A2 owns removal before C7"
+    reason: "K1-4 stage: recordedControlStatementTarget no-binding acquisition arm; kernel branch A2 owns removal before C7"
     removal:
       kind: pattern-absent
-      pattern: "at [r]ecordedControlStatementTarget \\(src/store/recorded-capture.ts:831\\)"
+      pattern: "at [r]ecordedControlStatementTarget \\(src/store/recorded-capture.ts:"
       paths:
         - tests/backends/integration/kernel-handle-read-baselines.ts

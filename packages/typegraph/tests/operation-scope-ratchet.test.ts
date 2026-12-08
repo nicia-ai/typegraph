@@ -121,8 +121,8 @@ const MINT_SITES = [
 
 /**
  * The sites `src` may produce a specialised `StoreTransactionBackend` at:
- * one assertion per boundary mint, each at the engine member that opens the
- * specialised transaction.
+ * one assertion per boundary mint, at the engine member that grants the
+ * specialised transaction. The direct-session helper preserves its engine type.
  */
 const BOUNDARY_MINT_SITES = [
   {
@@ -132,22 +132,7 @@ const BOUNDARY_MINT_SITES = [
   },
   {
     file: MINT_MODULE,
-    function: "storeSchemaWriteTransaction",
-    route: "assertion",
-  },
-  {
-    file: MINT_MODULE,
     function: "storeCommitSchemaVersionWithPreflight",
-    route: "assertion",
-  },
-  {
-    file: MINT_MODULE,
-    function: "storeCommitSchemaVersionWithPreflight",
-    route: "assertion",
-  },
-  {
-    file: MINT_MODULE,
-    function: "storeSetActiveVersionWithPreflight",
     route: "assertion",
   },
   {
@@ -1116,13 +1101,13 @@ const BOUNDARY_MINT_NAMES = Object.keys(
  */
 const BOUNDARY_MINT_SESSION_CALLS = {
   storeSchemaWriteTransaction: [
-    "withDirectSession(transaction,(operation)=>fn(operationasOperation<SchemaWriteTransactionBackend>))",
+    "withDirectSession(transaction,(operation)=>fn(operation))",
   ],
   storeCommitSchemaVersionWithPreflight: [
-    "withDirectSession(transaction,(operation)=>preflight(operationasOperation<SchemaCommitPreflightBackend>))",
+    "withDirectSession(transaction,(operation)=>preflight(operation))",
   ],
   storeSetActiveVersionWithPreflight: [
-    "withDirectSession(transaction,(operation)=>preflight(operationasOperation<SchemaCommitPreflightBackend>))",
+    "withDirectSession(transaction,(operation)=>preflight(operation))",
   ],
 } as const;
 

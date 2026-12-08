@@ -118,6 +118,23 @@ function evaluateCommittedLedger(
 }
 
 describe("transitional ledger", () => {
+  it("keeps the recorded control frame check stable across line shifts", () => {
+    const row = loadTransitionalLedger().rows.find(
+      (entry) => entry.id === "k1-4-recorded-control-no-binding-frame",
+    );
+    expect(row?.removal.kind).toBe("pattern-absent");
+    if (row?.removal.kind !== "pattern-absent")
+      throw new Error("missing recorded control frame check");
+    const frame = new RegExp(row.removal.pattern);
+    for (const line of [830, 831, 832]) {
+      expect(
+        frame.test(
+          `at recordedControlStatementTarget (src/store/recorded-capture.ts:${line})`,
+        ),
+      ).toBe(true);
+    }
+  });
+
   it("parses cleanly with valid structure, later_than_L lanes, and row accounting", () => {
     const ledger = loadTransitionalLedger();
     expect(() => {

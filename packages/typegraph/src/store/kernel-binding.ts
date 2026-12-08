@@ -25,6 +25,7 @@ import {
   gatewayFailureCounted,
   gatewayNativeStatementRefusal,
 } from "../backend/transaction-gateway";
+import type { TransactionBackend } from "../backend/types";
 import {
   CompilerInvariantError,
   TransactionClosedError,
@@ -48,9 +49,12 @@ import {
 export const STORE_KERNEL: Kernel = createKernel();
 
 /** Runs one direct callback in the transaction's own operation. */
-export async function withDirectSession<T>(
-  transaction: StoreTransactionBackend,
-  run: (operation: Operation) => Promise<T>,
+export async function withDirectSession<
+  T,
+  Engine extends TransactionBackend = TransactionBackend,
+>(
+  transaction: StoreTransactionBackend<Engine>,
+  run: (operation: Operation<Engine>) => Promise<T>,
 ): Promise<T> {
   const session = openTransactionSession(transaction, "begin");
   const operation = enterOperation(session);

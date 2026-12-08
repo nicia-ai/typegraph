@@ -2780,22 +2780,17 @@ export type StoreSetActiveVersionWithPreflight = StoreSchemaPreflightMember<
 export function storeSchemaWriteTransaction(
   open: GraphBackend["schemaWriteTransaction"],
 ): StoreSchemaWriteTransaction | undefined {
-  /* eslint-disable no-restricted-syntax -- This module is the mint: the schema-write specialisation is granted here, at the engine member that opens that transaction, and nowhere else. */
+  // eslint-disable-next-line no-restricted-syntax -- This engine member grants the schema-write transaction target.
   const granted = open as GrantedSchemaWriteTransaction | undefined;
-  /* eslint-enable no-restricted-syntax */
-  /* eslint-disable no-restricted-syntax -- This boundary grants the engine's schema-write operation its specialised target. */
   return granted === undefined ? undefined : (
       (graphId, fn, options) =>
         granted(
           graphId,
           (transaction) =>
-            withDirectSession(transaction, (operation) =>
-              fn(operation as Operation<SchemaWriteTransactionBackend>),
-            ),
+            withDirectSession(transaction, (operation) => fn(operation)),
           options,
         )
     );
-  /* eslint-enable no-restricted-syntax */
 }
 
 /**
@@ -2820,19 +2815,14 @@ export function storeSchemaWriteTransaction(
 export function storeCommitSchemaVersionWithPreflight(
   commit: GraphBackend["commitSchemaVersionWithPreflight"],
 ): StoreCommitSchemaVersionWithPreflight | undefined {
-  /* eslint-disable no-restricted-syntax -- This module is the mint: the preflight specialisation is granted here, at the engine member that runs the preflight, and nowhere else. */
+  // eslint-disable-next-line no-restricted-syntax -- This engine member grants the schema-commit preflight target.
   const granted = commit as GrantedCommitSchemaVersionWithPreflight | undefined;
-  /* eslint-enable no-restricted-syntax */
-  /* eslint-disable no-restricted-syntax -- This boundary grants the engine's preflight operation its specialised target. */
   return granted === undefined ? undefined : (
       (params, preflight) =>
         granted(params, (transaction) =>
-          withDirectSession(transaction, (operation) =>
-            preflight(operation as Operation<SchemaCommitPreflightBackend>),
-          ),
+          withDirectSession(transaction, (operation) => preflight(operation)),
         )
     );
-  /* eslint-enable no-restricted-syntax */
 }
 
 /**
@@ -2852,19 +2842,14 @@ export function storeCommitSchemaVersionWithPreflight(
 export function storeSetActiveVersionWithPreflight(
   activate: GraphBackend["setActiveVersionWithPreflight"],
 ): StoreSetActiveVersionWithPreflight | undefined {
-  /* eslint-disable no-restricted-syntax -- This module is the mint: the preflight specialisation is granted here, at the engine member that runs the preflight, and nowhere else. */
+  // eslint-disable-next-line no-restricted-syntax -- This engine member grants the reactivation preflight target.
   const granted = activate as GrantedSetActiveVersionWithPreflight | undefined;
-  /* eslint-enable no-restricted-syntax */
-  /* eslint-disable no-restricted-syntax -- This boundary grants the engine's preflight operation its specialised target. */
   return granted === undefined ? undefined : (
       (params, preflight) =>
         granted(params, (transaction) =>
-          withDirectSession(transaction, (operation) =>
-            preflight(operation as Operation<SchemaCommitPreflightBackend>),
-          ),
+          withDirectSession(transaction, (operation) => preflight(operation)),
         )
     );
-  /* eslint-enable no-restricted-syntax */
 }
 
 /**

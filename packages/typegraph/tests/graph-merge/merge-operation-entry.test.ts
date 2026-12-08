@@ -163,6 +163,9 @@ function expectOpenedSession(session: TransactionSession): void {
   const opened = openedSessions();
   expect(opened).toHaveLength(1);
   expect(opened[0]).toBe(session);
+  const entered = new Set([...enteredSessions(), ...runtimeEntrySessions()]);
+  for (const openedSession of opened)
+    expect(entered.has(openedSession)).toBe(true);
 }
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -205,6 +208,16 @@ async function branchOf(
 }
 
 describe("merge apply enters one operation of its transaction's session", () => {
+  it("rejects a session opened without an entered operation", async () => {
+    const { backend } = createLocalSqliteBackend();
+    cleanups.push(() => backend.close());
+    await backend.transaction(async (transaction) => {
+      clearMints();
+      const session = openTransactionSession(transaction, "begin");
+      expect(() => expectOpenedSession(session)).toThrow();
+    });
+  });
+
   it("applyMergePlanInTransaction enters one operation of the caller's session and opens none", async () => {
     const target = await createTarget();
     const artifact = unwrap(await planMerge(target, [await branchOf(target)]));
