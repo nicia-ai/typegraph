@@ -821,13 +821,12 @@ export function buildReadEdgeClaimIncumbents(
  */
 export function buildLockEdgeClaimGuarded(
   tables: Tables,
-  dialect: SqlDialect,
+  _dialect: SqlDialect,
   params: ClaimEdgeCardinalityParams,
   timestamp: string,
 ): SQL {
   const { edgeClaims, edges } = tables;
   const claimsName = getTableName(edgeClaims);
-  const edgesName = getTableName(edges);
   const target = edgeCardinalityClaimTarget(params);
 
   return sql`
@@ -837,8 +836,12 @@ export function buildLockEdgeClaimGuarded(
       ${sql.identifier(edgeClaims.key.name)},
       ${sql.identifier(edgeClaims.edgeId.name)},
       ${sql.identifier(edgeClaims.updatedAt.name)}
-    ) VALUES (
+    )
+    SELECT
       ${params.graphId}, ${target.axis}, ${target.key}, ${params.edgeId}, ${timestamp}
+    WHERE NOT EXISTS (
+      SELECT 1 FROM ${edges}
+      WHERE ${competingLiveEdgePredicate(tables, boundClaimValues(params), params)}
     )
     ON CONFLICT (
       ${sql.identifier(edgeClaims.graphId.name)},
@@ -847,13 +850,7 @@ export function buildLockEdgeClaimGuarded(
     ) DO UPDATE SET
       ${quotedColumn(edgeClaims.updatedAt)} = ${qualifiedColumn(claimsName, edgeClaims.updatedAt)}
     RETURNING
-      ${quotedColumn(edgeClaims.edgeId)} AS holder_edge_id,
-      (
-        SELECT ${qualifiedColumn(edgesName, edges.id)} FROM ${edges}
-        WHERE ${competingLiveEdgePredicate(tables, boundClaimValues(params), params)}
-        ORDER BY ${incumbentOrder(tables, dialect)}
-        LIMIT 1
-      ) AS incumbent_edge_id
+      ${quotedColumn(edgeClaims.edgeId)} AS holder_edge_id
   `;
 }
 

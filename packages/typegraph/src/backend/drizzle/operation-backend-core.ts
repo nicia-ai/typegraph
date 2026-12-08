@@ -2186,7 +2186,22 @@ export function createCommonOperationFamilies(
     // chunking claims at the same size never exceeds the bind budget an edge
     // insert of that size already clears.
     for (const chunk of chunkArray(entries, batchConfig.edgeInsertBatchSize)) {
-      const lockQuery = operationStrategy.buildLockEdgeClaims(chunk, nowIso());
+      const incumbentByTarget = await readClaimlessIncumbents(chunk);
+      const claimable: ClaimEdgeCardinalityParams[] = [];
+      for (const entry of chunk) {
+        const key = targetKey(entry);
+        const incumbent = incumbentByTarget.get(key);
+        if (incumbent === undefined) {
+          claimable.push(entry);
+        } else {
+          outcomes.set(key, { status: "refused", holderEdgeId: incumbent });
+        }
+      }
+      if (claimable.length === 0) continue;
+      const lockQuery = operationStrategy.buildLockEdgeClaims(
+        claimable,
+        nowIso(),
+      );
       const rows = await execution.execAll<{
         axis: string;
         key: string;
@@ -2198,14 +2213,8 @@ export function createCommonOperationFamilies(
           row.holder_edge_id,
         ]),
       );
-      const incumbentByTarget = await readClaimlessIncumbents(chunk);
-      for (const entry of chunk) {
+      for (const entry of claimable) {
         const key = targetKey(entry);
-        const incumbent = incumbentByTarget.get(key);
-        if (incumbent !== undefined) {
-          outcomes.set(key, { status: "refused", holderEdgeId: incumbent });
-          continue;
-        }
         const holder = holderByTarget.get(key);
         if (holder === undefined || holder === entry.edgeId) {
           outcomes.set(key, { status: "claimed" });
@@ -2235,16 +2244,13 @@ export function createCommonOperationFamilies(
    * row and only this read can see it — the batch counterpart of the
    * single-row guard's `incumbent_edge_id`.
    */
-  async function readClaimlessIncumbents(
+  async function readAxisIncumbents(
     entries: readonly ClaimEdgeCardinalityParams[],
   ): Promise<ReadonlyMap<string, string>> {
-    const compositionEntries = entries.filter(
-      (entry) => entry.scope !== undefined,
-    );
     const incumbents = new Map<string, string>();
-    if (compositionEntries.length === 0) return incumbents;
+    if (entries.length === 0) return incumbents;
     for (const query of operationStrategy.buildReadEdgeClaimIncumbents(
-      compositionEntries,
+      entries,
     )) {
       const rows = await execution.execAll<{
         axis: string;
@@ -2259,41 +2265,55 @@ export function createCommonOperationFamilies(
     return incumbents;
   }
 
+  async function readClaimlessIncumbents(
+    entries: readonly ClaimEdgeCardinalityParams[],
+  ): Promise<ReadonlyMap<string, string>> {
+    const compositionEntries = entries.filter(
+      (entry) => entry.scope !== undefined,
+    );
+    return readAxisIncumbents(compositionEntries);
+  }
+
   /**
-   * Single-claim fast path. The lock statement reports both the committed
-   * claim holder and the live edge, claimed or not, already occupying the
-   * axis.
+   * Single-claim fast path. The lock statement inserts or locks the claim row
+   * only when no competing live edge already occupies the axis, so a refusal
+   * against an existing live edge (claimed or claimless) writes no claim row.
    * A stale foreign holder is taken over only through a second guarded
    * statement whose fresh snapshot rechecks the entire axis.
    */
   async function claimEdgeCardinalityGuarded(
     params: ClaimEdgeCardinalityParams,
   ): Promise<EdgeClaimOutcome> {
-    const rows = await execution.execAll<{
-      holder_edge_id: string;
-      incumbent_edge_id: string | null;
-    }>(operationStrategy.buildLockEdgeClaimGuarded(params, nowIso()));
-    const locked = rows[0];
-    if (locked === undefined) {
-      throw new DatabaseOperationError(
-        "Guarded edge claim did not return its locked claim row.",
-        { operation: "insert", entity: "edge" },
-      );
-    }
-    const incumbent = locked.incumbent_edge_id ?? undefined;
-    if (incumbent !== undefined) {
-      return { status: "refused", holderEdgeId: incumbent };
-    }
-    if (locked.holder_edge_id === params.edgeId) {
-      return { status: "claimed" };
-    }
+    const target = edgeCardinalityClaimTarget(params);
+    const targetKey = claimTargetKey(target.axis, target.key);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const rows = await execution.execAll<{
+        holder_edge_id: string;
+      }>(operationStrategy.buildLockEdgeClaimGuarded(params, nowIso()));
+      const locked = rows[0];
+      if (locked === undefined) {
+        const incumbents = await readAxisIncumbents([params]);
+        const incumbent = incumbents.get(targetKey);
+        if (incumbent !== undefined) {
+          return { status: "refused", holderEdgeId: incumbent };
+        }
+        continue;
+      }
+      if (locked.holder_edge_id === params.edgeId) {
+        return { status: "claimed" };
+      }
 
-    const takeOver = await execution.execAll<{ holder_edge_id: string }>(
-      operationStrategy.buildTakeOverEdgeClaimGuarded(params, nowIso()),
+      const takeOver = await execution.execAll<{ holder_edge_id: string }>(
+        operationStrategy.buildTakeOverEdgeClaimGuarded(params, nowIso()),
+      );
+      return takeOver.length > 0 ?
+          { status: "claimed" }
+        : { status: "refused", holderEdgeId: locked.holder_edge_id };
+    }
+    throw new DatabaseOperationError(
+      "Guarded edge claim did not return its locked claim row.",
+      { operation: "insert", entity: "edge" },
     );
-    return takeOver.length > 0 ?
-        { status: "claimed" }
-      : { status: "refused", holderEdgeId: locked.holder_edge_id };
   }
 
   // Returns 0 when no row is currently active — that's the sentinel
