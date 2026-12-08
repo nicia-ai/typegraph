@@ -7,10 +7,18 @@ import {
   defineNode,
   UniquenessError,
 } from "../src";
+import {
+  registerAtomicSqlProgram,
+  resolveRegisteredAtomicSqlBatchExecutor,
+} from "../src/backend/capabilities/atomic-sql-program";
 import { resolveFenceStatements } from "../src/backend/capabilities/write-fence";
 import { executeAuthoritativeGraphCommand } from "../src/backend/command-contract";
 import { deriveBackend } from "../src/backend/derive-backend";
-import { markProvenZeroRowRejection } from "../src/backend/native-transaction-handle";
+import { createSessionAtomicBatchAdapter } from "../src/backend/drizzle/execution/session-atomic-batch";
+import {
+  isSavepointRecoveredError,
+  markProvenZeroRowRejection,
+} from "../src/backend/native-transaction-handle";
 import { engineSerializedWriterSlotStatement } from "../src/backend/sqlite-writer-slot";
 import {
   classifyRawCall,
@@ -946,5 +954,104 @@ describe("raw execute classification and row-fence control tagging", () => {
       });
     expect(untaggedHasEffect).toBe(true);
     expect(untaggedCommitOutcome).toMatchObject({ code: "TRANSACTION_DOOMED" });
+  });
+});
+
+describe("atomic batch savepoint open failure", () => {
+  it("does not mark a failed SAVEPOINT as recovered and records engine abort immediately", async () => {
+    const root = createTestBackend();
+    await createStoreWithSchema(gateGraph, root);
+
+    const savepointOpenError = Object.assign(
+      new Error("could not establish savepoint"),
+      { code: "53200" },
+    );
+    const bodyError = Object.assign(new Error("unique violation"), {
+      code: "23505",
+    });
+
+    // 1. Direct adapter check: a statement failure inside the savepoint IS
+    //    marked recovered after ROLLBACK TO SAVEPOINT, whereas a failure of
+    //    SAVEPOINT itself is NOT marked recovered.
+    const bodyAdapter = createSessionAtomicBatchAdapter({
+      runExclusive: (run) => run(),
+      executeCompiled: <TRow>(statement: Readonly<{ sql: string }>) => {
+        if (statement.sql === "INSERT INTO test VALUES (1)") {
+          return Promise.reject(bodyError);
+        }
+        return Promise.resolve([] as readonly TRow[]);
+      },
+    });
+    const caughtBodyError = await bodyAdapter
+      .executeAtomicBatch([{ sql: "INSERT INTO test VALUES (1)", params: [] }])
+      .catch((error: unknown) => error);
+    expect(caughtBodyError).toBe(bodyError);
+    expect(isSavepointRecoveredError(caughtBodyError)).toBe(true);
+
+    const openFailAdapter = createSessionAtomicBatchAdapter({
+      runExclusive: (run) => run(),
+      executeCompiled: <TRow>(statement: Readonly<{ sql: string }>) => {
+        if (statement.sql.startsWith("SAVEPOINT ")) {
+          return Promise.reject(savepointOpenError);
+        }
+        return Promise.resolve([] as readonly TRow[]);
+      },
+    });
+    const caughtOpenError = await openFailAdapter
+      .executeAtomicBatch([{ sql: "INSERT INTO test VALUES (1)", params: [] }])
+      .catch((error: unknown) => error);
+    expect(caughtOpenError).toBe(savepointOpenError);
+    expect(isSavepointRecoveredError(caughtOpenError)).toBe(false);
+
+    // 2. Through the transaction gate: a failed SAVEPOINT immediately aborts
+    //    the engine before exitCall, so any subsequent statement inside the
+    //    same call is refused with TransactionDoomedError at once.
+    let caughtBatchError: unknown;
+    let engineStatusBeforeExit: string | undefined;
+    let sameCallLaterError: unknown;
+    let commitOutcome: unknown = "committed";
+
+    await root
+      .transaction(async (raw) => {
+        const origCapabilities = raw.capabilities;
+        Object.defineProperty(raw, "capabilities", {
+          configurable: true,
+          value: {
+            ...origCapabilities,
+            execution: {
+              ...origCapabilities.execution,
+              atomicBatch: "session" as const,
+            },
+          },
+        });
+        registerAtomicSqlProgram(raw, openFailAdapter);
+
+        const session = openTransactionSession(raw);
+        const op = enterCall(enterOperation(session));
+        try {
+          const batchExecutor = requireDefined(
+            resolveRegisteredAtomicSqlBatchExecutor(op.backend),
+            "expected gated atomic batch executor",
+          );
+          caughtBatchError = await batchExecutor([
+            { sql: "INSERT INTO test VALUES (1)", params: [] },
+          ]).catch((error: unknown) => error);
+
+          engineStatusBeforeExit = session.native.engine.status;
+          sameCallLaterError = await op.backend
+            .getNode(gateGraph.id, "Note", "after-savepoint-fail")
+            .catch((error: unknown) => error);
+        } finally {
+          exitCall(op);
+        }
+      })
+      .catch((error: unknown) => {
+        commitOutcome = error;
+      });
+
+    expect(caughtBatchError).toBe(savepointOpenError);
+    expect(engineStatusBeforeExit).toBe("aborted");
+    expect(sameCallLaterError).toMatchObject({ code: "TRANSACTION_DOOMED" });
+    expect(commitOutcome).toMatchObject({ code: "TRANSACTION_DOOMED" });
   });
 });

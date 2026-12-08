@@ -68,6 +68,7 @@ export function createSessionAtomicBatchAdapter(
     ) {
       if (statements.length === 0) return [];
       return runExclusive(async () => {
+        const recovery = { rolledBack: false };
         try {
           // PostgreSQL protocol- and SQL-level prepared statements survive
           // ROLLBACK TO SAVEPOINT (verified on PostgreSQL 18), so recovery
@@ -82,6 +83,9 @@ export function createSessionAtomicBatchAdapter(
               }
               return { action: "release", value: results };
             },
+            () => {
+              recovery.rolledBack = true;
+            },
           );
         } catch (error) {
           if (error instanceof SavepointRecoveryFailure) {
@@ -94,7 +98,9 @@ export function createSessionAtomicBatchAdapter(
               { cause: error },
             );
           }
-          markSavepointRecoveredError(error);
+          if (recovery.rolledBack) {
+            markSavepointRecoveredError(error);
+          }
           throw error;
         }
       });
