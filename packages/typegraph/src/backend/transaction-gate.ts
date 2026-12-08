@@ -230,7 +230,7 @@ function classifyMember(property: PropertyKey): GateMemberClass {
   return GATE_MEMBER_CLASS_MAP.get(property) ?? "effect";
 }
 
-type StatementKind = "read" | "control" | "effect";
+export type StatementKind = "read" | "control" | "effect";
 
 function classifyRawCall(
   member: PropertyKey,
@@ -324,8 +324,27 @@ const NO_CHANGE_RESOLUTION_MEMBERS: ReadonlySet<PropertyKey> = new Set([
   "atomicMutationProgram.mutateEdges",
 ]);
 
-function isProvenNoChangeResolution(
-  trustedBundled: boolean,
+export type InsertRejectionContext = Readonly<{
+  member: object;
+  firstArgument: unknown;
+}>;
+
+export type StatementOutcome =
+  | Readonly<{ status: "resolved"; value: unknown }>
+  | Readonly<{
+      status: "rejected";
+      error: unknown;
+      insertContext?: InsertRejectionContext | undefined;
+    }>;
+
+export type StatementEffectInput = Readonly<{
+  trustedBundled: boolean;
+  member: PropertyKey;
+  kind: StatementKind;
+  outcome: StatementOutcome;
+}>;
+
+function isProvenBundledNoChangeResolution(
   member: PropertyKey,
   result: unknown,
 ): boolean {
@@ -355,7 +374,6 @@ function isProvenNoChangeResolution(
     case "claimEdgeCardinality":
     case "claimEdgeCardinalityGuarded": {
       return (
-        trustedBundled &&
         typeof result === "object" &&
         result !== null &&
         (result as Readonly<{ status?: unknown }>).status === "refused"
@@ -363,7 +381,6 @@ function isProvenNoChangeResolution(
     }
     case "claimEdgeCardinalityBatch": {
       return (
-        trustedBundled &&
         Array.isArray(result) &&
         result.every(
           (entry) =>
@@ -374,22 +391,18 @@ function isProvenNoChangeResolution(
       );
     }
     case "hardDeleteEdge": {
-      return trustedBundled && result === false;
+      return result === false;
     }
     case "hardDeleteEdgesBatch": {
-      return trustedBundled && Array.isArray(result) && result.length === 0;
+      return Array.isArray(result) && result.length === 0;
     }
     case "atomicMutationProgram.createNodes":
     case "atomicMutationProgram.replaceNodes": {
-      return (
-        trustedBundled &&
-        (result === 0 || (Array.isArray(result) && result.length === 0))
-      );
+      return result === 0 || (Array.isArray(result) && result.length === 0);
     }
     case "atomicMutationProgram.mutateNodes":
     case "atomicMutationProgram.mutateEdges": {
       return (
-        trustedBundled &&
         typeof result === "object" &&
         result !== null &&
         (result as Readonly<{ supported?: unknown }>).supported === false
@@ -409,11 +422,6 @@ const NODE_INSERT_RECEIPT_MEMBERS: ReadonlySet<PropertyKey> = new Set([
   "insertNodesBatchReturning",
 ]);
 
-type InsertRejectionContext = Readonly<{
-  member: object;
-  firstArgument: unknown;
-}>;
-
 function isUpdateNoRowError(member: PropertyKey, error: unknown): boolean {
   return (
     (member === "updateNode" || member === "updateEdge") &&
@@ -424,18 +432,17 @@ function isUpdateNoRowError(member: PropertyKey, error: unknown): boolean {
   );
 }
 
-function isProvenNoChangeRefusal(
-  state: GateState,
+function isProvenBundledNoChangeRefusal(
   member: PropertyKey,
   error: unknown,
   insertContext: InsertRejectionContext | undefined,
 ): boolean {
-  if (state.trustedBundled && isUpdateNoRowError(member, error)) {
+  if (isUpdateNoRowError(member, error)) {
     return true;
   }
   if (
     (member === "insertUnique" || member === "commands.execute") &&
-    isProvenZeroRowRejectionError(error)
+    (isProvenZeroRowRejectionError(error) || error instanceof UniquenessError)
   ) {
     return true;
   }
@@ -463,21 +470,6 @@ function isProvenNoChangeRefusal(
       return true;
     }
   }
-  return isProvenBundledNoChangeRefusal(state.trustedBundled, member, error);
-}
-
-function isProvenBundledNoChangeRefusal(
-  trustedBundled: boolean,
-  member: PropertyKey,
-  error: unknown,
-): boolean {
-  if (!trustedBundled) return false;
-  if (
-    (member === "insertUnique" || member === "commands.execute") &&
-    error instanceof UniquenessError
-  ) {
-    return true;
-  }
   if (
     SINGLE_ROW_INSERT_MEMBERS.has(member) &&
     !NODE_INSERT_RECEIPT_MEMBERS.has(member) &&
@@ -487,15 +479,54 @@ function isProvenBundledNoChangeRefusal(
   ) {
     return true;
   }
-  if (
-    (member === "updateNode" || member === "updateEdge") &&
-    error instanceof DatabaseOperationError &&
-    error.details.operation === "update" &&
-    error.details.reason === "no_row_returned"
-  ) {
-    return true;
-  }
   return false;
+}
+
+/**
+ * Single owner of whether a statement or member outcome counts as an effect.
+ *
+ * - Read and control statements never count as effects.
+ * - On non-bundled (custom or decorated) backends, every effect-bearing
+ *   resolution or rejection fails closed as an effect: a refusal or "no-change"
+ *   reply from a custom or decorated member is never trusted as proven no-change.
+ * - On undecorated bundled backends, only proven no-change resolutions and
+ *   proven no-change refusals return `false`.
+ */
+export function doesStatementOutcomeCountAsEffect(
+  input: StatementEffectInput,
+): boolean {
+  if (input.kind !== "effect") return false;
+  if (!input.trustedBundled) return true;
+  if (input.outcome.status === "resolved") {
+    return !isProvenBundledNoChangeResolution(
+      input.member,
+      input.outcome.value,
+    );
+  }
+  return !isProvenBundledNoChangeRefusal(
+    input.member,
+    input.outcome.error,
+    input.outcome.insertContext,
+  );
+}
+
+function recordResolvedOutcome(
+  state: GateState,
+  member: PropertyKey,
+  kind: StatementKind,
+  resolved: unknown,
+  ownerOp: OperationEffectOwner | undefined,
+): void {
+  if (
+    doesStatementOutcomeCountAsEffect({
+      trustedBundled: state.trustedBundled,
+      member,
+      kind,
+      outcome: { status: "resolved", value: resolved },
+    })
+  ) {
+    recordEffectApplied(state.native, ownerOp);
+  }
 }
 
 function recordEffectApplied(
@@ -669,7 +700,14 @@ function handleStatementRejection(
   //    the unproved effect on the owner so in-call cleanup can finish before
   //    `failWriteCall`/`exitCall` dooms the transaction before returning.
   if (kind === "effect") {
-    if (!isProvenNoChangeRefusal(state, member, error, insertContext)) {
+    if (
+      doesStatementOutcomeCountAsEffect({
+        trustedBundled,
+        member,
+        kind,
+        outcome: { status: "rejected", error, insertContext },
+      })
+    ) {
       if (!state.trustedBundled && isUpdateNoRowError(member, error)) {
         // On a decorated/custom backend, a zero-row update error cannot prove
         // the wrapper had no side effects if the Store call ultimately fails,
@@ -708,7 +746,6 @@ function executeGatedMethod(
   target: object,
   args: readonly unknown[],
   cleanup: Readonly<{ kind: "rollback" | "release" }> | undefined,
-  canResolveNoChange: boolean,
 ): unknown {
   const state = carrier[GATE_STATE];
   const native = state.native;
@@ -742,17 +779,7 @@ function executeGatedMethod(
       if (result instanceof Promise) {
         return result.then(
           (resolved: unknown) => {
-            if (
-              ownerOp !== undefined &&
-              (!canResolveNoChange ||
-                !isProvenNoChangeResolution(
-                  state.trustedBundled,
-                  member,
-                  resolved,
-                ))
-            ) {
-              ownerOp.hasEffect = true;
-            }
+            recordResolvedOutcome(state, member, "effect", resolved, ownerOp);
             return resolved;
           },
           (error: unknown) =>
@@ -767,13 +794,7 @@ function executeGatedMethod(
             ),
         );
       }
-      if (
-        ownerOp !== undefined &&
-        (!canResolveNoChange ||
-          !isProvenNoChangeResolution(state.trustedBundled, member, result))
-      ) {
-        ownerOp.hasEffect = true;
-      }
+      recordResolvedOutcome(state, member, "effect", result, ownerOp);
       return result;
     } catch (syncError) {
       handleStatementRejection(
@@ -845,12 +866,7 @@ function executeGatedCall(
     ) {
       return (result as Promise<unknown>).then(
         (resolved) => {
-          if (
-            kind === "effect" &&
-            !isProvenNoChangeResolution(state.trustedBundled, member, resolved)
-          ) {
-            recordEffectApplied(state.native, ownerOp);
-          }
+          recordResolvedOutcome(state, member, kind, resolved, ownerOp);
           return resolved;
         },
         (error: unknown) =>
@@ -865,12 +881,7 @@ function executeGatedCall(
           ),
       );
     }
-    if (
-      kind === "effect" &&
-      !isProvenNoChangeResolution(state.trustedBundled, member, result)
-    ) {
-      recordEffectApplied(state.native, ownerOp);
-    }
+    recordResolvedOutcome(state, member, kind, result, ownerOp);
     return result;
   };
 
@@ -911,6 +922,30 @@ function createGatedCommandPort(
   return gatedPort;
 }
 
+const BUNDLED_READ_SUB_OBJECT_MEMBERS: ReadonlySet<string> = new Set([
+  "catalog.tableExists",
+  "catalog.tablesExist",
+  "catalog.indexStates",
+  "catalog.columnTypes",
+  "lineage.revision",
+  "lineage.changesSince",
+  "recordedTime.source",
+  "recordedTime.revisionNow",
+]);
+
+export function classifySubObjectMember(
+  trustedBundled: boolean,
+  memberName: string,
+  property: PropertyKey,
+): StatementKind {
+  if (!trustedBundled || typeof property !== "string") {
+    return "effect";
+  }
+  return BUNDLED_READ_SUB_OBJECT_MEMBERS.has(`${memberName}.${property}`) ?
+      "read"
+    : "effect";
+}
+
 function createGatedSubObject(
   carrier: GatedCarrier,
   subObject: object,
@@ -922,11 +957,16 @@ function createGatedSubObject(
       const value: unknown = Reflect.get(subObject, property, subObject);
       if (typeof value !== "function") return value;
       const qualified = `${memberName}.${String(property)}`;
+      const statementKind = classifySubObjectMember(
+        carrier[GATE_STATE].trustedBundled,
+        memberName,
+        property,
+      );
       return (...args: readonly unknown[]) =>
         executeGatedCall(
           carrier,
           qualified,
-          "read",
+          statementKind,
           () => Reflect.apply(value, subObject, args),
           undefined,
           false,
@@ -1067,7 +1107,6 @@ function bindBundledRawMethod(carrier: GatedCarrier, key: string): unknown {
       target,
       args,
       cleanup,
-      false,
     );
   };
   cache[key] = bound;
@@ -1088,8 +1127,6 @@ function bindBundledMemberMethod(
     return rawValue;
   }
   const fn = rawValue as (...fnArguments: readonly unknown[]) => unknown;
-  const canResolveNoChange =
-    statementKind === "effect" && NO_CHANGE_RESOLUTION_MEMBERS.has(key);
   const bound = (...args: readonly unknown[]) =>
     executeGatedMethod(
       carrier,
@@ -1099,7 +1136,6 @@ function bindBundledMemberMethod(
       target,
       args,
       undefined,
-      canResolveNoChange,
     );
   if (
     (key === "compareAndSetNode" || key === "updateNodeSet") &&
@@ -1545,45 +1581,74 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
           Object.hasOwn(this, GATE_OWNER_OP);
         const ownerOp =
           receiverHasOwner ? (this as GatedCarrier)[GATE_OWNER_OP] : undefined;
+        const targetOwner =
+          receiverHasOwner ? ownerOp : (
+            (native.calls.activeRoot as OperationEffectOwner | undefined)
+          );
         try {
           beginSyncFulfilledCapture();
           const result = invokeDirect(fn, target, argc, a0, a1, a2, rest);
           const syncFulfilled = endSyncFulfilledCapture(result);
           if (result === RESOLVED_VOID_PROMISE || syncFulfilled) {
-            const targetOwner =
-              receiverHasOwner ? ownerOp : (
-                (native.calls.activeRoot as OperationEffectOwner | undefined)
-              );
-            if (targetOwner !== undefined) targetOwner.hasEffect = true;
+            recordResolvedOutcome(state, key, "effect", undefined, targetOwner);
             return result;
           }
           if (result instanceof Promise) {
             return result.then(
               receiverHasOwner ?
                 (resolved: unknown) => {
-                  if (ownerOp !== undefined) ownerOp.hasEffect = true;
+                  recordResolvedOutcome(
+                    state,
+                    key,
+                    "effect",
+                    resolved,
+                    ownerOp,
+                  );
                   return resolved;
                 }
               : (onFulfillEffect ??= (resolved: unknown): unknown => {
-                  const active = native.calls.activeRoot;
-                  if (active !== undefined) {
-                    (active as OperationEffectOwner).hasEffect = true;
-                  }
+                  recordResolvedOutcome(
+                    state,
+                    key,
+                    "effect",
+                    resolved,
+                    native.calls.activeRoot as OperationEffectOwner | undefined,
+                  );
                   return resolved;
                 }),
-              (onRejectEffect ??= (error: unknown): never =>
-                handleStatementRejection(state, key, "effect", false, error)),
+              receiverHasOwner ?
+                (error: unknown) =>
+                  handleStatementRejection(
+                    state,
+                    key,
+                    "effect",
+                    false,
+                    error,
+                    ownerOp,
+                  )
+              : (onRejectEffect ??= (error: unknown): never =>
+                  handleStatementRejection(
+                    state,
+                    key,
+                    "effect",
+                    false,
+                    error,
+                    native.calls.activeRoot as OperationEffectOwner | undefined,
+                  )),
             );
           }
-          const targetOwner =
-            receiverHasOwner ? ownerOp : (
-              (native.calls.activeRoot as OperationEffectOwner | undefined)
-            );
-          if (targetOwner !== undefined) targetOwner.hasEffect = true;
+          recordResolvedOutcome(state, key, "effect", result, targetOwner);
           return result;
         } catch (syncError) {
           clearSyncFulfilledCapture();
-          handleStatementRejection(state, key, "effect", false, syncError);
+          handleStatementRejection(
+            state,
+            key,
+            "effect",
+            false,
+            syncError,
+            targetOwner,
+          );
         }
       };
     }
@@ -1707,51 +1772,26 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
           result === RESOLVED_VOID_PROMISE ||
           (syncFulfilled && !canResolveNoChange)
         ) {
-          if (targetOwner !== undefined) {
-            targetOwner.hasEffect = true;
-          }
+          recordResolvedOutcome(state, key, "effect", undefined, targetOwner);
           return result;
         }
         if (result instanceof Promise) {
           return result.then(
             receiverHasOwner ?
               (resolved: unknown) => {
-                if (
-                  ownerOp !== undefined &&
-                  (!canResolveNoChange ||
-                    !isProvenNoChangeResolution(
-                      state.trustedBundled,
-                      key,
-                      resolved,
-                    ))
-                ) {
-                  ownerOp.hasEffect = true;
-                }
+                recordResolvedOutcome(state, key, "effect", resolved, ownerOp);
                 return resolved;
               }
-            : (onFulfill ??=
-                canResolveNoChange ?
-                  (resolved: unknown): unknown => {
-                    const active = native.calls.activeRoot;
-                    if (
-                      active !== undefined &&
-                      !isProvenNoChangeResolution(
-                        state.trustedBundled,
-                        key,
-                        resolved,
-                      )
-                    ) {
-                      (active as OperationEffectOwner).hasEffect = true;
-                    }
-                    return resolved;
-                  }
-                : (resolved: unknown): unknown => {
-                    const active = native.calls.activeRoot;
-                    if (active !== undefined) {
-                      (active as OperationEffectOwner).hasEffect = true;
-                    }
-                    return resolved;
-                  }),
+            : (onFulfill ??= (resolved: unknown): unknown => {
+                recordResolvedOutcome(
+                  state,
+                  key,
+                  "effect",
+                  resolved,
+                  native.calls.activeRoot as OperationEffectOwner | undefined,
+                );
+                return resolved;
+              }),
             receiverHasOwner || isInsertReceiptMember ?
               (error: unknown) =>
                 handleStatementRejection(
@@ -1776,13 +1816,7 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
                 )),
           );
         }
-        if (
-          targetOwner !== undefined &&
-          (!canResolveNoChange ||
-            !isProvenNoChangeResolution(state.trustedBundled, key, result))
-        ) {
-          targetOwner.hasEffect = true;
-        }
+        recordResolvedOutcome(state, key, "effect", result, targetOwner);
         return result;
       } catch (syncError) {
         clearSyncFulfilledCapture();
