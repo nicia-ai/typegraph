@@ -444,8 +444,12 @@ export class UnionableQuery<G extends GraphDef, R> {
       );
     }
 
-    return runTargetRead(enterTargetOperation(backend), async (target) =>
-      this.#mapRows(await this.#fetchRows(target, ast, "recorded-batch-query")),
+    return runTargetRead(
+      enterTargetOperation(backend, "adopted"),
+      async (target) =>
+        this.#mapRows(
+          await this.#fetchRows(target, ast, "recorded-batch-query"),
+        ),
     );
   }
 

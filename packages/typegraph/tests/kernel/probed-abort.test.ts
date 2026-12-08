@@ -15,7 +15,7 @@ async function expectProbeEndsBothGenerations(
   backend: GraphBackend,
 ): Promise<void> {
   await backend.transaction((transaction) => {
-    const session = openTransactionSession(transaction);
+    const session = openTransactionSession(transaction, "adopted");
     const operation = enterOperation(session);
     const cause = new Error("probe confirmed an aborted transaction");
 

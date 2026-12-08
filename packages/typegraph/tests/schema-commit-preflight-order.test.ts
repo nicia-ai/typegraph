@@ -31,6 +31,7 @@ function preflightOperation() {
   return enterOperation(
     openTransactionSession<SchemaCommitPreflightBackend>(
       {} as StoreTransactionBackend<SchemaCommitPreflightBackend>,
+      "adopted",
     ),
   );
 }

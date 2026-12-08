@@ -132,11 +132,11 @@ describe("the pre-commit hook's single firing owner", () => {
     await withTarget(async (target) => {
       await settleTransactionPreCommitHook(
         attempt,
-        enterOperation(openTransactionSession(target)),
+        enterOperation(openTransactionSession(target, "adopted")),
       );
       await settleTransactionPreCommitHook(
         attempt,
-        enterOperation(openTransactionSession(target)),
+        enterOperation(openTransactionSession(target, "adopted")),
       );
     });
     expect(hookCalls).toBe(1);
@@ -156,13 +156,13 @@ describe("the pre-commit hook's single firing owner", () => {
     await withTarget(async (target) => {
       await settleTransactionPreCommitHook(
         attempt,
-        enterOperation(openTransactionSession(target)),
+        enterOperation(openTransactionSession(target, "adopted")),
       );
       expect(hookCalls).toBe(0);
-      await fire?.(enterOperation(openTransactionSession(target)));
+      await fire?.(enterOperation(openTransactionSession(target, "adopted")));
       expect(hookCalls).toBe(1);
       await expect(
-        fire?.(enterOperation(openTransactionSession(target))),
+        fire?.(enterOperation(openTransactionSession(target, "adopted"))),
       ).rejects.toBeInstanceOf(CompilerInvariantError);
     });
     expect(hookCalls).toBe(1);
@@ -173,7 +173,7 @@ describe("the pre-commit hook's single firing owner", () => {
       expect(claimTransactionPreCommitHook(undefined)).toBeUndefined();
       await settleTransactionPreCommitHook(
         undefined,
-        enterOperation(openTransactionSession(target)),
+        enterOperation(openTransactionSession(target, "adopted")),
       );
     });
   });

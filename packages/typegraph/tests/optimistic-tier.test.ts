@@ -488,12 +488,12 @@ describe("requiresOptimisticRetryUnit — the mode gate", () => {
         expect(isOptimisticRetryTier(tx)).toBe(true);
         expect(
           resolveWriteTransactionMode(
-            enterOperation(openTransactionSession(tx)),
+            enterOperation(openTransactionSession(tx, "adopted")),
           ),
         ).toBe("existing");
         expect(
           requiresOptimisticRetryUnit(
-            enterOperation(openTransactionSession(tx)).backend,
+            enterOperation(openTransactionSession(tx, "adopted")).backend,
           ),
         ).toBe(false);
       });

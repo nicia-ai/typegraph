@@ -182,7 +182,7 @@ function executeEdgeCreate(
   edge: CreateEdgeInput,
   backend: StatementBackend,
 ): Promise<Edge> {
-  return executeEdgeCreateEntry(context, edge, enterTargetOperation(backend));
+  return executeEdgeCreateEntry(context, edge, enterTargetOperation(backend, "adopted"));
 }
 
 declare const raw: TransactionBackend;
@@ -921,7 +921,7 @@ const RAW_TRANSACTION_CASES: readonly RawTransactionCase[] = [
   },
   {
     route: "a transaction callback that receives the Store-facing type",
-    code: `export function narrowedCallback() { return root.transaction(async (tx: StoreTransactionBackend) => enterOperation(openTransactionSession(tx)).backend.getNode("graph", "Kind", "id")); }`,
+    code: `export function narrowedCallback() { return root.transaction(async (tx: StoreTransactionBackend) => enterOperation(openTransactionSession(tx, "begin")).backend.getNode("graph", "Kind", "id")); }`,
     typeErrors: [],
     scan: [],
     allowed:
@@ -968,20 +968,20 @@ const RAW_TRANSACTION_CASES: readonly RawTransactionCase[] = [
   },
   {
     route: "an assertion forging the engine type a Store transaction records",
-    code: `export async function forgedRecord() { await enterOperation(openTransactionSession<SchemaWriteTransactionBackend>(narrowed as StoreTransactionBackend<SchemaWriteTransactionBackend>)).backend.executeSchemaDdl("SELECT 1"); }`,
+    code: `export async function forgedRecord() { await enterOperation(openTransactionSession<SchemaWriteTransactionBackend>(narrowed as StoreTransactionBackend<SchemaWriteTransactionBackend>, "begin")).backend.executeSchemaDdl("SELECT 1"); }`,
     typeErrors: [],
     scan: ["assertion"],
   },
   {
     route:
       "an ordinary transaction callback annotated as the schema-write transaction",
-    code: `export function claimedSchemaWrite() { return root.transaction(async (tx: StoreTransactionBackend<SchemaWriteTransactionBackend>) => enterOperation(openTransactionSession<SchemaWriteTransactionBackend>(tx)).backend.executeSchemaDdl("SELECT 1")); }`,
+    code: `export function claimedSchemaWrite() { return root.transaction(async (tx: StoreTransactionBackend<SchemaWriteTransactionBackend>) => enterOperation(openTransactionSession<SchemaWriteTransactionBackend>(tx, "begin")).backend.executeSchemaDdl("SELECT 1")); }`,
     typeErrors: [2345],
     scan: [],
   },
   {
     route: "an ordinary transaction callback annotated as the preflight target",
-    code: `export function claimedPreflight() { return root.transaction(async (tx: StoreTransactionBackend<SchemaCommitPreflightBackend>) => enterOperation(openTransactionSession<SchemaCommitPreflightBackend>(tx)).backend.executeSchemaDdl?.("SELECT 1")); }`,
+    code: `export function claimedPreflight() { return root.transaction(async (tx: StoreTransactionBackend<SchemaCommitPreflightBackend>) => enterOperation(openTransactionSession<SchemaCommitPreflightBackend>(tx, "begin")).backend.executeSchemaDdl?.("SELECT 1")); }`,
     typeErrors: [2345],
     scan: [],
   },
@@ -1102,16 +1102,16 @@ const BOUNDARY_MINT_NAMES = Object.keys(
  */
 const BOUNDARY_MINT_SESSION_CALLS = {
   storeSchemaWriteTransaction: [
-    "enterOperation(openTransactionSession<SchemaWriteTransactionBackend>(transaction))",
-    "openTransactionSession<SchemaWriteTransactionBackend>(transaction)",
+    'enterOperation(openTransactionSession<SchemaWriteTransactionBackend>(transaction,"begin"))',
+    'openTransactionSession<SchemaWriteTransactionBackend>(transaction,"begin")',
   ],
   storeCommitSchemaVersionWithPreflight: [
-    "enterOperation(openTransactionSession<SchemaCommitPreflightBackend>(transaction))",
-    "openTransactionSession<SchemaCommitPreflightBackend>(transaction)",
+    'enterOperation(openTransactionSession<SchemaCommitPreflightBackend>(transaction,"begin"))',
+    'openTransactionSession<SchemaCommitPreflightBackend>(transaction,"begin")',
   ],
   storeSetActiveVersionWithPreflight: [
-    "enterOperation(openTransactionSession<SchemaCommitPreflightBackend>(transaction))",
-    "openTransactionSession<SchemaCommitPreflightBackend>(transaction)",
+    'enterOperation(openTransactionSession<SchemaCommitPreflightBackend>(transaction,"begin"))',
+    'openTransactionSession<SchemaCommitPreflightBackend>(transaction,"begin")',
   ],
 } as const;
 

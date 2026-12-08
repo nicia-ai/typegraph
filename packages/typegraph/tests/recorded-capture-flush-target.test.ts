@@ -42,9 +42,15 @@ describe("recorded capture scope flush target", () => {
       captured.transaction(async (capturedTransaction) => {
         await foreign.transaction(async (foreignTransaction) => {
           try {
-            const foreignSession = openTransactionSession(foreignTransaction);
+            const foreignSession = openTransactionSession(
+              foreignTransaction,
+              "adopted",
+            );
             const foreignOperation = enterOperation(foreignSession);
-            const capturedSession = openTransactionSession(capturedTransaction);
+            const capturedSession = openTransactionSession(
+              capturedTransaction,
+              "adopted",
+            );
             const capturedOperation = enterOperation(capturedSession);
             const scope = createRecordedTransactionScope(
               foreignOperation,
@@ -85,7 +91,7 @@ describe("recorded capture scope flush target", () => {
   it("flushes through an operation handle of the scope's own transaction", async () => {
     const backend = createTestBackend();
     await backend.transaction(async (transaction) => {
-      const session = openTransactionSession(transaction);
+      const session = openTransactionSession(transaction, "adopted");
       const operation = enterOperation(session);
       const scope = createRecordedTransactionScope(
         operation,

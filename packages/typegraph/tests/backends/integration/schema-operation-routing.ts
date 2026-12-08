@@ -242,7 +242,7 @@ function recordSchemaChannel(base: AdapterBackend<unknown>) {
   const opened = vi
     .spyOn(operationScope, "openTransactionSession")
     .mockImplementation((transaction) => {
-      const session = openTransactionSession(transaction);
+      const session = openTransactionSession(transaction, "adopted");
       recording.opened.push({ transaction, session });
       return session;
     });

@@ -180,7 +180,8 @@ describe("edge lookups by endpoint on the SQLite delete path", () => {
         },
       } as unknown as TransactionBackend;
       await queryConnectedEdgeIds(
-        enterOperation(openTransactionSession(recordingTarget)).backend,
+        enterOperation(openTransactionSession(recordingTarget, "adopted"))
+          .backend,
         createSqlSchema(),
         {
           graphId: "edge_endpoint_delete_plan",

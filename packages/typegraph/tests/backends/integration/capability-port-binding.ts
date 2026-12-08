@@ -152,7 +152,9 @@ export function registerCapabilityPortBindingIntegrationTests(
       });
       const verdict = batchPointReadVerdict(recordingBackend);
       await recordingBackend.transaction(async (transaction) => {
-        const operation = enterOperation(openTransactionSession(transaction));
+        const operation = enterOperation(
+          openTransactionSession(transaction, "adopted"),
+        );
         const binding = batchPointReadMembers(operation, verdict);
         const boundRows = await requireDefined(binding.getNodes)(
           portBindingGraph.id,

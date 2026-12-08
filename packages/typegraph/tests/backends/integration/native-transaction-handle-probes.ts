@@ -150,7 +150,7 @@ export function registerNativeTransactionHandleProbeTests(
       );
       const observed = await backend.transactionWithNative(
         async (target, native) => {
-          const opener = openTransactionSession(target);
+          const opener = openTransactionSession(target, "adopted");
           const first = plain.withTransaction(native);
           const second = plain.withTransaction(native);
           const { result: recorded } = await history.withRecordedTransaction(
@@ -216,7 +216,7 @@ export function registerNativeTransactionHandleProbeTests(
           }>
         > =>
           backend.transactionWithNative(async (target, native) => {
-            const opener = openTransactionSession(target).native;
+            const opener = openTransactionSession(target, "adopted").native;
             opened += 1;
             if (opened === 2) for (const open of opens) open();
             await bothOpen;
@@ -324,7 +324,10 @@ export function registerNativeTransactionHandleProbeTests(
           }>
         > =>
           opener.transactionWithNative(async (target, native) => {
-            const openerState = openTransactionSession(target).native;
+            const openerState = openTransactionSession(
+              target,
+              "adopted",
+            ).native;
             const joined = joiner.withTransaction(native);
             await joined.nodes.ProbeItem.create({ label });
             return { opener: openerState, joined: stateOf(joined) };
@@ -359,7 +362,7 @@ export function registerNativeTransactionHandleProbeTests(
       const backend = context.getBackend();
       const [plain] = await createAdapterStoreWithSchema(probeGraph, backend);
       await backend.transactionWithNative(async (target, native) => {
-        const opener = openTransactionSession(target).native;
+        const opener = openTransactionSession(target, "adopted").native;
         // better-sqlite3 requires a synchronous savepoint callback.
         const result = await (native as CallerTransactionHandle).transaction(
           (savepoint) => {
@@ -393,7 +396,7 @@ export function registerNativeTransactionHandleProbeTests(
           const backend = context.getBackend();
           const states = await backend.transactionWithNative(
             async (target, native) => {
-              const opener = openTransactionSession(target).native;
+              const opener = openTransactionSession(target, "adopted").native;
               const overTransaction = createPostgresBackend(
                 native as never,
               ) as AdapterBackend<unknown>;
@@ -412,11 +415,11 @@ export function registerNativeTransactionHandleProbeTests(
                   const nested = await overSavepoint.transactionWithNative(
                     (nestedTarget) =>
                       Promise.resolve(
-                        openTransactionSession(nestedTarget).native,
+                        openTransactionSession(nestedTarget, "adopted").native,
                       ),
                   );
                   return [
-                    openTransactionSession(savepointTarget).native,
+                    openTransactionSession(savepointTarget, "adopted").native,
                     stateOf(store.withTransaction(savepoint)),
                     nested,
                   ];

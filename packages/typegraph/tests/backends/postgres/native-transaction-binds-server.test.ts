@@ -34,7 +34,8 @@ describe.skipIf(!process.env["POSTGRES_URL"]).each(DRIVERS)(
       fulltext: false,
     });
     const stateOf = (handle: AnyPgTransaction): NativeTransactionState =>
-      openTransactionSession(backend.adoptTransaction(handle)).native;
+      openTransactionSession(backend.adoptTransaction(handle), "adopted")
+        .native;
 
     it("shares state for a witnessed handle and refuses a raw driver savepoint", async () => {
       await backend.transactionWithNative(async (_target, transaction) => {

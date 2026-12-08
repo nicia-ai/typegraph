@@ -300,7 +300,9 @@ export async function pruneRecordedAnchors(
       backend.transaction(async (transaction: StoreTransactionBackend) => {
         // This unit opened the transaction: its session opens here, and
         // the unit runs as one operation of it.
-        const operation = enterOperation(openTransactionSession(transaction));
+        const operation = enterOperation(
+          openTransactionSession(transaction, "begin"),
+        );
         // The same transaction-scoped graph fence used by writers, clear, and owner rotation.
         // The session this unit opened itself: no capture scope is bound to
         // it, so it has no memo.

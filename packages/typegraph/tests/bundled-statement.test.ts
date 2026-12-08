@@ -121,7 +121,7 @@ describe("bundled set-update statement", () => {
           },
         });
         const operation = enterOperation(
-          openTransactionSession(sessionRecording),
+          openTransactionSession(sessionRecording, "adopted"),
         );
         await check(operation);
         const overlaid = withOverrides(
@@ -177,7 +177,9 @@ describe("bundled set-update statement", () => {
       const backend = await makeBackend();
       backends.push(backend);
       await backend.transaction((transaction) => {
-        const operation = enterOperation(openTransactionSession(transaction));
+        const operation = enterOperation(
+          openTransactionSession(transaction, "adopted"),
+        );
         expect(isBundledStatement(operation, "updateNodeSet")).toBe(true);
         expect(isBundledStatement(operation, "compareAndSetNode")).toBe(true);
         const overlaid = withOverrides(

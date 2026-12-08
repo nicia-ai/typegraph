@@ -51,7 +51,9 @@ describe("bundle binding source types", () => {
       ),
     ).toBeDefined();
     await backend.transaction((transaction) => {
-      const operation = enterOperation(openTransactionSession(transaction));
+      const operation = enterOperation(
+        openTransactionSession(transaction, "adopted"),
+      );
       expect(
         bindExtraIfReachable(
           operation,
@@ -99,7 +101,9 @@ describe("bundle binding source types", () => {
       );
 
       await backend.transaction(async (transaction) => {
-        const operation = enterOperation(openTransactionSession(transaction));
+        const operation = enterOperation(
+          openTransactionSession(transaction, "adopted"),
+        );
         const binding = claimsMembers(operation, claims);
         expect(binding.claimEdgeCardinality).not.toBe(
           operation.backend.claimEdgeCardinality,

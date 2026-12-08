@@ -1059,7 +1059,7 @@ export class ExecutableRelationQuery<
     this.#assertExecutable();
     return this.#fetchRows(
       target,
-      (run) => runTargetRead(enterTargetOperation(target), run),
+      (run) => runTargetRead(enterTargetOperation(target, "adopted"), run),
       this.#materialize(),
       (row) => this.#definition.decodeRow(row),
     );

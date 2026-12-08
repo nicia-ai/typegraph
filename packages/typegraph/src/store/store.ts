@@ -4443,9 +4443,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // item joins as a binding of its own (`enterTargetOperation`).
     return runOptionallyInTransaction(
       this.#baseBackend,
-      async (target: GraphBackend | StoreTransactionBackend) => {
+      async (
+        target: GraphBackend | StoreTransactionBackend,
+        _execution,
+        origin,
+      ) => {
         const queryBackend = this.#createHookedQueryBackend(
-          operationEntryBackend(enterTargetOperation(target)),
+          operationEntryBackend(enterTargetOperation(target, origin)),
         );
         const results: unknown[] = [];
         for (const query of queries) {
@@ -5314,7 +5318,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         const openAttemptSession = (
           transaction: StoreTransactionBackend,
         ): Promise<AttemptSession> =>
-          openBoundTransactionSession(transaction, (opened) => {
+          openBoundTransactionSession(transaction, "begin", (opened) => {
             const txOperation = enterOperation(opened);
             const mutationWitness =
               this.#engineNativeHistory && receiptRequested ?
@@ -5639,7 +5643,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // refused while another call holds a savepoint unit open on it.
     return this.#buildTransactionContext(
       admitAdoptedSession(
-        openTransactionSession(adopt(externalTx)),
+        openTransactionSession(adopt(externalTx), "adopted"),
         this.#baseBackend,
         externalTx,
       ),
@@ -5852,112 +5856,122 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         mutationWitness,
         executionScope,
       },
-    } = await openBoundTransactionSession(transaction, async (opened, held) => {
-      // An adoption is admitted once, before its first statement. Called
-      // directly, this is that admission: refused before the isolation
-      // check, the first statement, while another call holds a savepoint
-      // unit open on the native transaction. Called by an evolution, which
-      // has sent statements already, `admission` is the call its own
-      // admission counted: it is handed over to the binder's call here and
-      // released only once that call is counted, so at no moment between
-      // the evolution's first statement and the end of this binder is no
-      // call of the adoption running, and no unit can have opened since.
-      // The binder's statements are the adoption's own call, and so is
-      // everything up to the callback (the context is built under it): it
-      // runs until the callback starts, so no unit opens beside them and none
-      // is open when the context's admission reads the transaction.
-      const txOperation = enterCall(
-        enterOperation(
-          admission === undefined ?
-            admitAdoptedSession(opened, this.#baseBackend, externalTx)
-          : opened,
-        ),
-      );
-      if (admission !== undefined) exitCall(admission);
-      try {
-        const txBackend = txOperation.backend;
-        if (this.#captureEnabled) {
-          refuseNativeReadOnlyWrite(opened, "store.withRecordedTransaction()");
-          // An evolved adoption already held the capture before its preflight.
-          if (admission === undefined) {
-            releaseGraphCapture = this.#holdRecordedGraphCapture(opened);
-          }
-          await assertRecordedCaptureTransactionIsolation(txBackend);
-          await lockSchemaVersionForStoreWrite(
-            {
-              graphId: this.graphId,
-              schemaVersion: this.#schemaMetadata.schemaVersion,
-            },
-            txOperation,
-          );
-        }
-        // A uniform `flush → RecordedFlushInstants` shape on both branches
-        // keeps the outcome-building path identical; the non-history branch has
-        // no recorded rows to close, so it flushes to an empty instant map.
-        // The capture surface decorates the session's holding; its flush is
-        // bound here to this operation.
-        const scope =
-          this.#captureEnabled ?
-            createRecordedTransactionScope(
+    } = await openBoundTransactionSession(
+      transaction,
+      "adopted",
+      async (opened, held) => {
+        // An adoption is admitted once, before its first statement. Called
+        // directly, this is that admission: refused before the isolation
+        // check, the first statement, while another call holds a savepoint
+        // unit open on the native transaction. Called by an evolution, which
+        // has sent statements already, `admission` is the call its own
+        // admission counted: it is handed over to the binder's call here and
+        // released only once that call is counted, so at no moment between
+        // the evolution's first statement and the end of this binder is no
+        // call of the adoption running, and no unit can have opened since.
+        // The binder's statements are the adoption's own call, and so is
+        // everything up to the callback (the context is built under it): it
+        // runs until the callback starts, so no unit opens beside them and none
+        // is open when the context's admission reads the transaction.
+        const txOperation = enterCall(
+          enterOperation(
+            admission === undefined ?
+              admitAdoptedSession(opened, this.#baseBackend, externalTx)
+            : opened,
+          ),
+        );
+        if (admission !== undefined) exitCall(admission);
+        try {
+          const txBackend = txOperation.backend;
+          if (this.#captureEnabled) {
+            refuseNativeReadOnlyWrite(
+              opened,
+              "store.withRecordedTransaction()",
+            );
+            // An evolved adoption already held the capture before its preflight.
+            if (admission === undefined) {
+              releaseGraphCapture = this.#holdRecordedGraphCapture(opened);
+            }
+            await assertRecordedCaptureTransactionIsolation(txBackend);
+            await lockSchemaVersionForStoreWrite(
+              {
+                graphId: this.graphId,
+                schemaVersion: this.#schemaMetadata.schemaVersion,
+              },
               txOperation,
-              held,
-              this.#batchPointRead,
-              this.#sqlSchema(),
-              false,
-              this.#captureInstall,
-            )
-          : undefined;
-        if (scope !== undefined) {
-          installSessionCaptureOverrides(opened, scope.captureOverrides);
-        }
-        releaseCapture = scope?.release;
-        if (this.#captureEnabled) {
-          // Through this operation, into the capture scope's lock memo, so
-          // the surface's writes find the graph lock already held.
-          markNativeTransactionLowerOrderLock(opened.native, this.graphId);
-          await lockRecordedGraphWrite(
+            );
+          }
+          // A uniform `flush → RecordedFlushInstants` shape on both branches
+          // keeps the outcome-building path identical; the non-history branch has
+          // no recorded rows to close, so it flushes to an empty instant map.
+          // The capture surface decorates the session's holding; its flush is
+          // bound here to this operation.
+          const scope =
+            this.#captureEnabled ?
+              createRecordedTransactionScope(
+                txOperation,
+                held,
+                this.#batchPointRead,
+                this.#sqlSchema(),
+                false,
+                this.#captureInstall,
+              )
+            : undefined;
+          if (scope !== undefined) {
+            installSessionCaptureOverrides(opened, scope.captureOverrides);
+          }
+          releaseCapture = scope?.release;
+          if (this.#captureEnabled) {
+            // Through this operation, into the capture scope's lock memo, so
+            // the surface's writes find the graph lock already held.
+            markNativeTransactionLowerOrderLock(opened.native, this.graphId);
+            await lockRecordedGraphWrite(
+              txBackend,
+              this.graphId,
+              recordedGraphLockMemoOf(txOperation),
+            );
+          }
+          // See the matching comment at the other engine-native receipt site
+          // (`runAttempt` above): the witness observes real per-member mutations
+          // on the adopted session, not write intents, so a delete of a missing
+          // row or a coalesced no-op upsert through this context leaves
+          // `receipt.recorded` undefined.
+          const mutationWitness =
+            this.#engineNativeHistory ? createMutationWitness() : undefined;
+          mutationWitness?.install(opened);
+          if (mutationWitness !== undefined) {
+            // Same registration as the other engine-native receipt site: identity
+            // assertions bypass the witness table entirely, so its sink
+            // needs its own binding to see one.
+            registerRecordedIdentityMutationWitness(
+              opened,
+              mutationWitness.sink,
+            );
+          }
+          const executionScope =
+            originalStore === undefined ? undefined : (
+              scopeBackendExecution(sessionBackendForNarrowing(opened), opened)
+            );
+          if (executionScope !== undefined) {
+            // Inside this `try`: a refused narrowing settles this binder's call
+            // and releases its capture, so the adoption rejects.
+            narrowSessionSurface(opened, executionScope.backend);
+          }
+          return {
+            txOperation,
             txBackend,
-            this.graphId,
-            recordedGraphLockMemoOf(txOperation),
-          );
+            scope,
+            mutationWitness,
+            executionScope,
+          };
+        } catch (error) {
+          settleCall(txOperation, callFailed(error));
+          releaseCapture?.();
+          releaseGraphCapture?.();
+          throw error;
         }
-        // See the matching comment at the other engine-native receipt site
-        // (`runAttempt` above): the witness observes real per-member mutations
-        // on the adopted session, not write intents, so a delete of a missing
-        // row or a coalesced no-op upsert through this context leaves
-        // `receipt.recorded` undefined.
-        const mutationWitness =
-          this.#engineNativeHistory ? createMutationWitness() : undefined;
-        mutationWitness?.install(opened);
-        if (mutationWitness !== undefined) {
-          // Same registration as the other engine-native receipt site: identity
-          // assertions bypass the witness table entirely, so its sink
-          // needs its own binding to see one.
-          registerRecordedIdentityMutationWitness(opened, mutationWitness.sink);
-        }
-        const executionScope =
-          originalStore === undefined ? undefined : (
-            scopeBackendExecution(sessionBackendForNarrowing(opened), opened)
-          );
-        if (executionScope !== undefined) {
-          // Inside this `try`: a refused narrowing settles this binder's call
-          // and releases its capture, so the adoption rejects.
-          narrowSessionSurface(opened, executionScope.backend);
-        }
-        return {
-          txOperation,
-          txBackend,
-          scope,
-          mutationWitness,
-          executionScope,
-        };
-      } catch (error) {
-        settleCall(txOperation, callFailed(error));
-        releaseCapture?.();
-        releaseGraphCapture?.();
-        throw error;
-      }
-    });
+      },
+    );
     // Until the callback starts, `txOperation` is counted; released on every
     // path out of this method, however it settles, with what this adoption
     // registered on the native transaction's savepoint state (its receipt's
@@ -7229,7 +7243,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             await this.#baseBackend.transaction(
               async (tx: StoreTransactionBackend) =>
                 this.#executeClearGraph(
-                  enterOperation(openTransactionSession(tx)),
+                  enterOperation(openTransactionSession(tx, "begin")),
                   options,
                   {
                     mode: "root",
@@ -7933,7 +7947,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       const baselineOperation = enterCall(
         enterOperation(
           admitAdoptedSession(
-            openTransactionSession(adopt(externalTx)),
+            openTransactionSession(adopt(externalTx), "adopted"),
             this.#baseBackend,
             externalTx,
           ),
@@ -8044,7 +8058,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     const preflight = enterCall(
       enterOperation(
         admitAdoptedSession(
-          openTransactionSession(ordinaryAdopt(externalTx)),
+          openTransactionSession(ordinaryAdopt(externalTx), "adopted"),
           this.#baseBackend,
           externalTx,
         ),
@@ -8088,7 +8102,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         // native transaction, so no unit of another call can have opened on
         // it since (`openOperationUnit` refuses one beside a running call).
         const schemaWriteOperation = enterOperation(
-          openTransactionSession(adopted.backend),
+          openTransactionSession(adopted.backend, "adopted"),
         );
         adoptedOperation = schemaWriteOperation;
         const adoptedBackend = schemaWriteOperation.backend;
@@ -9336,7 +9350,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         // opens here, and the refill is its one operation.
         const result = await repopulateFulltextInTransaction(
           { graphId, registry },
-          enterOperation(openTransactionSession(transaction)),
+          enterOperation(openTransactionSession(transaction, "begin")),
           options?.pageSize === undefined ? {} : { pageSize: options.pageSize },
         );
         return {

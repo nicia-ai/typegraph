@@ -376,8 +376,9 @@ describe("atomic durable bulk edge convergence", () => {
         expect(
           resolveAtomicEdgeConvergenceExecutor({
             ...common,
-            backend: enterOperation(openTransactionSession(transaction))
-              .backend,
+            backend: enterOperation(
+              openTransactionSession(transaction, "adopted"),
+            ).backend,
             graph: durableGraph,
           }),
         ).toBeUndefined();

@@ -118,7 +118,9 @@ describe("capability attenuation through withOverrides", () => {
     it(`${attenuation.name}: a transaction operation`, async () => {
       const backend = heldReadBackend();
       const observed = await backend.transaction((transaction) => {
-        const operation = enterOperation(openTransactionSession(transaction));
+        const operation = enterOperation(
+          openTransactionSession(transaction, "adopted"),
+        );
         return Promise.resolve({
           before: precondition(operation),
           after: precondition(

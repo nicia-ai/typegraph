@@ -316,13 +316,16 @@ describe("native transaction state", () => {
   it("is shared by the sessions of one engine transaction, and by no session of another", async () => {
     const backend = createTestBackend();
     const states = await backend.transactionWithNative((target) => {
-      const first = openTransactionSession(target);
-      const second = openTransactionSession(deriveBackend(target, {}));
+      const first = openTransactionSession(target, "adopted");
+      const second = openTransactionSession(
+        deriveBackend(target, {}),
+        "adopted",
+      );
       expect(second.native).toBe(first.native);
       return Promise.resolve(first.native);
     });
     const next = await backend.transactionWithNative((target) =>
-      Promise.resolve(openTransactionSession(target).native),
+      Promise.resolve(openTransactionSession(target, "adopted").native),
     );
     expect(next).not.toBe(states);
   });
@@ -344,13 +347,15 @@ describe("native transaction state", () => {
         dialect: target.dialect,
         capabilities: target.capabilities,
       };
-      const first = openTransactionSession(handWritten);
-      const second = openTransactionSession(handWritten);
+      const first = openTransactionSession(handWritten, "adopted");
+      const second = openTransactionSession(handWritten, "adopted");
       expect(first.native).toBe(second.native);
       expect(first.native).not.toBe(
-        openTransactionSession(otherHandWritten).native,
+        openTransactionSession(otherHandWritten, "adopted").native,
       );
-      expect(first.native).not.toBe(openTransactionSession(target).native);
+      expect(first.native).not.toBe(
+        openTransactionSession(target, "adopted").native,
+      );
       return Promise.resolve();
     });
   });

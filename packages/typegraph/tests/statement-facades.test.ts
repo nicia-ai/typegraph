@@ -263,7 +263,9 @@ describe("withOverrides and unoverlaid", () => {
     const store = await createInitializedStore(graph, backend);
     const calls: string[] = [];
     await backend.transaction(async (transaction) => {
-      const operation = enterOperation(openTransactionSession(transaction));
+      const operation = enterOperation(
+        openTransactionSession(transaction, "adopted"),
+      );
       const overlaid = withOverrides(
         operation,
         {
@@ -346,7 +348,7 @@ describe("installSessionCaptureOverrides", () => {
     await createInitializedStore(graph, backend);
     const captured: string[] = [];
     await backend.transaction(async (transaction) => {
-      const session = openTransactionSession(transaction);
+      const session = openTransactionSession(transaction, "adopted");
       sessionSurface(session);
       expect(() => {
         installSessionCaptureOverrides(session, {
@@ -376,7 +378,7 @@ describe("installSessionCaptureOverrides", () => {
     await createInitializedStore(graph, backend);
     const captured: string[] = [];
     await backend.transaction(async (transaction) => {
-      const session = openTransactionSession(transaction);
+      const session = openTransactionSession(transaction, "adopted");
       const before = enterOperation(session);
       installSessionCaptureOverrides(session, {
         releaseUniquesByOwner: async (next, params) => {
@@ -397,7 +399,7 @@ describe("installSessionCaptureOverrides", () => {
   it("refuses a table carrying a non-capture key before installing anything", async () => {
     const backend = sqliteBackend();
     await backend.transaction(async (transaction) => {
-      const session = openTransactionSession(transaction);
+      const session = openTransactionSession(transaction, "adopted");
       const smuggled = {
         lockNodes: (next: () => Promise<void>) => next(),
       } as unknown as CaptureOverrideTable;

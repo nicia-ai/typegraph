@@ -423,7 +423,9 @@ describe("identity transition log", () => {
     } as const;
 
     await backend.transaction(async (target) => {
-      const captureOperation = enterOperation(openTransactionSession(target));
+      const captureOperation = enterOperation(
+        openTransactionSession(target, "adopted"),
+      );
       const scope = createRecordedTransactionScope(
         captureOperation,
         captureOperation.backend,
@@ -486,7 +488,9 @@ describe("identity transition log", () => {
     const otherGraphId = "identity_transition_log_pending_other";
 
     await backend.transaction(async (target) => {
-      const captureOperation = enterOperation(openTransactionSession(target));
+      const captureOperation = enterOperation(
+        openTransactionSession(target, "adopted"),
+      );
       const scope = createRecordedTransactionScope(
         captureOperation,
         captureOperation.backend,
@@ -548,7 +552,9 @@ describe("identity transition log", () => {
     const graphId = "identity_transition_log_sealed";
 
     await backend.transaction(async (target) => {
-      const captureOperation = enterOperation(openTransactionSession(target));
+      const captureOperation = enterOperation(
+        openTransactionSession(target, "adopted"),
+      );
       const scope = createRecordedTransactionScope(
         captureOperation,
         captureOperation.backend,

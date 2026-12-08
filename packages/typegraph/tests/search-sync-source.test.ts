@@ -83,7 +83,7 @@ async function withOperation<T>(
   body: (operation: Operation) => Promise<T>,
 ): Promise<T> {
   return backend.transaction((transaction) =>
-    body(enterOperation(openTransactionSession(transaction))),
+    body(enterOperation(openTransactionSession(transaction, "adopted"))),
   );
 }
 

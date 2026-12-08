@@ -1175,6 +1175,7 @@ describe("a root call's counter", () => {
     await backend.transaction(async (transaction) => {
       const session = openTransactionSession(
         transaction as unknown as StoreTransactionBackend,
+        "adopted",
       );
       const root = enterOperation(session);
       const child = enterOperation(session, root);
@@ -1202,6 +1203,7 @@ describe("a root call's counter", () => {
     await backend.transaction((transaction) => {
       const session = openTransactionSession(
         transaction as unknown as StoreTransactionBackend,
+        "adopted",
       );
       const operation = enterOperation(session);
 
@@ -1318,6 +1320,7 @@ describe("a root call's counter over branded statements", () => {
     await backend.transaction(async (transaction) => {
       const session = openTransactionSession(
         transaction as unknown as StoreTransactionBackend,
+        "adopted",
       );
       const root = enterOperation(session);
 

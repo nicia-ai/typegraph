@@ -414,7 +414,7 @@ describe("T15 — J1 lockRecordedGraphWrite", () => {
         storeRuntime(store).applyResolvedNodeUniqueness(
           // The member runs in the operation it is handed: one of a session
           // over the unfenced target, as a caller holding it would pass.
-          enterOperation(openTransactionSession(unfencedTarget)),
+          enterOperation(openTransactionSession(unfencedTarget, "adopted")),
           {
             upserts: [
               {
@@ -454,7 +454,7 @@ describe("T15 — J1 a lock-only decision reads the memo of the session its lock
           operationSession(operation),
         );
         const otherSessionMemo = createRecordedGraphLockMemo(
-          openTransactionSession(target),
+          openTransactionSession(target, "adopted"),
         );
         const held = await lockRecordedGraphWrite(
           operation,

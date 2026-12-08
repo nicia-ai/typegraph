@@ -136,7 +136,7 @@ async function runOnTransactionIfSupported(
 ): Promise<void> {
   if (isRootBackend(entry)) {
     await entry.transaction(async (transaction: StoreTransactionBackend) => {
-      await fn(enterOperation(openTransactionSession(transaction)));
+      await fn(enterOperation(openTransactionSession(transaction, "begin")));
     });
     return;
   }

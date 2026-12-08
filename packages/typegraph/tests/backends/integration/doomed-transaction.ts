@@ -1338,7 +1338,10 @@ export function registerDoomedTransactionIntegrationTests(
           root.transaction(async (transaction) => {
             await work(
               enterOperation(
-                openTransactionSession(transaction as StoreTransactionBackend),
+                openTransactionSession(
+                  transaction as StoreTransactionBackend,
+                  "adopted",
+                ),
               ),
             );
             return "returned normally";
@@ -1362,6 +1365,7 @@ export function registerDoomedTransactionIntegrationTests(
                 enterOperation(
                   openTransactionSession(
                     transaction as unknown as StoreTransactionBackend,
+                    "adopted",
                   ),
                 ),
               );

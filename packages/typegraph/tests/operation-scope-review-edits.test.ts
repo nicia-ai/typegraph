@@ -50,7 +50,7 @@ const SCHEMA_WRITE_ANNOTATION: Edit = {
     [
       ALLOCATION_OWNER_CALLBACK,
       `backend.transaction(async (transaction: StoreTransactionBackend<import("../backend/types").SchemaWriteTransactionBackend>) => {
-          await enterOperation(openTransactionSession<import("../backend/types").SchemaWriteTransactionBackend>(transaction)).backend.executeSchemaDdl("SELECT 1");`,
+          await enterOperation(openTransactionSession<import("../backend/types").SchemaWriteTransactionBackend>(transaction, "begin")).backend.executeSchemaDdl("SELECT 1");`,
     ],
   ],
 };
@@ -62,7 +62,7 @@ const PREFLIGHT_ANNOTATION: Edit = {
     [
       ALLOCATION_OWNER_CALLBACK,
       `backend.transaction(async (transaction: StoreTransactionBackend<import("../backend/types").SchemaCommitPreflightBackend>) => {
-          await enterOperation(openTransactionSession<import("../backend/types").SchemaCommitPreflightBackend>(transaction)).backend.executeSchemaDdl?.("SELECT 1");`,
+          await enterOperation(openTransactionSession<import("../backend/types").SchemaCommitPreflightBackend>(transaction, "begin")).backend.executeSchemaDdl?.("SELECT 1");`,
     ],
   ],
 };
@@ -74,7 +74,7 @@ const PREFLIGHT_HANDLE_ANNOTATION: Edit = {
     [
       ALLOCATION_OWNER_CALLBACK,
       `backend.transaction(async (transaction: StoreTransactionBackend) => {
-          const preflight: import("./operation-scope").OperationScoped<import("../backend/types").SchemaCommitPreflightBackend> = enterOperation(openTransactionSession(transaction)).backend;
+          const preflight: import("./operation-scope").OperationScoped<import("../backend/types").SchemaCommitPreflightBackend> = enterOperation(openTransactionSession(transaction, "begin")).backend;
           await preflight.executeSchemaDdl?.("SELECT 1");`,
     ],
   ],
@@ -89,11 +89,11 @@ const STATEMENT_ON_PUBLIC_PARAMETER: Edit = {
   replacements: [
     [
       `    return this.#executeWithBracket((run) =>
-      runTargetRead(enterTargetOperation(backend), run),
+      runTargetRead(enterTargetOperation(backend, "adopted"), run),
     );`,
       `    void backend.getNode("graph", "Kind", "id");
     return this.#executeWithBracket((run) =>
-      runTargetRead(enterTargetOperation(backend), run),
+      runTargetRead(enterTargetOperation(backend, "adopted"), run),
     );`,
     ],
   ],

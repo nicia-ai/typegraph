@@ -750,7 +750,7 @@ function namespaceForkResult<G extends GraphDef>(
       await targetBackend.transaction(
         async (targetTransaction: StoreTransactionBackend) => {
           const targetTx = enterOperation(
-            openTransactionSession(targetTransaction),
+            openTransactionSession(targetTransaction, "begin"),
           );
           const ledger = await queryRows<LedgerRow>(
             targetTx,
@@ -825,7 +825,7 @@ async function assertIndependentDatabase(
   await targetBackend.transaction(
     async (targetTransaction: StoreTransactionBackend) => {
       const targetTx = enterOperation(
-        openTransactionSession(targetTransaction),
+        openTransactionSession(targetTransaction, "begin"),
       );
       const aliasProbe = await queryRows<LockRow>(
         targetTx,
@@ -988,7 +988,7 @@ export async function forkGraphNamespace<G extends GraphDef>(
   await sourceBackend.transaction(
     async (sourceTx: StoreTransactionBackend) =>
       assertIndependentDatabase(
-        enterOperation(openTransactionSession(sourceTx)),
+        enterOperation(openTransactionSession(sourceTx, "begin")),
         targetBackend,
         source.graphId,
       ),
@@ -1008,7 +1008,7 @@ export async function forkGraphNamespace<G extends GraphDef>(
     const ledgerProof = await targetBackend.transaction(
       async (targetTransaction: StoreTransactionBackend) => {
         const targetOp = enterOperation(
-          openTransactionSession(targetTransaction),
+          openTransactionSession(targetTransaction, "begin"),
         );
         const locked = await queryRows<LedgerRow>(
           targetOp,
@@ -1054,7 +1054,7 @@ export async function forkGraphNamespace<G extends GraphDef>(
       // source and one on the target — so each opens its own session where
       // it opens, and the fork enters one operation of each.
       const sourceOp = enterOperation(
-        openTransactionSession(sourceTransaction),
+        openTransactionSession(sourceTransaction, "begin"),
       );
       const isolation = await queryRows<IsolationRow>(
         sourceOp,
@@ -1078,7 +1078,7 @@ export async function forkGraphNamespace<G extends GraphDef>(
       return targetBackend.transaction(
         async (targetTransaction: StoreTransactionBackend) => {
           const targetTx = enterOperation(
-            openTransactionSession(targetTransaction),
+            openTransactionSession(targetTransaction, "begin"),
           );
           await assertEmpty(targetTx, source.graph, relationTables);
           const copiedRows = new Map<string, readonly JsonRow[]>();

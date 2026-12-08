@@ -114,7 +114,7 @@ it("a unit on a second session over a caller-begun better-sqlite3 adoption resto
       await tx.nodes.Note.create({ label: "kept" }, { id: "kept" });
       // A second session over the very transaction object the first holds.
       const sibling = enterOperation(
-        openTransactionSession(transactionBackend(tx)),
+        openTransactionSession(transactionBackend(tx), "adopted"),
       );
       // One state: what a unit on the sibling restores is the registry the
       // first session registered its receipt in, not only its call count.

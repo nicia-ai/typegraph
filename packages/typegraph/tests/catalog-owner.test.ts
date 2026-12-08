@@ -64,7 +64,9 @@ describe("catalog refusal owner", () => {
 
       expect(requireCatalog(backend, "x")).toBe(backend.catalog);
       await backend.transaction((transaction) => {
-        const operation = enterOperation(openTransactionSession(transaction));
+        const operation = enterOperation(
+          openTransactionSession(transaction, "adopted"),
+        );
         expect(assertCatalogAvailable(operation, "x")).toBe(
           operationFacts(operation).catalogIndexBehavior,
         );
@@ -78,7 +80,7 @@ describe("catalog refusal owner", () => {
           catalog: undefined,
         });
         const operation = enterOperation(
-          openTransactionSession(withoutCatalogTransaction),
+          openTransactionSession(withoutCatalogTransaction, "adopted"),
         );
         try {
           assertCatalogAvailable(operation, "x");

@@ -1547,7 +1547,7 @@ async function runCapturedAutocommit<T>(
   return backend.transaction(async (transaction: StoreTransactionBackend) => {
     // The capture unit opened this transaction: its session opens here, and
     // the write and the flush run as one operation of it.
-    const opened = openTransactionSession(transaction);
+    const opened = openTransactionSession(transaction, "begin");
     const operation = enterOperation(opened);
     const target = operation.backend;
     const releaseGraphCapture =
@@ -1629,6 +1629,7 @@ export function createRecordedBackend(
           binding: { operation, scope },
         } = await openBoundTransactionSession(
           transaction,
+          "begin",
           async (opened, held) => {
             const operation = enterOperation(opened);
             const readOnly = backendOptions?.accessMode === "read_only";

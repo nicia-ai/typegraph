@@ -417,8 +417,9 @@ describe("generated edge batch store consumer", () => {
       await realBackend.transaction(async (transactionBackend) => {
         expect(
           resolveAtomicEdgeBatchExecutor({
-            backend: enterOperation(openTransactionSession(transactionBackend))
-              .backend,
+            backend: enterOperation(
+              openTransactionSession(transactionBackend, "adopted"),
+            ).backend,
             graph,
             registry: buildKindRegistry(graph),
             inputs: [input],

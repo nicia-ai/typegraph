@@ -30,7 +30,7 @@ async function assertEntryIdentity(backend: GraphBackend): Promise<void> {
   });
   await backend.transaction(async (transaction) => {
     const sessionOperation = enterOperation(
-      openTransactionSession(transaction),
+      openTransactionSession(transaction, "adopted"),
     );
     if (isRootBackend(sessionOperation))
       throw new Error("A transaction unexpectedly entered a root operation");

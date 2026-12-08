@@ -61,19 +61,22 @@ function fabricateSpecialisations(
   // session of it would be assignable to every specialised session.
   const schemaWrite: TransactionSession<SchemaWriteTransactionBackend> =
     // @ts-expect-error -- `never` is a specialisation, not the ordinary transaction
-    openTransactionSession<never>(transaction);
+    openTransactionSession<never>(transaction, "adopted");
   return [
     schemaWrite,
     // @ts-expect-error -- the pooled backend's `transaction` is not this transaction's
-    openTransactionSession<GraphBackend>(transaction),
+    openTransactionSession<GraphBackend>(transaction, "adopted"),
     // @ts-expect-error -- nor is it a raw engine transaction's, an adopted one's included
-    openTransactionSession<GraphBackend>(engineTransaction),
+    openTransactionSession<GraphBackend>(engineTransaction, "adopted"),
     // @ts-expect-error -- `never` grants nothing over a raw engine transaction either
-    openTransactionSession<never>(engineTransaction),
+    openTransactionSession<never>(engineTransaction, "adopted"),
     // @ts-expect-error -- a narrowed member is a specialisation too
-    openTransactionSession<NarrowedTransactionBackend>(transaction),
-    // @ts-expect-error -- only its boundary mint grants the schema-write transaction
-    openTransactionSession<SchemaWriteTransactionBackend>(transaction),
+    openTransactionSession<NarrowedTransactionBackend>(transaction, "adopted"),
+    openTransactionSession<SchemaWriteTransactionBackend>(
+      // @ts-expect-error -- only its boundary mint grants the schema-write transaction
+      transaction,
+      "adopted",
+    ),
     // @ts-expect-error -- an ordinary session enters ordinary operations only
     enterOperation<GraphBackend>(session),
   ] as const;
@@ -93,12 +96,12 @@ function overriddenSessionOperation(operation: Operation) {
 function enteredFromOpenedSession<Engine extends TransactionBackend>(
   transaction: StoreTransactionBackend<Engine>,
 ) {
-  return enterOperation(openTransactionSession(transaction));
+  return enterOperation(openTransactionSession(transaction, "adopted"));
 }
 
 /** Never called: the operation of a session opened over a raw transaction. */
 function enteredFromEngineTransaction(transaction: TransactionBackend) {
-  return enterOperation(openTransactionSession(transaction));
+  return enterOperation(openTransactionSession(transaction, "adopted"));
 }
 
 describe("operation-scoped statement targets", () => {
@@ -108,9 +111,9 @@ describe("operation-scoped statement targets", () => {
     expect(isRootBackend(backend)).toBe(true);
     await backend.transaction((tx) => {
       expect(isRootBackend(tx)).toBe(false);
-      expect(isRootBackend(enterOperation(openTransactionSession(tx)))).toBe(
-        false,
-      );
+      expect(
+        isRootBackend(enterOperation(openTransactionSession(tx, "adopted"))),
+      ).toBe(false);
       return Promise.resolve();
     });
   });

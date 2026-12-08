@@ -657,9 +657,18 @@ export type EntryScope = GraphBackend | TransactionSession;
  */
 export function openTransactionSession<
   Engine extends TransactionBackend = TransactionBackend,
->(transaction: StoreTransactionBackend<Engine>): TransactionSession<Engine> {
-  return openSession(transaction, "caller", "adopted");
+>(
+  transaction: StoreTransactionBackend<Engine>,
+  origin: SessionOrigin,
+): TransactionSession<Engine> {
+  return openSession(
+    transaction,
+    origin === "begin" ? "typegraph" : "caller",
+    origin,
+  );
 }
+
+export type SessionOrigin = "begin" | "adopted";
 
 /**
  * {@link openTransactionSession}, opening its kernel generation as `owner`'s
@@ -777,6 +786,7 @@ export async function openBoundTransactionSession<
   Engine extends TransactionBackend = TransactionBackend,
 >(
   transaction: StoreTransactionBackend<Engine>,
+  origin: SessionOrigin,
   bind: (
     session: TransactionSession<Engine>,
     transaction: OperationScoped<Engine>,
@@ -784,7 +794,7 @@ export async function openBoundTransactionSession<
 ): Promise<
   Readonly<{ session: TransactionSession<Engine>; binding: Binding }>
 > {
-  const session = openTransactionSession(transaction);
+  const session = openTransactionSession(transaction, origin);
   try {
     const binding = await bind(session, session[SESSION_TRANSACTION]);
     return { session, binding };
@@ -2117,9 +2127,10 @@ export function closeOperationUnit(entry: OperationEntry): void {
  */
 export function enterTargetOperation(
   target: GraphBackend | StoreTransactionBackend,
+  origin: SessionOrigin,
 ): OperationEntry {
   return isRootBackend(target) ? target : (
-      enterOperation(openTransactionSession(target))
+      enterOperation(openTransactionSession(target, origin))
     );
 }
 
@@ -2256,7 +2267,8 @@ export function enterTransactionOperation(
   const runtime =
     requireTransactionRuntime<SessionCarryingRuntime>(transaction);
   return enterOperation(
-    runtime[RUNTIME_SESSION] ?? openTransactionSession(runtime.backend),
+    runtime[RUNTIME_SESSION] ??
+      openTransactionSession(runtime.backend, "adopted"),
   );
 }
 
@@ -2774,6 +2786,7 @@ export function storeSchemaWriteTransaction(
               enterOperation(
                 openTransactionSession<SchemaWriteTransactionBackend>(
                   transaction,
+                  "begin",
                 ),
               ),
             ),
@@ -2812,7 +2825,10 @@ export function storeCommitSchemaVersionWithPreflight(
         granted(params, (transaction) =>
           preflight(
             enterOperation(
-              openTransactionSession<SchemaCommitPreflightBackend>(transaction),
+              openTransactionSession<SchemaCommitPreflightBackend>(
+                transaction,
+                "begin",
+              ),
             ),
           ),
         )
@@ -2844,7 +2860,10 @@ export function storeSetActiveVersionWithPreflight(
         granted(params, (transaction) =>
           preflight(
             enterOperation(
-              openTransactionSession<SchemaCommitPreflightBackend>(transaction),
+              openTransactionSession<SchemaCommitPreflightBackend>(
+                transaction,
+                "begin",
+              ),
             ),
           ),
         )

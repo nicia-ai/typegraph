@@ -55,7 +55,7 @@ async function expectGatewayClassification(
       // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- D2 requires a primitive thrown value.
       deleteNode: () => Promise.reject("primitive failure"),
     });
-    const session = openTransactionSession(failing);
+    const session = openTransactionSession(failing, "adopted");
     const gateway = sessionBackendForNarrowing(session);
     let charges = 0;
     const binding = bindGatewayCharge(gateway, () => {

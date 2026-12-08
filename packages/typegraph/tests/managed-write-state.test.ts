@@ -96,7 +96,7 @@ describe("managed write state on the transaction session", () => {
     const ctx = writeContext(schemaVersion);
 
     const observed = await backend.transaction(async (transaction) => {
-      const session = openTransactionSession(transaction);
+      const session = openTransactionSession(transaction, "adopted");
       const first = enterOperation(session);
       // On the transaction itself: every session's write-gateway layers
       // dispatch to it.
@@ -120,7 +120,9 @@ describe("managed write state on the transaction session", () => {
           // Another session over the SAME transaction object: a second
           // binding of the transaction, as a target joining through a public
           // signature is.
-          const other = enterOperation(openTransactionSession(transaction));
+          const other = enterOperation(
+            openTransactionSession(transaction, "adopted"),
+          );
           // Beneath each root call's write-gateway layer.
           const sameObject =
             gatewaySessionBackend(other.backend) ===
@@ -160,7 +162,7 @@ describe("managed write state on the transaction session", () => {
     const ctx = writeContext(undefined);
 
     await backend.transaction(async (transaction) => {
-      const session = openTransactionSession(transaction);
+      const session = openTransactionSession(transaction, "adopted");
       const first = enterOperation(session);
       expect(managedWrite.managedWriteState(first)?.writeSession).toBe(
         undefined,
@@ -178,7 +180,9 @@ describe("managed write state on the transaction session", () => {
           expect(managedWrite.managedWriteState(next)?.writeSession).toBe(
             seeded,
           );
-          const other = enterOperation(openTransactionSession(transaction));
+          const other = enterOperation(
+            openTransactionSession(transaction, "adopted"),
+          );
           expect(gatewaySessionBackend(other.backend)).toBe(
             gatewaySessionBackend(first.backend),
           );

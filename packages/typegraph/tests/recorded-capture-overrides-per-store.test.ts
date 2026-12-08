@@ -652,7 +652,7 @@ function registerOracles<TBackendTx, TNativeTx extends TBackendTx>(
 
         const [mutatedAfterFirstWrite, secondStates] = await Promise.all([
           pair.first.backend.transaction(async (txA) => {
-            const sessionA = openTransactionSession(txA);
+            const sessionA = openTransactionSession(txA, "adopted");
             const openerA = enterOperation(sessionA);
             const scopeA = createRecordedTransactionScope(
               openerA,
@@ -685,7 +685,7 @@ function registerOracles<TBackendTx, TNativeTx extends TBackendTx>(
             }
           }),
           pair.second.backend.transaction(async (txB) => {
-            const sessionB = openTransactionSession(txB);
+            const sessionB = openTransactionSession(txB, "adopted");
             const openerB = enterOperation(sessionB);
             const scopeB = createRecordedTransactionScope(
               openerB,
@@ -762,7 +762,7 @@ function registerOracles<TBackendTx, TNativeTx extends TBackendTx>(
         // row remain admitted through the shared capture table: zero gateway
         // effect marks charged, and a subsequent real write succeeds and records.
         await pair.first.backend.transaction(async (tx) => {
-          const session = openTransactionSession(tx);
+          const session = openTransactionSession(tx, "adopted");
           const opener = enterOperation(session);
           const scope = createRecordedTransactionScope(
             opener,
@@ -831,7 +831,7 @@ function registerOracles<TBackendTx, TNativeTx extends TBackendTx>(
         // wrapped via `overrideTableMembers` (before any gateway consumes the
         // one-shot receipt).
         await pair.first.backend.transaction(async (tx) => {
-          const session = openTransactionSession(tx);
+          const session = openTransactionSession(tx, "adopted");
           const op = enterOperation(session);
           const scope = createRecordedTransactionScope(
             op,
@@ -880,7 +880,7 @@ function registerOracles<TBackendTx, TNativeTx extends TBackendTx>(
         // 3. Plain `overlayOperation` overlays bind no capture context, while
         // overlaying the shared capture table binds the session target.
         await pair.first.backend.transaction(async (tx) => {
-          const session = openTransactionSession(tx);
+          const session = openTransactionSession(tx, "adopted");
           const op = enterOperation(session);
           const scope = createRecordedTransactionScope(
             op,
@@ -937,7 +937,7 @@ function registerOracles<TBackendTx, TNativeTx extends TBackendTx>(
         // a capture target refuses loudly rather than falling back to another
         // session's sink.
         await pair.first.backend.transaction(async (tx) => {
-          const unboundSession = openTransactionSession(tx);
+          const unboundSession = openTransactionSession(tx, "adopted");
           installSessionCaptureOverrides(unboundSession, captureTable);
           const surface = sessionSurface(unboundSession);
           await expect(

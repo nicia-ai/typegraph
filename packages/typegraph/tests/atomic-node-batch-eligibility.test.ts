@@ -461,8 +461,9 @@ describe("atomic node batch eligibility", () => {
       await backend.transaction((transactionBackend) => {
         expect(
           resolveAtomicNodeBatchExecutor({
-            backend: enterOperation(openTransactionSession(transactionBackend))
-              .backend,
+            backend: enterOperation(
+              openTransactionSession(transactionBackend, "adopted"),
+            ).backend,
             graph,
             registry: buildKindRegistry(graph),
             inputs: [input],

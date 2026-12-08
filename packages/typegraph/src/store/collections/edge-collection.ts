@@ -826,7 +826,7 @@ export function createEdgeCollection<
     ): BatchableQuery<Edge<E>> {
       return {
         executeOn: async (target: GraphBackend | StoreTransactionBackend) =>
-          runTargetRead(enterTargetOperation(target), (backend) =>
+          runTargetRead(enterTargetOperation(target, "adopted"), (backend) =>
             findEdgesFrom(from, backend, options),
           ),
       };
@@ -835,7 +835,7 @@ export function createEdgeCollection<
     batchFindTo(to: NodeRef, options?: QueryOptions): BatchableQuery<Edge<E>> {
       return {
         executeOn: async (target: GraphBackend | StoreTransactionBackend) =>
-          runTargetRead(enterTargetOperation(target), (backend) =>
+          runTargetRead(enterTargetOperation(target, "adopted"), (backend) =>
             findEdgesTo(to, backend, options),
           ),
       };
@@ -849,18 +849,21 @@ export function createEdgeCollection<
     ): BatchableQuery<Edge<E>> {
       return {
         executeOn: async (target: GraphBackend | StoreTransactionBackend) =>
-          runTargetRead(enterTargetOperation(target), async (backend) => {
-            const result = await config.executeFindByEndpoints(
-              kind,
-              from.kind,
-              from.id,
-              to.kind,
-              to.id,
-              backend,
-              buildFindByEndpointsOptions(options, temporal),
-            );
-            return result === undefined ? [] : [narrowEdge<E>(result)];
-          }),
+          runTargetRead(
+            enterTargetOperation(target, "adopted"),
+            async (backend) => {
+              const result = await config.executeFindByEndpoints(
+                kind,
+                from.kind,
+                from.id,
+                to.kind,
+                to.id,
+                backend,
+                buildFindByEndpointsOptions(options, temporal),
+              );
+              return result === undefined ? [] : [narrowEdge<E>(result)];
+            },
+          ),
       };
     },
 
