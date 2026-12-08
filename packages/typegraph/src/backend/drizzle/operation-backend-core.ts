@@ -102,6 +102,7 @@ import {
   resolveEdgeEndpointIds,
   resolveHeterogeneousEdgeRead,
 } from "../edge-endpoint-sets";
+import { markBundledGuardedEdgeClaim } from "../native-transaction-handle";
 import {
   type NativeNodeInsertAttempt,
   recordNodeInsertStatementRefusal,
@@ -2315,6 +2316,7 @@ export function createCommonOperationFamilies(
       { operation: "insert", entity: "edge" },
     );
   }
+  markBundledGuardedEdgeClaim(claimEdgeCardinalityGuarded);
 
   // Returns 0 when no row is currently active — that's the sentinel
   // `expected: { kind: "initial" }` matches against.

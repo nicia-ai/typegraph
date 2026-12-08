@@ -97,6 +97,7 @@ import {
   executeAuthoritativeGraphCommand,
 } from "../../backend/command-contract";
 import { assertEdgeMatchIdentityBackendSupport } from "../../backend/edge-match-identity";
+import { isBundledGuardedEdgeClaim } from "../../backend/native-transaction-handle";
 import {
   type ClaimEdgeCardinalityParams,
   type EdgeConvergeCreateCommand,
@@ -1256,9 +1257,11 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
     // one axis row) — a kind declaring BOTH axes always takes the portable
     // claim-then-insert path, on every engine, per the fused command port's
     // arity contract (`ManagedEdgeCreatePlan.cardinalityClaims`).
+    const claimMode = edgeCardinalityClaimMode(target, ctx.claimsVerdict());
     const usesGuardedCardinalityClaim =
       constrainedAxisCount === 1 &&
-      edgeCardinalityClaimMode(target, ctx.claimsVerdict()).kind === "guarded";
+      claimMode.kind === "guarded" &&
+      isBundledGuardedEdgeClaim(claimMode.claim);
     const usesFusedCardinalityInsert = usesGuardedCardinalityClaim;
     // A constrained convergence has to see an incumbent match before it
     // derives a cardinality refusal. Otherwise a stale root dispatcher turns a

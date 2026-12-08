@@ -10,6 +10,7 @@ type TypeGraphGlobalSymbolName =
   | "bundled-node-set-update-v1"
   | "savepointless-session-v1"
   | "native-transaction-registry"
+  | "native-transaction-binding-v1"
   | "native-transaction-state"
   | "native-transaction-release-v1"
   | "node-insert-statement-refusal-v3"

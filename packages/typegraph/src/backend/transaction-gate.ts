@@ -1,0 +1,1133 @@
+/**
+ * The single transaction statement gate for Store sessions.
+ *
+ * Every statement a Store session sends on a transaction — entity writes,
+ * sidecar writes, reads, locks, savepoints, raw SQL, authoritative commands,
+ * atomic mutation programs, and any custom/decorated member — passes through
+ * this gate. It is the sole owner of:
+ *
+ * 1. **Pre-statement admission (G2 / G3):** refusing every non-cleanup
+ *    statement before SQL is sent once the transaction is doomed, ended or
+ *    aborted by the engine, or inside an aborted/pending savepoint frame;
+ *    probing liveness (`SELECT 1`) when an earlier read/control error left
+ *    engine state ambiguous; refusing even savepoint cleanup once the engine
+ *    ended the transaction itself (SQLite `RAISE(ROLLBACK)`).
+ * 2. **Statement classification (fail-closed):** compile-time total partition
+ *    over `GraphBackend | AdapterBackend | SchemaWriteTransactionBackend` into
+ *    `identity`, `sub-object`, `read`, `control`, `commands`, `raw`, and
+ *    `effect`. Every unknown/custom member and every unmarked raw statement
+ *    fails closed as `effect`.
+ * 3. **Effect & failure transitions (G1 / G2 / G3):** recording whether the
+ *    active savepoint frame or root call has produced an unrolled-back effect,
+ *    recognising proven no-change refusals ONLY on undecorated bundled
+ *    backends, detecting SQLite engine-ended transactions and PostgreSQL
+ *    SQLSTATE aborts, and dooming / aborting the frame or transaction on
+ *    effect-bearing failures.
+ *
+ * Performance: undecorated bundled transaction backends use a prototype cached
+ * once per key-shape (`Object.create(proto)` + two internal fields, zero
+ * per-transaction closure allocation). Custom, decorated, or Proxy-wrapped
+ * backends use a total `Proxy` that intercepts every member, including custom
+ * additions, and never assumes a refusal is no-change.
+ */
+import {
+  DatabaseOperationError,
+  TransactionDoomedError,
+  TypeGraphError,
+  UniquenessError,
+} from "../errors";
+import { sql } from "../query/sql-fragment";
+import {
+  asCompiledControlRowsSql,
+  hasControlIntent,
+  hasWriteIntent,
+} from "../query/sql-intent";
+import {
+  activeSavepointFrame,
+  clearNativeTransactionNeedsProbe,
+  doomNativeTransaction,
+  markNativeTransactionEngineAborted,
+  markNativeTransactionEngineEnded,
+  markNativeTransactionNeedsProbe,
+  type NativeTransactionState,
+} from "../store/native-transaction-state";
+import { carriesEngineSqlState } from "../utils/sql-errors";
+import {
+  AtomicEdgeBatchCardinalityRefusalError,
+  AtomicEdgeBatchEndpointRefusalError,
+  AtomicEdgeConvergenceTombstoneRefusalError,
+  AtomicEdgeDeleteIdentityRefusalError,
+  type AtomicMutationProgramRegistration,
+  AtomicNodeDeleteRestrictedRefusalError,
+  registerAtomicMutationPrograms,
+  resolveAtomicMutationPrograms,
+} from "./capabilities/atomic-mutation-program";
+import {
+  type AtomicSqlBatchExecutor,
+  registerAtomicSqlProgram,
+  resolveAtomicSqlProgramExecutor,
+} from "./capabilities/atomic-sql-program";
+import { carryGraphCommandPortSessionMetadata } from "./command-contract";
+import { carryBackendEvidenceForGate } from "./derive-backend";
+import { GRAPH_BACKEND_MEMBER_CLASSES } from "./member-classes";
+import {
+  isBundledGuardedEdgeClaim,
+  isBundledTransactionBackend,
+  isNativeTransactionEndedByEngine,
+  markBundledGuardedEdgeClaim,
+} from "./native-transaction-handle";
+import {
+  isBundledNodeSetUpdateMember,
+  markBundledNodeSetUpdateMember,
+} from "./node-set-update-bindings";
+import {
+  type AdapterBackend,
+  type GraphBackend,
+  type GraphCommandPort,
+  type SchemaWriteTransactionBackend,
+  type TransactionBackend,
+} from "./types";
+
+/** Minimal interface implemented by a root `Operation` to track its own effect state. */
+export interface OperationEffectOwner {
+  hasEffect: boolean;
+}
+
+const GATE_RAW: unique symbol = Symbol("typegraph.gateRaw");
+const GATE_STATE: unique symbol = Symbol("typegraph.gateState");
+const GATE_OWNER_OP: unique symbol = Symbol("typegraph.gateOwnerOp");
+const GATE_COMMANDS_CACHE: unique symbol = Symbol("typegraph.gateCommands");
+const GATE_SUB_OBJECT_CACHE: unique symbol = Symbol("typegraph.gateSubObjects");
+
+/** Tracks gated targets whose underlying raw backend is an undecorated bundled tx. */
+const TRUSTED_BUNDLED_TARGETS = new WeakSet<object>();
+
+/** Tracks owned savepoint cleanup SQL objects granted by `runRecordedTransactionSavepoint`. */
+const OWNED_SAVEPOINT_CLEANUP = new WeakMap<
+  object,
+  Readonly<{ kind: "rollback" | "release"; native: NativeTransactionState }>
+>();
+
+/** Grants one savepoint cleanup statement (`ROLLBACK TO` or `RELEASE`) on `native`. */
+export function markGateSavepointCleanup(
+  query: object,
+  kind: "rollback" | "release",
+  native: NativeTransactionState,
+): void {
+  OWNED_SAVEPOINT_CLEANUP.set(query, { kind, native });
+}
+
+/** Clears a savepoint cleanup grant after dispatch settles. */
+export function clearGateSavepointCleanup(query: object): void {
+  OWNED_SAVEPOINT_CLEANUP.delete(query);
+}
+
+/** Whether `target` runs directly over an undecorated bundled transaction backend. */
+export function isTrustedBundledWriteTarget(target: object): boolean {
+  return (
+    isBundledTransactionBackend(target) || TRUSTED_BUNDLED_TARGETS.has(target)
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Compile-time total statement classification
+// ---------------------------------------------------------------------------
+
+type GateMemberClass =
+  | "identity"
+  | "sub-object"
+  | "read"
+  | "control"
+  | "effect"
+  | "raw"
+  | "commands";
+
+type ExtraBackendMember = Exclude<
+  keyof AdapterBackend<unknown> | keyof SchemaWriteTransactionBackend,
+  keyof GraphBackend
+>;
+
+const CLASS_DEFAULT = {
+  identity: "identity",
+  read: "read",
+  entityWrite: "effect",
+  sidecarWrite: "effect",
+  bulkWrite: "effect",
+  maintenance: "effect",
+  schema: "effect",
+  provisioning: "effect",
+  rawSql: "raw",
+  lifecycle: "effect",
+} as const satisfies Record<
+  keyof typeof GRAPH_BACKEND_MEMBER_CLASSES,
+  GateMemberClass
+>;
+
+const EXTRA_MEMBER_CLASS = {
+  schemaProvisioning: "identity",
+  tableExists: "read",
+  adoptTransaction: "identity",
+  transactionWithNative: "effect",
+  adoptSchemaWriteTransaction: "effect",
+  executeSchemaDdl: "effect",
+  deleteSchemaVectorSlotContribution: "effect",
+} as const satisfies Record<ExtraBackendMember, GateMemberClass>;
+
+const MEMBER_REFINEMENTS = {
+  commands: "commands",
+  lockNodes: "control",
+  lockSchemaVersionForWrite: "control",
+  lockSchemaVersionAndGraphWrite: "control",
+  assertBaseSchemaCurrent: "read",
+  assertRuntimeContributionsInitialized: "read",
+  assertVectorSlotInitialized: "read",
+  assertVectorSlotsInitialized: "read",
+  catalog: "sub-object",
+  lineage: "sub-object",
+  recordedTime: "sub-object",
+  identityTableDdl: "identity",
+  recordedTableDdl: "identity",
+  compileSql: "identity",
+  close: "identity",
+} as const satisfies Partial<Record<keyof GraphBackend, GateMemberClass>>;
+
+const GATE_MEMBER_CLASS_MAP: ReadonlyMap<PropertyKey, GateMemberClass> =
+  new Map([
+    ...Object.entries(CLASS_DEFAULT).flatMap(([className, memberClass]) =>
+      GRAPH_BACKEND_MEMBER_CLASSES[
+        className as keyof typeof GRAPH_BACKEND_MEMBER_CLASSES
+      ].map((member) => [member, memberClass] as const),
+    ),
+    ...Object.entries(MEMBER_REFINEMENTS),
+    ...Object.entries(EXTRA_MEMBER_CLASS),
+  ]);
+
+function classifyMember(property: PropertyKey): GateMemberClass {
+  // Unknown/custom properties fail closed as effect-bearing (if callable).
+  return GATE_MEMBER_CLASS_MAP.get(property) ?? "effect";
+}
+
+type StatementKind = "read" | "control" | "effect";
+
+function classifyRawCall(
+  member: PropertyKey,
+  firstArgument: unknown,
+): StatementKind {
+  if (hasControlIntent(firstArgument)) return "control";
+  if (member === "execute") {
+    if (hasWriteIntent(firstArgument)) return "effect";
+    return "read";
+  }
+  if (member === "executeStatement") {
+    return "effect";
+  }
+  if (member === "executeRaw") {
+    return "effect";
+  }
+  // `executeTemporaryStatement` writes session-local tables and can abort PG.
+  return "effect";
+}
+
+// ---------------------------------------------------------------------------
+// Gate state & statement lifecycle
+// ---------------------------------------------------------------------------
+
+interface GateState {
+  readonly raw: TransactionBackend;
+  readonly native: NativeTransactionState;
+  readonly trustedBundled: boolean;
+  probing: boolean;
+}
+
+interface GatedCarrier {
+  [GATE_RAW]: TransactionBackend;
+  [GATE_STATE]: GateState;
+  [GATE_OWNER_OP]: OperationEffectOwner | undefined;
+  [GATE_COMMANDS_CACHE]?: GraphCommandPort | undefined;
+  [GATE_SUB_OBJECT_CACHE]?: Map<PropertyKey, object> | undefined;
+}
+
+function resolveOwnerOperation(
+  carrier: GatedCarrier,
+  native: NativeTransactionState,
+): OperationEffectOwner | undefined {
+  if (carrier[GATE_OWNER_OP] !== undefined) return carrier[GATE_OWNER_OP];
+  const active = native.calls.activeRoot;
+  if (active !== undefined && "hasEffect" in active) {
+    return active as OperationEffectOwner;
+  }
+  return undefined;
+}
+
+function isBundledAtomicProgramRefusal(error: unknown): boolean {
+  return (
+    error instanceof AtomicEdgeBatchEndpointRefusalError ||
+    error instanceof AtomicEdgeBatchCardinalityRefusalError ||
+    error instanceof AtomicEdgeConvergenceTombstoneRefusalError ||
+    error instanceof AtomicEdgeDeleteIdentityRefusalError ||
+    error instanceof AtomicNodeDeleteRestrictedRefusalError
+  );
+}
+
+const SINGLE_ROW_INSERT_MEMBERS: ReadonlySet<PropertyKey> = new Set([
+  "insertNode",
+  "insertNodeNoReturn",
+  "insertNodeIfAbsent",
+  "insertNodeIfAbsentWithSchemaFence",
+  "insertNodeWithSchemaFence",
+  "insertEdge",
+  "insertEdgeNoReturn",
+]);
+
+function isProvenNoChangeResolution(
+  trustedBundled: boolean,
+  member: PropertyKey,
+  result: unknown,
+): boolean {
+  if (!trustedBundled) return false;
+  switch (member) {
+    case "insertNodeIfAbsent":
+    case "insertNodeIfAbsentWithSchemaFence":
+    case "insertNodeWithSchemaFence": {
+      return result === undefined;
+    }
+    case "claimEdgeCardinality":
+    case "claimEdgeCardinalityGuarded": {
+      return (
+        typeof result === "object" &&
+        result !== null &&
+        (result as Readonly<{ status?: unknown }>).status === "refused"
+      );
+    }
+    case "claimEdgeCardinalityBatch": {
+      return (
+        Array.isArray(result) &&
+        result.every(
+          (entry) =>
+            typeof entry === "object" &&
+            entry !== null &&
+            (entry as Readonly<{ status?: unknown }>).status === "refused",
+        )
+      );
+    }
+    case "commands.execute": {
+      if (typeof result !== "object" || result === null) return false;
+      const outcome = (result as Readonly<{ outcome?: unknown }>).outcome;
+      return (
+        outcome === "unsupported" ||
+        outcome === "rejected" ||
+        outcome === "found"
+      );
+    }
+    case "compareAndSetNode":
+    case "updateNodeSet": {
+      return (
+        typeof result === "object" &&
+        result !== null &&
+        (result as Readonly<{ affectedCount?: unknown }>).affectedCount === 0
+      );
+    }
+    case "hardDeleteEdge": {
+      return result === false;
+    }
+    case "hardDeleteEdgesBatch": {
+      return Array.isArray(result) && result.length === 0;
+    }
+    default: {
+      return false;
+    }
+  }
+}
+
+function isProvenBundledNoChangeRefusal(
+  trustedBundled: boolean,
+  member: PropertyKey,
+  error: unknown,
+): boolean {
+  if (!trustedBundled) return false;
+  if (
+    (member === "insertUnique" || member === "commands.execute") &&
+    error instanceof UniquenessError
+  ) {
+    return true;
+  }
+  if (
+    SINGLE_ROW_INSERT_MEMBERS.has(member) &&
+    error instanceof DatabaseOperationError &&
+    error.details.operation === "insert" &&
+    error.details.reason === "duplicate_key"
+  ) {
+    return true;
+  }
+  if (
+    (member === "updateNode" || member === "updateEdge") &&
+    error instanceof DatabaseOperationError &&
+    error.details.operation === "update" &&
+    error.details.reason === "no_row_returned"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function recordEffectApplied(
+  native: NativeTransactionState,
+  ownerOp: OperationEffectOwner | undefined,
+): void {
+  const frame = activeSavepointFrame(native);
+  if (frame !== undefined) {
+    frame.hasEffect = true;
+    return;
+  }
+  if (ownerOp !== undefined) {
+    ownerOp.hasEffect = true;
+  }
+}
+
+function recordEffectFailure(
+  native: NativeTransactionState,
+  cause: unknown,
+): void {
+  const frame = activeSavepointFrame(native);
+  if (frame !== undefined) {
+    if (frame.status === "open") frame.status = "pending";
+    frame.hasEffect = true;
+    frame.failure ??= { cause };
+    return;
+  }
+  doomNativeTransaction(native, cause);
+}
+
+function recordEngineSqlStateAbort(
+  native: NativeTransactionState,
+  cause: unknown,
+): void {
+  const frame = activeSavepointFrame(native);
+  if (frame !== undefined) {
+    frame.status = "aborted";
+    frame.failure ??= { cause };
+    return;
+  }
+  markNativeTransactionEngineAborted(native, cause);
+}
+
+function checkPreStatementSync(
+  state: GateState,
+  cleanup: Readonly<{ kind: "rollback" | "release" }> | undefined,
+): "ok" | "needs-probe" {
+  const { native } = state;
+  if (native.engine.status === "ended") {
+    throw new TransactionDoomedError({
+      cause: native.engine.failure?.cause ?? native.doom.failure?.cause,
+    });
+  }
+  if (cleanup !== undefined) {
+    if (cleanup.kind === "rollback") {
+      if (native.engine.status === "aborted") {
+        throw new TransactionDoomedError({
+          cause: native.engine.failure?.cause ?? native.doom.failure?.cause,
+        });
+      }
+      return "ok";
+    }
+    // Owned `RELEASE SAVEPOINT` — either normal release (caller verified frame
+    // open) or post-rollback release (cleanup after successful ROLLBACK TO).
+    return "ok";
+  }
+  if (native.doom.failure !== undefined) {
+    throw new TransactionDoomedError({ cause: native.doom.failure.cause });
+  }
+  if (native.engine.status === "aborted") {
+    throw new TransactionDoomedError({ cause: native.engine.failure?.cause });
+  }
+  const frame = activeSavepointFrame(native);
+  if (frame !== undefined && frame.status !== "open") {
+    throw new TransactionDoomedError({ cause: frame.failure?.cause });
+  }
+  if (native.engine.status === "needs-probe" && !state.probing) {
+    return "needs-probe";
+  }
+  return "ok";
+}
+
+async function runLivenessProbe(state: GateState): Promise<void> {
+  const { raw, native } = state;
+  const originalCause = native.engine.failure?.cause;
+  state.probing = true;
+  try {
+    await raw.execute(asCompiledControlRowsSql(sql`SELECT 1`));
+    clearNativeTransactionNeedsProbe(native);
+  } catch (probeError) {
+    const cause = originalCause ?? probeError;
+    if (isNativeTransactionEndedByEngine(raw)) {
+      markNativeTransactionEngineEnded(native, cause);
+    } else {
+      markNativeTransactionEngineAborted(native, cause);
+    }
+    throw new TransactionDoomedError({ cause });
+  } finally {
+    state.probing = false;
+  }
+}
+
+function handleStatementRejection(
+  state: GateState,
+  member: PropertyKey,
+  kind: StatementKind,
+  isAtomicProgram: boolean,
+  error: unknown,
+): never {
+  const { raw, native, trustedBundled } = state;
+
+  // 1. Check whether the database engine itself ended the transaction
+  //    (e.g., SQLite trigger `RAISE(ROLLBACK)` or closed libSQL tx handle).
+  if (isNativeTransactionEndedByEngine(raw)) {
+    markNativeTransactionEngineEnded(native, error);
+    throw error;
+  }
+
+  // 2. A bundled atomic mutation program wraps its own SQL in an internal
+  //    savepoint; its typed refusal classes are thrown only after that
+  //    savepoint rolled back cleanly.
+  if (isAtomicProgram && trustedBundled && isBundledAtomicProgramRefusal(error)) {
+    throw error;
+  }
+
+  // 3. PostgreSQL server statement error (SQLSTATE): aborts the active
+  //    savepoint frame (if one is open) or the entire native transaction.
+  if (carriesEngineSqlState(error)) {
+    recordEngineSqlStateAbort(native, error);
+    throw error;
+  }
+
+  // 4. Effect-bearing statement failure: unless it is a verified bundled
+  //    no-change refusal, we cannot prove tables are unchanged, so mark the
+  //    active savepoint frame pending or doom the transaction.
+  if (kind === "effect") {
+    if (!isProvenBundledNoChangeRefusal(trustedBundled, member, error)) {
+      recordEffectFailure(native, error);
+    }
+    throw error;
+  }
+
+  // 5. Read or control statement rejected with an error that carries neither
+  //    a SQLSTATE nor a client-side TypeGraphError classification (for
+  //    example, a wrapper that stripped SQLSTATE): probe with `SELECT 1`
+  //    before admitting the next statement.
+  if (
+    !(error instanceof TypeGraphError) ||
+    error instanceof DatabaseOperationError
+  ) {
+    markNativeTransactionNeedsProbe(native, error);
+  }
+  throw error;
+}
+
+function executeGatedCall(
+  carrier: GatedCarrier,
+  member: PropertyKey,
+  kind: StatementKind,
+  invoke: () => unknown,
+  cleanup: Readonly<{ kind: "rollback" | "release" }> | undefined,
+  isAtomicProgram: boolean,
+): unknown {
+  const state = carrier[GATE_STATE];
+  let preCheck: "ok" | "needs-probe";
+  try {
+    preCheck = checkPreStatementSync(state, cleanup);
+  } catch (error) {
+    return Promise.reject(
+      error instanceof Error ? error : new Error(String(error)),
+    );
+  }
+
+  const ownerOp = resolveOwnerOperation(carrier, state.native);
+
+  const runAfterProbe = (): unknown => {
+    let result: unknown;
+    try {
+      result = invoke();
+    } catch (syncError) {
+      handleStatementRejection(state, member, kind, isAtomicProgram, syncError);
+    }
+    if (
+      typeof result === "object" &&
+      result !== null &&
+      "then" in result &&
+      typeof (result as PromiseLike<unknown>).then === "function"
+    ) {
+      return (result as Promise<unknown>).then(
+        (resolved) => {
+          if (
+            kind === "effect" &&
+            !isProvenNoChangeResolution(state.trustedBundled, member, resolved)
+          ) {
+            recordEffectApplied(state.native, ownerOp);
+          }
+          return resolved;
+        },
+        (error: unknown) =>
+          handleStatementRejection(state, member, kind, isAtomicProgram, error),
+      );
+    }
+    if (
+      kind === "effect" &&
+      !isProvenNoChangeResolution(state.trustedBundled, member, result)
+    ) {
+      recordEffectApplied(state.native, ownerOp);
+    }
+    return result;
+  };
+
+  if (preCheck === "needs-probe") {
+    return runLivenessProbe(state).then(() => runAfterProbe());
+  }
+  return runAfterProbe();
+}
+
+// ---------------------------------------------------------------------------
+// Sub-object, command port, and atomic program gating
+// ---------------------------------------------------------------------------
+
+function createGatedCommandPort(
+  carrier: GatedCarrier,
+  rawPort: GraphCommandPort,
+): GraphCommandPort {
+  const gatedPort: GraphCommandPort = {
+    session: rawPort.session,
+    execute(command, context) {
+      return executeGatedCall(
+        carrier,
+        "commands.execute",
+        "effect",
+        () => rawPort.execute(command, context),
+        undefined,
+        false,
+      ) as ReturnType<GraphCommandPort["execute"]>;
+    },
+  };
+  carryGraphCommandPortSessionMetadata(gatedPort, rawPort);
+  return gatedPort;
+}
+
+function createGatedSubObject(
+  carrier: GatedCarrier,
+  subObject: object,
+  memberName: string,
+): object {
+  const shell = Object.create(Reflect.getPrototypeOf(subObject)) as object;
+  return new Proxy(shell, {
+    get(_target, property) {
+      const value: unknown = Reflect.get(subObject, property, subObject);
+      if (typeof value !== "function") return value;
+      const qualified = `${memberName}.${String(property)}`;
+      return (...args: readonly unknown[]) =>
+        executeGatedCall(
+          carrier,
+          qualified,
+          "read",
+          () => Reflect.apply(value, subObject, args),
+          undefined,
+          false,
+        );
+    },
+    has(_target, property) {
+      return Reflect.has(subObject, property);
+    },
+    ownKeys() {
+      return Reflect.ownKeys(subObject);
+    },
+    getOwnPropertyDescriptor(_target, property) {
+      const descriptor = Reflect.getOwnPropertyDescriptor(subObject, property);
+      if (descriptor === undefined) return;
+      return { ...descriptor, configurable: true };
+    },
+  });
+}
+
+function registerGatedAtomicPrograms(
+  gated: TransactionBackend,
+  carrier: GatedCarrier,
+  raw: TransactionBackend,
+): void {
+  const sqlExecutor = resolveAtomicSqlProgramExecutor(raw);
+  if (sqlExecutor !== undefined) {
+    const gatedBatchExecutor: AtomicSqlBatchExecutor = (statements) =>
+      executeGatedCall(
+        carrier,
+        "atomicSqlProgram.executeAtomicBatch",
+        "effect",
+        () => sqlExecutor(statements),
+        undefined,
+        true,
+      ) as ReturnType<AtomicSqlBatchExecutor>;
+    registerAtomicSqlProgram(gated, {
+      executeAtomicBatch: gatedBatchExecutor,
+    });
+  }
+
+  const profile = resolveAtomicMutationPrograms(raw);
+  if (profile !== undefined) {
+    const wrappedProfile: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(profile)) {
+      if (typeof value === "function") {
+        const fn = value as (...args: readonly unknown[]) => unknown;
+        const wrapped = (...args: readonly unknown[]) =>
+          executeGatedCall(
+            carrier,
+            `atomicMutationProgram.${key}`,
+            "effect",
+            () => Reflect.apply(fn, profile, args),
+            undefined,
+            true,
+          );
+        const descriptors = Object.getOwnPropertyDescriptors(fn);
+        for (const property of Reflect.ownKeys(descriptors)) {
+          if (
+            property === "length" ||
+            property === "name" ||
+            property === "prototype"
+          ) {
+            continue;
+          }
+          const descriptor = descriptors[property as keyof typeof descriptors];
+          if (descriptor !== undefined) {
+            Object.defineProperty(wrapped, property, descriptor);
+          }
+        }
+        wrappedProfile[key] = wrapped;
+      } else {
+        wrappedProfile[key] = value;
+      }
+    }
+    registerAtomicMutationPrograms(
+      gated,
+      wrappedProfile as AtomicMutationProgramRegistration,
+    );
+  }
+}
+
+function resolveRawCleanup(
+  member: PropertyKey,
+  firstArgument: unknown,
+  native: NativeTransactionState,
+): Readonly<{ kind: "rollback" | "release" }> | undefined {
+  if (
+    member !== "executeStatement" ||
+    typeof firstArgument !== "object" ||
+    firstArgument === null
+  ) {
+    return undefined;
+  }
+  const grant = OWNED_SAVEPOINT_CLEANUP.get(firstArgument);
+  return grant?.native === native ? { kind: grant.kind } : undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Fast cached prototype for undecorated bundled transaction backends
+// ---------------------------------------------------------------------------
+
+const BUNDLED_GATE_PROTOTYPES = new Map<string, object>();
+
+function bindBundledRawMethod(
+  carrier: GatedCarrier,
+  key: string,
+): (...args: readonly unknown[]) => unknown {
+  const target = carrier[GATE_RAW];
+  const fn = Reflect.get(target, key, target) as (
+    ...fnArguments: readonly unknown[]
+  ) => unknown;
+  const native = carrier[GATE_STATE].native;
+  const bound = (...args: readonly unknown[]) => {
+    const statementKind = classifyRawCall(key, args[0]);
+    const cleanup = resolveRawCleanup(key, args[0], native);
+    return executeGatedCall(
+      carrier,
+      key,
+      statementKind,
+      () => Reflect.apply(fn, target, args),
+      cleanup,
+      false,
+    );
+  };
+  Object.defineProperty(carrier, key, {
+    value: bound,
+    enumerable: true,
+    configurable: true,
+  });
+  return bound;
+}
+
+function bindBundledMemberMethod(
+  carrier: GatedCarrier,
+  key: string,
+  statementKind: StatementKind,
+  isBundledSetUpdate: boolean,
+  isBundledGuardedClaim: boolean,
+): (...args: readonly unknown[]) => unknown {
+  const target = carrier[GATE_RAW];
+  const fn = Reflect.get(target, key, target) as (
+    ...fnArguments: readonly unknown[]
+  ) => unknown;
+  const bound = (...args: readonly unknown[]) =>
+    executeGatedCall(
+      carrier,
+      key,
+      statementKind,
+      () => Reflect.apply(fn, target, args),
+      undefined,
+      false,
+    );
+  if (isBundledSetUpdate) markBundledNodeSetUpdateMember(bound);
+  if (isBundledGuardedClaim) markBundledGuardedEdgeClaim(bound);
+  Object.defineProperty(carrier, key, {
+    value: bound,
+    enumerable: true,
+    configurable: true,
+  });
+  return bound;
+}
+
+function buildBundledGatePrototype(raw: TransactionBackend): object {
+  const ownKeys = Reflect.ownKeys(raw);
+  const shapeParts: string[] = [];
+  for (const key of ownKeys) {
+    const sample: unknown = Reflect.get(raw, key, raw);
+    const kindTag =
+      sample === undefined ? "u"
+      : typeof sample === "function" ?
+        isBundledNodeSetUpdateMember(sample) ? "fb"
+        : isBundledGuardedEdgeClaim(sample) ? "fg"
+        : "f"
+      : "v";
+    shapeParts.push(`${typeof key === "symbol" ? String(key) : key}:${kindTag}`);
+  }
+  const shapeKey = shapeParts.join("\u0000");
+  const cached = BUNDLED_GATE_PROTOTYPES.get(shapeKey);
+  if (cached !== undefined) return cached;
+
+  const proto: Record<PropertyKey, unknown> = {};
+
+  for (const key of ownKeys) {
+    if (typeof key === "symbol") {
+      Object.defineProperty(proto, key, {
+        enumerable: false,
+        configurable: true,
+        get(this: GatedCarrier) {
+          return Reflect.get(this[GATE_RAW], key, this[GATE_RAW]) as unknown;
+        },
+      });
+      continue;
+    }
+    const memberClass = classifyMember(key);
+    const sample: unknown = Reflect.get(raw, key, raw);
+    if (sample === undefined) continue;
+
+    switch (memberClass) {
+      case "identity": {
+        Object.defineProperty(proto, key, {
+          enumerable: true,
+          configurable: true,
+          get(this: GatedCarrier) {
+            return Reflect.get(this[GATE_RAW], key, this[GATE_RAW]) as unknown;
+          },
+        });
+        break;
+      }
+      case "commands": {
+        Object.defineProperty(proto, key, {
+          enumerable: true,
+          configurable: true,
+          get(this: GatedCarrier) {
+            let cachedPort = this[GATE_COMMANDS_CACHE];
+            if (cachedPort === undefined) {
+              const rawPort = Reflect.get(
+                this[GATE_RAW],
+                key,
+                this[GATE_RAW],
+              ) as GraphCommandPort;
+              cachedPort = createGatedCommandPort(this, rawPort);
+              this[GATE_COMMANDS_CACHE] = cachedPort;
+            }
+            return cachedPort;
+          },
+        });
+        break;
+      }
+      case "sub-object": {
+        Object.defineProperty(proto, key, {
+          enumerable: true,
+          configurable: true,
+          get(this: GatedCarrier) {
+            const rawSub: unknown = Reflect.get(
+              this[GATE_RAW],
+              key,
+              this[GATE_RAW],
+            );
+            if (typeof rawSub !== "object" || rawSub === null) return rawSub;
+            let map = this[GATE_SUB_OBJECT_CACHE];
+            if (map === undefined) {
+              map = new Map();
+              this[GATE_SUB_OBJECT_CACHE] = map;
+            }
+            let wrapped = map.get(key);
+            if (wrapped === undefined) {
+              wrapped = createGatedSubObject(this, rawSub, key);
+              map.set(key, wrapped);
+            }
+            return wrapped;
+          },
+        });
+        break;
+      }
+      case "raw": {
+        if (typeof sample !== "function") {
+          Object.defineProperty(proto, key, {
+            enumerable: true,
+            configurable: true,
+            get(this: GatedCarrier) {
+              return Reflect.get(this[GATE_RAW], key, this[GATE_RAW]) as unknown;
+            },
+          });
+          break;
+        }
+        Object.defineProperty(proto, key, {
+          enumerable: true,
+          configurable: true,
+          get(this: GatedCarrier) {
+            return bindBundledRawMethod(this, key);
+          },
+        });
+        break;
+      }
+      case "read":
+      case "control":
+      case "effect": {
+        if (typeof sample !== "function") {
+          Object.defineProperty(proto, key, {
+            enumerable: true,
+            configurable: true,
+            get(this: GatedCarrier) {
+              return Reflect.get(this[GATE_RAW], key, this[GATE_RAW]) as unknown;
+            },
+          });
+          break;
+        }
+        const statementKind: StatementKind = memberClass;
+        const isBundledSetUpdate = isBundledNodeSetUpdateMember(sample);
+        const isBundledGuardedClaim = isBundledGuardedEdgeClaim(sample);
+        Object.defineProperty(proto, key, {
+          enumerable: true,
+          configurable: true,
+          get(this: GatedCarrier) {
+            return bindBundledMemberMethod(
+              this,
+              key,
+              statementKind,
+              isBundledSetUpdate,
+              isBundledGuardedClaim,
+            );
+          },
+        });
+        break;
+      }
+    }
+  }
+
+  BUNDLED_GATE_PROTOTYPES.set(shapeKey, proto);
+  return proto;
+}
+
+// ---------------------------------------------------------------------------
+// Total Proxy fallback for custom, decorated, or Proxy-wrapped backends
+// ---------------------------------------------------------------------------
+
+function wrapCustomTransactionWithProxy<Engine extends TransactionBackend>(
+  raw: Engine,
+  state: GateState,
+): Engine {
+  const carrier: GatedCarrier = {
+    [GATE_RAW]: raw,
+    [GATE_STATE]: state,
+    [GATE_OWNER_OP]: undefined,
+  };
+  const shell = Object.create(Reflect.getPrototypeOf(raw)) as Engine;
+
+  function resolveProperty(
+    property: PropertyKey,
+    value: unknown,
+    ownerCarrier: GatedCarrier,
+  ): unknown {
+    if (
+      property === GATE_RAW ||
+      property === GATE_STATE ||
+      property === GATE_OWNER_OP ||
+      property === GATE_COMMANDS_CACHE ||
+      property === GATE_SUB_OBJECT_CACHE
+    ) {
+      return Object.hasOwn(ownerCarrier, property) ?
+          Reflect.get(ownerCarrier, property)
+        : Reflect.get(carrier, property);
+    }
+    if (typeof property === "symbol") return value;
+    const memberClass = classifyMember(property);
+    if (memberClass === "identity") return value;
+    if (memberClass === "commands") {
+      if (typeof value !== "object" || value === null) return value;
+      let cached = ownerCarrier[GATE_COMMANDS_CACHE];
+      if (cached === undefined) {
+        cached = createGatedCommandPort(
+          ownerCarrier,
+          value as GraphCommandPort,
+        );
+        ownerCarrier[GATE_COMMANDS_CACHE] = cached;
+      }
+      return cached;
+    }
+    if (memberClass === "sub-object") {
+      if (typeof value !== "object" || value === null) return value;
+      let map = ownerCarrier[GATE_SUB_OBJECT_CACHE];
+      if (map === undefined) {
+        map = new Map();
+        ownerCarrier[GATE_SUB_OBJECT_CACHE] = map;
+      }
+      let wrapped = map.get(property);
+      if (wrapped === undefined) {
+        wrapped = createGatedSubObject(ownerCarrier, value, String(property));
+        map.set(property, wrapped);
+      }
+      return wrapped;
+    }
+    if (typeof value !== "function") return value;
+    const fn = value as (...args: readonly unknown[]) => unknown;
+    if (memberClass === "raw") {
+      return (...args: readonly unknown[]) => {
+        const statementKind = classifyRawCall(property, args[0]);
+        const cleanup = resolveRawCleanup(property, args[0], state.native);
+        return executeGatedCall(
+          ownerCarrier,
+          property,
+          statementKind,
+          () => Reflect.apply(fn, raw, args),
+          cleanup,
+          false,
+        );
+      };
+    }
+    const statementKind: StatementKind = memberClass;
+    const wrappedFunction = (...args: readonly unknown[]) =>
+      executeGatedCall(
+        ownerCarrier,
+        property,
+        statementKind,
+        () => Reflect.apply(fn, raw, args),
+        undefined,
+        false,
+      );
+    if (isBundledNodeSetUpdateMember(fn)) {
+      markBundledNodeSetUpdateMember(wrappedFunction);
+    }
+    if (isBundledGuardedEdgeClaim(fn)) {
+      markBundledGuardedEdgeClaim(wrappedFunction);
+    }
+    return wrappedFunction;
+  }
+
+  const proxy = new Proxy(shell, {
+    get(_target, property, receiver) {
+      const ownerCarrier =
+        receiver !== proxy &&
+        typeof receiver === "object" &&
+        receiver !== null &&
+        GATE_OWNER_OP in receiver ?
+          (receiver as GatedCarrier)
+        : carrier;
+      return resolveProperty(
+        property,
+        Reflect.get(raw, property, raw),
+        ownerCarrier,
+      );
+    },
+    has(_target, property) {
+      return Reflect.has(raw, property);
+    },
+    ownKeys() {
+      return Reflect.ownKeys(raw);
+    },
+    getOwnPropertyDescriptor(_target, property) {
+      const descriptor = Reflect.getOwnPropertyDescriptor(raw, property);
+      if (descriptor === undefined) return;
+      if ("value" in descriptor) {
+        return {
+          ...descriptor,
+          value: resolveProperty(property, descriptor.value, carrier),
+          configurable: true,
+        };
+      }
+      return { ...descriptor, configurable: true };
+    },
+  });
+
+  carryBackendEvidenceForGate(proxy, raw);
+  registerGatedAtomicPrograms(proxy, carrier, raw);
+  return proxy;
+}
+
+// ---------------------------------------------------------------------------
+// Public entry points for `operation-scope.ts`
+// ---------------------------------------------------------------------------
+
+/**
+ * Wraps a transaction backend with the Store's unified statement gate.
+ * Called once per `TransactionSession` in `openTransactionSession`.
+ */
+export function wrapTransactionWithGate<Engine extends TransactionBackend>(
+  raw: Engine,
+  native: NativeTransactionState,
+): Engine {
+  const trustedBundled = isBundledTransactionBackend(raw);
+  const state: GateState = {
+    raw,
+    native,
+    trustedBundled,
+    probing: false,
+  };
+
+  if (!trustedBundled) {
+    return wrapCustomTransactionWithProxy(raw, state);
+  }
+
+  const proto = buildBundledGatePrototype(raw);
+  const gated = Object.create(proto) as Engine & GatedCarrier;
+  gated[GATE_RAW] = raw;
+  gated[GATE_STATE] = state;
+  gated[GATE_OWNER_OP] = undefined;
+
+  TRUSTED_BUNDLED_TARGETS.add(gated);
+  carryBackendEvidenceForGate(gated, raw);
+  registerGatedAtomicPrograms(gated, gated, raw);
+  return gated;
+}
+
+/**
+ * Creates a lightweight per-operation view over `gated` that attributes
+ * effects to `ownerOp` when concurrent sibling calls overlap on the same
+ * transaction (`Promise.all`). Never called for sequential single-call work.
+ */
+export function bindOperationGateTarget<Engine extends TransactionBackend>(
+  gated: Engine,
+  ownerOp: OperationEffectOwner,
+): Engine {
+  const source = gated as unknown as GatedCarrier;
+  const bound = Object.create(gated) as Engine & GatedCarrier;
+  bound[GATE_RAW] = source[GATE_RAW];
+  bound[GATE_STATE] = source[GATE_STATE];
+  bound[GATE_OWNER_OP] = ownerOp;
+  bound[GATE_COMMANDS_CACHE] = undefined;
+  bound[GATE_SUB_OBJECT_CACHE] = undefined;
+  if (TRUSTED_BUNDLED_TARGETS.has(gated)) {
+    TRUSTED_BUNDLED_TARGETS.add(bound);
+  }
+  carryBackendEvidenceForGate(bound, gated);
+  return bound;
+}

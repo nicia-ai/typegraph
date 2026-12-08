@@ -355,6 +355,24 @@ export function deriveBackend<
 }
 
 /**
+ * Carries every backend provenance/audit mark and records `base` as the
+ * derivation source of `gated` without copying properties. Used by the Store's
+ * transaction statement gate so every lookup along `backendDerivationChain`
+ * sees `base`'s evidence while keeping per-transaction wrapping allocation-minimal.
+ */
+export function carryBackendEvidenceForGate<T extends object>(
+  gated: T,
+  base: object,
+): T {
+  carryBackendResourceAudit(gated, base);
+  carryFirstPartyFactoryMark(gated, base);
+  carrySchemaFencedInsertEligibility(gated, base);
+  carrySerializationFailureClassifier(gated, base);
+  recordBackendDerivation(gated, base);
+  return gated;
+}
+
+/**
  * Decorates one already-open transaction without discarding its session
  * declaration. The caller must separately bind exact transport and semantic
  * registrations to the returned object before exposing it to Store code. A

@@ -151,6 +151,11 @@ export function nativeTransactionStartRefusal(
 ): Error | undefined {
   if (start.at !== undefined && hasWitnessedTransactionEnded(start.at))
     return new TransactionClosedError();
+  if (state.engine.status === "ended") {
+    return new TransactionDoomedError({
+      cause: state.engine.failure?.cause ?? state.doom.failure?.cause,
+    });
+  }
   const engineKind = start.layer === "engine" ? start.kind : undefined;
   const admittedCleanup = start.layer === "binding" && start.cleanup;
   if (
@@ -211,6 +216,10 @@ export function nativeTransactionStartRefusal(
     })
   )
     return new TransactionCallRefusedError("siblings-in-flight");
+  const frame = state.savepointFrames.at(-1);
+  if (frame !== undefined && frame.status !== "open" && !admittedCleanup) {
+    return new TransactionDoomedError({ cause: frame.failure?.cause });
+  }
   const pending = state.engineSavepointRecoveries.at(-1)?.failure;
   return pending === undefined || admittedCleanup ?
       undefined

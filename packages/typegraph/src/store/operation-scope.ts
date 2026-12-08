@@ -74,6 +74,10 @@ import {
   usesObservedAdoptionInterval,
 } from "../backend/native-transaction-handle";
 import type { SavepointDecision } from "../backend/session-savepoint";
+import {
+  bindOperationGateTarget,
+  wrapTransactionWithGate,
+} from "../backend/transaction-gate";
 import type {
   AdapterBackend,
   AdoptedSchemaWriteTransaction,
@@ -87,6 +91,7 @@ import type {
 import { TransactionClosedError, TransactionDoomedError } from "../errors";
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 import {
+  activeSavepointFrame,
   assertNativeTransactionLive,
   closeNativeTransactionCalls,
   doomNativeTransaction,
@@ -341,6 +346,12 @@ export type Operation<Engine extends TransactionBackend = TransactionBackend> =
       [OPERATION_ROLLBACK_RECOVERY]:
         { failure: Readonly<{ cause: unknown }> | undefined } | undefined;
       [OPERATION_EFFECT_DISPATCH]?: (() => void) | undefined;
+      /**
+       * Whether this root call has executed an unrolled-back effect-bearing
+       * statement outside a rolled-back savepoint unit (written by
+       * `transaction-gate.ts` and savepoint release propagation).
+       */
+      hasEffect: boolean;
     } & Readonly<{
       [OPERATION_SESSION]: TransactionSession<Engine>;
       /**
@@ -390,13 +401,18 @@ export type EntryScope = GraphBackend | TransactionSession;
 export function openTransactionSession<
   Engine extends TransactionBackend = TransactionBackend,
 >(transaction: StoreTransactionBackend<Engine>): TransactionSession<Engine> {
+  const native = resolveNativeTransactionState(transaction);
   /* eslint-disable no-restricted-syntax -- This module is the mint: a session over a transaction the Store opened or joined is built here and nowhere else. */
+  const gated = wrapTransactionWithGate(
+    transaction as unknown as Engine,
+    native,
+  );
   return {
-    [SESSION_TRANSACTION]: transaction,
-    [SESSION_CONTROL]: transaction,
+    [SESSION_TRANSACTION]: gated,
+    [SESSION_CONTROL]: gated,
     heldGraphWriteLocks: new Map<string, Promise<GraphWriteLock>>(),
     managedWrite: { writeSession: undefined, schemaFenceLeases: undefined },
-    native: resolveNativeTransactionState(transaction),
+    native,
     boundHandle: resolveBoundTransactionHandle(transaction),
     recorded: { binding: undefined },
   } as TransactionSession<Engine>;
@@ -598,10 +614,23 @@ export function enterOperation(
     [OPERATION_PARENT]: parent,
     [OPERATION_IN_FLIGHT]: false,
     [OPERATION_ROLLBACK_RECOVERY]: undefined,
-    backend: session[SESSION_TRANSACTION],
-    control: session[SESSION_CONTROL],
+    hasEffect: false,
+    backend: parent?.backend ?? session[SESSION_TRANSACTION],
+    control: parent?.control ?? session[SESSION_CONTROL],
   } as unknown as MintedOperation;
   operation[OPERATION_ROOT] = parent?.[OPERATION_ROOT] ?? operation;
+  if (parent === undefined && session.native.calls.inFlight > 0) {
+     
+    operation.backend = bindOperationGateTarget(
+      session[SESSION_TRANSACTION],
+      operation,
+    );
+    operation.control = bindOperationGateTarget(
+      session[SESSION_CONTROL],
+      operation,
+    );
+     
+  }
   return operation;
 }
 
@@ -636,6 +665,9 @@ export function enterCall<Entry extends OperationEntry>(entry: Entry): Entry {
   if (!root[OPERATION_IN_FLIGHT]) {
     root[OPERATION_IN_FLIGHT] = true;
     countRootCall(entry[OPERATION_SESSION]);
+    if (entry[OPERATION_SESSION].native.calls.inFlight === 1) {
+      entry[OPERATION_SESSION].native.calls.activeRoot = root;
+    }
   }
   return entry;
 }
@@ -703,12 +735,27 @@ export async function settleStoreTransactionCallback<T>(
   return result;
 }
 
-/** Prevents a normally returned callback from committing a late failed write. */
+/**
+ * Records a write call failure on its native transaction: if the call made an
+ * unrolled-back effect (G2), or failed after the transaction callback already
+ * settled, marks the active savepoint frame pending or dooms the transaction.
+ */
 export function failWriteCall(entry: OperationEntry, failure: unknown): void {
   if (!(OPERATION_SESSION in entry) || entry[OPERATION_PARENT] !== undefined) {
     return;
   }
+  const root = entry[OPERATION_ROOT];
   const session: SessionCallbackView = entry[OPERATION_SESSION];
+  if (root.hasEffect) {
+    const frame = activeSavepointFrame(session.native);
+    if (frame === undefined) {
+      doomNativeTransaction(session.native, failure);
+    } else {
+      if (frame.status === "open") frame.status = "pending";
+      frame.hasEffect = true;
+      frame.failure ??= { cause: failure };
+    }
+  }
   if (
     session[SESSION_CALLBACK]?.refusal !== undefined ||
     isNativeTransactionEnding(session.native)
@@ -725,7 +772,11 @@ export function exitCall(entry: OperationEntry): void {
   const root = entry[OPERATION_ROOT];
   if (!root[OPERATION_IN_FLIGHT]) return;
   root[OPERATION_IN_FLIGHT] = false;
-  releaseRootCall(entry[OPERATION_SESSION]);
+  const session = entry[OPERATION_SESSION];
+  if (session.native.calls.activeRoot === root) {
+    session.native.calls.activeRoot = undefined;
+  }
+  releaseRootCall(session);
 }
 
 /**
@@ -1242,6 +1293,7 @@ export function decorateOperation<Engine extends TransactionBackend>(
     [OPERATION_PARENT]: operation[OPERATION_PARENT],
     [OPERATION_IN_FLIGHT]: false,
     [OPERATION_ROLLBACK_RECOVERY]: undefined,
+    hasEffect: false,
     backend: decorated,
     control,
   } as Operation;
@@ -1288,6 +1340,7 @@ export function portOperationEntry(entry: OperationEntry): OperationEntry {
     [OPERATION_PARENT]: undefined,
     [OPERATION_IN_FLIGHT]: false,
     [OPERATION_ROLLBACK_RECOVERY]: undefined,
+    hasEffect: false,
     backend: entry.backend,
     control: session[SESSION_CONTROL],
   } as unknown as MintedOperation;
@@ -1407,6 +1460,13 @@ export function recordPossibleOperationEffects(
   if (recovery === undefined)
     doomNativeTransaction(entry[OPERATION_SESSION].native, cause);
   else recovery.failure ??= { cause };
+}
+
+/** Propagates a released savepoint frame's effect flag to `entry`'s root call. */
+export function markOperationEffectApplied(entry: OperationEntry): void {
+  if (OPERATION_SESSION in entry) {
+    entry[OPERATION_ROOT].hasEffect = true;
+  }
 }
 
 /** Marks the first write at its actual member-dispatch boundary. */

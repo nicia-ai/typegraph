@@ -1,6 +1,7 @@
 /** The shared no-op statement that acquires SQLite's transaction writer slot. */
 import { sql, type SqlFragment } from "../query/sql-fragment";
 import {
+  asCompiledControlStatementSql,
   asCompiledWriteStatementSql,
   type CompiledStatementSql,
 } from "../query/sql-intent";
@@ -12,9 +13,9 @@ import { resolveNativeTransactionHandle } from "./native-transaction-handle";
 export function engineSerializedWriterSlotStatement(
   nodesTable: SqlFragment,
 ): CompiledStatementSql {
-  return asCompiledWriteStatementSql(
-    sql`UPDATE ${nodesTable} SET graph_id = graph_id WHERE 0`,
-  );
+  const statement = sql`UPDATE ${nodesTable} SET graph_id = graph_id WHERE 0`;
+  asCompiledWriteStatementSql(statement);
+  return asCompiledControlStatementSql(statement);
 }
 
 // Attach private evidence to the state the native owner already shares.

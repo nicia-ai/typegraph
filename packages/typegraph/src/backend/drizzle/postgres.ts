@@ -187,6 +187,7 @@ import {
   type NativeHandle,
   recordEngineSavepoint,
   recordNativeTransactionHandle,
+  registerBundledTransactionBackend,
   registerNativeAdoptionClassifier,
   withWitnessedTransaction,
 } from "../native-transaction-handle";
@@ -5785,6 +5786,7 @@ function createTransactionBackend(
     backend,
     postgresNativeHandle(options.db, options.serializedResource),
   );
+  registerBundledTransactionBackend(backend);
 
   if (sessionAtomicBatchAdapter !== undefined) {
     registerAtomicSqlProgram(backend, sessionAtomicBatchAdapter);

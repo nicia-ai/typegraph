@@ -44,9 +44,11 @@ import { type KindRegistry } from "../../registry/kind-registry";
 import { requireDefined } from "../../utils/presence";
 import { isPostgresFailedTransactionError } from "../../utils/sql-errors";
 import { encodeTupleKey } from "../../utils/tuple-key";
+import { activeSavepointFrame } from "../native-transaction-state";
 import {
   observeOperationEffectDispatch,
   type OperationEntry,
+  operationEntrySession,
   type StatementBackend,
 } from "../operation-scope";
 import {
@@ -871,6 +873,17 @@ async function issueClaimsBatched(
  * given back, and each is named in full (owner pair and claim axis), so nothing
  * a namesake under another kind or an older axis holds is touched.
  */
+function canCompensateClaimWrite(operation: OperationEntry): boolean {
+  const session = operationEntrySession(operation);
+  if (session === undefined) return true;
+  const native = session.native;
+  if (native.doom.failure !== undefined || native.engine.status !== "live") {
+    return false;
+  }
+  const frame = activeSavepointFrame(native);
+  return frame === undefined || frame.status === "open";
+}
+
 async function claimGroupThenWrite<T>(
   ctx: UniquenessContext,
   operation: OperationEntry,
@@ -894,23 +907,25 @@ async function claimGroupThenWrite<T>(
       !(error instanceof UniquenessError || error instanceof DisjointError)
     )
       observeOperationEffectDispatch(operation);
-    try {
-      for (const claim of issued.toReversed()) {
-        await releaseClaimedUniqueKeys(ctx, claim.item.kind, claim.item.id, [
-          {
-            axis: claim.entry.axis,
-            constraintName: claim.entry.constraintName,
-            key: claim.entry.key,
-          },
-        ]);
+    if (issued.length > 0 && canCompensateClaimWrite(operation)) {
+      try {
+        for (const claim of issued.toReversed()) {
+          await releaseClaimedUniqueKeys(ctx, claim.item.kind, claim.item.id, [
+            {
+              axis: claim.entry.axis,
+              constraintName: claim.entry.constraintName,
+              key: claim.entry.key,
+            },
+          ]);
+        }
+      } catch (compensationError) {
+        observeOperationEffectDispatch(operation);
+        // PostgreSQL has already doomed the transaction. Rollback removes the
+        // reservations, and its 25P02 must not replace the insert's diagnosis.
+        if (!isPostgresFailedTransactionError(compensationError))
+          throw compensationError;
+        markWriteTransactionAborted(operation, error);
       }
-    } catch (compensationError) {
-      observeOperationEffectDispatch(operation);
-      // PostgreSQL has already doomed the transaction. Rollback removes the
-      // reservations, and its 25P02 must not replace the insert's diagnosis.
-      if (!isPostgresFailedTransactionError(compensationError))
-        throw compensationError;
-      markWriteTransactionAborted(operation, error);
     }
     throw error;
   }
@@ -1502,17 +1517,19 @@ async function claimUniqueKeysThen<T>(
     // error that then surfaces is a raw backend failure no per-row consumer
     // catches — the enclosing transaction aborts, which is the only honest
     // outcome left.
-    try {
-      await releaseClaimedUniqueKeys(
-        ctx,
-        kind,
-        id,
-        await claimsToGiveBack(claimed, heldByRow),
-      );
-    } catch (compensationError) {
-      if (!isPostgresFailedTransactionError(compensationError))
-        throw compensationError;
-      markWriteTransactionAborted(operation, error);
+    if (claimed.length > 0 && canCompensateClaimWrite(operation)) {
+      try {
+        await releaseClaimedUniqueKeys(
+          ctx,
+          kind,
+          id,
+          await claimsToGiveBack(claimed, heldByRow),
+        );
+      } catch (compensationError) {
+        if (!isPostgresFailedTransactionError(compensationError))
+          throw compensationError;
+        markWriteTransactionAborted(operation, error);
+      }
     }
     throw error;
   }

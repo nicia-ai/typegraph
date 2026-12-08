@@ -133,6 +133,7 @@ import {
   recordEngineSavepoint,
   recordNativeTransactionHandle,
   recordOpenedNativeTransaction,
+  registerBundledTransactionBackend,
   registerNativeAdoptionClassifier,
   resolveNativeTransactionOfHandle,
 } from "../native-transaction-handle";
@@ -3061,9 +3062,11 @@ function createTransactionBackend(
     }),
   );
   recordSqliteNativeTransaction(txBackend, options);
+  const finalBackend =
+    options.isFirstParty ? markFirstPartyFactory(txBackend) : txBackend;
+  registerBundledTransactionBackend(finalBackend);
   return {
-    backend:
-      options.isFirstParty ? markFirstPartyFactory(txBackend) : txBackend,
+    backend: finalBackend,
     closeStatements: () => {
       closed = true;
       return Promise.resolve();
