@@ -89,17 +89,11 @@ import {
   UnsupportedBackendCapabilityError,
 } from "../../errors";
 import { type SqlSchema } from "../../query/compiler/schema";
-import { sql } from "../../query/sql-fragment";
-import { asCompiledRowsSql } from "../../query/sql-intent";
-import {
-  isPostgresFailedTransactionError,
-  isSqliteStaleSnapshotError,
-} from "../../utils/sql-errors";
+import { isSqliteStaleSnapshotError } from "../../utils/sql-errors";
 import { CONSTRAINT_FENCE_DECIDES_UNDER_LOCK_ONLY } from "../claims/backing";
 import { type ConstraintFenceReason } from "../constraints";
 import {
   assertNativeTransactionLive,
-  doomNativeTransaction,
   markNativeTransactionLowerOrderLock,
   transactionWriteAccessRefusal,
 } from "../native-transaction-state";
@@ -113,7 +107,6 @@ import {
   runOperationUnit,
   type StatementBackend,
   type TransactionSession,
-  withOperationEffectBoundary,
 } from "../operation-scope";
 import {
   advanceRevisionClock,
@@ -155,45 +148,6 @@ export type WriteTransactionContext = Readonly<{
   /** Resolved once from the root backend; exact targets are bound separately. */
   statementExecution?: BundleVerdictOf<typeof STATEMENT_EXECUTION>;
 }>;
-
-/**
- * A failed PostgreSQL statement may doom the managed transaction even if
- * caught: marks the write session of the session `operation` belongs to.
- */
-export function markWriteTransactionAborted(
-  operation: OperationEntry,
-  error: unknown,
-): void {
-  const session = managedWriteState(operation)?.writeSession;
-  if (session !== undefined && session.aborted === undefined)
-    session.aborted = { error };
-}
-
-/** A failed operation with possibly applied effects cannot commit. */
-export function refuseWriteTransactionCommit(
-  operation: OperationEntry,
-  error: unknown,
-): void {
-  const native = operationEntrySession(operation)?.native;
-  if (native !== undefined) doomNativeTransaction(native, error);
-}
-
-/**
- * Runs `write`, the part of a store call that follows writes the call has
- * already made, and refuses the session's commit if it fails
- * ({@link refuseWriteTransactionCommit}).
- */
-export async function runRefusingCommitOnFailure<T>(
-  operation: OperationEntry,
-  write: () => Promise<T>,
-): Promise<T> {
-  try {
-    return await write();
-  } catch (error) {
-    refuseWriteTransactionCommit(operation, error);
-    throw error;
-  }
-}
 
 /*
  * Schema fences deliberately do not normally memoize: PostgreSQL releases a
@@ -607,12 +561,10 @@ export async function withWriteTransactionSession<T>(
   };
   state.writeSession = session;
   const unregister = registerSavepointState(transactionSession.native, () => {
-    const { wrote, lock, aborted } = session;
+    const { wrote, lock } = session;
     return () => {
       session.wrote = wrote;
       session.lock = lock;
-      if (aborted === undefined) delete session.aborted;
-      else session.aborted = aborted;
     };
   });
   try {
@@ -623,17 +575,6 @@ export async function withWriteTransactionSession<T>(
     // the callback may have caught that failure, but the transaction must not
     // commit what the unit left applied.
     assertNativeTransactionLive(transactionSession.native);
-    if (session.aborted !== undefined) {
-      // A caller with tx.sql may have rolled back a native savepoint after
-      // catching the error. Check the pinned session itself: 25P02 means the
-      // transaction is still doomed, while a successful read proves recovery.
-      try {
-        await opener.execute(asCompiledRowsSql(sql`SELECT 1`));
-      } catch (probeError) {
-        if (!isPostgresFailedTransactionError(probeError)) throw probeError;
-        throw session.aborted.error;
-      }
-    }
     if (session.wrote && ctx.revisionTrackingEnabled && !ctx.historyEnabled) {
       await advanceRevisionClock(opener, ctx.revisionSchema, ctx.graphId, true);
     }
@@ -768,7 +709,6 @@ export async function diagnoseFusedSchemaFenceNoRow(
  */
 export type WriteTransactionOptions<T> = Readonly<{
   didWrite?: (result: T) => boolean;
-  trackEffectDispatch?: true;
   fencesConstraintProbe?: ConstraintFenceReason | undefined;
   /**
    * The row-work callback's first statement carries the schema fence itself.
@@ -1572,9 +1512,7 @@ function runInWriteTransactionAttempt<T>(
         }
         return result;
       }
-      return options?.trackEffectDispatch === true ?
-          withOperationEffectBoundary(frame, apply)
-        : apply();
+      return apply();
     },
     { boundary },
   );

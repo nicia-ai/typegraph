@@ -65,6 +65,7 @@ import {
 } from "../backend/capabilities/write-fence";
 import { assertEdgeMatchIdentityBackendSupport } from "../backend/edge-match-identity";
 import { serializedStreamRefusal } from "../backend/serialized-stream-refusal";
+import { isSavepointlessSession } from "../backend/session-savepoint";
 import {
   acquireSerializedStreamLease,
   type SnapshotExportContention,
@@ -153,7 +154,10 @@ import {
   edgeMatchIdentityUpdateRefusal,
   resolveEdgeMatchIdentityStorage,
 } from "../store/edge-match-key";
-import { type OperationEntry } from "../store/operation-scope";
+import {
+  isOperationDoomed,
+  type OperationEntry,
+} from "../store/operation-scope";
 import { compositionRowEndpoints } from "../store/operations/composition-cascade";
 import {
   assertCompositionExistencePreserved,
@@ -2545,17 +2549,20 @@ async function catchEdgeCreateRefusalWithSavepoint<T>(
       rollbackProtection: "none",
     };
   }
-  if (!frame.statementExecution.supported) {
-    // Preserve compatibility for transactional custom backends that expose no
-    // raw statement member. A successful row remains successful; a refusal
-    // that may have poisoned the transaction is deliberately propagated.
+  if (!frame.statementExecution.supported || isSavepointlessSession(target)) {
+    // Preserve compatibility for transactional backends without savepoints or
+    // raw statement execution. A successful row remains successful; a refusal
+    // after an unrolled-back effect or on a doomed transaction always throws.
     try {
       return {
         result: { ok: true, value: await fn() },
         rollbackProtection: "none",
       };
     } catch (error) {
-      if (isEdgeMatchIdentityValueRefusal(error)) {
+      if (
+        !isOperationDoomed(frame.operation) &&
+        isEdgeMatchIdentityValueRefusal(error)
+      ) {
         return {
           result: { ok: false, error: error.message, cause: error },
           rollbackProtection: "none",
@@ -2652,7 +2659,8 @@ async function updateNodeUnderWindowEnd(
   if (
     node.validTo === undefined ||
     frame.transactionMode === "none" ||
-    !frame.statementExecution.supported
+    !frame.statementExecution.supported ||
+    isSavepointlessSession(frame.target)
   ) {
     await applyWindowEnd();
     return write();
@@ -2750,6 +2758,7 @@ async function updateImportedNode(
       return { outcome: "refused", error: error.message };
     }
     if (
+      isOperationDoomed(args.windowEndFrame.operation) ||
       !(error instanceof DatabaseOperationError) ||
       error.details.reason !== "no_row_returned"
     ) {
@@ -2984,6 +2993,7 @@ async function updateImportedEdge(
     return undefined;
   } catch (error) {
     if (
+      isOperationDoomed(frame.operation) ||
       !(error instanceof DatabaseOperationError) ||
       error.details.reason !== "no_row_returned"
     ) {

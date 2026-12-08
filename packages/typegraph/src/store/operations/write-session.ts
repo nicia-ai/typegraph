@@ -109,7 +109,6 @@ import {
   runInsertNoReturn,
 } from "../insert-dispatch";
 import {
-  observeOperationEffectDispatch,
   type OperationEntry,
   type OperationScoped,
   type StatementBackend,
@@ -677,7 +676,6 @@ export function createWriteSession(
               },
             );
           }
-          observeOperationEffectDispatch(frame);
           return { row: result.row, projectionsFused: true };
         } catch (error) {
           refuseNodeCreateClaimError(error, claimPlan);
@@ -773,7 +771,6 @@ export function createWriteSession(
                   projectionsFused: false,
                 };
               }
-              observeOperationEffectDispatch(frame);
               return { row: result.row, projectionsFused: true };
             },
           );
@@ -856,10 +853,8 @@ export function createWriteSession(
 
     reviveNode: (work) => applyNodeResurrect(writeContext, work, target),
 
-    deleteCompositionEdges: (edgeIds, mode) => {
-      if (edgeIds.length > 0) observeOperationEffectDispatch(frame);
-      return deleteEdgesById(writeContext, target, mode, edgeIds);
-    },
+    deleteCompositionEdges: (edgeIds, mode) =>
+      deleteEdgesById(writeContext, target, mode, edgeIds),
 
     reviseNodeSet: (work, fences, execute) => {
       // The fences are applied for their REFUSAL, not for their contribution:
@@ -1007,10 +1002,7 @@ export function createWriteSession(
 
     retireEdges: (work) => applyEdgeSoftDeleteBatch(edgeContext, work, target),
 
-    purgeEdge: (work) => {
-      observeOperationEffectDispatch(frame);
-      return applyEdgeHardDelete(edgeContext, work, target);
-    },
+    purgeEdge: (work) => applyEdgeHardDelete(edgeContext, work, target),
 
     purgeEdges: (work) => applyEdgeHardDeleteBatch(edgeContext, work, target),
   };

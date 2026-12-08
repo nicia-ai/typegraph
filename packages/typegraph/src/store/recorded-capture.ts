@@ -95,7 +95,6 @@ import {
   type StatementBackend,
   type StoreTransactionBackend,
   type TransactionSession,
-  withOperationRollbackRecovery,
   withSessionOpener,
 } from "./operation-scope";
 import {
@@ -959,18 +958,17 @@ export async function runRecordedTransactionSavepoint<T>(
             guardSavepoint: resolveSavepointGuard(control),
           },
           savepoint,
-          () =>
-            withOperationRollbackRecovery(entry, async () => {
-              const decision = await fn();
-              if (
-                decision.action === "release" &&
-                frame !== undefined &&
-                frame.status !== "open"
-              ) {
-                throw frame.failure?.cause ?? new Error("Savepoint aborted.");
-              }
-              return decision;
-            }),
+          async () => {
+            const decision = await fn();
+            if (
+              decision.action === "release" &&
+              frame !== undefined &&
+              frame.status !== "open"
+            ) {
+              throw frame.failure?.cause ?? new Error("Savepoint aborted.");
+            }
+            return decision;
+          },
           (cause) => {
             if (native !== undefined && frame !== undefined) {
               popSavepointFrame(native, frame);

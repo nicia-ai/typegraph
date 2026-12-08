@@ -4536,7 +4536,6 @@ export async function executeEdgeHardDelete<G extends GraphDef>(
         holdsCardinalityClaim,
       });
     },
-    { trackEffectDispatch: true },
   );
 }
 

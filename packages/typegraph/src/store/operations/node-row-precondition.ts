@@ -33,10 +33,14 @@ import {
   type ConstraintFenceReason,
   nodeWriteNeedsConstraintFence,
 } from "../constraints";
-import { type OperationEntry, type StatementBackend } from "../operation-scope";
+import { doomNativeTransaction } from "../native-transaction-state";
+import {
+  type OperationEntry,
+  operationEntrySession,
+  type StatementBackend,
+} from "../operation-scope";
 import {
   constraintFenceRefusal,
-  refuseWriteTransactionCommit,
   resolveWriteTransactionMode,
 } from "./write-transaction";
 
@@ -221,6 +225,7 @@ export function assertRowVersionHonored(
         "A backend that declares capabilities.nodeUpdatePrecondition must add `version = expectedVersion AND props = expectedProps` to its UPDATE's WHERE clause whenever they are present.",
     },
   );
-  refuseWriteTransactionCommit(operation, error);
+  const native = operationEntrySession(operation)?.native;
+  if (native !== undefined) doomNativeTransaction(native, error);
   throw error;
 }

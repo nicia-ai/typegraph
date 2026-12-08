@@ -46,15 +46,11 @@ import { isPostgresFailedTransactionError } from "../../utils/sql-errors";
 import { encodeTupleKey } from "../../utils/tuple-key";
 import { activeSavepointFrame } from "../native-transaction-state";
 import {
-  observeOperationEffectDispatch,
   type OperationEntry,
   operationEntrySession,
   type StatementBackend,
 } from "../operation-scope";
-import {
-  constraintFenceRefusal,
-  markWriteTransactionAborted,
-} from "../operations/write-transaction";
+import { constraintFenceRefusal } from "../operations/write-transaction";
 import { type GraphWriteLock } from "../recorded-capture/clock";
 import {
   type ClaimOwner,
@@ -892,21 +888,12 @@ async function claimGroupThenWrite<T>(
   gatedWrite: () => Promise<T>,
 ): Promise<T> {
   const issued: PlacedClaim[] = [];
-  let issuing = true;
   try {
     await issue(ctx, gating, (landed) => {
       issued.push(...landed);
     });
-    issuing = false;
     return await gatedWrite();
   } catch (error) {
-    // A classified claim refusal leaves no new reservation. A lost reply
-    // during issuance can leave a reservation missing from `issued`.
-    if (
-      issuing &&
-      !(error instanceof UniquenessError || error instanceof DisjointError)
-    )
-      observeOperationEffectDispatch(operation);
     if (issued.length > 0 && canCompensateClaimWrite(operation)) {
       try {
         for (const claim of issued.toReversed()) {
@@ -919,12 +906,8 @@ async function claimGroupThenWrite<T>(
           ]);
         }
       } catch (compensationError) {
-        observeOperationEffectDispatch(operation);
-        // PostgreSQL has already doomed the transaction. Rollback removes the
-        // reservations, and its 25P02 must not replace the insert's diagnosis.
         if (!isPostgresFailedTransactionError(compensationError))
           throw compensationError;
-        markWriteTransactionAborted(operation, error);
       }
     }
     throw error;
@@ -1472,7 +1455,6 @@ async function claimUniqueKeysThen<T>(
   const claimed: ClaimedKey[] = [];
   try {
     for (const claim of plan.claims) {
-      observeOperationEffectDispatch(operation);
       await issuingClaims([claim], () =>
         ctx.backend.insertUnique({
           graphId: ctx.graphId,
@@ -1528,7 +1510,6 @@ async function claimUniqueKeysThen<T>(
       } catch (compensationError) {
         if (!isPostgresFailedTransactionError(compensationError))
           throw compensationError;
-        markWriteTransactionAborted(operation, error);
       }
     }
     throw error;
