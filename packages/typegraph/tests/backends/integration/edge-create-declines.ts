@@ -248,7 +248,10 @@ const DECLINE_CASES: readonly DeclineCase[] = [
     script: () => ({ "edge.create": [decline("cardinalityClaim")] }),
     run: createSource(ITEM.c, ITEM.dead),
     correct: { error: ENDPOINT },
-    dispatches: () => [create(1, "declined cardinalityClaim")],
+    dispatches: (_fence, receiver) =>
+      receiver === "root" ?
+        [create(1, "declined cardinalityClaim"), create(0, "rejected")]
+      : [create(1, "declined cardinalityClaim")],
   },
   {
     name: "one axis, cardinalityClaim declined, dead target on a taken source axis",

@@ -553,7 +553,7 @@ function checkPreStatementSync(
       cause: native.engine.failure?.cause ?? native.doom.failure?.cause,
     });
   }
-  if (cleanup === undefined) {
+  if (cleanup === undefined && native.engineSavepointRecoveries.length > 0) {
     const engineSavepointFailure =
       native.engineSavepointRecoveries.at(-1)?.failure;
     if (engineSavepointFailure !== undefined) {
@@ -1681,8 +1681,6 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
         receiverHasOwner ? ownerOp : (
           (native.calls.activeRoot as OperationEffectOwner | undefined)
         );
-      const insertContext =
-        isInsertReceiptMember ? { member: fn, firstArgument: a0 } : undefined;
       try {
         const result = invokeDirect(fn, target, argc, a0, a1, a2, rest);
         if (result instanceof Promise) {
@@ -1712,7 +1710,9 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
                   false,
                   error,
                   targetOwner,
-                  insertContext,
+                  isInsertReceiptMember ?
+                    { member: fn, firstArgument: a0 }
+                  : undefined,
                 )
             : onReject,
           );
@@ -1733,7 +1733,7 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
           false,
           syncError,
           targetOwner,
-          insertContext,
+          isInsertReceiptMember ? { member: fn, firstArgument: a0 } : undefined,
         );
       }
     };

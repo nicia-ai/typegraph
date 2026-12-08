@@ -966,18 +966,21 @@ export function createWriteSession(
         command.plan.schemaFence === undefined &&
         claims.length > 0
       ) {
-        const { graphId, fromKind, fromId, toKind, toId } = command.plan.params;
-        if (
-          !(await areEdgeEndpointsLive(
-            target,
-            graphId,
-            fromKind,
-            fromId,
-            toKind,
-            toId,
-          ))
-        ) {
-          return { outcome: "rejected", entity: "edge", reason: "unknown" };
+        if (transactionMode !== "opened") {
+          const { graphId, fromKind, fromId, toKind, toId } =
+            command.plan.params;
+          if (
+            !(await areEdgeEndpointsLive(
+              target,
+              graphId,
+              fromKind,
+              fromId,
+              toKind,
+              toId,
+            ))
+          ) {
+            return { outcome: "rejected", entity: "edge", reason: "unknown" };
+          }
         }
         await claimEdgeCardinalities(target, ctx.claimsVerdict(), claims);
         const retryCommand: EdgeCreateCommand = {
