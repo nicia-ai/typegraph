@@ -18,6 +18,8 @@ libsql transaction default
 hook start create edge:link link-new
 sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" = ?
+    ["<graph1>","link-new"]
 sql INSERT INTO "typegraph_edge_claims" ( "graph_id", "axis", "key", "edge_id", "updated_at" ) SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS ( SELECT 1 FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" <> ? AND "typegraph_edges"."deleted_at" IS NULL AND "typegraph_edges"."kind" = ? AND "typegraph_edges"."from_kind" = ? AND "typegraph_edges"."from_id" = ? ) ON CONFLICT ( "graph_id", "axis", "key" ) DO UPDATE SET "updated_at" = "typegraph_edge_claims"."updated_at" RETURNING "edge_id" AS holder_edge_id
     ["<graph1>","one:link","[\"Item\",\"item-c\"]","link-new","<timestamp>","<graph1>","link-new","link","Item","item-c"]
 sql UPDATE "typegraph_edge_claims" SET "edge_id" = ?, "updated_at" = ? WHERE "typegraph_edge_claims"."graph_id" = ? AND "typegraph_edge_claims"."axis" = ? AND "typegraph_edge_claims"."key" = ? AND "typegraph_edge_claims"."edge_id" <> ? AND NOT EXISTS ( SELECT 1 FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" <> ? AND "typegraph_edges"."deleted_at" IS NULL AND "typegraph_edges"."kind" = ? AND "typegraph_edges"."from_kind" = ? AND "typegraph_edges"."from_id" = ? ) RETURNING "edge_id" as holder_edge_id
@@ -33,10 +35,8 @@ libsql transaction default
 hook start create edge:link link-dead
 sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
-sql INSERT INTO "typegraph_edge_claims" ( "graph_id", "axis", "key", "edge_id", "updated_at" ) SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS ( SELECT 1 FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" <> ? AND "typegraph_edges"."deleted_at" IS NULL AND "typegraph_edges"."kind" = ? AND "typegraph_edges"."from_kind" = ? AND "typegraph_edges"."from_id" = ? ) ON CONFLICT ( "graph_id", "axis", "key" ) DO UPDATE SET "updated_at" = "typegraph_edge_claims"."updated_at" RETURNING "edge_id" AS holder_edge_id
-    ["<graph1>","one:link","[\"Item\",\"item-c\"]","link-dead","<timestamp>","<graph1>","link-dead","link","Item","item-c"]
-sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") SELECT ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ? FROM "typegraph_nodes" AS "from_node" CROSS JOIN "typegraph_nodes" AS "to_node" WHERE "from_node"."graph_id" = ? AND "from_node"."kind" = ? AND "from_node"."id" = ? AND "from_node"."deleted_at" IS NULL AND "to_node"."graph_id" = ? AND "to_node"."kind" = ? AND "to_node"."id" = ? AND "to_node"."deleted_at" IS NULL RETURNING *
-    ["<graph1>","link-dead","link","Item","item-c","Item","item-a","{\"label\":\"dead\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","Item","item-c","<graph1>","Item","item-a"]
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" = ?
+    ["<graph1>","link-dead"]
 hook error create edge ValidationError[VALIDATION_ERROR]
 libsql rollback
 => ValidationError[VALIDATION_ERROR]
@@ -46,12 +46,8 @@ libsql transaction default
 hook start create edge:link link-live
 sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
-sql INSERT INTO "typegraph_edge_claims" ( "graph_id", "axis", "key", "edge_id", "updated_at" ) SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS ( SELECT 1 FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" <> ? AND "typegraph_edges"."deleted_at" IS NULL AND "typegraph_edges"."kind" = ? AND "typegraph_edges"."from_kind" = ? AND "typegraph_edges"."from_id" = ? ) ON CONFLICT ( "graph_id", "axis", "key" ) DO UPDATE SET "updated_at" = "typegraph_edge_claims"."updated_at" RETURNING "edge_id" AS holder_edge_id
-    ["<graph1>","one:link","[\"Item\",\"item-c\"]","link-live","<timestamp>","<graph1>","link-live","link","Item","item-c"]
-sql UPDATE "typegraph_edge_claims" SET "edge_id" = ?, "updated_at" = ? WHERE "typegraph_edge_claims"."graph_id" = ? AND "typegraph_edge_claims"."axis" = ? AND "typegraph_edge_claims"."key" = ? AND "typegraph_edge_claims"."edge_id" <> ? AND NOT EXISTS ( SELECT 1 FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" <> ? AND "typegraph_edges"."deleted_at" IS NULL AND "typegraph_edges"."kind" = ? AND "typegraph_edges"."from_kind" = ? AND "typegraph_edges"."from_id" = ? ) RETURNING "edge_id" as holder_edge_id
-    ["link-live","<timestamp>","<graph1>","one:link","[\"Item\",\"item-c\"]","link-live","<graph1>","link-live","link","Item","item-c"]
-sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") SELECT ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ? FROM "typegraph_nodes" AS "from_node" CROSS JOIN "typegraph_nodes" AS "to_node" WHERE "from_node"."graph_id" = ? AND "from_node"."kind" = ? AND "from_node"."id" = ? AND "from_node"."deleted_at" IS NULL AND "to_node"."graph_id" = ? AND "to_node"."kind" = ? AND "to_node"."id" = ? AND "to_node"."deleted_at" IS NULL RETURNING *
-    ["<graph1>","link-live","link","Item","item-c","Item","item-b","{\"label\":\"fresh\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","Item","item-c","<graph1>","Item","item-b"]
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" = ?
+    ["<graph1>","link-live"]
 hook error create edge ValidationError[VALIDATION_ERROR]
 libsql rollback
 => ValidationError[VALIDATION_ERROR]
@@ -273,6 +269,8 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "
     ["<graph1>","Item","item-b","item-c"]
 sql SELECT COUNT(*) as count FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."kind" = ? AND "typegraph_edges"."from_kind" = ? AND "typegraph_edges"."from_id" = ? AND "typegraph_edges"."deleted_at" IS NULL
     ["<graph1>","link","Item","item-c"]
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" = ?
+    ["<graph1>","link-new"]
 sql INSERT INTO "typegraph_edge_claims" ("graph_id", "axis", "key", "edge_id", "updated_at") VALUES (?, ?, ?, ?, ?) ON CONFLICT ("graph_id", "axis", "key") DO UPDATE SET "updated_at" = "typegraph_edge_claims"."updated_at" RETURNING "axis" as axis, "key" as key, "edge_id" as holder_edge_id
     ["<graph1>","one:link","[\"Item\",\"item-c\"]","link-new","<timestamp>"]
 sql UPDATE "typegraph_edge_claims" SET "edge_id" = ?, "updated_at" = ? WHERE "typegraph_edge_claims"."graph_id" = ? AND "typegraph_edge_claims"."axis" = ? AND "typegraph_edge_claims"."key" = ? AND "typegraph_edge_claims"."edge_id" <> ? AND NOT EXISTS ( SELECT 1 FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = "typegraph_edge_claims"."graph_id" AND "typegraph_edges"."id" = "typegraph_edge_claims"."edge_id" AND "typegraph_edges"."deleted_at" IS NULL AND "typegraph_edges"."kind" = ? AND "typegraph_edges"."from_kind" = ? AND "typegraph_edges"."from_id" = ? ) RETURNING "edge_id" as holder_edge_id
@@ -300,6 +298,8 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "
     ["<graph1>","Item","item-b","item-c"]
 sql SELECT COUNT(*) as count FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."kind" = ? AND "typegraph_edges"."from_kind" = ? AND "typegraph_edges"."from_id" = ? AND "typegraph_edges"."deleted_at" IS NULL
     ["<graph1>","link","Item","item-c"]
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" = ?
+    ["<graph1>","link-new"]
 sql INSERT INTO "typegraph_edge_claims" ("graph_id", "axis", "key", "edge_id", "updated_at") VALUES (?, ?, ?, ?, ?) ON CONFLICT ("graph_id", "axis", "key") DO UPDATE SET "updated_at" = "typegraph_edge_claims"."updated_at" RETURNING "axis" as axis, "key" as key, "edge_id" as holder_edge_id
     ["<graph1>","one:link","[\"Item\",\"item-c\"]","link-new","<timestamp>"]
 sql UPDATE "typegraph_edge_claims" SET "edge_id" = ?, "updated_at" = ? WHERE "typegraph_edge_claims"."graph_id" = ? AND "typegraph_edge_claims"."axis" = ? AND "typegraph_edge_claims"."key" = ? AND "typegraph_edge_claims"."edge_id" <> ? AND NOT EXISTS ( SELECT 1 FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = "typegraph_edge_claims"."graph_id" AND "typegraph_edges"."id" = "typegraph_edge_claims"."edge_id" AND "typegraph_edges"."deleted_at" IS NULL AND "typegraph_edges"."kind" = ? AND "typegraph_edges"."from_kind" = ? AND "typegraph_edges"."from_id" = ? ) RETURNING "edge_id" as holder_edge_id

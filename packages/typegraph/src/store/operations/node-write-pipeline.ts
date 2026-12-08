@@ -67,6 +67,7 @@ import {
   resolvedNodeUniqueSidecarBatchIsReachable,
   validateResolvedNodeClaims,
 } from "../claims/resolved-node-claims";
+import { checkDisjointnessConstraint } from "../constraints";
 import {
   deleteNodeEmbeddings,
   deleteNodeEmbeddingsBatch,
@@ -1078,6 +1079,11 @@ export async function applyNodeResurrect(
   // this tombstone first makes it match zero rows — and the reservations that
   // revival is entitled to are the peer's, not this caller's.
   // `withNodeClaimTransition` gives them back when the gate refuses.
+  await checkDisjointnessConstraint(
+    { graphId: ctx.graphId, registry: ctx.registry, backend },
+    kind,
+    id,
+  );
   const plan = await planNodeClaimTransition(uniquenessContext(ctx, backend), {
     kind,
     id,

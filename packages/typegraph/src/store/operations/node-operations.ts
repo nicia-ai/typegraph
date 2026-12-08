@@ -2272,6 +2272,11 @@ async function prepareNodeUpdate<G extends GraphDef>(
   // misses it instead, and the recovery re-reads the tombstone and resurrects
   // from it.
   if (options?.clearDeleted === true && resurrectionInstant !== undefined) {
+    await checkDisjointnessConstraint(
+      { graphId: ctx.graphId, registry: ctx.registry, backend: target },
+      kind,
+      id,
+    );
     // Keyed on the SAME condition the verdict was, because only that condition
     // produces a verdict to state. With `resurrectionInstant` defined this is
     // the DECISION, never an absence: omitting the key would let

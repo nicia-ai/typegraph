@@ -248,7 +248,10 @@ import {
   assertValidityEndMutation,
   validityEndAfterMutation,
 } from "../validity-end";
-import { withAlreadyExistsTranslation } from "./already-exists";
+import {
+  createAlreadyExistsError,
+  withAlreadyExistsTranslation,
+} from "./already-exists";
 import {
   assertAtomicDeleteSchemaFenceMatched,
   type AtomicEdgeBatchExecutor,
@@ -1297,6 +1300,15 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
       decidedCompositionWindows: options?.decidedCompositionWindows,
     });
 
+    if (
+      input.id !== undefined &&
+      convergeOn === undefined &&
+      !durableIdentityArbitratedCreate &&
+      !(autocommitSingleStatement && transactionMode === "none")
+    ) {
+      await assertSuppliedEdgeIdsAvailable(ctx, [input], target);
+    }
+
     // A converging create owns both the match-key read and the endpoint
     // predicate in one semantic backend command. A matched row becomes the
     // explicit `found` result consumed by the hook/revision decision and the
@@ -1757,6 +1769,8 @@ async function prepareEdgeBatchCreates<G extends GraphDef>(
     );
   }
 
+  await assertSuppliedEdgeIdsAvailable(ctx, inputs, backend);
+
   // The batch's insert UNITS: each row's params paired with the claim it owes.
   // The session issues ONE sorted claim statement for the group — after this
   // preparation loop, never inside it, so no claim is taken for a row the loop
@@ -1829,6 +1843,7 @@ async function prepareAtomicEdgeBatchCreates<G extends GraphDef>(
       Promise.reject(repeatRefusal),
     );
   }
+  await assertSuppliedEdgeIdsAvailable(ctx, inputs, backend);
   return { claims: sortedByClaimTarget(claims), preparedCreates };
 }
 
@@ -2151,12 +2166,60 @@ function assertDurableBatchRows(
  * throw the same `ValidationError` regardless of earlier endpoint failures.
  */
 function assertBatchSuppliedEdgeIds(inputs: readonly CreateEdgeInput[]): void {
+  const seen = new Set<string>();
   for (const input of inputs) {
     if (input.id !== undefined) {
       assertNonEmptyId(input.id, "id", {
         entityType: "edge",
         kind: input.kind,
       });
+      if (seen.has(input.id)) {
+        throw createAlreadyExistsError("edge", input.kind, input.id);
+      }
+      seen.add(input.id);
+    }
+  }
+}
+
+/**
+ * Probes caller-supplied edge IDs before any claim or edge write so an
+ * already-taken ID refuses without modifying tables or aborting a transaction.
+ * Generated-id inputs skip this check completely.
+ */
+async function assertSuppliedEdgeIdsAvailable<G extends GraphDef>(
+  ctx: EdgeOperationContext<G>,
+  inputs: readonly CreateEdgeInput[],
+  backend: Readonly<Pick<GraphReadBackend, "getEdge" | "getEdges">>,
+): Promise<void> {
+  const supplied: { id: string; kind: string }[] = [];
+  for (const input of inputs) {
+    if (
+      input.id !== undefined &&
+      getEdgeRegistration(ctx.graph, input.kind).matchIdentity === undefined
+    ) {
+      supplied.push({ id: input.id, kind: input.kind });
+    }
+  }
+  if (supplied.length === 0) return;
+  if (supplied.length === 1) {
+    const [only] = supplied;
+    if (
+      only !== undefined &&
+      (await backend.getEdge(ctx.graphId, only.id)) !== undefined
+    ) {
+      throw createAlreadyExistsError("edge", only.kind, only.id);
+    }
+    return;
+  }
+  const existing = await getEdgeRowsByIds(
+    backend,
+    ctx.batchPointRead,
+    ctx.graphId,
+    supplied.map((input) => input.id),
+  );
+  for (const input of supplied) {
+    if (existing.has(input.id)) {
+      throw createAlreadyExistsError("edge", input.kind, input.id);
     }
   }
 }
