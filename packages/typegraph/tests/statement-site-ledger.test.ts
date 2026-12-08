@@ -272,11 +272,14 @@ function scanStatementSites(
   const functionNames = new Map<string, Set<string>>();
 
   function isBackendTyped(typeNode: ts.TypeNode): boolean {
-    const type = checker.getTypeAtLocation(typeNode);
-    const probe = BACKEND_PROBE_MEMBERS.map((name) =>
-      type.getProperty(name),
-    ).find((property) => property !== undefined);
-    return classify(probe)?.kind === "top";
+    const constituents = ts.isUnionTypeNode(typeNode) ? typeNode.types : [typeNode];
+    return constituents.some((constituent) => {
+      const type = checker.getTypeAtLocation(constituent);
+      const probe = BACKEND_PROBE_MEMBERS.map((name) =>
+        type.getProperty(name),
+      ).find((property) => property !== undefined);
+      return classify(probe)?.kind === "top";
+    });
   }
 
   for (const source of program.getSourceFiles()) {

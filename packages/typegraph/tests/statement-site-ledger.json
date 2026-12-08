@@ -583,7 +583,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 3
+        "b": 4
       },
       "baseline": {
         "s": 0,
@@ -591,7 +591,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 3
+        "b": 4
       }
     },
     "src/interchange/stream-source.ts": {
@@ -727,7 +727,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 1
+        "b": 2
       },
       "baseline": {
         "s": 0,
@@ -735,7 +735,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 1
+        "b": 2
       }
     },
     "src/query/builder/executable-projection-query.ts": {
@@ -745,7 +745,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 1
+        "b": 2
       },
       "baseline": {
         "s": 0,
@@ -753,7 +753,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 1
+        "b": 2
       }
     },
     "src/query/builder/executable-query.ts": {
@@ -763,7 +763,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 1
+        "b": 2
       },
       "baseline": {
         "s": 0,
@@ -771,7 +771,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 1
+        "b": 2
       }
     },
     "src/query/builder/one-statement-batch.ts": {
@@ -817,7 +817,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 1
+        "b": 5
       },
       "baseline": {
         "s": 0,
@@ -825,7 +825,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 1
+        "b": 5
       }
     },
     "src/query/builder/render-query-sql.ts": {
@@ -889,7 +889,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 1
+        "b": 2
       },
       "baseline": {
         "s": 0,
@@ -897,7 +897,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 1
+        "b": 2
       }
     },
     "src/query/compiler/schema.ts": {
@@ -1393,7 +1393,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 4
+        "b": 7
       },
       "baseline": {
         "s": 0,
@@ -1401,7 +1401,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 4
+        "b": 7
       }
     },
     "src/store/collections/node-collection.ts": {
@@ -1565,7 +1565,9 @@
         "v": 0,
         "b": 0
       },
-      "projectionMembers": ["createHistoryStoreBackendProjection"]
+      "projectionMembers": [
+        "createHistoryStoreBackendProjection"
+      ]
     },
     "src/store/insert-dispatch.ts": {
       "floor": {
@@ -1718,7 +1720,7 @@
         "d": 0,
         "o": 9,
         "v": 3,
-        "b": 14
+        "b": 18
       },
       "baseline": {
         "s": 2,
@@ -1726,7 +1728,7 @@
         "d": 0,
         "o": 9,
         "v": 3,
-        "b": 14
+        "b": 18
       }
     },
     "src/store/operations/atomic-mutation-program.ts": {
@@ -2024,7 +2026,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 9
+        "b": 10
       },
       "baseline": {
         "s": 0,
@@ -2032,7 +2034,7 @@
         "d": 0,
         "o": 0,
         "v": 0,
-        "b": 9
+        "b": 10
       }
     },
     "src/store/read-set-fence.ts": {
@@ -2106,7 +2108,9 @@
         "v": 0,
         "b": 7
       },
-      "projectionMembers": ["createRecordedBackend"]
+      "projectionMembers": [
+        "createRecordedBackend"
+      ]
     },
     "src/store/recorded-capture/clock.ts": {
       "floor": {
@@ -2407,7 +2411,7 @@
         "d": 0,
         "o": 15,
         "v": 3,
-        "b": 82
+        "b": 84
       },
       "baseline": {
         "s": 11,
@@ -2415,7 +2419,7 @@
         "d": 0,
         "o": 15,
         "v": 3,
-        "b": 82
+        "b": 84
       }
     },
     "src/store/subgraph.ts": {
