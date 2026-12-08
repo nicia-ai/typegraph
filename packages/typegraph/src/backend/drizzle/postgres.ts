@@ -97,6 +97,7 @@ import {
 import { isSqlFragment, sql as portableSql } from "../../query/sql-fragment";
 import {
   annIndexScanTypes,
+  asCompiledControlRowsSql,
   asCompiledRowsSql,
   type CompiledRowsSql,
 } from "../../query/sql-intent";
@@ -1266,7 +1267,7 @@ async function assertPostgresSavepointOptions(
     isolation_level: unknown;
     access_mode: unknown;
   }>(
-    asCompiledRowsSql(portableSql`
+    asCompiledControlRowsSql(portableSql`
       SELECT replace(${isolation()}, ' ', '_') AS isolation_level,
              CASE current_setting('transaction_read_only')
                WHEN 'on' THEN 'read_only'
@@ -2673,7 +2674,7 @@ function buildPostgresEngineProfileInternal(
               tx,
               adapterOptions,
             ).execute<Record<string, unknown>>(
-              asCompiledRowsSql(
+              asCompiledControlRowsSql(
                 portableSql`SELECT ${advisoryLockSingleExpression(graphId)}, ${isolationFactExpression()} AS ${portableSql.raw(FENCE_ISOLATION_COLUMN)}`,
               ),
             );
@@ -3216,7 +3217,7 @@ function buildPostgresEngineProfileInternal(
                   const [setting] = await settingAdapter.execute<
                     Record<string, unknown>
                   >(
-                    asCompiledRowsSql(
+                    asCompiledControlRowsSql(
                       isolationFactExpression === undefined ?
                         portableSql`SELECT current_setting('lock_timeout') AS value`
                       : portableSql`SELECT current_setting('lock_timeout') AS value, ${isolationFactExpression()} AS ${portableSql.raw(FENCE_ISOLATION_COLUMN)}`,

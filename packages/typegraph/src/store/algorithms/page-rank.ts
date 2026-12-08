@@ -1,7 +1,7 @@
 import type { GraphDef } from "../../core/define-graph";
 import { ConfigurationError } from "../../errors";
 import { sql, type SqlFragment } from "../../query/sql-fragment";
-import { asCompiledRowsSql } from "../../query/sql-intent";
+import { asCompiledReadRowsSql } from "../../query/sql-intent";
 import {
   type AlgorithmContext,
   assertEdgeKinds,
@@ -387,7 +387,7 @@ async function initializePersonalization(
   }
 
   const matchedRows = await context.backend.execute<IdentityRow>(
-    asCompiledRowsSql(sql`
+    asCompiledReadRowsSql(sql`
       SELECT node_id, node_kind
       FROM ${context.workingTable}
       WHERE graph_id = ${context.graphId}
@@ -624,7 +624,7 @@ async function readMaximumChange(
   const sourceScore = sql.identifier(sourceScoreColumn);
   const targetScore = sql.identifier(targetScoreColumn);
   const rows = await context.backend.execute<MetricRow>(
-    asCompiledRowsSql(sql`
+    asCompiledReadRowsSql(sql`
       SELECT COALESCE(MAX(ABS(${targetScore} - ${sourceScore})), 0.0) AS value
       FROM ${context.workingTable}
       WHERE graph_id = ${context.graphId} AND run_id = ${context.runId}
@@ -643,7 +643,7 @@ async function extractScores(
   const nodeKind = context.operation.ctx.dialect.binaryText(sql`node_kind`);
   const limitClause = topK === undefined ? sql.empty() : sql`LIMIT ${topK}`;
   const rows = await context.backend.execute<ScoreRow>(
-    asCompiledRowsSql(sql`
+    asCompiledReadRowsSql(sql`
       SELECT node_id, node_kind, ${score} AS score
       FROM ${context.workingTable}
       WHERE graph_id = ${context.graphId} AND run_id = ${context.runId}

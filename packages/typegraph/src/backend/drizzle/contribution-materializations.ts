@@ -35,6 +35,7 @@ import {
 } from "../../query/dialect/vector-strategy";
 import { sql as portableSql } from "../../query/sql-fragment";
 import {
+  asCompiledReadRowsSql,
   asCompiledRowsSql,
   asCompiledStatementSql,
 } from "../../query/sql-intent";
@@ -2130,7 +2131,7 @@ export function createContributionMaterializer(
     graphId: string,
   ): Promise<readonly string[]> {
     const rows = await tx.execute<Readonly<{ graph_id: unknown }>>(
-      asCompiledRowsSql(
+      asCompiledReadRowsSql(
         buildForeignFulltextGraphProbe(
           tableName,
           graphId,
@@ -2526,7 +2527,7 @@ export async function ensureAdoptedVectorSlots(
     },
     getMarkers: async (graphId) => {
       const rows = await target.execute<RawContributionMaterializationRow>(
-        asCompiledRowsSql(portableSql`
+        asCompiledReadRowsSql(portableSql`
           SELECT graph_id AS "graphId", logical_name AS "logicalName",
             owner, table_name AS "tableName", signature,
             materialized_at AS "materializedAt",

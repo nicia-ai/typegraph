@@ -7,16 +7,25 @@ import {
   defineNode,
   UniquenessError,
 } from "../src";
+import { resolveFenceStatements } from "../src/backend/capabilities/write-fence";
 import { executeAuthoritativeGraphCommand } from "../src/backend/command-contract";
 import { deriveBackend } from "../src/backend/derive-backend";
 import { markProvenZeroRowRejection } from "../src/backend/native-transaction-handle";
+import { engineSerializedWriterSlotStatement } from "../src/backend/sqlite-writer-slot";
 import {
+  classifyRawCall,
   classifySubObjectMember,
   doesStatementOutcomeCountAsEffect,
 } from "../src/backend/transaction-gate";
 import { DatabaseOperationError } from "../src/errors";
 import { sql } from "../src/query/sql-fragment";
-import { asCompiledRowsSql } from "../src/query/sql-intent";
+import {
+  asCompiledControlRowsSql,
+  asCompiledReadRowsSql,
+  asCompiledRowsSql,
+  asCompiledSelectSql,
+  asCompiledWriteRowsSql,
+} from "../src/query/sql-intent";
 import {
   enterCall,
   enterOperation,
@@ -846,5 +855,96 @@ describe("lazy-gate port owner attribution across overlapping sibling calls", ()
     expect(
       await root.getNode(gateGraph.id, "Note", "cmd-sibling-a"),
     ).toBeUndefined();
+  });
+});
+
+describe("raw execute classification and row-fence control tagging", () => {
+  it("fails closed as effect for untagged execute and honors explicit read/control/write intents", () => {
+    expect(classifyRawCall("execute", asCompiledRowsSql(sql`SELECT 1`))).toBe(
+      "effect",
+    );
+    expect(
+      classifyRawCall("execute", asCompiledWriteRowsSql(sql`SELECT 1`)),
+    ).toBe("effect");
+    expect(
+      classifyRawCall("execute", asCompiledReadRowsSql(sql`SELECT 1`)),
+    ).toBe("read");
+    expect(classifyRawCall("execute", asCompiledSelectSql(sql`SELECT 1`))).toBe(
+      "read",
+    );
+    expect(
+      classifyRawCall("execute", asCompiledControlRowsSql(sql`SELECT 1`)),
+    ).toBe("control");
+
+    const rowFence = resolveFenceStatements(
+      {},
+      { mechanism: "row", fencesTableName: "typegraph_fences" },
+    );
+    expect(
+      classifyRawCall(
+        "execute",
+        asCompiledRowsSql(rowFence.acquireKeyed("ns", "k")),
+      ),
+    ).toBe("control");
+    expect(
+      classifyRawCall(
+        "execute",
+        asCompiledRowsSql(rowFence.acquireKeyedWithIsolation("ns", "k")),
+      ),
+    ).toBe("control");
+    expect(
+      classifyRawCall("execute", asCompiledRowsSql(rowFence.isolationFact())),
+    ).toBe("control");
+    expect(
+      classifyRawCall(
+        "executeStatement",
+        engineSerializedWriterSlotStatement(sql.identifier("typegraph_nodes")),
+      ),
+    ).toBe("control");
+  });
+
+  it("dooms on failure after an untagged raw execute, but not after a read-tagged execute", async () => {
+    const root = createTestBackend();
+    await createStoreWithSchema(gateGraph, root);
+
+    let readHasEffect = true;
+    let readCommitOutcome: unknown = "committed";
+    await root
+      .transaction(async (raw) => {
+        const session = openTransactionSession(raw);
+        const op = enterCall(enterOperation(session));
+        try {
+          await op.backend.execute(asCompiledReadRowsSql(sql`SELECT 1`));
+          readHasEffect = op.hasEffect;
+          failWriteCall(op, new Error("clean refusal after read"));
+        } finally {
+          exitCall(op);
+        }
+      })
+      .catch((error: unknown) => {
+        readCommitOutcome = error;
+      });
+    expect(readHasEffect).toBe(false);
+    expect(readCommitOutcome).toBe("committed");
+
+    let untaggedHasEffect = false;
+    let untaggedCommitOutcome: unknown = "committed";
+    await root
+      .transaction(async (raw) => {
+        const session = openTransactionSession(raw);
+        const op = enterCall(enterOperation(session));
+        try {
+          await op.backend.execute(asCompiledRowsSql(sql`SELECT 1`));
+          untaggedHasEffect = op.hasEffect;
+          failWriteCall(op, new Error("failure after untagged raw execute"));
+        } finally {
+          exitCall(op);
+        }
+      })
+      .catch((error: unknown) => {
+        untaggedCommitOutcome = error;
+      });
+    expect(untaggedHasEffect).toBe(true);
+    expect(untaggedCommitOutcome).toMatchObject({ code: "TRANSACTION_DOOMED" });
   });
 });

@@ -273,7 +273,7 @@ import type { SqlDialect } from "../query/dialect/types";
 import { type VectorSlot } from "../query/dialect/vector-strategy";
 import { renderSql, sql } from "../query/sql-fragment";
 import {
-  asCompiledRowsSql,
+  asCompiledReadRowsSql,
   asCompiledStatementSql,
   type CompiledRowsSql,
 } from "../query/sql-intent";
@@ -7374,7 +7374,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         // missing table refuses cleanly and keeps PostgreSQL sessions usable.
         const probeOriginRelation = async (): Promise<void> => {
           await controlTarget.execute(
-            asCompiledRowsSql(
+            asCompiledReadRowsSql(
               sql`SELECT 1 FROM ${schema.revisionOriginsTable} WHERE graph_id = ${this.graphId} LIMIT 0`,
             ),
           );

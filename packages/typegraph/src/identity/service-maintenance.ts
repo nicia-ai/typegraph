@@ -6,7 +6,7 @@ import {
 } from "../errors";
 import { type SqlSchema } from "../query/compiler/schema";
 import { sql } from "../query/sql-fragment";
-import { asCompiledRowsSql } from "../query/sql-intent";
+import { asCompiledReadRowsSql } from "../query/sql-intent";
 import { type KindRegistry } from "../registry/kind-registry";
 import {
   enterOperation,
@@ -523,7 +523,7 @@ export async function deleteAssertionsTouchingKinds(
       sql`, `,
     );
     const rows = await target.execute<RawIdentityAssertionRow>(
-      asCompiledRowsSql(sql`
+      asCompiledReadRowsSql(sql`
         SELECT ${IDENTITY_ASSERTION_COLUMNS}
         FROM ${schema.identityAssertionsTable}
         WHERE graph_id = ${graphId}
@@ -586,7 +586,7 @@ export async function hasAssertionsTouchingKinds(
       sql`, `,
     );
     const rows = await target.execute<Readonly<{ id: string }>>(
-      asCompiledRowsSql(sql`
+      asCompiledReadRowsSql(sql`
         SELECT id
         FROM ${schema.identityAssertionsTable}
         WHERE graph_id = ${graphId}
@@ -619,7 +619,7 @@ export async function purgeAssertionsWithUnregisteredKinds(
   const pairs = await target.execute<
     Readonly<{ a_kind: string; b_kind: string }>
   >(
-    asCompiledRowsSql(sql`
+    asCompiledReadRowsSql(sql`
       SELECT DISTINCT a_kind, b_kind
       FROM ${schema.identityAssertionsTable}
       WHERE graph_id = ${graphId}
@@ -855,7 +855,7 @@ export async function liveNodeKindsSharingIds(
       sql`, `,
     );
     const rows = await target.execute<Readonly<{ kind: string; id: string }>>(
-      asCompiledRowsSql(sql`
+      asCompiledReadRowsSql(sql`
         SELECT kind, id
         FROM ${ctx.schema.nodesTable}
         WHERE graph_id = ${ctx.graphId}
@@ -1054,7 +1054,7 @@ async function hasMaterializedIdentityClass(
   ref: PlainNodeRef,
 ): Promise<boolean> {
   const rows = await target.execute<RawClosureClassRow>(
-    asCompiledRowsSql(sql`
+    asCompiledReadRowsSql(sql`
       SELECT member_kind, member_id
       FROM ${schema.identityClosureTable}
       WHERE graph_id = ${graphId}
@@ -1086,7 +1086,7 @@ async function readNodeDeletionInstant(
   ref: PlainNodeRef,
 ): Promise<string | undefined> {
   const rows = await target.execute<Readonly<{ deleted_at: unknown }>>(
-    asCompiledRowsSql(sql`
+    asCompiledReadRowsSql(sql`
       SELECT deleted_at
       FROM ${schema.nodesTable}
       WHERE graph_id = ${graphId}
@@ -1109,7 +1109,7 @@ async function readNodeValidTo(
   ref: PlainNodeRef,
 ): Promise<string | undefined> {
   const rows = await target.execute<Readonly<{ valid_to: unknown }>>(
-    asCompiledRowsSql(sql`
+    asCompiledReadRowsSql(sql`
       SELECT valid_to
       FROM ${schema.nodesTable}
       WHERE graph_id = ${graphId}
@@ -1132,7 +1132,7 @@ async function refuseStrandedAssertionHistory(
   validTo: string,
 ): Promise<void> {
   const rows = await rawTarget.execute<RawIdentityAssertionRow>(
-    asCompiledRowsSql(sql`
+    asCompiledReadRowsSql(sql`
       SELECT ${IDENTITY_ASSERTION_COLUMNS}
       FROM ${ctx.schema.identityAssertionsTable}
       WHERE graph_id = ${ctx.graphId}
@@ -1273,7 +1273,7 @@ export async function detachIdentityForNode(
           sql``
         : sql`AND valid_to IS NULL AND deleted_at IS NULL`;
       const rows = await rawTarget.execute<RawIdentityAssertionRow>(
-        asCompiledRowsSql(sql`
+        asCompiledReadRowsSql(sql`
           SELECT ${IDENTITY_ASSERTION_COLUMNS}
           FROM ${ctx.schema.identityAssertionsTable}
           WHERE graph_id = ${ctx.graphId}

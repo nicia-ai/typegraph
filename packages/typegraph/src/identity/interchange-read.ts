@@ -2,7 +2,7 @@ import { type GraphDef } from "../core/define-graph";
 import { ConfigurationError } from "../errors";
 import { getDialect } from "../query/dialect";
 import { sql, type SqlFragment } from "../query/sql-fragment";
-import { asCompiledRowsSql } from "../query/sql-intent";
+import { asCompiledReadRowsSql } from "../query/sql-intent";
 import { type StatementBackend } from "../store/operation-scope";
 import { chunk } from "../utils/array";
 import { compareCodePoints } from "../utils/compare";
@@ -63,7 +63,7 @@ export async function readIdentityAssertionsTouchingAtTarget<
       referenceChunk,
     );
     const rows = await target.execute<RawIdentityAssertionRow>(
-      asCompiledRowsSql(sql`
+      asCompiledReadRowsSql(sql`
         SELECT ${interchangeIdentityAssertionProjection()}
         FROM ${ctx.schema.identityAssertionsTable} identity_assertions
         ${liveEndpointJoins(ctx, options)}
@@ -104,7 +104,7 @@ export async function readIdentityAssertionsByIdsAtTarget<G extends GraphDef>(
       sql`, `,
     );
     const rows = await target.execute<RawIdentityAssertionRow>(
-      asCompiledRowsSql(sql`
+      asCompiledReadRowsSql(sql`
         SELECT ${interchangeIdentityAssertionProjection()}
         FROM ${ctx.schema.identityAssertionsTable} identity_assertions
         ${liveEndpointJoins(ctx, options)}
@@ -245,7 +245,7 @@ export async function readIdentityAssertionPageAtTarget<G extends GraphDef>(
     `;
   const assertionIdKey = codePointOrderedAssertionId(target);
   const rows = await target.execute<RawIdentityAssertionRow>(
-    asCompiledRowsSql(sql`
+    asCompiledReadRowsSql(sql`
       SELECT ${interchangeIdentityAssertionProjection()}
       FROM ${ctx.schema.identityAssertionsTable} identity_assertions
       ${liveEndpointJoins(ctx, options)}

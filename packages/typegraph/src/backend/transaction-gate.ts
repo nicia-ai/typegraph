@@ -40,6 +40,7 @@ import { sql } from "../query/sql-fragment";
 import {
   asCompiledControlRowsSql,
   hasControlIntent,
+  hasReadIntent,
   hasWriteIntent,
 } from "../query/sql-intent";
 import {
@@ -235,14 +236,15 @@ function classifyMember(property: PropertyKey): GateMemberClass {
 
 export type StatementKind = "read" | "control" | "effect";
 
-function classifyRawCall(
+export function classifyRawCall(
   member: PropertyKey,
   firstArgument: unknown,
 ): StatementKind {
   if (hasControlIntent(firstArgument)) return "control";
   if (member === "execute") {
     if (hasWriteIntent(firstArgument)) return "effect";
-    return "read";
+    if (hasReadIntent(firstArgument)) return "read";
+    return "effect";
   }
   if (member === "executeStatement") {
     return "effect";
@@ -1023,8 +1025,12 @@ function registerGatedAtomicPrograms(
   gated: TransactionBackend,
   carrier: GatedCarrier,
   raw: TransactionBackend,
+  eligibilityTarget: TransactionBackend = raw,
 ): void {
-  const sqlBatchExecutor = resolveRegisteredAtomicSqlBatchExecutor(raw);
+  const sqlBatchExecutor =
+    resolveRegisteredAtomicSqlBatchExecutor(eligibilityTarget) === undefined ?
+      undefined
+    : resolveRegisteredAtomicSqlBatchExecutor(raw);
   if (sqlBatchExecutor !== undefined) {
     const gatedBatchExecutor: AtomicSqlBatchExecutor = <TRow>(
       statements: Parameters<AtomicSqlBatchExecutor>[0],
@@ -1042,7 +1048,10 @@ function registerGatedAtomicPrograms(
     });
   }
 
-  const profile = resolveAtomicMutationPrograms(raw);
+  const profile =
+    resolveAtomicMutationPrograms(eligibilityTarget) === undefined ?
+      undefined
+    : resolveAtomicMutationPrograms(raw);
   if (profile !== undefined) {
     const wrappedProfile = Object.create(Object.prototype) as Record<
       string,
@@ -2060,6 +2069,7 @@ export function bindOperationGateTarget<Engine extends TransactionBackend>(
       bound,
       bound as unknown as GatedCarrier,
       source[GATE_RAW],
+      gated,
     );
   }
   return bound;

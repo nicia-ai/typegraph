@@ -1,6 +1,6 @@
 import { compileKindFilter } from "../../query/compiler/predicate-utils";
 import { sql, type SqlFragment } from "../../query/sql-fragment";
-import { asCompiledRowsSql } from "../../query/sql-intent";
+import { asCompiledReadRowsSql } from "../../query/sql-intent";
 import { assertRegisteredEdgeKinds } from "../registered-kinds";
 import {
   type AlgorithmContext,
@@ -46,7 +46,7 @@ export async function executeDegree(
   const query = sql`SELECT ${countExpr} AS count FROM ${schema.edgesTable} WHERE ${sql.join(whereClauses, sql` AND `)}`;
 
   const rows = await ctx.backend.execute<Readonly<{ count: number | string }>>(
-    asCompiledRowsSql(query),
+    asCompiledReadRowsSql(query),
   );
   return Number(rows[0]?.count ?? 0);
 }

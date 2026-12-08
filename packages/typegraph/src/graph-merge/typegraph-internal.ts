@@ -96,7 +96,11 @@ export {
 } from "../query/compiler/schema";
 export { getDialect } from "../query/dialect";
 export { sql } from "../query/sql-fragment";
-export { asCompiledRowsSql, asCompiledStatementSql } from "../query/sql-intent";
+export {
+  asCompiledReadRowsSql,
+  asCompiledRowsSql,
+  asCompiledStatementSql,
+} from "../query/sql-intent";
 export { orientCompositionEndpoints } from "../registry/composition-relation";
 export { type KindRegistry } from "../registry/kind-registry";
 export { sortedReplacer } from "../schema/canonical";
