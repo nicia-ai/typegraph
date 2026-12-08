@@ -403,6 +403,12 @@ export function scannerThroughDestructuredSlot(value: RootOperation) {
 export function scannerDirectRaw(value: GraphBackend) {
   return value.getNode("graph", "Kind", "id");
 }
+export function scannerExplicitUnion(value: GraphBackend | Operation): void {
+  void value;
+}
+export function scannerNonBackendUnion(value: string | Operation): void {
+  void value;
+}
 `;
     const firstLine = original.split("\n").length;
     const sites = scanStatementSites(
@@ -425,6 +431,26 @@ export function scannerDirectRaw(value: GraphBackend) {
       });
     }
     expect(statementLines).toHaveLength(3);
+    const unionLine =
+      firstLine +
+      fixture
+        .split("\n")
+        .findIndex((line) => line.includes("scannerExplicitUnion(value:"));
+    expect(sites).toContainEqual({
+      file: "src/store/operation-scope.ts",
+      line: unionLine,
+      category: "b",
+    });
+    const nonBackendUnionLine =
+      firstLine +
+      fixture
+        .split("\n")
+        .findIndex((line) => line.includes("scannerNonBackendUnion(value:"));
+    expect(sites).not.toContainEqual({
+      file: "src/store/operation-scope.ts",
+      line: nonBackendUnionLine,
+      category: "b",
+    });
   });
   it("excludes only the private root slot while retaining operation handle reads", () => {
     const program = createSourceProgram();
