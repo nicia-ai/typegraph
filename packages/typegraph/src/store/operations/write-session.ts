@@ -575,7 +575,9 @@ export function createWriteSession(
   revisionAdvance: FrameRevisionAdvance | undefined,
 ): WriteSession {
   const writeContext = createNodeWriteContext(ctx, lock, frame);
-  const dispatch = nodeInsertDispatch(target, frame);
+  let cachedNodeDispatch: ReturnType<typeof nodeInsertDispatch> | undefined;
+  const getNodeDispatch = (): ReturnType<typeof nodeInsertDispatch> =>
+    (cachedNodeDispatch ??= nodeInsertDispatch(target, frame));
   function batchInsertDispatch(
     work: readonly NodeCreateWork[],
     hasFrameObligations: boolean,
@@ -617,7 +619,9 @@ export function createWriteSession(
     lock,
     ctx.claimsVerdict,
   );
-  const edgeDispatch = edgeInsertDispatch(target);
+  let cachedEdgeDispatch: ReturnType<typeof edgeInsertDispatch> | undefined;
+  const getEdgeDispatch = (): ReturnType<typeof edgeInsertDispatch> =>
+    (cachedEdgeDispatch ??= edgeInsertDispatch(target));
 
   return {
     // The pinned coordination order, spelled once per insert shape:
@@ -637,7 +641,7 @@ export function createWriteSession(
       const insertPortableNode = (): Promise<NodeRow> => {
         assertPortableCreate([work]);
         return withNodeCreateClaims(writeContext, work.claim, target, () =>
-          dispatch.one(work.params),
+          getNodeDispatch().one(work.params),
         );
       };
       const insertPlannedNode = async (): Promise<
@@ -717,7 +721,7 @@ export function createWriteSession(
     createNodeIfAbsent: async (work) => {
       assertClaimFreeInsertIfAbsentWork(ctx, work);
       assertPortableCreate([work]);
-      const row = await runInsertIfAbsent(dispatch, work.params);
+      const row = await runInsertIfAbsent(getNodeDispatch(), work.params);
       if (row === undefined) return;
       await applyNodeInsertSyncFans(writeContext, work.sideEffects, target);
       return row;
@@ -812,7 +816,7 @@ export function createWriteSession(
     createNodeNoReturn: async (work) => {
       assertPortableCreate([work]);
       await withNodeCreateClaims(writeContext, work.claim, target, () =>
-        runInsertNoReturn(dispatch, work.params),
+        runInsertNoReturn(getNodeDispatch(), work.params),
       );
       await applyNodeInsertSyncFans(writeContext, work.sideEffects, target);
     },
@@ -924,7 +928,7 @@ export function createWriteSession(
     // in the same order.
     createEdge: async (work) => {
       await claimEdgeCardinalities(target, ctx.claimsVerdict(), work.claims);
-      return edgeDispatch.one(work.params);
+      return getEdgeDispatch().one(work.params);
     },
 
     createEdgeWithPlan: async (command) => {
@@ -965,7 +969,7 @@ export function createWriteSession(
 
     createEdgeNoReturn: async (work) => {
       await claimEdgeCardinalities(target, ctx.claimsVerdict(), work.claims);
-      await runInsertNoReturn(edgeDispatch, work.params);
+      await runInsertNoReturn(getEdgeDispatch(), work.params);
     },
 
     createEdges: async (work) => {
@@ -975,7 +979,7 @@ export function createWriteSession(
         edgeBatchClaims(work),
       );
       return runInsertBatchReturning(
-        edgeDispatch,
+        getEdgeDispatch(),
         work.map((item) => item.params),
       );
     },
@@ -1006,7 +1010,7 @@ export function createWriteSession(
         edgeBatchClaims(work),
       );
       await runInsertBatch(
-        edgeDispatch,
+        getEdgeDispatch(),
         work.map((item) => item.params),
       );
     },
