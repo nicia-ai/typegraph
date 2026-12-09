@@ -67,7 +67,10 @@ import {
   TransactionDoomedError,
 } from "../../../src/errors";
 import { sql } from "../../../src/query/sql-fragment";
-import { asCompiledRowsSql } from "../../../src/query/sql-intent";
+import {
+  asCompiledRowsSql,
+  asCompiledSelectSql,
+} from "../../../src/query/sql-intent";
 import { requireDefined } from "../../../src/utils/presence";
 
 const WiringNote = defineNode("WiringNote", {
@@ -186,6 +189,49 @@ function backendWithRead(
         options,
       ),
   });
+}
+
+/**
+ * Wraps `backend`'s transaction openers to capture the undecorated bundled
+ * `TransactionBackend` handed to each transaction callback without decorating
+ * any member on that transaction backend (a decorated member is effect-bearing
+ * under CONTRACT.md Terms + G2). Lets G4 commit-outcome tests send raw
+ * statements or TypeGraph's atomic batch directly through the bundled
+ * transaction's statement queue without releasing the native handle.
+ */
+function withCapturedTransactionTarget(
+  backend: ReturnType<typeof createPostgresBackend>,
+): Readonly<{
+  backend: ReturnType<typeof createPostgresBackend>;
+  runStatements: (statement: string | readonly string[]) => Promise<void>;
+  runFailingBatch: () => Promise<void>;
+}> {
+  let activeTarget: TransactionBackend | undefined;
+  return {
+    backend: deriveBackend(backend, {
+      transaction: (run, options) =>
+        backend.transaction((target) => {
+          activeTarget = target;
+          return run(target);
+        }, options),
+      transactionWithNative: (run, options) =>
+        backend.transactionWithNative((target, native) => {
+          activeTarget = target;
+          return run(target, native);
+        }, options),
+    }),
+    async runStatements(statement) {
+      const target = requireDefined(activeTarget);
+      const statements =
+        typeof statement === "string" ? [statement] : statement;
+      for (const each of statements) {
+        await target.execute(asCompiledSelectSql(sql.raw(each)));
+      }
+    },
+    async runFailingBatch() {
+      await runFailingAtomicBatch(requireDefined(activeTarget));
+    },
+  };
 }
 
 /** The first statement of the batch {@link runFailingAtomicBatch} runs. */
@@ -675,15 +721,18 @@ export function registerCommitOutcomeWiringTests(fixture: DriverFixture): void {
 
     it("adds no statement after a failure with the handle never read, and says how the rollback was detected", async () => {
       await requireDefined(storePromise);
+      const captured = withCapturedTransactionTarget(
+        requireDefined(opened).backend,
+      );
       const failingReadStore = createAdapterStore(
         wiringGraph,
-        backendWithRead(requireDefined(opened).backend, MISSING_RELATION_SQL),
+        captured.backend,
       );
 
       statementLog.reset();
       const outcome = await failingReadStore
-        .transaction(async (tx) =>
-          tx.nodes.WiringNote.getById("missing" as never).then(
+        .transaction(async () =>
+          captured.runStatements(MISSING_RELATION_SQL).then(
             () => "the read did not fail",
             () => "callback caught the failure",
           ),
@@ -707,20 +756,20 @@ export function registerCommitOutcomeWiringTests(fixture: DriverFixture): void {
 
     it("decides only after a failing read the callback left running has finished", async () => {
       await requireDefined(storePromise);
-      const slowReadStore = createAdapterStore(
-        wiringGraph,
-        backendWithRead(requireDefined(opened).backend, SLOW_FAILING_READ_SQL),
+      const captured = withCapturedTransactionTarget(
+        requireDefined(opened).backend,
       );
+      const slowReadStore = createAdapterStore(wiringGraph, captured.backend);
       statementLog.reset();
       let leftRunning: Promise<unknown> | undefined;
 
       const outcome = await slowReadStore
-        .transaction((tx) => {
+        .transaction(() => {
           // Not awaited: the callback returns while the read is on the wire,
           // and the read fails only after the callback has returned.
-          leftRunning = tx.nodes.WiringNote.getById("in-flight" as never).catch(
-            () => "caught",
-          );
+          leftRunning = captured
+            .runStatements(SLOW_FAILING_READ_SQL)
+            .catch(() => "caught");
           return Promise.resolve("callback returned");
         })
         .catch((error: unknown) => error);
@@ -736,12 +785,12 @@ export function registerCommitOutcomeWiringTests(fixture: DriverFixture): void {
       "rejects as rolled back a transaction whose caught statement a statement_timeout cancelled",
       async () => {
         const store = await requireDefined(storePromise);
+        const captured = withCapturedTransactionTarget(
+          requireDefined(opened).backend,
+        );
         const cancelledReadStore = createAdapterStore(
           wiringGraph,
-          backendWithRead(requireDefined(opened).backend, [
-            "SET LOCAL statement_timeout = 50",
-            "select pg_sleep(1)",
-          ]),
+          captured.backend,
         );
         const id = `${fixture.name}-statement-timeout`;
         let cancelled: string | undefined;
@@ -752,12 +801,15 @@ export function registerCommitOutcomeWiringTests(fixture: DriverFixture): void {
               { body: "before the timeout" },
               { id },
             );
-            cancelled = await tx.nodes.WiringNote.getById(
-              "cancelled" as never,
-            ).then(
-              () => "the read was not cancelled",
-              (error: unknown) => engineCodeOf(error),
-            );
+            cancelled = await captured
+              .runStatements([
+                "SET LOCAL statement_timeout = 50",
+                "select pg_sleep(1)",
+              ])
+              .then(
+                () => "the read was not cancelled",
+                (error: unknown) => engineCodeOf(error),
+              );
             return "callback returned";
           })
           .catch((error: unknown) => error);
@@ -809,9 +861,15 @@ export function registerCommitOutcomeWiringTests(fixture: DriverFixture): void {
             CLIENT_QUERY_TIMEOUT_MILLISECONDS,
           );
           try {
+            const captured =
+              history ? undefined : (
+                withCapturedTransactionTarget(timed.backend)
+              );
             const abandoningStore = createAdapterStore(
               wiringGraph,
-              backendWithRead(timed.backend, ABANDONED_FAILING_READ_SQL),
+              captured === undefined ?
+                backendWithRead(timed.backend, ABANDONED_FAILING_READ_SQL)
+              : captured.backend,
               history ? { history: true } : {},
             );
             const id = `${fixture.name}-abandoned-${history ? "history" : "plain"}`;
@@ -823,9 +881,10 @@ export function registerCommitOutcomeWiringTests(fixture: DriverFixture): void {
                   { body: "before the abandoned read" },
                   { id },
                 );
-                abandoned = await tx.nodes.WiringNote.getById(
-                  "abandoned" as never,
-                ).then(
+                abandoned = await (
+                  captured === undefined ?
+                    tx.nodes.WiringNote.getById("abandoned" as never)
+                  : captured.runStatements(ABANDONED_FAILING_READ_SQL)).then(
                   () => "the read did not time out",
                   (error: unknown) => error,
                 );
@@ -997,25 +1056,8 @@ export function registerCommitOutcomeWiringTests(fixture: DriverFixture): void {
       const store = await requireDefined(storePromise);
       const { backend } = requireDefined(opened);
       const id = `${fixture.name}-savepoint-rearm`;
-      const batchStore = createAdapterStore(
-        wiringGraph,
-        deriveBackend(backend, {
-          transactionWithNative: (run, options) =>
-            backend.transactionWithNative(
-              (target, native) =>
-                run(
-                  deriveBackend(target, {
-                    getNode: async (): Promise<NodeRow | undefined> => {
-                      await runFailingAtomicBatch(target);
-                      return undefined;
-                    },
-                  }),
-                  native,
-                ),
-              options,
-            ),
-        }),
-      );
+      const captured = withCapturedTransactionTarget(backend);
+      const batchStore = createAdapterStore(wiringGraph, captured.backend);
       statementLog.reset();
 
       const outcome = await batchStore
@@ -1027,7 +1069,7 @@ export function registerCommitOutcomeWiringTests(fixture: DriverFixture): void {
           statementLog.onStatement(BATCH_FIRST_STATEMENT, () => {
             nativeHandleOf(tx);
           });
-          return tx.nodes.WiringNote.getById("x" as never).then(
+          return captured.runFailingBatch().then(
             () => "the batch did not fail",
             () => "TypeGraph rolled its savepoint back",
           );
@@ -1049,25 +1091,8 @@ export function registerCommitOutcomeWiringTests(fixture: DriverFixture): void {
     it("never plants the marker again in a transaction the callback opened, when TypeGraph rolls back a savepoint taken there", async () => {
       await requireDefined(storePromise);
       const { backend } = requireDefined(opened);
-      const batchStore = createAdapterStore(
-        wiringGraph,
-        deriveBackend(backend, {
-          transactionWithNative: (run, options) =>
-            backend.transactionWithNative(
-              (target, native) =>
-                run(
-                  deriveBackend(target, {
-                    getNode: async (): Promise<NodeRow | undefined> => {
-                      await runFailingAtomicBatch(target);
-                      return undefined;
-                    },
-                  }),
-                  native,
-                ),
-              options,
-            ),
-        }),
-      );
+      const captured = withCapturedTransactionTarget(backend);
+      const batchStore = createAdapterStore(wiringGraph, captured.backend);
       statementLog.reset();
 
       const outcome = await batchStore
@@ -1078,9 +1103,9 @@ export function registerCommitOutcomeWiringTests(fixture: DriverFixture): void {
           await native.execute(drizzleSql.raw("BEGIN")).catch(() => "refused");
           // TypeGraph's own savepoint, taken in the transaction the callback
           // opened, rolls back: re-planting there would vouch for it.
-          await tx.nodes.WiringNote.getById("x" as never).catch(
-            () => "TypeGraph's savepoint scope failed",
-          );
+          await captured
+            .runFailingBatch()
+            .catch(() => "TypeGraph's savepoint scope failed");
           return "callback returned";
         })
         .catch((error: unknown) => error);

@@ -54,7 +54,6 @@ import {
   type AdapterBackend,
   type BackendCapabilities,
   type GraphBackend,
-  type NodeRow,
   type TransactionBackend,
 } from "../../../src/backend/types";
 import {
@@ -62,7 +61,10 @@ import {
   TransactionDoomedError,
 } from "../../../src/errors";
 import { sql } from "../../../src/query/sql-fragment";
-import { asCompiledRowsSql } from "../../../src/query/sql-intent";
+import {
+  asCompiledRowsSql,
+  asCompiledSelectSql,
+} from "../../../src/query/sql-intent";
 import { runRecordedTransactionSavepoint } from "../../../src/store/recorded-capture";
 import { requireDefined } from "../../../src/utils/presence";
 import { isSerializationFailure } from "../../../src/utils/sql-errors";
@@ -182,56 +184,58 @@ async function failInsideNativeSavepoint(
  * runs `statement` through the transaction's statement queue and finds
  * nothing.
  */
-function backendWithReadRunning(
+/**
+ * Captures the undecorated bundled `TransactionBackend` opened for each
+ * transaction without decorating any of its members (a decorated member is
+ * effect-bearing under CONTRACT.md Terms + G2), so G4 commit-outcome tests can
+ * send a raw statement through the transaction's statement queue without
+ * releasing the native handle.
+ */
+function captureTransactionRead(
   backend: GraphBackend,
   statement: string,
-): GraphBackend {
-  return deriveBackend(projectGraphBackend(backend), {
-    transaction: (run, options) =>
-      backend.transaction(
-        (target) =>
-          run(
-            deriveBackend(target, {
-              getNode: async (): Promise<NodeRow | undefined> => {
-                await target.execute(asCompiledRowsSql(sql.raw(statement)));
-                return;
-              },
-            }),
-          ),
-        options,
-      ),
-  });
+): Readonly<{ backend: GraphBackend; runRead: () => Promise<void> }> {
+  let activeTarget: TransactionBackend | undefined;
+  return {
+    backend: deriveBackend(projectGraphBackend(backend), {
+      transaction: (run, options) =>
+        backend.transaction((target) => {
+          activeTarget = target;
+          return run(target);
+        }, options),
+    }),
+    async runRead() {
+      await requireDefined(activeTarget).execute(
+        asCompiledSelectSql(sql.raw(statement)),
+      );
+    },
+  };
 }
 
 /**
- * An adapter backend whose Store transactions run `read(target, id)` as
- * every `getNode` and find nothing: a managed read, through the
- * transaction's statement queue, that never reads the native handle.
+ * {@link captureTransactionRead} for an adapter backend, whose Store
+ * transactions also hand the callback the native `tx.sql` handle.
  */
-function adapterBackendWithReads(
+function captureAdapterTransactionReads(
   backend: AdapterBackend<unknown>,
   read: (target: TransactionBackend, id: string) => Promise<unknown>,
-): AdapterBackend<unknown> {
-  return deriveBackend(backend, {
-    transactionWithNative: (run, options) =>
-      backend.transactionWithNative(
-        (target, native) =>
-          run(
-            deriveBackend(target, {
-              getNode: async (
-                _graphId: string,
-                _kind: string,
-                id: string,
-              ): Promise<NodeRow | undefined> => {
-                await read(target, id);
-                return;
-              },
-            }),
-            native,
-          ),
-        options,
-      ),
-  });
+): Readonly<{
+  backend: AdapterBackend<unknown>;
+  runRead: (id: string) => Promise<void>;
+}> {
+  let activeTarget: TransactionBackend | undefined;
+  return {
+    backend: deriveBackend(backend, {
+      transactionWithNative: (run, options) =>
+        backend.transactionWithNative((target, native) => {
+          activeTarget = target;
+          return run(target, native);
+        }, options),
+    }),
+    async runRead(id) {
+      await read(requireDefined(activeTarget), id);
+    },
+  };
 }
 
 /**
@@ -262,15 +266,17 @@ function adapterBackendWithMissedEdgeProbe<TNative>(
 }
 
 /**
- * {@link backendWithReadRunning} for an adapter backend, whose Store
- * transactions also hand the callback the native `tx.sql` handle.
+ * {@link captureTransactionRead} for an adapter backend running one statement.
  */
-function adapterBackendWithReadRunning(
+function captureAdapterTransactionRead(
   backend: AdapterBackend<unknown>,
   statement: string,
-): AdapterBackend<unknown> {
-  return adapterBackendWithReads(backend, (target) =>
-    target.execute(asCompiledRowsSql(sql.raw(statement))),
+): Readonly<{
+  backend: AdapterBackend<unknown>;
+  runRead: (id: string) => Promise<void>;
+}> {
+  return captureAdapterTransactionReads(backend, (target) =>
+    target.execute(asCompiledSelectSql(sql.raw(statement))),
   );
 }
 
@@ -292,7 +298,7 @@ async function failInsideTypeGraphSavepoint(
       return failureOf(batch([{ sql: statement, params: [] }]));
     }
   }
-  return failureOf(target.execute(asCompiledRowsSql(sql.raw(statement))));
+  return failureOf(target.execute(asCompiledSelectSql(sql.raw(statement))));
 }
 
 /**
@@ -369,28 +375,23 @@ async function noteBody(
   return note?.body;
 }
 
-/** The Store transaction context shape the read helpers below use. */
-type OutcomeReadContext = Readonly<{
-  nodes: Readonly<{
-    OutcomeNote: Readonly<{ getById: (id: never) => Promise<unknown> }>;
-  }>;
-}>;
-
 /**
  * A failure TypeGraph's own savepoint recovers, then a queued read the engine
  * refuses with a conflict, which the callback catches.
  */
-async function recoverThenConflict(tx: OutcomeReadContext): Promise<void> {
-  await tx.nodes.OutcomeNote.getById("recovered" as never);
-  await tx.nodes.OutcomeNote.getById("conflict" as never).catch(() => "caught");
+async function recoverThenConflict(
+  runRead: (id: string) => Promise<void>,
+): Promise<void> {
+  await runRead("recovered");
+  await runRead("conflict").catch(() => "caught");
 }
 
 /** A client-side parameter error, then a caught conflict. */
 async function failClientSideThenConflict(
-  tx: OutcomeReadContext,
+  runRead: (id: string) => Promise<void>,
 ): Promise<void> {
-  await tx.nodes.OutcomeNote.getById("client-side" as never);
-  await tx.nodes.OutcomeNote.getById("conflict" as never).catch(() => "caught");
+  await runRead("client-side");
+  await runRead("conflict").catch(() => "caught");
 }
 
 export function registerTransactionCommitOutcomeIntegrationTests(
@@ -609,10 +610,11 @@ export function registerTransactionCommitOutcomeIntegrationTests(
     it("rejects after a caught failing read on PostgreSQL, and commits on SQLite", async () => {
       const store = await context.createStore(outcomeGraph);
       const marked = usesSessionMarker(store.backend);
-      const failingReadStore = createStore(
-        outcomeGraph,
-        backendWithReadRunning(store.backend, MISSING_RELATION_SQL),
+      const failingRead = captureTransactionRead(
+        store.backend,
+        MISSING_RELATION_SQL,
       );
+      const failingReadStore = createStore(outcomeGraph, failingRead.backend);
 
       const outcome = await outcomeOf(
         failingReadStore.transaction(async (tx) => {
@@ -620,9 +622,7 @@ export function registerTransactionCommitOutcomeIntegrationTests(
             { body: "written before the read" },
             { id: "outcome-before-read" },
           );
-          await expect(
-            tx.nodes.OutcomeNote.getById("outcome-before-read" as never),
-          ).rejects.toThrow();
+          await expect(failingRead.runRead()).rejects.toThrow();
           return "callback returned";
         }),
       );
@@ -708,12 +708,13 @@ export function registerTransactionCommitOutcomeIntegrationTests(
       // transaction, so there the statement is one that succeeds and the
       // first attempt commits.
       const marked = usesSessionMarker(store.backend);
+      const conflictingRead = captureAdapterTransactionRead(
+        context.getBackend(),
+        marked ? POSTGRES_CONFLICT_SQL : "SELECT 1",
+      );
       const conflictingReadStore = createAdapterStore(
         outcomeGraph,
-        adapterBackendWithReadRunning(
-          context.getBackend(),
-          marked ? POSTGRES_CONFLICT_SQL : "SELECT 1",
-        ),
+        conflictingRead.backend,
       );
 
       for (const handling of ["propagated", "caught"] as const) {
@@ -727,7 +728,7 @@ export function registerTransactionCommitOutcomeIntegrationTests(
                 { id: `outcome-retry-${handling}-${attempts}` },
               );
               if (attempts > 1) return attempts;
-              const read = tx.nodes.OutcomeNote.getById("conflict" as never);
+              const read = conflictingRead.runRead("conflict");
               await (handling === "propagated" ? read : (
                 read.catch(() => "caught")
               ));
@@ -750,10 +751,8 @@ export function registerTransactionCommitOutcomeIntegrationTests(
       // whose cause is the rollback, and under it the engine error.
       let exhausted: unknown;
       await conflictingReadStore
-        .transaction(async (tx) => {
-          await tx.nodes.OutcomeNote.getById("conflict" as never).catch(
-            () => "caught",
-          );
+        .transaction(async () => {
+          await conflictingRead.runRead("conflict").catch(() => "caught");
         })
         .catch((error: unknown) => {
           exhausted = error;
@@ -780,19 +779,19 @@ export function registerTransactionCommitOutcomeIntegrationTests(
       const store = await context.createStore(outcomeGraph);
       const marked = usesSessionMarker(store.backend);
       const conflictStatement = marked ? POSTGRES_CONFLICT_SQL : "SELECT 1";
-      const readStore = createAdapterStore(
-        outcomeGraph,
-        adapterBackendWithReads(context.getBackend(), (target, id) =>
+      const readCapture = captureAdapterTransactionReads(
+        context.getBackend(),
+        (target, id) =>
           target.execute(
-            asCompiledRowsSql(
+            asCompiledSelectSql(
               // PostgreSQL parses a statement before it checks for an aborted
               // transaction, so the second read fails with its own syntax
               // error, not 25P02.
               sql.raw(id === "conflict" ? conflictStatement : "SELEC 1"),
             ),
           ),
-        ),
       );
+      const readStore = createAdapterStore(outcomeGraph, readCapture.backend);
 
       let attempts = 0;
       const outcome = await outcomeOf(
@@ -804,12 +803,8 @@ export function registerTransactionCommitOutcomeIntegrationTests(
               { id: `outcome-first-failure-${attempts}` },
             );
             if (attempts > 1) return attempts;
-            await tx.nodes.OutcomeNote.getById("conflict" as never).catch(
-              () => "caught",
-            );
-            await tx.nodes.OutcomeNote.getById("syntax" as never).catch(
-              () => "caught",
-            );
+            await readCapture.runRead("conflict").catch(() => "caught");
+            await readCapture.runRead("syntax").catch(() => "caught");
             return attempts;
           },
           { retry: { attempts: 2 } },
@@ -827,9 +822,9 @@ export function registerTransactionCommitOutcomeIntegrationTests(
       const marked = usesSessionMarker(store.backend);
       const conflictStatement = marked ? POSTGRES_CONFLICT_SQL : "SELECT 1";
       const recoveredCodes: (string | undefined)[] = [];
-      const readStore = createAdapterStore(
-        outcomeGraph,
-        adapterBackendWithReads(context.getBackend(), async (target, id) => {
+      const readCapture = captureAdapterTransactionReads(
+        context.getBackend(),
+        async (target, id) => {
           if (id === "recovered") {
             const failure = await failInsideTypeGraphSavepoint(
               target,
@@ -840,9 +835,10 @@ export function registerTransactionCommitOutcomeIntegrationTests(
           }
           // A managed read, queued behind everything the callback sent,
           // that the engine refuses with a serialization failure.
-          await target.execute(asCompiledRowsSql(sql.raw(conflictStatement)));
-        }),
+          await target.execute(asCompiledSelectSql(sql.raw(conflictStatement)));
+        },
       );
+      const readStore = createAdapterStore(outcomeGraph, readCapture.backend);
       let attempts = 0;
       const outcome = await outcomeOf(
         readStore.transaction(
@@ -852,7 +848,7 @@ export function registerTransactionCommitOutcomeIntegrationTests(
               { body: `attempt ${attempts}` },
               { id: `outcome-queued-conflict-${attempts}` },
             );
-            if (attempts === 1) await recoverThenConflict(tx);
+            if (attempts === 1) await recoverThenConflict(readCapture.runRead);
             return attempts;
           },
           { retry: { attempts: 2 } },
@@ -867,8 +863,8 @@ export function registerTransactionCommitOutcomeIntegrationTests(
       // classified the rollback as worth re-running, and the recovered 42P01,
       // the first engine error, stays its cause.
       const exhausted = await readStore
-        .transaction(async (tx) => {
-          await recoverThenConflict(tx);
+        .transaction(async () => {
+          await recoverThenConflict(readCapture.runRead);
         })
         .then(
           () => "committed",
@@ -906,12 +902,13 @@ export function registerTransactionCommitOutcomeIntegrationTests(
     it("never retries a queued read's conflict after the handle was read, and keeps the recovered failure the cause", async () => {
       const store = await context.createStore(outcomeGraph);
       const marked = usesSessionMarker(store.backend);
+      const conflictingRead = captureAdapterTransactionRead(
+        context.getBackend(),
+        marked ? POSTGRES_CONFLICT_SQL : "SELECT 1",
+      );
       const conflictingReadStore = createAdapterStore(
         outcomeGraph,
-        adapterBackendWithReadRunning(
-          context.getBackend(),
-          marked ? POSTGRES_CONFLICT_SQL : "SELECT 1",
-        ),
+        conflictingRead.backend,
       );
 
       let attempts = 0;
@@ -930,9 +927,7 @@ export function registerTransactionCommitOutcomeIntegrationTests(
                 marked,
                 MISSING_RELATION_SQL,
               );
-              await tx.nodes.OutcomeNote.getById("conflict" as never).catch(
-                () => "caught",
-              );
+              await conflictingRead.runRead("conflict").catch(() => "caught");
               return attempts;
             },
             { retry: { attempts: 2 } },
@@ -961,15 +956,15 @@ export function registerTransactionCommitOutcomeIntegrationTests(
       const circular: Record<string, unknown> = {};
       circular["self"] = circular;
       const clientSideCodes: (string | undefined)[] = [];
-      const readStore = createAdapterStore(
-        outcomeGraph,
-        adapterBackendWithReads(context.getBackend(), async (target, id) => {
+      const readCapture = captureAdapterTransactionReads(
+        context.getBackend(),
+        async (target, id) => {
           if (id === "client-side") {
             // The driver cannot serialize the parameter, so the statement
             // never runs and the transaction stays usable.
             const clientSide = await failureOf(
               target.execute(
-                asCompiledRowsSql(
+                asCompiledSelectSql(
                   marked ?
                     sql`SELECT ${circular}::jsonb AS value`
                   : sql`SELECT ${circular} AS value`,
@@ -979,15 +974,18 @@ export function registerTransactionCommitOutcomeIntegrationTests(
             clientSideCodes.push(engineCodeOf(clientSide));
             return;
           }
-          await target.execute(asCompiledRowsSql(sql.raw(conflictStatement)));
-        }),
+          await target.execute(asCompiledSelectSql(sql.raw(conflictStatement)));
+        },
       );
+      const readStore = createAdapterStore(outcomeGraph, readCapture.backend);
       let attempts = 0;
       const outcome = await outcomeOf(
         readStore.transaction(
-          async (tx) => {
+          async () => {
             attempts += 1;
-            if (attempts === 1) await failClientSideThenConflict(tx);
+            if (attempts === 1) {
+              await failClientSideThenConflict(readCapture.runRead);
+            }
             return attempts;
           },
           { retry: { attempts: 2 } },
@@ -999,8 +997,8 @@ export function registerTransactionCommitOutcomeIntegrationTests(
       // With no attempt left, the cause beneath the rollback is the
       // conflict, the first error that reached the engine.
       const exhausted = await outcomeOf(
-        readStore.transaction(async (tx) => {
-          await failClientSideThenConflict(tx);
+        readStore.transaction(async () => {
+          await failClientSideThenConflict(readCapture.runRead);
         }),
       );
       expect(exhausted).toEqual(
@@ -1017,12 +1015,13 @@ export function registerTransactionCommitOutcomeIntegrationTests(
     it("never retries a conflict after the handle was read, with no native transaction control, and reports the conflict as the cause", async () => {
       const store = await context.createStore(outcomeGraph);
       const marked = usesSessionMarker(store.backend);
+      const conflictingRead = captureAdapterTransactionRead(
+        context.getBackend(),
+        marked ? POSTGRES_CONFLICT_SQL : "SELECT 1",
+      );
       const conflictingReadStore = createAdapterStore(
         outcomeGraph,
-        adapterBackendWithReadRunning(
-          context.getBackend(),
-          marked ? POSTGRES_CONFLICT_SQL : "SELECT 1",
-        ),
+        conflictingRead.backend,
       );
 
       for (const handling of ["propagated", "caught"] as const) {
@@ -1040,13 +1039,13 @@ export function registerTransactionCommitOutcomeIntegrationTests(
                 );
                 // Read, never used.
                 void nativeHandleOf(tx);
-                const read = tx.nodes.OutcomeNote.getById(
-                  "conflict" as never,
-                ).catch((error: unknown) => {
-                  conflict = error;
-                  if (handling === "propagated") throw error;
-                  return "caught";
-                });
+                const read = conflictingRead
+                  .runRead("conflict")
+                  .catch((error: unknown) => {
+                    conflict = error;
+                    if (handling === "propagated") throw error;
+                    return "caught";
+                  });
                 await read;
                 return attempts;
               },
@@ -1354,12 +1353,13 @@ export function registerTransactionCommitOutcomeIntegrationTests(
     it("reports an unknown outcome after a caught failure on PostgreSQL when the handle is read only afterwards", async () => {
       const store = await context.createStore(outcomeGraph);
       const marked = usesSessionMarker(store.backend);
+      const failingRead = captureAdapterTransactionRead(
+        context.getBackend(),
+        MISSING_RELATION_SQL,
+      );
       const failingReadStore = createAdapterStore(
         outcomeGraph,
-        adapterBackendWithReadRunning(
-          context.getBackend(),
-          MISSING_RELATION_SQL,
-        ),
+        failingRead.backend,
       );
 
       const outcome = await outcomeOf(
@@ -1369,9 +1369,7 @@ export function registerTransactionCommitOutcomeIntegrationTests(
             { id: "outcome-handle-after-failure" },
           );
           await expect(
-            tx.nodes.OutcomeNote.getById(
-              "outcome-handle-after-failure" as never,
-            ),
+            failingRead.runRead("outcome-handle-after-failure"),
           ).rejects.toThrow();
           return nativeHandleOf(tx) === undefined ? "absent" : "read";
         }),
@@ -1566,10 +1564,11 @@ export function registerTransactionCommitOutcomeIntegrationTests(
         { body: "read me" },
         { id: "outcome-read-only" },
       );
-      const failingReadStore = createStore(
-        outcomeGraph,
-        backendWithReadRunning(store.backend, MISSING_RELATION_SQL),
+      const failingRead = captureTransactionRead(
+        store.backend,
+        MISSING_RELATION_SQL,
       );
+      const failingReadStore = createStore(outcomeGraph, failingRead.backend);
 
       expect(
         await outcomeOf(
@@ -1587,10 +1586,8 @@ export function registerTransactionCommitOutcomeIntegrationTests(
 
       const outcome = await outcomeOf(
         failingReadStore.transaction(
-          async (tx) => {
-            await expect(
-              tx.nodes.OutcomeNote.getById("outcome-read-only" as never),
-            ).rejects.toThrow();
+          async () => {
+            await expect(failingRead.runRead()).rejects.toThrow();
             return "read-only callback returned";
           },
           { accessMode: "read_only" },

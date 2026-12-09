@@ -20,12 +20,8 @@ import {
   defineNode,
   TransactionRolledBackError,
 } from "../../../src";
-import { deriveBackend } from "../../../src/backend/derive-backend";
 import { generatePostgresMigrationSQL } from "../../../src/backend/drizzle/ddl";
 import { createPostgresBackend } from "../../../src/backend/postgres";
-import { type NodeRow } from "../../../src/backend/types";
-import { sql } from "../../../src/query/sql-fragment";
-import { asCompiledRowsSql } from "../../../src/query/sql-intent";
 
 const WrappedNote = defineNode("WrappedNote", {
   schema: z.object({ body: z.string() }),
@@ -44,14 +40,21 @@ function normalized(text: string): string {
 }
 
 /** Forwards only `query` and `transaction`, recording every query's text. */
-function wrapClient(client: PGlite, sent: string[]): PGlite {
+function wrapClient(
+  client: PGlite,
+  sent: string[],
+  rewrite?: (text: string, params?: unknown[]) => string | undefined,
+): PGlite {
   function wrapTransaction(transaction: Transaction): Transaction {
     return new Proxy(transaction, {
       get(target, property): unknown {
         if (property !== "query") return undefined;
         return (text: string, params?: unknown[]) => {
-          sent.push(normalized(text));
-          return target.query(text, params);
+          const rewritten = rewrite?.(text, params);
+          const actualText = rewritten ?? text;
+          const actualParams = rewritten === undefined ? params : undefined;
+          sent.push(normalized(actualText));
+          return target.query(actualText, actualParams);
         };
       },
     });
@@ -60,8 +63,11 @@ function wrapClient(client: PGlite, sent: string[]): PGlite {
     get(target, property): unknown {
       if (property === "query") {
         return (text: string, params?: unknown[]) => {
-          sent.push(normalized(text));
-          return target.query(text, params);
+          const rewritten = rewrite?.(text, params);
+          const actualText = rewritten ?? text;
+          const actualParams = rewritten === undefined ? params : undefined;
+          sent.push(normalized(actualText));
+          return target.query(actualText, actualParams);
         };
       }
       if (property === "constructor") return target.constructor;
@@ -97,9 +103,11 @@ describe("commit outcome on a wrapped PGlite client that hides its protocol stre
     client = undefined;
   });
 
-  function openBackend() {
+  function openBackend(
+    rewrite?: (text: string, params?: unknown[]) => string | undefined,
+  ) {
     if (client === undefined) throw new Error("PGlite is not open.");
-    return createPostgresBackend(drizzle(wrapClient(client, sent)), {
+    return createPostgresBackend(drizzle(wrapClient(client, sent, rewrite)), {
       prepareStatements: false,
       vector: false,
     });
@@ -125,28 +133,16 @@ describe("commit outcome on a wrapped PGlite client that hides its protocol stre
   it("rejects as rolled back a transaction whose caught failure aborted it", async () => {
     const backend = openBackend();
     const store = createAdapterStore(wrappedGraph, backend);
+    // Keep the backend undecorated (a decorated `getNode` is effect-bearing
+    // under CONTRACT.md Terms + G2); fail the bundled `getNode` query at the
+    // wrapped client boundary instead.
     const failingStore = createAdapterStore(
       wrappedGraph,
-      deriveBackend(backend, {
-        transactionWithNative: (run, options) =>
-          backend.transactionWithNative(
-            (target, native) =>
-              run(
-                deriveBackend(target, {
-                  getNode: async (): Promise<NodeRow | undefined> => {
-                    await target.execute(
-                      asCompiledRowsSql(
-                        sql.raw("SELECT * FROM wrapped_missing_relation"),
-                      ),
-                    );
-                    return undefined;
-                  },
-                }),
-                native,
-              ),
-            options,
-          ),
-      }),
+      openBackend((_text, params) =>
+        params?.includes("missing") === true ?
+          "SELECT * FROM wrapped_missing_relation"
+        : undefined,
+      ),
     );
 
     const outcome = await failingStore

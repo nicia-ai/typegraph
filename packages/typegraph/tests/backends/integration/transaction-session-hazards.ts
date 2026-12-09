@@ -2525,15 +2525,20 @@ export function registerTransactionSessionHazardTests(
         await source.store.nodes.HzItem.create({ label: "m1" }, { id: "m1" });
         artifact = await planMerge(target, [source]);
         const mark = gated.trace.length;
-        const unit = await target.transaction(async (tx) => {
-          captured = tx;
-          const status = await statusOf(
-            tx.nodes.HzItem.bulkHardDelete([asNodeId("s1")]),
-          );
-          // The apply settles inside the callback that started it.
-          await apply;
-          return status;
-        });
+        // `gatedBackend` decorates pre-savepoint reads (`getNodes`/`findEdges`),
+        // which are effect-bearing under CONTRACT.md Terms + G2; failing inside
+        // the savepoint therefore dooms the transaction at settlement.
+        let unit: Status | undefined;
+        await expect(
+          target.transaction(async (tx) => {
+            captured = tx;
+            unit = await statusOf(
+              tx.nodes.HzItem.bulkHardDelete([asNodeId("s1")]),
+            );
+            // The apply settles inside the callback that started it.
+            await apply;
+          }),
+        ).rejects.toBeInstanceOf(TransactionDoomedError);
         const error = await requireDefined(apply);
         expect({
           unit,
@@ -2665,20 +2670,23 @@ export function registerTransactionSessionHazardTests(
         await store.nodes.HzItem.bulkCreate([
           { props: { label: "s1" }, id: "s1" },
         ]);
-        const result = await store.transaction(async (tx) => {
-          const unit = statusOf(
-            tx.nodes.HzItem.bulkHardDelete([asNodeId("s1")]),
-          );
-          // Started while the unit's savepoint is open.
-          await insideUnit.opened;
-          sibling = refusalOf(
-            tx.nodes.HzNote.create({ body: "sibling" }, { id: "sibling" }),
-          );
-          siblingStarted.open();
-          return { unit: await unit, sibling: await sibling };
-        });
+        let result: Readonly<{ unit: Status; sibling: Refusal }> | undefined;
+        await expect(
+          store.transaction(async (tx) => {
+            const unit = statusOf(
+              tx.nodes.HzItem.bulkHardDelete([asNodeId("s1")]),
+            );
+            // Started while the unit's savepoint is open.
+            await insideUnit.opened;
+            sibling = refusalOf(
+              tx.nodes.HzNote.create({ body: "sibling" }, { id: "sibling" }),
+            );
+            siblingStarted.open();
+            result = { unit: await unit, sibling: await sibling };
+          }),
+        ).rejects.toBeInstanceOf(TransactionDoomedError);
         expect({
-          ...result,
+          ...requireDefined(result),
           siblingStatements: statementsMentioning(gated.trace, "'sibling'"),
           notes: await ids(() => store.nodes.HzNote.find()),
           items: await ids(() => store.nodes.HzItem.find()),
@@ -2710,19 +2718,22 @@ export function registerTransactionSessionHazardTests(
         await store.nodes.HzItem.bulkCreate([
           { props: { label: "s1" }, id: "s1" },
         ]);
-        const result = await store.transaction(async (tx) => {
-          const unit = statusOf(
-            tx.nodes.HzItem.bulkHardDelete([asNodeId("s1")]),
-          );
-          await insideUnit.opened;
-          sibling = refusalOf(
-            tx.nodes.HzItem.upsertById("upserted", { label: "upserted" }),
-          );
-          siblingStarted.open();
-          return { unit: await unit, sibling: await sibling };
-        });
+        let result: Readonly<{ unit: Status; sibling: Refusal }> | undefined;
+        await expect(
+          store.transaction(async (tx) => {
+            const unit = statusOf(
+              tx.nodes.HzItem.bulkHardDelete([asNodeId("s1")]),
+            );
+            await insideUnit.opened;
+            sibling = refusalOf(
+              tx.nodes.HzItem.upsertById("upserted", { label: "upserted" }),
+            );
+            siblingStarted.open();
+            result = { unit: await unit, sibling: await sibling };
+          }),
+        ).rejects.toBeInstanceOf(TransactionDoomedError);
         expect({
-          ...result,
+          ...requireDefined(result),
           siblingStatements: statementsMentioning(gated.trace, "'upserted'"),
           items: await ids(() => store.nodes.HzItem.find()),
         }).toEqual({
@@ -2754,10 +2765,15 @@ export function registerTransactionSessionHazardTests(
         await store.nodes.HzItem.bulkCreate([
           { props: { label: "s1" }, id: "s1" },
         ]);
-        const unit = await store.transaction(async (tx) => {
-          captured = tx;
-          return statusOf(tx.nodes.HzItem.bulkHardDelete([asNodeId("s1")]));
-        });
+        let unit: Status | undefined;
+        await expect(
+          store.transaction(async (tx) => {
+            captured = tx;
+            unit = await statusOf(
+              tx.nodes.HzItem.bulkHardDelete([asNodeId("s1")]),
+            );
+          }),
+        ).rejects.toBeInstanceOf(TransactionDoomedError);
         expect({ unit, requestInsideUnit }).toEqual({
           unit: "rejected",
           requestInsideUnit: SAVEPOINT_OPEN_REFUSAL,
@@ -4952,13 +4968,27 @@ export function registerTransactionSessionHazardTests(
               { history: true },
             );
             await store.nodes.HzItem.create({ label: "s1" }, { id: "s1" });
-            const observed = await inCallerTransaction(
+            let observed:
+              | Readonly<{
+                  first: Status | undefined;
+                  second: unknown;
+                  callbackRan: boolean;
+                  secondStatements: number;
+                }>
+              | undefined;
+            const outerOutcome = await inCallerTransaction(
               context,
               root,
               callerBegun,
               async (native) => {
-                const first = store.withRecordedTransaction(native, (tx) =>
-                  statusOf(tx.nodes.HzItem.bulkHardDelete([asNodeId("s1")])),
+                let firstStatus: Status | undefined;
+                const first = store.withRecordedTransaction(
+                  native,
+                  async (tx) => {
+                    firstStatus = await statusOf(
+                      tx.nodes.HzItem.bulkHardDelete([asNodeId("s1")]),
+                    );
+                  },
                 );
                 await reached.opened;
                 const mark = gated.trace.length;
@@ -4983,20 +5013,30 @@ export function registerTransactionSessionHazardTests(
                   "hz-second",
                 );
                 requireDefined(release)();
-                const firstOutcome = await first;
-                return {
-                  first: firstOutcome.result,
+                await expect(first).rejects.toBeInstanceOf(
+                  TransactionDoomedError,
+                );
+                observed = {
+                  first: firstStatus,
                   second,
                   callbackRan,
                   secondStatements: secondStatements.length,
                 };
               },
+            ).then(
+              () => "committed" as const,
+              (error: unknown) => error,
             );
+            expect(
+              outerOutcome instanceof TransactionDoomedError ? "doomed" : (
+                outerOutcome
+              ),
+            ).toBe(callerBegun ? "committed" : "doomed");
             expectOnLane(
               context,
               acceptedOr(
                 {
-                  ...observed,
+                  ...requireDefined(observed),
                   live: await ids(() => store.nodes.HzItem.find()),
                   recorded: await countRows(root, "recordedNodes", graph.id),
                 },
@@ -5567,18 +5607,23 @@ export function registerTransactionSessionHazardTests(
           { props: { label: "s2" }, id: "s2" },
           { props: { label: "s3" }, id: "s3" },
         ]);
-        const unit = await store.transaction(async (tx) => {
-          iterator = tx
-            .query()
-            .from("HzItem", "item")
-            .select((select) => select.item.id)
-            .orderBy("item", "id")
-            .stream({ batchSize: 1 })
-            [Symbol.asyncIterator]();
-          const first = await iterator.next();
-          yielded.push(first.value);
-          return statusOf(tx.nodes.HzItem.bulkHardDelete([asNodeId("s2")]));
-        });
+        let unit: Status | undefined;
+        await expect(
+          store.transaction(async (tx) => {
+            iterator = tx
+              .query()
+              .from("HzItem", "item")
+              .select((select) => select.item.id)
+              .orderBy("item", "id")
+              .stream({ batchSize: 1 })
+              [Symbol.asyncIterator]();
+            const first = await iterator.next();
+            yielded.push(first.value);
+            unit = await statusOf(
+              tx.nodes.HzItem.bulkHardDelete([asNodeId("s2")]),
+            );
+          }),
+        ).rejects.toBeInstanceOf(TransactionDoomedError);
         expect({
           unit,
           yielded,

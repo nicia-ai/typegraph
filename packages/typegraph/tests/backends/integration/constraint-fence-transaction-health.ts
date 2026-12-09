@@ -34,6 +34,7 @@ import {
   projectGraphBackend,
 } from "../../../src/backend/derive-backend";
 import { type GraphBackend } from "../../../src/backend/types";
+import { TransactionDoomedError } from "../../../src/errors";
 import { type IntegrationTestContext } from "./test-context";
 
 const HEALTH_EMAIL_UNIQUE = {
@@ -73,25 +74,43 @@ const healthGraph = defineGraph({
 });
 
 /** The same backend with the uniqueness PROBE blinded, so the claim refuses. */
-function backendWithoutUniquenessProbe(backend: GraphBackend): GraphBackend {
+function backendWithoutUniquenessProbe(
+  backend: GraphBackend,
+): Readonly<{ backend: GraphBackend; probeInvoked: () => boolean }> {
+  let invoked = false;
   // Over a PROJECTION, not over the store's own backend object: that one is
   // frozen, and a decoration Proxy cannot shadow a non-configurable member.
   // `projectGraphBackend` is the audited way to get an unfrozen copy.
-  return deriveBackend(projectGraphBackend(backend), {
-    checkUnique: () => Promise.resolve(undefined),
-    checkUniqueBatch: () => Promise.resolve([]),
-    transaction: (run, options) =>
-      backend.transaction(
-        (target) =>
-          run(
-            deriveBackend(target, {
-              checkUnique: () => Promise.resolve(undefined),
-              checkUniqueBatch: () => Promise.resolve([]),
-            }),
-          ),
-        options,
-      ),
-  });
+  return {
+    probeInvoked: () => invoked,
+    backend: deriveBackend(projectGraphBackend(backend), {
+      checkUnique: () => {
+        invoked = true;
+        return Promise.resolve(undefined);
+      },
+      checkUniqueBatch: () => {
+        invoked = true;
+        return Promise.resolve([]);
+      },
+      transaction: (run, options) =>
+        backend.transaction(
+          (target) =>
+            run(
+              deriveBackend(target, {
+                checkUnique: () => {
+                  invoked = true;
+                  return Promise.resolve(undefined);
+                },
+                checkUniqueBatch: () => {
+                  invoked = true;
+                  return Promise.resolve([]);
+                },
+              }),
+            ),
+          options,
+        ),
+    }),
+  };
 }
 
 export function registerConstraintFenceTransactionHealthTests(
@@ -140,28 +159,59 @@ export function registerConstraintFenceTransactionHealthTests(
         { id: "health-claim-incumbent" },
       );
 
-      const blindStore = createStore(
-        healthGraph,
-        backendWithoutUniquenessProbe(store.backend),
-      );
+      const blinded = backendWithoutUniquenessProbe(store.backend);
+      const blindStore = createStore(healthGraph, blinded.backend);
 
-      await blindStore.transaction(async (tx) => {
-        await expect(
-          tx.nodes.HealthContractor.create(
-            { email: "claim@health.example" },
-            { id: "health-claim-challenger" },
-          ),
-        ).rejects.toThrow(UniquenessError);
+      // On paths that call the decorated `checkUnique` before `insertUnique`,
+      // CONTRACT.md Terms + G2 classifies the decorated member as
+      // effect-bearing, so the subsequent refusal dooms the transaction. On
+      // paths whose bundled fused command refuses directly without calling the
+      // decorated `checkUnique`, the transaction stays usable.
+      let followUpOutcome: "written" | "doomed" | "other" = "other";
+      const txOutcome = await blindStore
+        .transaction(async (tx) => {
+          await expect(
+            tx.nodes.HealthContractor.create(
+              { email: "claim@health.example" },
+              { id: "health-claim-challenger" },
+            ),
+          ).rejects.toThrow(UniquenessError);
 
-        await tx.nodes.HealthNote.create(
-          { body: "after the claim refusal" },
-          { id: "health-claim-note" },
+          followUpOutcome = await tx.nodes.HealthNote.create(
+            { body: "after the claim refusal" },
+            { id: "health-claim-note" },
+          ).then(
+            () => "written" as const,
+            (error: unknown) =>
+              error instanceof TransactionDoomedError ? "doomed" : "other",
+          );
+        })
+        .then(
+          () => "committed" as const,
+          (error: unknown) =>
+            error instanceof TransactionDoomedError ? "doomed" : error,
         );
-      });
 
-      expect(
-        await store.nodes.HealthNote.getById("health-claim-note" as never),
-      ).toMatchObject({ body: "after the claim refusal" });
+      const note = await store.nodes.HealthNote.getById(
+        "health-claim-note" as never,
+      );
+      expect({
+        followUpOutcome,
+        txOutcome,
+        noteBody: note?.body,
+      }).toEqual(
+        blinded.probeInvoked() ?
+          {
+            followUpOutcome: "doomed",
+            txOutcome: "doomed",
+            noteBody: undefined,
+          }
+        : {
+            followUpOutcome: "written",
+            txOutcome: "committed",
+            noteBody: "after the claim refusal",
+          },
+      );
       expect(
         await store.nodes.HealthContractor.getById(
           "health-claim-challenger" as never,
