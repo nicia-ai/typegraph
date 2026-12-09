@@ -39,6 +39,7 @@ import {
 import { sql } from "../query/sql-fragment";
 import {
   asCompiledControlRowsSql,
+  asCompiledControlStatementSql,
   hasControlIntent,
   hasReadIntent,
   hasWriteIntent,
@@ -69,7 +70,11 @@ import {
   resolveRegisteredAtomicSqlBatchExecutor,
 } from "./capabilities/atomic-sql-program";
 import { carryGraphCommandPortSessionMetadata } from "./command-contract";
-import { backendKeys, carryBackendEvidenceForGate } from "./derive-backend";
+import {
+  backendDerivationChain,
+  backendKeys,
+  carryBackendEvidenceForGate,
+} from "./derive-backend";
 import {
   attachLazyBackendGate,
   getAttachedLazyBackendGateState,
@@ -95,6 +100,7 @@ import {
   isBundledNodeSetUpdateMember,
   markBundledNodeSetUpdateMember,
 } from "./node-set-update-bindings";
+import { isSavepointlessSession } from "./session-savepoint";
 import {
   beginSyncFulfilledCapture,
   clearSyncFulfilledCapture,
@@ -267,8 +273,66 @@ interface GateState {
   readonly raw: TransactionBackend;
   readonly native: NativeTransactionState;
   readonly trustedBundled: boolean;
+  readonly bundledBase: TransactionBackend | undefined;
   probePromise: Promise<void> | undefined;
   probeDispatchQuery: object | undefined;
+}
+
+function resolveBundledBase(
+  raw: TransactionBackend,
+  trustedBundled: boolean,
+): TransactionBackend | undefined {
+  if (trustedBundled) return raw;
+  for (const link of backendDerivationChain(raw)) {
+    if (isBundledTransactionBackend(link)) {
+      return link as TransactionBackend;
+    }
+  }
+  return undefined;
+}
+
+function isMemberTrustedBundled(
+  state: GateState,
+  property: PropertyKey,
+  fn: unknown,
+): boolean {
+  if (state.trustedBundled) return true;
+  const base = state.bundledBase;
+  if (base === undefined) return false;
+  return Reflect.get(base, property, base) === fn;
+}
+
+function isCommandPortExecuteTrustedBundled(
+  state: GateState,
+  rawPort: GraphCommandPort,
+): boolean {
+  if (state.trustedBundled) return true;
+  if (!isBundledCommandsExecute(rawPort.execute)) return false;
+  const base = state.bundledBase;
+  if (base === undefined) return false;
+  const baseCommands: unknown = Reflect.get(base, "commands", base);
+  return (
+    typeof baseCommands === "object" &&
+    baseCommands !== null &&
+    Reflect.get(baseCommands, "execute", baseCommands) === rawPort.execute
+  );
+}
+
+function isSubObjectMemberTrustedBundled(
+  state: GateState,
+  groupName: string,
+  property: PropertyKey,
+  fn: unknown,
+): boolean {
+  if (state.trustedBundled) return true;
+  const base = state.bundledBase;
+  if (base === undefined) return false;
+  const baseSub: unknown = Reflect.get(base, groupName, base);
+  return (
+    typeof baseSub === "object" &&
+    baseSub !== null &&
+    Reflect.get(baseSub, property, baseSub) === fn
+  );
 }
 
 interface GatedCarrier {
@@ -522,10 +586,11 @@ function recordResolvedOutcome(
   kind: StatementKind,
   resolved: unknown,
   ownerOp: OperationEffectOwner | undefined,
+  memberTrustedBundled = state.trustedBundled,
 ): void {
   if (
     doesStatementOutcomeCountAsEffect({
-      trustedBundled: state.trustedBundled,
+      trustedBundled: memberTrustedBundled,
       member,
       kind,
       outcome: { status: "resolved", value: resolved },
@@ -679,8 +744,9 @@ function handleStatementRejection(
   error: unknown,
   ownerOp?: OperationEffectOwner,
   insertContext?: InsertRejectionContext,
+  memberTrustedBundled = state.trustedBundled,
 ): never {
-  const { raw, native, trustedBundled } = state;
+  const { raw, native } = state;
 
   // 1. Check whether the database engine itself ended the transaction
   //    (e.g., SQLite trigger `RAISE(ROLLBACK)` or closed libSQL tx handle).
@@ -694,7 +760,7 @@ function handleStatementRejection(
   //    savepoint rolled back cleanly.
   if (
     isAtomicProgram &&
-    trustedBundled &&
+    memberTrustedBundled &&
     isBundledAtomicProgramRefusal(error)
   ) {
     throw error;
@@ -727,13 +793,13 @@ function handleStatementRejection(
   if (kind === "effect") {
     if (
       doesStatementOutcomeCountAsEffect({
-        trustedBundled,
+        trustedBundled: memberTrustedBundled,
         member,
         kind,
         outcome: { status: "rejected", error, insertContext },
       })
     ) {
-      if (!state.trustedBundled && isUpdateNoRowError(member, error)) {
+      if (!memberTrustedBundled && isUpdateNoRowError(member, error)) {
         // On a decorated/custom backend, a zero-row update error cannot prove
         // the wrapper had no side effects if the Store call ultimately fails,
         // so mark `hasEffect` without dooming mid-call: if the Store retries
@@ -856,8 +922,10 @@ function executeGatedCall(
   cleanup: Readonly<{ kind: "rollback" | "release" }> | undefined,
   isAtomicProgram: boolean,
   insertContext?: InsertRejectionContext,
+  memberTrustedBundled?: boolean,
 ): unknown {
   const state = carrier[GATE_STATE];
+  const effectiveTrustedBundled = memberTrustedBundled ?? state.trustedBundled;
   let preCheck: "ok" | "needs-probe";
   try {
     preCheck = checkPreStatementSync(state, cleanup);
@@ -882,6 +950,7 @@ function executeGatedCall(
         syncError,
         ownerOp,
         insertContext,
+        effectiveTrustedBundled,
       );
     }
     if (
@@ -892,7 +961,14 @@ function executeGatedCall(
     ) {
       return (result as Promise<unknown>).then(
         (resolved) => {
-          recordResolvedOutcome(state, member, kind, resolved, ownerOp);
+          recordResolvedOutcome(
+            state,
+            member,
+            kind,
+            resolved,
+            ownerOp,
+            effectiveTrustedBundled,
+          );
           return resolved;
         },
         (error: unknown) =>
@@ -904,10 +980,18 @@ function executeGatedCall(
             error,
             ownerOp,
             insertContext,
+            effectiveTrustedBundled,
           ),
       );
     }
-    recordResolvedOutcome(state, member, kind, result, ownerOp);
+    recordResolvedOutcome(
+      state,
+      member,
+      kind,
+      result,
+      ownerOp,
+      effectiveTrustedBundled,
+    );
     return result;
   };
 
@@ -927,13 +1011,161 @@ function executeGatedCall(
 // Sub-object, command port, and atomic program gating
 // ---------------------------------------------------------------------------
 
+function isRefusedOrUnsupportedCommandResult(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  const outcome = (value as { outcome?: unknown }).outcome;
+  return outcome === "unsupported" || outcome === "rejected";
+}
+
+async function executeSavepointGuardedCustomCommand(
+  carrier: GatedCarrier,
+  rawPort: GraphCommandPort,
+  command: Parameters<GraphCommandPort["execute"]>[0],
+  context: Parameters<GraphCommandPort["execute"]>[1],
+  ordinal: number,
+): ReturnType<GraphCommandPort["execute"]> {
+  const state = carrier[GATE_STATE];
+  const executeStatement = Reflect.get(
+    state.raw,
+    "executeStatement",
+    state.raw,
+  );
+  if (typeof executeStatement !== "function") {
+    return (await executeGatedCall(
+      carrier,
+      "commands.execute",
+      "effect",
+      () => rawPort.execute(command, context),
+      undefined,
+      false,
+      undefined,
+      false,
+    )) as Awaited<ReturnType<GraphCommandPort["execute"]>>;
+  }
+  const savepointName = `typegraph_cmd_probe_${String(ordinal)}`;
+  await executeGatedCall(
+    carrier,
+    "executeStatement",
+    "control",
+    () =>
+      executeStatement.call(
+        state.raw,
+        asCompiledControlStatementSql(sql.raw(`SAVEPOINT ${savepointName}`)),
+      ),
+    undefined,
+    false,
+    undefined,
+    false,
+  );
+  const ownerOp = resolveOwnerOperation(carrier, state.native);
+  let result: Awaited<ReturnType<GraphCommandPort["execute"]>>;
+  try {
+    result = await rawPort.execute(command, context);
+  } catch (error) {
+    handleStatementRejection(
+      state,
+      "commands.execute",
+      "effect",
+      false,
+      error,
+      ownerOp,
+      undefined,
+      false,
+    );
+  }
+  if (isRefusedOrUnsupportedCommandResult(result)) {
+    try {
+      await executeGatedCall(
+        carrier,
+        "executeStatement",
+        "control",
+        () =>
+          executeStatement.call(
+            state.raw,
+            asCompiledControlStatementSql(
+              sql.raw(`ROLLBACK TO SAVEPOINT ${savepointName}`),
+            ),
+          ),
+        { kind: "rollback" },
+        false,
+        undefined,
+        false,
+      );
+      await executeGatedCall(
+        carrier,
+        "executeStatement",
+        "control",
+        () =>
+          executeStatement.call(
+            state.raw,
+            asCompiledControlStatementSql(
+              sql.raw(`RELEASE SAVEPOINT ${savepointName}`),
+            ),
+          ),
+        { kind: "release" },
+        false,
+        undefined,
+        false,
+      );
+    } catch (recoveryError) {
+      doomNativeTransaction(state.native, recoveryError);
+      throw recoveryError;
+    }
+    return result;
+  }
+  recordResolvedOutcome(
+    state,
+    "commands.execute",
+    "effect",
+    result,
+    ownerOp,
+    false,
+  );
+  await executeGatedCall(
+    carrier,
+    "executeStatement",
+    "control",
+    () =>
+      executeStatement.call(
+        state.raw,
+        asCompiledControlStatementSql(
+          sql.raw(`RELEASE SAVEPOINT ${savepointName}`),
+        ),
+      ),
+    { kind: "release" },
+    false,
+    undefined,
+    false,
+  );
+  return result;
+}
+
 function createGatedCommandPort(
   carrier: GatedCarrier,
   rawPort: GraphCommandPort,
 ): GraphCommandPort {
+  const state = carrier[GATE_STATE];
+  const portTrustedBundled = isCommandPortExecuteTrustedBundled(state, rawPort);
+  let probeCounter = 0;
   const gatedPort: GraphCommandPort = {
     session: rawPort.session,
     execute(command, context) {
+      if (
+        !portTrustedBundled &&
+        (state.native.calls.callerCallbackDepth ?? 0) > 0 &&
+        typeof Reflect.get(state.raw, "executeStatement", state.raw) ===
+          "function" &&
+        !isSavepointlessSession(state.raw)
+      ) {
+        probeCounter += 1;
+        return executeSavepointGuardedCustomCommand(
+          carrier,
+          rawPort,
+          command,
+          context,
+          probeCounter,
+        );
+      }
       return executeGatedCall(
         carrier,
         "commands.execute",
@@ -941,13 +1173,12 @@ function createGatedCommandPort(
         () => rawPort.execute(command, context),
         undefined,
         false,
+        undefined,
+        portTrustedBundled,
       ) as ReturnType<GraphCommandPort["execute"]>;
     },
   };
-  if (
-    carrier[GATE_STATE].trustedBundled &&
-    isBundledCommandsExecute(rawPort.execute)
-  ) {
+  if (portTrustedBundled && isBundledCommandsExecute(rawPort.execute)) {
     markBundledCommandsExecute(gatedPort.execute);
   }
   carryGraphCommandPortSessionMetadata(rawPort, gatedPort);
@@ -990,8 +1221,14 @@ function createGatedSubObject(
       const value: unknown = Reflect.get(subObject, property, subObject);
       if (typeof value !== "function") return value;
       const qualified = `${memberName}.${String(property)}`;
+      const memberTrustedBundled = isSubObjectMemberTrustedBundled(
+        carrier[GATE_STATE],
+        memberName,
+        property,
+        value,
+      );
       const statementKind = classifySubObjectMember(
-        carrier[GATE_STATE].trustedBundled,
+        memberTrustedBundled,
         memberName,
         property,
       );
@@ -1003,6 +1240,8 @@ function createGatedSubObject(
           () => Reflect.apply(value, subObject, args),
           undefined,
           false,
+          undefined,
+          memberTrustedBundled,
         );
     },
     has(_target, property) {
@@ -1399,6 +1638,7 @@ function wrapCustomTransactionWithProxy<Engine extends TransactionBackend>(
     }
     const statementKind: StatementKind = memberClass;
     const isInsertReceiptMember = NODE_INSERT_RECEIPT_MEMBERS.has(property);
+    const memberTrustedBundled = isMemberTrustedBundled(state, property, fn);
     const wrappedFunction = (...args: readonly unknown[]) =>
       executeGatedCall(
         ownerCarrier,
@@ -1410,6 +1650,7 @@ function wrapCustomTransactionWithProxy<Engine extends TransactionBackend>(
         isInsertReceiptMember ?
           { member: fn, firstArgument: args[0] }
         : undefined,
+        memberTrustedBundled,
       );
     if (isBundledNodeSetUpdateMember(fn)) {
       markBundledNodeSetUpdateMember(wrappedFunction);
@@ -1930,6 +2171,7 @@ export function wrapTransactionWithGate<Engine extends TransactionBackend>(
     raw,
     native,
     trustedBundled,
+    bundledBase: resolveBundledBase(raw, trustedBundled),
     probePromise: undefined,
     probeDispatchQuery: undefined,
   };
@@ -2086,4 +2328,25 @@ export function unwrapTransactionGate(target: object): object {
     return attachedLazyState.raw;
   }
   return target;
+}
+
+/**
+ * Whether `target.insertNodeIfAbsent` is the undecorated bundled backend's own
+ * implementation (and therefore trustworthy as a proven no-change refusal).
+ */
+export function isBundledInsertNodeIfAbsentMember(target: object): boolean {
+  const unwrapped = unwrapTransactionGate(target);
+  if (isBundledTransactionBackend(unwrapped)) return true;
+  const member: unknown = Reflect.get(
+    unwrapped,
+    "insertNodeIfAbsent",
+    unwrapped,
+  );
+  if (typeof member !== "function") return false;
+  for (const link of backendDerivationChain(unwrapped)) {
+    if (isBundledTransactionBackend(link)) {
+      return Reflect.get(link, "insertNodeIfAbsent", link) === member;
+    }
+  }
+  return false;
 }

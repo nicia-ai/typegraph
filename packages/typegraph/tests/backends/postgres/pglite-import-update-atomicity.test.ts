@@ -20,6 +20,7 @@ import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import { defineGraph, defineNode, type GraphBackend } from "../../../src";
+import { deriveBackend } from "../../../src/backend/derive-backend";
 import { createLocalPgliteBackend } from "../../../src/backend/postgres/pglite";
 import { rowPropsToObject } from "../../../src/backend/types";
 import {
@@ -109,22 +110,57 @@ function letRivalClaimTheKeyFirst(backend: GraphBackend): void {
   const runTransaction = backend.transaction;
   vi.spyOn(backend, "transaction").mockImplementation((run, options) =>
     runTransaction(async (target) => {
+      const checkUnique = target.checkUnique;
+      const checkUniqueBatch = target.checkUniqueBatch;
       const insertUnique = target.insertUnique;
       let armed = true;
-      return run({
-        ...target,
-        insertUnique: async (params) => {
-          if (armed && params.nodeId !== RIVAL) {
-            armed = false;
-            await insertUnique({
-              ...params,
-              nodeId: RIVAL,
-              concreteKind: RIVAL,
-            });
-          }
-          return insertUnique(params);
-        },
-      });
+      async function plantRival(
+        graphId: string,
+        nodeKind: string,
+        constraintName: string,
+        keys: readonly string[],
+      ): Promise<void> {
+        if (!armed) return;
+        const contested = keys.find((key) => key.includes(CONTESTED_EMAIL));
+        if (contested === undefined) return;
+        armed = false;
+        await insertUnique({
+          graphId,
+          nodeKind,
+          constraintName,
+          key: contested,
+          nodeId: RIVAL,
+          concreteKind: RIVAL,
+        });
+      }
+      return run(
+        deriveBackend(target, {
+          checkUnique: async (params) => {
+            const row = await checkUnique(params);
+            await plantRival(
+              params.graphId,
+              params.nodeKind,
+              params.constraintName,
+              [params.key],
+            );
+            return row;
+          },
+          ...(checkUniqueBatch === undefined ?
+            {}
+          : {
+              checkUniqueBatch: async (params) => {
+                const rows = await checkUniqueBatch(params);
+                await plantRival(
+                  params.graphId,
+                  params.nodeKind,
+                  params.constraintName,
+                  params.keys,
+                );
+                return rows;
+              },
+            }),
+        }),
+      );
     }, options),
   );
 }

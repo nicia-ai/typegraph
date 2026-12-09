@@ -110,8 +110,8 @@ const EXCLUDED_COUNT = 5;
 // members, removing 14 eager reads: 379 -> 365.
 const TOTAL_ROW_COUNT = 365;
 const ANNOTATED_RESIDUE_KEYS = [
-  "backend/migrate-recorded-time.ts:168#executeStatement",
-  "backend/migrate-recorded-time.ts:175#executeStatement",
+  "backend/migrate-recorded-time.ts:171#executeStatement",
+  "backend/migrate-recorded-time.ts:178#executeStatement",
   "identity/sql-target.ts:101#executeStatement",
   "identity/sql-target.ts:155#executeStatement",
   "store/recorded-capture/guards.ts:78#executeStatement",

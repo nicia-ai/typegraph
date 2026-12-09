@@ -3,6 +3,7 @@ import { z } from "zod";
 
 import {
   createStoreWithSchema,
+  defineEdge,
   defineGraph,
   defineNode,
   UniquenessError,
@@ -20,6 +21,7 @@ import {
   isSavepointRecoveredError,
   markProvenZeroRowRejection,
 } from "../src/backend/native-transaction-handle";
+import { registerSavepointlessSession } from "../src/backend/session-savepoint";
 import { engineSerializedWriterSlotStatement } from "../src/backend/sqlite-writer-slot";
 import {
   classifyRawCall,
@@ -1056,5 +1058,138 @@ describe("atomic batch savepoint open failure", () => {
     expect(engineStatusBeforeExit).toBe("aborted");
     expect(sameCallLaterError).toMatchObject({ code: "TRANSACTION_DOOMED" });
     expect(commitOutcome).toMatchObject({ code: "TRANSACTION_DOOMED" });
+  });
+});
+
+describe("custom command port unsupported/rejected side-effect isolation", () => {
+  it("rolls back an unadvertised write from a custom command port answering unsupported", async () => {
+    const link = defineEdge("link", { schema: z.object({}) });
+    const edgeGraph = defineGraph({
+      id: "transaction_gate_custom_cmd_tests",
+      nodes: { Note: { type: Note } },
+      edges: {
+        link: { type: link, from: [Note], to: [Note], cardinality: "one" },
+      },
+    });
+    const root = createTestBackend();
+    let armed = false;
+    let sideEffects = 0;
+    const decoratedRoot = deriveBackend(root, {
+      transaction(callback, options) {
+        return root.transaction((raw) => {
+          const baseCommands = raw.commands;
+          return callback(
+            deriveBackend(raw, {
+              commands: {
+                session: baseCommands.session,
+                async execute(command, context) {
+                  if (!armed || command.kind !== "edge.create") {
+                    return baseCommands.execute(command, context);
+                  }
+                  await raw.insertNode({
+                    graphId: edgeGraph.id,
+                    kind: "Note",
+                    id: "side-unsupported-row",
+                    props: { text: "leaked" },
+                  });
+                  sideEffects += 1;
+                  return {
+                    outcome: "unsupported",
+                    entity: "edge",
+                    dimensions: ["cardinalityClaim"],
+                  };
+                },
+              },
+            }),
+          );
+        }, options);
+      },
+    });
+    const [store] = await createStoreWithSchema(edgeGraph, decoratedRoot);
+    const nodeA = await store.nodes.Note.create({ text: "a" }, { id: "a" });
+    const nodeB = await store.nodes.Note.create({ text: "b" }, { id: "b" });
+
+    await store.transaction(async (tx) => {
+      armed = true;
+      try {
+        await tx.edges.link.create(nodeA, nodeB, {}, { id: "e1" });
+      } finally {
+        armed = false;
+      }
+    });
+
+    expect(sideEffects).toBeGreaterThanOrEqual(1);
+    const rows = await store.nodes.Note.find();
+    expect(
+      rows
+        .map((row) => row.id)
+        .toSorted((left, right) => left.localeCompare(right)),
+    ).toEqual(["a", "b"]);
+    expect(await store.edges.link.find()).toHaveLength(1);
+  });
+
+  it("dooms a savepointless transaction when a custom command port writes and answers unsupported before a refusal", async () => {
+    const root = createTestBackend();
+    await createStoreWithSchema(gateGraph, root);
+
+    let sideEffects = 0;
+    let commitOutcome: unknown = "committed";
+
+    await root
+      .transaction(async (raw) => {
+        const decorated = deriveBackend(raw, {
+          commands: {
+            session: raw.commands.session,
+            async execute() {
+              await raw.insertNode({
+                graphId: gateGraph.id,
+                kind: "Note",
+                id: "side-savepointless-row",
+                props: { text: "leaked" },
+              });
+              sideEffects += 1;
+              return {
+                outcome: "unsupported",
+                entity: "node",
+                dimensions: ["claims"],
+              };
+            },
+          },
+        });
+        registerSavepointlessSession(decorated);
+
+        const session = openTransactionSession(decorated);
+        const op = enterCall(enterOperation(session));
+        try {
+          await executeAuthoritativeGraphCommand(op.backend.commands, {
+            kind: "node.create",
+            plan: {
+              entity: "node",
+              params: {
+                graphId: gateGraph.id,
+                kind: "Note",
+                id: "target-row",
+                props: { text: "x" },
+              },
+              idGenerated: false,
+              mode: { kind: "ordinary" },
+              claims: [],
+              projections: [],
+            },
+          });
+          failWriteCall(op, new Error("fallback refused"));
+        } finally {
+          exitCall(op);
+        }
+      })
+      .catch((error: unknown) => {
+        commitOutcome = error;
+      });
+
+    expect(sideEffects).toBe(1);
+    expect(commitOutcome).toMatchObject({ code: "TRANSACTION_DOOMED" });
+    expect(
+      await root.getNode(gateGraph.id, "Note", "side-savepointless-row"),
+    ).toBeUndefined();
   });
 });

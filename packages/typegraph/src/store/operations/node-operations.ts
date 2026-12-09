@@ -80,6 +80,7 @@ import {
 } from "../../backend/capabilities/write-fence";
 import { deriveBackend } from "../../backend/derive-backend";
 import { resolvedNodeUpdateBatchFitsBindBudget } from "../../backend/resolved-node-update-batch";
+import { isBundledInsertNodeIfAbsentMember } from "../../backend/transaction-gate";
 import {
   type EdgeRow as BackendEdgeRow,
   type GraphBackend,
@@ -1797,9 +1798,17 @@ async function finishNodeCreatePreparation<G extends GraphDef>(
   // Generated ids are fresh by construction on the ordinary path. The atomic
   // path deliberately skips this read for caller ids too: its backend program
   // owns absent-insert, tombstone-resurrection, and live-duplicate semantics.
+  // A decorated or custom `insertNodeIfAbsent` is never trusted as a proven
+  // no-change refusal (G2), so probe `getNode` first so an existing live row
+  // refuses cleanly (G1) before invoking the non-bundled insert member.
+  const probeBeforeDecoratedInsertIfAbsent =
+    insertIfAbsent && !isBundledInsertNodeIfAbsentMember(backend);
   const existingNode =
     mode === "atomic-batch" ? undefined
-    : draft.idProvided && !insertIfAbsent ?
+    : (
+      draft.idProvided &&
+      (!insertIfAbsent || probeBeforeDecoratedInsertIfAbsent)
+    ) ?
       await backend.getNode(ctx.graphId, kind, id)
     : undefined;
   if (existingNode && !existingNode.deleted_at) {

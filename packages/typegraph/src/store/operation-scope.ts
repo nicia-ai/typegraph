@@ -726,10 +726,16 @@ export async function settleStoreTransactionCallback<T>(
   // An adoption has released its setup call before reaching this boundary.
   const end: CallbackEnd = { inFlight: 0 };
   session[SESSION_CALLBACK] = end;
+  session.native.calls.callerCallbackDepth =
+    (session.native.calls.callerCallbackDepth ?? 0) + 1;
   let result: T;
   try {
     result = await invoke();
   } finally {
+    session.native.calls.callerCallbackDepth = Math.max(
+      0,
+      (session.native.calls.callerCallbackDepth ?? 1) - 1,
+    );
     end.refusal = options.refusal ?? closedCallbackError;
     const nativeDrain =
       options.closesNativeTransaction === true ?

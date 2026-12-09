@@ -65,7 +65,11 @@ import {
 } from "../../derive-backend";
 import { backendMemberAccess } from "../../member-access";
 import { GRAPH_BACKEND_MEMBER_CLASSES } from "../../member-classes";
-import type { NativeHandle } from "../../native-transaction-handle";
+import {
+  isBundledTransactionBackend,
+  type NativeHandle,
+  registerBundledTransactionBackend,
+} from "../../native-transaction-handle";
 import { registerAdmittedNodeInsertMember } from "../../node-insert-refusal";
 import type {
   AdapterBackend,
@@ -334,5 +338,9 @@ export function holdBindingMembers<Backend extends TransactionBackend>(
       overlay[key] = holdBindingPort(backend, value, writeOperation);
     }
   }
-  return deriveTransactionSessionBackend(backend, overlay as Backend);
+  const wrapped = deriveTransactionSessionBackend(backend, overlay as Backend);
+  if (isBundledTransactionBackend(backend)) {
+    registerBundledTransactionBackend(wrapped);
+  }
+  return wrapped;
 }
