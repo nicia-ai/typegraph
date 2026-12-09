@@ -97,6 +97,21 @@ const SAVEPOINT_SITES: Readonly<Record<string, Site>> = {
     count: 1,
     reason: SESSION_SAVEPOINT,
   },
+  "transaction-gate.ts#SQL SAVEPOINT": {
+    count: 1,
+    reason:
+      "executeSavepointGuardedCustomCommand: isolates a non-bundled commands.execute call inside a caller transaction so an unsupported/rejected reply rolls back any unadvertised side write before returning",
+  },
+  "transaction-gate.ts#SQL RELEASE SAVEPOINT": {
+    count: 2,
+    reason:
+      "executeSavepointGuardedCustomCommand: releases the probe savepoint after a non-bundled commands.execute resolves or rolls back",
+  },
+  "transaction-gate.ts#SQL ROLLBACK TO SAVEPOINT": {
+    count: 1,
+    reason:
+      "executeSavepointGuardedCustomCommand: rolls back any unadvertised side write when a non-bundled commands.execute answers unsupported or rejected",
+  },
   "conformance/exact-root-provenance.ts#backend.transaction": {
     count: 1,
     reason: MEMBER,

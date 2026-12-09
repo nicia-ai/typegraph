@@ -2312,23 +2312,31 @@ export function unwrapTransactionGate(target: object): object {
   return target;
 }
 
+function resolveGateStateInChain(target: object): GateState | undefined {
+  for (const link of backendDerivationChain(target)) {
+    const carrierState = (link as Partial<GatedCarrier>)[GATE_STATE];
+    if (carrierState !== undefined) return carrierState;
+    const attachedLazyState = getAttachedLazyBackendGateState(link) as
+      GateState | undefined;
+    if (attachedLazyState !== undefined) return attachedLazyState;
+  }
+  return undefined;
+}
+
 /**
- * Whether `target.insertNodeIfAbsent` is the undecorated bundled backend's own
- * implementation (and therefore trustworthy as a proven no-change refusal).
+ * Whether `target.insertNodeIfAbsent` may be invoked without a pre-read
+ * existence probe: true outside a caller transaction callback (where no
+ * enclosing caller transaction can be doomed) and true inside one when the
+ * underlying gated backend's `insertNodeIfAbsent` is the bundled member.
  */
 export function isBundledInsertNodeIfAbsentMember(target: object): boolean {
-  const unwrapped = unwrapTransactionGate(target);
-  if (isBundledTransactionBackend(unwrapped)) return true;
+  const gateState = resolveGateStateInChain(target);
+  if (gateState === undefined) return true;
+  if ((gateState.native.calls.callerCallbackDepth ?? 0) === 0) return true;
   const member: unknown = Reflect.get(
-    unwrapped,
+    gateState.raw,
     "insertNodeIfAbsent",
-    unwrapped,
+    gateState.raw,
   );
-  if (typeof member !== "function") return false;
-  for (const link of backendDerivationChain(unwrapped)) {
-    if (isBundledTransactionBackend(link)) {
-      return Reflect.get(link, "insertNodeIfAbsent", link) === member;
-    }
-  }
-  return false;
+  return isMemberTrustedBundled(gateState, "insertNodeIfAbsent", member);
 }
