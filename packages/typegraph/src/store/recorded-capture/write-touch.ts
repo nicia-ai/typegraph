@@ -27,11 +27,10 @@
  * (capture's sink builds history after-images; the witness's sink is a
  * single boolean flip).
  */
+import { registerCommandPortDelegate } from "../../backend/bundled-member-trust";
 import { assertCommandResultMatchesCommand } from "../../backend/command-contract";
 import { deriveBackend } from "../../backend/derive-backend";
 import { createDefinedMemberChecker } from "../../backend/lazy-backend";
-import { markBundledCommandsExecute } from "../../backend/native-transaction-handle";
-import { isTrustedBundledWriteTarget } from "../../backend/transaction-gate";
 import {
   type DeleteEdgesBatchParams,
   type EdgeRow,
@@ -622,15 +621,14 @@ export function buildRecordedCommandsPort(
     }
     return result;
   };
-  if (isTrustedBundledWriteTarget(target)) {
-    markBundledCommandsExecute(execute);
-  }
-  return {
+  const port: GraphCommandPort = {
     get session() {
       return target.commands.session;
     },
     execute,
   };
+  registerCommandPortDelegate(port, () => target.commands);
+  return port;
 }
 
 /**

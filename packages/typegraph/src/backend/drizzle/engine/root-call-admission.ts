@@ -59,6 +59,12 @@ import {
 } from "../../../store/root-savepoint-units";
 import { createDataKeyedBag } from "../../../utils/object";
 import {
+  isTrustedBundledMember,
+  recordBundledMemberFunction,
+  registerBundledSavepointControl,
+  resolveBundledExecuteStatementForOwner,
+} from "../../bundled-member-trust";
+import {
   backendKeys,
   deriveTransactionSessionBackend,
   type ExactBackendOverlay,
@@ -163,16 +169,19 @@ type AsyncMember = (...args: readonly unknown[]) => Promise<unknown>;
 function admittedReads(
   bag: Readonly<Record<string, unknown>>,
   handle: NativeHandle,
+  bagName: string,
 ): Readonly<Record<string, unknown>> {
   return Object.fromEntries(
     Object.entries(bag).map(([key, value]) => {
       if (typeof value !== "function") return [key, value];
       const read = value as AsyncMember;
-      return [
-        key,
-        (...args: readonly unknown[]) =>
-          admitRootRead(handle, () => read(...args)),
-      ];
+      const wrapped = (...args: readonly unknown[]) =>
+        admitRootRead(handle, () => read(...args));
+      const qualified = `${bagName}.${key}`;
+      if (isTrustedBundledMember(qualified, value)) {
+        recordBundledMemberFunction(qualified, wrapped);
+      }
+      return [key, wrapped];
     }),
   );
 }
@@ -181,14 +190,18 @@ function admittedCommandPort(
   port: GraphCommandPort,
   handle: NativeHandle,
 ): GraphCommandPort {
+  const execute: GraphCommandPort["execute"] = (command, context) =>
+    admitRootCall(
+      handle,
+      () => port.execute(command, context),
+      "backend.commands.execute()",
+    );
+  if (isTrustedBundledMember("commands.execute", port.execute)) {
+    recordBundledMemberFunction("commands.execute", execute);
+  }
   return {
     session: port.session,
-    execute: (command, context) =>
-      admitRootCall(
-        handle,
-        () => port.execute(command, context),
-        "backend.commands.execute()",
-      ),
+    execute,
   };
 }
 
@@ -201,6 +214,7 @@ function admittedMember(
     return admittedReads(
       value as Readonly<Record<string, unknown>>,
       admission.handle,
+      key,
     );
   }
   if (key === "commands" && typeof value === "object" && value !== null) {
@@ -210,36 +224,42 @@ function admittedMember(
     return value;
   }
   const member = value as AsyncMember;
+  const trusted = isTrustedBundledMember(key, value);
+  let wrapped: AsyncMember;
   if (key === SYNCHRONOUS_ADOPTION_KEY) {
-    return (...args: readonly unknown[]) => {
+    wrapped = (...args: readonly unknown[]) => {
       const adopted = admission.handleOf(args[0]);
       if (adopted !== undefined) admitRootAdoption(adopted);
       return member(...args);
     };
-  }
-  if (ADOPTION_MEMBER_KEYS.has(key)) {
-    return (...args: readonly unknown[]) => {
+  } else if (ADOPTION_MEMBER_KEYS.has(key)) {
+    wrapped = (...args: readonly unknown[]) => {
       const adopted = admission.handleOf(args[0]);
       return adopted === undefined ?
           member(...args)
         : checkRootSchemaWriteAdoption(adopted, () => member(...args));
     };
+  } else {
+    const writeOperation = backendWriteOperation(key);
+    wrapped =
+      ROOT_READ_MEMBER_KEYS.has(key) ?
+        (...args: readonly unknown[]) =>
+          admitRootRead(
+            admission.handle,
+            () => member(...args),
+            admittedWriteOperation(key, writeOperation, args),
+          )
+      : (...args: readonly unknown[]) =>
+          admitRootCall(
+            admission.handle,
+            () => member(...args),
+            admittedWriteOperation(key, writeOperation, args),
+          );
   }
-  const writeOperation = backendWriteOperation(key);
-  if (ROOT_READ_MEMBER_KEYS.has(key)) {
-    return (...args: readonly unknown[]) =>
-      admitRootRead(
-        admission.handle,
-        () => member(...args),
-        admittedWriteOperation(key, writeOperation, args),
-      );
+  if (trusted) {
+    recordBundledMemberFunction(key, wrapped);
   }
-  return (...args: readonly unknown[]) =>
-    admitRootCall(
-      admission.handle,
-      () => member(...args),
-      admittedWriteOperation(key, writeOperation, args),
-    );
+  return wrapped;
 }
 
 /**
@@ -281,21 +301,29 @@ const BINDING_MEMBER_PORTS: ReadonlySet<PropertyKey> = new Set([
 /** `port`, a nested operation port of `backend`, with its members held. */
 function holdBindingPort(
   backend: object,
+  portName: PropertyKey,
   port: object,
   writeOperation: string | undefined,
 ): object {
   const members = createDataKeyedBag<unknown>() as Record<PropertyKey, unknown>;
+  const prefix = String(portName);
   for (const key of Reflect.ownKeys(port)) {
     const value: unknown = Reflect.get(port, key, port);
-    members[key] =
-      typeof value === "function" ?
-        (...args: readonly unknown[]) =>
-          holdBindingCall(
-            backend,
-            () => Reflect.apply(value, port, args),
-            writeOperation,
-          )
-      : value;
+    if (typeof value === "function") {
+      const wrapped = (...args: readonly unknown[]) =>
+        holdBindingCall(
+          backend,
+          () => Reflect.apply(value, port, args),
+          writeOperation,
+        );
+      const qualified = `${prefix}.${String(key)}`;
+      if (isTrustedBundledMember(qualified, value)) {
+        recordBundledMemberFunction(qualified, wrapped);
+      }
+      members[key] = wrapped;
+    } else {
+      members[key] = value;
+    }
   }
   return members;
 }
@@ -318,6 +346,7 @@ export function holdBindingMembers<Backend extends TransactionBackend>(
   backend: Backend,
 ): Backend {
   const overlay = createDataKeyedBag<unknown>() as Record<PropertyKey, unknown>;
+  const trustedMembers: (readonly [PropertyKey, unknown])[] = [];
   for (const key of backendKeys(backend)) {
     const value: unknown = Reflect.get(backend, key, backend);
     const writeOperation = backendWriteOperation(key);
@@ -328,6 +357,9 @@ export function holdBindingMembers<Backend extends TransactionBackend>(
           () => Reflect.apply(value, backend, args),
           admittedWriteOperation(key, writeOperation, args),
         );
+      if (isTrustedBundledMember(key, value)) {
+        trustedMembers.push([key, admitted]);
+      }
       registerAdmittedNodeInsertMember(key, admitted, value);
       overlay[key] = admitted;
     } else if (
@@ -335,12 +367,22 @@ export function holdBindingMembers<Backend extends TransactionBackend>(
       typeof value === "object" &&
       value !== null
     ) {
-      overlay[key] = holdBindingPort(backend, value, writeOperation);
+      overlay[key] = holdBindingPort(backend, key, value, writeOperation);
     }
   }
   const wrapped = deriveTransactionSessionBackend(backend, overlay as Backend);
   if (isBundledTransactionBackend(backend)) {
-    registerBundledTransactionBackend(wrapped);
+    registerBundledTransactionBackend(wrapped, { skipSnapshot: true });
+    for (const [memberKey, memberFunction] of trustedMembers) {
+      recordBundledMemberFunction(memberKey, memberFunction, wrapped);
+    }
+    registerBundledSavepointControl(wrapped, () =>
+      resolveBundledExecuteStatementForOwner(backend),
+    );
+  } else {
+    for (const [memberKey, memberFunction] of trustedMembers) {
+      recordBundledMemberFunction(memberKey, memberFunction);
+    }
   }
   return wrapped;
 }

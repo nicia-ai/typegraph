@@ -29,6 +29,7 @@ export const PGLITE_TEST_FILES = [
   "tests/contribution-rebuild-lock.test.ts",
   "tests/create-batch-row-lock-order-pglite.test.ts",
   "tests/custom-command-port-sibling-savepoint-pglite.test.ts",
+  "tests/decorated-execute-effect-pglite.test.ts",
   "tests/durable-edge-match-identity.test.ts",
   "tests/edge-acyclicity.test.ts",
   "tests/edge-convergence-command.test.ts",

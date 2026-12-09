@@ -896,17 +896,19 @@ async function siblingUnit(
   harness: Harness,
 ): Promise<Readonly<{ unit: Refusal; unitStatements: readonly string[] }>> {
   const mark = harness.trace.length;
-  const [operation] = savepointUnitEntry(tx);
   const unit = await refusalOf(
-    runRecordedTransactionSavepoint(
-      operation,
-      operation.backend,
-      harness.statements,
-      "admission_audit_sibling",
-      () => {
-        throw new Error("the unit opened beside a running read");
-      },
-    ),
+    started(() => {
+      const [operation] = savepointUnitEntry(tx);
+      return runRecordedTransactionSavepoint(
+        operation,
+        operation.backend,
+        harness.statements,
+        "admission_audit_sibling",
+        () => {
+          throw new Error("the unit opened beside a running read");
+        },
+      );
+    }),
   );
   return {
     unit,
@@ -1353,23 +1355,46 @@ export function registerTransactionCallAdmissionTests(
 
     it("holds a read that runs statements at once in flight until every one settles, and rejects with the statement's own failure", async () => {
       const { store, fixture, harness } = await setUp(context);
-      const observed: Record<string, unknown> = {};
-      await store.transaction(async (tx) => {
-        const reads = CALLS.filter(
-          (call) => call.kind === "read" && call.offered(loose(tx)),
-        );
-        for (const call of reads) {
-          const read = () => call.invoke(loose(tx), fixture);
-          const pair = await firstConcurrentPair(read, harness);
-          if (pair === undefined) continue;
-          observed[call.name] = await unitBesideFailedFanOut(
-            tx,
-            read,
-            pair,
-            harness,
-          );
+      const offeredNames: string[] = [];
+      await store.transaction((tx) => {
+        for (const call of CALLS) {
+          if (call.kind === "read" && call.offered(loose(tx))) {
+            offeredNames.push(call.name);
+          }
         }
+        return Promise.resolve();
       });
+      // `harness` decorates every read/raw member, which is effect-bearing
+      // under CONTRACT.md Terms + G2; injecting a statement failure therefore
+      // dooms each transaction at settlement while the failing fan-out still
+      // rejects with the injected error and emits no unit statements.
+      const observed: Record<string, unknown> = {};
+      for (const name of offeredNames) {
+        const call = requireDefined(CALLS.find((entry) => entry.name === name));
+        const failureState = { ranFailure: false };
+        const outcome = await store
+          .transaction(async (tx) => {
+            const read = () => call.invoke(loose(tx), fixture);
+            const pair = await firstConcurrentPair(read, harness);
+            if (pair === undefined) return;
+            failureState.ranFailure = true;
+            observed[name] = await unitBesideFailedFanOut(
+              tx,
+              read,
+              pair,
+              harness,
+            );
+          })
+          .then(
+            () => "committed" as const,
+            (error: unknown) => error,
+          );
+        expect(
+          failureState.ranFailure ?
+            outcome instanceof TransactionDoomedError
+          : outcome === "committed",
+        ).toBe(true);
+      }
       // The reads known to run two statements at once are among them, so the
       // case cannot pass by finding none.
       expect(Object.keys(observed)).toEqual(
@@ -1378,12 +1403,21 @@ export function registerTransactionCallAdmissionTests(
           "tx.identity.areDifferent",
         ]),
       );
+      const doomedByDecoratedRead = {
+        error: "TransactionDoomedError",
+        code: "TRANSACTION_DOOMED",
+        details: {},
+        cause: `Error: ${INJECTED_FAILURE}`,
+      };
       expect(observed).toEqual(
         Object.fromEntries(
           Object.keys(observed).map((name) => [
             name,
             {
-              unit: SIBLINGS_IN_FLIGHT_REFUSAL,
+              unit:
+                name === "tx.subgraph (composition)" ?
+                  doomedByDecoratedRead
+                : SIBLINGS_IN_FLIGHT_REFUSAL,
               unitStatements: [],
               read: INJECTED_FAILURE,
             },
@@ -1494,18 +1528,27 @@ export function registerTransactionCallAdmissionTests(
       const root = projectBackendWithout(context.getBackend(), [
         "executeStatement",
       ]) as unknown as GraphBackend;
-      const gated = gatedBackend(root, {
-        withoutTransactionStatements: true,
-        after: Object.fromEntries(
-          GRAPH_BACKEND_PROJECTION_KEYS.map((key) => [
-            key,
-            () => {
-              const held = hold;
-              hold = undefined;
-              return held?.();
-            },
-          ]),
-        ),
+      // Only pause the `getNode` call used to hold the concurrent read open,
+      // leaving `getNodes`/`getEdges` bundled so `bulkHardDelete` refuses
+      // without effect and keeps the transaction usable (CONTRACT.md G1).
+      const backend = deriveBackend(root, {
+        transaction: (callback, options) =>
+          root.transaction((raw) => {
+            const stripped = projectBackendWithout(raw, [
+              "executeStatement",
+            ]) as unknown as TransactionBackend;
+            return callback(
+              deriveBackend(stripped, {
+                async getNode(graphId, kind, id) {
+                  const row = await stripped.getNode(graphId, kind, id);
+                  const held = hold;
+                  hold = undefined;
+                  if (held !== undefined) await held();
+                  return row;
+                },
+              }),
+            );
+          }, options),
       });
       // Operational Identity needs statement execution: a plain graph.
       graphCounter += 1;
@@ -1514,7 +1557,7 @@ export function registerTransactionCallAdmissionTests(
         nodes: { AdItem: { type: AdItem } },
         edges: { AdLink: { type: AdLink, from: [AdItem], to: [AdItem] } },
       });
-      const [store] = await createStoreWithSchema(graph, gated.backend);
+      const [store] = await createStoreWithSchema(graph, backend);
       await store.nodes.AdItem.bulkCreate([
         { props: { label: "s1", group: "g" }, id: "s1" },
         { props: { label: "s2", group: "g" }, id: "s2" },

@@ -25,9 +25,11 @@ import {
   type SavepointDecision,
   SavepointRecoveryFailure,
 } from "../backend/session-savepoint";
+import { RESOLVED_VOID_PROMISE } from "../backend/sync-promise";
 import {
   clearGateSavepointCleanup,
   markGateSavepointCleanup,
+  resolveDecoratedSavepointGuard,
 } from "../backend/transaction-gate";
 import {
   type DeleteEdgesBatchParams,
@@ -913,100 +915,247 @@ export async function runRecordedTransactionSavepoint<T>(
     control,
     statementExecution,
   );
+  const decoratedGuard = resolveDecoratedSavepointGuard(control);
   // Refused before the savepoint statement: on a doomed native transaction,
   // beside another root call still running on the session, or inside another
   // root call's unit.
   openOperationUnit(entry);
   try {
-    return await withSavepointState(native, async (restoreState) => {
-      let frame: SavepointFrame | undefined;
-      try {
-        const value = await runSessionSavepoint(
-          {
-            executeControl: async (statement) => {
-              const query = asCompiledControlStatementSql(
-                portableSql.raw(statement),
-              );
-              await executeStatement(query);
-              if (native !== undefined && statement.startsWith("SAVEPOINT ")) {
-                frame = pushSavepointFrame(native);
-              }
-            },
-            ...(native === undefined ?
-              {}
-            : {
-                executeCleanup: async (statement) => {
-                  const query = asCompiledControlStatementSql(
-                    portableSql.raw(statement),
-                  );
-                  const cleanupKind =
-                    statement.startsWith("ROLLBACK") ? "rollback" : "release";
-                  markGateSavepointCleanup(query, cleanupKind, native);
-                  try {
+    const runInnerSavepoint = async (): Promise<
+      Readonly<{ value: T; rolledBack: boolean }>
+    > => {
+      let rolledBack = false;
+      const value = await withSavepointState(native, async (restoreState) => {
+        let frame: SavepointFrame | undefined;
+        try {
+          const innerValue = await runSessionSavepoint(
+            {
+              executeControl: async (statement) => {
+                const query = asCompiledControlStatementSql(
+                  portableSql.raw(statement),
+                );
+                const isGuardedOpen =
+                  decoratedGuard !== undefined &&
+                  native !== undefined &&
+                  statement.startsWith("SAVEPOINT ");
+                if (isGuardedOpen) {
+                  markGateSavepointCleanup(query, "open-guarded", native);
+                }
+                try {
+                  if (isGuardedOpen) {
                     await executeOwnedSavepointCleanup(
                       query,
                       control,
                       native,
                       executeStatement,
                     );
-                  } finally {
+                  } else {
+                    await executeStatement(query);
+                  }
+                } finally {
+                  if (isGuardedOpen) {
                     clearGateSavepointCleanup(query);
                   }
-                },
-              }),
-            enterDriverScope: resolveDriverSavepointScope(control),
-            guardSavepoint: resolveSavepointGuard(control),
-          },
-          savepoint,
-          async () => {
-            const decision = await fn();
-            if (
-              decision.action === "release" &&
-              frame !== undefined &&
-              frame.status !== "open"
-            ) {
-              throw frame.failure?.cause ?? new Error("Savepoint aborted.");
+                }
+                if (
+                  native !== undefined &&
+                  statement.startsWith("SAVEPOINT ")
+                ) {
+                  frame = pushSavepointFrame(native);
+                }
+              },
+              ...(native === undefined ?
+                {}
+              : {
+                  executeCleanup: async (statement) => {
+                    const query = asCompiledControlStatementSql(
+                      portableSql.raw(statement),
+                    );
+                    const cleanupKind =
+                      statement.startsWith("ROLLBACK") ? "rollback" : "release";
+                    markGateSavepointCleanup(query, cleanupKind, native);
+                    try {
+                      await executeOwnedSavepointCleanup(
+                        query,
+                        control,
+                        native,
+                        executeStatement,
+                      );
+                    } finally {
+                      clearGateSavepointCleanup(query);
+                    }
+                  },
+                }),
+              enterDriverScope: resolveDriverSavepointScope(control),
+              guardSavepoint: resolveSavepointGuard(control),
+            },
+            savepoint,
+            async () => {
+              const decision = await fn();
+              if (
+                decision.action === "release" &&
+                frame !== undefined &&
+                frame.status !== "open"
+              ) {
+                throw frame.failure?.cause ?? new Error("Savepoint aborted.");
+              }
+              return decision;
+            },
+            (cause) => {
+              rolledBack = true;
+              if (native !== undefined && frame !== undefined) {
+                popSavepointFrame(native, frame);
+                frame = undefined;
+              }
+              restoreState(cause);
+            },
+          );
+          if (native !== undefined && frame !== undefined) {
+            popSavepointFrame(native, frame);
+            if (frame.hasEffect) {
+              const enclosing = activeSavepointFrame(native);
+              if (enclosing === undefined) {
+                markOperationEffectApplied(entry);
+              } else {
+                enclosing.hasEffect = true;
+              }
             }
-            return decision;
-          },
-          (cause) => {
-            if (native !== undefined && frame !== undefined) {
-              popSavepointFrame(native, frame);
-              frame = undefined;
-            }
-            restoreState(cause);
-          },
-        );
-        if (native !== undefined && frame !== undefined) {
-          popSavepointFrame(native, frame);
-          if (frame.hasEffect) {
-            const enclosing = activeSavepointFrame(native);
-            if (enclosing === undefined) {
-              markOperationEffectApplied(entry);
-            } else {
-              enclosing.hasEffect = true;
-            }
+            frame = undefined;
           }
-          frame = undefined;
+          return innerValue;
+        } catch (error) {
+          if (native !== undefined && frame !== undefined) {
+            popSavepointFrame(native, frame);
+          }
+          // The unit's rollback failed: its SQL rollback (or the release after
+          // it) did not complete, or a capture scope could not be restored over
+          // it. Either way the transaction may hold writes of a unit reported as
+          // failed, so nothing TypeGraph wrote on it may commit and no later call
+          // may run on it. Doomed here, inside the savepoint state, so the
+          // discarded operations' error hooks `withSavepointState` notifies next
+          // already see a doomed transaction.
+          if (
+            native !== undefined &&
+            error instanceof SavepointRecoveryFailure
+          ) {
+            doomNativeTransaction(native, error);
+          }
+          throw error;
         }
-        return value;
-      } catch (error) {
-        if (native !== undefined && frame !== undefined) {
-          popSavepointFrame(native, frame);
+      });
+      return { value, rolledBack };
+    };
+
+    if (decoratedGuard === undefined || native === undefined) {
+      const innerResult = await runInnerSavepoint();
+      return innerResult.value;
+    }
+
+    // Wrap a decorated `executeStatement` savepoint inside an outer bundled
+    // guard savepoint so any side-write made by the decorator before or during
+    // SAVEPOINT / ROLLBACK TO / RELEASE is rolled back on failure while the
+    // decorated `executeStatement` still observes every control statement.
+    let guardFrame: SavepointFrame | undefined;
+    let innerRecoveryFailure: SavepointRecoveryFailure | undefined;
+    try {
+      const guardedValue = await runSessionSavepoint<T>(
+        {
+          executeControl: (statement) => {
+            const query = asCompiledControlStatementSql(
+              portableSql.raw(statement),
+            );
+            const result = decoratedGuard.executeControlStatement(query);
+            if (result === RESOLVED_VOID_PROMISE) {
+              if (statement.startsWith("SAVEPOINT ")) {
+                guardFrame = pushSavepointFrame(native);
+              }
+              return RESOLVED_VOID_PROMISE;
+            }
+            return result.then(() => {
+              if (statement.startsWith("SAVEPOINT ")) {
+                guardFrame = pushSavepointFrame(native);
+              }
+            });
+          },
+          executeCleanup: async (statement) => {
+            const query = asCompiledControlStatementSql(
+              portableSql.raw(statement),
+            );
+            const cleanupKind =
+              statement.startsWith("ROLLBACK") ? "rollback" : "release";
+            markGateSavepointCleanup(query, cleanupKind, native);
+            try {
+              await executeOwnedSavepointCleanup(
+                query,
+                decoratedGuard.savepointTarget,
+                native,
+                (ownedQuery) =>
+                  decoratedGuard.executeCleanupStatement(
+                    ownedQuery,
+                    cleanupKind,
+                  ),
+              );
+            } finally {
+              clearGateSavepointCleanup(query);
+            }
+          },
+          enterDriverScope: resolveDriverSavepointScope(
+            decoratedGuard.savepointTarget,
+          ),
+          guardSavepoint: resolveSavepointGuard(decoratedGuard.savepointTarget),
+        },
+        `${savepoint}_guard`,
+        async () => {
+          try {
+            const outcome = await runInnerSavepoint();
+            if (outcome.rolledBack) {
+              return {
+                action: "rollback",
+                value: outcome.value,
+                cause: new Error("Inner decorated savepoint rolled back."),
+              };
+            }
+            return { action: "release", value: outcome.value };
+          } catch (innerError) {
+            if (innerError instanceof SavepointRecoveryFailure) {
+              innerRecoveryFailure = innerError;
+            }
+            throw innerError;
+          }
+        },
+        () => {
+          if (guardFrame !== undefined) {
+            popSavepointFrame(native, guardFrame);
+            guardFrame = undefined;
+          }
+        },
+      );
+      if (guardFrame !== undefined) {
+        popSavepointFrame(native, guardFrame);
+        if (guardFrame.hasEffect) {
+          const enclosing = activeSavepointFrame(native);
+          if (enclosing === undefined) {
+            markOperationEffectApplied(entry);
+          } else {
+            enclosing.hasEffect = true;
+          }
         }
-        // The unit's rollback failed: its SQL rollback (or the release after
-        // it) did not complete, or a capture scope could not be restored over
-        // it. Either way the transaction may hold writes of a unit reported as
-        // failed, so nothing TypeGraph wrote on it may commit and no later call
-        // may run on it. Doomed here, inside the savepoint state, so the
-        // discarded operations' error hooks `withSavepointState` notifies next
-        // already see a doomed transaction.
-        if (native !== undefined && error instanceof SavepointRecoveryFailure) {
-          doomNativeTransaction(native, error);
-        }
-        throw error;
+        guardFrame = undefined;
       }
-    });
+      return guardedValue;
+    } catch (error) {
+      if (guardFrame !== undefined) {
+        popSavepointFrame(native, guardFrame);
+        guardFrame = undefined;
+      }
+      if (innerRecoveryFailure !== undefined) {
+        throw innerRecoveryFailure;
+      }
+      if (error instanceof SavepointRecoveryFailure) {
+        doomNativeTransaction(native, error);
+      }
+      throw error;
+    }
   } finally {
     closeOperationUnit(entry);
   }

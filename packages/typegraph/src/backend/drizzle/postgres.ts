@@ -129,6 +129,7 @@ import {
   IDENTITY_ADVISORY_LOCK_NAMESPACE,
   RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE,
 } from "../advisory-lock-namespaces";
+import { recordBundledMemberFunction } from "../bundled-member-trust";
 import {
   type AtomicEdgeConvergenceInput,
   type AtomicEdgeConvergenceResult,
@@ -5792,14 +5793,36 @@ function createTransactionBackend(
   registerBundledTransactionBackend(backend);
 
   if (sessionAtomicBatchAdapter !== undefined) {
+    recordBundledMemberFunction(
+      "atomicSqlProgram.executeAtomicBatch",
+      sessionAtomicBatchAdapter.executeAtomicBatch,
+    );
     registerAtomicSqlProgram(backend, sessionAtomicBatchAdapter);
-    const mutateEdges = requireDefined(
-      backend.executeAtomicEdgeMutationProgram,
+    const mutateNodes = requireDefined(
+      backend.executeAtomicNodeResolvedMutationSet,
+    );
+    const mutateEdges = resolvedSetOnlyEdgeMutationProgram(
+      requireDefined(backend.executeAtomicEdgeMutationProgram),
+    );
+    const replaceNodes = requireDefined(
+      backend.executeAtomicNodeReplacementBatch,
+    );
+    recordBundledMemberFunction(
+      "atomicMutationProgram.mutateNodes",
+      mutateNodes,
+    );
+    recordBundledMemberFunction(
+      "atomicMutationProgram.mutateEdges",
+      mutateEdges,
+    );
+    recordBundledMemberFunction(
+      "atomicMutationProgram.replaceNodes",
+      replaceNodes,
     );
     registerAtomicMutationPrograms(backend, {
-      mutateNodes: requireDefined(backend.executeAtomicNodeResolvedMutationSet),
-      mutateEdges: resolvedSetOnlyEdgeMutationProgram(mutateEdges),
-      replaceNodes: requireDefined(backend.executeAtomicNodeReplacementBatch),
+      mutateNodes,
+      mutateEdges,
+      replaceNodes,
     });
   }
 

@@ -66,47 +66,15 @@
  * adoption boundaries use.
  */
 import { ConfigurationError, TransactionClosedError } from "../errors";
+import { recordBundledBackendSnapshot } from "./bundled-member-trust";
 import { backendDerivationChain } from "./derive-backend";
+import { markLazyBackendBundled } from "./lazy-backend";
 import { nativeTransactionRegistry } from "./native-transaction-registry";
 
 const BUNDLED_TRANSACTION_BACKENDS = new WeakSet<object>();
-/** Private symbol key recognized by lazy backends to report their bundled base. */
-export const BUNDLED_TRANSACTION_BASE_KEY: unique symbol = Symbol(
-  "typegraph.bundledTransactionBase",
-);
 const PROVEN_ZERO_ROW_REJECTIONS = new WeakSet<object>();
 const SAVEPOINT_RECOVERED_ERRORS = new WeakSet<object>();
-const BUNDLED_GUARDED_EDGE_CLAIM_MARK: unique symbol = Symbol(
-  "typegraph.bundledGuardedEdgeClaim",
-);
-const BUNDLED_COMMANDS_EXECUTE_MARK: unique symbol = Symbol(
-  "typegraph.bundledCommandsExecute",
-);
 const INTERVAL_PROBES = new WeakMap<object, () => boolean>();
-
-/** Marks a bundled `claimEdgeCardinalityGuarded` function as trusted no-change on refusal. */
-export function markBundledGuardedEdgeClaim(member: object): void {
-  (member as { [BUNDLED_GUARDED_EDGE_CLAIM_MARK]?: true })[
-    BUNDLED_GUARDED_EDGE_CLAIM_MARK
-  ] = true;
-}
-
-/** Whether `member` is a bundled, undecorated `claimEdgeCardinalityGuarded` implementation. */
-export function isBundledGuardedEdgeClaim(member: object): boolean {
-  return Object.hasOwn(member, BUNDLED_GUARDED_EDGE_CLAIM_MARK);
-}
-
-/** Marks a bundled `commands.execute` function as trusted no-change on claim conflict refusal. */
-export function markBundledCommandsExecute(member: object): void {
-  (member as { [BUNDLED_COMMANDS_EXECUTE_MARK]?: true })[
-    BUNDLED_COMMANDS_EXECUTE_MARK
-  ] = true;
-}
-
-/** Whether `member` is a bundled, undecorated `commands.execute` implementation. */
-export function isBundledCommandsExecute(member: object): boolean {
-  return Object.hasOwn(member, BUNDLED_COMMANDS_EXECUTE_MARK);
-}
 
 /**
  * Marks an error minted by TypeGraph's bundled `UPDATE ... RETURNING *`
@@ -218,25 +186,16 @@ function readBoundTransactionRecord(
 
 /**
  * Registers an undecorated bundled transaction backend created by TypeGraph's
- * own SQLite or PostgreSQL adapter. A Proxy or `deriveBackend` wrapper around
- * it is NOT in this set, so custom/decorated members fail closed.
+ * own SQLite or PostgreSQL adapter and captures its factory member functions
+ * privately for per-call function-identity trust verification.
  */
 export function registerBundledTransactionBackend<T extends object>(
   backend: T,
+  options?: Readonly<{ skipSnapshot?: boolean }>,
 ): T {
   BUNDLED_TRANSACTION_BACKENDS.add(backend);
-  if (
-    !Object.hasOwn(backend, BUNDLED_TRANSACTION_BASE_KEY) &&
-    Object.isExtensible(backend)
-  ) {
-    try {
-      Object.defineProperty(backend, BUNDLED_TRANSACTION_BASE_KEY, {
-        value: backend,
-        configurable: true,
-      });
-    } catch {
-      // Proxy-backed lazy objects resolve `BUNDLED_TRANSACTION_BASE_KEY` in their own trap.
-    }
+  if (options?.skipSnapshot !== true && !markLazyBackendBundled(backend)) {
+    recordBundledBackendSnapshot(backend);
   }
   return backend;
 }
@@ -244,33 +203,6 @@ export function registerBundledTransactionBackend<T extends object>(
 /** Whether `backend` is an undecorated bundled transaction backend. */
 export function isBundledTransactionBackend(backend: object): boolean {
   return BUNDLED_TRANSACTION_BACKENDS.has(backend);
-}
-
-/**
- * Resolves the underlying bundled transaction backend behind a Proxy or
- * derived wrapper, verified against `BUNDLED_TRANSACTION_BACKENDS`.
- */
-export function resolveBundledTransactionBaseViaSymbol(
-  backend: object,
-): object | undefined {
-  if (BUNDLED_TRANSACTION_BACKENDS.has(backend)) return backend;
-  try {
-    const candidate: unknown = Reflect.get(
-      backend,
-      BUNDLED_TRANSACTION_BASE_KEY,
-      backend,
-    );
-    if (
-      typeof candidate === "object" &&
-      candidate !== null &&
-      BUNDLED_TRANSACTION_BACKENDS.has(candidate)
-    ) {
-      return candidate;
-    }
-  } catch {
-    return undefined;
-  }
-  return undefined;
 }
 
 /**

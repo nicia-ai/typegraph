@@ -38,6 +38,7 @@
  */
 import { type z } from "zod";
 
+import { isTrustedBundledCommandPort } from "../../backend/bundled-member-trust";
 import { type UNIQUE_SIDECAR_BATCH } from "../../backend/capabilities/bundle-registry";
 import {
   supportsNodeCreatePlan,
@@ -48,7 +49,6 @@ import {
   type ClaimsVerdictThunk,
 } from "../../backend/capabilities/resolve";
 import { executeAuthoritativeGraphCommand } from "../../backend/command-contract";
-import { isBundledCommandsExecute } from "../../backend/native-transaction-handle";
 import type { UpdateNodeSetResult } from "../../backend/types";
 import {
   type BackendIdentity,
@@ -668,7 +668,7 @@ export function createWriteSession(
         }
         if (
           work.claim.constraints.length > 0 &&
-          !isBundledCommandsExecute(target.commands.execute)
+          !isTrustedBundledCommandPort(target.commands)
         ) {
           await checkUniquenessConstraints(
             {

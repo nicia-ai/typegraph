@@ -1488,8 +1488,56 @@ export function registerTransactionSessionHazardTests(
 
       const gated = gatedBackend(root, { withoutTransactionStatements: true });
       const narrowed = createStore(graph, gated.backend);
-      await narrowed.transaction(async (tx) => {
-        const mark = gated.calls.length;
+      // `gatedBackend` decorates `getNodes`/`getEdges`, which are effect-bearing
+      // under CONTRACT.md Terms + G2; refusing after calling a decorated member
+      // therefore dooms the transaction at settlement.
+      await expect(
+        narrowed.transaction(async (tx) => {
+          const mark = gated.calls.length;
+          expect(
+            await refusalOf(
+              tx.nodes.HzNote.bulkHardDelete([first.id, second.id]),
+            ),
+          ).toEqual(STATEMENT_EXECUTION_REFUSAL);
+          expect(
+            gated.calls
+              .slice(mark)
+              .filter((call) => call.startsWith("hardDelete")),
+          ).toEqual([]);
+        }),
+      ).rejects.toBeInstanceOf(TransactionDoomedError);
+      await expect(
+        narrowed.transaction(async (tx) => {
+          const mark = gated.calls.length;
+          expect(
+            await refusalOf(tx.edges.hzLinks.bulkHardDelete([right.id])),
+          ).toEqual(STATEMENT_EXECUTION_REFUSAL);
+          expect(
+            gated.calls
+              .slice(mark)
+              .filter((call) => call.startsWith("hardDelete")),
+          ).toEqual([]);
+        }),
+      ).rejects.toBeInstanceOf(TransactionDoomedError);
+      // On an undecorated target lacking only `executeStatement`, the bundled
+      // pre-reads remain side-effect-free, so both refusals keep the
+      // transaction usable (CONTRACT.md G1).
+      const undecoratedNarrowed = createStore(
+        graph,
+        deriveBackend(root, {
+          transaction: (callback, options) =>
+            root.transaction(
+              (raw) =>
+                callback(
+                  projectBackendWithout(raw, [
+                    "executeStatement",
+                  ]) as unknown as TransactionBackend,
+                ),
+              options,
+            ),
+        }),
+      );
+      await undecoratedNarrowed.transaction(async (tx) => {
         expect(
           await refusalOf(
             tx.nodes.HzNote.bulkHardDelete([first.id, second.id]),
@@ -1498,11 +1546,6 @@ export function registerTransactionSessionHazardTests(
         expect(
           await refusalOf(tx.edges.hzLinks.bulkHardDelete([right.id])),
         ).toEqual(STATEMENT_EXECUTION_REFUSAL);
-        expect(
-          gated.calls
-            .slice(mark)
-            .filter((call) => call.startsWith("hardDelete")),
-        ).toEqual([]);
         await expect(tx.nodes.HzNote.count()).resolves.toBe(4);
       });
       await expect(
@@ -2464,16 +2507,22 @@ export function registerTransactionSessionHazardTests(
             );
           },
         });
+        // `failingMerge` uses `gatedBackend`, which decorates pre-savepoint
+        // reads (`execute`/`getNodes`) as effect-bearing under CONTRACT.md
+        // Terms + G2; failing inside the savepoint therefore dooms the
+        // transaction at settlement.
         let apply: Status | undefined;
         arm();
-        await target.transaction(async (tx) => {
-          captured = tx as unknown as CapturedTransaction;
-          apply = await statusOf(
-            applyMergePlanInTransaction(target, tx, artifact),
-          );
-          captured = undefined;
-          await child;
-        });
+        await expect(
+          target.transaction(async (tx) => {
+            captured = tx as unknown as CapturedTransaction;
+            apply = await statusOf(
+              applyMergePlanInTransaction(target, tx, artifact),
+            );
+            captured = undefined;
+            await child;
+          }),
+        ).rejects.toBeInstanceOf(TransactionDoomedError);
         expect({
           apply,
           child: await child,
@@ -2569,26 +2618,30 @@ export function registerTransactionSessionHazardTests(
             child = refusalOf(tx.nodes.HzNote.create({ body: "from onError" }));
           },
         });
+        // `failingMerge` uses `gatedBackend`, which decorates pre-savepoint
+        // reads (`execute`/`getNodes`) as effect-bearing under CONTRACT.md
+        // Terms + G2; failing inside the savepoint therefore dooms the
+        // transaction at settlement.
+        let observed: Readonly<{ apply: Status; child: Refusal }> | undefined;
         arm();
-        const { result, receipt } = await target.transactionWithReceipt(
-          async (tx) => {
+        await expect(
+          target.transactionWithReceipt(async (tx) => {
             captured = tx as unknown as CapturedTransaction;
             const apply = await statusOf(
               applyMergePlanInTransaction(target, tx, artifact),
             );
-            return { apply, child: await child };
-          },
-        );
+            observed = { apply, child: await child };
+            return observed;
+          }),
+        ).rejects.toBeInstanceOf(TransactionDoomedError);
         expect({
-          ...result,
+          ...observed,
           childStatements: statementsMentioning(trace, "from onError"),
-          receiptTotal: receipt.writes.total,
           notes: await countOf(() => target.nodes.HzNote.find()),
         }).toEqual({
           apply: "rejected",
           child: SAVEPOINT_OPEN_REFUSAL,
           childStatements: [],
-          receiptTotal: 0,
           notes: 0,
         });
       });
@@ -5391,9 +5444,17 @@ export function registerTransactionSessionHazardTests(
           { props: { label: "s1" }, id: "s1" },
         ]);
         gated.calls.length = 0;
-        const attempt = await store.transaction((tx) =>
-          refusalOf(tx.nodes.HzItem.bulkHardDelete([asNodeId("s1")])),
-        );
+        // `gatedBackend` decorates `getNodes`, which is effect-bearing under
+        // CONTRACT.md Terms + G2; refusing after calling it therefore dooms
+        // the transaction at settlement.
+        let attempt: Refusal | undefined;
+        await expect(
+          store.transaction(async (tx) => {
+            attempt = await refusalOf(
+              tx.nodes.HzItem.bulkHardDelete([asNodeId("s1")]),
+            );
+          }),
+        ).rejects.toBeInstanceOf(TransactionDoomedError);
         expect({
           attempt,
           rowWrites: gated.calls.filter((member) =>
@@ -5427,11 +5488,17 @@ export function registerTransactionSessionHazardTests(
           },
         );
         const [store] = await createStoreWithSchema(graph, gated.backend);
-        const attempt = await store.transaction((tx) =>
-          statusOf(
-            tx.nodes.HzItem.bulkHardDelete([asNodeId("s1"), asNodeId("s2")]),
-          ),
-        );
+        // `gatedBackend` decorates `getNodes`, which is effect-bearing under
+        // CONTRACT.md Terms + G2; refusing after calling it therefore dooms
+        // the transaction at settlement.
+        let attempt: Status | undefined;
+        await expect(
+          store.transaction(async (tx) => {
+            attempt = await statusOf(
+              tx.nodes.HzItem.bulkHardDelete([asNodeId("s1"), asNodeId("s2")]),
+            );
+          }),
+        ).rejects.toBeInstanceOf(TransactionDoomedError);
         expect({
           attempt,
           items: await ids(() => setup.nodes.HzItem.find()),

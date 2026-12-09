@@ -72,6 +72,7 @@
  *    `oneActive` population — asserted only for that decision; other
  *    cardinalities do not turn an unconditional clear into a stale-value CAS.
  */
+import { isTrustedBundledMember } from "../../backend/bundled-member-trust";
 import {
   AtomicEdgeBatchCardinalityRefusalError,
   AtomicEdgeBatchEndpointRefusalError,
@@ -97,7 +98,6 @@ import {
   executeAuthoritativeGraphCommand,
 } from "../../backend/command-contract";
 import { assertEdgeMatchIdentityBackendSupport } from "../../backend/edge-match-identity";
-import { isBundledGuardedEdgeClaim } from "../../backend/native-transaction-handle";
 import {
   type ClaimEdgeCardinalityParams,
   type EdgeConvergeCreateCommand,
@@ -315,7 +315,6 @@ import {
   type WriteTarget,
 } from "./write-session";
 import {
-  assertBulkHardDeleteRollbackControlInExistingTransaction,
   diagnoseFusedSchemaFenceNoRow,
   hasLeasedSchemaFence,
   lockSchemaVersionForStoreWrite,
@@ -1262,7 +1261,7 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
     const usesGuardedCardinalityClaim =
       constrainedAxisCount === 1 &&
       claimMode.kind === "guarded" &&
-      isBundledGuardedEdgeClaim(claimMode.claim);
+      isTrustedBundledMember("claimEdgeCardinalityGuarded", claimMode.claim);
     const usesFusedCardinalityInsert = usesGuardedCardinalityClaim;
     // A constrained convergence has to see an incumbent match before it
     // derives a cardinality refusal. Otherwise a stale root dispatcher turns a
@@ -4629,13 +4628,6 @@ async function hardDeleteEdgeBatch<G extends GraphDef>(
   ids: readonly string[],
   entry: OperationEntry,
 ): Promise<void> {
-  if (ids.length === 0) return;
-  assertBulkHardDeleteRollbackControlInExistingTransaction(
-    ctx,
-    operationEntryBackend(entry),
-    "edge.bulkHardDelete",
-    expectedKind,
-  );
   const holdsCardinalityClaim = edgeHardDeleteReleasesClaim(ctx, expectedKind);
   await runWritePlan(
     ctx,

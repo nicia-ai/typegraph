@@ -26,6 +26,7 @@ import {
   backendDerivationRoot,
 } from "./derive-backend";
 import { nativeTransactionRegistry } from "./native-transaction-registry";
+import { RESOLVED_VOID_PROMISE } from "./sync-promise";
 
 /** Submit exactly one cleanup statement on the binding that opened the unit. */
 export async function executeOwnedSavepointCleanup(
@@ -168,7 +169,10 @@ export async function runSessionSavepoint<T>(
     }
   }
 
-  await executeControl(openStatement);
+  const openResult = executeControl(openStatement);
+  if (openResult !== RESOLVED_VOID_PROMISE) {
+    await openResult;
+  }
   let decision: SavepointDecision<T>;
   try {
     decision = await decideInsideDriverScope(enterDriverScope, scope);

@@ -387,7 +387,6 @@ import {
   type WriteTarget,
 } from "./write-session";
 import {
-  assertBulkHardDeleteRollbackControlInExistingTransaction,
   diagnoseFusedSchemaFenceNoRow,
   hasLeasedSchemaFence,
   lockSchemaVersionForStoreWrite,
@@ -8691,13 +8690,6 @@ async function hardDeleteNodeBatch<G extends GraphDef>(
 ): Promise<void> {
   const backend = operationEntryBackend(entry);
   const statedIds = [...new Set(ids)];
-  if (statedIds.length === 0) return;
-  assertBulkHardDeleteRollbackControlInExistingTransaction(
-    ctx,
-    backend,
-    "node.bulkHardDelete",
-    kind,
-  );
   // Gate outside the frame, as single hardDelete gates each id: a batch that
   // names no present node takes no lock and opens no transaction.
   const gate = await getNodeRowsByIds(

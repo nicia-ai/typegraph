@@ -38,6 +38,7 @@ import {
   asCompiledSelectSql,
   asCompiledWriteRowsSql,
 } from "../src/query/sql-intent";
+import { markNativeTransactionNeedsProbe } from "../src/store/native-transaction-state";
 import {
   enterCall,
   enterOperation,
@@ -471,7 +472,6 @@ describe("liveness probe serialization for overlapping sibling calls", () => {
     const root = createTestBackend();
     await createStoreWithSchema(gateGraph, root);
 
-    let failFirstRead = true;
     let probeStarted!: () => void;
     const probeStartedPromise = new Promise<void>((resolve) => {
       probeStarted = resolve;
@@ -499,10 +499,6 @@ describe("liveness probe serialization for overlapping sibling calls", () => {
             return raw.getNode(graphId, kind, id);
           },
           execute(_query: Parameters<typeof raw.execute>[0]) {
-            if (failFirstRead) {
-              failFirstRead = false;
-              return Promise.reject(new Error("driver error without sqlstate"));
-            }
             if (probeInFlight) {
               siblingDispatchedDuringProbe += 1;
             }
@@ -513,12 +509,10 @@ describe("liveness probe serialization for overlapping sibling calls", () => {
         });
 
         const session = openTransactionSession(decorated);
-        const opInitial = enterCall(enterOperation(session));
-        const initialError = await opInitial.backend
-          .execute(asCompiledReadRowsSql(sql`SELECT 1`))
-          .catch((error: unknown) => error);
-        exitCall(opInitial);
-        expect(initialError).toBeInstanceOf(Error);
+        markNativeTransactionNeedsProbe(
+          session.native,
+          new Error("driver error without sqlstate"),
+        );
 
         // Call A triggers the liveness probe (SELECT 1), which stays pending.
         const opA = enterCall(enterOperation(session));
@@ -589,24 +583,9 @@ describe("liveness probe serialization for overlapping sibling calls", () => {
 
     await root
       .transaction(async (raw) => {
-        // Intercept directly on the bundled lazy backend before the gate attaches
-        // so `wrapTransactionWithGate` takes the in-place lazy path.
-        const origGetNode = raw.getNode;
-        let failFirstGet = true;
-        Object.defineProperty(raw, "getNode", {
-          configurable: true,
-          writable: true,
-          value: (graphId: string, kind: string, id: string) => {
-            if (failFirstGet) {
-              failFirstGet = false;
-              return Promise.reject(new Error("stripped driver error"));
-            }
-            if (probeInFlight) {
-              siblingDispatchedDuringProbe += 1;
-            }
-            return origGetNode(graphId, kind, id);
-          },
-        });
+        // Attach the in-place lazy gate first on the unmutated bundled backend,
+        // then observe probe serialization when `needs-probe` triggers.
+        const session = openTransactionSession(raw);
         Object.defineProperty(raw, "execute", {
           configurable: true,
           writable: true,
@@ -619,14 +598,10 @@ describe("liveness probe serialization for overlapping sibling calls", () => {
             return probeDeferred;
           },
         });
-
-        const session = openTransactionSession(raw);
-        const opInitial = enterCall(enterOperation(session));
-        const initialError = await opInitial.backend
-          .getNode(gateGraph.id, "Note", "missing")
-          .catch((error: unknown) => error);
-        exitCall(opInitial);
-        expect(initialError).toBeInstanceOf(Error);
+        markNativeTransactionNeedsProbe(
+          session.native,
+          new Error("stripped driver error"),
+        );
 
         const opA = enterCall(enterOperation(session));
         const opB = enterCall(enterOperation(session));
@@ -668,7 +643,6 @@ describe("liveness probe serialization for overlapping sibling calls", () => {
     const root = createTestBackend();
     await createStoreWithSchema(gateGraph, root);
 
-    let failFirstRead = true;
     let probeStarted!: () => void;
     const probeStartedPromise = new Promise<void>((resolve) => {
       probeStarted = resolve;
@@ -684,21 +658,16 @@ describe("liveness probe serialization for overlapping sibling calls", () => {
       const decorated = deriveBackend(raw, {
         execute<T>(query: Parameters<typeof raw.execute>[0]) {
           void query;
-          if (failFirstRead) {
-            failFirstRead = false;
-            return Promise.reject(new Error("transient read error"));
-          }
           probeStarted();
           return probeDeferred as Promise<readonly T[]>;
         },
       });
 
       const session = openTransactionSession(decorated);
-      const opInitial = enterCall(enterOperation(session));
-      await expect(
-        opInitial.backend.execute(asCompiledReadRowsSql(sql`SELECT 1`)),
-      ).rejects.toThrow("transient read error");
-      exitCall(opInitial);
+      markNativeTransactionNeedsProbe(
+        session.native,
+        new Error("transient read error"),
+      );
 
       const opA = enterCall(enterOperation(session));
       const callA = opA.backend.getNode(gateGraph.id, "Note", "a");
