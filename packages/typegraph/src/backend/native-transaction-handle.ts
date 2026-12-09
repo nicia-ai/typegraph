@@ -70,7 +70,8 @@ import { backendDerivationChain } from "./derive-backend";
 import { nativeTransactionRegistry } from "./native-transaction-registry";
 
 const BUNDLED_TRANSACTION_BACKENDS = new WeakSet<object>();
-const BUNDLED_BASE_SYMBOL: unique symbol = Symbol(
+/** Private symbol key recognized by lazy backends to report their bundled base. */
+export const BUNDLED_TRANSACTION_BASE_KEY: unique symbol = Symbol(
   "typegraph.bundledTransactionBase",
 );
 const PROVEN_ZERO_ROW_REJECTIONS = new WeakSet<object>();
@@ -225,16 +226,16 @@ export function registerBundledTransactionBackend<T extends object>(
 ): T {
   BUNDLED_TRANSACTION_BACKENDS.add(backend);
   if (
-    !Object.hasOwn(backend, BUNDLED_BASE_SYMBOL) &&
+    !Object.hasOwn(backend, BUNDLED_TRANSACTION_BASE_KEY) &&
     Object.isExtensible(backend)
   ) {
     try {
-      Object.defineProperty(backend, BUNDLED_BASE_SYMBOL, {
+      Object.defineProperty(backend, BUNDLED_TRANSACTION_BASE_KEY, {
         value: backend,
         configurable: true,
       });
     } catch {
-      // Proxy-backed lazy objects resolve `BUNDLED_BASE_SYMBOL` in their own trap.
+      // Proxy-backed lazy objects resolve `BUNDLED_TRANSACTION_BASE_KEY` in their own trap.
     }
   }
   return backend;
@@ -256,7 +257,7 @@ export function resolveBundledTransactionBaseViaSymbol(
   try {
     const candidate: unknown = Reflect.get(
       backend,
-      BUNDLED_BASE_SYMBOL,
+      BUNDLED_TRANSACTION_BASE_KEY,
       backend,
     );
     if (
@@ -271,9 +272,6 @@ export function resolveBundledTransactionBaseViaSymbol(
   }
   return undefined;
 }
-
-/** Private symbol key recognized by lazy backends to report their bundled base. */
-export const BUNDLED_TRANSACTION_BASE_KEY: unique symbol = BUNDLED_BASE_SYMBOL;
 
 /**
  * Whether the underlying driver explicitly reports that the native transaction

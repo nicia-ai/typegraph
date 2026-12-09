@@ -125,23 +125,21 @@ describe("portable node create effect boundary", () => {
       insertApplied = true;
       throw failure;
     };
+    const wrapInsert = <T extends (...args: never[]) => Promise<unknown>>(
+      member: T,
+    ): T =>
+      (async (...args: Parameters<T>) => {
+        const row = await member(...args);
+        failReply();
+        return row;
+      }) as T;
     const root = createTestBackend();
     const backend = deriveBackend(root, {
       transaction(callback, options) {
         return root.transaction((raw) => {
-          const wrapInsert = <T extends (...args: never[]) => Promise<unknown>>(
-            member: T | undefined,
-          ): T | undefined =>
-            member === undefined ? undefined : (
-              ((async (...args: Parameters<T>) => {
-                const row = await member(...args);
-                failReply();
-                return row;
-              }) as T)
-            );
           return callback(
             deriveBackend(raw, {
-              insertNode: requireDefined(wrapInsert(raw.insertNode)),
+              insertNode: wrapInsert(raw.insertNode),
               ...(raw.insertNodeIfAbsent === undefined ?
                 {}
               : {
