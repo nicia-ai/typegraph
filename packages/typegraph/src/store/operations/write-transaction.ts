@@ -91,6 +91,7 @@ import { engineSerializedWriterSlotStatement } from "../../backend/sqlite-writer
 import {
   clearGateSavepointCleanup,
   markGateSavepointCleanup,
+  resolveDecoratedMemberSavepointGuard,
   resolveDecoratedSavepointGuard,
 } from "../../backend/transaction-gate";
 import { type GraphBackend } from "../../backend/types";
@@ -1625,21 +1626,53 @@ function runInWriteTransactionAttempt<T>(
         }
         return apply();
       };
+      const controlTarget = recordedTransactionControlTarget(frame);
+      const writeFenceKind = resolveWriteFencePlan(target).kind;
       const needsAdoptedWriterSlotGuard =
         fenceReason !== undefined &&
         transactionMode === "existing" &&
         writeSessionOf(frame) === undefined &&
-        resolveWriteFencePlan(target).kind === "engine-serialized";
+        writeFenceKind === "engine-serialized";
       if (needsAdoptedWriterSlotGuard) {
-        const decoratedGuard = resolveDecoratedSavepointGuard(
-          recordedTransactionControlTarget(frame),
-        );
+        const decoratedGuard = resolveDecoratedSavepointGuard(controlTarget);
         if (decoratedGuard !== undefined) {
           return runWithDecoratedWriterSlotGuard(
             frame,
             decoratedGuard,
             executeWriteFrame,
           );
+        }
+      }
+      if (
+        fenceReason !== undefined &&
+        transactionMode === "existing" &&
+        needsGraphWriteLock &&
+        writeFenceKind !== "engine-serialized"
+      ) {
+        const existingSession = writeSessionOf(frame);
+        const existingHeld = operationEntrySession(frame)?.heldGraphWriteLocks;
+        const willAcquireLock =
+          existingSession?.lock === undefined &&
+          existingHeld?.get(ctx.graphId) === undefined;
+        const usesCombinedFence =
+          !options?.schemaFenceInFirstWrite &&
+          ctx.schemaVersion !== undefined &&
+          willAcquireLock &&
+          !("transaction" in target) &&
+          !hasLeasedSchemaFence(ctx, frame) &&
+          target.lockSchemaVersionAndGraphWrite !== undefined;
+        if (!usesCombinedFence && (willAcquireLock || decidesUnderLockOnly)) {
+          const decoratedGuard = resolveDecoratedMemberSavepointGuard(
+            controlTarget,
+            "execute",
+          );
+          if (decoratedGuard !== undefined) {
+            return runWithDecoratedWriterSlotGuard(
+              frame,
+              decoratedGuard,
+              executeWriteFrame,
+            );
+          }
         }
       }
       return executeWriteFrame();

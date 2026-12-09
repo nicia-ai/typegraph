@@ -2831,36 +2831,39 @@ export function bindOperationGateTarget<Engine extends TransactionBackend>(
   return bound;
 }
 
+export type BundledSavepointGuard = Readonly<{
+  executeControlStatement: BundledExecuteStatementFunction;
+  executeCleanupStatement: (
+    query: Parameters<BundledExecuteStatementFunction>[0],
+    cleanupKind: "rollback" | "release",
+  ) => Promise<void>;
+  savepointTarget: object;
+}>;
+
 /**
- * When `control` wraps a bundled backend whose `executeStatement` has been
- * decorated (not trusted-bundled), returns a bundled savepoint-control handle
- * so `runRecordedTransactionSavepoint` can wrap the decorated `executeStatement`
- * savepoint lifecycle inside an outer bundled guard savepoint. Any side-write
- * injected by a decorated `executeStatement` is rolled back by the guard if the
- * unit fails, while `control.executeStatement` still observes SAVEPOINT /
- * ROLLBACK TO / RELEASE (preserving fault-injection and routing tests).
- * Returns `undefined` when `control.executeStatement` is already trusted-bundled
- * or when no bundled owner exists.
+ * When `control` wraps a bundled backend whose `memberKey` (`executeStatement`
+ * or `execute`) has been decorated (not trusted-bundled), returns a bundled
+ * savepoint-control handle so Store savepoint / fence boundaries can wrap the
+ * decorated call inside an outer bundled guard savepoint. Any side-write
+ * injected by the decorator is rolled back by the guard if the unit fails,
+ * while the decorated member still observes its statements (preserving
+ * fault-injection and routing tests).
+ * Returns `undefined` when `memberKey` is already trusted-bundled or when no
+ * bundled owner exists.
  */
-export function resolveDecoratedSavepointGuard(control: object):
-  | Readonly<{
-      executeControlStatement: BundledExecuteStatementFunction;
-      executeCleanupStatement: (
-        query: Parameters<BundledExecuteStatementFunction>[0],
-        cleanupKind: "rollback" | "release",
-      ) => Promise<void>;
-      savepointTarget: object;
-    }>
-  | undefined {
+export function resolveDecoratedMemberSavepointGuard(
+  control: object,
+  memberKey: "executeStatement" | "execute",
+): BundledSavepointGuard | undefined {
   const gateState = resolveGateStateInChain(control);
   if (gateState === undefined) return undefined;
   if (isUnmutatedBundledLazyBackend(gateState.raw)) return undefined;
-  const rawExecuteStatement: unknown = Reflect.get(
+  const rawMember: unknown = Reflect.get(
     gateState.raw,
-    "executeStatement",
+    memberKey,
     gateState.raw,
   );
-  if (isTrustedBundledMember("executeStatement", rawExecuteStatement)) {
+  if (isTrustedBundledMember(memberKey, rawMember)) {
     return undefined;
   }
   const bundledOwner = resolveBundledSavepointOwner(gateState.raw);
@@ -2906,6 +2909,16 @@ export function resolveDecoratedSavepointGuard(control: object):
       ) as Promise<void>,
     savepointTarget: bundledOwner,
   };
+}
+
+/**
+ * Convenience wrapper for {@link resolveDecoratedMemberSavepointGuard} targeting
+ * a decorated `executeStatement` on `control`.
+ */
+export function resolveDecoratedSavepointGuard(
+  control: object,
+): BundledSavepointGuard | undefined {
+  return resolveDecoratedMemberSavepointGuard(control, "executeStatement");
 }
 
 /** Returns the unwrapped raw transaction backend behind a gated target, if any. */
