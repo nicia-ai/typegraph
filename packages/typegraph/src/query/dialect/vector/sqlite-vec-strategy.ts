@@ -192,7 +192,7 @@ function tableName(
   return vectorPhysicalName(TABLE_PREFIX, graphId, nodeKind, fieldPath);
 }
 
-export const sqliteVecStrategy: VectorStrategy = {
+export const sqliteVecStrategy: VectorStrategy = Object.freeze({
   name: "sqlite-vec",
   capabilities: SQLITE_VEC_CAPABILITIES,
 
@@ -434,4 +434,4 @@ export const sqliteVecStrategy: VectorStrategy = {
     // Dropping the vec0 virtual table removes its backing shadow tables too.
     return [`DROP TABLE IF EXISTS ${table}`];
   },
-};
+});

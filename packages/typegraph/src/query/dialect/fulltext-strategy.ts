@@ -366,7 +366,7 @@ function postgresTsquery(
   }
 }
 
-export const tsvectorStrategy: FulltextStrategy = {
+export const tsvectorStrategy: FulltextStrategy = Object.freeze({
   name: "tsvector",
   supportedModes: ALL_FULLTEXT_MODES,
   supportsSnippets: true,
@@ -547,7 +547,7 @@ export const tsvectorStrategy: FulltextStrategy = {
     const stmt = buildPkScopedBatchDelete(tableName, params);
     return stmt === undefined ? [] : [stmt];
   },
-};
+});
 
 // ============================================================
 // FTS5 strategy (SQLite)
@@ -646,7 +646,7 @@ function translateWebsearchToFts5(query: string): string {
   return tokens.join(" ");
 }
 
-export const fts5Strategy: FulltextStrategy = {
+export const fts5Strategy: FulltextStrategy = Object.freeze({
   name: "fts5",
   supportedModes: ALL_FULLTEXT_MODES,
   supportsSnippets: true,
@@ -767,4 +767,4 @@ export const fts5Strategy: FulltextStrategy = {
     const stmt = buildPkScopedBatchDelete(tableName, params);
     return stmt === undefined ? [] : [stmt];
   },
-};
+});

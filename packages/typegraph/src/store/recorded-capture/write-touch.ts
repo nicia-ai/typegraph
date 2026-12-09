@@ -27,7 +27,11 @@
  * (capture's sink builds history after-images; the witness's sink is a
  * single boolean flip).
  */
-import { registerCommandPortDelegate } from "../../backend/bundled-member-trust";
+import {
+  isFastBundledCommandPort,
+  markFastBundledCommandPort,
+  registerCommandPortDelegate,
+} from "../../backend/bundled-member-trust";
 import { assertCommandResultMatchesCommand } from "../../backend/command-contract";
 import { deriveBackend } from "../../backend/derive-backend";
 import { createDefinedMemberChecker } from "../../backend/lazy-backend";
@@ -627,7 +631,11 @@ export function buildRecordedCommandsPort(
     },
     execute,
   };
-  registerCommandPortDelegate(port, () => target.commands);
+  if (isFastBundledCommandPort(target.commands)) {
+    markFastBundledCommandPort(port);
+  } else {
+    registerCommandPortDelegate(port, () => target.commands);
+  }
   return port;
 }
 

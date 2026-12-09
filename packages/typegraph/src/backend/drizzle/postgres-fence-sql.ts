@@ -185,8 +185,8 @@ function isolationFactExpression(): SqlFragment {
 }
 
 /** The bundled PostgreSQL backend's {@link FenceSql} declaration. */
-export const postgresFenceSql: FenceSql = {
+export const postgresFenceSql: FenceSql = Object.freeze({
   lockTables: postgresTableLockSql,
   advisoryLockExpression,
   isolationFactExpression,
-};
+});

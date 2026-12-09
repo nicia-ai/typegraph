@@ -70,6 +70,43 @@ const SAVEPOINT_OWNER_PROBE_KEYS = [
 const COMMAND_PORT_DELEGATES = new WeakMap<object, () => object | undefined>();
 
 /**
+ * Module-private mark placed on TypeGraph's own frozen fast bundled command
+ * ports (and recorded-capture wrappers built directly over one), allowing O(1)
+ * recognition with zero WeakMap writes or closures on the bundled hot path.
+ */
+const FAST_BUNDLED_COMMAND_PORT = Symbol("typegraph.fastBundledCommandPort");
+
+/**
+ * Captured once when `createGatedCommandPort` builds a gated port over a
+ * custom or decorated command port, so `isTrustedBundledCommandPort` never
+ * re-reads `rawPort.execute` after the port is built.
+ */
+const GATED_COMMAND_PORT_TRUSTED = new WeakMap<object, boolean>();
+
+/** Marks a TypeGraph-owned frozen bundled command port wrapper for O(1) lookup. */
+export function markFastBundledCommandPort<T extends object>(port: T): T {
+  (port as Record<PropertyKey, unknown>)[FAST_BUNDLED_COMMAND_PORT] = true;
+  return port;
+}
+
+/** Whether `port` carries the module-private fast bundled command-port mark. */
+export function isFastBundledCommandPort(port: unknown): boolean {
+  return (
+    typeof port === "object" &&
+    port !== null &&
+    (port as Record<PropertyKey, unknown>)[FAST_BUNDLED_COMMAND_PORT] === true
+  );
+}
+
+/** Records the capture-once trust verdict of a gated custom/decorated command port. */
+export function registerGatedCommandPortTrust(
+  gatedPort: object,
+  trusted: boolean,
+): void {
+  GATED_COMMAND_PORT_TRUSTED.set(gatedPort, trusted);
+}
+
+/**
  * The single trust predicate: returns `true` if and only if `fn` is the exact
  * function created by TypeGraph's bundled backend factory (or a TypeGraph
  * internal wrapper over one) for `memberKey`.
@@ -188,15 +225,22 @@ export function registerCommandPortDelegate(
  * a trusted bundled `commands.execute` function.
  */
 export function isTrustedBundledCommandPort(port: unknown): boolean {
+  if (isFastBundledCommandPort(port)) return true;
   let current: unknown = port;
   let hops = 0;
   while (typeof current === "object" && current !== null && hops < 8) {
+    const captured = GATED_COMMAND_PORT_TRUSTED.get(current);
+    if (captured !== undefined) return captured;
+    if (isFastBundledCommandPort(current)) return true;
     const next = COMMAND_PORT_DELEGATES.get(current);
     if (next === undefined) break;
     current = next();
     hops += 1;
   }
   if (typeof current !== "object" || current === null) return false;
+  const captured = GATED_COMMAND_PORT_TRUSTED.get(current);
+  if (captured !== undefined) return captured;
+  if (isFastBundledCommandPort(current)) return true;
   const executeFunction: unknown = Reflect.get(current, "execute", current);
   return isTrustedBundledMember("commands.execute", executeFunction);
 }

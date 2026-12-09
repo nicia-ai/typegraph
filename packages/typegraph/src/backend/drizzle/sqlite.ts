@@ -702,7 +702,7 @@ function createSqliteCatalogProbes(
   operationStrategy: ReturnType<typeof createSqliteOperationStrategy>,
   serializedQueue: SerializedExecutionQueue | undefined,
 ): BackendCatalogProbes {
-  return {
+  return Object.freeze({
     tableExists(tableName: string): Promise<boolean> {
       return runWithSerializedQueue(serializedQueue, async () => {
         const rows = await executionAdapter.execute<Record<string, unknown>>(
@@ -767,12 +767,12 @@ function createSqliteCatalogProbes(
         });
       });
     },
-    indexBehavior: {
+    indexBehavior: Object.freeze({
       concurrentBuilds: false,
       hasInvalidIndexState: false,
       supportsGinFamily: false,
-    },
-  };
+    }),
+  });
 }
 
 // ============================================================

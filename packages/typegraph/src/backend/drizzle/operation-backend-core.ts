@@ -44,7 +44,6 @@ import {
 } from "../../utils/sql-errors";
 import { encodeTupleKey } from "../../utils/tuple-key";
 import { type Assert, type Equal } from "../../utils/type-assert";
-import { recordBundledMemberFunction } from "../bundled-member-trust";
 import {
   type AtomicDeleteBatchResult,
   AtomicEdgeBatchCardinalityRefusalError,
@@ -2325,10 +2324,6 @@ export function createCommonOperationFamilies(
       { operation: "insert", entity: "edge" },
     );
   }
-  recordBundledMemberFunction(
-    "claimEdgeCardinalityGuarded",
-    claimEdgeCardinalityGuarded,
-  );
 
   // Returns 0 when no row is currently active — that's the sentinel
   // `expected: { kind: "initial" }` matches against.
@@ -5349,8 +5344,10 @@ export function createCommonOperationFamilies(
     }
   }
 
-  recordBundledMemberFunction("commands.execute", executeCommand);
-  const commandsPort = { session: commandSession, execute: executeCommand };
+  const commandsPort = Object.freeze({
+    session: commandSession,
+    execute: executeCommand,
+  });
 
   async function executeNodeSetUpdate(
     params: CompareAndSetNodeParams | UpdateNodeSetParams,

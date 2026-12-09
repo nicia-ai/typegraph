@@ -610,6 +610,7 @@ function createPgvectorStrategyWithPrefixes(
       return [`DROP TABLE IF EXISTS ${table} CASCADE`];
     },
   };
+  Object.freeze(strategy);
   pgvectorStrategies.add(strategy);
   return strategy;
 }

@@ -15,12 +15,20 @@ import {
 } from "../src/backend/capabilities/atomic-sql-program";
 import { resolveFenceStatements } from "../src/backend/capabilities/write-fence";
 import { executeAuthoritativeGraphCommand } from "../src/backend/command-contract";
-import { deriveBackend } from "../src/backend/derive-backend";
+import {
+  carryBackendEvidenceForGate,
+  deriveBackend,
+} from "../src/backend/derive-backend";
 import { createSessionAtomicBatchAdapter } from "../src/backend/drizzle/execution/session-atomic-batch";
 import type { SqlExecutionAdapter } from "../src/backend/drizzle/execution/types";
 import {
+  createLazyBackendFactory,
+  getAttachedLazyBackendGateState,
+} from "../src/backend/lazy-backend";
+import {
   isSavepointRecoveredError,
   markProvenZeroRowRejection,
+  registerBundledTransactionBackend,
 } from "../src/backend/native-transaction-handle";
 import { registerSavepointlessSession } from "../src/backend/session-savepoint";
 import { engineSerializedWriterSlotStatement } from "../src/backend/sqlite-writer-slot";
@@ -577,27 +585,40 @@ describe("liveness probe serialization for overlapping sibling calls", () => {
     let probeInFlight = false;
     let siblingDispatchedDuringProbe = 0;
     let siblingDispatchedBeforeProbeSettled = -1;
+    let attachedGateState: unknown;
     let errA: unknown;
     let errB: unknown;
     let commitOutcome: unknown = "committed";
 
     await root
       .transaction(async (raw) => {
-        // Attach the in-place lazy gate first on the unmutated bundled backend,
-        // then observe probe serialization when `needs-probe` triggers.
-        const session = openTransactionSession(raw);
-        Object.defineProperty(raw, "execute", {
-          configurable: true,
-          writable: true,
-          value: () => {
-            if (probeInFlight) {
-              siblingDispatchedDuringProbe += 1;
-            }
-            probeInFlight = true;
-            probeStarted();
-            return probeDeferred;
+        // Build a lazy bundled backend whose `execute` intercepts the liveness
+        // probe without mutating an immutable bundled backend after creation.
+        const snapshot: Record<string, unknown> = {};
+        for (const key of Object.keys(raw)) {
+          snapshot[key] = Reflect.get(raw, key, raw);
+        }
+        snapshot["execute"] = () => {
+          if (probeInFlight) {
+            siblingDispatchedDuringProbe += 1;
+          }
+          probeInFlight = true;
+          probeStarted();
+          return probeDeferred;
+        };
+        const lazyFactory = createLazyBackendFactory<
+          Record<string, unknown>,
+          typeof raw
+        >([
+          {
+            name: "core",
+            build: (base) => ({ ...base }),
           },
-        });
+        ]);
+        const lazyTx = registerBundledTransactionBackend(lazyFactory(snapshot));
+        carryBackendEvidenceForGate(lazyTx, raw);
+        const session = openTransactionSession(lazyTx);
+        attachedGateState = getAttachedLazyBackendGateState(lazyTx);
         markNativeTransactionNeedsProbe(
           session.native,
           new Error("stripped driver error"),
@@ -632,6 +653,7 @@ describe("liveness probe serialization for overlapping sibling calls", () => {
         commitOutcome = error;
       });
 
+    expect(attachedGateState).toBeDefined();
     expect(siblingDispatchedBeforeProbeSettled).toBe(0);
     expect(siblingDispatchedDuringProbe).toBe(0);
     expect(errA).toMatchObject({ code: "TRANSACTION_DOOMED" });
@@ -986,7 +1008,9 @@ describe("atomic batch savepoint open failure", () => {
     await root
       .transaction(async (raw) => {
         const origCapabilities = raw.capabilities;
-        Object.defineProperty(raw, "capabilities", {
+        const decorated = Object.create(raw) as typeof raw;
+        Object.defineProperty(decorated, "capabilities", {
+          enumerable: true,
           configurable: true,
           value: {
             ...origCapabilities,
@@ -996,9 +1020,10 @@ describe("atomic batch savepoint open failure", () => {
             },
           },
         });
-        registerAtomicSqlProgram(raw, openFailAdapter);
+        carryBackendEvidenceForGate(decorated, raw);
+        registerAtomicSqlProgram(decorated, openFailAdapter);
 
-        const session = openTransactionSession(raw);
+        const session = openTransactionSession(decorated);
         const op = enterCall(enterOperation(session));
         try {
           const batchExecutor = requireDefined(

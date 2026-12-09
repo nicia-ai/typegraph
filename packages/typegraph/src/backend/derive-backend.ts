@@ -94,11 +94,20 @@ export type ExactBackendOverlay<T extends object, O extends Partial<T>> = O &
 function isGraphCommandPort(value: unknown): value is GraphCommandPort {
   if (typeof value !== "object" || value === null) return false;
   const candidate = value as Readonly<Record<string, unknown>>;
-  return (
-    (candidate["session"] === "root" ||
-      candidate["session"] === "transaction") &&
-    typeof candidate["execute"] === "function"
-  );
+  if (
+    candidate["session"] !== "root" &&
+    candidate["session"] !== "transaction"
+  ) {
+    return false;
+  }
+  const descriptor = Object.getOwnPropertyDescriptor(candidate, "execute");
+  if (descriptor !== undefined) {
+    return (
+      typeof descriptor.value === "function" ||
+      typeof descriptor.get === "function"
+    );
+  }
+  return "execute" in candidate;
 }
 
 function resolveDerivedCapabilities(

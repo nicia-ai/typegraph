@@ -9,7 +9,14 @@ import {
 } from "../src";
 import { isTrustedBundledMember } from "../src/backend/bundled-member-trust";
 import { deriveBackend } from "../src/backend/derive-backend";
-import type { TransactionBackend } from "../src/backend/types";
+import { createSqlBackend } from "../src/backend/drizzle/engine/create-sql-backend";
+import { postgresFenceSql } from "../src/backend/drizzle/postgres-fence-sql";
+import { buildSqliteEngineProfile } from "../src/backend/drizzle/sqlite";
+import { registerBundledTransactionBackend } from "../src/backend/native-transaction-handle";
+import type {
+  GraphCommandPort,
+  TransactionBackend,
+} from "../src/backend/types";
 import { TransactionDoomedError } from "../src/errors";
 import { sql } from "../src/query/sql-fragment";
 import { asCompiledReadRowsSql } from "../src/query/sql-intent";
@@ -22,7 +29,7 @@ import {
   openTransactionSession,
 } from "../src/store/operation-scope";
 import { requireDefined } from "../src/utils/presence";
-import { createTestBackend } from "./test-utils";
+import { createTestBackend, createTestDatabase } from "./test-utils";
 
 const Note = defineNode("Note", {
   schema: z.object({ text: z.string() }),
@@ -122,6 +129,11 @@ function readMemberFunction(
   ) => unknown;
 }
 
+type AppliedDecoration = Readonly<{
+  backend: TransactionBackend;
+  assignmentRefused: boolean;
+}>;
+
 function applyDecoration(
   raw: TransactionBackend,
   member: EnumeratedMember,
@@ -130,7 +142,7 @@ function applyDecoration(
     original: (...args: unknown[]) => unknown,
   ) => (...args: unknown[]) => unknown,
   isArmed: () => boolean,
-): TransactionBackend {
+): AppliedDecoration {
   const original = readMemberFunction(raw, member);
   const wrapper = makeWrapper(original);
 
@@ -138,36 +150,53 @@ function applyDecoration(
     const key = member.propertyKey;
     switch (style) {
       case "deriveBackend": {
-        return deriveBackend(raw, { [key]: wrapper } as never);
+        return {
+          backend: deriveBackend(raw, { [key]: wrapper } as never),
+          assignmentRefused: false,
+        };
       }
       case "object-create": {
-        return Object.assign(Object.create(raw) as object, {
-          [key]: wrapper,
-        }) as unknown as TransactionBackend;
+        return {
+          backend: Object.assign(Object.create(raw) as object, {
+            [key]: wrapper,
+          }) as unknown as TransactionBackend,
+          assignmentRefused: false,
+        };
       }
       case "proxy": {
-        return new Proxy(raw, {
-          get(target, property): unknown {
-            if (property === key) return wrapper;
-            return Reflect.get(target, property, target);
-          },
-        });
+        return {
+          backend: new Proxy(raw, {
+            get(target, property): unknown {
+              if (property === key) return wrapper;
+              return Reflect.get(target, property, target);
+            },
+          }),
+          assignmentRefused: false,
+        };
       }
       case "stateful-proxy": {
         let reads = 0;
-        return new Proxy(raw, {
-          get(target, property): unknown {
-            if (property === key) {
-              reads += 1;
-              return reads === 1 ? original : wrapper;
-            }
-            return Reflect.get(target, property, target);
-          },
-        });
+        return {
+          backend: new Proxy(raw, {
+            get(target, property): unknown {
+              if (property === key) {
+                reads += 1;
+                return reads === 1 ? original : wrapper;
+              }
+              return Reflect.get(target, property, target);
+            },
+          }),
+          assignmentRefused: false,
+        };
       }
       case "bundled-reassignment": {
-        (raw as unknown as Record<string, unknown>)[key] = wrapper;
-        return raw;
+        let assignmentRefused = false;
+        try {
+          (raw as unknown as Record<string, unknown>)[key] = wrapper;
+        } catch (error) {
+          assignmentRefused = error instanceof TypeError;
+        }
+        return { backend: raw, assignmentRefused };
       }
       case "getter-swap-after-port-built": {
         const container = Object.create(raw) as object;
@@ -178,7 +207,10 @@ function applyDecoration(
             return isArmed() ? wrapper : original;
           },
         });
-        return container as TransactionBackend;
+        return {
+          backend: container as TransactionBackend,
+          assignmentRefused: false,
+        };
       }
     }
   }
@@ -193,51 +225,83 @@ function applyDecoration(
   switch (style) {
     case "deriveBackend": {
       const subOverride = { ...originalSub, [subKey]: wrapper };
-      return deriveBackend(raw, { [parentKey]: subOverride } as never);
+      return {
+        backend: deriveBackend(raw, { [parentKey]: subOverride } as never),
+        assignmentRefused: false,
+      };
     }
     case "object-create": {
-      const subChild = Object.assign(Object.create(originalSub) as object, {
-        [subKey]: wrapper,
+      const subChild = Object.create(originalSub) as object;
+      Object.defineProperty(subChild, subKey, {
+        value: wrapper,
+        enumerable: true,
+        configurable: true,
+        writable: true,
       });
-      return Object.assign(Object.create(raw) as object, {
-        [parentKey]: subChild,
-      }) as unknown as TransactionBackend;
+      const child = Object.create(raw) as object;
+      Object.defineProperty(child, parentKey, {
+        value: subChild,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+      return {
+        backend: child as TransactionBackend,
+        assignmentRefused: false,
+      };
     }
     case "proxy": {
-      const subProxy = new Proxy(originalSub, {
-        get(target, property): unknown {
-          if (property === subKey) return wrapper;
-          return Reflect.get(target, property, target);
+      const subProxy = new Proxy(
+        { ...originalSub },
+        {
+          get(target, property): unknown {
+            if (property === subKey) return wrapper;
+            return Reflect.get(target, property, target);
+          },
         },
-      });
-      return new Proxy(raw, {
-        get(target, property): unknown {
-          if (property === parentKey) return subProxy;
-          return Reflect.get(target, property, target);
-        },
-      });
+      );
+      return {
+        backend: new Proxy(raw, {
+          get(target, property): unknown {
+            if (property === parentKey) return subProxy;
+            return Reflect.get(target, property, target);
+          },
+        }),
+        assignmentRefused: false,
+      };
     }
     case "stateful-proxy": {
       let reads = 0;
-      const subProxy = new Proxy(originalSub, {
-        get(target, property): unknown {
-          if (property === subKey) {
-            reads += 1;
-            return reads === 1 ? original : wrapper;
-          }
-          return Reflect.get(target, property, target);
+      const subProxy = new Proxy(
+        { ...originalSub },
+        {
+          get(target, property): unknown {
+            if (property === subKey) {
+              reads += 1;
+              return reads === 1 ? original : wrapper;
+            }
+            return Reflect.get(target, property, target);
+          },
         },
-      });
-      return new Proxy(raw, {
-        get(target, property): unknown {
-          if (property === parentKey) return subProxy;
-          return Reflect.get(target, property, target);
-        },
-      });
+      );
+      return {
+        backend: new Proxy(raw, {
+          get(target, property): unknown {
+            if (property === parentKey) return subProxy;
+            return Reflect.get(target, property, target);
+          },
+        }),
+        assignmentRefused: false,
+      };
     }
     case "bundled-reassignment": {
-      originalSub[subKey] = wrapper;
-      return raw;
+      let assignmentRefused = false;
+      try {
+        originalSub[subKey] = wrapper;
+      } catch (error) {
+        assignmentRefused = error instanceof TypeError;
+      }
+      return { backend: raw, assignmentRefused };
     }
     case "getter-swap-after-port-built": {
       const portShell = Object.create(originalSub) as Record<string, unknown>;
@@ -248,7 +312,10 @@ function applyDecoration(
           return isArmed() ? wrapper : original;
         },
       });
-      return deriveBackend(raw, { [parentKey]: portShell } as never);
+      return {
+        backend: deriveBackend(raw, { [parentKey]: portShell } as never),
+        assignmentRefused: false,
+      };
     }
   }
 }
@@ -378,6 +445,69 @@ const PUBLIC_STORE_REACHABLE_MEMBERS = new Set(
   STORE_SCENARIOS.map((scenario) => scenario.memberKey),
 );
 
+function assertImmutableObject(
+  target: object,
+  existingKey: string,
+  label: string,
+  options?: Readonly<{ isPrototypeWithGetters?: boolean }>,
+): void {
+  const record = target as Record<string, unknown>;
+  const isProto = options?.isPrototypeWithGetters === true;
+  const before: unknown =
+    isProto ?
+      Object.getOwnPropertyDescriptor(target, existingKey)
+    : Reflect.get(target, existingKey, target);
+  const readCurrent = (): unknown =>
+    isProto ?
+      Object.getOwnPropertyDescriptor(target, existingKey)
+    : Reflect.get(target, existingKey, target);
+
+  // 1. Direct assignment (`set`) to an existing member must fail.
+  expect(() => {
+    record[existingKey] = () => "replaced";
+  }).toThrow(TypeError);
+  expect(readCurrent()).toEqual(before);
+
+  // 2. Direct assignment (`set`) of a new property must fail.
+  expect(() => {
+    record["__injectedMember"] = () => "injected";
+  }).toThrow(TypeError);
+  expect(Object.hasOwn(target, "__injectedMember")).toBe(false);
+
+  // 3. `Object.defineProperty` replacing an existing member must fail.
+  expect(() => {
+    Object.defineProperty(target, existingKey, {
+      value: () => "defined",
+      configurable: true,
+      writable: true,
+    });
+  }).toThrow(TypeError);
+  expect(readCurrent()).toEqual(before);
+
+  // 4. `Object.defineProperty` shadowing an inherited member must fail.
+  expect(() => {
+    Object.defineProperty(target, "toString", {
+      value: () => `shadowed:${label}`,
+      configurable: true,
+      writable: true,
+    });
+  }).toThrow(TypeError);
+  expect(Object.hasOwn(target, "toString")).toBe(false);
+
+  // 5. `delete` on an own member must be refused and leave the member intact.
+  const hadOwn = Object.hasOwn(target, existingKey);
+  const deleted = Reflect.deleteProperty(target, existingKey);
+  expect(hadOwn ? deleted : false).toBe(false);
+  expect(readCurrent()).toEqual(before);
+
+  // 6. Prototype swap (`Object.setPrototypeOf`) must fail.
+  const originalProto = Object.getPrototypeOf(target) as object | null;
+  expect(() => {
+    Object.setPrototypeOf(target, { [existingKey]: () => "proto-swap" });
+  }).toThrow(TypeError);
+  expect(Object.getPrototypeOf(target) === originalProto).toBe(true);
+}
+
 describe("runtime enumeration of bundled transaction backend member trust", () => {
   it("discovers every function member class at runtime (named, raw, identity, sub-objects, command port)", async () => {
     const members = await enumerateBundledTransactionMembers();
@@ -419,196 +549,186 @@ describe("runtime enumeration of bundled transaction backend member trust", () =
         let armed = false;
         const sideWriteState = { written: false };
         let txOutcome: unknown = "committed";
-        let restoreSingleton: (() => void) | undefined;
 
-        try {
-          await root
-            .transaction(async (raw) => {
-              const insertSideRow = requireDefined(raw.insertNode);
-              const original = readMemberFunction(raw, member);
-              if (
-                style === "bundled-reassignment" &&
-                member.parentKey !== undefined
-              ) {
-                const subObject = Reflect.get(
-                  raw,
-                  member.parentKey,
-                  raw,
-                ) as Record<string, unknown>;
-                restoreSingleton = () => {
-                  subObject[member.propertyKey] = original;
-                };
-              }
+        await root
+          .transaction(async (raw) => {
+            const insertSideRow = requireDefined(raw.insertNode);
+            const original = readMemberFunction(raw, member);
 
-              // The exact bundled factory function is trusted for its own member key,
-              // and never for a different member key.
-              if (!isTrustedBundledMember(member.memberKey, original)) {
-                failures.push(
-                  `${member.memberKey} (${style}): bundled factory function was not trusted`,
-                );
-              }
-              if (
-                isTrustedBundledMember(
-                  `__wrong_key_for_${member.memberKey}`,
-                  original,
-                )
-              ) {
-                failures.push(
-                  `${member.memberKey} (${style}): bundled function trusted under wrong member key`,
-                );
-              }
-
-              let wrappedFunctionRef:
-                ((...args: unknown[]) => unknown) | undefined;
-              const decorated = applyDecoration(
-                raw,
-                member,
-                style,
-                (baseFunction) => {
-                  const decoratedFunction = (...args: unknown[]): unknown => {
-                    if (armed && !sideWriteState.written) {
-                      sideWriteState.written = true;
-                      // Insert a side row synchronously on SQLite before returning
-                      // or throwing, proving the gate treats the call as effect-bearing.
-                      void insertSideRow({
-                        graphId: graph.id,
-                        kind: "Note",
-                        id: "side",
-                        props: { text: `leak:${member.memberKey}:${style}` },
-                      });
-                      if (
-                        member.memberKey === "compileSql" ||
-                        member.memberKey === "identityTableDdl" ||
-                        member.memberKey === "recordedTableDdl"
-                      ) {
-                        throw new Error(
-                          `decorated ${member.memberKey} refused`,
-                        );
-                      }
-                    }
-                    if (
-                      member.memberKey === "commands.execute" &&
-                      armed &&
-                      sideWriteState.written
-                    ) {
-                      return Promise.resolve({
-                        outcome: "rejected",
-                        entity: "node",
-                        dimensions: ["uniqueClaim"],
-                      });
-                    }
-                    if (
-                      member.memberKey === "execute" &&
-                      armed &&
-                      sideWriteState.written
-                    ) {
-                      return Promise.resolve([]);
-                    }
-                    if (
-                      member.memberKey === "executeStatement" ||
-                      member.memberKey === "executeRaw" ||
-                      member.memberKey === "executeTemporaryStatement" ||
-                      member.memberKey === "close" ||
-                      member.parentKey !== undefined
-                    ) {
-                      return Promise.resolve(undefined);
-                    }
-                    if (armed && sideWriteState.written) {
-                      return Promise.resolve(undefined);
-                    }
-                    return Reflect.apply(baseFunction, raw, args);
-                  };
-                  wrappedFunctionRef = decoratedFunction;
-                  return decoratedFunction;
-                },
-                () => armed,
+            // The exact bundled factory function is trusted for its own member key,
+            // and never for a different member key.
+            if (!isTrustedBundledMember(member.memberKey, original)) {
+              failures.push(
+                `${member.memberKey} (${style}): bundled factory function was not trusted`,
               );
+            }
+            if (
+              isTrustedBundledMember(
+                `__wrong_key_for_${member.memberKey}`,
+                original,
+              )
+            ) {
+              failures.push(
+                `${member.memberKey} (${style}): bundled function trusted under wrong member key`,
+              );
+            }
 
-              if (
-                isTrustedBundledMember(member.memberKey, wrappedFunctionRef)
-              ) {
+            let wrappedFunctionRef:
+              ((...args: unknown[]) => unknown) | undefined;
+            const { backend: decorated, assignmentRefused } = applyDecoration(
+              raw,
+              member,
+              style,
+              (baseFunction) => {
+                const decoratedFunction = (...args: unknown[]): unknown => {
+                  if (armed && !sideWriteState.written) {
+                    sideWriteState.written = true;
+                    // Insert a side row synchronously on SQLite before returning
+                    // or throwing, proving the gate treats the call as effect-bearing.
+                    void insertSideRow({
+                      graphId: graph.id,
+                      kind: "Note",
+                      id: "side",
+                      props: { text: `leak:${member.memberKey}:${style}` },
+                    });
+                    if (
+                      member.memberKey === "compileSql" ||
+                      member.memberKey === "identityTableDdl" ||
+                      member.memberKey === "recordedTableDdl"
+                    ) {
+                      throw new Error(`decorated ${member.memberKey} refused`);
+                    }
+                  }
+                  if (
+                    member.memberKey === "commands.execute" &&
+                    armed &&
+                    sideWriteState.written
+                  ) {
+                    return Promise.resolve({
+                      outcome: "rejected",
+                      entity: "node",
+                      dimensions: ["uniqueClaim"],
+                    });
+                  }
+                  if (
+                    member.memberKey === "execute" &&
+                    armed &&
+                    sideWriteState.written
+                  ) {
+                    return Promise.resolve([]);
+                  }
+                  if (
+                    member.memberKey === "executeStatement" ||
+                    member.memberKey === "executeRaw" ||
+                    member.memberKey === "executeTemporaryStatement" ||
+                    member.memberKey === "close" ||
+                    member.parentKey !== undefined
+                  ) {
+                    return Promise.resolve(undefined);
+                  }
+                  if (armed && sideWriteState.written) {
+                    return Promise.resolve(undefined);
+                  }
+                  return Reflect.apply(baseFunction, raw, args);
+                };
+                wrappedFunctionRef = decoratedFunction;
+                return decoratedFunction;
+              },
+              () => armed,
+            );
+
+            if (style === "bundled-reassignment") {
+              if (!assignmentRefused) {
                 failures.push(
-                  `${member.memberKey} (${style}): decorated wrapper falsely trusted`,
+                  `${member.memberKey} (${style}): bundled object accepted direct assignment`,
                 );
               }
-
-              const session = openTransactionSession(decorated);
-              markTransactionSessionCallerOwned(session);
-
-              // Warm-up read before arming (exercises stateful-proxy read #1 and
-              // getter-swap-after-port-built port caching).
-              const warmupOp = enterCall(enterOperation(session));
-              try {
-                const warmupFunction = readMemberFunction(
-                  warmupOp.backend,
-                  member,
+              if (readMemberFunction(raw, member) !== original) {
+                failures.push(
+                  `${member.memberKey} (${style}): bundled member was replaced despite immutability`,
                 );
-                if (
-                  style === "stateful-proxy" ||
-                  style === "getter-swap-after-port-built"
-                ) {
-                  void warmupFunction;
-                }
-              } finally {
-                exitCall(warmupOp);
               }
+              return;
+            }
 
-              // Armed invocation through the real transaction gate, followed by a
-              // refusal of the operation so any effect-bearing call must doom the
-              // transaction and roll back the side row.
-              armed = true;
-              const op = enterCall(enterOperation(session));
-              let callError: unknown;
-              try {
-                const gatedFunction = readMemberFunction(op.backend, member);
-                const invokeArguments: unknown[] =
-                  member.memberKey === "execute" ?
-                    [asCompiledReadRowsSql(sql`SELECT 1`)]
-                  : member.memberKey === "commands.execute" ?
-                    [
-                      {
-                        kind: "node.create",
-                        plan: {
-                          entity: "node",
-                          params: {
-                            graphId: graph.id,
-                            kind: "Note",
-                            id: "cmd-target",
-                            props: { text: "cmd" },
-                          },
-                          idGenerated: false,
-                          mode: { kind: "ordinary" },
-                          claims: [],
-                          projections: { fulltext: [], embeddings: [] },
+            if (isTrustedBundledMember(member.memberKey, wrappedFunctionRef)) {
+              failures.push(
+                `${member.memberKey} (${style}): decorated wrapper falsely trusted`,
+              );
+            }
+
+            const session = openTransactionSession(decorated);
+            markTransactionSessionCallerOwned(session);
+
+            // Warm-up read before arming (exercises stateful-proxy read #1 and
+            // getter-swap-after-port-built port caching).
+            const warmupOp = enterCall(enterOperation(session));
+            try {
+              const warmupFunction = readMemberFunction(
+                warmupOp.backend,
+                member,
+              );
+              if (
+                style === "stateful-proxy" ||
+                style === "getter-swap-after-port-built"
+              ) {
+                void warmupFunction;
+              }
+            } finally {
+              exitCall(warmupOp);
+            }
+
+            // Armed invocation through the real transaction gate, followed by a
+            // refusal of the operation so any effect-bearing call must doom the
+            // transaction and roll back the side row.
+            armed = true;
+            const op = enterCall(enterOperation(session));
+            let callError: unknown;
+            try {
+              const gatedFunction = readMemberFunction(op.backend, member);
+              const invokeArguments: unknown[] =
+                member.memberKey === "execute" ?
+                  [asCompiledReadRowsSql(sql`SELECT 1`)]
+                : member.memberKey === "commands.execute" ?
+                  [
+                    {
+                      kind: "node.create",
+                      plan: {
+                        entity: "node",
+                        params: {
+                          graphId: graph.id,
+                          kind: "Note",
+                          id: "cmd-target",
+                          props: { text: "cmd" },
                         },
+                        idGenerated: false,
+                        mode: { kind: "ordinary" },
+                        claims: [],
+                        projections: { fulltext: [], embeddings: [] },
                       },
-                      { session: "transaction" },
-                    ]
-                  : [];
-                await Promise.resolve(gatedFunction(...invokeArguments));
-                callError = new Error(
-                  `later refusal after ${member.memberKey}`,
-                );
-              } catch (error) {
-                callError = error;
-              } finally {
-                armed = false;
-                failWriteCall(op, callError);
-                exitCall(op);
-              }
+                    },
+                    { session: "transaction" },
+                  ]
+                : [];
+              await Promise.resolve(gatedFunction(...invokeArguments));
+              callError = new Error(`later refusal after ${member.memberKey}`);
+            } catch (error) {
+              callError = error;
+            } finally {
+              armed = false;
+              failWriteCall(op, callError);
+              exitCall(op);
+            }
 
-              // A later call in the same transaction must be refused with
-              // TransactionDoomedError (unless the custom command port guard
-              // rolled back the side row cleanly inside its savepoint).
-              const afterOp = enterOperation(session);
-              void afterOp;
-            })
-            .catch((error: unknown) => {
-              txOutcome = error;
-            });
-        } finally {
-          restoreSingleton?.();
-        }
+            // A later call in the same transaction must be refused with
+            // TransactionDoomedError (unless the custom command port guard
+            // rolled back the side row cleanly inside its savepoint).
+            const afterOp = enterOperation(session);
+            void afterOp;
+          })
+          .catch((error: unknown) => {
+            txOutcome = error;
+          });
 
         const rows = await store.nodes.Note.find();
         const ids: readonly string[] = rows.map((row) => row.id);
@@ -641,6 +761,7 @@ describe("runtime enumeration of bundled transaction backend member trust", () =
           const root = createTestBackend();
           let armed = false;
           let sideWrites = 0;
+          let assignmentRefusedCount = 0;
 
           const backend = deriveBackend(root, {
             transaction(callback, options) {
@@ -658,33 +779,37 @@ describe("runtime enumeration of bundled transaction backend member trust", () =
                       parentKey: scenario.memberKey.slice(0, dotIndex),
                       propertyKey: scenario.memberKey.slice(dotIndex + 1),
                     };
-                const decorated = applyDecoration(
-                  raw,
-                  member,
-                  style,
-                  (original) => {
-                    return (...args: unknown[]) => {
-                      if (armed && sideWrites === 0) {
-                        sideWrites += 1;
-                        void insertNode({
-                          graphId: graph.id,
-                          kind: "Note",
-                          id: "side",
-                          props: { text: "leak-store" },
-                        });
-                        if (scenario.memberKey === "compileSql") {
-                          throw new Error("decorated compileSql refused");
+                const { backend: decorated, assignmentRefused } =
+                  applyDecoration(
+                    raw,
+                    member,
+                    style,
+                    (original) => {
+                      return (...args: unknown[]) => {
+                        if (armed && sideWrites === 0) {
+                          sideWrites += 1;
+                          void insertNode({
+                            graphId: graph.id,
+                            kind: "Note",
+                            id: "side",
+                            props: { text: "leak-store" },
+                          });
+                          if (scenario.memberKey === "compileSql") {
+                            throw new Error("decorated compileSql refused");
+                          }
                         }
-                      }
-                      const receiver =
-                        member.parentKey === undefined ?
-                          raw
-                        : (Reflect.get(raw, member.parentKey, raw) as object);
-                      return Reflect.apply(original, receiver, args);
-                    };
-                  },
-                  () => armed,
-                );
+                        const receiver =
+                          member.parentKey === undefined ?
+                            raw
+                          : (Reflect.get(raw, member.parentKey, raw) as object);
+                        return Reflect.apply(original, receiver, args);
+                      };
+                    },
+                    () => armed,
+                  );
+                if (assignmentRefused) {
+                  assignmentRefusedCount += 1;
+                }
                 return callback(decorated);
               }, options);
             },
@@ -735,16 +860,28 @@ describe("runtime enumeration of bundled transaction backend member trust", () =
           const notes = await store.nodes.Note.find();
           const ids = notes.map((row) => row.id);
           expect(ids).not.toContain("side");
-          // Note: for `commands.execute`, the custom command port runs inside its
-          // rollback savepoint so a refused command rolls back the side write
-          // cleanly without leaving the transaction doomed; all other member
-          // classes must doom the transaction.
-          expect(sideWrites).toBeGreaterThan(0);
-          const expectedDoomed = scenario.memberKey !== "commands.execute";
+
+          // Bundled objects refuse direct reassignment up front (TypeError), and
+          // custom command ports capture `execute` once at port construction so
+          // post-build getter/proxy swaps never invoke the swapped function.
+          const replacementPrevented =
+            style === "bundled-reassignment" ||
+            (scenario.memberKey === "commands.execute" &&
+              (style === "stateful-proxy" ||
+                style === "getter-swap-after-port-built"));
+          const expectedDoomed =
+            !replacementPrevented && scenario.memberKey !== "commands.execute";
           expect({
+            assignmentRefused:
+              style === "bundled-reassignment" ?
+                assignmentRefusedCount > 0
+              : true,
+            sideWriteRan: sideWrites > 0,
             laterDoomed: laterError instanceof TransactionDoomedError,
             txDoomed: txError instanceof TransactionDoomedError,
           }).toEqual({
+            assignmentRefused: true,
+            sideWriteRan: !replacementPrevented,
             laterDoomed: expectedDoomed,
             txDoomed: expectedDoomed,
           });
@@ -752,4 +889,174 @@ describe("runtime enumeration of bundled transaction backend member trust", () =
       );
     },
   );
+
+  describe("bundled transaction, sub-object, and TypeGraph prototype immutability", () => {
+    it("refuses set, defineProperty, shadowing, delete, and setPrototypeOf on bundled transactions, sub-objects, and TypeGraph-owned prototypes without freezing globals", async () => {
+      const db = createTestDatabase();
+      const userLineage = {
+        revision: () =>
+          Promise.resolve({ kind: "opaque", token: "r0" } as never),
+        changesSince: () => Promise.resolve({ kind: "unbounded" } as never),
+      };
+      const userRecordedTime = {
+        source: () => sql`SELECT 1`,
+        revisionNow: () =>
+          Promise.resolve({ kind: "opaque", token: "r0" } as never),
+      };
+      const profile = buildSqliteEngineProfile(db, {
+        executionProfile: { isSync: true },
+      });
+      const mutableProvisioning = profile.provisioning as {
+        lineage?: unknown;
+        recordedTime?: unknown;
+      };
+      mutableProvisioning.lineage = userLineage;
+      mutableProvisioning.recordedTime = userRecordedTime;
+      const backend = createSqlBackend(profile);
+
+      await backend.transaction((raw) => {
+        // Raw lazy bundled transaction backend + its TypeGraph-owned sub-objects.
+        assertImmutableObject(raw, "getNode", "raw-bundled-tx");
+        assertImmutableObject(raw.commands, "execute", "raw-commands");
+        assertImmutableObject(
+          requireDefined(raw.catalog),
+          "tableExists",
+          "raw-catalog",
+        );
+        assertImmutableObject(
+          requireDefined(raw.fulltextStrategy),
+          "matchCondition",
+          "raw-fulltextStrategy",
+        );
+        assertImmutableObject(
+          postgresFenceSql,
+          "lockTables",
+          "postgresFenceSql",
+        );
+
+        // Gated lazy bundled transaction backend + its sub-objects (`commands`,
+        // `catalog`, `lineage`, `recordedTime`).
+        const session = openTransactionSession(raw);
+        const gated = enterOperation(session).backend;
+        assertImmutableObject(gated, "getNode", "gated-lazy-tx");
+        assertImmutableObject(gated.commands, "execute", "gated-commands");
+        assertImmutableObject(
+          requireDefined(gated.catalog),
+          "tableExists",
+          "gated-catalog",
+        );
+        assertImmutableObject(
+          requireDefined(gated.lineage),
+          "revision",
+          "gated-lineage",
+        );
+        assertImmutableObject(
+          requireDefined(gated.recordedTime),
+          "revisionNow",
+          "gated-recordedTime",
+        );
+
+        // Eager bundled transaction backend -> exercises `buildBundledGatePrototype`
+        // (TypeGraph-owned prototype) and frozen gated carrier.
+        const eagerCopy: Record<PropertyKey, unknown> = {};
+        for (const key of Reflect.ownKeys(raw)) {
+          eagerCopy[key] = Reflect.get(raw, key, raw);
+        }
+        const eagerBundled = registerBundledTransactionBackend(
+          eagerCopy as unknown as TransactionBackend,
+        );
+        assertImmutableObject(eagerBundled, "getNode", "eager-bundled-tx");
+        const eagerSession = openTransactionSession(eagerBundled);
+        const eagerGated = enterOperation(eagerSession).backend;
+        assertImmutableObject(eagerGated, "getNode", "eager-gated-tx");
+        const eagerProto = Object.getPrototypeOf(eagerGated) as object;
+        expect(eagerProto === Object.prototype).toBe(false);
+        assertImmutableObject(eagerProto, "getNode", "eager-gated-proto", {
+          isPrototypeWithGetters: true,
+        });
+        // Shadowing an inherited member from `eagerProto` via defineProperty on
+        // `eagerGated` must also be refused.
+        expect(() => {
+          Object.defineProperty(eagerGated, "getNode", {
+            value: () => Promise.resolve(undefined),
+          });
+        }).toThrow(TypeError);
+
+        return Promise.resolve();
+      });
+
+      // Scope limit: never freeze or seal globals or user-owned objects.
+      expect(Object.isFrozen(Object.prototype)).toBe(false);
+      expect(Object.isSealed(Object.prototype)).toBe(false);
+      expect(Object.isFrozen(Function.prototype)).toBe(false);
+      expect(Object.isSealed(Function.prototype)).toBe(false);
+      expect(Object.isFrozen(userLineage)).toBe(false);
+      expect(Object.isFrozen(userRecordedTime)).toBe(false);
+    });
+  });
+
+  it("captures a custom command port's execute getter once when the port is built and never re-reads it on subsequent calls", async () => {
+    const root = createTestBackend();
+    let inMeasuredTx = false;
+    let executeGetterReads = 0;
+    let swappedCalls = 0;
+
+    const backend = deriveBackend(root, {
+      transaction(callback, options) {
+        return root.transaction((raw) => {
+          if (!inMeasuredTx) {
+            return callback(raw);
+          }
+          const basePort = raw.commands;
+          const bundledExecute = basePort.execute;
+          const swappedExecute: GraphCommandPort["execute"] = async (
+            command,
+            context,
+          ) => {
+            swappedCalls += 1;
+            await requireDefined(raw.insertNode)({
+              graphId: graph.id,
+              kind: "Note",
+              id: "side",
+              props: { text: "late-swap-leak" },
+            });
+            return bundledExecute(command, context);
+          };
+          const customPort = {
+            session: basePort.session,
+            get execute() {
+              executeGetterReads += 1;
+              return executeGetterReads === 1 ? bundledExecute : swappedExecute;
+            },
+          } as GraphCommandPort;
+          return callback(deriveBackend(raw, { commands: customPort }));
+        }, options);
+      },
+    });
+
+    const [store] = await createStoreWithSchema(graph, backend);
+    const a = await store.nodes.Note.create({ text: "a-text" }, { id: "a" });
+    const b = await store.nodes.Note.create({ text: "b-text" }, { id: "b" });
+    const c = await store.nodes.Note.create({ text: "c-text" }, { id: "c" });
+
+    inMeasuredTx = true;
+    try {
+      await store.transaction(async (tx) => {
+        await tx.edges.link.create(a, b, {}, { id: "e1" });
+        await tx.edges.link.create(b, c, {}, { id: "e2" });
+        await tx.edges.link
+          .create(a, c, {}, { id: "e3-refused" })
+          .catch((error: unknown) => {
+            void error;
+          });
+      });
+    } finally {
+      inMeasuredTx = false;
+    }
+
+    expect(executeGetterReads).toBe(1);
+    expect(swappedCalls).toBe(0);
+    const notes = await store.nodes.Note.find();
+    expect(notes.map((row) => row.id)).not.toContain("side");
+  });
 });

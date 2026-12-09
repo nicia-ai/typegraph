@@ -944,7 +944,7 @@ function createPostgresCatalogProbes(
     });
   }
 
-  return {
+  return Object.freeze({
     async tableExists(tableName: string): Promise<boolean> {
       const rows = await executionAdapter.execute<Record<string, unknown>>(
         operationStrategy.buildTableExists(tableName),
@@ -1015,12 +1015,12 @@ function createPostgresCatalogProbes(
         ];
       });
     },
-    indexBehavior: {
+    indexBehavior: Object.freeze({
       concurrentBuilds: true,
       hasInvalidIndexState: true,
       supportsGinFamily: true,
-    },
-  };
+    }),
+  });
 }
 
 type ExecutePostgresStatement = (statement: ExecutableSql) => Promise<void>;
