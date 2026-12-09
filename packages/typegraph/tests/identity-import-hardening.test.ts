@@ -14,6 +14,7 @@ import type {
   TransactionBackend,
 } from "../src/backend";
 import { deriveBackend } from "../src/backend/derive-backend";
+import { withOverrides } from "../src/backend/statements";
 import {
   RECORDED_MAX_REVISION,
   recordedInstantRevision,
@@ -48,6 +49,7 @@ import {
   asCompiledStatementSql,
 } from "../src/query/sql-intent";
 import { storeBackend, storeRuntime } from "../src/store/runtime-port";
+import { withRootWrite } from "../src/store/statements";
 import { generateId } from "../src/utils/id";
 import { requireDefined } from "../src/utils/presence";
 import {
@@ -219,6 +221,30 @@ async function seedPair<TNativeTransaction>(
 // ============================================================
 
 describe("archival identity import window bounds", () => {
+  it("routes imported node window-end reads through a root overlay", async () => {
+    const store = await createInitializedStore(graph, createTestBackend());
+    const { personRef } = await seedPair(store);
+    let reads = 0;
+    await withRootWrite(store, async (operation) => {
+      const overlaid = withOverrides(
+        operation,
+        {
+          execute: (next, query) => {
+            reads += 1;
+            return next(query);
+          },
+        },
+        "restate",
+      );
+      await storeRuntime(store).applyImportedNodeWindowEnd(overlaid, {
+        kind: personRef.kind,
+        id: personRef.id,
+        validTo: isoAt(-HOUR_MS),
+      });
+    });
+    expect(reads).toBeGreaterThan(0);
+  });
+
   it("rejects an archival assertion whose validTo is in the future", async () => {
     const store = await createInitializedStore(graph, createTestBackend());
     const { person, personRef, authorRef } = await seedPair(store);

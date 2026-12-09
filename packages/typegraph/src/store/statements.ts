@@ -90,12 +90,12 @@ async function withRootCall<T>(
         STORE_KERNEL.effectMark(call) > since ? "yes" : "no",
       );
     } catch (settlementError) {
-      if (error instanceof Error && error.cause === undefined) {
-        try {
+      try {
+        if (error instanceof Error && error.cause === undefined) {
           error.cause = settlementError;
-        } catch {
-          // A frozen error still takes precedence over settlement failure.
         }
+      } catch {
+        // A throwing getter or frozen error cannot replace the original failure.
       }
     }
     throw error;

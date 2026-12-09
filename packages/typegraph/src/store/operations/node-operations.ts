@@ -56,7 +56,10 @@ import {
   type AtomicNodeResolvedUpdateBatchExecutor,
   supportsAtomicNodeClaims,
 } from "../../backend/capabilities/atomic-mutation-program";
-import { bindExtraIfReachable } from "../../backend/capabilities/bind";
+import {
+  batchPointReadMembers,
+  bindExtraIfReachable,
+} from "../../backend/capabilities/bind";
 import {
   BATCH_POINT_READ,
   type STATEMENT_EXECUTION,
@@ -240,7 +243,11 @@ import {
   unsupportedResolvedMutationSet,
 } from "../resolved-mutation-set";
 import { type NodeRow, rowToEdge, rowToNode } from "../row-mappers";
-import { withBackendWrite } from "../statements";
+import {
+  entryOperation,
+  withBackendWrite,
+  withEntryOperation,
+} from "../statements";
 import {
   encodeStoredDatesFor,
   reviveStoredDateProps,
@@ -4994,11 +5001,10 @@ async function applyExistingPartOfPostcondition<G extends GraphDef>(
   concreteId: string,
   request: CompositionAttachmentRequest,
 ): Promise<void> {
-  const backend = operationEntryBackend(entry);
   if (
     await existingPartOfPostconditionHeld(
       ctx,
-      backend,
+      entryOperation(entry),
       concreteKind,
       concreteId,
       request,
@@ -5026,7 +5032,7 @@ async function applyExistingPartOfPostcondition<G extends GraphDef>(
  */
 async function existingPartOfPostconditionHeld<G extends GraphDef>(
   ctx: NodeOperationContext<G>,
-  backend: StatementBackend,
+  backend: StatementSource,
   concreteKind: string,
   concreteId: string,
   request: CompositionAttachmentRequest,
@@ -5783,7 +5789,11 @@ async function reparentParts<G extends GraphDef>(
   disposition: Readonly<{ onIncumbent: CompositionIncumbentDisposition }>,
   surface: ReparentSurface,
 ): Promise<readonly NodeReparentResult[]> {
-  const backend = operationEntryBackend(entry);
+  if (isRootBackend(entry, "bare")) {
+    return withEntryOperation(entry, (operation) =>
+      reparentParts(ctx, kind, items, operation, disposition, surface),
+    );
+  }
   if (items.length === 0) return [];
   if (!ctx.registry.isCompositionPart(kind)) {
     throw new CompositionConfigurationError(
@@ -5830,8 +5840,13 @@ async function reparentParts<G extends GraphDef>(
     }
     seenIds.add(item.id);
   }
+  const operation = entryOperation(entry);
   const gates = await readNodeRowsByRef(
-    backend,
+    {
+      getNode: (graphId, nodeKind, nodeId) =>
+        dispatch(operation, "getNode", graphId, nodeKind, nodeId),
+      ...batchPointReadMembers(operation, ctx.batchPointRead),
+    },
     ctx.graphId,
     resolved.map((item) => ({ kind, id: item.id })),
     ctx.batchPointRead,
@@ -5905,8 +5920,7 @@ async function runCompositionAttachmentWritePlan<G extends GraphDef>(
   request: CompositionAttachmentRequest,
   entry: OperationEntry,
 ): Promise<AttachmentApplyResult> {
-  const backend = operationEntryBackend(entry);
-  await assertLiveNodeRow(backend, ctx.graphId, kind, id);
+  await assertLiveNodeRow(entryOperation(entry), ctx.graphId, kind, id);
 
   const opContext = ctx.createOperationContext("update", "node", kind, id);
   return runHookedWritePlan(

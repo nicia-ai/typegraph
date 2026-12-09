@@ -1898,7 +1898,7 @@
         "d": 0,
         "o": 0,
         "v": 1,
-        "b": 33
+        "b": 32
       },
       "baseline": {
         "s": 0,
@@ -1906,7 +1906,7 @@
         "d": 0,
         "o": 0,
         "v": 1,
-        "b": 33
+        "b": 32
       }
     },
     "src/store/operations/node-row-locks.ts": {

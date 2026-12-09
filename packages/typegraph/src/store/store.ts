@@ -2228,7 +2228,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           applyIdentityWindowEnd(
             this.#identityWindowEndContext(),
             operation,
-            operationEntryBackend(operation),
+            operation,
             input,
           ),
         ),

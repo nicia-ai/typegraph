@@ -29,6 +29,7 @@ export const PGLITE_TEST_FILES = [
   "tests/composition-cascade-pglite.test.ts",
   "tests/composition-edge-delete-pglite.test.ts",
   "tests/composition-existence-fresh-snapshot-pglite.test.ts",
+  "tests/composition-root-overlay-gates.test.ts",
   "tests/constraint-claim-inventory.test.ts",
   "tests/constraint-write-fence.test.ts",
   "tests/contribution-rebuild-lock.test.ts",

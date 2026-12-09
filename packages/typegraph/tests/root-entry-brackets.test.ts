@@ -223,6 +223,27 @@ describe("root entry brackets", () => {
     await assertOriginalFailureSurvivesSettlementFailure(createTestBackend());
   });
 
+  it("keeps the body error when its cause getter throws during failed settlement", async () => {
+    const backend = createTestBackend();
+    const original = new Error("body failure");
+    Object.defineProperty(original, "cause", {
+      get: () => {
+        throw new Error("cause getter failure");
+      },
+    });
+    await expect(
+      withBackendRead(backend, (operation) => {
+        const call = kernelOperationOf(operation);
+        if (call === undefined) throw new Error("Root call is missing");
+        STORE_KERNEL.endCallSettled(call, "returned", "no");
+        return Promise.reject(original);
+      }),
+    ).rejects.toBe(original);
+    expect(
+      STORE_KERNEL.view(STORE_KERNEL.rootSession(backend)).calls.size,
+    ).toBe(0);
+  });
+
   it("K2-O10 and K2-O11 keep SQLite sibling calls separate and settle them", async () => {
     const backend = createTestBackend();
     await assertRootCallLifecycle(backend);

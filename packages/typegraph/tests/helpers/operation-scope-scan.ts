@@ -1072,16 +1072,56 @@ export function rawStatementTargets(
   }
 
   function readsThroughRootSlot(body: ts.Node): boolean {
+    const slotAliases = new Set<ts.Symbol>();
+    const backendAliases = new Set<ts.Symbol>();
+
+    function isSlotValue(node: ts.Expression): boolean {
+      if (ts.isElementAccessExpression(node)) {
+        return (
+          checker.getSymbolAtLocation(node.argumentExpression) === rootSymbol
+        );
+      }
+      if (!ts.isIdentifier(node)) return false;
+      const symbol = checker.getSymbolAtLocation(node);
+      return symbol !== undefined && slotAliases.has(symbol);
+    }
+
+    function isBackendValue(node: ts.Expression): boolean {
+      if (ts.isPropertyAccessExpression(node)) {
+        return node.name.text === "backend" && isSlotValue(node.expression);
+      }
+      if (!ts.isIdentifier(node)) return false;
+      const symbol = checker.getSymbolAtLocation(node);
+      return symbol !== undefined && backendAliases.has(symbol);
+    }
+
     function visit(node: ts.Node): boolean {
+      if (ts.isVariableDeclaration(node) && node.initializer !== undefined) {
+        if (ts.isIdentifier(node.name)) {
+          const symbol = checker.getSymbolAtLocation(node.name);
+          if (symbol !== undefined && isSlotValue(node.initializer))
+            slotAliases.add(symbol);
+          if (symbol !== undefined && isBackendValue(node.initializer))
+            backendAliases.add(symbol);
+        } else if (
+          ts.isObjectBindingPattern(node.name) &&
+          isSlotValue(node.initializer)
+        ) {
+          for (const element of node.name.elements) {
+            if (
+              ts.isIdentifier(element.name) &&
+              (element.propertyName ?? element.name).getText() === "backend"
+            ) {
+              const symbol = checker.getSymbolAtLocation(element.name);
+              if (symbol !== undefined) backendAliases.add(symbol);
+            }
+          }
+        }
+      }
       if (
         ts.isPropertyAccessExpression(node) &&
         STATEMENT_MEMBER_NAMES.has(node.name.text) &&
-        ts.isPropertyAccessExpression(node.expression) &&
-        node.expression.name.text === "backend" &&
-        ts.isElementAccessExpression(node.expression.expression) &&
-        checker.getSymbolAtLocation(
-          node.expression.expression.argumentExpression,
-        ) === rootSymbol
+        isBackendValue(node.expression)
       ) {
         return true;
       }
