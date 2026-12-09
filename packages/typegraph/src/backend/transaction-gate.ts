@@ -713,10 +713,7 @@ function checkPreStatementSync(
   if (frame !== undefined && frame.status !== "open") {
     throw new TransactionDoomedError({ cause: frame.failure?.cause });
   }
-  if (
-    native.engine.status === "needs-probe" ||
-    state.probePromise !== undefined
-  ) {
+  if (native.engine.status === "needs-probe") {
     return "needs-probe";
   }
   return "ok";
@@ -864,7 +861,6 @@ function executeGatedMethod(
   const native = state.native;
   if (
     cleanup === undefined &&
-    state.probePromise === undefined &&
     native.doom.failure === undefined &&
     native.engine.status === "live" &&
     native.savepointFrames.length === 0
@@ -1839,7 +1835,6 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
         const cleanup = resolveRawCleanup(key, a0, native);
         if (
           cleanup !== undefined ||
-          state.probePromise !== undefined ||
           native.doom.failure !== undefined ||
           native.engine.status !== "live" ||
           native.savepointFrames.length > 0
@@ -1987,7 +1982,6 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
             (Array.prototype.slice.call(arguments) as unknown[])
           : undefined;
         if (
-          state.probePromise !== undefined ||
           native.doom.failure !== undefined ||
           native.engine.status !== "live" ||
           native.savepointFrames.length > 0
@@ -2049,7 +2043,6 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
           (Array.prototype.slice.call(arguments) as unknown[])
         : undefined;
       if (
-        state.probePromise !== undefined ||
         native.doom.failure !== undefined ||
         native.engine.status !== "live" ||
         native.savepointFrames.length > 0
