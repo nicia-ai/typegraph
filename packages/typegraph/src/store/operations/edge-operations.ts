@@ -315,6 +315,7 @@ import {
   type WriteTarget,
 } from "./write-session";
 import {
+  assertBulkHardDeleteRollbackControlInExistingTransaction,
   diagnoseFusedSchemaFenceNoRow,
   hasLeasedSchemaFence,
   lockSchemaVersionForStoreWrite,
@@ -4628,6 +4629,13 @@ async function hardDeleteEdgeBatch<G extends GraphDef>(
   ids: readonly string[],
   entry: OperationEntry,
 ): Promise<void> {
+  if (ids.length === 0) return;
+  assertBulkHardDeleteRollbackControlInExistingTransaction(
+    ctx,
+    operationEntryBackend(entry),
+    "edge.bulkHardDelete",
+    expectedKind,
+  );
   const holdsCardinalityClaim = edgeHardDeleteReleasesClaim(ctx, expectedKind);
   await runWritePlan(
     ctx,

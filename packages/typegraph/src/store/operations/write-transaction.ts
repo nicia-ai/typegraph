@@ -786,6 +786,46 @@ export function resolveWriteUnitRefusal(
   return undefined;
 }
 
+function refuseBulkHardDeleteRollbackControl(
+  ctx: Pick<WriteTransactionContext, "graphId" | "statementExecution">,
+  target: StatementBackend,
+  operation: "node.bulkHardDelete" | "edge.bulkHardDelete",
+  kind: string,
+  state: WriteUnitRefusalState,
+): never {
+  if (
+    state === "transaction-without-statement-execution" &&
+    ctx.statementExecution?.supported === true
+  ) {
+    // Keep the binding diagnostic when only the target declined.
+    statementExecutionMembers(target, ctx.statementExecution);
+  }
+  throw new UnsupportedBackendCapabilityError(
+    operation,
+    "transaction rollback control",
+    { graphId: ctx.graphId, kind, state },
+  );
+}
+
+/**
+ * Checks rollback control for a bulk hard delete joining an existing
+ * transaction before its pre-read, so an incapable transaction target refuses
+ * with zero statements sent (G1).
+ */
+export function assertBulkHardDeleteRollbackControlInExistingTransaction(
+  ctx: Pick<WriteTransactionContext, "graphId" | "statementExecution">,
+  target: StatementBackend,
+  operation: "node.bulkHardDelete" | "edge.bulkHardDelete",
+  kind: string,
+): void {
+  const boundary = resolveWriteTransactionBoundary(target);
+  if (boundary.mode !== "existing") return;
+  const refusal = resolveWriteUnitRefusal(ctx, target);
+  if (refusal !== undefined) {
+    refuseBulkHardDeleteRollbackControl(ctx, target, operation, kind, refusal);
+  }
+}
+
 /** Runs a bulk hard delete with rollback control or refuses before its writes. */
 export function runBulkHardDeleteWrites<T>(
   ctx: Pick<WriteTransactionContext, "graphId" | "statementExecution">,
@@ -803,20 +843,8 @@ export function runBulkHardDeleteWrites<T>(
     mode,
     FRAME_WRITES_SAVEPOINT,
     writes,
-    (state) => {
-      if (
-        state === "transaction-without-statement-execution" &&
-        ctx.statementExecution?.supported === true
-      ) {
-        // Keep the binding diagnostic when only the target declined.
-        statementExecutionMembers(target, ctx.statementExecution);
-      }
-      throw new UnsupportedBackendCapabilityError(
-        operation,
-        "transaction rollback control",
-        { graphId: ctx.graphId, kind, state },
-      );
-    },
+    (state) =>
+      refuseBulkHardDeleteRollbackControl(ctx, target, operation, kind, state),
   );
 }
 
