@@ -69,6 +69,7 @@ import { createPostgresBackend } from "../../../src/backend/postgres";
 import {
   EdgeAcyclicityError,
   EdgeAcyclicityIndeterminateError,
+  TransactionDoomedError,
 } from "../../../src/errors-entry";
 import {
   renderPostgres,
@@ -78,10 +79,7 @@ import {
   asCompiledRowsSql,
   type CompiledRowsSql,
 } from "../../../src/query/sql-intent";
-import {
-  isPostgresFailedTransactionError,
-  isStatementCutShortError,
-} from "../../../src/utils/sql-errors";
+import { isStatementCutShortError } from "../../../src/utils/sql-errors";
 import { provisionPostgresTestDatabase } from "../../postgres-test-database";
 import {
   poolApplicationName,
@@ -372,7 +370,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
             const followup = await tx.nodes.Task.find({}).then(
               (rows) => ({ rowCount: rows.length }),
               (error: unknown) => ({
-                failedTransaction: isPostgresFailedTransactionError(error),
+                doomedTransaction: error instanceof TransactionDoomedError,
               }),
             );
             expect({
@@ -387,7 +385,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
                   hasCause: true,
                   diagnosticCause: true,
                   cutShort: true,
-                  followup: { failedTransaction: true },
+                  followup: { doomedTransaction: true },
                 }
               : {
                   hasCause: false,

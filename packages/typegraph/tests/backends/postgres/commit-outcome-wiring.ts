@@ -62,7 +62,10 @@ import {
   type NodeRow,
   type TransactionBackend,
 } from "../../../src/backend/types";
-import { TransactionCallRefusedError } from "../../../src/errors";
+import {
+  TransactionCallRefusedError,
+  TransactionDoomedError,
+} from "../../../src/errors";
 import { sql } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
 import { requireDefined } from "../../../src/utils/presence";
@@ -835,16 +838,32 @@ export function registerCommitOutcomeWiringTests(fixture: DriverFixture): void {
             // client that the statement then failed on the server.
             expect(abandoned).toBeInstanceOf(Error);
             expect(engineCodeOf(abandoned)).toBeUndefined();
-            expect(outcome).toBeInstanceOf(TransactionRolledBackError);
-            expect((outcome as TransactionRolledBackError).details).toEqual({
-              conflict: false,
-              // The history store's capture flush, before COMMIT, meets the
-              // aborted session; a plain store reaches COMMIT, which replies
-              // ROLLBACK.
-              detectedBy: history ? "refused-statement" : "commit-reply",
-              causeObserved: false,
-            });
-            expect((outcome as Error).cause).toBeUndefined();
+            // On a history store, the capture flush runs before COMMIT, probes
+            // liveness after the SQLSTATE-less abandoned read, observes the
+            // aborted server transaction, and dooms before COMMIT is sent.
+            const outcomeSummary =
+              outcome instanceof TransactionDoomedError ?
+                { kind: "doomed" as const }
+              : outcome instanceof TransactionRolledBackError ?
+                {
+                  kind: "rolledBack" as const,
+                  details: outcome.details,
+                  cause: outcome.cause,
+                }
+              : { kind: "other" as const, outcome };
+            expect(outcomeSummary).toEqual(
+              history ?
+                { kind: "doomed" }
+              : {
+                  kind: "rolledBack",
+                  details: {
+                    conflict: false,
+                    detectedBy: "commit-reply",
+                    causeObserved: false,
+                  },
+                  cause: undefined,
+                },
+            );
             expect(await noteBody(store, id)).toBeUndefined();
           } finally {
             await timed.close();
