@@ -74,6 +74,7 @@ import {
   resolveBoundTransactionHandle,
   usesObservedAdoptionInterval,
 } from "../backend/native-transaction-handle";
+import { SavepointRecoveryFailure } from "../backend/session-savepoint";
 import {
   bindOperationGateTarget,
   unwrapTransactionGate,
@@ -772,6 +773,17 @@ function errorWrapsCause(outer: unknown, inner: unknown): boolean {
   return false;
 }
 
+function shouldUpgradeRecordedFailure(
+  recorded: unknown,
+  translated: unknown,
+): boolean {
+  return (
+    !(translated instanceof TransactionDoomedError) &&
+    !(recorded instanceof SavepointRecoveryFailure) &&
+    errorWrapsCause(translated, recorded)
+  );
+}
+
 /**
  * Records a write call failure on its native transaction: if the call made an
  * unrolled-back effect (G2), or failed after the transaction callback already
@@ -780,7 +792,8 @@ function errorWrapsCause(outer: unknown, inner: unknown): boolean {
  * When a statement-level error was already recorded before the Store boundary
  * translated it into the typed error the call actually rejects with, upgrade
  * the recorded cause so `TransactionDoomedError.cause` names that translated
- * error rather than the pre-translation internal failure (G2).
+ * error rather than the pre-translation internal failure (G2), while keeping
+ * an explicit `SavepointRecoveryFailure` intact.
  */
 export function failWriteCall(entry: OperationEntry, failure: unknown): void {
   if (!(OPERATION_SESSION in entry) || entry[OPERATION_PARENT] !== undefined) {
@@ -789,35 +802,29 @@ export function failWriteCall(entry: OperationEntry, failure: unknown): void {
   const root = entry[OPERATION_ROOT];
   const session: SessionCallbackView = entry[OPERATION_SESSION];
   const frame = activeSavepointFrame(session.native);
-  if (!(failure instanceof TransactionDoomedError)) {
-    if (
-      session.native.doom.failure !== undefined &&
-      errorWrapsCause(failure, session.native.doom.failure.cause)
-    ) {
-      session.native.doom.failure = { cause: failure };
-    }
-    if (
-      session.native.engine.failure !== undefined &&
-      errorWrapsCause(failure, session.native.engine.failure.cause)
-    ) {
-      session.native.engine.failure = { cause: failure };
-    }
-    if (
-      frame?.failure !== undefined &&
-      errorWrapsCause(failure, frame.failure.cause)
-    ) {
-      frame.failure = { cause: failure };
-    }
+  if (
+    session.native.doom.failure !== undefined &&
+    shouldUpgradeRecordedFailure(session.native.doom.failure.cause, failure)
+  ) {
+    session.native.doom.failure = { cause: failure };
+  }
+  if (
+    session.native.engine.failure !== undefined &&
+    shouldUpgradeRecordedFailure(session.native.engine.failure.cause, failure)
+  ) {
+    session.native.engine.failure = { cause: failure };
+  }
+  if (
+    frame?.failure !== undefined &&
+    shouldUpgradeRecordedFailure(frame.failure.cause, failure)
+  ) {
+    frame.failure = { cause: failure };
   }
   if (root.hasEffect || root.unprovedEffectFailure !== undefined) {
     const rawCause = root.unprovedEffectFailure?.cause;
     const doomCause =
       rawCause === undefined ? failure
-      : (
-        !(failure instanceof TransactionDoomedError) &&
-        errorWrapsCause(failure, rawCause)
-      ) ?
-        failure
+      : shouldUpgradeRecordedFailure(rawCause, failure) ? failure
       : rawCause;
     if (frame === undefined) {
       const engineSavepoint = session.native.engineSavepointRecoveries.at(-1);
