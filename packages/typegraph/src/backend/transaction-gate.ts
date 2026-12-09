@@ -1043,15 +1043,15 @@ async function executeSavepointGuardedCustomCommand(
     )) as Awaited<ReturnType<GraphCommandPort["execute"]>>;
   }
   const savepointName = `typegraph_cmd_probe_${String(ordinal)}`;
+  const runSavepointControl = (statementSql: string): Promise<unknown> =>
+    Reflect.apply(executeStatement, state.raw, [
+      asCompiledControlStatementSql(sql.raw(statementSql)),
+    ]) as Promise<unknown>;
   await executeGatedCall(
     carrier,
     "executeStatement",
     "control",
-    () =>
-      executeStatement.call(
-        state.raw,
-        asCompiledControlStatementSql(sql.raw(`SAVEPOINT ${savepointName}`)),
-      ),
+    () => runSavepointControl(`SAVEPOINT ${savepointName}`),
     undefined,
     false,
     undefined,
@@ -1079,13 +1079,7 @@ async function executeSavepointGuardedCustomCommand(
         carrier,
         "executeStatement",
         "control",
-        () =>
-          executeStatement.call(
-            state.raw,
-            asCompiledControlStatementSql(
-              sql.raw(`ROLLBACK TO SAVEPOINT ${savepointName}`),
-            ),
-          ),
+        () => runSavepointControl(`ROLLBACK TO SAVEPOINT ${savepointName}`),
         { kind: "rollback" },
         false,
         undefined,
@@ -1095,13 +1089,7 @@ async function executeSavepointGuardedCustomCommand(
         carrier,
         "executeStatement",
         "control",
-        () =>
-          executeStatement.call(
-            state.raw,
-            asCompiledControlStatementSql(
-              sql.raw(`RELEASE SAVEPOINT ${savepointName}`),
-            ),
-          ),
+        () => runSavepointControl(`RELEASE SAVEPOINT ${savepointName}`),
         { kind: "release" },
         false,
         undefined,
@@ -1125,13 +1113,7 @@ async function executeSavepointGuardedCustomCommand(
     carrier,
     "executeStatement",
     "control",
-    () =>
-      executeStatement.call(
-        state.raw,
-        asCompiledControlStatementSql(
-          sql.raw(`RELEASE SAVEPOINT ${savepointName}`),
-        ),
-      ),
+    () => runSavepointControl(`RELEASE SAVEPOINT ${savepointName}`),
     { kind: "release" },
     false,
     undefined,
