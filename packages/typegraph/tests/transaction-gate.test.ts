@@ -15,6 +15,7 @@ import { resolveFenceStatements } from "../src/backend/capabilities/write-fence"
 import { executeAuthoritativeGraphCommand } from "../src/backend/command-contract";
 import { deriveBackend } from "../src/backend/derive-backend";
 import { createSessionAtomicBatchAdapter } from "../src/backend/drizzle/execution/session-atomic-batch";
+import type { SqlExecutionAdapter } from "../src/backend/drizzle/execution/types";
 import {
   isSavepointRecoveredError,
   markProvenZeroRowRejection,
@@ -970,11 +971,13 @@ describe("atomic batch savepoint open failure", () => {
       code: "23505",
     });
 
+    const stubConnection = {} as SqlExecutionAdapter;
+
     // 1. Direct adapter check: a statement failure inside the savepoint IS
     //    marked recovered after ROLLBACK TO SAVEPOINT, whereas a failure of
     //    SAVEPOINT itself is NOT marked recovered.
     const bodyAdapter = createSessionAtomicBatchAdapter({
-      runExclusive: (run) => run(),
+      runExclusive: (run) => run(stubConnection),
       executeCompiled: <TRow>(statement: Readonly<{ sql: string }>) => {
         if (statement.sql === "INSERT INTO test VALUES (1)") {
           return Promise.reject(bodyError);
@@ -989,7 +992,7 @@ describe("atomic batch savepoint open failure", () => {
     expect(isSavepointRecoveredError(caughtBodyError)).toBe(true);
 
     const openFailAdapter = createSessionAtomicBatchAdapter({
-      runExclusive: (run) => run(),
+      runExclusive: (run) => run(stubConnection),
       executeCompiled: <TRow>(statement: Readonly<{ sql: string }>) => {
         if (statement.sql.startsWith("SAVEPOINT ")) {
           return Promise.reject(savepointOpenError);

@@ -1049,8 +1049,7 @@ function registerGatedAtomicPrograms(
   }
 
   const profile =
-    resolveAtomicMutationPrograms(eligibilityTarget) === undefined ?
-      undefined
+    resolveAtomicMutationPrograms(eligibilityTarget) === undefined ? undefined
     : resolveAtomicMutationPrograms(raw);
   if (profile !== undefined) {
     const wrappedProfile = Object.create(Object.prototype) as Record<
