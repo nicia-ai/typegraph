@@ -29,6 +29,7 @@ import {
 } from "../src/backend/derive-backend";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
 import type { GraphBackend, TransactionBackend } from "../src/backend/types";
+import { TransactionDoomedError } from "../src/errors";
 import {
   FORMAT_VERSION,
   type GraphData,
@@ -355,6 +356,60 @@ describe("importGraph batching", () => {
   });
 
   it("falls back to singleton cardinality probes on bind-budget refusal", async () => {
+    // Exercise the real bundled `findEdgesByHeterogeneousEndpointSet` bind-budget
+    // refusal (`maxBindParameters: 20` with 16 exclusive edge kinds =>
+    // `20 - 4 - 16 = 0` endpoint binds, triggering
+    // `EDGE_HETEROGENEOUS_READ_BIND_BUDGET_EXCEEDED` on the undecorated bundled
+    // backend so importGraph falls back to singleton cardinality probes).
+    const { backend: raw } = createLocalSqliteBackend({
+      capabilities: { maxBindParameters: 20 },
+    });
+    try {
+      const exclusiveEdges = Object.fromEntries(
+        Array.from({ length: 16 }, (_, index) => {
+          const name = `exclusive_${index}`;
+          const edgeType = defineEdge(name, { schema: z.object({}) });
+          return [
+            name,
+            {
+              type: edgeType,
+              from: [Person],
+              to: [Person],
+              cardinality: "one" as const,
+            },
+          ];
+        }),
+      );
+      const wideGraph = defineGraph({
+        id: "import_batching_bind_budget_fallback",
+        nodes: { Person: { type: Person } },
+        edges: exclusiveEdges,
+      });
+      const [store] = await createStoreWithSchema(wideGraph, raw);
+      const edges = Array.from({ length: 16 }, (_, index) => ({
+        kind: `exclusive_${index}`,
+        id: `exclusive-refusal-${index}`,
+        from: { kind: "Person", id: "p-0" },
+        to: { kind: "Person", id: "p-1" },
+        properties: {},
+      }));
+      const result = await importGraph(
+        store,
+        payload([personNode(0), personNode(1)], edges),
+        importOptions(),
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.edges.created).toBe(16);
+    } finally {
+      await raw.close();
+    }
+  });
+
+  it("dooms the transaction when a decorated heterogeneous read refuses", async () => {
+    // Under CONTRACT.md Terms + G2, a decorated
+    // `findEdgesByHeterogeneousEndpointSet` is effect-bearing, so its throw
+    // dooms the transaction rather than falling back inside the same session.
     const { backend: raw } = createLocalSqliteBackend();
     try {
       const refused = withHeterogeneousReadRefusal(
@@ -365,25 +420,24 @@ describe("importGraph batching", () => {
         buildGraph(),
         refused.backend,
       );
-      const result = await importGraph(
-        store,
-        payload(
-          [personNode(0), personNode(1)],
-          [
-            {
-              kind: "exclusive",
-              id: "exclusive-refusal-0",
-              from: { kind: "Person", id: "p-0" },
-              to: { kind: "Person", id: "p-1" },
-              properties: {},
-            },
-          ],
+      await expect(
+        importGraph(
+          store,
+          payload(
+            [personNode(0), personNode(1)],
+            [
+              {
+                kind: "exclusive",
+                id: "exclusive-refusal-0",
+                from: { kind: "Person", id: "p-0" },
+                to: { kind: "Person", id: "p-1" },
+                properties: {},
+              },
+            ],
+          ),
+          importOptions(),
         ),
-        importOptions(),
-      );
-
-      expect(result.success).toBe(true);
-      expect(result.edges.created).toBe(1);
+      ).rejects.toBeInstanceOf(TransactionDoomedError);
       expect(refused.calls()).toBe(1);
     } finally {
       await raw.close();
