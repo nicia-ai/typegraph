@@ -119,8 +119,6 @@ interface NativeTransactionCalls {
   lowerOrderLockGraphs?: Set<string>;
   /** True once caller code obtained a raw SQL handle (`tx.sql`) on this native transaction. */
   externalSqlExposed?: true;
-  /** Nesting depth of active caller transaction callbacks (`store.transaction` / adoption). */
-  callerCallbackDepth?: number;
 }
 
 /**

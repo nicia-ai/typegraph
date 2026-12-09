@@ -71,12 +71,15 @@ import {
 } from "../backend/derive-backend";
 import {
   captureAdoptedNativeTransaction,
+  isBundledTransactionBackend,
   resolveBoundTransactionHandle,
   usesObservedAdoptionInterval,
 } from "../backend/native-transaction-handle";
 import { SavepointRecoveryFailure } from "../backend/session-savepoint";
 import {
   bindOperationGateTarget,
+  type GateUnitHost,
+  markGateSessionCallerOwned,
   unwrapTransactionGate,
   wrapTransactionWithGate,
 } from "../backend/transaction-gate";
@@ -402,21 +405,55 @@ export function openTransactionSession<
   Engine extends TransactionBackend = TransactionBackend,
 >(transaction: StoreTransactionBackend<Engine>): TransactionSession<Engine> {
   const native = resolveNativeTransactionState(transaction);
+  const boundHandle = resolveBoundTransactionHandle(transaction);
+  const sessionHolder: { current: TransactionSession<Engine> | undefined } = {
+    current: undefined,
+  };
+  const unitHost: GateUnitHost | undefined =
+    isBundledTransactionBackend(transaction) ? undefined : (
+      {
+        openUnit: (ownerOp) => {
+          if (sessionHolder.current !== undefined) {
+            openSessionUnit(sessionHolder.current, ownerOp);
+          }
+        },
+        closeUnit: () => {
+          if (sessionHolder.current !== undefined) {
+            closeSessionUnit(sessionHolder.current);
+          }
+        },
+      }
+    );
   /* eslint-disable no-restricted-syntax -- This module is the mint: a session over a transaction the Store opened or joined is built here and nowhere else. */
   const gated = wrapTransactionWithGate(
     transaction as unknown as Engine,
     native,
+    unitHost,
   );
-  return {
+  const session = {
     [SESSION_TRANSACTION]: gated,
     [SESSION_CONTROL]: gated,
     heldGraphWriteLocks: new Map<string, Promise<GraphWriteLock>>(),
     managedWrite: { writeSession: undefined, schemaFenceLeases: undefined },
     native,
-    boundHandle: resolveBoundTransactionHandle(transaction),
+    boundHandle,
     recorded: { binding: undefined },
   } as TransactionSession<Engine>;
   /* eslint-enable no-restricted-syntax */
+  sessionHolder.current = session;
+  return session;
+}
+
+/**
+ * Marks `session` as backing a caller-facing `TransactionContext` (created for
+ * `store.transaction`, `store.withTransaction`, `store.withRecordedTransaction`,
+ * or `store.withEvolvedTransaction`), as opposed to an internal single-operation
+ * auto-transaction.
+ */
+export function markTransactionSessionCallerOwned(
+  session: TransactionSession,
+): void {
+  markGateSessionCallerOwned(session[SESSION_CONTROL]);
 }
 
 /**
@@ -727,16 +764,10 @@ export async function settleStoreTransactionCallback<T>(
   // An adoption has released its setup call before reaching this boundary.
   const end: CallbackEnd = { inFlight: 0 };
   session[SESSION_CALLBACK] = end;
-  session.native.calls.callerCallbackDepth =
-    (session.native.calls.callerCallbackDepth ?? 0) + 1;
   let result: T;
   try {
     result = await invoke();
   } finally {
-    session.native.calls.callerCallbackDepth = Math.max(
-      0,
-      (session.native.calls.callerCallbackDepth ?? 1) - 1,
-    );
     end.refusal = options.refusal ?? closedCallbackError;
     const nativeDrain =
       options.closesNativeTransaction === true ?
@@ -1038,9 +1069,16 @@ export function assertTransactionSessionOpen(
  * member other than a read running there, and, for a unit, while another
  * root call or an engine read is running beside it.
  */
+function isRootInFlight(root: object | undefined): boolean {
+  if (root === undefined || !(OPERATION_IN_FLIGHT in root)) return false;
+  return Boolean(
+    (root as Readonly<{ [OPERATION_IN_FLIGHT]: unknown }>)[OPERATION_IN_FLIGHT],
+  );
+}
+
 function callRefusal(
   session: TransactionSession,
-  root: Operation | undefined,
+  root: object | undefined,
   kind: "call" | "read" | "unit" = "call",
 ): Error | undefined {
   return nativeTransactionStartRefusal(session.native, {
@@ -1048,7 +1086,7 @@ function callRefusal(
     kind,
     at: session.boundHandle,
     root,
-    rootInFlight: root?.[OPERATION_IN_FLIGHT] ?? false,
+    rootInFlight: isRootInFlight(root),
   });
 }
 
@@ -1142,11 +1180,11 @@ export function admitAdoptedSession<Engine extends TransactionBackend>(
  * `finally`. The pooled root has no session
  * and opens nothing.
  */
-export function openOperationUnit(entry: OperationEntry): void {
-  if (!(OPERATION_SESSION in entry)) return;
-  const session = entry[OPERATION_SESSION];
+function openSessionUnit(
+  session: TransactionSession,
+  root: object | undefined,
+): void {
   const calls = session.native.calls;
-  const root = entry[OPERATION_ROOT];
   // An operation admitted before its transaction was doomed opens no unit on
   // it after: refused before the unit's savepoint statement.
   assertTransactionSessionOpen(session);
@@ -1154,6 +1192,20 @@ export function openOperationUnit(entry: OperationEntry): void {
   if (refusal !== undefined) throw refusal;
   calls.unitDepth += 1;
   calls.unitRoot = root;
+}
+
+function closeSessionUnit(session: TransactionSession): void {
+  const calls = session.native.calls;
+  calls.unitDepth -= 1;
+  if (calls.unitDepth === 0) {
+    calls.unitRoot = undefined;
+    releaseNativeTransactionWork(session.native);
+  }
+}
+
+export function openOperationUnit(entry: OperationEntry): void {
+  if (!(OPERATION_SESSION in entry)) return;
+  openSessionUnit(entry[OPERATION_SESSION], entry[OPERATION_ROOT]);
 }
 
 /**
@@ -1178,12 +1230,7 @@ export async function runOperationUnit<T>(
 /** Closes the unit {@link openOperationUnit} opened for `entry`. */
 export function closeOperationUnit(entry: OperationEntry): void {
   if (!(OPERATION_SESSION in entry)) return;
-  const calls = entry[OPERATION_SESSION].native.calls;
-  calls.unitDepth -= 1;
-  if (calls.unitDepth === 0) {
-    calls.unitRoot = undefined;
-    releaseNativeTransactionWork(entry[OPERATION_SESSION].native);
-  }
+  closeSessionUnit(entry[OPERATION_SESSION]);
 }
 
 /**

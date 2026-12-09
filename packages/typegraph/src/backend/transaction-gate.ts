@@ -52,6 +52,9 @@ import {
   markNativeTransactionEngineEnded,
   markNativeTransactionNeedsProbe,
   type NativeTransactionState,
+  popSavepointFrame,
+  pushSavepointFrame,
+  type SavepointFrame,
 } from "../store/native-transaction-state";
 import { carriesEngineSqlState } from "../utils/sql-errors";
 import {
@@ -100,7 +103,14 @@ import {
   isBundledNodeSetUpdateMember,
   markBundledNodeSetUpdateMember,
 } from "./node-set-update-bindings";
-import { isSavepointlessSession } from "./session-savepoint";
+import {
+  executeOwnedSavepointCleanup,
+  isSavepointlessSession,
+  resolveDriverSavepointScope,
+  resolveSavepointGuard,
+  runSessionSavepoint,
+  SavepointRecoveryFailure,
+} from "./session-savepoint";
 import {
   beginSyncFulfilledCapture,
   clearSyncFulfilledCapture,
@@ -269,11 +279,19 @@ export function classifyRawCall(
 // Gate state & statement lifecycle
 // ---------------------------------------------------------------------------
 
+/** Minimal unit-ownership hooks supplied by `openTransactionSession` for non-bundled backends. */
+export interface GateUnitHost {
+  readonly openUnit: (ownerOp: OperationEffectOwner | undefined) => void;
+  readonly closeUnit: () => void;
+}
+
 interface GateState {
   readonly raw: TransactionBackend;
   readonly native: NativeTransactionState;
   readonly trustedBundled: boolean;
   readonly bundledBase: TransactionBackend | undefined;
+  readonly unitHost: GateUnitHost | undefined;
+  callerSession: boolean;
   probePromise: Promise<void> | undefined;
   probeDispatchQuery: object | undefined;
 }
@@ -1025,12 +1043,18 @@ async function executeSavepointGuardedCustomCommand(
   ordinal: number,
 ): ReturnType<GraphCommandPort["execute"]> {
   const state = carrier[GATE_STATE];
-  const executeStatement = Reflect.get(
-    state.raw,
-    "executeStatement",
-    state.raw,
-  );
-  if (typeof executeStatement !== "function") {
+  const bundledBase = state.bundledBase;
+  const unitHost = state.unitHost;
+  const executeStatement: unknown =
+    bundledBase === undefined ? undefined : (
+      Reflect.get(bundledBase, "executeStatement", bundledBase)
+    );
+  if (
+    bundledBase === undefined ||
+    unitHost === undefined ||
+    typeof executeStatement !== "function" ||
+    isSavepointlessSession(bundledBase)
+  ) {
     return (await executeGatedCall(
       carrier,
       "commands.execute",
@@ -1042,84 +1066,101 @@ async function executeSavepointGuardedCustomCommand(
       false,
     )) as Awaited<ReturnType<GraphCommandPort["execute"]>>;
   }
-  const savepointName = `typegraph_cmd_probe_${String(ordinal)}`;
-  const runSavepointControl = (statementSql: string): Promise<unknown> =>
-    Reflect.apply(executeStatement, state.raw, [
-      asCompiledControlStatementSql(sql.raw(statementSql)),
-    ]) as Promise<unknown>;
-  await executeGatedCall(
-    carrier,
-    "executeStatement",
-    "control",
-    () => runSavepointControl(`SAVEPOINT ${savepointName}`),
-    undefined,
-    false,
-    undefined,
-    false,
-  );
   const ownerOp = resolveOwnerOperation(carrier, state.native);
-  let result: Awaited<ReturnType<GraphCommandPort["execute"]>>;
-  try {
-    result = await rawPort.execute(command, context);
-  } catch (error) {
-    handleStatementRejection(
-      state,
-      "commands.execute",
-      "effect",
+  // Admit through the Store's single savepoint-unit owner so concurrent
+  // sibling calls cannot overlap or land inside this savepoint.
+  unitHost.openUnit(ownerOp);
+  const savepointName = `typegraph_cmd_probe_${String(ordinal)}`;
+  const submitBundledControl = (
+    query: ReturnType<typeof asCompiledControlStatementSql>,
+    cleanup: Readonly<{ kind: "rollback" | "release" }> | undefined,
+  ): Promise<unknown> =>
+    executeGatedCall(
+      carrier,
+      "executeStatement",
+      "control",
+      () => Reflect.apply(executeStatement, bundledBase, [query]),
+      cleanup,
       false,
-      error,
-      ownerOp,
       undefined,
-      false,
+      true,
+    ) as Promise<unknown>;
+
+  let frame: SavepointFrame | undefined;
+  try {
+    const result = await runSessionSavepoint<
+      Awaited<ReturnType<GraphCommandPort["execute"]>>
+    >(
+      {
+        executeControl: async (statement) => {
+          const query = asCompiledControlStatementSql(sql.raw(statement));
+          await submitBundledControl(query, undefined);
+          frame = pushSavepointFrame(state.native);
+        },
+        executeCleanup: async (statement) => {
+          const query = asCompiledControlStatementSql(sql.raw(statement));
+          const cleanupKind =
+            statement.startsWith("ROLLBACK") ? "rollback" : "release";
+          markGateSavepointCleanup(query, cleanupKind, state.native);
+          try {
+            await executeOwnedSavepointCleanup(
+              query,
+              bundledBase,
+              state.native,
+              (ownedQuery) =>
+                submitBundledControl(ownedQuery, { kind: cleanupKind }),
+            );
+          } finally {
+            clearGateSavepointCleanup(query);
+          }
+        },
+        enterDriverScope: resolveDriverSavepointScope(bundledBase),
+        guardSavepoint: resolveSavepointGuard(bundledBase),
+      },
+      savepointName,
+      async () => {
+        const commandResult = await rawPort.execute(command, context);
+        if (isRefusedOrUnsupportedCommandResult(commandResult)) {
+          return {
+            action: "rollback",
+            value: commandResult,
+            cause: new Error("Custom command port declined."),
+          };
+        }
+        return { action: "release", value: commandResult };
+      },
+      () => {
+        if (frame !== undefined) {
+          popSavepointFrame(state.native, frame);
+          frame = undefined;
+        }
+      },
     );
-  }
-  if (isRefusedOrUnsupportedCommandResult(result)) {
-    try {
-      await executeGatedCall(
-        carrier,
-        "executeStatement",
-        "control",
-        () => runSavepointControl(`ROLLBACK TO SAVEPOINT ${savepointName}`),
-        { kind: "rollback" },
-        false,
-        undefined,
+    if (frame !== undefined) {
+      popSavepointFrame(state.native, frame);
+      frame = undefined;
+      recordResolvedOutcome(
+        state,
+        "commands.execute",
+        "effect",
+        result,
+        ownerOp,
         false,
       );
-      await executeGatedCall(
-        carrier,
-        "executeStatement",
-        "control",
-        () => runSavepointControl(`RELEASE SAVEPOINT ${savepointName}`),
-        { kind: "release" },
-        false,
-        undefined,
-        false,
-      );
-    } catch (recoveryError) {
-      doomNativeTransaction(state.native, recoveryError);
-      throw recoveryError;
     }
     return result;
+  } catch (error) {
+    if (frame !== undefined) {
+      popSavepointFrame(state.native, frame);
+      frame = undefined;
+    }
+    if (error instanceof SavepointRecoveryFailure) {
+      doomNativeTransaction(state.native, error);
+    }
+    throw error;
+  } finally {
+    unitHost.closeUnit();
   }
-  recordResolvedOutcome(
-    state,
-    "commands.execute",
-    "effect",
-    result,
-    ownerOp,
-    false,
-  );
-  await executeGatedCall(
-    carrier,
-    "executeStatement",
-    "control",
-    () => runSavepointControl(`RELEASE SAVEPOINT ${savepointName}`),
-    { kind: "release" },
-    false,
-    undefined,
-    false,
-  );
-  return result;
 }
 
 function createGatedCommandPort(
@@ -1132,12 +1173,15 @@ function createGatedCommandPort(
   const gatedPort: GraphCommandPort = {
     session: rawPort.session,
     execute(command, context) {
+      const bundledBase = state.bundledBase;
       if (
         !portTrustedBundled &&
-        (state.native.calls.callerCallbackDepth ?? 0) > 0 &&
-        typeof Reflect.get(state.raw, "executeStatement", state.raw) ===
+        state.callerSession &&
+        state.unitHost !== undefined &&
+        bundledBase !== undefined &&
+        typeof Reflect.get(bundledBase, "executeStatement", bundledBase) ===
           "function" &&
-        !isSavepointlessSession(state.raw)
+        !isSavepointlessSession(bundledBase)
       ) {
         probeCounter += 1;
         return executeSavepointGuardedCustomCommand(
@@ -2138,6 +2182,7 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
 export function wrapTransactionWithGate<Engine extends TransactionBackend>(
   raw: Engine,
   native: NativeTransactionState,
+  unitHost?: GateUnitHost,
 ): Engine {
   const existingLazyState = getAttachedLazyBackendGateState(raw) as
     GateState | undefined;
@@ -2154,6 +2199,8 @@ export function wrapTransactionWithGate<Engine extends TransactionBackend>(
     native,
     trustedBundled,
     bundledBase: resolveBundledBase(raw, trustedBundled),
+    unitHost,
+    callerSession: false,
     probePromise: undefined,
     probeDispatchQuery: undefined,
   };
@@ -2323,16 +2370,24 @@ function resolveGateStateInChain(target: object): GateState | undefined {
   return undefined;
 }
 
+/** Marks the gate state behind `target` as belonging to a caller-facing transaction session. */
+export function markGateSessionCallerOwned(target: object): void {
+  const gateState = resolveGateStateInChain(target);
+  if (gateState !== undefined) {
+    gateState.callerSession = true;
+  }
+}
+
 /**
  * Whether `target.insertNodeIfAbsent` may be invoked without a pre-read
- * existence probe: true outside a caller transaction callback (where no
+ * existence probe: true outside a caller-facing transaction session (where no
  * enclosing caller transaction can be doomed) and true inside one when the
  * underlying gated backend's `insertNodeIfAbsent` is the bundled member.
  */
 export function isBundledInsertNodeIfAbsentMember(target: object): boolean {
   const gateState = resolveGateStateInChain(target);
-  if (gateState === undefined) return true;
-  if ((gateState.native.calls.callerCallbackDepth ?? 0) === 0) return true;
+  if (gateState === undefined || gateState.trustedBundled) return true;
+  if (!gateState.callerSession) return true;
   const member: unknown = Reflect.get(
     gateState.raw,
     "insertNodeIfAbsent",

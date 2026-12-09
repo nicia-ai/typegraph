@@ -418,6 +418,7 @@ import {
   exitReadCall,
   failWriteCall,
   markOwnSchemaWriteAdoption,
+  markTransactionSessionCallerOwned,
   openBoundTransactionSession,
   openRootTransaction,
   openTransactionSession,
@@ -6493,6 +6494,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // issue any statement, as a call that enters an operation is.
     const readOnly = (): boolean =>
       openedReadOnly || nativeReadOnlyGraphId(session.native) !== undefined;
+    markTransactionSessionCallerOwned(session);
     const sessionHandle = enterOperation(session).backend;
     const txBackend = sessionHandle;
     const runHooks = bufferedHooks ?? this.#immediateHookRunner(session);
