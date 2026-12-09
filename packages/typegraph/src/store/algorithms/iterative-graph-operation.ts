@@ -42,7 +42,9 @@ import {
   postgresTemporaryTableUnavailableSqlState,
 } from "../../utils/sql-errors";
 import {
+  enterCall,
   enterOperation,
+  exitCall,
   openRootTransaction,
   type OperationBackend,
   type StatementBackend,
@@ -400,12 +402,18 @@ export async function runIterativeGraphOperation<
       ctx.backend,
       async (session) => {
         rounds.started = true;
-        return runWorkingTableRounds(
-          ctx,
-          options,
-          plan,
-          enterOperation(session).backend,
-        );
+        const operation = enterOperation(session);
+        enterCall(operation);
+        try {
+          return await runWorkingTableRounds(
+            ctx,
+            options,
+            plan,
+            operation.backend,
+          );
+        } finally {
+          exitCall(operation);
+        }
       },
       transactionOptions,
     );

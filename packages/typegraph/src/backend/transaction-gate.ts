@@ -1610,10 +1610,18 @@ function resolveRawCleanup(
 const BUNDLED_GATE_PROTOTYPES_BY_TOKEN = new WeakMap<object, object>();
 const BUNDLED_GATE_PROTOTYPES = new Map<string, object>();
 
+function createCarrierCaches(): GatedCarrierCaches {
+  return {
+    commands: undefined,
+    subObjects: undefined,
+    bound: undefined,
+  };
+}
+
 function getCarrierCaches(carrier: GatedCarrier): GatedCarrierCaches {
   let caches = carrier[GATE_CACHES];
   if (caches === undefined) {
-    caches = {};
+    caches = createCarrierCaches();
     carrier[GATE_CACHES] = caches;
   }
   return caches;
@@ -2666,7 +2674,7 @@ export function wrapTransactionWithGate<Engine extends TransactionBackend>(
   gated[GATE_RAW] = raw;
   gated[GATE_STATE] = state;
   gated[GATE_OWNER_OP] = undefined;
-  gated[GATE_CACHES] = {};
+  gated[GATE_CACHES] = createCarrierCaches();
   Object.freeze(gated);
 
   carryBackendEvidenceForGate(gated, raw);
@@ -2707,7 +2715,7 @@ export function bindOperationGateTarget<Engine extends TransactionBackend>(
           configurable: true,
         },
         [GATE_CACHES]: {
-          value: {},
+          value: createCarrierCaches(),
           writable: true,
           configurable: true,
         },
@@ -2715,7 +2723,7 @@ export function bindOperationGateTarget<Engine extends TransactionBackend>(
     ) as Engine & GatedCarrier;
     bound = derived;
   } else {
-    const ownerCaches: GatedCarrierCaches = {};
+    const ownerCaches = createCarrierCaches();
     const ownerCarrier: GatedCarrier = {
       [GATE_RAW]: attachedLazyState.raw,
       [GATE_STATE]: attachedLazyState,

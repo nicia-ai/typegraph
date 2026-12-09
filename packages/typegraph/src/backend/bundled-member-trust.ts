@@ -98,6 +98,7 @@ export function isFastBundledCommandPort(port: unknown): boolean {
   return (
     typeof port === "object" &&
     port !== null &&
+    Object.hasOwn(port, FAST_BUNDLED_COMMAND_PORT) &&
     (port as Record<PropertyKey, unknown>)[FAST_BUNDLED_COMMAND_PORT] === true
   );
 }

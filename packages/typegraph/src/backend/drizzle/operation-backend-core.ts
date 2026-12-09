@@ -5344,10 +5344,14 @@ export function createCommonOperationFamilies(
     }
   }
 
-  const commandsPort = Object.freeze({
+  const rawCommandsPort = {
     session: commandSession,
     execute: executeCommand,
-  });
+  };
+  const commandsPort =
+    commandSession === "transaction" ?
+      Object.freeze(rawCommandsPort)
+    : rawCommandsPort;
 
   async function executeNodeSetUpdate(
     params: CompareAndSetNodeParams | UpdateNodeSetParams,

@@ -30,7 +30,11 @@ import {
 } from "../../../src";
 import { RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE } from "../../../src/backend/advisory-lock-namespaces";
 import type { EngineRecordedTimeMembers } from "../../../src/backend/capabilities/recorded-time";
-import { backendKeys } from "../../../src/backend/derive-backend";
+import { carryGraphCommandPortSessionMetadata } from "../../../src/backend/command-contract";
+import {
+  backendKeys,
+  deriveBackend,
+} from "../../../src/backend/derive-backend";
 import { generateVectorlessPostgresMigrationSQL } from "../../../src/backend/drizzle/ddl";
 import { createSqlBackend } from "../../../src/backend/drizzle/engine";
 import { buildPostgresEngineProfile } from "../../../src/backend/drizzle/postgres";
@@ -80,52 +84,50 @@ export function recordTransactionPortCalls(
   const calls: PortCall[] = [];
   const spies: { mockRestore: () => void }[] = [];
   const compile = backend.compileSql;
-  const instrumented = new WeakSet<object>();
+  const instrumented = new WeakMap<object, TransactionBackend>();
   let openBackendTransactions = 0;
 
-  function spyOnMember(
-    owner: object,
-    member: string,
-    toCall: (args: readonly unknown[]) => PortCall,
-  ): void {
-    // A lazy transaction backend reports a member it has not built yet as an
-    // accessor; reading it builds the member into a data property to spy on.
-    Reflect.get(owner, member);
-    const descriptor = Object.getOwnPropertyDescriptor(owner, member);
-    if (
-      descriptor?.configurable !== true ||
-      descriptor.writable !== true ||
-      typeof descriptor.value !== "function"
-    ) {
-      return;
-    }
-    const original: unknown = descriptor.value;
-    const invoke = original as (...args: unknown[]) => unknown;
-    spies.push(
-      vi
-        .spyOn(owner as Record<string, (...args: unknown[]) => unknown>, member)
-        .mockImplementation((...args: unknown[]) => {
-          calls.push(toCall(args));
-          return invoke(...args);
-        }),
-    );
-  }
-
   function instrument<T extends TransactionBackend>(tx: T): T {
-    if (instrumented.has(tx)) return tx;
-    instrumented.add(tx);
+    const existing = instrumented.get(tx);
+    if (existing !== undefined) return existing as T;
+    const overlay: Record<string, unknown> = {};
     for (const member of backendKeys(tx)) {
       if (typeof member !== "string") continue;
-      spyOnMember(tx, member, ([query]) =>
-        member === "execute" && compile !== undefined && isSqlFragment(query) ?
-          { member, statement: compile(query) }
-        : { member },
-      );
+      const original: unknown = Reflect.get(tx, member, tx);
+      if (typeof original !== "function") continue;
+      const invoke = original as (...args: unknown[]) => unknown;
+      overlay[member] = (...args: unknown[]) => {
+        const query = args[0];
+        calls.push(
+          (
+            member === "execute" &&
+              compile !== undefined &&
+              isSqlFragment(query)
+          ) ?
+            { member, statement: compile(query) }
+          : { member },
+        );
+        return Reflect.apply(invoke, tx, args);
+      };
     }
-    spyOnMember(tx.commands, "execute", ([command]) => ({
-      member: `commands.execute:${(command as Readonly<{ kind: string }>).kind}`,
-    }));
-    return tx;
+    const rawCommands = tx.commands;
+    const wrappedCommands = {
+      session: rawCommands.session,
+      execute: (
+        command: Parameters<TransactionBackend["commands"]["execute"]>[0],
+        context: Parameters<TransactionBackend["commands"]["execute"]>[1],
+      ) => {
+        calls.push({ member: `commands.execute:${command.kind}` });
+        return rawCommands.execute(command, context);
+      },
+    };
+    carryGraphCommandPortSessionMetadata(rawCommands, wrappedCommands);
+    overlay["commands"] = wrappedCommands;
+    overlay["capabilities"] = tx.capabilities;
+    const derived = deriveBackend(tx, overlay as T);
+    instrumented.set(tx, derived);
+    instrumented.set(derived, derived);
+    return derived;
   }
 
   async function whileOpen<T>(open: () => Promise<T>): Promise<T> {
@@ -177,8 +179,10 @@ export function recordTransactionPortCalls(
             graphId,
             options,
           );
-          instrument(adopted.backend);
-          return adopted;
+          return {
+            ...adopted,
+            backend: instrument(adopted.backend),
+          };
         }),
     );
   }
