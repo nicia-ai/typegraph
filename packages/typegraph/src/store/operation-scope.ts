@@ -753,10 +753,34 @@ export async function settleStoreTransactionCallback<T>(
   return result;
 }
 
+const MAX_CAUSE_CHAIN_DEPTH = 16;
+
+function errorWrapsCause(outer: unknown, inner: unknown): boolean {
+  if (outer === inner) return true;
+  let current: unknown = outer;
+  for (let depth = 0; depth < MAX_CAUSE_CHAIN_DEPTH; depth += 1) {
+    if (
+      typeof current !== "object" ||
+      current === null ||
+      !("cause" in current)
+    ) {
+      return false;
+    }
+    current = (current as { cause?: unknown }).cause;
+    if (current === inner) return true;
+  }
+  return false;
+}
+
 /**
  * Records a write call failure on its native transaction: if the call made an
  * unrolled-back effect (G2), or failed after the transaction callback already
  * settled, marks the active savepoint frame pending or dooms the transaction.
+ *
+ * When a statement-level error was already recorded before the Store boundary
+ * translated it into the typed error the call actually rejects with, upgrade
+ * the recorded cause so `TransactionDoomedError.cause` names that translated
+ * error rather than the pre-translation internal failure (G2).
  */
 export function failWriteCall(entry: OperationEntry, failure: unknown): void {
   if (!(OPERATION_SESSION in entry) || entry[OPERATION_PARENT] !== undefined) {
@@ -764,9 +788,37 @@ export function failWriteCall(entry: OperationEntry, failure: unknown): void {
   }
   const root = entry[OPERATION_ROOT];
   const session: SessionCallbackView = entry[OPERATION_SESSION];
+  const frame = activeSavepointFrame(session.native);
+  if (!(failure instanceof TransactionDoomedError)) {
+    if (
+      session.native.doom.failure !== undefined &&
+      errorWrapsCause(failure, session.native.doom.failure.cause)
+    ) {
+      session.native.doom.failure = { cause: failure };
+    }
+    if (
+      session.native.engine.failure !== undefined &&
+      errorWrapsCause(failure, session.native.engine.failure.cause)
+    ) {
+      session.native.engine.failure = { cause: failure };
+    }
+    if (
+      frame?.failure !== undefined &&
+      errorWrapsCause(failure, frame.failure.cause)
+    ) {
+      frame.failure = { cause: failure };
+    }
+  }
   if (root.hasEffect || root.unprovedEffectFailure !== undefined) {
-    const doomCause = root.unprovedEffectFailure?.cause ?? failure;
-    const frame = activeSavepointFrame(session.native);
+    const rawCause = root.unprovedEffectFailure?.cause;
+    const doomCause =
+      rawCause === undefined ? failure
+      : (
+        !(failure instanceof TransactionDoomedError) &&
+        errorWrapsCause(failure, rawCause)
+      ) ?
+        failure
+      : rawCause;
     if (frame === undefined) {
       const engineSavepoint = session.native.engineSavepointRecoveries.at(-1);
       if (engineSavepoint === undefined) {

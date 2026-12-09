@@ -7,6 +7,7 @@ import {
   defineGraph,
   defineNode,
   UniquenessError,
+  ValidationError,
 } from "../src";
 import {
   registerAtomicSqlProgram,
@@ -1191,5 +1192,84 @@ describe("custom command port unsupported/rejected side-effect isolation", () =>
     expect(
       await root.getNode(gateGraph.id, "Note", "side-savepointless-row"),
     ).toBeUndefined();
+  });
+});
+
+describe("doomed transaction cause preserves translated Store error", () => {
+  it("reports the translated ValidationError as TransactionDoomedError.cause instead of pre-translation DatabaseOperationError", async () => {
+    const root = createTestBackend();
+    await createStoreWithSchema(gateGraph, root);
+
+    const pgDuplicate = Object.assign(new Error("duplicate key value"), {
+      code: "23505",
+    });
+    const rawDatabaseError = new DatabaseOperationError(
+      "Insert node failed: duplicate key",
+      { operation: "insert", entity: "node", reason: "duplicate_key" },
+      { cause: pgDuplicate },
+    );
+    const translatedError = new ValidationError(
+      'Node "Note/dup" already exists',
+      {
+        entityType: "node",
+        kind: "Note",
+        id: "dup",
+        issues: [{ path: "id", message: "already exists" }],
+      },
+      { cause: rawDatabaseError },
+    );
+
+    let laterCallError: unknown;
+    let commitOutcome: unknown = "committed";
+
+    await root
+      .transaction(async (raw) => {
+        const decorated = deriveBackend(raw, {
+          insertNode() {
+            return Promise.reject(rawDatabaseError);
+          },
+        });
+        const session = openTransactionSession(decorated);
+        const op = enterCall(enterOperation(session));
+        try {
+          await op.backend
+            .insertNode({
+              graphId: gateGraph.id,
+              kind: "Note",
+              id: "dup",
+              props: { text: "x" },
+            })
+            .catch(() => {
+              // Simulate Store boundary translating DatabaseOperationError -> ValidationError.
+              failWriteCall(op, translatedError);
+            });
+        } finally {
+          exitCall(op);
+        }
+
+        let followUp: ReturnType<typeof enterOperation> | undefined;
+        try {
+          followUp = enterCall(enterOperation(session));
+          laterCallError = await followUp.backend
+            .getNode(gateGraph.id, "Note", "dup")
+            .catch((error: unknown) => error);
+        } catch (error) {
+          laterCallError = error;
+        } finally {
+          if (followUp !== undefined) exitCall(followUp);
+        }
+      })
+      .catch((error: unknown) => {
+        commitOutcome = error;
+      });
+
+    expect(laterCallError).toMatchObject({
+      code: "TRANSACTION_DOOMED",
+      cause: translatedError,
+    });
+    expect(commitOutcome).toMatchObject({
+      code: "TRANSACTION_DOOMED",
+      cause: translatedError,
+    });
   });
 });
