@@ -125,15 +125,48 @@ describe("portable node create effect boundary", () => {
       insertApplied = true;
       throw failure;
     };
-    const traced = gatedBackend(createTestBackend(), {
-      after: {
-        insertNode: failReply,
-        insertNodeIfAbsent: failReply,
-        insertNodeWithSchemaFence: failReply,
-        insertNodeIfAbsentWithSchemaFence: failReply,
+    const root = createTestBackend();
+    const backend = deriveBackend(root, {
+      transaction(callback, options) {
+        return root.transaction((raw) => {
+          const wrapInsert = <T extends (...args: never[]) => Promise<unknown>>(
+            member: T | undefined,
+          ): T | undefined =>
+            member === undefined ? undefined : (
+              ((async (...args: Parameters<T>) => {
+                const row = await member(...args);
+                failReply();
+                return row;
+              }) as T)
+            );
+          return callback(
+            deriveBackend(raw, {
+              insertNode: requireDefined(wrapInsert(raw.insertNode)),
+              ...(raw.insertNodeIfAbsent === undefined ?
+                {}
+              : {
+                  insertNodeIfAbsent: wrapInsert(raw.insertNodeIfAbsent),
+                }),
+              ...(raw.insertNodeWithSchemaFence === undefined ?
+                {}
+              : {
+                  insertNodeWithSchemaFence: wrapInsert(
+                    raw.insertNodeWithSchemaFence,
+                  ),
+                }),
+              ...(raw.insertNodeIfAbsentWithSchemaFence === undefined ?
+                {}
+              : {
+                  insertNodeIfAbsentWithSchemaFence: wrapInsert(
+                    raw.insertNodeIfAbsentWithSchemaFence,
+                  ),
+                }),
+            }),
+          );
+        }, options);
       },
     });
-    const [store] = await createStoreWithSchema(graph, traced.backend);
+    const [store] = await createStoreWithSchema(graph, backend);
     await store.nodes.Note.create({ text: "incumbent" }, { id: "occupied" });
     await expect(
       store.transaction(async (tx) => {
@@ -353,11 +386,15 @@ describe("portable node create effect boundary", () => {
       const store = createAdapterStore(graph, backend);
       db.run(sql`BEGIN IMMEDIATE`);
       const tx = store.withTransaction(db);
+      let refusal: unknown;
       await expect(
         tx.nodes.Note.bulkCreate([
           { id: "refused", props: { text: "same statement" } },
           { id: "occupied", props: { text: "duplicate" } },
-        ]),
+        ]).catch((error: unknown) => {
+          refusal = error;
+          throw error;
+        }),
       ).rejects.toMatchObject({
         code: "VALIDATION_ERROR",
         cause: {
@@ -371,7 +408,35 @@ describe("portable node create effect boundary", () => {
         },
       });
       expect(incumbentHidden).toBe(true);
-      await tx.nodes.Note.create(
+      // Because `getNodes` is decorated (non-bundled), the gate cannot prove
+      // it had no side effect before the refusal, so the transaction must doom.
+      await expect(
+        tx.nodes.Note.create(
+          { text: "refused after decorated read" },
+          { id: "continued" },
+        ),
+      ).rejects.toMatchObject({
+        code: "TRANSACTION_DOOMED",
+        cause: refusal,
+      });
+      db.run(sql`ROLLBACK`);
+
+      // On the undecorated bundled backend, reset the observed SQLite adoption
+      // interval while idle and verify a bundled duplicate refusal keeps a
+      // caller-owned SQLite transaction usable.
+      const bundledStore = createAdapterStore(graph, root);
+      await bundledStore.transaction(() => Promise.resolve(), {
+        accessMode: "read_only",
+      });
+      db.run(sql`BEGIN IMMEDIATE`);
+      const bundledTx = bundledStore.withTransaction(db);
+      await expect(
+        bundledTx.nodes.Note.bulkCreate([
+          { id: "refused", props: { text: "same statement" } },
+          { id: "occupied", props: { text: "duplicate" } },
+        ]),
+      ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+      await bundledTx.nodes.Note.create(
         { text: "healthy continuation" },
         { id: "continued" },
       );

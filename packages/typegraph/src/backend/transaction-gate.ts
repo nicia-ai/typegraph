@@ -94,6 +94,7 @@ import {
   isSavepointRecoveredError,
   markBundledCommandsExecute,
   markBundledGuardedEdgeClaim,
+  resolveBundledTransactionBaseViaSymbol,
 } from "./native-transaction-handle";
 import {
   registerAdmittedNodeInsertMember,
@@ -306,7 +307,10 @@ function resolveBundledBase(
       return link as TransactionBackend;
     }
   }
-  return undefined;
+  const viaSymbol = resolveBundledTransactionBaseViaSymbol(raw);
+  return viaSymbol === undefined ? undefined : (
+      (viaSymbol as TransactionBackend)
+    );
 }
 
 function isMemberTrustedBundled(
@@ -1179,8 +1183,11 @@ function createGatedCommandPort(
         state.callerSession &&
         state.unitHost !== undefined &&
         bundledBase !== undefined &&
+        typeof Reflect.get(state.raw, "executeStatement", state.raw) ===
+          "function" &&
         typeof Reflect.get(bundledBase, "executeStatement", bundledBase) ===
           "function" &&
+        !isSavepointlessSession(state.raw) &&
         !isSavepointlessSession(bundledBase)
       ) {
         probeCounter += 1;
@@ -1662,9 +1669,10 @@ function wrapCustomTransactionWithProxy<Engine extends TransactionBackend>(
         );
       };
     }
-    const statementKind: StatementKind = memberClass;
     const isInsertReceiptMember = NODE_INSERT_RECEIPT_MEMBERS.has(property);
     const memberTrustedBundled = isMemberTrustedBundled(state, property, fn);
+    const statementKind: StatementKind =
+      memberTrustedBundled ? memberClass : "effect";
     const wrappedFunction = (...args: readonly unknown[]) =>
       executeGatedCall(
         ownerCarrier,

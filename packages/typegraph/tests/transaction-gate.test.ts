@@ -471,7 +471,7 @@ describe("liveness probe serialization for overlapping sibling calls", () => {
     const root = createTestBackend();
     await createStoreWithSchema(gateGraph, root);
 
-    let failFirstGet = true;
+    let failFirstRead = true;
     let probeStarted!: () => void;
     const probeStartedPromise = new Promise<void>((resolve) => {
       probeStarted = resolve;
@@ -493,16 +493,16 @@ describe("liveness probe serialization for overlapping sibling calls", () => {
       .transaction(async (raw) => {
         const decorated = deriveBackend(raw, {
           getNode(graphId: string, kind: string, id: string) {
-            if (failFirstGet) {
-              failFirstGet = false;
-              return Promise.reject(new Error("driver error without sqlstate"));
-            }
             if (probeInFlight) {
               siblingDispatchedDuringProbe += 1;
             }
             return raw.getNode(graphId, kind, id);
           },
           execute(_query: Parameters<typeof raw.execute>[0]) {
+            if (failFirstRead) {
+              failFirstRead = false;
+              return Promise.reject(new Error("driver error without sqlstate"));
+            }
             if (probeInFlight) {
               siblingDispatchedDuringProbe += 1;
             }
@@ -515,7 +515,7 @@ describe("liveness probe serialization for overlapping sibling calls", () => {
         const session = openTransactionSession(decorated);
         const opInitial = enterCall(enterOperation(session));
         const initialError = await opInitial.backend
-          .getNode(gateGraph.id, "Note", "missing")
+          .execute(asCompiledReadRowsSql(sql`SELECT 1`))
           .catch((error: unknown) => error);
         exitCall(opInitial);
         expect(initialError).toBeInstanceOf(Error);
@@ -668,7 +668,7 @@ describe("liveness probe serialization for overlapping sibling calls", () => {
     const root = createTestBackend();
     await createStoreWithSchema(gateGraph, root);
 
-    let failFirstGet = true;
+    let failFirstRead = true;
     let probeStarted!: () => void;
     const probeStartedPromise = new Promise<void>((resolve) => {
       probeStarted = resolve;
@@ -682,15 +682,12 @@ describe("liveness probe serialization for overlapping sibling calls", () => {
 
     await root.transaction(async (raw) => {
       const decorated = deriveBackend(raw, {
-        getNode(graphId: string, kind: string, id: string) {
-          if (failFirstGet) {
-            failFirstGet = false;
-            return Promise.reject(new Error("transient read error"));
-          }
-          return raw.getNode(graphId, kind, id);
-        },
         execute<T>(query: Parameters<typeof raw.execute>[0]) {
           void query;
+          if (failFirstRead) {
+            failFirstRead = false;
+            return Promise.reject(new Error("transient read error"));
+          }
           probeStarted();
           return probeDeferred as Promise<readonly T[]>;
         },
@@ -699,7 +696,7 @@ describe("liveness probe serialization for overlapping sibling calls", () => {
       const session = openTransactionSession(decorated);
       const opInitial = enterCall(enterOperation(session));
       await expect(
-        opInitial.backend.getNode(gateGraph.id, "Note", "missing"),
+        opInitial.backend.execute(asCompiledReadRowsSql(sql`SELECT 1`)),
       ).rejects.toThrow("transient read error");
       exitCall(opInitial);
 

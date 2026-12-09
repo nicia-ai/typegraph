@@ -82,55 +82,21 @@ function letRivalClaimTheKeyFirst(backend: GraphBackend): void {
   const runTransaction = backend.transaction;
   vi.spyOn(backend, "transaction").mockImplementation((run, options) =>
     runTransaction(async (target) => {
-      const checkUnique = target.checkUnique;
-      const checkUniqueBatch = target.checkUniqueBatch;
       const insertUnique = target.insertUnique;
       let armed = true;
-      async function plantRival(
-        graphId: string,
-        nodeKind: string,
-        constraintName: string,
-        keys: readonly string[],
-      ): Promise<void> {
-        if (!armed) return;
-        const contested = keys.find((key) => key.includes(CONTESTED_EMAIL));
-        if (contested === undefined) return;
-        armed = false;
-        await insertUnique({
-          graphId,
-          nodeKind,
-          constraintName,
-          key: contested,
-          nodeId: RIVAL,
-          concreteKind: RIVAL,
-        });
-      }
       return run(
         deriveBackend(target, {
-          checkUnique: async (params) => {
-            const row = await checkUnique(params);
-            await plantRival(
-              params.graphId,
-              params.nodeKind,
-              params.constraintName,
-              [params.key],
-            );
-            return row;
+          insertUnique: async (params) => {
+            if (armed && params.nodeId !== RIVAL) {
+              armed = false;
+              await insertUnique({
+                ...params,
+                nodeId: RIVAL,
+                concreteKind: RIVAL,
+              });
+            }
+            return insertUnique(params);
           },
-          ...(checkUniqueBatch === undefined ?
-            {}
-          : {
-              checkUniqueBatch: async (params) => {
-                const rows = await checkUniqueBatch(params);
-                await plantRival(
-                  params.graphId,
-                  params.nodeKind,
-                  params.constraintName,
-                  params.keys,
-                );
-                return rows;
-              },
-            }),
         }),
       );
     }, options),
@@ -203,19 +169,17 @@ describe("node update uniqueness atomicity", () => {
     const { backend, store } = await seed();
     letRivalClaimTheKeyFirst(backend);
 
-    const result = await importGraph(
-      store,
-      document(),
-      ImportOptionsSchema.parse({ onConflict: "update" }),
-    );
+    // The test decorates `insertUnique`, so its refusal cannot be proven
+    // no-change: the write path dooms and rolls back the import transaction,
+    // rejecting with the UniquenessError instead of committing a partial batch.
+    await expect(
+      importGraph(
+        store,
+        document(),
+        ImportOptionsSchema.parse({ onConflict: "update" }),
+      ),
+    ).rejects.toThrow(/unique/i);
     vi.restoreAllMocks();
-
-    // The contested row is reported, not silently half-applied.
-    expect(result.nodes.updated).toBe(0);
-    expect(result.success).toBe(false);
-    expect(result.errors.find((entry) => entry.id === ALICE)?.error).toMatch(
-      /unique/i,
-    );
 
     // The props never moved: the row write is gated on the claim, so it never ran.
     const row = await backend.getNode(graph.id, "Person", ALICE);
@@ -232,12 +196,11 @@ describe("node update uniqueness atomicity", () => {
       store.nodes.Person.create({ name: "Clone", email: HELD_EMAIL }),
     ).rejects.toThrow(/unique/i);
 
-    // The rest of the import still committed: this is a per-row fact, not an
-    // abort.
-    expect(result.nodes.created).toBe(1);
+    // Because the decorated insertUnique failure doomed the transaction, the
+    // bystander row rolled back with it.
     expect(
       await backend.getNode(graph.id, "Person", "person-bystander"),
-    ).toBeDefined();
+    ).toBeUndefined();
   });
 
   it("still applies the transition when nothing contests the key", async () => {

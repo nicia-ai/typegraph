@@ -70,6 +70,9 @@ import { backendDerivationChain } from "./derive-backend";
 import { nativeTransactionRegistry } from "./native-transaction-registry";
 
 const BUNDLED_TRANSACTION_BACKENDS = new WeakSet<object>();
+const BUNDLED_BASE_SYMBOL: unique symbol = Symbol(
+  "typegraph.bundledTransactionBase",
+);
 const PROVEN_ZERO_ROW_REJECTIONS = new WeakSet<object>();
 const SAVEPOINT_RECOVERED_ERRORS = new WeakSet<object>();
 const BUNDLED_GUARDED_EDGE_CLAIM_MARK: unique symbol = Symbol(
@@ -221,6 +224,19 @@ export function registerBundledTransactionBackend<T extends object>(
   backend: T,
 ): T {
   BUNDLED_TRANSACTION_BACKENDS.add(backend);
+  if (
+    !Object.hasOwn(backend, BUNDLED_BASE_SYMBOL) &&
+    Object.isExtensible(backend)
+  ) {
+    try {
+      Object.defineProperty(backend, BUNDLED_BASE_SYMBOL, {
+        value: backend,
+        configurable: true,
+      });
+    } catch {
+      // Proxy-backed lazy objects resolve `BUNDLED_BASE_SYMBOL` in their own trap.
+    }
+  }
   return backend;
 }
 
@@ -228,6 +244,36 @@ export function registerBundledTransactionBackend<T extends object>(
 export function isBundledTransactionBackend(backend: object): boolean {
   return BUNDLED_TRANSACTION_BACKENDS.has(backend);
 }
+
+/**
+ * Resolves the underlying bundled transaction backend behind a Proxy or
+ * derived wrapper, verified against `BUNDLED_TRANSACTION_BACKENDS`.
+ */
+export function resolveBundledTransactionBaseViaSymbol(
+  backend: object,
+): object | undefined {
+  if (BUNDLED_TRANSACTION_BACKENDS.has(backend)) return backend;
+  try {
+    const candidate: unknown = Reflect.get(
+      backend,
+      BUNDLED_BASE_SYMBOL,
+      backend,
+    );
+    if (
+      typeof candidate === "object" &&
+      candidate !== null &&
+      BUNDLED_TRANSACTION_BACKENDS.has(candidate)
+    ) {
+      return candidate;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+/** Private symbol key recognized by lazy backends to report their bundled base. */
+export const BUNDLED_TRANSACTION_BASE_KEY: unique symbol = BUNDLED_BASE_SYMBOL;
 
 /**
  * Whether the underlying driver explicitly reports that the native transaction

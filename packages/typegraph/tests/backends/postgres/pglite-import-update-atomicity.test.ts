@@ -110,55 +110,21 @@ function letRivalClaimTheKeyFirst(backend: GraphBackend): void {
   const runTransaction = backend.transaction;
   vi.spyOn(backend, "transaction").mockImplementation((run, options) =>
     runTransaction(async (target) => {
-      const checkUnique = target.checkUnique;
-      const checkUniqueBatch = target.checkUniqueBatch;
       const insertUnique = target.insertUnique;
       let armed = true;
-      async function plantRival(
-        graphId: string,
-        nodeKind: string,
-        constraintName: string,
-        keys: readonly string[],
-      ): Promise<void> {
-        if (!armed) return;
-        const contested = keys.find((key) => key.includes(CONTESTED_EMAIL));
-        if (contested === undefined) return;
-        armed = false;
-        await insertUnique({
-          graphId,
-          nodeKind,
-          constraintName,
-          key: contested,
-          nodeId: RIVAL,
-          concreteKind: RIVAL,
-        });
-      }
       return run(
         deriveBackend(target, {
-          checkUnique: async (params) => {
-            const row = await checkUnique(params);
-            await plantRival(
-              params.graphId,
-              params.nodeKind,
-              params.constraintName,
-              [params.key],
-            );
-            return row;
+          insertUnique: async (params) => {
+            if (armed && params.nodeId !== RIVAL) {
+              armed = false;
+              await insertUnique({
+                ...params,
+                nodeId: RIVAL,
+                concreteKind: RIVAL,
+              });
+            }
+            return insertUnique(params);
           },
-          ...(checkUniqueBatch === undefined ?
-            {}
-          : {
-              checkUniqueBatch: async (params) => {
-                const rows = await checkUniqueBatch(params);
-                await plantRival(
-                  params.graphId,
-                  params.nodeKind,
-                  params.constraintName,
-                  params.keys,
-                );
-                return rows;
-              },
-            }),
         }),
       );
     }, options),
@@ -258,26 +224,28 @@ describe("import update atomicity and fencing on Postgres", () => {
       const store = await seed(backend);
       letRivalClaimTheKeyFirst(backend);
 
-      const result = await importGraph(
-        store,
-        documentOf([
-          {
-            kind: "Person",
-            id: ALICE,
-            properties: { name: "Alice", email: CONTESTED_EMAIL },
-          },
-          {
-            kind: "Person",
-            id: "person-bystander",
-            properties: { name: "Bystander", email: "bystander@example.com" },
-          },
-        ]),
-        ImportOptionsSchema.parse({ onConflict: "update" }),
-      );
+      // The test decorates `insertUnique`, so its refusal cannot be proven
+      // no-change: the write path dooms and rolls back the import transaction.
+      await expect(
+        importGraph(
+          store,
+          documentOf([
+            {
+              kind: "Person",
+              id: ALICE,
+              properties: { name: "Alice", email: CONTESTED_EMAIL },
+            },
+            {
+              kind: "Person",
+              id: "person-bystander",
+              properties: { name: "Bystander", email: "bystander@example.com" },
+            },
+          ]),
+          ImportOptionsSchema.parse({ onConflict: "update" }),
+        ),
+      ).rejects.toThrow(/unique/i);
       vi.restoreAllMocks();
 
-      expect(result.nodes.updated).toBe(0);
-      expect(result.errors[0]?.error).toMatch(/unique/i);
       const row = await backend.getNode(graph.id, "Person", ALICE);
       expect(
         row === undefined ? undefined : rowPropsToObject(row.props),
@@ -286,8 +254,9 @@ describe("import update atomicity and fencing on Postgres", () => {
       await expect(
         store.nodes.Person.create({ name: "Clone", email: HELD_EMAIL }),
       ).rejects.toThrow(/unique/i);
-      // The rest of the import still committed.
-      expect(result.nodes.created).toBe(1);
+      expect(
+        await backend.getNode(graph.id, "Person", "person-bystander"),
+      ).toBeUndefined();
     } finally {
       vi.restoreAllMocks();
       await backend.close();

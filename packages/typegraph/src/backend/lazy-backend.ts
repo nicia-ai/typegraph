@@ -19,6 +19,7 @@
  * transaction context, before the object stops being extensible.
  */
 import { CompilerInvariantError } from "../errors";
+import { BUNDLED_TRANSACTION_BASE_KEY } from "./native-transaction-handle";
 
 /** One group: today's construction call for a set of members, run with one transaction's context. */
 export type LazyMemberGroup<Context> = Readonly<{
@@ -253,7 +254,8 @@ function isPrivateKey(key: PropertyKey): boolean {
     key === LAZY_META ||
     key === LAZY_GATE_STATE ||
     key === LAZY_GATE_HANDLER ||
-    key === LAZY_RAW_GROUPS
+    key === LAZY_RAW_GROUPS ||
+    key === BUNDLED_TRANSACTION_BASE_KEY
   );
 }
 
