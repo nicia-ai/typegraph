@@ -2652,7 +2652,7 @@ type NodeWindowEndFrame = Pick<
 async function updateNodeUnderWindowEnd(
   frame: NodeWindowEndFrame,
   node: InterchangeNode,
-  write: () => Promise<string | undefined>,
+  write: (protectedBySavepoint: boolean) => Promise<string | undefined>,
 ): Promise<string | undefined> {
   const applyWindowEnd = (): Promise<void> =>
     frame.applyNodeWindowEnd({
@@ -2667,7 +2667,7 @@ async function updateNodeUnderWindowEnd(
     isSavepointlessSession(frame.target)
   ) {
     await applyWindowEnd();
-    return write();
+    return write(false);
   }
   return runRecordedTransactionSavepoint<string | undefined>(
     frame.operation,
@@ -2676,7 +2676,7 @@ async function updateNodeUnderWindowEnd(
     frame.allocateEdgeSavepoint(),
     async () => {
       await applyWindowEnd();
-      const rowError = await write();
+      const rowError = await write(true);
       return rowError === undefined ?
           { action: "release", value: undefined }
         : { action: "rollback", value: rowError, cause: new Error(rowError) };
@@ -2734,13 +2734,13 @@ async function updateImportedNode(
     const rowError = await updateNodeUnderWindowEnd(
       args.windowEndFrame,
       node,
-      async () => {
-        const result = await catchDeclaredConstraintRefusal(() =>
+      async (protectedBySavepoint) => {
+        try {
           // The fence is an ARGUMENT the method requires, not a spread the call
           // site may forget: the guard's verdict travels to the statement that
           // honors it, and an empty fence (`{}`) is the stated decision to
           // assert nothing rather than an omission.
-          session.reviseNode(
+          await session.reviseNode(
             {
               existing: args.existing,
               schema: args.schema,
@@ -2749,9 +2749,18 @@ async function updateImportedNode(
               ...(node.validTo !== undefined && { validTo: node.validTo }),
             },
             { validityLowerBound: args.windowFence },
-          ),
-        );
-        return result.ok ? undefined : result.error;
+          );
+          return;
+        } catch (error) {
+          if (
+            isDeclaredConstraintRefusal(error) &&
+            (protectedBySavepoint ||
+              !isOperationDoomed(args.windowEndFrame.operation))
+          ) {
+            return error.message;
+          }
+          throw error;
+        }
       },
     );
     return rowError === undefined ?
