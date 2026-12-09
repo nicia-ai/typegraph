@@ -53,7 +53,7 @@ const BUNDLED_SAVEPOINT_CONTROLS = new WeakMap<
  * savepoint-control resolution through Proxy wrappers (never used to grant
  * member trust).
  */
-const BUNDLED_OWNER_BY_MEMBER_FN = new WeakMap<AnyFunction, object>();
+const BUNDLED_OWNER_BY_MEMBER_FN = new WeakMap<AnyFunction, WeakRef<object>>();
 
 const SAVEPOINT_OWNER_PROBE_KEYS = [
   "getNode",
@@ -61,6 +61,10 @@ const SAVEPOINT_OWNER_PROBE_KEYS = [
   "compileSql",
   "checkUnique",
 ] as const;
+
+const SAVEPOINT_OWNER_PROBE_KEY_SET: ReadonlySet<PropertyKey> = new Set(
+  SAVEPOINT_OWNER_PROBE_KEYS,
+);
 
 /**
  * Resolves a Store-internal command-port wrapper (such as `createGatedCommandPort`
@@ -131,8 +135,12 @@ export function recordBundledMemberFunction(
 ): void {
   if (typeof fn !== "function") return;
   const typed = fn as AnyFunction;
-  if (owner !== undefined && !BUNDLED_OWNER_BY_MEMBER_FN.has(typed)) {
-    BUNDLED_OWNER_BY_MEMBER_FN.set(typed, owner);
+  if (
+    owner !== undefined &&
+    SAVEPOINT_OWNER_PROBE_KEY_SET.has(memberKey) &&
+    !BUNDLED_OWNER_BY_MEMBER_FN.has(typed)
+  ) {
+    BUNDLED_OWNER_BY_MEMBER_FN.set(typed, new WeakRef(owner));
   }
   const existing = BUNDLED_MEMBER_KEYS.get(typed);
   if (existing === undefined) {
@@ -301,7 +309,9 @@ export function resolveBundledSavepointOwner(
     try {
       const member: unknown = Reflect.get(target, key, target);
       if (typeof member === "function") {
-        const owner = BUNDLED_OWNER_BY_MEMBER_FN.get(member as AnyFunction);
+        const owner = BUNDLED_OWNER_BY_MEMBER_FN.get(
+          member as AnyFunction,
+        )?.deref();
         if (owner !== undefined && hasBundledSavepointOwner(owner)) {
           return owner;
         }

@@ -370,8 +370,13 @@ export function holdBindingMembers<Backend extends TransactionBackend>(
       overlay[key] = holdBindingPort(backend, key, value, writeOperation);
     }
   }
-  const wrapped = deriveTransactionSessionBackend(backend, overlay as Backend);
-  if (isBundledTransactionBackend(backend)) {
+  const bundled = isBundledTransactionBackend(backend);
+  const wrapped = deriveTransactionSessionBackend(
+    backend,
+    overlay as Backend,
+    { immutable: bundled },
+  );
+  if (bundled) {
     registerBundledTransactionBackend(wrapped, { skipSnapshot: true });
     for (const [memberKey, memberFunction] of trustedMembers) {
       recordBundledMemberFunction(memberKey, memberFunction, wrapped);

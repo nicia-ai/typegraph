@@ -16,6 +16,7 @@ import {
 import { resolveFenceStatements } from "../src/backend/capabilities/write-fence";
 import { executeAuthoritativeGraphCommand } from "../src/backend/command-contract";
 import {
+  backendKeys,
   carryBackendEvidenceForGate,
   deriveBackend,
 } from "../src/backend/derive-backend";
@@ -595,8 +596,10 @@ describe("liveness probe serialization for overlapping sibling calls", () => {
         // Build a lazy bundled backend whose `execute` intercepts the liveness
         // probe without mutating an immutable bundled backend after creation.
         const snapshot: Record<string, unknown> = {};
-        for (const key of Object.keys(raw)) {
-          snapshot[key] = Reflect.get(raw, key, raw);
+        for (const key of backendKeys(raw)) {
+          if (typeof key === "string") {
+            snapshot[key] = Reflect.get(raw, key, raw);
+          }
         }
         snapshot["execute"] = () => {
           if (probeInFlight) {

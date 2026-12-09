@@ -95,6 +95,11 @@ import {
   isSqliteWriterSlotBusy,
 } from "../../utils/sql-errors";
 import {
+  recordBundledMemberFunction,
+  registerBundledSavepointControl,
+  resolveBundledExecuteStatementForOwner,
+} from "../bundled-member-trust";
+import {
   type AtomicSqlProgramExecutor,
   createAtomicSqlProgramExecutor,
 } from "../capabilities/atomic-sql-program";
@@ -117,6 +122,7 @@ import {
   resolveWriteFencePlan,
   type WriteFenceTarget,
 } from "../capabilities/write-fence";
+import { deriveTransactionSessionBackend } from "../derive-backend";
 import { FIND_EDGES_ENDPOINT_FIXED_PARAM_COUNT } from "../edge-endpoint-sets";
 import {
   buildBackendMembers,
@@ -2929,30 +2935,40 @@ export function buildSqliteEngineProfile(
                   );
                 }
                 const activeSchema = await backend.getActiveSchema(graphId);
+                const ensureVectorSlotContributions = (
+                  slots: readonly VectorSlot[],
+                  slotOptions?: Readonly<{ onDrift?: "throw" | "skip" }>,
+                ) =>
+                  ensureAdoptedVectorSlots(backend, slots, slotOptions, {
+                    dialect: "sqlite",
+                    fenceTarget,
+                    vectorStrategy,
+                    fulltextStrategy,
+                    fulltextTableName: tables.fulltextTableName,
+                    markerTableName: getTableName(
+                      tables.contributionMaterializations,
+                    ),
+                    decodeMarkerTimestamp:
+                      SQLITE_CONTRIBUTION_MAT_TIMESTAMPS.decode,
+                  });
+                const adoptedBackend = deriveTransactionSessionBackend(
+                  backend as unknown as AdoptedSchemaWriteTransaction["backend"],
+                  { ensureVectorSlotContributions },
+                  { immutable: true },
+                );
+                registerBundledTransactionBackend(adoptedBackend, {
+                  skipSnapshot: true,
+                });
+                recordBundledMemberFunction(
+                  "ensureVectorSlotContributions",
+                  ensureVectorSlotContributions,
+                  adoptedBackend,
+                );
+                registerBundledSavepointControl(adoptedBackend, () =>
+                  resolveBundledExecuteStatementForOwner(backend),
+                );
                 return {
-                  backend: Object.defineProperty(
-                    backend,
-                    "ensureVectorSlotContributions",
-                    {
-                      value: (
-                        slots: readonly VectorSlot[],
-                        slotOptions?: Readonly<{ onDrift?: "throw" | "skip" }>,
-                      ) =>
-                        ensureAdoptedVectorSlots(backend, slots, slotOptions, {
-                          dialect: "sqlite",
-                          fenceTarget,
-                          vectorStrategy,
-                          fulltextStrategy,
-                          fulltextTableName: tables.fulltextTableName,
-                          markerTableName: getTableName(
-                            tables.contributionMaterializations,
-                          ),
-                          decodeMarkerTimestamp:
-                            SQLITE_CONTRIBUTION_MAT_TIMESTAMPS.decode,
-                        }),
-                      enumerable: true,
-                    },
-                  ) as unknown as AdoptedSchemaWriteTransaction["backend"],
+                  backend: adoptedBackend,
                   activeSchema,
                 };
               },

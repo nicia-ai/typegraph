@@ -981,6 +981,40 @@ function defineEagerMembers<Context>(
   return eagerKeys;
 }
 
+function createReadRawMember<Context>(
+  groups: readonly LazyMemberGroup<Context>[],
+  keyMap: LazyKeyMap,
+): (lazyTarget: LazyTarget<unknown>, owner: object, key: string) => unknown {
+  return (lazyTarget, owner, key) => {
+    const index = keyMap.groupOfKey.get(key);
+    if (index === undefined) return;
+    let rawGroups = lazyTarget[LAZY_RAW_GROUPS];
+    let rawGroup = rawGroups?.[index];
+    if (rawGroup !== undefined) {
+      return rawGroup[key];
+    }
+    const built = lazyTarget[LAZY_BUILT_GROUPS];
+    if (built === undefined || (built & (1 << index)) !== 0) {
+      return;
+    }
+    const group = groupAt(groups, index);
+    if (!(LAZY_CONTEXT in lazyTarget)) return;
+    rawGroup = runGroupBuild(group, lazyTarget[LAZY_CONTEXT] as Context);
+    lazyTarget[LAZY_BUILT_GROUPS] = built | (1 << index);
+    if (rawGroups === undefined) {
+      rawGroups = [];
+      lazyTarget[LAZY_RAW_GROUPS] = rawGroups;
+    }
+    rawGroups[index] = rawGroup;
+    if (((lazyTarget[LAZY_FLAGS] ?? 0) & FLAG_BUNDLED) !== 0) {
+      for (const memberKey of Object.keys(rawGroup)) {
+        recordBundledMemberValue(memberKey, rawGroup[memberKey], owner);
+      }
+    }
+    return rawGroup[key];
+  };
+}
+
 /**
  * Built once per connection. `groups` may close over connection constants only;
  * the context reaches a group only as `build`'s argument.
@@ -1052,43 +1086,11 @@ export function createLazyBackendFactory<Context, Backend extends object>(
         group.eager === true ? {} : runGroupBuild(group, context),
       );
       const keyMap = recordKeyMap(groups, builtGroups);
-      const readRawMember = (
-        lazyTarget: LazyTarget<unknown>,
-        owner: object,
-        key: string,
-      ): unknown => {
-        const index = keyMap.groupOfKey.get(key);
-        if (index === undefined) return undefined;
-        let rawGroups = lazyTarget[LAZY_RAW_GROUPS];
-        let rawGroup = rawGroups?.[index];
-        if (rawGroup !== undefined) {
-          return rawGroup[key];
-        }
-        const built = lazyTarget[LAZY_BUILT_GROUPS];
-        if (built === undefined || (built & (1 << index)) !== 0) {
-          return undefined;
-        }
-        const group = groupAt(groups, index);
-        if (!(LAZY_CONTEXT in lazyTarget)) return undefined;
-        rawGroup = runGroupBuild(group, lazyTarget[LAZY_CONTEXT] as Context);
-        lazyTarget[LAZY_BUILT_GROUPS] = built | (1 << index);
-        if (rawGroups === undefined) {
-          rawGroups = [];
-          lazyTarget[LAZY_RAW_GROUPS] = rawGroups;
-        }
-        rawGroups[index] = rawGroup;
-        if (((lazyTarget[LAZY_FLAGS] ?? 0) & FLAG_BUNDLED) !== 0) {
-          for (const memberKey of Object.keys(rawGroup)) {
-            recordBundledMemberValue(memberKey, rawGroup[memberKey], owner);
-          }
-        }
-        return rawGroup[key];
-      };
       const meta: LazyFactoryMeta = {
         definedKeys: keyMap.definedKeys,
         groupOfKey: keyMap.groupOfKey,
         resolveShapeToken,
-        readRawMember,
+        readRawMember: createReadRawMember(groups, keyMap),
       };
       recorded = {
         keyMap,

@@ -129,7 +129,11 @@ import {
   IDENTITY_ADVISORY_LOCK_NAMESPACE,
   RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE,
 } from "../advisory-lock-namespaces";
-import { recordBundledMemberFunction } from "../bundled-member-trust";
+import {
+  recordBundledMemberFunction,
+  registerBundledSavepointControl,
+  resolveBundledExecuteStatementForOwner,
+} from "../bundled-member-trust";
 import {
   type AtomicEdgeConvergenceInput,
   type AtomicEdgeConvergenceResult,
@@ -177,7 +181,10 @@ import {
   observesEveryEarlierFenceHolder,
   readGraphWriteFenceAcquisition,
 } from "../command-contract";
-import { deriveBackend } from "../derive-backend";
+import {
+  deriveBackend,
+  deriveTransactionSessionBackend,
+} from "../derive-backend";
 import { FIND_EDGES_ENDPOINT_FIXED_PARAM_COUNT } from "../edge-endpoint-sets";
 import {
   buildBackendMembers,
@@ -3324,37 +3331,47 @@ function buildPostgresEngineProfileInternal(
 
                   const activeSchema =
                     await privilegedBackend.getActiveSchema(graphId);
-                  return {
-                    backend: Object.defineProperty(
+                  const ensureVectorSlotContributions = (
+                    slots: readonly VectorSlot[],
+                    slotOptions?: Readonly<{
+                      onDrift?: "throw" | "skip";
+                    }>,
+                  ) =>
+                    ensureAdoptedVectorSlots(
                       privilegedBackend,
-                      "ensureVectorSlotContributions",
+                      slots,
+                      slotOptions,
                       {
-                        value: (
-                          slots: readonly VectorSlot[],
-                          slotOptions?: Readonly<{
-                            onDrift?: "throw" | "skip";
-                          }>,
-                        ) =>
-                          ensureAdoptedVectorSlots(
-                            privilegedBackend,
-                            slots,
-                            slotOptions,
-                            {
-                              dialect: "postgres",
-                              fenceTarget,
-                              vectorStrategy,
-                              fulltextStrategy,
-                              fulltextTableName: tables.fulltextTableName,
-                              markerTableName: getTableName(
-                                tables.contributionMaterializations,
-                              ),
-                              decodeMarkerTimestamp:
-                                POSTGRES_CONTRIBUTION_MAT_TIMESTAMPS.decode,
-                            },
-                          ),
-                        enumerable: true,
+                        dialect: "postgres",
+                        fenceTarget,
+                        vectorStrategy,
+                        fulltextStrategy,
+                        fulltextTableName: tables.fulltextTableName,
+                        markerTableName: getTableName(
+                          tables.contributionMaterializations,
+                        ),
+                        decodeMarkerTimestamp:
+                          POSTGRES_CONTRIBUTION_MAT_TIMESTAMPS.decode,
                       },
-                    ) as unknown as AdoptedSchemaWriteTransaction["backend"],
+                    );
+                  const adoptedBackend = deriveTransactionSessionBackend(
+                    privilegedBackend as unknown as AdoptedSchemaWriteTransaction["backend"],
+                    { ensureVectorSlotContributions },
+                    { immutable: true },
+                  );
+                  registerBundledTransactionBackend(adoptedBackend, {
+                    skipSnapshot: true,
+                  });
+                  recordBundledMemberFunction(
+                    "ensureVectorSlotContributions",
+                    ensureVectorSlotContributions,
+                    adoptedBackend,
+                  );
+                  registerBundledSavepointControl(adoptedBackend, () =>
+                    resolveBundledExecuteStatementForOwner(privilegedBackend),
+                  );
+                  return {
+                    backend: adoptedBackend,
                     activeSchema,
                   };
                 });

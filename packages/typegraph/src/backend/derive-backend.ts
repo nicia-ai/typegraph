@@ -261,6 +261,7 @@ function deriveBackendInternal<
   base: T,
   overrides: ExactBackendOverlay<T, O>,
   preserveAtomicSession: boolean,
+  immutable = false,
 ): T {
   const derivedCapabilities = deriveExecutionCapabilities(
     base,
@@ -328,6 +329,7 @@ function deriveBackendInternal<
     },
 
     set(_targetObject, property, value) {
+      if (immutable) return false;
       if (hasOverlayProperty(property)) {
         return Reflect.set(overrides, property, value, overrides);
       }
@@ -335,6 +337,7 @@ function deriveBackendInternal<
     },
 
     defineProperty(_targetObject, property, attributes) {
+      if (immutable) return false;
       if (hasOverlayProperty(property)) {
         return Reflect.defineProperty(overrides, property, attributes);
       }
@@ -342,10 +345,16 @@ function deriveBackendInternal<
     },
 
     deleteProperty(_targetObject, property) {
+      if (immutable) return false;
       if (hasOverlayProperty(property)) {
         return Reflect.deleteProperty(overrides, property);
       }
       return Reflect.deleteProperty(base, property);
+    },
+
+    setPrototypeOf(_targetObject, prototype) {
+      if (immutable) return false;
+      return Reflect.setPrototypeOf(base, prototype);
     },
   });
   carryBackendResourceAudit(decoratedBackend, base);
@@ -396,8 +405,17 @@ export function carryBackendEvidenceForGate<T extends object>(
 export function deriveTransactionSessionBackend<
   T extends TransactionBackend,
   const O extends Partial<T> = Partial<T>,
->(base: T, overrides: ExactBackendOverlay<T, O>): T {
-  return deriveBackendInternal(base, overrides, true);
+>(
+  base: T,
+  overrides: ExactBackendOverlay<T, O>,
+  options?: Readonly<{ immutable?: boolean }>,
+): T {
+  return deriveBackendInternal(
+    base,
+    overrides,
+    true,
+    options?.immutable === true,
+  );
 }
 
 /** Public name for the audited, decoration-only backend derivation seam. */

@@ -8,7 +8,7 @@ import {
   defineNode,
 } from "../src";
 import { isTrustedBundledMember } from "../src/backend/bundled-member-trust";
-import { deriveBackend } from "../src/backend/derive-backend";
+import { backendKeys, deriveBackend } from "../src/backend/derive-backend";
 import { createSqlBackend } from "../src/backend/drizzle/engine/create-sql-backend";
 import { postgresFenceSql } from "../src/backend/drizzle/postgres-fence-sql";
 import { buildSqliteEngineProfile } from "../src/backend/drizzle/sqlite";
@@ -90,7 +90,7 @@ async function enumerateBundledTransactionMembers(): Promise<
   const root = createTestBackend();
   const discovered: EnumeratedMember[] = [];
   await root.transaction((raw) => {
-    for (const key of Reflect.ownKeys(raw)) {
+    for (const key of backendKeys(raw)) {
       if (typeof key !== "string") continue;
       const value: unknown = Reflect.get(raw, key, raw);
       if (typeof value === "function") {
@@ -959,7 +959,7 @@ describe("runtime enumeration of bundled transaction backend member trust", () =
         // Eager bundled transaction backend -> exercises `buildBundledGatePrototype`
         // (TypeGraph-owned prototype) and frozen gated carrier.
         const eagerCopy: Record<PropertyKey, unknown> = {};
-        for (const key of Reflect.ownKeys(raw)) {
+        for (const key of backendKeys(raw)) {
           eagerCopy[key] = Reflect.get(raw, key, raw);
         }
         const eagerBundled = registerBundledTransactionBackend(

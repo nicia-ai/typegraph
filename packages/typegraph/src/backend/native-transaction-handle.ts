@@ -194,10 +194,8 @@ export function registerBundledTransactionBackend<T extends object>(
   options?: Readonly<{ skipSnapshot?: boolean }>,
 ): T {
   BUNDLED_TRANSACTION_BACKENDS.add(backend);
-  if (!markLazyBackendBundled(backend)) {
-    if (options?.skipSnapshot !== true) {
-      recordBundledBackendSnapshot(backend);
-    }
+  if (!markLazyBackendBundled(backend) && options?.skipSnapshot !== true) {
+    recordBundledBackendSnapshot(backend);
     Object.freeze(backend);
   }
   return backend;

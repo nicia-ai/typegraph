@@ -2690,11 +2690,29 @@ export function bindOperationGateTarget<Engine extends TransactionBackend>(
     const source = gated as unknown as GatedCarrier;
     const derived = Object.create(
       Object.isFrozen(gated) ? Reflect.getPrototypeOf(gated) : gated,
+      {
+        [GATE_RAW]: {
+          value: source[GATE_RAW],
+          writable: true,
+          configurable: true,
+        },
+        [GATE_STATE]: {
+          value: source[GATE_STATE],
+          writable: true,
+          configurable: true,
+        },
+        [GATE_OWNER_OP]: {
+          value: ownerOp,
+          writable: true,
+          configurable: true,
+        },
+        [GATE_CACHES]: {
+          value: {},
+          writable: true,
+          configurable: true,
+        },
+      },
     ) as Engine & GatedCarrier;
-    derived[GATE_RAW] = source[GATE_RAW];
-    derived[GATE_STATE] = source[GATE_STATE];
-    derived[GATE_OWNER_OP] = ownerOp;
-    derived[GATE_CACHES] = {};
     bound = derived;
   } else {
     const ownerCaches: GatedCarrierCaches = {};
