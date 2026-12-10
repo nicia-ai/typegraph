@@ -28,13 +28,15 @@
  * single boolean flip).
  */
 import {
-  isFastBundledCommandPort,
   markFastBundledCommandPort,
   registerCommandPortDelegate,
 } from "../../backend/bundled-member-trust";
 import { assertCommandResultMatchesCommand } from "../../backend/command-contract";
 import { deriveBackend } from "../../backend/derive-backend";
-import { createDefinedMemberChecker } from "../../backend/lazy-backend";
+import {
+  createDefinedMemberChecker,
+  isUnmutatedBundledLazyBackend,
+} from "../../backend/lazy-backend";
 import {
   type DeleteEdgesBatchParams,
   type EdgeRow,
@@ -631,7 +633,7 @@ export function buildRecordedCommandsPort(
     },
     execute,
   };
-  if (isFastBundledCommandPort(target.commands)) {
+  if (isUnmutatedBundledLazyBackend(target)) {
     markFastBundledCommandPort(port);
   } else {
     registerCommandPortDelegate(port, () => target.commands);
