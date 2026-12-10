@@ -2507,22 +2507,16 @@ export function registerTransactionSessionHazardTests(
             );
           },
         });
-        // `failingMerge` uses `gatedBackend`, which decorates pre-savepoint
-        // reads (`execute`/`getNodes`) as effect-bearing under CONTRACT.md
-        // Terms + G2; failing inside the savepoint therefore dooms the
-        // transaction at settlement.
         let apply: Status | undefined;
         arm();
-        await expect(
-          target.transaction(async (tx) => {
-            captured = tx as unknown as CapturedTransaction;
-            apply = await statusOf(
-              applyMergePlanInTransaction(target, tx, artifact),
-            );
-            captured = undefined;
-            await child;
-          }),
-        ).rejects.toBeInstanceOf(TransactionDoomedError);
+        await target.transaction(async (tx) => {
+          captured = tx as unknown as CapturedTransaction;
+          apply = await statusOf(
+            applyMergePlanInTransaction(target, tx, artifact),
+          );
+          captured = undefined;
+          await child;
+        });
         expect({
           apply,
           child: await child,
@@ -2618,30 +2612,26 @@ export function registerTransactionSessionHazardTests(
             child = refusalOf(tx.nodes.HzNote.create({ body: "from onError" }));
           },
         });
-        // `failingMerge` uses `gatedBackend`, which decorates pre-savepoint
-        // reads (`execute`/`getNodes`) as effect-bearing under CONTRACT.md
-        // Terms + G2; failing inside the savepoint therefore dooms the
-        // transaction at settlement.
-        let observed: Readonly<{ apply: Status; child: Refusal }> | undefined;
         arm();
-        await expect(
-          target.transactionWithReceipt(async (tx) => {
+        const { result, receipt } = await target.transactionWithReceipt(
+          async (tx) => {
             captured = tx as unknown as CapturedTransaction;
             const apply = await statusOf(
               applyMergePlanInTransaction(target, tx, artifact),
             );
-            observed = { apply, child: await child };
-            return observed;
-          }),
-        ).rejects.toBeInstanceOf(TransactionDoomedError);
+            return { apply, child: await child };
+          },
+        );
         expect({
-          ...observed,
+          ...result,
           childStatements: statementsMentioning(trace, "from onError"),
+          receiptTotal: receipt.writes.total,
           notes: await countOf(() => target.nodes.HzNote.find()),
         }).toEqual({
           apply: "rejected",
           child: SAVEPOINT_OPEN_REFUSAL,
           childStatements: [],
+          receiptTotal: 0,
           notes: 0,
         });
       });

@@ -6499,7 +6499,7 @@ export async function applyMergePlanInTransaction<G extends GraphDef>(
             },
           );
         }
-        await assertMergeTransactionPristine(effectiveTarget, operation);
+        assertMergeTransactionPristine(effectiveTarget, operation);
         const decision = mergeIdentityDecisionFromArtifact(artifact, options);
         const applied = await withAdoptedMergeApplySavepoint(
           effectiveTarget,

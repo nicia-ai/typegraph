@@ -99,6 +99,7 @@ import {
   CompilerInvariantError,
   ConfigurationError,
   StaleVersionError,
+  TypeGraphError,
   UnsupportedBackendCapabilityError,
 } from "../../errors";
 import { type SqlSchema } from "../../query/compiler/schema";
@@ -534,14 +535,33 @@ let decoratedWriterSlotGuardOrdinal = 0;
 async function runWithDecoratedWriterSlotGuard<T>(
   frame: OperationEntry,
   guard: NonNullable<ReturnType<typeof resolveDecoratedSavepointGuard>>,
-  run: () => Promise<T>,
+  run: (markBodyStart: () => void) => Promise<T>,
 ): Promise<T> {
   const native = operationEntrySession(frame)?.native;
-  if (native === undefined) return run();
+  if (native === undefined) return run(noop);
   return runOperationUnit(frame, async () => {
     decoratedWriterSlotGuardOrdinal += 1;
     const savepointName = `tg_writer_slot_guard_${String(decoratedWriterSlotGuardOrdinal)}`;
-    let guardFrame: SavepointFrame | undefined;
+    const guardState: {
+      frame: SavepointFrame | undefined;
+      fenceHadEffect: boolean;
+      bodyStarted: boolean;
+      shouldDoomAfterRollback: boolean;
+      doomAfterRollbackCause: unknown;
+    } = {
+      frame: undefined,
+      fenceHadEffect: false,
+      bodyStarted: false,
+      shouldDoomAfterRollback: false,
+      doomAfterRollbackCause: undefined,
+    };
+    const markBodyStart = (): void => {
+      guardState.bodyStarted = true;
+      if (guardState.frame !== undefined) {
+        guardState.fenceHadEffect = guardState.frame.hasEffect;
+        guardState.frame.hasEffect = false;
+      }
+    };
     try {
       const value = await runSessionSavepoint<T>(
         {
@@ -549,7 +569,7 @@ async function runWithDecoratedWriterSlotGuard<T>(
             const query = asCompiledControlStatementSql(sql.raw(statement));
             await guard.executeControlStatement(query);
             if (statement.startsWith("SAVEPOINT ")) {
-              guardFrame = pushSavepointFrame(native);
+              guardState.frame = pushSavepointFrame(native);
             }
           },
           executeCleanup: async (statement) => {
@@ -573,17 +593,37 @@ async function runWithDecoratedWriterSlotGuard<T>(
           guardSavepoint: resolveSavepointGuard(guard.savepointTarget),
         },
         savepointName,
-        async () => ({ action: "release", value: await run() }),
+        async () => {
+          try {
+            const result = await run(markBodyStart);
+            if (guardState.frame !== undefined && guardState.fenceHadEffect) {
+              guardState.frame.hasEffect = true;
+            }
+            return { action: "release", value: result };
+          } catch (bodyError) {
+            if (guardState.bodyStarted && guardState.frame !== undefined) {
+              const bodyAborted = guardState.frame.status === "aborted";
+              const bodyHadUntrustedError =
+                guardState.frame.hasEffect &&
+                !(bodyError instanceof TypeGraphError);
+              if (bodyAborted || bodyHadUntrustedError) {
+                guardState.shouldDoomAfterRollback = true;
+                guardState.doomAfterRollbackCause = bodyError;
+              }
+            }
+            throw bodyError;
+          }
+        },
         () => {
-          if (guardFrame !== undefined) {
-            popSavepointFrame(native, guardFrame);
-            guardFrame = undefined;
+          if (guardState.frame !== undefined) {
+            popSavepointFrame(native, guardState.frame);
+            guardState.frame = undefined;
           }
         },
       );
-      if (guardFrame !== undefined) {
-        popSavepointFrame(native, guardFrame);
-        if (guardFrame.hasEffect) {
+      if (guardState.frame !== undefined) {
+        popSavepointFrame(native, guardState.frame);
+        if (guardState.frame.hasEffect) {
           const enclosing = activeSavepointFrame(native);
           if (enclosing === undefined) {
             markOperationEffectApplied(frame);
@@ -591,16 +631,18 @@ async function runWithDecoratedWriterSlotGuard<T>(
             enclosing.hasEffect = true;
           }
         }
-        guardFrame = undefined;
+        guardState.frame = undefined;
       }
       return value;
     } catch (error) {
-      if (guardFrame !== undefined) {
-        popSavepointFrame(native, guardFrame);
-        guardFrame = undefined;
+      if (guardState.frame !== undefined) {
+        popSavepointFrame(native, guardState.frame);
+        guardState.frame = undefined;
       }
       if (error instanceof SavepointRecoveryFailure) {
         doomNativeTransaction(native, error);
+      } else if (guardState.shouldDoomAfterRollback) {
+        doomNativeTransaction(native, guardState.doomAfterRollbackCause);
       }
       throw error;
     }
@@ -816,6 +858,12 @@ export async function diagnoseFusedSchemaFenceNoRow(
  */
 export type WriteTransactionOptions<T> = Readonly<{
   didWrite?: (result: T) => boolean;
+  /**
+   * True for read-only fence frames (such as `planDelete` or
+   * `acquireManagedWriteFences`) that take locks without writing and must
+   * never open a write-frame savepoint unit.
+   */
+  readOnlyPreview?: true | undefined;
   fencesConstraintProbe?: ConstraintFenceReason | undefined;
   /**
    * The row-work callback's first statement carries the schema fence itself.
@@ -1450,7 +1498,9 @@ function runInWriteTransactionAttempt<T>(
         (fenceReason === undefined ? undefined : (
           constraintWriterSlotRefusals(ctx, fenceReason)
         ));
-      const executeWriteFrame = async (): Promise<T> => {
+      const executeWriteFrame = async (
+        markBodyStart: () => void,
+      ): Promise<T> => {
         await ensureAdoptedWriterSlot(
           ctx,
           frame,
@@ -1605,6 +1655,7 @@ function runInWriteTransactionAttempt<T>(
           : undefined;
         const insideUnit =
           options?.advanceRevisionInsideUnit ? revisionAdvance : undefined;
+        markBodyStart();
         async function apply(): Promise<T> {
           const result = await (acquiresLock ?
             fn(target, lock, transactionMode, frame, insideUnit).finally(() =>
@@ -1628,7 +1679,9 @@ function runInWriteTransactionAttempt<T>(
       };
       const controlTarget = recordedTransactionControlTarget(frame);
       const writeFenceKind = resolveWriteFencePlan(target).kind;
+      const isWriteFrame = options?.readOnlyPreview !== true;
       const needsAdoptedWriterSlotGuard =
+        isWriteFrame &&
         fenceReason !== undefined &&
         transactionMode === "existing" &&
         writeSessionOf(frame) === undefined &&
@@ -1644,6 +1697,7 @@ function runInWriteTransactionAttempt<T>(
         }
       }
       if (
+        isWriteFrame &&
         fenceReason !== undefined &&
         transactionMode === "existing" &&
         needsGraphWriteLock &&
@@ -1675,7 +1729,7 @@ function runInWriteTransactionAttempt<T>(
           }
         }
       }
-      return executeWriteFrame();
+      return executeWriteFrame(noop);
     },
     { boundary },
   );
@@ -1725,7 +1779,11 @@ export function acquireManagedWriteFences(
         recordedGraphLockMemoOf(frame),
       );
     },
-    { didWrite: () => false, adoptedWriterSlot: writerSlotRefusals },
+    {
+      didWrite: () => false,
+      readOnlyPreview: true,
+      adoptedWriterSlot: writerSlotRefusals,
+    },
   );
 }
 

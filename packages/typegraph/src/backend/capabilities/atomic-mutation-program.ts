@@ -12,6 +12,10 @@ import {
   nativeBackendReadOnlyGraph,
   transactionWriteAccessRefusal,
 } from "../../store/native-transaction-state";
+import {
+  isTrustedBundledMember,
+  recordBundledMemberFunction,
+} from "../bundled-member-trust";
 import type {
   ClaimEdgeCardinalityParams,
   EdgeConvergenceMatch,
@@ -723,6 +727,7 @@ function instrumentAtomicMutationProgramExecutors(
   >;
 
   function instrument<TExecutor extends object>(
+    family: keyof AtomicMutationProgramRegistration,
     source: TExecutor,
     descriptor: Descriptor,
   ): TExecutor {
@@ -749,6 +754,10 @@ function instrumentAtomicMutationProgramExecutors(
         return Reflect.apply(sourceExecutor, thisArgument, argumentsList);
       },
     });
+    const qualified = `atomicMutationProgram.${family}`;
+    if (isTrustedBundledMember(qualified, source)) {
+      recordBundledMemberFunction(qualified, instrumented);
+    }
     INSTRUMENTED_ATOMIC_MUTATION_EXECUTOR_TARGETS.set(instrumented, target);
     return instrumented as unknown as TExecutor;
   }
@@ -757,7 +766,7 @@ function instrumentAtomicMutationProgramExecutors(
     const executor = profile[family];
     return executor === undefined ?
         []
-      : [[family, instrument(executor, descriptors[family])] as const];
+      : [[family, instrument(family, executor, descriptors[family])] as const];
   });
   return Object.freeze(
     Object.fromEntries(entries) as AtomicMutationProgramExecutor,

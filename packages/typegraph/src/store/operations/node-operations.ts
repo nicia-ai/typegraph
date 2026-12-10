@@ -5450,7 +5450,7 @@ async function assertGetOrCreateBatchApplicable<G extends GraphDef>(
         [...transitions, ...newRowClaimTransitions(ctx, creates)],
       );
     },
-    { didWrite: () => false },
+    { didWrite: () => false, readOnlyPreview: true },
   );
 }
 
@@ -8157,7 +8157,7 @@ export async function executeNodeDeletePlan<G extends GraphDef>(
     entry,
     (_session, target, _overlaidSession, lock) =>
       planLiveNodeDelete(ctx, kind, id, target, lock),
-    { didWrite: () => false },
+    { didWrite: () => false, readOnlyPreview: true },
   );
 }
 

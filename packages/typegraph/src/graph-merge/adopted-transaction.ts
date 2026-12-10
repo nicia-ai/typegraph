@@ -15,10 +15,10 @@ import type { Store } from "../store/store";
 import { MergePlanCapabilityError } from "./errors";
 
 /** A plan's durable revision cannot fence changes still awaiting capture flush. */
-export async function assertMergeTransactionPristine<G extends GraphDef>(
+export function assertMergeTransactionPristine<G extends GraphDef>(
   target: Store<G>,
   operation: Operation,
-): Promise<void> {
+): void {
   const txBackend = operation.backend;
   if (
     hasPendingRecordedGraphWrites(operation, target.graphId) ||
@@ -37,11 +37,6 @@ export async function assertMergeTransactionPristine<G extends GraphDef>(
       { details: { capability: "mergeTransactionWriterSlot" } },
     );
   }
-  await ensureEngineSerializedWriterSlot(
-    operation,
-    target.revisionSchema,
-    statements,
-  );
 }
 
 const ADOPTED_MERGE_APPLY_SAVEPOINT = "typegraph_merge_apply";
@@ -84,6 +79,17 @@ export async function withAdoptedMergeApplySavepoint<G extends GraphDef, T>(
     operation.backend,
     statements,
     ADOPTED_MERGE_APPLY_SAVEPOINT,
-    async () => ({ action: "release", value: await apply() }),
+    async () => {
+      if (
+        resolveWriteFencePlan(operation.backend).kind === "engine-serialized"
+      ) {
+        await ensureEngineSerializedWriterSlot(
+          operation,
+          target.revisionSchema,
+          statements,
+        );
+      }
+      return { action: "release", value: await apply() };
+    },
   );
 }
