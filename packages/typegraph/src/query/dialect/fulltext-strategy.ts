@@ -3,7 +3,6 @@
  * fulltext stack. A strategy owns every SQL statement that touches its
  * backing table: DDL, upsert (single + batch), delete (single + batch),
  * MATCH condition, rank expression, and snippet expression.
- *
  * A dialect picks one as its default; `createPostgresBackend` /
  * `createSqliteBackend` accept an override for alternate Postgres stacks
  * (pg_trgm, ParadeDB/pg_search, pgroonga) to swap the entire fulltext
@@ -367,58 +366,57 @@ function postgresTsquery(
   }
 }
 
-export const tsvectorStrategy: FulltextStrategy =
-  registerBundledFrozenStrategyObject("fulltextStrategy", {
-    name: "tsvector",
-    supportedModes: ALL_FULLTEXT_MODES,
-    supportsSnippets: true,
-    // `raw` mode exposes `foo:*` prefix-match syntax to callers.
-    supportsPrefix: true,
-    supportsLanguageOverride: true,
-    // Canonical Postgres stemmers; every stock install ships these plus a
-    // few others. Runtime `to_tsvector` accepts any installed regconfig
-    // name — this list is advisory for capability discovery.
-    languages: [
-      "simple",
-      "english",
-      "french",
-      "german",
-      "italian",
-      "portuguese",
-      "russian",
-      "spanish",
-      "swedish",
-    ] as const,
+export const tsvectorStrategy: FulltextStrategy = Object.freeze({
+  name: "tsvector",
+  supportedModes: ALL_FULLTEXT_MODES,
+  supportsSnippets: true,
+  // `raw` mode exposes `foo:*` prefix-match syntax to callers.
+  supportsPrefix: true,
+  supportsLanguageOverride: true,
+  // Canonical Postgres stemmers; every stock install ships these plus a
+  // few others. Runtime `to_tsvector` accepts any installed regconfig
+  // name — this list is advisory for capability discovery.
+  languages: [
+    "simple",
+    "english",
+    "french",
+    "german",
+    "italian",
+    "portuguese",
+    "russian",
+    "spanish",
+    "swedish",
+  ] as const,
 
-    matchCondition(tableName, query, mode, language) {
-      const q = postgresTsquery(mode, query, language);
-      return sql`${tsvectorColumn(tableName)} @@ ${q}`;
-    },
+  matchCondition(tableName, query, mode, language) {
+    const q = postgresTsquery(mode, query, language);
+    return sql`${tsvectorColumn(tableName)} @@ ${q}`;
+  },
 
-    rankExpression(tableName, query, mode, language) {
-      const q = postgresTsquery(mode, query, language);
-      return sql`ts_rank_cd(${tsvectorColumn(tableName)}, ${q})`;
-    },
+  rankExpression(tableName, query, mode, language) {
+    const q = postgresTsquery(mode, query, language);
+    return sql`ts_rank_cd(${tsvectorColumn(tableName)}, ${q})`;
+  },
 
-    snippetExpression(_tableName, query, mode, language) {
-      const langExpr: SqlFragment =
-        language === undefined ? sql`"language"` : sql`${language}::regconfig`;
-      const q = postgresTsquery(mode, query, language);
-      return sql`ts_headline(${langExpr}, "content", ${q}, 'StartSel=<mark>,StopSel=</mark>,MaxFragments=1,MinWords=5,MaxWords=30,ShortWord=3')`;
-    },
+  snippetExpression(_tableName, query, mode, language) {
+    const langExpr: SqlFragment =
+      language === undefined ? sql`"language"` : sql`${language}::regconfig`;
+    const q = postgresTsquery(mode, query, language);
+    return sql`ts_headline(${langExpr}, "content", ${q}, 'StartSel=<mark>,StopSel=</mark>,MaxFragments=1,MinWords=5,MaxWords=30,ShortWord=3')`;
+  },
 
-    ownedTables(primaryTableName) {
-      const name = quoteIdentifier(primaryTableName);
-      const gin = quoteIdentifier(`${primaryTableName}_tsv_idx`);
-      const kind = quoteIdentifier(`${primaryTableName}_kind_idx`);
-      // `language` is `regconfig` so `to_tsvector("language", "content")`
-      // is an immutable expression — Postgres can then compute `tsv` as a
-      // GENERATED STORED column and own the `content → tsv` invariant.
-      // (The text→regconfig cast happens once at INSERT time against the
-      // bound parameter, which is fine because it's not inside the
-      // generated expression.)
-      const createDdl = [
-        `CREATE TABLE IF NOT EXISTS ${name} (
+  ownedTables(primaryTableName) {
+    const name = quoteIdentifier(primaryTableName);
+    const gin = quoteIdentifier(`${primaryTableName}_tsv_idx`);
+    const kind = quoteIdentifier(`${primaryTableName}_kind_idx`);
+    // `language` is `regconfig` so `to_tsvector("language", "content")`
+    // is an immutable expression — Postgres can then compute `tsv` as a
+    // GENERATED STORED column and own the `content → tsv` invariant.
+    // (The text→regconfig cast happens once at INSERT time against the
+    // bound parameter, which is fine because it's not inside the
+    // generated expression.)
+    const createDdl = [
+      `CREATE TABLE IF NOT EXISTS ${name} (
   "graph_id" TEXT NOT NULL,
   "node_kind" TEXT NOT NULL,
   "node_id" TEXT NOT NULL,
@@ -429,129 +427,129 @@ export const tsvectorStrategy: FulltextStrategy =
   "updated_at" TIMESTAMPTZ NOT NULL,
   PRIMARY KEY ("graph_id", "node_kind", "node_id")
 );`,
-        `CREATE INDEX IF NOT EXISTS ${gin} ON ${name} USING GIN ("tsv");`,
-        `CREATE INDEX IF NOT EXISTS ${kind} ON ${name} ("graph_id", "node_kind");`,
-      ];
-      // drizzle-kit visibility for this default strategy comes from
-      // `schema/postgres.ts` exporting the matching `tables.fulltext`
-      // pgTable through the barrel — one object, not two. `runtimeEnsure`
-      // because drizzle-kit-managed setups create every base table except
-      // this strategy-owned one.
-      return [
-        {
-          scope: "deployment",
-          logicalName: FULLTEXT_CONTRIBUTION_NAME,
-          owner: "tsvector",
-          tableName: primaryTableName,
-          createDdl,
-          // Both indexes belong to the table, so Postgres drops them with
-          // it; no separate DROP INDEX is needed or wanted (naming them
-          // would break the moment a future createDdl renames one).
-          dropDdl: [`DROP TABLE IF EXISTS ${name};`],
-          runtimeEnsure: true,
-          workingCopyClonePolicy: {
-            kind: "graphRows",
-            graphIdColumn: "graph_id",
-          },
+      `CREATE INDEX IF NOT EXISTS ${gin} ON ${name} USING GIN ("tsv");`,
+      `CREATE INDEX IF NOT EXISTS ${kind} ON ${name} ("graph_id", "node_kind");`,
+    ];
+    // drizzle-kit visibility for this default strategy comes from
+    // `schema/postgres.ts` exporting the matching `tables.fulltext`
+    // pgTable through the barrel — one object, not two. `runtimeEnsure`
+    // because drizzle-kit-managed setups create every base table except
+    // this strategy-owned one.
+    return [
+      {
+        scope: "deployment",
+        logicalName: FULLTEXT_CONTRIBUTION_NAME,
+        owner: "tsvector",
+        tableName: primaryTableName,
+        createDdl,
+        // Both indexes belong to the table, so Postgres drops them with
+        // it; no separate DROP INDEX is needed or wanted (naming them
+        // would break the moment a future createDdl renames one).
+        dropDdl: [`DROP TABLE IF EXISTS ${name};`],
+        runtimeEnsure: true,
+        workingCopyClonePolicy: {
+          kind: "graphRows",
+          graphIdColumn: "graph_id",
         },
-      ];
-    },
+      },
+    ];
+  },
 
-    buildUpsert(tableName, params, timestamp) {
-      const table = sql.identifier(tableName);
-      // `tsv` is a GENERATED STORED column — Postgres computes it from
-      // `content` + `language`, so it must not appear in the column list
-      // or the ON CONFLICT update set.
-      return [
-        sql`
-          INSERT INTO ${table} ("graph_id", "node_kind", "node_id", "content", "language", "updated_at")
-          VALUES (
-            ${params.graphId}, ${params.nodeKind}, ${params.nodeId},
-            ${params.content}, ${params.language}::regconfig,
-            ${timestamp}
-          )
-          ON CONFLICT ("graph_id", "node_kind", "node_id")
-          DO UPDATE SET
-            "content" = EXCLUDED."content",
-            "language" = EXCLUDED."language",
-            "updated_at" = EXCLUDED."updated_at"
-        `,
-      ];
-    },
-
-    buildSyncFromInsertedNode(tableName, sourceAlias, projection, timestamp) {
-      const table = sql.identifier(tableName);
-      const source = sql.identifier(sourceAlias);
-      const sourceColumn = (name: string): SqlFragment =>
-        sql`${source}.${sql.identifier(name)}`;
-
-      if (projection.action === "delete") {
-        return sql`
-          DELETE FROM ${table} AS "fulltext_target"
-          USING ${source}
-          WHERE "fulltext_target"."graph_id" = ${sourceColumn("graph_id")}
-            AND "fulltext_target"."node_kind" = ${sourceColumn("kind")}
-            AND "fulltext_target"."node_id" = ${sourceColumn("id")}
-          RETURNING 1
-        `;
-      }
-
-      return sql`
-        INSERT INTO ${table}
-          ("graph_id", "node_kind", "node_id", "content", "language", "updated_at")
-        SELECT
-          ${sourceColumn("graph_id")}, ${sourceColumn("kind")},
-          ${sourceColumn("id")}, ${projection.content}, ${projection.language}::regconfig,
+  buildUpsert(tableName, params, timestamp) {
+    const table = sql.identifier(tableName);
+    // `tsv` is a GENERATED STORED column — Postgres computes it from
+    // `content` + `language`, so it must not appear in the column list
+    // or the ON CONFLICT update set.
+    return [
+      sql`
+        INSERT INTO ${table} ("graph_id", "node_kind", "node_id", "content", "language", "updated_at")
+        VALUES (
+          ${params.graphId}, ${params.nodeKind}, ${params.nodeId},
+          ${params.content}, ${params.language}::regconfig,
           ${timestamp}
-        FROM ${source}
+        )
         ON CONFLICT ("graph_id", "node_kind", "node_id")
         DO UPDATE SET
           "content" = EXCLUDED."content",
           "language" = EXCLUDED."language",
           "updated_at" = EXCLUDED."updated_at"
+      `,
+    ];
+  },
+
+  buildSyncFromInsertedNode(tableName, sourceAlias, projection, timestamp) {
+    const table = sql.identifier(tableName);
+    const source = sql.identifier(sourceAlias);
+    const sourceColumn = (name: string): SqlFragment =>
+      sql`${source}.${sql.identifier(name)}`;
+
+    if (projection.action === "delete") {
+      return sql`
+        DELETE FROM ${table} AS "fulltext_target"
+        USING ${source}
+        WHERE "fulltext_target"."graph_id" = ${sourceColumn("graph_id")}
+          AND "fulltext_target"."node_kind" = ${sourceColumn("kind")}
+          AND "fulltext_target"."node_id" = ${sourceColumn("id")}
         RETURNING 1
       `;
-    },
+    }
 
-    buildBatchUpsert(tableName, params, timestamp) {
-      const rows = dedupeFulltextBatchRows(params.rows);
-      if (rows.length === 0) return [];
+    return sql`
+      INSERT INTO ${table}
+        ("graph_id", "node_kind", "node_id", "content", "language", "updated_at")
+      SELECT
+        ${sourceColumn("graph_id")}, ${sourceColumn("kind")},
+        ${sourceColumn("id")}, ${projection.content}, ${projection.language}::regconfig,
+        ${timestamp}
+      FROM ${source}
+      ON CONFLICT ("graph_id", "node_kind", "node_id")
+      DO UPDATE SET
+        "content" = EXCLUDED."content",
+        "language" = EXCLUDED."language",
+        "updated_at" = EXCLUDED."updated_at"
+      RETURNING 1
+    `;
+  },
 
-      const table = sql.identifier(tableName);
-      const valueTuples = rows.map(
-        (row) => sql`
-          (
-                ${params.graphId}, ${params.nodeKind}, ${row.nodeId},
-                ${row.content}, ${row.language}::regconfig,
-                ${timestamp}
-              )
-        `,
-      );
+  buildBatchUpsert(tableName, params, timestamp) {
+    const rows = dedupeFulltextBatchRows(params.rows);
+    if (rows.length === 0) return [];
 
-      return [
-        sql`
-          INSERT INTO ${table} ("graph_id", "node_kind", "node_id", "content", "language", "updated_at")
-          VALUES ${sql.join(valueTuples, sql`, `)}
-          ON CONFLICT ("graph_id", "node_kind", "node_id")
-          DO UPDATE SET
-            "content" = EXCLUDED."content",
-            "language" = EXCLUDED."language",
-            "updated_at" = EXCLUDED."updated_at"
-        `,
-      ];
-    },
+    const table = sql.identifier(tableName);
+    const valueTuples = rows.map(
+      (row) => sql`
+        (
+              ${params.graphId}, ${params.nodeKind}, ${row.nodeId},
+              ${row.content}, ${row.language}::regconfig,
+              ${timestamp}
+            )
+      `,
+    );
 
-    buildDelete(tableName, params) {
-      return [buildPkScopedDelete(tableName, params)];
-    },
+    return [
+      sql`
+        INSERT INTO ${table} ("graph_id", "node_kind", "node_id", "content", "language", "updated_at")
+        VALUES ${sql.join(valueTuples, sql`, `)}
+        ON CONFLICT ("graph_id", "node_kind", "node_id")
+        DO UPDATE SET
+          "content" = EXCLUDED."content",
+          "language" = EXCLUDED."language",
+          "updated_at" = EXCLUDED."updated_at"
+      `,
+    ];
+  },
 
-    buildBatchDelete(tableName, params) {
-      const stmt = buildPkScopedBatchDelete(tableName, params);
-      return stmt === undefined ? [] : [stmt];
-    },
-  });
+  buildDelete(tableName, params) {
+    return [buildPkScopedDelete(tableName, params)];
+  },
 
-// Cleanly registered via registerBundledFrozenStrategyObject above.
+  buildBatchDelete(tableName, params) {
+    const stmt = buildPkScopedBatchDelete(tableName, params);
+    return stmt === undefined ? [] : [stmt];
+  },
+});
+
+registerBundledFrozenStrategyObject("fulltextStrategy", tsvectorStrategy);
 
 // ============================================================
 // FTS5 strategy (SQLite)
@@ -650,50 +648,49 @@ function translateWebsearchToFts5(query: string): string {
   return tokens.join(" ");
 }
 
-export const fts5Strategy: FulltextStrategy =
-  registerBundledFrozenStrategyObject("fulltextStrategy", {
-    name: "fts5",
-    supportedModes: ALL_FULLTEXT_MODES,
-    supportsSnippets: true,
-    // FTS5 supports `foo*` prefix matching natively.
-    supportsPrefix: true,
-    // FTS5 tokenizer is fixed at table-create time; per-row / per-query
-    // language metadata is stored but not consulted.
-    supportsLanguageOverride: false,
-    // The built-in tokenizer is `porter unicode61 remove_diacritics 2`; the
-    // `language` field on searchable() is recorded for future use but not
-    // applied at query time.
-    languages: ["porter", "unicode61", "trigram"] as const,
+export const fts5Strategy: FulltextStrategy = Object.freeze({
+  name: "fts5",
+  supportedModes: ALL_FULLTEXT_MODES,
+  supportsSnippets: true,
+  // FTS5 supports `foo*` prefix matching natively.
+  supportsPrefix: true,
+  // FTS5 tokenizer is fixed at table-create time; per-row / per-query
+  // language metadata is stored but not consulted.
+  supportsLanguageOverride: false,
+  // The built-in tokenizer is `porter unicode61 remove_diacritics 2`; the
+  // `language` field on searchable() is recorded for future use but not
+  // applied at query time.
+  languages: ["porter", "unicode61", "trigram"] as const,
 
-    matchCondition(tableName, query, mode, _language) {
-      const matchExpression = translateToFts5Query(query, mode);
-      return sql`${sql.identifier(tableName)} MATCH ${matchExpression}`;
-    },
+  matchCondition(tableName, query, mode, _language) {
+    const matchExpression = translateToFts5Query(query, mode);
+    return sql`${sql.identifier(tableName)} MATCH ${matchExpression}`;
+  },
 
-    rankExpression(tableName, _query, _mode, _language) {
-      // FTS5 bm25() returns a negative score where lower = more relevant.
-      // Negate so callers see higher = better (uniform with tsvector).
-      return sql`-bm25(${sql.identifier(tableName)})`;
-    },
+  rankExpression(tableName, _query, _mode, _language) {
+    // FTS5 bm25() returns a negative score where lower = more relevant.
+    // Negate so callers see higher = better (uniform with tsvector).
+    return sql`-bm25(${sql.identifier(tableName)})`;
+  },
 
-    snippetExpression(tableName, _query, _mode, _language) {
-      return sql`snippet(${sql.identifier(tableName)}, -1, '<mark>', '</mark>', '…', 20)`;
-    },
+  snippetExpression(tableName, _query, _mode, _language) {
+    return sql`snippet(${sql.identifier(tableName)}, -1, '<mark>', '</mark>', '…', 20)`;
+  },
 
-    ownedTables(primaryTableName) {
-      const name = quoteIdentifier(primaryTableName);
-      // FTS5 virtual tables cannot be modeled as a Drizzle table, so this
-      // contribution is raw-ddl: emitted verbatim and invisible to
-      // drizzle-kit. `runtimeEnsure` because no drizzle-kit-managed setup
-      // can create it.
-      return [
-        {
-          scope: "deployment",
-          logicalName: FULLTEXT_CONTRIBUTION_NAME,
-          owner: "fts5",
-          tableName: primaryTableName,
-          createDdl: [
-            `CREATE VIRTUAL TABLE IF NOT EXISTS ${name} USING fts5(
+  ownedTables(primaryTableName) {
+    const name = quoteIdentifier(primaryTableName);
+    // FTS5 virtual tables cannot be modeled as a Drizzle table, so this
+    // contribution is raw-ddl: emitted verbatim and invisible to
+    // drizzle-kit. `runtimeEnsure` because no drizzle-kit-managed setup
+    // can create it.
+    return [
+      {
+        scope: "deployment",
+        logicalName: FULLTEXT_CONTRIBUTION_NAME,
+        owner: "fts5",
+        tableName: primaryTableName,
+        createDdl: [
+          `CREATE VIRTUAL TABLE IF NOT EXISTS ${name} USING fts5(
   graph_id UNINDEXED,
   node_kind UNINDEXED,
   node_id UNINDEXED,
@@ -702,74 +699,76 @@ export const fts5Strategy: FulltextStrategy =
   content,
   tokenize='porter unicode61 remove_diacritics 2'
 );`,
-          ],
-          // `DROP TABLE` on an FTS5 virtual table also removes the shadow
-          // tables (`_data`, `_idx`, `_content`, …) the module created, so
-          // one statement is the whole teardown.
-          dropDdl: [`DROP TABLE IF EXISTS ${name};`],
-          runtimeEnsure: true,
-        },
-      ];
-    },
+        ],
+        // `DROP TABLE` on an FTS5 virtual table also removes the shadow
+        // tables (`_data`, `_idx`, `_content`, …) the module created, so
+        // one statement is the whole teardown.
+        dropDdl: [`DROP TABLE IF EXISTS ${name};`],
+        runtimeEnsure: true,
+      },
+    ];
+  },
 
-    buildUpsert(tableName, params, timestamp) {
-      const table = sql.identifier(tableName);
-      // FTS5 virtual tables don't support ON CONFLICT — emulate with
-      // DELETE + INSERT, atomic under the caller's outer transaction.
-      return [
-        sql`
-          DELETE FROM ${table}
-          WHERE "graph_id" = ${params.graphId}
-            AND "node_kind" = ${params.nodeKind}
-            AND "node_id" = ${params.nodeId}
-        `,
-        sql`
-          INSERT INTO ${table} (graph_id, node_kind, node_id, content, language, updated_at)
-          VALUES (${params.graphId}, ${params.nodeKind}, ${params.nodeId}, ${params.content}, ${params.language}, ${timestamp})
-        `,
-      ];
-    },
-
-    buildBatchUpsert(tableName, params, timestamp) {
-      const rows = dedupeFulltextBatchRows(params.rows);
-      if (rows.length === 0) return [];
-
-      const table = sql.identifier(tableName);
-      const nodeIds = rows.map((row) => row.nodeId);
-
-      const deleteStmt = sql`
+  buildUpsert(tableName, params, timestamp) {
+    const table = sql.identifier(tableName);
+    // FTS5 virtual tables don't support ON CONFLICT — emulate with
+    // DELETE + INSERT, atomic under the caller's outer transaction.
+    return [
+      sql`
         DELETE FROM ${table}
         WHERE "graph_id" = ${params.graphId}
           AND "node_kind" = ${params.nodeKind}
-          AND "node_id" IN (${sql.join(
-            nodeIds.map((id) => sql`${id}`),
-            sql`, `,
-          )})
-      `;
-
-      const valueTuples = rows.map(
-        (row) => sql`
-          (
-                ${params.graphId}, ${params.nodeKind}, ${row.nodeId},
-                ${row.content}, ${row.language}, ${timestamp}
-              )
-        `,
-      );
-
-      const insertStmt = sql`
+          AND "node_id" = ${params.nodeId}
+      `,
+      sql`
         INSERT INTO ${table} (graph_id, node_kind, node_id, content, language, updated_at)
-        VALUES ${sql.join(valueTuples, sql`, `)}
-      `;
+        VALUES (${params.graphId}, ${params.nodeKind}, ${params.nodeId}, ${params.content}, ${params.language}, ${timestamp})
+      `,
+    ];
+  },
 
-      return [deleteStmt, insertStmt];
-    },
+  buildBatchUpsert(tableName, params, timestamp) {
+    const rows = dedupeFulltextBatchRows(params.rows);
+    if (rows.length === 0) return [];
 
-    buildDelete(tableName, params) {
-      return [buildPkScopedDelete(tableName, params)];
-    },
+    const table = sql.identifier(tableName);
+    const nodeIds = rows.map((row) => row.nodeId);
 
-    buildBatchDelete(tableName, params) {
-      const stmt = buildPkScopedBatchDelete(tableName, params);
-      return stmt === undefined ? [] : [stmt];
-    },
-  });
+    const deleteStmt = sql`
+      DELETE FROM ${table}
+      WHERE "graph_id" = ${params.graphId}
+        AND "node_kind" = ${params.nodeKind}
+        AND "node_id" IN (${sql.join(
+          nodeIds.map((id) => sql`${id}`),
+          sql`, `,
+        )})
+    `;
+
+    const valueTuples = rows.map(
+      (row) => sql`
+        (
+              ${params.graphId}, ${params.nodeKind}, ${row.nodeId},
+              ${row.content}, ${row.language}, ${timestamp}
+            )
+      `,
+    );
+
+    const insertStmt = sql`
+      INSERT INTO ${table} (graph_id, node_kind, node_id, content, language, updated_at)
+      VALUES ${sql.join(valueTuples, sql`, `)}
+    `;
+
+    return [deleteStmt, insertStmt];
+  },
+
+  buildDelete(tableName, params) {
+    return [buildPkScopedDelete(tableName, params)];
+  },
+
+  buildBatchDelete(tableName, params) {
+    const stmt = buildPkScopedBatchDelete(tableName, params);
+    return stmt === undefined ? [] : [stmt];
+  },
+});
+
+registerBundledFrozenStrategyObject("fulltextStrategy", fts5Strategy);

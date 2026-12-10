@@ -1393,7 +1393,7 @@ function createGatedCommandPort(
       false,
       trusted,
     ) as ReturnType<GraphCommandPort["execute"]>;
-    if (trusted) return pending;
+    if (trusted || !state.callerSession) return pending;
     return pending.then((result) => {
       // An untrusted command port ran without a session savepoint guard and
       // reported `rejected`. Because it may have left arbitrary side writes

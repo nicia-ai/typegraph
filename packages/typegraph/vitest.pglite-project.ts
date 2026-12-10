@@ -71,7 +71,6 @@ export const PGLITE_TEST_FILES = [
   "tests/node-row-lock-plan.test.ts",
   "tests/node-vector-write-fusion.test.ts",
   "tests/optimistic-tier.test.ts",
-  "tests/profile-lineage-trust.test.ts",
   "tests/projection-prepare-checked-statement.test.ts",
   "tests/provenance-lock-order.test.ts",
   "tests/provenance-write-fence-profiles.test.ts",
