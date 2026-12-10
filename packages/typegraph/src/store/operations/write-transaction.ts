@@ -1677,7 +1677,6 @@ function runInWriteTransactionAttempt<T>(
         }
         return apply();
       };
-      const controlTarget = recordedTransactionControlTarget(frame);
       const writeFenceKind = resolveWriteFencePlan(target).kind;
       const isWriteFrame = options?.readOnlyPreview !== true;
       const needsAdoptedWriterSlotGuard =
@@ -1687,7 +1686,9 @@ function runInWriteTransactionAttempt<T>(
         writeSessionOf(frame) === undefined &&
         writeFenceKind === "engine-serialized";
       if (needsAdoptedWriterSlotGuard) {
-        const decoratedGuard = resolveDecoratedSavepointGuard(controlTarget);
+        const decoratedGuard = resolveDecoratedSavepointGuard(
+          recordedTransactionControlTarget(frame),
+        );
         if (decoratedGuard !== undefined) {
           return runWithDecoratedWriterSlotGuard(
             frame,
@@ -1717,7 +1718,7 @@ function runInWriteTransactionAttempt<T>(
           target.lockSchemaVersionAndGraphWrite !== undefined;
         if (!usesCombinedFence && (willAcquireLock || decidesUnderLockOnly)) {
           const decoratedGuard = resolveDecoratedMemberSavepointGuard(
-            controlTarget,
+            recordedTransactionControlTarget(frame),
             "execute",
           );
           if (decoratedGuard !== undefined) {
