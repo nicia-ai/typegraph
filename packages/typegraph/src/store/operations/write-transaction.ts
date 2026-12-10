@@ -649,18 +649,72 @@ async function runWithDecoratedWriterSlotGuard<T>(
   });
 }
 
+function isEngineSerializedTarget(
+  target: StatementBackend,
+  knownEngineSerialized?: boolean,
+): boolean {
+  if (knownEngineSerialized === true) return true;
+  if (
+    knownEngineSerialized === false ||
+    resolveWriteFencePlan(target).kind !== "engine-serialized"
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function resolveCombinedSchemaGraphFence<T>(
+  ctx: WriteTransactionContext,
+  frame: OperationEntry,
+  target: StatementBackend,
+  acquiresLock: boolean,
+  decidesUnderLockOnly: boolean,
+  options: WriteTransactionOptions<T> | undefined,
+):
+  | Readonly<{
+      acquire: NonNullable<StatementBackend["lockSchemaVersionAndGraphWrite"]>;
+      params: Readonly<{
+        graphId: string;
+        expectedVersion: number;
+        fenceRow: "advance" | "leave";
+      }>;
+    }>
+  | undefined {
+  const expectedSchemaVersion = ctx.schemaVersion;
+  if (
+    options?.schemaFenceInFirstWrite ||
+    expectedSchemaVersion === undefined ||
+    !acquiresLock ||
+    "transaction" in target ||
+    hasLeasedSchemaFence(ctx, frame)
+  ) {
+    return undefined;
+  }
+  const acquire = target.lockSchemaVersionAndGraphWrite;
+  if (acquire === undefined) return undefined;
+  return {
+    acquire,
+    params: {
+      graphId: ctx.graphId,
+      expectedVersion: expectedSchemaVersion,
+      fenceRow: decidesUnderLockOnly ? "advance" : "leave",
+    },
+  };
+}
+
 async function ensureAdoptedWriterSlot(
   ctx: WriteTransactionContext,
   frame: OperationEntry,
   transactionMode: WriteTransactionMode,
   refusals: AdoptedWriterSlotRefusals | undefined,
+  knownEngineSerialized?: boolean,
 ): Promise<void> {
   const target = operationEntryBackend(frame);
   if (
     refusals === undefined ||
     transactionMode !== "existing" ||
     writeSessionOf(frame) !== undefined ||
-    resolveWriteFencePlan(target).kind !== "engine-serialized"
+    !isEngineSerializedTarget(target, knownEngineSerialized)
   ) {
     return;
   }
@@ -1488,6 +1542,7 @@ async function runWriteFrameBody<T>(
   fn: WriteFrame<T>,
   options: WriteTransactionOptions<T> | undefined,
   markBodyStart: (() => void) | undefined,
+  knownEngineSerialized?: boolean,
 ): Promise<T> {
   const adoptedWriterSlotRefusals =
     options?.adoptedWriterSlot ??
@@ -1499,6 +1554,7 @@ async function runWriteFrameBody<T>(
     frame,
     transactionMode,
     adoptedWriterSlotRefusals,
+    knownEngineSerialized,
   );
   // The write session of this frame's own transaction session: the
   // `store.transaction` attempt's, when the frame runs in one.
@@ -1535,23 +1591,14 @@ async function runWriteFrameBody<T>(
       ctx.graphId,
     );
   }
-  const combinedSchemaGraphFence =
-    (
-      !options?.schemaFenceInFirstWrite &&
-      expectedSchemaVersion !== undefined &&
-      acquiresLock &&
-      !("transaction" in target) &&
-      !hasLeasedSchemaFence(ctx, frame)
-    ) ?
-      {
-        acquire: target.lockSchemaVersionAndGraphWrite,
-        params: {
-          graphId: ctx.graphId,
-          expectedVersion: expectedSchemaVersion,
-          fenceRow: decidesUnderLockOnly ? "advance" : "leave",
-        } as const,
-      }
-    : undefined;
+  const combinedSchemaGraphFence = resolveCombinedSchemaGraphFence(
+    ctx,
+    frame,
+    target,
+    acquiresLock,
+    decidesUnderLockOnly,
+    options,
+  );
   let lock: GraphWriteLock;
   try {
     if (combinedSchemaGraphFence?.acquire === undefined) {
@@ -1672,34 +1719,47 @@ function resolveDecoratedWriteFrameGuard<T>(
   needsGraphWriteLock: boolean,
   decidesUnderLockOnly: boolean,
   options: WriteTransactionOptions<T> | undefined,
-): ReturnType<typeof resolveDecoratedSavepointGuard> {
-  const writeFenceKind = resolveWriteFencePlan(target).kind;
-  if (writeFenceKind === "engine-serialized") {
-    if (writeSessionOf(frame) !== undefined) return undefined;
-    return resolveDecoratedSavepointGuard(
-      recordedTransactionControlTarget(frame),
-    );
+): Readonly<{
+  isEngineSerialized: boolean;
+  guard: ReturnType<typeof resolveDecoratedSavepointGuard>;
+}> {
+  const isEngineSerialized = isEngineSerializedTarget(target);
+  if (isEngineSerialized) {
+    if (writeSessionOf(frame) !== undefined) {
+      return { isEngineSerialized, guard: undefined };
+    }
+    return {
+      isEngineSerialized,
+      guard: resolveDecoratedSavepointGuard(
+        recordedTransactionControlTarget(frame),
+      ),
+    };
   }
-  if (!needsGraphWriteLock) return undefined;
+  if (!needsGraphWriteLock) return { isEngineSerialized, guard: undefined };
   const existingSession = writeSessionOf(frame);
   const existingHeld = operationEntrySession(frame)?.heldGraphWriteLocks;
   const willAcquireLock =
     existingSession?.lock === undefined &&
     existingHeld?.get(ctx.graphId) === undefined;
   const usesCombinedFence =
-    !options?.schemaFenceInFirstWrite &&
-    ctx.schemaVersion !== undefined &&
-    willAcquireLock &&
-    !("transaction" in target) &&
-    !hasLeasedSchemaFence(ctx, frame) &&
-    target.lockSchemaVersionAndGraphWrite !== undefined;
+    resolveCombinedSchemaGraphFence(
+      ctx,
+      frame,
+      target,
+      willAcquireLock,
+      decidesUnderLockOnly,
+      options,
+    ) !== undefined;
   if (usesCombinedFence || (!willAcquireLock && !decidesUnderLockOnly)) {
-    return undefined;
+    return { isEngineSerialized, guard: undefined };
   }
-  return resolveDecoratedMemberSavepointGuard(
-    recordedTransactionControlTarget(frame),
-    "execute",
-  );
+  return {
+    isEngineSerialized,
+    guard: resolveDecoratedMemberSavepointGuard(
+      recordedTransactionControlTarget(frame),
+      "execute",
+    ),
+  };
 }
 
 function runInWriteTransactionAttempt<T>(
@@ -1719,12 +1779,13 @@ function runInWriteTransactionAttempt<T>(
     (frame: OperationEntry): Promise<T> => {
       const target = operationEntryBackend(frame);
       options?.preflight?.(target, transactionMode);
+      let knownEngineSerialized: boolean | undefined;
       if (
         fenceReason !== undefined &&
         transactionMode === "existing" &&
         options?.readOnlyPreview !== true
       ) {
-        const decoratedGuard = resolveDecoratedWriteFrameGuard(
+        const resolved = resolveDecoratedWriteFrameGuard(
           ctx,
           frame,
           target,
@@ -1732,10 +1793,11 @@ function runInWriteTransactionAttempt<T>(
           decidesUnderLockOnly,
           options,
         );
-        if (decoratedGuard !== undefined) {
+        knownEngineSerialized = resolved.isEngineSerialized;
+        if (resolved.guard !== undefined) {
           return runWithDecoratedWriterSlotGuard(
             frame,
-            decoratedGuard,
+            resolved.guard,
             (markBodyStart) =>
               runWriteFrameBody(
                 ctx,
@@ -1749,6 +1811,7 @@ function runInWriteTransactionAttempt<T>(
                 fn,
                 options,
                 markBodyStart,
+                knownEngineSerialized,
               ),
           );
         }
@@ -1765,6 +1828,7 @@ function runInWriteTransactionAttempt<T>(
         fn,
         options,
         undefined,
+        knownEngineSerialized,
       );
     },
     { boundary },

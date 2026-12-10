@@ -18,6 +18,7 @@ import { MergePlanCapabilityError } from "./errors";
 export function assertMergeTransactionPristine<G extends GraphDef>(
   target: Store<G>,
   operation: Operation,
+  onEngineSerialized?: () => void,
 ): void {
   const txBackend = operation.backend;
   if (
@@ -37,6 +38,7 @@ export function assertMergeTransactionPristine<G extends GraphDef>(
       { details: { capability: "mergeTransactionWriterSlot" } },
     );
   }
+  onEngineSerialized?.();
 }
 
 const ADOPTED_MERGE_APPLY_SAVEPOINT = "typegraph_merge_apply";
@@ -65,6 +67,7 @@ const ADOPTED_MERGE_APPLY_SAVEPOINT = "typegraph_merge_apply";
 export async function withAdoptedMergeApplySavepoint<G extends GraphDef, T>(
   target: Store<G>,
   operation: Operation,
+  requiresEngineWriterSlot: boolean,
   apply: () => Promise<T>,
 ): Promise<T> {
   const statements = statementExecutionVerdict(storeBackend(target));
@@ -80,9 +83,7 @@ export async function withAdoptedMergeApplySavepoint<G extends GraphDef, T>(
     statements,
     ADOPTED_MERGE_APPLY_SAVEPOINT,
     async () => {
-      if (
-        resolveWriteFencePlan(operation.backend).kind === "engine-serialized"
-      ) {
+      if (requiresEngineWriterSlot) {
         await ensureEngineSerializedWriterSlot(
           operation,
           target.revisionSchema,
