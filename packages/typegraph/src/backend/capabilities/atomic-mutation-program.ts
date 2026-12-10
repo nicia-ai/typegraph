@@ -1064,7 +1064,10 @@ export function registerBundledAtomicMutationPrograms<
   return target;
 }
 
-/** @internal Replaces a target's registered mutation programs with gated wrappers. */
+/**
+ * @internal Replaces a target's registered mutation programs with gated
+ * wrappers around its already-instrumented executors (never re-instruments).
+ */
 export function replaceRegisteredAtomicMutationPrograms<
   T extends GraphBackend | TransactionBackend,
 >(
@@ -1073,10 +1076,7 @@ export function replaceRegisteredAtomicMutationPrograms<
   bundled: boolean,
 ): T {
   ATOMIC_MUTATION_PROGRAM_EXECUTORS.set(target, {
-    profile: instrumentAtomicMutationProgramExecutors(
-      target,
-      normalizeAtomicMutationProgramRegistration(registration),
-    ),
+    profile: normalizeAtomicMutationProgramRegistration(registration),
     bundled,
   });
   return target;

@@ -790,13 +790,14 @@ function handleStatementRejection(
     throw error;
   }
 
-  // 2. A bundled atomic mutation program wraps its own SQL in an internal
-  //    savepoint; its typed refusal classes are thrown only after that
-  //    savepoint rolled back cleanly.
+  // 2. A bundled atomic mutation or SQL program wraps its own SQL in an
+  //    internal savepoint; its typed refusal classes and any error already
+  //    recovered by `runSessionSavepoint`'s `ROLLBACK TO SAVEPOINT` are
+  //    thrown only after that savepoint rolled back cleanly.
   if (
     isAtomicProgram &&
     memberTrustedBundled &&
-    isBundledAtomicProgramRefusal(error)
+    (isBundledAtomicProgramRefusal(error) || isSavepointRecoveredError(error))
   ) {
     throw error;
   }
