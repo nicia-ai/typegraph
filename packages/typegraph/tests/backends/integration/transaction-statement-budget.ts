@@ -30,14 +30,10 @@ import {
 } from "../../../src";
 import { RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE } from "../../../src/backend/advisory-lock-namespaces";
 import type { EngineRecordedTimeMembers } from "../../../src/backend/capabilities/recorded-time";
-import { carryGraphCommandPortSessionMetadata } from "../../../src/backend/command-contract";
-import {
-  backendKeys,
-  deriveBackend,
-} from "../../../src/backend/derive-backend";
 import { generateVectorlessPostgresMigrationSQL } from "../../../src/backend/drizzle/ddl";
 import { createSqlBackend } from "../../../src/backend/drizzle/engine";
 import { buildPostgresEngineProfile } from "../../../src/backend/drizzle/postgres";
+import { registerTransactionGateCallObserver } from "../../../src/backend/transaction-gate";
 import type {
   AdapterBackend,
   EngineRevision,
@@ -61,11 +57,10 @@ export type PortCall = Readonly<{
  * schema-write adoption is itself recorded too, since it takes the exclusive
  * schema fence before returning the backend the evolving body writes through.
  *
- * Recorded IN PLACE with spies rather than through a derived wrapper: fence
- * leases, lock memos and write sessions are keyed on the exact transaction
- * object, so a counting wrapper would change the very path it measures. A
- * member that cannot be replaced in place (non-writable or non-configurable)
- * is left unrecorded.
+ * Observed non-invasively through the transaction gate's read-only call
+ * observer so the exact bundled transaction backend object is passed through
+ * unchanged — never wrapped in `deriveBackend`, which would divert the run off
+ * the bundled path being budgeted.
  */
 export type PortCallRecorder = Readonly<{
   calls: readonly PortCall[];
@@ -84,50 +79,33 @@ export function recordTransactionPortCalls(
   const calls: PortCall[] = [];
   const spies: { mockRestore: () => void }[] = [];
   const compile = backend.compileSql;
-  const instrumented = new WeakMap<object, TransactionBackend>();
+  const instrumented = new WeakSet<object>();
   let openBackendTransactions = 0;
 
   function instrument<T extends TransactionBackend>(tx: T): T {
-    const existing = instrumented.get(tx);
-    if (existing !== undefined) return existing as T;
-    const overlay: Record<string, unknown> = {};
-    for (const member of backendKeys(tx)) {
-      if (typeof member !== "string") continue;
-      const original: unknown = Reflect.get(tx, member, tx);
-      if (typeof original !== "function") continue;
-      const invoke = original as (...args: unknown[]) => unknown;
-      overlay[member] = (...args: unknown[]) => {
-        const query = args[0];
-        calls.push(
-          (
-            member === "execute" &&
-              compile !== undefined &&
-              isSqlFragment(query)
-          ) ?
-            { member, statement: compile(query) }
-          : { member },
-        );
-        return Reflect.apply(invoke, tx, args);
-      };
-    }
-    const rawCommands = tx.commands;
-    const wrappedCommands = {
-      session: rawCommands.session,
-      execute: (
-        command: Parameters<TransactionBackend["commands"]["execute"]>[0],
-        context: Parameters<TransactionBackend["commands"]["execute"]>[1],
-      ) => {
-        calls.push({ member: `commands.execute:${command.kind}` });
-        return rawCommands.execute(command, context);
-      },
-    };
-    carryGraphCommandPortSessionMetadata(rawCommands, wrappedCommands);
-    overlay["commands"] = wrappedCommands;
-    overlay["capabilities"] = tx.capabilities;
-    const derived = deriveBackend(tx, overlay as T);
-    instrumented.set(tx, derived);
-    instrumented.set(derived, derived);
-    return derived;
+    if (instrumented.has(tx)) return tx;
+    instrumented.add(tx);
+    registerTransactionGateCallObserver(tx, (member, firstArgument) => {
+      if (typeof member !== "string") return;
+      if (member === "commands.execute") {
+        const kind = (firstArgument as Readonly<{ kind?: string }> | undefined)
+          ?.kind;
+        calls.push({
+          member: kind === undefined ? member : `commands.execute:${kind}`,
+        });
+        return;
+      }
+      calls.push(
+        (
+          member === "execute" &&
+            compile !== undefined &&
+            isSqlFragment(firstArgument)
+        ) ?
+          { member, statement: compile(firstArgument) }
+        : { member },
+      );
+    });
+    return tx;
   }
 
   async function whileOpen<T>(open: () => Promise<T>): Promise<T> {

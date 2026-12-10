@@ -190,13 +190,14 @@ function admittedCommandPort(
   port: GraphCommandPort,
   handle: NativeHandle,
 ): GraphCommandPort {
+  const rawExecute = port.execute;
   const execute: GraphCommandPort["execute"] = (command, context) =>
     admitRootCall(
       handle,
-      () => port.execute(command, context),
+      () => rawExecute(command, context),
       "backend.commands.execute()",
     );
-  if (isTrustedBundledMember("commands.execute", port.execute)) {
+  if (isTrustedBundledMember("commands.execute", rawExecute)) {
     recordBundledMemberFunction("commands.execute", execute);
   }
   return {
@@ -379,7 +380,7 @@ export function holdBindingMembers<Backend extends TransactionBackend>(
   if (bundled) {
     registerBundledTransactionBackend(wrapped, { skipSnapshot: true });
     for (const [memberKey, memberFunction] of trustedMembers) {
-      recordBundledMemberFunction(memberKey, memberFunction, wrapped);
+      recordBundledMemberFunction(memberKey, memberFunction);
     }
     registerBundledSavepointControl(wrapped, () =>
       resolveBundledExecuteStatementForOwner(backend),

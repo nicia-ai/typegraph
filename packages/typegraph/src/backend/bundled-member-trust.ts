@@ -5,9 +5,11 @@
  * THE RULE: a member call counts as trusted-bundled ONLY if the exact function
  * object being invoked is a function created by TypeGraph's bundled backend
  * factory for that member key (or an internal TypeGraph admission/gate wrapper
- * over one). Trust is captured privately at bundled backend construction and
- * never re-read from user-visible objects, never cached on a port or proxy, and
- * never inferred from object identity or a forwarded symbol.
+ * over one). Trust is recorded only at construction by the factory that created
+ * the function — never inferred from a `get` trap, never granted to
+ * profile/user-supplied provisioning bags (`lineage`, `recordedTime`, custom
+ * `catalog`, custom strategies), and never resolved by probing members through
+ * a user Proxy.
  */
 import type { CompiledStatementSql } from "../query/sql-intent";
 import { backendDerivationChain } from "./derive-backend";
@@ -49,43 +51,59 @@ const BUNDLED_SAVEPOINT_CONTROLS = new WeakMap<
 >();
 
 /**
- * Maps a bundled factory member function back to its bundled backend owner for
- * savepoint-control resolution through Proxy wrappers (never used to grant
- * member trust).
- */
-const BUNDLED_OWNER_BY_MEMBER_FN = new WeakMap<AnyFunction, WeakRef<object>>();
-
-const SAVEPOINT_OWNER_PROBE_KEYS = [
-  "getNode",
-  "getNodes",
-  "compileSql",
-  "checkUnique",
-] as const;
-
-const SAVEPOINT_OWNER_PROBE_KEY_SET: ReadonlySet<PropertyKey> = new Set(
-  SAVEPOINT_OWNER_PROBE_KEYS,
-);
-
-/**
- * Resolves a Store-internal command-port wrapper (such as `createGatedCommandPort`
- * or `buildRecordedCommandsPort`) one hop toward the underlying raw port so
- * callers can inspect the live `execute` function at invocation time.
+ * Resolves a Store-internal command-port wrapper (such as
+ * `buildRecordedCommandsPort`) one hop toward the underlying port so callers
+ * can inspect `execute` through the single trust predicate.
  */
 const COMMAND_PORT_DELEGATES = new WeakMap<object, () => object | undefined>();
 
 /**
- * Module-private mark placed on TypeGraph's own frozen fast bundled command
- * ports (and recorded-capture wrappers built directly over one), allowing O(1)
- * recognition with zero WeakMap writes or closures on the bundled hot path.
+ * Module-private set of TypeGraph's own `Object.freeze`'d dialect strategy
+ * singletons (`fts5Strategy`, `tsvectorStrategy`, `sqliteVecStrategy`,
+ * `libsqlVectorStrategy`, `pgvectorStrategy`, `postgresFenceSql`). Every own
+ * function on these frozen singletons is registered in `BUNDLED_MEMBER_KEYS` at
+ * construction and cannot be mutated or replaced; any user-supplied strategy or
+ * `{ ...bundledStrategy, ... }` spread is a distinct object and is NOT in this
+ * set, so it always goes through `createGatedSubObject` ->
+ * `isTrustedBundledMember`. Therefore checking this set for a sync strategy
+ * sub-object is strictly equivalent to checking `isTrustedBundledMember` on
+ * every method call, with zero per-write registry lookups on PG/PGlite.
  */
-const FAST_BUNDLED_COMMAND_PORT = Symbol("typegraph.fastBundledCommandPort");
+const BUNDLED_FROZEN_STRATEGY_OBJECTS = new WeakSet<object>();
 
 /**
- * Captured once when `createGatedCommandPort` builds a gated port over a
- * custom or decorated command port, so `isTrustedBundledCommandPort` never
- * re-reads `rawPort.execute` after the port is built.
+ * Registers a frozen TypeGraph-owned strategy singleton and records all of its
+ * own functions under `${memberKey}.${subKey}` at construction.
  */
-const GATED_COMMAND_PORT_TRUSTED = new WeakMap<object, boolean>();
+export function registerBundledFrozenStrategyObject<T extends object>(
+  memberKey: "fulltextStrategy" | "vectorStrategy" | "fenceSql",
+  strategy: T,
+): T {
+  const frozen = Object.freeze(strategy);
+  recordBundledMemberValue(memberKey, frozen);
+  BUNDLED_FROZEN_STRATEGY_OBJECTS.add(frozen);
+  return frozen;
+}
+
+/** Whether `value` is an exact TypeGraph-owned frozen strategy singleton. */
+export function isBundledFrozenStrategyObject(value: unknown): boolean {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    BUNDLED_FROZEN_STRATEGY_OBJECTS.has(value)
+  );
+}
+
+/**
+ * Module-private mark placed ONLY on TypeGraph-owned frozen command ports
+ * constructed directly from an unmutated, immutable bundled lazy backend's
+ * factory-built `commands` group (and recorded-capture wrappers built directly
+ * over one). Equivalent to `isTrustedBundledMember("commands.execute", ...)`
+ * because the underlying `commands` group is always created by
+ * `operation-backend-core.ts` and can never be user-supplied or mutated, while
+ * avoiding per-transaction WeakMap writes/reads on the bundled hot path.
+ */
+const FAST_BUNDLED_COMMAND_PORT = Symbol("typegraph.fastBundledCommandPort");
 
 /** Marks a TypeGraph-owned frozen bundled command port wrapper for O(1) lookup. */
 export function markFastBundledCommandPort<T extends object>(port: T): T {
@@ -101,14 +119,6 @@ export function isFastBundledCommandPort(port: unknown): boolean {
     Object.hasOwn(port, FAST_BUNDLED_COMMAND_PORT) &&
     (port as Record<PropertyKey, unknown>)[FAST_BUNDLED_COMMAND_PORT] === true
   );
-}
-
-/** Records the capture-once trust verdict of a gated custom/decorated command port. */
-export function registerGatedCommandPortTrust(
-  gatedPort: object,
-  trusted: boolean,
-): void {
-  GATED_COMMAND_PORT_TRUSTED.set(gatedPort, trusted);
 }
 
 /**
@@ -132,17 +142,9 @@ export function isTrustedBundledMember(
 export function recordBundledMemberFunction(
   memberKey: PropertyKey,
   fn: unknown,
-  owner?: object,
 ): void {
   if (typeof fn !== "function") return;
   const typed = fn as AnyFunction;
-  if (
-    owner !== undefined &&
-    SAVEPOINT_OWNER_PROBE_KEY_SET.has(memberKey) &&
-    !BUNDLED_OWNER_BY_MEMBER_FN.has(typed)
-  ) {
-    BUNDLED_OWNER_BY_MEMBER_FN.set(typed, new WeakRef(owner));
-  }
   const existing = BUNDLED_MEMBER_KEYS.get(typed);
   if (existing === undefined) {
     BUNDLED_MEMBER_KEYS.set(typed, memberKey);
@@ -163,17 +165,16 @@ export function isBundledSubObjectKey(key: PropertyKey): boolean {
 }
 
 /**
- * Records a bundled backend member value (function or nested operation
- * sub-object) captured directly from the bundled factory before user code can
- * observe or mutate the object.
+ * Records a bundled factory member value (a function or a TypeGraph-created
+ * sub-object such as bundled catalog probes or a built-in strategy singleton).
+ * Never called on user/profile-supplied provisioning bags.
  */
 export function recordBundledMemberValue(
   key: PropertyKey,
   value: unknown,
-  owner?: object,
 ): void {
   if (typeof value === "function") {
-    recordBundledMemberFunction(key, value, owner);
+    recordBundledMemberFunction(key, value);
     return;
   }
   if (
@@ -185,28 +186,35 @@ export function recordBundledMemberValue(
     for (const subKey of Reflect.ownKeys(value)) {
       const subValue: unknown = Reflect.get(value, subKey, value);
       if (typeof subValue === "function") {
-        recordBundledMemberFunction(
-          `${prefix}.${String(subKey)}`,
-          subValue,
-          owner,
-        );
+        recordBundledMemberFunction(`${prefix}.${String(subKey)}`, subValue);
       }
     }
   }
 }
 
 /**
- * Captures every own member (and nested sub-object member) of a freshly built
- * eager bundled backend, plus its private `executeStatement` for savepoint
- * control.
+ * Captures every factory-created own function member (plus `commands.execute`)
+ * of a freshly built eager bundled backend, and its private `executeStatement`
+ * for savepoint control. Deliberately skips profile/user-supplied sub-objects
+ * (`catalog`, `lineage`, `recordedTime`, `fulltextStrategy`, `vectorStrategy`,
+ * `fenceSql`): built-in strategies and bundled catalog probes register their
+ * own functions where they are constructed.
  */
 export function recordBundledBackendSnapshot(backend: object): void {
   let capturedExecuteStatement: BundledExecuteStatementFunction | undefined;
   for (const key of Reflect.ownKeys(backend)) {
     const value: unknown = Reflect.get(backend, key, backend);
-    recordBundledMemberValue(key, value, backend);
-    if (key === "executeStatement" && typeof value === "function") {
-      capturedExecuteStatement = value as BundledExecuteStatementFunction;
+    if (typeof value === "function") {
+      recordBundledMemberFunction(key, value);
+      if (key === "executeStatement") {
+        capturedExecuteStatement = value as BundledExecuteStatementFunction;
+      }
+    } else if (
+      key === "commands" &&
+      typeof value === "object" &&
+      value !== null
+    ) {
+      recordBundledMemberValue("commands", value);
     }
   }
   registerBundledSavepointControl(backend, () => capturedExecuteStatement);
@@ -229,17 +237,15 @@ export function registerCommandPortDelegate(
 }
 
 /**
- * Checks at call time whether the live `execute` function on `port` (after
- * unwrapping TypeGraph's own gate/recorded-capture command-port wrappers) is
- * a trusted bundled `commands.execute` function.
+ * Checks whether `port`'s `execute` function (unwrapping only TypeGraph's
+ * recorded-capture command-port delegate) is trusted-bundled through the
+ * single predicate {@link isTrustedBundledMember}.
  */
 export function isTrustedBundledCommandPort(port: unknown): boolean {
   if (isFastBundledCommandPort(port)) return true;
   let current: unknown = port;
   let hops = 0;
   while (typeof current === "object" && current !== null && hops < 8) {
-    const captured = GATED_COMMAND_PORT_TRUSTED.get(current);
-    if (captured !== undefined) return captured;
     if (isFastBundledCommandPort(current)) return true;
     const next = COMMAND_PORT_DELEGATES.get(current);
     if (next === undefined) break;
@@ -247,8 +253,6 @@ export function isTrustedBundledCommandPort(port: unknown): boolean {
     hops += 1;
   }
   if (typeof current !== "object" || current === null) return false;
-  const captured = GATED_COMMAND_PORT_TRUSTED.get(current);
-  if (captured !== undefined) return captured;
   if (isFastBundledCommandPort(current)) return true;
   const executeFunction: unknown = Reflect.get(current, "execute", current);
   return isTrustedBundledMember("commands.execute", executeFunction);
@@ -284,42 +288,18 @@ function hasBundledSavepointOwner(candidate: object): boolean {
   );
 }
 
-function findOwnerInPrototypeChain(candidate: object): object | undefined {
-  let current: object | null = candidate;
-  while (current !== null && current !== Object.prototype) {
-    if (hasBundledSavepointOwner(current)) return current;
-    current = Reflect.getPrototypeOf(current);
-  }
-  return undefined;
-}
-
 /**
- * Resolves the bundled backend owner behind `target` solely for routing
- * engine-owned SAVEPOINT / ROLLBACK TO / RELEASE control statements (and
- * driver savepoint scope/guard lookups). Never used to grant member trust.
+ * Resolves the bundled backend base that owns `target`'s transaction session
+ * strictly from the unforgeable `deriveBackend` derivation chain (never by
+ * probing members or prototypes through a user Proxy). Captured once when the
+ * session gate is constructed so savepoints always target this session's own
+ * bundled base, or none if `target` has no bundled base in its derivation chain.
  */
-export function resolveBundledSavepointOwner(
+export function resolveBundledBaseForSession(
   target: object,
 ): object | undefined {
-  if (hasBundledSavepointOwner(target)) return target;
   for (const link of backendDerivationChain(target)) {
-    const owner = findOwnerInPrototypeChain(link);
-    if (owner !== undefined) return owner;
-  }
-  for (const key of SAVEPOINT_OWNER_PROBE_KEYS) {
-    try {
-      const member: unknown = Reflect.get(target, key, target);
-      if (typeof member === "function") {
-        const owner = BUNDLED_OWNER_BY_MEMBER_FN.get(
-          member as AnyFunction,
-        )?.deref();
-        if (owner !== undefined && hasBundledSavepointOwner(owner)) {
-          return owner;
-        }
-      }
-    } catch {
-      // Ignore throwing Proxy getters while probing for an underlying owner.
-    }
+    if (hasBundledSavepointOwner(link)) return link;
   }
   return undefined;
 }

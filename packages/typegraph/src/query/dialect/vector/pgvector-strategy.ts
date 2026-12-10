@@ -21,6 +21,7 @@
  * Mirrors the `libsqlVectorStrategy` / `sqliteVecStrategy` structure while
  * letting Postgres' planner pick the ANN index when one exists.
  */
+import { registerBundledFrozenStrategyObject } from "../../../backend/bundled-member-trust";
 import { type StrategyTableContribution } from "../../../backend/table-contribution";
 import {
   type DeleteEmbeddingParams,
@@ -610,7 +611,7 @@ function createPgvectorStrategyWithPrefixes(
       return [`DROP TABLE IF EXISTS ${table} CASCADE`];
     },
   };
-  Object.freeze(strategy);
+  registerBundledFrozenStrategyObject("vectorStrategy", strategy);
   pgvectorStrategies.add(strategy);
   return strategy;
 }

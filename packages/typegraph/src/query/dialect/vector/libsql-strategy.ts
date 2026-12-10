@@ -18,6 +18,7 @@
  * The `pgvectorStrategy` and `sqliteVecStrategy` siblings follow the same
  * `VectorStrategy` contract for their engines.
  */
+import { registerBundledFrozenStrategyObject } from "../../../backend/bundled-member-trust";
 import { type StrategyTableContribution } from "../../../backend/table-contribution";
 import {
   type DeleteEmbeddingParams,
@@ -161,21 +162,22 @@ function tableName(
   return vectorPhysicalName(TABLE_PREFIX, graphId, nodeKind, fieldPath);
 }
 
-export const libsqlVectorStrategy: VectorStrategy = {
-  name: "libsql-native",
-  capabilities: LIBSQL_CAPABILITIES,
+export const libsqlVectorStrategy: VectorStrategy =
+  registerBundledFrozenStrategyObject("vectorStrategy", {
+    name: "libsql-native",
+    capabilities: LIBSQL_CAPABILITIES,
 
-  tableName,
+    tableName,
 
-  ownedTables(slot): readonly StrategyTableContribution[] {
-    const table = tableName(slot.graphId, slot.nodeKind, slot.fieldPath);
-    const name = quoteIdentifier(table);
+    ownedTables(slot): readonly StrategyTableContribution[] {
+      const table = tableName(slot.graphId, slot.nodeKind, slot.fieldPath);
+      const name = quoteIdentifier(table);
 
-    // No standalone graph_id index: the PRIMARY KEY (graph_id, node_id) already
-    // covers `WHERE graph_id = ?` via its leading column, so a separate index
-    // would be pure write amplification.
-    const createDdl = [
-      `CREATE TABLE IF NOT EXISTS ${name} (
+      // No standalone graph_id index: the PRIMARY KEY (graph_id, node_id) already
+      // covers `WHERE graph_id = ?` via its leading column, so a separate index
+      // would be pure write amplification.
+      const createDdl = [
+        `CREATE TABLE IF NOT EXISTS ${name} (
   "graph_id" TEXT NOT NULL,
   "node_id" TEXT NOT NULL,
   "embedding" F32_BLOB(${slot.dimensions}) NOT NULL,
@@ -183,217 +185,217 @@ export const libsqlVectorStrategy: VectorStrategy = {
   "updated_at" TEXT NOT NULL,
   PRIMARY KEY ("graph_id", "node_id")
 );`,
-    ];
+      ];
 
-    if (usesAnnIndex(slot)) {
-      // The DiskANN index DDL is deterministic raw SQL; fold it into the
-      // contribution so materialization creates table + index together.
-      createDdl.push(libsqlVectorIndexDdl(table, slot));
-    }
+      if (usesAnnIndex(slot)) {
+        // The DiskANN index DDL is deterministic raw SQL; fold it into the
+        // contribution so materialization creates table + index together.
+        createDdl.push(libsqlVectorIndexDdl(table, slot));
+      }
 
-    return [
-      {
-        scope: "graph",
-        logicalName: `${VECTOR_CONTRIBUTION_PREFIX}:${slot.nodeKind}.${slot.fieldPath}`,
-        owner: "libsql-native",
-        tableName: table,
-        createDdl,
-        runtimeEnsure: true,
-      },
-    ];
-  },
+      return [
+        {
+          scope: "graph",
+          logicalName: `${VECTOR_CONTRIBUTION_PREFIX}:${slot.nodeKind}.${slot.fieldPath}`,
+          owner: "libsql-native",
+          tableName: table,
+          createDdl,
+          runtimeEnsure: true,
+        },
+      ];
+    },
 
-  buildUpsert(
-    slot,
-    params: UpsertEmbeddingParams,
-    timestamp,
-  ): readonly SqlFragment[] {
-    const table = sql.identifier(
-      tableName(slot.graphId, slot.nodeKind, slot.fieldPath),
-    );
-    const value = vector32Literal(params.embedding, "embedding");
-    return [
-      sql`
-        INSERT INTO ${table} ("graph_id", "node_id", "embedding", "created_at", "updated_at")
-        VALUES (${params.graphId}, ${params.nodeId}, ${value}, ${timestamp}, ${timestamp})
-        ON CONFLICT ("graph_id", "node_id")
-        DO UPDATE SET "embedding" = ${value}, "updated_at" = ${timestamp}
-      `,
-    ];
-  },
+    buildUpsert(
+      slot,
+      params: UpsertEmbeddingParams,
+      timestamp,
+    ): readonly SqlFragment[] {
+      const table = sql.identifier(
+        tableName(slot.graphId, slot.nodeKind, slot.fieldPath),
+      );
+      const value = vector32Literal(params.embedding, "embedding");
+      return [
+        sql`
+          INSERT INTO ${table} ("graph_id", "node_id", "embedding", "created_at", "updated_at")
+          VALUES (${params.graphId}, ${params.nodeId}, ${value}, ${timestamp}, ${timestamp})
+          ON CONFLICT ("graph_id", "node_id")
+          DO UPDATE SET "embedding" = ${value}, "updated_at" = ${timestamp}
+        `,
+      ];
+    },
 
-  buildUpsertBatch(
-    slot,
-    params: UpsertEmbeddingBatchParams,
-    timestamp,
-  ): readonly SqlFragment[] {
-    const table = sql.identifier(
-      tableName(slot.graphId, slot.nodeKind, slot.fieldPath),
-    );
-    const valueRows = sql.join(
-      params.rows.map(
-        (row) =>
-          sql`(${params.graphId}, ${row.nodeId}, ${vector32Literal(row.embedding, "embedding")}, ${timestamp}, ${timestamp})`,
-      ),
-      sql`, `,
-    );
-    // `excluded."embedding"` reuses the row's already-converted F32_BLOB
-    // value, so the multi-row form needs no per-row conversion in the
-    // update arm (unlike buildUpsert's single bound value).
-    return [
-      sql`
-        INSERT INTO ${table} ("graph_id", "node_id", "embedding", "created_at", "updated_at")
-        VALUES ${valueRows}
-        ON CONFLICT ("graph_id", "node_id")
-        DO UPDATE SET "embedding" = excluded."embedding", "updated_at" = excluded."updated_at"
-      `,
-    ];
-  },
-
-  buildDelete(slot, params: DeleteEmbeddingParams): readonly SqlFragment[] {
-    const table = sql.identifier(
-      tableName(slot.graphId, slot.nodeKind, slot.fieldPath),
-    );
-    return [
-      sql`
-        DELETE FROM ${table}
-        WHERE "graph_id" = ${params.graphId} AND "node_id" = ${params.nodeId}
-      `,
-    ];
-  },
-
-  buildDeleteBatch(
-    slot,
-    params: Omit<DeleteEmbeddingParams, "nodeId"> &
-      Readonly<{ nodeIds: readonly string[] }>,
-  ): readonly SqlFragment[] {
-    if (params.nodeIds.length === 0) return [];
-    const table = sql.identifier(
-      tableName(slot.graphId, slot.nodeKind, slot.fieldPath),
-    );
-    return [
-      sql`DELETE FROM ${table} WHERE "graph_id" = ${params.graphId} AND "node_id" IN (${sql.join(
-        params.nodeIds.map((nodeId) => sql`${nodeId}`),
+    buildUpsertBatch(
+      slot,
+      params: UpsertEmbeddingBatchParams,
+      timestamp,
+    ): readonly SqlFragment[] {
+      const table = sql.identifier(
+        tableName(slot.graphId, slot.nodeKind, slot.fieldPath),
+      );
+      const valueRows = sql.join(
+        params.rows.map(
+          (row) =>
+            sql`(${params.graphId}, ${row.nodeId}, ${vector32Literal(row.embedding, "embedding")}, ${timestamp}, ${timestamp})`,
+        ),
         sql`, `,
-      )})`,
-    ];
-  },
+      );
+      // `excluded."embedding"` reuses the row's already-converted F32_BLOB
+      // value, so the multi-row form needs no per-row conversion in the
+      // update arm (unlike buildUpsert's single bound value).
+      return [
+        sql`
+          INSERT INTO ${table} ("graph_id", "node_id", "embedding", "created_at", "updated_at")
+          VALUES ${valueRows}
+          ON CONFLICT ("graph_id", "node_id")
+          DO UPDATE SET "embedding" = excluded."embedding", "updated_at" = excluded."updated_at"
+        `,
+      ];
+    },
 
-  buildSearch(
-    slot,
-    params: VectorSearchParams,
-    candidates?: SqlFragment,
-  ): SqlFragment {
-    const table = tableName(slot.graphId, slot.nodeKind, slot.fieldPath);
-    const quoted = sql.identifier(table);
-    const embeddingColumn = sql`${quoted}."embedding"`;
-    const distance = distanceExpression(
-      embeddingColumn,
-      params.queryEmbedding,
-      params.metric,
-    );
-    const score = vectorScoreExpression(distance, params.metric);
+    buildDelete(slot, params: DeleteEmbeddingParams): readonly SqlFragment[] {
+      const table = sql.identifier(
+        tableName(slot.graphId, slot.nodeKind, slot.fieldPath),
+      );
+      return [
+        sql`
+          DELETE FROM ${table}
+          WHERE "graph_id" = ${params.graphId} AND "node_id" = ${params.nodeId}
+        `,
+      ];
+    },
 
-    if (usesAnnIndex(slot)) {
-      // DiskANN: vector_top_k returns rowids from the per-field table; join
-      // back, then scope by graph and compute the real distance/score.
-      // `vector_top_k` is table-global, so single-graph deployments are exact;
-      // multi-graph recall is bounded by the over-fetched k (documented).
-      const indexName = libsqlIndexName(slot);
-      const query = vector32Literal(params.queryEmbedding, "queryEmbedding");
+    buildDeleteBatch(
+      slot,
+      params: Omit<DeleteEmbeddingParams, "nodeId"> &
+        Readonly<{ nodeIds: readonly string[] }>,
+    ): readonly SqlFragment[] {
+      if (params.nodeIds.length === 0) return [];
+      const table = sql.identifier(
+        tableName(slot.graphId, slot.nodeKind, slot.fieldPath),
+      );
+      return [
+        sql`DELETE FROM ${table} WHERE "graph_id" = ${params.graphId} AND "node_id" IN (${sql.join(
+          params.nodeIds.map((nodeId) => sql`${nodeId}`),
+          sql`, `,
+        )})`,
+      ];
+    },
+
+    buildSearch(
+      slot,
+      params: VectorSearchParams,
+      candidates?: SqlFragment,
+    ): SqlFragment {
+      const table = tableName(slot.graphId, slot.nodeKind, slot.fieldPath);
+      const quoted = sql.identifier(table);
+      const embeddingColumn = sql`${quoted}."embedding"`;
+      const distance = distanceExpression(
+        embeddingColumn,
+        params.queryEmbedding,
+        params.metric,
+      );
+      const score = vectorScoreExpression(distance, params.metric);
+
+      if (usesAnnIndex(slot)) {
+        // DiskANN: vector_top_k returns rowids from the per-field table; join
+        // back, then scope by graph and compute the real distance/score.
+        // `vector_top_k` is table-global, so single-graph deployments are exact;
+        // multi-graph recall is bounded by the over-fetched k (documented).
+        const indexName = libsqlIndexName(slot);
+        const query = vector32Literal(params.queryEmbedding, "queryEmbedding");
+        const conditions: SqlFragment[] = [
+          sql`${quoted}."graph_id" = ${params.graphId}`,
+          ...vectorDefinedDistanceConditions(distance, params.metric),
+        ];
+        if (params.minScore !== undefined) {
+          conditions.push(
+            vectorMinScoreCondition(distance, params.metric, params.minScore),
+          );
+        }
+        // `vector_top_k` is a table function with no filter pushdown, so a
+        // candidate filter can only be applied AFTER the ANN retrieval.
+        // Over-fetch the DiskANN k to leave headroom for filtered-out rows;
+        // recall is bounded by the over-fetch, and the page under-fills once
+        // more than the headroom is filtered out. Declared, not merely noted:
+        // `capabilities.filteredApproximateSearch.mode === "post-filter"`.
+        if (candidates !== undefined) {
+          conditions.push(sql`${quoted}."node_id" IN (${candidates})`);
+        }
+        // `pageK` covers the requested page (`limit + offset`); the
+        // candidate-filter over-fetch multiplies on top of it.
+        const pageK = params.limit + (params.offset ?? 0);
+        const annK =
+          candidates === undefined ? pageK : pageK * CANDIDATE_FILTER_OVERFETCH;
+        const pageClause = vectorPageClause(params.limit, params.offset);
+        return sql`
+          SELECT ${quoted}."node_id" AS node_id, ${score} AS score
+          FROM vector_top_k(${indexName}, ${query}, ${annK})
+          JOIN ${quoted} ON ${quoted}.rowid = id
+          WHERE ${sql.join(conditions, sql` AND `)}
+          ORDER BY ${compileRelevanceCandidateOrder(distance, "asc", { nodeKind: undefined, nodeId: sql`${quoted}."node_id"` }, sqliteDialect)}
+          ${pageClause}
+        `;
+      }
+
+      // Brute-force scan.
       const conditions: SqlFragment[] = [
         sql`${quoted}."graph_id" = ${params.graphId}`,
         ...vectorDefinedDistanceConditions(distance, params.metric),
       ];
+      if (candidates !== undefined) {
+        conditions.push(sql`${quoted}."node_id" IN (${candidates})`);
+      }
       if (params.minScore !== undefined) {
         conditions.push(
           vectorMinScoreCondition(distance, params.metric, params.minScore),
         );
       }
-      // `vector_top_k` is a table function with no filter pushdown, so a
-      // candidate filter can only be applied AFTER the ANN retrieval.
-      // Over-fetch the DiskANN k to leave headroom for filtered-out rows;
-      // recall is bounded by the over-fetch, and the page under-fills once
-      // more than the headroom is filtered out. Declared, not merely noted:
-      // `capabilities.filteredApproximateSearch.mode === "post-filter"`.
-      if (candidates !== undefined) {
-        conditions.push(sql`${quoted}."node_id" IN (${candidates})`);
-      }
-      // `pageK` covers the requested page (`limit + offset`); the
-      // candidate-filter over-fetch multiplies on top of it.
-      const pageK = params.limit + (params.offset ?? 0);
-      const annK =
-        candidates === undefined ? pageK : pageK * CANDIDATE_FILTER_OVERFETCH;
       const pageClause = vectorPageClause(params.limit, params.offset);
       return sql`
         SELECT ${quoted}."node_id" AS node_id, ${score} AS score
-        FROM vector_top_k(${indexName}, ${query}, ${annK})
-        JOIN ${quoted} ON ${quoted}.rowid = id
+        FROM ${quoted}
         WHERE ${sql.join(conditions, sql` AND `)}
         ORDER BY ${compileRelevanceCandidateOrder(distance, "asc", { nodeKind: undefined, nodeId: sql`${quoted}."node_id"` }, sqliteDialect)}
         ${pageClause}
       `;
-    }
+    },
 
-    // Brute-force scan.
-    const conditions: SqlFragment[] = [
-      sql`${quoted}."graph_id" = ${params.graphId}`,
-      ...vectorDefinedDistanceConditions(distance, params.metric),
-    ];
-    if (candidates !== undefined) {
-      conditions.push(sql`${quoted}."node_id" IN (${candidates})`);
-    }
-    if (params.minScore !== undefined) {
-      conditions.push(
-        vectorMinScoreCondition(distance, params.metric, params.minScore),
+    distanceExpression(embeddingColumn, queryEmbedding, metric) {
+      return distanceExpression(embeddingColumn, queryEmbedding, metric);
+    },
+
+    buildCreateIndex(slot): SqlFragment | undefined {
+      if (!usesAnnIndex(slot)) return undefined;
+      return sql.raw(
+        libsqlVectorIndexDdl(
+          tableName(slot.graphId, slot.nodeKind, slot.fieldPath),
+          slot,
+        ),
       );
-    }
-    const pageClause = vectorPageClause(params.limit, params.offset);
-    return sql`
-      SELECT ${quoted}."node_id" AS node_id, ${score} AS score
-      FROM ${quoted}
-      WHERE ${sql.join(conditions, sql` AND `)}
-      ORDER BY ${compileRelevanceCandidateOrder(distance, "asc", { nodeKind: undefined, nodeId: sql`${quoted}."node_id"` }, sqliteDialect)}
-      ${pageClause}
-    `;
-  },
+    },
 
-  distanceExpression(embeddingColumn, queryEmbedding, metric) {
-    return distanceExpression(embeddingColumn, queryEmbedding, metric);
-  },
+    buildDropIndex(slot): SqlFragment | undefined {
+      if (!usesAnnIndex(slot)) return undefined;
+      const indexName = libsqlIndexName(slot);
+      return sql.raw(`DROP INDEX IF EXISTS ${quoteIdentifier(indexName)}`);
+    },
 
-  buildCreateIndex(slot): SqlFragment | undefined {
-    if (!usesAnnIndex(slot)) return undefined;
-    return sql.raw(
-      libsqlVectorIndexDdl(
+    buildDropStorage(slot): readonly string[] {
+      const table = quoteIdentifier(
         tableName(slot.graphId, slot.nodeKind, slot.fieldPath),
-        slot,
-      ),
-    );
-  },
-
-  buildDropIndex(slot): SqlFragment | undefined {
-    if (!usesAnnIndex(slot)) return undefined;
-    const indexName = libsqlIndexName(slot);
-    return sql.raw(`DROP INDEX IF EXISTS ${quoteIdentifier(indexName)}`);
-  },
-
-  buildDropStorage(slot): readonly string[] {
-    const table = quoteIdentifier(
-      tableName(slot.graphId, slot.nodeKind, slot.fieldPath),
-    );
-    const statements: string[] = [];
-    // Drop the DiskANN index first so libSQL reclaims its shadow tables,
-    // then the table itself.
-    if (usesAnnIndex(slot)) {
-      statements.push(
-        `DROP INDEX IF EXISTS ${quoteIdentifier(libsqlIndexName(slot))}`,
       );
-    }
-    statements.push(`DROP TABLE IF EXISTS ${table}`);
-    return statements;
-  },
-};
+      const statements: string[] = [];
+      // Drop the DiskANN index first so libSQL reclaims its shadow tables,
+      // then the table itself.
+      if (usesAnnIndex(slot)) {
+        statements.push(
+          `DROP INDEX IF EXISTS ${quoteIdentifier(libsqlIndexName(slot))}`,
+        );
+      }
+      statements.push(`DROP TABLE IF EXISTS ${table}`);
+      return statements;
+    },
+  });
 
 /**
  * DiskANN over-fetch multiplier applied when a candidate filter is present:

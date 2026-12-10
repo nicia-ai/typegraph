@@ -131,6 +131,7 @@ import {
 } from "../advisory-lock-namespaces";
 import {
   recordBundledMemberFunction,
+  recordBundledMemberValue,
   registerBundledSavepointControl,
   resolveBundledExecuteStatementForOwner,
 } from "../bundled-member-trust";
@@ -140,13 +141,15 @@ import {
   type AtomicEdgeMutationProgramExecutor,
   type AtomicEdgeResolvedMutationSetInput,
   type AtomicEdgeResolvedMutationSetResult,
+  type AtomicNodeReplacementBatchExecutor,
+  type AtomicNodeResolvedMutationSetExecutor,
   carryAtomicMutationSessionRegistration,
-  registerAtomicMutationPrograms,
+  registerBundledAtomicMutationPrograms,
 } from "../capabilities/atomic-mutation-program";
 import {
   type AtomicSqlProgramExecutor,
   createAtomicSqlProgramExecutor,
-  registerAtomicSqlProgram,
+  registerBundledAtomicSqlProgram,
 } from "../capabilities/atomic-sql-program";
 import {
   batchRefusalDetails,
@@ -190,6 +193,7 @@ import {
   buildBackendMembers,
   createLazyBackendFactory,
   memoizeForContext,
+  readRawLazyMember,
 } from "../lazy-backend";
 import { buildLiveNodeCandidates } from "../live-node-candidates";
 import {
@@ -951,7 +955,7 @@ function createPostgresCatalogProbes(
     });
   }
 
-  return Object.freeze({
+  const probes: BackendCatalogProbes = Object.freeze({
     async tableExists(tableName: string): Promise<boolean> {
       const rows = await executionAdapter.execute<Record<string, unknown>>(
         operationStrategy.buildTableExists(tableName),
@@ -1028,6 +1032,8 @@ function createPostgresCatalogProbes(
       supportsGinFamily: true,
     }),
   });
+  recordBundledMemberValue("catalog", probes);
+  return probes;
 }
 
 type ExecutePostgresStatement = (statement: ExecutableSql) => Promise<void>;
@@ -3365,7 +3371,6 @@ function buildPostgresEngineProfileInternal(
                   recordBundledMemberFunction(
                     "ensureVectorSlotContributions",
                     ensureVectorSlotContributions,
-                    adoptedBackend,
                   );
                   registerBundledSavepointControl(adoptedBackend, () =>
                     resolveBundledExecuteStatementForOwner(privilegedBackend),
@@ -5136,6 +5141,7 @@ function createPostgresOperationGroups(constants: PostgresOperationConstants) {
       // The fulltext gate wraps the fulltext members and the two hard deletes
       // that clear a node's fulltext rows: exactly the members it replaces.
       name: "fulltext",
+      factoryOwned: true as const,
       build: (context: PostgresOperationContext) => {
         const { batchConfig, execAll, execRun } = context.helpers();
         const fulltextMembers =
@@ -5155,6 +5161,7 @@ function createPostgresOperationGroups(constants: PostgresOperationConstants) {
     },
     {
       name: "dialect",
+      factoryOwned: true as const,
       build: (
         context: PostgresOperationContext,
       ): EngineInlineMembers &
@@ -5431,6 +5438,7 @@ function createPostgresOperationGroups(constants: PostgresOperationConstants) {
       // varies by binding path, so it is built for every object.
       name: "executeRaw",
       eager: true,
+      factoryOwned: true as const,
       build: ({
         executionAdapter,
       }: PostgresOperationContext): Pick<TransactionBackend, "executeRaw"> => {
@@ -5451,6 +5459,7 @@ function createPostgresOperationGroups(constants: PostgresOperationConstants) {
     },
     {
       name: "vector",
+      factoryOwned: true as const,
       build: (context: PostgresOperationContext): VectorMembers => {
         const { contributionMaterializer } = context;
         const {
@@ -5518,6 +5527,7 @@ function createPostgresOperationGroups(constants: PostgresOperationConstants) {
     },
     {
       name: "contribution",
+      factoryOwned: true as const,
       build: (context: PostgresOperationContext) => {
         const { execRun } = context.helpers();
         const contributionOperationMembers = createContributionOperationMembers(
@@ -5810,33 +5820,19 @@ function createTransactionBackend(
   registerBundledTransactionBackend(backend);
 
   if (sessionAtomicBatchAdapter !== undefined) {
-    recordBundledMemberFunction(
-      "atomicSqlProgram.executeAtomicBatch",
-      sessionAtomicBatchAdapter.executeAtomicBatch,
-    );
-    registerAtomicSqlProgram(backend, sessionAtomicBatchAdapter);
+    registerBundledAtomicSqlProgram(backend, sessionAtomicBatchAdapter);
     const mutateNodes = requireDefined(
-      backend.executeAtomicNodeResolvedMutationSet,
-    );
+      readRawLazyMember(backend, "executeAtomicNodeResolvedMutationSet"),
+    ) as AtomicNodeResolvedMutationSetExecutor;
     const mutateEdges = resolvedSetOnlyEdgeMutationProgram(
-      requireDefined(backend.executeAtomicEdgeMutationProgram),
+      requireDefined(
+        readRawLazyMember(backend, "executeAtomicEdgeMutationProgram"),
+      ) as AtomicEdgeMutationProgramExecutor,
     );
     const replaceNodes = requireDefined(
-      backend.executeAtomicNodeReplacementBatch,
-    );
-    recordBundledMemberFunction(
-      "atomicMutationProgram.mutateNodes",
-      mutateNodes,
-    );
-    recordBundledMemberFunction(
-      "atomicMutationProgram.mutateEdges",
-      mutateEdges,
-    );
-    recordBundledMemberFunction(
-      "atomicMutationProgram.replaceNodes",
-      replaceNodes,
-    );
-    registerAtomicMutationPrograms(backend, {
+      readRawLazyMember(backend, "executeAtomicNodeReplacementBatch"),
+    ) as AtomicNodeReplacementBatchExecutor;
+    registerBundledAtomicMutationPrograms(backend, {
       mutateNodes,
       mutateEdges,
       replaceNodes,

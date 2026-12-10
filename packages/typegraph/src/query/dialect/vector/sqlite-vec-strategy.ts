@@ -52,6 +52,7 @@
  * The libSQL and pgvector siblings implement the same `VectorStrategy`
  * contract for their engines.
  */
+import { registerBundledFrozenStrategyObject } from "../../../backend/bundled-member-trust";
 import { type StrategyTableContribution } from "../../../backend/table-contribution";
 import {
   type DeleteEmbeddingParams,
@@ -192,246 +193,247 @@ function tableName(
   return vectorPhysicalName(TABLE_PREFIX, graphId, nodeKind, fieldPath);
 }
 
-export const sqliteVecStrategy: VectorStrategy = Object.freeze({
-  name: "sqlite-vec",
-  capabilities: SQLITE_VEC_CAPABILITIES,
+export const sqliteVecStrategy: VectorStrategy =
+  registerBundledFrozenStrategyObject("vectorStrategy", {
+    name: "sqlite-vec",
+    capabilities: SQLITE_VEC_CAPABILITIES,
 
-  tableName,
+    tableName,
 
-  ownedTables(slot): readonly StrategyTableContribution[] {
-    const table = tableName(slot.graphId, slot.nodeKind, slot.fieldPath);
-    const name = quoteIdentifier(table);
-    const metric = sqliteVecMetricToken(slot.metric);
+    ownedTables(slot): readonly StrategyTableContribution[] {
+      const table = tableName(slot.graphId, slot.nodeKind, slot.fieldPath);
+      const name = quoteIdentifier(table);
+      const metric = sqliteVecMetricToken(slot.metric);
 
-    // vec0 virtual tables cannot be modeled as a Drizzle table, so this is a
-    // raw-ddl contribution — emitted verbatim and invisible to drizzle-kit.
-    // `graph_id` is a PARTITION KEY so per-graph KNN is exact; `created_at` /
-    // `updated_at` are auxiliary (`+`) columns (stored, not filtered on). The
-    // virtual table *is* the index — no separate CREATE INDEX is emitted.
-    return [
-      {
-        scope: "graph",
-        logicalName: `${VECTOR_CONTRIBUTION_PREFIX}:${slot.nodeKind}.${slot.fieldPath}`,
-        owner: "sqlite-vec",
-        tableName: table,
-        createDdl: [
-          `CREATE VIRTUAL TABLE IF NOT EXISTS ${name} USING vec0(
+      // vec0 virtual tables cannot be modeled as a Drizzle table, so this is a
+      // raw-ddl contribution — emitted verbatim and invisible to drizzle-kit.
+      // `graph_id` is a PARTITION KEY so per-graph KNN is exact; `created_at` /
+      // `updated_at` are auxiliary (`+`) columns (stored, not filtered on). The
+      // virtual table *is* the index — no separate CREATE INDEX is emitted.
+      return [
+        {
+          scope: "graph",
+          logicalName: `${VECTOR_CONTRIBUTION_PREFIX}:${slot.nodeKind}.${slot.fieldPath}`,
+          owner: "sqlite-vec",
+          tableName: table,
+          createDdl: [
+            `CREATE VIRTUAL TABLE IF NOT EXISTS ${name} USING vec0(
   node_id TEXT PRIMARY KEY,
   graph_id TEXT PARTITION KEY,
   +created_at TEXT,
   +updated_at TEXT,
   embedding float[${slot.dimensions}] distance_metric=${metric}
 );`,
-        ],
-        runtimeEnsure: true,
-      },
-    ];
-  },
-
-  buildUpsert(
-    slot,
-    params: UpsertEmbeddingParams,
-    timestamp,
-  ): readonly SqlFragment[] {
-    const table = sql.identifier(
-      tableName(slot.graphId, slot.nodeKind, slot.fieldPath),
-    );
-    const value = vecF32Literal(params.embedding, "embedding");
-    // vec0 rejects ON CONFLICT / INSERT OR REPLACE on its primary key —
-    // emulate upsert with DELETE + INSERT, atomic under the caller's
-    // outer transaction (mirrors the FTS5 fulltext strategy).
-    return [
-      sql`
-        DELETE FROM ${table}
-        WHERE "node_id" = ${params.nodeId} AND "graph_id" = ${params.graphId}
-      `,
-      sql`
-        INSERT INTO ${table} ("node_id", "graph_id", "created_at", "updated_at", "embedding")
-        VALUES (${params.nodeId}, ${params.graphId}, ${timestamp}, ${timestamp}, ${value})
-      `,
-    ];
-  },
-
-  buildUpsertBatch(
-    slot,
-    params: UpsertEmbeddingBatchParams,
-    timestamp,
-  ): readonly SqlFragment[] {
-    const table = sql.identifier(
-      tableName(slot.graphId, slot.nodeKind, slot.fieldPath),
-    );
-    // Same DELETE + INSERT upsert emulation as buildUpsert, in multi-row
-    // form: one IN-list delete, one multi-row insert.
-    const nodeIds = sql.join(
-      params.rows.map((row) => sql`${row.nodeId}`),
-      sql`, `,
-    );
-    const valueRows = sql.join(
-      params.rows.map(
-        (row) =>
-          sql`(${row.nodeId}, ${params.graphId}, ${timestamp}, ${timestamp}, ${vecF32Literal(row.embedding, "embedding")})`,
-      ),
-      sql`, `,
-    );
-    return [
-      sql`
-        DELETE FROM ${table}
-        WHERE "graph_id" = ${params.graphId} AND "node_id" IN (${nodeIds})
-      `,
-      sql`
-        INSERT INTO ${table} ("node_id", "graph_id", "created_at", "updated_at", "embedding")
-        VALUES ${valueRows}
-      `,
-    ];
-  },
-
-  buildDelete(slot, params: DeleteEmbeddingParams): readonly SqlFragment[] {
-    const table = sql.identifier(
-      tableName(slot.graphId, slot.nodeKind, slot.fieldPath),
-    );
-    return [
-      sql`
-        DELETE FROM ${table}
-        WHERE "node_id" = ${params.nodeId} AND "graph_id" = ${params.graphId}
-      `,
-    ];
-  },
-
-  buildDeleteBatch(
-    slot,
-    params: Omit<DeleteEmbeddingParams, "nodeId"> &
-      Readonly<{ nodeIds: readonly string[] }>,
-  ): readonly SqlFragment[] {
-    if (params.nodeIds.length === 0) return [];
-    const table = sql.identifier(
-      tableName(slot.graphId, slot.nodeKind, slot.fieldPath),
-    );
-    return [
-      sql`DELETE FROM ${table} WHERE "graph_id" = ${params.graphId} AND "node_id" IN (${sql.join(
-        params.nodeIds.map((nodeId) => sql`${nodeId}`),
-        sql`, `,
-      )})`,
-    ];
-  },
-
-  // vec0's KNN is brute force in C — exact by construction (the
-  // "index" is a partitioned scan, not a graph) — and the non-indexed
-  // fallback below is a plain SQL scan. The compiler may therefore
-  // route the NON-approximate `.similarTo()` branch through this form.
-  searchIsExact: true,
-
-  buildSearch(
-    slot,
-    params: VectorSearchParams,
-    candidates?: SqlFragment,
-  ): SqlFragment {
-    const table = sql.identifier(
-      tableName(slot.graphId, slot.nodeKind, slot.fieldPath),
-    );
-    const embeddingColumn = sql`${table}."embedding"`;
-    const distance = distanceExpression(
-      embeddingColumn,
-      params.queryEmbedding,
-      params.metric,
-    );
-    const score = vectorScoreExpression(distance, params.metric);
-
-    if (usesAnnIndex(slot)) {
-      // vec0 KNN. `k` and `LIMIT` are mutually exclusive in a MATCH query, so
-      // bound `k = limit` and omit LIMIT. `graph_id` filters by the partition
-      // key (exact, no recall loss). Order by vec0's own `distance` column —
-      // the recomputed `distance` expression is reused only for score/minScore
-      // so the math matches the brute-force path and the shared helpers.
-      const query = vecF32Literal(params.queryEmbedding, "queryEmbedding");
-      // `k` covers the requested page: vec0 has no OFFSET inside a MATCH
-      // query, so fetch `limit + offset` neighbors and page in a wrapper.
-      const knnK = params.limit + (params.offset ?? 0);
-      const conditions: SqlFragment[] = [
-        sql`${table}."embedding" MATCH ${query}`,
-        sql`k = ${knnK}`,
-        sql`${table}."graph_id" = ${params.graphId}`,
-        // On vec0's own `distance` column, so the KNN never spends a `k` slot
-        // on an undefined distance.
-        ...vectorDefinedDistanceConditions(sql`distance`, params.metric),
+          ],
+          runtimeEnsure: true,
+        },
       ];
+    },
+
+    buildUpsert(
+      slot,
+      params: UpsertEmbeddingParams,
+      timestamp,
+    ): readonly SqlFragment[] {
+      const table = sql.identifier(
+        tableName(slot.graphId, slot.nodeKind, slot.fieldPath),
+      );
+      const value = vecF32Literal(params.embedding, "embedding");
+      // vec0 rejects ON CONFLICT / INSERT OR REPLACE on its primary key —
+      // emulate upsert with DELETE + INSERT, atomic under the caller's
+      // outer transaction (mirrors the FTS5 fulltext strategy).
+      return [
+        sql`
+          DELETE FROM ${table}
+          WHERE "node_id" = ${params.nodeId} AND "graph_id" = ${params.graphId}
+        `,
+        sql`
+          INSERT INTO ${table} ("node_id", "graph_id", "created_at", "updated_at", "embedding")
+          VALUES (${params.nodeId}, ${params.graphId}, ${timestamp}, ${timestamp}, ${value})
+        `,
+      ];
+    },
+
+    buildUpsertBatch(
+      slot,
+      params: UpsertEmbeddingBatchParams,
+      timestamp,
+    ): readonly SqlFragment[] {
+      const table = sql.identifier(
+        tableName(slot.graphId, slot.nodeKind, slot.fieldPath),
+      );
+      // Same DELETE + INSERT upsert emulation as buildUpsert, in multi-row
+      // form: one IN-list delete, one multi-row insert.
+      const nodeIds = sql.join(
+        params.rows.map((row) => sql`${row.nodeId}`),
+        sql`, `,
+      );
+      const valueRows = sql.join(
+        params.rows.map(
+          (row) =>
+            sql`(${row.nodeId}, ${params.graphId}, ${timestamp}, ${timestamp}, ${vecF32Literal(row.embedding, "embedding")})`,
+        ),
+        sql`, `,
+      );
+      return [
+        sql`
+          DELETE FROM ${table}
+          WHERE "graph_id" = ${params.graphId} AND "node_id" IN (${nodeIds})
+        `,
+        sql`
+          INSERT INTO ${table} ("node_id", "graph_id", "created_at", "updated_at", "embedding")
+          VALUES ${valueRows}
+        `,
+      ];
+    },
+
+    buildDelete(slot, params: DeleteEmbeddingParams): readonly SqlFragment[] {
+      const table = sql.identifier(
+        tableName(slot.graphId, slot.nodeKind, slot.fieldPath),
+      );
+      return [
+        sql`
+          DELETE FROM ${table}
+          WHERE "node_id" = ${params.nodeId} AND "graph_id" = ${params.graphId}
+        `,
+      ];
+    },
+
+    buildDeleteBatch(
+      slot,
+      params: Omit<DeleteEmbeddingParams, "nodeId"> &
+        Readonly<{ nodeIds: readonly string[] }>,
+    ): readonly SqlFragment[] {
+      if (params.nodeIds.length === 0) return [];
+      const table = sql.identifier(
+        tableName(slot.graphId, slot.nodeKind, slot.fieldPath),
+      );
+      return [
+        sql`DELETE FROM ${table} WHERE "graph_id" = ${params.graphId} AND "node_id" IN (${sql.join(
+          params.nodeIds.map((nodeId) => sql`${nodeId}`),
+          sql`, `,
+        )})`,
+      ];
+    },
+
+    // vec0's KNN is brute force in C — exact by construction (the
+    // "index" is a partitioned scan, not a graph) — and the non-indexed
+    // fallback below is a plain SQL scan. The compiler may therefore
+    // route the NON-approximate `.similarTo()` branch through this form.
+    searchIsExact: true,
+
+    buildSearch(
+      slot,
+      params: VectorSearchParams,
+      candidates?: SqlFragment,
+    ): SqlFragment {
+      const table = sql.identifier(
+        tableName(slot.graphId, slot.nodeKind, slot.fieldPath),
+      );
+      const embeddingColumn = sql`${table}."embedding"`;
+      const distance = distanceExpression(
+        embeddingColumn,
+        params.queryEmbedding,
+        params.metric,
+      );
+      const score = vectorScoreExpression(distance, params.metric);
+
+      if (usesAnnIndex(slot)) {
+        // vec0 KNN. `k` and `LIMIT` are mutually exclusive in a MATCH query, so
+        // bound `k = limit` and omit LIMIT. `graph_id` filters by the partition
+        // key (exact, no recall loss). Order by vec0's own `distance` column —
+        // the recomputed `distance` expression is reused only for score/minScore
+        // so the math matches the brute-force path and the shared helpers.
+        const query = vecF32Literal(params.queryEmbedding, "queryEmbedding");
+        // `k` covers the requested page: vec0 has no OFFSET inside a MATCH
+        // query, so fetch `limit + offset` neighbors and page in a wrapper.
+        const knnK = params.limit + (params.offset ?? 0);
+        const conditions: SqlFragment[] = [
+          sql`${table}."embedding" MATCH ${query}`,
+          sql`k = ${knnK}`,
+          sql`${table}."graph_id" = ${params.graphId}`,
+          // On vec0's own `distance` column, so the KNN never spends a `k` slot
+          // on an undefined distance.
+          ...vectorDefinedDistanceConditions(sql`distance`, params.metric),
+        ];
+        if (params.minScore !== undefined) {
+          conditions.push(
+            vectorMinScoreCondition(distance, params.metric, params.minScore),
+          );
+        }
+        // vec0 KNN accepts primary-key `IN (SELECT ...)` pushdown (verified on
+        // sqlite-vec v0.1.9): the filter constrains the KNN candidate set
+        // itself, so `k` live results come back — exact, no over-fetch.
+        if (candidates !== undefined) {
+          conditions.push(sql`${table}."node_id" IN (${candidates})`);
+        }
+        // The `k` cut is vec0's own: a MATCH query takes no tiebreak, so which
+        // tied neighbors make it follows the engine's storage order, not the
+        // node id (`compileRelevanceCandidateOrder`) every other cut uses. The
+        // KNN is a deterministic scan in C, so the cut is the same on every
+        // execution over an unchanged database: declared as
+        // `repeatableApproximateSearch`.
+        const knnBody = sql`
+          SELECT ${table}."node_id" AS node_id, ${score} AS score
+          FROM ${table}
+          WHERE ${sql.join(conditions, sql` AND `)}
+          ORDER BY distance ASC
+        `;
+        if (params.offset === undefined || params.offset === 0) {
+          return knnBody;
+        }
+        // MATERIALIZED fences the page wrapper: SQLite would otherwise
+        // flatten the subquery and push the outer LIMIT into the vec0 MATCH
+        // query, which rejects `k = ?` and LIMIT together.
+        return sql`
+          WITH knn_page AS MATERIALIZED (${knnBody})
+          SELECT node_id, score FROM knn_page
+          LIMIT ${params.limit} OFFSET ${params.offset}
+        `;
+      }
+
+      // Brute-force scan: no MATCH, so LIMIT is allowed (and required).
+      const conditions: SqlFragment[] = [
+        sql`${table}."graph_id" = ${params.graphId}`,
+        ...vectorDefinedDistanceConditions(distance, params.metric),
+      ];
+      if (candidates !== undefined) {
+        conditions.push(sql`${table}."node_id" IN (${candidates})`);
+      }
       if (params.minScore !== undefined) {
         conditions.push(
           vectorMinScoreCondition(distance, params.metric, params.minScore),
         );
       }
-      // vec0 KNN accepts primary-key `IN (SELECT ...)` pushdown (verified on
-      // sqlite-vec v0.1.9): the filter constrains the KNN candidate set
-      // itself, so `k` live results come back — exact, no over-fetch.
-      if (candidates !== undefined) {
-        conditions.push(sql`${table}."node_id" IN (${candidates})`);
-      }
-      // The `k` cut is vec0's own: a MATCH query takes no tiebreak, so which
-      // tied neighbors make it follows the engine's storage order, not the
-      // node id (`compileRelevanceCandidateOrder`) every other cut uses. The
-      // KNN is a deterministic scan in C, so the cut is the same on every
-      // execution over an unchanged database: declared as
-      // `repeatableApproximateSearch`.
-      const knnBody = sql`
+      const pageClause = vectorPageClause(params.limit, params.offset);
+      return sql`
         SELECT ${table}."node_id" AS node_id, ${score} AS score
         FROM ${table}
         WHERE ${sql.join(conditions, sql` AND `)}
-        ORDER BY distance ASC
+        ORDER BY ${compileRelevanceCandidateOrder(distance, "asc", { nodeKind: undefined, nodeId: sql`${table}."node_id"` }, sqliteDialect)}
+        ${pageClause}
       `;
-      if (params.offset === undefined || params.offset === 0) {
-        return knnBody;
-      }
-      // MATERIALIZED fences the page wrapper: SQLite would otherwise
-      // flatten the subquery and push the outer LIMIT into the vec0 MATCH
-      // query, which rejects `k = ?` and LIMIT together.
-      return sql`
-        WITH knn_page AS MATERIALIZED (${knnBody})
-        SELECT node_id, score FROM knn_page
-        LIMIT ${params.limit} OFFSET ${params.offset}
-      `;
-    }
+    },
 
-    // Brute-force scan: no MATCH, so LIMIT is allowed (and required).
-    const conditions: SqlFragment[] = [
-      sql`${table}."graph_id" = ${params.graphId}`,
-      ...vectorDefinedDistanceConditions(distance, params.metric),
-    ];
-    if (candidates !== undefined) {
-      conditions.push(sql`${table}."node_id" IN (${candidates})`);
-    }
-    if (params.minScore !== undefined) {
-      conditions.push(
-        vectorMinScoreCondition(distance, params.metric, params.minScore),
+    distanceExpression(embeddingColumn, queryEmbedding, metric) {
+      return distanceExpression(embeddingColumn, queryEmbedding, metric);
+    },
+
+    // vec0 indexes inline (the virtual table is the index), so there is no
+    // standalone ANN index to create or drop — both return undefined.
+    buildCreateIndex(): SqlFragment | undefined {
+      return undefined;
+    },
+
+    buildDropIndex(): SqlFragment | undefined {
+      return undefined;
+    },
+
+    buildDropStorage(slot): readonly string[] {
+      const table = quoteIdentifier(
+        tableName(slot.graphId, slot.nodeKind, slot.fieldPath),
       );
-    }
-    const pageClause = vectorPageClause(params.limit, params.offset);
-    return sql`
-      SELECT ${table}."node_id" AS node_id, ${score} AS score
-      FROM ${table}
-      WHERE ${sql.join(conditions, sql` AND `)}
-      ORDER BY ${compileRelevanceCandidateOrder(distance, "asc", { nodeKind: undefined, nodeId: sql`${table}."node_id"` }, sqliteDialect)}
-      ${pageClause}
-    `;
-  },
-
-  distanceExpression(embeddingColumn, queryEmbedding, metric) {
-    return distanceExpression(embeddingColumn, queryEmbedding, metric);
-  },
-
-  // vec0 indexes inline (the virtual table is the index), so there is no
-  // standalone ANN index to create or drop — both return undefined.
-  buildCreateIndex(): SqlFragment | undefined {
-    return undefined;
-  },
-
-  buildDropIndex(): SqlFragment | undefined {
-    return undefined;
-  },
-
-  buildDropStorage(slot): readonly string[] {
-    const table = quoteIdentifier(
-      tableName(slot.graphId, slot.nodeKind, slot.fieldPath),
-    );
-    // Dropping the vec0 virtual table removes its backing shadow tables too.
-    return [`DROP TABLE IF EXISTS ${table}`];
-  },
-});
+      // Dropping the vec0 virtual table removes its backing shadow tables too.
+      return [`DROP TABLE IF EXISTS ${table}`];
+    },
+  });

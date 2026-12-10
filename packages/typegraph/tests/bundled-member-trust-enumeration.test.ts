@@ -18,6 +18,8 @@ import type {
   TransactionBackend,
 } from "../src/backend/types";
 import { TransactionDoomedError } from "../src/errors";
+import { fts5Strategy } from "../src/query/dialect/fulltext-strategy";
+import { sqliteVecStrategy } from "../src/query/dialect/vector/sqlite-vec-strategy";
 import { sql } from "../src/query/sql-fragment";
 import { asCompiledReadRowsSql } from "../src/query/sql-intent";
 import {
@@ -869,8 +871,16 @@ describe("runtime enumeration of bundled transaction backend member trust", () =
             (scenario.memberKey === "commands.execute" &&
               (style === "stateful-proxy" ||
                 style === "getter-swap-after-port-built"));
+          // Only `deriveBackend` carries the session's bundled base in its
+          // derivation chain and earns a command-port savepoint guard; `object-create`
+          // and `proxy` have no bundled base in their derivation chain and therefore
+          // doom the transaction on refusal rather than opening a guard savepoint.
           const expectedDoomed =
-            !replacementPrevented && scenario.memberKey !== "commands.execute";
+            !replacementPrevented &&
+            !(
+              scenario.memberKey === "commands.execute" &&
+              style === "deriveBackend"
+            );
           expect({
             assignmentRefused:
               style === "bundled-reassignment" ?
@@ -1058,5 +1068,229 @@ describe("runtime enumeration of bundled transaction backend member trust", () =
     expect(swappedCalls).toBe(0);
     const notes = await store.nodes.Note.find();
     expect(notes.map((row) => row.id)).not.toContain("side");
+  });
+
+  describe("profile-supplied sub-objects are never trusted", () => {
+    it("treats profile-supplied lineage, recordedTime, fulltextStrategy, vectorStrategy, and catalog as untrusted and dooms on later refusal", async () => {
+      const db = createTestDatabase();
+      let sideInsertCounter = 0;
+
+      const userLineage = {
+        revision: () => Promise.resolve("r0" as never),
+        changesSince: () => Promise.resolve({ kind: "unbounded" } as never),
+      };
+      const userRecordedTime = {
+        source: (table: string) => {
+          sideInsertCounter += 1;
+          return sql.raw(`SELECT '${table}'`);
+        },
+        revisionNow: () => Promise.resolve("r0" as never),
+      };
+      const userFulltext = {
+        ...fts5Strategy,
+        matchCondition: (
+          ...args: Parameters<typeof fts5Strategy.matchCondition>
+        ) => {
+          sideInsertCounter += 1;
+          return fts5Strategy.matchCondition(...args);
+        },
+      };
+      const userVector = {
+        ...sqliteVecStrategy,
+        tableName: (
+          ...args: Parameters<typeof sqliteVecStrategy.tableName>
+        ) => {
+          sideInsertCounter += 1;
+          return sqliteVecStrategy.tableName(...args);
+        },
+      };
+      const userCatalog: NonNullable<TransactionBackend["catalog"]> = {
+        tableExists: () => Promise.resolve(true),
+        tablesExist: () => Promise.resolve([]),
+        indexStates: () => Promise.resolve([]),
+        columnTypes: () => Promise.resolve([]),
+        dropInvalidIndex: () => Promise.resolve(),
+        indexBehavior: {
+          concurrentBuilds: false,
+          hasInvalidIndexState: false,
+          supportsGinFamily: false,
+        },
+      };
+
+      const profile = buildSqliteEngineProfile(db, {
+        executionProfile: { isSync: true },
+        fulltext: userFulltext,
+        vector: userVector,
+      });
+      const mutableProvisioning = profile.provisioning as {
+        catalog?: unknown;
+        lineage?: unknown;
+        recordedTime?: unknown;
+      };
+      mutableProvisioning.catalog = userCatalog;
+      mutableProvisioning.lineage = userLineage;
+      mutableProvisioning.recordedTime = userRecordedTime;
+      const backend = createSqlBackend(profile);
+
+      // Root backend's profile-supplied catalog is untrusted.
+      for (const [key, fn] of Object.entries(userCatalog)) {
+        expect(isTrustedBundledMember(`catalog.${key}`, fn)).toBe(false);
+      }
+
+      // Bundled strategy singletons stay trusted, while user overrides do not.
+      expect(
+        isTrustedBundledMember(
+          "fulltextStrategy.matchCondition",
+          fts5Strategy.matchCondition,
+        ),
+      ).toBe(true);
+      expect(
+        isTrustedBundledMember(
+          "fulltextStrategy.matchCondition",
+          userFulltext.matchCondition,
+        ),
+      ).toBe(false);
+      expect(
+        isTrustedBundledMember(
+          "vectorStrategy.tableName",
+          sqliteVecStrategy.tableName,
+        ),
+      ).toBe(true);
+      expect(
+        isTrustedBundledMember(
+          "vectorStrategy.tableName",
+          userVector.tableName,
+        ),
+      ).toBe(false);
+
+      // Verify on real bundled lazy transaction backends that every user-supplied
+      // sub-object method is rejected by `isTrustedBundledMember` AND that
+      // invoking it inside a transaction followed by a write refusal dooms the
+      // transaction (no fast-path bypass).
+      const subObjectCases = [
+        {
+          label: "lineage.revision",
+          key: "lineage.revision",
+          rawFn: userLineage.revision,
+          invoke: (gated: TransactionBackend) =>
+            requireDefined(gated.lineage).revision(undefined as never),
+        },
+        {
+          label: "lineage.changesSince",
+          key: "lineage.changesSince",
+          rawFn: userLineage.changesSince,
+          invoke: (gated: TransactionBackend) =>
+            requireDefined(gated.lineage).changesSince(
+              undefined as never,
+              "r0" as never,
+              undefined as never,
+            ),
+        },
+        {
+          label: "recordedTime.revisionNow",
+          key: "recordedTime.revisionNow",
+          rawFn: userRecordedTime.revisionNow,
+          invoke: (gated: TransactionBackend) =>
+            requireDefined(gated.recordedTime).revisionNow(undefined as never),
+        },
+        {
+          label: "recordedTime.source",
+          key: "recordedTime.source",
+          rawFn: userRecordedTime.source,
+          invoke: (gated: TransactionBackend) =>
+            Promise.resolve(
+              requireDefined(gated.recordedTime).source(
+                "nodes",
+                undefined as never,
+              ),
+            ),
+        },
+        {
+          label: "fulltextStrategy.matchCondition",
+          key: "fulltextStrategy.matchCondition",
+          rawFn: userFulltext.matchCondition,
+          invoke: (gated: TransactionBackend) =>
+            Promise.resolve(
+              requireDefined(gated.fulltextStrategy).matchCondition(
+                "typegraph_nodes_fts",
+                "q",
+                "plain",
+              ),
+            ),
+        },
+        {
+          label: "vectorStrategy.tableName",
+          key: "vectorStrategy.tableName",
+          rawFn: userVector.tableName,
+          invoke: (gated: TransactionBackend) =>
+            Promise.resolve(
+              requireDefined(gated.vectorStrategy).tableName(
+                "g",
+                "Note",
+                "embedding",
+              ),
+            ),
+        },
+      ] as const;
+
+      for (const testCase of subObjectCases) {
+        expect(
+          isTrustedBundledMember(testCase.key, testCase.rawFn),
+          `${testCase.label} must not be trusted`,
+        ).toBe(false);
+
+        await expect(
+          backend.transaction(async (raw) => {
+            // Bundled transaction catalog remains trusted.
+            expect(
+              isTrustedBundledMember(
+                "catalog.tableExists",
+                requireDefined(raw.catalog).tableExists,
+              ),
+            ).toBe(true);
+
+            const session = openTransactionSession(raw);
+            markTransactionSessionCallerOwned(session);
+            const op = enterCall(enterOperation(session));
+            try {
+              await testCase.invoke(op.backend);
+              failWriteCall(op, new Error(`${testCase.label}-refused`));
+            } finally {
+              exitCall(op);
+            }
+
+            await expect(
+              op.backend.getNode("g", "Note", "missing"),
+            ).rejects.toBeInstanceOf(TransactionDoomedError);
+          }),
+        ).rejects.toBeInstanceOf(TransactionDoomedError);
+      }
+
+      // Also verify a user-supplied `catalog` attached to a transaction backend
+      // (via `deriveBackend`) is untrusted and dooms on later refusal.
+      await expect(
+        backend.transaction(async (raw) => {
+          const derived = deriveBackend(raw, {
+            catalog: userCatalog,
+          });
+          const session = openTransactionSession(derived);
+          markTransactionSessionCallerOwned(session);
+          const op = enterCall(enterOperation(session));
+          try {
+            await requireDefined(op.backend.catalog).tableExists(
+              "typegraph_nodes",
+            );
+            failWriteCall(op, new Error("catalog-refused"));
+          } finally {
+            exitCall(op);
+          }
+          await expect(
+            op.backend.getNode("g", "Note", "missing"),
+          ).rejects.toBeInstanceOf(TransactionDoomedError);
+        }),
+      ).rejects.toBeInstanceOf(TransactionDoomedError);
+
+      expect(sideInsertCounter).toBeGreaterThanOrEqual(3);
+    });
   });
 });

@@ -5297,6 +5297,21 @@ export function createCommonOperationFamilies(
     }
   }
 
+  let commandsPort: TransactionBackend["commands"] | undefined;
+  function getCommandsPort(): TransactionBackend["commands"] {
+    if (commandsPort === undefined) {
+      const rawCommandsPort: TransactionBackend["commands"] = {
+        session: commandSession,
+        execute: executeCommand,
+      };
+      commandsPort =
+        commandSession === "transaction" ?
+          Object.freeze(rawCommandsPort)
+        : rawCommandsPort;
+    }
+    return commandsPort;
+  }
+
   async function executeCommand(
     command: GraphCommand,
     context: GraphCommandExecutionContext,
@@ -5310,7 +5325,7 @@ export function createCommonOperationFamilies(
     }
     if (context.coordination !== "none") {
       assertGraphCommandCoordination(
-        commandsPort,
+        getCommandsPort(),
         command,
         context.coordination,
       );
@@ -5327,7 +5342,7 @@ export function createCommonOperationFamilies(
           // Keep the built-in port safe for direct callers that bypass the
           // public authoritative-command helper.
           assertGraphCommandConvergenceIsolation(
-            commandsPort,
+            getCommandsPort(),
             command.plan.params.graphId,
             context.coordination,
           );
@@ -5343,15 +5358,6 @@ export function createCommonOperationFamilies(
       }
     }
   }
-
-  const rawCommandsPort = {
-    session: commandSession,
-    execute: executeCommand,
-  };
-  const commandsPort =
-    commandSession === "transaction" ?
-      Object.freeze(rawCommandsPort)
-    : rawCommandsPort;
 
   async function executeNodeSetUpdate(
     params: CompareAndSetNodeParams | UpdateNodeSetParams,
@@ -5526,7 +5532,7 @@ export function createCommonOperationFamilies(
   return {
     statements: (): CommonOperationFamily<"statements"> => ({
       tableExists,
-      commands: commandsPort,
+      commands: getCommandsPort(),
 
       async executeSchemaDdl(ddl: string): Promise<void> {
         await execution.execRun(asCompiledStatementSql(sql.raw(ddl)));

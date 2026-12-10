@@ -96,6 +96,7 @@ import {
 } from "../../utils/sql-errors";
 import {
   recordBundledMemberFunction,
+  recordBundledMemberValue,
   registerBundledSavepointControl,
   resolveBundledExecuteStatementForOwner,
 } from "../bundled-member-trust";
@@ -708,7 +709,7 @@ function createSqliteCatalogProbes(
   operationStrategy: ReturnType<typeof createSqliteOperationStrategy>,
   serializedQueue: SerializedExecutionQueue | undefined,
 ): BackendCatalogProbes {
-  return Object.freeze({
+  const probes: BackendCatalogProbes = Object.freeze({
     tableExists(tableName: string): Promise<boolean> {
       return runWithSerializedQueue(serializedQueue, async () => {
         const rows = await executionAdapter.execute<Record<string, unknown>>(
@@ -779,6 +780,8 @@ function createSqliteCatalogProbes(
       supportsGinFamily: false,
     }),
   });
+  recordBundledMemberValue("catalog", probes);
+  return probes;
 }
 
 // ============================================================
@@ -1115,6 +1118,7 @@ function createSqliteOperationGroups(constants: SqliteOperationConstants) {
       // The fulltext gate wraps the fulltext members and the two hard deletes
       // that clear a node's fulltext rows: exactly the members it replaces.
       name: "fulltext",
+      factoryOwned: true as const,
       build: (context: SqliteOperationContext) => {
         const { execAll, execRun } = context.helpers();
         const fulltextMembers: FulltextMembers =
@@ -1135,6 +1139,7 @@ function createSqliteOperationGroups(constants: SqliteOperationConstants) {
     },
     {
       name: "dialect",
+      factoryOwned: true as const,
       build: (
         context: SqliteOperationContext,
       ): EngineInlineMembers &
@@ -1381,6 +1386,7 @@ function createSqliteOperationGroups(constants: SqliteOperationConstants) {
       // varies by binding path, so it is built for every object.
       name: "executeRaw",
       eager: true,
+      factoryOwned: true as const,
       build: ({
         executionAdapter,
         isClosed,
@@ -1422,6 +1428,7 @@ function createSqliteOperationGroups(constants: SqliteOperationConstants) {
     },
     {
       name: "vector",
+      factoryOwned: true as const,
       build: (context: SqliteOperationContext): VectorMembers => {
         const { execAll, execRun } = context.helpers();
         // Embedding write/search/index methods are present only when a vector
@@ -1468,6 +1475,7 @@ function createSqliteOperationGroups(constants: SqliteOperationConstants) {
     },
     {
       name: "contribution",
+      factoryOwned: true as const,
       build: (context: SqliteOperationContext) =>
         createContributionOperationMembers({
           execRun: context.helpers().execRun,
@@ -2962,7 +2970,6 @@ export function buildSqliteEngineProfile(
                 recordBundledMemberFunction(
                   "ensureVectorSlotContributions",
                   ensureVectorSlotContributions,
-                  adoptedBackend,
                 );
                 registerBundledSavepointControl(adoptedBackend, () =>
                   resolveBundledExecuteStatementForOwner(backend),
