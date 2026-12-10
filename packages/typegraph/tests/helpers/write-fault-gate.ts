@@ -16,6 +16,7 @@
  * (the member runs, then throws, as a lost reply does).
  */
 import { type GraphBackend } from "../../src";
+import { backendKeys, deriveBackend } from "../../src/backend/derive-backend";
 
 export type WriteFaultMode = "before" | "after";
 
@@ -240,25 +241,29 @@ export function faultGatedBackend(base: GraphBackend): FaultGatedBackend {
   function gated<T extends object>(target: T): T {
     const known = wrappedBackends.get(target);
     if (known !== undefined) return known as T;
-    const memberCache = new Map<
-      PropertyKey,
-      Readonly<{ source: unknown; wrapper: unknown }>
-    >();
-    const wrapped = overlaid(target, (property, value) => {
-      if (
-        property === "commands" &&
-        typeof value === "object" &&
-        value !== null
-      ) {
-        return gatedPort(value as CommandPort);
+    const overrides: Record<PropertyKey, unknown> = {};
+    for (const property of backendKeys(target)) {
+      if (property === "commands") {
+        const port: unknown = Reflect.get(target, property, target);
+        if (typeof port === "object" && port !== null) {
+          overrides[property] = gatedPort(port as CommandPort);
+        }
+        continue;
       }
-      if (typeof value !== "function") return value;
-      const hit = memberCache.get(property);
-      if (hit?.source === value) return hit.wrapper;
-      const wrapper = memberWrapper(property, value as MemberFunction);
-      memberCache.set(property, { source: value, wrapper });
-      return wrapper;
-    });
+      if (
+        !GATED_FUNCTION_MEMBERS.has(property) &&
+        property !== "transaction" &&
+        property !== "transactionWithNative" &&
+        property !== "adoptTransaction"
+      ) {
+        continue;
+      }
+      const value: unknown = Reflect.get(target, property, target);
+      if (typeof value === "function") {
+        overrides[property] = memberWrapper(property, value as MemberFunction);
+      }
+    }
+    const wrapped = deriveBackend(target, overrides as Partial<T>);
     wrappedBackends.set(target, wrapped);
     return wrapped;
   }

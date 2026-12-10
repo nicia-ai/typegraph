@@ -577,6 +577,36 @@ function createLazyHandler<Context>(
     }
   }
 
+  function recordFactoryOwnedGroupMembers(
+    target: LazyTarget<Context>,
+    group: LazyMemberGroup<Context>,
+    members: Readonly<Record<string, unknown>>,
+  ): void {
+    if (
+      Object.hasOwn(members, "executeStatement") &&
+      typeof members["executeStatement"] === "function" &&
+      !LAZY_CAPTURED_EXECUTE_STATEMENTS.has(target)
+    ) {
+      LAZY_CAPTURED_EXECUTE_STATEMENTS.set(
+        target,
+        members["executeStatement"] as BundledExecuteStatementFunction,
+      );
+    }
+    if (group.factoryOwned !== true) return;
+    for (const memberKey of Object.keys(members)) {
+      const memberValue = members[memberKey];
+      if (typeof memberValue === "function") {
+        recordBundledMemberFunction(memberKey, memberValue);
+      } else if (
+        memberKey === "commands" &&
+        typeof memberValue === "object" &&
+        memberValue !== null
+      ) {
+        recordBundledMemberValue("commands", memberValue);
+      }
+    }
+  }
+
   function buildGroupMembers(
     target: LazyTarget<Context>,
     state: LazyTargetState<Context>,
@@ -639,19 +669,8 @@ function createLazyHandler<Context>(
       // `fulltextStrategy`, `vectorStrategy`, `fenceSql`) here: bundled
       // strategies and catalog probes register their own functions at
       // construction, and user-supplied bags are never trusted.
-      if (state.gateState === undefined && group.factoryOwned === true) {
-        for (const memberKey of keys) {
-          const memberValue = members[memberKey];
-          if (typeof memberValue === "function") {
-            recordBundledMemberFunction(memberKey, memberValue);
-          } else if (
-            memberKey === "commands" &&
-            typeof memberValue === "object" &&
-            memberValue !== null
-          ) {
-            recordBundledMemberValue("commands", memberValue);
-          }
-        }
+      if (state.gateState === undefined) {
+        recordFactoryOwnedGroupMembers(target, group, members);
       }
     }
     return members;
@@ -713,9 +732,20 @@ function createLazyHandler<Context>(
   ): unknown {
     const gateState = state.gateState;
     if (gateState === undefined) {
-      const members =
-        state.rawGroups?.[index] ??
-        buildGroupMembers(target, state, index, key);
+      const stashed = state.rawGroups?.[index];
+      let members: Readonly<Record<string, unknown>>;
+      if (stashed === undefined) {
+        members = buildGroupMembers(target, state, index, key);
+      } else {
+        members = stashed;
+        if ((state.flags & FLAG_BUNDLED) !== 0) {
+          recordFactoryOwnedGroupMembers(
+            target,
+            groupAt(groups, index),
+            members,
+          );
+        }
+      }
       defineMembers(target, members);
       return target[key];
     }
