@@ -263,6 +263,9 @@ export function faultGatedBackend(base: GraphBackend): FaultGatedBackend {
         overrides[property] = memberWrapper(property, value as MemberFunction);
       }
     }
+    if ("capabilities" in target) {
+      overrides["capabilities"] = Reflect.get(target, "capabilities", target);
+    }
     const wrapped = deriveBackend(target, overrides as Partial<T>);
     wrappedBackends.set(target, wrapped);
     return wrapped;
