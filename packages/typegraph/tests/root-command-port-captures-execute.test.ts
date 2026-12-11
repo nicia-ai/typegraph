@@ -20,7 +20,9 @@ const graph = defineGraph({
   edges: {},
 });
 
-function expectFrozenCommandPort(port: GraphCommandPort): void {
+function expectFrozenCommandPort(
+  port: GraphCommandPort,
+): GraphCommandPort["execute"] {
   const originalExecute = port.execute;
   expect(Object.isFrozen(port)).toBe(true);
   expect(() => {
@@ -33,6 +35,7 @@ function expectFrozenCommandPort(port: GraphCommandPort): void {
     delete (port as { execute?: GraphCommandPort["execute"] }).execute;
   }).toThrow(TypeError);
   expect(port.execute).toBe(originalExecute);
+  return originalExecute;
 }
 
 describe.each(["sqlite", "pglite"] as const)(
@@ -55,9 +58,11 @@ describe.each(["sqlite", "pglite"] as const)(
           return Promise.resolve();
         });
         await backend.transactionWithNative(async (target, native) => {
-          expectFrozenCommandPort(requireDefined(target.commands));
+          const port = requireDefined(target.commands);
+          const originalExecute = expectFrozenCommandPort(port);
           const transactionStore = store.withTransaction(native);
           await transactionStore.nodes.Item.create({ label: "kept" });
+          expect(port.execute).toBe(originalExecute);
         });
         const items = await store.nodes.Item.find();
         expect(items.map((item) => item.label)).toEqual(["kept"]);
