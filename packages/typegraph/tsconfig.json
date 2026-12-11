@@ -59,6 +59,7 @@
     "examples",
     "scripts",
     "tsup.config.ts",
+    "vitest.gate-observation.ts",
     "type-smoke/edge-endpoint-compat.ts"
   ],
   "exclude": ["tests/do-sqlite"]
