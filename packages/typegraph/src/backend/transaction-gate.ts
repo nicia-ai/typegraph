@@ -428,12 +428,12 @@ const NO_CHANGE_RESOLUTION_MEMBERS: ReadonlySet<PropertyKey> = new Set([
   "atomicMutationProgram.mutateEdges",
 ]);
 
-export type InsertRejectionContext = Readonly<{
+type InsertRejectionContext = Readonly<{
   member: object;
   firstArgument: unknown;
 }>;
 
-export type StatementOutcome =
+type StatementOutcome =
   | Readonly<{ status: "resolved"; value: unknown }>
   | Readonly<{
       status: "rejected";

@@ -11,7 +11,7 @@ import { generatePostgresMigrationSQL } from "../src/backend/drizzle/ddl";
 import { createPostgresBackend } from "../src/backend/postgres";
 import { provisionPostgresTestDatabase } from "./postgres-test-database";
 
-export const PG_URL = process.env["POSTGRES_URL"];
+const PG_URL = process.env["POSTGRES_URL"];
 export const HAS_PG = PG_URL !== undefined && PG_URL !== "";
 
 /** A suffix unique to this run, for graph ids. */
