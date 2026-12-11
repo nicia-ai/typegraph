@@ -1866,7 +1866,7 @@ export function buildEdgeSchemaMap(
  * it depends on rows this import has yet to write.
  */
 async function readUnattachableRequiredParts(
-  target: WriteTarget,
+  target: StatementSource,
   graphId: string,
   registry: KindRegistry,
   data: GraphData,

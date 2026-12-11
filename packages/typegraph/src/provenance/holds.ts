@@ -107,7 +107,7 @@ async function readBelievedFacts<
   operation: Operation,
 ): Promise<readonly ProvenanceFactRef<G, FactKind>[]> {
   const graph = await loadSupportGraph(
-    operation.backend,
+    operation,
     scope.registry,
     scope.graphId,
     scope.config,
@@ -167,7 +167,7 @@ export async function assertFactsHold<
     async (entry) => {
       await takeWriteLocks(entry);
       const graph = await loadSupportClosure(
-        entry.backend,
+        entry,
         scope.registry,
         scope.graphId,
         scope.config,

@@ -22,7 +22,6 @@ import { dispatch, type KeyedSource } from "../backend/statements";
 import {
   type EdgeRow,
   type FindEdgesByEndpointSetParams,
-  type GraphBackend,
 } from "../backend/types";
 import { groupBy } from "../utils/array";
 import { getRowsByIds } from "./row-fetch";
@@ -80,10 +79,6 @@ export function groupEndpointIdsByKind(
  * kind read every backend has, plus the set-oriented member when the port
  * carries it.
  */
-export type EndpointEdgeReader = Readonly<
-  Pick<GraphBackend, "findEdgesByKind"> &
-    Partial<Pick<GraphBackend, "findEdgesByEndpointSet">>
->;
 
 /**
  * One edge kind read at a set of endpoints: {@link FindEdgesByEndpointSetParams}

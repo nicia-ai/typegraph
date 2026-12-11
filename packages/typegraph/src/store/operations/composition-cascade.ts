@@ -12,13 +12,11 @@
 import {
   dispatch,
   hasStatement,
-  type LegacyStatementSource,
+  type KeyedSource,
   type StatementSource,
 } from "../../backend/statements";
 import {
   type EdgeRow,
-  type GraphBackend,
-  type GraphReadBackend,
   isLiveNodeRowPresent,
   type NodeRow,
 } from "../../backend/types";
@@ -269,7 +267,7 @@ async function readWholeSideEdges(
   ctx: Readonly<{ graphId: string; registry: KindRegistry }>,
   frontier: readonly CascadeNode[],
   edgeKinds: readonly string[],
-  backend: StatementSource,
+  backend: CompositionEdgeReadSource,
   trustEmptyResult: boolean,
 ): Promise<WholeSideEdgesResult> {
   const combined = await readCompositionEdgesAtRole(
@@ -330,9 +328,27 @@ async function readWholeSideEdges(
  * the `findEdgesConnectedTo` read it stands in for, so the population
  * decision stays the caller's.
  */
+
+/** The key the batched endpoint-set edge read sends. */
+type EndpointSetEdgeReadKey = "findEdgesByHeterogeneousEndpointSet";
+
+/** The key the per-node connected-edge read sends. */
+export type ConnectedEdgeReadKey = "findEdgesConnectedTo";
+
+/** A source the batched endpoint-set edge read goes through. */
+export type EndpointSetEdgeReadSource = KeyedSource<EndpointSetEdgeReadKey>;
+
+/**
+ * A source the composition edge reads go through: the batched endpoint-set
+ * read, and the per-node connected-edge read it falls back to.
+ */
+export type CompositionEdgeReadSource = KeyedSource<
+  EndpointSetEdgeReadKey | ConnectedEdgeReadKey
+>;
+
 export async function readCompositionEdgesAtRole(
   ctx: Readonly<{ graphId: string; registry: KindRegistry }>,
-  backend: StatementSource,
+  backend: EndpointSetEdgeReadSource,
   role: "part" | "whole",
   endpoints: readonly CascadeNode[],
   edgeKinds: readonly string[],
@@ -599,9 +615,7 @@ export async function planCompositionCascade(
   }>,
   wholeKind: string,
   wholeId: string,
-  backend: GraphReadBackend &
-    LegacyStatementSource &
-    Pick<GraphBackend, "capabilities" | "commands" | "execute">,
+  backend: StatementSource,
   readMemberRows: CascadeMemberRowReader = readCascadeMemberRows(ctx, backend),
 ): Promise<CompositionCascadePlan> {
   const edgeKinds = ctx.registry.compositionEdgeKindsUnder(wholeKind);

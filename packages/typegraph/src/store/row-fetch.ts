@@ -1,4 +1,8 @@
-import { dispatch, type StatementSource } from "../backend/statements";
+import {
+  dispatch,
+  type KeyedSource,
+  type StatementSource,
+} from "../backend/statements";
 import {
   type EdgeRow,
   type FindEdgesByKindParams,
@@ -69,12 +73,18 @@ export async function* pageNodesByKind(
   }
 }
 
+/** The key a node-kind page read sends. */
+export type NodeKindPageKey = "findNodesByKind";
+
+/** The key an edge-kind page read sends. */
+export type EdgeKindPageKey = "findEdgesByKind";
+
 /**
  * Every row `findEdgesByKind` returns for `params`, one keyset page (ordered
  * by id) at a time. A short page is the last; no read follows it.
  */
 export async function* pageEdgesByKind(
-  backend: StatementSource,
+  backend: KeyedSource<EdgeKindPageKey>,
   params: Omit<FindEdgesByKindParams, "orderBy" | "limit" | "after" | "offset">,
   pageSize: number,
 ): AsyncGenerator<readonly EdgeRow[]> {

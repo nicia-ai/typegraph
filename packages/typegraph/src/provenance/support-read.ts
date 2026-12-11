@@ -5,25 +5,20 @@ import type {
 import { type BundleVerdictOf } from "../backend/capabilities/resolve";
 import {
   dispatch,
-  type LegacyStatementSource,
+  type KeyedSource,
   type StatementSource,
 } from "../backend/statements";
-import {
-  type EdgeRow,
-  type GraphReadBackend,
-  type NodeRow,
-} from "../backend/types";
+import { type EdgeRow, type NodeRow } from "../backend/types";
 import type { KindRegistry } from "../registry";
-import {
-  type EndpointEdgeReader,
-  findEdgeRowsByEndpoints,
-} from "../store/edge-fetch";
+import { findEdgeRowsByEndpoints } from "../store/edge-fetch";
+import type { CompositionEdgeReadSource } from "../store/operations/composition-cascade";
 import {
   COMPOSITION_ATTACHMENT_PAGE_SIZE,
   readCompositionAttachmentsForPage,
   readLiveCompositionWholes,
   readNodeRowsByRef,
 } from "../store/operations/composition-create";
+import type { EdgeKindPageKey, NodeKindPageKey } from "../store/row-fetch";
 import { chunk } from "../utils/array";
 import { nowIso, validityWindowContainsInstant } from "../utils/date";
 import { settleAll } from "../utils/settle-all";
@@ -130,7 +125,7 @@ function splitFactRows(
 }
 
 async function findNodeRows(
-  backend: StatementSource,
+  backend: KeyedSource<NodeKindPageKey>,
   graphId: string,
   kind: string,
   rule: RowCurrencyRule,
@@ -146,7 +141,7 @@ async function findNodeRows(
 }
 
 async function findEdgeRows(
-  backend: StatementSource,
+  backend: KeyedSource<EdgeKindPageKey>,
   graphId: string,
   kind: string,
   asOf: string,
@@ -161,7 +156,7 @@ async function findEdgeRows(
 }
 
 async function readRoles(
-  backend: StatementSource,
+  backend: KeyedSource<NodeKindPageKey | EdgeKindPageKey>,
   registry: KindRegistry,
   graphId: string,
   config: NormalizedConfig,
@@ -220,7 +215,7 @@ function rowsByKey(rows: readonly NodeRow[]): ReadonlyMap<string, NodeRow> {
  * {@link loadSupportClosure} instead.
  */
 export async function loadSupportGraph(
-  backend: GraphReadBackend & LegacyStatementSource,
+  backend: StatementSource,
   registry: KindRegistry,
   graphId: string,
   config: NormalizedConfig,
@@ -264,7 +259,7 @@ function currencyRowsOf(
  * the availability it decided from.
  */
 async function readCurrentSourceRows(
-  backend: StatementSource,
+  backend: KeyedSource<NodeKindPageKey>,
   graphId: string,
   config: NormalizedConfig,
   asOf: string = nowIso(),
@@ -301,7 +296,7 @@ type RequiredPartAttachments = Readonly<{
  * answers `compositionExistence` per kind from its memoized relation.
  */
 async function readRequiredPartAttachments(
-  backend: StatementSource,
+  backend: CompositionEdgeReadSource,
   registry: KindRegistry,
   graphId: string,
   facts: Iterable<readonly [string, NodeRow]>,
@@ -352,7 +347,7 @@ async function readRequiredPartAttachments(
  * a close the report could not even name, since the fact was never believed.
  */
 async function resolveCompositionExistenceDependencies(
-  backend: GraphReadBackend & LegacyStatementSource,
+  backend: StatementSource,
   graphId: string,
   currencyRows: ReadonlyMap<string, NodeRow>,
   attachments: RequiredPartAttachments,
@@ -395,7 +390,7 @@ async function resolveCompositionExistenceDependencies(
  * itself, because the wholes it discovers decide which fact rows it loads.
  */
 async function readCompositionExistenceDependencies(
-  backend: GraphReadBackend & LegacyStatementSource,
+  backend: StatementSource,
   registry: KindRegistry,
   graphId: string,
   facts: ReadonlyMap<string, NodeRow>,
@@ -418,9 +413,7 @@ async function readCompositionExistenceDependencies(
 const SUPPORT_CLOSURE_ROUND_SIZE = 500;
 
 /** The read surface the closure loader needs on top of the role reads. */
-type SupportClosureBackend = GraphReadBackend &
-  EndpointEdgeReader &
-  LegacyStatementSource;
+type SupportClosureBackend = StatementSource;
 
 /** The verdicts and read instant every round of a closure load shares. */
 type SupportClosureRead = Readonly<{

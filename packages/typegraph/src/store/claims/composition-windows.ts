@@ -40,16 +40,13 @@ import {
 } from "../../backend/derive-backend";
 import {
   dispatch,
-  type LegacyStatementSource,
+  type FenceTarget,
+  fenceTargetOf,
+  type KeyedSource,
   type StatementSource,
 } from "../../backend/statements";
 import { gatewaySessionBackend } from "../../backend/transaction-gateway";
-import {
-  type EdgeRow,
-  type GraphBackend,
-  type GraphReadBackend,
-  type InsertEdgeParams,
-} from "../../backend/types";
+import { type EdgeRow, type InsertEdgeParams } from "../../backend/types";
 import { CompositionError, ConfigurationError } from "../../errors";
 import { compositionPopulationMembership } from "../../registry/composition-relation";
 import { type KindRegistry } from "../../registry/kind-registry";
@@ -68,14 +65,16 @@ import { settleAll } from "../../utils/settle-all";
 import { encodeTupleKey, nodeRefKey } from "../../utils/tuple-key";
 import type { OperationBackend } from "../operation-scope";
 import {
+  type CompositionEdgeReadSource,
   compositionRowEndpoints,
+  type ConnectedEdgeReadKey,
   readCompositionEdgesAtRole,
 } from "../operations/composition-cascade";
 import {
   fenceLockOnlyDecision,
   type GraphWriteLock,
 } from "../recorded-capture/clock";
-import { pageEdgesByKind } from "../row-fetch";
+import { type EdgeKindPageKey, pageEdgesByKind } from "../row-fetch";
 import { type CompositionNodeRef } from "../types";
 import { membershipValidityWindow } from "./edge-claims";
 
@@ -401,7 +400,7 @@ function findCompositionWindowConflict(
  */
 async function readCompositionWindowRows(
   registry: KindRegistry,
-  backend: StatementSource,
+  backend: CompositionEdgeReadSource,
   graphId: string,
   parts: readonly CompositionNodeRef[],
 ): Promise<ReadonlyMap<string, readonly CompositionWindowEdge[]>> {
@@ -435,7 +434,7 @@ async function readCompositionWindowRows(
 
 /** The per-part fallback when the set-read port is absent. */
 async function readConnectedRowsPerPart(
-  source: StatementSource,
+  source: KeyedSource<ConnectedEdgeReadKey>,
   graphId: string,
   parts: readonly CompositionNodeRef[],
 ): Promise<readonly EdgeRow[]> {
@@ -467,7 +466,7 @@ async function readConnectedRowsPerPart(
  */
 export async function readCompositionWindowConflict(
   registry: KindRegistry,
-  backend: StatementSource,
+  backend: CompositionEdgeReadSource,
   graphId: string,
   writes: CompositionWindowWrites,
   options: Readonly<{
@@ -540,9 +539,7 @@ function wholeOf(
 }
 
 /** The surface the fenced decision reads through and fences on. */
-export type CompositionWindowTarget = GraphReadBackend &
-  LegacyStatementSource &
-  Pick<GraphBackend, "capabilities" | "commands" | "dialect" | "execute">;
+export type CompositionWindowTarget = StatementSource;
 
 declare const COMPOSITION_WINDOW_VERDICT_BRAND: unique symbol;
 
@@ -633,7 +630,7 @@ function compositionWriteIdentities(
 function verdictCoversWrites(
   verdict: CompositionWindowVerdict,
   graphId: string,
-  target: object,
+  target: FenceTarget,
   writes: CompositionWindowWrites,
 ): boolean {
   if (verdict.graphId !== graphId) return false;
@@ -682,10 +679,14 @@ export async function assertCompositionWindowsDisjoint(
   writes: CompositionWindowWrites,
   decided?: CompositionWindowVerdict,
 ): Promise<CompositionWindowVerdict> {
-  for (const enclosing of [decided, openCompositionWindowVerdict(target)]) {
+  const fenceTarget = fenceTargetOf(target);
+  for (const enclosing of [
+    decided,
+    openCompositionWindowVerdict(fenceTarget),
+  ]) {
     if (
       enclosing !== undefined &&
-      verdictCoversWrites(enclosing, ctx.graphId, target, writes)
+      verdictCoversWrites(enclosing, ctx.graphId, fenceTarget, writes)
     ) {
       return enclosing;
     }
@@ -708,7 +709,7 @@ export async function assertCompositionWindowsDisjoint(
   }
   return {
     graphId: ctx.graphId,
-    session: backendDerivationRoot(target),
+    session: backendDerivationRoot(fenceTarget),
     writes: compositionWriteIdentities(writes),
   } as CompositionWindowVerdict;
 }
@@ -756,9 +757,12 @@ export async function withDecidedCompositionWindows<Output>(
   }
 }
 
-/** The verdict open on `target` or on the transaction it was derived from. */
-function openCompositionWindowVerdict(
-  target: object,
+/**
+ * The verdict open on `target` or on the transaction it was derived from.
+ * @internal Identity lookup pinned by the composition source type oracle.
+ */
+export function openCompositionWindowVerdict(
+  target: FenceTarget,
 ): CompositionWindowVerdict | undefined {
   for (const link of backendDerivationChain(target)) {
     const verdict = openCompositionWindowVerdicts.get(link);
@@ -915,7 +919,7 @@ function compositionWholeOf(
  */
 export async function readCompositionWindowOverlaps(
   registry: KindRegistry,
-  backend: StatementSource,
+  backend: KeyedSource<EdgeKindPageKey>,
   graphId: string,
   edgeKinds: readonly string[],
 ): Promise<

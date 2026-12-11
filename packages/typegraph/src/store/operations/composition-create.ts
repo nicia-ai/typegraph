@@ -43,14 +43,14 @@ import { type BundleVerdictOf } from "../../backend/capabilities/resolve";
 import { backendDerivationChain } from "../../backend/derive-backend";
 import {
   dispatch,
-  type LegacyStatementSource,
+  type FenceTarget,
+  fenceTargetOf,
+  type KeyedSource,
   type StatementSource,
 } from "../../backend/statements";
 import { gatewaySessionBackend } from "../../backend/transaction-gateway";
 import {
   type EdgeRow,
-  type GraphBackend,
-  type GraphReadBackend,
   isLiveNodeRowPresent,
   type NodeRow,
   rowPropsToObject,
@@ -91,7 +91,11 @@ import {
   fenceLockOnlyDecision,
   type GraphWriteLock,
 } from "../recorded-capture/clock";
-import { pageEdgesByKind, pageNodesByKind } from "../row-fetch";
+import {
+  type EdgeKindPageKey,
+  pageEdgesByKind,
+  pageNodesByKind,
+} from "../row-fetch";
 import {
   type CompositionAttachment,
   type CompositionNodeRef,
@@ -101,7 +105,10 @@ import {
 } from "../types";
 import {
   compositionEdgeCounts,
+  type CompositionEdgeReadSource,
   compositionRowEndpoints,
+  type ConnectedEdgeReadKey,
+  type EndpointSetEdgeReadSource,
   readCompositionEdgesAtRole,
   wholeSide,
 } from "./composition-cascade";
@@ -692,9 +699,10 @@ export async function withDeferredCompositionExistence<Output>(
  * Whether a frame open on `target` (or on the transaction it was derived
  * from) has taken over the required-existence check for `part`. The one
  * reader every existence refusal in this module consults.
+ * @internal Identity lookup pinned by the composition source type oracle.
  */
-function compositionExistenceDeferred(
-  target: object,
+export function compositionExistenceDeferred(
+  target: FenceTarget,
   part: CompositionNodeRef,
 ): boolean {
   const key = nodeRefKey(part);
@@ -718,12 +726,15 @@ function compositionExistenceDeferred(
 export function resolveCompositionCreate(
   registry: KindRegistry,
   input: Pick<CreateNodeInput, "kind" | "id" | "partOf">,
-  target: object,
+  source: StatementSource,
 ): CompositionCreateWork | undefined {
   if (
     input.partOf === undefined &&
     input.id !== undefined &&
-    compositionExistenceDeferred(target, { kind: input.kind, id: input.id })
+    compositionExistenceDeferred(fenceTargetOf(source), {
+      kind: input.kind,
+      id: input.id,
+    })
   ) {
     return undefined;
   }
@@ -913,9 +924,7 @@ export function compositionEdgeAttachesPart(
  * that can also gate the read behind the per-graph write fence
  * ({@link fenceCompositionExistenceDecision}).
  */
-type CompositionExistenceTarget = GraphReadBackend &
-  LegacyStatementSource &
-  Pick<GraphBackend, "capabilities" | "commands" | "execute">;
+type CompositionExistenceTarget = StatementSource;
 
 /**
  * The gate of every required-existence verdict — whether a part keeps a live
@@ -999,7 +1008,7 @@ export async function assertCompositionExistencePreserved(
   if (reattached?.kind === part.kind && reattached.id === part.id) {
     return;
   }
-  if (compositionExistenceDeferred(backend, part)) return;
+  if (compositionExistenceDeferred(fenceTargetOf(backend), part)) return;
 
   // A row that no longer currently attaches (an already-ended
   // `population: "oneActive"` window) has nothing left to detach: the
@@ -1072,7 +1081,7 @@ export function edgeWriteEndsOpenWindow(
  */
 export async function findLiveCompositionAttachment(
   registry: KindRegistry,
-  backend: StatementSource,
+  backend: KeyedSource<ConnectedEdgeReadKey>,
   graphId: string,
   concreteKind: string,
   concreteId: string,
@@ -1676,7 +1685,7 @@ export function assertCompositionWholeEndpointLive(
  */
 export async function decideCompositionAttachmentUnderFence(
   registry: KindRegistry,
-  target: StatementSource,
+  target: KeyedSource<ConnectedEdgeReadKey | "getNode">,
   graphId: string,
   partId: string,
   request: CompositionAttachmentRequest,
@@ -1724,7 +1733,7 @@ export async function decideCompositionAttachmentUnderFence(
  */
 export async function findLiveCompositionWhole(
   registry: KindRegistry,
-  backend: StatementSource,
+  backend: KeyedSource<ConnectedEdgeReadKey>,
   graphId: string,
   concreteKind: string,
   concreteId: string,
@@ -1774,9 +1783,10 @@ export async function assertRestoredRequiredPartsAttached(
   target: CompositionExistenceTarget,
   parts: readonly CompositionNodeRef[],
 ): Promise<void> {
+  const fenceTarget = fenceTargetOf(target);
   for (const part of parts) {
     if (ctx.registry.compositionExistence(part.kind) !== "required") continue;
-    if (compositionExistenceDeferred(target, part)) continue;
+    if (compositionExistenceDeferred(fenceTarget, part)) continue;
     await fenceCompositionExistenceDecision(target, ctx.graphId, ctx.lock);
     const row = await dispatch(
       target,
@@ -1899,7 +1909,7 @@ export const COMPOSITION_ATTACHMENT_PAGE_SIZE = 500;
  */
 async function readPageAttachmentCandidateEdges(
   registry: KindRegistry,
-  backend: StatementSource,
+  backend: EndpointSetEdgeReadSource,
   graphId: string,
   parts: readonly CompositionNodeRef[],
 ): Promise<ReadonlyMap<string, readonly EdgeRow[]> | undefined> {
@@ -1943,7 +1953,7 @@ async function readPageAttachmentCandidateEdges(
  */
 export async function readCompositionAttachmentsForPage(
   registry: KindRegistry,
-  backend: StatementSource,
+  backend: CompositionEdgeReadSource,
   graphId: string,
   parts: readonly CompositionNodeRef[],
 ): Promise<
@@ -1988,8 +1998,7 @@ export async function readCompositionAttachmentsForPage(
  * write frame's transaction target and a read-only audit backend both satisfy
  * it.
  */
-type NodeRowByRefReader = Readonly<Pick<GraphBackend, "getNode">> &
-  Readonly<Partial<Pick<GraphBackend, "getNodes">>>;
+type NodeRowByRefSource = KeyedSource<"getNode" | "getNodes">;
 
 /**
  * THE by-reference row read: every `(kind, id)` these references name,
@@ -2010,7 +2019,7 @@ type NodeRowByRefReader = Readonly<Pick<GraphBackend, "getNode">> &
  * way.
  */
 export async function readNodeRowsByRef(
-  port: NodeRowByRefReader,
+  source: NodeRowByRefSource,
   graphId: string,
   references: readonly CompositionNodeRef[],
   batchPointRead?: BundleVerdictOf<typeof BATCH_POINT_READ>,
@@ -2024,7 +2033,7 @@ export async function readNodeRowsByRef(
   const boundGetNodes =
     batchPointRead === undefined ? undefined : (
       bindExtraIfReachable(
-        port,
+        source,
         batchPointRead.extras.getNodes,
         BATCH_POINT_READ.id,
       )
@@ -2037,7 +2046,7 @@ export async function readNodeRowsByRef(
       for (const id of orderedIds) {
         rowsByRef.set(
           nodeRefKey({ kind, id }),
-          await port.getNode(graphId, kind, id),
+          await dispatch(source, "getNode", graphId, kind, id),
         );
       }
       continue;
@@ -2063,7 +2072,7 @@ export async function readNodeRowsByRef(
  * while a consumer asking "is this part still held up" composes the two.
  */
 export async function readLiveCompositionWholes(
-  backend: GraphReadBackend & LegacyStatementSource,
+  backend: StatementSource,
   graphId: string,
   wholes: readonly CompositionNodeRef[],
   batchPointRead?: BundleVerdictOf<typeof BATCH_POINT_READ>,
@@ -2110,7 +2119,7 @@ export type CompositionPartStanding = Readonly<{
  */
 export async function readCompositionPartStandings(
   registry: KindRegistry,
-  backend: GraphReadBackend & LegacyStatementSource,
+  backend: StatementSource,
   graphId: string,
   parts: readonly CompositionNodeRef[],
   batchPointRead?: BundleVerdictOf<typeof BATCH_POINT_READ>,
@@ -2146,7 +2155,7 @@ export async function readCompositionPartStandings(
  */
 export async function readCompositionUnattachedParts(
   registry: KindRegistry,
-  backend: GraphReadBackend & LegacyStatementSource,
+  backend: StatementSource,
   graphId: string,
   partKinds: readonly string[],
   batchPointRead?: BundleVerdictOf<typeof BATCH_POINT_READ>,
@@ -2189,7 +2198,7 @@ export async function readCompositionUnattachedParts(
  * kinds of the pairs a commit adds).
  */
 export async function readCompositionFutureWindowEdges(
-  backend: StatementSource,
+  backend: KeyedSource<EdgeKindPageKey>,
   graphId: string,
   edgeKinds: readonly string[],
   operationInstant: string,

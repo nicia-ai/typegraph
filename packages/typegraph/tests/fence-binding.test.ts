@@ -90,6 +90,16 @@ const FENCE_TARGET_IMPORTERS: readonly Readonly<{
     reason: "recorded command clock identity",
     lane: "base",
   },
+  {
+    file: "src/store/operations/composition-create.ts",
+    reason: "deferred composition existence identity",
+    lane: "B2a-c",
+  },
+  {
+    file: "src/store/claims/composition-windows.ts",
+    reason: "composition window verdict identity",
+    lane: "B2a-c",
+  },
 ];
 
 function sourceFiles(directory: string): readonly string[] {

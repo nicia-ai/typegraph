@@ -441,7 +441,6 @@ async function transitionInExclusiveSection<
   // reads could miss a transition committed before the lock (a PostgreSQL
   // snapshot isolation) before the first read.
   await acquireCapabilityWriteLocks(tx, operation, transitionOperation);
-  const { backend } = transitionOperation;
   const rows = await settleAll(
     uniqueSources.map(
       (source) => () =>
@@ -471,7 +470,7 @@ async function transitionInExclusiveSection<
   // source availability changes — so the pre- and post-flip snapshots share
   // this read instead of scanning the whole graph twice per retraction.
   const supportGraph = await loadSupportGraph(
-    backend,
+    transitionOperation,
     scope.registry,
     scope.graphId,
     config,

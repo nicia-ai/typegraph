@@ -28,7 +28,7 @@
 import type { BATCH_POINT_READ } from "../../backend/capabilities/bundle-registry";
 import { type BundleVerdictOf } from "../../backend/capabilities/resolve";
 import {
-  type LegacyStatementSource,
+  type KeyedSource,
   operationFacts,
   type StatementSource,
 } from "../../backend/statements";
@@ -41,7 +41,6 @@ import type {
   EdgeCardinalityDeclaration,
   EdgeEndpointAllowance,
   GraphBackend,
-  GraphReadBackend,
   MisassignedEdgeEndpointRow,
   ReadConstraintFenceViolationsParams,
 } from "../../backend/types";
@@ -68,6 +67,7 @@ import {
   readCompositionUnattachedParts,
   requiredCompositionPartKinds,
 } from "../operations/composition-create";
+import type { EdgeKindPageKey } from "../row-fetch";
 import {
   type ClaimOwner,
   type ClaimTarget,
@@ -830,7 +830,7 @@ export async function verifyConstraintFences(
  */
 export async function compositionWindowOverlapViolations(
   registry: KindRegistry,
-  backend: StatementSource,
+  backend: KeyedSource<EdgeKindPageKey>,
   graphId: string,
   edgeKinds: readonly string[],
 ): Promise<readonly ConstraintFenceViolation[]> {
@@ -858,7 +858,7 @@ export async function compositionWindowOverlapViolations(
  * and the schema-commit preflight (`src/schema/tightening-preflight.ts`).
  */
 export async function compositionFutureWindowViolations(
-  backend: StatementSource,
+  backend: KeyedSource<EdgeKindPageKey>,
   graphId: string,
   edgeKinds: readonly string[],
 ): Promise<readonly ConstraintFenceViolation[]> {
@@ -889,7 +889,7 @@ export async function compositionFutureWindowViolations(
  */
 async function compositionExistenceViolations(
   registry: KindRegistry,
-  backend: GraphReadBackend & LegacyStatementSource,
+  backend: StatementSource,
   graphId: string,
   partKinds: readonly string[],
   batchPointRead: BundleVerdictOf<typeof BATCH_POINT_READ>,

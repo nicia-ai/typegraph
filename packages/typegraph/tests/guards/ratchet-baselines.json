@@ -8,246 +8,81 @@
       "floor": 2,
       "baseline": 2
     },
-    "boundary-mint:storeSchemaWriteTransaction": {
-      "floor": 4,
-      "baseline": 4
-    },
+    "boundary-mint:storeSchemaWriteTransaction": { "floor": 4, "baseline": 4 },
     "boundary-mint:storeSetActiveVersionWithPreflight": {
       "floor": 1,
       "baseline": 1
     },
-    "bundle-access:annotated-residue": {
-      "floor": 6,
-      "baseline": 6
-    },
-    "bundle-access:annotated-residue-pairs": {
-      "floor": 3,
-      "baseline": 3
-    },
-    "bundle-access:deferred-declared-total": {
-      "floor": 282,
-      "baseline": 282
-    },
-    "bundle-access:deferred-live-total": {
-      "floor": 253,
-      "baseline": 253
-    },
-    "bundle-access:excluded": {
-      "floor": 5,
-      "baseline": 5
-    },
-    "bundle-access:guarded-facade": {
-      "floor": 1,
-      "baseline": 1
-    },
-    "bundle-access:pilot": {
-      "floor": 0,
-      "baseline": 0
-    },
-    "bundle-access:reasoned-floor": {
-      "floor": 161,
-      "baseline": 161
-    },
-    "bundle-access:statically-required": {
-      "floor": 2,
-      "baseline": 2
-    },
-    "bundle-access:total-rows": {
-      "floor": 428,
-      "baseline": 428
-    },
-    "bundle-totality:deferred-ceilings": {
-      "floor": 282,
-      "baseline": 282
-    },
-    "bundle-totality:deferred-entries": {
-      "floor": 51,
-      "baseline": 51
-    },
-    "bundle-totality:pilot-members": {
-      "floor": 16,
-      "baseline": 16
-    },
-    "bundle-totality:reasoned-accesses": {
-      "floor": 161,
-      "baseline": 161
-    },
-    "bundle-totality:reasoned-entries": {
-      "floor": 43,
-      "baseline": 43
-    },
-    "bundle-totality:total-optional-members": {
-      "floor": 110,
-      "baseline": 110
-    },
-    "bundle-totality:unbundled-members": {
-      "floor": 94,
-      "baseline": 94
-    },
-    "perf:claim-h0:allocatedBytes": {
-      "floor": 266328,
-      "baseline": 266328
-    },
-    "perf:claim-h0:awaits": {
-      "floor": 125004,
-      "baseline": 125004
-    },
-    "perf:claim-h0:calls": {
-      "floor": 1215348,
-      "baseline": 1215348
-    },
-    "perf:claim-h0:statements": {
-      "floor": 4000,
-      "baseline": 4000
-    },
-    "perf:claim-h1:allocatedBytes": {
-      "floor": 449792,
-      "baseline": 449792
-    },
-    "perf:claim-h1:awaits": {
-      "floor": 236004,
-      "baseline": 236004
-    },
-    "perf:claim-h1:calls": {
-      "floor": 3688348,
-      "baseline": 3688348
-    },
-    "perf:claim-h1:statements": {
-      "floor": 9000,
-      "baseline": 9000
-    },
+    "bundle-access:annotated-residue": { "floor": 6, "baseline": 6 },
+    "bundle-access:annotated-residue-pairs": { "floor": 3, "baseline": 3 },
+    "bundle-access:deferred-declared-total": { "floor": 282, "baseline": 282 },
+    "bundle-access:deferred-live-total": { "floor": 253, "baseline": 253 },
+    "bundle-access:excluded": { "floor": 5, "baseline": 5 },
+    "bundle-access:guarded-facade": { "floor": 1, "baseline": 1 },
+    "bundle-access:pilot": { "floor": 0, "baseline": 0 },
+    "bundle-access:reasoned-floor": { "floor": 161, "baseline": 161 },
+    "bundle-access:statically-required": { "floor": 2, "baseline": 2 },
+    "bundle-access:total-rows": { "floor": 428, "baseline": 428 },
+    "bundle-totality:deferred-ceilings": { "floor": 282, "baseline": 282 },
+    "bundle-totality:deferred-entries": { "floor": 51, "baseline": 51 },
+    "bundle-totality:pilot-members": { "floor": 16, "baseline": 16 },
+    "bundle-totality:reasoned-accesses": { "floor": 161, "baseline": 161 },
+    "bundle-totality:reasoned-entries": { "floor": 43, "baseline": 43 },
+    "bundle-totality:total-optional-members": { "floor": 110, "baseline": 110 },
+    "bundle-totality:unbundled-members": { "floor": 94, "baseline": 94 },
+    "perf:claim-h0:allocatedBytes": { "floor": 266328, "baseline": 266328 },
+    "perf:claim-h0:awaits": { "floor": 125004, "baseline": 125004 },
+    "perf:claim-h0:calls": { "floor": 1215348, "baseline": 1215348 },
+    "perf:claim-h0:statements": { "floor": 4000, "baseline": 4000 },
+    "perf:claim-h1:allocatedBytes": { "floor": 449792, "baseline": 449792 },
+    "perf:claim-h1:awaits": { "floor": 236004, "baseline": 236004 },
+    "perf:claim-h1:calls": { "floor": 3688348, "baseline": 3688348 },
+    "perf:claim-h1:statements": { "floor": 9000, "baseline": 9000 },
     "perf:node-create-h0:allocatedBytes": {
       "floor": 122481,
       "baseline": 122481
     },
-    "perf:node-create-h0:awaits": {
-      "floor": 115004,
-      "baseline": 115004
-    },
-    "perf:node-create-h0:calls": {
-      "floor": 801000,
-      "baseline": 801000
-    },
-    "perf:node-create-h0:statements": {
-      "floor": 3000,
-      "baseline": 3000
-    },
+    "perf:node-create-h0:awaits": { "floor": 115004, "baseline": 115004 },
+    "perf:node-create-h0:calls": { "floor": 801000, "baseline": 801000 },
+    "perf:node-create-h0:statements": { "floor": 3000, "baseline": 3000 },
     "perf:node-create-h1:allocatedBytes": {
       "floor": 293493,
       "baseline": 293493
     },
-    "perf:node-create-h1:awaits": {
-      "floor": 222004,
-      "baseline": 222004
-    },
-    "perf:node-create-h1:calls": {
-      "floor": 3061000,
-      "baseline": 3061000
-    },
-    "perf:node-create-h1:statements": {
-      "floor": 8000,
-      "baseline": 8000
-    },
+    "perf:node-create-h1:awaits": { "floor": 222004, "baseline": 222004 },
+    "perf:node-create-h1:calls": { "floor": 3061000, "baseline": 3061000 },
+    "perf:node-create-h1:statements": { "floor": 8000, "baseline": 8000 },
     "perf:node-update-h0:allocatedBytes": {
       "floor": 170203,
       "baseline": 170203
     },
-    "perf:node-update-h0:awaits": {
-      "floor": 112004,
-      "baseline": 112004
-    },
-    "perf:node-update-h0:calls": {
-      "floor": 968000,
-      "baseline": 968000
-    },
-    "perf:node-update-h0:statements": {
-      "floor": 4000,
-      "baseline": 4000
-    },
+    "perf:node-update-h0:awaits": { "floor": 112004, "baseline": 112004 },
+    "perf:node-update-h0:calls": { "floor": 968000, "baseline": 968000 },
+    "perf:node-update-h0:statements": { "floor": 4000, "baseline": 4000 },
     "perf:node-update-h1:allocatedBytes": {
       "floor": 343785,
       "baseline": 343785
     },
-    "perf:node-update-h1:awaits": {
-      "floor": 222004,
-      "baseline": 222004
-    },
-    "perf:node-update-h1:calls": {
-      "floor": 3274000,
-      "baseline": 3274000
-    },
-    "perf:node-update-h1:statements": {
-      "floor": 9000,
-      "baseline": 9000
-    },
-    "population:audit-relevant": {
-      "floor": 2,
-      "baseline": 2
-    },
-    "population:transaction-scoped": {
-      "floor": 35,
-      "baseline": 35
-    },
-    "raw:claims": {
-      "floor": 16,
-      "baseline": 24
-    },
-    "raw:collections": {
-      "floor": 0,
-      "baseline": 0
-    },
-    "raw:operations/composition": {
-      "floor": 15,
-      "baseline": 15
-    },
-    "raw:operations/edge": {
-      "floor": 9,
-      "baseline": 9
-    },
-    "raw:operations/node": {
-      "floor": 7,
-      "baseline": 12
-    },
-    "raw:operations/write": {
-      "floor": 2,
-      "baseline": 9
-    },
-    "raw:recorded-capture": {
-      "floor": 22,
-      "baseline": 33
-    },
-    "raw:search-sync": {
-      "floor": 0,
-      "baseline": 8
-    },
-    "raw:store": {
-      "floor": 16,
-      "baseline": 29
-    },
-    "read-only-guarantee:rows": {
-      "floor": 29,
-      "baseline": 29
-    },
-    "registry:transaction-binding-keyed": {
-      "floor": 2,
-      "baseline": 2
-    },
-    "registry:transaction-member-probes": {
-      "floor": 1,
-      "baseline": 1
-    },
-    "write-pipeline:managed-write-entry-points": {
-      "floor": 2,
-      "baseline": 2
-    },
-    "write-pipeline:member-count": {
-      "floor": 144,
-      "baseline": 144
-    },
-    "write-pipeline:non-permanent-exemptions": {
-      "floor": 0,
-      "baseline": 0
-    },
+    "perf:node-update-h1:awaits": { "floor": 222004, "baseline": 222004 },
+    "perf:node-update-h1:calls": { "floor": 3274000, "baseline": 3274000 },
+    "perf:node-update-h1:statements": { "floor": 9000, "baseline": 9000 },
+    "population:audit-relevant": { "floor": 2, "baseline": 2 },
+    "population:transaction-scoped": { "floor": 35, "baseline": 35 },
+    "raw:claims": { "floor": 16, "baseline": 24 },
+    "raw:collections": { "floor": 0, "baseline": 0 },
+    "raw:operations/composition": { "floor": 15, "baseline": 15 },
+    "raw:operations/edge": { "floor": 9, "baseline": 9 },
+    "raw:operations/node": { "floor": 7, "baseline": 12 },
+    "raw:operations/write": { "floor": 2, "baseline": 9 },
+    "raw:recorded-capture": { "floor": 22, "baseline": 33 },
+    "raw:search-sync": { "floor": 0, "baseline": 8 },
+    "raw:store": { "floor": 16, "baseline": 29 },
+    "read-only-guarantee:rows": { "floor": 13, "baseline": 13 },
+    "registry:transaction-binding-keyed": { "floor": 2, "baseline": 2 },
+    "registry:transaction-member-probes": { "floor": 1, "baseline": 1 },
+    "write-pipeline:managed-write-entry-points": { "floor": 2, "baseline": 2 },
+    "write-pipeline:member-count": { "floor": 144, "baseline": 144 },
+    "write-pipeline:non-permanent-exemptions": { "floor": 0, "baseline": 0 },
     "write-pipeline:unfenced-escape:store/operations/edge-operations.ts": {
       "floor": 4,
       "baseline": 4
@@ -256,9 +91,6 @@
       "floor": 1,
       "baseline": 1
     },
-    "write-pipeline:unfenced-target-escapes": {
-      "floor": 5,
-      "baseline": 5
-    }
+    "write-pipeline:unfenced-target-escapes": { "floor": 5, "baseline": 5 }
   }
 }

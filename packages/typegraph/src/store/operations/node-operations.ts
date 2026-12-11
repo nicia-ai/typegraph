@@ -5026,7 +5026,7 @@ async function applyExistingPartOfPostcondition<G extends GraphDef>(
  */
 async function existingPartOfPostconditionHeld<G extends GraphDef>(
   ctx: NodeOperationContext<G>,
-  backend: StatementBackend,
+  backend: StatementSource,
   concreteKind: string,
   concreteId: string,
   request: CompositionAttachmentRequest,
@@ -5905,8 +5905,33 @@ async function runCompositionAttachmentWritePlan<G extends GraphDef>(
   request: CompositionAttachmentRequest,
   entry: OperationEntry,
 ): Promise<AttachmentApplyResult> {
-  const backend = operationEntryBackend(entry);
-  await assertLiveNodeRow(backend, ctx.graphId, kind, id);
+  return isRootBackend(entry) ?
+      withBackendWrite(entry, (operation) =>
+        runCompositionAttachmentWritePlanOnOperation(
+          ctx,
+          kind,
+          id,
+          request,
+          operation,
+        ),
+      )
+    : runCompositionAttachmentWritePlanOnOperation(
+        ctx,
+        kind,
+        id,
+        request,
+        entry,
+      );
+}
+
+async function runCompositionAttachmentWritePlanOnOperation<G extends GraphDef>(
+  ctx: NodeOperationContext<G>,
+  kind: string,
+  id: string,
+  request: CompositionAttachmentRequest,
+  entry: Operation,
+): Promise<AttachmentApplyResult> {
+  await assertLiveNodeRow(entry, ctx.graphId, kind, id);
 
   const opContext = ctx.createOperationContext("update", "node", kind, id);
   return runHookedWritePlan(
