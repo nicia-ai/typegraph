@@ -21,6 +21,7 @@ export const PGLITE_TEST_FILES = [
   "tests/caller-serialized-queue.test.ts",
   "tests/capability-bundle-dialect-honesty.test.ts",
   "tests/capability-declaration-validation.test.ts",
+  "tests/command-port-mark-not-copyable.test.ts",
   "tests/composition-cascade-pglite.test.ts",
   "tests/composition-edge-delete-pglite.test.ts",
   "tests/composition-existence-fresh-snapshot-pglite.test.ts",

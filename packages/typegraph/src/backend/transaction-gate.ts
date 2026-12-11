@@ -61,9 +61,11 @@ import {
   type BundledExecuteStatementFunction,
   isBundledFrozenStrategyObject,
   isFastBundledCommandPort,
+  isTrustedBundledCommandPort,
   isTrustedBundledMember,
   markFastBundledCommandPort,
   recordBundledMemberFunction,
+  recordTrustedBundledCommandPort,
   resolveBundledBaseForSession,
   resolveBundledExecuteStatementForOwner,
 } from "./bundled-member-trust";
@@ -150,7 +152,6 @@ const GATE_RAW: unique symbol = Symbol("typegraph.gateRaw");
 const GATE_STATE: unique symbol = Symbol("typegraph.gateState");
 const GATE_OWNER_OP: unique symbol = Symbol("typegraph.gateOwnerOp");
 const GATE_CACHES: unique symbol = Symbol("typegraph.gateCaches");
-const FAST_PORT_RAW: unique symbol = Symbol("typegraph.fastPortRaw");
 
 interface GatedCarrierCaches {
   commands?: GraphCommandPort | undefined;
@@ -1313,9 +1314,9 @@ function createFastBundledCommandPort(
   const gatedPort = markFastBundledCommandPort({
     session: rawPort.session,
     execute: gatedExecute,
-    [FAST_PORT_RAW]: rawPort,
   }) as GraphCommandPort;
   carryGraphCommandPortSessionMetadata(rawPort, gatedPort);
+  GATED_PORT_RAW.set(gatedPort, rawPort);
   return Object.freeze(gatedPort);
 }
 
@@ -1332,9 +1333,13 @@ function createGatedCommandPort(
     typeof capturedExecute === "function" ?
       (capturedExecute as GraphCommandPort["execute"])
     : undefined;
-  const trusted =
+  // The captured function determines whether this call is bundled. Store write
+  // shortcuts additionally require exact trust in the port that supplied it.
+  const trustedPort = isTrustedBundledCommandPort(rawPort);
+  const trustedCall =
     executeFunction !== undefined &&
-    isTrustedBundledMember("commands.execute", executeFunction);
+    (trustedPort ||
+      isTrustedBundledMember("commands.execute", executeFunction));
   let probeCounter = 0;
   const gatedExecute: GraphCommandPort["execute"] = (command, context) => {
     if (gateCallObservers !== undefined) {
@@ -1354,7 +1359,7 @@ function createGatedCommandPort(
       ) as ReturnType<GraphCommandPort["execute"]>;
     }
     if (
-      !trusted &&
+      !trustedCall &&
       state.callerSession &&
       state.session !== undefined &&
       gateUnitCallbacks !== undefined
@@ -1392,9 +1397,9 @@ function createGatedCommandPort(
       () => Reflect.apply(executeFunction, rawPort, [command, context]),
       undefined,
       false,
-      trusted,
+      trustedCall,
     ) as ReturnType<GraphCommandPort["execute"]>;
-    if (trusted || !state.callerSession) return pending;
+    if (trustedCall || !state.callerSession) return pending;
     return pending.then((result) => {
       // An untrusted command port ran without a session savepoint guard and
       // reported `rejected`. Because it may have left arbitrary side writes
@@ -1416,7 +1421,7 @@ function createGatedCommandPort(
     });
   };
 
-  if (trusted) {
+  if (trustedPort) {
     recordBundledMemberFunction("commands.execute", gatedExecute);
   }
 
@@ -1425,6 +1430,7 @@ function createGatedCommandPort(
   ) as GraphCommandPort;
   const gatedPort = new Proxy(shell, {
     get(_target, property) {
+      if (typeof property === "symbol") return;
       if (property === "execute") return gatedExecute;
       return Reflect.get(rawPort, property, rawPort) as unknown;
     },
@@ -1441,12 +1447,16 @@ function createGatedCommandPort(
       return false;
     },
     has(_target, property) {
+      if (typeof property === "symbol") return false;
       return Reflect.has(rawPort, property);
     },
     ownKeys() {
-      return Reflect.ownKeys(rawPort);
+      return Reflect.ownKeys(rawPort).filter(
+        (property) => typeof property !== "symbol",
+      );
     },
     getOwnPropertyDescriptor(_target, property) {
+      if (typeof property === "symbol") return;
       const descriptor = Reflect.getOwnPropertyDescriptor(rawPort, property);
       if (descriptor === undefined) return;
       if (property === "execute" && "value" in descriptor) {
@@ -1457,6 +1467,7 @@ function createGatedCommandPort(
   });
   carryGraphCommandPortSessionMetadata(rawPort, gatedPort);
   GATED_PORT_RAW.set(gatedPort, rawPort);
+  if (trustedPort) recordTrustedBundledCommandPort(gatedPort);
   return gatedPort;
 }
 
@@ -2844,20 +2855,12 @@ export function bindOperationGateTarget<Engine extends TransactionBackend>(
           if (typeof gatedPort !== "object" || gatedPort === null) {
             return gatedPort;
           }
-          const fastRaw = (gatedPort as Readonly<Record<PropertyKey, unknown>>)[
-            FAST_PORT_RAW
-          ] as GraphCommandPort | undefined;
-          const rawPort = (fastRaw ??
-            GATED_PORT_RAW.get(gatedPort) ??
+          const rawPort = (GATED_PORT_RAW.get(gatedPort) ??
             gatedPort) as GraphCommandPort;
           let cachedPort = ownerCaches.commands;
           if (
             cachedPort === undefined ||
-            (isFastBundledCommandPort(cachedPort) ?
-              (cachedPort as Readonly<Record<PropertyKey, unknown>>)[
-                FAST_PORT_RAW
-              ] !== rawPort
-            : GATED_PORT_RAW.get(cachedPort) !== rawPort)
+            GATED_PORT_RAW.get(cachedPort) !== rawPort
           ) {
             cachedPort =
               isFastBundledCommandPort(gatedPort) ?

@@ -59,8 +59,10 @@ import {
 } from "../../../store/root-savepoint-units";
 import { createDataKeyedBag } from "../../../utils/object";
 import {
+  isTrustedBundledCommandPort,
   isTrustedBundledMember,
   recordBundledMemberFunction,
+  recordTrustedBundledCommandPort,
   registerBundledSavepointControl,
   resolveBundledExecuteStatementForOwner,
 } from "../../bundled-member-trust";
@@ -197,13 +199,16 @@ function admittedCommandPort(
       () => rawExecute(command, context),
       "backend.commands.execute()",
     );
-  if (isTrustedBundledMember("commands.execute", rawExecute)) {
+  const trusted = isTrustedBundledCommandPort(port);
+  if (trusted) {
     recordBundledMemberFunction("commands.execute", execute);
   }
-  return {
+  const admittedPort = {
     session: port.session,
     execute,
   };
+  if (trusted) recordTrustedBundledCommandPort(admittedPort);
+  return admittedPort;
 }
 
 function admittedMember(
@@ -325,6 +330,9 @@ function holdBindingPort(
     } else {
       members[key] = value;
     }
+  }
+  if (portName === "commands" && isTrustedBundledCommandPort(port)) {
+    recordTrustedBundledCommandPort(members);
   }
   return members;
 }
