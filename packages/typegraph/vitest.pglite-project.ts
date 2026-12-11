@@ -77,6 +77,7 @@ export const PGLITE_TEST_FILES = [
   "tests/recorded-capture-write-parity.test.ts",
   "tests/recorded-time-transaction-threading.test.ts",
   "tests/release-uniques-by-owner-chunking.test.ts",
+  "tests/root-command-port-captures-execute.test.ts",
   "tests/row-fence-statements.test.ts",
   "tests/savepoint-owner-foreign-session.test.ts",
   "tests/schema-fence-plan.test.ts",
