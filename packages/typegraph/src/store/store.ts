@@ -19,10 +19,7 @@ import {
   BATCH_POINT_READ,
   CONTRIBUTION_HEALTH,
 } from "../backend/capabilities/bundle-registry";
-import {
-  type RecordedTimeSession,
-  requireRecordedTime,
-} from "../backend/capabilities/recorded-time";
+import { requireRecordedTime } from "../backend/capabilities/recorded-time";
 import {
   capturesTypeGraphRecordedHistory,
   isEngineNativeRecordedReadBinding,
@@ -73,7 +70,6 @@ import {
 } from "../backend/schema-clear-fence";
 import { schemaKindHasRows } from "../backend/schema-kind-emptiness";
 import { dispatch, hasStatement, operationFacts } from "../backend/statements";
-import { gatewaySessionBackend } from "../backend/transaction-gateway";
 import {
   type AdapterBackend,
   type BackendCapabilities,
@@ -87,7 +83,6 @@ import {
   type FindEdgesByHeterogeneousEndpointSetParams,
   type GraphBackend,
   type LineageDelta,
-  type OptionalTransactionExecution,
   runOptionallyInTransaction,
   type SchemaCommitPreflightBackend,
   type SchemaVersionRow,
@@ -115,7 +110,6 @@ import {
 } from "../core/runtime-kind";
 import {
   asRecordedInstant,
-  createEngineRecordedInstant,
   type ReadCoordinate,
   recordedDiagonalCoordinate,
   type RecordedInstant,
@@ -303,11 +297,7 @@ import {
   type InternalGraphAlgorithms,
   type ResolvedGraphAlgorithms,
 } from "./algorithms";
-import {
-  type GraphAllocationOwnerRead,
-  readGraphAllocationOwnerSession,
-  rotateGraphAllocationOwner,
-} from "./allocation-owner";
+import { rotateGraphAllocationOwner } from "./allocation-owner";
 import {
   applyResolvedNodeClaims,
   type ResolvedNodeRelease,
@@ -498,7 +488,6 @@ import {
   pruneRecordedAnchors,
   type PruneRecordedInstantsOptions,
   type PruneRecordedInstantsResult,
-  type RecordedAnchorLogContext,
 } from "./recorded-anchor-log";
 import { recordedAnchorOwner } from "./recorded-anchor-origin";
 import {
@@ -513,7 +502,6 @@ import {
   createRecordedBackend,
   createRecordedCaptureInstall,
   createRecordedTransactionScope,
-  ensureRevisionOrigin,
   ensureRevisionOriginsRelation,
   forceRecordedGraphRevision,
   lockRecordedGraphWrite,
@@ -577,6 +565,13 @@ import {
   type ValidateStoreOptions,
 } from "./store-analysis";
 import {
+  engineRecordedFlushInstants,
+  engineRecordedInstant,
+  ensureAllocationOrigin,
+  readRecordedReadOwner,
+  recordedAnchorLogContext,
+} from "./store-clock";
+import {
   asError,
   type BulkOperationHookRunner,
   createBufferedBulkHookRunner,
@@ -591,6 +586,7 @@ import {
   runBeforeWrite,
   type TransactionWriteHook,
 } from "./store-hooks";
+import { sqlSchema } from "./store-introspect";
 import {
   coalescesUnchangedUpserts,
   maybeRefreshStatisticsAfterBulk,
@@ -1214,7 +1210,7 @@ export class StoreImplementation<
         validTo: string | undefined,
       ): Promise<void> =>
         requireNodeValidityEndCompatible(
-          { graphId: this.graphId, schema: this.#sqlSchema() },
+          { graphId: this.graphId, schema: sqlSchema(this.#state) },
           frame,
           target,
           ref,
@@ -1403,7 +1399,7 @@ export class StoreImplementation<
       backend: this.#state.backend,
       recordedReadBinding: this.#state.recordedReadBinding,
       revisionOriginSession: (target, execution) =>
-        this.#readRecordedReadOwner(target, execution),
+        readRecordedReadOwner(this.#state, target, execution),
       mapRecordedNodeRow: createNodeRowMapper(rowMapperConfig),
       mapRecordedEdgeRow: createEdgeRowMapper(rowMapperConfig),
     });
@@ -1841,7 +1837,7 @@ export class StoreImplementation<
           "recorded-identity",
         );
     const schema = recordedReadSchemaFor(
-      this.#sqlSchema(),
+      sqlSchema(this.#state),
       recordedAsOf,
       this.#state.recordedReadBinding,
       "recorded-identity",
@@ -1861,7 +1857,7 @@ export class StoreImplementation<
         schemaVersion: this.#state.schemaMetadata.schemaVersion,
         historyEnabled: this.#state.captureEnabled,
         revisionTrackingEnabled: this.#state.revisionTrackingEnabled,
-        revisionSchema: this.#sqlSchema(),
+        revisionSchema: sqlSchema(this.#state),
         statementExecution: this.#state.statementExecution,
       },
       this.#state.baseBackend,
@@ -1933,7 +1929,7 @@ export class StoreImplementation<
           operation,
           target,
           this.#state.batchPointRead,
-          this.#sqlSchema(),
+          sqlSchema(this.#state),
           transactionOwnsSqliteWriteLock(target),
           this.#state.captureInstall,
         )
@@ -2059,7 +2055,7 @@ export class StoreImplementation<
         graphId: this.graphId,
         registry: this.#state.registry,
         sameIdAcrossKinds: this.#state.graph.identity.sameIdAcrossKinds,
-        schema: this.#sqlSchema(),
+        schema: sqlSchema(this.#state),
       },
       entry,
       operationEntryBackend(entry),
@@ -2086,7 +2082,7 @@ export class StoreImplementation<
       {
         graphId: this.graphId,
         sameIdAcrossKinds: this.#state.graph.identity.sameIdAcrossKinds,
-        schema: this.#sqlSchema(),
+        schema: sqlSchema(this.#state),
       },
       entry,
       operationEntryBackend(entry),
@@ -2140,7 +2136,7 @@ export class StoreImplementation<
     }
     const page = await readIdentityTransitionPageForInterchange(
       operationEntryBackend(transaction),
-      this.#sqlSchema(),
+      sqlSchema(this.#state),
       this.graphId,
       options,
     );
@@ -2158,7 +2154,7 @@ export class StoreImplementation<
     if (this.#state.graph.identity === undefined) return Promise.resolve({});
     return readIdentityTransitionRetention(
       operationEntryBackend(transaction),
-      this.#sqlSchema(),
+      sqlSchema(this.#state),
       this.graphId,
     );
   }
@@ -2205,7 +2201,7 @@ export class StoreImplementation<
     this.#requireIdentityTransitionRestore();
     const operation = transaction;
     return importIdentityTransitionsIntoTarget(
-      { graphId: this.graphId, schema: this.#sqlSchema() },
+      { graphId: this.graphId, schema: sqlSchema(this.#state) },
       operation,
       operationEntryBackend(operation),
       transitions,
@@ -2339,7 +2335,7 @@ export class StoreImplementation<
    * @internal
    */
   get revisionSchema(): SqlSchema {
-    return this.#sqlSchema();
+    return sqlSchema(this.#state);
   }
 
   /**
@@ -2886,7 +2882,7 @@ export class StoreImplementation<
         graph: this.#state.graph,
         graphId: this.graphId,
         backend,
-        schema: this.#sqlSchema(),
+        schema: sqlSchema(this.#state),
         introspect: () => this.introspect(),
       },
       session === undefined ? undefined : (
@@ -3271,12 +3267,6 @@ export class StoreImplementation<
     );
   }
 
-  #sqlSchema(): SqlSchema {
-    return (
-      this.#state.schema ?? createSqlSchema(this.#state.backend.tableNames)
-    );
-  }
-
   /**
    * Internal seam for {@link RecordedStoreView}: reconstruct a node point read
    * from the recorded-time relation while preserving live getById ordering and
@@ -3417,7 +3407,10 @@ export class StoreImplementation<
   async resolveRecordedInstant(
     wallTime: string,
   ): Promise<RecordedInstant | undefined> {
-    return lookupRecordedAnchor(this.#recordedAnchorLogContext(), wallTime);
+    return lookupRecordedAnchor(
+      recordedAnchorLogContext(this.#state),
+      wallTime,
+    );
   }
 
   /** Retire allocation coverage and delete at most one bounded batch per call. */
@@ -3426,19 +3419,10 @@ export class StoreImplementation<
     options?: PruneRecordedInstantsOptions,
   ): Promise<PruneRecordedInstantsResult> {
     return pruneRecordedAnchors(
-      this.#recordedAnchorLogContext(),
+      recordedAnchorLogContext(this.#state),
       before,
       options,
     );
-  }
-
-  #recordedAnchorLogContext(): RecordedAnchorLogContext {
-    return {
-      backend: this.#state.baseBackend,
-      schema: this.#sqlSchema(),
-      graphId: this.graphId,
-      captureEnabled: this.#state.captureEnabled,
-    };
   }
 
   /**
@@ -3467,7 +3451,7 @@ export class StoreImplementation<
    */
   async recordedNow(): Promise<RecordedInstant | undefined> {
     if (this.#state.engineNativeHistory) {
-      return this.#engineRecordedInstant(this.#state.backend);
+      return engineRecordedInstant(this.#state, this.#state.backend);
     }
     if (!this.#state.captureEnabled) {
       throw new ConfigurationError(
@@ -3479,66 +3463,18 @@ export class StoreImplementation<
         },
       );
     }
-    await this.#ensureAllocationOrigin();
+    await ensureAllocationOrigin(this.#state);
     const recordedAt = await withRecordedRelationsPrecondition(
-      readRecordedClock(this.#state.backend, this.#sqlSchema(), this.graphId),
+      readRecordedClock(
+        this.#state.backend,
+        sqlSchema(this.#state),
+        this.graphId,
+      ),
       { dialect: this.#state.backend.dialect, surface: "recorded-now" },
     );
     // The clock high-water mark is already a canonical recorded instant; brand
     // it so `asOfRecorded` accepts it without the caller re-wrapping.
     return recordedAt === undefined ? undefined : asRecordedInstant(recordedAt);
-  }
-
-  /**
-   * Reads `session`'s own recorded-time revision and mints the `e1:`
-   * {@link RecordedInstant} for it — the ONE place that calls
-   * `recordedTime.revisionNow`, consulted by {@link recordedNow} and
-   * {@link revisionNow} (both on the root backend, so they read the current
-   * COMMITTED revision) and by the two transaction-commit sites that stamp
-   * `TransactionReceipt.recorded` (on the still-open committing transaction
-   * handle, so they read that transaction's PENDING revision — see
-   * `EngineRecordedTimeMembers.revisionNow`'s own doc comment for why that
-   * is the correct value to stamp into a receipt). One owner for "what
-   * instant does this transaction get," beside `flush()`'s own
-   * TypeGraph-capture answer.
-   */
-  async #engineRecordedInstant(
-    session: RecordedTimeSession,
-  ): Promise<RecordedInstant> {
-    const recordedTime = requireRecordedTime(
-      this.#state.baseBackend,
-      "engine-native recorded time",
-    );
-    // The engine answers for the session object it is handed: the session
-    // backend itself, never a write-gateway layer over it.
-    const revision = await recordedTime.revisionNow(
-      gatewaySessionBackend(session),
-    );
-    return createEngineRecordedInstant(revision.revision, revision.recordedAt);
-  }
-
-  /**
-   * The engine-native counterpart to a capture flush's
-   * {@link RecordedFlushInstants}: one entry, for this store's one graph.
-   * The ONE owner of that shape on this path, called by both transaction
-   * sites that stamp `TransactionReceipt.recorded` under engine-native
-   * ownership, so neither can spell the map differently from the other.
-   * `identityTransitions` is a measured `0`: the identity transition log is
-   * written only by a TypeGraph capture session's flush, and engine-native
-   * ownership runs none.
-   */
-  async #engineRecordedFlushInstants(
-    session: RecordedTimeSession,
-  ): Promise<RecordedFlushInstants> {
-    return new Map([
-      [
-        this.graphId,
-        {
-          recordedAt: await this.#engineRecordedInstant(session),
-          identityTransitions: 0,
-        },
-      ],
-    ]);
   }
 
   /**
@@ -3559,72 +3495,23 @@ export class StoreImplementation<
    */
   async revisionNow(): Promise<RecordedInstant | undefined> {
     if (this.#state.engineNativeHistory) {
-      return this.#engineRecordedInstant(this.#state.backend);
+      return engineRecordedInstant(this.#state, this.#state.backend);
     }
     if (!this.#state.revisionTrackingEnabled) return undefined;
     return readRecordedClock(
       this.#state.backend,
-      this.#sqlSchema(),
+      sqlSchema(this.#state),
       this.graphId,
-    );
-  }
-
-  /**
-   * Returns the durable random namespace for this graph's revision clock. A
-   * tracked base token combines it with {@link revisionNow}, preventing a
-   * branch from one independent store from matching a coincident timestamp in
-   * another store.
-   *
-   * Reads the origin row fresh on every call rather than caching it on this
-   * `Store` instance: two `Store` objects can legitimately observe the same
-   * graph (a second live `Store` opened over the same backend/graphId), and
-   * only one of them runs `clear()`'s origin rotation at a time. A cached
-   * copy on the OTHER instance would keep answering with the pre-rotation
-   * nonce until that instance happened to be recreated — `computeBaseVersion`
-   * would then mint a stale anchor from it, and every merge into that
-   * instance would fail at commit for no reason visible to the caller.
-   * `ensureRevisionOrigin`'s own `INSERT … ON CONFLICT DO NOTHING` already
-   * makes concurrent first-time minting safe without a per-Store memo.
-   *
-   * @internal
-   */
-  async #ensureAllocationOrigin(): Promise<string> {
-    if (!this.#state.revisionTrackingEnabled) {
-      throw new ConfigurationError(
-        "allocationOwner() requires revisionTracking: true or history: true.",
-        { code: "ALLOCATION_OWNER_REQUIRES_TRACKING", graphId: this.graphId },
-      );
-    }
-    return ensureRevisionOrigin(
-      this.#state.baseBackend,
-      this.#state.recordedRevisionOrigins,
-      this.#sqlSchema(),
-      this.graphId,
-    );
-  }
-
-  async #readRecordedReadOwner(
-    target: StatementBackend,
-    execution?: OptionalTransactionExecution,
-  ): Promise<GraphAllocationOwnerRead> {
-    const binding = this.#state.recordedReadBinding;
-    if (binding?.kind === "external" && binding.owner !== undefined)
-      return { owner: await binding.owner(target), sharesSnapshot: false };
-    return withRecordedRelationsPrecondition(
-      readGraphAllocationOwnerSession(
-        target,
-        binding?.schema ?? this.#sqlSchema(),
-        this.graphId,
-        execution ?? { mode: "sequential" },
-      ),
-      { dialect: this.#state.backend.dialect, surface: "allocation-owner" },
     );
   }
 
   /** Captures the owner of recorded reads, including externally managed relations. */
   async recordedReadOwner(): Promise<GraphAllocationOwner> {
     if (this.#state.recordedReadBinding?.kind === "external") {
-      const { owner } = await this.#readRecordedReadOwner(this.#state.backend);
+      const { owner } = await readRecordedReadOwner(
+        this.#state,
+        this.#state.backend,
+      );
       if (owner === undefined)
         throw new ConfigurationError(
           "External recorded relations have no allocation owner.",
@@ -3638,8 +3525,8 @@ export class StoreImplementation<
   /** Captures the native write allocation, including on an empty tracked graph. */
   async allocationOwner(): Promise<GraphAllocationOwner> {
     return recordedAnchorOwner(
-      this.#sqlSchema(),
-      await this.#ensureAllocationOrigin(),
+      sqlSchema(this.#state),
+      await ensureAllocationOrigin(this.#state),
     );
   }
 
@@ -3657,7 +3544,7 @@ export class StoreImplementation<
       );
     return rotateGraphAllocationOwner(
       this.#state.baseBackend,
-      this.#sqlSchema(),
+      sqlSchema(this.#state),
       this.graphId,
       this.introspect().schemaVersion,
       expectedOwner,
@@ -4007,7 +3894,7 @@ export class StoreImplementation<
       {
         graphId: this.graphId,
         backend: queryBackend,
-        schema: this.#sqlSchema(),
+        schema: sqlSchema(this.#state),
         defaultTemporalMode: this.#state.graph.defaults.temporalMode,
         registry: this.#state.registry,
       },
@@ -4815,7 +4702,7 @@ export class StoreImplementation<
                 schemaVersion: this.#state.schemaMetadata.schemaVersion,
                 historyEnabled: this.#state.captureEnabled,
                 revisionTrackingEnabled: this.#state.revisionTrackingEnabled,
-                revisionSchema: this.#sqlSchema(),
+                revisionSchema: sqlSchema(this.#state),
               },
               this.#exposedTransactionSql(nativeTransaction) === undefined ?
                 "reusable"
@@ -4844,7 +4731,8 @@ export class StoreImplementation<
               // or an empty-body `transactionWithReceipt()` neither takes the
               // extra round trip nor stamps an instant nothing earned.
               if (mutationWitness?.mutated === true) {
-                recordedByGraph = await this.#engineRecordedFlushInstants(
+                recordedByGraph = await engineRecordedFlushInstants(
+                  this.#state,
                   txOperation.backend,
                 );
               }
@@ -5327,7 +5215,7 @@ export class StoreImplementation<
               txOperation,
               held,
               this.#state.batchPointRead,
-              this.#sqlSchema(),
+              sqlSchema(this.#state),
               false,
               this.#state.captureInstall,
             )
@@ -5486,7 +5374,7 @@ export class StoreImplementation<
           flushCall,
           () =>
             mutationWitness?.mutated === true ?
-              this.#engineRecordedFlushInstants(txBackend)
+              engineRecordedFlushInstants(this.#state, txBackend)
             : (scope?.flush() ??
               Promise.resolve(EMPTY_RECORDED_FLUSH_INSTANTS)),
         );
@@ -6504,7 +6392,7 @@ export class StoreImplementation<
       },
       registry: this.#state.registry,
       backend,
-      schema: this.#sqlSchema(),
+      schema: sqlSchema(this.#state),
       historyEnabled: this.#state.captureEnabled,
       recordedTimeOwnership: this.#state.recordedTimeOwnership,
       revisionTrackingEnabled: this.#state.revisionTrackingEnabled,
@@ -6845,7 +6733,7 @@ export class StoreImplementation<
       requireCaptureStatements(controlTarget);
     }
 
-    const schema = this.#sqlSchema();
+    const schema = sqlSchema(this.#state);
     if (mintsAnchorOrigin && execution.mode === "existing") {
       // Inside an already-open transaction we cannot emit DDL to lazily
       // provision `revision_origins`. Verify presence before acquiring locks
@@ -7548,7 +7436,7 @@ export class StoreImplementation<
             : async (operation: Operation<SchemaCommitPreflightBackend>) => {
                 const storage = await inspectAdoptedIdentityStorage(
                   schemaWriteOperation,
-                  this.#sqlSchema(),
+                  sqlSchema(this.#state),
                   {
                     graphId: this.graphId,
                     identityTableDdl: this.#state.baseBackend.identityTableDdl,
@@ -7966,7 +7854,7 @@ export class StoreImplementation<
       identityCandidate === undefined ? undefined : (
         await ensureIdentityStorageOnAdoptedBaseSchema(
           this.#state.baseBackend,
-          this.#sqlSchema(),
+          sqlSchema(this.#state),
           {
             graphId: this.graphId,
             enablement: false,
@@ -8998,7 +8886,7 @@ export class StoreImplementation<
       !repairClosure &&
       !(await identityKindCascadeNeeded(
         this.#state.backend,
-        this.#sqlSchema(),
+        sqlSchema(this.#state),
         this.graphId,
         removedNodeKinds,
       ))
@@ -9028,7 +8916,7 @@ export class StoreImplementation<
         backend: this.#state.baseBackend,
         captureRecordedRemovals: this.#state.captureEnabled,
         ...(this.#state.captureEnabled && {
-          recordedSchema: this.#sqlSchema(),
+          recordedSchema: sqlSchema(this.#state),
         }),
       },
       options ?? {},
@@ -9295,7 +9183,7 @@ export class StoreImplementation<
       historyEnabled: this.#state.captureEnabled,
       revisionTrackingEnabled: this.#state.revisionTrackingEnabled,
       coalesceUnchangedUpsertsEnabled: coalescesUnchangedUpserts(this.#state),
-      revisionSchema: this.#sqlSchema(),
+      revisionSchema: sqlSchema(this.#state),
       statementExecution: this.#state.statementExecution,
       registry: this.#state.registry,
       claimsVerdict: this.#state.claimsVerdict,
@@ -9317,7 +9205,7 @@ export class StoreImplementation<
                   graphId: this.graphId,
                   registry: this.#state.registry,
                   sameIdAcrossKinds: identityConfig.sameIdAcrossKinds,
-                  schema: this.#sqlSchema(),
+                  schema: sqlSchema(this.#state),
                 },
                 frame,
                 target,
@@ -9334,7 +9222,7 @@ export class StoreImplementation<
                   graphId: this.graphId,
                   registry: this.#state.registry,
                   sameIdAcrossKinds: identityConfig.sameIdAcrossKinds,
-                  schema: this.#sqlSchema(),
+                  schema: sqlSchema(this.#state),
                 },
                 frame,
                 target,
@@ -9352,7 +9240,7 @@ export class StoreImplementation<
                 {
                   graphId: this.graphId,
                   sameIdAcrossKinds: identityConfig.sameIdAcrossKinds,
-                  schema: this.#sqlSchema(),
+                  schema: sqlSchema(this.#state),
                 },
                 frame,
                 target,
@@ -9366,7 +9254,7 @@ export class StoreImplementation<
               ids: readonly string[],
             ) =>
               readIdentityParticipants(
-                { graphId: this.graphId, schema: this.#sqlSchema() },
+                { graphId: this.graphId, schema: sqlSchema(this.#state) },
                 target,
                 kind,
                 ids,
@@ -9425,7 +9313,7 @@ export class StoreImplementation<
       historyEnabled: this.#state.captureEnabled,
       revisionTrackingEnabled: this.#state.revisionTrackingEnabled,
       coalesceUnchangedUpsertsEnabled: coalescesUnchangedUpserts(this.#state),
-      revisionSchema: this.#sqlSchema(),
+      revisionSchema: sqlSchema(this.#state),
       registry: this.#state.registry,
       claimsVerdict: this.#state.claimsVerdict,
       batchPointRead: this.#state.batchPointRead,

@@ -4,6 +4,7 @@ import { generateId } from "../utils/id";
 import type { TransactionSession } from "./operation-scope";
 import type { OperationEntry } from "./operation-scope";
 import { publishSavepointEffect } from "./savepoint-state";
+import { graphId } from "./store-introspect";
 import type { StoreState } from "./store-state";
 import type {
   BulkOperationHookContext,
@@ -81,12 +82,6 @@ export async function runBeforeWrite<T>(
   } finally {
     writeHook.after(entry);
   }
-}
-
-function graphId<G extends GraphDef, TNativeTransaction>(
-  state: StoreState<G, TNativeTransaction>,
-): string {
-  return state.graph.id;
 }
 
 export function immediateHookRunner<G extends GraphDef, TNativeTransaction>(
