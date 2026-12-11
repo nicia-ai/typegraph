@@ -207,7 +207,7 @@ function admittedCommandPort(
     session: port.session,
     execute,
   };
-  if (trusted) recordTrustedBundledCommandPort(admittedPort);
+  if (trusted) recordTrustedBundledCommandPort(Object.freeze(admittedPort));
   return admittedPort;
 }
 
@@ -332,7 +332,7 @@ function holdBindingPort(
     }
   }
   if (portName === "commands" && isTrustedBundledCommandPort(port)) {
-    recordTrustedBundledCommandPort(members);
+    recordTrustedBundledCommandPort(Object.freeze(members));
   }
   return members;
 }

@@ -95,16 +95,28 @@ export function isBundledFrozenStrategyObject(value: unknown): boolean {
 }
 
 /**
- * Module-private mark for TypeGraph-owned frozen command ports
+ * Module-private marks for TypeGraph-owned frozen command ports
  * constructed directly from an unmutated, immutable bundled lazy backend's
  * factory-built `commands` group (and recorded-capture wrappers built directly
- * over one). Equivalent to `isTrustedBundledMember("commands.execute", ...)`
- * because the underlying `commands` group is always created by
- * `operation-backend-core.ts` and can never be user-supplied or mutated, while
- * avoiding per-transaction WeakMap writes/reads on the bundled hot path.
+ * over one). The exact port identity is required because a copy can carry
+ * the same trusted execute function. Recorded data ports are frozen before
+ * admission; gated Proxies reject mutation through their traps.
  */
-const FAST_BUNDLED_COMMAND_PORTS = new WeakSet<object>();
 const BUNDLED_COMMAND_PORTS = new WeakSet<object>();
+
+class FastBundledCommandPortBrand {
+  readonly #brand = true;
+
+  constructor(port: object) {
+    Object.setPrototypeOf(this, Reflect.getPrototypeOf(port));
+    Object.defineProperties(this, Object.getOwnPropertyDescriptors(port));
+    Object.freeze(this);
+  }
+
+  static has(port: object): boolean {
+    return #brand in port;
+  }
+}
 
 /** Records an exact TypeGraph-owned port whose captured execute is bundled. */
 export function recordTrustedBundledCommandPort(port: object): void {
@@ -113,8 +125,7 @@ export function recordTrustedBundledCommandPort(port: object): void {
 
 /** Marks a TypeGraph-owned frozen bundled command port wrapper for O(1) lookup. */
 export function markFastBundledCommandPort<T extends object>(port: T): T {
-  FAST_BUNDLED_COMMAND_PORTS.add(port);
-  return port;
+  return new FastBundledCommandPortBrand(port) as T;
 }
 
 /** Whether `port` is an exact TypeGraph-owned fast bundled command port. */
@@ -122,7 +133,8 @@ export function isFastBundledCommandPort(port: unknown): boolean {
   return (
     typeof port === "object" &&
     port !== null &&
-    FAST_BUNDLED_COMMAND_PORTS.has(port)
+    FastBundledCommandPortBrand.has(port) &&
+    Object.isFrozen(port)
   );
 }
 
@@ -187,7 +199,10 @@ export function recordBundledMemberValue(
     value !== null &&
     isBundledSubObjectKey(key)
   ) {
-    if (key === "commands") recordTrustedBundledCommandPort(value);
+    if (key === "commands")
+      recordTrustedBundledCommandPort(
+        Object.isFrozen(value) ? value : Object.freeze(value),
+      );
     const prefix = String(key);
     for (const subKey of Reflect.ownKeys(value)) {
       const subValue: unknown = Reflect.get(value, subKey, value);
@@ -248,11 +263,14 @@ export function registerCommandPortDelegate(
  * trust merely because it copied a bundled `execute` function.
  */
 export function isTrustedBundledCommandPort(port: unknown): boolean {
-  if (isFastBundledCommandPort(port)) return true;
   let current: unknown = port;
   let hops = 0;
   while (typeof current === "object" && current !== null && hops < 8) {
-    if (isFastBundledCommandPort(current) || BUNDLED_COMMAND_PORTS.has(current))
+    if (
+      (FastBundledCommandPortBrand.has(current) ||
+        BUNDLED_COMMAND_PORTS.has(current)) &&
+      Object.hasOwn(current, "execute")
+    )
       return true;
     const next = COMMAND_PORT_DELEGATES.get(current);
     if (next === undefined) break;

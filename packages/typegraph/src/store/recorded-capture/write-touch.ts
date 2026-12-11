@@ -633,10 +633,10 @@ export function buildRecordedCommandsPort(
     },
     execute,
   };
-  Object.freeze(port);
   if (isUnmutatedBundledLazyBackend(target)) {
-    markFastBundledCommandPort(port);
+    return markFastBundledCommandPort(port);
   } else {
+    Object.freeze(port);
     registerCommandPortDelegate(port, () => target.commands);
   }
   return port;

@@ -102,6 +102,7 @@ import {
   isLazyBackendMutated,
   isUnmutatedBundledLazyBackend,
   type LazyBackendGateHandler,
+  readRawLazyMember,
   tryAttachBundledLazyGate,
 } from "./lazy-backend";
 import { GRAPH_BACKEND_MEMBER_CLASSES } from "./member-classes";
@@ -1316,8 +1317,7 @@ function createFastBundledCommandPort(
     execute: gatedExecute,
   }) as GraphCommandPort;
   carryGraphCommandPortSessionMetadata(rawPort, gatedPort);
-  GATED_PORT_RAW.set(gatedPort, rawPort);
-  return Object.freeze(gatedPort);
+  return gatedPort;
 }
 
 function createGatedCommandPort(
@@ -1333,13 +1333,16 @@ function createGatedCommandPort(
     typeof capturedExecute === "function" ?
       (capturedExecute as GraphCommandPort["execute"])
     : undefined;
-  // The captured function determines whether this call is bundled. Store write
-  // shortcuts additionally require exact trust in the port that supplied it.
+  // The gate and Store use the same exact-port trust decision.
   const trustedPort = isTrustedBundledCommandPort(rawPort);
-  const trustedCall =
+  const trustedCall = trustedPort && executeFunction !== undefined;
+  // This proves only the captured bundled function's no-change result; it never
+  // grants port trust or skips the savepoint guard. It is sound because bundled
+  // executeCommand reads neither `this` nor any member of the supplying port.
+  // Revisit this proof if executeCommand ever starts using either.
+  const bundledResultProof =
     executeFunction !== undefined &&
-    (trustedPort ||
-      isTrustedBundledMember("commands.execute", executeFunction));
+    isTrustedBundledMember("commands.execute", executeFunction);
   let probeCounter = 0;
   const gatedExecute: GraphCommandPort["execute"] = (command, context) => {
     if (gateCallObservers !== undefined) {
@@ -1397,9 +1400,10 @@ function createGatedCommandPort(
       () => Reflect.apply(executeFunction, rawPort, [command, context]),
       undefined,
       false,
-      trustedCall,
+      bundledResultProof,
     ) as ReturnType<GraphCommandPort["execute"]>;
-    if (trustedCall || !state.callerSession) return pending;
+    if (trustedCall || bundledResultProof || !state.callerSession)
+      return pending;
     return pending.then((result) => {
       // An untrusted command port ran without a session savepoint guard and
       // reported `rejected`. Because it may have left arbitrary side writes
@@ -2242,12 +2246,13 @@ function runSlowInPlace(
  *   a bundled lazy backend comes from a `factoryOwned: true` group, and bundled
  *   lazy backends reject `set`/`defineProperty`/`delete`/`setPrototypeOf`.
  *   Therefore every function handed to `wrapFunction` is strictly equivalent to
- *   `isTrustedBundledMember(key, fn) === true` without per-transaction WeakMap
- *   writes/reads.
+ *   `isTrustedBundledMember(key, fn) === true` without recording each wrapper
+ *   function in the member registry.
  * - `wrapObject("commands")`: the `commands` group is exclusively built by
  *   `operation-backend-core.ts` on an unmutated, immutable bundled lazy backend
  *   (never user-supplied or mutable), so `createFastBundledCommandPort` is
- *   equivalent to `isTrustedBundledMember("commands.execute", ...) === true`.
+ *   marked as an exact trusted port after it is frozen. A copied port is not
+ *   trusted even when it carries the same execute function.
  * - `wrapObject` for every sub-object (`catalog`, `lineage`, `recordedTime`,
  *   `fulltextStrategy`, `vectorStrategy`, `fenceSql`): ALWAYS routes through
  *   `createGatedSubObject` -> `isTrustedBundledMember` per invoked function, so
@@ -2855,15 +2860,20 @@ export function bindOperationGateTarget<Engine extends TransactionBackend>(
           if (typeof gatedPort !== "object" || gatedPort === null) {
             return gatedPort;
           }
-          const rawPort = (GATED_PORT_RAW.get(gatedPort) ??
-            gatedPort) as GraphCommandPort;
+          const fastPort =
+            isFastBundledCommandPort(gatedPort) &&
+            !GATED_PORT_RAW.has(gatedPort);
+          const rawPort = (
+            fastPort ?
+              readRawLazyMember(attachedLazyState.raw, "commands")
+            : (GATED_PORT_RAW.get(gatedPort) ?? gatedPort)) as GraphCommandPort;
           let cachedPort = ownerCaches.commands;
           if (
             cachedPort === undefined ||
-            GATED_PORT_RAW.get(cachedPort) !== rawPort
+            (!fastPort && GATED_PORT_RAW.get(cachedPort) !== rawPort)
           ) {
             cachedPort =
-              isFastBundledCommandPort(gatedPort) ?
+              fastPort ?
                 createFastBundledCommandPort(
                   attachedLazyState,
                   rawPort,
