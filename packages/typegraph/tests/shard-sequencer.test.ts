@@ -17,6 +17,7 @@ import { describe, expect, it } from "vitest";
 import {
   readShardWeights,
   selectShardPaths,
+  selectShardSpecifications,
   type ShardWeightLane,
   type ShardWeights,
 } from "../vitest.shard-sequencer";
@@ -78,6 +79,50 @@ describe("duration-balanced shard split", () => {
 
   it("finds the package's test files", () => {
     expect(paths.length).toBeGreaterThan(0);
+  });
+
+  it("assigns each project copy of a shared path to exactly one shard", () => {
+    const specifications = [
+      { projectName: "main", filePath: "tests/shared.test.ts" },
+      { projectName: "gate-observation", filePath: "tests/shared.test.ts" },
+      { projectName: "main", filePath: "tests/other.test.ts" },
+    ];
+    const weights = {
+      "tests/shared.test.ts": 100_000,
+      "tests/other.test.ts": 10_000,
+    };
+    const shards = Array.from({ length: 2 }, (_unused, position) =>
+      selectShardSpecifications(specifications, weights, {
+        index: position + 1,
+        count: 2,
+      }),
+    );
+    const keyOf = (specification: (typeof specifications)[number]): string =>
+      `${specification.projectName}:${specification.filePath}`;
+    const projectKeys = shards.map((shard) =>
+      shard.map((specification) => keyOf(specification)),
+    );
+
+    expect(projectKeys.flat().toSorted()).toEqual(
+      specifications.map((specification) => keyOf(specification)).toSorted(),
+    );
+    expect(
+      projectKeys.every(
+        (shard) =>
+          !(
+            shard.includes("main:tests/shared.test.ts") &&
+            shard.includes("gate-observation:tests/shared.test.ts")
+          ),
+      ),
+    ).toBe(true);
+    expect(
+      Array.from({ length: 2 }, (_unused, position) =>
+        selectShardSpecifications(specifications.toReversed(), weights, {
+          index: position + 1,
+          count: 2,
+        }).map((specification) => keyOf(specification)),
+      ),
+    ).toEqual(projectKeys);
   });
 
   describe.each(LANES)("%s lane", (lane) => {
