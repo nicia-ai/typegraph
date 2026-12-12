@@ -296,7 +296,10 @@ it.each(engines)(
     const { root, close } = await createBackend(engine);
     try {
       const [plain] = await createStoreWithSchema(graph, root);
-      await plain.nodes.Person.create({ name: "u" }, { id: "original" });
+      await plain.nodes.Person.create(
+        { name: "adopted-u" },
+        { id: "original" },
+      );
       let calls = 0;
       const decorated = decorateBackend(root, {
         adoptTransaction(native) {
@@ -319,7 +322,10 @@ it.each(engines)(
       await root.transactionWithNative(async (_transaction, native) => {
         const adopted = store.withTransaction(native);
         await expect(
-          adopted.nodes.Person.create({ name: "u" }, { id: "duplicate" }),
+          adopted.nodes.Person.create(
+            { name: "adopted-u" },
+            { id: "duplicate" },
+          ),
         ).rejects.toMatchObject({ name: "UniquenessError" });
       });
       expect(calls).toBe(0);
