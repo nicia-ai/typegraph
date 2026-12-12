@@ -310,42 +310,6 @@ export function registerGateUnitCallbacks(callbacks: GateUnitCallbacks): void {
   gateUnitCallbacks = callbacks;
 }
 
-/**
- * Non-invasive port-call observer used by statement-budget tests to observe
- * unmodified bundled transaction backends without wrapping them in
- * `deriveBackend`. Zero overhead when no observer is registered.
- *
- * @internal
- */
-export type TransactionGateCallObserver = (
-  member: PropertyKey,
-  firstArgument: unknown,
-) => void;
-
-let gateCallObservers: WeakMap<object, TransactionGateCallObserver> | undefined;
-
-/**
- * Attaches a read-only call observer to a raw transaction backend before it
- * enters `wrapTransactionWithGate`.
- *
- * @internal
- */
-export function registerTransactionGateCallObserver(
-  tx: object,
-  observer: TransactionGateCallObserver,
-): void {
-  gateCallObservers ??= new WeakMap();
-  gateCallObservers.set(tx, observer);
-}
-
-function notifyGateCallObserver(
-  state: GateState,
-  member: PropertyKey,
-  firstArgument: unknown,
-): void {
-  gateCallObservers?.get(state.raw)?.(member, firstArgument);
-}
-
 interface GateState {
   readonly raw: TransactionBackend;
   readonly native: NativeTransactionState;
@@ -876,9 +840,7 @@ function executeGatedMethod(
   memberTrustedBundled: boolean,
 ): unknown {
   const state = carrier[GATE_STATE];
-  if (gateCallObservers !== undefined) {
-    notifyGateCallObserver(state, member, args[0]);
-  }
+  /* @testGateCall state, member, args[0] */
   const native = state.native;
   if (
     cleanup === undefined &&
@@ -1243,9 +1205,7 @@ function createFastBundledCommandPort(
   let slowCarrier: GatedCarrier | undefined;
 
   const gatedExecute: GraphCommandPort["execute"] = (command, context) => {
-    if (gateCallObservers !== undefined) {
-      notifyGateCallObserver(state, "commands.execute", command);
-    }
+    /* @testGateCall state, "commands.execute", command */
     if (
       native.doom.failure === undefined &&
       native.engine.status === "live" &&
@@ -1337,9 +1297,7 @@ function createGatedCommandPort(
     isTrustedBundledMember("commands.execute", executeFunction);
   let probeCounter = 0;
   const gatedExecute: GraphCommandPort["execute"] = (command, context) => {
-    if (gateCallObservers !== undefined) {
-      notifyGateCallObserver(state, "commands.execute", command);
-    }
+    /* @testGateCall state, "commands.execute", command */
     if (executeFunction === undefined) {
       return executeGatedCall(
         carrier,
@@ -2058,9 +2016,7 @@ function wrapCustomTransactionWithProxy<Engine extends TransactionBackend>(
     const memberTrustedBundled = isTrustedBundledMember(property, fn);
     if (memberClass === "raw") {
       const wrappedRaw = (...args: readonly unknown[]) => {
-        if (gateCallObservers !== undefined) {
-          notifyGateCallObserver(state, property, args[0]);
-        }
+        /* @testGateCall state, property, args[0] */
         const statementKind: StatementKind =
           memberTrustedBundled ? classifyRawCall(property, args[0]) : "effect";
         const cleanup = resolveRawCleanup(property, args[0], state.native);
@@ -2083,9 +2039,7 @@ function wrapCustomTransactionWithProxy<Engine extends TransactionBackend>(
     const statementKind: StatementKind =
       memberTrustedBundled ? memberClass : "effect";
     const wrappedFunction = (...args: readonly unknown[]) => {
-      if (gateCallObservers !== undefined) {
-        notifyGateCallObserver(state, property, args[0]);
-      }
+      /* @testGateCall state, property, args[0] */
       return executeGatedCall(
         ownerCarrier,
         property,
@@ -2270,9 +2224,7 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
         ) {
           return invokeDirect(fn, target, argc, a0, a1, a2, rest);
         }
-        if (gateCallObservers !== undefined) {
-          notifyGateCallObserver(state, key, a0);
-        }
+        /* @testGateCall state, key, a0 */
         const statementKind = classifyRawCall(key, a0);
         const cleanup = resolveRawCleanup(key, a0, native);
         if (
@@ -2447,9 +2399,7 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
         a1?: unknown,
         a2?: unknown,
       ) {
-        if (gateCallObservers !== undefined) {
-          notifyGateCallObserver(state, key, a0);
-        }
+        /* @testGateCall state, key, a0 */
         const argc = arguments.length;
         const rest =
           argc > 3 ?
@@ -2521,9 +2471,7 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
       a1?: unknown,
       a2?: unknown,
     ) {
-      if (gateCallObservers !== undefined) {
-        notifyGateCallObserver(state, key, a0);
-      }
+      /* @testGateCall state, key, a0 */
       const argc = arguments.length;
       const rest =
         argc > 3 ?

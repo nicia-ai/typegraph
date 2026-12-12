@@ -1,5 +1,5 @@
 /**
- * Transaction port-call budgets, run on every backend lane.
+ * Transaction port-call budgets, run in each backend's gate-observation lane.
  *
  * Exact per-member counts of the calls a store makes on the transaction
  * port for four fixed scenarios: a schema-managed ten-write transaction, an
@@ -33,7 +33,6 @@ import type { EngineRecordedTimeMembers } from "../../../src/backend/capabilitie
 import { generateVectorlessPostgresMigrationSQL } from "../../../src/backend/drizzle/ddl";
 import { createSqlBackend } from "../../../src/backend/drizzle/engine";
 import { buildPostgresEngineProfile } from "../../../src/backend/drizzle/postgres";
-import { registerTransactionGateCallObserver } from "../../../src/backend/transaction-gate";
 import type {
   AdapterBackend,
   EngineRevision,
@@ -41,6 +40,7 @@ import type {
 } from "../../../src/backend/types";
 import { isSqlFragment, sql } from "../../../src/query/sql-fragment";
 import { attachEngineNativeRecordedTime } from "../../engine-native-recorded-time-fixture";
+import { observeTransactionGateCalls } from "../../helpers/gate-observation";
 import type { IntegrationTestContext } from "./test-context";
 
 /** One call a store made on a transaction-scoped backend port. */
@@ -57,8 +57,8 @@ export type PortCall = Readonly<{
  * schema-write adoption is itself recorded too, since it takes the exclusive
  * schema fence before returning the backend the evolving body writes through.
  *
- * Observed non-invasively through the transaction gate's read-only call
- * observer so the exact bundled transaction backend object is passed through
+ * Observed through the test-only gate seam so the exact bundled transaction
+ * backend object is passed through
  * unchanged — never wrapped in `deriveBackend`, which would divert the run off
  * the bundled path being budgeted.
  */
@@ -85,7 +85,7 @@ export function recordTransactionPortCalls(
   function instrument<T extends TransactionBackend>(tx: T): T {
     if (instrumented.has(tx)) return tx;
     instrumented.add(tx);
-    registerTransactionGateCallObserver(tx, (member, firstArgument) => {
+    const release = observeTransactionGateCalls(tx, (member, firstArgument) => {
       if (typeof member !== "string") return;
       if (member === "commands.execute") {
         const kind = (firstArgument as Readonly<{ kind?: string }> | undefined)
@@ -105,6 +105,7 @@ export function recordTransactionPortCalls(
         : { member },
       );
     });
+    spies.push({ mockRestore: release });
     return tx;
   }
 

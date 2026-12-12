@@ -3,6 +3,8 @@ import { resolve } from "node:path";
 import { configDefaults, defineConfig } from "vitest/config";
 
 import { propertyTestTimeout } from "./tests/property/run-budget";
+import { gateObservationPlugin } from "./vitest.gate-observation";
+import { GATE_OBSERVATION_SLICE_FILES } from "./vitest.gate-observation-slices";
 import { PGLITE_GLOBS } from "./vitest.pglite-project";
 import { DurationBalancedSequencer } from "./vitest.shard-sequencer";
 
@@ -39,6 +41,11 @@ const SHARED_EXCLUDE = [
 ];
 
 const UNIT_PROPERTY_EXCLUDE = UNIT_SCOPE ? ["tests/property/**"] : [];
+// A CLI -t overrides project testNamePattern filters. Use --project with -t;
+// observer APIs throw in an uninstrumented project if a seam test runs there.
+const GATE_OBSERVATION_TESTS =
+  "Transaction port-call budgets|Transaction boundaries × recording|test-only gate observation";
+const OTHER_TESTS = `^(?!.*(?:${GATE_OBSERVATION_TESTS})).*$`;
 
 export default defineConfig({
   resolve: {
@@ -141,6 +148,7 @@ export default defineConfig({
         extends: true,
         test: {
           name: "main",
+          testNamePattern: OTHER_TESTS,
           // Keep the coverage lane's 15s allowance on this project. A CLI
           // override also shortens the PGlite and graph-merge budgets below.
           // Every project default stretches with the deep property lane's
@@ -160,6 +168,7 @@ export default defineConfig({
         extends: true,
         test: {
           name: "pglite",
+          testNamePattern: OTHER_TESTS,
           include: PGLITE_GLOBS,
           exclude: SHARED_EXCLUDE,
           // These suites provision in-process Postgres instances and exercise
@@ -178,6 +187,7 @@ export default defineConfig({
         extends: true,
         test: {
           name: "graph-merge",
+          testNamePattern: OTHER_TESTS,
           include: GRAPH_MERGE_GLOBS,
           exclude: SHARED_EXCLUDE,
           // PGlite boots an in-process Postgres per fixture. Serialize files and
@@ -186,6 +196,23 @@ export default defineConfig({
           // the rest of the package keeps default parallelism + fast timeouts.
           // The PostgreSQL lane opts back in (see the pglite project note).
           fileParallelism: process.env.TYPEGRAPH_HEAVY_FILE_PARALLELISM === "1",
+          testTimeout: propertyTestTimeout(60_000),
+          hookTimeout: 60_000,
+        },
+      },
+      {
+        extends: true,
+        plugins: [gateObservationPlugin()],
+        test: {
+          name: "gate-observation",
+          setupFiles: ["./tests/helpers/gate-observation-reset.ts"],
+          testNamePattern: GATE_OBSERVATION_TESTS,
+          include: [
+            "tests/gate-observation-seam.test.ts",
+            ...GATE_OBSERVATION_SLICE_FILES,
+          ],
+          exclude: SHARED_EXCLUDE,
+          fileParallelism: false,
           testTimeout: propertyTestTimeout(60_000),
           hookTimeout: 60_000,
         },
