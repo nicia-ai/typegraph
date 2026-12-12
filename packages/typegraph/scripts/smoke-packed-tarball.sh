@@ -20,7 +20,7 @@ PACK_OUTPUT="$(pnpm --filter @nicia-ai/typegraph pack --json --pack-destination 
 TARBALL_PATH="$(echo "$PACK_OUTPUT" | node -e 'const fs = require("node:fs"); const input = fs.readFileSync(0, "utf8"); const data = JSON.parse(input); const filename = Array.isArray(data) ? data[0]?.filename : data?.filename; if (!filename) process.exit(1); process.stdout.write(filename);')"
 # Adapter subpaths load Drizzle and a database driver at import time. Pin
 # those optional peers to the versions used by the integration suites.
-OPTIONAL_PEER_SPECS="$(node -e 'const dev = require("./packages/typegraph/package.json").devDependencies; const names = ["drizzle-orm", "better-sqlite3", "@libsql/client", "@electric-sql/pglite"]; process.stdout.write(names.map((name) => `${name}@${dev[name]}`).join(" "));')"
+OPTIONAL_PEER_SPECS="$(node -e 'const dev = require("./packages/typegraph/package.json").devDependencies; const names = ["drizzle-orm", "better-sqlite3", "@libsql/client", "@electric-sql/pglite", "postgres"]; process.stdout.write(names.map((name) => `${name}@${dev[name]}`).join(" "));')"
 
 mkdir -p "$work_directory/smoke"
 cp packages/typegraph/scripts/smoke-{exports,packed-session}.mjs "$work_directory/smoke/"

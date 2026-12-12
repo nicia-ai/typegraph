@@ -163,6 +163,7 @@ describe("CI workflow contract", () => {
       "better-sqlite3",
       "@libsql/client",
       "@electric-sql/pglite",
+      "postgres",
     ]);
     expect(script).toContain(
       'npm install "$TARBALL_PATH" $OPTIONAL_PEER_SPECS >/dev/null',
