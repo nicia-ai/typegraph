@@ -2,10 +2,17 @@ import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import {
+  isBundledAtomicMutationPrograms,
   reachableAtomicMutationProgramVariants,
+  replaceRegisteredAtomicMutationPrograms,
   resolveAtomicMutationPrograms,
   withAtomicMutationProgramDispatchObserver,
 } from "../src/backend/capabilities/atomic-mutation-program";
+import {
+  isBundledAtomicSqlProgram,
+  replaceRegisteredAtomicSqlProgram,
+  resolveRegisteredAtomicSqlBatchExecutor,
+} from "../src/backend/capabilities/atomic-sql-program";
 import { deriveBackend } from "../src/backend/derive-backend";
 import { createPostgresBackend } from "../src/backend/drizzle/postgres";
 import { createLocalPgliteBackend } from "../src/backend/postgres/pglite";
@@ -47,7 +54,9 @@ describe("interactive PostgreSQL atomic mutation routing", () => {
     const backend = createPostgresBackend(local.db, { vector: false });
     const rawFunctions = new Set<unknown>();
     const descriptors = vi.spyOn(Object, "getOwnPropertyDescriptors");
+    const entries = vi.spyOn(Object, "entries");
     const readsByTransaction: number[] = [];
+    const entriesByTransaction: number[] = [];
     try {
       for (const transactionIndex of [0, 1]) {
         await backend.transaction((raw) => {
@@ -58,15 +67,18 @@ describe("interactive PostgreSQL atomic mutation routing", () => {
             resolveAtomicMutationPrograms(gated),
           );
           expect(gatedProfile).not.toBe(rawProfile);
-          expect(gatedProfile.replaceNodes?.maxEntries).toEqual(
+          expect(gatedProfile.replaceNodes?.maxEntries).toBe(
             rawProfile.replaceNodes?.maxEntries,
           );
           expect(gatedProfile.mutateNodes?.maxEntries).toBe(
             rawProfile.mutateNodes?.maxEntries,
           );
-          expect(gatedProfile.mutateEdges?.maxEntries).toEqual(
+          expect(gatedProfile.mutateEdges?.maxEntries).toBe(
             rawProfile.mutateEdges?.maxEntries,
           );
+          entriesByTransaction[transactionIndex] = entries.mock.calls.filter(
+            ([value]) => value === rawProfile,
+          ).length;
           return Promise.resolve();
         });
         const reads = descriptors.mock.calls.filter(([value]) =>
@@ -76,8 +88,47 @@ describe("interactive PostgreSQL atomic mutation routing", () => {
       }
       expect(readsByTransaction[0]).toBeGreaterThan(0);
       expect(readsByTransaction[1]).toBe(readsByTransaction[0]);
+      expect(entriesByTransaction[0]).toBeGreaterThan(0);
+      expect(entriesByTransaction[1]).toBe(0);
     } finally {
+      entries.mockRestore();
       descriptors.mockRestore();
+      await local.backend.close();
+    }
+  });
+
+  it("checks each session's bundled registrations after the shape is cached", async () => {
+    const local = await createLocalPgliteBackend({ vector: false });
+    const backend = createPostgresBackend(local.db, { vector: false });
+    try {
+      await backend.transaction((raw) => {
+        enterOperation(openTransactionSession(raw));
+        return Promise.resolve();
+      });
+      for (const unbundled of ["mutation", "sql"] as const) {
+        await backend.transaction((raw) => {
+          if (unbundled === "mutation") {
+            replaceRegisteredAtomicMutationPrograms(
+              raw,
+              requireDefined(resolveAtomicMutationPrograms(raw)),
+              false,
+            );
+          } else {
+            replaceRegisteredAtomicSqlProgram(
+              raw,
+              requireDefined(resolveRegisteredAtomicSqlBatchExecutor(raw)),
+              false,
+            );
+          }
+          const gated = enterOperation(openTransactionSession(raw)).backend;
+          expect(isBundledAtomicMutationPrograms(gated)).toBe(
+            unbundled !== "mutation",
+          );
+          expect(isBundledAtomicSqlProgram(gated)).toBe(unbundled !== "sql");
+          return Promise.resolve();
+        });
+      }
+    } finally {
       await local.backend.close();
     }
   });

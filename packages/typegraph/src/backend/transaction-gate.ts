@@ -1550,10 +1550,23 @@ type CachedAtomicProgram = Readonly<{
 
 type CachedAtomicProfile = Readonly<{
   programs: readonly CachedAtomicProgram[];
-  programsBundled: boolean;
-  allTrusted: boolean;
-  sqlBatchTrusted: boolean;
 }>;
+
+function atomicProgramProperties(
+  fn: (...args: readonly unknown[]) => unknown,
+): CachedAtomicProgram["properties"] {
+  const descriptors = Object.getOwnPropertyDescriptors(fn);
+  return Reflect.ownKeys(descriptors).flatMap((property) => {
+    if (
+      property === "length" ||
+      property === "name" ||
+      property === "prototype"
+    )
+      return [];
+    const descriptor = descriptors[property as keyof typeof descriptors];
+    return descriptor === undefined ? [] : [{ key: property, descriptor }];
+  });
+}
 
 // A lazy factory's shape token is shared by its sessions, unlike the session
 // backend itself. The token is private to that factory and its eager key shape.
@@ -1577,27 +1590,25 @@ function cachedAtomicProfile(
   // in its provenance chain. Only the factory's exact session gets this cache.
   const shape = base === raw ? getLazyBackendShapeToken(base) : undefined;
   if (shape === undefined) return undefined;
-  const hit = ATOMIC_PROFILE_BY_BUNDLED_SHAPE.get(shape);
-  if (hit !== undefined) return hit;
   const programsBundled =
     programsBundledOption ?? isBundledAtomicMutationPrograms(raw);
   const sqlBatchBundled =
     sqlBatchBundledOption ?? isBundledAtomicSqlProgram(raw);
   if (!programsBundled || (sqlBatchExecutor !== undefined && !sqlBatchBundled))
     return undefined;
+  const hit = ATOMIC_PROFILE_BY_BUNDLED_SHAPE.get(shape);
+  if (hit !== undefined) return hit;
   const programs = Object.entries(profile ?? {}).flatMap(([key, value]) => {
     if (typeof value !== "function") return [];
-    const descriptors = Object.getOwnPropertyDescriptors(value);
-    const properties = Reflect.ownKeys(descriptors).flatMap((property) => {
-      if (
-        property === "length" ||
-        property === "name" ||
-        property === "prototype"
-      )
-        return [];
-      const descriptor = descriptors[property as keyof typeof descriptors];
-      return descriptor === undefined ? [] : [{ key: property, descriptor }];
-    });
+    const properties = atomicProgramProperties(
+      value as (...args: readonly unknown[]) => unknown,
+    ).map((property) => ({
+      ...property,
+      descriptor:
+        "value" in property.descriptor ?
+          { ...property.descriptor, value: undefined }
+        : property.descriptor,
+    }));
     return [
       {
         key: key as keyof AtomicMutationProgramRegistration,
@@ -1613,12 +1624,7 @@ function cachedAtomicProfile(
   ) {
     return undefined;
   }
-  const result = {
-    programs,
-    programsBundled,
-    allTrusted: programsBundled,
-    sqlBatchTrusted: sqlBatchBundled,
-  };
+  const result = { programs };
   ATOMIC_PROFILE_BY_BUNDLED_SHAPE.set(shape, result);
   return result;
 }
@@ -1675,12 +1681,11 @@ function registerGatedAtomicPrograms(
   );
   if (sqlBatchExecutor !== undefined) {
     const sqlBatchTrusted =
-      cached?.sqlBatchTrusted ??
-      ((options?.rawSqlBatchBundled ?? isBundledAtomicSqlProgram(raw)) ||
-        isTrustedBundledMember(
-          "atomicSqlProgram.executeAtomicBatch",
-          sqlBatchExecutor,
-        ));
+      (options?.rawSqlBatchBundled ?? isBundledAtomicSqlProgram(raw)) ||
+      isTrustedBundledMember(
+        "atomicSqlProgram.executeAtomicBatch",
+        sqlBatchExecutor,
+      );
     const gatedBatchExecutor: AtomicSqlBatchExecutor = <TRow>(
       statements: Parameters<AtomicSqlBatchExecutor>[0],
     ): Promise<readonly (readonly TRow[])[]> =>
@@ -1712,14 +1717,13 @@ function registerGatedAtomicPrograms(
 
   if (profile !== undefined) {
     const programsBundled =
-      cached?.programsBundled ??
       options?.rawMutationProgramsBundled ??
       isBundledAtomicMutationPrograms(raw);
     const wrappedProfile = Object.create(Object.prototype) as Record<
       string,
       unknown
     >;
-    let allTrusted = cached?.allTrusted ?? programsBundled;
+    let allTrusted = programsBundled;
     const entries =
       cached?.programs ??
       Object.entries(profile).map(([key]) => ({
@@ -1747,18 +1751,8 @@ function registerGatedAtomicPrograms(
             fnTrusted,
           );
         if (cached === undefined) {
-          const descriptors = Object.getOwnPropertyDescriptors(fn);
-          for (const property of Reflect.ownKeys(descriptors)) {
-            if (
-              property === "length" ||
-              property === "name" ||
-              property === "prototype"
-            )
-              continue;
-            const descriptor =
-              descriptors[property as keyof typeof descriptors];
-            if (descriptor !== undefined)
-              Object.defineProperty(wrapped, property, descriptor);
+          for (const property of atomicProgramProperties(fn)) {
+            Object.defineProperty(wrapped, property.key, property.descriptor);
           }
         } else {
           copyCachedProgramProperties(wrapped, fn, program.properties);
