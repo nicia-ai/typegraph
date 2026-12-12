@@ -61,3 +61,41 @@ describe.each(["sqlite", "pglite"] as const)(
     );
   },
 );
+
+describe("concurrent atomic program transactions", () => {
+  it("dooms only the transaction whose program fails", async () => {
+    const injector = await createTransactionFaultInjector("pglite", {
+      shape: "23505",
+      failAtStatementMatching: (_sql, params) => params.includes("faulted"),
+    });
+    try {
+      const [store] = await createStoreWithSchema(graph, injector.backend);
+      injector.arm();
+      const [failed, succeeded] = await Promise.all([
+        store
+          .transaction(async (transaction) => {
+            const failedWrite = await transaction.nodes.Note.bulkCreate([
+              { id: "faulted", props: { text: "failed" } },
+            ]).catch((error: unknown) => error);
+            expect(failedWrite).toBeInstanceOf(Error);
+            return transaction.nodes.Note.count().catch(
+              (error: unknown) => error,
+            );
+          })
+          .catch((error: unknown) => error),
+        store.transaction(async (transaction) => {
+          await transaction.nodes.Note.bulkCreate([
+            { id: "healthy", props: { text: "committed" } },
+          ]);
+          return transaction.nodes.Note.count();
+        }),
+      ]);
+      expect(injector.lastFault()).toBeDefined();
+      expect(failed).toMatchObject({ code: "TRANSACTION_DOOMED" });
+      expect(succeeded).toBe(1);
+      expect(await store.nodes.Note.count()).toBe(1);
+    } finally {
+      await injector.close();
+    }
+  });
+});

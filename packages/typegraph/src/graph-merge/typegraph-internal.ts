@@ -98,7 +98,6 @@ export { getDialect } from "../query/dialect";
 export { sql } from "../query/sql-fragment";
 export {
   asCompiledReadRowsSql,
-  asCompiledRowsSql,
   asCompiledStatementSql,
 } from "../query/sql-intent";
 export { orientCompositionEndpoints } from "../registry/composition-relation";

@@ -160,7 +160,7 @@ export function recordBundledMemberFunction(
 }
 
 /** Whether `key` names a nested operation sub-object on a transaction backend. */
-export function isBundledSubObjectKey(key: PropertyKey): boolean {
+function isBundledSubObjectKey(key: PropertyKey): boolean {
   return BUNDLED_SUB_OBJECT_KEYS.has(key);
 }
 

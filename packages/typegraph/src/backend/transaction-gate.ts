@@ -56,6 +56,7 @@ import {
   pushSavepointFrame,
   type SavepointFrame,
 } from "../store/native-transaction-state";
+import { createDataKeyedBag } from "../utils/object";
 import { carriesEngineSqlState } from "../utils/sql-errors";
 import {
   type BundledExecuteStatementFunction,
@@ -310,42 +311,6 @@ export function registerGateUnitCallbacks(callbacks: GateUnitCallbacks): void {
   gateUnitCallbacks = callbacks;
 }
 
-/**
- * Non-invasive port-call observer used by statement-budget tests to observe
- * unmodified bundled transaction backends without wrapping them in
- * `deriveBackend`. Zero overhead when no observer is registered.
- *
- * @internal
- */
-export type TransactionGateCallObserver = (
-  member: PropertyKey,
-  firstArgument: unknown,
-) => void;
-
-let gateCallObservers: WeakMap<object, TransactionGateCallObserver> | undefined;
-
-/**
- * Attaches a read-only call observer to a raw transaction backend before it
- * enters `wrapTransactionWithGate`.
- *
- * @internal
- */
-export function registerTransactionGateCallObserver(
-  tx: object,
-  observer: TransactionGateCallObserver,
-): void {
-  gateCallObservers ??= new WeakMap();
-  gateCallObservers.set(tx, observer);
-}
-
-function notifyGateCallObserver(
-  state: GateState,
-  member: PropertyKey,
-  firstArgument: unknown,
-): void {
-  gateCallObservers?.get(state.raw)?.(member, firstArgument);
-}
-
 interface GateState {
   readonly raw: TransactionBackend;
   readonly native: NativeTransactionState;
@@ -428,12 +393,12 @@ const NO_CHANGE_RESOLUTION_MEMBERS: ReadonlySet<PropertyKey> = new Set([
   "atomicMutationProgram.mutateEdges",
 ]);
 
-export type InsertRejectionContext = Readonly<{
+type InsertRejectionContext = Readonly<{
   member: object;
   firstArgument: unknown;
 }>;
 
-export type StatementOutcome =
+type StatementOutcome =
   | Readonly<{ status: "resolved"; value: unknown }>
   | Readonly<{
       status: "rejected";
@@ -876,9 +841,7 @@ function executeGatedMethod(
   memberTrustedBundled: boolean,
 ): unknown {
   const state = carrier[GATE_STATE];
-  if (gateCallObservers !== undefined) {
-    notifyGateCallObserver(state, member, args[0]);
-  }
+  /* @testGateCall state, member, args[0] */
   const native = state.native;
   if (
     cleanup === undefined &&
@@ -1243,9 +1206,7 @@ function createFastBundledCommandPort(
   let slowCarrier: GatedCarrier | undefined;
 
   const gatedExecute: GraphCommandPort["execute"] = (command, context) => {
-    if (gateCallObservers !== undefined) {
-      notifyGateCallObserver(state, "commands.execute", command);
-    }
+    /* @testGateCall state, "commands.execute", command */
     if (
       native.doom.failure === undefined &&
       native.engine.status === "live" &&
@@ -1337,9 +1298,7 @@ function createGatedCommandPort(
     isTrustedBundledMember("commands.execute", executeFunction);
   let probeCounter = 0;
   const gatedExecute: GraphCommandPort["execute"] = (command, context) => {
-    if (gateCallObservers !== undefined) {
-      notifyGateCallObserver(state, "commands.execute", command);
-    }
+    /* @testGateCall state, "commands.execute", command */
     if (executeFunction === undefined) {
       return executeGatedCall(
         carrier,
@@ -1565,6 +1524,109 @@ function createGatedSubObject(
   return wrapped;
 }
 
+type CachedAtomicProgram = Readonly<{
+  key: keyof AtomicMutationProgramRegistration;
+  qualified: string;
+  properties: readonly Readonly<{
+    key: PropertyKey;
+    descriptor: PropertyDescriptor;
+  }>[];
+}>;
+
+type CachedAtomicProfile = Readonly<{
+  programs: readonly CachedAtomicProgram[];
+  programsBundled: boolean;
+  allTrusted: boolean;
+  sqlBatchTrusted: boolean;
+}>;
+
+// A lazy factory's shape token is shared by its sessions, unlike the session
+// backend itself. The token is private to that factory and its eager key shape.
+const ATOMIC_PROFILE_BY_BUNDLED_SHAPE = new WeakMap<
+  object,
+  CachedAtomicProfile
+>();
+
+function cachedAtomicProfile(
+  carrier: GatedCarrier,
+  raw: TransactionBackend,
+  profile: AtomicMutationProgramRegistration | undefined,
+  sqlBatchExecutor: AtomicSqlBatchExecutor | undefined,
+  programsBundledOption: boolean | undefined,
+  sqlBatchBundledOption: boolean | undefined,
+): CachedAtomicProfile | undefined {
+  // An operation-bound custom Proxy may hide this otherwise required symbol.
+  const state = (carrier as Partial<GatedCarrier>)[GATE_STATE];
+  const base = state?.bundledSavepointOwner;
+  // A derived session can replace a program while retaining the factory base
+  // in its provenance chain. Only the factory's exact session gets this cache.
+  const shape = base === raw ? getLazyBackendShapeToken(base) : undefined;
+  if (shape === undefined) return undefined;
+  const hit = ATOMIC_PROFILE_BY_BUNDLED_SHAPE.get(shape);
+  if (hit !== undefined) return hit;
+  const programsBundled =
+    programsBundledOption ?? isBundledAtomicMutationPrograms(raw);
+  const sqlBatchBundled =
+    sqlBatchBundledOption ?? isBundledAtomicSqlProgram(raw);
+  if (!programsBundled || (sqlBatchExecutor !== undefined && !sqlBatchBundled))
+    return undefined;
+  const programs = Object.entries(profile ?? {}).flatMap(([key, value]) => {
+    if (typeof value !== "function") return [];
+    const descriptors = Object.getOwnPropertyDescriptors(value);
+    const properties = Reflect.ownKeys(descriptors).flatMap((property) => {
+      if (
+        property === "length" ||
+        property === "name" ||
+        property === "prototype"
+      )
+        return [];
+      const descriptor = descriptors[property as keyof typeof descriptors];
+      return descriptor === undefined ? [] : [{ key: property, descriptor }];
+    });
+    return [
+      {
+        key: key as keyof AtomicMutationProgramRegistration,
+        qualified: `atomicMutationProgram.${key}`,
+        properties,
+      },
+    ];
+  });
+  if (
+    programs.some((program) =>
+      program.properties.some((property) => !("value" in property.descriptor)),
+    )
+  ) {
+    return undefined;
+  }
+  const result = {
+    programs,
+    programsBundled,
+    allTrusted: programsBundled,
+    sqlBatchTrusted: sqlBatchBundled,
+  };
+  ATOMIC_PROFILE_BY_BUNDLED_SHAPE.set(shape, result);
+  return result;
+}
+
+function copyCachedProgramProperties(
+  wrapped: (...args: readonly unknown[]) => unknown,
+  fn: (...args: readonly unknown[]) => unknown,
+  properties: CachedAtomicProgram["properties"],
+): void {
+  if (properties.length === 0) return;
+  const descriptors: PropertyDescriptorMap = createDataKeyedBag();
+  for (const property of properties) {
+    // Metadata objects such as maxEntries are minted per session. Preserve
+    // their current values and descriptor flags without enumerating the fn.
+    const value: unknown = Reflect.get(fn, property.key);
+    descriptors[property.key] =
+      "value" in property.descriptor ?
+        { ...property.descriptor, value }
+      : property.descriptor;
+  }
+  Object.defineProperties(wrapped, descriptors);
+}
+
 function registerGatedAtomicPrograms(
   gated: TransactionBackend,
   carrier: GatedCarrier,
@@ -1584,15 +1646,26 @@ function registerGatedAtomicPrograms(
     (resolveRegisteredAtomicSqlBatchExecutor(eligibilityTarget) === undefined ?
       undefined
     : resolveRegisteredAtomicSqlBatchExecutor(raw));
+  const profile =
+    options?.rawMutationPrograms ??
+    (resolveAtomicMutationPrograms(eligibilityTarget) === undefined ? undefined
+    : resolveAtomicMutationPrograms(raw));
+  const cached = cachedAtomicProfile(
+    carrier,
+    raw,
+    profile,
+    sqlBatchExecutor,
+    options?.rawMutationProgramsBundled,
+    options?.rawSqlBatchBundled,
+  );
   if (sqlBatchExecutor !== undefined) {
-    const sqlBatchBundled =
-      options?.rawSqlBatchBundled ?? isBundledAtomicSqlProgram(raw);
     const sqlBatchTrusted =
-      sqlBatchBundled ||
-      isTrustedBundledMember(
-        "atomicSqlProgram.executeAtomicBatch",
-        sqlBatchExecutor,
-      );
+      cached?.sqlBatchTrusted ??
+      ((options?.rawSqlBatchBundled ?? isBundledAtomicSqlProgram(raw)) ||
+        isTrustedBundledMember(
+          "atomicSqlProgram.executeAtomicBatch",
+          sqlBatchExecutor,
+        ));
     const gatedBatchExecutor: AtomicSqlBatchExecutor = <TRow>(
       statements: Parameters<AtomicSqlBatchExecutor>[0],
     ): Promise<readonly (readonly TRow[])[]> =>
@@ -1622,23 +1695,29 @@ function registerGatedAtomicPrograms(
     }
   }
 
-  const profile =
-    options?.rawMutationPrograms ??
-    (resolveAtomicMutationPrograms(eligibilityTarget) === undefined ? undefined
-    : resolveAtomicMutationPrograms(raw));
   if (profile !== undefined) {
     const programsBundled =
+      cached?.programsBundled ??
       options?.rawMutationProgramsBundled ??
       isBundledAtomicMutationPrograms(raw);
     const wrappedProfile = Object.create(Object.prototype) as Record<
       string,
       unknown
     >;
-    let allTrusted = programsBundled;
-    for (const [key, value] of Object.entries(profile)) {
+    let allTrusted = cached?.allTrusted ?? programsBundled;
+    const entries =
+      cached?.programs ??
+      Object.entries(profile).map(([key]) => ({
+        key: key as keyof AtomicMutationProgramRegistration,
+        qualified: `atomicMutationProgram.${key}`,
+        properties: [],
+      }));
+    for (const program of entries) {
+      const { key } = program;
+      const value = profile[key];
       if (typeof value === "function") {
         const fn = value as (...args: readonly unknown[]) => unknown;
-        const qualified = `atomicMutationProgram.${key}`;
+        const qualified = program.qualified;
         const fnTrusted =
           programsBundled || isTrustedBundledMember(qualified, fn);
         if (!fnTrusted) allTrusted = false;
@@ -1652,19 +1731,22 @@ function registerGatedAtomicPrograms(
             true,
             fnTrusted,
           );
-        const descriptors = Object.getOwnPropertyDescriptors(fn);
-        for (const property of Reflect.ownKeys(descriptors)) {
-          if (
-            property === "length" ||
-            property === "name" ||
-            property === "prototype"
-          ) {
-            continue;
+        if (cached === undefined) {
+          const descriptors = Object.getOwnPropertyDescriptors(fn);
+          for (const property of Reflect.ownKeys(descriptors)) {
+            if (
+              property === "length" ||
+              property === "name" ||
+              property === "prototype"
+            )
+              continue;
+            const descriptor =
+              descriptors[property as keyof typeof descriptors];
+            if (descriptor !== undefined)
+              Object.defineProperty(wrapped, property, descriptor);
           }
-          const descriptor = descriptors[property as keyof typeof descriptors];
-          if (descriptor !== undefined) {
-            Object.defineProperty(wrapped, property, descriptor);
-          }
+        } else {
+          copyCachedProgramProperties(wrapped, fn, program.properties);
         }
         wrappedProfile[key] = wrapped;
       } else {
@@ -2058,9 +2140,7 @@ function wrapCustomTransactionWithProxy<Engine extends TransactionBackend>(
     const memberTrustedBundled = isTrustedBundledMember(property, fn);
     if (memberClass === "raw") {
       const wrappedRaw = (...args: readonly unknown[]) => {
-        if (gateCallObservers !== undefined) {
-          notifyGateCallObserver(state, property, args[0]);
-        }
+        /* @testGateCall state, property, args[0] */
         const statementKind: StatementKind =
           memberTrustedBundled ? classifyRawCall(property, args[0]) : "effect";
         const cleanup = resolveRawCleanup(property, args[0], state.native);
@@ -2083,9 +2163,7 @@ function wrapCustomTransactionWithProxy<Engine extends TransactionBackend>(
     const statementKind: StatementKind =
       memberTrustedBundled ? memberClass : "effect";
     const wrappedFunction = (...args: readonly unknown[]) => {
-      if (gateCallObservers !== undefined) {
-        notifyGateCallObserver(state, property, args[0]);
-      }
+      /* @testGateCall state, property, args[0] */
       return executeGatedCall(
         ownerCarrier,
         property,
@@ -2270,9 +2348,7 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
         ) {
           return invokeDirect(fn, target, argc, a0, a1, a2, rest);
         }
-        if (gateCallObservers !== undefined) {
-          notifyGateCallObserver(state, key, a0);
-        }
+        /* @testGateCall state, key, a0 */
         const statementKind = classifyRawCall(key, a0);
         const cleanup = resolveRawCleanup(key, a0, native);
         if (
@@ -2447,9 +2523,7 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
         a1?: unknown,
         a2?: unknown,
       ) {
-        if (gateCallObservers !== undefined) {
-          notifyGateCallObserver(state, key, a0);
-        }
+        /* @testGateCall state, key, a0 */
         const argc = arguments.length;
         const rest =
           argc > 3 ?
@@ -2521,9 +2595,7 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
       a1?: unknown,
       a2?: unknown,
     ) {
-      if (gateCallObservers !== undefined) {
-        notifyGateCallObserver(state, key, a0);
-      }
+      /* @testGateCall state, key, a0 */
       const argc = arguments.length;
       const rest =
         argc > 3 ?

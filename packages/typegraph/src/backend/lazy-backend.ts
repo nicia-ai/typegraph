@@ -211,40 +211,11 @@ export function getAttachedLazyBackendGateState(
 }
 
 /**
- * Checks whether `backend` has a non-undefined member named `key` WITHOUT
- * materializing a lazy backend's member group or triggering gate wrapping.
- * Falls back to `Reflect.get(backend, key) !== undefined` on non-lazy backends.
- */
-export function hasDefinedBackendMember(backend: object, key: string): boolean {
-  const target = LAZY_TARGETS.get(backend);
-  if (target === undefined) {
-    return Reflect.get(backend, key) !== undefined;
-  }
-  if (Object.hasOwn(target, key)) {
-    return target[key] !== undefined;
-  }
-  const state = target[LAZY_STATE];
-  if (state === undefined) return false;
-  const eagerRaw = state.eagerRaw;
-  if (eagerRaw !== undefined && Object.hasOwn(eagerRaw, key)) {
-    return eagerRaw[key] !== undefined;
-  }
-  const rawGroups = state.rawGroups;
-  if (rawGroups !== undefined) {
-    const index = state.meta?.groupOfKey.get(key);
-    if (index !== undefined) {
-      const rawGroup = rawGroups[index];
-      if (rawGroup !== undefined) {
-        return Object.hasOwn(rawGroup, key) && rawGroup[key] !== undefined;
-      }
-    }
-  }
-  return state.meta?.definedKeys.has(key) === true;
-}
-
-/**
- * Returns a reusable {@link hasDefinedBackendMember} predicate bound to
- * `backend`, resolving the lazy target once instead of per member check.
+ * Returns a reusable predicate bound to `backend` that checks whether it has a
+ * non-undefined member named `key` WITHOUT materializing a lazy backend's
+ * member group or triggering gate wrapping, resolving the lazy target once
+ * instead of per member check. Falls back to
+ * `Reflect.get(backend, key) !== undefined` on non-lazy backends.
  */
 export function createDefinedMemberChecker(
   backend: object,

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import {
@@ -12,6 +12,10 @@ import { createLocalPgliteBackend } from "../src/backend/postgres/pglite";
 import { defineEdge, defineGraph, defineNode } from "../src/core";
 import { EndpointNotFoundError } from "../src/errors";
 import { createStoreWithSchema, createVerifiedStore } from "../src/store";
+import {
+  enterOperation,
+  openTransactionSession,
+} from "../src/store/operation-scope";
 import { requireDefined } from "../src/utils/presence";
 
 const Person = defineNode("Person", {
@@ -38,6 +42,46 @@ const graph = defineGraph({
 });
 
 describe("interactive PostgreSQL atomic mutation routing", () => {
+  it("reuses program metadata layout while preserving each session's values", async () => {
+    const local = await createLocalPgliteBackend({ vector: false });
+    const backend = createPostgresBackend(local.db, { vector: false });
+    const rawFunctions = new Set<unknown>();
+    const descriptors = vi.spyOn(Object, "getOwnPropertyDescriptors");
+    const readsByTransaction: number[] = [];
+    try {
+      for (const transactionIndex of [0, 1]) {
+        await backend.transaction((raw) => {
+          const rawProfile = requireDefined(resolveAtomicMutationPrograms(raw));
+          for (const fn of Object.values(rawProfile)) rawFunctions.add(fn);
+          const gated = enterOperation(openTransactionSession(raw)).backend;
+          const gatedProfile = requireDefined(
+            resolveAtomicMutationPrograms(gated),
+          );
+          expect(gatedProfile).not.toBe(rawProfile);
+          expect(gatedProfile.replaceNodes?.maxEntries).toEqual(
+            rawProfile.replaceNodes?.maxEntries,
+          );
+          expect(gatedProfile.mutateNodes?.maxEntries).toBe(
+            rawProfile.mutateNodes?.maxEntries,
+          );
+          expect(gatedProfile.mutateEdges?.maxEntries).toEqual(
+            rawProfile.mutateEdges?.maxEntries,
+          );
+          return Promise.resolve();
+        });
+        const reads = descriptors.mock.calls.filter(([value]) =>
+          rawFunctions.has(value),
+        );
+        readsByTransaction[transactionIndex] = reads.length;
+      }
+      expect(readsByTransaction[0]).toBeGreaterThan(0);
+      expect(readsByTransaction[1]).toBe(readsByTransaction[0]);
+    } finally {
+      descriptors.mockRestore();
+      await local.backend.close();
+    }
+  });
+
   it("dispatches every reachable family variant on a real engine", async () => {
     const local = await createLocalPgliteBackend({ vector: false });
     const backend = createPostgresBackend(local.db, { vector: false });
