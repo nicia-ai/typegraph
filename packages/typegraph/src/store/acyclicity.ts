@@ -43,7 +43,7 @@ import { type SqlSchema } from "../query/compiler/schema";
 import { getDialect } from "../query/dialect";
 import { type DialectAdapter } from "../query/dialect/types";
 import { countSqlParameters, type SqlFragment } from "../query/sql-fragment";
-import { asCompiledRowsSql } from "../query/sql-intent";
+import { asCompiledReadRowsSql } from "../query/sql-intent";
 import { compositionEdgeKindMembers } from "../registry/composition-relation";
 import { type KindRegistry } from "../registry/kind-registry";
 import { type RowMembership } from "../registry/row-membership";
@@ -746,7 +746,7 @@ async function runAcyclicityProbe<Row extends Readonly<{ origin_key: string }>>(
     witnessEdges,
   );
   try {
-    return await ctx.target.execute<Row>(asCompiledRowsSql(fragment));
+    return await ctx.target.execute<Row>(asCompiledReadRowsSql(fragment));
   } catch (error) {
     if (!isStatementCutShortError(error)) throw error;
     throw new EdgeAcyclicityIndeterminateError(

@@ -70,10 +70,18 @@ import {
   isBackendDerivedFrom,
 } from "../backend/derive-backend";
 import {
+  captureAdoptedNativeTransaction,
   resolveBoundTransactionHandle,
   usesObservedAdoptionInterval,
 } from "../backend/native-transaction-handle";
-import type { SavepointDecision } from "../backend/session-savepoint";
+import { SavepointRecoveryFailure } from "../backend/session-savepoint";
+import {
+  bindOperationGateTarget,
+  markGateSessionCallerOwned,
+  registerGateUnitCallbacks,
+  unwrapTransactionGate,
+  wrapTransactionWithGate,
+} from "../backend/transaction-gate";
 import type {
   AdapterBackend,
   AdoptedSchemaWriteTransaction,
@@ -87,6 +95,8 @@ import type {
 import { TransactionClosedError, TransactionDoomedError } from "../errors";
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 import {
+  activeSavepointFrame,
+  assertCommitNotDoomed,
   assertNativeTransactionLive,
   closeNativeTransactionCalls,
   doomNativeTransaction,
@@ -99,7 +109,7 @@ import type { ManagedWriteState } from "./operations/managed-write-state";
 import type { GraphWriteLock } from "./recorded-capture/clock";
 import type { RecordedSessionState } from "./recorded-capture/session-state";
 import { nativeTransactionStartRefusal } from "./root-savepoint-units";
-import { TRANSACTION_RUNTIME } from "./types";
+import { TRANSACTION_RUNTIME, type TransactionRuntime } from "./types";
 
 // Declared only and never exported: the brand cannot be spelled outside this
 // module. The ratchet test asserts both properties.
@@ -221,12 +231,6 @@ const SESSION_TRANSACTION: unique symbol = Symbol("typegraph.session");
 const OPERATION_SESSION: unique symbol = Symbol("typegraph.operation");
 const SESSION_CONTROL: unique symbol = Symbol("typegraph.sessionControl");
 const OPERATION_ROOT: unique symbol = Symbol("typegraph.operationRoot");
-const OPERATION_EFFECT_DISPATCH: unique symbol = Symbol(
-  "typegraph.operationEffectDispatch",
-);
-const OPERATION_ROLLBACK_RECOVERY: unique symbol = Symbol(
-  "typegraph.operationRollbackRecovery",
-);
 const OPERATION_PARENT: unique symbol = Symbol("typegraph.operationParent");
 const OPERATION_IN_FLIGHT: unique symbol = Symbol(
   "typegraph.operationInFlight",
@@ -337,10 +341,19 @@ export type Operation<Engine extends TransactionBackend = TransactionBackend> =
        * its session and {@link exitCall} has not yet released it.
        */
       [OPERATION_IN_FLIGHT]: boolean;
-      /** The acquired rollback callback currently owned by this call root. */
-      [OPERATION_ROLLBACK_RECOVERY]:
-        { failure: Readonly<{ cause: unknown }> | undefined } | undefined;
-      [OPERATION_EFFECT_DISPATCH]?: (() => void) | undefined;
+      /**
+       * Whether this root call has executed an unrolled-back effect-bearing
+       * statement outside a rolled-back savepoint unit (written by
+       * `transaction-gate.ts` and savepoint release propagation).
+       */
+      hasEffect: boolean;
+      /**
+       * First unproved effect-bearing statement rejection observed while this
+       * call ran on a live engine outside a savepoint frame, so in-call
+       * compensation can complete before the call boundary dooms the
+       * transaction on exit or failure.
+       */
+      unprovedEffectFailure: Readonly<{ cause: unknown }> | undefined;
     } & Readonly<{
       [OPERATION_SESSION]: TransactionSession<Engine>;
       /**
@@ -387,20 +400,67 @@ export type EntryScope = GraphBackend | TransactionSession;
  * mints below produce such a Store form, so naming the specialisation here
  * grants nothing the caller did not already hold.
  */
+type SessionUnitView = Readonly<{
+  [SESSION_LIFETIME]?: () => void;
+  native: NativeTransactionState;
+  boundHandle: object | undefined;
+}>;
+
+registerGateUnitCallbacks({
+  openUnit(session, ownerOp) {
+    openSessionUnit(session as SessionUnitView, ownerOp);
+  },
+  closeUnit(session) {
+    closeSessionUnit(session as SessionUnitView);
+  },
+});
+
 export function openTransactionSession<
   Engine extends TransactionBackend = TransactionBackend,
 >(transaction: StoreTransactionBackend<Engine>): TransactionSession<Engine> {
+  const native = resolveNativeTransactionState(transaction);
   /* eslint-disable no-restricted-syntax -- This module is the mint: a session over a transaction the Store opened or joined is built here and nowhere else. */
+  const gated = wrapTransactionWithGate(
+    transaction as unknown as Engine,
+    native,
+  );
   return {
-    [SESSION_TRANSACTION]: transaction,
-    [SESSION_CONTROL]: transaction,
+    [SESSION_TRANSACTION]: gated,
+    [SESSION_CONTROL]: gated,
     heldGraphWriteLocks: new Map<string, Promise<GraphWriteLock>>(),
     managedWrite: { writeSession: undefined, schemaFenceLeases: undefined },
-    native: resolveNativeTransactionState(transaction),
+    native,
     boundHandle: resolveBoundTransactionHandle(transaction),
     recorded: { binding: undefined },
   } as TransactionSession<Engine>;
   /* eslint-enable no-restricted-syntax */
+}
+
+/**
+ * Marks `session` as backing a caller-facing `TransactionContext` (created for
+ * `store.transaction`, `store.withTransaction`, `store.withRecordedTransaction`,
+ * or `store.withEvolvedTransaction`), as opposed to an internal single-operation
+ * auto-transaction.
+ */
+export function markTransactionSessionCallerOwned(
+  session: TransactionSession,
+): void {
+  markGateSessionCallerOwned(session[SESSION_CONTROL], session);
+}
+
+/**
+ * Invokes `adopt(externalTx)` while capturing its native transaction binding
+ * even if an adapter wrapper or Proxy hides the returned transaction from
+ * `boundTransactions`.
+ */
+export function adoptTransactionWithCapture<
+  TNativeTransaction,
+  Engine extends TransactionBackend = TransactionBackend,
+>(
+  adopt: (externalTx: TNativeTransaction) => StoreTransactionBackend<Engine>,
+  externalTx: TNativeTransaction,
+): StoreTransactionBackend<Engine> {
+  return captureAdoptedNativeTransaction(externalTx, () => adopt(externalTx));
 }
 
 /**
@@ -540,7 +600,7 @@ export function openRootTransaction<T>(
   // failure and returned.
   const run = async (session: TransactionSession): Promise<T> => {
     const result = await fn(session);
-    assertNativeTransactionLive(session.native);
+    assertCommitNotDoomed(session.native);
     return result;
   };
   if (opener !== undefined) return opener(run, options);
@@ -597,11 +657,22 @@ export function enterOperation(
     [OPERATION_ROOT]: undefined,
     [OPERATION_PARENT]: parent,
     [OPERATION_IN_FLIGHT]: false,
-    [OPERATION_ROLLBACK_RECOVERY]: undefined,
-    backend: session[SESSION_TRANSACTION],
-    control: session[SESSION_CONTROL],
+    hasEffect: false,
+    unprovedEffectFailure: undefined,
+    backend: parent?.backend ?? session[SESSION_TRANSACTION],
+    control: parent?.control ?? session[SESSION_CONTROL],
   } as unknown as MintedOperation;
   operation[OPERATION_ROOT] = parent?.[OPERATION_ROOT] ?? operation;
+  if (parent === undefined && session.native.calls.inFlight > 0) {
+    operation.backend = bindOperationGateTarget(
+      session[SESSION_TRANSACTION],
+      operation,
+    );
+    operation.control = bindOperationGateTarget(
+      session[SESSION_CONTROL],
+      operation,
+    );
+  }
   return operation;
 }
 
@@ -636,6 +707,9 @@ export function enterCall<Entry extends OperationEntry>(entry: Entry): Entry {
   if (!root[OPERATION_IN_FLIGHT]) {
     root[OPERATION_IN_FLIGHT] = true;
     countRootCall(entry[OPERATION_SESSION]);
+    if (entry[OPERATION_SESSION].native.calls.inFlight === 1) {
+      entry[OPERATION_SESSION].native.calls.activeRoot = root;
+    }
   }
   return entry;
 }
@@ -699,16 +773,95 @@ export async function settleStoreTransactionCallback<T>(
       });
     }
   }
-  assertNativeTransactionLive(session.native);
+  assertCommitNotDoomed(session.native);
   return result;
 }
 
-/** Prevents a normally returned callback from committing a late failed write. */
+const MAX_CAUSE_CHAIN_DEPTH = 16;
+
+function errorWrapsCause(outer: unknown, inner: unknown): boolean {
+  if (outer === inner) return true;
+  let current: unknown = outer;
+  for (let depth = 0; depth < MAX_CAUSE_CHAIN_DEPTH; depth += 1) {
+    if (
+      typeof current !== "object" ||
+      current === null ||
+      !("cause" in current)
+    ) {
+      return false;
+    }
+    current = (current as { cause?: unknown }).cause;
+    if (current === inner) return true;
+  }
+  return false;
+}
+
+function shouldUpgradeRecordedFailure(
+  recorded: unknown,
+  translated: unknown,
+): boolean {
+  return (
+    !(translated instanceof TransactionDoomedError) &&
+    !(recorded instanceof SavepointRecoveryFailure) &&
+    errorWrapsCause(translated, recorded)
+  );
+}
+
+/**
+ * Records a write call failure on its native transaction: if the call made an
+ * unrolled-back effect (G2), or failed after the transaction callback already
+ * settled, marks the active savepoint frame pending or dooms the transaction.
+ *
+ * When a statement-level error was already recorded before the Store boundary
+ * translated it into the typed error the call actually rejects with, upgrade
+ * the recorded cause so `TransactionDoomedError.cause` names that translated
+ * error rather than the pre-translation internal failure (G2), while keeping
+ * an explicit `SavepointRecoveryFailure` intact.
+ */
 export function failWriteCall(entry: OperationEntry, failure: unknown): void {
   if (!(OPERATION_SESSION in entry) || entry[OPERATION_PARENT] !== undefined) {
     return;
   }
+  const root = entry[OPERATION_ROOT];
   const session: SessionCallbackView = entry[OPERATION_SESSION];
+  const frame = activeSavepointFrame(session.native);
+  if (
+    session.native.doom.failure !== undefined &&
+    shouldUpgradeRecordedFailure(session.native.doom.failure.cause, failure)
+  ) {
+    session.native.doom.failure = { cause: failure };
+  }
+  if (
+    session.native.engine.failure !== undefined &&
+    shouldUpgradeRecordedFailure(session.native.engine.failure.cause, failure)
+  ) {
+    session.native.engine.failure = { cause: failure };
+  }
+  if (
+    frame?.failure !== undefined &&
+    shouldUpgradeRecordedFailure(frame.failure.cause, failure)
+  ) {
+    frame.failure = { cause: failure };
+  }
+  if (root.hasEffect || root.unprovedEffectFailure !== undefined) {
+    const rawCause = root.unprovedEffectFailure?.cause;
+    const doomCause =
+      rawCause === undefined ? failure
+      : shouldUpgradeRecordedFailure(rawCause, failure) ? failure
+      : rawCause;
+    if (frame === undefined) {
+      const engineSavepoint = session.native.engineSavepointRecoveries.at(-1);
+      if (engineSavepoint === undefined) {
+        doomNativeTransaction(session.native, doomCause);
+      } else {
+        engineSavepoint.failure ??= { cause: doomCause };
+      }
+    } else {
+      if (frame.status === "open") frame.status = "pending";
+      frame.hasEffect = true;
+      frame.failure ??= { cause: doomCause };
+    }
+  }
   if (
     session[SESSION_CALLBACK]?.refusal !== undefined ||
     isNativeTransactionEnding(session.native)
@@ -725,7 +878,26 @@ export function exitCall(entry: OperationEntry): void {
   const root = entry[OPERATION_ROOT];
   if (!root[OPERATION_IN_FLIGHT]) return;
   root[OPERATION_IN_FLIGHT] = false;
-  releaseRootCall(entry[OPERATION_SESSION]);
+  const session = entry[OPERATION_SESSION];
+  if (root.unprovedEffectFailure !== undefined) {
+    const frame = activeSavepointFrame(session.native);
+    if (frame === undefined) {
+      const engineSavepoint = session.native.engineSavepointRecoveries.at(-1);
+      if (engineSavepoint === undefined) {
+        doomNativeTransaction(session.native, root.unprovedEffectFailure.cause);
+      } else {
+        engineSavepoint.failure ??= root.unprovedEffectFailure;
+      }
+    } else {
+      if (frame.status === "open") frame.status = "pending";
+      frame.hasEffect = true;
+      frame.failure ??= root.unprovedEffectFailure;
+    }
+  }
+  if (session.native.calls.activeRoot === root) {
+    session.native.calls.activeRoot = undefined;
+  }
+  releaseRootCall(session);
 }
 
 /**
@@ -890,21 +1062,19 @@ export function assertTransactionSessionOpen(
  * root call or an engine read is running beside it.
  */
 function callRefusal(
-  session: TransactionSession,
-  root: Operation | undefined,
+  session: SessionUnitView,
+  root: object | undefined,
   kind: "call" | "read" | "unit" = "call",
 ): Error | undefined {
-  const recovery = root?.[OPERATION_ROLLBACK_RECOVERY];
-  const recoveryFailure = recovery?.failure;
-  if (recoveryFailure !== undefined) {
-    return new TransactionDoomedError({ cause: recoveryFailure.cause });
-  }
   return nativeTransactionStartRefusal(session.native, {
     layer: "store",
     kind,
     at: session.boundHandle,
     root,
-    rootInFlight: root?.[OPERATION_IN_FLIGHT] ?? false,
+    rootInFlight:
+      (root as { [OPERATION_IN_FLIGHT]?: boolean } | undefined)?.[
+        OPERATION_IN_FLIGHT
+      ] === true,
   });
 }
 
@@ -998,18 +1168,32 @@ export function admitAdoptedSession<Engine extends TransactionBackend>(
  * `finally`. The pooled root has no session
  * and opens nothing.
  */
-export function openOperationUnit(entry: OperationEntry): void {
-  if (!(OPERATION_SESSION in entry)) return;
-  const session = entry[OPERATION_SESSION];
+function openSessionUnit(
+  session: SessionUnitView,
+  root: object | undefined,
+): void {
   const calls = session.native.calls;
-  const root = entry[OPERATION_ROOT];
   // An operation admitted before its transaction was doomed opens no unit on
   // it after: refused before the unit's savepoint statement.
-  assertTransactionSessionOpen(session);
+  session[SESSION_LIFETIME]?.();
   const refusal = callRefusal(session, root, "unit");
   if (refusal !== undefined) throw refusal;
   calls.unitDepth += 1;
   calls.unitRoot = root;
+}
+
+function closeSessionUnit(session: SessionUnitView): void {
+  const calls = session.native.calls;
+  calls.unitDepth -= 1;
+  if (calls.unitDepth === 0) {
+    calls.unitRoot = undefined;
+    releaseNativeTransactionWork(session.native);
+  }
+}
+
+export function openOperationUnit(entry: OperationEntry): void {
+  if (!(OPERATION_SESSION in entry)) return;
+  openSessionUnit(entry[OPERATION_SESSION], entry[OPERATION_ROOT]);
 }
 
 /**
@@ -1034,12 +1218,7 @@ export async function runOperationUnit<T>(
 /** Closes the unit {@link openOperationUnit} opened for `entry`. */
 export function closeOperationUnit(entry: OperationEntry): void {
   if (!(OPERATION_SESSION in entry)) return;
-  const calls = entry[OPERATION_SESSION].native.calls;
-  calls.unitDepth -= 1;
-  if (calls.unitDepth === 0) {
-    calls.unitRoot = undefined;
-    releaseNativeTransactionWork(entry[OPERATION_SESSION].native);
-  }
+  closeSessionUnit(entry[OPERATION_SESSION]);
 }
 
 /**
@@ -1130,18 +1309,69 @@ function isRootBackend(
 // ---------------------------------------------------------------------------
 
 // Module-private: only `transactionRuntimeSession` puts a session on a
-// transaction context's runtime, and only `enterTransactionOperation` and
-// `transactionContextNativeState` read one back.
+// transaction context's internal runtime record, and only
+// `enterTransactionOperation` and `transactionContextNativeState` read it back.
 const RUNTIME_SESSION: unique symbol = Symbol("typegraph.runtimeSession");
 
+type SessionCarryingRuntime = Readonly<{
+  backend: StoreTransactionBackend;
+  [RUNTIME_SESSION]?: TransactionSession;
+}>;
+
+const TRANSACTION_RUNTIME_RECORDS: unique symbol = typeGraphGlobalSymbol(
+  "transaction-runtime-records-v1",
+);
+const globalWithTransactionRuntimeRecords = globalThis as typeof globalThis &
+  Readonly<{
+    [TRANSACTION_RUNTIME_RECORDS]?: WeakMap<object, SessionCarryingRuntime>;
+  }>;
+const transactionRuntimeRecords =
+  globalWithTransactionRuntimeRecords[TRANSACTION_RUNTIME_RECORDS] ??
+  (() => {
+    const transactionRuntimeRegistry = new WeakMap<
+      object,
+      SessionCarryingRuntime
+    >();
+    Object.defineProperty(
+      globalWithTransactionRuntimeRecords,
+      TRANSACTION_RUNTIME_RECORDS,
+      {
+        configurable: false,
+        enumerable: false,
+        value: transactionRuntimeRegistry,
+        writable: false,
+      },
+    );
+    return transactionRuntimeRegistry;
+  })();
+
 /**
- * THE refusal of a transaction context that carries no runtime port: a
- * context this copy of TypeGraph cannot read at all.
+ * Mints an opaque frozen {@link TransactionRuntime} handle backed by `record`
+ * in the internal runtime registry, exposing no properties on the handle.
  */
-export function requireTransactionRuntime<Runtime>(
-  transaction: Readonly<{ [TRANSACTION_RUNTIME]?: Runtime }>,
-): Runtime {
-  const runtime = transaction[TRANSACTION_RUNTIME];
+export function createTransactionRuntimeHandle<
+  Record extends SessionCarryingRuntime,
+>(record: Record): TransactionRuntime {
+  const handle = Object.freeze({}) as unknown as TransactionRuntime;
+  transactionRuntimeRecords.set(handle, record);
+  return handle;
+}
+
+/** Whether `handle` is a minted transaction runtime handle. */
+export function hasTransactionRuntimeRecord(handle: object): boolean {
+  return transactionRuntimeRecords.has(handle);
+}
+
+/**
+ * Non-generic internal lookup for the runtime record attached to a transaction
+ * handle, avoiding generic instantiation over the branded `TransactionSession`.
+ */
+function lookupTransactionRuntime(
+  transaction: Readonly<{ [TRANSACTION_RUNTIME]?: TransactionRuntime }>,
+): SessionCarryingRuntime {
+  const handle = transaction[TRANSACTION_RUNTIME];
+  const runtime =
+    handle === undefined ? undefined : transactionRuntimeRecords.get(handle);
   if (runtime === undefined) {
     throw new TypeError(
       "Cannot access this transaction's runtime port. The transaction may come from an incompatible TypeGraph version.",
@@ -1151,12 +1381,19 @@ export function requireTransactionRuntime<Runtime>(
 }
 
 /**
- * What a transaction context's runtime carries for its session, spread into
- * the runtime where the context is built: `session`, under a module-private
- * key. The runtime's public type names one `backend` and is spelled by the
- * API report, so the session travels beside it the way a query's operation
- * source travels beside its configuration; nothing is looked up from the
- * object.
+ * THE refusal of a transaction context that carries no recognised runtime
+ * handle: a context this copy of TypeGraph cannot read at all.
+ */
+export function requireTransactionRuntime<Runtime>(
+  transaction: Readonly<{ [TRANSACTION_RUNTIME]?: TransactionRuntime }>,
+): Runtime {
+  return lookupTransactionRuntime(transaction) as unknown as Runtime;
+}
+
+/**
+ * What a transaction context's internal runtime record carries for its
+ * session, spread into the record where the context is built: `session`,
+ * under a module-private key.
  */
 export function transactionRuntimeSession(
   session: TransactionSession,
@@ -1165,15 +1402,10 @@ export function transactionRuntimeSession(
 }
 
 /**
- * A transaction context as {@link enterTransactionOperation} reads it: its
- * runtime's transaction, in the Store form, and the session the runtime
- * carries when this module's carrier put one there.
+ * A transaction context as {@link enterTransactionOperation} accepts it.
  */
 type SessionCarryingContext = Readonly<{
-  [TRANSACTION_RUNTIME]?: Readonly<{
-    backend: StoreTransactionBackend;
-    [RUNTIME_SESSION]?: TransactionSession;
-  }>;
+  [TRANSACTION_RUNTIME]?: TransactionRuntime;
 }>;
 
 /**
@@ -1191,7 +1423,7 @@ type SessionCarryingContext = Readonly<{
 export function enterTransactionOperation(
   transaction: SessionCarryingContext,
 ): Operation {
-  const runtime = requireTransactionRuntime(transaction);
+  const runtime = lookupTransactionRuntime(transaction);
   return enterOperation(
     runtime[RUNTIME_SESSION] ?? openTransactionSession(runtime.backend),
   );
@@ -1209,7 +1441,7 @@ export function enterTransactionOperation(
 export function transactionContextNativeState(
   transaction: SessionCarryingContext,
 ): NativeTransactionState {
-  const runtime = requireTransactionRuntime(transaction);
+  const runtime = lookupTransactionRuntime(transaction);
   return (
     runtime[RUNTIME_SESSION]?.native ??
     resolveNativeTransactionState(runtime.backend)
@@ -1241,7 +1473,7 @@ export function decorateOperation<Engine extends TransactionBackend>(
     [OPERATION_ROOT]: operation[OPERATION_ROOT],
     [OPERATION_PARENT]: operation[OPERATION_PARENT],
     [OPERATION_IN_FLIGHT]: false,
-    [OPERATION_ROLLBACK_RECOVERY]: undefined,
+    hasEffect: false,
     backend: decorated,
     control,
   } as Operation;
@@ -1287,7 +1519,7 @@ export function portOperationEntry(entry: OperationEntry): OperationEntry {
     [OPERATION_ROOT]: undefined,
     [OPERATION_PARENT]: undefined,
     [OPERATION_IN_FLIGHT]: false,
-    [OPERATION_ROLLBACK_RECOVERY]: undefined,
+    hasEffect: false,
     backend: entry.backend,
     control: session[SESSION_CONTROL],
   } as unknown as MintedOperation;
@@ -1346,9 +1578,15 @@ export function isSessionStatementSurface(
 ): boolean {
   if (surfaceSession(target) === session) return true;
   const chain: readonly object[] = backendDerivationChain(target);
+  const control = session[SESSION_CONTROL];
+  const transaction = session[SESSION_TRANSACTION];
+  const rawControl = unwrapTransactionGate(control);
+  const rawTransaction = unwrapTransactionGate(transaction);
   return (
-    chain.includes(session[SESSION_CONTROL]) ||
-    chain.includes(session[SESSION_TRANSACTION])
+    chain.includes(control) ||
+    chain.includes(transaction) ||
+    chain.includes(rawControl) ||
+    chain.includes(rawTransaction)
   );
 }
 
@@ -1371,69 +1609,30 @@ export function operationEntrySession(
   return OPERATION_SESSION in entry ? entry[OPERATION_SESSION] : undefined;
 }
 
+/** Propagates a released savepoint frame's effect flag to `entry`'s root call. */
+export function markOperationEffectApplied(entry: OperationEntry): void {
+  if (OPERATION_SESSION in entry) {
+    entry[OPERATION_ROOT].hasEffect = true;
+  }
+}
+
 /**
- * Only an actual savepoint callback can accept a possible write failure.
- * Merely reserving an operation unit does not prove that it can roll back.
+ * Whether `entry`'s native transaction (or its active savepoint frame) is
+ * doomed, aborted, or ended so a composite caller must not swallow a row
+ * failure as a per-row value (G2).
  */
-export async function withOperationRollbackRecovery<T>(
-  entry: OperationEntry,
-  run: () => Promise<SavepointDecision<T>>,
-): Promise<SavepointDecision<T>> {
-  if (!(OPERATION_SESSION in entry)) return run();
-  const root = entry[OPERATION_ROOT];
-  const enclosing = root[OPERATION_ROLLBACK_RECOVERY];
-  const recovery: NonNullable<Operation[typeof OPERATION_ROLLBACK_RECOVERY]> = {
-    failure: undefined,
-  };
-  root[OPERATION_ROLLBACK_RECOVERY] = recovery;
-  try {
-    const decision = await run();
-    if (decision.action === "release" && recovery.failure !== undefined) {
-      throw recovery.failure.cause;
-    }
-    return decision;
-  } finally {
-    root[OPERATION_ROLLBACK_RECOVERY] = enclosing;
+export function isOperationDoomed(entry: OperationEntry): boolean {
+  if (!(OPERATION_SESSION in entry)) return false;
+  const native = entry[OPERATION_SESSION].native;
+  if (
+    native.doom.failure !== undefined ||
+    native.engine.status === "aborted" ||
+    native.engine.status === "ended"
+  ) {
+    return true;
   }
-}
-
-/** Records a rejected write whose effects the caller cannot rule out. */
-export function recordPossibleOperationEffects(
-  entry: OperationEntry,
-  cause: unknown,
-): void {
-  if (!(OPERATION_SESSION in entry)) return;
-  const recovery = entry[OPERATION_ROOT][OPERATION_ROLLBACK_RECOVERY];
-  if (recovery === undefined)
-    doomNativeTransaction(entry[OPERATION_SESSION].native, cause);
-  else recovery.failure ??= { cause };
-}
-
-/** Marks the first write at its actual member-dispatch boundary. */
-export function observeOperationEffectDispatch(entry: OperationEntry): void {
-  if (OPERATION_SESSION in entry) entry[OPERATION_EFFECT_DISPATCH]?.();
-}
-
-/** Holds effect evidence through row work, sidecars, and revision advancement. */
-export async function withOperationEffectBoundary<T>(
-  entry: OperationEntry,
-  run: () => Promise<T>,
-): Promise<T> {
-  if (!(OPERATION_SESSION in entry)) return run();
-  const enclosing = entry[OPERATION_EFFECT_DISPATCH];
-  const effect = { possiblyApplied: false };
-  entry[OPERATION_EFFECT_DISPATCH] = () => {
-    effect.possiblyApplied = true;
-    enclosing?.();
-  };
-  try {
-    return await run();
-  } catch (error) {
-    if (effect.possiblyApplied) recordPossibleOperationEffects(entry, error);
-    throw error;
-  } finally {
-    entry[OPERATION_EFFECT_DISPATCH] = enclosing;
-  }
+  const frame = activeSavepointFrame(native);
+  return frame !== undefined && frame.status !== "open";
 }
 
 /** What `entry`'s statements go through: the root, or the operation's handle. */

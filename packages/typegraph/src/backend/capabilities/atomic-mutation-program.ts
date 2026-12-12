@@ -28,7 +28,9 @@ import type {
 import { supportsAtomicBatch } from "../types";
 import {
   hasAtomicSqlProgramRegistration,
+  isBundledAtomicSqlProgram,
   registerAtomicSqlProgram,
+  registerBundledAtomicSqlProgram,
   resolveRegisteredAtomicSqlBatchExecutor,
 } from "./atomic-sql-program";
 
@@ -667,9 +669,14 @@ export type AtomicMutationProgramRegistration = Readonly<{
   mutateEdges?: AtomicEdgeMutationProgramExecutor | undefined;
 }>;
 
+type RegisteredAtomicMutationPrograms = Readonly<{
+  profile: AtomicMutationProgramExecutor;
+  bundled: boolean;
+}>;
+
 const ATOMIC_MUTATION_PROGRAM_EXECUTORS = new WeakMap<
   object,
-  AtomicMutationProgramExecutor
+  RegisteredAtomicMutationPrograms
 >();
 
 type AtomicMutationProgramDispatchObserver = (
@@ -723,6 +730,7 @@ function instrumentAtomicMutationProgramExecutors(
   >;
 
   function instrument<TExecutor extends object>(
+    family: keyof AtomicMutationProgramRegistration,
     source: TExecutor,
     descriptor: Descriptor,
   ): TExecutor {
@@ -757,7 +765,7 @@ function instrumentAtomicMutationProgramExecutors(
     const executor = profile[family];
     return executor === undefined ?
         []
-      : [[family, instrument(executor, descriptors[family])] as const];
+      : [[family, instrument(family, executor, descriptors[family])] as const];
   });
   return Object.freeze(
     Object.fromEntries(entries) as AtomicMutationProgramExecutor,
@@ -1025,14 +1033,60 @@ export function registerAtomicMutationPrograms<
       { code: "ATOMIC_MUTATION_PROGRAM_ALREADY_REGISTERED" },
     );
   }
-  ATOMIC_MUTATION_PROGRAM_EXECUTORS.set(
-    target,
-    instrumentAtomicMutationProgramExecutors(
+  ATOMIC_MUTATION_PROGRAM_EXECUTORS.set(target, {
+    profile: instrumentAtomicMutationProgramExecutors(
       target,
       normalizeAtomicMutationProgramRegistration(registration),
     ),
-  );
+    bundled: false,
+  });
   return target;
+}
+
+/**
+ * @internal Registers a TypeGraph bundled factory's exact-session mutation
+ * programs without touching the member-trust registry. Equivalent to recording
+ * each factory executor in the trust registry because this internal seam is
+ * called only by TypeGraph's bundled factories before the transaction is
+ * exposed to callers, and public `registerAtomicMutationPrograms` rejects
+ * duplicate registration.
+ */
+export function registerBundledAtomicMutationPrograms<
+  T extends GraphBackend | TransactionBackend,
+>(target: T, registration: AtomicMutationProgramRegistration): T {
+  ATOMIC_MUTATION_PROGRAM_EXECUTORS.set(target, {
+    profile: instrumentAtomicMutationProgramExecutors(
+      target,
+      normalizeAtomicMutationProgramRegistration(registration),
+    ),
+    bundled: true,
+  });
+  return target;
+}
+
+/**
+ * @internal Replaces a target's registered mutation programs with gated
+ * wrappers around its already-instrumented executors (never re-instruments).
+ */
+export function replaceRegisteredAtomicMutationPrograms<
+  T extends GraphBackend | TransactionBackend,
+>(
+  target: T,
+  registration: AtomicMutationProgramRegistration,
+  bundled: boolean,
+): T {
+  ATOMIC_MUTATION_PROGRAM_EXECUTORS.set(target, {
+    profile: normalizeAtomicMutationProgramRegistration(registration),
+    bundled,
+  });
+  return target;
+}
+
+/** @internal Whether `target`'s registered mutation programs came from a bundled factory. */
+export function isBundledAtomicMutationPrograms(
+  target: GraphBackend | TransactionBackend,
+): boolean {
+  return ATOMIC_MUTATION_PROGRAM_EXECUTORS.get(target)?.bundled === true;
 }
 
 /** Returns whether this exact resource owns a semantic program profile. */
@@ -1046,7 +1100,7 @@ export function hasAtomicMutationProgramRegistration(
 export function resolveAtomicMutationPrograms(
   target: GraphBackend | TransactionBackend,
 ): AtomicMutationProgramExecutor | undefined {
-  return ATOMIC_MUTATION_PROGRAM_EXECUTORS.get(target);
+  return ATOMIC_MUTATION_PROGRAM_EXECUTORS.get(target)?.profile;
 }
 
 /**
@@ -1070,8 +1124,16 @@ export function carryAtomicMutationSessionRegistration<
   const executeAtomicBatch = resolveRegisteredAtomicSqlBatchExecutor(base);
   const profile = resolveAtomicMutationPrograms(base);
   if (executeAtomicBatch === undefined || profile === undefined) return derived;
-  registerAtomicSqlProgram(derived, executeAtomicBatch);
-  registerAtomicMutationPrograms(derived, profile);
+  if (isBundledAtomicSqlProgram(base)) {
+    registerBundledAtomicSqlProgram(derived, executeAtomicBatch);
+  } else {
+    registerAtomicSqlProgram(derived, executeAtomicBatch);
+  }
+  if (isBundledAtomicMutationPrograms(base)) {
+    registerBundledAtomicMutationPrograms(derived, profile);
+  } else {
+    registerAtomicMutationPrograms(derived, profile);
+  }
   return derived;
 }
 
@@ -1095,10 +1157,10 @@ export function markBundledRootAtomicMutationPrograms<T extends object>(
     mutateEdges?: AtomicEdgeMutationProgramExecutor | undefined;
   }>,
 ): T {
-  ATOMIC_MUTATION_PROGRAM_EXECUTORS.set(
-    target,
-    instrumentAtomicMutationProgramExecutors(target, executor),
-  );
+  ATOMIC_MUTATION_PROGRAM_EXECUTORS.set(target, {
+    profile: instrumentAtomicMutationProgramExecutors(target, executor),
+    bundled: true,
+  });
   return target;
 }
 

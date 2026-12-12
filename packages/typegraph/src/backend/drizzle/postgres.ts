@@ -97,11 +97,13 @@ import {
 import { isSqlFragment, sql as portableSql } from "../../query/sql-fragment";
 import {
   annIndexScanTypes,
+  asCompiledControlRowsSql,
   asCompiledRowsSql,
   type CompiledRowsSql,
 } from "../../query/sql-intent";
 import {
   doomNativeTransaction,
+  markCommitOutcomeManaged,
   refuseDoomedCommit,
   resolveNativeTransactionState,
   resolveNativeTransactionStateOfHandle,
@@ -128,18 +130,26 @@ import {
   RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE,
 } from "../advisory-lock-namespaces";
 import {
+  recordBundledMemberFunction,
+  recordBundledMemberValue,
+  registerBundledSavepointControl,
+  resolveBundledExecuteStatementForOwner,
+} from "../bundled-member-trust";
+import {
   type AtomicEdgeConvergenceInput,
   type AtomicEdgeConvergenceResult,
   type AtomicEdgeMutationProgramExecutor,
   type AtomicEdgeResolvedMutationSetInput,
   type AtomicEdgeResolvedMutationSetResult,
+  type AtomicNodeReplacementBatchExecutor,
+  type AtomicNodeResolvedMutationSetExecutor,
   carryAtomicMutationSessionRegistration,
-  registerAtomicMutationPrograms,
+  registerBundledAtomicMutationPrograms,
 } from "../capabilities/atomic-mutation-program";
 import {
   type AtomicSqlProgramExecutor,
   createAtomicSqlProgramExecutor,
-  registerAtomicSqlProgram,
+  registerBundledAtomicSqlProgram,
 } from "../capabilities/atomic-sql-program";
 import {
   batchRefusalDetails,
@@ -174,12 +184,16 @@ import {
   observesEveryEarlierFenceHolder,
   readGraphWriteFenceAcquisition,
 } from "../command-contract";
-import { deriveBackend } from "../derive-backend";
+import {
+  deriveBackend,
+  deriveTransactionSessionBackend,
+} from "../derive-backend";
 import { FIND_EDGES_ENDPOINT_FIXED_PARAM_COUNT } from "../edge-endpoint-sets";
 import {
   buildBackendMembers,
   createLazyBackendFactory,
   memoizeForContext,
+  readRawLazyMember,
 } from "../lazy-backend";
 import { buildLiveNodeCandidates } from "../live-node-candidates";
 import {
@@ -187,6 +201,7 @@ import {
   type NativeHandle,
   recordEngineSavepoint,
   recordNativeTransactionHandle,
+  registerBundledTransactionBackend,
   registerNativeAdoptionClassifier,
   withWitnessedTransaction,
 } from "../native-transaction-handle";
@@ -940,7 +955,7 @@ function createPostgresCatalogProbes(
     });
   }
 
-  return {
+  const probes: BackendCatalogProbes = Object.freeze({
     async tableExists(tableName: string): Promise<boolean> {
       const rows = await executionAdapter.execute<Record<string, unknown>>(
         operationStrategy.buildTableExists(tableName),
@@ -1011,12 +1026,14 @@ function createPostgresCatalogProbes(
         ];
       });
     },
-    indexBehavior: {
+    indexBehavior: Object.freeze({
       concurrentBuilds: true,
       hasInvalidIndexState: true,
       supportsGinFamily: true,
-    },
-  };
+    }),
+  });
+  recordBundledMemberValue("catalog", probes);
+  return probes;
 }
 
 type ExecutePostgresStatement = (statement: ExecutableSql) => Promise<void>;
@@ -1264,7 +1281,7 @@ async function assertPostgresSavepointOptions(
     isolation_level: unknown;
     access_mode: unknown;
   }>(
-    asCompiledRowsSql(portableSql`
+    asCompiledControlRowsSql(portableSql`
       SELECT replace(${isolation()}, ' ', '_') AS isolation_level,
              CASE current_setting('transaction_read_only')
                WHEN 'on' THEN 'read_only'
@@ -2671,7 +2688,7 @@ function buildPostgresEngineProfileInternal(
               tx,
               adapterOptions,
             ).execute<Record<string, unknown>>(
-              asCompiledRowsSql(
+              asCompiledControlRowsSql(
                 portableSql`SELECT ${advisoryLockSingleExpression(graphId)}, ${isolationFactExpression()} AS ${portableSql.raw(FENCE_ISOLATION_COLUMN)}`,
               ),
             );
@@ -2997,6 +3014,7 @@ function buildPostgresEngineProfileInternal(
             // nothing and the unit restores what it changes.
             if (!isPostgresTransactionHandle(db)) {
               recordTypeGraphOwnedTransaction(txBackend);
+              markCommitOutcomeManaged(txBackend);
             }
             const target =
               options?.accessMode === "read_only" ?
@@ -3213,7 +3231,7 @@ function buildPostgresEngineProfileInternal(
                   const [setting] = await settingAdapter.execute<
                     Record<string, unknown>
                   >(
-                    asCompiledRowsSql(
+                    asCompiledControlRowsSql(
                       isolationFactExpression === undefined ?
                         portableSql`SELECT current_setting('lock_timeout') AS value`
                       : portableSql`SELECT current_setting('lock_timeout') AS value, ${isolationFactExpression()} AS ${portableSql.raw(FENCE_ISOLATION_COLUMN)}`,
@@ -3319,37 +3337,46 @@ function buildPostgresEngineProfileInternal(
 
                   const activeSchema =
                     await privilegedBackend.getActiveSchema(graphId);
-                  return {
-                    backend: Object.defineProperty(
+                  const ensureVectorSlotContributions = (
+                    slots: readonly VectorSlot[],
+                    slotOptions?: Readonly<{
+                      onDrift?: "throw" | "skip";
+                    }>,
+                  ) =>
+                    ensureAdoptedVectorSlots(
                       privilegedBackend,
-                      "ensureVectorSlotContributions",
+                      slots,
+                      slotOptions,
                       {
-                        value: (
-                          slots: readonly VectorSlot[],
-                          slotOptions?: Readonly<{
-                            onDrift?: "throw" | "skip";
-                          }>,
-                        ) =>
-                          ensureAdoptedVectorSlots(
-                            privilegedBackend,
-                            slots,
-                            slotOptions,
-                            {
-                              dialect: "postgres",
-                              fenceTarget,
-                              vectorStrategy,
-                              fulltextStrategy,
-                              fulltextTableName: tables.fulltextTableName,
-                              markerTableName: getTableName(
-                                tables.contributionMaterializations,
-                              ),
-                              decodeMarkerTimestamp:
-                                POSTGRES_CONTRIBUTION_MAT_TIMESTAMPS.decode,
-                            },
-                          ),
-                        enumerable: true,
+                        dialect: "postgres",
+                        fenceTarget,
+                        vectorStrategy,
+                        fulltextStrategy,
+                        fulltextTableName: tables.fulltextTableName,
+                        markerTableName: getTableName(
+                          tables.contributionMaterializations,
+                        ),
+                        decodeMarkerTimestamp:
+                          POSTGRES_CONTRIBUTION_MAT_TIMESTAMPS.decode,
                       },
-                    ) as unknown as AdoptedSchemaWriteTransaction["backend"],
+                    );
+                  const adoptedBackend = deriveTransactionSessionBackend(
+                    privilegedBackend as unknown as AdoptedSchemaWriteTransaction["backend"],
+                    { ensureVectorSlotContributions },
+                    { immutable: true },
+                  );
+                  registerBundledTransactionBackend(adoptedBackend, {
+                    skipSnapshot: true,
+                  });
+                  recordBundledMemberFunction(
+                    "ensureVectorSlotContributions",
+                    ensureVectorSlotContributions,
+                  );
+                  registerBundledSavepointControl(adoptedBackend, () =>
+                    resolveBundledExecuteStatementForOwner(privilegedBackend),
+                  );
+                  return {
+                    backend: adoptedBackend,
                     activeSchema,
                   };
                 });
@@ -5114,6 +5141,7 @@ function createPostgresOperationGroups(constants: PostgresOperationConstants) {
       // The fulltext gate wraps the fulltext members and the two hard deletes
       // that clear a node's fulltext rows: exactly the members it replaces.
       name: "fulltext",
+      factoryOwned: true as const,
       build: (context: PostgresOperationContext) => {
         const { batchConfig, execAll, execRun } = context.helpers();
         const fulltextMembers =
@@ -5133,6 +5161,7 @@ function createPostgresOperationGroups(constants: PostgresOperationConstants) {
     },
     {
       name: "dialect",
+      factoryOwned: true as const,
       build: (
         context: PostgresOperationContext,
       ): EngineInlineMembers &
@@ -5409,6 +5438,7 @@ function createPostgresOperationGroups(constants: PostgresOperationConstants) {
       // varies by binding path, so it is built for every object.
       name: "executeRaw",
       eager: true,
+      factoryOwned: true as const,
       build: ({
         executionAdapter,
       }: PostgresOperationContext): Pick<TransactionBackend, "executeRaw"> => {
@@ -5429,6 +5459,7 @@ function createPostgresOperationGroups(constants: PostgresOperationConstants) {
     },
     {
       name: "vector",
+      factoryOwned: true as const,
       build: (context: PostgresOperationContext): VectorMembers => {
         const { contributionMaterializer } = context;
         const {
@@ -5496,6 +5527,7 @@ function createPostgresOperationGroups(constants: PostgresOperationConstants) {
     },
     {
       name: "contribution",
+      factoryOwned: true as const,
       build: (context: PostgresOperationContext) => {
         const { execRun } = context.helpers();
         const contributionOperationMembers = createContributionOperationMembers(
@@ -5785,16 +5817,25 @@ function createTransactionBackend(
     backend,
     postgresNativeHandle(options.db, options.serializedResource),
   );
+  registerBundledTransactionBackend(backend);
 
   if (sessionAtomicBatchAdapter !== undefined) {
-    registerAtomicSqlProgram(backend, sessionAtomicBatchAdapter);
-    const mutateEdges = requireDefined(
-      backend.executeAtomicEdgeMutationProgram,
+    registerBundledAtomicSqlProgram(backend, sessionAtomicBatchAdapter);
+    const mutateNodes = requireDefined(
+      readRawLazyMember(backend, "executeAtomicNodeResolvedMutationSet"),
+    ) as AtomicNodeResolvedMutationSetExecutor;
+    const mutateEdges = resolvedSetOnlyEdgeMutationProgram(
+      requireDefined(
+        readRawLazyMember(backend, "executeAtomicEdgeMutationProgram"),
+      ) as AtomicEdgeMutationProgramExecutor,
     );
-    registerAtomicMutationPrograms(backend, {
-      mutateNodes: requireDefined(backend.executeAtomicNodeResolvedMutationSet),
-      mutateEdges: resolvedSetOnlyEdgeMutationProgram(mutateEdges),
-      replaceNodes: requireDefined(backend.executeAtomicNodeReplacementBatch),
+    const replaceNodes = requireDefined(
+      readRawLazyMember(backend, "executeAtomicNodeReplacementBatch"),
+    ) as AtomicNodeReplacementBatchExecutor;
+    registerBundledAtomicMutationPrograms(backend, {
+      mutateNodes,
+      mutateEdges,
+      replaceNodes,
     });
   }
 

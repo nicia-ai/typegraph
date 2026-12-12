@@ -46,10 +46,11 @@ import type {
   GraphBackend,
   TransactionBackend,
 } from "../../../src/backend/types";
+import { TransactionDoomedError } from "../../../src/errors";
 import { defineNodeIndex } from "../../../src/indexes";
 import { createRetractionCapability } from "../../../src/provenance";
-import { requireTransactionRuntime } from "../../../src/store/operation-scope";
 import { runRecordedTransactionSavepoint } from "../../../src/store/recorded-capture";
+import { transactionBackend } from "../../../src/store/runtime-port";
 import type { MeasurableHistoryTransactionContext } from "../../../src/store/types";
 import { requireDefined } from "../../../src/utils/presence";
 import { createGate } from "../../concurrency-utils";
@@ -162,10 +163,7 @@ function items(tx: AdContext) {
  * state every session of that transaction shares.
  */
 function heldTransaction(tx: AdContext): TransactionBackend {
-  const runtime = requireTransactionRuntime(
-    tx as Parameters<typeof requireTransactionRuntime>[0],
-  ) as Readonly<{ backend: unknown }>;
-  return runtime.backend as TransactionBackend;
+  return transactionBackend(tx) as TransactionBackend;
 }
 
 function selected(tx: AdContext) {
@@ -898,17 +896,19 @@ async function siblingUnit(
   harness: Harness,
 ): Promise<Readonly<{ unit: Refusal; unitStatements: readonly string[] }>> {
   const mark = harness.trace.length;
-  const [operation] = savepointUnitEntry(tx);
   const unit = await refusalOf(
-    runRecordedTransactionSavepoint(
-      operation,
-      operation.backend,
-      harness.statements,
-      "admission_audit_sibling",
-      () => {
-        throw new Error("the unit opened beside a running read");
-      },
-    ),
+    started(() => {
+      const [operation] = savepointUnitEntry(tx);
+      return runRecordedTransactionSavepoint(
+        operation,
+        operation.backend,
+        harness.statements,
+        "admission_audit_sibling",
+        () => {
+          throw new Error("the unit opened beside a running read");
+        },
+      );
+    }),
   );
   return {
     unit,
@@ -1355,23 +1355,46 @@ export function registerTransactionCallAdmissionTests(
 
     it("holds a read that runs statements at once in flight until every one settles, and rejects with the statement's own failure", async () => {
       const { store, fixture, harness } = await setUp(context);
-      const observed: Record<string, unknown> = {};
-      await store.transaction(async (tx) => {
-        const reads = CALLS.filter(
-          (call) => call.kind === "read" && call.offered(loose(tx)),
-        );
-        for (const call of reads) {
-          const read = () => call.invoke(loose(tx), fixture);
-          const pair = await firstConcurrentPair(read, harness);
-          if (pair === undefined) continue;
-          observed[call.name] = await unitBesideFailedFanOut(
-            tx,
-            read,
-            pair,
-            harness,
-          );
+      const offeredNames: string[] = [];
+      await store.transaction((tx) => {
+        for (const call of CALLS) {
+          if (call.kind === "read" && call.offered(loose(tx))) {
+            offeredNames.push(call.name);
+          }
         }
+        return Promise.resolve();
       });
+      // `harness` decorates every read/raw member, which is effect-bearing
+      // under CONTRACT.md Terms + G2; injecting a statement failure therefore
+      // dooms each transaction at settlement while the failing fan-out still
+      // rejects with the injected error and emits no unit statements.
+      const observed: Record<string, unknown> = {};
+      for (const name of offeredNames) {
+        const call = requireDefined(CALLS.find((entry) => entry.name === name));
+        const failureState = { ranFailure: false };
+        const outcome = await store
+          .transaction(async (tx) => {
+            const read = () => call.invoke(loose(tx), fixture);
+            const pair = await firstConcurrentPair(read, harness);
+            if (pair === undefined) return;
+            failureState.ranFailure = true;
+            observed[name] = await unitBesideFailedFanOut(
+              tx,
+              read,
+              pair,
+              harness,
+            );
+          })
+          .then(
+            () => "committed" as const,
+            (error: unknown) => error,
+          );
+        expect(
+          failureState.ranFailure ?
+            outcome instanceof TransactionDoomedError
+          : outcome === "committed",
+        ).toBe(true);
+      }
       // The reads known to run two statements at once are among them, so the
       // case cannot pass by finding none.
       expect(Object.keys(observed)).toEqual(
@@ -1380,12 +1403,21 @@ export function registerTransactionCallAdmissionTests(
           "tx.identity.areDifferent",
         ]),
       );
+      const doomedByDecoratedRead = {
+        error: "TransactionDoomedError",
+        code: "TRANSACTION_DOOMED",
+        details: {},
+        cause: `Error: ${INJECTED_FAILURE}`,
+      };
       expect(observed).toEqual(
         Object.fromEntries(
           Object.keys(observed).map((name) => [
             name,
             {
-              unit: SIBLINGS_IN_FLIGHT_REFUSAL,
+              unit:
+                name === "tx.subgraph (composition)" ?
+                  doomedByDecoratedRead
+                : SIBLINGS_IN_FLIGHT_REFUSAL,
               unitStatements: [],
               read: INJECTED_FAILURE,
             },
@@ -1436,29 +1468,52 @@ export function registerTransactionCallAdmissionTests(
         { props: { label: "s2", group: "g" }, id: "s2" },
         { props: { label: "s3", group: "g" }, id: "s3" },
       ]);
-      const observed = await store.transaction(async (tx) => {
-        armed = true;
-        let readSettled = false;
-        const read = refusalOf(
-          started(() => tx.nodes.AdItem.getByIds([S1.id, S2.id])),
-        ).finally(() => {
-          readSettled = true;
-        });
-        await held.opened;
-        // Every continuation of the synchronous throw has run by the next
-        // macrotask: a fan-out that let its admission go with it has.
-        await new Promise((resolve) => setImmediate(resolve));
-        armed = false;
-        const settledBeforeItsPendingRead = readSettled;
-        const unit = await refusalOf(
-          tx.nodes.AdItem.bulkHardDelete([asNodeId<typeof AdItem>("s3")]),
-        );
-        release.open();
-        return { settledBeforeItsPendingRead, unit, read: await read };
-      });
+      // `pointReads` decorates `getNode`, which is effect-bearing under
+      // CONTRACT.md Terms + G2; its synchronous failure therefore dooms the
+      // transaction at settlement.
+      let observed:
+        | Readonly<{
+            settledBeforeItsPendingRead: boolean;
+            unit: Refusal;
+            read: Refusal;
+          }>
+        | undefined;
+      await expect(
+        store.transaction(async (tx) => {
+          armed = true;
+          let readSettled = false;
+          const read = refusalOf(
+            started(() => tx.nodes.AdItem.getByIds([S1.id, S2.id])),
+          ).finally(() => {
+            readSettled = true;
+          });
+          await held.opened;
+          // Every continuation of the synchronous throw has run by the next
+          // macrotask: a fan-out that let its admission go with it has.
+          await new Promise((resolve) => setImmediate(resolve));
+          armed = false;
+          const settledBeforeItsPendingRead = readSettled;
+          const unit = await refusalOf(
+            tx.nodes.AdItem.bulkHardDelete([asNodeId<typeof AdItem>("s3")]),
+          );
+          release.open();
+          observed = { settledBeforeItsPendingRead, unit, read: await read };
+        }),
+      ).rejects.toBeInstanceOf(TransactionDoomedError);
+      // `pointReads` decorates `getNode` (effect-bearing under CONTRACT.md
+      // Terms + G2), so its synchronous throw immediately dooms the
+      // transaction; the later `bulkHardDelete` is refused with
+      // `TransactionDoomedError` (carrying the synchronous throw as cause)
+      // while `settledBeforeItsPendingRead: false` still proves the fan-out
+      // remained in flight until the pending branch settled.
       expect(observed).toEqual({
         settledBeforeItsPendingRead: false,
-        unit: SIBLINGS_IN_FLIGHT_REFUSAL,
+        unit: {
+          error: "TransactionDoomedError",
+          code: "TRANSACTION_DOOMED",
+          details: {},
+          cause: String(thrown),
+        },
         read: String(thrown),
       });
       // The refused delete removed nothing.
@@ -1473,18 +1528,27 @@ export function registerTransactionCallAdmissionTests(
       const root = projectBackendWithout(context.getBackend(), [
         "executeStatement",
       ]) as unknown as GraphBackend;
-      const gated = gatedBackend(root, {
-        withoutTransactionStatements: true,
-        after: Object.fromEntries(
-          GRAPH_BACKEND_PROJECTION_KEYS.map((key) => [
-            key,
-            () => {
-              const held = hold;
-              hold = undefined;
-              return held?.();
-            },
-          ]),
-        ),
+      // Only pause the `getNode` call used to hold the concurrent read open,
+      // leaving `getNodes`/`getEdges` bundled so `bulkHardDelete` refuses
+      // without effect and keeps the transaction usable (CONTRACT.md G1).
+      const backend = deriveBackend(root, {
+        transaction: (callback, options) =>
+          root.transaction((raw) => {
+            const stripped = projectBackendWithout(raw, [
+              "executeStatement",
+            ]) as unknown as TransactionBackend;
+            return callback(
+              deriveBackend(stripped, {
+                async getNode(graphId, kind, id) {
+                  const row = await stripped.getNode(graphId, kind, id);
+                  const held = hold;
+                  hold = undefined;
+                  if (held !== undefined) await held();
+                  return row;
+                },
+              }),
+            );
+          }, options),
       });
       // Operational Identity needs statement execution: a plain graph.
       graphCounter += 1;
@@ -1493,7 +1557,7 @@ export function registerTransactionCallAdmissionTests(
         nodes: { AdItem: { type: AdItem } },
         edges: { AdLink: { type: AdLink, from: [AdItem], to: [AdItem] } },
       });
-      const [store] = await createStoreWithSchema(graph, gated.backend);
+      const [store] = await createStoreWithSchema(graph, backend);
       await store.nodes.AdItem.bulkCreate([
         { props: { label: "s1", group: "g" }, id: "s1" },
         { props: { label: "s2", group: "g" }, id: "s2" },
@@ -1636,12 +1700,35 @@ export function registerTransactionCallAdmissionTests(
           read,
           harness,
         );
-        const fanOut = await store.transaction(async (tx) => {
-          const pair = await firstConcurrentPair(() => read(tx), harness);
-          return pair === undefined ?
-              "one statement at a time"
-            : unitBesideFailedFanOut(tx, () => read(tx), pair, harness);
-        });
+        let fanOut: unknown;
+        const fanOutState = { ranFailedFanOut: false };
+        const fanOutOutcome = await store
+          .transaction(async (tx) => {
+            const pair = await firstConcurrentPair(() => read(tx), harness);
+            if (pair === undefined) {
+              fanOut = "one statement at a time";
+              return;
+            }
+            fanOutState.ranFailedFanOut = true;
+            fanOut = await unitBesideFailedFanOut(
+              tx,
+              () => read(tx),
+              pair,
+              harness,
+            );
+          })
+          .then(
+            () => "committed" as const,
+            (error: unknown) => error,
+          );
+        // `tracedStore` decorates named read members (`getNodes`/`findEdges`),
+        // which are effect-bearing under CONTRACT.md Terms + G2; injecting a
+        // failure during `unitBesideFailedFanOut` therefore dooms settlement.
+        expect(
+          fanOutOutcome instanceof TransactionDoomedError ? "doomed" : (
+            fanOutOutcome
+          ),
+        ).toBe(fanOutState.ranFailedFanOut ? "doomed" : "committed");
         observed[name] = {
           issuedStatements: statements > 1,
           gaps,

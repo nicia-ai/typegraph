@@ -17,13 +17,20 @@ const PGLITE_BOOT_MARKERS = [
 ] as const;
 
 function discoverRootPgliteSuites(): readonly string[] {
-  return readdirSync(new URL(".", import.meta.url), { withFileTypes: true })
-    .filter((entry) => entry.isFile() && entry.name.endsWith(".test.ts"))
-    .filter((entry) => {
-      const source = readFileSync(new URL(entry.name, import.meta.url), "utf8");
-      return PGLITE_BOOT_MARKERS.some((marker) => marker.test(source));
-    })
-    .map((entry) => `tests/${entry.name}`)
+  const roots = [
+    { dir: new URL(".", import.meta.url), prefix: "tests/" },
+    { dir: new URL("formal/", import.meta.url), prefix: "tests/formal/" },
+  ];
+  return roots
+    .flatMap(({ dir, prefix }) =>
+      readdirSync(dir, { withFileTypes: true })
+        .filter((entry) => entry.isFile() && entry.name.endsWith(".test.ts"))
+        .filter((entry) => {
+          const source = readFileSync(new URL(entry.name, dir), "utf8");
+          return PGLITE_BOOT_MARKERS.some((marker) => marker.test(source));
+        })
+        .map((entry) => `${prefix}${entry.name}`),
+    )
     .toSorted((left, right) => left.localeCompare(right));
 }
 

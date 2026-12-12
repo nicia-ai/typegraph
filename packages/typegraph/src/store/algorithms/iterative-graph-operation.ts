@@ -28,6 +28,7 @@ import {
   type SqlFragment,
 } from "../../query/sql-fragment";
 import {
+  asCompiledReadRowsSql,
   asCompiledRowsSql,
   asCompiledTemporaryStatementSql,
 } from "../../query/sql-intent";
@@ -41,7 +42,9 @@ import {
   postgresTemporaryTableUnavailableSqlState,
 } from "../../utils/sql-errors";
 import {
+  enterCall,
   enterOperation,
+  exitCall,
   openRootTransaction,
   type OperationBackend,
   type StatementBackend,
@@ -127,7 +130,7 @@ export async function countWorkingTableRows(
   context: IterativeGraphRunContext,
 ): Promise<number> {
   const rows = await context.backend.execute<WorkingTableCountRow>(
-    asCompiledRowsSql(sql`
+    asCompiledReadRowsSql(sql`
       SELECT COUNT(*) AS count
       FROM ${context.workingTable}
       WHERE graph_id = ${context.graphId} AND run_id = ${context.runId}
@@ -399,12 +402,18 @@ export async function runIterativeGraphOperation<
       ctx.backend,
       async (session) => {
         rounds.started = true;
-        return runWorkingTableRounds(
-          ctx,
-          options,
-          plan,
-          enterOperation(session).backend,
-        );
+        const operation = enterOperation(session);
+        enterCall(operation);
+        try {
+          return await runWorkingTableRounds(
+            ctx,
+            options,
+            plan,
+            operation.backend,
+          );
+        } finally {
+          exitCall(operation);
+        }
       },
       transactionOptions,
     );
@@ -661,7 +670,7 @@ export async function fetchVisibleWorkingNodes(
   for (const chunk of chunkValues(nodeIds, operation.maxWorkingSetSize)) {
     const query = sql`SELECT n.id, n.kind FROM ${operation.schema.nodesTable} n WHERE n.graph_id = ${operation.ctx.graphId} AND n.id IN (${sqlValueList(chunk)}) AND ${operation.nodeTemporalFilter}`;
     const rows = await operation.backend.execute<VisibleNodeRow>(
-      asCompiledRowsSql(query),
+      asCompiledReadRowsSql(query),
     );
     for (const row of rows) nodes.set(nodeIdentityKey(row), row);
   }
@@ -686,7 +695,7 @@ export async function reduceExpandedWorkingSet<T>(
   for (const edgeKinds of operation.edgeKindChunks) {
     for (const chunk of chunkValues(workingSet, operation.maxWorkingSetSize)) {
       const rows = await operation.backend.execute<ExpansionRow>(
-        asCompiledRowsSql(
+        asCompiledReadRowsSql(
           compileExpansionQuery(operation, chunk, direction, edgeKinds),
         ),
       );

@@ -159,8 +159,6 @@ sql INSERT INTO "typegraph_node_uniques" ("graph_id", "node_kind", "constraint_n
     ["<graph1>","\u001edisjoint\u001eItem|Other","\u001edisjointWith","item-a","item-a","Item","<graph1>","\u001edisjoint\u001eItem|Other","\u001edisjointWith","<id1>","<id1>","Item"]
 sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ($1, $2, $3, $4, 1, $5, NULL, $6, $7), ($8, $9, $10, $11, 1, $12, NULL, $13, $14) RETURNING *
     ["<graph1>","Item","item-a","{\"name\":\"bulk-1\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","Item","<id1>","{\"name\":\"bulk-2\"}","<timestamp>","<timestamp>","<timestamp>"]
-sql UPDATE "typegraph_node_uniques" SET "deleted_at" = $1 WHERE "typegraph_node_uniques"."graph_id" = $2 AND "typegraph_node_uniques"."concrete_kind" = $3 AND "typegraph_node_uniques"."node_id" = $4 AND "typegraph_node_uniques"."constraint_name" = $5 AND "typegraph_node_uniques"."key" = $6 AND "typegraph_node_uniques"."node_kind" = $7 AND "typegraph_node_uniques"."deleted_at" IS NULL
-    ["<timestamp>","<graph1>","Item","<id1>","\u001edisjointWith","<id1>","\u001edisjoint\u001eItem|Other"]
 sql ROLLBACK
 => ValidationError[VALIDATION_ERROR]
 
@@ -210,8 +208,6 @@ sql INSERT INTO "typegraph_node_uniques" ("graph_id", "node_kind", "constraint_n
     ["<graph1>","\u001edisjoint\u001eItem|Other","\u001edisjointWith","item-a","item-a","Item","<graph1>","\u001edisjoint\u001eItem|Other","\u001edisjointWith","<id1>","<id1>","Item"]
 sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ($1, $2, $3, $4, 1, $5, NULL, $6, $7), ($8, $9, $10, $11, 1, $12, NULL, $13, $14)
     ["<graph1>","Item","item-a","{\"name\":\"bulk-1\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","Item","<id1>","{\"name\":\"bulk-2\"}","<timestamp>","<timestamp>","<timestamp>"]
-sql UPDATE "typegraph_node_uniques" SET "deleted_at" = $1 WHERE "typegraph_node_uniques"."graph_id" = $2 AND "typegraph_node_uniques"."concrete_kind" = $3 AND "typegraph_node_uniques"."node_id" = $4 AND "typegraph_node_uniques"."constraint_name" = $5 AND "typegraph_node_uniques"."key" = $6 AND "typegraph_node_uniques"."node_kind" = $7 AND "typegraph_node_uniques"."deleted_at" IS NULL
-    ["<timestamp>","<graph1>","Item","<id1>","\u001edisjointWith","<id1>","\u001edisjoint\u001eItem|Other"]
 sql ROLLBACK
 => ValidationError[VALIDATION_ERROR]
 
@@ -341,6 +337,8 @@ sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_sche
     ["<graph1>"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
     ["<graph1>","Item","item-dead"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
+    ["<graph1>","Other","item-dead"]
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" = $4 AND "typegraph_node_uniques"."deleted_at" IS NULL
     ["<graph1>","Item","item_name","item-dead"]
 sql INSERT INTO "typegraph_node_uniques" ("graph_id", "node_kind", "constraint_name", "key", "node_id", "concrete_kind", "deleted_at") VALUES ( $1, $2, $3, $4, $5, $6, NULL ) ON CONFLICT ("graph_id", "node_kind", "constraint_name", "key") DO UPDATE SET "node_id" = CASE WHEN "typegraph_node_uniques"."node_id" = $7 AND "typegraph_node_uniques"."concrete_kind" = $8 THEN $9 WHEN "typegraph_node_uniques"."deleted_at" IS NOT NULL THEN $10 ELSE "typegraph_node_uniques"."node_id" END, "concrete_kind" = CASE WHEN "typegraph_node_uniques"."node_id" = $11 AND "typegraph_node_uniques"."concrete_kind" = $12 THEN $13 WHEN "typegraph_node_uniques"."deleted_at" IS NOT NULL THEN $14 ELSE "typegraph_node_uniques"."concrete_kind" END, "deleted_at" = CASE WHEN "typegraph_node_uniques"."node_id" = $15 AND "typegraph_node_uniques"."concrete_kind" = $16 THEN NULL WHEN "typegraph_node_uniques"."deleted_at" IS NOT NULL THEN NULL ELSE "typegraph_node_uniques"."deleted_at" END RETURNING "node_id" as node_id, "concrete_kind" as concrete_kind
@@ -824,6 +822,8 @@ sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_sche
     ["<graph1>"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
     ["<graph1>","Item","item-dead"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
+    ["<graph1>","Other","item-dead"]
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" = $4 AND "typegraph_node_uniques"."deleted_at" IS NULL
     ["<graph1>","Item","item_name","item-dead"]
 sql INSERT INTO "typegraph_node_uniques" ("graph_id", "node_kind", "constraint_name", "key", "node_id", "concrete_kind", "deleted_at") VALUES ( $1, $2, $3, $4, $5, $6, NULL ) ON CONFLICT ("graph_id", "node_kind", "constraint_name", "key") DO UPDATE SET "node_id" = CASE WHEN "typegraph_node_uniques"."node_id" = $7 AND "typegraph_node_uniques"."concrete_kind" = $8 THEN $9 WHEN "typegraph_node_uniques"."deleted_at" IS NOT NULL THEN $10 ELSE "typegraph_node_uniques"."node_id" END, "concrete_kind" = CASE WHEN "typegraph_node_uniques"."node_id" = $11 AND "typegraph_node_uniques"."concrete_kind" = $12 THEN $13 WHEN "typegraph_node_uniques"."deleted_at" IS NOT NULL THEN $14 ELSE "typegraph_node_uniques"."concrete_kind" END, "deleted_at" = CASE WHEN "typegraph_node_uniques"."node_id" = $15 AND "typegraph_node_uniques"."concrete_kind" = $16 THEN NULL WHEN "typegraph_node_uniques"."deleted_at" IS NOT NULL THEN NULL ELSE "typegraph_node_uniques"."deleted_at" END RETURNING "node_id" as node_id, "concrete_kind" as concrete_kind
@@ -879,6 +879,8 @@ sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_sche
     ["<graph1>"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
     ["<graph1>","Item","item-dead"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
+    ["<graph1>","Other","item-dead"]
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" = $4 AND "typegraph_node_uniques"."deleted_at" IS NULL
     ["<graph1>","Item","item_name","item-dead"]
 sql INSERT INTO "typegraph_node_uniques" ("graph_id", "node_kind", "constraint_name", "key", "node_id", "concrete_kind", "deleted_at") VALUES ( $1, $2, $3, $4, $5, $6, NULL ) ON CONFLICT ("graph_id", "node_kind", "constraint_name", "key") DO UPDATE SET "node_id" = CASE WHEN "typegraph_node_uniques"."node_id" = $7 AND "typegraph_node_uniques"."concrete_kind" = $8 THEN $9 WHEN "typegraph_node_uniques"."deleted_at" IS NOT NULL THEN $10 ELSE "typegraph_node_uniques"."node_id" END, "concrete_kind" = CASE WHEN "typegraph_node_uniques"."node_id" = $11 AND "typegraph_node_uniques"."concrete_kind" = $12 THEN $13 WHEN "typegraph_node_uniques"."deleted_at" IS NOT NULL THEN $14 ELSE "typegraph_node_uniques"."concrete_kind" END, "deleted_at" = CASE WHEN "typegraph_node_uniques"."node_id" = $15 AND "typegraph_node_uniques"."concrete_kind" = $16 THEN NULL WHEN "typegraph_node_uniques"."deleted_at" IS NOT NULL THEN NULL ELSE "typegraph_node_uniques"."deleted_at" END RETURNING "node_id" as node_id, "concrete_kind" as concrete_kind
@@ -914,6 +916,8 @@ hook end create edge:link <id1> written
 ### edge.create supplied id
 hook start create edge:link link-new
 sql BEGIN
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = $2
+    ["<graph1>","link-new"]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") SELECT $1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, $9, NULL, $10, $11 FROM "typegraph_nodes" AS "from_node" CROSS JOIN "typegraph_nodes" AS "to_node" CROSS JOIN ( SELECT "typegraph_schema_versions"."version" FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $12 AND "typegraph_schema_versions"."version" = $13 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE ) AS "schema_fence" WHERE "from_node"."graph_id" = $14 AND "from_node"."kind" = $15 AND "from_node"."id" = $16 AND "from_node"."deleted_at" IS NULL AND "to_node"."graph_id" = $17 AND "to_node"."kind" = $18 AND "to_node"."id" = $19 AND "to_node"."deleted_at" IS NULL FOR KEY SHARE OF "to_node", "from_node" RETURNING *
     ["<graph1>","link-new","link","Item","item-c","Item","item-b","{\"label\":\"fresh\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>",1,"<graph1>","Item","item-c","<graph1>","Item","item-b"]
 sql COMMIT
@@ -923,8 +927,10 @@ hook end create edge:link link-new written
 ### edge.create over a tombstone
 hook start create edge:link link-dead
 sql BEGIN
-sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") SELECT $1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, $9, NULL, $10, $11 FROM "typegraph_nodes" AS "from_node" CROSS JOIN "typegraph_nodes" AS "to_node" CROSS JOIN ( SELECT "typegraph_schema_versions"."version" FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $12 AND "typegraph_schema_versions"."version" = $13 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE ) AS "schema_fence" WHERE "from_node"."graph_id" = $14 AND "from_node"."kind" = $15 AND "from_node"."id" = $16 AND "from_node"."deleted_at" IS NULL AND "to_node"."graph_id" = $17 AND "to_node"."kind" = $18 AND "to_node"."id" = $19 AND "to_node"."deleted_at" IS NULL FOR KEY SHARE OF "to_node", "from_node" RETURNING *
-    ["<graph1>","link-dead","link","Item","item-c","Item","item-a","{\"label\":\"dead\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>",1,"<graph1>","Item","item-c","<graph1>","Item","item-a"]
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = $2
+    ["<graph1>","link-dead"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+    ["<graph1>","Item","item-a","item-c"]
 sql ROLLBACK
 hook error create edge ValidationError[VALIDATION_ERROR]
 => ValidationError[VALIDATION_ERROR]
@@ -932,8 +938,10 @@ hook error create edge ValidationError[VALIDATION_ERROR]
 ### edge.create occupied id
 hook start create edge:link link-live
 sql BEGIN
-sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") SELECT $1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, $9, NULL, $10, $11 FROM "typegraph_nodes" AS "from_node" CROSS JOIN "typegraph_nodes" AS "to_node" CROSS JOIN ( SELECT "typegraph_schema_versions"."version" FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $12 AND "typegraph_schema_versions"."version" = $13 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE ) AS "schema_fence" WHERE "from_node"."graph_id" = $14 AND "from_node"."kind" = $15 AND "from_node"."id" = $16 AND "from_node"."deleted_at" IS NULL AND "to_node"."graph_id" = $17 AND "to_node"."kind" = $18 AND "to_node"."id" = $19 AND "to_node"."deleted_at" IS NULL FOR KEY SHARE OF "to_node", "from_node" RETURNING *
-    ["<graph1>","link-live","link","Item","item-c","Item","item-b","{\"label\":\"fresh\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>",1,"<graph1>","Item","item-c","<graph1>","Item","item-b"]
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = $2
+    ["<graph1>","link-live"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+    ["<graph1>","Item","item-b","item-c"]
 sql ROLLBACK
 hook error create edge ValidationError[VALIDATION_ERROR]
 => ValidationError[VALIDATION_ERROR]
@@ -1008,6 +1016,8 @@ hook error create edge EndpointNotFoundError[ENDPOINT_NOT_FOUND]
 ### edge.create after a schema bump
 hook start create edge:link link-stale
 sql BEGIN
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = $2
+    ["<graph1>","link-stale"]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") SELECT $1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, $9, NULL, $10, $11 FROM "typegraph_nodes" AS "from_node" CROSS JOIN "typegraph_nodes" AS "to_node" CROSS JOIN ( SELECT "typegraph_schema_versions"."version" FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $12 AND "typegraph_schema_versions"."version" = $13 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE ) AS "schema_fence" WHERE "from_node"."graph_id" = $14 AND "from_node"."kind" = $15 AND "from_node"."id" = $16 AND "from_node"."deleted_at" IS NULL AND "to_node"."graph_id" = $17 AND "to_node"."kind" = $18 AND "to_node"."id" = $19 AND "to_node"."deleted_at" IS NULL FOR KEY SHARE OF "to_node", "from_node" RETURNING *
     ["<graph1>","link-stale","link","Item","item-c","Item","item-b","{\"label\":\"stale\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>",1,"<graph1>","Item","item-c","<graph1>","Item","item-b"]
 sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE
@@ -1103,6 +1113,8 @@ sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_sche
     ["<graph1>"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
     ["<graph1>","Item","item-b","item-c"]
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = $2
+    ["<graph1>","link-new"]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, $9, NULL, $10, $11) RETURNING *
     ["<graph1>","link-new","link","Item","item-c","Item","item-b","{\"label\":\"new\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
@@ -1525,6 +1537,8 @@ sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND 
     ["<graph1>","<id1>"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
     ["<graph1>","Item","item-branched","item-c"]
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = $2
+    ["<graph1>","<id1>"]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, $9, NULL, $10, $11) RETURNING *
     ["<graph1>","<id1>","link","Item","item-c","Item","item-branched","{\"label\":\"branched\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql COMMIT

@@ -60,6 +60,7 @@ export type AtomicSqlProgramExecutor = Readonly<{
 type RegisteredAtomicSqlProgram = Readonly<{
   executeAtomicBatch: AtomicSqlBatchExecutor;
   executor: AtomicSqlProgramExecutor;
+  bundled: boolean;
 }>;
 
 const ATOMIC_SQL_PROGRAM_EXECUTORS = new WeakMap<
@@ -163,6 +164,7 @@ export function createAtomicSqlProgramExecutor(
 
 function normalizeAtomicSqlProgramRegistration(
   registration: AtomicSqlProgramRegistration,
+  bundled = false,
 ): RegisteredAtomicSqlProgram | undefined {
   const adapter: AtomicSqlProgramAdapter =
     typeof registration === "function" ?
@@ -172,7 +174,7 @@ function normalizeAtomicSqlProgramRegistration(
   const executor = createAtomicSqlProgramExecutor(adapter);
   return executeAtomicBatch === undefined || executor === undefined ?
       undefined
-    : { executeAtomicBatch, executor };
+    : { executeAtomicBatch, executor, bundled };
 }
 
 function throwAtomicSqlProgramRegistrationMismatch(
@@ -246,6 +248,44 @@ export function resolveRegisteredAtomicSqlBatchExecutor(
   target: GraphBackend | TransactionBackend,
 ): AtomicSqlBatchExecutor | undefined {
   return ATOMIC_SQL_PROGRAM_EXECUTORS.get(target)?.executeAtomicBatch;
+}
+
+/**
+ * @internal Registers a TypeGraph bundled factory's exact-session atomic SQL
+ * transport without eagerly reading `target.commands` or touching the
+ * member-trust registry. Equivalent to recording `executeAtomicBatch` in the
+ * trust registry because this internal seam is called only by TypeGraph's
+ * bundled backend factories before the transaction is exposed to callers, and
+ * public `registerAtomicSqlProgram` rejects duplicate registration.
+ */
+export function registerBundledAtomicSqlProgram<
+  T extends GraphBackend | TransactionBackend,
+>(target: T, registration: AtomicSqlProgramRegistration): T {
+  const executor = normalizeAtomicSqlProgramRegistration(registration, true);
+  if (executor === undefined) {
+    throwAtomicSqlProgramRegistrationMismatch(target, executor);
+  }
+  ATOMIC_SQL_PROGRAM_EXECUTORS.set(target, executor);
+  return target;
+}
+
+/** @internal Replaces a target's registered atomic SQL transport with its gated wrapper. */
+export function replaceRegisteredAtomicSqlProgram<
+  T extends GraphBackend | TransactionBackend,
+>(target: T, registration: AtomicSqlProgramRegistration, bundled: boolean): T {
+  const executor = normalizeAtomicSqlProgramRegistration(registration, bundled);
+  if (executor === undefined) {
+    throwAtomicSqlProgramRegistrationMismatch(target, executor);
+  }
+  ATOMIC_SQL_PROGRAM_EXECUTORS.set(target, executor);
+  return target;
+}
+
+/** @internal Whether `target`'s registered atomic SQL transport came from a bundled factory. */
+export function isBundledAtomicSqlProgram(
+  target: GraphBackend | TransactionBackend,
+): boolean {
+  return ATOMIC_SQL_PROGRAM_EXECUTORS.get(target)?.bundled === true;
 }
 
 /** Returns whether this exact object owns a registered atomic SQL transport. */

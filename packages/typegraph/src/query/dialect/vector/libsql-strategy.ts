@@ -18,6 +18,7 @@
  * The `pgvectorStrategy` and `sqliteVecStrategy` siblings follow the same
  * `VectorStrategy` contract for their engines.
  */
+import { registerBundledFrozenStrategyObject } from "../../../backend/bundled-member-trust";
 import { type StrategyTableContribution } from "../../../backend/table-contribution";
 import {
   type DeleteEmbeddingParams,
@@ -394,6 +395,8 @@ export const libsqlVectorStrategy: VectorStrategy = {
     return statements;
   },
 };
+
+registerBundledFrozenStrategyObject("vectorStrategy", libsqlVectorStrategy);
 
 /**
  * DiskANN over-fetch multiplier applied when a candidate filter is present:

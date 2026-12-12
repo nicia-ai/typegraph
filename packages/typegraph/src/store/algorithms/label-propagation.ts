@@ -1,7 +1,10 @@
 import type { GraphDef } from "../../core/define-graph";
 import { GraphAlgorithmConvergenceError } from "../../errors";
 import { sql, type SqlFragment } from "../../query/sql-fragment";
-import { asCompiledRowsSql } from "../../query/sql-intent";
+import {
+  asCompiledControlRowsSql,
+  asCompiledReadRowsSql,
+} from "../../query/sql-intent";
 import {
   type AlgorithmContext,
   assertEdgeKinds,
@@ -443,7 +446,7 @@ function applyNextLabels(
   // active rows exclusively, so the active index bounds this scan by the
   // frontier instead of the whole working table.
   return context.backend.execute<ChangedRow>(
-    asCompiledRowsSql(sql`
+    asCompiledControlRowsSql(sql`
       UPDATE ${context.workingTable}
       SET label_id = next_label_id,
           label_kind = next_label_kind,
@@ -468,7 +471,7 @@ async function extractMemberships(
   const nodeId = operation.ctx.dialect.binaryText(sql`node_id`);
   const nodeKind = operation.ctx.dialect.binaryText(sql`node_kind`);
   const rows = await context.backend.execute<MembershipRow>(
-    asCompiledRowsSql(sql`
+    asCompiledReadRowsSql(sql`
       SELECT
         node_id,
         node_kind,

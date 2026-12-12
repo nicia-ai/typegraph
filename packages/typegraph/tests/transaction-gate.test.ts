@@ -1,0 +1,1269 @@
+import { describe, expect, it } from "vitest";
+import { z } from "zod";
+
+import {
+  createStoreWithSchema,
+  defineEdge,
+  defineGraph,
+  defineNode,
+  UniquenessError,
+  ValidationError,
+} from "../src";
+import {
+  registerAtomicSqlProgram,
+  resolveRegisteredAtomicSqlBatchExecutor,
+} from "../src/backend/capabilities/atomic-sql-program";
+import { resolveFenceStatements } from "../src/backend/capabilities/write-fence";
+import { executeAuthoritativeGraphCommand } from "../src/backend/command-contract";
+import {
+  backendKeys,
+  carryBackendEvidenceForGate,
+  deriveBackend,
+} from "../src/backend/derive-backend";
+import { createSessionAtomicBatchAdapter } from "../src/backend/drizzle/execution/session-atomic-batch";
+import type { SqlExecutionAdapter } from "../src/backend/drizzle/execution/types";
+import {
+  createLazyBackendFactory,
+  getAttachedLazyBackendGateState,
+} from "../src/backend/lazy-backend";
+import {
+  isSavepointRecoveredError,
+  markProvenZeroRowRejection,
+  registerBundledTransactionBackend,
+} from "../src/backend/native-transaction-handle";
+import { registerSavepointlessSession } from "../src/backend/session-savepoint";
+import { engineSerializedWriterSlotStatement } from "../src/backend/sqlite-writer-slot";
+import {
+  classifyRawCall,
+  classifySubObjectMember,
+  doesStatementOutcomeCountAsEffect,
+} from "../src/backend/transaction-gate";
+import { DatabaseOperationError } from "../src/errors";
+import { sql } from "../src/query/sql-fragment";
+import {
+  asCompiledControlRowsSql,
+  asCompiledReadRowsSql,
+  asCompiledRowsSql,
+  asCompiledSelectSql,
+  asCompiledWriteRowsSql,
+} from "../src/query/sql-intent";
+import { markNativeTransactionNeedsProbe } from "../src/store/native-transaction-state";
+import {
+  enterCall,
+  enterOperation,
+  exitCall,
+  failWriteCall,
+  openTransactionSession,
+} from "../src/store/operation-scope";
+import { requireDefined } from "../src/utils/presence";
+import { createTestBackend } from "./test-utils";
+
+const Note = defineNode("Note", { schema: z.object({ text: z.string() }) });
+const gateGraph = defineGraph({
+  id: "transaction_gate_tests",
+  nodes: { Note: { type: Note } },
+  edges: {},
+});
+
+describe("doesStatementOutcomeCountAsEffect", () => {
+  it("never counts read or control statements as effects", () => {
+    for (const kind of ["read", "control"] as const) {
+      for (const trustedBundled of [true, false]) {
+        expect(
+          doesStatementOutcomeCountAsEffect({
+            trustedBundled,
+            member: "getNode",
+            kind,
+            outcome: { status: "resolved", value: { id: "n1" } },
+          }),
+        ).toBe(false);
+        expect(
+          doesStatementOutcomeCountAsEffect({
+            trustedBundled,
+            member: "getNode",
+            kind,
+            outcome: { status: "rejected", error: new Error("boom") },
+          }),
+        ).toBe(false);
+      }
+    }
+  });
+
+  it("recognizes proven no-change resolutions only on undecorated bundled backends", () => {
+    const cases: readonly Readonly<{
+      member: string;
+      value: unknown;
+      effectValue: unknown;
+    }>[] = [
+      {
+        member: "insertNodeIfAbsent",
+        value: undefined,
+        effectValue: { id: "n1" },
+      },
+      {
+        member: "insertNodeIfAbsentWithSchemaFence",
+        value: undefined,
+        effectValue: { id: "n1" },
+      },
+      {
+        member: "insertNodeWithSchemaFence",
+        value: undefined,
+        effectValue: { id: "n1" },
+      },
+      {
+        member: "compareAndSetNode",
+        value: { affectedCount: 0, rows: [] },
+        effectValue: { affectedCount: 1, rows: [{ id: "n1" }] },
+      },
+      {
+        member: "updateNodeSet",
+        value: { affectedCount: 0, rows: [] },
+        effectValue: { affectedCount: 1, rows: [{ id: "n1" }] },
+      },
+      {
+        member: "commands.execute",
+        value: { outcome: "unsupported" },
+        effectValue: { outcome: "created" },
+      },
+      {
+        member: "commands.execute",
+        value: { outcome: "rejected" },
+        effectValue: { outcome: "created" },
+      },
+      {
+        member: "commands.execute",
+        value: { outcome: "found" },
+        effectValue: { outcome: "created" },
+      },
+      {
+        member: "claimEdgeCardinality",
+        value: { status: "refused" },
+        effectValue: { status: "claimed" },
+      },
+      {
+        member: "claimEdgeCardinalityGuarded",
+        value: { status: "refused" },
+        effectValue: { status: "claimed" },
+      },
+      {
+        member: "claimEdgeCardinalityBatch",
+        value: [{ status: "refused" }],
+        effectValue: [{ status: "claimed" }],
+      },
+      {
+        member: "hardDeleteEdge",
+        value: false,
+        effectValue: true,
+      },
+      {
+        member: "hardDeleteEdgesBatch",
+        value: [],
+        effectValue: ["e1"],
+      },
+      {
+        member: "atomicMutationProgram.createNodes",
+        value: 0,
+        effectValue: 1,
+      },
+      {
+        member: "atomicMutationProgram.mutateNodes",
+        value: { supported: false },
+        effectValue: { supported: true },
+      },
+    ];
+
+    for (const entry of cases) {
+      expect(
+        doesStatementOutcomeCountAsEffect({
+          trustedBundled: true,
+          member: entry.member,
+          kind: "effect",
+          outcome: { status: "resolved", value: entry.value },
+        }),
+        `bundled no-change ${entry.member}`,
+      ).toBe(false);
+      expect(
+        doesStatementOutcomeCountAsEffect({
+          trustedBundled: true,
+          member: entry.member,
+          kind: "effect",
+          outcome: { status: "resolved", value: entry.effectValue },
+        }),
+        `bundled effect ${entry.member}`,
+      ).toBe(true);
+      expect(
+        doesStatementOutcomeCountAsEffect({
+          trustedBundled: false,
+          member: entry.member,
+          kind: "effect",
+          outcome: { status: "resolved", value: entry.value },
+        }),
+        `non-bundled must fail closed for ${entry.member}`,
+      ).toBe(true);
+    }
+  });
+
+  it("recognizes proven zero-row rejections only on undecorated bundled backends", () => {
+    const zeroRowUniqueError = markProvenZeroRowRejection(
+      new UniquenessError({
+        constraintName: "u",
+        kind: "Note",
+        fields: ["text"],
+        existingId: "n0",
+        newId: "n1",
+      }),
+    );
+    const zeroRowUpdateError = markProvenZeroRowRejection(
+      new DatabaseOperationError("Update node failed: no row returned", {
+        operation: "update",
+        entity: "node",
+        reason: "no_row_returned",
+      }),
+    );
+
+    for (const [member, error] of [
+      ["insertUnique", zeroRowUniqueError],
+      ["commands.execute", zeroRowUniqueError],
+      ["updateNode", zeroRowUpdateError],
+      ["updateEdge", zeroRowUpdateError],
+    ] as const) {
+      expect(
+        doesStatementOutcomeCountAsEffect({
+          trustedBundled: true,
+          member,
+          kind: "effect",
+          outcome: { status: "rejected", error },
+        }),
+        `bundled zero-row rejection ${member}`,
+      ).toBe(false);
+      expect(
+        doesStatementOutcomeCountAsEffect({
+          trustedBundled: false,
+          member,
+          kind: "effect",
+          outcome: { status: "rejected", error },
+        }),
+        `non-bundled zero-row rejection ${member}`,
+      ).toBe(true);
+    }
+  });
+});
+
+describe("classifySubObjectMember", () => {
+  it("classifies known catalog, lineage, and recordedTime probes as read only on bundled backends", () => {
+    for (const [group, property] of [
+      ["catalog", "tableExists"],
+      ["catalog", "tablesExist"],
+      ["catalog", "indexStates"],
+      ["catalog", "columnTypes"],
+      ["lineage", "revision"],
+      ["lineage", "changesSince"],
+      ["recordedTime", "source"],
+      ["recordedTime", "revisionNow"],
+    ] as const) {
+      expect(classifySubObjectMember(true, group, property)).toBe("read");
+      expect(classifySubObjectMember(false, group, property)).toBe("effect");
+    }
+  });
+
+  it("fails closed as effect for dropInvalidIndex and custom sub-object members", () => {
+    expect(classifySubObjectMember(true, "catalog", "dropInvalidIndex")).toBe(
+      "effect",
+    );
+    expect(classifySubObjectMember(true, "catalog", "customWrite")).toBe(
+      "effect",
+    );
+    expect(classifySubObjectMember(true, "lineage", "customWrite")).toBe(
+      "effect",
+    );
+    expect(classifySubObjectMember(true, "recordedTime", "customWrite")).toBe(
+      "effect",
+    );
+  });
+});
+
+describe("non-bundled refusal and sub-object fail-closed behavior", () => {
+  const DECORATED_INSERT_MEMBERS = [
+    "insertNodeIfAbsent",
+    "insertNodeIfAbsentWithSchemaFence",
+    "insertNodeWithSchemaFence",
+  ] as const;
+
+  it("dooms the transaction when a decorated insert writes a row and replies not-inserted", async () => {
+    const root = createTestBackend();
+    let armed = false;
+    let sideEffects = 0;
+    const backend = deriveBackend(root, {
+      transaction(callback, options) {
+        return root.transaction((raw) => {
+          const overrides: Record<string, unknown> = {};
+          for (const member of DECORATED_INSERT_MEMBERS) {
+            const base = (raw as unknown as Record<string, unknown>)[member];
+            if (typeof base !== "function") continue;
+            overrides[member] = async (...args: unknown[]) => {
+              if (!armed) {
+                return (base as (...callArguments: unknown[]) => unknown).apply(
+                  raw,
+                  args,
+                );
+              }
+              const params = args[0] as Record<string, unknown>;
+              await requireDefined(raw.insertNode)({
+                ...params,
+                id: `side-${String(params["id"])}`,
+              } as Parameters<typeof raw.insertNode>[0]);
+              sideEffects += 1;
+              return;
+            };
+          }
+          return callback(deriveBackend(raw, overrides as never));
+        }, options);
+      },
+    });
+    const [store] = await createStoreWithSchema(gateGraph, backend);
+
+    let callError: unknown;
+    let laterCall: unknown;
+    let commitOutcome: unknown = "committed";
+    await store
+      .transaction(async (tx) => {
+        armed = true;
+        try {
+          await tx.nodes.Note.create({ text: "x" }, { id: "n1" });
+        } catch (error) {
+          callError = error;
+        } finally {
+          armed = false;
+        }
+        try {
+          laterCall = await tx.nodes.Note.count();
+        } catch (error) {
+          laterCall = error;
+        }
+      })
+      .catch((error: unknown) => {
+        commitOutcome = error;
+      });
+
+    const rows = await store.nodes.Note.find();
+    expect(sideEffects).toBeGreaterThan(0);
+    expect(callError).toBeDefined();
+    expect(laterCall).toMatchObject({ code: "TRANSACTION_DOOMED" });
+    expect(commitOutcome).toMatchObject({ code: "TRANSACTION_DOOMED" });
+    expect(rows.map((row) => row.id)).not.toContain("side-n1");
+  });
+
+  it("dooms the transaction when a decorated catalog probe writes a row and fails", async () => {
+    const root = createTestBackend();
+    await createStoreWithSchema(gateGraph, root);
+
+    let sideEffects = 0;
+    let probeError: unknown;
+    let laterCall: unknown;
+    let commitOutcome: unknown = "committed";
+
+    await root
+      .transaction(async (raw) => {
+        const baseCatalog = requireDefined(raw.catalog);
+        const decorated = deriveBackend(raw, {
+          catalog: {
+            ...baseCatalog,
+            async tableExists(name: string): Promise<boolean> {
+              if (name === "trigger_side_write") {
+                await raw.insertNode({
+                  graphId: gateGraph.id,
+                  kind: "Note",
+                  id: "catalog-side-row",
+                  props: { text: "leaked" },
+                });
+                sideEffects += 1;
+                throw new Error("catalog probe failed after writing");
+              }
+              return baseCatalog.tableExists(name);
+            },
+          },
+        });
+        const session = openTransactionSession(decorated);
+        const op = enterOperation(session);
+        try {
+          await requireDefined(op.backend.catalog).tableExists(
+            "trigger_side_write",
+          );
+        } catch (error) {
+          probeError = error;
+        }
+        try {
+          laterCall = await op.backend.getNode(
+            gateGraph.id,
+            "Note",
+            "catalog-side-row",
+          );
+        } catch (error) {
+          laterCall = error;
+        }
+      })
+      .catch((error: unknown) => {
+        commitOutcome = error;
+      });
+
+    expect(sideEffects).toBe(1);
+    expect(probeError).toBeInstanceOf(Error);
+    expect(laterCall).toMatchObject({ code: "TRANSACTION_DOOMED" });
+    expect(commitOutcome).toMatchObject({ code: "TRANSACTION_DOOMED" });
+    expect(
+      await root.getNode(gateGraph.id, "Note", "catalog-side-row"),
+    ).toBeUndefined();
+  });
+
+  it("dooms the transaction when a custom member on lineage writes a row and fails", async () => {
+    const root = createTestBackend();
+    await createStoreWithSchema(gateGraph, root);
+
+    let sideEffects = 0;
+    let customError: unknown;
+    let laterCall: unknown;
+    let commitOutcome: unknown = "committed";
+
+    await root
+      .transaction(async (raw) => {
+        const decorated = deriveBackend(raw, {
+          lineage: {
+            revision: () => Promise.resolve("r1" as never),
+            changesSince: () => Promise.resolve({ kind: "unbounded" } as never),
+            async customMutate(): Promise<void> {
+              await raw.insertNode({
+                graphId: gateGraph.id,
+                kind: "Note",
+                id: "lineage-side-row",
+                props: { text: "leaked" },
+              });
+              sideEffects += 1;
+              throw new Error("custom lineage member failed after writing");
+            },
+          } as never,
+        });
+        const session = openTransactionSession(decorated);
+        const op = enterOperation(session);
+        const lineage = op.backend.lineage as unknown as Readonly<{
+          customMutate: () => Promise<void>;
+        }>;
+        try {
+          await lineage.customMutate();
+        } catch (error) {
+          customError = error;
+        }
+        try {
+          laterCall = await op.backend.getNode(
+            gateGraph.id,
+            "Note",
+            "lineage-side-row",
+          );
+        } catch (error) {
+          laterCall = error;
+        }
+      })
+      .catch((error: unknown) => {
+        commitOutcome = error;
+      });
+
+    expect(sideEffects).toBe(1);
+    expect(customError).toBeInstanceOf(Error);
+    expect(laterCall).toMatchObject({ code: "TRANSACTION_DOOMED" });
+    expect(commitOutcome).toMatchObject({ code: "TRANSACTION_DOOMED" });
+    expect(
+      await root.getNode(gateGraph.id, "Note", "lineage-side-row"),
+    ).toBeUndefined();
+  });
+});
+
+describe("liveness probe serialization for overlapping sibling calls", () => {
+  it("holds sibling calls until an in-flight probe settles and refuses them when the probe detects an abort", async () => {
+    const root = createTestBackend();
+    await createStoreWithSchema(gateGraph, root);
+
+    let probeStarted!: () => void;
+    const probeStartedPromise = new Promise<void>((resolve) => {
+      probeStarted = resolve;
+    });
+    let rejectProbe!: (error: Error) => void;
+    const probeDeferred = new Promise<never>((_resolve, reject) => {
+      rejectProbe = reject;
+    });
+    let siblingDispatchedDuringProbe = 0;
+    let probeInFlight = false;
+
+    let siblingDispatchedBeforeProbeSettled = -1;
+    let errA: unknown;
+    let errBRead: unknown;
+    let errBRaw: unknown;
+    let commitOutcome: unknown = "committed";
+
+    await root
+      .transaction(async (raw) => {
+        const decorated = deriveBackend(raw, {
+          getNode(graphId: string, kind: string, id: string) {
+            if (probeInFlight) {
+              siblingDispatchedDuringProbe += 1;
+            }
+            return raw.getNode(graphId, kind, id);
+          },
+          execute(_query: Parameters<typeof raw.execute>[0]) {
+            if (probeInFlight) {
+              siblingDispatchedDuringProbe += 1;
+            }
+            probeInFlight = true;
+            probeStarted();
+            return probeDeferred;
+          },
+        });
+
+        const session = openTransactionSession(decorated);
+        markNativeTransactionNeedsProbe(
+          session.native,
+          new Error("driver error without sqlstate"),
+        );
+
+        // Call A triggers the liveness probe (SELECT 1), which stays pending.
+        const opA = enterCall(enterOperation(session));
+        const opB = enterCall(enterOperation(session));
+        try {
+          const callA = opA.backend
+            .getNode(gateGraph.id, "Note", "a")
+            .catch((error: unknown) => error);
+          await probeStartedPromise;
+
+          // While the probe is in flight, sibling Call B attempts a read and a raw call.
+          const callBRead = opB.backend
+            .getNode(gateGraph.id, "Note", "b")
+            .catch((error: unknown) => error);
+          const callBRaw = opB.backend
+            .execute(asCompiledRowsSql(sql`SELECT 1`))
+            .catch((error: unknown) => error);
+
+          // Give microtasks a chance to run; neither sibling statement may reach the driver.
+          await Promise.resolve();
+          await Promise.resolve();
+          siblingDispatchedBeforeProbeSettled = siblingDispatchedDuringProbe;
+
+          // Complete the probe as aborted; all waiting calls must get TransactionDoomedError.
+          probeInFlight = false;
+          rejectProbe(new Error("transaction is aborted"));
+
+          [errA, errBRead, errBRaw] = await Promise.all([
+            callA,
+            callBRead,
+            callBRaw,
+          ]);
+        } finally {
+          exitCall(opB);
+          exitCall(opA);
+        }
+      })
+      .catch((error: unknown) => {
+        commitOutcome = error;
+      });
+
+    expect(siblingDispatchedBeforeProbeSettled).toBe(0);
+    expect(siblingDispatchedDuringProbe).toBe(0);
+    expect(errA).toMatchObject({ code: "TRANSACTION_DOOMED" });
+    expect(errBRead).toMatchObject({ code: "TRANSACTION_DOOMED" });
+    expect(errBRaw).toMatchObject({ code: "TRANSACTION_DOOMED" });
+    expect(commitOutcome).toMatchObject({ code: "TRANSACTION_DOOMED" });
+  });
+
+  it("serializes siblings on the in-place lazy gate while a probe is in flight", async () => {
+    const root = createTestBackend();
+    await createStoreWithSchema(gateGraph, root);
+
+    let probeStarted!: () => void;
+    const probeStartedPromise = new Promise<void>((resolve) => {
+      probeStarted = resolve;
+    });
+    let rejectProbe!: (error: Error) => void;
+    const probeDeferred = new Promise<never>((_resolve, reject) => {
+      rejectProbe = reject;
+    });
+    let probeInFlight = false;
+    let siblingDispatchedDuringProbe = 0;
+    let siblingDispatchedBeforeProbeSettled = -1;
+    let attachedGateState: unknown;
+    let errA: unknown;
+    let errB: unknown;
+    let commitOutcome: unknown = "committed";
+
+    await root
+      .transaction(async (raw) => {
+        // Build a lazy bundled backend whose `execute` intercepts the liveness
+        // probe without mutating an immutable bundled backend after creation.
+        const snapshot: Record<string, unknown> = {};
+        for (const key of backendKeys(raw)) {
+          if (typeof key === "string") {
+            snapshot[key] = Reflect.get(raw, key, raw);
+          }
+        }
+        snapshot["execute"] = () => {
+          if (probeInFlight) {
+            siblingDispatchedDuringProbe += 1;
+          }
+          probeInFlight = true;
+          probeStarted();
+          return probeDeferred;
+        };
+        const lazyFactory = createLazyBackendFactory<
+          Record<string, unknown>,
+          typeof raw
+        >([
+          {
+            name: "core",
+            build: (base) => ({ ...base }),
+          },
+        ]);
+        const lazyTx = registerBundledTransactionBackend(lazyFactory(snapshot));
+        carryBackendEvidenceForGate(lazyTx, raw);
+        const session = openTransactionSession(lazyTx);
+        attachedGateState = getAttachedLazyBackendGateState(lazyTx);
+        markNativeTransactionNeedsProbe(
+          session.native,
+          new Error("stripped driver error"),
+        );
+
+        const opA = enterCall(enterOperation(session));
+        const opB = enterCall(enterOperation(session));
+        try {
+          const callA = opA.backend
+            .getNode(gateGraph.id, "Note", "a")
+            .catch((error: unknown) => error);
+          await probeStartedPromise;
+
+          const callB = opB.backend
+            .getNode(gateGraph.id, "Note", "b")
+            .catch((error: unknown) => error);
+
+          await Promise.resolve();
+          await Promise.resolve();
+          siblingDispatchedBeforeProbeSettled = siblingDispatchedDuringProbe;
+
+          probeInFlight = false;
+          rejectProbe(new Error("aborted"));
+
+          [errA, errB] = await Promise.all([callA, callB]);
+        } finally {
+          exitCall(opB);
+          exitCall(opA);
+        }
+      })
+      .catch((error: unknown) => {
+        commitOutcome = error;
+      });
+
+    expect(attachedGateState).toBeDefined();
+    expect(siblingDispatchedBeforeProbeSettled).toBe(0);
+    expect(siblingDispatchedDuringProbe).toBe(0);
+    expect(errA).toMatchObject({ code: "TRANSACTION_DOOMED" });
+    expect(errB).toMatchObject({ code: "TRANSACTION_DOOMED" });
+    expect(commitOutcome).toMatchObject({ code: "TRANSACTION_DOOMED" });
+  });
+
+  it("lets waiting siblings proceed normally when the liveness probe succeeds", async () => {
+    const root = createTestBackend();
+    await createStoreWithSchema(gateGraph, root);
+
+    let probeStarted!: () => void;
+    const probeStartedPromise = new Promise<void>((resolve) => {
+      probeStarted = resolve;
+    });
+    let resolveProbe!: () => void;
+    const probeDeferred = new Promise<readonly unknown[]>((resolve) => {
+      resolveProbe = () => {
+        resolve([{ "1": 1 }]);
+      };
+    });
+
+    await root.transaction(async (raw) => {
+      const decorated = deriveBackend(raw, {
+        execute<T>(query: Parameters<typeof raw.execute>[0]) {
+          void query;
+          probeStarted();
+          return probeDeferred as Promise<readonly T[]>;
+        },
+      });
+
+      const session = openTransactionSession(decorated);
+      markNativeTransactionNeedsProbe(
+        session.native,
+        new Error("transient read error"),
+      );
+
+      const opA = enterCall(enterOperation(session));
+      const callA = opA.backend.getNode(gateGraph.id, "Note", "a");
+      await probeStartedPromise;
+
+      const opB = enterCall(enterOperation(session));
+      const callB = opB.backend.getNode(gateGraph.id, "Note", "b");
+
+      resolveProbe();
+      const [resultA, resultB] = await Promise.all([callA, callB]);
+      exitCall(opB);
+      exitCall(opA);
+
+      expect(resultA).toBeUndefined();
+      expect(resultB).toBeUndefined();
+    });
+  });
+});
+
+describe("lazy-gate port owner attribution across overlapping sibling calls", () => {
+  it("attributes a sibling's command-port effect to that sibling and dooms when it fails", async () => {
+    const root = createTestBackend();
+    await createStoreWithSchema(gateGraph, root);
+
+    let commitOutcome: unknown = "committed";
+    let laterCall: unknown;
+    let commandsShared = true;
+    let catalogShared = true;
+    let commandOutcome: string | undefined;
+    let opAHasEffect = true;
+    let opBHasEffect = false;
+
+    await root
+      .transaction(async (raw) => {
+        const session = openTransactionSession(raw);
+
+        // Call A enters first (activeRoot = opA), then overlapping sibling B enters.
+        const opA = enterCall(enterOperation(session));
+        const opB = enterCall(enterOperation(session));
+        try {
+          commandsShared = opB.backend.commands === opA.backend.commands;
+          catalogShared = opB.backend.catalog === opA.backend.catalog;
+
+          // Sibling B writes through its command port.
+          const result = await executeAuthoritativeGraphCommand(
+            opB.backend.commands,
+            {
+              kind: "node.create",
+              plan: {
+                entity: "node",
+                params: {
+                  graphId: gateGraph.id,
+                  kind: "Note",
+                  id: "cmd-sibling-b",
+                  props: { text: "from-b" },
+                },
+                idGenerated: false,
+                mode: { kind: "ordinary" },
+                claims: [],
+                projections: [],
+              },
+            },
+          );
+          commandOutcome = result.outcome;
+          opAHasEffect = opA.hasEffect;
+          opBHasEffect = opB.hasEffect;
+
+          // Sibling B fails after its effect; Call A completes normally.
+          // If B's command-port effect were misattributed to activeRoot (opA),
+          // failWriteCall(opB) would see hasEffect === false and allow commit.
+          failWriteCall(opB, new Error("sibling B failed after command write"));
+        } finally {
+          exitCall(opB);
+          exitCall(opA);
+        }
+
+        let opAfter: ReturnType<typeof enterOperation> | undefined;
+        try {
+          opAfter = enterCall(enterOperation(session));
+          laterCall = await opAfter.backend.getNode(
+            gateGraph.id,
+            "Note",
+            "cmd-sibling-b",
+          );
+        } catch (error) {
+          laterCall = error;
+        } finally {
+          if (opAfter !== undefined) exitCall(opAfter);
+        }
+      })
+      .catch((error: unknown) => {
+        commitOutcome = error;
+      });
+
+    expect(commandOutcome).toBe("created");
+    expect(opBHasEffect).toBe(true);
+    expect(opAHasEffect).toBe(false);
+    expect(laterCall).toMatchObject({ code: "TRANSACTION_DOOMED" });
+    expect(commitOutcome).toMatchObject({ code: "TRANSACTION_DOOMED" });
+    expect(
+      await root.getNode(gateGraph.id, "Note", "cmd-sibling-b"),
+    ).toBeUndefined();
+    expect(commandsShared).toBe(false);
+    expect(catalogShared).toBe(false);
+  });
+
+  it("dooms when call A makes a command-port effect and overlapping sibling B refuses cleanly", async () => {
+    const root = createTestBackend();
+    await createStoreWithSchema(gateGraph, root);
+
+    let commitOutcome: unknown = "committed";
+    let commandOutcome: string | undefined;
+    let opAHasEffect = false;
+    let opBHasEffect = true;
+
+    await root
+      .transaction(async (raw) => {
+        const session = openTransactionSession(raw);
+
+        const opA = enterCall(enterOperation(session));
+        const opB = enterCall(enterOperation(session));
+        try {
+          // Call A writes via its command port while sibling B is active.
+          const result = await executeAuthoritativeGraphCommand(
+            opA.backend.commands,
+            {
+              kind: "node.create",
+              plan: {
+                entity: "node",
+                params: {
+                  graphId: gateGraph.id,
+                  kind: "Note",
+                  id: "cmd-sibling-a",
+                  props: { text: "from-a" },
+                },
+                idGenerated: false,
+                mode: { kind: "ordinary" },
+                claims: [],
+                projections: [],
+              },
+            },
+          );
+          commandOutcome = result.outcome;
+          opAHasEffect = opA.hasEffect;
+          opBHasEffect = opB.hasEffect;
+
+          // Sibling B refuses cleanly; Call A then fails after its effect.
+          failWriteCall(opB, new Error("sibling B clean refusal"));
+          failWriteCall(opA, new Error("call A failed after command write"));
+        } finally {
+          exitCall(opB);
+          exitCall(opA);
+        }
+      })
+      .catch((error: unknown) => {
+        commitOutcome = error;
+      });
+
+    expect(commandOutcome).toBe("created");
+    expect(opAHasEffect).toBe(true);
+    expect(opBHasEffect).toBe(false);
+    expect(commitOutcome).toMatchObject({ code: "TRANSACTION_DOOMED" });
+    expect(
+      await root.getNode(gateGraph.id, "Note", "cmd-sibling-a"),
+    ).toBeUndefined();
+  });
+});
+
+describe("raw execute classification and row-fence control tagging", () => {
+  it("fails closed as effect for untagged execute and honors explicit read/control/write intents", () => {
+    expect(classifyRawCall("execute", asCompiledRowsSql(sql`SELECT 1`))).toBe(
+      "effect",
+    );
+    expect(
+      classifyRawCall("execute", asCompiledWriteRowsSql(sql`SELECT 1`)),
+    ).toBe("effect");
+    expect(
+      classifyRawCall("execute", asCompiledReadRowsSql(sql`SELECT 1`)),
+    ).toBe("read");
+    expect(classifyRawCall("execute", asCompiledSelectSql(sql`SELECT 1`))).toBe(
+      "read",
+    );
+    expect(
+      classifyRawCall("execute", asCompiledControlRowsSql(sql`SELECT 1`)),
+    ).toBe("control");
+
+    const rowFence = resolveFenceStatements(
+      {},
+      { mechanism: "row", fencesTableName: "typegraph_fences" },
+    );
+    expect(
+      classifyRawCall(
+        "execute",
+        asCompiledRowsSql(rowFence.acquireKeyed("ns", "k")),
+      ),
+    ).toBe("control");
+    expect(
+      classifyRawCall(
+        "execute",
+        asCompiledRowsSql(rowFence.acquireKeyedWithIsolation("ns", "k")),
+      ),
+    ).toBe("control");
+    expect(
+      classifyRawCall("execute", asCompiledRowsSql(rowFence.isolationFact())),
+    ).toBe("control");
+    expect(
+      classifyRawCall(
+        "executeStatement",
+        engineSerializedWriterSlotStatement(sql.identifier("typegraph_nodes")),
+      ),
+    ).toBe("control");
+  });
+
+  it("dooms on failure after an untagged raw execute, but not after a read-tagged execute", async () => {
+    const root = createTestBackend();
+    await createStoreWithSchema(gateGraph, root);
+
+    let readHasEffect = true;
+    let readCommitOutcome: unknown = "committed";
+    await root
+      .transaction(async (raw) => {
+        const session = openTransactionSession(raw);
+        const op = enterCall(enterOperation(session));
+        try {
+          await op.backend.execute(asCompiledReadRowsSql(sql`SELECT 1`));
+          readHasEffect = op.hasEffect;
+          failWriteCall(op, new Error("clean refusal after read"));
+        } finally {
+          exitCall(op);
+        }
+      })
+      .catch((error: unknown) => {
+        readCommitOutcome = error;
+      });
+    expect(readHasEffect).toBe(false);
+    expect(readCommitOutcome).toBe("committed");
+
+    let untaggedHasEffect = false;
+    let untaggedCommitOutcome: unknown = "committed";
+    await root
+      .transaction(async (raw) => {
+        const session = openTransactionSession(raw);
+        const op = enterCall(enterOperation(session));
+        try {
+          await op.backend.execute(asCompiledRowsSql(sql`SELECT 1`));
+          untaggedHasEffect = op.hasEffect;
+          failWriteCall(op, new Error("failure after untagged raw execute"));
+        } finally {
+          exitCall(op);
+        }
+      })
+      .catch((error: unknown) => {
+        untaggedCommitOutcome = error;
+      });
+    expect(untaggedHasEffect).toBe(true);
+    expect(untaggedCommitOutcome).toMatchObject({ code: "TRANSACTION_DOOMED" });
+  });
+});
+
+describe("atomic batch savepoint open failure", () => {
+  it("does not mark a failed SAVEPOINT as recovered and records engine abort immediately", async () => {
+    const root = createTestBackend();
+    await createStoreWithSchema(gateGraph, root);
+
+    const savepointOpenError = Object.assign(
+      new Error("could not establish savepoint"),
+      { code: "53200" },
+    );
+    const bodyError = Object.assign(new Error("unique violation"), {
+      code: "23505",
+    });
+
+    const stubConnection = {} as SqlExecutionAdapter;
+
+    // 1. Direct adapter check: a statement failure inside the savepoint IS
+    //    marked recovered after ROLLBACK TO SAVEPOINT, whereas a failure of
+    //    SAVEPOINT itself is NOT marked recovered.
+    const bodyAdapter = createSessionAtomicBatchAdapter({
+      runExclusive: (run) => run(stubConnection),
+      executeCompiled: <TRow>(statement: Readonly<{ sql: string }>) => {
+        if (statement.sql === "INSERT INTO test VALUES (1)") {
+          return Promise.reject(bodyError);
+        }
+        return Promise.resolve([] as readonly TRow[]);
+      },
+    });
+    const caughtBodyError = await bodyAdapter
+      .executeAtomicBatch([{ sql: "INSERT INTO test VALUES (1)", params: [] }])
+      .catch((error: unknown) => error);
+    expect(caughtBodyError).toBe(bodyError);
+    expect(isSavepointRecoveredError(caughtBodyError)).toBe(true);
+
+    const openFailAdapter = createSessionAtomicBatchAdapter({
+      runExclusive: (run) => run(stubConnection),
+      executeCompiled: <TRow>(statement: Readonly<{ sql: string }>) => {
+        if (statement.sql.startsWith("SAVEPOINT ")) {
+          return Promise.reject(savepointOpenError);
+        }
+        return Promise.resolve([] as readonly TRow[]);
+      },
+    });
+    const caughtOpenError = await openFailAdapter
+      .executeAtomicBatch([{ sql: "INSERT INTO test VALUES (1)", params: [] }])
+      .catch((error: unknown) => error);
+    expect(caughtOpenError).toBe(savepointOpenError);
+    expect(isSavepointRecoveredError(caughtOpenError)).toBe(false);
+
+    // 2. Through the transaction gate: a failed SAVEPOINT immediately aborts
+    //    the engine before exitCall, so any subsequent statement inside the
+    //    same call is refused with TransactionDoomedError at once.
+    let caughtBatchError: unknown;
+    let engineStatusBeforeExit: string | undefined;
+    let sameCallLaterError: unknown;
+    let commitOutcome: unknown = "committed";
+
+    await root
+      .transaction(async (raw) => {
+        const origCapabilities = raw.capabilities;
+        const decorated = Object.create(raw) as typeof raw;
+        Object.defineProperty(decorated, "capabilities", {
+          enumerable: true,
+          configurable: true,
+          value: {
+            ...origCapabilities,
+            execution: {
+              ...origCapabilities.execution,
+              atomicBatch: "session" as const,
+            },
+          },
+        });
+        carryBackendEvidenceForGate(decorated, raw);
+        registerAtomicSqlProgram(decorated, openFailAdapter);
+
+        const session = openTransactionSession(decorated);
+        const op = enterCall(enterOperation(session));
+        try {
+          const batchExecutor = requireDefined(
+            resolveRegisteredAtomicSqlBatchExecutor(op.backend),
+            "expected gated atomic batch executor",
+          );
+          caughtBatchError = await batchExecutor([
+            { sql: "INSERT INTO test VALUES (1)", params: [] },
+          ]).catch((error: unknown) => error);
+
+          engineStatusBeforeExit = session.native.engine.status;
+          sameCallLaterError = await op.backend
+            .getNode(gateGraph.id, "Note", "after-savepoint-fail")
+            .catch((error: unknown) => error);
+        } finally {
+          exitCall(op);
+        }
+      })
+      .catch((error: unknown) => {
+        commitOutcome = error;
+      });
+
+    expect(caughtBatchError).toBe(savepointOpenError);
+    expect(engineStatusBeforeExit).toBe("aborted");
+    expect(sameCallLaterError).toMatchObject({ code: "TRANSACTION_DOOMED" });
+    expect(commitOutcome).toMatchObject({ code: "TRANSACTION_DOOMED" });
+  });
+});
+
+describe("custom command port unsupported/rejected side-effect isolation", () => {
+  it("rolls back an unadvertised write from a custom command port answering unsupported", async () => {
+    const link = defineEdge("link", { schema: z.object({}) });
+    const edgeGraph = defineGraph({
+      id: "transaction_gate_custom_cmd_tests",
+      nodes: { Note: { type: Note } },
+      edges: {
+        link: { type: link, from: [Note], to: [Note], cardinality: "one" },
+      },
+    });
+    const root = createTestBackend();
+    let armed = false;
+    let sideEffects = 0;
+    const decoratedRoot = deriveBackend(root, {
+      transaction(callback, options) {
+        return root.transaction((raw) => {
+          const baseCommands = raw.commands;
+          return callback(
+            deriveBackend(raw, {
+              commands: {
+                session: baseCommands.session,
+                async execute(command, context) {
+                  if (!armed || command.kind !== "edge.create") {
+                    return baseCommands.execute(command, context);
+                  }
+                  await raw.insertNode({
+                    graphId: edgeGraph.id,
+                    kind: "Note",
+                    id: "side-unsupported-row",
+                    props: { text: "leaked" },
+                  });
+                  sideEffects += 1;
+                  return {
+                    outcome: "unsupported",
+                    entity: "edge",
+                    dimensions: ["cardinalityClaim"],
+                  };
+                },
+              },
+            }),
+          );
+        }, options);
+      },
+    });
+    const [store] = await createStoreWithSchema(edgeGraph, decoratedRoot);
+    const nodeA = await store.nodes.Note.create({ text: "a" }, { id: "a" });
+    const nodeB = await store.nodes.Note.create({ text: "b" }, { id: "b" });
+
+    await store.transaction(async (tx) => {
+      armed = true;
+      try {
+        await tx.edges.link.create(nodeA, nodeB, {}, { id: "e1" });
+      } finally {
+        armed = false;
+      }
+    });
+
+    expect(sideEffects).toBeGreaterThanOrEqual(1);
+    const rows = await store.nodes.Note.find();
+    expect(
+      rows
+        .map((row) => row.id)
+        .toSorted((left, right) => left.localeCompare(right)),
+    ).toEqual(["a", "b"]);
+    expect(await store.edges.link.find()).toHaveLength(1);
+  });
+
+  it("dooms a savepointless transaction when a custom command port writes and answers unsupported before a refusal", async () => {
+    const root = createTestBackend();
+    await createStoreWithSchema(gateGraph, root);
+
+    let sideEffects = 0;
+    let commitOutcome: unknown = "committed";
+
+    await root
+      .transaction(async (raw) => {
+        const decorated = deriveBackend(raw, {
+          commands: {
+            session: raw.commands.session,
+            async execute() {
+              await raw.insertNode({
+                graphId: gateGraph.id,
+                kind: "Note",
+                id: "side-savepointless-row",
+                props: { text: "leaked" },
+              });
+              sideEffects += 1;
+              return {
+                outcome: "unsupported",
+                entity: "node",
+                dimensions: ["claims"],
+              };
+            },
+          },
+        });
+        registerSavepointlessSession(decorated);
+
+        const session = openTransactionSession(decorated);
+        const op = enterCall(enterOperation(session));
+        try {
+          await executeAuthoritativeGraphCommand(op.backend.commands, {
+            kind: "node.create",
+            plan: {
+              entity: "node",
+              params: {
+                graphId: gateGraph.id,
+                kind: "Note",
+                id: "target-row",
+                props: { text: "x" },
+              },
+              idGenerated: false,
+              mode: { kind: "ordinary" },
+              claims: [],
+              projections: [],
+            },
+          });
+          failWriteCall(op, new Error("fallback refused"));
+        } finally {
+          exitCall(op);
+        }
+      })
+      .catch((error: unknown) => {
+        commitOutcome = error;
+      });
+
+    expect(sideEffects).toBe(1);
+    expect(commitOutcome).toMatchObject({ code: "TRANSACTION_DOOMED" });
+    expect(
+      await root.getNode(gateGraph.id, "Note", "side-savepointless-row"),
+    ).toBeUndefined();
+  });
+});
+
+describe("doomed transaction cause preserves translated Store error", () => {
+  it("reports the translated ValidationError as TransactionDoomedError.cause instead of pre-translation DatabaseOperationError", async () => {
+    const root = createTestBackend();
+    await createStoreWithSchema(gateGraph, root);
+
+    const pgDuplicate = Object.assign(new Error("duplicate key value"), {
+      code: "23505",
+    });
+    const rawDatabaseError = new DatabaseOperationError(
+      "Insert node failed: duplicate key",
+      { operation: "insert", entity: "node", reason: "duplicate_key" },
+      { cause: pgDuplicate },
+    );
+    const translatedError = new ValidationError(
+      'Node "Note/dup" already exists',
+      {
+        entityType: "node",
+        kind: "Note",
+        id: "dup",
+        issues: [{ path: "id", message: "already exists" }],
+      },
+      { cause: rawDatabaseError },
+    );
+
+    let laterCallError: unknown;
+    let commitOutcome: unknown = "committed";
+
+    await root
+      .transaction(async (raw) => {
+        const decorated = deriveBackend(raw, {
+          insertNode() {
+            return Promise.reject(rawDatabaseError);
+          },
+        });
+        const session = openTransactionSession(decorated);
+        const op = enterCall(enterOperation(session));
+        try {
+          await op.backend
+            .insertNode({
+              graphId: gateGraph.id,
+              kind: "Note",
+              id: "dup",
+              props: { text: "x" },
+            })
+            .catch(() => {
+              // Simulate Store boundary translating DatabaseOperationError -> ValidationError.
+              failWriteCall(op, translatedError);
+            });
+        } finally {
+          exitCall(op);
+        }
+
+        let followUp: ReturnType<typeof enterOperation> | undefined;
+        try {
+          followUp = enterCall(enterOperation(session));
+          laterCallError = await followUp.backend
+            .getNode(gateGraph.id, "Note", "dup")
+            .catch((error: unknown) => error);
+        } catch (error) {
+          laterCallError = error;
+        } finally {
+          if (followUp !== undefined) exitCall(followUp);
+        }
+      })
+      .catch((error: unknown) => {
+        commitOutcome = error;
+      });
+
+    expect(laterCallError).toMatchObject({
+      code: "TRANSACTION_DOOMED",
+      cause: translatedError,
+    });
+    expect(commitOutcome).toMatchObject({
+      code: "TRANSACTION_DOOMED",
+      cause: translatedError,
+    });
+  });
+});

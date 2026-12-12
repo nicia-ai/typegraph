@@ -10,6 +10,7 @@ type TypeGraphGlobalSymbolName =
   | "bundled-node-set-update-v1"
   | "savepointless-session-v1"
   | "native-transaction-registry"
+  | "native-transaction-binding-v1"
   | "native-transaction-state"
   | "native-transaction-release-v1"
   | "node-insert-statement-refusal-v3"
@@ -18,7 +19,8 @@ type TypeGraphGlobalSymbolName =
   | "external-recorded-read-source-v1"
   | "sql-schema-v1"
   | "compare-and-set-absent-v1"
-  | "store-runtime-v2"
+  | "store-runtime-v3"
+  | "store-runtime-records-v1"
   | "store-copy-interchange-v1"
   | "export-stream-source-v1"
   | "typegraph-recorded-read-source-v1"
@@ -26,7 +28,8 @@ type TypeGraphGlobalSymbolName =
   | "retryable-transaction-conflict-v1"
   | "clear-table-drain-conflict-v1"
   | "transaction-callback-end-v1"
-  | "transaction-runtime-v1"
+  | "transaction-runtime-v2"
+  | "transaction-runtime-records-v1"
   | "transaction-view-lifetime-v1";
 
 /** Returns a process-wide symbol shared across ESM/CJS package instances. */

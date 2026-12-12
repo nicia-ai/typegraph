@@ -65,6 +65,7 @@ import {
 } from "../backend/capabilities/write-fence";
 import { assertEdgeMatchIdentityBackendSupport } from "../backend/edge-match-identity";
 import { serializedStreamRefusal } from "../backend/serialized-stream-refusal";
+import { isSavepointlessSession } from "../backend/session-savepoint";
 import {
   acquireSerializedStreamLease,
   type SnapshotExportContention,
@@ -153,7 +154,10 @@ import {
   edgeMatchIdentityUpdateRefusal,
   resolveEdgeMatchIdentityStorage,
 } from "../store/edge-match-key";
-import { type OperationEntry } from "../store/operation-scope";
+import {
+  isOperationDoomed,
+  type OperationEntry,
+} from "../store/operation-scope";
 import { compositionRowEndpoints } from "../store/operations/composition-cascade";
 import {
   assertCompositionExistencePreserved,
@@ -2537,6 +2541,7 @@ async function catchEdgeCreateRefusalWithSavepoint<T>(
     | "statementExecution"
   >,
   fn: () => T | Promise<T>,
+  options?: Readonly<{ allowDoomedBatchRefusal?: boolean }>,
 ): Promise<EdgeCreateGuardAttempt<T>> {
   const { target } = frame;
   if (frame.transactionMode === "none") {
@@ -2545,17 +2550,23 @@ async function catchEdgeCreateRefusalWithSavepoint<T>(
       rollbackProtection: "none",
     };
   }
-  if (!frame.statementExecution.supported) {
-    // Preserve compatibility for transactional custom backends that expose no
-    // raw statement member. A successful row remains successful; a refusal
-    // that may have poisoned the transaction is deliberately propagated.
+  if (!frame.statementExecution.supported || isSavepointlessSession(target)) {
+    // Preserve compatibility for transactional backends without savepoints or
+    // raw statement execution. A successful row remains successful; a refusal
+    // after an unrolled-back effect or on a doomed transaction always throws
+    // (except for durable-batch callers that immediately throw
+    // `IMPORT_EDGE_BATCH_RETRY_REQUIRES_SAVEPOINT` on `rollbackProtection: "none"`).
     try {
       return {
         result: { ok: true, value: await fn() },
         rollbackProtection: "none",
       };
     } catch (error) {
-      if (isEdgeMatchIdentityValueRefusal(error)) {
+      if (
+        (options?.allowDoomedBatchRefusal === true ||
+          !isOperationDoomed(frame.operation)) &&
+        isEdgeMatchIdentityValueRefusal(error)
+      ) {
         return {
           result: { ok: false, error: error.message, cause: error },
           rollbackProtection: "none",
@@ -2641,7 +2652,7 @@ type NodeWindowEndFrame = Pick<
 async function updateNodeUnderWindowEnd(
   frame: NodeWindowEndFrame,
   node: InterchangeNode,
-  write: () => Promise<string | undefined>,
+  write: (protectedBySavepoint: boolean) => Promise<string | undefined>,
 ): Promise<string | undefined> {
   const applyWindowEnd = (): Promise<void> =>
     frame.applyNodeWindowEnd({
@@ -2652,10 +2663,11 @@ async function updateNodeUnderWindowEnd(
   if (
     node.validTo === undefined ||
     frame.transactionMode === "none" ||
-    !frame.statementExecution.supported
+    !frame.statementExecution.supported ||
+    isSavepointlessSession(frame.target)
   ) {
     await applyWindowEnd();
-    return write();
+    return write(false);
   }
   return runRecordedTransactionSavepoint<string | undefined>(
     frame.operation,
@@ -2664,7 +2676,7 @@ async function updateNodeUnderWindowEnd(
     frame.allocateEdgeSavepoint(),
     async () => {
       await applyWindowEnd();
-      const rowError = await write();
+      const rowError = await write(true);
       return rowError === undefined ?
           { action: "release", value: undefined }
         : { action: "rollback", value: rowError, cause: new Error(rowError) };
@@ -2722,13 +2734,13 @@ async function updateImportedNode(
     const rowError = await updateNodeUnderWindowEnd(
       args.windowEndFrame,
       node,
-      async () => {
-        const result = await catchDeclaredConstraintRefusal(() =>
+      async (protectedBySavepoint) => {
+        try {
           // The fence is an ARGUMENT the method requires, not a spread the call
           // site may forget: the guard's verdict travels to the statement that
           // honors it, and an empty fence (`{}`) is the stated decision to
           // assert nothing rather than an omission.
-          session.reviseNode(
+          await session.reviseNode(
             {
               existing: args.existing,
               schema: args.schema,
@@ -2737,9 +2749,18 @@ async function updateImportedNode(
               ...(node.validTo !== undefined && { validTo: node.validTo }),
             },
             { validityLowerBound: args.windowFence },
-          ),
-        );
-        return result.ok ? undefined : result.error;
+          );
+          return;
+        } catch (error) {
+          if (
+            isDeclaredConstraintRefusal(error) &&
+            (protectedBySavepoint ||
+              !isOperationDoomed(args.windowEndFrame.operation))
+          ) {
+            return error.message;
+          }
+          throw error;
+        }
       },
     );
     return rowError === undefined ?
@@ -2750,6 +2771,7 @@ async function updateImportedNode(
       return { outcome: "refused", error: error.message };
     }
     if (
+      isOperationDoomed(args.windowEndFrame.operation) ||
       !(error instanceof DatabaseOperationError) ||
       error.details.reason !== "no_row_returned"
     ) {
@@ -2984,6 +3006,7 @@ async function updateImportedEdge(
     return undefined;
   } catch (error) {
     if (
+      isOperationDoomed(frame.operation) ||
       !(error instanceof DatabaseOperationError) ||
       error.details.reason !== "no_row_returned"
     ) {
@@ -5947,6 +5970,7 @@ async function createEdgeSlice(
       const batchAttempt = await catchEdgeCreateRefusalWithSavepoint(
         frame,
         async () => frame.session.createEdgesNoReturn(acceptedWork),
+        { allowDoomedBatchRefusal: true },
       );
       const batchResult = batchAttempt.result;
       if (batchResult.ok) {

@@ -158,6 +158,7 @@ import {
   registerRecursiveSharedIdIntegrationTests,
   registerRecursiveStopExpansionIntegrationTests,
   registerRefusedCreateClaimIntegrationTests,
+  registerRefusedMemberTablesUnchangedIntegrationTests,
   registerRelationalCompositionIntegrationTests,
   registerReleasedClaimLookupIntegrationTests,
   registerRemovalMaterializationIntegrationTests,
@@ -192,6 +193,7 @@ import {
   registerTransactionReceiptIntegrationTests,
   registerTransactionRootAdmissionTests,
   registerTransactionSessionHazardTests,
+  registerTransactionSessionObservationTests,
   registerTraversalIntegrationTests,
   registerTraversalLimitPushdownIntegrationTests,
   registerTrustedImportIntegrationTests,
@@ -203,6 +205,7 @@ import {
   registerVectorSearchFreshSessionIntegrationTests,
   registerVersionComparisonRecipeTests,
   registerWeightedShortestPathExtractionIntegrationTests,
+  registerWriteFaultInjectionIntegrationTests,
   registerWriteFenceConformanceIntegrationTests,
 } from "./integration";
 import type { IntegrationTestContext } from "./integration/test-context";
@@ -286,6 +289,7 @@ export const INTEGRATION_REGISTRATIONS: readonly IntegrationRegistration[] = [
   { register: registerTemporalOracleIntegrationTests, weight: 8 },
   { register: registerTransactionReceiptIntegrationTests, weight: 8 },
   { register: registerTransactionSessionHazardTests },
+  { register: registerTransactionSessionObservationTests },
   { register: registerPortableNodeCreateIntegrityTests },
   { register: registerTransactionCallAdmissionTests },
   { register: registerTransactionRootAdmissionTests },
@@ -419,6 +423,8 @@ export const INTEGRATION_REGISTRATIONS: readonly IntegrationRegistration[] = [
   { register: registerDurableEdgeMatchIdentityIntegrationTests, weight: 1 },
   { register: registerTrustedImportIntegrationTests, weight: 1 },
   { register: registerWriteFenceConformanceIntegrationTests, weight: 20 },
+  { register: registerWriteFaultInjectionIntegrationTests, weight: 40 },
+  { register: registerRefusedMemberTablesUnchangedIntegrationTests, weight: 6 },
   { register: registerFirstSchemaInstallIntegrationTests },
   { register: registerUniquenessScopeConflictIntegrationTests },
 ];

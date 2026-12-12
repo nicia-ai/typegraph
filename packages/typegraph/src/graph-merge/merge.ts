@@ -6499,11 +6499,15 @@ export async function applyMergePlanInTransaction<G extends GraphDef>(
             },
           );
         }
-        await assertMergeTransactionPristine(effectiveTarget, operation);
+        let requiresEngineWriterSlot = false;
+        assertMergeTransactionPristine(effectiveTarget, operation, () => {
+          requiresEngineWriterSlot = true;
+        });
         const decision = mergeIdentityDecisionFromArtifact(artifact, options);
         const applied = await withAdoptedMergeApplySavepoint(
           effectiveTarget,
           operation,
+          requiresEngineWriterSlot,
           () =>
             applyValidatedMergePlanInTransaction(
               effectiveTarget,

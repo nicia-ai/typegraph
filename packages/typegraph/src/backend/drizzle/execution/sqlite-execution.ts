@@ -3,6 +3,7 @@ import { type BaseSQLiteDatabase } from "drizzle-orm/sqlite-core";
 
 import { CompilerInvariantError, ConfigurationError } from "../../../errors";
 import { isSqlFragment } from "../../../query/sql-fragment";
+import { RESOLVED_VOID_PROMISE } from "../../sync-promise";
 import {
   D1_MAX_BIND_PARAMETERS,
   DURABLE_OBJECT_MAX_BIND_PARAMETERS,
@@ -147,6 +148,14 @@ export type SqliteExecutionAdapter = Readonly<
   SqlExecutionAdapter & {
     clearStatementCache: () => void;
     profile: SqliteExecutionProfile;
+    /** Executes a compiled single-row query through the prepared-statement cache. */
+    executeCompiledGet?: <TRow>(
+      compiledQuery: CompiledSqlQuery,
+    ) => Promise<TRow | undefined>;
+    /** Synchronously executes a compiled single-row query through the prepared-statement cache. */
+    executeCompiledGetSync?: <TRow>(
+      compiledQuery: CompiledSqlQuery,
+    ) => TRow | undefined;
     /**
      * Executes a compiled statement that returns no rows through the
      * prepared-statement cache. Present only on synchronous drivers with a
@@ -669,6 +678,25 @@ export function createSqliteExecutionAdapter(
       return Promise.resolve(rows as readonly TRow[]);
     }
 
+    function executeCompiledGetSync<TRow>(
+      compiledQuery: CompiledSqlQuery,
+    ): TRow | undefined {
+      const preparedStatement = getOrCreatePreparedStatement(
+        statementCache,
+        client,
+        compiledQuery.sql,
+        statementCacheMax,
+      );
+      const rows = preparedStatement.all(...compiledQuery.params);
+      return rows[0] as TRow | undefined;
+    }
+
+    function executeCompiledGet<TRow>(
+      compiledQuery: CompiledSqlQuery,
+    ): Promise<TRow | undefined> {
+      return Promise.resolve(executeCompiledGetSync<TRow>(compiledQuery));
+    }
+
     function executeCompiledRun(
       compiledQuery: CompiledSqlQuery,
     ): Promise<void> {
@@ -690,7 +718,7 @@ export function createSqliteExecutionAdapter(
       } else {
         preparedStatement.run(...compiledQuery.params);
       }
-      return Promise.resolve();
+      return RESOLVED_VOID_PROMISE;
     }
 
     function executePreparedRunBatch(
@@ -724,6 +752,8 @@ export function createSqliteExecutionAdapter(
         return executeCompiled<TRow>(compiledQuery);
       },
       executeCompiled,
+      executeCompiledGet,
+      executeCompiledGetSync,
       executeCompiledRun,
       executePreparedRunBatch,
       ...(executeAtomicBatch === undefined ? {} : { executeAtomicBatch }),

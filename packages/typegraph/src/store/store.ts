@@ -273,7 +273,7 @@ import type { SqlDialect } from "../query/dialect/types";
 import { type VectorSlot } from "../query/dialect/vector-strategy";
 import { renderSql, sql } from "../query/sql-fragment";
 import {
-  asCompiledRowsSql,
+  asCompiledReadRowsSql,
   asCompiledStatementSql,
   type CompiledRowsSql,
 } from "../query/sql-intent";
@@ -404,9 +404,11 @@ import {
 import { readNodeByReference } from "./node-reference-read";
 import {
   admitAdoptedSession,
+  adoptTransactionWithCapture,
   assertTransactionSessionAdmitting,
   assertTransactionSessionOpen,
   countReadCall,
+  createTransactionRuntimeHandle,
   decorateOperation,
   enterCall,
   enterOperation,
@@ -416,6 +418,7 @@ import {
   exitReadCall,
   failWriteCall,
   markOwnSchemaWriteAdoption,
+  markTransactionSessionCallerOwned,
   openBoundTransactionSession,
   openRootTransaction,
   openTransactionSession,
@@ -570,11 +573,15 @@ import {
   bindEvolvedTransactionStore,
   bindScopedTransactionRuntime,
   bindTransactionStore,
-  registerOwnStoreRuntime,
+  createStoreRuntimeHandle,
+  type InternalStoreRuntime,
+  type InternalTransactionRuntime,
   runInTransactionContext,
   STORE_RUNTIME,
+  storeBackend,
   type StoreRuntime,
   transactionChildSurfaceCarrier,
+  type TransactionDeleteNodeWithPolicy,
 } from "./runtime-port";
 import {
   publishSavepointEffect,
@@ -1994,7 +2001,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     );
     this.#options = options;
     this.#schemaMetadata = schemaMetadata ?? UNKNOWN_SCHEMA_METADATA;
-    this[STORE_RUNTIME] = {
+    const runtime: InternalStoreRuntime<G> = {
       backend: this.#backend,
       evolutionPlanningTarget: (plan) => this.#evolutionPlanningTarget(plan),
       captureEnabled: this.#captureEnabled,
@@ -2007,7 +2014,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       // the queries actually run on.
       queryBackend: (target?: OperationEntry) =>
         this.#createHookedQueryBackend(
-          portStatementTarget(target) ?? this[STORE_RUNTIME].backend,
+          portStatementTarget(target) ?? this.#backend,
         ),
       sealedQuery: (coordinate) => this.sealedQuery(coordinate),
       recordedNodeGetById: (kind, id, coordinate) =>
@@ -2213,21 +2220,21 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         seeds,
       ) => this.assertIdentityClassesConsistentAtTarget(target, seeds),
     };
-    Object.defineProperty(this, STORE_RUNTIME, {
-      configurable: false,
-      enumerable: false,
-      writable: false,
-    });
     // This copy's own interchange functions on this Store: another copy of
     // TypeGraph hands an interchange call on this Store to them
     // (`anotherCopyInterchange`), so it runs where its state lives.
-    registerOwnStoreRuntime(this[STORE_RUNTIME], {
+    this[STORE_RUNTIME] = createStoreRuntimeHandle(runtime, {
       exportGraphStream: (options) => exportGraphStream(this, options),
       importGraph: (data, options) => importGraph(this, data, options),
       importGraphStream: (chunks, options) =>
         importGraphStream(this, chunks, options),
       trustedImportGraphStream: (chunks) =>
         trustedImportGraphStream(this, chunks),
+    });
+    Object.defineProperty(this, STORE_RUNTIME, {
+      configurable: false,
+      enumerable: false,
+      writable: false,
     });
   }
 
@@ -5566,7 +5573,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // refused while another call holds a savepoint unit open on it.
     return this.#buildTransactionContext(
       admitAdoptedSession(
-        openTransactionSession(adopt(externalTx)),
+        openTransactionSession(adoptTransactionWithCapture(adopt, externalTx)),
         this.#baseBackend,
         externalTx,
       ),
@@ -5699,7 +5706,11 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       );
     }
     return withAdoptedTransactionScope(this.#baseBackend, externalTx, () =>
-      this.#runAdoptedRecordedTransaction(adopt(externalTx), externalTx, fn),
+      this.#runAdoptedRecordedTransaction(
+        adoptTransactionWithCapture(adopt, externalTx),
+        externalTx,
+        fn,
+      ),
     );
   }
 
@@ -6483,6 +6494,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // issue any statement, as a call that enters an operation is.
     const readOnly = (): boolean =>
       openedReadOnly || nativeReadOnlyGraphId(session.native) !== undefined;
+    markTransactionSessionCallerOwned(session);
     const sessionHandle = enterOperation(session).backend;
     const txBackend = sessionHandle;
     const runHooks = bufferedHooks ?? this.#immediateHookRunner(session);
@@ -6603,121 +6615,115 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         }
         refuseNativeReadOnlyWrite(session, operation);
       };
-      return {
-        // The session travels with the runtime, so a privileged internal handed
-        // this context (provenance, a working copy's durable operation) enters
-        // its own statements' operation from it.
-        runtime: {
-          ...transactionRuntimeSession(session),
-          backend: txBackend,
-          deleteNodeWithPolicy: async (work, policy) => {
-            assertWritable("tx.deleteNodeWithPolicy()");
-            const call = enterCall(enterOperation(session, parent));
-            try {
-              await runBeforeWrite(transactionWriteHook, call, () =>
-                executeNodeDelete(
-                  nodeOperationContext,
-                  work.kind,
-                  work.id,
-                  call,
-                  { policy },
-                ),
-              );
-              recordPortNodeWrite(receiptRecorders, work.kind);
-            } catch (error) {
-              failWriteCall(call, error);
-              throw error;
-            } finally {
-              exitCall(call);
-            }
-          },
-          reviveNode: async (work) => {
-            assertWritable("tx.reviveNode()");
-            const call = enterCall(enterOperation(session, parent));
-            try {
-              await runBeforeWrite(transactionWriteHook, call, () =>
-                executeNodeRevive(
-                  nodeOperationContext,
-                  work.kind,
-                  work.id,
-                  call,
-                ),
-              );
-              recordPortNodeWrite(receiptRecorders, work.kind);
-            } catch (error) {
-              failWriteCall(call, error);
-              throw error;
-            } finally {
-              exitCall(call);
-            }
-          },
-          refuseReadOnlyWriteFences,
-          acquireWriteFences: async (refusal) => {
-            refuseReadOnlyWriteFences(refusal);
-            const call = enterCall(enterOperation(session, parent));
-            try {
-              await runBeforeWrite(transactionWriteHook, call, () =>
-                this.#acquireFreshSnapshotWriteFences(
-                  nodeOperationContext,
-                  call,
-                  refusal.operation,
-                ),
-              );
-            } finally {
-              exitCall(call);
-            }
-          },
-          acquireReadFences: async (operation) => {
-            if (readOnly()) {
-              if (recordedGraphWriteLockWrites(txBackend)) {
-                refuseReadOnlyTransactionWrite(
-                  operation,
-                  this.graphId,
-                  "The graph fence writes a row. Use a writable transaction or call holding() without a transaction.",
-                );
-              }
-              // A call of its own: admitted on the session, as the writable
-              // branch below is.
-              const call = enterCall(enterOperation(session, parent));
-              try {
-                markNativeTransactionLowerOrderLock(
-                  session.native,
-                  this.graphId,
-                );
-                await lockRecordedGraphWrite(
-                  operationEntryBackend(call),
-                  this.graphId,
-                  recordedGraphLockMemoOf(call),
-                );
-              } finally {
-                exitCall(call);
-              }
-              return;
-            }
-            const call = enterCall(enterOperation(session, parent));
-            try {
-              await runBeforeWrite(transactionWriteHook, call, () =>
-                this.#acquireFreshSnapshotWriteFences(
-                  nodeOperationContext,
-                  call,
-                  operation,
-                ),
-              );
-            } finally {
-              exitCall(call);
-            }
-          },
-          assertWritable,
-          ...transactionChildSurfaceCarrier((child) => {
-            const surface = buildSurface(receiptRecorders, child);
-            const wrapped = wrapTransactionWriteSurface(surface);
-            return {
-              nodes: wrapped.nodes,
-              edges: wrapped.edges,
-              deleteNodeWithPolicy: surface.runtime.deleteNodeWithPolicy,
-            };
-          }),
+      const deleteNodeWithPolicy: TransactionDeleteNodeWithPolicy = async (
+        work,
+        policy,
+      ) => {
+        assertWritable("tx.deleteNodeWithPolicy()");
+        const call = enterCall(enterOperation(session, parent));
+        try {
+          await runBeforeWrite(transactionWriteHook, call, () =>
+            executeNodeDelete(nodeOperationContext, work.kind, work.id, call, {
+              policy,
+            }),
+          );
+          recordPortNodeWrite(receiptRecorders, work.kind);
+        } catch (error) {
+          failWriteCall(call, error);
+          throw error;
+        } finally {
+          exitCall(call);
+        }
+      };
+      const internalRuntime: InternalTransactionRuntime = {
+        ...transactionRuntimeSession(session),
+        backend: txBackend,
+        deleteNodeWithPolicy,
+        reviveNode: async (work) => {
+          assertWritable("tx.reviveNode()");
+          const call = enterCall(enterOperation(session, parent));
+          try {
+            await runBeforeWrite(transactionWriteHook, call, () =>
+              executeNodeRevive(nodeOperationContext, work.kind, work.id, call),
+            );
+            recordPortNodeWrite(receiptRecorders, work.kind);
+          } catch (error) {
+            failWriteCall(call, error);
+            throw error;
+          } finally {
+            exitCall(call);
+          }
         },
+        refuseReadOnlyWriteFences,
+        acquireWriteFences: async (refusal) => {
+          refuseReadOnlyWriteFences(refusal);
+          const call = enterCall(enterOperation(session, parent));
+          try {
+            await runBeforeWrite(transactionWriteHook, call, () =>
+              this.#acquireFreshSnapshotWriteFences(
+                nodeOperationContext,
+                call,
+                refusal.operation,
+              ),
+            );
+          } finally {
+            exitCall(call);
+          }
+        },
+        acquireReadFences: async (operation) => {
+          if (readOnly()) {
+            if (recordedGraphWriteLockWrites(txBackend)) {
+              refuseReadOnlyTransactionWrite(
+                operation,
+                this.graphId,
+                "The graph fence writes a row. Use a writable transaction or call holding() without a transaction.",
+              );
+            }
+            // A call of its own: admitted on the session, as the writable
+            // branch below is.
+            const call = enterCall(enterOperation(session, parent));
+            try {
+              markNativeTransactionLowerOrderLock(session.native, this.graphId);
+              await lockRecordedGraphWrite(
+                operationEntryBackend(call),
+                this.graphId,
+                recordedGraphLockMemoOf(call),
+              );
+            } finally {
+              exitCall(call);
+            }
+            return;
+          }
+          const call = enterCall(enterOperation(session, parent));
+          try {
+            await runBeforeWrite(transactionWriteHook, call, () =>
+              this.#acquireFreshSnapshotWriteFences(
+                nodeOperationContext,
+                call,
+                operation,
+              ),
+            );
+          } finally {
+            exitCall(call);
+          }
+        },
+        assertWritable,
+        ...transactionChildSurfaceCarrier((child) => {
+          const surface = buildSurface(receiptRecorders, child);
+          const wrapped = wrapTransactionWriteSurface(surface);
+          return {
+            nodes: wrapped.nodes,
+            edges: wrapped.edges,
+            deleteNodeWithPolicy: surface.deleteNodeWithPolicy,
+          };
+        }),
+      };
+      return {
+        // The session and ports live behind an opaque handle so callers
+        // cannot read a backend, session, or native transaction off `tx`.
+        runtime: createTransactionRuntimeHandle(internalRuntime),
+        assertWritable,
+        deleteNodeWithPolicy,
         nodes: createNodeCollectionsProxy(
           this.#graph,
           this.graphId,
@@ -7370,7 +7376,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         // missing table refuses cleanly and keeps PostgreSQL sessions usable.
         const probeOriginRelation = async (): Promise<void> => {
           await controlTarget.execute(
-            asCompiledRowsSql(
+            asCompiledReadRowsSql(
               sql`SELECT 1 FROM ${schema.revisionOriginsTable} WHERE graph_id = ${this.graphId} LIMIT 0`,
             ),
           );
@@ -7861,7 +7867,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       const baselineOperation = enterCall(
         enterOperation(
           admitAdoptedSession(
-            openTransactionSession(adopt(externalTx)),
+            openTransactionSession(
+              adoptTransactionWithCapture(adopt, externalTx),
+            ),
             this.#baseBackend,
             externalTx,
           ),
@@ -7971,7 +7979,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     const preflight = enterCall(
       enterOperation(
         admitAdoptedSession(
-          openTransactionSession(ordinaryAdopt(externalTx)),
+          openTransactionSession(
+            adoptTransactionWithCapture(ordinaryAdopt, externalTx),
+          ),
           this.#baseBackend,
           externalTx,
         ),
@@ -10338,8 +10348,8 @@ class AdapterStoreImplementation<
     // freeze only the final object exposed at this public boundary.
     this.backend =
       options?.history === true ?
-        createHistoryStoreBackendProjection(this[STORE_RUNTIME].backend)
-      : Object.freeze(projectGraphBackend(this[STORE_RUNTIME].backend));
+        createHistoryStoreBackendProjection(storeBackend(this))
+      : Object.freeze(projectGraphBackend(storeBackend(this)));
   }
 
   /**
@@ -10560,8 +10570,12 @@ export type MeasurableAdapterHistoryTransactionContext<
  * `TRANSACTION_RUNTIME`'s delete port must run against the same one.
  */
 type TransactionWriteSurface<G extends GraphDef> = Readonly<{
-  /** The internal delete/revive port, bound to this surface's own node operation context. */
+  /** Opaque runtime handle bound to this surface's own node operation context. */
   runtime: TransactionRuntime;
+  /** Write gate for this surface's collections and identity facade. */
+  assertWritable: (operation: string) => void;
+  /** Internal policy delete bound to this surface's own node operation context. */
+  deleteNodeWithPolicy: TransactionDeleteNodeWithPolicy;
   nodes: GraphNodeCollections<G>;
   edges: GraphEdgeCollections<G>;
   identity?: IdentityFacade<G>;
@@ -10603,11 +10617,10 @@ function wrapTransactionWriteSurface<G extends GraphDef>(
   edges: GraphEdgeCollections<G>;
   identity: IdentityFacade<G> | undefined;
 }> {
-  const gate = surface.runtime;
   const { nodes, edges } = wrapTransactionCollections(
     surface.nodes,
     surface.edges,
-    gate,
+    surface,
   );
   return {
     nodes,
@@ -10615,7 +10628,7 @@ function wrapTransactionWriteSurface<G extends GraphDef>(
     identity:
       surface.identity === undefined ?
         undefined
-      : wrapTransactionIdentity(surface.identity, gate),
+      : wrapTransactionIdentity(surface.identity, surface),
   };
 }
 

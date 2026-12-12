@@ -976,9 +976,17 @@ describe("generated edge batch store consumer", () => {
     try {
       const [store] = await createStoreWithSchema(graph, backend);
       const { from, to } = await createEndpoints(store);
+      await client.execute(`
+        CREATE TRIGGER fail_create_chunk_2
+        BEFORE INSERT ON typegraph_edges
+        WHEN NEW.id = 'create-edge-19'
+        BEGIN
+          SELECT RAISE(ABORT, 'chunk 2 failure');
+        END
+      `);
       const batch = vi.spyOn(client, "batch");
       const items = Array.from({ length: 20 }, (_, index) => ({
-        id: index === 19 ? "create-edge-0" : `create-edge-${index}`,
+        id: `create-edge-${index}`,
         from,
         to,
         props: { role: `Role ${index}` },
@@ -996,7 +1004,7 @@ describe("generated edge batch store consumer", () => {
     }
   });
 
-  it("rolls back an earlier libSQL chunk when a later chunk hits a duplicate id", async () => {
+  it("rolls back an earlier libSQL chunk when a later chunk fails", async () => {
     const temporaryDirectory = mkdtempSync(
       path.join(tmpdir(), "typegraph-atomic-edge-rollback-"),
     );
@@ -1007,9 +1015,17 @@ describe("generated edge batch store consumer", () => {
     try {
       const [store] = await createStoreWithSchema(graph, backend);
       const { from, to } = await createEndpoints(store);
+      await client.execute(`
+        CREATE TRIGGER fail_insert_chunk_2
+        BEFORE INSERT ON typegraph_edges
+        WHEN NEW.id = 'edge-79'
+        BEGIN
+          SELECT RAISE(ABORT, 'chunk 2 failure');
+        END
+      `);
       const batch = vi.spyOn(client, "batch");
       const items = Array.from({ length: 80 }, (_, index) => ({
-        id: index === 79 ? "edge-0" : `edge-${index}`,
+        id: `edge-${index}`,
         from,
         to,
         props: { role: `Role ${index}` },

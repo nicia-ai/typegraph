@@ -357,6 +357,7 @@ export function createCoreFamilyGroups<Context>(
 ): readonly CoreFamilyGroup<Context>[] {
   return CORE_FAMILY_GROUP_NAMES.map((name) => ({
     name,
+    factoryOwned: true as const,
     ...(eagerFamilies.has(name) ? { eager: true as const } : {}),
     build: (context: Context) => familiesOf(context)[name](),
   }));

@@ -3,12 +3,12 @@
  * fulltext stack. A strategy owns every SQL statement that touches its
  * backing table: DDL, upsert (single + batch), delete (single + batch),
  * MATCH condition, rank expression, and snippet expression.
- *
  * A dialect picks one as its default; `createPostgresBackend` /
  * `createSqliteBackend` accept an override for alternate Postgres stacks
  * (pg_trgm, ParadeDB/pg_search, pgroonga) to swap the entire fulltext
  * pipeline without forking TypeGraph.
  */
+import { registerBundledFrozenStrategyObject } from "../../backend/bundled-member-trust";
 import {
   FULLTEXT_CONTRIBUTION_NAME,
   type StrategyTableContribution,
@@ -366,7 +366,7 @@ function postgresTsquery(
   }
 }
 
-export const tsvectorStrategy: FulltextStrategy = {
+export const tsvectorStrategy: FulltextStrategy = Object.freeze({
   name: "tsvector",
   supportedModes: ALL_FULLTEXT_MODES,
   supportsSnippets: true,
@@ -547,7 +547,9 @@ export const tsvectorStrategy: FulltextStrategy = {
     const stmt = buildPkScopedBatchDelete(tableName, params);
     return stmt === undefined ? [] : [stmt];
   },
-};
+});
+
+registerBundledFrozenStrategyObject("fulltextStrategy", tsvectorStrategy);
 
 // ============================================================
 // FTS5 strategy (SQLite)
@@ -646,7 +648,7 @@ function translateWebsearchToFts5(query: string): string {
   return tokens.join(" ");
 }
 
-export const fts5Strategy: FulltextStrategy = {
+export const fts5Strategy: FulltextStrategy = Object.freeze({
   name: "fts5",
   supportedModes: ALL_FULLTEXT_MODES,
   supportsSnippets: true,
@@ -767,4 +769,6 @@ export const fts5Strategy: FulltextStrategy = {
     const stmt = buildPkScopedBatchDelete(tableName, params);
     return stmt === undefined ? [] : [stmt];
   },
-};
+});
+
+registerBundledFrozenStrategyObject("fulltextStrategy", fts5Strategy);

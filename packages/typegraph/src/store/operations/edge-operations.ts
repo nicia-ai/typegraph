@@ -72,6 +72,7 @@
  *    `oneActive` population — asserted only for that decision; other
  *    cardinalities do not turn an unconditional clear into a stale-value CAS.
  */
+import { isTrustedBundledMember } from "../../backend/bundled-member-trust";
 import {
   AtomicEdgeBatchCardinalityRefusalError,
   AtomicEdgeBatchEndpointRefusalError,
@@ -248,7 +249,10 @@ import {
   assertValidityEndMutation,
   validityEndAfterMutation,
 } from "../validity-end";
-import { withAlreadyExistsTranslation } from "./already-exists";
+import {
+  createAlreadyExistsError,
+  withAlreadyExistsTranslation,
+} from "./already-exists";
 import {
   assertAtomicDeleteSchemaFenceMatched,
   type AtomicEdgeBatchExecutor,
@@ -1253,9 +1257,11 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
     // one axis row) — a kind declaring BOTH axes always takes the portable
     // claim-then-insert path, on every engine, per the fused command port's
     // arity contract (`ManagedEdgeCreatePlan.cardinalityClaims`).
+    const claimMode = edgeCardinalityClaimMode(target, ctx.claimsVerdict());
     const usesGuardedCardinalityClaim =
       constrainedAxisCount === 1 &&
-      edgeCardinalityClaimMode(target, ctx.claimsVerdict()).kind === "guarded";
+      claimMode.kind === "guarded" &&
+      isTrustedBundledMember("claimEdgeCardinalityGuarded", claimMode.claim);
     const usesFusedCardinalityInsert = usesGuardedCardinalityClaim;
     // A constrained convergence has to see an incumbent match before it
     // derives a cardinality refusal. Otherwise a stale root dispatcher turns a
@@ -1296,6 +1302,43 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
       lock,
       decidedCompositionWindows: options?.decidedCompositionWindows,
     });
+
+    if (
+      input.id !== undefined &&
+      convergeOn === undefined &&
+      !(autocommitSingleStatement && transactionMode === "none") &&
+      (await target.getEdge(ctx.graphId, input.id)) !== undefined
+    ) {
+      if (canFuseEndpointCheck || !probesCardinalityBeforeWrite) {
+        await validateAndPrepareEdgeCreate(ctx, input, id, target, {
+          endpoints: "read",
+          validateCardinality: constrainedAxisCount > 0,
+          validateRelations: false,
+        });
+      }
+      const matchIdentity = prepared.insertParams.matchIdentity;
+      if (durableIdentityArbitratedCreate && matchIdentity !== undefined) {
+        const candidates = await target.findEdgesByKind({
+          graphId: ctx.graphId,
+          kind,
+          fromKind: prepared.insertParams.fromKind,
+          fromId: prepared.insertParams.fromId,
+          toKind: prepared.insertParams.toKind,
+          toId: prepared.insertParams.toId,
+        });
+        const conflict = candidates.find(
+          (row) =>
+            row.match_identity_name === matchIdentity.name &&
+            row.match_identity_key === matchIdentity.key,
+        );
+        if (conflict !== undefined) {
+          throw new EdgeMatchIdentityConflictError({
+            attempted: [{ id, identityName: matchIdentity.name, kind }],
+          });
+        }
+      }
+      throw createAlreadyExistsError("edge", input.kind, input.id);
+    }
 
     // A converging create owns both the match-key read and the endpoint
     // predicate in one semantic backend command. A matched row becomes the
@@ -1757,6 +1800,8 @@ async function prepareEdgeBatchCreates<G extends GraphDef>(
     );
   }
 
+  await assertSuppliedEdgeIdsAvailable(ctx, inputs, backend);
+
   // The batch's insert UNITS: each row's params paired with the claim it owes.
   // The session issues ONE sorted claim statement for the group — after this
   // preparation loop, never inside it, so no claim is taken for a row the loop
@@ -1785,6 +1830,7 @@ async function prepareAtomicEdgeBatchCreates<G extends GraphDef>(
   ctx: EdgeOperationContext<G>,
   inputs: readonly CreateEdgeInput[],
   backend: WriteTarget,
+  options?: Readonly<{ suppliedIdsVerifiedAbsent?: boolean }>,
 ): Promise<AtomicEdgeBatchPreparation> {
   const preparedCreates: EdgeCreatePrepared[] = [];
   const claims: ClaimEdgeCardinalityParams[] = [];
@@ -1828,6 +1874,9 @@ async function prepareAtomicEdgeBatchCreates<G extends GraphDef>(
     await refuseCardinalityAfterEndpoints(ctx, inputs, backend, () =>
       Promise.reject(repeatRefusal),
     );
+  }
+  if (options?.suppliedIdsVerifiedAbsent !== true) {
+    await assertSuppliedEdgeIdsAvailable(ctx, inputs, backend);
   }
   return { claims: sortedByClaimTarget(claims), preparedCreates };
 }
@@ -2151,12 +2200,60 @@ function assertDurableBatchRows(
  * throw the same `ValidationError` regardless of earlier endpoint failures.
  */
 function assertBatchSuppliedEdgeIds(inputs: readonly CreateEdgeInput[]): void {
+  const seen = new Set<string>();
   for (const input of inputs) {
     if (input.id !== undefined) {
       assertNonEmptyId(input.id, "id", {
         entityType: "edge",
         kind: input.kind,
       });
+      if (seen.has(input.id)) {
+        throw createAlreadyExistsError("edge", input.kind, input.id);
+      }
+      seen.add(input.id);
+    }
+  }
+}
+
+/**
+ * Probes caller-supplied edge IDs before any claim or edge write so an
+ * already-taken ID refuses without modifying tables or aborting a transaction.
+ * Generated-id inputs skip this check completely.
+ */
+async function assertSuppliedEdgeIdsAvailable<G extends GraphDef>(
+  ctx: EdgeOperationContext<G>,
+  inputs: readonly CreateEdgeInput[],
+  backend: Parameters<typeof getEdgeRowsByIds>[0],
+): Promise<void> {
+  const supplied: { id: string; kind: string }[] = [];
+  for (const input of inputs) {
+    if (
+      input.id !== undefined &&
+      getEdgeRegistration(ctx.graph, input.kind).matchIdentity === undefined
+    ) {
+      supplied.push({ id: input.id, kind: input.kind });
+    }
+  }
+  if (supplied.length === 0) return;
+  if (supplied.length === 1) {
+    const [only] = supplied;
+    if (
+      only !== undefined &&
+      (await backend.getEdge(ctx.graphId, only.id)) !== undefined
+    ) {
+      throw createAlreadyExistsError("edge", only.kind, only.id);
+    }
+    return;
+  }
+  const existing = await getEdgeRowsByIds(
+    backend,
+    ctx.batchPointRead,
+    ctx.graphId,
+    supplied.map((input) => input.id),
+  );
+  for (const input of supplied) {
+    if (existing.has(input.id)) {
+      throw createAlreadyExistsError("edge", input.kind, input.id);
     }
   }
 }
@@ -3915,6 +4012,7 @@ export async function executeEdgeResolvedMutationSet<G extends GraphDef>(
     ctx,
     creates,
     backend,
+    { suppliedIdsVerifiedAbsent: true },
   );
   if (preparation.claims.length > 0) {
     throw new CompilerInvariantError(
@@ -4470,7 +4568,6 @@ export async function executeEdgeHardDelete<G extends GraphDef>(
         holdsCardinalityClaim,
       });
     },
-    { trackEffectDispatch: true },
   );
 }
 

@@ -103,6 +103,9 @@ import {
   resolveHeterogeneousEdgeRead,
 } from "../edge-endpoint-sets";
 import {
+  markProvenZeroRowRejection,
+} from "../native-transaction-handle";
+import {
   type NativeNodeInsertAttempt,
   recordNodeInsertStatementRefusal,
 } from "../node-insert-refusal";
@@ -110,6 +113,11 @@ import { markBundledNodeSetUpdateMember } from "../node-set-update-bindings";
 import { resolvedNodeUpdateBatchFitsBindBudget } from "../resolved-node-update-batch";
 import { nowIso as defaultNowIso } from "../row-mappers";
 import { countSchemaKindRows } from "../schema-kind-emptiness";
+import {
+  markSyncFulfilledPromise,
+  rejectSyncError,
+  RESOLVED_VOID_PROMISE,
+} from "../sync-promise";
 import type {
   CheckUniqueBatchParams,
   CheckUniqueParams,
@@ -974,6 +982,7 @@ type OperationBackendExecution = Readonly<{
   compile: (query: ExecutableSql) => CompiledSqlQuery;
   execAll: <TRow>(query: ExecutableSql) => Promise<readonly TRow[]>;
   execGet: <TRow>(query: ExecutableSql) => Promise<TRow | undefined>;
+  execGetSync?: <TRow>(query: ExecutableSql) => TRow | undefined;
   execRun: (query: ExecutableSql) => Promise<void>;
 }>;
 
@@ -2186,7 +2195,22 @@ export function createCommonOperationFamilies(
     // chunking claims at the same size never exceeds the bind budget an edge
     // insert of that size already clears.
     for (const chunk of chunkArray(entries, batchConfig.edgeInsertBatchSize)) {
-      const lockQuery = operationStrategy.buildLockEdgeClaims(chunk, nowIso());
+      const incumbentByTarget = await readClaimlessIncumbents(chunk);
+      const claimable: ClaimEdgeCardinalityParams[] = [];
+      for (const entry of chunk) {
+        const key = targetKey(entry);
+        const incumbent = incumbentByTarget.get(key);
+        if (incumbent === undefined) {
+          claimable.push(entry);
+        } else {
+          outcomes.set(key, { status: "refused", holderEdgeId: incumbent });
+        }
+      }
+      if (claimable.length === 0) continue;
+      const lockQuery = operationStrategy.buildLockEdgeClaims(
+        claimable,
+        nowIso(),
+      );
       const rows = await execution.execAll<{
         axis: string;
         key: string;
@@ -2198,14 +2222,8 @@ export function createCommonOperationFamilies(
           row.holder_edge_id,
         ]),
       );
-      const incumbentByTarget = await readClaimlessIncumbents(chunk);
-      for (const entry of chunk) {
+      for (const entry of claimable) {
         const key = targetKey(entry);
-        const incumbent = incumbentByTarget.get(key);
-        if (incumbent !== undefined) {
-          outcomes.set(key, { status: "refused", holderEdgeId: incumbent });
-          continue;
-        }
         const holder = holderByTarget.get(key);
         if (holder === undefined || holder === entry.edgeId) {
           outcomes.set(key, { status: "claimed" });
@@ -2235,16 +2253,13 @@ export function createCommonOperationFamilies(
    * row and only this read can see it — the batch counterpart of the
    * single-row guard's `incumbent_edge_id`.
    */
-  async function readClaimlessIncumbents(
+  async function readAxisIncumbents(
     entries: readonly ClaimEdgeCardinalityParams[],
   ): Promise<ReadonlyMap<string, string>> {
-    const compositionEntries = entries.filter(
-      (entry) => entry.scope !== undefined,
-    );
     const incumbents = new Map<string, string>();
-    if (compositionEntries.length === 0) return incumbents;
+    if (entries.length === 0) return incumbents;
     for (const query of operationStrategy.buildReadEdgeClaimIncumbents(
-      compositionEntries,
+      entries,
     )) {
       const rows = await execution.execAll<{
         axis: string;
@@ -2259,41 +2274,55 @@ export function createCommonOperationFamilies(
     return incumbents;
   }
 
+  async function readClaimlessIncumbents(
+    entries: readonly ClaimEdgeCardinalityParams[],
+  ): Promise<ReadonlyMap<string, string>> {
+    const compositionEntries = entries.filter(
+      (entry) => entry.scope !== undefined,
+    );
+    return readAxisIncumbents(compositionEntries);
+  }
+
   /**
-   * Single-claim fast path. The lock statement reports both the committed
-   * claim holder and the live edge, claimed or not, already occupying the
-   * axis.
+   * Single-claim fast path. The lock statement inserts or locks the claim row
+   * only when no competing live edge already occupies the axis, so a refusal
+   * against an existing live edge (claimed or claimless) writes no claim row.
    * A stale foreign holder is taken over only through a second guarded
    * statement whose fresh snapshot rechecks the entire axis.
    */
   async function claimEdgeCardinalityGuarded(
     params: ClaimEdgeCardinalityParams,
   ): Promise<EdgeClaimOutcome> {
-    const rows = await execution.execAll<{
-      holder_edge_id: string;
-      incumbent_edge_id: string | null;
-    }>(operationStrategy.buildLockEdgeClaimGuarded(params, nowIso()));
-    const locked = rows[0];
-    if (locked === undefined) {
-      throw new DatabaseOperationError(
-        "Guarded edge claim did not return its locked claim row.",
-        { operation: "insert", entity: "edge" },
-      );
-    }
-    const incumbent = locked.incumbent_edge_id ?? undefined;
-    if (incumbent !== undefined) {
-      return { status: "refused", holderEdgeId: incumbent };
-    }
-    if (locked.holder_edge_id === params.edgeId) {
-      return { status: "claimed" };
-    }
+    const target = edgeCardinalityClaimTarget(params);
+    const targetKey = claimTargetKey(target.axis, target.key);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const rows = await execution.execAll<{
+        holder_edge_id: string;
+      }>(operationStrategy.buildLockEdgeClaimGuarded(params, nowIso()));
+      const locked = rows[0];
+      if (locked === undefined) {
+        const incumbents = await readAxisIncumbents([params]);
+        const incumbent = incumbents.get(targetKey);
+        if (incumbent !== undefined) {
+          return { status: "refused", holderEdgeId: incumbent };
+        }
+        continue;
+      }
+      if (locked.holder_edge_id === params.edgeId) {
+        return { status: "claimed" };
+      }
 
-    const takeOver = await execution.execAll<{ holder_edge_id: string }>(
-      operationStrategy.buildTakeOverEdgeClaimGuarded(params, nowIso()),
+      const takeOver = await execution.execAll<{ holder_edge_id: string }>(
+        operationStrategy.buildTakeOverEdgeClaimGuarded(params, nowIso()),
+      );
+      return takeOver.length > 0 ?
+          { status: "claimed" }
+        : { status: "refused", holderEdgeId: locked.holder_edge_id };
+    }
+    throw new DatabaseOperationError(
+      "Guarded edge claim did not return its locked claim row.",
+      { operation: "insert", entity: "edge" },
     );
-    return takeOver.length > 0 ?
-        { status: "claimed" }
-      : { status: "refused", holderEdgeId: locked.holder_edge_id };
   }
 
   // Returns 0 when no row is currently active — that's the sentinel
@@ -5013,14 +5042,16 @@ export function createCommonOperationFamilies(
         conflictingClaim?.verdict.kind === "uniqueness" ?
           conflictingClaim.verdict.fields
         : [];
-      throw new UniquenessError({
-        constraintName,
-        kind: holderKind,
-        existingId: holderId,
-        newId: params.id,
-        fields,
-        axis,
-      });
+      throw markProvenZeroRowRejection(
+        new UniquenessError({
+          constraintName,
+          kind: holderKind,
+          existingId: holderId,
+          newId: params.id,
+          fields,
+          axis,
+        }),
+      );
     }
     if (row === undefined && executablePlan.mode.kind === "ordinary") {
       throw new DatabaseOperationError(
@@ -5266,6 +5297,21 @@ export function createCommonOperationFamilies(
     }
   }
 
+  let commandsPort: TransactionBackend["commands"] | undefined;
+  function getCommandsPort(): TransactionBackend["commands"] {
+    if (commandsPort === undefined) {
+      const rawCommandsPort: TransactionBackend["commands"] = {
+        session: commandSession,
+        execute: executeCommand,
+      };
+      commandsPort =
+        commandSession === "transaction" ?
+          Object.freeze(rawCommandsPort)
+        : rawCommandsPort;
+    }
+    return commandsPort;
+  }
+
   async function executeCommand(
     command: GraphCommand,
     context: GraphCommandExecutionContext,
@@ -5279,7 +5325,7 @@ export function createCommonOperationFamilies(
     }
     if (context.coordination !== "none") {
       assertGraphCommandCoordination(
-        commandsPort,
+        getCommandsPort(),
         command,
         context.coordination,
       );
@@ -5296,7 +5342,7 @@ export function createCommonOperationFamilies(
           // Keep the built-in port safe for direct callers that bypass the
           // public authoritative-command helper.
           assertGraphCommandConvergenceIsolation(
-            commandsPort,
+            getCommandsPort(),
             command.plan.params.graphId,
             context.coordination,
           );
@@ -5312,8 +5358,6 @@ export function createCommonOperationFamilies(
       }
     }
   }
-
-  const commandsPort = { session: commandSession, execute: executeCommand };
 
   async function executeNodeSetUpdate(
     params: CompareAndSetNodeParams | UpdateNodeSetParams,
@@ -5424,23 +5468,84 @@ export function createCommonOperationFamilies(
   const buildFindActiveEdgesBySourceV1 =
     operationStrategy.buildFindActiveEdgesBySourceV1;
 
+  async function insertNodeAsync(
+    member: (...args: readonly never[]) => unknown,
+    params: InsertNodeParams,
+    query: ExecutableSql,
+  ): Promise<NodeRow> {
+    const row = await withDuplicateKeyClassification(
+      () => execution.execGet<Record<string, unknown>>(query),
+      {
+        entity: "node",
+        relation: operationStrategy.primaryKeyConstraints.nodes,
+        attempted: attemptedInserts([params]),
+        nodeInsertAttempt: { member, params: [params] },
+      },
+    );
+    if (!row)
+      throw new DatabaseOperationError("Insert node failed: no row returned", {
+        operation: "insert",
+        entity: "node",
+        reason: "no_row_returned",
+      });
+    return rowMappers.toNodeRow(row);
+  }
+
+  function classifyInsertNodeFailure(
+    member: (...args: readonly never[]) => unknown,
+    params: InsertNodeParams,
+    failed: Promise<Record<string, unknown> | undefined>,
+  ): Promise<NodeRow> {
+    return withDuplicateKeyClassification(() => failed, {
+      entity: "node",
+      relation: operationStrategy.primaryKeyConstraints.nodes,
+      attempted: attemptedInserts([params]),
+      nodeInsertAttempt: { member, params: [params] },
+    }) as Promise<NodeRow>;
+  }
+
+  async function getNodeAsync(query: ExecutableSql): Promise<NodeRow | undefined> {
+    const row = await execution.execGet<Record<string, unknown>>(query);
+    return row ? rowMappers.toNodeRow(row) : undefined;
+  }
+
+  async function updateNodeAsync(query: ExecutableSql): Promise<NodeRow> {
+    const row = await execution.execGet<Record<string, unknown>>(query);
+    if (!row)
+      throw markProvenZeroRowRejection(
+        new DatabaseOperationError("Update node failed: no row returned", {
+          operation: "update",
+          entity: "node",
+          reason: "no_row_returned",
+        }),
+      );
+    return rowMappers.toNodeRow(row);
+  }
+
+  async function getActiveSchemaAsync(
+    query: ExecutableSql,
+  ): Promise<SchemaVersionRow | undefined> {
+    const row = await execution.execGet<Record<string, unknown>>(query);
+    return row ? rowMappers.toSchemaVersionRow(row) : undefined;
+  }
+
   return {
     statements: (): CommonOperationFamily<"statements"> => ({
       tableExists,
-      commands: commandsPort,
+      commands: getCommandsPort(),
 
       async executeSchemaDdl(ddl: string): Promise<void> {
         await execution.execRun(asCompiledStatementSql(sql.raw(ddl)));
       },
 
-      async executeStatement(query: CompiledStatementSql): Promise<void> {
-        await execution.execRun(query);
+      executeStatement(query: CompiledStatementSql): Promise<void> {
+        return execution.execRun(query);
       },
 
-      async executeTemporaryStatement(
+      executeTemporaryStatement(
         query: CompiledTemporaryStatementSql,
       ): Promise<void> {
-        await execution.execRun(query);
+        return execution.execRun(query);
       },
     }),
     atomic: (): CommonOperationFamily<"atomic"> => ({
@@ -5456,30 +5561,39 @@ export function createCommonOperationFamilies(
       ...schemaGraphWriteFenceMembers,
     }),
     insert: (): CommonOperationFamily<"insert"> => ({
-      insertNode: async function insertNode(
+      insertNode: function insertNode(
         params: InsertNodeParams,
       ): Promise<NodeRow> {
         const timestamp = nowIso();
         const query = operationStrategy.buildInsertNode(params, timestamp);
-        const row = await withDuplicateKeyClassification(
-          () => execution.execGet<Record<string, unknown>>(query),
-          {
-            entity: "node",
-            relation: operationStrategy.primaryKeyConstraints.nodes,
-            attempted: attemptedInserts([params]),
-            nodeInsertAttempt: { member: insertNode, params: [params] },
-          },
-        );
-        if (!row)
-          throw new DatabaseOperationError(
-            "Insert node failed: no row returned",
-            {
-              operation: "insert",
-              entity: "node",
-              reason: "no_row_returned",
-            },
-          );
-        return rowMappers.toNodeRow(row);
+        const execGetSync = execution.execGetSync;
+        if (execGetSync !== undefined) {
+          try {
+            const row = execGetSync<Record<string, unknown>>(query);
+            if (!row) {
+              return rejectSyncError(
+                new DatabaseOperationError(
+                  "Insert node failed: no row returned",
+                  {
+                    operation: "insert",
+                    entity: "node",
+                    reason: "no_row_returned",
+                  },
+                ),
+              );
+            }
+            return markSyncFulfilledPromise(
+              Promise.resolve(rowMappers.toNodeRow(row)),
+            );
+          } catch (error) {
+            return classifyInsertNodeFailure(
+              insertNode,
+              params,
+              rejectSyncError(error),
+            );
+          }
+        }
+        return insertNodeAsync(insertNode, params, query);
       },
 
       async insertNodeIfAbsent(
@@ -5706,14 +5820,27 @@ export function createCommonOperationFamilies(
     }),
     nodeMutation: () => {
       const members = {
-        async getNode(
+        getNode(
           graphId: string,
           kind: string,
           id: string,
         ): Promise<NodeRow | undefined> {
           const query = operationStrategy.buildGetNode(graphId, kind, id);
-          const row = await execution.execGet<Record<string, unknown>>(query);
-          return row ? rowMappers.toNodeRow(row) : undefined;
+          const execGetSync = execution.execGetSync;
+          if (execGetSync !== undefined) {
+            try {
+              const row = execGetSync<Record<string, unknown>>(query);
+              if (row === undefined) {
+                return RESOLVED_VOID_PROMISE as Promise<undefined>;
+              }
+              return markSyncFulfilledPromise(
+                Promise.resolve(rowMappers.toNodeRow(row)),
+              );
+            } catch (error) {
+              return rejectSyncError(error);
+            }
+          }
+          return getNodeAsync(query);
         },
 
         async getNodes(
@@ -5769,20 +5896,35 @@ export function createCommonOperationFamilies(
           return allRows;
         },
 
-        async updateNode(params: UpdateNodeParams): Promise<NodeRow> {
+        updateNode(params: UpdateNodeParams): Promise<NodeRow> {
           const timestamp = nowIso();
           const query = operationStrategy.buildUpdateNode(params, timestamp);
-          const row = await execution.execGet<Record<string, unknown>>(query);
-          if (!row)
-            throw new DatabaseOperationError(
-              "Update node failed: no row returned",
-              {
-                operation: "update",
-                entity: "node",
-                reason: "no_row_returned",
-              },
-            );
-          return rowMappers.toNodeRow(row);
+          const execGetSync = execution.execGetSync;
+          if (execGetSync !== undefined) {
+            try {
+              const row = execGetSync<Record<string, unknown>>(query);
+              if (!row) {
+                return rejectSyncError(
+                  markProvenZeroRowRejection(
+                    new DatabaseOperationError(
+                      "Update node failed: no row returned",
+                      {
+                        operation: "update",
+                        entity: "node",
+                        reason: "no_row_returned",
+                      },
+                    ),
+                  ),
+                );
+              }
+              return markSyncFulfilledPromise(
+                Promise.resolve(rowMappers.toNodeRow(row)),
+              );
+            } catch (error) {
+              return rejectSyncError(error);
+            }
+          }
+          return updateNodeAsync(query);
         },
 
         async updateResolvedNodesBatch(
@@ -6060,13 +6202,12 @@ export function createCommonOperationFamilies(
         const query = operationStrategy.buildUpdateEdge(params, timestamp);
         const row = await execution.execGet<Record<string, unknown>>(query);
         if (!row)
-          throw new DatabaseOperationError(
-            "Update edge failed: no row returned",
-            {
+          throw markProvenZeroRowRejection(
+            new DatabaseOperationError("Update edge failed: no row returned", {
               operation: "update",
               entity: "edge",
               reason: "no_row_returned",
-            },
+            }),
           );
         return rowMappers.toEdgeRow(row);
       },
@@ -6302,20 +6443,22 @@ export function createCommonOperationFamilies(
             claimOwnerOf(params),
           )
         ) {
-          throw new UniquenessError({
-            constraintName: params.constraintName,
-            // The holder's own kind, never `nodeKind`: that column carries the
-            // claim AXIS, which a shared scope folds across kinds, so it need not
-            // be the holder's kind and usually is not.
-            kind: result.concrete_kind,
-            existingId: result.node_id,
-            newId: params.nodeId,
-            fields: [],
-            // The axis THIS statement attempted — `mapClaimRefusal`'s only way to
-            // tell two disjoint pairs (or two scoped constraints) sharing a key
-            // apart, since `constraintName` alone does not.
-            axis: params.nodeKind,
-          });
+          throw markProvenZeroRowRejection(
+            new UniquenessError({
+              constraintName: params.constraintName,
+              // The holder's own kind, never `nodeKind`: that column carries the
+              // claim AXIS, which a shared scope folds across kinds, so it need not
+              // be the holder's kind and usually is not.
+              kind: result.concrete_kind,
+              existingId: result.node_id,
+              newId: params.nodeId,
+              fields: [],
+              // The axis THIS statement attempted — `mapClaimRefusal`'s only way to
+              // tell two disjoint pairs (or two scoped constraints) sharing a key
+              // apart, since `constraintName` alone does not.
+              axis: params.nodeKind,
+            }),
+          );
         }
       },
 
@@ -6625,12 +6768,25 @@ export function createCommonOperationFamilies(
       },
     }),
     schema: (): CommonOperationFamily<"schema"> => ({
-      async getActiveSchema(
+      getActiveSchema(
         graphId: string,
       ): Promise<SchemaVersionRow | undefined> {
         const query = operationStrategy.buildGetActiveSchema(graphId);
-        const row = await execution.execGet<Record<string, unknown>>(query);
-        return row ? rowMappers.toSchemaVersionRow(row) : undefined;
+        const execGetSync = execution.execGetSync;
+        if (execGetSync !== undefined) {
+          try {
+            const row = execGetSync<Record<string, unknown>>(query);
+            if (row === undefined) {
+              return RESOLVED_VOID_PROMISE as Promise<undefined>;
+            }
+            return markSyncFulfilledPromise(
+              Promise.resolve(rowMappers.toSchemaVersionRow(row)),
+            );
+          } catch (error) {
+            return rejectSyncError(error);
+          }
+        }
+        return getActiveSchemaAsync(query);
       },
 
       async getSchemaVersion(

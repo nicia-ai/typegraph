@@ -80,6 +80,7 @@ import {
 } from "../../backend/capabilities/write-fence";
 import { deriveBackend } from "../../backend/derive-backend";
 import { resolvedNodeUpdateBatchFitsBindBudget } from "../../backend/resolved-node-update-batch";
+import { isBundledInsertNodeIfAbsentMember } from "../../backend/transaction-gate";
 import {
   type EdgeRow as BackendEdgeRow,
   type GraphBackend,
@@ -153,7 +154,7 @@ import { type DialectAdapter } from "../../query/dialect/types";
 import { type JsonPointer, resolveJsonPointer } from "../../query/json-pointer";
 import { sql, type SqlFragment } from "../../query/sql-fragment";
 import type { CompiledSelectSql } from "../../query/sql-intent";
-import { asCompiledRowsSql } from "../../query/sql-intent";
+import { asCompiledReadRowsSql } from "../../query/sql-intent";
 import { compositionViaKind } from "../../registry/composition-relation";
 import { type KindRegistry } from "../../registry/kind-registry";
 import { canonicalEqual } from "../../schema/canonical";
@@ -396,7 +397,6 @@ import {
   runBulkHardDeleteWrites,
   runFrameWriteCall,
   runOwnedMutationSetTransaction,
-  runRefusingCommitOnFailure,
   type WriteTransactionMode,
 } from "./write-transaction";
 
@@ -1798,9 +1798,17 @@ async function finishNodeCreatePreparation<G extends GraphDef>(
   // Generated ids are fresh by construction on the ordinary path. The atomic
   // path deliberately skips this read for caller ids too: its backend program
   // owns absent-insert, tombstone-resurrection, and live-duplicate semantics.
+  // A decorated or custom `insertNodeIfAbsent` is never trusted as a proven
+  // no-change refusal (G2), so probe `getNode` first so an existing live row
+  // refuses cleanly (G1) before invoking the non-bundled insert member.
+  const probeBeforeDecoratedInsertIfAbsent =
+    insertIfAbsent && !isBundledInsertNodeIfAbsentMember(backend);
   const existingNode =
     mode === "atomic-batch" ? undefined
-    : draft.idProvided && !insertIfAbsent ?
+    : (
+      draft.idProvided &&
+      (!insertIfAbsent || probeBeforeDecoratedInsertIfAbsent)
+    ) ?
       await backend.getNode(ctx.graphId, kind, id)
     : undefined;
   if (existingNode && !existingNode.deleted_at) {
@@ -2272,6 +2280,11 @@ async function prepareNodeUpdate<G extends GraphDef>(
   // misses it instead, and the recovery re-reads the tombstone and resurrects
   // from it.
   if (options?.clearDeleted === true && resurrectionInstant !== undefined) {
+    await checkDisjointnessConstraint(
+      { graphId: ctx.graphId, registry: ctx.registry, backend: target },
+      kind,
+      id,
+    );
     // Keyed on the SAME condition the verdict was, because only that condition
     // produces a verdict to state. With `resurrectionInstant` defined this is
     // the DECISION, never an absence: omitting the key would let
@@ -5437,7 +5450,7 @@ async function assertGetOrCreateBatchApplicable<G extends GraphDef>(
         [...transitions, ...newRowClaimTransitions(ctx, creates)],
       );
     },
-    { didWrite: () => false },
+    { didWrite: () => false, readOnlyPreview: true },
   );
 }
 
@@ -6292,7 +6305,7 @@ async function executeNodeCreateInternal<G extends GraphDef>(
       plan,
       autocommitBackend,
       rowWork,
-      { trackEffectDispatch: true, didWrite: writeResultAlwaysChanges },
+      { didWrite: writeResultAlwaysChanges },
     );
   }
   return runHookedWritePlan(
@@ -6303,7 +6316,6 @@ async function executeNodeCreateInternal<G extends GraphDef>(
     rowWork,
     {
       schemaFenceInFirstWrite,
-      trackEffectDispatch: true,
       didWrite: writeResultAlwaysChanges,
     },
   );
@@ -6498,7 +6510,7 @@ export async function executeNodeCreateNoReturnBatch<G extends GraphDef>(
         preparedCompositionEdges,
       );
     },
-    { trackEffectDispatch: true, didWrite: writeResultAlwaysChanges },
+    { didWrite: writeResultAlwaysChanges },
   );
 }
 
@@ -6721,7 +6733,7 @@ export async function executeNodeCreateBatch<G extends GraphDef>(
 
       return rows.map((row) => rowToNode(row));
     },
-    { trackEffectDispatch: true, didWrite: writeResultAlwaysChanges },
+    { didWrite: writeResultAlwaysChanges },
   );
 }
 
@@ -6952,7 +6964,7 @@ export async function executeNodeUpdate<G extends GraphDef>(
       await foldRestored?.("restore");
       return node;
     },
-    { trackEffectDispatch: true, didWrite: writeResultAlwaysChanges },
+    { didWrite: writeResultAlwaysChanges },
   );
 }
 
@@ -8087,7 +8099,6 @@ export async function executeNodeDelete<G extends GraphDef>(
       };
     },
     {
-      trackEffectDispatch: true,
       didWrite: nodeDeleteWrote,
       operationFacts: nodeDeleteOperationFacts,
     },
@@ -8146,7 +8157,7 @@ export async function executeNodeDeletePlan<G extends GraphDef>(
     entry,
     (_session, target, _overlaidSession, lock) =>
       planLiveNodeDelete(ctx, kind, id, target, lock),
-    { didWrite: () => false },
+    { didWrite: () => false, readOnlyPreview: true },
   );
 }
 
@@ -8265,7 +8276,7 @@ export async function executeNodeRevive<G extends GraphDef>(
         }
       }
     },
-    { trackEffectDispatch: true, didWrite: (revived) => revived },
+    { didWrite: (revived) => revived },
   );
 }
 
@@ -8461,7 +8472,6 @@ export async function executeNodeDeleteBatch<G extends GraphDef>(
       return { affectedCount, cascadedParts };
     },
     {
-      trackEffectDispatch: true,
       didWrite: (result) => result.affectedCount > 0,
     },
   );
@@ -8620,7 +8630,7 @@ export async function executeNodeHardDelete<G extends GraphDef>(
     // No `didWrite`: a hard delete reports no authoritative mutation verdict
     // (its statements are id-keyed and idempotent), so `onOperationEnd`'s
     // outcome stays `"unknown"` exactly as it always has.
-    { trackEffectDispatch: true, operationFacts: nodeDeleteOperationFacts },
+    { operationFacts: nodeDeleteOperationFacts },
   );
   ctx.recordCascadedParts?.(outcome.cascadedParts);
 }
@@ -9513,7 +9523,7 @@ export async function executeNodeBulkFindByIndex<G extends GraphDef>(
 
   // 4. Execute, hydrate matched nodes, and group back to input positions.
   const rawMatches = await backend.execute<ProbeMatch>(
-    asCompiledRowsSql(query),
+    asCompiledReadRowsSql(query),
   );
   const matches =
     limitPerInput !== undefined && !capInSql ?
@@ -9787,16 +9797,11 @@ export async function executeNodeBulkGetOrCreateByConstraint<
         action: "found",
       };
     }
-    // A refusal that follows a write of this batch (a key or a row another
-    // writer the fence does not exclude took in between) refuses the
-    // caller's commit, so a caught refusal commits none of the batch
-    // (`runRefusingCommitOnFailure`); before the first write nothing needs
-    // taking back.
-    const afterWrites = <T>(write: () => Promise<T>): Promise<T> =>
-      progress.wrote ? runRefusingCommitOnFailure(frame, write) : write();
     for (const match of owed) {
-      results[match.index] = await afterWrites(() =>
-        writeOwedExistingGetOrCreateLeg(ctx, frame, match),
+      results[match.index] = await writeOwedExistingGetOrCreateLeg(
+        ctx,
+        frame,
+        match,
       );
       progress.wrote = true;
     }
@@ -9809,10 +9814,13 @@ export async function executeNodeBulkGetOrCreateByConstraint<
     // keys, their attachments), so none of them is raised here after the
     // matched items wrote.
     if (createInputs.length > 0) {
-      const createdNodes = await afterWrites(() =>
-        executeNodeCreateBatch(ctx, createInputs, frame, {
+      const createdNodes = await executeNodeCreateBatch(
+        ctx,
+        createInputs,
+        frame,
+        {
           propsPreValidated: true,
-        }),
+        },
       );
       for (const [batchIndex, entry] of toCreate.entries()) {
         results[entry.index] = {

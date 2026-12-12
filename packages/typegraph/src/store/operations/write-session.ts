@@ -38,6 +38,7 @@
  */
 import { type z } from "zod";
 
+import { isTrustedBundledCommandPort } from "../../backend/bundled-member-trust";
 import { type UNIQUE_SIDECAR_BATCH } from "../../backend/capabilities/bundle-registry";
 import {
   supportsNodeCreatePlan,
@@ -61,6 +62,7 @@ import {
   type GraphEntityReadBackend,
   type InsertEdgeParams,
   type InsertNodeParams,
+  isLiveNodeRowPresent,
   type LiveNodeRow,
   type NodeCreateCommand,
   type NodeInsertProjection,
@@ -90,6 +92,7 @@ import {
   claimEdgeCardinalityBatch,
 } from "../claims/edge-claims";
 import {
+  checkUniquenessConstraints,
   type NodeClaimItem,
   type NodeCreateClaimPlan,
   planNodeCreateClaims,
@@ -109,7 +112,6 @@ import {
   runInsertNoReturn,
 } from "../insert-dispatch";
 import {
-  observeOperationEffectDispatch,
   type OperationEntry,
   type OperationScoped,
   type StatementBackend,
@@ -564,6 +566,21 @@ type _sessionNamesAreDisjointFromTheBan = Assert<
  * and `revisionAdvance` the frame's revision-clock advance, which such a
  * write runs as the last step inside its unit.
  */
+async function areEdgeEndpointsLive(
+  target: WriteTarget,
+  graphId: string,
+  fromKind: string,
+  fromId: string,
+  toKind: string,
+  toId: string,
+): Promise<boolean> {
+  if (!isLiveNodeRowPresent(await target.getNode(graphId, fromKind, fromId))) {
+    return false;
+  }
+  if (fromKind === toKind && fromId === toId) return true;
+  return isLiveNodeRowPresent(await target.getNode(graphId, toKind, toId));
+}
+
 export function createWriteSession(
   ctx: WriteSessionContext &
     Pick<WriteTransactionContext, "statementExecution">,
@@ -574,7 +591,9 @@ export function createWriteSession(
   revisionAdvance: FrameRevisionAdvance | undefined,
 ): WriteSession {
   const writeContext = createNodeWriteContext(ctx, lock, frame);
-  const dispatch = nodeInsertDispatch(target, frame);
+  let cachedNodeDispatch: ReturnType<typeof nodeInsertDispatch> | undefined;
+  const getNodeDispatch = (): ReturnType<typeof nodeInsertDispatch> =>
+    (cachedNodeDispatch ??= nodeInsertDispatch(target, frame));
   function batchInsertDispatch(
     work: readonly NodeCreateWork[],
     hasFrameObligations: boolean,
@@ -616,7 +635,9 @@ export function createWriteSession(
     lock,
     ctx.claimsVerdict,
   );
-  const edgeDispatch = edgeInsertDispatch(target);
+  let cachedEdgeDispatch: ReturnType<typeof edgeInsertDispatch> | undefined;
+  const getEdgeDispatch = (): ReturnType<typeof edgeInsertDispatch> =>
+    (cachedEdgeDispatch ??= edgeInsertDispatch(target));
 
   return {
     // The pinned coordination order, spelled once per insert shape:
@@ -636,7 +657,7 @@ export function createWriteSession(
       const insertPortableNode = (): Promise<NodeRow> => {
         assertPortableCreate([work]);
         return withNodeCreateClaims(writeContext, work.claim, target, () =>
-          dispatch.one(work.params),
+          getNodeDispatch().one(work.params),
         );
       };
       const insertPlannedNode = async (): Promise<
@@ -644,6 +665,23 @@ export function createWriteSession(
       > => {
         if (!insertPlanFused) {
           return { row: await insertPortableNode(), projectionsFused: false };
+        }
+        if (
+          work.claim.constraints.length > 0 &&
+          !isTrustedBundledCommandPort(target.commands)
+        ) {
+          await checkUniquenessConstraints(
+            {
+              graph: ctx.graph,
+              graphId: ctx.graphId,
+              registry: ctx.registry,
+              backend: target,
+            },
+            work.claim.kind,
+            work.claim.id,
+            work.claim.props,
+            work.claim.constraints,
+          );
         }
         try {
           const command: NodeCreateCommand = {
@@ -677,7 +715,6 @@ export function createWriteSession(
               },
             );
           }
-          observeOperationEffectDispatch(frame);
           return { row: result.row, projectionsFused: true };
         } catch (error) {
           refuseNodeCreateClaimError(error, claimPlan);
@@ -700,7 +737,7 @@ export function createWriteSession(
     createNodeIfAbsent: async (work) => {
       assertClaimFreeInsertIfAbsentWork(ctx, work);
       assertPortableCreate([work]);
-      const row = await runInsertIfAbsent(dispatch, work.params);
+      const row = await runInsertIfAbsent(getNodeDispatch(), work.params);
       if (row === undefined) return;
       await applyNodeInsertSyncFans(writeContext, work.sideEffects, target);
       return row;
@@ -773,7 +810,6 @@ export function createWriteSession(
                   projectionsFused: false,
                 };
               }
-              observeOperationEffectDispatch(frame);
               return { row: result.row, projectionsFused: true };
             },
           );
@@ -796,7 +832,7 @@ export function createWriteSession(
     createNodeNoReturn: async (work) => {
       assertPortableCreate([work]);
       await withNodeCreateClaims(writeContext, work.claim, target, () =>
-        runInsertNoReturn(dispatch, work.params),
+        runInsertNoReturn(getNodeDispatch(), work.params),
       );
       await applyNodeInsertSyncFans(writeContext, work.sideEffects, target);
     },
@@ -856,10 +892,8 @@ export function createWriteSession(
 
     reviveNode: (work) => applyNodeResurrect(writeContext, work, target),
 
-    deleteCompositionEdges: (edgeIds, mode) => {
-      if (edgeIds.length > 0) observeOperationEffectDispatch(frame);
-      return deleteEdgesById(writeContext, target, mode, edgeIds);
-    },
+    deleteCompositionEdges: (edgeIds, mode) =>
+      deleteEdgesById(writeContext, target, mode, edgeIds),
 
     reviseNodeSet: (work, fences, execute) => {
       // The fences are applied for their REFUSAL, not for their contribution:
@@ -910,7 +944,7 @@ export function createWriteSession(
     // in the same order.
     createEdge: async (work) => {
       await claimEdgeCardinalities(target, ctx.claimsVerdict(), work.claims);
-      return edgeDispatch.one(work.params);
+      return getEdgeDispatch().one(work.params);
     },
 
     createEdgeWithPlan: async (command) => {
@@ -932,6 +966,22 @@ export function createWriteSession(
         command.plan.schemaFence === undefined &&
         claims.length > 0
       ) {
+        if (transactionMode !== "opened") {
+          const { graphId, fromKind, fromId, toKind, toId } =
+            command.plan.params;
+          if (
+            !(await areEdgeEndpointsLive(
+              target,
+              graphId,
+              fromKind,
+              fromId,
+              toKind,
+              toId,
+            ))
+          ) {
+            return { outcome: "rejected", entity: "edge", reason: "unknown" };
+          }
+        }
         await claimEdgeCardinalities(target, ctx.claimsVerdict(), claims);
         const retryCommand: EdgeCreateCommand = {
           kind: "edge.create",
@@ -951,7 +1001,7 @@ export function createWriteSession(
 
     createEdgeNoReturn: async (work) => {
       await claimEdgeCardinalities(target, ctx.claimsVerdict(), work.claims);
-      await runInsertNoReturn(edgeDispatch, work.params);
+      await runInsertNoReturn(getEdgeDispatch(), work.params);
     },
 
     createEdges: async (work) => {
@@ -961,7 +1011,7 @@ export function createWriteSession(
         edgeBatchClaims(work),
       );
       return runInsertBatchReturning(
-        edgeDispatch,
+        getEdgeDispatch(),
         work.map((item) => item.params),
       );
     },
@@ -992,7 +1042,7 @@ export function createWriteSession(
         edgeBatchClaims(work),
       );
       await runInsertBatch(
-        edgeDispatch,
+        getEdgeDispatch(),
         work.map((item) => item.params),
       );
     },
@@ -1007,10 +1057,7 @@ export function createWriteSession(
 
     retireEdges: (work) => applyEdgeSoftDeleteBatch(edgeContext, work, target),
 
-    purgeEdge: (work) => {
-      observeOperationEffectDispatch(frame);
-      return applyEdgeHardDelete(edgeContext, work, target);
-    },
+    purgeEdge: (work) => applyEdgeHardDelete(edgeContext, work, target),
 
     purgeEdges: (work) => applyEdgeHardDeleteBatch(edgeContext, work, target),
   };

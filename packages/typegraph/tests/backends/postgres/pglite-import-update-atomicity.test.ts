@@ -20,6 +20,7 @@ import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import { defineGraph, defineNode, type GraphBackend } from "../../../src";
+import { deriveBackend } from "../../../src/backend/derive-backend";
 import { createLocalPgliteBackend } from "../../../src/backend/postgres/pglite";
 import { rowPropsToObject } from "../../../src/backend/types";
 import {
@@ -111,20 +112,21 @@ function letRivalClaimTheKeyFirst(backend: GraphBackend): void {
     runTransaction(async (target) => {
       const insertUnique = target.insertUnique;
       let armed = true;
-      return run({
-        ...target,
-        insertUnique: async (params) => {
-          if (armed && params.nodeId !== RIVAL) {
-            armed = false;
-            await insertUnique({
-              ...params,
-              nodeId: RIVAL,
-              concreteKind: RIVAL,
-            });
-          }
-          return insertUnique(params);
-        },
-      });
+      return run(
+        deriveBackend(target, {
+          insertUnique: async (params) => {
+            if (armed && params.nodeId !== RIVAL) {
+              armed = false;
+              await insertUnique({
+                ...params,
+                nodeId: RIVAL,
+                concreteKind: RIVAL,
+              });
+            }
+            return insertUnique(params);
+          },
+        }),
+      );
     }, options),
   );
 }
@@ -222,26 +224,28 @@ describe("import update atomicity and fencing on Postgres", () => {
       const store = await seed(backend);
       letRivalClaimTheKeyFirst(backend);
 
-      const result = await importGraph(
-        store,
-        documentOf([
-          {
-            kind: "Person",
-            id: ALICE,
-            properties: { name: "Alice", email: CONTESTED_EMAIL },
-          },
-          {
-            kind: "Person",
-            id: "person-bystander",
-            properties: { name: "Bystander", email: "bystander@example.com" },
-          },
-        ]),
-        ImportOptionsSchema.parse({ onConflict: "update" }),
-      );
+      // The test decorates `insertUnique`, so its refusal cannot be proven
+      // no-change: the write path dooms and rolls back the import transaction.
+      await expect(
+        importGraph(
+          store,
+          documentOf([
+            {
+              kind: "Person",
+              id: ALICE,
+              properties: { name: "Alice", email: CONTESTED_EMAIL },
+            },
+            {
+              kind: "Person",
+              id: "person-bystander",
+              properties: { name: "Bystander", email: "bystander@example.com" },
+            },
+          ]),
+          ImportOptionsSchema.parse({ onConflict: "update" }),
+        ),
+      ).rejects.toThrow(/unique/i);
       vi.restoreAllMocks();
 
-      expect(result.nodes.updated).toBe(0);
-      expect(result.errors[0]?.error).toMatch(/unique/i);
       const row = await backend.getNode(graph.id, "Person", ALICE);
       expect(
         row === undefined ? undefined : rowPropsToObject(row.props),
@@ -250,8 +254,9 @@ describe("import update atomicity and fencing on Postgres", () => {
       await expect(
         store.nodes.Person.create({ name: "Clone", email: HELD_EMAIL }),
       ).rejects.toThrow(/unique/i);
-      // The rest of the import still committed.
-      expect(result.nodes.created).toBe(1);
+      expect(
+        await backend.getNode(graph.id, "Person", "person-bystander"),
+      ).toBeUndefined();
     } finally {
       vi.restoreAllMocks();
       await backend.close();

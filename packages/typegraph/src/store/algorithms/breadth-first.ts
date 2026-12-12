@@ -1,5 +1,8 @@
 import { sql } from "../../query/sql-fragment";
-import { asCompiledRowsSql } from "../../query/sql-intent";
+import {
+  asCompiledControlRowsSql,
+  asCompiledReadRowsSql,
+} from "../../query/sql-intent";
 import { requireDefined } from "../../utils/presence";
 import type { AlgorithmContext, InternalTraversalOptions } from "./context";
 import {
@@ -255,7 +258,7 @@ async function seedWorkingSide(
 ): Promise<readonly SeededRow[]> {
   const { operation, workingTable, graphId, runId } = context;
   return context.backend.execute<SeededRow>(
-    asCompiledRowsSql(sql`
+    asCompiledControlRowsSql(sql`
       INSERT INTO ${workingTable}
         (graph_id, run_id, side, node_id, node_kind, depth,
          predecessor_id, predecessor_kind)
@@ -337,7 +340,7 @@ async function expandWorkingTableRound(
       edgeKinds,
     );
     const rows = await context.backend.execute<InsertedFrontierRow>(
-      asCompiledRowsSql(sql`
+      asCompiledControlRowsSql(sql`
         INSERT INTO ${context.workingTable}
           (graph_id, run_id, side, node_id, node_kind, depth,
            predecessor_id, predecessor_kind, meeting_depth)
@@ -452,7 +455,7 @@ async function expandReachableWorkingTableRound(
       edgeKinds,
     );
     const rows = await context.backend.execute<InsertedRow>(
-      asCompiledRowsSql(sql`
+      asCompiledControlRowsSql(sql`
         INSERT INTO ${context.workingTable}
           (graph_id, run_id, side, node_id, node_kind, depth,
            predecessor_id, predecessor_kind)
@@ -493,7 +496,7 @@ async function readWorkingRows(
 ): Promise<readonly WorkingRow[]> {
   const sideFilter = side === undefined ? sql`TRUE` : sql`side = ${side}`;
   return context.backend.execute<WorkingRow>(
-    asCompiledRowsSql(sql`
+    asCompiledReadRowsSql(sql`
       SELECT side, node_id, node_kind, depth,
         predecessor_id, predecessor_kind
       FROM ${context.workingTable}

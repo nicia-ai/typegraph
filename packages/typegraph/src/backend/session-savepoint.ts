@@ -20,12 +20,12 @@
  * the rest of the transaction.
  */
 import type { CompiledStatementSql } from "../query/sql-intent";
-import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 import {
   backendDerivationChain,
   backendDerivationRoot,
 } from "./derive-backend";
 import { nativeTransactionRegistry } from "./native-transaction-registry";
+import { RESOLVED_VOID_PROMISE } from "./sync-promise";
 
 /** Submit exactly one cleanup statement on the binding that opened the unit. */
 export async function executeOwnedSavepointCleanup(
@@ -168,7 +168,10 @@ export async function runSessionSavepoint<T>(
     }
   }
 
-  await executeControl(openStatement);
+  const openResult = executeControl(openStatement);
+  if (openResult !== RESOLVED_VOID_PROMISE) {
+    await openResult;
+  }
   let decision: SavepointDecision<T>;
   try {
     decision = await decideInsideDriverScope(enterDriverScope, scope);
@@ -240,16 +243,16 @@ export function resolveDriverSavepointScope(
   return undefined;
 }
 
-const SAVEPOINTLESS_SESSION = typeGraphGlobalSymbol("savepointless-session-v1");
+const SAVEPOINTLESS_SESSIONS = new WeakSet<object>();
 
 /** Records a session whose engine forbids SQL savepoint control. */
 export function registerSavepointlessSession(backend: object): void {
-  Object.defineProperty(backend, SAVEPOINTLESS_SESSION, { value: true });
+  SAVEPOINTLESS_SESSIONS.add(backend);
 }
 
 export function isSavepointlessSession(target: object): boolean {
   for (const source of backendDerivationChain(target)) {
-    if (Object.hasOwn(source, SAVEPOINTLESS_SESSION)) return true;
+    if (SAVEPOINTLESS_SESSIONS.has(source)) return true;
   }
   return false;
 }

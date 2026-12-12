@@ -156,7 +156,7 @@ import type {
 } from "./typegraph-internal";
 import {
   activeSchemaHash,
-  asCompiledRowsSql,
+  asCompiledReadRowsSql,
   asCompiledStatementSql,
   computeSchemaHash,
   ConfigurationError,
@@ -957,7 +957,7 @@ async function hasRowsInTable(
   filter: ReturnType<typeof sql.empty>,
 ): Promise<boolean> {
   const rows = await port.execute<SidecarProbeRow>(
-    asCompiledRowsSql(
+    asCompiledReadRowsSql(
       sql`SELECT 1 AS present FROM ${sql.identifier(tableName)} WHERE graph_id = ${graphId}${filter} LIMIT 1`,
     ),
   );

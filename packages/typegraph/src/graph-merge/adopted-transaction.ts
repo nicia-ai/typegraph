@@ -15,10 +15,11 @@ import type { Store } from "../store/store";
 import { MergePlanCapabilityError } from "./errors";
 
 /** A plan's durable revision cannot fence changes still awaiting capture flush. */
-export async function assertMergeTransactionPristine<G extends GraphDef>(
+export function assertMergeTransactionPristine<G extends GraphDef>(
   target: Store<G>,
   operation: Operation,
-): Promise<void> {
+  onEngineSerialized?: () => void,
+): void {
   const txBackend = operation.backend;
   if (
     hasPendingRecordedGraphWrites(operation, target.graphId) ||
@@ -37,11 +38,7 @@ export async function assertMergeTransactionPristine<G extends GraphDef>(
       { details: { capability: "mergeTransactionWriterSlot" } },
     );
   }
-  await ensureEngineSerializedWriterSlot(
-    operation,
-    target.revisionSchema,
-    statements,
-  );
+  onEngineSerialized?.();
 }
 
 const ADOPTED_MERGE_APPLY_SAVEPOINT = "typegraph_merge_apply";
@@ -70,6 +67,7 @@ const ADOPTED_MERGE_APPLY_SAVEPOINT = "typegraph_merge_apply";
 export async function withAdoptedMergeApplySavepoint<G extends GraphDef, T>(
   target: Store<G>,
   operation: Operation,
+  requiresEngineWriterSlot: boolean,
   apply: () => Promise<T>,
 ): Promise<T> {
   const statements = statementExecutionVerdict(storeBackend(target));
@@ -84,6 +82,15 @@ export async function withAdoptedMergeApplySavepoint<G extends GraphDef, T>(
     operation.backend,
     statements,
     ADOPTED_MERGE_APPLY_SAVEPOINT,
-    async () => ({ action: "release", value: await apply() }),
+    async () => {
+      if (requiresEngineWriterSlot) {
+        await ensureEngineSerializedWriterSlot(
+          operation,
+          target.revisionSchema,
+          statements,
+        );
+      }
+      return { action: "release", value: await apply() };
+    },
   );
 }

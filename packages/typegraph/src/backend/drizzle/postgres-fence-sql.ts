@@ -46,6 +46,7 @@
  * this lock: both instead take the same portable fence row.
  */
 import { sql, type SqlFragment } from "../../query/sql-fragment";
+import { registerBundledFrozenStrategyObject } from "../bundled-member-trust";
 import { type FenceSql } from "../capabilities/write-fence";
 
 const LOCK_TABLE_MODE_CLAUSE = {
@@ -185,8 +186,11 @@ function isolationFactExpression(): SqlFragment {
 }
 
 /** The bundled PostgreSQL backend's {@link FenceSql} declaration. */
-export const postgresFenceSql: FenceSql = {
-  lockTables: postgresTableLockSql,
-  advisoryLockExpression,
-  isolationFactExpression,
-};
+export const postgresFenceSql: FenceSql = registerBundledFrozenStrategyObject(
+  "fenceSql",
+  {
+    lockTables: postgresTableLockSql,
+    advisoryLockExpression,
+    isolationFactExpression,
+  },
+);

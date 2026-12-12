@@ -66,8 +66,169 @@
  * adoption boundaries use.
  */
 import { ConfigurationError, TransactionClosedError } from "../errors";
+import { recordBundledBackendSnapshot } from "./bundled-member-trust";
 import { backendDerivationChain } from "./derive-backend";
+import { markLazyBackendBundled } from "./lazy-backend";
 import { nativeTransactionRegistry } from "./native-transaction-registry";
+
+const BUNDLED_TRANSACTION_BACKENDS = new WeakSet<object>();
+const PROVEN_ZERO_ROW_REJECTIONS = new WeakSet<object>();
+const SAVEPOINT_RECOVERED_ERRORS = new WeakSet<object>();
+const INTERVAL_PROBES = new WeakMap<object, () => boolean>();
+
+/**
+ * Marks an error minted by TypeGraph's bundled `UPDATE ... RETURNING *`
+ * implementation when zero rows matched (`!row`), proving no row changed and
+ * the database transaction stayed live.
+ */
+export function markProvenZeroRowRejection<E extends object>(error: E): E {
+  PROVEN_ZERO_ROW_REJECTIONS.add(error);
+  return error;
+}
+
+/** Whether `error` carries the unforgeable zero-row `UPDATE ... RETURNING *` mark. */
+export function isProvenZeroRowRejectionError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    PROVEN_ZERO_ROW_REJECTIONS.has(error)
+  );
+}
+
+/**
+ * Marks an error thrown after an engine-internal savepoint (`runSessionSavepoint`)
+ * already rolled back cleanly, so the outer transaction stays live even when the
+ * error carries a PostgreSQL SQLSTATE.
+ */
+export function markSavepointRecoveredError(error: unknown): void {
+  if (typeof error === "object" && error !== null) {
+    SAVEPOINT_RECOVERED_ERRORS.add(error);
+  }
+}
+
+/** Whether `error` was already recovered by an engine-internal savepoint rollback. */
+export function isSavepointRecoveredError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    SAVEPOINT_RECOVERED_ERRORS.has(error)
+  );
+}
+
+type BoundTransactionRecord = Readonly<{
+  nativeTransaction: object;
+  handle: object | undefined;
+}>;
+
+let activeAdoptionCapture:
+  | {
+      readonly expectedHandle: unknown;
+      record: BoundTransactionRecord | undefined;
+    }
+  | undefined;
+
+/**
+ * Runs a synchronous `adoptTransaction(externalTx)` call and, if a wrapper or
+ * Proxy around the adapter hid the returned backend from `boundTransactions`,
+ * preserves the native transaction binding recorded for that exact `externalTx`
+ * handle during the call. Does NOT mark the returned backend as bundled.
+ */
+export function captureAdoptedNativeTransaction<T extends object>(
+  externalTx: unknown,
+  adopt: () => T,
+): T {
+  const previous = activeAdoptionCapture;
+  const capture: {
+    readonly expectedHandle: unknown;
+    record: BoundTransactionRecord | undefined;
+  } = { expectedHandle: externalTx, record: undefined };
+  activeAdoptionCapture = capture;
+  let adopted: T;
+  try {
+    adopted = adopt();
+  } finally {
+    activeAdoptionCapture = previous;
+  }
+  if (
+    capture.record !== undefined &&
+    readBoundTransactionRecord(adopted) === undefined
+  ) {
+    nativeTransactionRegistry.boundTransactions.set(adopted, capture.record);
+  }
+  return adopted;
+}
+
+function readBoundTransactionRecord(
+  backend: object,
+): BoundTransactionRecord | undefined {
+  const boundTransactions = nativeTransactionRegistry.boundTransactions;
+  const direct = boundTransactions.get(backend);
+  if (direct !== undefined) return direct;
+
+  const derivationSources = nativeTransactionRegistry.derivationSources;
+  let current = derivationSources.get(backend);
+  if (current === undefined || current === backend) return undefined;
+  const parentBound = boundTransactions.get(current);
+  if (parentBound !== undefined) return parentBound;
+
+  let next = derivationSources.get(current);
+  if (next === undefined) return undefined;
+  const visited = new Set<object>([backend, current]);
+  while (next !== undefined && !visited.has(next)) {
+    const found = boundTransactions.get(next);
+    if (found !== undefined) return found;
+    visited.add(next);
+    current = next;
+    next = derivationSources.get(current);
+  }
+  return undefined;
+}
+
+/**
+ * Registers an undecorated bundled transaction backend created by TypeGraph's
+ * own SQLite or PostgreSQL adapter and captures its factory member functions
+ * privately for per-call function-identity trust verification.
+ */
+export function registerBundledTransactionBackend<T extends object>(
+  backend: T,
+  options?: Readonly<{ skipSnapshot?: boolean }>,
+): T {
+  BUNDLED_TRANSACTION_BACKENDS.add(backend);
+  if (!markLazyBackendBundled(backend) && options?.skipSnapshot !== true) {
+    recordBundledBackendSnapshot(backend);
+    Object.freeze(backend);
+  }
+  return backend;
+}
+
+/** Whether `backend` is an undecorated bundled transaction backend. */
+export function isBundledTransactionBackend(backend: object): boolean {
+  return BUNDLED_TRANSACTION_BACKENDS.has(backend);
+}
+
+/**
+ * Whether the underlying driver explicitly reports that the native transaction
+ * `backend` was bound to is no longer open (for example, after a SQLite
+ * `RAISE(ROLLBACK)` trigger ended the transaction mid-callback).
+ */
+export function isNativeTransactionEndedByEngine(backend: object): boolean {
+  const bound = readBoundTransactionRecord(backend);
+  if (bound === undefined) return false;
+  const identity = bound.nativeTransaction;
+  const tokenProbe = nativeTransactionRegistry.tokenProbes.get(identity);
+  if (tokenProbe !== undefined) {
+    return observeConnectionTransaction(tokenProbe.isTransactionOpen) === false;
+  }
+  const pinnedProbe = nativeTransactionRegistry.pinnedProbes.get(identity);
+  if (pinnedProbe !== undefined) {
+    return observeConnectionTransaction(pinnedProbe) === false;
+  }
+  const intervalProbe = INTERVAL_PROBES.get(identity);
+  if (intervalProbe !== undefined) {
+    return observeConnectionTransaction(intervalProbe) === false;
+  }
+  return false;
+}
 
 /**
  * How the driver confirms, at a lookup, that the connection an engine
@@ -345,10 +506,14 @@ export function recordNativeTransactionHandle(
 ): void {
   const nativeTransaction = resolveNativeTransactionOfHandle(handle);
   if (nativeTransaction !== undefined) {
-    nativeTransactionRegistry.boundTransactions.set(backend, {
+    const record: BoundTransactionRecord = {
       nativeTransaction,
       handle: handle.handle,
-    });
+    };
+    nativeTransactionRegistry.boundTransactions.set(backend, record);
+    if (activeAdoptionCapture?.expectedHandle === handle.handle) {
+      activeAdoptionCapture.record = record;
+    }
   }
 }
 
@@ -378,6 +543,7 @@ function identifyUnprovenConnectionHandle(
   if (existing !== undefined || open !== true) return existing;
   const identity = Object.freeze({});
   intervals.set(handle.connection, identity);
+  INTERVAL_PROBES.set(identity, handle.isTransactionOpen);
   return identity;
 }
 
@@ -389,10 +555,11 @@ export function recordOpenedNativeTransaction(
   backend: object,
   token: object,
 ): void {
-  nativeTransactionRegistry.boundTransactions.set(backend, {
+  const record: BoundTransactionRecord = {
     nativeTransaction: token,
     handle: undefined,
-  });
+  };
+  nativeTransactionRegistry.boundTransactions.set(backend, record);
 }
 
 /**
@@ -469,18 +636,15 @@ export async function publishConnectionNativeTransaction<T>(
 export function resolveNativeTransactionHandle(
   backend: object,
 ): object | undefined {
-  for (const link of backendDerivationChain(backend)) {
-    const bound = nativeTransactionRegistry.boundTransactions.get(link);
-    if (bound !== undefined) {
-      if (
-        bound.handle !== undefined &&
-        hasWitnessedTransactionEnded(bound.handle)
-      )
-        return undefined;
-      return liveIdentity(bound.nativeTransaction);
-    }
+  const bound = readBoundTransactionRecord(backend);
+  if (bound === undefined) return undefined;
+  if (
+    bound.handle !== undefined &&
+    hasWitnessedTransactionEnded(bound.handle)
+  ) {
+    return undefined;
   }
-  return undefined;
+  return liveIdentity(bound.nativeTransaction);
 }
 
 /** Whether the backend is bound over a driver's savepoint, rather than its transaction. */
@@ -505,18 +669,15 @@ export function isEngineSavepointBinding(backend: object): boolean {
 export function resolveBoundTransactionHandle(
   backend: object,
 ): object | undefined {
-  for (const link of backendDerivationChain(backend)) {
-    const bound = nativeTransactionRegistry.boundTransactions.get(link);
-    if (bound !== undefined) {
-      if (
-        bound.handle !== undefined &&
-        hasWitnessedTransactionEnded(bound.handle)
-      )
-        return bound.handle;
-      return liveIdentity(bound.nativeTransaction) === undefined ? undefined : (
-          bound.handle
-        );
-    }
+  const bound = readBoundTransactionRecord(backend);
+  if (bound === undefined) return undefined;
+  if (
+    bound.handle !== undefined &&
+    hasWitnessedTransactionEnded(bound.handle)
+  ) {
+    return bound.handle;
   }
-  return undefined;
+  return liveIdentity(bound.nativeTransaction) === undefined ? undefined : (
+      bound.handle
+    );
 }

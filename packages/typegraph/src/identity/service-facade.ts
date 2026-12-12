@@ -7,7 +7,7 @@ import {
 import { type SqlSchema } from "../query/compiler/schema";
 import { getDialect } from "../query/dialect";
 import { sql } from "../query/sql-fragment";
-import { asCompiledRowsSql } from "../query/sql-intent";
+import { asCompiledReadRowsSql } from "../query/sql-intent";
 import { markNativeTransactionLowerOrderLock } from "../store/native-transaction-state";
 import {
   enterCall,
@@ -377,7 +377,7 @@ async function findCurrentAssertionById(
   id: string,
 ): Promise<IdentityAssertionStorageRow | undefined> {
   const rows = await target.execute<RawIdentityAssertionRow>(
-    asCompiledRowsSql(sql`
+    asCompiledReadRowsSql(sql`
       SELECT ${IDENTITY_ASSERTION_COLUMNS}
       FROM ${schema.identityAssertionsTable}
       WHERE graph_id = ${graphId}
@@ -451,7 +451,7 @@ async function retractCurrentAssertions(
       sql`, `,
     );
     const rows = await target.execute<RawIdentityAssertionRow>(
-      asCompiledRowsSql(sql`
+      asCompiledReadRowsSql(sql`
         SELECT ${IDENTITY_ASSERTION_COLUMNS}
         FROM ${ctx.schema.identityAssertionsTable}
         WHERE graph_id = ${ctx.graphId}
@@ -691,7 +691,7 @@ async function loadCurrentIdentityClassPage<G extends GraphDef>(
   // Without MATERIALIZED, SQLite may inline its node scan into the correlated
   // eligibility check for every representative.
   const rows = await ctx.backend.execute<CurrentIdentityClassPageRow>(
-    asCompiledRowsSql(sql`
+    asCompiledReadRowsSql(sql`
       WITH node_snapshot AS (${nodeSource}), visible_nodes AS (
         SELECT n.kind, n.id
         FROM node_snapshot n
@@ -938,7 +938,7 @@ export function createIdentityReadFacade<G extends GraphDef>(
           coordinate,
         );
         const rows = await call.backend.execute<PlainNodeRef>(
-          asCompiledRowsSql(sql`
+          asCompiledReadRowsSql(sql`
             WITH node_snapshot AS (${nodeSource})
             SELECT n.kind, n.id
             FROM node_snapshot n

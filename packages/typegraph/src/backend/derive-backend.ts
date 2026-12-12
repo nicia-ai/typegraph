@@ -54,9 +54,10 @@ function recordBackendDerivation(derived: object, source: object): void {
 export function backendDerivationChain(
   backend: object,
 ): readonly [object, ...object[]] {
+  let source = nativeTransactionRegistry.derivationSources.get(backend);
+  if (source === undefined) return [backend];
   const chain: [object, ...object[]] = [backend];
   const visited = new Set<object>(chain);
-  let source = nativeTransactionRegistry.derivationSources.get(backend);
   while (source !== undefined && !visited.has(source)) {
     chain.push(source);
     visited.add(source);
@@ -93,11 +94,20 @@ export type ExactBackendOverlay<T extends object, O extends Partial<T>> = O &
 function isGraphCommandPort(value: unknown): value is GraphCommandPort {
   if (typeof value !== "object" || value === null) return false;
   const candidate = value as Readonly<Record<string, unknown>>;
-  return (
-    (candidate["session"] === "root" ||
-      candidate["session"] === "transaction") &&
-    typeof candidate["execute"] === "function"
-  );
+  if (
+    candidate["session"] !== "root" &&
+    candidate["session"] !== "transaction"
+  ) {
+    return false;
+  }
+  const descriptor = Object.getOwnPropertyDescriptor(candidate, "execute");
+  if (descriptor !== undefined) {
+    return (
+      typeof descriptor.value === "function" ||
+      typeof descriptor.get === "function"
+    );
+  }
+  return "execute" in candidate;
 }
 
 function resolveDerivedCapabilities(
@@ -251,6 +261,7 @@ function deriveBackendInternal<
   base: T,
   overrides: ExactBackendOverlay<T, O>,
   preserveAtomicSession: boolean,
+  immutable = false,
 ): T {
   const derivedCapabilities = deriveExecutionCapabilities(
     base,
@@ -318,6 +329,7 @@ function deriveBackendInternal<
     },
 
     set(_targetObject, property, value) {
+      if (immutable) return false;
       if (hasOverlayProperty(property)) {
         return Reflect.set(overrides, property, value, overrides);
       }
@@ -325,6 +337,7 @@ function deriveBackendInternal<
     },
 
     defineProperty(_targetObject, property, attributes) {
+      if (immutable) return false;
       if (hasOverlayProperty(property)) {
         return Reflect.defineProperty(overrides, property, attributes);
       }
@@ -332,10 +345,16 @@ function deriveBackendInternal<
     },
 
     deleteProperty(_targetObject, property) {
+      if (immutable) return false;
       if (hasOverlayProperty(property)) {
         return Reflect.deleteProperty(overrides, property);
       }
       return Reflect.deleteProperty(base, property);
+    },
+
+    setPrototypeOf(_targetObject, prototype) {
+      if (immutable) return false;
+      return Reflect.setPrototypeOf(base, prototype);
     },
   });
   carryBackendResourceAudit(decoratedBackend, base);
@@ -355,6 +374,24 @@ export function deriveBackend<
 }
 
 /**
+ * Carries every backend provenance/audit mark and records `base` as the
+ * derivation source of `gated` without copying properties. Used by the Store's
+ * transaction statement gate so every lookup along `backendDerivationChain`
+ * sees `base`'s evidence while keeping per-transaction wrapping allocation-minimal.
+ */
+export function carryBackendEvidenceForGate<T extends object>(
+  gated: T,
+  base: object,
+): T {
+  carryBackendResourceAudit(gated, base);
+  carryFirstPartyFactoryMark(gated, base);
+  carrySchemaFencedInsertEligibility(gated, base);
+  carrySerializationFailureClassifier(gated, base);
+  recordBackendDerivation(gated, base);
+  return gated;
+}
+
+/**
  * Decorates one already-open transaction without discarding its session
  * declaration. The caller must separately bind exact transport and semantic
  * registrations to the returned object before exposing it to Store code. A
@@ -368,8 +405,17 @@ export function deriveBackend<
 export function deriveTransactionSessionBackend<
   T extends TransactionBackend,
   const O extends Partial<T> = Partial<T>,
->(base: T, overrides: ExactBackendOverlay<T, O>): T {
-  return deriveBackendInternal(base, overrides, true);
+>(
+  base: T,
+  overrides: ExactBackendOverlay<T, O>,
+  options?: Readonly<{ immutable?: boolean }>,
+): T {
+  return deriveBackendInternal(
+    base,
+    overrides,
+    true,
+    options?.immutable === true,
+  );
 }
 
 /** Public name for the audited, decoration-only backend derivation seam. */
