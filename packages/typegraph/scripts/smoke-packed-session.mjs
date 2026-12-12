@@ -8,11 +8,13 @@ const require = createRequire(import.meta.url);
 const esm = {
   graph: await import("@nicia-ai/typegraph"),
   backend: await import("@nicia-ai/typegraph/backend"),
+  errors: await import("@nicia-ai/typegraph/errors"),
   sqlite: await import("@nicia-ai/typegraph/adapters/drizzle/sqlite"),
 };
 const cjs = {
   graph: require("@nicia-ai/typegraph"),
   backend: require("@nicia-ai/typegraph/backend"),
+  errors: require("@nicia-ai/typegraph/errors"),
   sqlite: require("@nicia-ai/typegraph/adapters/drizzle/sqlite"),
 };
 const { createLocalSqliteBackend } =
@@ -101,8 +103,9 @@ async function checkSessionSharing(owner, adopter) {
 
 // Force a real duplicate in the second SQLite INSERT. A read-only overlay
 // hides the incumbent during preflight, and a 16-bind native budget fits
-// only one of these nine-bind rows in each chunk.
-async function checkCompleteInsertPrefix(adapter, owner) {
+// only one of these nine-bind rows in each chunk. The partial chunk failure
+// dooms the transaction, so the prefix is not committed.
+async function checkPartialChunkFailureDooms(adapter, owner) {
   const local = createLocalSqliteBackend();
   const { decorateBackend } = adapter.backend;
   const base = adapter.sqlite.createSqliteBackend(local.db, {
@@ -134,29 +137,38 @@ async function checkCompleteInsertPrefix(adapter, owner) {
       },
     });
     const store = owner.graph.createStore(graph, backend);
-    await store.transaction(async (tx) => {
-      await assert.rejects(
-        tx.nodes.Note.bulkCreate([
-          { id: "prefix", props: { text: "complete" } },
-          { id: "occupied", props: { text: "duplicate" } },
-        ]),
-        (error) => {
-          const refusal =
-            error.details?.reason === "duplicate_key" ? error : error.cause;
-          assert.equal(refusal?.details?.reason, "duplicate_key");
-          assert.deepEqual(refusal.details.attempted, [
-            { kind: "Note", id: "occupied" },
-          ]);
-          return true;
-        },
-      );
-      await tx.nodes.Note.create({ text: "continued" }, { id: "continued" });
-    });
+    await assert.rejects(
+      store.transaction(async (tx) => {
+        await assert.rejects(
+          tx.nodes.Note.bulkCreate([
+            { id: "prefix", props: { text: "complete" } },
+            { id: "occupied", props: { text: "duplicate" } },
+          ]),
+          (error) => {
+            const refusal =
+              error.details?.reason === "duplicate_key" ? error : error.cause;
+            assert.equal(refusal?.details?.reason, "duplicate_key");
+            assert.deepEqual(refusal.details.attempted, [
+              { kind: "Note", id: "occupied" },
+            ]);
+            return true;
+          },
+        );
+        await assert.rejects(
+          tx.nodes.Note.create({ text: "continued" }, { id: "continued" }),
+          owner.errors.TransactionDoomedError,
+        );
+      }),
+      owner.errors.TransactionDoomedError,
+    );
     assert.equal(incumbentHidden, true);
     const rows = await seed.nodes.Note.find();
     assert.deepEqual(
       Object.fromEntries(rows.map(({ id, text }) => [id, text])),
-      { continued: "continued", occupied: "incumbent", prefix: "complete" },
+      { occupied: "incumbent" },
+    );
+    console.log(
+      `checkPartialChunkFailureDooms (${adapter === esm ? "ESM" : "CJS"}) passed`,
     );
   } finally {
     await local.backend.close();
@@ -165,5 +177,5 @@ async function checkCompleteInsertPrefix(adapter, owner) {
 
 await checkSessionSharing(esm, cjs);
 await checkSessionSharing(cjs, esm);
-await checkCompleteInsertPrefix(esm, cjs);
-await checkCompleteInsertPrefix(cjs, esm);
+await checkPartialChunkFailureDooms(esm, cjs);
+await checkPartialChunkFailureDooms(cjs, esm);
