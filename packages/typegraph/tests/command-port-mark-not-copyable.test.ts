@@ -405,11 +405,12 @@ it("a hostile copied port preserves only the bundled function's no-change proof"
           execute:
             kind === "bundled" ?
               raw.commands.execute
-            : () => Promise.resolve({
-                outcome: "rejected" as const,
-                entity: "edge" as const,
-                reason: "unknown" as const,
-              }),
+            : () =>
+                Promise.resolve({
+                  outcome: "rejected" as const,
+                  entity: "edge" as const,
+                  reason: "unknown" as const,
+                }),
         };
         const hostile = new Proxy(source, {
           get(target, property, receiver) {

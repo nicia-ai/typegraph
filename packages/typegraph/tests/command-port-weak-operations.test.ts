@@ -20,11 +20,18 @@ async function countWeakOperations(
   const set = Reflect.get(WeakMap.prototype, "set");
   let adds = 0;
   let sets = 0;
-  vi.spyOn(WeakSet.prototype, "add").mockImplementation(function (value) {
+  vi.spyOn(WeakSet.prototype, "add").mockImplementation(function (
+    this: WeakSet<object>,
+    value,
+  ) {
     adds += 1;
     return Reflect.apply(add, this, [value]);
   });
-  vi.spyOn(WeakMap.prototype, "set").mockImplementation(function (key, value) {
+  vi.spyOn(WeakMap.prototype, "set").mockImplementation(function (
+    this: WeakMap<object, unknown>,
+    key,
+    value,
+  ) {
     sets += 1;
     return Reflect.apply(set, this, [key, value]);
   });
