@@ -4,6 +4,7 @@ import { configDefaults, defineConfig } from "vitest/config";
 
 import { propertyTestTimeout } from "./tests/property/run-budget";
 import { gateObservationPlugin } from "./vitest.gate-observation";
+import { GATE_OBSERVATION_SLICE_FILES } from "./vitest.gate-observation-slices";
 import { PGLITE_GLOBS } from "./vitest.pglite-project";
 import { DurationBalancedSequencer } from "./vitest.shard-sequencer";
 
@@ -208,9 +209,7 @@ export default defineConfig({
           testNamePattern: GATE_OBSERVATION_TESTS,
           include: [
             "tests/gate-observation-seam.test.ts",
-            "tests/backends/sqlite/sqlite-integration-slice-{0,1}.test.ts",
-            "tests/backends/sqlite/libsql-integration-slice-{2,3}.test.ts",
-            "tests/backends/postgres/{pglite,postgres,postgres-js}-integration-slice-{2,3}.test.ts",
+            ...GATE_OBSERVATION_SLICE_FILES,
           ],
           exclude: SHARED_EXCLUDE,
           fileParallelism: false,
