@@ -319,18 +319,15 @@ it.each(engines)(
         },
       });
       const [store] = await createAdapterStoreWithSchema(graph, decorated);
-      let attempted = false;
-      await expect(
-        root.transactionWithNative(async (_transaction, native) => {
-          const adopted = store.withTransaction(native);
-          attempted = true;
-          await adopted.nodes.Person.create(
+      await root.transactionWithNative(async (_transaction, native) => {
+        const adopted = store.withTransaction(native);
+        await expect(
+          adopted.nodes.Person.create(
             { name: "adopted-u" },
             { id: "duplicate" },
-          );
-        }),
-      ).rejects.toMatchObject({ name: "UniquenessError" });
-      expect(attempted).toBe(true);
+          ),
+        ).rejects.toMatchObject({ name: "UniquenessError" });
+      });
       expect(calls).toBe(0);
     } finally {
       await close();
