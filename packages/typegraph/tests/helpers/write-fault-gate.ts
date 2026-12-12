@@ -87,7 +87,7 @@ const GATED_FUNCTION_MEMBERS: ReadonlySet<PropertyKey> = new Set<PropertyKey>([
 ]);
 
 /** The error a faulted call throws. */
-class InjectedWriteFault extends Error {
+export class InjectedWriteFault extends Error {
   constructor(
     readonly member: string,
     readonly ordinal: number,
