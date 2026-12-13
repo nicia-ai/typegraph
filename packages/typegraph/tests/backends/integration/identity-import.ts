@@ -1,7 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
-import { createStoreWithSchema, defineGraph, defineNode } from "../../../src";
+import {
+  createAdapterStoreWithSchema,
+  createStoreWithSchema,
+  defineGraph,
+  defineNode,
+} from "../../../src";
+import { deriveBackend } from "../../../src/backend/derive-backend";
+import { registerSavepointlessSession } from "../../../src/backend/session-savepoint";
 import { snapshotExportContention } from "../../../src/backend/transaction-resource";
 import { ConfigurationError } from "../../../src/errors";
 import { type IdentityTransferAssertion } from "../../../src/identity/service";
@@ -434,6 +441,74 @@ export function registerIdentityImportIntegrationTests(
           matchingObject({ entityType: "node", kind: "Person", id: "shared" }),
         ]);
         expect(causes).not.toContain("window-end");
+        const stored = await store.nodes.Person.getById("shared" as never);
+        expect(stored?.meta.validTo).toBeUndefined();
+      });
+
+      it("records no window-end transition or revision for a refused update without savepoints", async () => {
+        const UniquePerson = defineNode("Person", {
+          schema: z.object({ name: z.string() }),
+        });
+        const graph = defineGraph({
+          id: "identity_import_window_end_savepointless_refusal",
+          nodes: {
+            Person: {
+              type: UniquePerson,
+              unique: [
+                {
+                  name: "iwe_person_name",
+                  fields: ["name"],
+                  scope: "kind",
+                  collation: "binary",
+                },
+              ],
+            },
+            Author: { type: InterchangeAuthor },
+          },
+          edges: {},
+          identity: { sameIdAcrossKinds: "fold" },
+        });
+        const baseBackend = context.getBackend();
+        const savepointlessBackend = deriveBackend(baseBackend, {
+          transaction: (fn, options) =>
+            baseBackend.transaction((target) => {
+              const savepointlessTarget = deriveBackend(target, {});
+              registerSavepointlessSession(savepointlessTarget);
+              return fn(savepointlessTarget);
+            }, options),
+        });
+        const [store] = await createAdapterStoreWithSchema(
+          graph,
+          savepointlessBackend,
+          { history: true },
+        );
+        await store.nodes.Person.create({ name: "S" }, { id: "shared" });
+        await store.nodes.Author.create({ penName: "S" }, { id: "shared" });
+        await store.nodes.Person.create({ name: "Dup" }, { id: "incumbent" });
+        const recordedBefore = await store.recordedNow();
+
+        const result = await importGraph(
+          store,
+          windowEndDocument(
+            { kind: "Person", id: "shared" },
+            { name: "Dup" },
+            isoAt(24 * HOUR_MS),
+          ),
+          { onConflict: "update" },
+        );
+        const history = await store.identity.transitionsOf({
+          kind: "Author",
+          id: "shared",
+        });
+
+        expect(result.nodes).toEqual({ created: 0, updated: 0, skipped: 0 });
+        expect(result.errors).toEqual([
+          matchingObject({ entityType: "node", kind: "Person", id: "shared" }),
+        ]);
+        expect(
+          history.transitions.map((transition) => transition.cause),
+        ).not.toContain("window-end");
+        expect(await store.recordedNow()).toEqual(recordedBefore);
         const stored = await store.nodes.Person.getById("shared" as never);
         expect(stored?.meta.validTo).toBeUndefined();
       });
