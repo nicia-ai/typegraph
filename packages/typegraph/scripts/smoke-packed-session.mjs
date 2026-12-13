@@ -175,7 +175,49 @@ async function checkPartialChunkFailureDooms(adapter, owner) {
   }
 }
 
+// An undecorated bundled adapter sees the incumbent during duplicate preflight.
+// The refusal precedes every write, so the same transaction can still commit.
+async function checkPreflightRefusalLeavesTransactionUsable(adapter, owner) {
+  const local = createLocalSqliteBackend();
+  try {
+    const backend = adapter.sqlite.createSqliteBackend(local.db);
+    const [store] = await owner.graph.createStoreWithSchema(graph, backend);
+    await store.nodes.Note.create({ text: "incumbent" }, { id: "occupied" });
+
+    await store.transaction(async (tx) => {
+      await assert.rejects(
+        tx.nodes.Note.bulkCreate([
+          { id: "occupied", props: { text: "duplicate" } },
+        ]),
+        (error) => {
+          assert.equal(error.code, "VALIDATION_ERROR");
+          assert.equal(error.details?.id, "occupied");
+          assert.match(error.message, /already exists/);
+          return true;
+        },
+      );
+      await tx.nodes.Note.create({ text: "continued" }, { id: "continued" });
+    });
+
+    const rows = await store.nodes.Note.find();
+    assert.deepEqual(
+      Object.fromEntries(rows.map(({ id, text }) => [id, text])),
+      { occupied: "incumbent", continued: "continued" },
+    );
+    console.log(
+      `checkPreflightRefusalLeavesTransactionUsable (${adapter === esm ? "ESM" : "CJS"} adapter, ${owner === esm ? "ESM" : "CJS"} Store) passed`,
+    );
+  } finally {
+    await local.backend.close();
+  }
+}
+
 await checkSessionSharing(esm, cjs);
 await checkSessionSharing(cjs, esm);
 await checkPartialChunkFailureDooms(esm, cjs);
 await checkPartialChunkFailureDooms(cjs, esm);
+for (const adapter of [esm, cjs]) {
+  for (const owner of [esm, cjs]) {
+    await checkPreflightRefusalLeavesTransactionUsable(adapter, owner);
+  }
+}
