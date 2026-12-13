@@ -187,8 +187,8 @@ export async function runSessionSavepoint<T>(
   return decision.value;
 }
 
-const DRIVER_SAVEPOINT_SCOPES = new WeakMap<object, DriverSavepointScope>();
-const SAVEPOINT_GUARDS = new WeakMap<object, SavepointGuard>();
+const DRIVER_SAVEPOINT_SCOPES = nativeTransactionRegistry.driverSavepointScopes;
+const SAVEPOINT_GUARDS = nativeTransactionRegistry.savepointGuards;
 
 /**
  * Registers the savepoint guard of one transaction session's backend: the
@@ -243,7 +243,7 @@ export function resolveDriverSavepointScope(
   return undefined;
 }
 
-const SAVEPOINTLESS_SESSIONS = new WeakSet<object>();
+const SAVEPOINTLESS_SESSIONS = nativeTransactionRegistry.savepointlessSessions;
 
 /** Records a session whose engine forbids SQL savepoint control. */
 export function registerSavepointlessSession(backend: object): void {

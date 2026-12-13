@@ -7,16 +7,27 @@
  */
 import { ConfigurationError } from "../errors";
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
+import type { BundledExecuteStatementFunction } from "./bundled-member-trust";
 import type {
   ConnectionTransactionProbe,
   NativeHandle,
 } from "./native-transaction-handle";
+import type { DriverSavepointScope, SavepointGuard } from "./session-savepoint";
 
 const REGISTRY_KEY = typeGraphGlobalSymbol("native-transaction-registry");
 // Bump when the shared record or any of its payloads changes incompatibly.
 // That includes NativeTransactionState as later slices add or reinterpret
 // fields, as well as the kind and meaning of the identity evidence in each map.
-const REGISTRY_LAYOUT = 9;
+const REGISTRY_LAYOUT = 10;
+
+type BundledMemberFunction = (...args: readonly unknown[]) => unknown;
+
+type LazySavepointResolver = Readonly<{
+  isBundledLazy: (candidate: object) => boolean;
+  readExecuteStatement: (
+    owner: object,
+  ) => BundledExecuteStatementFunction | undefined;
+}>;
 
 type SavepointCleanupEvidence = Readonly<{
   binding: object;
@@ -57,6 +68,22 @@ type NativeTransactionRegistry = Readonly<{
   activeAdoptions: WeakMap<object, ActiveAdoption>;
   readOnlyEngineHandles: WeakMap<object, NativeHandle>;
   activeReadOnlyScopes: { count: number };
+  bundledMemberKeys: WeakMap<
+    BundledMemberFunction,
+    PropertyKey | Set<PropertyKey>
+  >;
+  bundledSavepointControls: WeakMap<
+    object,
+    () => BundledExecuteStatementFunction | undefined
+  >;
+  commandPortDelegates: WeakMap<object, () => object | undefined>;
+  bundledFrozenStrategyObjects: WeakSet<object>;
+  bundledCommandPorts: WeakSet<object>;
+  fastBundledCommandPorts: WeakMap<object, true>;
+  lazySavepointResolvers: Set<LazySavepointResolver>;
+  driverSavepointScopes: WeakMap<object, DriverSavepointScope>;
+  savepointGuards: WeakMap<object, SavepointGuard>;
+  savepointlessSessions: WeakSet<object>;
 }>;
 
 function createNativeTransactionRegistry(): NativeTransactionRegistry {
@@ -81,6 +108,22 @@ function createNativeTransactionRegistry(): NativeTransactionRegistry {
     activeAdoptions: new WeakMap<object, ActiveAdoption>(),
     readOnlyEngineHandles: new WeakMap<object, NativeHandle>(),
     activeReadOnlyScopes: { count: 0 },
+    bundledMemberKeys: new WeakMap<
+      BundledMemberFunction,
+      PropertyKey | Set<PropertyKey>
+    >(),
+    bundledSavepointControls: new WeakMap<
+      object,
+      () => BundledExecuteStatementFunction | undefined
+    >(),
+    commandPortDelegates: new WeakMap<object, () => object | undefined>(),
+    bundledFrozenStrategyObjects: new WeakSet<object>(),
+    bundledCommandPorts: new WeakSet<object>(),
+    fastBundledCommandPorts: new WeakMap<object, true>(),
+    lazySavepointResolvers: new Set<LazySavepointResolver>(),
+    driverSavepointScopes: new WeakMap<object, DriverSavepointScope>(),
+    savepointGuards: new WeakMap<object, SavepointGuard>(),
+    savepointlessSessions: new WeakSet<object>(),
   });
 }
 
@@ -126,7 +169,27 @@ function isCompatibleRegistry(
     "adoptionClassifiers" in value &&
     value.adoptionClassifiers instanceof WeakMap &&
     "activeAdoptions" in value &&
-    value.activeAdoptions instanceof WeakMap
+    value.activeAdoptions instanceof WeakMap &&
+    "bundledMemberKeys" in value &&
+    value.bundledMemberKeys instanceof WeakMap &&
+    "bundledSavepointControls" in value &&
+    value.bundledSavepointControls instanceof WeakMap &&
+    "commandPortDelegates" in value &&
+    value.commandPortDelegates instanceof WeakMap &&
+    "bundledFrozenStrategyObjects" in value &&
+    value.bundledFrozenStrategyObjects instanceof WeakSet &&
+    "bundledCommandPorts" in value &&
+    value.bundledCommandPorts instanceof WeakSet &&
+    "fastBundledCommandPorts" in value &&
+    value.fastBundledCommandPorts instanceof WeakMap &&
+    "lazySavepointResolvers" in value &&
+    value.lazySavepointResolvers instanceof Set &&
+    "driverSavepointScopes" in value &&
+    value.driverSavepointScopes instanceof WeakMap &&
+    "savepointGuards" in value &&
+    value.savepointGuards instanceof WeakMap &&
+    "savepointlessSessions" in value &&
+    value.savepointlessSessions instanceof WeakSet
   );
 }
 

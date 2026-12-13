@@ -13,6 +13,7 @@
  */
 import type { CompiledStatementSql } from "../query/sql-intent";
 import { backendDerivationChain } from "./derive-backend";
+import { nativeTransactionRegistry } from "./native-transaction-registry";
 
 type AnyFunction = (...args: readonly unknown[]) => unknown;
 export type BundledExecuteStatementFunction = (
@@ -34,10 +35,7 @@ const BUNDLED_SUB_OBJECT_KEYS: ReadonlySet<PropertyKey> = new Set([
  * key (or keys, if a factory shares one function across two keys) it was
  * created for. Weakly held so transactions are freely garbage-collected.
  */
-const BUNDLED_MEMBER_KEYS = new WeakMap<
-  AnyFunction,
-  PropertyKey | Set<PropertyKey>
->();
+const BUNDLED_MEMBER_KEYS = nativeTransactionRegistry.bundledMemberKeys;
 
 /**
  * Private savepoint control providers captured at bundled backend construction,
@@ -45,20 +43,18 @@ const BUNDLED_MEMBER_KEYS = new WeakMap<
  * statements through the bundled engine's own `executeStatement` (never used
  * to decide member trust).
  */
-const BUNDLED_SAVEPOINT_CONTROLS = new WeakMap<
-  object,
-  () => BundledExecuteStatementFunction | undefined
->();
+const BUNDLED_SAVEPOINT_CONTROLS =
+  nativeTransactionRegistry.bundledSavepointControls;
 
 /**
  * Resolves a Store-internal command-port wrapper (such as
  * `buildRecordedCommandsPort`) one hop toward the underlying port so callers
  * can inspect `execute` through the single trust predicate.
  */
-const COMMAND_PORT_DELEGATES = new WeakMap<object, () => object | undefined>();
+const COMMAND_PORT_DELEGATES = nativeTransactionRegistry.commandPortDelegates;
 
 /**
- * Module-private set of TypeGraph's own `Object.freeze`'d dialect strategy
+ * Shared identity set of TypeGraph's own `Object.freeze`'d dialect strategy
  * singletons (`fts5Strategy`, `tsvectorStrategy`, `sqliteVecStrategy`,
  * `libsqlVectorStrategy`, `pgvectorStrategy`, `postgresFenceSql`). Every own
  * function on these frozen singletons is registered in `BUNDLED_MEMBER_KEYS` at
@@ -69,7 +65,8 @@ const COMMAND_PORT_DELEGATES = new WeakMap<object, () => object | undefined>();
  * sub-object is strictly equivalent to checking `isTrustedBundledMember` on
  * every method call, with zero per-write registry lookups on PG/PGlite.
  */
-const BUNDLED_FROZEN_STRATEGY_OBJECTS = new WeakSet<object>();
+const BUNDLED_FROZEN_STRATEGY_OBJECTS =
+  nativeTransactionRegistry.bundledFrozenStrategyObjects;
 
 /**
  * Registers a frozen TypeGraph-owned strategy singleton and records all of its
@@ -95,28 +92,16 @@ export function isBundledFrozenStrategyObject(value: unknown): boolean {
 }
 
 /**
- * Module-private marks for TypeGraph-owned frozen command ports
+ * Shared identity marks for TypeGraph-owned frozen command ports
  * constructed directly from an unmutated, immutable bundled lazy backend's
  * factory-built `commands` group (and recorded-capture wrappers built directly
  * over one). The exact port identity is required because a copy can carry
  * the same trusted execute function. Recorded data ports are frozen before
  * admission; gated Proxies reject mutation through their traps.
  */
-const BUNDLED_COMMAND_PORTS = new WeakSet<object>();
-
-class FastBundledCommandPortBrand {
-  readonly #brand = true;
-
-  constructor(port: object) {
-    Object.setPrototypeOf(this, Reflect.getPrototypeOf(port));
-    Object.defineProperties(this, Object.getOwnPropertyDescriptors(port));
-    Object.freeze(this);
-  }
-
-  static has(port: object): boolean {
-    return #brand in port;
-  }
-}
+const BUNDLED_COMMAND_PORTS = nativeTransactionRegistry.bundledCommandPorts;
+const FAST_BUNDLED_COMMAND_PORTS =
+  nativeTransactionRegistry.fastBundledCommandPorts;
 
 /** Records an exact TypeGraph-owned port whose captured execute is bundled. */
 export function recordTrustedBundledCommandPort(port: object): void {
@@ -125,7 +110,11 @@ export function recordTrustedBundledCommandPort(port: object): void {
 
 /** Marks a TypeGraph-owned frozen bundled command port wrapper for O(1) lookup. */
 export function markFastBundledCommandPort<T extends object>(port: T): T {
-  return new FastBundledCommandPortBrand(port) as T;
+  const marked = Object.create(Reflect.getPrototypeOf(port)) as T;
+  Object.defineProperties(marked, Object.getOwnPropertyDescriptors(port));
+  Object.freeze(marked);
+  FAST_BUNDLED_COMMAND_PORTS.set(marked, true);
+  return marked;
 }
 
 /** Whether `port` is an exact TypeGraph-owned fast bundled command port. */
@@ -133,7 +122,7 @@ export function isFastBundledCommandPort(port: unknown): boolean {
   return (
     typeof port === "object" &&
     port !== null &&
-    FastBundledCommandPortBrand.has(port) &&
+    FAST_BUNDLED_COMMAND_PORTS.has(port) &&
     Object.isFrozen(port)
   );
 }
@@ -267,7 +256,7 @@ export function isTrustedBundledCommandPort(port: unknown): boolean {
   let hops = 0;
   while (typeof current === "object" && current !== null && hops < 8) {
     if (
-      (FastBundledCommandPortBrand.has(current) ||
+      (FAST_BUNDLED_COMMAND_PORTS.has(current) ||
         BUNDLED_COMMAND_PORTS.has(current)) &&
       Object.hasOwn(current, "execute")
     )
@@ -285,14 +274,7 @@ export function isTrustedBundledCommandPort(port: unknown): boolean {
  * transactions avoid per-transaction closure allocation in
  * `BUNDLED_SAVEPOINT_CONTROLS`.
  */
-let lazySavepointResolver:
-  | Readonly<{
-      isBundledLazy: (candidate: object) => boolean;
-      readExecuteStatement: (
-        owner: object,
-      ) => BundledExecuteStatementFunction | undefined;
-    }>
-  | undefined;
+const lazySavepointResolvers = nativeTransactionRegistry.lazySavepointResolvers;
 
 export function registerLazyBundledSavepointResolver(
   isBundledLazy: (candidate: object) => boolean,
@@ -300,14 +282,15 @@ export function registerLazyBundledSavepointResolver(
     owner: object,
   ) => BundledExecuteStatementFunction | undefined,
 ): void {
-  lazySavepointResolver = { isBundledLazy, readExecuteStatement };
+  lazySavepointResolvers.add({ isBundledLazy, readExecuteStatement });
 }
 
 function hasBundledSavepointOwner(candidate: object): boolean {
-  return (
-    BUNDLED_SAVEPOINT_CONTROLS.has(candidate) ||
-    lazySavepointResolver?.isBundledLazy(candidate) === true
-  );
+  if (BUNDLED_SAVEPOINT_CONTROLS.has(candidate)) return true;
+  for (const resolver of lazySavepointResolvers) {
+    if (resolver.isBundledLazy(candidate)) return true;
+  }
+  return false;
 }
 
 /**
@@ -335,5 +318,9 @@ export function resolveBundledExecuteStatementForOwner(
 ): BundledExecuteStatementFunction | undefined {
   const direct = BUNDLED_SAVEPOINT_CONTROLS.get(owner);
   if (direct !== undefined) return direct();
-  return lazySavepointResolver?.readExecuteStatement(owner);
+  for (const resolver of lazySavepointResolvers) {
+    if (resolver.isBundledLazy(owner))
+      return resolver.readExecuteStatement(owner);
+  }
+  return undefined;
 }
