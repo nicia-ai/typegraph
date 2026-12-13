@@ -1090,6 +1090,18 @@ async function findConvergenceMatch(
   return matchedRow;
 }
 
+function hasDurableEdgeIdentity(
+  row: BackendEdgeRow | undefined,
+  identity: Readonly<{ name: string; key: string }>,
+  kind: string,
+): boolean {
+  return (
+    row?.kind === kind &&
+    row.match_identity_name === identity.name &&
+    row.match_identity_key === identity.key
+  );
+}
+
 /**
  * A durable direct create with the incumbent's explicit id is intentionally
  * omitted by the identity upsert's `DO UPDATE ... WHERE` clause. That keeps a
@@ -1106,11 +1118,7 @@ async function durableIdentityIdConflict(
   kind: string,
 ): Promise<EdgeMatchIdentityConflictError | undefined> {
   const row = await target.getEdge(graphId, id);
-  if (
-    row?.kind === kind &&
-    row.match_identity_name === identity.name &&
-    row.match_identity_key === identity.key
-  ) {
+  if (hasDurableEdgeIdentity(row, identity, kind)) {
     return new EdgeMatchIdentityConflictError({
       attempted: [{ id, identityName: identity.name, kind }],
     });
@@ -1318,6 +1326,16 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
       }
       const matchIdentity = prepared.insertParams.matchIdentity;
       if (durableIdentityArbitratedCreate && matchIdentity !== undefined) {
+        const idConflict = await durableIdentityIdConflict(
+          target,
+          ctx.graphId,
+          input.id,
+          matchIdentity,
+          kind,
+        );
+        if (idConflict !== undefined) {
+          throw idConflict;
+        }
         const candidates = await target.findEdgesByKind({
           graphId: ctx.graphId,
           kind,
@@ -1326,12 +1344,11 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
           toKind: prepared.insertParams.toKind,
           toId: prepared.insertParams.toId,
         });
-        const conflict = candidates.find(
-          (row) =>
-            row.match_identity_name === matchIdentity.name &&
-            row.match_identity_key === matchIdentity.key,
-        );
-        if (conflict !== undefined) {
+        if (
+          candidates.some((row) =>
+            hasDurableEdgeIdentity(row, matchIdentity, kind),
+          )
+        ) {
           throw new EdgeMatchIdentityConflictError({
             attempted: [{ id, identityName: matchIdentity.name, kind }],
           });
@@ -2223,7 +2240,7 @@ function assertBatchSuppliedEdgeIds(inputs: readonly CreateEdgeInput[]): void {
 async function assertSuppliedEdgeIdsAvailable<G extends GraphDef>(
   ctx: EdgeOperationContext<G>,
   inputs: readonly CreateEdgeInput[],
-  backend: Parameters<typeof getEdgeRowsByIds>[0],
+  backend: WriteTarget,
 ): Promise<void> {
   const supplied: { id: string; kind: string }[] = [];
   for (const input of inputs) {
@@ -2241,6 +2258,7 @@ async function assertSuppliedEdgeIdsAvailable<G extends GraphDef>(
       only !== undefined &&
       (await backend.getEdge(ctx.graphId, only.id)) !== undefined
     ) {
+      await diagnoseEdgeEndpointsLive(ctx, inputs, backend);
       throw createAlreadyExistsError("edge", only.kind, only.id);
     }
     return;
@@ -2253,6 +2271,7 @@ async function assertSuppliedEdgeIdsAvailable<G extends GraphDef>(
   );
   for (const input of supplied) {
     if (existing.has(input.id)) {
+      await diagnoseEdgeEndpointsLive(ctx, inputs, backend);
       throw createAlreadyExistsError("edge", input.kind, input.id);
     }
   }
