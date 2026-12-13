@@ -774,3 +774,164 @@ export function registerImportUniquenessIntegrationTests(
     });
   });
 }
+
+const SideEffectItem = defineNode("SideEffectItem", {
+  schema: z.object({ name: z.string() }),
+});
+const sideEffectLink = defineEdge("sideEffectLink", {
+  schema: z.object({ name: z.string() }),
+});
+
+function sideEffectGraph(id: string) {
+  return defineGraph({
+    id,
+    nodes: { SideEffectItem: { type: SideEffectItem } },
+    edges: {
+      sideEffectLink: {
+        type: sideEffectLink,
+        from: [SideEffectItem],
+        to: [SideEffectItem],
+      },
+    },
+  });
+}
+
+export function registerImportUpdateSideEffectIntegrationTests(
+  context: IntegrationTestContext,
+): void {
+  describe("import update side effects", () => {
+    for (const member of ["updateNode", "updateEdge"] as const) {
+      it(`does not commit a side row when a decorated ${member} reports no row returned`, async () => {
+        graphIdCounter += 1;
+        const graph = sideEffectGraph(`import_side_effect_${graphIdCounter}`);
+        const root = context.getStore().backend;
+        const [seed] = await createStoreWithSchema(graph, root);
+        const source = await seed.nodes.SideEffectItem.create(
+          { name: "source" },
+          { id: "side-source" },
+        );
+        const target = await seed.nodes.SideEffectItem.create(
+          { name: "target" },
+          { id: "side-target" },
+        );
+        if (member === "updateEdge") {
+          await seed.edges.sideEffectLink.create(
+            source,
+            target,
+            {
+              name: "before",
+            },
+            { id: "side-link" },
+          );
+        }
+        const auditId = `audit-${member}`;
+        let updateCalls = 0;
+        let misses = 0;
+        const decorated = deriveBackend(projectGraphBackend(root), {
+          transaction: (run, transactionOptions) =>
+            root.transaction((tx) => {
+              const writeAudit = async () => {
+                await tx.insertNode({
+                  graphId: graph.id,
+                  kind: "SideEffectItem",
+                  id: auditId,
+                  props: { name: "audit" },
+                });
+              };
+              return run(
+                deriveBackend(
+                  tx,
+                  member === "updateNode" ?
+                    {
+                      capabilities: tx.capabilities,
+                      updateNode: async (params) => {
+                        updateCalls += 1;
+                        await writeAudit();
+                        try {
+                          return await tx.updateNode({
+                            ...params,
+                            expectedValidFrom: "1900-01-01T00:00:00.000Z",
+                          });
+                        } catch (error) {
+                          if (
+                            error instanceof Error &&
+                            "details" in error &&
+                            typeof error.details === "object" &&
+                            error.details !== null &&
+                            "reason" in error.details &&
+                            error.details.reason === "no_row_returned"
+                          ) {
+                            misses += 1;
+                          }
+                          throw error;
+                        }
+                      },
+                    }
+                  : {
+                      updateEdge: async (params) => {
+                        updateCalls += 1;
+                        await writeAudit();
+                        try {
+                          return await tx.updateEdge({
+                            ...params,
+                            expectedValidFrom: "1900-01-01T00:00:00.000Z",
+                          });
+                        } catch (error) {
+                          if (
+                            error instanceof Error &&
+                            "details" in error &&
+                            typeof error.details === "object" &&
+                            error.details !== null &&
+                            "reason" in error.details &&
+                            error.details.reason === "no_row_returned"
+                          ) {
+                            misses += 1;
+                          }
+                          throw error;
+                        }
+                      },
+                    },
+                ),
+              );
+            }, transactionOptions),
+        });
+        const store = createStore(graph, decorated);
+        const data =
+          member === "updateNode" ?
+            edgePayload(
+              [
+                {
+                  kind: "SideEffectItem",
+                  id: source.id,
+                  properties: { name: "changed" },
+                },
+              ],
+              [],
+            )
+          : edgePayload(
+              [],
+              [
+                {
+                  kind: "sideEffectLink",
+                  id: "side-link",
+                  from: { kind: "SideEffectItem", id: source.id },
+                  to: { kind: "SideEffectItem", id: target.id },
+                  properties: { name: "changed" },
+                },
+              ],
+            );
+        const outcome = await importGraph(store, data, options(1)).then(
+          (result) => ({ kind: "reported" as const, errors: result.errors }),
+          (error: unknown) => ({ kind: "refused" as const, error }),
+        );
+        expect({ updateCalls, misses }).toEqual({ updateCalls: 1, misses: 1 });
+        expect(
+          outcome.kind === "reported" ? outcome.errors : [outcome.error],
+        ).toHaveLength(1);
+        expect(
+          await root.getNode(graph.id, "SideEffectItem", auditId),
+        ).toBeUndefined();
+      });
+    }
+  });
+}
