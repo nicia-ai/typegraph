@@ -10,9 +10,9 @@ const TRUST_FUNCTIONS = [
   "recordBundledBackendSnapshot",
 ] as const;
 const TRUST_REGISTRIES = [
-  "BUNDLED_MEMBER_KEYS",
-  "BUNDLED_SAVEPOINT_CONTROLS",
-  "COMMAND_PORT_DELEGATES",
+  { name: "BUNDLED_MEMBER_KEYS", field: "bundledMemberKeys" },
+  { name: "BUNDLED_SAVEPOINT_CONTROLS", field: "bundledSavepointControls" },
+  { name: "COMMAND_PORT_DELEGATES", field: "commandPortDelegates" },
 ] as const;
 
 type MappedEdit = Readonly<{ start: number; end: number; replacement: string }>;
@@ -169,9 +169,9 @@ export function gateObservationPlugin(): Plugin {
             replacement: `\n  observeNamedTrustFunction("${name}");`,
           });
         }
-        for (const name of TRUST_REGISTRIES) {
+        for (const { name, field } of TRUST_REGISTRIES) {
           const pattern = new RegExp(
-            String.raw`(const ${name} = )(new WeakMap<[\s\S]*?>\(\);)`,
+            String.raw`(const ${name} =\s*)(nativeTransactionRegistry\.${field});`,
             "g",
           );
           const matches = [...source.matchAll(pattern)];
@@ -186,7 +186,7 @@ export function gateObservationPlugin(): Plugin {
           edits.push({
             start: match.index,
             end: match.index + match[0].length,
-            replacement: `${head}observeTrustRegistry("${name}", ${registry.slice(0, -1)});`,
+            replacement: `${head}observeTrustRegistry("${name}", ${registry});`,
           });
         }
         return applyMappedEdits(source, id, edits);

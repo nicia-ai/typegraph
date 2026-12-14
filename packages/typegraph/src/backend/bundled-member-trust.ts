@@ -100,8 +100,8 @@ export function isBundledFrozenStrategyObject(value: unknown): boolean {
  * admission; gated Proxies reject mutation through their traps.
  */
 const BUNDLED_COMMAND_PORTS = nativeTransactionRegistry.bundledCommandPorts;
-const FAST_BUNDLED_COMMAND_PORTS =
-  nativeTransactionRegistry.fastBundledCommandPorts;
+const FastBundledCommandPortBrand =
+  nativeTransactionRegistry.fastBundledCommandPortBrand;
 
 /** Records an exact TypeGraph-owned port whose captured execute is bundled. */
 export function recordTrustedBundledCommandPort(port: object): void {
@@ -110,11 +110,7 @@ export function recordTrustedBundledCommandPort(port: object): void {
 
 /** Marks a TypeGraph-owned frozen bundled command port wrapper for O(1) lookup. */
 export function markFastBundledCommandPort<T extends object>(port: T): T {
-  const marked = Object.create(Reflect.getPrototypeOf(port)) as T;
-  Object.defineProperties(marked, Object.getOwnPropertyDescriptors(port));
-  Object.freeze(marked);
-  FAST_BUNDLED_COMMAND_PORTS.set(marked, true);
-  return marked;
+  return new FastBundledCommandPortBrand(port) as T;
 }
 
 /** Whether `port` is an exact TypeGraph-owned fast bundled command port. */
@@ -122,7 +118,7 @@ export function isFastBundledCommandPort(port: unknown): boolean {
   return (
     typeof port === "object" &&
     port !== null &&
-    FAST_BUNDLED_COMMAND_PORTS.has(port) &&
+    FastBundledCommandPortBrand.has(port) &&
     Object.isFrozen(port)
   );
 }
@@ -256,7 +252,7 @@ export function isTrustedBundledCommandPort(port: unknown): boolean {
   let hops = 0;
   while (typeof current === "object" && current !== null && hops < 8) {
     if (
-      (FAST_BUNDLED_COMMAND_PORTS.has(current) ||
+      (FastBundledCommandPortBrand.has(current) ||
         BUNDLED_COMMAND_PORTS.has(current)) &&
       Object.hasOwn(current, "execute")
     )

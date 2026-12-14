@@ -34,6 +34,11 @@ type SavepointCleanupEvidence = Readonly<{
   generation: object;
 }>;
 
+interface FastBundledCommandPortBrandConstructor {
+  new (port: object): object;
+  readonly has: (port: object) => boolean;
+}
+
 /**
  * What one bind records: the native transaction (or token) it runs on, and
  * the exact driver handle it was bound over, when the bind had one.
@@ -79,7 +84,7 @@ type NativeTransactionRegistry = Readonly<{
   commandPortDelegates: WeakMap<object, () => object | undefined>;
   bundledFrozenStrategyObjects: WeakSet<object>;
   bundledCommandPorts: WeakSet<object>;
-  fastBundledCommandPorts: WeakMap<object, true>;
+  fastBundledCommandPortBrand: FastBundledCommandPortBrandConstructor;
   lazySavepointResolvers: Set<LazySavepointResolver>;
   driverSavepointScopes: WeakMap<object, DriverSavepointScope>;
   savepointGuards: WeakMap<object, SavepointGuard>;
@@ -87,6 +92,20 @@ type NativeTransactionRegistry = Readonly<{
 }>;
 
 function createNativeTransactionRegistry(): NativeTransactionRegistry {
+  class FastBundledCommandPortBrand {
+    readonly #brand = true;
+
+    constructor(port: object) {
+      Object.setPrototypeOf(this, Reflect.getPrototypeOf(port));
+      Object.defineProperties(this, Object.getOwnPropertyDescriptors(port));
+      Object.freeze(this);
+    }
+
+    static has(port: object): boolean {
+      return #brand in port;
+    }
+  }
+
   return Object.freeze({
     layout: REGISTRY_LAYOUT,
     derivationSources: new WeakMap<object, object>(),
@@ -119,7 +138,7 @@ function createNativeTransactionRegistry(): NativeTransactionRegistry {
     commandPortDelegates: new WeakMap<object, () => object | undefined>(),
     bundledFrozenStrategyObjects: new WeakSet<object>(),
     bundledCommandPorts: new WeakSet<object>(),
-    fastBundledCommandPorts: new WeakMap<object, true>(),
+    fastBundledCommandPortBrand: FastBundledCommandPortBrand,
     lazySavepointResolvers: new Set<LazySavepointResolver>(),
     driverSavepointScopes: new WeakMap<object, DriverSavepointScope>(),
     savepointGuards: new WeakMap<object, SavepointGuard>(),
@@ -180,8 +199,10 @@ function isCompatibleRegistry(
     value.bundledFrozenStrategyObjects instanceof WeakSet &&
     "bundledCommandPorts" in value &&
     value.bundledCommandPorts instanceof WeakSet &&
-    "fastBundledCommandPorts" in value &&
-    value.fastBundledCommandPorts instanceof WeakMap &&
+    "fastBundledCommandPortBrand" in value &&
+    typeof value.fastBundledCommandPortBrand === "function" &&
+    "has" in value.fastBundledCommandPortBrand &&
+    typeof value.fastBundledCommandPortBrand.has === "function" &&
     "lazySavepointResolvers" in value &&
     value.lazySavepointResolvers instanceof Set &&
     "driverSavepointScopes" in value &&
