@@ -184,6 +184,32 @@ export function registerDurableEdgeMatchIdentityIntegrationTests(
       });
     });
 
+    it("refuses a tombstoned same-id create with the durable identity error inside a transaction", async () => {
+      const store = await context.createStore(
+        durableIdentityGraph("durable_identity_transaction_tombstone_conflict"),
+      );
+      const from = await store.nodes.Person.create({ name: "From" });
+      const to = await store.nodes.Person.create({ name: "To" });
+      const original = await store.edges.knows.create(
+        from,
+        to,
+        { label: "same" },
+        { id: "original" },
+      );
+      await store.edges.knows.delete(original.id);
+
+      await store.transaction(async (tx) => {
+        await expect(
+          tx.edges.knows.create(
+            from,
+            to,
+            { label: "same" },
+            { id: original.id },
+          ),
+        ).rejects.toBeInstanceOf(EdgeMatchIdentityConflictError);
+      });
+    });
+
     it("reads the exact durable owner including its tombstone", async () => {
       const store = await context.createStore(
         durableIdentityGraph("durable_identity_owner_read"),

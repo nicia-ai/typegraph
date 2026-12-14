@@ -113,6 +113,35 @@ export function registerEdgeOperationIntegrationTests(
   context: IntegrationTestContext,
 ): void {
   describe("Edge Operations", () => {
+    it("reports a missing endpoint before an occupied edge id in a batch", async () => {
+      const store = context.getStore();
+      const from = await store.nodes.Person.create({ name: "From" });
+      const to = await store.nodes.Person.create({ name: "To" });
+      const incumbent = await store.edges.knows.create(from, to, {
+        since: "first",
+      });
+      const missing = { kind: "Person" as const, id: "missing-batch-target" };
+
+      const error: unknown = await store.edges.knows
+        .bulkCreate([
+          {
+            from,
+            to: missing,
+            props: { since: "second" },
+            id: incumbent.id,
+          },
+        ])
+        .catch((error_: unknown) => error_);
+      expect(error).toBeInstanceOf(EndpointNotFoundError);
+      if (!(error instanceof EndpointNotFoundError)) throw error;
+      expect(error.details).toEqual({
+        edgeKind: "knows",
+        endpoint: "to",
+        nodeKind: "Person",
+        nodeId: missing.id,
+      });
+    });
+
     const FIRST_VALID_FROM = "2019-03-01T00:00:00.000Z";
     const FIRST_VALID_TO = "2021-08-31T23:59:59.999Z";
     const SECOND_VALID_FROM = "2022-01-01T00:00:00.000Z";
