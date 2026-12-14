@@ -108,6 +108,7 @@ function bind(
       (native?.untrustedRan === true && engineReads++ === 0),
     dispatchGrantedQuery: undefined,
     dispatchGrantedCleanup: undefined,
+    dispatchExecutor: undefined,
   };
   adapter.dispatch = slot;
 }

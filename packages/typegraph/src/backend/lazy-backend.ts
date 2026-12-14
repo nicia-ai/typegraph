@@ -1249,6 +1249,7 @@ export function createLazyBackendFactory<Context, Backend extends object>(
       dispatchEngineOpen: undefined,
       dispatchGrantedQuery: undefined,
       dispatchGrantedCleanup: undefined,
+      dispatchExecutor: undefined,
     };
     const target: LazyTarget<Context> = {
       [LAZY_STATE]: state,

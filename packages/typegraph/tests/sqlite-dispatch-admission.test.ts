@@ -144,6 +144,7 @@ function bind(
       (native?.untrustedRan === true && engineReads++ === 0),
     dispatchGrantedQuery: undefined,
     dispatchGrantedCleanup: undefined,
+    dispatchExecutor: undefined,
   };
   // The execution adapter's binding pointer is the one mutable member.
   (adapter as { dispatch: DispatchSlot | undefined }).dispatch = slot;

@@ -37,7 +37,7 @@ import {
   TransactionDoomedError,
   TypeGraphError,
 } from "../errors";
-import { sql } from "../query/sql-fragment";
+import { sql, type SqlFragment } from "../query/sql-fragment";
 import {
   asCompiledControlRowsSql,
   asCompiledControlStatementSql,
@@ -58,6 +58,7 @@ import {
   type SavepointFrame,
 } from "../store/native-transaction-state";
 import { createDataKeyedBag } from "../utils/object";
+import { requireDefined } from "../utils/presence";
 import { carriesEngineSqlState } from "../utils/sql-errors";
 import {
   type BundledExecuteStatementFunction,
@@ -112,7 +113,6 @@ import {
 import { GRAPH_BACKEND_MEMBER_CLASSES } from "./member-classes";
 import {
   isBundledTransactionBackend,
-  isNativeTransactionEndedByEngine,
   isProvenZeroRowRejectionError,
   isSavepointRecoveredError,
 } from "./native-transaction-handle";
@@ -165,6 +165,8 @@ const GATE_RAW: unique symbol = Symbol("typegraph.gateRaw");
 const GATE_STATE: unique symbol = Symbol("typegraph.gateState");
 const GATE_OWNER_OP: unique symbol = Symbol("typegraph.gateOwnerOp");
 const GATE_CACHES: unique symbol = Symbol("typegraph.gateCaches");
+/** The liveness probe's statement where no synchronous engine reading exists. */
+const LIVENESS_PROBE_QUERY = asCompiledControlRowsSql(sql`SELECT 1`);
 
 function markUntrustedMemberPath(native: NativeTransactionState): void {
   native.untrustedRan = true;
@@ -197,19 +199,36 @@ export interface DispatchSlot {
   /** The one compiled statement `compile` resolved a cleanup grant for. */
   dispatchGrantedQuery: object | undefined;
   dispatchGrantedCleanup: "rollback" | "release" | undefined;
+  /**
+   * The execution adapter admitting through this slot, set when the
+   * transaction backend is built: the liveness probe's capability, so the
+   * probe is a dispatch of the transaction, never a member call.
+   */
+  dispatchExecutor: DispatchExecutor | undefined;
 }
+
+/** What the liveness probe dispatches through: an adapter admitting on a slot. */
+export type DispatchExecutor = Readonly<{
+  execute: (query: SqlFragment) => Promise<readonly unknown[]>;
+}> & { dispatch: DispatchSlot | undefined };
 
 /**
  * Registers a bundled transaction backend's own lazy state as the dispatch
- * slot its execution adapters admit through, unbound until the gate binds it.
+ * slot its execution adapters admit through, unbound until the gate binds it,
+ * with `executor`, the adapter that admits through it, as the transaction's
+ * liveness-probe capability.
  */
-export function requireTransactionDispatchSlot(backend: object): DispatchSlot {
+export function requireTransactionDispatchSlot(
+  backend: object,
+  executor: DispatchExecutor,
+): DispatchSlot {
   const slot = registerLazyBackendDispatchBinder(backend);
   if (slot === undefined) {
     throw new CompilerInvariantError(
       "A bundled transaction backend has no lazy state to admit its dispatches through.",
     );
   }
+  slot.dispatchExecutor = executor;
   return slot;
 }
 
@@ -461,7 +480,8 @@ function hasRecoveredSavepointCause(error: unknown): boolean {
  * dispatch, savepoint opening included: only an untrusted path can end a
  * SQLite transaction silently, and a statement sent after that runs in
  * autocommit (or `SAVEPOINT` opens a new transaction). The owning unit's
- * `ROLLBACK TO` / `RELEASE` are exempt only from the doom and abort checks.
+ * `ROLLBACK TO` / `RELEASE` are exempt only from the doom and abort checks:
+ * an ended engine refuses them too, so no restore proof can be minted.
  */
 export function admitDispatch(
   native: NativeTransactionState,
@@ -517,7 +537,6 @@ export function admitDispatch(
   if (isClosed) throw new TransactionClosedError();
   const decision = admission(native, cleanup);
   if (isAdmissionRefusal(decision)) throw decision;
-  if (decision === "unit-cleanup" && cleanup !== "open-guarded") return;
   if (native.untrustedRan && isEngineOpen?.() === false) {
     const failure = new Error("The SQLite engine ended this transaction.");
     markNativeTransactionEngineEnded(native, failure);
@@ -705,7 +724,6 @@ interface GateState {
   session: object | undefined;
   callerSession: boolean;
   probePromise: Promise<void> | undefined;
-  probeDispatchQuery: object | undefined;
   rawAtomicSqlBatch: AtomicSqlBatchExecutor | undefined;
   rawAtomicSqlBatchBundled: boolean;
   rawAtomicMutationPrograms: AtomicMutationProgramRegistration | undefined;
@@ -1067,27 +1085,12 @@ export function settleMember(
     else recovery.failure ??= { cause: outcome.error };
     return;
   }
-  // The rejected outcome. Its bindings are block-scoped so the engine-open
-  // reading they capture is built only when a member rejects.
+  // The rejected outcome: effect attribution only. Termination was decided
+  // by the physical dispatch that failed (D3), the one classifier; a member
+  // rejection never re-classifies it. An untrusted rejection is effect-bearing
+  // and never proven no-change, so without (R) it cannot be continued past.
   {
     const { error } = outcome;
-    if (!("raw" in state)) {
-      throw new TypeError(
-        "A rejected member needs its transaction gate state.",
-      );
-    }
-    const raw = state.raw;
-    admitDispatch(
-      native,
-      kind,
-      false,
-      () => !isNativeTransactionEndedByEngine(raw),
-      undefined,
-      {
-        status: "rejected",
-        error,
-      },
-    );
     if (native.engine.status === "ended") return;
     if (
       outcome.isAtomicProgram &&
@@ -1166,54 +1169,85 @@ function admitMember(
 }
 
 /**
- * Starts, or joins, the liveness probe for the uncertainty pending now.
+ * The transaction's liveness-probe capability: the dispatch slot of the
+ * session's bundled base, bound to this very native transaction and still
+ * admitting through its executor. `undefined` on a backend with no bundled
+ * base (a fully custom one), where the probe fails closed.
+ */
+function probeBinding(state: GateState): DispatchSlot | undefined {
+  const owner = state.bundledSavepointOwner;
+  if (owner === undefined) return undefined;
+  const slot = lazyBackendDispatchBinder(owner);
+  if (
+    slot?.dispatchNative !== state.native ||
+    slot.dispatchExecutor?.dispatch !== slot
+  ) {
+    return undefined;
+  }
+  return slot;
+}
+
+/**
+ * Starts, or joins, the liveness probe for the uncertainty pending now (F6 L4).
  *
- * The probe is admitted with `admission(native, "probe")`: it refuses once
- * the transaction ended, aborted or was doomed. A successful probe clears
- * only the uncertainty it was started for, and only while that uncertainty is
- * still current (`clearNativeTransactionNeedsProbe`): it never overwrites an
- * ended, aborted or doomed state, and a probe started before a newer
- * uncertainty cannot clear it. A probe establishes liveness only: it never
- * clears an effect failure, which continuation still needs (N) or (R) for.
+ * The probe is a control dispatch of the transaction's own capability
+ * ({@link probeBinding}), admitted with `admission(native, "probe")`: it
+ * refuses once the transaction ended, aborted or was doomed, and it never
+ * runs through a member, so it cannot join itself and never sends SQL
+ * through caller code. On SQLite the driver's synchronous engine-open
+ * reading is the probe; elsewhere `SELECT 1`. A backend without the
+ * capability fails closed: the probe is a failed one, and the next call is
+ * refused with the original cause.
+ *
+ * A successful probe clears only the uncertainty it was started for, and
+ * only while that uncertainty is still current (the `probe-live` outcome):
+ * it never overwrites an ended, aborted or doomed state, and a probe started
+ * before a newer uncertainty cannot clear it. A probe establishes liveness
+ * only: it never clears an effect failure, which continuation still needs
+ * (N) or (R) for.
  */
 function startOrJoinLivenessProbe(state: GateState): Promise<void> {
   if (state.probePromise !== undefined) {
     return state.probePromise;
   }
-  const { raw, native } = state;
+  const { native } = state;
   const pending = native.engine.failure;
   const originalCause = pending?.cause;
-  const probeQuery = asCompiledControlRowsSql(sql`SELECT 1`);
   const probe = Promise.resolve().then(async () => {
+    const binding = probeBinding(state);
+    const isEngineOpen = binding?.dispatchEngineOpen;
     try {
       const decision = admission(native, "probe");
       if (isAdmissionRefusal(decision)) throw decision;
-      let execution: Promise<unknown>;
-      state.probeDispatchQuery = probeQuery;
-      try {
-        execution = raw.execute(probeQuery);
-      } finally {
-        state.probeDispatchQuery = undefined;
+      if (binding === undefined) {
+        throw new Error(
+          "This transaction has no liveness-probe capability to establish that it is still live.",
+        );
       }
-      await execution;
+      if (binding.dispatchClosed) throw new TransactionClosedError();
+      if (isEngineOpen === undefined) {
+        await requireDefined(binding.dispatchExecutor).execute(
+          LIVENESS_PROBE_QUERY,
+        );
+      } else if (!isEngineOpen()) {
+        throw new Error("The SQLite engine ended this transaction.");
+      }
       admitDispatch(native, "control", false, undefined, undefined, {
         status: "probe-live",
         pending,
       });
     } catch (probeError) {
-      if (probeError instanceof TransactionDoomedError) throw probeError;
+      if (
+        probeError instanceof TransactionDoomedError ||
+        probeError instanceof TransactionClosedError
+      ) {
+        throw probeError;
+      }
       const cause = originalCause ?? probeError;
-      admitDispatch(
-        native,
-        "control",
-        false,
-        () => !isNativeTransactionEndedByEngine(raw),
-        undefined,
-        {
-          status: "probe-rejected",
-          error: cause,
-        },
-      );
+      admitDispatch(native, "control", false, isEngineOpen, undefined, {
+        status: "probe-rejected",
+        error: cause,
+      });
       throw new TransactionDoomedError({ cause });
     } finally {
       if (state.probePromise === probe) {
@@ -2779,12 +2813,6 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
             // eslint-disable-next-line prefer-rest-params -- avoid rest-array allocation on the 0-3 arg hot path
             (Array.prototype.slice.call(arguments) as unknown[])
           : undefined;
-        if (
-          state.probeDispatchQuery !== undefined &&
-          a0 === state.probeDispatchQuery
-        ) {
-          return invokeDirect(fn, target, argc, a0, a1, a2, rest);
-        }
         /* @testGateCall state, key, a0, "lazy-in-place" */
         const statementKind = classifyRawCall(key, a0);
         const cleanup = resolveRawCleanup(key, a0, native);
@@ -3200,7 +3228,6 @@ export function wrapTransactionWithGate<Engine extends TransactionBackend>(
         session: undefined,
         callerSession: false,
         probePromise: undefined,
-        probeDispatchQuery: undefined,
         rawAtomicSqlBatch: undefined,
         rawAtomicSqlBatchBundled: false,
         rawAtomicMutationPrograms: undefined,
@@ -3257,7 +3284,6 @@ export function wrapTransactionWithGate<Engine extends TransactionBackend>(
     session: undefined,
     callerSession: false,
     probePromise: undefined,
-    probeDispatchQuery: undefined,
     rawAtomicSqlBatch: undefined,
     rawAtomicSqlBatchBundled: false,
     rawAtomicMutationPrograms: undefined,

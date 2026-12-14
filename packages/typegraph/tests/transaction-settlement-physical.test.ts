@@ -127,7 +127,7 @@ type GridRoute = Readonly<{
    */
   engines?: readonly Engine[];
   /** Whether the cell issues a `ROLLBACK TO`; by default, iff restored. */
-  restoreAttempted?: (outcome: Outcome) => boolean;
+  restoreAttempted?: (outcome: Outcome, engine: Engine) => boolean;
   /** How often the custom member body runs; by default once if untrusted. */
   memberRuns?: (outcome: Outcome) => number;
 }>;
@@ -431,7 +431,14 @@ const GRID_ROUTES: readonly GridRoute[] = [
       if (outcome === "unit unavailable") return "usable";
       return outcome === "engine end mid-member" ? "doomed" : "unit-restored";
     },
-    restoreAttempted: (outcome) => outcome !== "unit unavailable",
+    // Once the SQLite engine ended the transaction, the guard's own
+    // `ROLLBACK TO` is refused before any SQL (D2′ covers cleanup too), so no
+    // restore proof can be minted. PostgreSQL has no synchronous engine
+    // reading: the caller's `ROLLBACK` there is the out-of-scope residual, and
+    // the guard's failed `ROLLBACK TO` dooms.
+    restoreAttempted: (outcome, engine) =>
+      outcome !== "unit unavailable" &&
+      !(outcome === "engine end mid-member" && engine === "sqlite"),
     memberRuns: (outcome) => (outcome === "unit unavailable" ? 0 : 1),
   },
   {
@@ -706,7 +713,8 @@ describe.each(["sqlite", "pglite"] as const)(
             expect(observation.written).toBe(false);
             expect(observation.after).toBe(expected !== "doomed");
             expect(observation.rollbackTo).toBe(
-              route.restoreAttempted?.(outcome) ?? expected === "unit-restored",
+              route.restoreAttempted?.(outcome, engine) ??
+                expected === "unit-restored",
             );
             expect(observation.unitOpened).toBe(
               outcome === "unit unavailable" ? false : undefined,

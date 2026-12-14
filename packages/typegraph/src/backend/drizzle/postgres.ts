@@ -5821,7 +5821,10 @@ function createTransactionBackend(
   // The session's driver adapters admit every physical statement against the
   // native transaction the gate binds on this backend's own lazy state, the
   // transaction's dispatch slot, with no object or closure of their own.
-  const dispatchSlot = requireTransactionDispatchSlot(txOperationBackend);
+  const dispatchSlot = requireTransactionDispatchSlot(
+    txOperationBackend,
+    session.outerOperation,
+  );
   session.outerOperation.dispatch = dispatchSlot;
   session.outerCompiled.dispatch = dispatchSlot;
   const backend =

@@ -1,3 +1,4 @@
+import type BetterSqlite3 from "better-sqlite3";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
@@ -33,7 +34,9 @@ import {
   registerBundledTransactionBackend,
 } from "../src/backend/native-transaction-handle";
 import { registerSavepointlessSession } from "../src/backend/session-savepoint";
+import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
 import { engineSerializedWriterSlotStatement } from "../src/backend/sqlite-writer-slot";
+import { admission } from "../src/backend/transaction-decision";
 import {
   admitDispatch,
   classifyRawCall,
@@ -657,125 +660,128 @@ describe("non-bundled refusal and sub-object fail-closed behavior", () => {
   });
 });
 
-describe("liveness probe serialization for overlapping sibling calls", () => {
-  it("holds sibling calls until an in-flight probe settles and refuses them when the probe detects an abort", async () => {
-    const root = createTestBackend();
-    await createStoreWithSchema(gateGraph, root);
-
-    let probeStarted!: () => void;
-    const probeStartedPromise = new Promise<void>((resolve) => {
-      probeStarted = resolve;
-    });
-    let rejectProbe!: (error: Error) => void;
-    const probeDeferred = new Promise<never>((_resolve, reject) => {
-      rejectProbe = reject;
-    });
-    let siblingDispatchedDuringProbe = 0;
-    let probeInFlight = false;
-
-    let siblingDispatchedBeforeProbeSettled = -1;
-    let errA: unknown;
-    let errBRead: unknown;
-    let errBRaw: unknown;
-    let commitOutcome: unknown = "committed";
-
+/**
+ * A decorated session over a real SQLite transaction whose pending
+ * liveness uncertainty is answered by the transaction's own probe
+ * capability (F6 L4). The decorated `getNode` and `execute` only count:
+ * the probe must never run through caller code.
+ */
+async function probeScenario(engineEndedSilently: boolean) {
+  const { backend: root, db } = createLocalSqliteBackend();
+  const client = (db as unknown as { $client: BetterSqlite3.Database }).$client;
+  await createStoreWithSchema(gateGraph, root);
+  const original = new Error("driver error without sqlstate");
+  let callerExecutes = 0;
+  let readsDispatched = 0;
+  let errA: unknown;
+  let errBRead: unknown;
+  let errBRaw: unknown;
+  let engineStatusAfter: unknown;
+  let commitOutcome: unknown = "committed";
+  try {
     await root
       .transaction(async (raw) => {
         const decorated = deriveBackend(raw, {
           getNode(graphId: string, kind: string, id: string) {
-            if (probeInFlight) {
-              siblingDispatchedDuringProbe += 1;
-            }
+            readsDispatched += 1;
             return raw.getNode(graphId, kind, id);
           },
-          execute(_query: Parameters<typeof raw.execute>[0]) {
-            if (probeInFlight) {
-              siblingDispatchedDuringProbe += 1;
-            }
-            probeInFlight = true;
-            probeStarted();
-            return probeDeferred;
+          execute<T>(query: Parameters<typeof raw.execute>[0]) {
+            callerExecutes += 1;
+            return raw.execute<T>(query);
           },
         });
-
         const session = openTransactionSession(decorated);
-        markNativeTransactionNeedsProbe(
-          session.native,
-          new Error("driver error without sqlstate"),
-        );
+        markNativeTransactionNeedsProbe(session.native, original);
+        if (engineEndedSilently) client.exec("ROLLBACK");
 
-        // Call A triggers the liveness probe (SELECT 1), which stays pending.
+        // Both calls start in one turn: they join one probe, and neither
+        // reaches the driver before it settles.
         const opA = enterCall(enterOperation(session));
         const opB = enterCall(enterOperation(session));
         try {
-          const callA = opA.backend
-            .getNode(gateGraph.id, "Note", "a")
-            .catch((error: unknown) => error);
-          await probeStartedPromise;
-
-          // While the probe is in flight, sibling Call B attempts a read and a raw call.
-          const callBRead = opB.backend
-            .getNode(gateGraph.id, "Note", "b")
-            .catch((error: unknown) => error);
-          const callBRaw = opB.backend
-            .execute(asCompiledRowsSql(sql`SELECT 1`))
-            .catch((error: unknown) => error);
-
-          // Give microtasks a chance to run; neither sibling statement may reach the driver.
-          await Promise.resolve();
-          await Promise.resolve();
-          siblingDispatchedBeforeProbeSettled = siblingDispatchedDuringProbe;
-
-          // Complete the probe as aborted; all waiting calls must get TransactionDoomedError.
-          probeInFlight = false;
-          rejectProbe(new Error("transaction is aborted"));
-
-          [errA, errBRead, errBRaw] = await Promise.all([
-            callA,
-            callBRead,
-            callBRaw,
+          [errA, errBRead] = await Promise.all([
+            opA.backend
+              .getNode(gateGraph.id, "Note", "a")
+              .catch((error: unknown) => error),
+            opB.backend
+              .getNode(gateGraph.id, "Note", "b")
+              .catch((error: unknown) => error),
           ]);
+          try {
+            await opB.backend.execute(asCompiledRowsSql(sql`SELECT 1`));
+          } catch (error) {
+            errBRaw = error;
+          }
         } finally {
           exitCall(opB);
           exitCall(opA);
         }
+        engineStatusAfter = session.native.engine.status;
       })
       .catch((error: unknown) => {
         commitOutcome = error;
       });
+  } finally {
+    await root.close();
+  }
+  return {
+    original,
+    callerExecutes,
+    readsDispatched,
+    errA,
+    errBRead,
+    errBRaw,
+    engineStatusAfter,
+    commitOutcome,
+  };
+}
 
-    expect(siblingDispatchedBeforeProbeSettled).toBe(0);
-    expect(siblingDispatchedDuringProbe).toBe(0);
-    expect(errA).toMatchObject({ code: "TRANSACTION_DOOMED" });
-    expect(errBRead).toMatchObject({ code: "TRANSACTION_DOOMED" });
-    expect(errBRaw).toMatchObject({ code: "TRANSACTION_DOOMED" });
-    expect(commitOutcome).toMatchObject({ code: "TRANSACTION_DOOMED" });
+describe("liveness probe serialization for overlapping sibling calls", () => {
+  it("holds sibling calls on one probe and refuses them when the probe finds the engine ended", async () => {
+    const result = await probeScenario(true);
+    // The probe is the transaction's capability, never the caller's execute;
+    // and no sibling read reached the driver once the probe found the end.
+    expect(result.readsDispatched).toBe(0);
+    expect(result.errA).toBeInstanceOf(TransactionDoomedError);
+    expect((result.errA as TransactionDoomedError).cause).toBe(result.original);
+    expect(result.errBRead).toBeInstanceOf(TransactionDoomedError);
+    expect((result.errBRead as TransactionDoomedError).cause).toBe(
+      result.original,
+    );
+    expect(result.errBRaw).toBeInstanceOf(TransactionDoomedError);
+    expect(result.callerExecutes).toBe(0);
+    expect(result.engineStatusAfter).toBe("ended");
+    expect(result.commitOutcome).toMatchObject({ code: "TRANSACTION_DOOMED" });
   });
 
-  it("serializes siblings on the in-place lazy gate while a probe is in flight", async () => {
+  it("lets waiting siblings proceed normally when the liveness probe succeeds", async () => {
+    const result = await probeScenario(false);
+    expect(result.errA).toBeUndefined();
+    expect(result.errBRead).toBeUndefined();
+    expect(result.errBRaw).toBeUndefined();
+    expect(result.readsDispatched).toBe(2);
+    // Only the caller's own raw call reached its decorated execute.
+    expect(result.callerExecutes).toBe(1);
+    expect(result.engineStatusAfter).toBe("live");
+    expect(result.commitOutcome).toBe("committed");
+  });
+
+  it("fails closed on an in-place lazy gate with no probe capability", async () => {
     const root = createTestBackend();
     await createStoreWithSchema(gateGraph, root);
 
-    let probeStarted!: () => void;
-    const probeStartedPromise = new Promise<void>((resolve) => {
-      probeStarted = resolve;
-    });
-    let rejectProbe!: (error: Error) => void;
-    const probeDeferred = new Promise<never>((_resolve, reject) => {
-      rejectProbe = reject;
-    });
-    let probeInFlight = false;
-    let siblingDispatchedDuringProbe = 0;
-    let siblingDispatchedBeforeProbeSettled = -1;
+    let callerExecutes = 0;
     let attachedGateState: unknown;
     let errA: unknown;
     let errB: unknown;
     let commitOutcome: unknown = "committed";
+    const original = new Error("stripped driver error");
 
     await root
       .transaction(async (raw) => {
-        // Build a lazy bundled backend whose `execute` intercepts the liveness
-        // probe without mutating an immutable bundled backend after creation.
+        // A lazy bundled backend built from a snapshot: it carries no
+        // transaction dispatch binding, so no probe capability.
         const snapshot: Record<string, unknown> = {};
         for (const key of backendKeys(raw)) {
           if (typeof key === "string") {
@@ -783,12 +789,8 @@ describe("liveness probe serialization for overlapping sibling calls", () => {
           }
         }
         snapshot["execute"] = () => {
-          if (probeInFlight) {
-            siblingDispatchedDuringProbe += 1;
-          }
-          probeInFlight = true;
-          probeStarted();
-          return probeDeferred;
+          callerExecutes += 1;
+          return Promise.resolve([]);
         };
         const lazyFactory = createLazyBackendFactory<
           Record<string, unknown>,
@@ -803,31 +805,19 @@ describe("liveness probe serialization for overlapping sibling calls", () => {
         carryBackendEvidenceForGate(lazyTx, raw);
         const session = openTransactionSession(lazyTx);
         attachedGateState = getAttachedLazyBackendGateState(lazyTx);
-        markNativeTransactionNeedsProbe(
-          session.native,
-          new Error("stripped driver error"),
-        );
+        markNativeTransactionNeedsProbe(session.native, original);
 
         const opA = enterCall(enterOperation(session));
         const opB = enterCall(enterOperation(session));
         try {
-          const callA = opA.backend
-            .getNode(gateGraph.id, "Note", "a")
-            .catch((error: unknown) => error);
-          await probeStartedPromise;
-
-          const callB = opB.backend
-            .getNode(gateGraph.id, "Note", "b")
-            .catch((error: unknown) => error);
-
-          await Promise.resolve();
-          await Promise.resolve();
-          siblingDispatchedBeforeProbeSettled = siblingDispatchedDuringProbe;
-
-          probeInFlight = false;
-          rejectProbe(new Error("aborted"));
-
-          [errA, errB] = await Promise.all([callA, callB]);
+          [errA, errB] = await Promise.all([
+            opA.backend
+              .getNode(gateGraph.id, "Note", "a")
+              .catch((error: unknown) => error),
+            opB.backend
+              .getNode(gateGraph.id, "Note", "b")
+              .catch((error: unknown) => error),
+          ]);
         } finally {
           exitCall(opB);
           exitCall(opA);
@@ -838,58 +828,12 @@ describe("liveness probe serialization for overlapping sibling calls", () => {
       });
 
     expect(attachedGateState).toBeDefined();
-    expect(siblingDispatchedBeforeProbeSettled).toBe(0);
-    expect(siblingDispatchedDuringProbe).toBe(0);
-    expect(errA).toMatchObject({ code: "TRANSACTION_DOOMED" });
-    expect(errB).toMatchObject({ code: "TRANSACTION_DOOMED" });
+    // No SELECT 1 through caller code: the probe fails closed.
+    expect(callerExecutes).toBe(0);
+    expect(errA).toBeInstanceOf(TransactionDoomedError);
+    expect((errA as TransactionDoomedError).cause).toBe(original);
+    expect(errB).toBeInstanceOf(TransactionDoomedError);
     expect(commitOutcome).toMatchObject({ code: "TRANSACTION_DOOMED" });
-  });
-
-  it("lets waiting siblings proceed normally when the liveness probe succeeds", async () => {
-    const root = createTestBackend();
-    await createStoreWithSchema(gateGraph, root);
-
-    let probeStarted!: () => void;
-    const probeStartedPromise = new Promise<void>((resolve) => {
-      probeStarted = resolve;
-    });
-    let resolveProbe!: () => void;
-    const probeDeferred = new Promise<readonly unknown[]>((resolve) => {
-      resolveProbe = () => {
-        resolve([{ "1": 1 }]);
-      };
-    });
-
-    await root.transaction(async (raw) => {
-      const decorated = deriveBackend(raw, {
-        execute<T>(query: Parameters<typeof raw.execute>[0]) {
-          void query;
-          probeStarted();
-          return probeDeferred as Promise<readonly T[]>;
-        },
-      });
-
-      const session = openTransactionSession(decorated);
-      markNativeTransactionNeedsProbe(
-        session.native,
-        new Error("transient read error"),
-      );
-
-      const opA = enterCall(enterOperation(session));
-      const callA = opA.backend.getNode(gateGraph.id, "Note", "a");
-      await probeStartedPromise;
-
-      const opB = enterCall(enterOperation(session));
-      const callB = opB.backend.getNode(gateGraph.id, "Note", "b");
-
-      resolveProbe();
-      const [resultA, resultB] = await Promise.all([callA, callB]);
-      exitCall(opB);
-      exitCall(opA);
-
-      expect(resultA).toBeUndefined();
-      expect(resultB).toBeUndefined();
-    });
   });
 });
 
@@ -1237,11 +1181,11 @@ describe("atomic batch savepoint open failure", () => {
     expect(caughtOpenError).toBe(savepointOpenError);
     expect(isSavepointRecoveredError(caughtOpenError)).toBe(false);
 
-    // 2. Through the transaction gate: a failed SAVEPOINT immediately aborts
-    //    the engine before exitCall, so any subsequent statement inside the
-    //    same call is refused with TransactionDoomedError at once.
+    // 2. Through the transaction gate: a failed SAVEPOINT immediately dooms
+    //    the transaction before exitCall, so any subsequent statement inside
+    //    the same call is refused with TransactionDoomedError at once.
     let caughtBatchError: unknown;
-    let engineStatusBeforeExit: string | undefined;
+    let refusalBeforeExit: unknown;
     let sameCallLaterError: unknown;
     let commitOutcome: unknown = "committed";
 
@@ -1274,7 +1218,11 @@ describe("atomic batch savepoint open failure", () => {
             { sql: "INSERT INTO test VALUES (1)", params: [] },
           ]).catch((error: unknown) => error);
 
-          engineStatusBeforeExit = session.native.engine.status;
+          // The SAVEPOINT failure came from a stub executor, not a TypeGraph
+          // dispatch, so no termination is classified (D3 owns that); member
+          // settlement attributes it as an unproved effect failure, which
+          // refuses the same call at once.
+          refusalBeforeExit = admission(session.native, undefined);
           sameCallLaterError = await op.backend
             .getNode(gateGraph.id, "Note", "after-savepoint-fail")
             .catch((error: unknown) => error);
@@ -1287,7 +1235,10 @@ describe("atomic batch savepoint open failure", () => {
       });
 
     expect(caughtBatchError).toBe(savepointOpenError);
-    expect(engineStatusBeforeExit).toBe("aborted");
+    expect(refusalBeforeExit).toBeInstanceOf(TransactionDoomedError);
+    expect((refusalBeforeExit as TransactionDoomedError).cause).toBe(
+      savepointOpenError,
+    );
     expect(sameCallLaterError).toMatchObject({ code: "TRANSACTION_DOOMED" });
     expect(commitOutcome).toMatchObject({ code: "TRANSACTION_DOOMED" });
   });

@@ -144,6 +144,7 @@ function bind(
     dispatchEngineOpen: options.engineOpen,
     dispatchGrantedQuery: undefined,
     dispatchGrantedCleanup: undefined,
+    dispatchExecutor: undefined,
   };
 }
 

@@ -3296,7 +3296,10 @@ function createTransactionBackend(
   // The adapter admits every physical statement against the native
   // transaction the gate binds on this backend's own lazy state, the
   // transaction's dispatch slot, with no object or closure of its own.
-  const dispatchSlot = requireTransactionDispatchSlot(txBackend);
+  const dispatchSlot = requireTransactionDispatchSlot(
+    txBackend,
+    txExecutionAdapter,
+  );
   dispatchSlot.dispatchEngineOpen = recordSqliteNativeTransaction(
     txBackend,
     options,
