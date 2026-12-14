@@ -698,10 +698,17 @@ function createLazyHandler<Context>(
     const gateState = state.gateState;
     const eagerRaw = state.eagerRaw;
     if (eagerRaw !== undefined && Object.hasOwn(eagerRaw, key)) {
-      const eagerIndex = state.eagerKeys?.findIndex(
-        (keys) => keys?.includes(key) === true,
-      );
-      if (eagerIndex === undefined || eagerIndex < 0) {
+      let eagerIndex = -1;
+      const eagerKeys = state.eagerKeys;
+      if (eagerKeys !== undefined) {
+        for (const [position, eagerKey] of eagerKeys.entries()) {
+          if (eagerKey?.includes(key) === true) {
+            eagerIndex = position;
+            break;
+          }
+        }
+      }
+      if (eagerIndex < 0) {
         throw new CompilerInvariantError(
           `eager lazy backend member ${key} has no owning group`,
         );

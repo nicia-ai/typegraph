@@ -21,7 +21,7 @@ const REGISTRY_KEY = typeGraphGlobalSymbol("native-transaction-registry");
 // Bump when the shared record or any of its payloads changes incompatibly.
 // That includes NativeTransactionState as later slices add or reinterpret
 // fields, as well as the kind and meaning of the identity evidence in each map.
-const REGISTRY_LAYOUT = 10;
+const REGISTRY_LAYOUT = 11;
 
 type BundledMemberFunction = (...args: readonly unknown[]) => unknown;
 
@@ -91,7 +91,10 @@ type NativeTransactionRegistry = Readonly<{
   bundledFrozenStrategyObjects: WeakSet<object>;
   bundledCommandPorts: WeakSet<object>;
   fastBundledCommandPortBrand: FastBundledCommandPortBrandConstructor;
-  lazySavepointResolvers: Map<object, LazySavepointResolver>;
+  lazySavepointResolvers: {
+    current?: LazySavepointResolver;
+    moduleToken?: object;
+  };
   driverSavepointScopes: WeakMap<object, DriverSavepointScope>;
   savepointGuards: WeakMap<object, SavepointGuard>;
   savepointlessSessions: WeakSet<object>;
@@ -167,7 +170,7 @@ function createNativeTransactionRegistry(): NativeTransactionRegistry {
     bundledFrozenStrategyObjects: new WeakSet<object>(),
     bundledCommandPorts: new WeakSet<object>(),
     fastBundledCommandPortBrand: FastBundledCommandPortBrand,
-    lazySavepointResolvers: new Map<object, LazySavepointResolver>(),
+    lazySavepointResolvers: {},
     driverSavepointScopes: new WeakMap<object, DriverSavepointScope>(),
     savepointGuards: new WeakMap<object, SavepointGuard>(),
     savepointlessSessions: new WeakSet<object>(),
@@ -264,7 +267,8 @@ function isCompatibleRegistry(
     "has" in value.fastBundledCommandPortBrand &&
     typeof value.fastBundledCommandPortBrand.has === "function" &&
     "lazySavepointResolvers" in value &&
-    value.lazySavepointResolvers instanceof Map &&
+    typeof value.lazySavepointResolvers === "object" &&
+    value.lazySavepointResolvers !== null &&
     "driverSavepointScopes" in value &&
     value.driverSavepointScopes instanceof WeakMap &&
     "savepointGuards" in value &&

@@ -22,6 +22,34 @@ const LAZY_WRITE_STORES: ReadonlySet<string> = new Set([
   "LAZY_FROZEN_EAGER_KEYS",
   "LAZY_CAPTURED_EXECUTE_STATEMENTS",
 ]);
+const REGISTRY_GRANT_FIELDS: ReadonlySet<string> = new Set([
+  "bundledMemberKeys",
+  "bundledSavepointControls",
+  "commandPortDelegates",
+  "bundledFrozenStrategyObjects",
+  "bundledCommandPorts",
+  "fastBundledCommandPortBrand",
+  "lazySavepointResolvers",
+  "driverSavepointScopes",
+  "savepointGuards",
+  "savepointlessSessions",
+  "bundledTransactionBackends",
+  "provenZeroRowRejections",
+  "savepointRecoveredErrors",
+  "intervalProbes",
+  "firstPartyFactoryBackends",
+  "bundledRootAutocommitBackends",
+  "eligibleSchemaFencedInsertBackends",
+  "atomicSqlProgramExecutors",
+  "atomicMutationProgramExecutors",
+  "schemaClearFences",
+  "lazyStateKey",
+  "lazyTargets",
+  "lazyFrozenBundled",
+  "lazyFrozenMutated",
+  "lazyFrozenEagerKeys",
+  "lazyCapturedExecuteStatements",
+]);
 
 // The existing gate get site constructs a new internal wrapper over a member
 // whose exact function identity was already checked. It never records a value
@@ -308,4 +336,98 @@ it("pins every lazy-identity write site", () => {
       "createLazyBackendFactory:LAZY_TARGETS.set",
     ].toSorted(),
   );
+});
+
+it("pins every registry grant access and store write", () => {
+  const accesses: string[] = [];
+  const writes: string[] = [];
+  for (const file of sourceFiles(SOURCE_ROOT)) {
+    const source = ts.createSourceFile(
+      file,
+      readFileSync(file, "utf8"),
+      ts.ScriptTarget.Latest,
+      true,
+    );
+    const relative = path.relative(SOURCE_ROOT, file).split(path.sep).join("/");
+    const aliases = new Map<string, string>();
+    function visit(node: ts.Node): void {
+      if (
+        ts.isPropertyAccessExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "nativeTransactionRegistry" &&
+        REGISTRY_GRANT_FIELDS.has(node.name.text)
+      ) {
+        accesses.push(
+          `${relative}#${enclosingMember(node, source)}:${node.name.text}`,
+        );
+        if (
+          ts.isVariableDeclaration(node.parent) &&
+          ts.isIdentifier(node.parent.name)
+        )
+          aliases.set(node.parent.name.text, node.name.text);
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(source);
+    function visitWrites(node: ts.Node): void {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression)
+      ) {
+        const receiver = node.expression.expression;
+        const field =
+          ts.isIdentifier(receiver) ? aliases.get(receiver.text) : undefined;
+        if (
+          field !== undefined &&
+          ["set", "add", "delete", "clear"].includes(node.expression.name.text)
+        )
+          writes.push(
+            `${relative}#${enclosingMember(node, source)}:${field}.${node.expression.name.text}`,
+          );
+      }
+      if (
+        ts.isNewExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        aliases.get(node.expression.text) === "fastBundledCommandPortBrand"
+      )
+        writes.push(
+          `${relative}#${enclosingMember(node, source)}:fastBundledCommandPortBrand.new`,
+        );
+      ts.forEachChild(node, visitWrites);
+    }
+    visitWrites(source);
+  }
+  expect(accesses.toSorted()).toMatchSnapshot("registry accesses");
+  expect(writes.toSorted()).toMatchSnapshot("registry store writes");
+});
+
+it("pins factory-built raw stash writers", () => {
+  const file = path.join(SOURCE_ROOT, "backend/lazy-backend.ts");
+  const source = ts.createSourceFile(
+    file,
+    readFileSync(file, "utf8"),
+    ts.ScriptTarget.Latest,
+    true,
+  );
+  const writes: string[] = [];
+  function visit(node: ts.Node): void {
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+    ) {
+      const left = node.left.getText(source);
+      if (
+        left === "state.eagerRaw" ||
+        left === "state.rawGroups" ||
+        /^rawGroups\[.*\]$/.test(left) ||
+        /^eagerRaw\[.*\]$/.test(left)
+      )
+        writes.push(
+          `${enclosingMember(node, source)}:${left}=${node.right.getText(source)}`,
+        );
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(source);
+  expect(writes.toSorted()).toMatchSnapshot("raw stash writes");
 });

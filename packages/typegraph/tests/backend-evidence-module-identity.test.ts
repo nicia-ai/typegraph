@@ -103,8 +103,9 @@ it("shares fast command port evidence across module copies", async () => {
 it("shares lazy bundled savepoint resolution across module copies", async () => {
   const { first, second } = await loadTrustCopies();
   const owner = {};
+  const token = {};
   first.registerLazyBundledSavepointResolver(
-    {},
+    token,
     (candidate) => candidate === owner,
     bundledControl,
   );
@@ -112,16 +113,23 @@ it("shares lazy bundled savepoint resolution across module copies", async () => 
   expect(second.resolveBundledExecuteStatementForOwner(owner)).toBe(
     executeStatement,
   );
+  await import("../src/backend/lazy-backend");
 });
 
 it("keeps one lazy savepoint resolver across module copies", async () => {
   await import("../src/backend/lazy-backend");
   const { nativeTransactionRegistry } =
     await import("../src/backend/native-transaction-registry");
-  expect(nativeTransactionRegistry.lazySavepointResolvers.size).toBe(1);
+  const firstToken =
+    nativeTransactionRegistry.lazySavepointResolvers.moduleToken;
   vi.resetModules();
   await import("../src/backend/lazy-backend");
-  expect(nativeTransactionRegistry.lazySavepointResolvers.size).toBe(1);
+  expect(nativeTransactionRegistry.lazySavepointResolvers.moduleToken).not.toBe(
+    firstToken,
+  );
+  expect(
+    nativeTransactionRegistry.lazySavepointResolvers.current,
+  ).toBeDefined();
 });
 
 it("shares savepoint scope and guard evidence across module copies", async () => {
@@ -351,6 +359,63 @@ it("shares lazy identity and dispatches through the target's attached gate acros
   expect((backend as { work: () => string }).work()).toBe("wrapped");
 });
 
+it("keeps each lazy gate handler bound to its own target across copies", async () => {
+  const first = await import("../src/backend/lazy-backend");
+  const factory = first.createLazyBackendFactory([
+    { name: "work", factoryOwned: true, build: () => ({ work: member }) },
+  ]);
+  factory({});
+  const backendA = factory({});
+  const backendB = factory({});
+  expect(first.markLazyBackendBundled(backendA)).toBe(true);
+  expect(first.markLazyBackendBundled(backendB)).toBe(true);
+  vi.resetModules();
+  const second = await import("../src/backend/lazy-backend");
+  function attach(copy: typeof first, backend: object, label: string): void {
+    const gateState = {};
+    function wrapLabel(): string {
+      return label;
+    }
+    expect(
+      copy.tryAttachBundledLazyGate(
+        backend,
+        (existing) => existing === gateState,
+        () => true,
+        () => gateState,
+        {
+          wrapFunction: () => wrapLabel,
+          wrapObject: (_state, _key, value) => value,
+        },
+      ),
+    ).toBe("attached");
+  }
+  attach(second, backendA, "A");
+  attach(first, backendB, "B");
+  expect((backendA as { work: () => string }).work()).toBe("A");
+  expect((backendB as { work: () => string }).work()).toBe("B");
+});
+
+it("records gate get wrappers only over previously trusted members across copies", async () => {
+  const firstTrust = await import("../src/backend/bundled-member-trust");
+  const trusted = wrappedWork;
+  const untrusted = userFunction;
+  firstTrust.recordBundledMemberFunction("work", trusted);
+  vi.resetModules();
+  const secondTrust = await import("../src/backend/bundled-member-trust");
+  const gate = await import("../src/backend/transaction-gate");
+  const raw = { work: trusted, user: untrusted };
+  const gated = gate.wrapTransactionWithGate(
+    raw as never,
+    {} as never,
+  ) as typeof raw;
+  const wrapped = gated.work;
+  const userWrapped = gated.user;
+  expect(wrapped).not.toBe(trusted);
+  expect(secondTrust.isTrustedBundledMember("work", wrapped)).toBe(true);
+  expect(firstTrust.isTrustedBundledMember("work", wrapped)).toBe(true);
+  expect(secondTrust.isTrustedBundledMember("user", userWrapped)).toBe(false);
+});
+
 it("records only the exact function built by deferred factory construction", async () => {
   const first = await import("../src/backend/lazy-backend");
   const firstTrust = await import("../src/backend/bundled-member-trust");
@@ -368,6 +433,11 @@ it("records only the exact function built by deferred factory construction", asy
     {
       name: "provisioning",
       build: () => ({ lineage: { user: userFunction } }),
+    },
+    {
+      name: "user hook",
+      eager: true,
+      build: () => ({ hook: userFunction }),
     },
   ]);
   factory({});
@@ -392,6 +462,9 @@ it("records only the exact function built by deferred factory construction", asy
   expect(secondTrust.isTrustedBundledMember("lineage.user", userFunction)).toBe(
     false,
   );
+  expect((backend as { hook: () => string }).hook).toBe(userFunction);
+  expect(firstTrust.isTrustedBundledMember("hook", userFunction)).toBe(false);
+  expect(secondTrust.isTrustedBundledMember("hook", userFunction)).toBe(false);
 });
 
 it("records a factory group stashed by a raw read when the normal read materializes it", async () => {

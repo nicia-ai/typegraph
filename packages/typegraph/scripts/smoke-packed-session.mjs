@@ -313,22 +313,17 @@ await checkPartialChunkFailureDooms(cjs, esm);
 for (const adapter of [esm, cjs]) {
   for (const owner of [esm, cjs]) {
     await checkOrdinaryDecorationDoesNotGrantTrust(adapter, owner);
-    const pairing = `${adapter === esm ? "esm" : "cjs"}-${owner === esm ? "esm" : "cjs"}`;
-    if (process.env.R1ESM_PAIRING && process.env.R1ESM_PAIRING !== pairing)
-      continue;
     await checkPreflightRefusalLeavesTransactionUsable(adapter, owner);
   }
 }
 
-if (!process.env.R1ESM_PAIRING) {
-  const reference = await concurrentDeleteUpdateOutcome(esm, esm);
-  for (const adapter of [esm, cjs]) {
-    for (const owner of [esm, cjs]) {
-      const outcome = await concurrentDeleteUpdateOutcome(adapter, owner);
-      console.log(
-        `concurrentDeleteUpdateOutcome (${adapter === esm ? "ESM" : "CJS"} adapter, ${owner === esm ? "ESM" : "CJS"} Store): ${JSON.stringify(outcome)}`,
-      );
-      assert.deepEqual(outcome, reference);
-    }
+const reference = await concurrentDeleteUpdateOutcome(esm, esm);
+for (const adapter of [esm, cjs]) {
+  for (const owner of [esm, cjs]) {
+    const outcome = await concurrentDeleteUpdateOutcome(adapter, owner);
+    console.log(
+      `concurrentDeleteUpdateOutcome (${adapter === esm ? "ESM" : "CJS"} adapter, ${owner === esm ? "ESM" : "CJS"} Store): ${JSON.stringify(outcome)}`,
+    );
+    assert.deepEqual(outcome, reference);
   }
 }

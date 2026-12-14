@@ -1,0 +1,91 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`pins every registry grant access and store write > registry accesses 1`] = `
+[
+  "backend/bundled-member-trust.ts#<module>:bundledCommandPorts",
+  "backend/bundled-member-trust.ts#<module>:bundledFrozenStrategyObjects",
+  "backend/bundled-member-trust.ts#<module>:bundledMemberKeys",
+  "backend/bundled-member-trust.ts#<module>:bundledSavepointControls",
+  "backend/bundled-member-trust.ts#<module>:commandPortDelegates",
+  "backend/bundled-member-trust.ts#<module>:fastBundledCommandPortBrand",
+  "backend/bundled-member-trust.ts#<module>:lazySavepointResolvers",
+  "backend/capabilities/atomic-mutation-program.ts#<module>:atomicMutationProgramExecutors",
+  "backend/capabilities/atomic-sql-program.ts#<module>:atomicSqlProgramExecutors",
+  "backend/capabilities/autocommit-single-statement.ts#<module>:bundledRootAutocommitBackends",
+  "backend/capabilities/schema-fenced-insert.ts#<module>:eligibleSchemaFencedInsertBackends",
+  "backend/capabilities/write-fence.ts#<module>:firstPartyFactoryBackends",
+  "backend/lazy-backend.ts#<module>:lazyCapturedExecuteStatements",
+  "backend/lazy-backend.ts#<module>:lazyFrozenBundled",
+  "backend/lazy-backend.ts#<module>:lazyFrozenEagerKeys",
+  "backend/lazy-backend.ts#<module>:lazyFrozenMutated",
+  "backend/lazy-backend.ts#<module>:lazyStateKey",
+  "backend/lazy-backend.ts#<module>:lazyTargets",
+  "backend/native-transaction-handle.ts#<module>:bundledTransactionBackends",
+  "backend/native-transaction-handle.ts#<module>:intervalProbes",
+  "backend/native-transaction-handle.ts#<module>:provenZeroRowRejections",
+  "backend/native-transaction-handle.ts#<module>:savepointRecoveredErrors",
+  "backend/schema-clear-fence.ts#<module>:schemaClearFences",
+  "backend/session-savepoint.ts#<module>:driverSavepointScopes",
+  "backend/session-savepoint.ts#<module>:savepointGuards",
+  "backend/session-savepoint.ts#<module>:savepointlessSessions",
+]
+`;
+
+exports[`pins every registry grant access and store write > registry store writes 1`] = `
+[
+  "backend/bundled-member-trust.ts#markFastBundledCommandPort:fastBundledCommandPortBrand.new",
+  "backend/bundled-member-trust.ts#recordBundledMemberFunction:bundledMemberKeys.set",
+  "backend/bundled-member-trust.ts#recordBundledMemberFunction:bundledMemberKeys.set",
+  "backend/bundled-member-trust.ts#recordTrustedBundledCommandPort:bundledCommandPorts.add",
+  "backend/bundled-member-trust.ts#registerBundledFrozenStrategyObject:bundledFrozenStrategyObjects.add",
+  "backend/bundled-member-trust.ts#registerBundledSavepointControl:bundledSavepointControls.set",
+  "backend/bundled-member-trust.ts#registerCommandPortDelegate:commandPortDelegates.set",
+  "backend/capabilities/atomic-mutation-program.ts#markBundledRootAtomicMutationPrograms:atomicMutationProgramExecutors.set",
+  "backend/capabilities/atomic-mutation-program.ts#registerAtomicMutationPrograms:atomicMutationProgramExecutors.set",
+  "backend/capabilities/atomic-mutation-program.ts#registerBundledAtomicMutationPrograms:atomicMutationProgramExecutors.set",
+  "backend/capabilities/atomic-mutation-program.ts#replaceRegisteredAtomicMutationPrograms:atomicMutationProgramExecutors.set",
+  "backend/capabilities/atomic-sql-program.ts#registerAtomicSqlProgram:atomicSqlProgramExecutors.set",
+  "backend/capabilities/atomic-sql-program.ts#registerBundledAtomicSqlProgram:atomicSqlProgramExecutors.set",
+  "backend/capabilities/atomic-sql-program.ts#replaceRegisteredAtomicSqlProgram:atomicSqlProgramExecutors.set",
+  "backend/capabilities/autocommit-single-statement.ts#markBundledRootAutocommitEligible:bundledRootAutocommitBackends.add",
+  "backend/capabilities/schema-fenced-insert.ts#carrySchemaFencedInsertEligibility:eligibleSchemaFencedInsertBackends.add",
+  "backend/capabilities/schema-fenced-insert.ts#markSchemaFencedInsertEligible:eligibleSchemaFencedInsertBackends.add",
+  "backend/capabilities/write-fence.ts#carryFirstPartyFactoryMark:firstPartyFactoryBackends.add",
+  "backend/capabilities/write-fence.ts#markFirstPartyFactory:firstPartyFactoryBackends.add",
+  "backend/lazy-backend.ts#buildGroupMembers:lazyCapturedExecuteStatements.set",
+  "backend/lazy-backend.ts#captureExecuteStatementBeforeMutation:lazyCapturedExecuteStatements.set",
+  "backend/lazy-backend.ts#captureExecuteStatementBeforeMutation:lazyCapturedExecuteStatements.set",
+  "backend/lazy-backend.ts#defineProperty:lazyFrozenMutated.add",
+  "backend/lazy-backend.ts#deleteProperty:lazyFrozenMutated.add",
+  "backend/lazy-backend.ts#materializeAll:lazyFrozenBundled.add",
+  "backend/lazy-backend.ts#materializeAll:lazyFrozenMutated.add",
+  "backend/lazy-backend.ts#readLazyBundledExecuteStatement:lazyCapturedExecuteStatements.set",
+  "backend/lazy-backend.ts#readLazyBundledExecuteStatement:lazyCapturedExecuteStatements.set",
+  "backend/lazy-backend.ts#recordFactoryOwnedGroupMembers:lazyCapturedExecuteStatements.set",
+  "backend/lazy-backend.ts#set:lazyFrozenMutated.add",
+  "backend/lazy-backend.ts#tryAttachBundledLazyGate:lazyCapturedExecuteStatements.set",
+  "backend/native-transaction-handle.ts#identifyUnprovenConnectionHandle:intervalProbes.set",
+  "backend/native-transaction-handle.ts#markProvenZeroRowRejection:provenZeroRowRejections.add",
+  "backend/native-transaction-handle.ts#markSavepointRecoveredError:savepointRecoveredErrors.add",
+  "backend/native-transaction-handle.ts#registerBundledTransactionBackend:bundledTransactionBackends.add",
+  "backend/schema-clear-fence.ts#registerSchemaClearFence:schemaClearFences.set",
+  "backend/session-savepoint.ts#registerDriverSavepointScope:driverSavepointScopes.set",
+  "backend/session-savepoint.ts#registerSavepointGuard:savepointGuards.set",
+  "backend/session-savepoint.ts#registerSavepointlessSession:savepointlessSessions.add",
+]
+`;
+
+exports[`pins factory-built raw stash writers > raw stash writes 1`] = `
+[
+  "collectEagerMembers:eagerRaw[key]=members[key]",
+  "collectEagerMembers:state.eagerRaw=eagerRaw",
+  "collectEagerMembers:state.eagerRaw={ ...members }",
+  "createLazyBackendFactory:state.rawGroups=builtGroups.map((members, index) =>
+        groups[index]?.eager === true ? undefined : { ...members },
+      )",
+  "createReadRawMember:rawGroups[index]=rawGroup",
+  "createReadRawMember:state.rawGroups=rawGroups",
+  "materialize:rawGroups[index]=rawGroup",
+  "materialize:state.rawGroups=rawGroups",
+]
+`;

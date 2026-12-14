@@ -287,18 +287,17 @@ export function registerLazyBundledSavepointResolver(
   // Every module copy resolves through the same lazy identity stores. Keep
   // only one equivalent resolver, so repeated module loads cannot retain
   // each old module instance for the lifetime of the process.
-  lazySavepointResolvers.clear();
-  lazySavepointResolvers.set(moduleToken, {
+  lazySavepointResolvers.moduleToken = moduleToken;
+  lazySavepointResolvers.current = {
     isBundledLazy,
     readExecuteStatement,
-  });
+  };
 }
 
 function hasBundledSavepointOwner(candidate: object): boolean {
   if (BUNDLED_SAVEPOINT_CONTROLS.has(candidate)) return true;
-  for (const resolver of lazySavepointResolvers.values()) {
-    if (resolver.isBundledLazy(candidate)) return true;
-  }
+  const resolver = lazySavepointResolvers.current;
+  if (resolver?.isBundledLazy(candidate) === true) return true;
   return false;
 }
 
@@ -327,9 +326,8 @@ export function resolveBundledExecuteStatementForOwner(
 ): BundledExecuteStatementFunction | undefined {
   const direct = BUNDLED_SAVEPOINT_CONTROLS.get(owner);
   if (direct !== undefined) return direct();
-  for (const resolver of lazySavepointResolvers.values()) {
-    if (resolver.isBundledLazy(owner))
-      return resolver.readExecuteStatement(owner);
-  }
+  const resolver = lazySavepointResolvers.current;
+  if (resolver?.isBundledLazy(owner) === true)
+    return resolver.readExecuteStatement(owner);
   return undefined;
 }
