@@ -73,6 +73,11 @@ const SAVEPOINT_SITES: Readonly<Record<string, Site>> = {
       "Durable Object storage's own transaction: never built over a caller's transaction handle",
   },
   "drizzle/sqlite.ts#ctx.self().transaction": { count: 1, reason: MEMBER },
+  "drizzle/execution/transaction-execution.ts#storage.transaction": {
+    count: 1,
+    reason:
+      "openStorageTransaction's own call of the storage runner it is handed; each caller is listed by its handle",
+  },
   "drizzle/execution/postgres-execution.ts#db.transaction": {
     count: 1,
     reason:
@@ -199,6 +204,40 @@ function declaresRoutingWrapper(source: ts.SourceFile, name: string): boolean {
 }
 
 /**
+ * The execution module's transaction openers (`drizzle-dispatch.ts`,
+ * `transaction-execution.ts`): each opens a transaction on the handle it is
+ * handed, at that argument position, so a call of one is an opener of that
+ * handle exactly as a direct `handle.transaction(...)` call is.
+ */
+const OPENER_FUNCTIONS: Readonly<Record<string, number>> = {
+  openDrizzleTransaction: 1,
+  openStorageTransaction: 0,
+};
+
+/**
+ * `receiver.member` for a call that opens a transaction: a
+ * `X.transaction(...)` / `X.transactionSync(...)` call, or an execution-module
+ * opener called with handle `X` (`X.transaction`).
+ */
+function openerOf(node: ts.Node, source: ts.SourceFile): string | undefined {
+  if (!ts.isCallExpression(node)) return undefined;
+  if (
+    ts.isPropertyAccessExpression(node.expression) &&
+    (node.expression.name.text === "transaction" ||
+      node.expression.name.text === "transactionSync")
+  ) {
+    return `${node.expression.expression.getText(source)}.${node.expression.name.text}`;
+  }
+  if (!ts.isIdentifier(node.expression)) return undefined;
+  const handleIndex = OPENER_FUNCTIONS[node.expression.text];
+  const handle =
+    handleIndex === undefined ? undefined : node.arguments[handleIndex];
+  return handle === undefined ? undefined : (
+      `${handle.getText(source)}.transaction`
+    );
+}
+
+/**
  * Every site under `src/backend`, counted by its {@link SAVEPOINT_SITES} key,
  * and each occurrence of a routed site that is not inside its owner.
  */
@@ -220,13 +259,9 @@ function scanSites(): Readonly<{
       true,
     );
     const visit = (node: ts.Node): void => {
-      if (
-        ts.isCallExpression(node) &&
-        ts.isPropertyAccessExpression(node.expression) &&
-        (node.expression.name.text === "transaction" ||
-          node.expression.name.text === "transactionSync")
-      ) {
-        const key = `${relative}#${node.expression.expression.getText(source)}.${node.expression.name.text}`;
+      const opened = openerOf(node, source);
+      if (opened !== undefined) {
+        const key = `${relative}#${opened}`;
         counts[key] = (counts[key] ?? 0) + 1;
         const site = SAVEPOINT_SITES[key];
         const owner = site?.routedBy;

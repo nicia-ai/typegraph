@@ -476,6 +476,156 @@ export function activeSavepointFrame(
   return native.savepointFrames.at(-1);
 }
 
+/** One acquired driver savepoint's recovery record. */
+export type EngineSavepointRecovery =
+  NativeTransactionState["engineSavepointRecoveries"][number];
+
+/**
+ * Opens `recovery` as the innermost acquired driver savepoint of `native`:
+ * driver rejections inside its scope record their failure on it.
+ */
+export function openEngineSavepointRecovery(
+  native: NativeTransactionState,
+  recovery: EngineSavepointRecovery,
+): void {
+  native.engineSavepointRecoveries.push(recovery);
+}
+
+/** Closes `recovery` once its driver savepoint is released or rolled back. */
+export function closeEngineSavepointRecovery(
+  native: NativeTransactionState,
+  recovery: EngineSavepointRecovery,
+): void {
+  const index = native.engineSavepointRecoveries.indexOf(recovery);
+  if (index !== -1) native.engineSavepointRecoveries.splice(index, 1);
+}
+
+/**
+ * Records `cause` on the innermost acquired driver savepoint of `native`,
+ * whose rollback then owns restoring it, or dooms the transaction when no
+ * driver savepoint is open.
+ */
+export function recordRecoveryFailureOrDoom(
+  native: NativeTransactionState,
+  cause: unknown,
+): void {
+  const recovery = native.engineSavepointRecoveries.at(-1);
+  if (recovery === undefined) doomNativeTransaction(native, cause);
+  else recovery.failure ??= { cause };
+}
+
+/**
+ * Records an effect-bearing failure no proof cleared on the active savepoint
+ * frame of `native`, which may then only be rolled back. Returns whether a
+ * frame was open to record it.
+ */
+export function recordFrameEffectFailure(
+  native: NativeTransactionState,
+  cause: unknown,
+): boolean {
+  const frame = native.savepointFrames.at(-1);
+  if (frame === undefined) return false;
+  if (frame.status === "open") frame.status = "pending";
+  frame.hasEffect = true;
+  frame.failure ??= { cause };
+  return true;
+}
+
+/**
+ * THE attribution of an effect-bearing failure no proof cleared to the
+ * innermost unit that can restore it: the active savepoint frame, else the
+ * innermost acquired driver savepoint, else the transaction itself (doom).
+ */
+export function attributeUnprovedEffectFailure(
+  native: NativeTransactionState,
+  cause: unknown,
+): void {
+  if (!recordFrameEffectFailure(native, cause)) {
+    recordRecoveryFailureOrDoom(native, cause);
+  }
+}
+
+/**
+ * Records that the engine aborted the innermost unit of `native` with
+ * `cause` (an engine SQLSTATE the driver reported): the active savepoint
+ * frame, else the innermost acquired driver savepoint, else the transaction,
+ * whose engine is then aborted.
+ */
+export function recordEngineAbort(
+  native: NativeTransactionState,
+  cause: unknown,
+): void {
+  const frame = native.savepointFrames.at(-1);
+  if (frame !== undefined) {
+    frame.status = "aborted";
+    frame.failure ??= { cause };
+    return;
+  }
+  const recovery = native.engineSavepointRecoveries.at(-1);
+  if (recovery === undefined) markNativeTransactionEngineAborted(native, cause);
+  else recovery.failure ??= { cause };
+}
+
+/**
+ * Replaces each failure recorded on `native` (its doom, its engine failure
+ * and its active savepoint frame's failure) with `failure` where `upgrades`
+ * says the newer failure explains it better.
+ */
+export function upgradeRecordedTransactionFailures(
+  native: NativeTransactionState,
+  failure: unknown,
+  upgrades: (recorded: unknown) => boolean,
+): void {
+  if (
+    native.doom.failure !== undefined &&
+    upgrades(native.doom.failure.cause)
+  ) {
+    native.doom.failure = { cause: failure };
+  }
+  if (
+    native.engine.failure !== undefined &&
+    upgrades(native.engine.failure.cause)
+  ) {
+    native.engine.failure = { cause: failure };
+  }
+  const frame = native.savepointFrames.at(-1);
+  if (frame?.failure !== undefined && upgrades(frame.failure.cause)) {
+    frame.failure = { cause: failure };
+  }
+}
+
+/** Whether the engine itself ended the native transaction of `native`. */
+export function isNativeTransactionEngineEnded(
+  native: NativeTransactionState,
+): boolean {
+  return native.engine.status === "ended";
+}
+
+/**
+ * Whether no recoverable unit is open on `native`: no TypeGraph savepoint
+ * frame and no acquired driver savepoint, so a failure can only be the
+ * transaction's own.
+ */
+export function isOutsideRecoverableUnits(
+  native: NativeTransactionState,
+): boolean {
+  return (
+    native.savepointFrames.length === 0 &&
+    native.engineSavepointRecoveries.length === 0
+  );
+}
+
+/**
+ * The pending liveness uncertainty of `native`: the failure record a probe
+ * is started for, which {@link clearNativeTransactionNeedsProbe} clears only
+ * while it is still current.
+ */
+export function pendingLivenessUncertainty(
+  native: NativeTransactionState,
+): NativeTransactionState["engine"]["failure"] {
+  return native.engine.failure;
+}
+
 /**
  * Raises {@link TransactionDoomedError}, with what doomed it as the cause,
  * when the native transaction of `native` is doomed

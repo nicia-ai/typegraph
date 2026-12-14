@@ -2,11 +2,11 @@ import { createClient } from "@libsql/client";
 import { drizzle } from "drizzle-orm/libsql";
 import { describe, expect, it, vi } from "vitest";
 
+import { isLocalLibsqlClient } from "../../../src/backend/drizzle/execution/libsql-client";
 import {
   type AnySqliteDatabase,
   createSqliteExecutionAdapter,
 } from "../../../src/backend/drizzle/execution/sqlite-execution";
-import { isLocalLibsqlClient } from "../../../src/backend/drizzle/libsql-client";
 import { D1_MAX_BIND_PARAMETERS } from "../../../src/backend/types";
 import { CompilerInvariantError } from "../../../src/errors";
 import { createTestDatabase } from "../../test-utils";

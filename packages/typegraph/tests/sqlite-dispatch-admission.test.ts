@@ -11,7 +11,11 @@ import {
   createSqliteExecutionAdapter,
   type SqliteExecutionAdapter,
 } from "../src/backend/drizzle/execution/sqlite-execution";
-import { type DispatchSlot } from "../src/backend/transaction-gate";
+import {
+  closeTransactionExecution,
+  mintBoundTransactionExecution,
+  type TransactionExecution,
+} from "../src/backend/drizzle/execution/transaction-execution";
 import { TransactionClosedError, TransactionDoomedError } from "../src/errors";
 import {
   markNativeTransactionEngineEnded,
@@ -81,7 +85,7 @@ const ENTRY_POINTS: readonly EntryPoint[] = [
     driver: "compiled",
     dispatch: (adapter, id) =>
       requireMember(adapter.executePreparedRunBatch, "executePreparedRunBatch")(
-        requireMember(adapter.dispatch, "dispatch"),
+        adapter.execution as TransactionExecution,
         "INSERT INTO admission_rows (id) VALUES (?)",
         [[id]],
       ),
@@ -134,20 +138,17 @@ function bind(
   // An engine that ends in the dispatch still reads open when the statement is
   // admitted, so only the driver failure's own settlement can record the end.
   let engineReads = 0;
-  const slot: DispatchSlot = {
-    dispatchNative: native,
-    dispatchClosed: options.closed ?? false,
-    dispatchEngineOpen: () =>
+  const execution = mintBoundTransactionExecution(
+    native ?? resolveNativeTransactionState({}),
+    () =>
       options.engineEndsInDispatch !== true ||
       // D2′: only a transaction an untrusted path ran on reads the engine
       // at admission; a trusted one reads it first in the failure's turn.
       (native?.untrustedRan === true && engineReads++ === 0),
-    dispatchGrantedQuery: undefined,
-    dispatchGrantedCleanup: undefined,
-    dispatchExecutor: undefined,
-  };
-  // The execution adapter's binding pointer is the one mutable member.
-  (adapter as { dispatch: DispatchSlot | undefined }).dispatch = slot;
+  );
+  if (options.closed === true) closeTransactionExecution(execution);
+  // The execution adapter's execution is the one mutable member.
+  adapter.execution = execution;
 }
 
 /** The dispatch's synchronous throw or eventual rejection, if any. */

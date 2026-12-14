@@ -1,0 +1,496 @@
+/**
+ * THE transaction-execution capability (design §C): the only module that
+ * mints the execution an adapter admits its physical dispatches through, and
+ * the only module that hands SQL to a driver handle (`db.run`, `db.execute`,
+ * an awaited Drizzle query builder, `db.transaction`).
+ *
+ * Every execution adapter carries one {@link Execution}:
+ *
+ * - {@link ROOT_EXECUTION} on a backend over a database (no transaction):
+ *   its statements are not dispatches of any native transaction;
+ * - a {@link TransactionExecution} minted for a transaction backend when it
+ *   is built ({@link mintTransactionExecution}), or for a backend built over
+ *   a caller's transaction handle at construction
+ *   ({@link adoptCallerTransaction}). Every dispatch through it is admitted
+ *   (R1-SPEC D1/D2′) immediately before the driver call and its rejection is
+ *   recorded in the driver's own turn (D3). There is no unbound state: an
+ *   execution the Store gate has not bound resolves its native transaction
+ *   itself on its first dispatch.
+ *
+ * An execution is a plain record carrying a brand under the registry-shared
+ * key, so a copy of the package (ESM or CJS) admits through a record another
+ * copy minted (`REGISTRY_LAYOUT` refuses a mixed pair whose layouts differ).
+ * An object without the brand (a forged one) is refused before any SQL.
+ */
+
+import { CompilerInvariantError, TransactionClosedError } from "../../../errors";
+import type { SqlFragment } from "../../../query/sql-fragment";
+import {
+  type NativeTransactionState,
+  resolveNativeTransactionState,
+  resolveNativeTransactionStateOfHandle,
+} from "../../../store/native-transaction-state";
+import {
+  attachLazyBackendExecution,
+  lazyBackendExecution,
+} from "../../lazy-backend";
+import type { NativeHandle } from "../../native-transaction-handle";
+import { nativeTransactionRegistry } from "../../native-transaction-registry";
+import {
+  admitDispatch,
+  classifyDispatchSql,
+  type DispatchKind,
+  grantedDispatchCleanup,
+} from "../../transaction-gate";
+
+const EXECUTION_BRAND: unique symbol =
+  nativeTransactionRegistry.transactionExecutionKey as never;
+
+declare const ROOT_BRAND: unique symbol;
+declare const TRANSACTION_BRAND: unique symbol;
+
+/** The execution of a backend over a database: no native transaction. */
+export type RootExecution = Readonly<{ [ROOT_BRAND]: true }>;
+
+/** The execution of one native transaction: every dispatch is admitted. */
+export type TransactionExecution = Readonly<{ [TRANSACTION_BRAND]: true }>;
+
+export type Execution = RootExecution | TransactionExecution;
+
+/** What the liveness probe dispatches `SELECT 1` through. */
+export type ProbeExecutor = Readonly<{
+  execute: (query: SqlFragment) => Promise<readonly unknown[]>;
+}>;
+
+/**
+ * The record behind an execution. Its layout is part of the registry layout:
+ * a record minted by one package copy is read by another.
+ */
+interface ExecutionRecord {
+  [EXECUTION_BRAND]: "root" | "transaction";
+  /** The native transaction, once bound or resolved. */
+  native: NativeTransactionState | undefined;
+  /** The backend a transaction execution resolves its native state from. */
+  nativeSource: object | undefined;
+  closed: boolean;
+  /** The driver's synchronous engine-open reading (D2′), when it has one. */
+  engineOpen: (() => boolean) | undefined;
+  /** The one compiled statement `compile` resolved a cleanup grant for. */
+  grantedQuery: object | undefined;
+  grantedCleanup: "rollback" | "release" | undefined;
+  /** The liveness probe's capability: an adapter admitting through this execution. */
+  executor: ProbeExecutor | undefined;
+}
+
+function createRecord(
+  brand: "root" | "transaction",
+  native: NativeTransactionState | undefined,
+  nativeSource: object | undefined,
+  engineOpen: (() => boolean) | undefined,
+): ExecutionRecord {
+  // Every field is present, so every record shares one layout.
+  return {
+    native,
+    nativeSource,
+    closed: false,
+    engineOpen,
+    grantedQuery: undefined,
+    grantedCleanup: undefined,
+    executor: undefined,
+    [EXECUTION_BRAND]: brand,
+  };
+}
+
+/** The execution of every backend over a database. */
+export const ROOT_EXECUTION: RootExecution = Object.freeze(
+  createRecord("root", undefined, undefined, undefined),
+) as unknown as RootExecution;
+
+/**
+ * The record behind `execution`, or `undefined` for a root execution. An
+ * object that is neither is refused before any SQL.
+ */
+function transactionRecord(execution: Execution): ExecutionRecord | undefined {
+  const brand = (execution as Partial<ExecutionRecord>)[EXECUTION_BRAND];
+  if (brand === "transaction") return execution as unknown as ExecutionRecord;
+  if (brand === "root") return undefined;
+  throw new CompilerInvariantError(
+    "A statement was dispatched through an object that is not a transaction execution.",
+  );
+}
+
+/** The native transaction `record` admits on, resolved when not bound. */
+function recordNative(record: ExecutionRecord): NativeTransactionState {
+  if (record.native !== undefined) return record.native;
+  if (record.nativeSource === undefined) {
+    throw new CompilerInvariantError(
+      "A transaction execution has no native transaction to admit its dispatches on.",
+    );
+  }
+  const native = resolveNativeTransactionState(record.nativeSource);
+  record.native = native;
+  return native;
+}
+
+/**
+ * Mints the execution of the transaction backend `backend` is: its dispatches
+ * are admitted on the native transaction `backend` resolves to (or the one
+ * the Store gate binds, {@link bindTransactionExecution}), with
+ * `engineOpen` as the driver's engine-open reading and `executor` as the
+ * transaction's liveness-probe capability. Kept on `backend` for the gate
+ * and the transaction's own trusted import.
+ */
+export function mintTransactionExecution(
+  backend: object,
+  executor: ProbeExecutor,
+  engineOpen: (() => boolean) | undefined,
+): TransactionExecution {
+  const record = createRecord("transaction", undefined, backend, engineOpen);
+  record.executor = executor;
+  if (!attachLazyBackendExecution(backend, record)) {
+    throw new CompilerInvariantError(
+      "A bundled transaction backend has no lazy state to keep its transaction execution on.",
+    );
+  }
+  return record as unknown as TransactionExecution;
+}
+
+/**
+ * Mints a transaction execution bound to `native` from the start, with
+ * `engineOpen` as the driver's engine-open reading: the execution of a driver
+ * adapter its caller binds directly, with no transaction backend of its own.
+ */
+export function mintBoundTransactionExecution(
+  native: NativeTransactionState,
+  engineOpen: (() => boolean) | undefined,
+): TransactionExecution {
+  return createRecord(
+    "transaction",
+    native,
+    undefined,
+    engineOpen,
+  ) as unknown as TransactionExecution;
+}
+
+/**
+ * Mints the execution of a backend built over the caller's transaction
+ * handle `handle`: every statement the backend issues on the handle directly
+ * (its DDL, statistics, catalog and query-builder routes) is a dispatch of
+ * the native transaction the handle runs in, resolved once, here, while the
+ * transaction is open. A handle keeps naming that transaction after the
+ * engine ends it, so a later dispatch is still admitted on its state, and
+ * refused once it ended.
+ */
+export function adoptCallerTransaction(
+  handle: NativeHandle,
+): TransactionExecution {
+  const engineOpen =
+    handle.kind === "pinned" ? handle.isOpen
+    : handle.kind === "connection" ? handle.isTransactionOpen
+    : undefined;
+  return createRecord(
+    "transaction",
+    resolveNativeTransactionStateOfHandle(handle),
+    undefined,
+    engineOpen,
+  ) as unknown as TransactionExecution;
+}
+
+/** The transaction execution kept on `backend`, when it has one. */
+export function transactionExecutionOf(
+  backend: object,
+): TransactionExecution | undefined {
+  return lazyBackendExecution(backend) as TransactionExecution | undefined;
+}
+
+/**
+ * The transaction execution of `backend`, a bundled transaction backend that
+ * runs its own statements with no Store gate wrapping it (a trusted import's
+ * owned transaction): its dispatches admit on the native transaction
+ * `backend` resolves to, and are refused once the transaction closes.
+ */
+export function requireTransactionExecution(
+  backend: object,
+): TransactionExecution {
+  const execution = transactionExecutionOf(backend);
+  if (execution === undefined) {
+    throw new CompilerInvariantError(
+      "A bundled transaction backend has no transaction execution to admit its statements through.",
+    );
+  }
+  return execution;
+}
+
+/**
+ * Binds `execution` to `native`, the transaction the Store gate opened its
+ * session on, unless it is bound already. A transaction execution admits on
+ * the one native transaction it was minted for, for its whole life: a later
+ * gate over the same backend that resolves a different state (the engine
+ * ended the transaction, and the connection's identity moved on) does not
+ * rebind it, so its dispatches keep being refused by the ended one.
+ */
+export function bindTransactionExecution(
+  execution: TransactionExecution,
+  native: NativeTransactionState,
+): void {
+  const record = execution as unknown as ExecutionRecord;
+  record.native ??= native;
+}
+
+/**
+ * Closes `execution`, a transaction's: every later dispatch through it is
+ * refused. A root execution has no transaction lifetime to close.
+ */
+export function closeTransactionExecution(execution: Execution): void {
+  const record = transactionRecord(execution);
+  if (record !== undefined) record.closed = true;
+}
+
+/**
+ * The liveness probe's view of `execution` when it admits on `native` and has
+ * a probe capability: whether it closed, the driver's engine-open reading,
+ * and the executor. `undefined` otherwise (the probe then fails closed).
+ */
+export function executionProbe(
+  execution: TransactionExecution | undefined,
+  native: NativeTransactionState,
+):
+  | Readonly<{
+      closed: boolean;
+      engineOpen: (() => boolean) | undefined;
+      executor: ProbeExecutor;
+    }>
+  | undefined {
+  if (execution === undefined) return undefined;
+  const record = execution as unknown as ExecutionRecord;
+  if (record.executor === undefined || recordNative(record) !== native) {
+    return undefined;
+  }
+  return {
+    closed: record.closed,
+    engineOpen: record.engineOpen,
+    executor: record.executor,
+  };
+}
+
+/** Whether `execution` is a transaction's (not the root execution). */
+export function isTransactionExecution(
+  execution: Execution,
+): execution is TransactionExecution {
+  return transactionRecord(execution) !== undefined;
+}
+
+/**
+ * THE admission of one physical statement of kind `kind` (R1-SPEC D1/D2′).
+ * Returns the kind to record its rejection with, or `undefined` on a root
+ * execution, which admits no native transaction's statements.
+ */
+export function admitExecutionDispatch(
+  execution: Execution,
+  kind: DispatchKind,
+  cleanup?: "rollback" | "release",
+): DispatchKind | undefined {
+  const record = transactionRecord(execution);
+  if (record === undefined) return undefined;
+  if (record.closed) throw new TransactionClosedError();
+  admitDispatch(
+    recordNative(record),
+    kind,
+    false,
+    record.engineOpen,
+    cleanup,
+  );
+  return kind;
+}
+
+/**
+ * THE admission of a native atomic batch (R1-SPEC D1′): one indivisible
+ * effect-bearing dispatch, admitted once immediately before submission.
+ */
+export function admitNativeBatchDispatch(
+  execution: Execution,
+): DispatchKind | undefined {
+  return admitExecutionDispatch(execution, "effect");
+}
+
+/** Admits one compiled statement and returns its dispatch kind. */
+export function admitCompiledDispatch(
+  execution: Execution,
+  compiled: Readonly<{ sql: string }>,
+): DispatchKind | undefined {
+  const record = transactionRecord(execution);
+  if (record === undefined) return undefined;
+  const kind = classifyDispatchSql(compiled.sql);
+  return admitExecutionDispatch(
+    execution,
+    kind,
+    kind === "control" ? takeCleanupGrant(record, compiled) : undefined,
+  );
+}
+
+/**
+ * Admits one uncompiled statement whose leading SQL text is `sqlText`, with
+ * the cleanup grant `query` itself carries.
+ */
+export function admitQueryDispatch(
+  execution: Execution,
+  query: object,
+  sqlText: string,
+): DispatchKind | undefined {
+  const record = transactionRecord(execution);
+  if (record === undefined) return undefined;
+  const kind = classifyDispatchSql(sqlText);
+  return admitExecutionDispatch(
+    execution,
+    kind,
+    kind === "control" ?
+      resolveCleanupGrant(record, query, sqlText)
+    : undefined,
+  );
+}
+
+/**
+ * Grants `compiled`, a savepoint unit's own `ROLLBACK TO` or `RELEASE`, that
+ * unit's token for its next admission on `execution`: the owning unit's
+ * cleanup is admitted after the ended check even while a failure it is
+ * restoring holds every other dispatch refused (R1-SPEC D2′ exception).
+ */
+export function grantUnitCleanup(
+  execution: Execution,
+  compiled: object,
+  cleanup: "rollback" | "release",
+): void {
+  const record = transactionRecord(execution);
+  if (record === undefined) return;
+  record.grantedQuery = compiled;
+  record.grantedCleanup = cleanup;
+}
+
+/** Remembers the cleanup grant `query` carries for its compiled form. */
+export function noteCompiledCleanupGrant(
+  execution: Execution,
+  query: object,
+  compiled: Readonly<{ sql: string }>,
+): void {
+  const record = transactionRecord(execution);
+  if (record === undefined) return;
+  resolveCleanupGrant(record, query, compiled.sql, compiled);
+}
+
+/** Records a driver rejection of a statement `execution` admitted (D3). */
+export function rejectExecutionDispatch(
+  execution: Execution,
+  kind: DispatchKind,
+  error: unknown,
+): void {
+  const record = transactionRecord(execution);
+  if (record === undefined) return;
+  admitDispatch(
+    recordNative(record),
+    kind,
+    record.closed,
+    record.engineOpen,
+    undefined,
+    { status: "rejected", error },
+  );
+}
+
+function resolveCleanupGrant(
+  record: ExecutionRecord,
+  query: object,
+  sqlText: string,
+  compiled?: object,
+): "rollback" | "release" | undefined {
+  if (classifyDispatchSql(sqlText) !== "control") return undefined;
+  const grant = grantedDispatchCleanup(query, recordNative(record));
+  const cleanup =
+    grant === "rollback" || grant === "release" ? grant : undefined;
+  if (compiled !== undefined && cleanup !== undefined) {
+    record.grantedQuery = compiled;
+    record.grantedCleanup = cleanup;
+  }
+  return cleanup;
+}
+
+function takeCleanupGrant(
+  record: ExecutionRecord,
+  compiled: object,
+): "rollback" | "release" | undefined {
+  if (record.grantedQuery !== compiled) return undefined;
+  const cleanup = record.grantedCleanup;
+  record.grantedQuery = undefined;
+  record.grantedCleanup = undefined;
+  return cleanup;
+}
+
+/** A Durable Object storage client's async transaction runner. */
+type StorageTransactionRunner = Readonly<{
+  transaction: <T>(run: () => Promise<T>) => Promise<T>;
+}>;
+
+/**
+ * Opens a Durable Object storage transaction (`ctx.storage.transaction`) and
+ * runs `run` in it: the opener's BEGIN, on a database, never a dispatch of
+ * another transaction.
+ */
+export function openStorageTransaction<T>(
+  storage: StorageTransactionRunner,
+  run: () => Promise<T>,
+): Promise<T> {
+  return storage.transaction(run);
+}
+
+/** A driver client that executes one SQL text (libSQL `execute`). */
+type TextExecuteClient<TResult> = Readonly<{
+  execute: (statement: string) => Promise<TResult>;
+}>;
+
+/**
+ * Executes the SQL text `statement` on the driver client `client`, a
+ * dispatch admitted on `execution` whose rejection is recorded in its own
+ * turn. Returns the driver's raw result.
+ */
+export async function executeOnClient<TResult>(
+  execution: Execution,
+  client: TextExecuteClient<TResult>,
+  statement: string,
+): Promise<TResult> {
+  const kind = admitExecutionDispatch(
+    execution,
+    classifyDispatchSql(statement),
+  );
+  try {
+    return await client.execute(statement);
+  } catch (error) {
+    if (kind !== undefined) rejectExecutionDispatch(execution, kind, error);
+    throw error;
+  }
+}
+
+/**
+ * A driver client that runs a multi-statement script in one round trip:
+ * libSQL's `executeMultiple` or PGlite's `exec`.
+ */
+type ScriptClient =
+  | Readonly<{ executeMultiple: (script: string) => Promise<unknown> }>
+  | Readonly<{ exec: (script: string) => Promise<unknown> }>;
+
+/**
+ * Runs the multi-statement script `script` on `client`: provisioning DDL, one
+ * effect-bearing dispatch admitted on `execution` and recorded on rejection.
+ */
+export async function executeScriptOnClient(
+  execution: Execution,
+  client: ScriptClient,
+  script: string,
+): Promise<void> {
+  const kind = admitExecutionDispatch(execution, "effect");
+  try {
+    await ("executeMultiple" in client ?
+      client.executeMultiple(script)
+    : client.exec(script));
+  } catch (error) {
+    if (kind !== undefined) rejectExecutionDispatch(execution, kind, error);
+    throw error;
+  }
+}

@@ -86,7 +86,7 @@ export type SavepointGuard = (
 type SessionSavepointPort = Readonly<{
   /** Issues one savepoint control statement on the enclosing session handle. */
   executeControl: (statement: string) => Promise<unknown>;
-  executeCleanup?: (statement: string) => Promise<unknown>;
+  executeCleanup?: ((statement: string) => Promise<unknown>) | undefined;
   enterDriverScope?: DriverSavepointScope | undefined;
   guardSavepoint?: SavepointGuard | undefined;
 }>;

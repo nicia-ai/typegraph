@@ -26,7 +26,6 @@ import {
   registerLazyBundledSavepointResolver,
 } from "./bundled-member-trust";
 import { nativeTransactionRegistry } from "./native-transaction-registry";
-import type { DispatchSlot } from "./transaction-gate";
 
 /** One group: today's construction call for a set of members, run with one transaction's context. */
 export type LazyMemberGroup<Context> = Readonly<{
@@ -60,38 +59,36 @@ export type LazyGroupMembers<
 
 const LAZY_STATE: unique symbol =
   nativeTransactionRegistry.lazyStateKey as never;
-const LAZY_DISPATCH_BINDER: unique symbol =
-  nativeTransactionRegistry.lazyDispatchBinderKey as never;
+const LAZY_EXECUTION: unique symbol =
+  nativeTransactionRegistry.transactionExecutionKey as never;
 const FLAG_BUNDLED = 1;
 const FLAG_MUTATED = 2;
 const FLAG_HAS_OWN_MEMBERS = 4;
-const FLAG_DISPATCH_SLOT = 8;
 
 /**
- * The dispatch slot a transaction backend's execution adapters admit through:
- * its own lazy state, whose fields hold the binding, so a transaction builds
- * no object for it. Kept readable under a private key once every group is
- * built and the state itself is dropped.
+ * Keeps `execution`, the transaction execution minted for the transaction
+ * backend `backend` (`transaction-execution.ts`), on its own lazy state, so
+ * the Store gate reaches it with no registry operation. Kept readable under
+ * a private key once every group is built and the state itself is dropped.
+ * `false` when `backend` has no lazy state.
  */
-export function registerLazyBackendDispatchBinder(
+export function attachLazyBackendExecution(
   backend: object,
-): DispatchSlot | undefined {
+  execution: object,
+): boolean {
   const state = (backend as LazyTarget<unknown>)[LAZY_STATE];
-  if (state === undefined) return undefined;
-  state.flags |= FLAG_DISPATCH_SLOT;
-  return state;
+  if (state === undefined) return false;
+  state.execution = execution;
+  return true;
 }
 
-/** The dispatch slot {@link registerLazyBackendDispatchBinder} registered. */
-export function lazyBackendDispatchBinder(
-  backend: object,
-): DispatchSlot | undefined {
+/** The execution {@link attachLazyBackendExecution} kept on `backend`. */
+export function lazyBackendExecution(backend: object): object | undefined {
   const target = backend as LazyTarget<unknown> & {
-    [LAZY_DISPATCH_BINDER]?: DispatchSlot;
+    [LAZY_EXECUTION]?: object;
   };
   const state = target[LAZY_STATE];
-  if (state === undefined) return target[LAZY_DISPATCH_BINDER];
-  return (state.flags & FLAG_DISPATCH_SLOT) === 0 ? undefined : state;
+  return state === undefined ? target[LAZY_EXECUTION] : state.execution;
 }
 
 const LAZY_TARGETS = nativeTransactionRegistry.lazyTargets as WeakMap<
@@ -440,7 +437,7 @@ type LazyFactoryMeta = Readonly<{
 }>;
 
 /** Mutable monomorphic per-transaction lazy state stored under one private symbol. */
-interface LazyTargetState<Context> extends DispatchSlot {
+interface LazyTargetState<Context> {
   context: Context | undefined;
   hasContext: boolean;
   built: number;
@@ -451,6 +448,8 @@ interface LazyTargetState<Context> extends DispatchSlot {
   eagerRaw: Record<string, unknown> | undefined;
   eagerKeys: EagerKeysByGroup | undefined;
   flags: number;
+  /** The transaction execution of a transaction backend, once minted. */
+  execution: object | undefined;
 }
 
 /** The private state is absent once every group is built and the object is no longer extensible. */
@@ -474,7 +473,7 @@ type EagerKeysByGroup = readonly (readonly string[] | undefined)[];
 let buildingGroupName: string | undefined;
 
 function isPrivateKey(key: PropertyKey): boolean {
-  return key === LAZY_STATE || key === LAZY_DISPATCH_BINDER;
+  return key === LAZY_STATE || key === LAZY_EXECUTION;
 }
 
 function groupAt<Context>(
@@ -841,8 +840,10 @@ function createLazyHandler<Context>(
       if (eagerKeys !== undefined) {
         LAZY_FROZEN_EAGER_KEYS.set(target, eagerKeys);
       }
-      if ((state.flags & FLAG_DISPATCH_SLOT) !== 0) {
-        Reflect.defineProperty(target, LAZY_DISPATCH_BINDER, { value: state });
+      if (state.execution !== undefined) {
+        Reflect.defineProperty(target, LAZY_EXECUTION, {
+          value: state.execution,
+        });
       }
     }
     Reflect.deleteProperty(target, LAZY_STATE);
@@ -1244,12 +1245,7 @@ export function createLazyBackendFactory<Context, Backend extends object>(
       eagerRaw: undefined,
       eagerKeys: undefined,
       flags: 0,
-      dispatchNative: undefined,
-      dispatchClosed: false,
-      dispatchEngineOpen: undefined,
-      dispatchGrantedQuery: undefined,
-      dispatchGrantedCleanup: undefined,
-      dispatchExecutor: undefined,
+      execution: undefined,
     };
     const target: LazyTarget<Context> = {
       [LAZY_STATE]: state,

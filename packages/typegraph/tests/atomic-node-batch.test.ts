@@ -19,7 +19,7 @@ import {
   resolveBundledRootAtomicNodeBatch,
   withAtomicMutationProgramDispatchObserver,
 } from "../src/backend/capabilities/atomic-mutation-program";
-import { detectLibsqlTransactionMode } from "../src/backend/drizzle/libsql-client";
+import { detectLibsqlTransactionMode } from "../src/backend/drizzle/execution/libsql-client";
 import { tables as sqliteTables } from "../src/backend/drizzle/schema/sqlite";
 import { createSqliteBackend } from "../src/backend/drizzle/sqlite";
 import { createLibsqlBackend } from "../src/backend/sqlite/libsql";

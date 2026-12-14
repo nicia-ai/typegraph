@@ -16,8 +16,12 @@ import {
   type AnySqliteDatabase,
   createSqliteExecutionAdapter,
 } from "../src/backend/drizzle/execution/sqlite-execution";
+import {
+  closeTransactionExecution,
+  type Execution,
+  mintBoundTransactionExecution,
+} from "../src/backend/drizzle/execution/transaction-execution";
 import type { CompiledSqlQuery } from "../src/backend/drizzle/execution/types";
-import type { DispatchSlot } from "../src/backend/transaction-gate";
 import { TransactionClosedError, TransactionDoomedError } from "../src/errors";
 import {
   markNativeTransactionEngineEnded,
@@ -26,7 +30,7 @@ import {
 } from "../src/store/native-transaction-state";
 
 interface BatchAdapter {
-  dispatch: DispatchSlot | undefined;
+  execution: Execution;
   executeAtomicBatch?: (
     statements: readonly CompiledSqlQuery[],
   ) => Promise<readonly (readonly unknown[])[]>;
@@ -138,14 +142,12 @@ function bind(
   native: NativeTransactionState | undefined,
   options: Readonly<{ closed?: boolean; engineOpen?: () => boolean }> = {},
 ): void {
-  adapter.dispatch = {
-    dispatchNative: native,
-    dispatchClosed: options.closed ?? false,
-    dispatchEngineOpen: options.engineOpen,
-    dispatchGrantedQuery: undefined,
-    dispatchGrantedCleanup: undefined,
-    dispatchExecutor: undefined,
-  };
+  const execution = mintBoundTransactionExecution(
+    native ?? resolveNativeTransactionState({}),
+    options.engineOpen,
+  );
+  if (options.closed === true) closeTransactionExecution(execution);
+  adapter.execution = execution;
 }
 
 function executeBatch(adapter: BatchAdapter): Promise<unknown> {

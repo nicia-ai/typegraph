@@ -21,7 +21,7 @@ const REGISTRY_KEY = typeGraphGlobalSymbol("native-transaction-registry");
 // Bump when the shared record or any of its payloads changes incompatibly.
 // That includes NativeTransactionState as later slices add or reinterpret
 // fields, as well as the kind and meaning of the identity evidence in each map.
-const REGISTRY_LAYOUT = 13;
+const REGISTRY_LAYOUT = 14;
 
 type BundledMemberFunction = (...args: readonly unknown[]) => unknown;
 
@@ -112,7 +112,12 @@ type NativeTransactionRegistry = Readonly<{
   >;
   schemaClearFences: WeakMap<object, SchemaClearFence>;
   lazyStateKey: symbol;
-  lazyDispatchBinderKey: symbol;
+  /**
+   * The brand of a transaction execution record and the key a materialized
+   * lazy transaction backend keeps its execution under
+   * (`drizzle/execution/transaction-execution.ts`).
+   */
+  transactionExecutionKey: symbol;
   lazyTargets: WeakMap<object, object>;
   lazyFrozenBundled: WeakSet<object>;
   lazyFrozenMutated: WeakSet<object>;
@@ -192,7 +197,7 @@ function createNativeTransactionRegistry(): NativeTransactionRegistry {
     >(),
     schemaClearFences: new WeakMap<object, SchemaClearFence>(),
     lazyStateKey: Symbol("lazyBackendState"),
-    lazyDispatchBinderKey: Symbol("lazyBackendDispatchBinder"),
+    transactionExecutionKey: Symbol("transactionExecution"),
     lazyTargets: new WeakMap<object, object>(),
     lazyFrozenBundled: new WeakSet<object>(),
     lazyFrozenMutated: new WeakSet<object>(),
@@ -299,8 +304,8 @@ function isCompatibleRegistry(
     value.schemaClearFences instanceof WeakMap &&
     "lazyStateKey" in value &&
     typeof value.lazyStateKey === "symbol" &&
-    "lazyDispatchBinderKey" in value &&
-    typeof value.lazyDispatchBinderKey === "symbol" &&
+    "transactionExecutionKey" in value &&
+    typeof value.transactionExecutionKey === "symbol" &&
     "lazyTargets" in value &&
     value.lazyTargets instanceof WeakMap &&
     "lazyFrozenBundled" in value &&

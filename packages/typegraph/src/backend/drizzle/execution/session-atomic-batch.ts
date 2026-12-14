@@ -1,5 +1,10 @@
 import { CompilerInvariantError } from "../../../errors";
-import type { NativeTransactionState } from "../../../store/native-transaction-state";
+import {
+  closeEngineSavepointRecovery,
+  type EngineSavepointRecovery,
+  type NativeTransactionState,
+  openEngineSavepointRecovery,
+} from "../../../store/native-transaction-state";
 import type {
   AtomicSqlBatchExecutor,
   CompiledAtomicSqlStatement,
@@ -12,13 +17,20 @@ import {
   SavepointRecoveryFailure,
 } from "../../session-savepoint";
 import { settleMember } from "../../transaction-gate";
-import type { SqlExecutionAdapter } from "./types";
+import { grantUnitCleanup } from "./transaction-execution";
+import type { DispatchAdmitting, SqlExecutionAdapter } from "./types";
 
 type SessionAtomicBatchExecution = Readonly<{
   executeCompiled: NonNullable<SqlExecutionAdapter["executeCompiled"]>;
   runExclusive: NonNullable<SqlExecutionAdapter["runExclusive"]>;
   enterDriverScope?: DriverSavepointScope | undefined;
   guardSavepoint?: SavepointGuard | undefined;
+  /**
+   * The adapter whose execution admits the session's statements: the
+   * program savepoint's own `ROLLBACK TO` and `RELEASE` are granted the
+   * program's unit token there, as the cleanup of the unit it owns.
+   */
+  cleanupGrantTarget?: DispatchAdmitting | undefined;
   /**
    * The native transaction the session runs on. A program binds the driver
    * rejections of its statements to its own recoverable unit there, and
@@ -34,9 +46,6 @@ type SessionAtomicBatchAdapter = Readonly<{
 }>;
 
 const ATOMIC_PROGRAM_SAVEPOINT = "typegraph_atomic_program";
-
-type EngineSavepointRecovery =
-  NativeTransactionState["engineSavepointRecoveries"][number];
 
 /** Dooms the native transaction with a program failure it cannot restore. */
 function settleProgramFailure(
@@ -58,8 +67,7 @@ function endEngineRecovery(
   engineRecovery: EngineSavepointRecovery,
   restoredFailure: unknown,
 ): void {
-  const index = native.engineSavepointRecoveries.indexOf(engineRecovery);
-  if (index !== -1) native.engineSavepointRecoveries.splice(index, 1);
+  closeEngineSavepointRecovery(native, engineRecovery);
   if (
     engineRecovery.failure !== undefined &&
     engineRecovery.failure.cause !== restoredFailure
@@ -89,11 +97,26 @@ export function createSessionAtomicBatchAdapter(
     runExclusive,
     enterDriverScope,
     guardSavepoint,
+    cleanupGrantTarget,
     nativeState,
   } = execution;
   const port = {
     executeControl: (statement: string) =>
       executeCompiled({ sql: statement, params: [] }),
+    // `runSessionSavepoint` sends only its own savepoint's `ROLLBACK TO` and
+    // `RELEASE` through the cleanup port.
+    executeCleanup:
+      cleanupGrantTarget === undefined ? undefined : (
+        (statement: string) => {
+          const compiled = { sql: statement, params: [] };
+          grantUnitCleanup(
+            cleanupGrantTarget.execution,
+            compiled,
+            statement.startsWith("ROLLBACK") ? "rollback" : "release",
+          );
+          return executeCompiled(compiled);
+        }
+      ),
     enterDriverScope,
     guardSavepoint,
   };
@@ -111,7 +134,7 @@ export function createSessionAtomicBatchAdapter(
           failure: undefined,
         };
         const native = nativeState?.();
-        native?.engineSavepointRecoveries.push(recovery);
+        if (native !== undefined) openEngineSavepointRecovery(native, recovery);
         let restoredFailure: unknown;
         try {
           // PostgreSQL protocol- and SQL-level prepared statements survive

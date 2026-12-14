@@ -18,16 +18,17 @@ import type {
   AtomicSqlBatchExecutor,
   CompiledAtomicSqlStatement,
 } from "../../capabilities/atomic-sql-program";
-import type { DispatchSlot } from "../../transaction-gate";
+import type { Execution } from "./transaction-execution";
 
 export type ExecutableSql = DrizzleSql | SqlFragment;
 
 /**
- * The transaction binding an execution adapter admits its own physical
- * dispatches through: written by the binding that runs on the adapter,
- * `undefined` while none does.
+ * The execution an adapter admits its own physical dispatches through
+ * (`transaction-execution.ts`): the root execution on a backend over a
+ * database, a transaction execution on a transaction backend or a backend
+ * over a caller's transaction handle.
  */
-export interface DispatchAdmitting { dispatch: DispatchSlot | undefined }
+export interface DispatchAdmitting { execution: Execution }
 
 export type CompiledSqlQuery = CompiledAtomicSqlStatement;
 

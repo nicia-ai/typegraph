@@ -48,8 +48,8 @@ type PostgresTransactionSession = Readonly<{
   enterDriverScope: DriverSavepointScope | undefined;
   /**
    * The session's own driver adapters, which admit every physical dispatch
-   * against the transaction binding their `dispatch` names. A driver scope
-   * entered later inherits the binding.
+   * through the transaction execution their `execution` names. A driver
+   * scope entered later inherits it.
    */
   outerOperation: PostgresDispatchAdapter;
   outerCompiled: PostgresDispatchAdapter;
@@ -167,8 +167,8 @@ export function createPostgresTransactionSession(
   async function enterDriverScope<T>(scope: () => Promise<T>): Promise<T> {
     return current().db.transaction(async (nested) => {
       const entered = bindScopeExecution(nested, options);
-      entered.operation.dispatch = outer.operation.dispatch;
-      entered.compiled.dispatch = outer.operation.dispatch;
+      entered.operation.execution = outer.operation.execution;
+      entered.compiled.execution = outer.operation.execution;
       openScopes.push(entered);
       let result: T;
       try {

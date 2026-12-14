@@ -15,7 +15,10 @@ import {
   type PostgresDispatchAdapter,
 } from "../src/backend/drizzle/execution/postgres-execution";
 import { createSerialExecutionAdapter } from "../src/backend/drizzle/execution/statement-queue";
-import { type DispatchSlot } from "../src/backend/transaction-gate";
+import {
+  closeTransactionExecution,
+  mintBoundTransactionExecution,
+} from "../src/backend/drizzle/execution/transaction-execution";
 import { TransactionClosedError, TransactionDoomedError } from "../src/errors";
 import {
   markNativeTransactionEngineEnded,
@@ -98,19 +101,16 @@ function bind(
   // An engine that ends in the dispatch still reads open when the statement is
   // admitted, so only the driver failure's own settlement can record the end.
   let engineReads = 0;
-  const slot: DispatchSlot = {
-    dispatchNative: native,
-    dispatchClosed: options.closed ?? false,
-    dispatchEngineOpen: () =>
+  const execution = mintBoundTransactionExecution(
+    native ?? resolveNativeTransactionState({}),
+    () =>
       options.engineEndsInDispatch !== true ||
       // D2′: only a transaction an untrusted path ran on reads the engine
       // at admission; a trusted one reads it first in the failure's turn.
       (native?.untrustedRan === true && engineReads++ === 0),
-    dispatchGrantedQuery: undefined,
-    dispatchGrantedCleanup: undefined,
-    dispatchExecutor: undefined,
-  };
-  adapter.dispatch = slot;
+  );
+  if (options.closed === true) closeTransactionExecution(execution);
+  adapter.execution = execution;
 }
 
 function deferred(): Readonly<{ promise: Promise<void>; resolve: () => void }> {

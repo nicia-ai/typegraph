@@ -21,6 +21,7 @@ import {
   type BundleVerdictOf,
   type ClaimsVerdictThunk,
 } from "../../backend/capabilities/resolve";
+import { mayContinueOn } from "../../backend/transaction-decision";
 import {
   type InsertUniqueParams,
   type KeptUniqueClaim,
@@ -44,7 +45,6 @@ import { type KindRegistry } from "../../registry/kind-registry";
 import { requireDefined } from "../../utils/presence";
 import { isPostgresFailedTransactionError } from "../../utils/sql-errors";
 import { encodeTupleKey } from "../../utils/tuple-key";
-import { activeSavepointFrame } from "../native-transaction-state";
 import {
   type OperationEntry,
   operationEntrySession,
@@ -871,13 +871,7 @@ async function issueClaimsBatched(
  */
 function canCompensateClaimWrite(operation: OperationEntry): boolean {
   const session = operationEntrySession(operation);
-  if (session === undefined) return true;
-  const native = session.native;
-  if (native.doom.failure !== undefined || native.engine.status !== "live") {
-    return false;
-  }
-  const frame = activeSavepointFrame(native);
-  return frame === undefined || frame.status === "open";
+  return session === undefined || mayContinueOn(session.native);
 }
 
 async function claimGroupThenWrite<T>(

@@ -102,7 +102,10 @@ import {
   type CompiledRowsSql,
 } from "../../query/sql-intent";
 import {
+  closeEngineSavepointRecovery,
+  type EngineSavepointRecovery,
   markCommitOutcomeManaged,
+  openEngineSavepointRecovery,
   refuseDoomedCommit,
   resolveNativeTransactionState,
   resolveNativeTransactionStateOfHandle,
@@ -245,8 +248,6 @@ import {
   SavepointRecoveryFailure,
 } from "../session-savepoint";
 import {
-  bindUngatedTransactionDispatchSlot,
-  requireTransactionDispatchSlot,
   settleMember,
 } from "../transaction-gate";
 import {
@@ -352,6 +353,11 @@ import {
   resolveSchemaProvisioning,
 } from "./engine/profile";
 import { holdBindingMembers } from "./engine/root-call-admission";
+import {
+  awaitBuilderOn,
+  executeOnPostgresHandle,
+  openDrizzleTransaction,
+} from "./execution/drizzle-dispatch";
 import { runMarkedPostgresTransaction } from "./execution/postgres-commit-outcome";
 import {
   type AnyPgDatabase,
@@ -365,12 +371,21 @@ import {
   isPgliteDatabase,
   isPostgresJsClient,
   PGLITE_MAX_BIND_PARAMETERS,
+  type PostgresDispatchAdapter,
   type PostgresExecutionAdapter,
   type PostgresExecutionAdapterOptions,
 } from "./execution/postgres-execution";
 import { createPostgresTransactionSession } from "./execution/postgres-transaction-session";
 import { createSessionAtomicBatchAdapter } from "./execution/session-atomic-batch";
 import { createSerialExecutionAdapter } from "./execution/statement-queue";
+import {
+  adoptCallerTransaction,
+  type Execution,
+  mintTransactionExecution,
+  requireTransactionExecution,
+  ROOT_EXECUTION,
+  type TransactionExecution,
+} from "./execution/transaction-execution";
 import { type ExecutableSql, toDrizzleSql } from "./execution/types";
 import { postgresInstantiateGraphTemplateStatement } from "./graph-template-sql";
 import {
@@ -877,6 +892,7 @@ function isTransactionRefusedDdl(ddl: string): boolean {
 
 /** Runs ONE DDL statement against `db` with no concurrency handling — see `EngineProvisioning.executeDdl`. */
 async function executeRawDdl(
+  execution: Execution,
   db: AnyPgDatabase,
   ddl: string,
   adapter?: PostgresExecutionAdapter,
@@ -885,7 +901,27 @@ async function executeRawDdl(
     await adapter.execute(portableSql.raw(ddl));
     return;
   }
-  await db.execute(sql.raw(ddl));
+  await executeOnPostgresHandle(execution, db, sql.raw(ddl));
+}
+
+/**
+ * The execution of every statement issued on `tx`, a transaction handle an
+ * engine transaction or savepoint runs on (design §C): its native
+ * transaction, resolved from the handle when each statement is issued, as
+ * a Store session over the same handle resolves it.
+ */
+function transactionHandleExecution(tx: AnyPgDatabase): TransactionExecution {
+  return adoptCallerTransaction(postgresNativeHandle(tx, undefined));
+}
+
+/** A driver adapter over the transaction handle `tx`, admitting on its execution. */
+function createTransactionHandleAdapter(
+  tx: AnyPgDatabase,
+  options: PostgresExecutionAdapterOptions | undefined,
+): PostgresDispatchAdapter {
+  const adapter = createPostgresExecutionAdapter(tx, options);
+  adapter.execution = transactionHandleExecution(tx);
+  return adapter;
 }
 
 /**
@@ -1002,7 +1038,11 @@ function createPostgresCatalogProbes(
       const [state] = await indexStates([name]);
       if (!state?.invalid) return;
       const quoted = `"${name.replaceAll('"', '""')}"`;
-      await executeRawDdl(db, `DROP INDEX CONCURRENTLY IF EXISTS ${quoted};`);
+      await executeRawDdl(
+        ROOT_EXECUTION,
+        db,
+        `DROP INDEX CONCURRENTLY IF EXISTS ${quoted};`,
+      );
     },
     async columnTypes(table: string): Promise<readonly CatalogColumn[]> {
       const rows = await executionAdapter.execute<{
@@ -1340,24 +1380,27 @@ function openPostgresEngineTransaction<T>(
     getPinnedPgliteTransaction(tx) === undefined ?
       withWitnessedTransaction(tx, () => body(tx))
     : body(tx);
-  if (!isPostgresTransactionHandle(db)) return db.transaction(run, config);
+  if (!isPostgresTransactionHandle(db)) {
+    return openDrizzleTransaction(ROOT_EXECUTION, db, run, config);
+  }
   // A savepoint takes no transaction config: Drizzle's nested transaction
   // has none to apply. A transaction handle is classified by itself; only a
   // connection's classification reads a serialized-resource declaration.
   const handle = postgresNativeHandle(db, undefined);
   return runRootSavepointUnit(handle, async () => {
     const state = resolveNativeTransactionStateOfHandle(handle);
-    const recovery: (typeof state.engineSavepointRecoveries)[number] = {
-      failure: undefined,
-    };
+    const recovery: EngineSavepointRecovery = { failure: undefined };
     const rollbackSignal = new Error(
       "Roll back the failed PostgreSQL savepoint",
     );
     let escaped: Readonly<{ cause: unknown }> | undefined;
     try {
-      return await db.transaction(async (tx) => {
+      return await openDrizzleTransaction(
+        adoptCallerTransaction(handle),
+        db,
+        async (tx: AnyPgTransaction) => {
         recordEngineSavepoint(tx, handle);
-        state.engineSavepointRecoveries.push(recovery);
+        openEngineSavepointRecovery(state, recovery);
         try {
           const result = await run(tx);
           if (recovery.failure !== undefined) {
@@ -1370,7 +1413,8 @@ function openPostgresEngineTransaction<T>(
           // Drizzle rethrows this signal only after its native rollback succeeds.
           throw rollbackSignal;
         }
-      });
+        },
+      );
     } catch (error) {
       if (escaped === undefined) throw error;
       if (error === rollbackSignal) throw escaped.cause;
@@ -1381,8 +1425,7 @@ function openPostgresEngineTransaction<T>(
       });
       throw failure;
     } finally {
-      const index = state.engineSavepointRecoveries.indexOf(recovery);
-      if (index !== -1) state.engineSavepointRecoveries.splice(index, 1);
+      closeEngineSavepointRecovery(state, recovery);
     }
   });
 }
@@ -1652,6 +1695,17 @@ function buildPostgresEngineProfileInternal(
     db,
     adapterOptions,
   );
+  // Over a caller's transaction, every statement this backend issues on it
+  // directly is a dispatch of the caller's native transaction: its execution
+  // is adopted once, here, so its DDL, statistics, fence, extension and
+  // query-builder routes are admitted like any transaction statement.
+  if (transactionScoped) {
+    unqueuedExecutionAdapter.execution = adoptCallerTransaction(
+      postgresNativeHandle(db, serializedResource),
+    );
+  }
+  /** The execution every statement this backend issues on `db` admits through. */
+  const rootExecution = unqueuedExecutionAdapter.execution;
   const rawClient: unknown = (db as Readonly<{ $client?: unknown }>).$client;
   const bareClient =
     (
@@ -1832,7 +1886,7 @@ function buildPostgresEngineProfileInternal(
   ): Promise<void> {
     refuseDirectStatementOnDb();
     if (allocationSchema === undefined) {
-      await db.execute(statement);
+      await executeOnPostgresHandle(rootExecution, db, statement);
       return;
     }
     if (isPostgresTransactionHandle(db)) {
@@ -1841,12 +1895,16 @@ function buildPostgresEngineProfileInternal(
         allocationSchema,
         "Lazy DDL",
       );
-      await db.execute(statement);
+      await executeOnPostgresHandle(rootExecution, db, statement);
       return;
     }
     await openPostgresEngineTransaction(db, async (transaction) => {
       await pinAllocationSearchPath(transaction, allocationSchema);
-      await transaction.execute(statement);
+      await executeOnPostgresHandle(
+        transactionHandleExecution(transaction),
+        transaction,
+        statement,
+      );
     });
   }
 
@@ -1862,7 +1920,7 @@ function buildPostgresEngineProfileInternal(
     if (allocationSchema === undefined) return;
     if (isPostgresTransactionHandle(db)) {
       await assertCallerSessionInAllocationSchema(
-        createPostgresExecutionAdapter(tx, adapterOptions),
+        createTransactionHandleAdapter(tx, adapterOptions),
         allocationSchema,
         "Schema write",
       );
@@ -1879,7 +1937,7 @@ function buildPostgresEngineProfileInternal(
     transaction: AnyPgTransaction,
     schema: string,
   ): Promise<void> {
-    const pinned = createPostgresExecutionAdapter(transaction, adapterOptions);
+    const pinned = createTransactionHandleAdapter(transaction, adapterOptions);
     await withTransactionLocalSettings(
       { execute: (query) => pinned.execute(query) },
       "transaction",
@@ -1888,7 +1946,7 @@ function buildPostgresEngineProfileInternal(
   }
 
   function executeUnpinnedDdl(ddl: string): Promise<void> {
-    return executeRawDdl(db, ddl, executionAdapter);
+    return executeRawDdl(rootExecution, db, ddl, executionAdapter);
   }
 
   /** The `executeDdl` primitive: one statement, no concurrency handling. */
@@ -1966,13 +2024,13 @@ function buildPostgresEngineProfileInternal(
     }
     await withConcurrentCreateRetry(async () => {
       await openPostgresEngineTransaction(db, async (tx) => {
-        await tx.execute(
-          toDrizzleSql(
-            fencePlan.sql.acquireKeyed(extensionDdlLockKey(validated), 0),
-            "postgres",
-          ),
+        const txExecution = transactionHandleExecution(tx);
+        await executeOnPostgresHandle(
+          txExecution,
+          tx,
+          fencePlan.sql.acquireKeyed(extensionDdlLockKey(validated), 0),
         );
-        await tx.execute(sql.raw(ddl));
+        await executeOnPostgresHandle(txExecution, tx, sql.raw(ddl));
       });
     });
   }
@@ -1992,9 +2050,9 @@ function buildPostgresEngineProfileInternal(
     timestamps: POSTGRES_CONTRIBUTION_MAT_TIMESTAMPS,
     contributionMarkerColumns: matTable,
     contributionMarkerRows: {
-      selectWhere: (condition) => db.select().from(matTable).where(condition),
+      selectWhere: (condition) => awaitBuilderOn(rootExecution, db.select().from(matTable).where(condition)),
       async upsert(params) {
-        await db
+        await awaitBuilderOn(rootExecution, db
           .insert(matTable)
           .values(
             buildContributionInsertValues(
@@ -2013,24 +2071,24 @@ function buildPostgresEngineProfileInternal(
               matTable.materializedAt,
               params.materializedAt,
             ),
-          });
+          }));
       },
       async deleteWhere(condition) {
-        await db.delete(matTable).where(condition);
+        await awaitBuilderOn(rootExecution, db.delete(matTable).where(condition));
       },
     },
     reconciliationMarkerColumns: tables.reconciliationMarkers,
     reconciliationMarkerRows: {
       selectWhere: (condition) =>
-        db.select().from(tables.reconciliationMarkers).where(condition),
+        awaitBuilderOn(rootExecution, db.select().from(tables.reconciliationMarkers).where(condition)),
       async upsert(graphId, version) {
-        await db
+        await awaitBuilderOn(rootExecution, db
           .insert(tables.reconciliationMarkers)
           .values({ graphId, reconciledToVersion: version })
           .onConflictDoUpdate({
             target: tables.reconciliationMarkers.graphId,
             set: { reconciledToVersion: version },
-          });
+          }));
       },
     },
   };
@@ -2164,12 +2222,16 @@ function buildPostgresEngineProfileInternal(
    */
   async function readBaseSchemaVersion(
     session: Pick<AnyPgDatabase, "select"> = db,
+    sessionExecution: Execution = rootExecution,
   ): Promise<number | undefined> {
     try {
-      const rows = await session
-        .select({ version: tables.baseSchemaVersions.version })
-        .from(tables.baseSchemaVersions)
-        .where(eq(tables.baseSchemaVersions.installation, 1));
+      const rows = await awaitBuilderOn(
+        sessionExecution,
+        session
+          .select({ version: tables.baseSchemaVersions.version })
+          .from(tables.baseSchemaVersions)
+          .where(eq(tables.baseSchemaVersions.installation, 1)),
+      );
       return rows.at(0)?.version;
     } catch (error) {
       if (isMissingTableError(error)) return undefined;
@@ -2182,14 +2244,14 @@ function buildPostgresEngineProfileInternal(
   ): Promise<number | undefined> {
     const marker = tables.baseSchemaVersions;
     const timestamp = new Date();
-    await db
+    await awaitBuilderOn(rootExecution, db
       .insert(marker)
       .values({ installation: 1, version, updatedAt: timestamp })
       .onConflictDoUpdate({
         target: marker.installation,
         set: { version, updatedAt: timestamp },
         setWhere: lte(marker.version, version),
-      });
+      }));
     // Read back on this backend's primary connection: remote adapters do not
     // all support RETURNING. The monotonic upsert plus same-primary read makes
     // this two-statement observation safe when a concurrent adopter is ahead.
@@ -2281,7 +2343,7 @@ function buildPostgresEngineProfileInternal(
       // contract `runRetriedUnit` requires of `attempt`).
       const attempt = (): Promise<readonly Record<string, unknown>[]> =>
         openPostgresEngineTransaction(db, async (tx) => {
-          const txAdapter = createPostgresExecutionAdapter(tx, adapterOptions);
+          const txAdapter = createTransactionHandleAdapter(tx, adapterOptions);
           await txAdapter.execute(
             fencePlan.sql.acquireKeyed(
               SCHEMA_COMMIT_FENCE_NAMESPACE,
@@ -2314,7 +2376,7 @@ function buildPostgresEngineProfileInternal(
     rowAccess: {
       async insertIgnoringConflict(params) {
         const t = tables.graphTemplates;
-        await db
+        await awaitBuilderOn(rootExecution, db
           .insert(t)
           .values({
             templateId: params.templateId,
@@ -2322,14 +2384,14 @@ function buildPostgresEngineProfileInternal(
             schemaDoc: params.schemaDoc,
             createdAt: new Date(),
           })
-          .onConflictDoNothing();
+          .onConflictDoNothing());
       },
       async selectByTemplateId(templateId) {
         const t = tables.graphTemplates;
-        const templateRows = await db
+        const templateRows = await awaitBuilderOn(rootExecution, db
           .select()
           .from(t)
-          .where(eq(t.templateId, templateId));
+          .where(eq(t.templateId, templateId)));
         const row = templateRows.at(0);
         if (row === undefined) return;
         return {
@@ -2393,7 +2455,11 @@ function buildPostgresEngineProfileInternal(
           await withConcurrentCreateRetry(() =>
             openPostgresEngineTransaction(db, async (transaction) => {
               await bindSchemaWriteSessionToAllocation(transaction);
-              await transaction.execute(sql.raw(ddl));
+              await executeOnPostgresHandle(
+                transactionHandleExecution(transaction),
+                transaction,
+                sql.raw(ddl),
+              );
             }),
           );
         } else {
@@ -2457,18 +2523,18 @@ function buildPostgresEngineProfileInternal(
     rowAccess: {
       async selectByIndexName(indexName) {
         const t = tables.indexMaterializations;
-        return db.select().from(t).where(eq(t.indexName, indexName));
+        return awaitBuilderOn(rootExecution, db.select().from(t).where(eq(t.indexName, indexName)));
       },
       async selectByIndexNames(indexNames) {
         const t = tables.indexMaterializations;
-        return db
+        return awaitBuilderOn(rootExecution, db
           .select()
           .from(t)
-          .where(inArray(t.indexName, [...indexNames]));
+          .where(inArray(t.indexName, [...indexNames])));
       },
       async upsert(params) {
         const t = tables.indexMaterializations;
-        await db
+        await awaitBuilderOn(rootExecution, db
           .insert(t)
           .values(
             buildMaterializationInsertValues(
@@ -2479,7 +2545,7 @@ function buildPostgresEngineProfileInternal(
           .onConflictDoUpdate({
             target: t.indexName,
             set: buildMaterializationOnConflictSet(params.materializedAt),
-          });
+          }));
       },
     },
   };
@@ -2491,18 +2557,18 @@ function buildPostgresEngineProfileInternal(
     rowAccess: {
       async selectPending(graphId) {
         const t = tables.kindRemovals;
-        return db
+        return awaitBuilderOn(rootExecution, db
           .select()
           .from(t)
-          .where(and(eq(t.graphId, graphId), isNull(t.removedAt)));
+          .where(and(eq(t.graphId, graphId), isNull(t.removedAt))));
       },
       async selectAll(graphId) {
         const t = tables.kindRemovals;
-        return db.select().from(t).where(eq(t.graphId, graphId));
+        return awaitBuilderOn(rootExecution, db.select().from(t).where(eq(t.graphId, graphId)));
       },
       async upsert(params: RecordKindRemovalParams) {
         const t = tables.kindRemovals;
-        await db
+        await awaitBuilderOn(rootExecution, db
           .insert(t)
           .values(
             buildKindRemovalInsertValues(
@@ -2513,7 +2579,7 @@ function buildPostgresEngineProfileInternal(
           .onConflictDoUpdate({
             target: [t.graphId, t.kindName, t.entity, t.schemaVersion],
             set: buildKindRemovalOnConflictSet(t.removedAt, params.removedAt),
-          });
+          }));
       },
     },
   };
@@ -2691,7 +2757,7 @@ function buildPostgresEngineProfileInternal(
               plan.sql.isolationFactExpression,
               "acquireSchemaWriteFence: isolationFactExpression was validated present by the resolved advisory plan",
             );
-            const [acquired] = await createPostgresExecutionAdapter(
+            const [acquired] = await createTransactionHandleAdapter(
               tx,
               adapterOptions,
             ).execute<Record<string, unknown>>(
@@ -2704,11 +2770,10 @@ function buildPostgresEngineProfileInternal(
               readGraphWriteFenceAcquisition(acquired),
             );
           } else {
-            await tx.execute(
-              toDrizzleSql(
-                portableSql`SELECT ${advisoryLockSingleExpression(graphId)}`,
-                "postgres",
-              ),
+            await executeOnPostgresHandle(
+              transactionHandleExecution(tx),
+              tx,
+              portableSql`SELECT ${advisoryLockSingleExpression(graphId)}`,
             );
           }
           await beforeAcquisition?.("schema-row");
@@ -2718,7 +2783,7 @@ function buildPostgresEngineProfileInternal(
           // native serialization failure instead of validating a stale row
           // version.
           // eslint-disable-next-line unicorn/template-indent -- this SQL text is snapshot-asserted verbatim (tests/engine-profile-parity.test.ts); autofix would reindent it to this closure's nesting depth and change the captured statement text.
-          await tx.execute(sql`
+          await executeOnPostgresHandle(transactionHandleExecution(tx), tx, sql`
           SELECT ${tables.schemaVersions.version}
           FROM ${tables.schemaVersions}
           WHERE ${tables.schemaVersions.graphId} = ${graphId}
@@ -2737,11 +2802,10 @@ function buildPostgresEngineProfileInternal(
           // under `row` (`schemaFenceFusionPlan.kind === "lock"`, below): it
           // reaches the schema table inside one statement it composes itself,
           // which a standalone fence-row acquisition cannot embed into.
-          await tx.execute(
-            toDrizzleSql(
-              plan.sql.acquireKeyed(SCHEMA_COMMIT_FENCE_NAMESPACE, graphId),
-              "postgres",
-            ),
+          await executeOnPostgresHandle(
+            transactionHandleExecution(tx),
+            tx,
+            plan.sql.acquireKeyed(SCHEMA_COMMIT_FENCE_NAMESPACE, graphId),
           );
           return;
         }
@@ -3167,7 +3231,11 @@ function buildPostgresEngineProfileInternal(
                       runSessionSavepoint(
                         {
                           executeControl: (statement) =>
-                            externalTx.execute(sql.raw(statement)),
+                            executeOnPostgresHandle(
+                              transactionHandleExecution(externalTx),
+                              externalTx,
+                              sql.raw(statement),
+                            ),
                         },
                         "typegraph_schema_adoption_probe",
                         () =>
@@ -3214,11 +3282,14 @@ function buildPostgresEngineProfileInternal(
                         getTableName(tables.baseSchemaVersions),
                       ))
                     ) ?
-                      await readBaseSchemaVersion(externalTx)
+                      await readBaseSchemaVersion(
+                        externalTx,
+                        transactionHandleExecution(externalTx),
+                      )
                     : undefined,
                   );
 
-                  const settingAdapter = createPostgresExecutionAdapter(
+                  const settingAdapter = createTransactionHandleAdapter(
                     externalTx,
                     adapterOptions,
                   );
@@ -3427,7 +3498,7 @@ function buildPostgresEngineProfileInternal(
           // autovacuum catches up. Sequential per-table statements — see
           // coreAnalyzeStatements for why they are never combined.
           for (const statement of coreAnalyzeStatements) {
-            await db.execute(statement);
+            await executeOnPostgresHandle(rootExecution, db, statement);
           }
           // The recorded and identity relations may be absent on a schema created
           // before recorded-time history or Operational Identity landed
@@ -3443,12 +3514,7 @@ function buildPostgresEngineProfileInternal(
             .filter((entry) => entry.exists)
             .map((entry) => entry.tableName);
           for (const tableName of presentGuardedTables) {
-            await db.execute(
-              toDrizzleSql(
-                portableSql`ANALYZE (SKIP_LOCKED) ${portableSql.identifier(tableName)}`,
-                "postgres",
-              ),
-            );
+            await executeOnPostgresHandle(rootExecution, db, portableSql`ANALYZE (SKIP_LOCKED) ${portableSql.identifier(tableName)}`);
           }
         },
       },
@@ -3477,11 +3543,8 @@ function buildPostgresEngineProfileInternal(
                 // transaction: admitted on the transaction's own slot, bound
                 // to its native state here because no Store gate wraps it,
                 // and refused once the transaction's binding closes.
-                trustedExecutionAdapter.dispatch =
-                  bindUngatedTransactionDispatchSlot(
-                    tx,
-                    resolveNativeTransactionState(tx),
-                  );
+                trustedExecutionAdapter.execution =
+                  requireTransactionExecution(tx);
                 const executeCompiled = trustedExecutionAdapter.executeCompiled;
                 if (executeCompiled === undefined) {
                   throw new ConfigurationError(
@@ -3537,7 +3600,7 @@ function buildPostgresEngineProfileInternal(
           // mutex, so this works identically through pools and across
           // processes (unlike session advisory locks, which pin a
           // connection).
-          const rows = await db.execute(sql`
+          const rows = await executeOnPostgresHandle(rootExecution, db, sql`
             INSERT INTO ${t} (
               "index_name", "graph_id", "entity", "kind", "signature",
               "schema_version", "last_attempted_at", "building_since",
@@ -3570,7 +3633,7 @@ function buildPostgresEngineProfileInternal(
           const t = tables.indexMaterializations;
           // Token-guarded: a lease-expired claim taken over by another
           // materializer must not be released by the original holder.
-          await db.execute(sql`
+          await executeOnPostgresHandle(rootExecution, db, sql`
             UPDATE ${t}
             SET "building_since" = NULL, "claim_token" = NULL
             WHERE "index_name" = ${params.indexName}
@@ -4274,7 +4337,7 @@ function createPostgresOperationHelpers(
       // adapter routes through Drizzle's session (no server-side prepared
       // statement) — correct either way, and the statements below are
       // sequential, so they need no serializing wrapper.
-      const txAdapter = createPostgresExecutionAdapter(tx, adapterOptions);
+      const txAdapter = createTransactionHandleAdapter(tx, adapterOptions);
       // The search is this transaction's only statement, so its end ends the
       // overrides.
       return withTransactionLocalSettings(
@@ -4485,6 +4548,9 @@ function createPostgresOperationHelpers(
           waitTx,
           adapterOptions,
         );
+        const waitExecution = transactionHandleExecution(waitTx);
+        waitSession.outerOperation.execution = waitExecution;
+        waitSession.outerCompiled.execution = waitExecution;
         for (const table of drainTables) {
           const nowaitQuery = toDrizzleSql(
             postgresClearTableDrainSql([table], { nowait: true }),
@@ -5746,6 +5812,7 @@ function createTransactionBackend(
         runExclusive,
         enterDriverScope,
         guardSavepoint,
+        cleanupGrantTarget: session.outerCompiled,
         // The native transaction every session of it reads
         // (`native-transaction-state.ts`), resolved from this backend's
         // native-transaction record as a Store session over it resolves it.
@@ -5818,15 +5885,16 @@ function createTransactionBackend(
       : undefined,
     self: () => txOperationBackend,
   });
-  // The session's driver adapters admit every physical statement against the
-  // native transaction the gate binds on this backend's own lazy state, the
-  // transaction's dispatch slot, with no object or closure of their own.
-  const dispatchSlot = requireTransactionDispatchSlot(
+  // The session's driver adapters admit every physical statement through the
+  // transaction's own execution (`transaction-execution.ts`), minted here and
+  // kept on this backend's lazy state for the gate that binds it.
+  const execution = mintTransactionExecution(
     txOperationBackend,
     session.outerOperation,
+    undefined,
   );
-  session.outerOperation.dispatch = dispatchSlot;
-  session.outerCompiled.dispatch = dispatchSlot;
+  session.outerOperation.execution = execution;
+  session.outerCompiled.execution = execution;
   const backend =
     options.isFirstParty ?
       markFirstPartyFactory(txOperationBackend)

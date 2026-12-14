@@ -75,11 +75,8 @@ function slowAdmission(
   cleanup: AdmissionCleanup,
 ): Admission {
   const { engine } = native;
-  if (engine.status === "ended") {
-    return new TransactionDoomedError({
-      cause: engine.failure?.cause ?? native.doom.failure?.cause,
-    });
-  }
+  const ended = engineEndedRefusal(native);
+  if (ended !== undefined) return ended;
   if (cleanup === "rollback" || cleanup === "release") return "unit-cleanup";
   if (cleanup === "probe") {
     if (native.doom.failure !== undefined) {
@@ -108,4 +105,54 @@ function slowAdmission(
   if (engine.status === "needs-probe") return "needs-probe";
   if (cleanup === "open-guarded") return "unit-cleanup";
   return frame === undefined ? FAST : "framed";
+}
+
+/**
+ * THE transaction-level continuation decision: whether work may go on in
+ * `native` after a caught failure, which holds while its next ordinary
+ * dispatch is admissible ({@link admission} refuses nothing). A pending
+ * liveness probe does not refuse: it runs before that dispatch and either
+ * clears the uncertainty or dooms. A probe establishes liveness only; it never
+ * vouches for an effect-bearing failure, which the caller's own owner record
+ * decides with proven no change (N) or a successful restore (R).
+ */
+export function mayContinueOn(native: NativeTransactionState): boolean {
+  return !isAdmissionRefusal(admission(native, undefined));
+}
+
+/**
+ * THE refusal of anything on a native transaction its engine ended itself
+ * (with the engine's failure, else the doom, as the cause), `undefined`
+ * while the engine has not ended it. Checked before any cleanup grant: not
+ * even a unit's own `ROLLBACK TO` may reach an ended transaction.
+ */
+export function engineEndedRefusal(
+  native: NativeTransactionState,
+): TransactionDoomedError | undefined {
+  const { engine } = native;
+  return engine.status === "ended" ?
+      new TransactionDoomedError({
+        cause: engine.failure?.cause ?? native.doom.failure?.cause,
+      })
+    : undefined;
+}
+
+/**
+ * THE refusal of a start inside the innermost recoverable unit of `native`
+ * once that unit holds a failure only its rollback can clear: a TypeGraph
+ * savepoint frame no longer open, else the innermost acquired driver
+ * savepoint's recorded failure. `undefined` while that unit can take more
+ * work. The unit's own cleanup is admitted by its grant, not here.
+ */
+export function savepointUnitRefusal(
+  native: NativeTransactionState,
+): TransactionDoomedError | undefined {
+  const frame = native.savepointFrames.at(-1);
+  if (frame !== undefined && frame.status !== "open") {
+    return new TransactionDoomedError({ cause: frame.failure?.cause });
+  }
+  const pending = native.engineSavepointRecoveries.at(-1)?.failure;
+  return pending === undefined ? undefined : (
+      new TransactionDoomedError({ cause: pending.cause })
+    );
 }

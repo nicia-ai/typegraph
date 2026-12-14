@@ -19,6 +19,7 @@ export const PGLITE_TEST_FILES = [
   "tests/base-schema-adoption.test.ts",
   "tests/batch-engine-semantics.test.ts",
   "tests/caller-serialized-queue.test.ts",
+  "tests/caller-transaction-route-admission-pglite.test.ts",
   "tests/capability-bundle-dialect-honesty.test.ts",
   "tests/capability-declaration-validation.test.ts",
   "tests/command-port-mark-not-copyable.test.ts",

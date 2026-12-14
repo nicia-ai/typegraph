@@ -13,3 +13,5 @@ When a custom or decorated member fails after a possible write, the outcome depe
 - Savepointless sessions doom on the first such failure.
 
 Check transaction liveness before each physical statement, including later chunks of one member and catalog probes. On synchronous SQLite drivers, a transaction ended by the engine is recorded before a later statement can reach autocommit.
+
+A backend built over a caller's transaction (`createSqliteBackend(tx)`, `createPostgresBackend(tx)`) now admits every statement it sends on that transaction, including schema bootstrap DDL, extension DDL, statistics refresh and catalog reads. Once the transaction is doomed or the engine has ended it, those calls reject with `TransactionDoomedError` before sending anything, instead of running on whatever session the connection holds next. A failed atomic program on a PostgreSQL session still rolls back its own savepoint, so its typed refusal is reported. PostgreSQL transaction control issued directly by caller code on the raw transaction handle stays outside this guarantee.

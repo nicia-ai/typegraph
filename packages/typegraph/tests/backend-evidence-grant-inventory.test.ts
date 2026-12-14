@@ -40,13 +40,14 @@ backend/derive-backend.ts#backendDerivationChain:derivationSources
 backend/derive-backend.ts#recordBackendDerivation:derivationSources
 backend/drizzle/execution/postgres-execution.ts#getPinnedPostgresTransactionConnection:observedClientTargets
 backend/drizzle/execution/postgres-execution.ts#replacePinnedPostgresTransactionClient:observedClientTargets
+backend/drizzle/execution/transaction-execution.ts#<module>:transactionExecutionKey
 backend/lazy-backend.ts#<module>:lazyCapturedExecuteStatements
-backend/lazy-backend.ts#<module>:lazyDispatchBinderKey
 backend/lazy-backend.ts#<module>:lazyFrozenBundled
 backend/lazy-backend.ts#<module>:lazyFrozenEagerKeys
 backend/lazy-backend.ts#<module>:lazyFrozenMutated
 backend/lazy-backend.ts#<module>:lazyStateKey
 backend/lazy-backend.ts#<module>:lazyTargets
+backend/lazy-backend.ts#<module>:transactionExecutionKey
 backend/native-transaction-handle.ts#<module>:bundledTransactionBackends
 backend/native-transaction-handle.ts#<module>:intervalProbes
 backend/native-transaction-handle.ts#<module>:provenZeroRowRejections

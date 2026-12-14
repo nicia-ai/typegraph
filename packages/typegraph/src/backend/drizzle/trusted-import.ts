@@ -7,7 +7,6 @@ import {
   requireWriteFence,
   resolveWriteFencePlan,
 } from "../capabilities/write-fence";
-import type { DispatchSlot } from "../transaction-gate";
 import type {
   InsertEdgeParams,
   InsertNodeParams,
@@ -15,6 +14,7 @@ import type {
   TrustedImportSession,
 } from "../types";
 import type { SqliteExecutionAdapter } from "./execution/sqlite-execution";
+import type { TransactionExecution } from "./execution/transaction-execution";
 
 type TrustedImportTableNames = Readonly<{
   nodes: string;
@@ -292,7 +292,7 @@ function postgresArray(values: readonly (string | null)[]): string {
  */
 export function createSqliteTrustedImportSession(
   executionAdapter: SqliteExecutionAdapter,
-  binding: DispatchSlot,
+  binding: TransactionExecution,
   tableNames: TrustedImportTableNames,
 ): TrustedImportSession {
   const executePreparedRunBatch = executionAdapter.executePreparedRunBatch;

@@ -26,6 +26,7 @@
  * Edge-safe: no `node:*` imports (loaded on Workers via neon-serverless).
  */
 import { TransactionClosedError } from "../../../errors";
+import { closeTransactionExecution } from "./transaction-execution";
 import {
   type CompiledSqlQuery,
   type DispatchAdmitting,
@@ -147,8 +148,9 @@ export function createSerialExecutionAdapter(
       // A later transaction may reuse that connection with a fresh view. A
       // statement queued before the close is refused at its dispatch.
       closed = true;
-      const slot = dispatchAdapter?.dispatch;
-      if (slot !== undefined) slot.dispatchClosed = true;
+      if (dispatchAdapter !== undefined) {
+        closeTransactionExecution(dispatchAdapter.execution);
+      }
       await queue.drain();
     },
 

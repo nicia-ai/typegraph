@@ -75,6 +75,7 @@ import {
   usesObservedAdoptionInterval,
 } from "../backend/native-transaction-handle";
 import { SavepointRecoveryFailure } from "../backend/session-savepoint";
+import { mayContinueOn } from "../backend/transaction-decision";
 import {
   bindOperationGateTarget,
   boundGateOwner,
@@ -101,15 +102,16 @@ import {
 } from "../errors";
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 import {
-  activeSavepointFrame,
   assertCommitNotDoomed,
   assertNativeTransactionLive,
+  attributeUnprovedEffectFailure,
   closeNativeTransactionCalls,
   doomNativeTransaction,
   isNativeTransactionEnding,
   type NativeTransactionState,
   releaseNativeTransactionWork,
   resolveNativeTransactionState,
+  upgradeRecordedTransactionFailures,
 } from "./native-transaction-state";
 import type { ManagedWriteState } from "./operations/managed-write-state";
 import type { GraphWriteLock } from "./recorded-capture/clock";
@@ -876,22 +878,10 @@ export function settleCall(
     if (!root[OPERATION_IN_FLIGHT]) return;
     root[OPERATION_IN_FLIGHT] = false;
     if (root.unprovedEffectFailure !== undefined) {
-      const frame = activeSavepointFrame(session.native);
-      if (frame === undefined) {
-        const engineSavepoint = session.native.engineSavepointRecoveries.at(-1);
-        if (engineSavepoint === undefined) {
-          doomNativeTransaction(
-            session.native,
-            root.unprovedEffectFailure.cause,
-          );
-        } else {
-          engineSavepoint.failure ??= root.unprovedEffectFailure;
-        }
-      } else {
-        if (frame.status === "open") frame.status = "pending";
-        frame.hasEffect = true;
-        frame.failure ??= root.unprovedEffectFailure;
-      }
+      attributeUnprovedEffectFailure(
+        session.native,
+        root.unprovedEffectFailure.cause,
+      );
     }
     if (session.native.calls.activeRoot === root) {
       session.native.calls.activeRoot = undefined;
@@ -900,43 +890,16 @@ export function settleCall(
     return;
   }
   const { failure } = outcome;
-  const frame = activeSavepointFrame(session.native);
-  if (
-    session.native.doom.failure !== undefined &&
-    shouldUpgradeRecordedFailure(session.native.doom.failure.cause, failure)
-  ) {
-    session.native.doom.failure = { cause: failure };
-  }
-  if (
-    session.native.engine.failure !== undefined &&
-    shouldUpgradeRecordedFailure(session.native.engine.failure.cause, failure)
-  ) {
-    session.native.engine.failure = { cause: failure };
-  }
-  if (
-    frame?.failure !== undefined &&
-    shouldUpgradeRecordedFailure(frame.failure.cause, failure)
-  ) {
-    frame.failure = { cause: failure };
-  }
+  upgradeRecordedTransactionFailures(session.native, failure, (recorded) =>
+    shouldUpgradeRecordedFailure(recorded, failure),
+  );
   if (root.hasEffect || root.unprovedEffectFailure !== undefined) {
     const rawCause = root.unprovedEffectFailure?.cause;
     const doomCause =
       rawCause === undefined ? failure
       : shouldUpgradeRecordedFailure(rawCause, failure) ? failure
       : rawCause;
-    if (frame === undefined) {
-      const engineSavepoint = session.native.engineSavepointRecoveries.at(-1);
-      if (engineSavepoint === undefined) {
-        doomNativeTransaction(session.native, doomCause);
-      } else {
-        engineSavepoint.failure ??= { cause: doomCause };
-      }
-    } else {
-      if (frame.status === "open") frame.status = "pending";
-      frame.hasEffect = true;
-      frame.failure ??= { cause: doomCause };
-    }
+    attributeUnprovedEffectFailure(session.native, doomCause);
   }
   if (
     session[SESSION_CALLBACK]?.refusal !== undefined ||
@@ -1825,17 +1788,10 @@ export function isOperationDoomed(entry: OperationEntry): boolean {
 /** Whether a caught member failure has proof permitting this call to continue. */
 export function mayContinue(entry: OperationEntry): boolean {
   if (!(OPERATION_SESSION in entry)) return true;
-  const native = entry[OPERATION_SESSION].native;
-  if (
-    native.doom.failure !== undefined ||
-    native.engine.status === "aborted" ||
-    native.engine.status === "ended" ||
-    entry[OPERATION_ROOT].unprovedEffectFailure !== undefined
-  ) {
-    return false;
-  }
-  const frame = activeSavepointFrame(native);
-  return frame === undefined || frame.status === "open";
+  return (
+    entry[OPERATION_ROOT].unprovedEffectFailure === undefined &&
+    mayContinueOn(entry[OPERATION_SESSION].native)
+  );
 }
 
 /** What `entry`'s statements go through: the root, or the operation's handle. */

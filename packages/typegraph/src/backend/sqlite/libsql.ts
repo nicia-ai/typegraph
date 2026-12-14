@@ -43,7 +43,12 @@ import {
   ORDERED_AGGREGATE_PROBE_SQL,
 } from "../drizzle/execution";
 export type { AnySqliteDatabase } from "../drizzle/execution";
-import { detectLibsqlTransactionMode } from "../drizzle/libsql-client";
+import { detectLibsqlTransactionMode } from "../drizzle/execution/libsql-client";
+import {
+  executeOnClient,
+  executeScriptOnClient,
+  ROOT_EXECUTION,
+} from "../drizzle/execution/transaction-execution";
 import {
   createSqliteBackend,
   type SqliteTables,
@@ -81,13 +86,15 @@ async function installLibsqlBaseSchema(
         recordedAnchorRetentionColumnAdoption(clockTable),
         {
           async readColumns() {
-            const result = await client.execute(
+            const result = await executeOnClient(
+              ROOT_EXECUTION,
+              client,
               `PRAGMA table_info(${quoteDdlIdentifier(clockTable)})`,
             );
             return result.rows.map((row) => ({ name: row["name"] }));
           },
           async execute(statement) {
-            await client.execute(statement);
+            await executeOnClient(ROOT_EXECUTION, client, statement);
           },
         },
       );
@@ -95,7 +102,7 @@ async function installLibsqlBaseSchema(
   }
   const installationSql = generateSqliteMigrationSQL(tables);
   try {
-    await client.executeMultiple(installationSql);
+    await executeScriptOnClient(ROOT_EXECUTION, client, installationSql);
     await assertCurrent();
   } catch (error) {
     const requiresLifecycleAdoption =
@@ -114,7 +121,7 @@ async function installLibsqlBaseSchema(
 
 async function detectOrderedAggregates(client: Client): Promise<boolean> {
   try {
-    await client.execute(ORDERED_AGGREGATE_PROBE_SQL);
+    await executeOnClient(ROOT_EXECUTION, client, ORDERED_AGGREGATE_PROBE_SQL);
     return true;
   } catch {
     return false;

@@ -304,296 +304,320 @@
     }
   },
   "head": {
-    "pglite": {
-      "h0.rootCreate": {
-        "allocationTotal": 1707,
-        "counts": {
-          "adapters": 0,
-          "admissions": 0,
-          "compiles": 1,
-          "probeReads": 0
-        },
-        "dispatchFlattenAllocations": 0,
-        "gateAndAdapterAllocations": 24,
-        "instrumentationAllocations": 81
-      },
-      "h0.rootUpdate": {
-        "allocationTotal": 7074,
-        "counts": {
-          "adapters": 5,
-          "admissions": 3,
-          "compiles": 3,
-          "probeReads": 0
-        },
-        "dispatchFlattenAllocations": 3,
-        "gateAndAdapterAllocations": 451,
-        "instrumentationAllocations": 136
-      },
-      "h0.txCreate1": {
-        "allocationTotal": 3916,
-        "counts": {
-          "adapters": 5,
-          "admissions": 1,
-          "compiles": 1,
-          "probeReads": 0
-        },
-        "dispatchFlattenAllocations": 1,
-        "gateAndAdapterAllocations": 400,
-        "instrumentationAllocations": 123
-      },
-      "h0.txCreate3": {
-        "allocationTotal": 7574,
-        "counts": {
-          "adapters": 5,
-          "admissions": 3,
-          "compiles": 3,
-          "probeReads": 0
-        },
-        "dispatchFlattenAllocations": 3,
-        "gateAndAdapterAllocations": 487,
-        "instrumentationAllocations": 147
-      },
-      "h0.txUpdate1": {
-        "allocationTotal": 7550,
-        "counts": {
-          "adapters": 5,
-          "admissions": 3,
-          "compiles": 3,
-          "probeReads": 0
-        },
-        "dispatchFlattenAllocations": 3,
-        "gateAndAdapterAllocations": 480,
-        "instrumentationAllocations": 131
-      },
-      "h0.txUpdate3": {
-        "allocationTotal": 16577,
-        "counts": {
-          "adapters": 5,
-          "admissions": 7,
-          "compiles": 7,
-          "probeReads": 0
-        },
-        "dispatchFlattenAllocations": 7,
-        "gateAndAdapterAllocations": 770,
-        "instrumentationAllocations": 143
-      },
-      "h1.rootCreate": {
-        "allocationTotal": 13483,
-        "counts": {
-          "adapters": 5,
-          "admissions": 9,
-          "compiles": 9,
-          "probeReads": 0
-        },
-        "dispatchFlattenAllocations": 2,
-        "gateAndAdapterAllocations": 724,
-        "instrumentationAllocations": 168
-      },
-      "h1.rootUpdate": {
-        "allocationTotal": 15478,
-        "counts": {
-          "adapters": 5,
-          "admissions": 10,
-          "compiles": 10,
-          "probeReads": 0
-        },
-        "dispatchFlattenAllocations": 3,
-        "gateAndAdapterAllocations": 767,
-        "instrumentationAllocations": 169
-      },
-      "h1.txCreate1": {
-        "allocationTotal": 13421,
-        "counts": {
-          "adapters": 5,
-          "admissions": 9,
-          "compiles": 9,
-          "probeReads": 0
-        },
-        "dispatchFlattenAllocations": 2,
-        "gateAndAdapterAllocations": 763,
-        "instrumentationAllocations": 177
-      },
-      "h1.txCreate3": {
-        "allocationTotal": 19415,
-        "counts": {
-          "adapters": 5,
-          "admissions": 12,
-          "compiles": 12,
-          "probeReads": 0
-        },
-        "dispatchFlattenAllocations": 5,
-        "gateAndAdapterAllocations": 889,
-        "instrumentationAllocations": 202
-      },
-      "h1.txUpdate1": {
-        "allocationTotal": 14801,
-        "counts": {
-          "adapters": 5,
-          "admissions": 10,
-          "compiles": 10,
-          "probeReads": 0
-        },
-        "dispatchFlattenAllocations": 3,
-        "gateAndAdapterAllocations": 804,
-        "instrumentationAllocations": 182
-      },
-      "h1.txUpdate3": {
-        "allocationTotal": 23681,
-        "counts": {
-          "adapters": 5,
-          "admissions": 15,
-          "compiles": 15,
-          "probeReads": 0
-        },
-        "dispatchFlattenAllocations": 8,
-        "gateAndAdapterAllocations": 1005,
-        "instrumentationAllocations": 214
-      }
-    },
     "sqlite": {
       "h0.rootCreate": {
-        "allocationTotal": 991,
         "counts": {
+          "compiles": 1,
           "adapters": 0,
           "admissions": 0,
-          "compiles": 1,
-          "probeReads": 0
+          "probeReads": 0,
+          "executions": 0
         },
-        "dispatchFlattenAllocations": 0,
+        "allocationTotal": 992,
         "gateAndAdapterAllocations": 15,
-        "instrumentationAllocations": 66
+        "dispatchFlattenAllocations": 0,
+        "instrumentationAllocations": 67
       },
       "h0.rootUpdate": {
-        "allocationTotal": 2535,
         "counts": {
+          "compiles": 5,
           "adapters": 0,
           "admissions": 3,
-          "compiles": 5,
-          "probeReads": 7
+          "probeReads": 7,
+          "executions": 1
         },
+        "allocationTotal": 2537,
+        "gateAndAdapterAllocations": 152,
         "dispatchFlattenAllocations": 0,
-        "gateAndAdapterAllocations": 151,
-        "instrumentationAllocations": 125
+        "instrumentationAllocations": 131
       },
       "h0.txCreate1": {
-        "allocationTotal": 1857,
         "counts": {
+          "compiles": 3,
           "adapters": 0,
           "admissions": 1,
-          "compiles": 3,
-          "probeReads": 9
+          "probeReads": 9,
+          "executions": 1
         },
+        "allocationTotal": 1859,
+        "gateAndAdapterAllocations": 163,
         "dispatchFlattenAllocations": 1,
-        "gateAndAdapterAllocations": 162,
-        "instrumentationAllocations": 108
+        "instrumentationAllocations": 115
       },
       "h0.txCreate3": {
-        "allocationTotal": 3595,
         "counts": {
+          "compiles": 5,
           "adapters": 0,
           "admissions": 3,
-          "compiles": 5,
-          "probeReads": 9
+          "probeReads": 9,
+          "executions": 1
         },
+        "allocationTotal": 3599,
+        "gateAndAdapterAllocations": 204,
         "dispatchFlattenAllocations": 3,
-        "gateAndAdapterAllocations": 203,
-        "instrumentationAllocations": 128
+        "instrumentationAllocations": 134
       },
       "h0.txUpdate1": {
-        "allocationTotal": 3035,
         "counts": {
+          "compiles": 5,
           "adapters": 0,
           "admissions": 3,
-          "compiles": 5,
-          "probeReads": 9
+          "probeReads": 9,
+          "executions": 1
         },
+        "allocationTotal": 3037,
+        "gateAndAdapterAllocations": 194,
         "dispatchFlattenAllocations": 3,
-        "gateAndAdapterAllocations": 193,
-        "instrumentationAllocations": 112
+        "instrumentationAllocations": 117
       },
       "h0.txUpdate3": {
-        "allocationTotal": 6556,
         "counts": {
+          "compiles": 9,
           "adapters": 0,
           "admissions": 7,
-          "compiles": 9,
-          "probeReads": 9
+          "probeReads": 9,
+          "executions": 1
         },
+        "allocationTotal": 6559,
+        "gateAndAdapterAllocations": 270,
         "dispatchFlattenAllocations": 7,
-        "gateAndAdapterAllocations": 269,
-        "instrumentationAllocations": 136
+        "instrumentationAllocations": 141
       },
       "h1.rootCreate": {
-        "allocationTotal": 3786,
         "counts": {
+          "compiles": 9,
           "adapters": 0,
           "admissions": 7,
-          "compiles": 9,
-          "probeReads": 7
+          "probeReads": 7,
+          "executions": 1
         },
+        "allocationTotal": 3788,
+        "gateAndAdapterAllocations": 198,
         "dispatchFlattenAllocations": 2,
-        "gateAndAdapterAllocations": 197,
-        "instrumentationAllocations": 162
+        "instrumentationAllocations": 166
       },
       "h1.rootUpdate": {
-        "allocationTotal": 4837,
         "counts": {
+          "compiles": 10,
           "adapters": 0,
           "admissions": 8,
-          "compiles": 10,
-          "probeReads": 7
+          "probeReads": 7,
+          "executions": 1
         },
-        "dispatchFlattenAllocations": 3,
+        "allocationTotal": 4836,
         "gateAndAdapterAllocations": 234,
-        "instrumentationAllocations": 125
+        "dispatchFlattenAllocations": 3,
+        "instrumentationAllocations": 131
       },
       "h1.txCreate1": {
-        "allocationTotal": 4293,
         "counts": {
+          "compiles": 9,
           "adapters": 0,
           "admissions": 7,
-          "compiles": 9,
-          "probeReads": 9
+          "probeReads": 9,
+          "executions": 1
         },
+        "allocationTotal": 4297,
+        "gateAndAdapterAllocations": 231,
         "dispatchFlattenAllocations": 2,
-        "gateAndAdapterAllocations": 226,
-        "instrumentationAllocations": 150
+        "instrumentationAllocations": 152
       },
       "h1.txCreate3": {
-        "allocationTotal": 7638,
         "counts": {
+          "compiles": 11,
           "adapters": 0,
           "admissions": 9,
-          "compiles": 11,
-          "probeReads": 9
+          "probeReads": 9,
+          "executions": 1
         },
+        "allocationTotal": 7647,
+        "gateAndAdapterAllocations": 259,
         "dispatchFlattenAllocations": 4,
-        "gateAndAdapterAllocations": 254,
-        "instrumentationAllocations": 171
+        "instrumentationAllocations": 173
       },
       "h1.txUpdate1": {
-        "allocationTotal": 4860,
         "counts": {
+          "compiles": 10,
           "adapters": 0,
           "admissions": 8,
-          "compiles": 10,
-          "probeReads": 9
+          "probeReads": 9,
+          "executions": 1
         },
+        "allocationTotal": 4866,
+        "gateAndAdapterAllocations": 245,
         "dispatchFlattenAllocations": 3,
-        "gateAndAdapterAllocations": 240,
-        "instrumentationAllocations": 154
+        "instrumentationAllocations": 155
       },
       "h1.txUpdate3": {
-        "allocationTotal": 7881,
         "counts": {
+          "compiles": 14,
           "adapters": 0,
           "admissions": 12,
-          "compiles": 14,
-          "probeReads": 9
+          "probeReads": 9,
+          "executions": 1
         },
+        "allocationTotal": 7889,
+        "gateAndAdapterAllocations": 295,
         "dispatchFlattenAllocations": 7,
-        "gateAndAdapterAllocations": 290,
-        "instrumentationAllocations": 183
+        "instrumentationAllocations": 184
+      }
+    },
+    "pglite": {
+      "h0.rootCreate": {
+        "counts": {
+          "compiles": 1,
+          "adapters": 0,
+          "admissions": 0,
+          "probeReads": 0,
+          "executions": 0
+        },
+        "allocationTotal": 1708,
+        "gateAndAdapterAllocations": 24,
+        "dispatchFlattenAllocations": 0,
+        "instrumentationAllocations": 82
+      },
+      "h0.rootUpdate": {
+        "counts": {
+          "compiles": 3,
+          "adapters": 5,
+          "admissions": 3,
+          "probeReads": 0,
+          "executions": 1
+        },
+        "allocationTotal": 7077,
+        "gateAndAdapterAllocations": 453,
+        "dispatchFlattenAllocations": 3,
+        "instrumentationAllocations": 145
+      },
+      "h0.txCreate1": {
+        "counts": {
+          "compiles": 1,
+          "adapters": 5,
+          "admissions": 1,
+          "probeReads": 0,
+          "executions": 1
+        },
+        "allocationTotal": 3921,
+        "gateAndAdapterAllocations": 404,
+        "dispatchFlattenAllocations": 1,
+        "instrumentationAllocations": 131
+      },
+      "h0.txCreate3": {
+        "counts": {
+          "compiles": 3,
+          "adapters": 5,
+          "admissions": 3,
+          "probeReads": 0,
+          "executions": 1
+        },
+        "allocationTotal": 7581,
+        "gateAndAdapterAllocations": 491,
+        "dispatchFlattenAllocations": 3,
+        "instrumentationAllocations": 155
+      },
+      "h0.txUpdate1": {
+        "counts": {
+          "compiles": 3,
+          "adapters": 5,
+          "admissions": 3,
+          "probeReads": 0,
+          "executions": 1
+        },
+        "allocationTotal": 7553,
+        "gateAndAdapterAllocations": 482,
+        "dispatchFlattenAllocations": 3,
+        "instrumentationAllocations": 139
+      },
+      "h0.txUpdate3": {
+        "counts": {
+          "compiles": 7,
+          "adapters": 5,
+          "admissions": 7,
+          "probeReads": 0,
+          "executions": 1
+        },
+        "allocationTotal": 16583,
+        "gateAndAdapterAllocations": 772,
+        "dispatchFlattenAllocations": 7,
+        "instrumentationAllocations": 151
+      },
+      "h1.rootCreate": {
+        "counts": {
+          "compiles": 9,
+          "adapters": 5,
+          "admissions": 9,
+          "probeReads": 0,
+          "executions": 1
+        },
+        "allocationTotal": 13492,
+        "gateAndAdapterAllocations": 732,
+        "dispatchFlattenAllocations": 2,
+        "instrumentationAllocations": 176
+      },
+      "h1.rootUpdate": {
+        "counts": {
+          "compiles": 10,
+          "adapters": 5,
+          "admissions": 10,
+          "probeReads": 0,
+          "executions": 1
+        },
+        "allocationTotal": 15488,
+        "gateAndAdapterAllocations": 775,
+        "dispatchFlattenAllocations": 3,
+        "instrumentationAllocations": 177
+      },
+      "h1.txCreate1": {
+        "counts": {
+          "compiles": 9,
+          "adapters": 5,
+          "admissions": 9,
+          "probeReads": 0,
+          "executions": 1
+        },
+        "allocationTotal": 13430,
+        "gateAndAdapterAllocations": 771,
+        "dispatchFlattenAllocations": 2,
+        "instrumentationAllocations": 185
+      },
+      "h1.txCreate3": {
+        "counts": {
+          "compiles": 12,
+          "adapters": 5,
+          "admissions": 12,
+          "probeReads": 0,
+          "executions": 1
+        },
+        "allocationTotal": 19425,
+        "gateAndAdapterAllocations": 897,
+        "dispatchFlattenAllocations": 5,
+        "instrumentationAllocations": 211
+      },
+      "h1.txUpdate1": {
+        "counts": {
+          "compiles": 10,
+          "adapters": 5,
+          "admissions": 10,
+          "probeReads": 0,
+          "executions": 1
+        },
+        "allocationTotal": 14809,
+        "gateAndAdapterAllocations": 812,
+        "dispatchFlattenAllocations": 3,
+        "instrumentationAllocations": 190
+      },
+      "h1.txUpdate3": {
+        "counts": {
+          "compiles": 15,
+          "adapters": 5,
+          "admissions": 15,
+          "probeReads": 0,
+          "executions": 1
+        },
+        "allocationTotal": 23692,
+        "gateAndAdapterAllocations": 1013,
+        "dispatchFlattenAllocations": 8,
+        "instrumentationAllocations": 222
       }
     }
   }

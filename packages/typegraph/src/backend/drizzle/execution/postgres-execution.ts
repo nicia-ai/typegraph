@@ -10,14 +10,15 @@ import { ConfigurationError } from "../../../errors";
 import { isSqlFragment } from "../../../query/sql-fragment";
 import { shouldForceCustomPlan } from "../../../query/sql-intent";
 import { nativeTransactionRegistry } from "../../native-transaction-registry";
+import { type DispatchKind } from "../../transaction-gate";
+import { getOrCreateLru } from "./lru";
 import {
   admitCompiledDispatch,
   admitNativeBatchDispatch,
-  type DispatchKind,
   noteCompiledCleanupGrant,
-  rejectSlotDispatch,
-} from "../../transaction-gate";
-import { getOrCreateLru } from "./lru";
+  rejectExecutionDispatch,
+  ROOT_EXECUTION,
+} from "./transaction-execution";
 import {
   type CompiledSqlQuery,
   compileQueryWithDialect,
@@ -677,7 +678,7 @@ function createPgPreparedStatement(
   return {
     async execute<TRow>(params: readonly unknown[]): Promise<readonly TRow[]> {
       assertWithinBindParameterLimit(params.length, maxBindParameters);
-      const kind = admitCompiledDispatch(adapter.dispatch, { sql: sqlText });
+      const kind = admitCompiledDispatch(adapter.execution, { sql: sqlText });
       try {
         const result = await pgClient.query(sqlText, params);
         return result.rows as readonly TRow[];
@@ -689,14 +690,13 @@ function createPgPreparedStatement(
   };
 }
 
-/** Records a driver rejection on the adapter's bound slot. */
+/** Records a driver rejection on the adapter's execution (D3). */
 function rejectAdapterDispatch(
   adapter: DispatchAdmitting,
   kind: DispatchKind,
   error: unknown,
 ): void {
-  const slot = adapter.dispatch;
-  if (slot !== undefined) rejectSlotDispatch(slot, kind, error);
+  rejectExecutionDispatch(adapter.execution, kind, error);
 }
 
 /**
@@ -781,7 +781,7 @@ export function createPostgresExecutionAdapter(
 
   function compile(query: ExecutableSql): CompiledSqlQuery {
     const compiled = compileQueryWithDialect(db, query, "PostgreSQL");
-    noteCompiledCleanupGrant(adapter.dispatch, query, compiled);
+    noteCompiledCleanupGrant(adapter.execution, query, compiled);
     return compiled;
   }
 
@@ -804,7 +804,7 @@ export function createPostgresExecutionAdapter(
         }
         if (statements.length === 0) return [];
         // One indivisible dispatch (D1′): admitted once before submission.
-        const kind = admitNativeBatchDispatch(adapter.dispatch);
+        const kind = admitNativeBatchDispatch(adapter.execution);
         let results: readonly unknown[];
         try {
           const queries = statements.map((statement) =>
@@ -842,28 +842,37 @@ export function createPostgresExecutionAdapter(
           assertCompiledWithinBindParameterLimit(statement);
         }
         if (statements.length === 0) return [];
-        return db.transaction(async (tx) => {
-          const transactionAdapter = createPostgresExecutionAdapter(tx, {
-            ...options,
-            useTransactionClient: true,
+        // One indivisible dispatch of the adapter's execution (D1′): the
+        // batch's own transaction (a savepoint over a caller's transaction)
+        // applies it all-or-nothing.
+        const kind = admitNativeBatchDispatch(adapter.execution);
+        try {
+          return await db.transaction(async (tx) => {
+            const transactionAdapter = createPostgresExecutionAdapter(tx, {
+              ...options,
+              useTransactionClient: true,
+            });
+            const executeCompiled = transactionAdapter.executeCompiled;
+            if (executeCompiled === undefined) {
+              throw new ConfigurationError(
+                "PostgreSQL atomic batch execution could not bind to its transaction client.",
+                {
+                  capability: "execution.atomicBatch",
+                  driver: transactionSession(tx as PgClientCarrier)
+                    ?.constructor?.name,
+                },
+              );
+            }
+            const results: (readonly TRow[])[] = [];
+            for (const statement of statements) {
+              results.push(await executeCompiled<TRow>(statement));
+            }
+            return results;
           });
-          const executeCompiled = transactionAdapter.executeCompiled;
-          if (executeCompiled === undefined) {
-            throw new ConfigurationError(
-              "PostgreSQL atomic batch execution could not bind to its transaction client.",
-              {
-                capability: "execution.atomicBatch",
-                driver: transactionSession(tx as PgClientCarrier)?.constructor
-                  ?.name,
-              },
-            );
-          }
-          const results: (readonly TRow[])[] = [];
-          for (const statement of statements) {
-            results.push(await executeCompiled<TRow>(statement));
-          }
-          return results;
-        });
+        } catch (error) {
+          if (kind !== undefined) rejectAdapterDispatch(adapter, kind, error);
+          throw error;
+        }
       }
     : undefined;
   const executeAtomicBatch =
@@ -871,12 +880,12 @@ export function createPostgresExecutionAdapter(
 
   if (pgClient === undefined) {
     adapter = {
-      dispatch: undefined,
+      execution: ROOT_EXECUTION,
       compile,
       async execute<TRow>(query: ExecutableSql): Promise<readonly TRow[]> {
         const compiled = compile(query);
         assertCompiledWithinBindParameterLimit(compiled);
-        const kind = admitCompiledDispatch(adapter.dispatch, compiled);
+        const kind = admitCompiledDispatch(adapter.execution, compiled);
         try {
           return await executeDrizzleQuery<TRow>(
             db,
@@ -898,7 +907,7 @@ export function createPostgresExecutionAdapter(
     compiledQuery: CompiledSqlQuery,
   ): Promise<readonly TRow[]> {
     assertCompiledWithinBindParameterLimit(compiledQuery);
-    const kind = admitCompiledDispatch(adapter.dispatch, compiledQuery);
+    const kind = admitCompiledDispatch(adapter.execution, compiledQuery);
     try {
       const result = await pgQueryClient.query(
         compiledQuery.sql,
@@ -912,7 +921,7 @@ export function createPostgresExecutionAdapter(
   }
 
   adapter = {
-    dispatch: undefined,
+    execution: ROOT_EXECUTION,
     compile,
     async execute<TRow>(query: ExecutableSql): Promise<readonly TRow[]> {
       // Fast path: compile via Drizzle's dialect, then execute through
@@ -924,7 +933,7 @@ export function createPostgresExecutionAdapter(
       const compiled = compile(query);
       assertCompiledWithinBindParameterLimit(compiled);
       if (isSqlFragment(query) && shouldForceCustomPlan(query)) {
-        const kind = admitCompiledDispatch(adapter.dispatch, compiled);
+        const kind = admitCompiledDispatch(adapter.execution, compiled);
         try {
           const result = await pgQueryClient.queryUnnamed(
             compiled.sql,

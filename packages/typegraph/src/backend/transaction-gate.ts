@@ -31,13 +31,12 @@
  * additions, and never assumes a refusal is no-change.
  */
 import {
-  CompilerInvariantError,
   DatabaseOperationError,
   TransactionClosedError,
   TransactionDoomedError,
   TypeGraphError,
 } from "../errors";
-import { sql, type SqlFragment } from "../query/sql-fragment";
+import { sql } from "../query/sql-fragment";
 import {
   asCompiledControlRowsSql,
   asCompiledControlStatementSql,
@@ -49,16 +48,21 @@ import {
   activeSavepointFrame,
   clearNativeTransactionNeedsProbe,
   doomNativeTransaction,
+  isNativeTransactionEngineEnded,
+  isOutsideRecoverableUnits,
   markNativeTransactionEngineAborted,
   markNativeTransactionEngineEnded,
   markNativeTransactionNeedsProbe,
   type NativeTransactionState,
+  pendingLivenessUncertainty,
   popSavepointFrame,
   pushSavepointFrame,
+  recordEngineAbort,
+  recordFrameEffectFailure,
+  recordRecoveryFailureOrDoom,
   type SavepointFrame,
 } from "../store/native-transaction-state";
 import { createDataKeyedBag } from "../utils/object";
-import { requireDefined } from "../utils/presence";
 import { carriesEngineSqlState } from "../utils/sql-errors";
 import {
   type BundledExecuteStatementFunction,
@@ -100,14 +104,17 @@ import {
   carryBackendEvidenceForGate,
 } from "./derive-backend";
 import {
+  bindTransactionExecution,
+  executionProbe,
+  transactionExecutionOf,
+} from "./drizzle/execution/transaction-execution";
+import {
   getAttachedLazyBackendGateState,
   getLazyBackendShapeToken,
   isLazyBackendMutated,
   isUnmutatedBundledLazyBackend,
-  lazyBackendDispatchBinder,
   type LazyBackendGateHandler,
   readRawLazyMember,
-  registerLazyBackendDispatchBinder,
   tryAttachBundledLazyGate,
 } from "./lazy-backend";
 import { GRAPH_BACKEND_MEMBER_CLASSES } from "./member-classes";
@@ -183,223 +190,6 @@ function markUntrustedAtomicPath(native: NativeTransactionState): void {
 /** One lookup seam for the native registry's bundled transaction evidence. */
 function hasBundledTransactionEvidence(raw: object): boolean {
   return isBundledTransactionBackend(raw);
-}
-
-/**
- * The plain fields an execution adapter carries so it admits its own physical
- * dispatches: the native transaction the gate bound, whether the binding has
- * closed, and the driver's engine-open reading. A transaction binding writes
- * them on the transaction backend's own lazy state
- * (`registerLazyBackendDispatchBinder`), so admission adds no object.
- */
-export interface DispatchSlot {
-  dispatchNative: NativeTransactionState | undefined;
-  dispatchClosed: boolean;
-  dispatchEngineOpen: (() => boolean) | undefined;
-  /** The one compiled statement `compile` resolved a cleanup grant for. */
-  dispatchGrantedQuery: object | undefined;
-  dispatchGrantedCleanup: "rollback" | "release" | undefined;
-  /**
-   * The execution adapter admitting through this slot, set when the
-   * transaction backend is built: the liveness probe's capability, so the
-   * probe is a dispatch of the transaction, never a member call.
-   */
-  dispatchExecutor: DispatchExecutor | undefined;
-}
-
-/** What the liveness probe dispatches through: an adapter admitting on a slot. */
-export type DispatchExecutor = Readonly<{
-  execute: (query: SqlFragment) => Promise<readonly unknown[]>;
-}> & { dispatch: DispatchSlot | undefined };
-
-/**
- * Registers a bundled transaction backend's own lazy state as the dispatch
- * slot its execution adapters admit through, unbound until the gate binds it,
- * with `executor`, the adapter that admits through it, as the transaction's
- * liveness-probe capability.
- */
-export function requireTransactionDispatchSlot(
-  backend: object,
-  executor: DispatchExecutor,
-): DispatchSlot {
-  const slot = registerLazyBackendDispatchBinder(backend);
-  if (slot === undefined) {
-    throw new CompilerInvariantError(
-      "A bundled transaction backend has no lazy state to admit its dispatches through.",
-    );
-  }
-  slot.dispatchExecutor = executor;
-  return slot;
-}
-
-/**
- * Binds the dispatch slot of `backend`, a bundled transaction backend that
- * runs its own statements with no Store gate wrapping it (a trusted import's
- * owned transaction), to `native`, the state of the transaction it runs on,
- * and returns that slot: every execution adapter admitting through it then
- * admits each physical statement (D1) and records a driver failure in its
- * own turn (D3), exactly as the gate's binding does
- * ({@link wrapTransactionWithGate}). The slot closes with the transaction's
- * binding, so an adapter bound to it sends nothing afterwards.
- */
-export function bindUngatedTransactionDispatchSlot(
-  backend: object,
-  native: NativeTransactionState,
-): DispatchSlot {
-  const slot = lazyBackendDispatchBinder(backend);
-  if (slot === undefined) {
-    throw new CompilerInvariantError(
-      "A bundled transaction backend has no dispatch slot to bind its statements to.",
-    );
-  }
-  slot.dispatchNative = native;
-  return slot;
-}
-
-/** Whether `slot` needs admission: bound to a native transaction or closed. */
-export function isDispatchSlotActive(slot: DispatchSlot): boolean {
-  return slot.dispatchNative !== undefined || slot.dispatchClosed;
-}
-
-/** Admits one physical statement on `slot`'s binding. */
-export function admitSlotDispatch(
-  slot: DispatchSlot,
-  kind: DispatchKind,
-  cleanup?: "rollback" | "release",
-): void {
-  const native = slot.dispatchNative;
-  if (native === undefined) {
-    if (slot.dispatchClosed) throw new TransactionClosedError();
-    return;
-  }
-  admitDispatch(
-    native,
-    kind,
-    slot.dispatchClosed,
-    slot.dispatchEngineOpen,
-    cleanup,
-  );
-}
-
-/**
- * THE admission of a native atomic batch (R1-SPEC D1′): a batch the driver
- * applies all-or-nothing in a transaction of its own (a D1 or libSQL
- * `batch`, an HTTP driver's `transaction` batch) is one indivisible effect-bearing
- * dispatch, admitted once on `slot` immediately before submission. Returns
- * the kind to record the batch's rejection with ({@link rejectSlotDispatch})
- * in the turn its promise rejects (D3), or `undefined` when no transaction
- * binding is active.
- */
-export function admitNativeBatchDispatch(
-  slot: DispatchSlot | undefined,
-): DispatchKind | undefined {
-  if (slot === undefined || !isDispatchSlotActive(slot)) return undefined;
-  admitSlotDispatch(slot, "effect");
-  return "effect";
-}
-
-/**
- * Admits one compiled statement on an adapter's bound slot and returns its
- * dispatch kind, or `undefined` when no transaction binding is active.
- */
-export function admitCompiledDispatch(
-  slot: DispatchSlot | undefined,
-  compiled: Readonly<{ sql: string }>,
-): DispatchKind | undefined {
-  if (slot === undefined || !isDispatchSlotActive(slot)) return undefined;
-  const kind = classifyDispatchSql(compiled.sql);
-  admitSlotDispatch(
-    slot,
-    kind,
-    kind === "control" ? takeSlotCleanupGrant(slot, compiled) : undefined,
-  );
-  return kind;
-}
-
-/**
- * Admits one uncompiled statement whose leading SQL text is `sqlText`, with
- * the cleanup grant `query` itself carries, on an adapter's bound slot.
- */
-export function admitQueryDispatch(
-  slot: DispatchSlot | undefined,
-  query: object,
-  sqlText: string,
-): DispatchKind | undefined {
-  if (slot === undefined || !isDispatchSlotActive(slot)) return undefined;
-  const kind = classifyDispatchSql(sqlText);
-  admitSlotDispatch(
-    slot,
-    kind,
-    kind === "control" ?
-      resolveSlotCleanupGrant(slot, query, sqlText)
-    : undefined,
-  );
-  return kind;
-}
-
-/** Remembers the cleanup grant `query` carries for its compiled form. */
-export function noteCompiledCleanupGrant(
-  slot: DispatchSlot | undefined,
-  query: object,
-  compiled: Readonly<{ sql: string }>,
-): void {
-  if (slot?.dispatchNative === undefined) return;
-  resolveSlotCleanupGrant(slot, query, compiled.sql, compiled);
-}
-
-/** Records a driver rejection of a statement `slot` admitted. */
-export function rejectSlotDispatch(
-  slot: DispatchSlot,
-  kind: DispatchKind,
-  error: unknown,
-): void {
-  const native = slot.dispatchNative;
-  if (native === undefined) return;
-  admitDispatch(
-    native,
-    kind,
-    slot.dispatchClosed,
-    slot.dispatchEngineOpen,
-    undefined,
-    { status: "rejected", error },
-  );
-}
-
-/**
- * The cleanup grant `query` carries on `slot`'s binding, read only for control
- * SQL. `compiled`, when given, is remembered as the one statement the grant
- * applies to when it later dispatches by its compiled form.
- */
-function resolveSlotCleanupGrant(
-  slot: DispatchSlot,
-  query: object,
-  sqlText: string,
-  compiled?: object,
-): "rollback" | "release" | undefined {
-  const native = slot.dispatchNative;
-  if (native === undefined || classifyDispatchSql(sqlText) !== "control") {
-    return undefined;
-  }
-  const grant = dispatchCleanupKind(query, native);
-  const cleanup =
-    grant === "rollback" || grant === "release" ? grant : undefined;
-  if (compiled !== undefined && cleanup !== undefined) {
-    slot.dispatchGrantedQuery = compiled;
-    slot.dispatchGrantedCleanup = cleanup;
-  }
-  return cleanup;
-}
-
-/** Takes the cleanup grant `compile` remembered for `compiled`, if any. */
-function takeSlotCleanupGrant(
-  slot: DispatchSlot,
-  compiled: object,
-): "rollback" | "release" | undefined {
-  if (slot.dispatchGrantedQuery !== compiled) return undefined;
-  const cleanup = slot.dispatchGrantedCleanup;
-  slot.dispatchGrantedQuery = undefined;
-  slot.dispatchGrantedCleanup = undefined;
-  return cleanup;
 }
 
 export type DispatchKind = "read" | "control" | "effect";
@@ -513,18 +303,7 @@ export function admitDispatch(
       carriesEngineSqlState(error) &&
       !hasRecoveredSavepointCause(error)
     ) {
-      const frame = activeSavepointFrame(native);
-      if (frame === undefined) {
-        const engineSavepoint = native.engineSavepointRecoveries.at(-1);
-        if (engineSavepoint === undefined) {
-          markNativeTransactionEngineAborted(native, error);
-        } else {
-          engineSavepoint.failure ??= { cause: error };
-        }
-      } else {
-        frame.status = "aborted";
-        frame.failure ??= { cause: error };
-      }
+      recordEngineAbort(native, error);
     } else if (
       kind !== "effect" &&
       (!(error instanceof TypeGraphError) ||
@@ -577,7 +356,7 @@ export function clearGateSavepointCleanup(query: object): void {
 }
 
 /** The cleanup grant the dispatcher may honor for this exact statement. */
-function dispatchCleanupKind(
+export function grantedDispatchCleanup(
   query: object,
   native: NativeTransactionState,
 ): "rollback" | "release" | "open-guarded" | undefined {
@@ -1080,9 +859,7 @@ export function settleMember(
     return;
   }
   if (outcome.status === "recovery-failure") {
-    const recovery = native.engineSavepointRecoveries.at(-1);
-    if (recovery === undefined) doomNativeTransaction(native, outcome.error);
-    else recovery.failure ??= { cause: outcome.error };
+    recordRecoveryFailureOrDoom(native, outcome.error);
     return;
   }
   // The rejected outcome: effect attribution only. Termination was decided
@@ -1091,7 +868,7 @@ export function settleMember(
   // and never proven no-change, so without (R) it cannot be continued past.
   {
     const { error } = outcome;
-    if (native.engine.status === "ended") return;
+    if (isNativeTransactionEngineEnded(native)) return;
     if (
       outcome.isAtomicProgram &&
       memberTrustedBundled &&
@@ -1099,11 +876,7 @@ export function settleMember(
     )
       return;
     if (carriesEngineSqlState(error) && !hasRecoveredSavepointCause(error)) {
-      if (
-        kind === "effect" &&
-        native.savepointFrames.length === 0 &&
-        native.engineSavepointRecoveries.length === 0
-      )
+      if (kind === "effect" && isOutsideRecoverableUnits(native))
         doomNativeTransaction(native, error);
       return;
     }
@@ -1120,24 +893,13 @@ export function settleMember(
       })
     )
       return;
-    const frame = activeSavepointFrame(native);
-    if (frame !== undefined) {
-      if (frame.status === "open") frame.status = "pending";
-      frame.hasEffect = true;
-      frame.failure ??= { cause: error };
-      return;
-    }
+    if (recordFrameEffectFailure(native, error)) return;
     if (ownerOp !== undefined) {
       ownerOp.hasEffect = true;
       ownerOp.unprovedEffectFailure ??= { cause: error };
       return;
     }
-    const engineSavepoint = native.engineSavepointRecoveries.at(-1);
-    if (engineSavepoint !== undefined) {
-      engineSavepoint.failure ??= { cause: error };
-      return;
-    }
-    doomNativeTransaction(native, error);
+    recordRecoveryFailureOrDoom(native, error);
   }
 }
 
@@ -1169,29 +931,22 @@ function admitMember(
 }
 
 /**
- * The transaction's liveness-probe capability: the dispatch slot of the
- * session's bundled base, bound to this very native transaction and still
- * admitting through its executor. `undefined` on a backend with no bundled
- * base (a fully custom one), where the probe fails closed.
+ * The transaction's liveness-probe capability: the transaction execution of
+ * the session's bundled base, admitting on this very native transaction with
+ * its executor. `undefined` on a backend with no bundled base (a fully
+ * custom one), where the probe fails closed.
  */
-function probeBinding(state: GateState): DispatchSlot | undefined {
+function probeCapability(state: GateState): ReturnType<typeof executionProbe> {
   const owner = state.bundledSavepointOwner;
   if (owner === undefined) return undefined;
-  const slot = lazyBackendDispatchBinder(owner);
-  if (
-    slot?.dispatchNative !== state.native ||
-    slot.dispatchExecutor?.dispatch !== slot
-  ) {
-    return undefined;
-  }
-  return slot;
+  return executionProbe(transactionExecutionOf(owner), state.native);
 }
 
 /**
  * Starts, or joins, the liveness probe for the uncertainty pending now (F6 L4).
  *
  * The probe is a control dispatch of the transaction's own capability
- * ({@link probeBinding}), admitted with `admission(native, "probe")`: it
+ * ({@link probeCapability}), admitted with `admission(native, "probe")`: it
  * refuses once the transaction ended, aborted or was doomed, and it never
  * runs through a member, so it cannot join itself and never sends SQL
  * through caller code. On SQLite the driver's synchronous engine-open
@@ -1211,11 +966,11 @@ function startOrJoinLivenessProbe(state: GateState): Promise<void> {
     return state.probePromise;
   }
   const { native } = state;
-  const pending = native.engine.failure;
+  const pending = pendingLivenessUncertainty(native);
   const originalCause = pending?.cause;
   const probe = Promise.resolve().then(async () => {
-    const binding = probeBinding(state);
-    const isEngineOpen = binding?.dispatchEngineOpen;
+    const binding = probeCapability(state);
+    const isEngineOpen = binding?.engineOpen;
     try {
       const decision = admission(native, "probe");
       if (isAdmissionRefusal(decision)) throw decision;
@@ -1224,11 +979,9 @@ function startOrJoinLivenessProbe(state: GateState): Promise<void> {
           "This transaction has no liveness-probe capability to establish that it is still live.",
         );
       }
-      if (binding.dispatchClosed) throw new TransactionClosedError();
+      if (binding.closed) throw new TransactionClosedError();
       if (isEngineOpen === undefined) {
-        await requireDefined(binding.dispatchExecutor).execute(
-          LIVENESS_PROBE_QUERY,
-        );
+        await binding.executor.execute(LIVENESS_PROBE_QUERY);
       } else if (!isEngineOpen()) {
         throw new Error("The SQLite engine ended this transaction.");
       }
@@ -1496,7 +1249,7 @@ function executeGatedCall(
   if (preCheck === "needs-probe") {
     if (syncOnly) {
       throw new TransactionDoomedError({
-        cause: state.native.engine.failure?.cause,
+        cause: pendingLivenessUncertainty(state.native)?.cause,
       });
     }
     return startOrJoinLivenessProbe(state).then(() => {
@@ -3213,8 +2966,8 @@ export function wrapTransactionWithGate<Engine extends TransactionBackend>(
   native: NativeTransactionState,
   trustTarget?: { untrustedReadMembers: boolean },
 ): Engine {
-  const dispatchSlot = lazyBackendDispatchBinder(raw);
-  if (dispatchSlot !== undefined) dispatchSlot.dispatchNative = native;
+  const execution = transactionExecutionOf(raw);
+  if (execution !== undefined) bindTransactionExecution(execution, native);
   let lazyState: GateState | undefined;
   const lazyAttempt = tryAttachBundledLazyGate(
     raw,
