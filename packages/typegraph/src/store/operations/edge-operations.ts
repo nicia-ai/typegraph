@@ -1107,17 +1107,15 @@ function hasDurableEdgeIdentity(
  * omitted by the identity upsert's `DO UPDATE ... WHERE` clause. That keeps a
  * same-id incumbent distinguishable from a newly inserted row, but the
  * resulting empty RETURNING set is otherwise indistinguishable from a failed
- * endpoint predicate. Re-read the id only in that refusal case and preserve
- * the public durable-identity conflict contract (including tombstones).
+ * endpoint predicate. Compare the existing id row, including tombstones, to
+ * preserve the public durable-identity conflict contract.
  */
-async function durableIdentityIdConflict(
-  target: Pick<GraphReadBackend, "getEdge">,
-  graphId: string,
+function durableIdentityIdConflict(
+  row: BackendEdgeRow | undefined,
   id: string,
   identity: Readonly<{ name: string; key: string }>,
   kind: string,
-): Promise<EdgeMatchIdentityConflictError | undefined> {
-  const row = await target.getEdge(graphId, id);
+): EdgeMatchIdentityConflictError | undefined {
   if (hasDurableEdgeIdentity(row, identity, kind)) {
     return new EdgeMatchIdentityConflictError({
       attempted: [{ id, identityName: identity.name, kind }],
@@ -1311,12 +1309,17 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
       decidedCompositionWindows: options?.decidedCompositionWindows,
     });
 
-    if (
-      input.id !== undefined &&
-      convergeOn === undefined &&
-      !(autocommitSingleStatement && transactionMode === "none") &&
-      (await target.getEdge(ctx.graphId, input.id)) !== undefined
-    ) {
+    // The occupied-id read includes tombstones, which can still own a durable
+    // match identity. Keep its row for the conflict check below.
+    const occupiedIdRow =
+      (
+        input.id !== undefined &&
+        convergeOn === undefined &&
+        !(autocommitSingleStatement && transactionMode === "none")
+      ) ?
+        await target.getEdge(ctx.graphId, input.id)
+      : undefined;
+    if (occupiedIdRow !== undefined && input.id !== undefined) {
       if (canFuseEndpointCheck || !probesCardinalityBeforeWrite) {
         await validateAndPrepareEdgeCreate(ctx, input, id, target, {
           endpoints: "read",
@@ -1326,9 +1329,8 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
       }
       const matchIdentity = prepared.insertParams.matchIdentity;
       if (durableIdentityArbitratedCreate && matchIdentity !== undefined) {
-        const idConflict = await durableIdentityIdConflict(
-          target,
-          ctx.graphId,
+        const idConflict = durableIdentityIdConflict(
+          occupiedIdRow,
           input.id,
           matchIdentity,
           kind,
@@ -1522,9 +1524,8 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
           command.match.kind === "durable" &&
           convergeOn === undefined
         ) {
-          const identityConflict = await durableIdentityIdConflict(
-            target,
-            ctx.graphId,
+          const identityConflict = durableIdentityIdConflict(
+            await target.getEdge(ctx.graphId, id),
             id,
             command.match.identity,
             kind,
