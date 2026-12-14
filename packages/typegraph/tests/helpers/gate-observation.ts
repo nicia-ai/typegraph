@@ -106,7 +106,7 @@ export function observeTrustRegistryOperation(
   trustObserver?.({ kind: "registry", name, operation });
 }
 
-/** Wraps a module-private registry in the Vitest transform only. */
+/** Wraps a trust registry reference in the Vitest transform only. */
 export function observeTrustRegistry<Registry extends object>(
   name: string,
   registry: Registry,

@@ -25,6 +25,7 @@ import {
   recordBundledMemberValue,
   registerLazyBundledSavepointResolver,
 } from "./bundled-member-trust";
+import { nativeTransactionRegistry } from "./native-transaction-registry";
 import type { DispatchSlot } from "./transaction-gate";
 
 /** One group: today's construction call for a set of members, run with one transaction's context. */
@@ -57,9 +58,10 @@ export type LazyGroupMembers<
   Groups extends readonly Readonly<{ build: (context: never) => object }>[],
 > = UnionToIntersection<ReturnType<Groups[number]["build"]>>;
 
-const LAZY_STATE = Symbol("lazyBackendState");
-const LAZY_DISPATCH_BINDER = Symbol("lazyBackendDispatchBinder");
-
+const LAZY_STATE: unique symbol =
+  nativeTransactionRegistry.lazyStateKey as never;
+const LAZY_DISPATCH_BINDER: unique symbol =
+  nativeTransactionRegistry.lazyDispatchBinderKey as never;
 const FLAG_BUNDLED = 1;
 const FLAG_MUTATED = 2;
 const FLAG_HAS_OWN_MEMBERS = 4;
@@ -92,17 +94,19 @@ export function lazyBackendDispatchBinder(
   return (state.flags & FLAG_DISPATCH_SLOT) === 0 ? undefined : state;
 }
 
-const LAZY_TARGETS = new WeakMap<object, LazyTarget<unknown>>();
-const LAZY_FROZEN_BUNDLED = new WeakSet<object>();
-const LAZY_FROZEN_MUTATED = new WeakSet<object>();
-const LAZY_FROZEN_EAGER_KEYS = new WeakMap<object, EagerKeysByGroup>();
-const LAZY_CAPTURED_EXECUTE_STATEMENTS = new WeakMap<
+const LAZY_TARGETS = nativeTransactionRegistry.lazyTargets as WeakMap<
   object,
-  BundledExecuteStatementFunction
->();
-
-/** Singleton gate handler registered once by `transaction-gate.ts`. */
-let registeredLazyGateHandler: LazyBackendGateHandler | undefined;
+  LazyTarget<unknown>
+>;
+const LAZY_FROZEN_BUNDLED = nativeTransactionRegistry.lazyFrozenBundled;
+const LAZY_FROZEN_MUTATED = nativeTransactionRegistry.lazyFrozenMutated;
+const LAZY_FROZEN_EAGER_KEYS =
+  nativeTransactionRegistry.lazyFrozenEagerKeys as WeakMap<
+    object,
+    EagerKeysByGroup
+  >;
+const LAZY_CAPTURED_EXECUTE_STATEMENTS =
+  nativeTransactionRegistry.lazyCapturedExecuteStatements;
 
 function isTargetBundled(target: LazyTarget<unknown>): boolean {
   const state = target[LAZY_STATE];
@@ -160,10 +164,15 @@ export function readRawLazyMember(backend: object, key: string): unknown {
   return state.meta?.readRawMember(target, key);
 }
 
-registerLazyBundledSavepointResolver((candidate) => {
-  const target = LAZY_TARGETS.get(candidate);
-  return target !== undefined && isTargetBundled(target);
-}, readLazyBundledExecuteStatement);
+const LAZY_RESOLVER_MODULE_TOKEN = Object.freeze({ module: "lazy-backend" });
+registerLazyBundledSavepointResolver(
+  LAZY_RESOLVER_MODULE_TOKEN,
+  (candidate) => {
+    const target = LAZY_TARGETS.get(candidate);
+    return target !== undefined && isTargetBundled(target);
+  },
+  readLazyBundledExecuteStatement,
+);
 
 function isGatedSubObjectKey(key: string): boolean {
   return (
@@ -390,7 +399,6 @@ export function tryAttachBundledLazyGate<State extends object>(
   }
   const state = createState();
   const typedHandler = handler as LazyBackendGateHandler;
-  registeredLazyGateHandler = typedHandler;
   if ((flags & FLAG_HAS_OWN_MEMBERS) !== 0) {
     for (const key of Object.keys(target)) {
       const value = target[key];
@@ -416,6 +424,7 @@ export function tryAttachBundledLazyGate<State extends object>(
     }
   }
   lazyState.gateState = state;
+  lazyState.gateHandler = typedHandler;
   return "attached";
 }
 
@@ -437,6 +446,7 @@ interface LazyTargetState<Context> extends DispatchSlot {
   built: number;
   meta: LazyFactoryMeta | undefined;
   gateState: object | undefined;
+  gateHandler: LazyBackendGateHandler | undefined;
   rawGroups: (Record<string, unknown> | undefined)[] | undefined;
   eagerRaw: Record<string, unknown> | undefined;
   eagerKeys: EagerKeysByGroup | undefined;
@@ -584,8 +594,10 @@ function createLazyHandler<Context>(
     target: LazyTarget<Context>,
     group: LazyMemberGroup<Context>,
     members: Readonly<Record<string, unknown>>,
+    onlyKey?: string,
   ): void {
     if (
+      (onlyKey === undefined || onlyKey === "executeStatement") &&
       Object.hasOwn(members, "executeStatement") &&
       typeof members["executeStatement"] === "function" &&
       !LAZY_CAPTURED_EXECUTE_STATEMENTS.has(target)
@@ -596,7 +608,9 @@ function createLazyHandler<Context>(
       );
     }
     if (group.factoryOwned !== true) return;
-    for (const memberKey of Object.keys(members)) {
+    for (const memberKey of onlyKey === undefined ?
+      Object.keys(members)
+    : [onlyKey]) {
       const memberValue = members[memberKey];
       if (typeof memberValue === "function") {
         recordBundledMemberFunction(memberKey, memberValue);
@@ -615,6 +629,7 @@ function createLazyHandler<Context>(
     state: LazyTargetState<Context>,
     index: number,
     key: string,
+    stashed?: Readonly<Record<string, unknown>>,
   ): Readonly<Record<string, unknown>> {
     const group = groupAt(groups, index);
     if (buildingGroupName !== undefined) {
@@ -628,11 +643,16 @@ function createLazyHandler<Context>(
         `lazy backend group ${group.name} has no transaction context`,
       );
     }
-    const members = runGroupBuild(group, state.context as Context);
-    const keys = Object.keys(members);
+    const members = stashed ?? runGroupBuild(group, state.context as Context);
+    const keys =
+      group.eager === true ?
+        (state.eagerKeys?.[index] ?? [])
+      : Object.keys(members);
     if (
-      keys.length !== keyMap.keysOfGroup[index]?.length ||
-      keys.some((member) => keyMap.groupOfKey.get(member) !== index)
+      group.eager === true ?
+        !keys.includes(key) || !Object.hasOwn(members, key)
+      : keys.length !== keyMap.keysOfGroup[index]?.length ||
+        keys.some((member) => keyMap.groupOfKey.get(member) !== index)
     ) {
       throw new CompilerInvariantError(
         `lazy backend group ${group.name} returned a key set that differs from the one recorded`,
@@ -642,6 +662,7 @@ function createLazyHandler<Context>(
     state.built |= 1 << index;
     if ((state.flags & FLAG_BUNDLED) !== 0) {
       if (
+        (group.eager !== true || key === "executeStatement") &&
         Object.hasOwn(members, "executeStatement") &&
         typeof members["executeStatement"] === "function" &&
         !LAZY_CAPTURED_EXECUTE_STATEMENTS.has(target)
@@ -651,11 +672,11 @@ function createLazyHandler<Context>(
           members["executeStatement"] as BundledExecuteStatementFunction,
         );
       }
-      // Structural invariant: on a bundled lazy backend, every top-level
-      // function must belong to a `factoryOwned: true` group. Non-factoryOwned
-      // groups (`catalog`, `lineage`, `recordedTime`) may only carry sub-objects,
-      // which always route through `createGatedSubObject` -> `isTrustedBundledMember`.
-      if (group.factoryOwned !== true) {
+      // Non-eager top-level functions must belong to a factory-owned group.
+      // Eager groups may hold user functions; those remain untrusted. The
+      // catalog, lineage, and recorded-time groups carry sub-objects through
+      // the gated sub-object path.
+      if (group.eager !== true && group.factoryOwned !== true) {
         for (const memberKey of keys) {
           if (typeof members[memberKey] === "function") {
             throw new CompilerInvariantError(
@@ -673,7 +694,12 @@ function createLazyHandler<Context>(
       // strategies and catalog probes register their own functions at
       // construction, and user-supplied bags are never trusted.
       if (state.gateState === undefined) {
-        recordFactoryOwnedGroupMembers(target, group, members);
+        recordFactoryOwnedGroupMembers(
+          target,
+          group,
+          members,
+          group.eager === true ? key : undefined,
+        );
       }
     }
     return members;
@@ -695,38 +721,6 @@ function createLazyHandler<Context>(
     return rawGroup !== undefined && Object.hasOwn(rawGroup, key);
   }
 
-  function materializeEagerMember(
-    target: LazyTarget<Context>,
-    state: LazyTargetState<Context>,
-    key: string,
-  ): unknown {
-    const eagerRaw = state.eagerRaw;
-    if (eagerRaw === undefined || !Object.hasOwn(eagerRaw, key)) {
-      return undefined;
-    }
-    const rawValue = eagerRaw[key];
-    const gateState = state.gateState;
-    if (gateState === undefined) {
-      if (
-        (state.flags & FLAG_BUNDLED) !== 0 &&
-        typeof rawValue === "function"
-      ) {
-        recordBundledMemberFunction(key, rawValue);
-      }
-      target[key] = rawValue;
-      state.flags |= FLAG_HAS_OWN_MEMBERS;
-      return rawValue;
-    }
-    const handler = registeredLazyGateHandler;
-    const value =
-      handler === undefined ? rawValue : (
-        wrapGatedMember(gateState, handler, key, rawValue, target)
-      );
-    target[key] = value;
-    state.flags |= FLAG_HAS_OWN_MEMBERS;
-    return value;
-  }
-
   function materialize(
     target: LazyTarget<Context>,
     state: LazyTargetState<Context>,
@@ -734,21 +728,54 @@ function createLazyHandler<Context>(
     key: string,
   ): unknown {
     const gateState = state.gateState;
-    if (gateState === undefined) {
-      const stashed = state.rawGroups?.[index];
-      let members: Readonly<Record<string, unknown>>;
-      if (stashed === undefined) {
-        members = buildGroupMembers(target, state, index, key);
-      } else {
-        members = stashed;
-        if ((state.flags & FLAG_BUNDLED) !== 0) {
-          recordFactoryOwnedGroupMembers(
-            target,
-            groupAt(groups, index),
-            members,
-          );
+    const eagerRaw = state.eagerRaw;
+    if (eagerRaw !== undefined && Object.hasOwn(eagerRaw, key)) {
+      let eagerIndex = -1;
+      const eagerKeys = state.eagerKeys;
+      if (eagerKeys !== undefined) {
+        let position = 0;
+        while (position < eagerKeys.length) {
+          const eagerKey = eagerKeys[position];
+          if (eagerKey?.includes(key) === true) {
+            eagerIndex = position;
+            break;
+          }
+          position++;
         }
       }
+      if (eagerIndex < 0) {
+        throw new CompilerInvariantError(
+          `eager lazy backend member ${key} has no owning group`,
+        );
+      }
+      const members = buildGroupMembers(
+        target,
+        state,
+        eagerIndex,
+        key,
+        eagerRaw,
+      );
+      const rawValue = members[key];
+      const handler = state.gateHandler;
+      const value =
+        gateState === undefined || handler === undefined ?
+          rawValue
+        : wrapGatedMember(gateState, handler, key, rawValue, target);
+      target[key] = value;
+      state.flags |= FLAG_HAS_OWN_MEMBERS;
+      return value;
+    }
+    if (gateState === undefined) {
+      // An internal raw read can build and stash a group before this public
+      // read. Validate and record those exact factory values through the
+      // same construction path as a freshly built group.
+      const members = buildGroupMembers(
+        target,
+        state,
+        index,
+        key,
+        state.rawGroups?.[index],
+      );
       defineMembers(target, members);
       return target[key];
     }
@@ -764,7 +791,7 @@ function createLazyHandler<Context>(
     }
     if (!Object.hasOwn(rawGroup, key)) return undefined;
     const rawValue = rawGroup[key];
-    const handler = registeredLazyGateHandler;
+    const handler = state.gateHandler;
     const value =
       handler === undefined ? rawValue : (
         wrapGatedMember(gateState, handler, key, rawValue, target)
@@ -781,7 +808,7 @@ function createLazyHandler<Context>(
     if (state === undefined) return target[key];
     const eagerRaw = state.eagerRaw;
     if (eagerRaw !== undefined && Object.hasOwn(eagerRaw, key)) {
-      return materializeEagerMember(target, state, key);
+      return materialize(target, state, -1, key);
     }
     const index = keyMap.groupOfKey.get(key);
     if (index === undefined) return target[key];
@@ -831,7 +858,7 @@ function createLazyHandler<Context>(
         if (state !== undefined) {
           const eagerRaw = state.eagerRaw;
           if (eagerRaw !== undefined && Object.hasOwn(eagerRaw, key)) {
-            return materializeEagerMember(target, state, key);
+            return materialize(target, state, -1, key);
           }
           const index = keyMap.groupOfKey.get(key);
           if (index !== undefined) {
@@ -893,7 +920,7 @@ function createLazyHandler<Context>(
       }
       if (typeof key === "string") {
         const gateState = state?.gateState;
-        const handler = registeredLazyGateHandler;
+        const handler = state?.gateHandler;
         if (gateState !== undefined && handler !== undefined) {
           const gatedValue = wrapGatedMember(
             gateState,
@@ -924,7 +951,7 @@ function createLazyHandler<Context>(
       }
       if (typeof key === "string") {
         const gateState = state?.gateState;
-        const handler = registeredLazyGateHandler;
+        const handler = state?.gateHandler;
         if (gateState !== undefined && handler !== undefined) {
           if ("value" in descriptor) {
             return Reflect.defineProperty(target, key, {
@@ -1212,6 +1239,7 @@ export function createLazyBackendFactory<Context, Backend extends object>(
       built: eagerGroupsBuilt,
       meta: recorded?.meta,
       gateState: undefined,
+      gateHandler: undefined,
       rawGroups: undefined,
       eagerRaw: undefined,
       eagerKeys: undefined,

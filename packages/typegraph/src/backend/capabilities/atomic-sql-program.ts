@@ -9,6 +9,7 @@
  * contract.
  */
 import { CompilerInvariantError, ConfigurationError } from "../../errors";
+import { nativeTransactionRegistry } from "../native-transaction-registry";
 import type { GraphBackend, TransactionBackend } from "../types";
 
 export type AtomicSqlRow = Readonly<Record<string, unknown>>;
@@ -57,16 +58,14 @@ export type AtomicSqlProgramExecutor = Readonly<{
   ) => Promise<TResult>;
 }>;
 
-type RegisteredAtomicSqlProgram = Readonly<{
+export type RegisteredAtomicSqlProgram = Readonly<{
   executeAtomicBatch: AtomicSqlBatchExecutor;
   executor: AtomicSqlProgramExecutor;
   bundled: boolean;
 }>;
 
-const ATOMIC_SQL_PROGRAM_EXECUTORS = new WeakMap<
-  object,
-  RegisteredAtomicSqlProgram
->();
+const ATOMIC_SQL_PROGRAM_EXECUTORS =
+  nativeTransactionRegistry.atomicSqlProgramExecutors;
 
 function assertResultCardinality(
   slot: Readonly<{ cardinality: AtomicSqlResultCardinality }>,

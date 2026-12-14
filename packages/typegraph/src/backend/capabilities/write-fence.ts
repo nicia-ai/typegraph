@@ -16,6 +16,7 @@ import {
 } from "../../query/sql-intent";
 import { requireDefined } from "../../utils/presence";
 import { FENCE_ISOLATION_COLUMN } from "../command-contract";
+import { nativeTransactionRegistry } from "../native-transaction-registry";
 import { type BackendCapabilities } from "../types";
 
 /**
@@ -624,11 +625,13 @@ export type WriteFenceTarget = Readonly<{
  * through to a possibly-frozen base, so a symbol property written at
  * construction is not guaranteed to survive every derivation the same way a
  * side-table entry does, and a `WeakSet` is unforgeable by a custom
- * backend in a way a plain property is not. Module-private and NOT
- * barrelled: nothing outside this module and `derive-backend.ts` may mark or
+ * backend in a way a plain property is not. The mark is
+ * shared across module copies through the versioned registry and not
+ * barrelled: only factory construction and `derive-backend.ts` may mark or
  * carry the mark.
  */
-const FIRST_PARTY_FACTORY_BACKENDS = new WeakSet<object>();
+const FIRST_PARTY_FACTORY_BACKENDS =
+  nativeTransactionRegistry.firstPartyFactoryBackends;
 
 /**
  * The two first-party factories call this on the backend object they are
