@@ -10,6 +10,12 @@
  * doomed or unit-restored), the rows committed afterwards, and that the call
  * went through its route's wrapper: the route-tagged gate observation site
  * reports the member exactly once.
+ *
+ * Every cell asserts. Where a route has no member of its own on an engine,
+ * the cell asserts that engine's fact in its place: SQLite registers no
+ * atomic mutation program, and a trusted PostgreSQL member ends its
+ * transaction only by the SQLSTATE abort of its own statement, after which
+ * nothing else is sent (G3).
  */
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
@@ -43,7 +49,9 @@ import { asCompiledControlStatementSql } from "../src/query/sql-intent";
 import {
   enterCall,
   enterOperation,
+  enterReadCall,
   exitCall,
+  exitReadCall,
   failWriteCall,
   markTransactionSessionCallerOwned,
   openAttemptUnit,
@@ -113,8 +121,11 @@ type GridRoute = Readonly<{
   callerOwned?: boolean;
   /** The class each outcome must produce on this route. */
   expected: (outcome: Outcome) => OutcomeClass;
-  /** A cell that cannot exist on an engine, with the reason. */
-  impossible?: (outcome: Outcome, engine: Engine) => string | undefined;
+  /**
+   * The engines this route's member exists on; every engine by default. On
+   * another engine its cells assert that the route is absent there.
+   */
+  engines?: readonly Engine[];
   /** Whether the cell issues a `ROLLBACK TO`; by default, iff restored. */
   restoreAttempted?: (outcome: Outcome) => boolean;
   /** How often the custom member body runs; by default once if untrusted. */
@@ -243,23 +254,34 @@ async function installFailureTriggers(
   );
 }
 
-/** The id a trusted member writes: the trigger fires on that row itself. */
-function trustedWrittenId(outcome: Outcome, prefix: string): string {
+/**
+ * The id a trusted member writes: the trigger fires on that row itself.
+ * PostgreSQL ends a transaction inside a trusted statement only by aborting
+ * it (a trusted member has no `ROLLBACK` path), so its engine-end cell is
+ * that SQLSTATE abort.
+ */
+function trustedWrittenId(
+  outcome: Outcome,
+  engine: Engine,
+  prefix: string,
+): string {
   if (outcome === "proven no-change refusal") return `missing-${prefix}`;
-  if (outcome === "engine end mid-member") return `end-${prefix}`;
+  if (outcome === "engine end mid-member" && engine === "sqlite")
+    return `end-${prefix}`;
   return `fail-${prefix}`;
 }
 
-const PG_TRUSTED_ENGINE_END =
-  "PostgreSQL ends a transaction inside a trusted statement only by aborting it; a trusted member has no ROLLBACK path, so that abort is the unproved-failure cell on this engine";
-
-function trustedImpossible(
+/** Whether a cell is a trusted member's SQLSTATE abort on PostgreSQL. */
+function isTrustedSqlStateAbort(
+  route: GridRoute,
   outcome: Outcome,
   engine: Engine,
-): string | undefined {
-  return engine === "pglite" && outcome === "engine end mid-member" ?
-      PG_TRUSTED_ENGINE_END
-    : undefined;
+): boolean {
+  return (
+    route.trust === "trusted" &&
+    engine === "pglite" &&
+    outcome === "engine end mid-member"
+  );
 }
 
 /** A lazily built bundled session whose `insertNode` is replaced. */
@@ -338,7 +360,6 @@ const GRID_ROUTES: readonly GridRoute[] = [
     sessionBackend: (_raw, _cell, adopt) => adopt(),
     invoke: trustedInsertOrProvenUpdate,
     expected: trustedExpected,
-    impossible: trustedImpossible,
   },
   {
     name: "lazy wrapper",
@@ -361,7 +382,6 @@ const GRID_ROUTES: readonly GridRoute[] = [
     sessionBackend: (raw) => raw,
     invoke: trustedInsertOrProvenUpdate,
     expected: trustedExpected,
-    impossible: trustedImpossible,
   },
   {
     name: "fast command port",
@@ -380,7 +400,6 @@ const GRID_ROUTES: readonly GridRoute[] = [
         : nodeCreateCommand(cell.writtenId),
       ),
     expected: trustedExpected,
-    impossible: trustedImpossible,
   },
   {
     name: "gated command port",
@@ -457,10 +476,7 @@ const GRID_ROUTES: readonly GridRoute[] = [
       return Promise.resolve(Reflect.apply(mutateNodes, undefined, [[]]));
     },
     expected: untrustedExpected,
-    impossible: (_outcome, engine) =>
-      engine === "sqlite" ?
-        "SQLite backends register no atomic mutation program; the route exists only on PostgreSQL engines"
-      : undefined,
+    engines: ["pglite"],
   },
 ];
 
@@ -483,6 +499,12 @@ type CellObservation = Readonly<{
   written: boolean;
   after: boolean;
   wrapperCalls: number;
+  /**
+   * Statements sent after the member's failing statement (the last one
+   * carrying its written id), other than the transaction's own final
+   * `ROLLBACK`.
+   */
+  statementsAfterFailure: number;
 }>;
 
 /**
@@ -505,7 +527,7 @@ async function runGridCell(
     prefix,
     writtenId:
       route.trust === "trusted" ?
-        trustedWrittenId(outcome, prefix)
+        trustedWrittenId(outcome, engine, prefix)
       : `side-${prefix}`,
     counters: { wrapperCalls: 0 },
   };
@@ -586,9 +608,20 @@ async function runGridCell(
         () => "committed" as const,
         (error: unknown) => error,
       );
-    const rollbackTo = connection
-      .statements()
-      .some((statement) => /ROLLBACK TO/i.test(statement.text));
+    const statements = connection.statements();
+    const rollbackTo = statements.some((statement) =>
+      /ROLLBACK TO/i.test(statement.text),
+    );
+    const failingIndex = statements.findLastIndex((statement) =>
+      JSON.stringify(statement.params).includes(cell.writtenId),
+    );
+    const statementsAfterFailure =
+      failingIndex === -1 ? -1 : (
+        statements
+          .slice(failingIndex + 1)
+          .filter((statement) => !/^\s*ROLLBACK\s*;?\s*$/i.test(statement.text))
+          .length
+      );
     const outcomeClass =
       result instanceof TransactionDoomedError ? "doomed"
       : result === "committed" ?
@@ -606,7 +639,31 @@ async function runGridCell(
         (await root.getNode(graph.id, "Item", cell.writtenId)) !== undefined,
       after: (await root.getNode(graph.id, "Item", afterId)) !== undefined,
       wrapperCalls: cell.counters.wrapperCalls,
+      statementsAfterFailure,
     };
+  } finally {
+    await connection.close();
+  }
+}
+
+/**
+ * The atomic-program route's cell on an engine that registers no atomic
+ * mutation program: neither the root backend nor a real transaction on it
+ * resolves one, so the cell fails the day one is registered there.
+ */
+async function expectNoAtomicMutationProgram(
+  engine: Engine,
+  prefix: string,
+): Promise<void> {
+  const connection = await openConnection(engine, prefix);
+  const root = requireDefined(connection.backends[0]);
+  try {
+    await createStoreWithSchema(graph, root);
+    expect(resolveAtomicMutationPrograms(root)).toBe(undefined);
+    const inTransaction = await root.transactionWithNative((raw) =>
+      Promise.resolve(resolveAtomicMutationPrograms(raw)),
+    );
+    expect(inTransaction).toBe(undefined);
   } finally {
     await connection.close();
   }
@@ -622,9 +679,13 @@ describe.each(["sqlite", "pglite"] as const)(
     for (const [routeIndex, route] of GRID_ROUTES.entries()) {
       describe(`${route.name} (${route.trust})`, () => {
         for (const outcome of OUTCOMES) {
-          const reason = route.impossible?.(outcome, engine);
-          if (reason !== undefined) {
-            it.todo(`${outcome}: ${reason}`);
+          if (route.engines !== undefined && !route.engines.includes(engine)) {
+            it(`${outcome}: has no member on this engine (no atomic mutation program is registered)`, async () => {
+              await expectNoAtomicMutationProgram(
+                engine,
+                cellPrefix(engine, routeIndex, outcome),
+              );
+            });
             continue;
           }
           it(`settles ${outcome}`, async () => {
@@ -651,6 +712,13 @@ describe.each(["sqlite", "pglite"] as const)(
               outcome === "unit unavailable" ? false : undefined,
             );
             expect(observation.boundOwner).toBe(outcome === "unit unavailable");
+            // G3: after a trusted statement's SQLSTATE abort, nothing else
+            // reaches the driver but the transaction's own ROLLBACK.
+            expect(
+              isTrustedSqlStateAbort(route, outcome, engine) ?
+                observation.statementsAfterFailure
+              : 0,
+            ).toBe(0);
           });
         }
       });
@@ -658,21 +726,189 @@ describe.each(["sqlite", "pglite"] as const)(
   },
 );
 
-const BOUND_TARGET_NO_UNIT =
-  "a bound operation target exists only while a sibling call is in flight, and a unit is refused beside a sibling (siblings-in-flight), so no member on this route can run inside a restored unit";
+/**
+ * The bound operation target's restored unit: a lone read of a session that
+ * can reach an untrusted member runs on a handle bound to its own operation
+ * without any sibling (`enterReadCall`). Its unit opens before the member's
+ * first statement; the member writes and fails, the unit's real `ROLLBACK TO`
+ * restores it, and a later call commits.
+ */
+async function runBoundTargetRestoredCell(engine: Engine): Promise<void> {
+  const outcome: Outcome = "failure inside restored unit";
+  const prefix = `${engine === "sqlite" ? "s" : "p"}_bound_o${OUTCOMES.indexOf(outcome)}`;
+  const connection = await openConnection(engine, prefix);
+  const root = requireDefined(connection.backends[0]);
+  const cell: CellContext = {
+    engine,
+    outcome,
+    prefix,
+    writtenId: `side-${prefix}`,
+    counters: { wrapperCalls: 0 },
+  };
+  const statementExecution = statementExecutionVerdict(root);
+  if (!statementExecution.supported) throw new Error("No statement execution");
+  const afterId = `after-${prefix}`;
+  let routeCalls = 0;
+  let boundOwner = false;
+  let callFailed = false;
+  try {
+    await createStoreWithSchema(graph, root);
+    connection.reset();
+    const result = await root
+      .transactionWithNative(async (raw) => {
+        const backend = deriveBackend(raw, {
+          getNode: () => untrustedMemberBody(raw, cell),
+        });
+        const stop = observeTransactionGateCalls(
+          backend,
+          (member, _argument, route) => {
+            if (route === "custom-proxy" && member === "getNode")
+              routeCalls += 1;
+          },
+        );
+        const session = openTransactionSession(backend);
+        const readBackend = enterReadCall(session);
+        const owner = boundGateOwner(readBackend) as Operation | undefined;
+        boundOwner = owner !== undefined;
+        try {
+          const read = requireDefined(owner);
+          await runRecordedTransactionSavepoint(
+            read,
+            read.control,
+            statementExecution,
+            `grid_${prefix}`,
+            async () => {
+              try {
+                await readBackend.getNode(graph.id, "Item", "requested");
+              } catch (error) {
+                callFailed = true;
+                return { action: "rollback", value: undefined, cause: error };
+              }
+              throw new Error("The bound read unexpectedly resolved");
+            },
+            "s4-attempt",
+          );
+        } finally {
+          exitReadCall(session, undefined, readBackend);
+          stop();
+        }
+        const later = enterCall(enterOperation(session));
+        try {
+          await requireDefined(later.backend.insertNodesBatch)([
+            insertParams(afterId),
+          ]);
+        } finally {
+          exitCall(later);
+        }
+      })
+      .then(
+        () => "committed" as const,
+        (error: unknown) => error,
+      );
+    expect(boundOwner).toBe(true);
+    expect(routeCalls).toBe(1);
+    expect(cell.counters.wrapperCalls).toBe(1);
+    expect(callFailed).toBe(true);
+    expect(
+      connection
+        .statements()
+        .some((statement) => /ROLLBACK TO/i.test(statement.text)),
+    ).toBe(true);
+    expect(result).toBe("committed");
+    expect(await root.getNode(graph.id, "Item", cell.writtenId)).toBe(
+      undefined,
+    );
+    expect(await root.getNode(graph.id, "Item", afterId)).not.toBe(undefined);
+  } finally {
+    await connection.close();
+  }
+}
+
+/**
+ * The bound operation target beside a sibling, over a trusted bundled
+ * session: the unit is unavailable, so only proof decides. A trusted member's
+ * proven no-change refusal (N) leaves the transaction usable and a later call
+ * commits; the untrusted unproved failure beside a sibling dooms (the
+ * "unit unavailable" cell below).
+ */
+async function runBoundTargetProvenRefusalCell(engine: Engine): Promise<void> {
+  const prefix = `${engine === "sqlite" ? "s" : "p"}_bound_n`;
+  const connection = await openConnection(engine, prefix);
+  const root = requireDefined(connection.backends[0]);
+  const afterId = `after-${prefix}`;
+  let routeCalls = 0;
+  let boundOwner = false;
+  let unitOpened: boolean | undefined;
+  let refusal: unknown;
+  try {
+    await createStoreWithSchema(graph, root);
+    const result = await root
+      .transactionWithNative(async (_raw, native) => {
+        const backend = root.adoptTransaction(native);
+        const stop = observeTransactionGateCalls(
+          backend,
+          (member, _argument, route) => {
+            if (route === "bundled-prototype" && member === "updateNode")
+              routeCalls += 1;
+          },
+        );
+        const session = openTransactionSession(backend);
+        const sibling = enterCall(enterOperation(session));
+        const tx = enterCall(enterOperation(session));
+        boundOwner = boundGateOwner(tx.backend) === tx;
+        try {
+          unitOpened = openAttemptUnit(tx);
+          await tx.backend.updateNode(insertParams(`missing-${prefix}`));
+        } catch (error) {
+          refusal = error;
+          failWriteCall(tx, error);
+        } finally {
+          exitCall(tx);
+          exitCall(sibling);
+          stop();
+        }
+        const later = enterCall(enterOperation(session));
+        try {
+          await requireDefined(later.backend.insertNodesBatch)([
+            insertParams(afterId),
+          ]);
+        } finally {
+          exitCall(later);
+        }
+      })
+      .then(
+        () => "committed" as const,
+        (error: unknown) => error,
+      );
+    expect(boundOwner).toBe(true);
+    expect(unitOpened).toBe(false);
+    expect(routeCalls).toBe(1);
+    expect(refusal).toBeInstanceOf(Error);
+    expect(result).toBe("committed");
+    expect(await root.getNode(graph.id, "Item", afterId)).not.toBe(undefined);
+  } finally {
+    await connection.close();
+  }
+}
 
 /**
  * The bound operation target, through the real Store: `tx.backend` (and, for
  * the unit-unavailable cell, a Store update) is called while a Store read is
  * parked in flight, so the call runs on its own operation-bound handle. The
- * decorated member is untrusted, so every outcome dooms.
+ * decorated member is untrusted, so every outcome dooms. Its restored-unit
+ * cell runs a lone read, bound without a sibling, inside its own unit.
  */
 describe.each(["sqlite", "pglite"] as const)(
   "Physical O8 %s transaction settlement: bound operation target (untrusted)",
   (engine) => {
+    it("settles proven no-change refusal beside a sibling on a trusted bound target (unit unavailable)", async () => {
+      await runBoundTargetProvenRefusalCell(engine);
+    });
     for (const outcome of OUTCOMES) {
       if (outcome === "failure inside restored unit") {
-        it.todo(`${outcome}: ${BOUND_TARGET_NO_UNIT}`);
+        it(`settles ${outcome} on a lone read's bound target`, async () => {
+          await runBoundTargetRestoredCell(engine);
+        });
         continue;
       }
       it(`settles ${outcome}`, async () => {
