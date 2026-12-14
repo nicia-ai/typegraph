@@ -100,10 +100,10 @@ async function runScenario(
   const prepare = sqlite.prepare.bind(sqlite);
   let ended = false;
   let dispatchesAfterEnd = 0;
-  sqlite.prepare = ((source: string) => {
+  sqlite.prepare = (source: string) => {
     if (ended) dispatchesAfterEnd += 1;
     return prepare(source);
-  });
+  };
   const control = {
     markEnded: () => {
       ended = true;
