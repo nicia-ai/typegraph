@@ -386,6 +386,11 @@ export function takeSlotCleanupGrant(
 export type DispatchKind = "read" | "control" | "effect";
 type DispatchOutcome =
   | Readonly<{ status: "rejected"; error: unknown }>
+  | Readonly<{
+      status: "probe-live";
+      /** The uncertainty the probe was started for. */
+      pending: NativeTransactionState["engine"]["failure"];
+    }>
   | Readonly<{ status: "probe-rejected"; error: unknown }>;
 
 const CHAR_SPACE = 32;
@@ -467,7 +472,46 @@ export function admitDispatch(
   outcome?: DispatchOutcome,
 ): void {
   if (outcome !== undefined) {
-    recordDispatchFailure(native, kind, isEngineOpen, outcome);
+    // D3, THE termination classifier: the only writer of `engine.status` for
+    // a driver-reported failure, run in the turn the driver reports it.
+    if (outcome.status === "probe-live") {
+      clearNativeTransactionNeedsProbe(native, outcome.pending);
+      return;
+    }
+    const { error } = outcome;
+    if (outcome.status === "probe-rejected") {
+      if (isEngineOpen?.() === false) {
+        markNativeTransactionEngineEnded(native, error);
+      } else {
+        markNativeTransactionEngineAborted(native, error);
+      }
+      return;
+    }
+    if (isEngineOpen?.() === false) {
+      markNativeTransactionEngineEnded(native, error);
+    } else if (
+      carriesEngineSqlState(error) &&
+      !hasRecoveredSavepointCause(error)
+    ) {
+      const frame = activeSavepointFrame(native);
+      if (frame === undefined) {
+        const engineSavepoint = native.engineSavepointRecoveries.at(-1);
+        if (engineSavepoint === undefined) {
+          markNativeTransactionEngineAborted(native, error);
+        } else {
+          engineSavepoint.failure ??= { cause: error };
+        }
+      } else {
+        frame.status = "aborted";
+        frame.failure ??= { cause: error };
+      }
+    } else if (
+      kind !== "effect" &&
+      (!(error instanceof TypeGraphError) ||
+        error instanceof DatabaseOperationError)
+    ) {
+      markNativeTransactionNeedsProbe(native, error);
+    }
     return;
   }
   if (isClosed) throw new TransactionClosedError();
@@ -478,52 +522,6 @@ export function admitDispatch(
     const failure = new Error("The SQLite engine ended this transaction.");
     markNativeTransactionEngineEnded(native, failure);
     throw new TransactionDoomedError({ cause: failure });
-  }
-}
-
-/**
- * THE termination classifier (D3): the only writer of `engine.status` for a
- * driver-reported failure, run in the turn the driver reports it.
- */
-function recordDispatchFailure(
-  native: NativeTransactionState,
-  kind: DispatchKind,
-  isEngineOpen: (() => boolean) | undefined,
-  outcome: DispatchOutcome,
-): void {
-  const { error } = outcome;
-  if (outcome.status === "probe-rejected") {
-    if (isEngineOpen?.() === false) {
-      markNativeTransactionEngineEnded(native, error);
-    } else {
-      markNativeTransactionEngineAborted(native, error);
-    }
-    return;
-  }
-  if (isEngineOpen?.() === false) {
-    markNativeTransactionEngineEnded(native, error);
-  } else if (
-    carriesEngineSqlState(error) &&
-    !hasRecoveredSavepointCause(error)
-  ) {
-    const frame = activeSavepointFrame(native);
-    if (frame === undefined) {
-      const engineSavepoint = native.engineSavepointRecoveries.at(-1);
-      if (engineSavepoint === undefined) {
-        markNativeTransactionEngineAborted(native, error);
-      } else {
-        engineSavepoint.failure ??= { cause: error };
-      }
-    } else {
-      frame.status = "aborted";
-      frame.failure ??= { cause: error };
-    }
-  } else if (
-    kind !== "effect" &&
-    (!(error instanceof TypeGraphError) ||
-      error instanceof DatabaseOperationError)
-  ) {
-    markNativeTransactionNeedsProbe(native, error);
   }
 }
 
@@ -1198,7 +1196,10 @@ function startOrJoinLivenessProbe(state: GateState): Promise<void> {
         state.probeDispatchQuery = undefined;
       }
       await execution;
-      clearNativeTransactionNeedsProbe(native, pending);
+      admitDispatch(native, "control", false, undefined, undefined, {
+        status: "probe-live",
+        pending,
+      });
     } catch (probeError) {
       if (probeError instanceof TransactionDoomedError) throw probeError;
       const cause = originalCause ?? probeError;
