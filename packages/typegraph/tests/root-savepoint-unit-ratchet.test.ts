@@ -87,12 +87,11 @@ const SAVEPOINT_SITES: Readonly<Record<string, Site>> = {
     count: 1,
     reason: "neon-http's one-request batch: no session and no savepoint",
   },
-  "drizzle/execution/postgres-transaction-session.ts#current().db.transaction":
-    {
-      count: 1,
-      reason:
-        "the postgres-js driver savepoint scope of a transaction session, entered only from runSessionSavepoint on that session's own handle",
-    },
+  "drizzle/execution/postgres-transaction-session.ts#scopeDb.transaction": {
+    count: 1,
+    reason:
+      "the postgres-js driver savepoint scope of a transaction session, entered only from runSessionSavepoint on that session's own handle; its opener and the driver's closing rollback are admitted on the session's execution",
+  },
   "session-savepoint.ts#SQL SAVEPOINT": { count: 1, reason: SESSION_SAVEPOINT },
   "session-savepoint.ts#SQL RELEASE SAVEPOINT": {
     count: 2,

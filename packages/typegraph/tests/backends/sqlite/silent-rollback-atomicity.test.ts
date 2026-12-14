@@ -24,7 +24,10 @@ import {
 } from "../../../src/backend/derive-backend";
 import { registerSavepointlessSession } from "../../../src/backend/session-savepoint";
 import { createLocalSqliteBackend } from "../../../src/backend/sqlite/local";
+import type { TransactionBackend } from "../../../src/backend/types";
 import { TransactionDoomedError } from "../../../src/errors";
+import { sql as portableSql } from "../../../src/query/sql-fragment";
+import { asCompiledStatementSql } from "../../../src/query/sql-intent";
 import {
   enterCall,
   enterOperation,
@@ -64,6 +67,55 @@ async function trustedTransactionProbeReads(): Promise<number> {
   } finally {
     await backend.close();
   }
+}
+
+/** Counts every statement the driver runs from `arm()` on. */
+function countStatementsAfter(sqlite: BetterSqlite3.Database) {
+  let armed = false;
+  let statements = 0;
+  const originalPrepare = sqlite.prepare.bind(sqlite);
+  Object.defineProperty(sqlite, "prepare", {
+    configurable: true,
+    value: (sqlText: string) => {
+      const statement = originalPrepare(sqlText);
+      return new Proxy(statement, {
+        get(target, property) {
+          const value: unknown = Reflect.get(target, property);
+          if (
+            (property === "all" ||
+              property === "run" ||
+              property === "get" ||
+              property === "iterate") &&
+            typeof value === "function"
+          ) {
+            return (...params: unknown[]) => {
+              if (armed) statements += 1;
+              return Reflect.apply(value, target, params) as unknown;
+            };
+          }
+          return typeof value === "function" ?
+              (...params: unknown[]) =>
+                Reflect.apply(value, target, params) as unknown
+            : value;
+        },
+      });
+    },
+  });
+  const originalExec = sqlite.exec.bind(sqlite);
+  Object.defineProperty(sqlite, "exec", {
+    configurable: true,
+    value: (sqlText: string) => {
+      if (armed) statements += 1;
+      return originalExec(sqlText);
+    },
+  });
+  return {
+    arm: () => {
+      armed = true;
+      statements = 0;
+    },
+    count: () => statements,
+  };
 }
 
 describe("SQLite silent transaction rollback", () => {
@@ -377,4 +429,121 @@ describe("SQLite silent transaction rollback", () => {
       }
     });
   }
+
+  /**
+   * Caller SQL through a transaction backend's own SQL member: the caller's
+   * `ROLLBACK` ends the engine transaction, the caller ignores the outcome
+   * and writes again in the same body. (better-sqlite3 refuses a `ROLLBACK`
+   * through the rows-returning `execute` / `executeRaw` before running it.) The later write must be refused
+   * before it reaches the driver (D2′ engaged by the caller-held backend).
+   */
+  const callerSqlRoutes = {
+    executeStatement: (tx: TransactionBackend) =>
+      requireDefined(tx.executeStatement)(
+        asCompiledStatementSql(portableSql`ROLLBACK`),
+      ),
+  } as const;
+
+  for (const [route, rollback] of Object.entries(callerSqlRoutes)) {
+    it(`refuses a later write after caller SQL through tx.${route} ends the engine transaction`, async () => {
+      const { backend: root, db } = createLocalSqliteBackend();
+      const sqlite = (db as unknown as { $client: BetterSqlite3.Database })
+        .$client;
+      await createStoreWithSchema(graph, root);
+      const counter = countStatementsAfter(sqlite);
+      try {
+        const outcome = await root
+          .transaction(async (tx) => {
+            await tx.insertNode({
+              graphId: graph.id,
+              kind: "SilentItem",
+              id: `${route}-before`,
+              props: { name: "before" },
+            });
+            await rollback(tx).catch((error: unknown) => error);
+            expect(sqlite.inTransaction).toBe(false);
+            counter.arm();
+            const later = await tx
+              .insertNode({
+                graphId: graph.id,
+                kind: "SilentItem",
+                id: `${route}-later`,
+                props: { name: "later" },
+              })
+              .then(
+                () => "unexpected write" as const,
+                (error: unknown) => error,
+              );
+            expect(later).toBeInstanceOf(TransactionDoomedError);
+          })
+          .then(
+            () => "unexpected commit" as const,
+            (error: unknown) => error,
+          );
+        expect(outcome).toBeInstanceOf(TransactionDoomedError);
+        expect(counter.count()).toBe(0);
+        const verification = createStore(graph, root);
+        expect(
+          await verification.nodes.SilentItem.getByIds([
+            asNodeId(`${route}-before`),
+            asNodeId(`${route}-later`),
+          ]),
+        ).toEqual([undefined, undefined]);
+      } finally {
+        await root.close();
+      }
+    });
+  }
+
+  it("refuses a Store write after the caller's ROLLBACK through the transaction backend it holds", async () => {
+    const { backend: root, db } = createLocalSqliteBackend();
+    const sqlite = (db as unknown as { $client: BetterSqlite3.Database })
+      .$client;
+    await createStoreWithSchema(graph, root);
+    const counter = countStatementsAfter(sqlite);
+    let held: TransactionBackend | undefined;
+    const decorated = deriveBackend(projectGraphBackend(root), {
+      transaction: (run, options) =>
+        root.transaction((raw) => {
+          held = raw;
+          return run(raw);
+        }, options),
+    });
+    try {
+      const store = createStore(graph, decorated);
+      const outcome = await store
+        .transaction(async (tx) => {
+          await tx.nodes.SilentItem.create(
+            { name: "before" },
+            { id: "store-before" },
+          );
+          await requireDefined(requireDefined(held).executeStatement)(
+            asCompiledStatementSql(portableSql`ROLLBACK`),
+          ).catch((error: unknown) => error);
+          counter.arm();
+          return tx.nodes.SilentItem.create(
+            { name: "later" },
+            { id: "store-later" },
+          ).then(
+            () => "unexpected write" as const,
+            (error: unknown) => error,
+          );
+        })
+        .then(
+          (result) => result,
+          (error: unknown) => error,
+        );
+      expect(outcome).toBeInstanceOf(TransactionDoomedError);
+      expect(counter.count()).toBe(0);
+      const verification = createStore(graph, root);
+      expect(
+        await verification.nodes.SilentItem.getByIds([
+          asNodeId("store-before"),
+          asNodeId("store-later"),
+        ]),
+      ).toEqual([undefined, undefined]);
+    } finally {
+      await root.close();
+    }
+  });
 });

@@ -21,7 +21,7 @@ const REGISTRY_KEY = typeGraphGlobalSymbol("native-transaction-registry");
 // Bump when the shared record or any of its payloads changes incompatibly.
 // That includes NativeTransactionState as later slices add or reinterpret
 // fields, as well as the kind and meaning of the identity evidence in each map.
-const REGISTRY_LAYOUT = 14;
+const REGISTRY_LAYOUT = 15;
 
 type BundledMemberFunction = (...args: readonly unknown[]) => unknown;
 
@@ -79,6 +79,12 @@ type NativeTransactionRegistry = Readonly<{
   activeAdoptions: WeakMap<object, ActiveAdoption>;
   readOnlyEngineHandles: WeakMap<object, NativeHandle>;
   activeReadOnlyScopes: { count: number };
+  /**
+   * The body of the transaction TypeGraph is opening in the current
+   * synchronous turn (`openTypeGraphTransaction`): an opener that receives
+   * exactly that body runs TypeGraph's code, any other body is the caller's.
+   */
+  typeGraphTransactionBody: { current: object | undefined };
   bundledMemberKeys: WeakMap<
     BundledMemberFunction,
     PropertyKey | Set<PropertyKey>
@@ -164,6 +170,7 @@ function createNativeTransactionRegistry(): NativeTransactionRegistry {
     activeAdoptions: new WeakMap<object, ActiveAdoption>(),
     readOnlyEngineHandles: new WeakMap<object, NativeHandle>(),
     activeReadOnlyScopes: { count: 0 },
+    typeGraphTransactionBody: { current: undefined },
     bundledMemberKeys: new WeakMap<
       BundledMemberFunction,
       PropertyKey | Set<PropertyKey>
@@ -231,6 +238,9 @@ function isCompatibleRegistry(
     value.activeReadOnlyScopes !== null &&
     "count" in value.activeReadOnlyScopes &&
     typeof value.activeReadOnlyScopes.count === "number" &&
+    "typeGraphTransactionBody" in value &&
+    typeof value.typeGraphTransactionBody === "object" &&
+    value.typeGraphTransactionBody !== null &&
     "derivationSources" in value &&
     value.derivationSources instanceof WeakMap &&
     "boundTransactions" in value &&

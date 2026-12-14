@@ -74,9 +74,12 @@ import {
   assertNativeTransactionLive,
   holdRecordedGraphCapture,
   type NativeTransactionState,
+  openTypeGraphTransaction,
   popSavepointFrame,
   pushSavepointFrame,
   type SavepointFrame,
+  type TransactionBody,
+  transactionBodyOf,
 } from "./native-transaction-state";
 import {
   assertTransactionSessionOpen,
@@ -1788,12 +1791,13 @@ export function createRecordedBackend(
   async function runRecordedTransaction<T>(
     fn: (session: TransactionSession, surface: OperationBackend) => Promise<T>,
     options: InternalTransactionOptions | undefined,
+    body: TransactionBody,
   ): Promise<T> {
     const observer = readRecordedFlushObserver(options);
     const firePreCommitHook = claimTransactionPreCommitHook(options);
     const backendOptions = stripRecordedFlushOptions(options);
     assertRequestedRecordedIsolation(backend, backendOptions);
-    return backend.transaction(async (transaction: StoreTransactionBackend) => {
+    const recorded = async (transaction: StoreTransactionBackend) => {
       let releaseGraphCapture: (() => void) | undefined;
       try {
         const {
@@ -1841,7 +1845,11 @@ export function createRecordedBackend(
       } finally {
         releaseGraphCapture?.();
       }
-    }, backendOptions);
+    };
+    const open = () => backend.transaction(recorded, backendOptions);
+    return body === "typegraph" ?
+        openTypeGraphTransaction(recorded, open)
+      : open();
   }
 
   const projectedBackend = projectGraphBackend(backend);
@@ -2134,9 +2142,14 @@ export function createRecordedBackend(
 
     transaction: withSessionOpener(
       (fn, options) =>
-        runRecordedTransaction((_session, surface) => fn(surface), options),
+        runRecordedTransaction(
+          (_session, surface) => fn(surface),
+          options,
+          transactionBodyOf(fn),
+        ),
+      // The session opener's `fn` is `openRootTransaction`'s own body.
       (fn, options) =>
-        runRecordedTransaction((session) => fn(session), options),
+        runRecordedTransaction((session) => fn(session), options, "typegraph"),
     ),
   });
 }

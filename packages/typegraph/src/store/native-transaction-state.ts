@@ -728,6 +728,51 @@ export function closeNativeTransactionCalls(
   }));
 }
 
+const TYPEGRAPH_BODY = nativeTransactionRegistry.typeGraphTransactionBody;
+
+/**
+ * Records that caller code holds a route to send SQL text into `native` (a
+ * transaction backend's SQL members, or the native handle itself), so the
+ * transaction has run untrusted code before its next dispatch: SQLite's
+ * engine-open reading must confirm it before every ordinary dispatch (D2′).
+ */
+export function markCallerHeldTransaction(
+  native: NativeTransactionState,
+): void {
+  native.untrustedRan = true;
+}
+
+/**
+ * Whose code a transaction opener runs as its body: TypeGraph's own
+ * (`"typegraph"`, {@link openTypeGraphTransaction}) or a caller's
+ * (`"caller"`), which holds the transaction backend and its SQL members.
+ */
+export type TransactionBody = "typegraph" | "caller";
+
+/**
+ * Calls `open`, which passes `body` to a bundled transaction opener in this
+ * synchronous turn: that opener runs `body` as TypeGraph's own code. Any
+ * other body an opener receives, including one a decorating layer wraps
+ * around `body`, is the caller's.
+ */
+export function openTypeGraphTransaction<T>(body: object, open: () => T): T {
+  const previous = TYPEGRAPH_BODY.current;
+  TYPEGRAPH_BODY.current = body;
+  try {
+    return open();
+  } finally {
+    TYPEGRAPH_BODY.current = previous;
+  }
+}
+
+/**
+ * THE decision whose code `body`, the function a bundled transaction opener
+ * received, is. Read synchronously when the opener is called.
+ */
+export function transactionBodyOf(body: object): TransactionBody {
+  return body === TYPEGRAPH_BODY.current ? "typegraph" : "caller";
+}
+
 /**
  * Commit gate of a bundled driver. An owned native transaction stops
  * admitting new Store calls once its callback settles. Earlier calls and
@@ -738,9 +783,13 @@ export function closeNativeTransactionCalls(
 export async function refuseDoomedCommit<T>(
   transaction: object,
   work: () => Promise<T>,
-  endStatements?: () => Promise<void>,
+  endStatements: (() => Promise<void>) | undefined,
+  body: TransactionBody,
 ): Promise<T> {
   const native = resolveNativeTransactionState(transaction);
+  // A caller's body holds the transaction backend itself: its SQL members
+  // forward caller SQL text, transaction control included.
+  if (body === "caller") markCallerHeldTransaction(native);
   let result: T;
   try {
     result = await work();

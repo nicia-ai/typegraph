@@ -401,6 +401,7 @@ import {
   markNativeTransactionExternalSqlExposed,
   markNativeTransactionLowerOrderLock,
   nativeReadOnlyGraphId,
+  openTypeGraphTransaction,
   resolveTransactionClearFenceMode,
 } from "./native-transaction-state";
 import {
@@ -5400,16 +5401,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               },
               transactionOptions,
             )
-          : this.#adapterBackend === undefined ?
-            await this.#backend.transaction(
-              async (txBackend: StoreTransactionBackend) =>
-                run(await openAttemptSession(txBackend), undefined),
-              transactionOptions,
-            )
-          : await this.#adapterBackend.transactionWithNative(
-              async (txBackend: StoreTransactionBackend, nativeTransaction) =>
+          : await this.#openAttemptTransaction(
+              async (txBackend, nativeTransaction) =>
                 run(await openAttemptSession(txBackend), nativeTransaction),
-              deferNativeHandle(transactionOptions),
+              transactionOptions,
             );
         // The COMMIT above already succeeded: flushing `onOperationEnd` is
         // done by the caller of `runRetriedUnit`, not here, so a hook that
@@ -6436,6 +6431,31 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     return rows.map((row) =>
       rowToNode(row),
     ) as unknown as HeterogeneousNodeUpsertResult<G, Entries>;
+  }
+
+  /**
+   * Opens one attempt's transaction on this Store's backend with `body`, the
+   * attempt, as TypeGraph's own transaction body: an opener that receives it
+   * runs no caller code over the transaction backend it hands out.
+   */
+  #openAttemptTransaction<T>(
+    body: (
+      txBackend: StoreTransactionBackend,
+      nativeTransaction: TNativeTransaction | undefined,
+    ) => Promise<T>,
+    options: Parameters<GraphBackend["transaction"]>[1],
+  ): Promise<T> {
+    const adapterBackend = this.#adapterBackend;
+    if (adapterBackend === undefined) {
+      const attempt = (txBackend: StoreTransactionBackend) =>
+        body(txBackend, undefined);
+      return openTypeGraphTransaction(attempt, () =>
+        this.#backend.transaction(attempt, options),
+      );
+    }
+    return openTypeGraphTransaction(body, () =>
+      adapterBackend.transactionWithNative(body, deferNativeHandle(options)),
+    );
   }
 
   /**

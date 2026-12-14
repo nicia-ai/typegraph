@@ -79,9 +79,13 @@ import {
   type CompiledRowsSql,
 } from "../../query/sql-intent";
 import {
+  markCallerHeldTransaction,
   nativeReadOnlyWriteRefusal,
+  openTypeGraphTransaction,
   refuseDoomedCommit,
+  resolveNativeTransactionState,
   resolveNativeTransactionStateOfHandle,
+  transactionBodyOf,
 } from "../../store/native-transaction-state";
 import {
   admitBindingStatement,
@@ -1734,8 +1738,11 @@ export function buildSqliteEngineProfile(
   // execution is adopted once, here, so its DDL, statistics, catalog and
   // query-builder routes are admitted like any transaction statement.
   if (isSqliteTransactionHandle(db)) {
-    executionAdapter.execution = adoptCallerTransaction(
-      sqliteNativeHandle(db, serializedResource),
+    const callerHandle = sqliteNativeHandle(db, serializedResource);
+    executionAdapter.execution = adoptCallerTransaction(callerHandle);
+    // The caller keeps the transaction object and can end it on its handle.
+    markCallerHeldTransaction(
+      resolveNativeTransactionStateOfHandle(callerHandle),
     );
   }
   /**
@@ -2503,6 +2510,7 @@ export function buildSqliteEngineProfile(
     function runSchemaWriteTransaction<T>(
       fn: (tx: InternalOperationBackend) => Promise<T>,
     ): Promise<T> {
+      const body = transactionBodyOf(fn);
       if (transactionMode === "none") {
         const verdict = resolveBatchWriteVerdict(ctx.self(), {
           needs: "schema-commit",
@@ -2553,6 +2561,7 @@ export function buildSqliteEngineProfile(
                   txBackend,
                   () => fn(txBackend),
                   closeStatements,
+                  body,
                 );
                 await runFrameStatement(sql`COMMIT`);
                 return result;
@@ -2589,6 +2598,7 @@ export function buildSqliteEngineProfile(
             txBackend,
             () => fn(txBackend),
             closeStatements,
+            body,
           );
         });
       }
@@ -2620,6 +2630,7 @@ export function buildSqliteEngineProfile(
                   txBackend,
                   () => fn(txBackend),
                   closeStatements,
+                  body,
                 );
               },
               { behavior: "immediate" },
@@ -2677,13 +2688,18 @@ export function buildSqliteEngineProfile(
           fn: (tx: TransactionBackend) => Promise<T>,
           options?: InternalTransactionOptions,
         ): Promise<T> {
-          return ctx.self().transactionWithNative((tx) => fn(tx), options);
+          const forward = (tx: TransactionBackend) => fn(tx);
+          const open = () => ctx.self().transactionWithNative(forward, options);
+          return transactionBodyOf(fn) === "typegraph" ?
+              openTypeGraphTransaction(forward, open)
+            : open();
         },
 
         async transactionWithNative<T>(
           fn: (tx: TransactionBackend, sql: AnySqliteDatabase) => Promise<T>,
           options?: InternalTransactionOptions,
         ): Promise<T> {
+          const body = transactionBodyOf(fn);
           const temporaryWrites =
             options?.temporaryWrites === INTERNAL_TEMPORARY_WRITES;
           const writeTransaction =
@@ -2774,6 +2790,7 @@ export function buildSqliteEngineProfile(
                           )
                         : callback(target, db),
                       closeStatements,
+                      body,
                     );
                     await runFrameStatement(sql`COMMIT`);
                     return result;
@@ -2805,6 +2822,7 @@ export function buildSqliteEngineProfile(
                     )
                   : callback(target, db),
                 closeStatements,
+                body,
               );
             });
           }
@@ -2842,6 +2860,7 @@ export function buildSqliteEngineProfile(
                           )
                         : callback(target, tx),
                       closeStatements,
+                      body,
                     );
                   },
                   {
@@ -2881,9 +2900,10 @@ export function buildSqliteEngineProfile(
           // dialect-derivation fallback or the lazy schema-fence lease.
           // Each member holds its admission from its first statement to its
           // last (`holdBindingMembers`).
-          return holdBindingMembers(
-            bindTransactionBackend(externalTx, false).backend,
-          );
+          const adopted = bindTransactionBackend(externalTx, false).backend;
+          // The caller keeps `externalTx` and can end the transaction on it.
+          markCallerHeldTransaction(resolveNativeTransactionState(adopted));
+          return holdBindingMembers(adopted);
         },
 
         ...(supportsSchemaWriteAdoption ?
@@ -2944,6 +2964,9 @@ export function buildSqliteEngineProfile(
                 if (readOnly !== undefined) throw readOnly;
 
                 const backend = bindPrivilegedTransactionBackend(externalTx);
+                // The caller keeps `externalTx` and can end the transaction
+                // on it.
+                markCallerHeldTransaction(resolveNativeTransactionState(backend));
                 if (!(await backend.tableExists(tableNames.nodes))) {
                   throw new ConfigurationError(
                     "Schema adoption requires TypeGraph bootstrap storage before the caller transaction.",
@@ -3145,7 +3168,8 @@ export function buildSqliteEngineProfile(
             fn: (session: TrustedImportSession) => Promise<T>,
             options_?: TrustedImportOptions,
           ): Promise<T> {
-            return ctx.self().transaction(async (tx) => {
+            // The import body is TypeGraph's own code.
+            const importBody = async (tx: TransactionBackend): Promise<T> => {
               if (options_?.schemaWrite !== undefined) {
                 await requireDefined(tx.lockSchemaVersionForWrite)({
                   ...options_.schemaWrite,
@@ -3171,7 +3195,10 @@ export function buildSqliteEngineProfile(
               await restoreSecondaryIndexes(tx, indexDefinitions);
               await analyzeImportedTables(tx, tableNames);
               return result;
-            });
+            };
+            return openTypeGraphTransaction(importBody, () =>
+              ctx.self().transaction(importBody),
+            );
           },
         }
       : {}),

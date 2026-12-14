@@ -106,9 +106,11 @@ import {
   type EngineSavepointRecovery,
   markCommitOutcomeManaged,
   openEngineSavepointRecovery,
+  openTypeGraphTransaction,
   refuseDoomedCommit,
   resolveNativeTransactionState,
   resolveNativeTransactionStateOfHandle,
+  transactionBodyOf,
 } from "../../store/native-transaction-state";
 import {
   admitBindingStatement,
@@ -2863,6 +2865,7 @@ function buildPostgresEngineProfileInternal(
       graphId: string,
       fn: (tx: InternalOperationBackend) => Promise<T>,
     ): Promise<T> {
+      const body = transactionBodyOf(fn);
       if (!capabilities.execution.interactiveTransactions) {
         const verdict = resolveBatchWriteVerdict(ctx.self(), {
           needs: "schema-commit",
@@ -2939,6 +2942,7 @@ function buildPostgresEngineProfileInternal(
             txBackend,
             () => fn(txBackend),
             drainAndClose,
+            body,
           );
         });
 
@@ -3017,15 +3021,21 @@ function buildPostgresEngineProfileInternal(
           options?: InternalTransactionOptions,
         ): Promise<T> {
           // The native handle never leaves this method, so it is never released.
-          return ctx
-            .self()
-            .transactionWithNative((tx) => fn(tx), deferNativeHandle(options));
+          const forward = (tx: TransactionBackend) => fn(tx);
+          const open = () =>
+            ctx
+              .self()
+              .transactionWithNative(forward, deferNativeHandle(options));
+          return transactionBodyOf(fn) === "typegraph" ?
+              openTypeGraphTransaction(forward, open)
+            : open();
         },
 
         async transactionWithNative<T>(
           fn: (tx: TransactionBackend, sql: AnyPgTransaction) => Promise<T>,
           options?: InternalTransactionOptions,
         ): Promise<T> {
+          const body = transactionBodyOf(fn);
           // #134/#135: NO DDL or ensure here. The tx-scoped backend's
           // fulltext-touching methods assert the durable contribution
           // marker (one cached SELECT — never DDL) at point of use, exactly
@@ -3110,6 +3120,7 @@ function buildPostgresEngineProfileInternal(
                   ).then(invoke)
               : invoke,
               drainAndClose,
+              body,
             );
           });
         },
@@ -3528,55 +3539,62 @@ function buildPostgresEngineProfileInternal(
             fn: (session: TrustedImportSession) => Promise<T>,
             options_?: TrustedImportOptions,
           ): Promise<T> {
-            return ctx.self().transactionWithNative(
-              async (tx, rawSql) => {
-                if (options_?.schemaWrite !== undefined) {
-                  await requireDefined(tx.lockSchemaVersionForWrite)({
-                    ...options_.schemaWrite,
-                  });
-                }
-                const trustedExecutionAdapter = createPostgresExecutionAdapter(
-                  rawSql,
-                  { ...adapterOptions, useTransactionClient: true },
-                );
-                // The import's raw statements are dispatches of the owned
-                // transaction: admitted on the transaction's own slot, bound
-                // to its native state here because no Store gate wraps it,
-                // and refused once the transaction's binding closes.
-                trustedExecutionAdapter.execution =
-                  requireTransactionExecution(tx);
-                const executeCompiled = trustedExecutionAdapter.executeCompiled;
-                if (executeCompiled === undefined) {
-                  throw new ConfigurationError(
-                    "Trusted import could not bind raw execution to the PostgreSQL transaction.",
-                    { capability: "trustedImport", dialect: "postgres" },
-                  );
-                }
-                const trustedTx = deriveBackend(tx, {
-                  executeRaw<T>(
-                    sqlText: string,
-                    params: readonly unknown[],
-                  ): Promise<readonly T[]> {
-                    return executeCompiled<T>({ params, sql: sqlText });
-                  },
+            // The import body is TypeGraph's own code.
+            const importBody = async (
+              tx: TransactionBackend,
+              rawSql: AnyPgTransaction,
+            ): Promise<T> => {
+              if (options_?.schemaWrite !== undefined) {
+                await requireDefined(tx.lockSchemaVersionForWrite)({
+                  ...options_.schemaWrite,
                 });
-                await lockPostgresTrustedImportTables(trustedTx, tableNames);
-                await assertTrustedImportDatabaseEmpty(trustedTx, tableNames);
-                const indexDefinitions = await suspendPostgresSecondaryIndexes(
-                  trustedTx,
-                  tableNames,
-                  allocationSchema,
+              }
+              const trustedExecutionAdapter = createPostgresExecutionAdapter(
+                rawSql,
+                { ...adapterOptions, useTransactionClient: true },
+              );
+              // The import's raw statements are dispatches of the owned
+              // transaction: admitted on the transaction's own slot, bound
+              // to its native state here because no Store gate wraps it,
+              // and refused once the transaction's binding closes.
+              trustedExecutionAdapter.execution =
+                requireTransactionExecution(tx);
+              const executeCompiled = trustedExecutionAdapter.executeCompiled;
+              if (executeCompiled === undefined) {
+                throw new ConfigurationError(
+                  "Trusted import could not bind raw execution to the PostgreSQL transaction.",
+                  { capability: "trustedImport", dialect: "postgres" },
                 );
-                const result = await fn(
-                  createPostgresTrustedImportSession(trustedTx, tableNames),
-                );
-                await restoreSecondaryIndexes(trustedTx, indexDefinitions);
-                await analyzeImportedTables(trustedTx, tableNames);
-                return result;
-              },
-              // The raw handle carries only the import's own statements; the
-              // session handed to `fn` exposes none.
-              deferNativeHandle(undefined),
+              }
+              const trustedTx = deriveBackend(tx, {
+                executeRaw<T>(
+                  sqlText: string,
+                  params: readonly unknown[],
+                ): Promise<readonly T[]> {
+                  return executeCompiled<T>({ params, sql: sqlText });
+                },
+              });
+              await lockPostgresTrustedImportTables(trustedTx, tableNames);
+              await assertTrustedImportDatabaseEmpty(trustedTx, tableNames);
+              const indexDefinitions = await suspendPostgresSecondaryIndexes(
+                trustedTx,
+                tableNames,
+                allocationSchema,
+              );
+              const result = await fn(
+                createPostgresTrustedImportSession(trustedTx, tableNames),
+              );
+              await restoreSecondaryIndexes(trustedTx, indexDefinitions);
+              await analyzeImportedTables(trustedTx, tableNames);
+              return result;
+            };
+            return openTypeGraphTransaction(importBody, () =>
+              ctx.self().transactionWithNative(
+                importBody,
+                // The raw handle carries only the import's own statements;
+                // the session handed to `fn` exposes none.
+                deferNativeHandle(undefined),
+              ),
             );
           },
         }

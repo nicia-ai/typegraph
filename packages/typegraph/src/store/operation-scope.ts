@@ -109,6 +109,7 @@ import {
   doomNativeTransaction,
   isNativeTransactionEnding,
   type NativeTransactionState,
+  openTypeGraphTransaction,
   releaseNativeTransactionWork,
   resolveNativeTransactionState,
   upgradeRecordedTransactionFailures,
@@ -621,11 +622,9 @@ export function openRootTransaction<T>(
     return result;
   };
   if (opener !== undefined) return opener(run, options);
-  return root.transaction(
-    (transaction: StoreTransactionBackend) =>
-      run(openTransactionSession(transaction)),
-    options,
-  );
+  const body = (transaction: StoreTransactionBackend) =>
+    run(openTransactionSession(transaction));
+  return openTypeGraphTransaction(body, () => root.transaction(body, options));
 }
 
 /**
