@@ -1,9 +1,20 @@
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
-import { createStoreWithSchema, defineGraph, defineNode } from "../../../src";
+import {
+  createAdapterStoreWithSchema,
+  createStoreWithSchema,
+  defineGraph,
+  defineNode,
+} from "../../../src";
+import { deriveBackend } from "../../../src/backend/derive-backend";
+import { registerSavepointlessSession } from "../../../src/backend/session-savepoint";
 import { snapshotExportContention } from "../../../src/backend/transaction-resource";
-import { ConfigurationError } from "../../../src/errors";
+import { recordedInstantRevision } from "../../../src/core";
+import {
+  ConfigurationError,
+  DatabaseOperationError,
+} from "../../../src/errors";
 import { type IdentityTransferAssertion } from "../../../src/identity/service";
 import { IdentityEndpointValidityError } from "../../../src/identity-entry";
 import type * as InterchangeModule from "../../../src/interchange";
@@ -436,6 +447,193 @@ export function registerIdentityImportIntegrationTests(
         expect(causes).not.toContain("window-end");
         const stored = await store.nodes.Person.getById("shared" as never);
         expect(stored?.meta.validTo).toBeUndefined();
+      });
+
+      it("records no window-end transition or revision for a refused update without savepoints", async () => {
+        const UniquePerson = defineNode("Person", {
+          schema: z.object({ name: z.string() }),
+        });
+        const graph = defineGraph({
+          id: "identity_import_window_end_savepointless_refusal",
+          nodes: {
+            Person: {
+              type: UniquePerson,
+              unique: [
+                {
+                  name: "iwe_person_name",
+                  fields: ["name"],
+                  scope: "kind",
+                  collation: "binary",
+                },
+              ],
+            },
+            Author: { type: InterchangeAuthor },
+          },
+          edges: {},
+          identity: { sameIdAcrossKinds: "fold" },
+        });
+        const baseBackend = context.getBackend();
+        const savepointlessBackend = deriveBackend(baseBackend, {
+          transaction: (fn, options) =>
+            baseBackend.transaction((target) => {
+              const savepointlessTarget = deriveBackend(target, {});
+              registerSavepointlessSession(savepointlessTarget);
+              return fn(savepointlessTarget);
+            }, options),
+        });
+        const [store] = await createAdapterStoreWithSchema(
+          graph,
+          savepointlessBackend,
+          { history: true },
+        );
+        await store.nodes.Person.create({ name: "S" }, { id: "shared" });
+        await store.nodes.Author.create({ penName: "S" }, { id: "shared" });
+        await store.nodes.Person.create({ name: "Dup" }, { id: "incumbent" });
+        const recordedBefore = await store.recordedNow();
+
+        const result = await importGraph(
+          store,
+          windowEndDocument(
+            { kind: "Person", id: "shared" },
+            { name: "Dup" },
+            isoAt(24 * HOUR_MS),
+          ),
+          { onConflict: "update" },
+        );
+        const history = await store.identity.transitionsOf({
+          kind: "Author",
+          id: "shared",
+        });
+
+        expect(result.nodes).toEqual({ created: 0, updated: 0, skipped: 0 });
+        expect(result.errors).toEqual([
+          matchingObject({ entityType: "node", kind: "Person", id: "shared" }),
+        ]);
+        expect(
+          history.transitions.map((transition) => transition.cause),
+        ).not.toContain("window-end");
+        expect(await store.recordedNow()).toEqual(recordedBefore);
+        const stored = await store.nodes.Person.getById("shared" as never);
+        expect(stored?.meta.validTo).toBeUndefined();
+      });
+
+      it("keeps the window-end transition for a successful update without savepoints", async () => {
+        const graph = identityInterchangeGraph(
+          "identity_import_window_end_savepointless_success",
+        );
+        const baseBackend = context.getBackend();
+        const savepointlessBackend = deriveBackend(baseBackend, {
+          transaction: (fn, options) =>
+            baseBackend.transaction((target) => {
+              const savepointlessTarget = deriveBackend(target, {});
+              registerSavepointlessSession(savepointlessTarget);
+              return fn(savepointlessTarget);
+            }, options),
+        });
+        const [store] = await createAdapterStoreWithSchema(
+          graph,
+          savepointlessBackend,
+          { history: true },
+        );
+        await store.nodes.Person.create({ name: "S" }, { id: "shared" });
+        await store.nodes.Author.create({ penName: "S" }, { id: "shared" });
+        const recordedBefore = requireDefined(await store.recordedNow());
+
+        const result = await importGraph(
+          store,
+          windowEndDocument(
+            { kind: "Person", id: "shared" },
+            { name: "S" },
+            isoAt(24 * HOUR_MS),
+          ),
+          { onConflict: "update" },
+        );
+        const history = await store.identity.transitionsOf({
+          kind: "Author",
+          id: "shared",
+        });
+
+        expect(result.errors).toEqual([]);
+        expect(result.nodes).toEqual({ created: 0, updated: 1, skipped: 0 });
+        expect(
+          history.transitions.filter(
+            (transition) => transition.cause === "window-end",
+          ),
+        ).toHaveLength(1);
+        expect(
+          recordedInstantRevision(requireDefined(await store.recordedNow())),
+        ).toBeGreaterThan(recordedInstantRevision(recordedBefore));
+      });
+
+      it("withdraws the window-end transition when an update throws without savepoints", async () => {
+        const graph = identityInterchangeGraph(
+          "identity_import_window_end_savepointless_thrown_refusal",
+        );
+        const baseBackend = context.getBackend();
+        let updateAttempts = 0;
+        const savepointlessBackend = deriveBackend(baseBackend, {
+          transaction: (fn, options) =>
+            baseBackend.transaction((target) => {
+              const savepointlessTarget = deriveBackend(target, {
+                capabilities: target.capabilities,
+                updateNode: (params) => {
+                  if (params.id === "shared") {
+                    updateAttempts += 1;
+                    throw new DatabaseOperationError(
+                      "Node changed before update",
+                      {
+                        operation: "update",
+                        entity: "node",
+                        reason: "no_row_returned",
+                      },
+                    );
+                  }
+                  return target.updateNode(params);
+                },
+              });
+              registerSavepointlessSession(savepointlessTarget);
+              return fn(savepointlessTarget);
+            }, options),
+        });
+        const [store] = await createAdapterStoreWithSchema(
+          graph,
+          savepointlessBackend,
+          { history: true },
+        );
+        await store.nodes.Person.create({ name: "S" }, { id: "shared" });
+        await store.nodes.Author.create({ penName: "S" }, { id: "shared" });
+        const recordedBefore = await store.recordedNow();
+
+        const result = await importGraph(
+          store,
+          windowEndDocument(
+            { kind: "Person", id: "shared" },
+            { name: "S" },
+            isoAt(24 * HOUR_MS),
+          ),
+          { onConflict: "update" },
+        );
+        const history = await store.identity.transitionsOf({
+          kind: "Author",
+          id: "shared",
+        });
+
+        expect(updateAttempts).toBe(1);
+        expect(result.nodes).toEqual({ created: 0, updated: 0, skipped: 0 });
+        expect(result.errors).toEqual([
+          matchingObject({
+            entityType: "node",
+            kind: "Person",
+            id: "shared",
+            error: expect.stringContaining(
+              "INTERCHANGE_NODE_UPDATE_TARGET_CHANGED",
+            ),
+          }),
+        ]);
+        expect(
+          history.transitions.map((transition) => transition.cause),
+        ).not.toContain("window-end");
+        expect(await store.recordedNow()).toEqual(recordedBefore);
       });
 
       it("records the window-end transition the store update records", async () => {
