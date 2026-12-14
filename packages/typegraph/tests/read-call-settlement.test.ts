@@ -28,6 +28,15 @@ import type {
   TransactionBackend,
 } from "../src/backend/types";
 import { TransactionDoomedError } from "../src/errors";
+import {
+  enterCall,
+  enterOperation,
+  enterReadCall,
+  exitCall,
+  exitReadCall,
+  failWriteCall,
+  openTransactionSession,
+} from "../src/store/operation-scope";
 import { requireDefined } from "../src/utils/presence";
 import {
   openTracedPgliteConnection,
@@ -127,7 +136,7 @@ const ROUTES: readonly ReadRoute[] = [
         .execute(),
   },
   {
-    name: "executeOn an engine transaction",
+    name: "read through executeOn on an engine transaction",
     members: ["executeRaw", "execute"],
     readOn: (store, target, arming) =>
       store
@@ -259,7 +268,7 @@ describe.each(["sqlite", "pglite"] as const)(
   "read call settlement on %s",
   (engine) => {
     for (const [index, route] of ROUTES.entries()) {
-      it(`dooms a ${route.name} that rejects after its untrusted member wrote and resolved`, async () => {
+      it(`dooms the transaction when a ${route.name} rejects after its untrusted member wrote and resolved`, async () => {
         const observation = await runReadCase(
           engine,
           route,
@@ -313,6 +322,57 @@ describe.each(["sqlite", "pglite"] as const)(
         expect(await root.getNode(graph.id, "Item", "after")).not.toBe(
           undefined,
         );
+      } finally {
+        await connection.close();
+      }
+    });
+
+    it("settles a child read beside a sibling on its parent's call", async () => {
+      // A child read (merge apply's own collection reads) is part of its
+      // parent's call. With a sibling call in flight, a member outcome on the
+      // session's shared handle has no owner, so the child read runs on its
+      // parent's own bound handle: the member's resolved write is the
+      // parent's effect, and the parent's rejection dooms the transaction.
+      const prefix = `${engine === "sqlite" ? "s" : "p"}_read_child`;
+      const connection = await openConnection(engine, prefix);
+      const root = requireDefined(connection.backends[0]);
+      const arming: Arming = {
+        armed: true,
+        memberResolved: false,
+        sideWrites: 0,
+      };
+      const parentFailure = new Error("the parent call failed after its read");
+      try {
+        await createStoreWithSchema(graph, root);
+        await root.insertNode(insertParams("target"));
+        const result = await root
+          .transaction(async (raw) => {
+            const session = openTransactionSession(
+              decorateReads(raw, requireDefined(ROUTES[0]), arming),
+            );
+            const sibling = enterCall(enterOperation(session));
+            const parent = enterCall(enterOperation(session));
+            try {
+              const readBackend = enterReadCall(session, parent);
+              try {
+                await readBackend.getNode(graph.id, "Item", "target");
+              } finally {
+                exitReadCall(session, parent, readBackend);
+              }
+              failWriteCall(parent, parentFailure);
+            } finally {
+              exitCall(parent);
+              exitCall(sibling);
+            }
+          })
+          .then(
+            () => "committed" as const,
+            (error: unknown) => error,
+          );
+        expect(arming.memberResolved).toBe(true);
+        expect(result).toBeInstanceOf(TransactionDoomedError);
+        expect((result as TransactionDoomedError).cause).toBe(parentFailure);
+        expect(await root.getNode(graph.id, "Item", "side")).toBe(undefined);
       } finally {
         await connection.close();
       }
