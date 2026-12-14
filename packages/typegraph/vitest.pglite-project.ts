@@ -95,6 +95,7 @@ export const PGLITE_TEST_FILES = [
   "tests/store-runtime-version.test.ts",
   "tests/subgraph-membership-postgres.test.ts",
   "tests/transaction-retry.test.ts",
+  "tests/transaction-settlement-physical.test.ts",
   "tests/transaction-session-write-locks-pglite.test.ts",
   "tests/trusted-sql-sequence.proof.test.ts",
   "tests/unit-unavailable-overlap.test.ts",
