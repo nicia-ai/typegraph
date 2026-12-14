@@ -73,23 +73,51 @@ function isInImport(node: ts.Node): boolean {
   );
 }
 
-/** Every non-import reference to `name`, counted per file. */
+/**
+ * The local names `source` binds to the export `name` by import, under an
+ * alias (`import { ROOT_EXECUTION as root }`) or not.
+ */
+function importedNames(source: ts.SourceFile, name: string): Set<string> {
+  const names = new Set([name]);
+  for (const statement of source.statements) {
+    const bindings =
+      ts.isImportDeclaration(statement) ?
+        statement.importClause?.namedBindings
+      : undefined;
+    if (bindings === undefined || !ts.isNamedImports(bindings)) continue;
+    for (const element of bindings.elements) {
+      if ((element.propertyName ?? element.name).text === name) {
+        names.add(element.name.text);
+      }
+    }
+  }
+  return names;
+}
+
+/** Every non-import reference to `name` in `source`, through any alias. */
+function referenceCount(source: ts.SourceFile, name: string): number {
+  const names = importedNames(source, name);
+  let count = 0;
+  forEachNode(source, (node) => {
+    if (
+      ts.isIdentifier(node) &&
+      names.has(node.text) &&
+      !isInImport(node) &&
+      !(ts.isVariableDeclaration(node.parent) && node.parent.name === node) &&
+      !(ts.isFunctionDeclaration(node.parent) && node.parent.name === node)
+    ) {
+      count += 1;
+    }
+  });
+  return count;
+}
+
+/** Every non-import reference to `name`, through any alias, counted per file. */
 function referenceCounts(name: string): Record<string, number> {
   const counts: Record<string, number> = {};
   for (const filename of sourceFiles(SOURCE_ROOT)) {
-    const source = parse(filename);
-    forEachNode(source, (node) => {
-      if (
-        ts.isIdentifier(node) &&
-        node.text === name &&
-        !isInImport(node) &&
-        !(ts.isVariableDeclaration(node.parent) && node.parent.name === node) &&
-        !(ts.isFunctionDeclaration(node.parent) && node.parent.name === node)
-      ) {
-        const key = relative(filename);
-        counts[key] = (counts[key] ?? 0) + 1;
-      }
-    });
+    const count = referenceCount(parse(filename), name);
+    if (count > 0) counts[relative(filename)] = count;
   }
   return counts;
 }
@@ -156,6 +184,24 @@ function callCounts(names: ReadonlySet<string>): Record<string, number> {
 
 it("names ROOT_EXECUTION only at the pinned bootstrap sites", () => {
   expect(referenceCounts("ROOT_EXECUTION")).toEqual(ROOT_EXECUTION_USES);
+});
+
+it("counts a reference to ROOT_EXECUTION through an import alias and a wrapper call", () => {
+  // The bypass shape: transaction-scoped code takes the root execution
+  // under another name and hands it to an already-exported wrapper.
+  const mutation = ts.createSourceFile(
+    path.join(SOURCE_ROOT, "store/mutation-root-alias.ts"),
+    `
+import { runOnSqliteHandle } from "../backend/drizzle/execution/drizzle-dispatch";
+import { ROOT_EXECUTION as root } from "../backend/drizzle/execution/transaction-execution";
+export function runAsRoot(handle: never, query: never): unknown {
+  return runOnSqliteHandle(root, handle, query);
+}
+`,
+    ts.ScriptTarget.Latest,
+    true,
+  );
+  expect(referenceCount(mutation, "ROOT_EXECUTION")).toBe(1);
 });
 
 it("re-exports the transaction execution module from no barrel", () => {
