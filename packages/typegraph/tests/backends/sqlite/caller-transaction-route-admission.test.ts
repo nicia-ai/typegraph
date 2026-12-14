@@ -1,6 +1,6 @@
 /**
  * A backend built over a caller's transaction handle admits every statement
- * it issues on that handle (R1-SPEC D1/D2′, design §C): its DDL, statistics
+ * it issues on that handle (D1/D2′, design §C): its DDL, statistics
  * and Drizzle query-builder routes included, not only the statements its
  * transaction backends issue.
  *

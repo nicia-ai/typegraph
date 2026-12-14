@@ -12,7 +12,7 @@
  *   is built ({@link mintTransactionExecution}), or for a backend built over
  *   a caller's transaction handle at construction
  *   ({@link adoptCallerTransaction}). Every dispatch through it is admitted
- *   (R1-SPEC D1/D2′) immediately before the driver call and its rejection is
+ *   (D1/D2′) immediately before the driver call and its rejection is
  *   recorded in the driver's own turn (D3). There is no unbound state: an
  *   execution the Store gate has not bound resolves its native transaction
  *   itself on its first dispatch.
@@ -281,7 +281,7 @@ export function isTransactionExecution(
 }
 
 /**
- * THE admission of one physical statement of kind `kind` (R1-SPEC D1/D2′).
+ * THE admission of one physical statement of kind `kind` (D1/D2′).
  * Returns the kind to record its rejection with, or `undefined` on a root
  * execution, which admits no native transaction's statements.
  */
@@ -304,7 +304,7 @@ export function admitExecutionDispatch(
 }
 
 /**
- * THE admission of a native atomic batch (R1-SPEC D1′): one indivisible
+ * THE admission of a native atomic batch (D1′): one indivisible
  * effect-bearing dispatch, admitted once immediately before submission.
  */
 export function admitNativeBatchDispatch(
@@ -353,7 +353,7 @@ export function admitQueryDispatch(
  * Grants `compiled`, a savepoint unit's own `ROLLBACK TO` or `RELEASE`, that
  * unit's token for its next admission on `execution`: the owning unit's
  * cleanup is admitted after the ended check even while a failure it is
- * restoring holds every other dispatch refused (R1-SPEC D2′ exception).
+ * restoring holds every other dispatch refused (D2′ exception).
  */
 export function grantUnitCleanup(
   execution: Execution,

@@ -1,6 +1,6 @@
 /**
  * A PostgreSQL trusted import's raw statements are physical dispatches of
- * the transaction it owns (R1-SPEC D1/D3): once a statement fails and
+ * the transaction it owns (D1/D3): once a statement fails and
  * PostgreSQL aborts the transaction, the next import statement is refused
  * before the driver runs and the owned transaction rolls back; and a session
  * kept past its transaction sends nothing.

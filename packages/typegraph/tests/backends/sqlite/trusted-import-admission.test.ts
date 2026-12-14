@@ -1,6 +1,6 @@
 /**
  * A SQLite trusted import's prepared statements are physical dispatches of
- * the transaction it owns (R1-SPEC D1), as on PostgreSQL: a session kept past
+ * the transaction it owns (D1), as on PostgreSQL: a session kept past
  * its transaction sends nothing.
  */
 import { describe, expect, it } from "vitest";

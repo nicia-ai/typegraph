@@ -1,10 +1,10 @@
 /**
  * A transaction body receives the Drizzle transaction handle its opener
- * opened, not the transaction execution (design §C deviation (c)): the
+ * opened, not the transaction execution: the
  * SQLite Drizzle-mode opener builds its transaction backend over that `tx`
  * (`createTransactionBackend`), whose adapter is minted the transaction's
  * execution. Every statement the body issues on the handle therefore goes
- * through that adapter and is admitted (R1-SPEC D1/D2′).
+ * through that adapter and is admitted (D1/D2′).
  *
  * libSQL, Drizzle transaction mode. An untrusted (decorated) member silently
  * ends the engine transaction with a `ROLLBACK` on the driver's own

@@ -3,7 +3,7 @@
  * statement, builder or transaction opener on a Drizzle database or
  * transaction handle as a dispatch admitted on an {@link Execution}
  * (`transaction-execution.ts`) and records its rejection in its own turn
- * (R1-SPEC D1/D3). Kept apart from that module so the transaction gate,
+ * (D1/D3). Kept apart from that module so the transaction gate,
  * which reads executions, never reaches Drizzle.
  */
 import type { SQL as DrizzleSql } from "drizzle-orm";

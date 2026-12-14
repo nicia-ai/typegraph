@@ -3157,7 +3157,7 @@ export function buildSqliteEngineProfile(
                 tableNames,
               );
               // The import's prepared statements are dispatches of the owned
-              // transaction (R1-SPEC D1): the session is built with that
+              // transaction (D1): the session is built with that
               // transaction's own binding, bound to its native state here
               // because no Store gate wraps it, so a session kept past the
               // transaction is refused once the binding closes.

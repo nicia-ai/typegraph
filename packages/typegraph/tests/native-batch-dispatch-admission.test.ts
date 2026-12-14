@@ -1,5 +1,5 @@
 /**
- * A native atomic batch is one indivisible dispatch (R1-SPEC D1′): a D1 or
+ * A native atomic batch is one indivisible dispatch (D1′): a D1 or
  * libSQL `batch`, or an HTTP driver's `transaction` batch, applied all-or-nothing by
  * the driver. An execution adapter bound to a transaction that reaches one
  * admits it once, immediately before submission: a closed or engine-ended

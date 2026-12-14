@@ -1,10 +1,10 @@
 /**
  * A transaction body receives the Drizzle transaction handle its opener
- * opened, not the transaction execution (design §C deviation (c)): the
+ * opened, not the transaction execution: the
  * PostgreSQL opener builds its transaction backend over that `tx`, whose
  * adapters admit through the transaction's execution. Every statement the
  * body issues on the handle therefore goes through an admitted adapter
- * (R1-SPEC D1/D2′).
+ * (D1/D2′).
  *
  * PGlite. An untrusted (decorated) member runs a statement of its own that
  * the engine fails (division by zero aborts the PostgreSQL transaction),
@@ -15,7 +15,7 @@
  * `TransactionDoomedError` before any statement reaches the driver, and
  * nothing of the transaction is durable.
  *
- * Residual (outside #1047, tracked as tg-z4j4): caller-issued transaction
+ * Residual (outside #1047): caller-issued transaction
  * control on a PostgreSQL handle. An untrusted member that ends the
  * transaction through PGlite's own transaction client (`rollback()`) is not
  * observed before the next dispatch of an opened transaction; the second case

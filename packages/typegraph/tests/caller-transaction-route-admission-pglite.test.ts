@@ -1,12 +1,12 @@
 /**
  * A PostgreSQL backend built over a caller's transaction handle admits every
- * statement it issues on that handle (R1-SPEC D1, design §C): its
+ * statement it issues on that handle (D1, design §C): its
  * statistics, DDL, extension and Drizzle query-builder routes included, not
  * only the statements its transaction backends issue.
  *
  * PGlite, `createPostgresBackend(tx)`. One of the backend's own statements
  * on the handle fails with an engine error, which puts PostgreSQL in the
- * aborted-transaction state (R1-SPEC D3 records it in the driver's turn).
+ * aborted-transaction state (D3 records it in the driver's turn).
  * Each later route of the backend over the same handle must then be refused
  * with `TransactionDoomedError` before any statement reaches the driver,
  * and the caller's rollback leaves nothing durable. (A doom recorded on the

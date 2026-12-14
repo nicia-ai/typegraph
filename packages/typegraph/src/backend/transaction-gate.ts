@@ -263,7 +263,7 @@ function hasRecoveredSavepointCause(error: unknown): boolean {
 }
 
 /**
- * Admits one physical statement (R1-SPEC D1) and records its rejection in the
+ * Admits one physical statement (D1) and records its rejection in the
  * driver's turn (D3). Admission is {@link admission}'s verdict; then, once an
  * untrusted path has run on the transaction (D2′), the driver's synchronous
  * engine-open reading must confirm the transaction before ANY ordinary

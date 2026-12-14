@@ -105,7 +105,7 @@ export function queryOperationSourceOf<Backend>(
 }
 
 /**
- * THE lifecycle of one query execution (R1-SPEC "Call", S6): the source's
+ * THE lifecycle of one query execution ("Call", S6): the source's
  * `run` when the read was built in a transaction (admitted inside this
  * promise, so a refusal rejects it before anything is counted; its
  * rejection settled and the call released once `body` has settled), or

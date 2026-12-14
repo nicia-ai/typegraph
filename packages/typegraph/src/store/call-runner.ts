@@ -1,5 +1,5 @@
 /**
- * THE shared lifecycle of an independent public call (R1-SPEC "Call", S6):
+ * THE shared lifecycle of an independent public call ("Call", S6):
  * admission before the first await, settlement of the body's rejection on
  * the call's owner, and release once the body has settled.
  *

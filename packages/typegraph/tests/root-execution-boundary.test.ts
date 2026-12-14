@@ -1,6 +1,6 @@
 /**
  * The root execution and the bootstrap statements that run on it are pinned
- * (design §C, "Deviations, justified" (b)). The design's separate
+ * (design §C). The design's separate
  * `TransactionBootstrap` capability is not a type of its own: the opener's
  * own statements and the PostgreSQL commit-outcome evidence name
  * `ROOT_EXECUTION` explicitly. That stays sound only while transaction-scoped
@@ -96,7 +96,7 @@ function referenceCounts(name: string): Record<string, number> {
 
 /**
  * The files that name `ROOT_EXECUTION`, and why each is a bootstrap use. A
- * change here is a change to the design's justified deviation (b).
+ * change here changes what may run on the root execution.
  */
 const ROOT_EXECUTION_USES: Readonly<Record<string, number>> = {
   // An adapter's construction default: a root backend's adapter keeps it; a
@@ -115,8 +115,8 @@ const ROOT_EXECUTION_USES: Readonly<Record<string, number>> = {
 
 /**
  * Every construction of an execution adapter, and how its execution is
- * established. A change here is a change to the design's justified
- * deviation (b).
+ * established. A change here changes what may run on the root
+ * execution.
  */
 const ADAPTER_CONSTRUCTIONS: Readonly<Record<string, number>> = {
   // The commit-outcome evidence session (bootstrap; pinned below).

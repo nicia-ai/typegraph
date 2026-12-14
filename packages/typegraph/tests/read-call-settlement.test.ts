@@ -1,5 +1,5 @@
 /**
- * A read call is settled like a write (R1-SPEC S5/S6): a read whose
+ * A read call is settled like a write (S5/S6): a read whose
  * untrusted member wrote a row and resolved, and which then rejects (its row
  * decoding or the caller's selector failed after the member returned), dooms
  * the transaction even when the caller catches that rejection. Commit rejects

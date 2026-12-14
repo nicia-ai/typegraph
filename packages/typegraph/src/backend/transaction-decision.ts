@@ -1,5 +1,5 @@
 /**
- * THE admission decision for a native transaction (R1-SPEC D1, `admitMember`).
+ * THE admission decision for a native transaction (D1, `admitMember`).
  *
  * Every gate path consumes {@link admission} and branches only on what it
  * returns: the member wrappers' fast paths, the slow member admission, the
