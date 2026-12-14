@@ -14,11 +14,7 @@ import {
   TypeGraphError,
   ValidationError,
 } from "../errors";
-import {
-  enterQueryExecution,
-  exitQueryExecution,
-  failQueryExecution,
-} from "../query/builder/query-operation";
+import { runQueryExecution } from "../query/builder/query-operation";
 import type { SqlSchema } from "../query/compiler/schema";
 import { compileTemporalFilter } from "../query/compiler/temporal";
 import { decodeCursor, encodeCursor } from "../query/cursor";
@@ -163,16 +159,18 @@ type AnalysisContext<G extends GraphDef> = Readonly<{
 }>;
 
 /**
- * `analysis` with its statement target for one call: the session a
- * transaction's analysis read was built in, admitted as a read call, or its
- * backend. Call it once per public call, after the call's refusals, and
- * release it with `exitQueryExecution(analysis)` once the call has settled.
+ * Runs `body` as one call of `analysis` (`runQueryExecution`), on `analysis`
+ * with its statement target for that call: the session a transaction's
+ * analysis read was built in, admitted as a read call, or its backend. Call
+ * it once per public call, after the call's refusals.
  */
-function enteredAnalysisContext<G extends GraphDef>(
+function runAnalysisCall<G extends GraphDef, T>(
   analysis: AnalysisContext<G>,
-): AnalysisContext<G> {
-  const backend = enterQueryExecution(analysis);
-  return backend === analysis.backend ? analysis : { ...analysis, backend };
+  body: (ctx: AnalysisContext<G>) => Promise<T>,
+): Promise<T> {
+  return runQueryExecution(analysis, (backend) =>
+    body(backend === analysis.backend ? analysis : { ...analysis, backend }),
+  );
 }
 
 type ValidationCursor = Readonly<{
@@ -553,15 +551,7 @@ export async function describeStore<G extends GraphDef>(
 ): Promise<StoreDescription> {
   // Nothing to refuse: the call enters its execution before its first read,
   // and is in flight until its last one has settled.
-  const ctx = enteredAnalysisContext(analysis);
-  try {
-    return await describeEntered(ctx);
-  } catch (error) {
-    failQueryExecution(analysis, ctx.backend, error);
-    throw error;
-  } finally {
-    exitQueryExecution(analysis, ctx.backend);
-  }
+  return runAnalysisCall(analysis, (ctx) => describeEntered(ctx));
 }
 
 /** {@link describeStore}'s reads, through the call's entered context. */
@@ -635,15 +625,9 @@ export async function validateStore<G extends GraphDef>(
   // Every refusal above needs no statement: the call enters its execution
   // here, each read below goes through it, and it is in flight until the last
   // one has settled.
-  const ctx = enteredAnalysisContext(analysis);
-  try {
-    return await validateEntered(ctx, options, cursor, registration, pageSize);
-  } catch (error) {
-    failQueryExecution(analysis, ctx.backend, error);
-    throw error;
-  } finally {
-    exitQueryExecution(analysis, ctx.backend);
-  }
+  return runAnalysisCall(analysis, (ctx) =>
+    validateEntered(ctx, options, cursor, registration, pageSize),
+  );
 }
 
 /** {@link validateStore}'s reads, through the call's entered context. */

@@ -1,75 +1,45 @@
 /**
  * The call lifecycle (admission, settlement of a rejection, release) is run
- * by the shared runners (`src/store/call-runner.ts`, `runQueryExecution` in
- * `src/query/builder/query-operation.ts`), not paired by hand.
+ * by the shared runners, never paired by hand (design §A, structural check
+ * 3). The boundary is an import boundary:
  *
- * A site whose call cannot be one runner body (an admission handed over to
- * another call, an enter/release protocol a member surface drives, a stream
- * whose pages settle separately) pairs the lifecycle functions itself. Each
- * such file is named below with the exact number of lifecycle calls it makes
- * and why, so a new hand-paired site (the shape that let a call be admitted
- * and released without its rejection being settled) fails this check.
+ * 1. **Only `src/store/call-runner.ts` imports the lifecycle functions** of
+ *    `src/store/operation-scope.ts`. Every other module runs a call through
+ *    a runner, so no site can admit a call and release it without settling
+ *    its rejection. `operation-scope.ts` itself defines them.
+ * 2. **A query operation source has one terminal API, `run`.** The source a
+ *    read built in a transaction carries (`QueryOperationSource`) has no
+ *    enter / fail / exit a terminal could pair by hand, and
+ *    `query-operation.ts` exports no such functions.
+ *
+ * The scan parses each file's syntax tree, so a comment naming a lifecycle
+ * function is not an import.
  */
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 
+import ts from "typescript";
 import { expect, it } from "vitest";
 
 const SOURCE_ROOT = path.resolve(import.meta.dirname, "../src");
-
-/** The modules that define the lifecycle functions and the runners. */
-const OWNERS: ReadonlySet<string> = new Set([
-  "store/operation-scope.ts",
-  "store/call-runner.ts",
+const OPERATION_SCOPE = path.join(SOURCE_ROOT, "store/operation-scope.ts");
+const CALL_RUNNER = path.join(SOURCE_ROOT, "store/call-runner.ts");
+const QUERY_OPERATION = path.join(
+  SOURCE_ROOT,
   "query/builder/query-operation.ts",
+);
+
+/** The call-lifecycle functions only the call runner may import. */
+const LIFECYCLE_FUNCTIONS: ReadonlySet<string> = new Set([
+  "enterCall",
+  "failWriteCall",
+  "exitCall",
+  "settleCall",
+  "enterReadCall",
+  "failReadCall",
+  "exitReadCall",
+  "countReadCall",
 ]);
-
-const LIFECYCLE_CALL =
-  /\b(enterCall|failWriteCall|exitCall|enterReadCall|failReadCall|exitReadCall|countReadCall|enterQueryExecution|failQueryExecution|exitQueryExecution)\(/g;
-
-/**
- * Hand-paired sites: file → lifecycle function → call count. Every entry is
- * a lifecycle that spans more than one body.
- */
-const HAND_PAIRED: Readonly<Record<string, Readonly<Record<string, number>>>> =
-  {
-    // Adoption calls whose admission is handed over to the recorded
-    // transaction's own call (never released before it), the transaction
-    // read member's enter/release protocol, and the read operation source
-    // a query terminal drives (enter / fail / exit).
-    "store/store.ts": {
-      countReadCall: 1,
-      enterCall: 5,
-      exitCall: 9,
-      exitReadCall: 2,
-      failReadCall: 1,
-    },
-    // Provenance sections: a shared section's failure is not the call's
-    // effect failure; only an exclusive section settles its rejection.
-    "provenance/section.ts": { enterCall: 1, exitCall: 1, failWriteCall: 1 },
-    // Streams and handed-over executions: entered once, settled per page or
-    // by the member that receives the admitted target.
-    "query/builder/executable-query.ts": {
-      enterQueryExecution: 1,
-      exitQueryExecution: 4,
-      failQueryExecution: 4,
-    },
-    "query/builder/executable-projection-query.ts": {
-      enterQueryExecution: 1,
-      exitQueryExecution: 3,
-      failQueryExecution: 3,
-    },
-    "query/builder/relation.ts": {
-      enterQueryExecution: 1,
-      exitQueryExecution: 2,
-      failQueryExecution: 2,
-    },
-    "store/store-analysis.ts": {
-      enterQueryExecution: 1,
-      exitQueryExecution: 3,
-      failQueryExecution: 2,
-    },
-  };
 
 function sourceFiles(directory: string): readonly string[] {
   return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
@@ -79,44 +49,153 @@ function sourceFiles(directory: string): readonly string[] {
   });
 }
 
-function lifecycleCalls(
-  source: string,
-): Readonly<Record<string, number>> | undefined {
-  const counts: Record<string, number> = {};
-  for (const match of source.matchAll(LIFECYCLE_CALL)) {
-    const name = match[1] ?? "";
-    counts[name] = (counts[name] ?? 0) + 1;
-  }
-  return Object.keys(counts).length === 0 ? undefined : counts;
+function parse(filename: string): ts.SourceFile {
+  return ts.createSourceFile(
+    filename,
+    readFileSync(filename, "utf8"),
+    ts.ScriptTarget.Latest,
+    true,
+  );
 }
 
-it("pairs the call lifecycle by hand only at the named sites", () => {
-  const found: Record<string, Readonly<Record<string, number>>> = {};
-  for (const filename of sourceFiles(SOURCE_ROOT)) {
-    const relative = path
-      .relative(SOURCE_ROOT, filename)
-      .split(path.sep)
-      .join("/");
-    if (OWNERS.has(relative)) continue;
-    const counts = lifecycleCalls(readFileSync(filename, "utf8"));
-    if (counts !== undefined) found[relative] = counts;
+/** The file a relative module specifier in `from` names, without extension. */
+function resolveRelative(from: string, specifier: string): string | undefined {
+  if (!specifier.startsWith(".")) return undefined;
+  const resolved = path.resolve(path.dirname(from), specifier);
+  return resolved.endsWith(".ts") ? resolved : `${resolved}.ts`;
+}
+
+/** Whether `specifier`, a module specifier in `source`, names `target`. */
+function takesFrom(
+  source: ts.SourceFile,
+  specifier: ts.Expression | undefined,
+  target: string,
+): boolean {
+  return (
+    specifier !== undefined &&
+    ts.isStringLiteral(specifier) &&
+    resolveRelative(source.fileName, specifier.text) === target
+  );
+}
+
+/**
+ * Every name `source` imports or re-exports from `target`, and `*` for a
+ * namespace import or star re-export of it.
+ */
+function namesTakenFrom(
+  source: ts.SourceFile,
+  target: string,
+): readonly string[] {
+  const names: string[] = [];
+  for (const statement of source.statements) {
+    if (ts.isImportDeclaration(statement)) {
+      if (!takesFrom(source, statement.moduleSpecifier, target)) continue;
+      const bindings = statement.importClause?.namedBindings;
+      if (bindings === undefined) continue;
+      if (ts.isNamespaceImport(bindings)) {
+        names.push("*");
+        continue;
+      }
+      for (const element of bindings.elements) {
+        names.push((element.propertyName ?? element.name).text);
+      }
+    } else if (ts.isExportDeclaration(statement)) {
+      if (!takesFrom(source, statement.moduleSpecifier, target)) continue;
+      const clause = statement.exportClause;
+      if (clause === undefined || ts.isNamespaceExport(clause)) {
+        names.push("*");
+        continue;
+      }
+      for (const element of clause.elements) {
+        names.push((element.propertyName ?? element.name).text);
+      }
+    }
   }
-  expect(found).toEqual(HAND_PAIRED);
+  return names;
+}
+
+it("imports the call-lifecycle functions only in the call runner", () => {
+  const violations: string[] = [];
+  for (const filename of sourceFiles(SOURCE_ROOT)) {
+    if (filename === OPERATION_SCOPE || filename === CALL_RUNNER) continue;
+    for (const name of namesTakenFrom(parse(filename), OPERATION_SCOPE)) {
+      if (name === "*" || LIFECYCLE_FUNCTIONS.has(name)) {
+        violations.push(`${path.relative(SOURCE_ROOT, filename)}: ${name}`);
+      }
+    }
+  }
+  expect(violations).toEqual([]);
 });
 
-it("defines the runners in their owning modules", () => {
-  const runner = readFileSync(
-    path.join(SOURCE_ROOT, "store/call-runner.ts"),
-    "utf8",
+it("exports every lifecycle function from operation-scope for the runner alone", () => {
+  // The boundary above is only meaningful while the runner is what uses them.
+  const taken = new Set(namesTakenFrom(parse(CALL_RUNNER), OPERATION_SCOPE));
+  expect([...taken]).toEqual(
+    expect.arrayContaining(["enterCall", "failWriteCall", "exitCall"]),
   );
-  for (const name of ["runCall", "runEnteredCall", "runReadCall"]) {
+});
+
+it("gives a query operation source `run` as its only terminal API", () => {
+  const source = parse(QUERY_OPERATION);
+  const exported: string[] = [];
+  let members: readonly string[] | undefined;
+  for (const statement of source.statements) {
+    const isExported =
+      ts.canHaveModifiers(statement) &&
+      (ts
+        .getModifiers(statement)
+        ?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword) ??
+        false);
+    if (!isExported) continue;
+    if (ts.isFunctionDeclaration(statement) && statement.name !== undefined) {
+      exported.push(statement.name.text);
+    }
+    if (
+      ts.isTypeAliasDeclaration(statement) &&
+      statement.name.text === "QueryOperationSource"
+    ) {
+      const literal = findTypeLiteral(statement.type);
+      members = literal?.members.map((member) =>
+        member.name !== undefined && ts.isIdentifier(member.name) ?
+          member.name.text
+        : "?",
+      );
+    }
+  }
+  expect(members).toEqual(["run"]);
+  expect(
+    exported.filter((name) => /^(enter|fail|exit)QueryExecution$/u.test(name)),
+  ).toEqual([]);
+  expect(exported).toContain("runQueryExecution");
+});
+
+/** The object type literal a `Readonly<{ ... }>` (or bare literal) names. */
+function findTypeLiteral(type: ts.TypeNode): ts.TypeLiteralNode | undefined {
+  if (ts.isTypeLiteralNode(type)) return type;
+  if (ts.isTypeReferenceNode(type)) {
+    const [argument] = type.typeArguments ?? [];
+    return argument === undefined ? undefined : findTypeLiteral(argument);
+  }
+  return undefined;
+}
+
+it("defines the runners in their owning modules", () => {
+  const runner = readFileSync(CALL_RUNNER, "utf8");
+  for (const name of [
+    "runCall",
+    "runEnteredCall",
+    "runReadCall",
+    "runTargetRead",
+    "runOperationReadCall",
+    "handOverCall",
+    "releaseHeldCall",
+    "holdReadMemberCall",
+  ]) {
     expect(runner).toMatch(
       new RegExp(String.raw`export (async )?function ${name}\b`),
     );
   }
-  const query = readFileSync(
-    path.join(SOURCE_ROOT, "query/builder/query-operation.ts"),
-    "utf8",
+  expect(readFileSync(QUERY_OPERATION, "utf8")).toMatch(
+    /export (async )?function runQueryExecution\b/,
   );
-  expect(query).toMatch(/export (async )?function runQueryExecution\b/);
 });

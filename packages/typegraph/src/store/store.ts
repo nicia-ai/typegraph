@@ -332,7 +332,13 @@ import {
   readGraphAllocationOwnerSession,
   rotateGraphAllocationOwner,
 } from "./allocation-owner";
-import { runCall } from "./call-runner";
+import {
+  handOverCall,
+  holdReadMemberCall,
+  releaseHeldCall,
+  runCall,
+  runOperationReadCall,
+} from "./call-runner";
 import {
   applyResolvedNodeClaims,
   type ResolvedNodeRelease,
@@ -411,16 +417,11 @@ import {
   adoptTransactionWithCapture,
   assertTransactionSessionAdmitting,
   assertTransactionSessionOpen,
-  countReadCall,
   createTransactionRuntimeHandle,
   decorateOperation,
-  enterCall,
   enterOperation,
   enterTargetOperation,
   type EntryScope,
-  exitCall,
-  exitReadCall,
-  failReadCall,
   markOwnSchemaWriteAdoption,
   markTransactionSessionCallerOwned,
   openBoundTransactionSession,
@@ -5808,14 +5809,14 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       // everything up to the callback (the context is built under it): it
       // runs until the callback starts, so no unit opens beside them and none
       // is open when the context's admission reads the transaction.
-      const txOperation = enterCall(
+      const txOperation = handOverCall(
+        admission,
         enterOperation(
           admission === undefined ?
             admitAdoptedSession(opened, this.#baseBackend, externalTx)
           : opened,
         ),
       );
-      if (admission !== undefined) exitCall(admission);
       try {
         const txBackend = txOperation.backend;
         if (this.#captureEnabled) {
@@ -5898,7 +5899,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           },
         };
       } catch (error) {
-        exitCall(txOperation);
+        releaseHeldCall(txOperation);
         releaseCapture?.();
         releaseGraphCapture?.();
         throw error;
@@ -5939,7 +5940,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           async (activeContext) => {
             // The adoption's own call ends as its callback starts: each call
             // the callback makes is a call of its own.
-            exitCall(txOperation);
+            releaseHeldCall(txOperation);
             try {
               return await settleStoreTransactionCallback(
                 session,
@@ -6019,7 +6020,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               await this.#engineRecordedFlushInstants(txBackend)
             : await scope.flush();
         } finally {
-          exitCall(flushCall);
+          releaseHeldCall(flushCall);
         }
         return transactionOutcome(
           result,
@@ -6050,7 +6051,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         )
       : finish());
     } finally {
-      exitCall(txOperation);
+      releaseHeldCall(txOperation);
       scope.release();
       releaseSavepointState(session.native, receiptRecorder.checkpoint);
       mutationWitness?.release(session);
@@ -6859,19 +6860,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       // Each read member is a read call of its own: one operation of the
       // session, counted as running until the member's promise settles.
       backend: createTransactionReadBackend(txBackend, {
-        enter: () => {
-          const operation = enterCall(enterOperation(session));
-          const backend =
-            session.untrustedReadMembers ?
-              bindOperationGateTarget(operation.backend, operation)
-            : operation.backend;
-          return {
-            backend,
-            release: () => {
-              exitCall(operation);
-            },
-          };
-        },
+        enter: () => holdReadMemberCall(session),
       }),
       [TRANSACTION_RUNTIME]: outerSurface.runtime,
       ...this.#nodeCollectionAccess(nodes),
@@ -7854,7 +7843,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       // recorded transaction below receives that operation's handle.
       // The fence and the baseline check are one call of the native
       // transaction, running until they settle, so no unit opens beside them.
-      const baselineOperation = enterCall(
+      const baselineOperation = handOverCall(
+        undefined,
         enterOperation(
           admitAdoptedSession(
             openTransactionSession(
@@ -7897,7 +7887,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           baselineOperation,
         );
       } finally {
-        exitCall(baselineOperation);
+        releaseHeldCall(baselineOperation);
         releaseGraphCapture?.();
       }
       return {
@@ -7966,7 +7956,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // unit another binding tries to open meanwhile is refused, so none can
     // roll the schema write back after this adoption reported it, and none is
     // open when the recorded transaction takes this admission over.
-    const preflight = enterCall(
+    const preflight = handOverCall(
+      undefined,
       enterOperation(
         admitAdoptedSession(
           openTransactionSession(
@@ -8072,7 +8063,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         });
         return { adoptedBackend, committed };
       } catch (error) {
-        exitCall(preflight);
+        releaseHeldCall(preflight);
         releaseGraphCapture?.();
         throw error;
       }
@@ -8089,7 +8080,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         preflight,
       );
     } finally {
-      exitCall(preflight);
+      releaseHeldCall(preflight);
       releaseGraphCapture?.();
     }
     return {
@@ -10227,7 +10218,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   /**
    * The operation source a read built inside a transaction carries: each
    * execution enters one operation of `session`, counted as a running read
-   * call ({@link countReadCall}) until it settles, and is handed what that
+   * call (`runOperationReadCall`) until it settles, and is handed what that
    * operation's statements go through, `decorate`d as the read decorates
    * `backend`.
    *
@@ -10244,31 +10235,19 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     decorate: (handle: StatementBackend) => Backend,
   ): QueryOperationSource<Backend> {
     return {
-      enter: () => {
+      run: (body) => {
         const operation = enterOperation(session);
         const handle = operationEntryBackend(operation);
         const target =
           session.untrustedReadMembers ?
             bindOperationGateTarget(operation.backend, operation)
           : handle;
-        const entered = target === backend ? decorated : decorate(target);
-        // Counted once nothing left can throw: a read whose handle failed to
-        // build rejects without ever being running, so it leaves no count
-        // behind for its `exit` to miss.
-        if (session.untrustedReadMembers) enterCall(operation);
-        else countReadCall(operation);
-        return entered;
-      },
-      fail: (entered, failure) => {
-        if (session.untrustedReadMembers)
-          failReadCall(session, undefined, entered, failure);
-      },
-      exit: (entered) => {
-        if (session.untrustedReadMembers) {
-          exitReadCall(session, undefined, entered);
-          return;
-        }
-        exitReadCall(session);
+        return runOperationReadCall(
+          session,
+          operation,
+          target === backend ? decorated : decorate(target),
+          body,
+        );
       },
     };
   }

@@ -4,10 +4,9 @@ import {
   ConfigurationError,
   UnsupportedBackendCapabilityError,
 } from "../../errors";
+import { type ReadRunner, runTargetRead } from "../../store/call-runner";
 import {
-  type EnteredRead,
   enterTargetOperation,
-  enterTargetRead,
   type StatementBackend,
   type StoreTransactionBackend,
 } from "../../store/operation-scope";
@@ -58,11 +57,7 @@ import {
   substituteDatabaseExpression,
   validateQueryBindings,
 } from "./prepared-query";
-import {
-  enterQueryExecution,
-  exitQueryExecution,
-  failQueryExecution,
-} from "./query-operation";
+import { runQueryExecution } from "./query-operation";
 import {
   buildReadInstantTemplate,
   type CompiledTemplate,
@@ -1000,7 +995,7 @@ export class ExecutableRelationQuery<
         validateQueryBindings(queries, bindings, expressions);
         return this.#fetchRows(
           this.#requireBackend(),
-          () => this.#enterConfiguredRead(),
+          (body) => this.#runExecution((backend) => body(backend)),
           definition.ast,
           (row) => definition.decodeRow(row),
           bindings,
@@ -1021,7 +1016,7 @@ export class ExecutableRelationQuery<
     this.#assertExecutable();
     return this.#fetchRows(
       backend,
-      () => this.#enterConfiguredRead(),
+      (body) => this.#runExecution((backend) => body(backend)),
       this.#materialize(),
       (row) => this.#definition.decodeRow(row),
     );
@@ -1053,7 +1048,7 @@ export class ExecutableRelationQuery<
     this.#assertExecutable();
     return this.#fetchRows(
       target,
-      () => enterTargetRead(enterTargetOperation(target)),
+      (body) => runTargetRead(enterTargetOperation(target), body),
       this.#materialize(),
       (row) => this.#definition.decodeRow(row),
     );
@@ -1187,15 +1182,9 @@ export class ExecutableRelationQuery<
     const relation = this.#materialize();
     this.#assertWindowFunctionsSupported(this.#requireBackend(), relation);
     this.#assertRelationBound(relation);
-    const backend = this.#enterExecution();
-    try {
+    return this.#runExecution(async (backend) => {
       return await this.#scalarOn(backend, relation, operation);
-    } catch (error) {
-      failQueryExecution(this.#definition.config, backend, error);
-      throw error;
-    } finally {
-      exitQueryExecution(this.#definition.config, backend);
-    }
+    });
   }
 
   /** {@link #scalar} on the execution's admitted target. */
@@ -1302,33 +1291,17 @@ export class ExecutableRelationQuery<
   }
 
   /**
-   * The statement target of one execution (`enterQueryExecution`): call it
-   * once per public terminal call, after the call's refusals.
+   * Runs `body` as one execution of this relation on its configured backend
+   * (`runQueryExecution`): call it once per public terminal call, after the
+   * call's refusals.
    */
-  /**
-   * The read {@link #enterExecution} admits on the configured backend, with
-   * its release (`exitQueryExecution`).
-   */
-  #enterConfiguredRead(): EnteredRead {
-    const backend = this.#enterExecution();
-    return {
-      backend,
-      fail: (failure) => {
-        failQueryExecution(this.#definition.config, backend, failure);
-      },
-      release: () => {
-        exitQueryExecution(this.#definition.config, backend);
-      },
-    };
-  }
-
-  #enterExecution(): GraphBackend {
-    const backend = enterQueryExecution(this.#definition.config);
+  #runExecution<T>(body: (backend: GraphBackend) => Promise<T>): Promise<T> {
+    const backend = this.#definition.config.backend;
     if (backend === undefined)
       throw new ConfigurationError(
         "Relation execution requires a backend; use store.query().",
       );
-    return backend;
+    return runQueryExecution(this.#definition.config, body, backend);
   }
 
   #dialect(): "sqlite" | "postgres" {
@@ -1358,15 +1331,15 @@ export class ExecutableRelationQuery<
    */
   /**
    * One row read, decoded. Its refusals are checked against `target` (the
-   * configured backend or the `executeOn` target) before `enter` supplies the
-   * statement target, so a read that refuses enters no operation. `decode`
+   * configured backend or the `executeOn` target) before `run` runs the read
+   * on its statement target, so a read that refuses enters no operation. `decode`
    * (the relation's row decoder, with any `map()` mapper composed in) runs on
    * every row before an admitted read is released, so caller code it runs is
    * inside the read's call.
    */
   async #fetchRows<Decoded>(
     target: Pick<GraphBackend, "capabilities">,
-    enter: () => EnteredRead,
+    run: ReadRunner,
     relation: RelationAst,
     decode: (row: Record<string, unknown>) => Decoded,
     bindings?: Readonly<Record<string, unknown>>,
@@ -1377,23 +1350,17 @@ export class ExecutableRelationQuery<
       relationExpressions(relation),
     );
     if (bindings === undefined) this.#assertRelationBound(relation, metadata);
-    const entered = enter();
-    try {
+    // `run` runs the read as one call; decoding runs inside it, so the call
+    // settles once the read and its decoding have.
+    return run(async (backend) => {
       const rows = await this.#fetchRowsOn(
-        entered.backend,
+        backend,
         relation,
         metadata,
         bindings,
       );
       return rows.map((row) => decode(row));
-    } catch (error) {
-      entered.fail(error);
-      throw error;
-    } finally {
-      // `enter` admitted the read: released once the read and its decoding
-      // have settled.
-      entered.release();
-    }
+    });
   }
 
   /** {@link #fetchRows} on the execution's target. */

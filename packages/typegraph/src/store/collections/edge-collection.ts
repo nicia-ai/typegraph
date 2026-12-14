@@ -31,7 +31,7 @@ import { type QueryBuilder } from "../../query/builder";
 import type { BatchableQuery } from "../../query/builder/types";
 import { requireDefined } from "../../utils/presence";
 import { encodeTupleKey } from "../../utils/tuple-key";
-import { runCall, runReadCall } from "../call-runner";
+import { runCall, runReadCall, runTargetRead } from "../call-runner";
 import { getEdgeRowsByIds, groupEndpointIdsByKind } from "../edge-fetch";
 import {
   enterTargetOperation,
@@ -39,7 +39,6 @@ import {
   type Operation,
   type OperationEntry,
   operationEntryBackend,
-  runTargetRead,
   type StatementBackend,
   type StoreTransactionBackend,
 } from "../operation-scope";

@@ -1057,7 +1057,7 @@ export function exitReadCall(
  * outcome (S5), reused when {@link enterOperation} already bound it beside an
  * overlapping sibling.
  */
-function ownBoundBackend<Engine extends TransactionBackend>(
+export function ownBoundBackend<Engine extends TransactionBackend>(
   operation: Operation<Engine>,
 ): OperationScoped<Engine> {
   return boundGateOwner(operation.backend) === operation ?
@@ -1355,89 +1355,21 @@ export function enterTargetOperation(
 }
 
 /**
- * A read call entered on its target: what its statements go through, the
- * settlement of its rejection to call in a `catch` (before rethrowing), and
- * the release to call in a `finally` once the read, its row decoding
- * included, has settled.
+ * The operation an `executeOn` read on `entry` runs as its own owner (S5):
+ * `entry` itself when its session can reach a custom or decorated read
+ * member, `undefined` when every member is trusted bundled (the read is then
+ * only counted, never owned) or `entry` is the pooled root. The read runs on
+ * {@link ownBoundBackend} of it (`runTargetRead`, `call-runner.ts`).
  */
-export type EnteredRead = Readonly<{
-  backend: StatementBackend;
-  fail: (failure: unknown) => void;
-  release: () => void;
-}>;
-
-/**
- * Enters the read a public `executeOn` makes on the outside target it is
- * handed as a read call of its own: `entry` is what
- * {@link enterTargetOperation} entered for that target (refused there, before
- * any statement, on a doomed native transaction or while another root call's
- * savepoint unit is open on it). Sessions over one native transaction share
- * its call state, so a unit another binding of that transaction tries to
- * open while the read runs is refused (`"siblings-in-flight"`).
- *
- * A target whose session can reach a custom or decorated read member (S5)
- * runs on a handle bound to `entry` as the read's own owner, counted as a
- * call ({@link enterCall}): the member's outcome settles on that owner, never
- * on another call's, and a read that rejects after the member resolved is
- * settled like a write ({@link failWriteCall}) before its release. A target
- * whose members are all trusted bundled is only counted
- * ({@link countReadCall}): its reads cannot be effect-bearing, so no owner or
- * bound handle is built for them.
- *
- * The one owner of an `executeOn` read's admission: the query, projection,
- * relation, set-operation and edge batch-read terminals hand their entry
- * here ({@link runTargetRead}), after their own refusals.
- */
-export function enterTargetRead(entry: OperationEntry): EnteredRead {
-  if (
-    OPERATION_SESSION in entry &&
-    entry[OPERATION_SESSION].untrustedReadMembers
-  ) {
-    const operation = enterCall(entry);
-    return {
-      backend: ownBoundBackend(operation),
-      fail: (failure) => {
-        failWriteCall(operation, failure);
-      },
-      release: () => {
-        exitCall(operation);
-      },
-    };
-  }
-  countReadCall(entry);
-  const session = operationEntrySession(entry);
-  return {
-    backend: operationEntryBackend(entry),
-    fail: settlesNoReadFailure,
-    release: () => {
-      if (session !== undefined) exitReadCall(session);
-    },
-  };
-}
-
-/** The rejection settlement of a read that has no owner of its own. */
-function settlesNoReadFailure(): void {
-  // A trusted read is never effect-bearing; a pooled-root read has no session.
-}
-
-/**
- * Runs `read` as the read call {@link enterTargetRead} enters for `entry`,
- * settling its rejection and releasing it once `read` has settled. `read`
- * receives what its statements go through.
- */
-export async function runTargetRead<T>(
+export function untrustedTargetReadOperation(
   entry: OperationEntry,
-  read: (backend: StatementBackend) => Promise<T>,
-): Promise<T> {
-  const entered = enterTargetRead(entry);
-  try {
-    return await read(entered.backend);
-  } catch (error) {
-    entered.fail(error);
-    throw error;
-  } finally {
-    entered.release();
-  }
+): Operation | undefined {
+  return (
+      OPERATION_SESSION in entry &&
+        entry[OPERATION_SESSION].untrustedReadMembers
+    ) ?
+      entry
+    : undefined;
 }
 
 /**

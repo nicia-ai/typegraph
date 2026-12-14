@@ -8,9 +8,9 @@ import {
 } from "../../backend/types";
 import { type GraphDef } from "../../core/define-graph";
 import { ConfigurationError } from "../../errors";
+import { runTargetRead } from "../../store/call-runner";
 import {
   enterTargetOperation,
-  runTargetRead,
   type StatementBackend,
   type StoreTransactionBackend,
 } from "../../store/operation-scope";

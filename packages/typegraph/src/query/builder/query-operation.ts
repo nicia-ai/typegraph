@@ -6,9 +6,9 @@
  * names one `backend`, and every builder step hands that same configuration
  * on, by reference or by spread. A Store building a query inside a
  * transaction also puts a {@link QueryOperationSource} on it, under a
- * module-private key no other module can spell: a pair of functions, closed
- * over the transaction's session, that admit one read call on the session and
- * return the backend its statements go through, and release it. The configuration
+ * module-private key no other module can spell: a `run` function, closed
+ * over the transaction's session, that runs one read call on the session
+ * through the backend its statements go through. The configuration
  * carries the source as a value; nothing is looked up from the object a query
  * holds. The Store's other transaction reads (`batchOnce`, `neighbors`,
  * `countNeighbors`, `subgraph`, `describe`, `validateStore`, and each read a
@@ -17,12 +17,11 @@
  * those contexts take the session as a required argument, `undefined` only
  * for a root read, so no builder can omit it.
  *
- * Every terminal resolves its statement target with
- * {@link enterQueryExecution}, once per execution: one operation of the
- * session for a read built in a transaction, counted as a running read call,
- * the configured backend otherwise; and releases it with
- * {@link exitQueryExecution} once the execution has settled. Building or
- * preparing a query enters nothing; a root read allocates nothing.
+ * Every terminal runs its execution with {@link runQueryExecution}, once per
+ * execution: through the source's `run` (one operation of the session for a
+ * read built in a transaction, counted as a running read call until its body
+ * settles), on the configured backend otherwise. Building or preparing a
+ * query enters nothing; a root read allocates nothing.
  *
  * The boundary of one execution:
  *
@@ -51,18 +50,17 @@ const QUERY_OPERATION_SOURCE: unique symbol = Symbol(
 );
 
 /**
- * How one execution of a read built in a transaction is admitted on that
- * transaction's session: `enter` admits it as a read call and returns the
+ * How one execution of a read built in a transaction runs on that
+ * transaction's session: `run` admits it as a read call, runs `body` on the
  * backend its statements go through for that execution (the same kind of
- * backend as the `backend` the carrying object names), `fail` settles the
- * execution's rejection on the read call's owner (a read is settled like a
- * write: a rejection after an untrusted member resolved dooms the
- * transaction), and `exit` releases it once the execution has settled.
+ * backend as the `backend` the carrying object names), settles a rejection
+ * on the read call's owner (a read is settled like a write: a rejection
+ * after an untrusted member resolved dooms the transaction), and releases
+ * the call once `body` has settled. `run` is the only way to execute
+ * through a source: there is no admission a caller pairs by hand.
  */
 export type QueryOperationSource<Backend = GraphBackend> = Readonly<{
-  enter: () => Backend;
-  fail: (backend: Backend, failure: unknown) => void;
-  exit: (backend: Backend) => void;
+  run: <T>(body: (backend: Backend) => Promise<T>) => Promise<T>;
 }>;
 
 type CarriesQueryOperationSource<Backend> = Readonly<{
@@ -107,65 +105,13 @@ export function queryOperationSourceOf<Backend>(
 }
 
 /**
- * THE statement target of one execution: the session the read was built in,
- * admitted as a read call, or the configured backend (`undefined` when there
- * is none). Call it once per public terminal call (once per page of a
- * stream), after the call's refusals, inside the call's promise (it throws
- * its refusal), and hand the result to everything the call runs. Pair it with
- * {@link exitQueryExecution} in a `finally` once the execution has settled.
- */
-export function enterQueryExecution<Backend>(
-  value: Readonly<{ backend: Backend }>,
-): Backend;
-export function enterQueryExecution<Backend>(
-  value: Readonly<{ backend?: Backend | undefined }>,
-): Backend | undefined;
-export function enterQueryExecution<Backend>(
-  value: Readonly<{ backend?: Backend | undefined }>,
-): Backend | undefined {
-  return carriesQueryOperationSource(value) ?
-      value[QUERY_OPERATION_SOURCE].enter()
-    : value.backend;
-}
-
-/**
- * Settles the rejection of the execution {@link enterQueryExecution}
- * admitted on `value`: call it in a `catch`, before rethrowing, for every
- * failure after admission, row mapping and caller selectors included. Pair
- * it with {@link exitQueryExecution} in the same call's `finally`; nothing
- * for a read without a source.
- */
-export function failQueryExecution<Backend>(
-  value: Readonly<{ backend?: Backend }>,
-  backend: NonNullable<Backend>,
-  failure: unknown,
-): void {
-  if (carriesQueryOperationSource(value))
-    value[QUERY_OPERATION_SOURCE].fail(backend, failure);
-}
-
-/**
- * Releases the execution {@link enterQueryExecution} admitted on `value`,
- * once that execution has settled; nothing for a read without a source.
- */
-export function exitQueryExecution<Backend>(
-  value: Readonly<{ backend?: Backend }>,
-  backend: NonNullable<Backend>,
-): void {
-  if (carriesQueryOperationSource(value))
-    value[QUERY_OPERATION_SOURCE].exit(backend);
-}
-
-/**
- * THE lifecycle of one query execution (R1-SPEC "Call", S6): admitted with
- * {@link enterQueryExecution} inside this promise, so a refusal rejects it
- * before anything is counted; `body` runs on the admitted target (or on
- * `fallback`, the configured backend, for a read built without a session);
- * its rejection is settled with {@link failQueryExecution} and the execution
- * released with {@link exitQueryExecution} once `body` has settled. A
- * terminal that cannot express its execution as one `body` (a stream's
- * pages, a handover between members) pairs the three by hand; the call
- * runner ratchet names each such file.
+ * THE lifecycle of one query execution (R1-SPEC "Call", S6): the source's
+ * `run` when the read was built in a transaction (admitted inside this
+ * promise, so a refusal rejects it before anything is counted; its
+ * rejection settled and the call released once `body` has settled), or
+ * `body` on the configured backend (`fallback` when there is none). Call it
+ * once per public terminal call, after the call's refusals; a stream calls
+ * it once per page, so nothing is held in flight between pages.
  */
 export function runQueryExecution<Backend, T>(
   value: Readonly<{ backend: Backend }>,
@@ -181,13 +127,8 @@ export async function runQueryExecution<Backend, T>(
   body: (target: NonNullable<Backend>) => Promise<T>,
   fallback?: NonNullable<Backend>,
 ): Promise<T> {
-  const target = requireDefined(enterQueryExecution(value) ?? fallback);
-  try {
-    return await body(target);
-  } catch (error) {
-    failQueryExecution(value, target, error);
-    throw error;
-  } finally {
-    exitQueryExecution(value, target);
+  if (carriesQueryOperationSource(value)) {
+    return value[QUERY_OPERATION_SOURCE].run(body);
   }
+  return body(requireDefined(value.backend ?? fallback));
 }
