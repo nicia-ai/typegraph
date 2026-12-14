@@ -12,6 +12,7 @@ import {
   nativeBackendReadOnlyGraph,
   transactionWriteAccessRefusal,
 } from "../../store/native-transaction-state";
+import { nativeTransactionRegistry } from "../native-transaction-registry";
 import type {
   ClaimEdgeCardinalityParams,
   EdgeConvergenceMatch,
@@ -669,15 +670,13 @@ export type AtomicMutationProgramRegistration = Readonly<{
   mutateEdges?: AtomicEdgeMutationProgramExecutor | undefined;
 }>;
 
-type RegisteredAtomicMutationPrograms = Readonly<{
+export type RegisteredAtomicMutationPrograms = Readonly<{
   profile: AtomicMutationProgramExecutor;
   bundled: boolean;
 }>;
 
-const ATOMIC_MUTATION_PROGRAM_EXECUTORS = new WeakMap<
-  object,
-  RegisteredAtomicMutationPrograms
->();
+const ATOMIC_MUTATION_PROGRAM_EXECUTORS =
+  nativeTransactionRegistry.atomicMutationProgramExecutors;
 
 type AtomicMutationProgramDispatchObserver = (
   variant: AtomicMutationProgramVariant,

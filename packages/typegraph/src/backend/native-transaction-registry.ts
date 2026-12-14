@@ -8,10 +8,13 @@
 import { ConfigurationError } from "../errors";
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 import type { BundledExecuteStatementFunction } from "./bundled-member-trust";
+import type { RegisteredAtomicMutationPrograms } from "./capabilities/atomic-mutation-program";
+import type { RegisteredAtomicSqlProgram } from "./capabilities/atomic-sql-program";
 import type {
   ConnectionTransactionProbe,
   NativeHandle,
 } from "./native-transaction-handle";
+import type { SchemaClearFence } from "./schema-clear-fence";
 import type { DriverSavepointScope, SavepointGuard } from "./session-savepoint";
 
 const REGISTRY_KEY = typeGraphGlobalSymbol("native-transaction-registry");
@@ -53,6 +56,9 @@ interface ActiveAdoption {
   exclusive: boolean;
 }
 
+// Deliberate same-process code can obtain the global symbol and forge registry
+// evidence (or import internals). This registry protects against ordinary
+// decoration and cross-format copies, not a hostile process peer.
 type NativeTransactionRegistry = Readonly<{
   layout: typeof REGISTRY_LAYOUT;
   derivationSources: WeakMap<object, object>;
@@ -85,10 +91,32 @@ type NativeTransactionRegistry = Readonly<{
   bundledFrozenStrategyObjects: WeakSet<object>;
   bundledCommandPorts: WeakSet<object>;
   fastBundledCommandPortBrand: FastBundledCommandPortBrandConstructor;
-  lazySavepointResolvers: Set<LazySavepointResolver>;
+  lazySavepointResolvers: Map<object, LazySavepointResolver>;
   driverSavepointScopes: WeakMap<object, DriverSavepointScope>;
   savepointGuards: WeakMap<object, SavepointGuard>;
   savepointlessSessions: WeakSet<object>;
+  bundledTransactionBackends: WeakSet<object>;
+  provenZeroRowRejections: WeakSet<object>;
+  savepointRecoveredErrors: WeakSet<object>;
+  intervalProbes: WeakMap<object, () => boolean>;
+  firstPartyFactoryBackends: WeakSet<object>;
+  bundledRootAutocommitBackends: WeakSet<object>;
+  eligibleSchemaFencedInsertBackends: WeakSet<object>;
+  atomicSqlProgramExecutors: WeakMap<object, RegisteredAtomicSqlProgram>;
+  atomicMutationProgramExecutors: WeakMap<
+    object,
+    RegisteredAtomicMutationPrograms
+  >;
+  schemaClearFences: WeakMap<object, SchemaClearFence>;
+  lazyStateKey: symbol;
+  lazyTargets: WeakMap<object, object>;
+  lazyFrozenBundled: WeakSet<object>;
+  lazyFrozenMutated: WeakSet<object>;
+  lazyFrozenEagerKeys: WeakMap<object, object>;
+  lazyCapturedExecuteStatements: WeakMap<
+    object,
+    BundledExecuteStatementFunction
+  >;
 }>;
 
 function createNativeTransactionRegistry(): NativeTransactionRegistry {
@@ -106,7 +134,7 @@ function createNativeTransactionRegistry(): NativeTransactionRegistry {
     }
   }
 
-  return Object.freeze({
+  const registry: NativeTransactionRegistry = {
     layout: REGISTRY_LAYOUT,
     derivationSources: new WeakMap<object, object>(),
     boundTransactions: new WeakMap<object, BoundNativeTransaction>(),
@@ -139,11 +167,43 @@ function createNativeTransactionRegistry(): NativeTransactionRegistry {
     bundledFrozenStrategyObjects: new WeakSet<object>(),
     bundledCommandPorts: new WeakSet<object>(),
     fastBundledCommandPortBrand: FastBundledCommandPortBrand,
-    lazySavepointResolvers: new Set<LazySavepointResolver>(),
+    lazySavepointResolvers: new Map<object, LazySavepointResolver>(),
     driverSavepointScopes: new WeakMap<object, DriverSavepointScope>(),
     savepointGuards: new WeakMap<object, SavepointGuard>(),
     savepointlessSessions: new WeakSet<object>(),
-  });
+    bundledTransactionBackends: new WeakSet<object>(),
+    provenZeroRowRejections: new WeakSet<object>(),
+    savepointRecoveredErrors: new WeakSet<object>(),
+    intervalProbes: new WeakMap<object, () => boolean>(),
+    firstPartyFactoryBackends: new WeakSet<object>(),
+    bundledRootAutocommitBackends: new WeakSet<object>(),
+    eligibleSchemaFencedInsertBackends: new WeakSet<object>(),
+    atomicSqlProgramExecutors: new WeakMap<
+      object,
+      RegisteredAtomicSqlProgram
+    >(),
+    atomicMutationProgramExecutors: new WeakMap<
+      object,
+      RegisteredAtomicMutationPrograms
+    >(),
+    schemaClearFences: new WeakMap<object, SchemaClearFence>(),
+    lazyStateKey: Symbol("lazyBackendState"),
+    lazyTargets: new WeakMap<object, object>(),
+    lazyFrozenBundled: new WeakSet<object>(),
+    lazyFrozenMutated: new WeakSet<object>(),
+    lazyFrozenEagerKeys: new WeakMap<object, object>(),
+    lazyCapturedExecuteStatements: new WeakMap<
+      object,
+      BundledExecuteStatementFunction
+    >(),
+  };
+  // Hide granting stores from spreads and routine logging. Ordinary decoration
+  // (copying, inheritance, Proxy, and deriveBackend) carries no private brand.
+  for (const key of Reflect.ownKeys(registry)) {
+    if (key === "layout") continue;
+    Object.defineProperty(registry, key, { enumerable: false });
+  }
+  return Object.freeze(registry);
 }
 
 function isCompatibleRegistry(
@@ -204,13 +264,45 @@ function isCompatibleRegistry(
     "has" in value.fastBundledCommandPortBrand &&
     typeof value.fastBundledCommandPortBrand.has === "function" &&
     "lazySavepointResolvers" in value &&
-    value.lazySavepointResolvers instanceof Set &&
+    value.lazySavepointResolvers instanceof Map &&
     "driverSavepointScopes" in value &&
     value.driverSavepointScopes instanceof WeakMap &&
     "savepointGuards" in value &&
     value.savepointGuards instanceof WeakMap &&
     "savepointlessSessions" in value &&
-    value.savepointlessSessions instanceof WeakSet
+    value.savepointlessSessions instanceof WeakSet &&
+    "bundledTransactionBackends" in value &&
+    value.bundledTransactionBackends instanceof WeakSet &&
+    "provenZeroRowRejections" in value &&
+    value.provenZeroRowRejections instanceof WeakSet &&
+    "savepointRecoveredErrors" in value &&
+    value.savepointRecoveredErrors instanceof WeakSet &&
+    "intervalProbes" in value &&
+    value.intervalProbes instanceof WeakMap &&
+    "firstPartyFactoryBackends" in value &&
+    value.firstPartyFactoryBackends instanceof WeakSet &&
+    "bundledRootAutocommitBackends" in value &&
+    value.bundledRootAutocommitBackends instanceof WeakSet &&
+    "eligibleSchemaFencedInsertBackends" in value &&
+    value.eligibleSchemaFencedInsertBackends instanceof WeakSet &&
+    "atomicSqlProgramExecutors" in value &&
+    value.atomicSqlProgramExecutors instanceof WeakMap &&
+    "atomicMutationProgramExecutors" in value &&
+    value.atomicMutationProgramExecutors instanceof WeakMap &&
+    "schemaClearFences" in value &&
+    value.schemaClearFences instanceof WeakMap &&
+    "lazyStateKey" in value &&
+    typeof value.lazyStateKey === "symbol" &&
+    "lazyTargets" in value &&
+    value.lazyTargets instanceof WeakMap &&
+    "lazyFrozenBundled" in value &&
+    value.lazyFrozenBundled instanceof WeakSet &&
+    "lazyFrozenMutated" in value &&
+    value.lazyFrozenMutated instanceof WeakSet &&
+    "lazyFrozenEagerKeys" in value &&
+    value.lazyFrozenEagerKeys instanceof WeakMap &&
+    "lazyCapturedExecuteStatements" in value &&
+    value.lazyCapturedExecuteStatements instanceof WeakMap
   );
 }
 

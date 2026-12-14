@@ -100,6 +100,11 @@ export function isBundledFrozenStrategyObject(value: unknown): boolean {
  * admission; gated Proxies reject mutation through their traps.
  */
 const BUNDLED_COMMAND_PORTS = nativeTransactionRegistry.bundledCommandPorts;
+// The shared private-field class rejects ordinary decoration: spread,
+// Object.assign, Object.create, Proxy, and decorateBackend cannot carry its
+// brand. A deliberate same-process caller can reach the global registry symbol
+// and forge a mark, just as it can by importing internal modules. That is
+// outside the trust boundary for ordinary user-created backend wrappers.
 const FastBundledCommandPortBrand =
   nativeTransactionRegistry.fastBundledCommandPortBrand;
 
@@ -273,17 +278,25 @@ export function isTrustedBundledCommandPort(port: unknown): boolean {
 const lazySavepointResolvers = nativeTransactionRegistry.lazySavepointResolvers;
 
 export function registerLazyBundledSavepointResolver(
+  moduleToken: object,
   isBundledLazy: (candidate: object) => boolean,
   readExecuteStatement: (
     owner: object,
   ) => BundledExecuteStatementFunction | undefined,
 ): void {
-  lazySavepointResolvers.add({ isBundledLazy, readExecuteStatement });
+  // Every module copy resolves through the same lazy identity stores. Keep
+  // only one equivalent resolver, so repeated module loads cannot retain
+  // each old module instance for the lifetime of the process.
+  lazySavepointResolvers.clear();
+  lazySavepointResolvers.set(moduleToken, {
+    isBundledLazy,
+    readExecuteStatement,
+  });
 }
 
 function hasBundledSavepointOwner(candidate: object): boolean {
   if (BUNDLED_SAVEPOINT_CONTROLS.has(candidate)) return true;
-  for (const resolver of lazySavepointResolvers) {
+  for (const resolver of lazySavepointResolvers.values()) {
     if (resolver.isBundledLazy(candidate)) return true;
   }
   return false;
@@ -314,7 +327,7 @@ export function resolveBundledExecuteStatementForOwner(
 ): BundledExecuteStatementFunction | undefined {
   const direct = BUNDLED_SAVEPOINT_CONTROLS.get(owner);
   if (direct !== undefined) return direct();
-  for (const resolver of lazySavepointResolvers) {
+  for (const resolver of lazySavepointResolvers.values()) {
     if (resolver.isBundledLazy(owner))
       return resolver.readExecuteStatement(owner);
   }
