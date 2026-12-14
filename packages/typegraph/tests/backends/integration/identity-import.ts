@@ -565,7 +565,7 @@ export function registerIdentityImportIntegrationTests(
         ).toBeGreaterThan(recordedInstantRevision(recordedBefore));
       });
 
-      it("withdraws the window-end transition when an update throws without savepoints", async () => {
+      it("stops the import and keeps no window-end transition when an update throws without savepoints", async () => {
         const graph = identityInterchangeGraph(
           "identity_import_window_end_savepointless_thrown_refusal",
         );
@@ -604,7 +604,11 @@ export function registerIdentityImportIntegrationTests(
         await store.nodes.Author.create({ penName: "S" }, { id: "shared" });
         const recordedBefore = await store.recordedNow();
 
-        const result = await importGraph(
+        // A decorated member's failure proves nothing about what it wrote, and a
+        // savepointless session cannot restore the attempt, so the import stops
+        // at this row and its transaction rolls back rather than reporting the
+        // row and committing the rest.
+        const failure = await importGraph(
           store,
           windowEndDocument(
             { kind: "Person", id: "shared" },
@@ -612,6 +616,9 @@ export function registerIdentityImportIntegrationTests(
             isoAt(24 * HOUR_MS),
           ),
           { onConflict: "update" },
+        ).then(
+          (result) => result,
+          (error: unknown) => error,
         );
         const history = await store.identity.transitionsOf({
           kind: "Author",
@@ -619,20 +626,15 @@ export function registerIdentityImportIntegrationTests(
         });
 
         expect(updateAttempts).toBe(1);
-        expect(result.nodes).toEqual({ created: 0, updated: 0, skipped: 0 });
-        expect(result.errors).toEqual([
-          matchingObject({
-            entityType: "node",
-            kind: "Person",
-            id: "shared",
-            error: expect.stringContaining(
-              "INTERCHANGE_NODE_UPDATE_TARGET_CHANGED",
-            ),
-          }),
-        ]);
+        expect(failure).toBeInstanceOf(DatabaseOperationError);
+        expect(failure).toMatchObject({
+          details: { reason: "no_row_returned" },
+        });
         expect(
           history.transitions.map((transition) => transition.cause),
         ).not.toContain("window-end");
+        const stored = await store.nodes.Person.getById("shared" as never);
+        expect(stored?.meta.validTo).toBeUndefined();
         expect(await store.recordedNow()).toEqual(recordedBefore);
       });
 
