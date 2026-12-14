@@ -22,6 +22,18 @@ function userFunction(): string {
   return "user";
 }
 
+function trustedRaw(): string {
+  return "trusted";
+}
+
+function untrustedRaw(): string {
+  return "untrusted";
+}
+
+function replacementRaw(): string {
+  return "replacement";
+}
+
 function executeAtomicRows<TRow>(): Promise<readonly (readonly TRow[])[]> {
   return Promise.resolve([]);
 }
@@ -621,4 +633,142 @@ it("resolves the first copy's raw captured lazy statement after freezing", async
   expect(trust.resolveBundledExecuteStatementForOwner(backend)).toBe(
     executeStatement,
   );
+});
+
+it("records a custom gate raw wrapper only when its source is trusted", async () => {
+  for (const mixed of [false, true]) {
+    const firstTrust = await import("../src/backend/bundled-member-trust");
+    firstTrust.recordBundledMemberFunction("executeRaw", trustedRaw);
+    if (mixed) vi.resetModules();
+    const trust = await import("../src/backend/bundled-member-trust");
+    const gate = await import("../src/backend/transaction-gate");
+    for (const [source, expected] of [
+      [trustedRaw, true],
+      [untrustedRaw, false],
+    ] as const) {
+      const gated = gate.wrapTransactionWithGate(
+        { executeRaw: source } as never,
+        {} as never,
+      ) as { executeRaw: () => string };
+      const wrapper = gated.executeRaw;
+      expect(wrapper).not.toBe(source);
+      expect(trust.isTrustedBundledMember("executeRaw", wrapper)).toBe(
+        expected,
+      );
+    }
+    vi.resetModules();
+  }
+});
+
+it("refuses overridden raw members that reach the custom gate trap", async () => {
+  for (const mixed of [false, true]) {
+    const firstTrust = await import("../src/backend/bundled-member-trust");
+    const { decorateBackend } = await import("../src/backend/derive-backend");
+    const firstHandle =
+      await import("../src/backend/native-transaction-handle");
+    firstTrust.recordBundledMemberFunction("executeRaw", trustedRaw);
+    const original = firstHandle.registerBundledTransactionBackend(
+      { executeRaw: trustedRaw },
+      { skipSnapshot: true },
+    );
+    const overridden = [
+      decorateBackend(original, { executeRaw: replacementRaw }),
+      Object.create(original, {
+        executeRaw: { value: replacementRaw, enumerable: true },
+      }) as typeof original,
+      new Proxy(original, {
+        get(target, key, receiver) {
+          return key === "executeRaw" ? replacementRaw : (
+              (Reflect.get(target, key, receiver) as unknown)
+            );
+        },
+      }),
+    ];
+    if (mixed) vi.resetModules();
+    const trust = await import("../src/backend/bundled-member-trust");
+    const gate = await import("../src/backend/transaction-gate");
+    for (const source of overridden) {
+      const gated = gate.wrapTransactionWithGate(
+        source as never,
+        {} as never,
+      ) as typeof original;
+      const wrapper = gated.executeRaw;
+      expect(wrapper).not.toBe(replacementRaw);
+      expect
+        .soft(trust.isTrustedBundledMember("executeRaw", wrapper))
+        .toBe(false);
+    }
+    vi.resetModules();
+  }
+});
+
+it("records a bound lazy gate wrapper only over its trusted source", async () => {
+  for (const mixed of [false, true]) {
+    const firstLazy = await import("../src/backend/lazy-backend");
+    const firstTrust = await import("../src/backend/bundled-member-trust");
+    const firstHandle =
+      await import("../src/backend/native-transaction-handle");
+    const { decorateBackend } = await import("../src/backend/derive-backend");
+    const marked = firstHandle.registerBundledTransactionBackend(
+      { work: wrappedWork },
+      { skipSnapshot: true },
+    );
+    firstTrust.recordBundledMemberFunction("work", marked.work);
+    const overridden = [
+      decorateBackend(marked, { work: userFunction }),
+      Object.create(marked, {
+        work: { value: userFunction, enumerable: true },
+      }) as typeof marked,
+      new Proxy(marked, {
+        get(target, key, receiver) {
+          return key === "work" ? userFunction : (
+              (Reflect.get(target, key, receiver) as unknown)
+            );
+        },
+      }),
+    ];
+    const factory = firstLazy.createLazyBackendFactory([
+      {
+        name: "work",
+        factoryOwned: true,
+        build: () => ({ work: wrappedWork }),
+      },
+    ]);
+    factory({});
+    // The attached handler supplies each overridden value to the bound get trap.
+    for (const [source, expected] of [
+      [marked.work, true],
+      ...overridden.map((backend) => [backend.work, false] as const),
+    ] as const) {
+      const backend = factory({});
+      expect(firstLazy.markLazyBackendBundled(backend)).toBe(true);
+      if (expected) firstTrust.recordBundledMemberFunction("work", source);
+      const gateState = { raw: backend };
+      expect(
+        firstLazy.tryAttachBundledLazyGate(
+          backend,
+          (existing) => existing === gateState,
+          () => true,
+          () => gateState,
+          {
+            wrapFunction: () => source,
+            wrapObject: (_state, _key, value) => value,
+          },
+        ),
+      ).toBe("attached");
+      if (mixed) vi.resetModules();
+      const trust = await import("../src/backend/bundled-member-trust");
+      const gate = await import("../src/backend/transaction-gate");
+      const bound = gate.bindOperationGateTarget(
+        backend as never,
+        {} as never,
+      ) as {
+        work: () => string;
+      };
+      const wrapper = bound.work;
+      expect(wrapper).not.toBe(source);
+      expect.soft(trust.isTrustedBundledMember("work", wrapper)).toBe(expected);
+    }
+    vi.resetModules();
+  }
 });

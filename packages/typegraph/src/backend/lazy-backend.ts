@@ -701,11 +701,14 @@ function createLazyHandler<Context>(
       let eagerIndex = -1;
       const eagerKeys = state.eagerKeys;
       if (eagerKeys !== undefined) {
-        for (const [position, eagerKey] of eagerKeys.entries()) {
+        let position = 0;
+        while (position < eagerKeys.length) {
+          const eagerKey = eagerKeys[position];
           if (eagerKey?.includes(key) === true) {
             eagerIndex = position;
             break;
           }
+          position++;
         }
       }
       if (eagerIndex < 0) {

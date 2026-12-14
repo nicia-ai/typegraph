@@ -22,34 +22,225 @@ const LAZY_WRITE_STORES: ReadonlySet<string> = new Set([
   "LAZY_FROZEN_EAGER_KEYS",
   "LAZY_CAPTURED_EXECUTE_STATEMENTS",
 ]);
-const REGISTRY_GRANT_FIELDS: ReadonlySet<string> = new Set([
-  "bundledMemberKeys",
-  "bundledSavepointControls",
-  "commandPortDelegates",
-  "bundledFrozenStrategyObjects",
-  "bundledCommandPorts",
-  "fastBundledCommandPortBrand",
-  "lazySavepointResolvers",
-  "driverSavepointScopes",
-  "savepointGuards",
-  "savepointlessSessions",
-  "bundledTransactionBackends",
-  "provenZeroRowRejections",
-  "savepointRecoveredErrors",
-  "intervalProbes",
-  "firstPartyFactoryBackends",
-  "bundledRootAutocommitBackends",
-  "eligibleSchemaFencedInsertBackends",
-  "atomicSqlProgramExecutors",
-  "atomicMutationProgramExecutors",
-  "schemaClearFences",
-  "lazyStateKey",
-  "lazyTargets",
-  "lazyFrozenBundled",
-  "lazyFrozenMutated",
-  "lazyFrozenEagerKeys",
-  "lazyCapturedExecuteStatements",
-]);
+const EXPECTED_REGISTRY_ACCESSES = `
+backend/bundled-member-trust.ts#<module>:bundledCommandPorts
+backend/bundled-member-trust.ts#<module>:bundledFrozenStrategyObjects
+backend/bundled-member-trust.ts#<module>:bundledMemberKeys
+backend/bundled-member-trust.ts#<module>:bundledSavepointControls
+backend/bundled-member-trust.ts#<module>:commandPortDelegates
+backend/bundled-member-trust.ts#<module>:fastBundledCommandPortBrand
+backend/bundled-member-trust.ts#<module>:lazySavepointResolvers
+backend/capabilities/atomic-mutation-program.ts#<module>:atomicMutationProgramExecutors
+backend/capabilities/atomic-sql-program.ts#<module>:atomicSqlProgramExecutors
+backend/capabilities/autocommit-single-statement.ts#<module>:bundledRootAutocommitBackends
+backend/capabilities/schema-fenced-insert.ts#<module>:eligibleSchemaFencedInsertBackends
+backend/capabilities/write-fence.ts#<module>:firstPartyFactoryBackends
+backend/derive-backend.ts#backendDerivationChain:derivationSources
+backend/derive-backend.ts#backendDerivationChain:derivationSources
+backend/derive-backend.ts#recordBackendDerivation:derivationSources
+backend/drizzle/execution/postgres-execution.ts#getPinnedPostgresTransactionConnection:observedClientTargets
+backend/drizzle/execution/postgres-execution.ts#replacePinnedPostgresTransactionClient:observedClientTargets
+backend/lazy-backend.ts#<module>:lazyCapturedExecuteStatements
+backend/lazy-backend.ts#<module>:lazyFrozenBundled
+backend/lazy-backend.ts#<module>:lazyFrozenEagerKeys
+backend/lazy-backend.ts#<module>:lazyFrozenMutated
+backend/lazy-backend.ts#<module>:lazyStateKey
+backend/lazy-backend.ts#<module>:lazyTargets
+backend/native-transaction-handle.ts#<module>:bundledTransactionBackends
+backend/native-transaction-handle.ts#<module>:intervalProbes
+backend/native-transaction-handle.ts#<module>:provenZeroRowRejections
+backend/native-transaction-handle.ts#<module>:savepointRecoveredErrors
+backend/native-transaction-handle.ts#assertNativeAdoptionLive:witnessedTransactions
+backend/native-transaction-handle.ts#captureAdoptedNativeTransaction:boundTransactions
+backend/native-transaction-handle.ts#classifyNativeAdoption:adoptionClassifiers
+backend/native-transaction-handle.ts#createNativeTransactionToken:tokenProbes
+backend/native-transaction-handle.ts#hasWitnessedTransactionEnded:endedIdentities
+backend/native-transaction-handle.ts#hasWitnessedTransactionEnded:witnessedTransactions
+backend/native-transaction-handle.ts#identifyNativeTransaction:endedIdentities
+backend/native-transaction-handle.ts#identifyNativeTransaction:engineSavepoints
+backend/native-transaction-handle.ts#identifyNativeTransaction:pinnedProbes
+backend/native-transaction-handle.ts#identifyNativeTransaction:publishedTokens
+backend/native-transaction-handle.ts#identifyNativeTransaction:witnessedTransactions
+backend/native-transaction-handle.ts#identifyUnprovenConnectionHandle:observedConnectionIntervals
+backend/native-transaction-handle.ts#isEngineSavepointBinding:engineSavepoints
+backend/native-transaction-handle.ts#isNativeTransactionEndedByEngine:pinnedProbes
+backend/native-transaction-handle.ts#isNativeTransactionEndedByEngine:tokenProbes
+backend/native-transaction-handle.ts#isTokenLive:endedIdentities
+backend/native-transaction-handle.ts#isTokenLive:endedIdentities
+backend/native-transaction-handle.ts#isTokenLive:publishedTokens
+backend/native-transaction-handle.ts#isTokenLive:publishedTokens
+backend/native-transaction-handle.ts#isTokenLive:publishedTokens
+backend/native-transaction-handle.ts#isTokenLive:tokenProbes
+backend/native-transaction-handle.ts#liveIdentity:endedIdentities
+backend/native-transaction-handle.ts#liveIdentity:endedIdentities
+backend/native-transaction-handle.ts#liveIdentity:pinnedProbes
+backend/native-transaction-handle.ts#liveIdentity:tokenProbes
+backend/native-transaction-handle.ts#publishConnectionNativeTransaction:endedIdentities
+backend/native-transaction-handle.ts#publishConnectionNativeTransaction:observedConnectionIntervals
+backend/native-transaction-handle.ts#publishConnectionNativeTransaction:publishedTokens
+backend/native-transaction-handle.ts#publishConnectionNativeTransaction:publishedTokens
+backend/native-transaction-handle.ts#publishConnectionNativeTransaction:publishedTokens
+backend/native-transaction-handle.ts#publishConnectionNativeTransaction:tokenProbes
+backend/native-transaction-handle.ts#readBoundTransactionRecord:boundTransactions
+backend/native-transaction-handle.ts#readBoundTransactionRecord:derivationSources
+backend/native-transaction-handle.ts#recordEngineSavepoint:engineSavepoints
+backend/native-transaction-handle.ts#recordNativeTransactionHandle:boundTransactions
+backend/native-transaction-handle.ts#recordOpenedNativeTransaction:boundTransactions
+backend/native-transaction-handle.ts#registerNativeAdoptionClassifier:adoptionClassifiers
+backend/native-transaction-handle.ts#usesObservedAdoptionInterval:observedConnectionIntervals
+backend/native-transaction-handle.ts#withWitnessedTransaction:endedIdentities
+backend/native-transaction-handle.ts#withWitnessedTransaction:witnessedTransactions
+backend/schema-clear-fence.ts#<module>:schemaClearFences
+backend/session-savepoint.ts#<module>:driverSavepointScopes
+backend/session-savepoint.ts#<module>:savepointGuards
+backend/session-savepoint.ts#<module>:savepointlessSessions
+backend/session-savepoint.ts#executeOwnedSavepointCleanup:savepointCleanup
+backend/session-savepoint.ts#takeOwnedSavepointCleanup:savepointCleanup
+store/evolution.ts#withAdoptedTransactionScope:activeAdoptions
+store/native-transaction-state.ts#holdReadOnlyTransaction:activeReadOnlyScopes
+store/native-transaction-state.ts#holdReadOnlyTransaction:activeReadOnlyScopes
+store/native-transaction-state.ts#nativeBackendReadOnlyGraph:activeReadOnlyScopes
+store/native-transaction-state.ts#nativeBackendReadOnlyGraph:readOnlyEngineHandles
+store/native-transaction-state.ts#recordReadOnlyEngineHandle:readOnlyEngineHandles
+store/native-transaction-state.ts#stateKeyedBy:transactionStates
+store/native-transaction-state.ts#stateKeyedBy:transactionStates
+`
+  .trim()
+  .split("\n");
+
+const EXPECTED_REGISTRY_WRITES = `
+backend/bundled-member-trust.ts#markFastBundledCommandPort:fastBundledCommandPortBrand.new
+backend/bundled-member-trust.ts#recordBundledMemberFunction:bundledMemberKeys.set
+backend/bundled-member-trust.ts#recordBundledMemberFunction:bundledMemberKeys.set
+backend/bundled-member-trust.ts#recordTrustedBundledCommandPort:bundledCommandPorts.add
+backend/bundled-member-trust.ts#registerBundledFrozenStrategyObject:bundledFrozenStrategyObjects.add
+backend/bundled-member-trust.ts#registerBundledSavepointControl:bundledSavepointControls.set
+backend/bundled-member-trust.ts#registerCommandPortDelegate:commandPortDelegates.set
+backend/capabilities/atomic-mutation-program.ts#markBundledRootAtomicMutationPrograms:atomicMutationProgramExecutors.set
+backend/capabilities/atomic-mutation-program.ts#registerAtomicMutationPrograms:atomicMutationProgramExecutors.set
+backend/capabilities/atomic-mutation-program.ts#registerBundledAtomicMutationPrograms:atomicMutationProgramExecutors.set
+backend/capabilities/atomic-mutation-program.ts#replaceRegisteredAtomicMutationPrograms:atomicMutationProgramExecutors.set
+backend/capabilities/atomic-sql-program.ts#registerAtomicSqlProgram:atomicSqlProgramExecutors.set
+backend/capabilities/atomic-sql-program.ts#registerBundledAtomicSqlProgram:atomicSqlProgramExecutors.set
+backend/capabilities/atomic-sql-program.ts#replaceRegisteredAtomicSqlProgram:atomicSqlProgramExecutors.set
+backend/capabilities/autocommit-single-statement.ts#markBundledRootAutocommitEligible:bundledRootAutocommitBackends.add
+backend/capabilities/schema-fenced-insert.ts#carrySchemaFencedInsertEligibility:eligibleSchemaFencedInsertBackends.add
+backend/capabilities/schema-fenced-insert.ts#markSchemaFencedInsertEligible:eligibleSchemaFencedInsertBackends.add
+backend/capabilities/write-fence.ts#carryFirstPartyFactoryMark:firstPartyFactoryBackends.add
+backend/capabilities/write-fence.ts#markFirstPartyFactory:firstPartyFactoryBackends.add
+backend/lazy-backend.ts#buildGroupMembers:lazyCapturedExecuteStatements.set
+backend/lazy-backend.ts#captureExecuteStatementBeforeMutation:lazyCapturedExecuteStatements.set
+backend/lazy-backend.ts#captureExecuteStatementBeforeMutation:lazyCapturedExecuteStatements.set
+backend/lazy-backend.ts#defineProperty:lazyFrozenMutated.add
+backend/lazy-backend.ts#deleteProperty:lazyFrozenMutated.add
+backend/lazy-backend.ts#materializeAll:lazyFrozenBundled.add
+backend/lazy-backend.ts#materializeAll:lazyFrozenMutated.add
+backend/lazy-backend.ts#readLazyBundledExecuteStatement:lazyCapturedExecuteStatements.set
+backend/lazy-backend.ts#readLazyBundledExecuteStatement:lazyCapturedExecuteStatements.set
+backend/lazy-backend.ts#recordFactoryOwnedGroupMembers:lazyCapturedExecuteStatements.set
+backend/lazy-backend.ts#set:lazyFrozenMutated.add
+backend/lazy-backend.ts#tryAttachBundledLazyGate:lazyCapturedExecuteStatements.set
+backend/native-transaction-handle.ts#identifyUnprovenConnectionHandle:intervalProbes.set
+backend/native-transaction-handle.ts#identifyUnprovenConnectionHandle:observedConnectionIntervals.delete
+backend/native-transaction-handle.ts#identifyUnprovenConnectionHandle:observedConnectionIntervals.set
+backend/native-transaction-handle.ts#markProvenZeroRowRejection:provenZeroRowRejections.add
+backend/native-transaction-handle.ts#markSavepointRecoveredError:savepointRecoveredErrors.add
+backend/native-transaction-handle.ts#registerBundledTransactionBackend:bundledTransactionBackends.add
+backend/native-transaction-handle.ts#withWitnessedTransaction:witnessedTransactions.add
+backend/schema-clear-fence.ts#registerSchemaClearFence:schemaClearFences.set
+backend/session-savepoint.ts#executeOwnedSavepointCleanup:savepointCleanup.delete
+backend/session-savepoint.ts#executeOwnedSavepointCleanup:savepointCleanup.set
+backend/session-savepoint.ts#registerDriverSavepointScope:driverSavepointScopes.set
+backend/session-savepoint.ts#registerSavepointGuard:savepointGuards.set
+backend/session-savepoint.ts#registerSavepointlessSession:savepointlessSessions.add
+backend/session-savepoint.ts#takeOwnedSavepointCleanup:savepointCleanup.delete
+store/evolution.ts#withAdoptedTransactionScope:activeAdoptions.delete
+store/evolution.ts#withAdoptedTransactionScope:activeAdoptions.set
+`
+  .trim()
+  .split("\n");
+
+const EXPECTED_STASH_REFERENCES = `
+captureExecuteStatementBeforeMutation:state.eagerRaw
+collectEagerMembers:eagerRaw
+collectEagerMembers:eagerRaw
+collectEagerMembers:eagerRaw
+collectEagerMembers:eagerRaw
+collectEagerMembers:eagerRaw
+collectEagerMembers:eagerRaw
+collectEagerMembers:eagerRaw
+collectEagerMembers:state.eagerRaw
+collectEagerMembers:state.eagerRaw
+createDefinedMemberChecker:eagerRaw
+createDefinedMemberChecker:eagerRaw
+createDefinedMemberChecker:eagerRaw
+createDefinedMemberChecker:eagerRaw
+createDefinedMemberChecker:eagerRaw
+createDefinedMemberChecker:eagerRaw
+createDefinedMemberChecker:eagerRaw
+createDefinedMemberChecker:eagerRaw
+createDefinedMemberChecker:rawGroups
+createDefinedMemberChecker:rawGroups
+createDefinedMemberChecker:rawGroups
+createDefinedMemberChecker:state.eagerRaw
+createDefinedMemberChecker:state.eagerRaw
+createDefinedMemberChecker:state.rawGroups
+createDefinedMemberChecker:state.rawGroups
+createLazyBackendFactory:state.rawGroups
+createReadRawMember:eagerRaw
+createReadRawMember:eagerRaw
+createReadRawMember:eagerRaw
+createReadRawMember:eagerRaw
+createReadRawMember:rawGroups
+createReadRawMember:rawGroups
+createReadRawMember:rawGroups
+createReadRawMember:rawGroups
+createReadRawMember:rawGroups
+createReadRawMember:rawGroups
+createReadRawMember:state.eagerRaw
+createReadRawMember:state.rawGroups
+createReadRawMember:state.rawGroups
+deleteProperty:eagerRaw
+deleteProperty:eagerRaw
+deleteProperty:eagerRaw
+deleteProperty:eagerRaw
+deleteProperty:state.eagerRaw
+deleteProperty:state.rawGroups
+get:eagerRaw
+get:eagerRaw
+get:eagerRaw
+get:state.eagerRaw
+get:state.rawGroups
+hasPendingOrStashed:eagerRaw
+hasPendingOrStashed:eagerRaw
+hasPendingOrStashed:eagerRaw
+hasPendingOrStashed:state.eagerRaw
+hasPendingOrStashed:state.rawGroups
+materialize:eagerRaw
+materialize:eagerRaw
+materialize:eagerRaw
+materialize:eagerRaw
+materialize:rawGroups
+materialize:rawGroups
+materialize:rawGroups
+materialize:rawGroups
+materialize:rawGroups
+materialize:rawGroups
+materialize:state.eagerRaw
+materialize:state.rawGroups
+materialize:state.rawGroups
+materialize:state.rawGroups
+priorGroupOf:eagerRaw
+priorGroupOf:eagerRaw
+priorGroupOf:eagerRaw
+readMember:eagerRaw
+readMember:eagerRaw
+readMember:eagerRaw
+readMember:state.eagerRaw
+readMember:state.rawGroups
+`
+  .trim()
+  .split("\n");
 
 // The existing gate get site constructs a new internal wrapper over a member
 // whose exact function identity was already checked. It never records a value
@@ -338,9 +529,10 @@ it("pins every lazy-identity write site", () => {
   );
 });
 
-it("pins every registry grant access and store write", () => {
+it("pins every registry access and store write", () => {
   const accesses: string[] = [];
   const writes: string[] = [];
+  const invalidReferences: string[] = [];
   for (const file of sourceFiles(SOURCE_ROOT)) {
     const source = ts.createSourceFile(
       file,
@@ -352,10 +544,29 @@ it("pins every registry grant access and store write", () => {
     const aliases = new Map<string, string>();
     function visit(node: ts.Node): void {
       if (
+        ts.isImportSpecifier(node) &&
+        node.propertyName?.text === "nativeTransactionRegistry"
+      ) {
+        invalidReferences.push(`${relative}#<module>:${node.getText(source)}`);
+      }
+      if (
+        ts.isIdentifier(node) &&
+        node.text === "nativeTransactionRegistry" &&
+        !ts.isImportSpecifier(node.parent) &&
+        !(ts.isVariableDeclaration(node.parent) && node.parent.name === node) &&
+        !(
+          ts.isPropertyAccessExpression(node.parent) &&
+          node.parent.expression === node
+        )
+      ) {
+        invalidReferences.push(
+          `${relative}#${enclosingMember(node, source)}:${node.parent.getText(source)}`,
+        );
+      }
+      if (
         ts.isPropertyAccessExpression(node) &&
         ts.isIdentifier(node.expression) &&
-        node.expression.text === "nativeTransactionRegistry" &&
-        REGISTRY_GRANT_FIELDS.has(node.name.text)
+        node.expression.text === "nativeTransactionRegistry"
       ) {
         accesses.push(
           `${relative}#${enclosingMember(node, source)}:${node.name.text}`,
@@ -397,11 +608,12 @@ it("pins every registry grant access and store write", () => {
     }
     visitWrites(source);
   }
-  expect(accesses.toSorted()).toMatchSnapshot("registry accesses");
-  expect(writes.toSorted()).toMatchSnapshot("registry store writes");
+  expect(invalidReferences).toEqual([]);
+  expect(accesses.toSorted()).toEqual(EXPECTED_REGISTRY_ACCESSES.toSorted());
+  expect(writes.toSorted()).toEqual(EXPECTED_REGISTRY_WRITES.toSorted());
 });
 
-it("pins factory-built raw stash writers", () => {
+it("pins every raw stash reference at its reviewed owner", () => {
   const file = path.join(SOURCE_ROOT, "backend/lazy-backend.ts");
   const source = ts.createSourceFile(
     file,
@@ -409,25 +621,28 @@ it("pins factory-built raw stash writers", () => {
     ts.ScriptTarget.Latest,
     true,
   );
-  const writes: string[] = [];
+  const references: string[] = [];
   function visit(node: ts.Node): void {
     if (
-      ts.isBinaryExpression(node) &&
-      node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+      ts.isIdentifier(node) &&
+      (node.text === "eagerRaw" || node.text === "rawGroups")
     ) {
-      const left = node.left.getText(source);
       if (
-        left === "state.eagerRaw" ||
-        left === "state.rawGroups" ||
-        /^rawGroups\[.*\]$/.test(left) ||
-        /^eagerRaw\[.*\]$/.test(left)
-      )
-        writes.push(
-          `${enclosingMember(node, source)}:${left}=${node.right.getText(source)}`,
-        );
+        ts.isPropertySignature(node.parent) ||
+        (ts.isPropertyAssignment(node.parent) && node.parent.name === node)
+      ) {
+        // State shape declarations and fresh-object initializers are not accesses.
+      } else if (
+        ts.isPropertyAccessExpression(node.parent) &&
+        node.parent.name === node
+      ) {
+        references.push(`${enclosingMember(node, source)}:state.${node.text}`);
+      } else {
+        references.push(`${enclosingMember(node, source)}:${node.text}`);
+      }
     }
     ts.forEachChild(node, visit);
   }
   visit(source);
-  expect(writes.toSorted()).toMatchSnapshot("raw stash writes");
+  expect(references.toSorted()).toEqual(EXPECTED_STASH_REFERENCES.toSorted());
 });
