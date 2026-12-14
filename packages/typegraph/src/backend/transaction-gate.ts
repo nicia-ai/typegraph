@@ -216,6 +216,30 @@ export function requireTransactionDispatchSlot(backend: object): DispatchSlot {
   return slot;
 }
 
+/**
+ * Binds the dispatch slot of `backend`, a bundled transaction backend that
+ * runs its own statements with no Store gate wrapping it (a trusted import's
+ * owned transaction), to `native`, the state of the transaction it runs on,
+ * and returns that slot: every execution adapter admitting through it then
+ * admits each physical statement (D1) and records a driver failure in its
+ * own turn (D3), exactly as the gate's binding does
+ * ({@link wrapTransactionWithGate}). The slot closes with the transaction's
+ * binding, so an adapter bound to it sends nothing afterwards.
+ */
+export function bindUngatedTransactionDispatchSlot(
+  backend: object,
+  native: NativeTransactionState,
+): DispatchSlot {
+  const slot = lazyBackendDispatchBinder(backend);
+  if (slot === undefined) {
+    throw new CompilerInvariantError(
+      "A bundled transaction backend has no dispatch slot to bind its statements to.",
+    );
+  }
+  slot.dispatchNative = native;
+  return slot;
+}
+
 /** Whether `slot` needs admission: bound to a native transaction or closed. */
 export function isDispatchSlotActive(slot: DispatchSlot): boolean {
   return slot.dispatchNative !== undefined || slot.dispatchClosed;

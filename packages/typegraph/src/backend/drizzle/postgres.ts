@@ -245,6 +245,7 @@ import {
   SavepointRecoveryFailure,
 } from "../session-savepoint";
 import {
+  bindUngatedTransactionDispatchSlot,
   requireTransactionDispatchSlot,
   settleMember,
 } from "../transaction-gate";
@@ -3472,6 +3473,15 @@ function buildPostgresEngineProfileInternal(
                   rawSql,
                   { ...adapterOptions, useTransactionClient: true },
                 );
+                // The import's raw statements are dispatches of the owned
+                // transaction: admitted on the transaction's own slot, bound
+                // to its native state here because no Store gate wraps it,
+                // and refused once the transaction's binding closes.
+                trustedExecutionAdapter.dispatch =
+                  bindUngatedTransactionDispatchSlot(
+                    tx,
+                    resolveNativeTransactionState(tx),
+                  );
                 const executeCompiled = trustedExecutionAdapter.executeCompiled;
                 if (executeCompiled === undefined) {
                   throw new ConfigurationError(
