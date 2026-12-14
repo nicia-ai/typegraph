@@ -370,7 +370,7 @@ export function rejectSlotDispatch(
  * SQL. `compiled`, when given, is remembered as the one statement the grant
  * applies to when it later dispatches by its compiled form.
  */
-export function resolveSlotCleanupGrant(
+function resolveSlotCleanupGrant(
   slot: DispatchSlot,
   query: object,
   sqlText: string,
@@ -391,7 +391,7 @@ export function resolveSlotCleanupGrant(
 }
 
 /** Takes the cleanup grant `compile` remembered for `compiled`, if any. */
-export function takeSlotCleanupGrant(
+function takeSlotCleanupGrant(
   slot: DispatchSlot,
   compiled: object,
 ): "rollback" | "release" | undefined {
@@ -577,7 +577,7 @@ export function clearGateSavepointCleanup(query: object): void {
 }
 
 /** The cleanup grant the dispatcher may honor for this exact statement. */
-export function dispatchCleanupKind(
+function dispatchCleanupKind(
   query: object,
   native: NativeTransactionState,
 ): "rollback" | "release" | "open-guarded" | undefined {

@@ -20,7 +20,7 @@ export const FAST = "fast";
  * - `unit-cleanup`: the owning unit's own `ROLLBACK TO` / `RELEASE`;
  * - `needs-probe`: an ambiguous failure left liveness unknown; the probe decides.
  */
-export type SlowReason = "framed" | "unit-cleanup" | "needs-probe";
+type SlowReason = "framed" | "unit-cleanup" | "needs-probe";
 
 /** The refusal: built only when refusing. */
 export type AdmissionRefusal = TransactionDoomedError;

@@ -21,7 +21,7 @@ const REGISTRY_KEY = typeGraphGlobalSymbol("native-transaction-registry");
 // Bump when the shared record or any of its payloads changes incompatibly.
 // That includes NativeTransactionState as later slices add or reinterpret
 // fields, as well as the kind and meaning of the identity evidence in each map.
-const REGISTRY_LAYOUT = 12;
+const REGISTRY_LAYOUT = 13;
 
 type BundledMemberFunction = (...args: readonly unknown[]) => unknown;
 
