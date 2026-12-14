@@ -2,7 +2,10 @@ import { describe, expect, it } from "vitest";
 
 import { type AnyPgDatabase } from "../src/backend/drizzle/execution/postgres-execution";
 import { createPostgresTransactionSession } from "../src/backend/drizzle/execution/postgres-transaction-session";
-import { CompilerInvariantError } from "../src/errors";
+import { mintBoundTransactionExecution } from "../src/backend/drizzle/execution/transaction-execution";
+import { admitDispatch } from "../src/backend/transaction-gate";
+import { CompilerInvariantError, TransactionDoomedError } from "../src/errors";
+import { resolveNativeTransactionState } from "../src/store/native-transaction-state";
 import { requireDefined } from "../src/utils/presence";
 
 /**
@@ -10,7 +13,11 @@ import { requireDefined } from "../src/utils/presence";
  * pinned client runs is logged with the name of the scope that ran it, and a
  * nested `transaction()` hands out a child scope named after its parent.
  */
-function fakePostgresJsTransaction(name: string, log: string[]): AnyPgDatabase {
+function fakePostgresJsTransaction(
+  name: string,
+  log: string[],
+  openerFailure?: () => Error | undefined,
+): AnyPgDatabase {
   let children = 0;
   const client = Object.assign((): undefined => undefined, {
     unsafe: (sqlText: string): Promise<readonly unknown[]> => {
@@ -28,6 +35,12 @@ function fakePostgresJsTransaction(name: string, log: string[]): AnyPgDatabase {
       callback: (nested: AnyPgDatabase) => Promise<T>,
     ): Promise<T> => {
       children += 1;
+      const failure = openerFailure?.();
+      if (failure !== undefined) {
+        log.push(`${name}: savepoint (rejected)`);
+        return Promise.reject(failure);
+      }
+      log.push(`${name}: savepoint`);
       return callback(fakePostgresJsTransaction(`${name}.${children}`, log));
     },
   };
@@ -42,15 +55,20 @@ function deferred(): Readonly<{ promise: Promise<void>; resolve: () => void }> {
   return { promise, resolve: requireDefined(resolve) };
 }
 
-function createRecordedSession() {
+function createRecordedSession(openerFailure?: () => Error | undefined) {
   const log: string[] = [];
   const session = createPostgresTransactionSession(
-    fakePostgresJsTransaction("outer", log),
+    fakePostgresJsTransaction("outer", log, openerFailure),
     undefined,
   );
+  const native = resolveNativeTransactionState({});
+  const execution = mintBoundTransactionExecution(native, undefined);
+  session.outerOperation.execution = execution;
+  session.outerCompiled.execution = execution;
   const executeCompiled = requireDefined(session.compiled.executeCompiled);
   return {
     log,
+    native,
     run: async (sqlText: string): Promise<void> => {
       await executeCompiled({ sql: sqlText, params: [] });
     },
@@ -72,7 +90,9 @@ describe("PostgreSQL transaction session driver scopes", () => {
 
     expect(log).toEqual([
       "outer: before",
+      "outer: savepoint",
       "outer.1: in scope",
+      "outer.1: savepoint",
       "outer.1.1: in nested scope",
       "outer.1: back in scope",
       "outer: after",
@@ -115,6 +135,54 @@ describe("PostgreSQL transaction session driver scopes", () => {
     await expect(run("after both")).rejects.toMatchObject({
       details: { code: "OVERLAPPING_SAVEPOINT_SCOPES" },
     });
-    expect(log).toEqual(["outer.1.1: in second"]);
+    expect(log).toEqual([
+      "outer: savepoint",
+      "outer.1: savepoint",
+      "outer.1.1: in second",
+    ]);
+  });
+
+  it("admits the driver scope opener on the transaction: a doomed transaction opens no driver scope", async () => {
+    const { log, native, enterDriverScope } = createRecordedSession();
+    const abort = Object.assign(new Error("sibling engine abort"), {
+      code: "40P01",
+    });
+    admitDispatch(native, "read", false, undefined, undefined, {
+      status: "rejected",
+      error: abort,
+    });
+    let scopeRan = false;
+
+    const failure = await enterDriverScope(() => {
+      scopeRan = true;
+      return Promise.resolve();
+    }).catch((error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(TransactionDoomedError);
+    expect((failure as TransactionDoomedError).cause).toBe(abort);
+    expect(scopeRan).toBe(false);
+    expect(log).toEqual([]);
+  });
+
+  it("records a driver rejection of the driver scope opener on the transaction", async () => {
+    const openerFailure = Object.assign(new Error("server aborted"), {
+      code: "57P01",
+    });
+    let fail = true;
+    const { log, run, enterDriverScope } = createRecordedSession(() =>
+      fail ? openerFailure : undefined,
+    );
+
+    await expect(enterDriverScope(() => Promise.resolve())).rejects.toBe(
+      openerFailure,
+    );
+    fail = false;
+    const later = await run("after the failed opener").catch(
+      (error: unknown) => error,
+    );
+
+    expect(later).toBeInstanceOf(TransactionDoomedError);
+    expect((later as TransactionDoomedError).cause).toBe(openerFailure);
+    expect(log).toEqual(["outer: savepoint (rejected)"]);
   });
 });

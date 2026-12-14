@@ -8,6 +8,10 @@ import {
   type PostgresDispatchAdapter,
   type PostgresExecutionAdapterOptions,
 } from "./postgres-execution";
+import {
+  admitExecutionDispatch,
+  rejectExecutionDispatch,
+} from "./transaction-execution";
 import type {
   CompiledSqlQuery,
   ExecutableSql,
@@ -122,9 +126,10 @@ function routeThroughCurrentScope(
             execute<TRow>(
               params: readonly unknown[],
             ): Promise<readonly TRow[]> {
-              return requireScopeMember(current().prepare, "prepare")(
-                sqlText,
-              ).execute<TRow>(params);
+              return requireScopeMember(
+                current().prepare,
+                "prepare",
+              )(sqlText).execute<TRow>(params);
             },
           };
         },
@@ -162,24 +167,59 @@ export function createPostgresTransactionSession(
     if (overlapFailure !== undefined) throw overlapFailure;
   }
 
+  /** Runs `scope` with `entered` as the innermost open scope. */
+  async function runInScope<T>(
+    entered: ScopeExecution,
+    scope: () => Promise<T>,
+  ): Promise<T> {
+    let result: T;
+    try {
+      result = await scope();
+    } catch (error) {
+      leave(entered, error);
+      throw error;
+    }
+    leave(entered);
+    return result;
+  }
+
   // Drizzle's nested transaction on postgres-js is the driver's own
-  // `savepoint()` scope, bound to a Drizzle session over its handle.
+  // `savepoint()` scope, bound to a Drizzle session over its handle. The
+  // driver issues the scope's opening `savepoint` and, when the scope fails,
+  // its closing `rollback to` (it sends no `RELEASE`). Both are physical
+  // dispatches of this transaction: the opener is admitted on the session's
+  // execution in the turn the driver sends it (D1), the closer as the
+  // scope's own cleanup, and a driver rejection of either is recorded on it
+  // in the driver's turn (D3).
   async function enterDriverScope<T>(scope: () => Promise<T>): Promise<T> {
-    return current().db.transaction(async (nested) => {
-      const entered = bindScopeExecution(nested, options);
-      entered.operation.execution = outer.operation.execution;
-      entered.compiled.execution = outer.operation.execution;
-      openScopes.push(entered);
-      let result: T;
-      try {
-        result = await scope();
-      } catch (error) {
-        leave(entered, error);
-        throw error;
+    const { execution } = outer.operation;
+    const scopeDb = current().db;
+    const kind = admitExecutionDispatch(execution, "control");
+    let scopeFailure: Readonly<{ error: unknown }> | undefined;
+    try {
+      return await scopeDb.transaction(async (nested) => {
+        const entered = bindScopeExecution(nested, options);
+        entered.operation.execution = execution;
+        entered.compiled.execution = execution;
+        openScopes.push(entered);
+        try {
+          return await runInScope(entered, scope);
+        } catch (error) {
+          // The driver closes a failed scope with its own `rollback to`.
+          scopeFailure = { error };
+          admitExecutionDispatch(execution, "control", "rollback");
+          throw error;
+        }
+      });
+    } catch (error) {
+      // Only an error the driver raised itself, from its own opener or
+      // closer, is a rejection of a dispatch this scope admitted; the
+      // scope's own failure was recorded by the statement that raised it.
+      if (kind !== undefined && error !== scopeFailure?.error) {
+        rejectExecutionDispatch(execution, kind, error);
       }
-      leave(entered);
-      return result;
-    });
+      throw error;
+    }
   }
 
   return {

@@ -78,6 +78,7 @@ export const PGLITE_TEST_FILES = [
   "tests/node-vector-write-fusion.test.ts",
   "tests/optimistic-tier.test.ts",
   "tests/postgres-dispatch-admission-pglite.test.ts",
+  "tests/postgres-driver-scope-admission-pglite.test.ts",
   "tests/projection-prepare-checked-statement.test.ts",
   "tests/provenance-lock-order.test.ts",
   "tests/provenance-write-fence-profiles.test.ts",
