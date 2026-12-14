@@ -8,13 +8,10 @@ import { type SqlSchema } from "../query/compiler/schema";
 import { getDialect } from "../query/dialect";
 import { sql } from "../query/sql-fragment";
 import { asCompiledReadRowsSql } from "../query/sql-intent";
+import { runCall } from "../store/call-runner";
 import { markNativeTransactionLowerOrderLock } from "../store/native-transaction-state";
 import {
-  enterCall,
-  enterOperation,
   type EntryScope,
-  exitCall,
-  failWriteCall,
   type OperationEntry,
   operationEntryBackend,
   operationEntrySession,
@@ -853,15 +850,12 @@ async function runIdentityRead<G extends GraphDef, T>(
   source: IdentityFacadeSource<G>,
   run: (call: IdentityCall<G>) => Promise<T>,
 ): Promise<T> {
-  const entry = enterCall(enterOperation(source.scope));
-  try {
-    return await run({
+  return runCall(source.scope, undefined, (entry) =>
+    run({
       entry,
       ctx: source.callContext(operationEntryBackend(entry)),
-    });
-  } finally {
-    exitCall(entry);
-  }
+    }),
+  );
 }
 
 export function createIdentityReadFacade<G extends GraphDef>(
@@ -1480,8 +1474,7 @@ export function createIdentityFacade<G extends GraphDef>(
     count: (result: T) => number,
     fn: IdentityMutationBody<T>,
   ): Promise<T> {
-    const entry = enterCall(enterOperation(source.scope));
-    try {
+    return runCall(source.scope, undefined, async (entry) => {
       await source.beforeMutation?.(operationEntryBackend(entry));
       const result = await runIdentityMutation(
         source.callContext(operationEntryBackend(entry)),
@@ -1490,12 +1483,7 @@ export function createIdentityFacade<G extends GraphDef>(
       );
       recordWrite?.(counter, count(result));
       return result;
-    } catch (error) {
-      failWriteCall(entry, error);
-      throw error;
-    } finally {
-      exitCall(entry);
-    }
+    });
   }
   return {
     ...createIdentityReadFacade(source),

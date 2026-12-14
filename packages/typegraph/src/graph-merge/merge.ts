@@ -14,11 +14,9 @@ import {
 } from "../errors";
 import { validateStoredNodeProps } from "../errors/validation";
 import type { EvolutionPlan } from "../schema/evolution-plan";
+import { runEnteredCall } from "../store/call-runner";
 import {
-  enterCall,
   enterTransactionOperation,
-  exitCall,
-  failWriteCall,
   type Operation,
   type OperationBackend,
   runOperationUnit,
@@ -6481,9 +6479,8 @@ export async function applyMergePlanInTransaction<G extends GraphDef>(
     // and holds its savepoint unit, before its first asynchronous step (the
     // artifact's validation): a unit another call holds open, or a call
     // still running beside it, refuses the apply before it awaits anything.
-    const operation = enterCall(enterTransactionOperation(tx));
-    try {
-      return await runOperationUnit(operation, async () => {
+    return await runEnteredCall(enterTransactionOperation(tx), (operation) =>
+      runOperationUnit(operation, async () => {
         const artifact = await validateMergePlanForTarget(
           effectiveTarget,
           input,
@@ -6520,13 +6517,8 @@ export async function applyMergePlanInTransaction<G extends GraphDef>(
             ),
         );
         return reportFromArtifact(artifact, applied, artifact.review.warnings);
-      });
-    } catch (error) {
-      failWriteCall(operation, error);
-      throw error;
-    } finally {
-      exitCall(operation);
-    }
+      }),
+    );
   } catch (error) {
     // The transaction state's refusal of the apply as a call (an overlapping
     // unit, or a doomed transaction) crosses this boundary as itself, so a

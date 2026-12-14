@@ -7,11 +7,7 @@ import type { GraphBackend, RowProps } from "../backend/types";
 import type { AllNodeTypes, EdgeKinds, GraphDef } from "../core/define-graph";
 import type { TemporalMode } from "../core/types";
 import { ValidationError } from "../errors";
-import {
-  enterQueryExecution,
-  exitQueryExecution,
-  failQueryExecution,
-} from "../query/builder/query-operation";
+import { runQueryExecution } from "../query/builder/query-operation";
 import type { ExecutableOneStatementRead } from "../query/builder/types";
 import { compileKindFilter } from "../query/compiler/predicate-utils";
 import type { SqlSchema } from "../query/compiler/schema";
@@ -151,17 +147,11 @@ export function createNeighborRead<G extends GraphDef, K extends EdgeKinds<G>>(
   return {
     execute: async () => {
       if (options.edges.length === 0) return [];
-      const target = enterQueryExecution(ctx);
-      try {
+      return runQueryExecution(ctx, async (target) => {
         return mapRows(
           await target.execute<NeighborRow>(asCompiledReadRowsSql(query)),
         );
-      } catch (error) {
-        failQueryExecution(ctx, target, error);
-        throw error;
-      } finally {
-        exitQueryExecution(ctx, target);
-      }
+      });
     },
     compileOneStatementBatchItem: () => ({
       query: asCompiledReadRowsSql(query),
@@ -208,17 +198,11 @@ export function createNeighborCountRead<
   return {
     execute: async () => {
       if (options.edges.length === 0) return 0;
-      const target = enterQueryExecution(ctx);
-      try {
+      return runQueryExecution(ctx, async (target) => {
         return mapNeighborCountRows(
           await target.execute<NeighborRow>(asCompiledReadRowsSql(query)),
         );
-      } catch (error) {
-        failQueryExecution(ctx, target, error);
-        throw error;
-      } finally {
-        exitQueryExecution(ctx, target);
-      }
+      });
     },
     compileOneStatementBatchItem: () => ({
       query: asCompiledReadRowsSql(query),

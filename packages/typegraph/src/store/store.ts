@@ -332,6 +332,7 @@ import {
   readGraphAllocationOwnerSession,
   rotateGraphAllocationOwner,
 } from "./allocation-owner";
+import { runCall } from "./call-runner";
 import {
   applyResolvedNodeClaims,
   type ResolvedNodeRelease,
@@ -420,7 +421,6 @@ import {
   exitCall,
   exitReadCall,
   failReadCall,
-  failWriteCall,
   markOwnSchemaWriteAdoption,
   markTransactionSessionCallerOwned,
   openBoundTransactionSession,
@@ -6260,25 +6260,22 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       target: Pick<StatementBackend, "getActiveSchema">,
     ) => Promise<number | undefined>,
   ): Promise<HeterogeneousNodeUpsertResult<G, Entries>> {
-    const call = enterCall(enterOperation(session, parent));
-    try {
-      const schemaVersion =
-        reconcileSchemaVersion === undefined ?
-          this.#schemaMetadata.schemaVersion
-        : await reconcileSchemaVersion(call.backend);
-      return await this.#writeNodeUpsertBatch(
-        call,
-        entries,
-        receiptRecorders,
-        schemaVersion,
-      );
-    } catch (error) {
-      failWriteCall(call, error);
-      throw error;
-    } finally {
-      markNativeTransactionLowerOrderLock(session.native, this.graphId);
-      exitCall(call);
-    }
+    return runCall(session, parent, async (call) => {
+      try {
+        const schemaVersion =
+          reconcileSchemaVersion === undefined ?
+            this.#schemaMetadata.schemaVersion
+          : await reconcileSchemaVersion(call.backend);
+        return await this.#writeNodeUpsertBatch(
+          call,
+          entries,
+          receiptRecorders,
+          schemaVersion,
+        );
+      } finally {
+        markNativeTransactionLowerOrderLock(session.native, this.graphId);
+      }
+    });
   }
 
   /** One CTE-backed upsert envelope for plain history-store node kinds. */
@@ -6634,20 +6631,14 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         policy,
       ) => {
         assertWritable("tx.deleteNodeWithPolicy()");
-        const call = enterCall(enterOperation(session, parent));
-        try {
+        await runCall(session, parent, async (call) => {
           await runBeforeWrite(transactionWriteHook, call, () =>
             executeNodeDelete(nodeOperationContext, work.kind, work.id, call, {
               policy,
             }),
           );
           recordPortNodeWrite(receiptRecorders, work.kind);
-        } catch (error) {
-          failWriteCall(call, error);
-          throw error;
-        } finally {
-          exitCall(call);
-        }
+        });
       };
       const internalRuntime: InternalTransactionRuntime = {
         ...transactionRuntimeSession(session),
@@ -6655,34 +6646,25 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         deleteNodeWithPolicy,
         reviveNode: async (work) => {
           assertWritable("tx.reviveNode()");
-          const call = enterCall(enterOperation(session, parent));
-          try {
+          await runCall(session, parent, async (call) => {
             await runBeforeWrite(transactionWriteHook, call, () =>
               executeNodeRevive(nodeOperationContext, work.kind, work.id, call),
             );
             recordPortNodeWrite(receiptRecorders, work.kind);
-          } catch (error) {
-            failWriteCall(call, error);
-            throw error;
-          } finally {
-            exitCall(call);
-          }
+          });
         },
         refuseReadOnlyWriteFences,
         acquireWriteFences: async (refusal) => {
           refuseReadOnlyWriteFences(refusal);
-          const call = enterCall(enterOperation(session, parent));
-          try {
-            await runBeforeWrite(transactionWriteHook, call, () =>
+          await runCall(session, parent, (call) =>
+            runBeforeWrite(transactionWriteHook, call, () =>
               this.#acquireFreshSnapshotWriteFences(
                 nodeOperationContext,
                 call,
                 refusal.operation,
               ),
-            );
-          } finally {
-            exitCall(call);
-          }
+            ),
+          );
         },
         acquireReadFences: async (operation) => {
           if (readOnly()) {
@@ -6695,31 +6677,25 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             }
             // A call of its own: admitted on the session, as the writable
             // branch below is.
-            const call = enterCall(enterOperation(session, parent));
-            try {
+            await runCall(session, parent, async (call) => {
               markNativeTransactionLowerOrderLock(session.native, this.graphId);
               await lockRecordedGraphWrite(
                 operationEntryBackend(call),
                 this.graphId,
                 recordedGraphLockMemoOf(call),
               );
-            } finally {
-              exitCall(call);
-            }
+            });
             return;
           }
-          const call = enterCall(enterOperation(session, parent));
-          try {
-            await runBeforeWrite(transactionWriteHook, call, () =>
+          await runCall(session, parent, (call) =>
+            runBeforeWrite(transactionWriteHook, call, () =>
               this.#acquireFreshSnapshotWriteFences(
                 nodeOperationContext,
                 call,
                 operation,
               ),
-            );
-          } finally {
-            exitCall(call);
-          }
+            ),
+          );
         },
         assertWritable,
         ...transactionChildSurfaceCarrier((child) => {
@@ -6860,8 +6836,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             this.#schemaMetadata.schemaVersion,
           );
         }
-        const call = enterCall(enterOperation(session));
-        try {
+        await runCall(session, undefined, async (call) => {
           const schemaVersion = await reconcileSchemaVersion(call.backend);
           const { graphLock } = await this.#executeClearGraph(call, options, {
             mode: "existing",
@@ -6878,12 +6853,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             registerSavepointState(session.native, clearState.checkpoint);
             clearState.cleared = true;
           }
-        } catch (error) {
-          failWriteCall(call, error);
-          throw error;
-        } finally {
-          exitCall(call);
-        }
+        });
       },
       ...(receiptIdentity === undefined ? {} : { identity: receiptIdentity }),
       // Each read member is a read call of its own: one operation of the

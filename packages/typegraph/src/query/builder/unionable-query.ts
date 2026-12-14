@@ -33,11 +33,7 @@ import { buildCompileOptions } from "./compile-options";
 import { getQueryBuilderInternalContext } from "./internal-context";
 import { assertCompatibleSetOperationProvenance } from "./one-statement-provenance";
 import { composableQueryHasParameterReferences } from "./prepared-query";
-import {
-  enterQueryExecution,
-  exitQueryExecution,
-  failQueryExecution,
-} from "./query-operation";
+import { runQueryExecution } from "./query-operation";
 import {
   buildReadInstantTemplate,
   type CompiledTemplate,
@@ -399,17 +395,15 @@ export class UnionableQuery<G extends GraphDef, R> {
       );
     }
 
-    const target = enterQueryExecution(this.#config) ?? backend;
-    try {
-      return this.#mapRows(
-        await this.#fetchRows(target, ast, "recorded-query"),
-      );
-    } catch (error) {
-      failQueryExecution(this.#config, target, error);
-      throw error;
-    } finally {
-      exitQueryExecution(this.#config, target);
-    }
+    return runQueryExecution(
+      this.#config,
+      async (target) => {
+        return this.#mapRows(
+          await this.#fetchRows(target, ast, "recorded-query"),
+        );
+      },
+      backend,
+    );
   }
 
   /**

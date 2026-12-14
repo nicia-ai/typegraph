@@ -24,11 +24,7 @@ import {
   groupOneStatementBatchItems,
   type OneStatementBatchGroup,
 } from "./one-statement-sharing";
-import {
-  enterQueryExecution,
-  exitQueryExecution,
-  failQueryExecution,
-} from "./query-operation";
+import { runQueryExecution } from "./query-operation";
 import type {
   EmbeddableOneStatementRead,
   OneStatementBatchableQuery,
@@ -346,8 +342,7 @@ export async function executeOneStatementBatch<
       },
     );
   }
-  const target = enterQueryExecution(execution);
-  try {
+  return runQueryExecution(execution, async (target) => {
     // Decoding runs the reads' result mappers, application selectors
     // included, so it stays inside the call: a unit a selector tries to open
     // is refused as it would be during the statement.
@@ -356,12 +351,7 @@ export async function executeOneStatementBatch<
       groups,
       await target.execute<BatchEnvelopeRow>(statement),
     );
-  } catch (error) {
-    failQueryExecution(execution, target, error);
-    throw error;
-  } finally {
-    exitQueryExecution(execution, target);
-  }
+  });
 }
 
 /** The batch's results, decoded from its envelope rows in request order. */

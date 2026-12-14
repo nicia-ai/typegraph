@@ -44,6 +44,7 @@
  *   so a unit may open between pages, and the next page is then refused.
  */
 import { type GraphBackend } from "../../backend/types";
+import { requireDefined } from "../../utils/presence";
 
 const QUERY_OPERATION_SOURCE: unique symbol = Symbol(
   "typegraph.queryOperationSource",
@@ -153,4 +154,40 @@ export function exitQueryExecution<Backend>(
 ): void {
   if (carriesQueryOperationSource(value))
     value[QUERY_OPERATION_SOURCE].exit(backend);
+}
+
+/**
+ * THE lifecycle of one query execution (R1-SPEC "Call", S6): admitted with
+ * {@link enterQueryExecution} inside this promise, so a refusal rejects it
+ * before anything is counted; `body` runs on the admitted target (or on
+ * `fallback`, the configured backend, for a read built without a session);
+ * its rejection is settled with {@link failQueryExecution} and the execution
+ * released with {@link exitQueryExecution} once `body` has settled. A
+ * terminal that cannot express its execution as one `body` (a stream's
+ * pages, a handover between members) pairs the three by hand; the call
+ * runner ratchet names each such file.
+ */
+export function runQueryExecution<Backend, T>(
+  value: Readonly<{ backend: Backend }>,
+  body: (target: NonNullable<Backend>) => Promise<T>,
+): Promise<T>;
+export function runQueryExecution<Backend, T>(
+  value: Readonly<{ backend?: Backend | undefined }>,
+  body: (target: NonNullable<Backend>) => Promise<T>,
+  fallback: NonNullable<Backend>,
+): Promise<T>;
+export async function runQueryExecution<Backend, T>(
+  value: Readonly<{ backend?: Backend | undefined }>,
+  body: (target: NonNullable<Backend>) => Promise<T>,
+  fallback?: NonNullable<Backend>,
+): Promise<T> {
+  const target = requireDefined(enterQueryExecution(value) ?? fallback);
+  try {
+    return await body(target);
+  } catch (error) {
+    failQueryExecution(value, target, error);
+    throw error;
+  } finally {
+    exitQueryExecution(value, target);
+  }
 }
