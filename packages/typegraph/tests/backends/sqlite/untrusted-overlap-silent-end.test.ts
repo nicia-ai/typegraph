@@ -125,9 +125,8 @@ async function runScenario(
                 await memberA(raw);
                 return [];
               },
-              getNode: async () => {
+              getNode: async (): Promise<undefined> => {
                 await memberB(raw);
-                return;
               },
             }),
           );
