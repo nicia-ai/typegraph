@@ -30,6 +30,7 @@ import {
   clearGateSavepointCleanup,
   markGateSavepointCleanup,
   resolveDecoratedSavepointGuard,
+  settleMember,
 } from "../backend/transaction-gate";
 import {
   type DeleteEdgesBatchParams,
@@ -71,7 +72,6 @@ import {
 import {
   activeSavepointFrame,
   assertNativeTransactionLive,
-  doomNativeTransaction,
   holdRecordedGraphCapture,
   type NativeTransactionState,
   popSavepointFrame,
@@ -926,6 +926,12 @@ export async function runRecordedTransactionSavepoint<T>(
     // S4 has no restore proof here. The member outcome settles on the call's
     // owner; mayContinue and settleCall decide whether its failure dooms it.
     const decision = await fn();
+    if (decision.action === "rollback") {
+      throw (
+        decision.cause ??
+        new Error("An attempt without a savepoint cannot roll back.")
+      );
+    }
     return decision.value;
   }
   if (purpose !== "s4-attempt") openOperationUnit(entry);
@@ -1026,7 +1032,18 @@ export async function runRecordedTransactionSavepoint<T>(
               if (enclosing === undefined) {
                 markOperationEffectApplied(entry);
               } else {
-                enclosing.hasEffect = true;
+                settleMember(
+                  native,
+                  "recorded-savepoint",
+                  "effect",
+                  undefined,
+                  false,
+                  {
+                    status: "frame-effect",
+                    frame: enclosing,
+                    hasEffect: true,
+                  },
+                );
               }
             }
             frame = undefined;
@@ -1047,7 +1064,17 @@ export async function runRecordedTransactionSavepoint<T>(
             native !== undefined &&
             error instanceof SavepointRecoveryFailure
           ) {
-            doomNativeTransaction(native, error);
+            settleMember(
+              native,
+              "recorded-savepoint",
+              "effect",
+              undefined,
+              false,
+              {
+                status: "unrecoverable",
+                error,
+              },
+            );
           }
           throw error;
         }
@@ -1146,7 +1173,18 @@ export async function runRecordedTransactionSavepoint<T>(
           if (enclosing === undefined) {
             markOperationEffectApplied(entry);
           } else {
-            enclosing.hasEffect = true;
+            settleMember(
+              native,
+              "recorded-savepoint",
+              "effect",
+              undefined,
+              false,
+              {
+                status: "frame-effect",
+                frame: enclosing,
+                hasEffect: true,
+              },
+            );
           }
         }
         guardFrame = undefined;
@@ -1161,7 +1199,10 @@ export async function runRecordedTransactionSavepoint<T>(
         throw innerRecoveryFailure;
       }
       if (error instanceof SavepointRecoveryFailure) {
-        doomNativeTransaction(native, error);
+        settleMember(native, "recorded-savepoint", "effect", undefined, false, {
+          status: "unrecoverable",
+          error,
+        });
       }
       throw error;
     }
@@ -1669,7 +1710,12 @@ function doomUnflushedCapture(
   unflushed: boolean,
   cause: unknown,
 ): void {
-  if (unflushed) doomNativeTransaction(native, cause);
+  if (unflushed) {
+    settleMember(native, "recorded-capture", "effect", undefined, false, {
+      status: "unrecoverable",
+      error: cause,
+    });
+  }
 }
 
 async function runCapturedAutocommit<T>(

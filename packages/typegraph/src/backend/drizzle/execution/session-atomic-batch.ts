@@ -1,4 +1,5 @@
 import { CompilerInvariantError } from "../../../errors";
+import type { NativeTransactionState } from "../../../store/native-transaction-state";
 import type {
   AtomicSqlBatchExecutor,
   CompiledAtomicSqlStatement,
@@ -10,6 +11,7 @@ import {
   type SavepointGuard,
   SavepointRecoveryFailure,
 } from "../../session-savepoint";
+import { settleMember } from "../../transaction-gate";
 import type { SqlExecutionAdapter } from "./types";
 
 type SessionAtomicBatchExecution = Readonly<{
@@ -17,15 +19,14 @@ type SessionAtomicBatchExecution = Readonly<{
   runExclusive: NonNullable<SqlExecutionAdapter["runExclusive"]>;
   enterDriverScope?: DriverSavepointScope | undefined;
   guardSavepoint?: SavepointGuard | undefined;
-  /** Binds driver rejection evidence to this program's recoverable unit. */
-  beginRecovery: () => () => void;
   /**
-   * Dooms the native transaction the session runs on, with `failure` as
-   * what doomed it: called when the program's savepoint could not be rolled
-   * back, so the transaction may still hold the statements of the program
-   * that ran before its failure.
+   * The native transaction the session runs on. A program binds the driver
+   * rejections of its statements to its own recoverable unit there, and
+   * dooms the transaction when its savepoint could not be rolled back, so the
+   * transaction may still hold the statements of the program that ran before
+   * its failure.
    */
-  doom?: ((failure: SavepointRecoveryFailure) => void) | undefined;
+  nativeState?: (() => NativeTransactionState) | undefined;
 }>;
 
 type SessionAtomicBatchAdapter = Readonly<{
@@ -33,6 +34,39 @@ type SessionAtomicBatchAdapter = Readonly<{
 }>;
 
 const ATOMIC_PROGRAM_SAVEPOINT = "typegraph_atomic_program";
+
+type EngineSavepointRecovery =
+  NativeTransactionState["engineSavepointRecoveries"][number];
+
+/** Dooms the native transaction with a program failure it cannot restore. */
+function settleProgramFailure(
+  native: NativeTransactionState,
+  failure: unknown,
+): void {
+  settleMember(native, "atomic-sql-program", "effect", undefined, false, {
+    status: "unrecoverable",
+    error: failure,
+  });
+}
+
+/**
+ * Closes a program's recoverable unit. A driver rejection the unit recorded
+ * that its savepoint rollback did not restore dooms the transaction.
+ */
+function endEngineRecovery(
+  native: NativeTransactionState,
+  engineRecovery: EngineSavepointRecovery,
+  restoredFailure: unknown,
+): void {
+  const index = native.engineSavepointRecoveries.indexOf(engineRecovery);
+  if (index !== -1) native.engineSavepointRecoveries.splice(index, 1);
+  if (
+    engineRecovery.failure !== undefined &&
+    engineRecovery.failure.cause !== restoredFailure
+  ) {
+    settleProgramFailure(native, engineRecovery.failure.cause);
+  }
+}
 
 /**
  * Adapts one already-open, exclusively reservable transaction session to the
@@ -55,8 +89,7 @@ export function createSessionAtomicBatchAdapter(
     runExclusive,
     enterDriverScope,
     guardSavepoint,
-    beginRecovery,
-    doom,
+    nativeState,
   } = execution;
   const port = {
     executeControl: (statement: string) =>
@@ -71,8 +104,15 @@ export function createSessionAtomicBatchAdapter(
     ) {
       if (statements.length === 0) return [];
       return runExclusive(async () => {
-        const recovery = { rolledBack: false };
-        const endRecovery = beginRecovery();
+        // Also the program's recoverable unit on the native transaction:
+        // driver rejections inside it record their failure here.
+        const recovery: EngineSavepointRecovery & { rolledBack: boolean } = {
+          rolledBack: false,
+          failure: undefined,
+        };
+        const native = nativeState?.();
+        native?.engineSavepointRecoveries.push(recovery);
+        let restoredFailure: unknown;
         try {
           // PostgreSQL protocol- and SQL-level prepared statements survive
           // ROLLBACK TO SAVEPOINT (verified on PostgreSQL 18), so recovery
@@ -95,7 +135,7 @@ export function createSessionAtomicBatchAdapter(
           if (error instanceof SavepointRecoveryFailure) {
             // The program's earlier statements may still be applied on the
             // transaction: no session of it may commit what it holds now.
-            doom?.(error);
+            if (native !== undefined) settleProgramFailure(native, error);
             throw new CompilerInvariantError(
               "An atomic transaction session could not restore its savepoint after a failed program.",
               {},
@@ -104,10 +144,13 @@ export function createSessionAtomicBatchAdapter(
           }
           if (recovery.rolledBack) {
             markSavepointRecoveredError(error);
+            restoredFailure = error;
           }
           throw error;
         } finally {
-          endRecovery();
+          if (native !== undefined) {
+            endEngineRecovery(native, recovery, restoredFailure);
+          }
         }
       });
     },

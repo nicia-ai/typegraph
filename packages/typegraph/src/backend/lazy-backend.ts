@@ -19,13 +19,13 @@
  * transaction context, before the object stops being extensible.
  */
 import { CompilerInvariantError } from "../errors";
-import type { NativeTransactionState } from "../store/native-transaction-state";
 import {
   type BundledExecuteStatementFunction,
   recordBundledMemberFunction,
   recordBundledMemberValue,
   registerLazyBundledSavepointResolver,
 } from "./bundled-member-trust";
+import type { DispatchSlot } from "./transaction-gate";
 
 /** One group: today's construction call for a set of members, run with one transaction's context. */
 export type LazyMemberGroup<Context> = Readonly<{
@@ -60,34 +60,38 @@ export type LazyGroupMembers<
 const LAZY_STATE = Symbol("lazyBackendState");
 const LAZY_DISPATCH_BINDER = Symbol("lazyBackendDispatchBinder");
 
-/** Carries a transaction-local dispatcher binder without changing the lazy member shape. */
-export function registerLazyBackendDispatchBinder(
-  backend: object,
-  binder: (native: NativeTransactionState) => void,
-): boolean {
-  if ((backend as { [LAZY_STATE]?: unknown })[LAZY_STATE] === undefined) {
-    return false;
-  }
-  Object.defineProperty(backend, LAZY_DISPATCH_BINDER, {
-    value: binder,
-    configurable: true,
-  });
-  return true;
-}
-
-/** Reads the private binder through the proxy's direct symbol path. */
-export function lazyBackendDispatchBinder(
-  backend: object,
-): ((native: NativeTransactionState) => void) | undefined {
-  return (
-    backend as {
-      [LAZY_DISPATCH_BINDER]?: (native: NativeTransactionState) => void;
-    }
-  )[LAZY_DISPATCH_BINDER];
-}
 const FLAG_BUNDLED = 1;
 const FLAG_MUTATED = 2;
 const FLAG_HAS_OWN_MEMBERS = 4;
+const FLAG_DISPATCH_SLOT = 8;
+
+/**
+ * The dispatch slot a transaction backend's execution adapters admit through:
+ * its own lazy state, whose fields hold the binding, so a transaction builds
+ * no object for it. Kept readable under a private key once every group is
+ * built and the state itself is dropped.
+ */
+export function registerLazyBackendDispatchBinder(
+  backend: object,
+): DispatchSlot | undefined {
+  const state = (backend as LazyTarget<unknown>)[LAZY_STATE];
+  if (state === undefined) return undefined;
+  state.flags |= FLAG_DISPATCH_SLOT;
+  return state;
+}
+
+/** The dispatch slot {@link registerLazyBackendDispatchBinder} registered. */
+export function lazyBackendDispatchBinder(
+  backend: object,
+): DispatchSlot | undefined {
+  const target = backend as LazyTarget<unknown> & {
+    [LAZY_DISPATCH_BINDER]?: DispatchSlot;
+  };
+  const state = target[LAZY_STATE];
+  if (state === undefined) return target[LAZY_DISPATCH_BINDER];
+  return (state.flags & FLAG_DISPATCH_SLOT) === 0 ? undefined : state;
+}
+
 const LAZY_TARGETS = new WeakMap<object, LazyTarget<unknown>>();
 const LAZY_FROZEN_BUNDLED = new WeakSet<object>();
 const LAZY_FROZEN_MUTATED = new WeakSet<object>();
@@ -427,7 +431,7 @@ type LazyFactoryMeta = Readonly<{
 }>;
 
 /** Mutable monomorphic per-transaction lazy state stored under one private symbol. */
-interface LazyTargetState<Context> {
+interface LazyTargetState<Context> extends DispatchSlot {
   context: Context | undefined;
   hasContext: boolean;
   built: number;
@@ -810,6 +814,9 @@ function createLazyHandler<Context>(
       if (eagerKeys !== undefined) {
         LAZY_FROZEN_EAGER_KEYS.set(target, eagerKeys);
       }
+      if ((state.flags & FLAG_DISPATCH_SLOT) !== 0) {
+        Reflect.defineProperty(target, LAZY_DISPATCH_BINDER, { value: state });
+      }
     }
     Reflect.deleteProperty(target, LAZY_STATE);
   }
@@ -901,12 +908,6 @@ function createLazyHandler<Context>(
       return Reflect.set(target, key, value, receiver);
     },
     defineProperty(target, key, descriptor) {
-      if (key === LAZY_DISPATCH_BINDER) {
-        return Reflect.defineProperty(target, key, {
-          ...descriptor,
-          configurable: true,
-        });
-      }
       if (isTargetBundled(target)) {
         return false;
       }
@@ -1215,6 +1216,11 @@ export function createLazyBackendFactory<Context, Backend extends object>(
       eagerRaw: undefined,
       eagerKeys: undefined,
       flags: 0,
+      dispatchNative: undefined,
+      dispatchClosed: false,
+      dispatchEngineOpen: undefined,
+      dispatchGrantedQuery: undefined,
+      dispatchGrantedCleanup: undefined,
     };
     const target: LazyTarget<Context> = {
       [LAZY_STATE]: state,

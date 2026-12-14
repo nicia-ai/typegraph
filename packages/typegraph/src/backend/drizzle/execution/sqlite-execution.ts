@@ -5,6 +5,16 @@ import { CompilerInvariantError, ConfigurationError } from "../../../errors";
 import { isSqlFragment } from "../../../query/sql-fragment";
 import { RESOLVED_VOID_PROMISE } from "../../sync-promise";
 import {
+  admitCompiledDispatch,
+  admitQueryDispatch,
+  admitSlotDispatch,
+  classifyDispatchSql,
+  type DispatchKind,
+  isDispatchSlotActive,
+  noteCompiledCleanupGrant,
+  rejectSlotDispatch,
+} from "../../transaction-gate";
+import {
   D1_MAX_BIND_PARAMETERS,
   DURABLE_OBJECT_MAX_BIND_PARAMETERS,
   MODERN_SQLITE_MAX_BIND_PARAMETERS,
@@ -15,7 +25,9 @@ import { getOrCreateLru } from "./lru";
 import {
   type CompiledSqlQuery,
   compileQueryWithDialect,
+  type DispatchAdmitting,
   type ExecutableSql,
+  leadingSqlText,
   type PreparedSqlStatement,
   type SqlExecutionAdapter,
   toDrizzleSql,
@@ -144,7 +156,8 @@ export type SqliteExecutionProfile = Readonly<{
   transactionMode: SqliteTransactionMode;
 }>;
 
-export type SqliteExecutionAdapter = Readonly<
+export type SqliteExecutionAdapter = DispatchAdmitting &
+  Readonly<
   SqlExecutionAdapter & {
     clearStatementCache: () => void;
     profile: SqliteExecutionProfile;
@@ -167,12 +180,8 @@ export type SqliteExecutionAdapter = Readonly<
     executePreparedRunBatch?: (
       sqlText: string,
       params: readonly (readonly unknown[])[],
-      dispatch?: Readonly<{
-        admit: () => void;
-        reject: (error: unknown) => void;
-      }>,
     ) => Promise<void>;
-    /** Transaction binding's guarded Drizzle run fallback. */
+    /** Runs one statement through Drizzle on a driver with no compiled run. */
     runDrizzle?: (query: ExecutableSql) => Promise<void>;
   }
 >;
@@ -577,19 +586,69 @@ function createPreparedStatementExecutor(
   cache: Map<string, PreparedAllStatement>,
   sqlText: string,
   cacheMax: number,
+  adapter: DispatchAdmitting,
 ): PreparedSqlStatement {
   return {
     execute<TRow>(params: readonly unknown[]): Promise<readonly TRow[]> {
-      const preparedStatement = getOrCreatePreparedStatement(
-        cache,
-        sqliteClient,
-        sqlText,
-        cacheMax,
-      );
-      const rows = preparedStatement.all(...params);
-      return Promise.resolve(rows as readonly TRow[]);
+      const kind = admitCompiledDispatch(adapter.dispatch, { sql: sqlText });
+      try {
+        const preparedStatement = getOrCreatePreparedStatement(
+          cache,
+          sqliteClient,
+          sqlText,
+          cacheMax,
+        );
+        const rows = preparedStatement.all(...params);
+        return Promise.resolve(rows as readonly TRow[]);
+      } catch (error) {
+        if (kind !== undefined) rejectAdapterDispatch(adapter, kind, error);
+        throw error;
+      }
     },
   };
+}
+
+/** Records a driver rejection on the adapter's bound slot. */
+function rejectAdapterDispatch(
+  adapter: DispatchAdmitting,
+  kind: DispatchKind,
+  error: unknown,
+): void {
+  const slot = adapter.dispatch;
+  if (slot !== undefined) rejectSlotDispatch(slot, kind, error);
+}
+
+/**
+ * The dispatch kind of an uncompiled statement admitted on the adapter's
+ * bound slot, or `undefined` while no transaction binding is active.
+ */
+function admitDrizzleDispatch(
+  adapter: DispatchAdmitting,
+  query: ExecutableSql,
+): DispatchKind | undefined {
+  const slot = adapter.dispatch;
+  if (slot === undefined || !isDispatchSlotActive(slot)) return undefined;
+  return admitQueryDispatch(slot, query, leadingSqlText(query));
+}
+
+/** Runs one admitted Drizzle statement, recording a driver rejection. */
+async function runAdmittedDrizzle<TRow>(
+  adapter: DispatchAdmitting,
+  kind: DispatchKind,
+  db: AnySqliteDatabase,
+  query: DrizzleSql,
+  mode: "all" | "run",
+): Promise<readonly TRow[]> {
+  try {
+    if (mode === "run") {
+      await db.run(query);
+      return [];
+    }
+    return (await db.all(query));
+  } catch (error) {
+    rejectAdapterDispatch(adapter, kind, error);
+    throw error;
+  }
 }
 
 export function createSqliteExecutionAdapter(
@@ -633,8 +692,16 @@ export function createSqliteExecutionAdapter(
     transactionMode,
   };
 
-  const compile = (query: ExecutableSql): CompiledSqlQuery =>
-    compileQueryWithDialect(db, query, "SQLite");
+  // Assigned once by the branch that builds the adapter; its own members read
+  // the transaction binding it carries only when they run.
+   
+  let adapter: SqliteExecutionAdapter;
+
+  function compile(query: ExecutableSql): CompiledSqlQuery {
+    const compiled = compileQueryWithDialect(db, query, "SQLite");
+    noteCompiledCleanupGrant(adapter.dispatch, query, compiled);
+    return compiled;
+  }
 
   const executeAtomicBatch =
     atomicBatchClient === undefined ? undefined : (
@@ -646,24 +713,32 @@ export function createSqliteExecutionAdapter(
         }
         if (statements.length === 0) return [];
 
-        const results =
-          atomicBatchClient.kind === "d1" ?
-            await atomicBatchClient.client.batch(
-              statements.map((statement) =>
-                atomicBatchClient.client
-                  .prepare(statement.sql)
-                  .bind(...statement.params),
-              ),
-            )
-          : await atomicBatchClient.client.batch(
-              statements.map((statement) => ({
-                sql: statement.sql,
-                args: [...statement.params],
-              })),
-            );
-        return results.map(
-          (result) => rowsFromBatchResult(result) as readonly TRow[],
-        );
+        const slot = adapter.dispatch;
+        const admitted = slot !== undefined && isDispatchSlotActive(slot);
+        if (admitted) admitSlotDispatch(slot, "effect");
+        try {
+          const results =
+            atomicBatchClient.kind === "d1" ?
+              await atomicBatchClient.client.batch(
+                statements.map((statement) =>
+                  atomicBatchClient.client
+                    .prepare(statement.sql)
+                    .bind(...statement.params),
+                ),
+              )
+            : await atomicBatchClient.client.batch(
+                statements.map((statement) => ({
+                  sql: statement.sql,
+                  args: [...statement.params],
+                })),
+              );
+          return results.map(
+            (result) => rowsFromBatchResult(result) as readonly TRow[],
+          );
+        } catch (error) {
+          if (admitted) rejectSlotDispatch(slot, "effect", error);
+          throw error;
+        }
       }
     );
 
@@ -674,27 +749,39 @@ export function createSqliteExecutionAdapter(
     function executeCompiled<TRow>(
       compiledQuery: CompiledSqlQuery,
     ): Promise<readonly TRow[]> {
-      const preparedStatement = getOrCreatePreparedStatement(
-        statementCache,
-        client,
-        compiledQuery.sql,
-        statementCacheMax,
-      );
-      const rows = preparedStatement.all(...compiledQuery.params);
-      return Promise.resolve(rows as readonly TRow[]);
+      const kind = admitCompiledDispatch(adapter.dispatch, compiledQuery);
+      try {
+        const preparedStatement = getOrCreatePreparedStatement(
+          statementCache,
+          client,
+          compiledQuery.sql,
+          statementCacheMax,
+        );
+        const rows = preparedStatement.all(...compiledQuery.params);
+        return Promise.resolve(rows as readonly TRow[]);
+      } catch (error) {
+        if (kind !== undefined) rejectAdapterDispatch(adapter, kind, error);
+        throw error;
+      }
     }
 
     function executeCompiledGetSync<TRow>(
       compiledQuery: CompiledSqlQuery,
     ): TRow | undefined {
-      const preparedStatement = getOrCreatePreparedStatement(
-        statementCache,
-        client,
-        compiledQuery.sql,
-        statementCacheMax,
-      );
-      const rows = preparedStatement.all(...compiledQuery.params);
-      return rows[0] as TRow | undefined;
+      const kind = admitCompiledDispatch(adapter.dispatch, compiledQuery);
+      try {
+        const preparedStatement = getOrCreatePreparedStatement(
+          statementCache,
+          client,
+          compiledQuery.sql,
+          statementCacheMax,
+        );
+        const rows = preparedStatement.all(...compiledQuery.params);
+        return rows[0] as TRow | undefined;
+      } catch (error) {
+        if (kind !== undefined) rejectAdapterDispatch(adapter, kind, error);
+        throw error;
+      }
     }
 
     function executeCompiledGet<TRow>(
@@ -706,23 +793,29 @@ export function createSqliteExecutionAdapter(
     function executeCompiledRun(
       compiledQuery: CompiledSqlQuery,
     ): Promise<void> {
-      const preparedStatement = getOrCreatePreparedStatement(
-        statementCache,
-        client,
-        compiledQuery.sql,
-        statementCacheMax,
-      );
-      // better-sqlite3 rejects run() on reader statements and all() on
-      // non-reader statements, so pick by the statement's own flag; a
-      // client without run() (or without the reader flag but returning
-      // rows) drains through all() and discards.
-      if (
-        preparedStatement.run === undefined ||
-        preparedStatement.reader === true
-      ) {
-        preparedStatement.all(...compiledQuery.params);
-      } else {
-        preparedStatement.run(...compiledQuery.params);
+      const kind = admitCompiledDispatch(adapter.dispatch, compiledQuery);
+      try {
+        const preparedStatement = getOrCreatePreparedStatement(
+          statementCache,
+          client,
+          compiledQuery.sql,
+          statementCacheMax,
+        );
+        // better-sqlite3 rejects run() on reader statements and all() on
+        // non-reader statements, so pick by the statement's own flag; a
+        // client without run() (or without the reader flag but returning
+        // rows) drains through all() and discards.
+        if (
+          preparedStatement.run === undefined ||
+          preparedStatement.reader === true
+        ) {
+          preparedStatement.all(...compiledQuery.params);
+        } else {
+          preparedStatement.run(...compiledQuery.params);
+        }
+      } catch (error) {
+        if (kind !== undefined) rejectAdapterDispatch(adapter, kind, error);
+        throw error;
       }
       return RESOLVED_VOID_PROMISE;
     }
@@ -730,10 +823,6 @@ export function createSqliteExecutionAdapter(
     function executePreparedRunBatch(
       sqlText: string,
       parameterRows: readonly (readonly unknown[])[],
-      dispatch?: Readonly<{
-        admit: () => void;
-        reject: (error: unknown) => void;
-      }>,
     ): Promise<void> {
       const preparedStatement = getOrCreatePreparedStatement(
         statementCache,
@@ -746,19 +835,26 @@ export function createSqliteExecutionAdapter(
           "Trusted SQLite import requires a prepared statement run() method.",
         );
       }
+      const slot = adapter.dispatch;
+      const activeSlot =
+        slot !== undefined && isDispatchSlotActive(slot) ? slot : undefined;
+      const kind = classifyDispatchSql(sqlText);
       for (const params of parameterRows) {
-        dispatch?.admit();
+        if (activeSlot !== undefined) admitSlotDispatch(activeSlot, kind);
         try {
           preparedStatement.run(...params);
         } catch (error) {
-          dispatch?.reject(error);
+          if (activeSlot !== undefined) {
+            rejectSlotDispatch(activeSlot, kind, error);
+          }
           throw error;
         }
       }
       return Promise.resolve();
     }
 
-    return {
+    adapter = {
+      dispatch: undefined,
       clearStatementCache() {
         statementCache.clear();
       },
@@ -779,24 +875,38 @@ export function createSqliteExecutionAdapter(
           statementCache,
           sqlText,
           statementCacheMax,
+          adapter,
         );
       },
       profile,
     };
+    return adapter;
   }
 
-  return {
+  adapter = {
+    dispatch: undefined,
     clearStatementCache() {
       // No-op: no statement cache in async/D1 mode
     },
     compile,
     execute<TRow>(query: ExecutableSql): Promise<readonly TRow[]> {
-      return executeDrizzleQuery<TRow>(
-        db,
-        isSqlFragment(query) ? toDrizzleSql(query, "sqlite") : query,
-      );
+      const kind = admitDrizzleDispatch(adapter, query);
+      const drizzleQuery =
+        isSqlFragment(query) ? toDrizzleSql(query, "sqlite") : query;
+      return kind === undefined ?
+          executeDrizzleQuery<TRow>(db, drizzleQuery)
+        : runAdmittedDrizzle<TRow>(adapter, kind, db, drizzleQuery, "all");
+    },
+    async runDrizzle(query: ExecutableSql): Promise<void> {
+      const kind = admitDrizzleDispatch(adapter, query);
+      const drizzleQuery =
+        isSqlFragment(query) ? toDrizzleSql(query, "sqlite") : query;
+      await (kind === undefined ?
+        db.run(drizzleQuery)
+      : runAdmittedDrizzle(adapter, kind, db, drizzleQuery, "run"));
     },
     ...(executeAtomicBatch === undefined ? {} : { executeAtomicBatch }),
     profile,
   };
+  return adapter;
 }

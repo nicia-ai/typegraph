@@ -427,25 +427,27 @@ export function openTransactionSession<
   Engine extends TransactionBackend = TransactionBackend,
 >(transaction: StoreTransactionBackend<Engine>): TransactionSession<Engine> {
   const native = resolveNativeTransactionState(transaction);
-  let trustedBundled = false;
+  // The computed keys come last: the literal's static fields are then laid
+  // out in the object itself rather than added one by one after them.
+  const session = {
+    heldGraphWriteLocks: new Map<string, Promise<GraphWriteLock>>(),
+    managedWrite: { writeSession: undefined, schemaFenceLeases: undefined },
+    native,
+    untrustedReadMembers: true,
+    boundHandle: resolveBoundTransactionHandle(transaction),
+    recorded: { binding: undefined },
+    [SESSION_TRANSACTION]: transaction as unknown as Engine,
+    [SESSION_CONTROL]: transaction as unknown as Engine,
+  };
   /* eslint-disable no-restricted-syntax -- This module is the mint: a session over a transaction the Store opened or joined is built here and nowhere else. */
   const gated = wrapTransactionWithGate(
     transaction as unknown as Engine,
     native,
-    (trusted) => {
-      trustedBundled = trusted;
-    },
+    session,
   );
-  return {
-    [SESSION_TRANSACTION]: gated,
-    [SESSION_CONTROL]: gated,
-    heldGraphWriteLocks: new Map<string, Promise<GraphWriteLock>>(),
-    managedWrite: { writeSession: undefined, schemaFenceLeases: undefined },
-    native,
-    untrustedReadMembers: !trustedBundled,
-    boundHandle: resolveBoundTransactionHandle(transaction),
-    recorded: { binding: undefined },
-  } as TransactionSession<Engine>;
+  session[SESSION_TRANSACTION] = gated;
+  session[SESSION_CONTROL] = gated;
+  return session as TransactionSession<Engine>;
   /* eslint-enable no-restricted-syntax */
 }
 
@@ -944,9 +946,14 @@ export function settleCall(
   }
 }
 
+/** The one completed-call outcome, shared so a completing call builds none. */
+const CALL_COMPLETE: Readonly<{ status: "complete" }> = Object.freeze({
+  status: "complete",
+});
+
 /** Releases a call {@link enterCall} counted as running; idempotent. */
 export function exitCall(entry: OperationEntry): void {
-  settleCall(entry, { status: "complete" });
+  settleCall(entry, CALL_COMPLETE);
 }
 
 /**

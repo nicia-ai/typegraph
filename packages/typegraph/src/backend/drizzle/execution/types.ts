@@ -1,4 +1,10 @@
-import { type SQL as DrizzleSql, sql as drizzleSql } from "drizzle-orm";
+import {
+  is,
+  type SQL as DrizzleSql,
+  SQL,
+  sql as drizzleSql,
+  StringChunk,
+} from "drizzle-orm";
 
 import { bindSqlValue } from "../../../query/dialect/profile";
 import { type SqlDialect } from "../../../query/dialect/types";
@@ -12,8 +18,16 @@ import type {
   AtomicSqlBatchExecutor,
   CompiledAtomicSqlStatement,
 } from "../../capabilities/atomic-sql-program";
+import type { DispatchSlot } from "../../transaction-gate";
 
 export type ExecutableSql = DrizzleSql | SqlFragment;
+
+/**
+ * The transaction binding an execution adapter admits its own physical
+ * dispatches through: written by the binding that runs on the adapter,
+ * `undefined` while none does.
+ */
+export interface DispatchAdmitting { dispatch: DispatchSlot | undefined }
 
 export type CompiledSqlQuery = CompiledAtomicSqlStatement;
 
@@ -136,4 +150,24 @@ export function toDrizzleSql(
     }
   });
   return drizzleSql.join(chunks);
+}
+
+/**
+ * The leading SQL text of a statement that has not been compiled, for
+ * dispatch classification without a second compile: the first text chunk of
+ * the fragment or of the Drizzle statement, descending into a leading nested
+ * statement. Empty when the statement does not start with text.
+ */
+export function leadingSqlText(query: ExecutableSql): string {
+  if (isSqlFragment(query)) {
+    const first = query.chunks[0];
+    return first?.kind === "text" ? first.value : "";
+  }
+  let current: DrizzleSql = query;
+  for (;;) {
+    const first: unknown = current.queryChunks[0];
+    if (is(first, StringChunk)) return first.value[0] ?? "";
+    if (!is(first, SQL)) return "";
+    current = first;
+  }
 }

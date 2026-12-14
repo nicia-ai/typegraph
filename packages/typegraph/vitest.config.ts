@@ -44,7 +44,7 @@ const UNIT_PROPERTY_EXCLUDE = UNIT_SCOPE ? ["tests/property/**"] : [];
 // A CLI -t overrides project testNamePattern filters. Use --project with -t;
 // observer APIs throw in an uninstrumented project if a seam test runs there.
 const GATE_OBSERVATION_TESTS =
-  "Transaction port-call budgets|Transaction boundaries × recording|test-only gate observation";
+  "Transaction port-call budgets|Transaction boundaries × recording|test-only gate observation|Physical O8";
 const OTHER_TESTS = `^(?!.*(?:${GATE_OBSERVATION_TESTS})).*$`;
 
 export default defineConfig({

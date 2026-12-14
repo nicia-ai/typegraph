@@ -322,8 +322,9 @@ export type NativeTransactionState = Readonly<{
 }> & { untrustedRan: boolean };
 
 function createNativeTransactionState(): NativeTransactionState {
+  // The computed brand comes last: the literal's static fields are then laid
+  // out in the object itself rather than added one by one after it.
   return {
-    [NATIVE_TRANSACTION_STATE]: true,
     untrustedRan: false,
     calls: {
       inFlight: 0,
@@ -342,6 +343,7 @@ function createNativeTransactionState(): NativeTransactionState {
     doom: { failure: undefined },
     engine: { status: "live", failure: undefined, commitOutcomeManaged: false },
     savepointFrames: [],
+    [NATIVE_TRANSACTION_STATE]: true,
   };
 }
 

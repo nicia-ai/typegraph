@@ -10,10 +10,17 @@ import { ConfigurationError } from "../../../errors";
 import { isSqlFragment } from "../../../query/sql-fragment";
 import { shouldForceCustomPlan } from "../../../query/sql-intent";
 import { nativeTransactionRegistry } from "../../native-transaction-registry";
+import {
+  admitCompiledDispatch,
+  type DispatchKind,
+  noteCompiledCleanupGrant,
+  rejectSlotDispatch,
+} from "../../transaction-gate";
 import { getOrCreateLru } from "./lru";
 import {
   type CompiledSqlQuery,
   compileQueryWithDialect,
+  type DispatchAdmitting,
   type ExecutableSql,
   type PreparedSqlStatement,
   type SqlExecutionAdapter,
@@ -149,6 +156,9 @@ export type AnyPgTransaction = PgTransaction<
 >;
 
 export type PostgresExecutionAdapter = SqlExecutionAdapter;
+
+/** A driver adapter that admits its own physical dispatches. */
+export type PostgresDispatchAdapter = SqlExecutionAdapter & DispatchAdmitting;
 
 /**
  * Duck-typing primitive for the client-shape predicates: `value` carries a
@@ -661,14 +671,31 @@ function createPgPreparedStatement(
   pgClient: PgQueryClient,
   sqlText: string,
   maxBindParameters: number | undefined,
+  adapter: DispatchAdmitting,
 ): PreparedSqlStatement {
   return {
     async execute<TRow>(params: readonly unknown[]): Promise<readonly TRow[]> {
       assertWithinBindParameterLimit(params.length, maxBindParameters);
-      const result = await pgClient.query(sqlText, params);
-      return result.rows as readonly TRow[];
+      const kind = admitCompiledDispatch(adapter.dispatch, { sql: sqlText });
+      try {
+        const result = await pgClient.query(sqlText, params);
+        return result.rows as readonly TRow[];
+      } catch (error) {
+        if (kind !== undefined) rejectAdapterDispatch(adapter, kind, error);
+        throw error;
+      }
     },
   };
+}
+
+/** Records a driver rejection on the adapter's bound slot. */
+function rejectAdapterDispatch(
+  adapter: DispatchAdmitting,
+  kind: DispatchKind,
+  error: unknown,
+): void {
+  const slot = adapter.dispatch;
+  if (slot !== undefined) rejectSlotDispatch(slot, kind, error);
 }
 
 /**
@@ -726,7 +753,7 @@ export type PostgresExecutionAdapterOptions = Readonly<{
 export function createPostgresExecutionAdapter(
   db: AnyPgDatabase,
   options: PostgresExecutionAdapterOptions = {},
-): PostgresExecutionAdapter {
+): PostgresDispatchAdapter {
   const prepareStatements = options.prepareStatements ?? true;
   const cacheMax =
     options.preparedStatementCacheMax ?? DEFAULT_POSTGRES_STATEMENT_CACHE_MAX;
@@ -746,8 +773,15 @@ export function createPostgresExecutionAdapter(
     isRecognizedInteractivePostgresDatabase(db) &&
     hasFunctionProperty(db, "transaction");
 
+  // Assigned once by the branch that builds the adapter; its own members read
+  // the transaction binding it carries only when they run.
+   
+  let adapter: PostgresDispatchAdapter;
+
   function compile(query: ExecutableSql): CompiledSqlQuery {
-    return compileQueryWithDialect(db, query, "PostgreSQL");
+    const compiled = compileQueryWithDialect(db, query, "PostgreSQL");
+    noteCompiledCleanupGrant(adapter.dispatch, query, compiled);
+    return compiled;
   }
 
   function assertCompiledWithinBindParameterLimit(
@@ -827,17 +861,26 @@ export function createPostgresExecutionAdapter(
     executeNeonAtomicBatch ?? executeInteractiveAtomicBatch;
 
   if (pgClient === undefined) {
-    return {
+    adapter = {
+      dispatch: undefined,
       compile,
       async execute<TRow>(query: ExecutableSql): Promise<readonly TRow[]> {
-        assertCompiledWithinBindParameterLimit(compile(query));
-        return executeDrizzleQuery<TRow>(
-          db,
-          isSqlFragment(query) ? toDrizzleSql(query, "postgres") : query,
-        );
+        const compiled = compile(query);
+        assertCompiledWithinBindParameterLimit(compiled);
+        const kind = admitCompiledDispatch(adapter.dispatch, compiled);
+        try {
+          return await executeDrizzleQuery<TRow>(
+            db,
+            isSqlFragment(query) ? toDrizzleSql(query, "postgres") : query,
+          );
+        } catch (error) {
+          if (kind !== undefined) rejectAdapterDispatch(adapter, kind, error);
+          throw error;
+        }
       },
       ...(executeAtomicBatch === undefined ? {} : { executeAtomicBatch }),
     };
+    return adapter;
   }
 
   const pgQueryClient = pgClient;
@@ -846,14 +889,21 @@ export function createPostgresExecutionAdapter(
     compiledQuery: CompiledSqlQuery,
   ): Promise<readonly TRow[]> {
     assertCompiledWithinBindParameterLimit(compiledQuery);
-    const result = await pgQueryClient.query(
-      compiledQuery.sql,
-      compiledQuery.params,
-    );
-    return result.rows as readonly TRow[];
+    const kind = admitCompiledDispatch(adapter.dispatch, compiledQuery);
+    try {
+      const result = await pgQueryClient.query(
+        compiledQuery.sql,
+        compiledQuery.params,
+      );
+      return result.rows as readonly TRow[];
+    } catch (error) {
+      if (kind !== undefined) rejectAdapterDispatch(adapter, kind, error);
+      throw error;
+    }
   }
 
-  return {
+  adapter = {
+    dispatch: undefined,
     compile,
     async execute<TRow>(query: ExecutableSql): Promise<readonly TRow[]> {
       // Fast path: compile via Drizzle's dialect, then execute through
@@ -865,11 +915,17 @@ export function createPostgresExecutionAdapter(
       const compiled = compile(query);
       assertCompiledWithinBindParameterLimit(compiled);
       if (isSqlFragment(query) && shouldForceCustomPlan(query)) {
-        const result = await pgQueryClient.queryUnnamed(
-          compiled.sql,
-          compiled.params,
-        );
-        return result.rows as readonly TRow[];
+        const kind = admitCompiledDispatch(adapter.dispatch, compiled);
+        try {
+          const result = await pgQueryClient.queryUnnamed(
+            compiled.sql,
+            compiled.params,
+          );
+          return result.rows as readonly TRow[];
+        } catch (error) {
+          if (kind !== undefined) rejectAdapterDispatch(adapter, kind, error);
+          throw error;
+        }
       }
       return executeCompiled<TRow>(compiled);
     },
@@ -880,9 +936,11 @@ export function createPostgresExecutionAdapter(
         pgQueryClient,
         sqlText,
         maxBindParameters,
+        adapter,
       );
     },
   };
+  return adapter;
 }
 
 function assertWithinBindParameterLimit(

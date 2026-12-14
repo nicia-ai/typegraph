@@ -4,14 +4,6 @@ import { createSessionAtomicBatchAdapter } from "../src/backend/drizzle/executio
 import type { SqlExecutionAdapter } from "../src/backend/drizzle/execution/types";
 import { CompilerInvariantError } from "../src/errors";
 
-function endNoopRecovery(): void {
-  // This fixture has no native engine-abort state to clear.
-}
-
-function beginNoopRecovery(): () => void {
-  return endNoopRecovery;
-}
-
 function createSessionAdapter(
   executeCompiled: NonNullable<SqlExecutionAdapter["executeCompiled"]>,
 ) {
@@ -33,7 +25,6 @@ function createSessionAdapter(
     execution: {
       executeCompiled,
       runExclusive,
-      beginRecovery: beginNoopRecovery,
     },
     exclusiveCalls: () => exclusiveCalls,
   };

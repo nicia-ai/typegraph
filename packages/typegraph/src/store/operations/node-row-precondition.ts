@@ -21,6 +21,7 @@
  * for every decision the write made, the row that was read, and the write is
  * correct on it.
  */
+import { settleMember } from "../../backend/transaction-gate";
 import {
   type BackendCapabilities,
   type NodeRow,
@@ -33,7 +34,6 @@ import {
   type ConstraintFenceReason,
   nodeWriteNeedsConstraintFence,
 } from "../constraints";
-import { doomNativeTransaction } from "../native-transaction-state";
 import {
   type OperationEntry,
   operationEntrySession,
@@ -226,6 +226,18 @@ export function assertRowVersionHonored(
     },
   );
   const native = operationEntrySession(operation)?.native;
-  if (native !== undefined) doomNativeTransaction(native, error);
+  if (native !== undefined) {
+    settleMember(
+      native,
+      "node-update-precondition",
+      "effect",
+      undefined,
+      false,
+      {
+        status: "unrecoverable",
+        error,
+      },
+    );
+  }
   throw error;
 }

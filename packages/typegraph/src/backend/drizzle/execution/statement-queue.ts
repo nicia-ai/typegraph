@@ -28,6 +28,7 @@
 import { TransactionClosedError } from "../../../errors";
 import {
   type CompiledSqlQuery,
+  type DispatchAdmitting,
   type ExecutableSql,
   type PreparedSqlStatement,
   type SqlExecutionAdapter,
@@ -124,6 +125,7 @@ export function createSerialExecutionAdapter(
   adapter: SqlExecutionAdapter,
   transactionOwner?: object,
   admit?: StatementAdmission,
+  dispatchAdapter?: DispatchAdmitting,
 ): SerialExecutionAdapter {
   const queue =
     transactionOwner === undefined ?
@@ -142,8 +144,11 @@ export function createSerialExecutionAdapter(
   return {
     async drainAndClose(): Promise<void> {
       // Close this transaction's view before draining the shared connection.
-      // A later transaction may reuse that connection with a fresh view.
+      // A later transaction may reuse that connection with a fresh view. A
+      // statement queued before the close is refused at its dispatch.
       closed = true;
+      const slot = dispatchAdapter?.dispatch;
+      if (slot !== undefined) slot.dispatchClosed = true;
       await queue.drain();
     },
 

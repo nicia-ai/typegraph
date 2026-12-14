@@ -40,31 +40,59 @@ function enclosingDecision(node: ts.Node): string | undefined {
 
 function writesSettlementState(
   expression: ts.Expression,
-  source: ts.SourceFile,
+  checker: ts.TypeChecker,
 ): boolean {
   if (!ts.isPropertyAccessExpression(expression)) return false;
-  const target = expression.getText(source).replaceAll(/\s+/g, "");
+  const property = expression.name.text;
+  if (
+    property === "hasEffect" ||
+    property === "unprovedEffectFailure" ||
+    property === "doom"
+  )
+    return true;
+  if (property !== "status" && property !== "failure") return false;
+  const symbol = checker.getSymbolAtLocation(expression.name);
   return (
-    /(?:^|\.)native\.(?:engine|doom)\.(?:status|failure)$/.test(target) ||
-    /(?:^|\.)(?:frame|engineSavepoint|recovery)\.(?:status|hasEffect|failure)$/.test(
-      target,
-    ) ||
-    /(?:^|\.)(?:ownerOp|root)\.(?:hasEffect|unprovedEffectFailure)$/.test(
-      target,
-    )
+    symbol?.declarations?.some((declaration) =>
+      declaration
+        .getSourceFile()
+        .fileName.endsWith("/native-transaction-state.ts"),
+    ) ?? false
   );
 }
 
 it("keeps transaction state writers inside the four decisions", () => {
   const violations: string[] = [];
+  const configPath = ts.findConfigFile(
+    SOURCE_ROOT,
+    (fileName) => ts.sys.fileExists(fileName),
+    "tsconfig.json",
+  );
+  if (configPath === undefined)
+    throw new Error("Missing package tsconfig.json");
+  const config = ts.readConfigFile(configPath, (fileName) =>
+    ts.sys.readFile(fileName),
+  );
+  const parsed = ts.parseJsonConfigFileContent(
+    config.config,
+    ts.sys,
+    path.dirname(configPath),
+  );
+  const program = ts.createProgram(parsed.fileNames, {
+    ...parsed.options,
+    noEmit: true,
+  });
+  const checker = program.getTypeChecker();
   for (const filename of sourceFiles(SOURCE_ROOT)) {
     if (filename.endsWith("/native-transaction-state.ts")) continue;
-    const source = ts.createSourceFile(
-      filename,
-      readFileSync(filename, "utf8"),
-      ts.ScriptTarget.Latest,
-      true,
-    );
+    const source =
+      program.getSourceFile(filename) ??
+      ts.createSourceFile(
+        filename,
+        readFileSync(filename, "utf8"),
+        ts.ScriptTarget.Latest,
+        true,
+      );
     function visit(node: ts.Node): void {
       if (
         ts.isBinaryExpression(node) &&
@@ -72,7 +100,7 @@ it("keeps transaction state writers inside the four decisions", () => {
           node.operatorToken.kind ===
             ts.SyntaxKind.QuestionQuestionEqualsToken ||
           node.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken) &&
-        writesSettlementState(node.left, source) &&
+        writesSettlementState(node.left, checker) &&
         !DECISION_FUNCTIONS.has(enclosingDecision(node) ?? "")
       ) {
         const line =
@@ -82,11 +110,6 @@ it("keeps transaction state writers inside the four decisions", () => {
       // Native-state functions own the field assignments in their own module;
       // these seam modules may call those writers only from a decision.
       if (
-        (filename.endsWith("/transaction-gate.ts") ||
-          filename.endsWith("/operation-scope.ts") ||
-          filename.endsWith("/drizzle/sqlite.ts") ||
-          filename.endsWith("/drizzle/postgres.ts") ||
-          filename.endsWith("/drizzle/execution/sqlite-execution.ts")) &&
         ts.isCallExpression(node) &&
         ts.isIdentifier(node.expression) &&
         NATIVE_WRITERS.has(node.expression.text) &&

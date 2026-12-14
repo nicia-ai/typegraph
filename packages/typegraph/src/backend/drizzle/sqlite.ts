@@ -80,7 +80,6 @@ import {
 } from "../../query/sql-intent";
 import {
   nativeReadOnlyWriteRefusal,
-  type NativeTransactionState,
   refuseDoomedCommit,
   resolveNativeTransactionStateOfHandle,
 } from "../../store/native-transaction-state";
@@ -165,13 +164,7 @@ import {
   rejectSyncError,
   RESOLVED_VOID_PROMISE,
 } from "../sync-promise";
-import {
-  admitDispatch,
-  classifyDispatchSql,
-  dispatchCleanupKind,
-  type DispatchKind,
-  registerTransactionDispatchBinder,
-} from "../transaction-gate";
+import { requireTransactionDispatchSlot } from "../transaction-gate";
 import {
   type AdapterBackend,
   type AdoptedSchemaWriteTransaction,
@@ -213,12 +206,7 @@ import {
   type SqliteExecutionProfile,
   type SqliteExecutionProfileHints,
 } from "./execution/sqlite-execution";
-import {
-  type CompiledSqlQuery,
-  type ExecutableSql,
-  type PreparedSqlStatement,
-  toDrizzleSql,
-} from "./execution/types";
+import { type ExecutableSql, toDrizzleSql } from "./execution/types";
 import {
   copyGraphTemplateContributionMarkersStatement,
   sqliteInstantiateGraphTemplateStatement,
@@ -721,9 +709,11 @@ function createSqliteCatalogProbes(
   executionAdapter: SqliteExecutionAdapter,
   operationStrategy: ReturnType<typeof createSqliteOperationStrategy>,
   serializedQueue: SerializedExecutionQueue | undefined,
+  isClosed?: () => boolean,
 ): BackendCatalogProbes {
   const probes: BackendCatalogProbes = Object.freeze({
     tableExists(tableName: string): Promise<boolean> {
+      if (isClosed?.()) return rejectSyncError(new TransactionClosedError());
       return runWithSerializedQueue(serializedQueue, async () => {
         const rows = await executionAdapter.execute<Record<string, unknown>>(
           operationStrategy.buildTableExists(tableName),
@@ -732,6 +722,7 @@ function createSqliteCatalogProbes(
       });
     },
     tablesExist(names: readonly string[]): Promise<readonly TableState[]> {
+      if (isClosed?.()) return rejectSyncError(new TransactionClosedError());
       return runWithSerializedQueue(serializedQueue, async () => {
         if (names.length === 0) return [];
         const rows = await executionAdapter.execute<{ name: string }>(
@@ -747,6 +738,7 @@ function createSqliteCatalogProbes(
       });
     },
     indexStates(names: readonly string[]): Promise<readonly IndexState[]> {
+      if (isClosed?.()) return rejectSyncError(new TransactionClosedError());
       return runWithSerializedQueue(serializedQueue, async () => {
         if (names.length === 0) return [];
         const rows = await executionAdapter.execute<{ name: string }>(
@@ -767,6 +759,7 @@ function createSqliteCatalogProbes(
     },
     dropInvalidIndex: dropSqliteInvalidIndex,
     columnTypes(table: string): Promise<readonly CatalogColumn[]> {
+      if (isClosed?.()) return rejectSyncError(new TransactionClosedError());
       return runWithSerializedQueue(serializedQueue, async () => {
         const rows = await executionAdapter.execute<{
           name: unknown;
@@ -1197,7 +1190,8 @@ function createSqliteOperationGroups(constants: SqliteOperationConstants) {
         function executeFallback<T>(
           query: CompiledRowsSql,
         ): Promise<readonly T[]> {
-          if (isClosed?.()) return rejectSyncError(new TransactionClosedError());
+          if (isClosed?.())
+            return rejectSyncError(new TransactionClosedError());
           return runWithSerializedQueue(serializedQueue, async () =>
             executionAdapter.execute<T>(query),
           );
@@ -1381,7 +1375,10 @@ function createSqliteOperationGroups(constants: SqliteOperationConstants) {
           }),
           execute<T>(query: CompiledRowsSql): Promise<readonly T[]> {
             const executeCompiled = executionAdapter.executeCompiled;
-            if (serializedQueue === undefined && executeCompiled !== undefined) {
+            if (
+              serializedQueue === undefined &&
+              executeCompiled !== undefined
+            ) {
               if (isClosed?.()) {
                 return rejectSyncError(new TransactionClosedError());
               }
@@ -1418,7 +1415,8 @@ function createSqliteOperationGroups(constants: SqliteOperationConstants) {
           sqlText: string,
           params: readonly unknown[],
         ): Promise<readonly T[]> {
-          if (isClosed?.()) return rejectSyncError(new TransactionClosedError());
+          if (isClosed?.())
+            return rejectSyncError(new TransactionClosedError());
           return runWithSerializedQueue(serializedQueue, async () =>
             compiled<T>({ params, sql: sqlText }),
           );
@@ -1524,6 +1522,7 @@ function createSqliteOperationGroups(constants: SqliteOperationConstants) {
             context.executionAdapter,
             operationStrategy,
             context.serializedQueue,
+            context.isClosed,
           ),
       }),
     },
@@ -2481,8 +2480,12 @@ export function buildSqliteEngineProfile(
         return runWithSerializedQueue(serializedQueue, async () => {
           // Write-lock is held here, so the schema-write-capable
           // InternalOperationBackend is used intentionally (see its type).
-          const transactionProbe = sqliteConnectionProbe(db, serializedResource);
-          const nativeTransaction = createNativeTransactionToken(transactionProbe);
+          const transactionProbe = sqliteConnectionProbe(
+            db,
+            serializedResource,
+          );
+          const nativeTransaction =
+            createNativeTransactionToken(transactionProbe);
           const { backend: txBackend, closeStatements } =
             createTransactionBackend({
               serializedResource,
@@ -2679,8 +2682,12 @@ export function buildSqliteEngineProfile(
               // composes and Drizzle's `db.transaction()` (which for those
               // libsql clients abandons the client's connection — fatal for
               // `:memory:`) must be avoided.
-              const transactionProbe = sqliteConnectionProbe(db, serializedResource);
-              const nativeTransaction = createNativeTransactionToken(transactionProbe);
+              const transactionProbe = sqliteConnectionProbe(
+                db,
+                serializedResource,
+              );
+              const nativeTransaction =
+                createNativeTransactionToken(transactionProbe);
               const { backend: txBackend, closeStatements } =
                 createTransactionBackend({
                   serializedResource,
@@ -3204,200 +3211,14 @@ function runWithSqliteStatementLifetime<T>(
   return refusal === undefined ? work() : Promise.reject(refusal);
 }
 
-type DispatchCompiledSqlQuery = CompiledSqlQuery &
-  Readonly<{
-    dispatchKind?: DispatchKind;
-    dispatchCleanup?: "rollback" | "release" | "open-guarded";
-  }>;
-
-function kindOfDispatch(compiled: CompiledSqlQuery): DispatchKind {
-  return (
-    (compiled as DispatchCompiledSqlQuery).dispatchKind ??
-    classifyDispatchSql(compiled.sql)
-  );
-}
-
-/** Binds every statement of one SQLite transaction to its native admission. */
-function guardSqliteTransactionAdapter(
-  base: SqliteExecutionAdapter,
-  db: AnySqliteDatabase,
-  state: Readonly<{
-    native: () => NativeTransactionState | undefined;
-    closed: () => boolean;
-    engineOpen: () => (() => boolean) | undefined;
-  }>,
-): SqliteExecutionAdapter {
-  function admit(
-    kind: DispatchKind,
-    cleanup?: "rollback" | "release" | "open-guarded",
-  ): void {
-    const native = state.native();
-    if (native === undefined) {
-      if (state.closed()) throw new TransactionClosedError();
-      return;
-    }
-    admitDispatch(native, kind, state.closed, state.engineOpen(), cleanup);
-  }
-
-  function rejected(kind: DispatchKind, error: unknown): void {
-    const native = state.native();
-    if (native !== undefined) {
-      admitDispatch(native, kind, state.closed, state.engineOpen(), undefined, {
-        status: "rejected",
-        error,
-      });
-    }
-  }
-
-  function runPromise<Result>(
-    kind: DispatchKind,
-    execute: () => Promise<Result>,
-    cleanup?: "rollback" | "release" | "open-guarded",
-  ): Promise<Result> {
-    admit(kind, cleanup);
-    try {
-      const result = execute();
-      if (base.profile.isSync) return result;
-      return result.catch((error: unknown) => {
-        rejected(kind, error);
-        throw error;
-      });
-    } catch (error) {
-      rejected(kind, error);
-      throw error;
-    }
-  }
-
-  const executeCompiled = base.executeCompiled;
-  const executeCompiledGet = base.executeCompiledGet;
-  const executeCompiledGetSync = base.executeCompiledGetSync;
-  const executeCompiledRun = base.executeCompiledRun;
-  const executePreparedRunBatch = base.executePreparedRunBatch;
-  const executeAtomicBatch = base.executeAtomicBatch;
-  const prepare = base.prepare;
-
-  function cleanupGrant(
-    query: ExecutableSql,
-    kind: DispatchKind,
-  ): "rollback" | "release" | "open-guarded" | undefined {
-    const native = state.native();
-    return kind === "control" && native !== undefined ?
-        dispatchCleanupKind(query, native)
-      : undefined;
-  }
-
-  return {
-    ...base,
-    runDrizzle(query) {
-      const kind = classifyDispatchSql(base.compile(query).sql);
-      return runPromise(kind, async () => {
-        await db.run(
-          isSqlFragment(query) ? toDrizzleSql(query, "sqlite") : query,
-        );
-      }, cleanupGrant(query, kind));
-    },
-    compile(query) {
-      const compiled = base.compile(query);
-      const kind = classifyDispatchSql(compiled.sql);
-      const cleanup = cleanupGrant(query, kind);
-      return {
-        ...compiled,
-        dispatchKind: kind,
-        ...(cleanup === undefined ? {} : { dispatchCleanup: cleanup }),
-      };
-    },
-    execute<Result>(query: ExecutableSql): Promise<readonly Result[]> {
-      const compiled = base.compile(query);
-      return runPromise(classifyDispatchSql(compiled.sql), () =>
-        base.execute<Result>(query),
-      );
-    },
-    ...(executeCompiled === undefined ? {} : {
-      executeCompiled<Result>(compiled: CompiledSqlQuery) {
-        return runPromise(
-          kindOfDispatch(compiled),
-          () => executeCompiled<Result>(compiled),
-          (compiled as DispatchCompiledSqlQuery).dispatchCleanup,
-        );
-      },
-    }),
-    ...(executeCompiledGet === undefined ? {} : {
-      executeCompiledGet<Result>(compiled: CompiledSqlQuery) {
-        return runPromise(
-          kindOfDispatch(compiled),
-          () => executeCompiledGet<Result>(compiled),
-          (compiled as DispatchCompiledSqlQuery).dispatchCleanup,
-        );
-      },
-    }),
-    ...(executeCompiledGetSync === undefined ? {} : {
-      executeCompiledGetSync<Result>(compiled: CompiledSqlQuery) {
-        const kind = kindOfDispatch(compiled);
-        admit(kind, (compiled as DispatchCompiledSqlQuery).dispatchCleanup);
-        try {
-          return executeCompiledGetSync<Result>(compiled);
-        } catch (error) {
-          rejected(kind, error);
-          throw error;
-        }
-      },
-    }),
-    ...(executeCompiledRun === undefined ? {} : {
-      executeCompiledRun(compiled: CompiledSqlQuery) {
-        return runPromise(
-          kindOfDispatch(compiled),
-          () => executeCompiledRun(compiled),
-          (compiled as DispatchCompiledSqlQuery).dispatchCleanup,
-        );
-      },
-    }),
-    ...(executePreparedRunBatch === undefined ? {} : {
-      executePreparedRunBatch(sqlText: string, params: readonly (readonly unknown[])[]) {
-        const kind = classifyDispatchSql(sqlText);
-        return executePreparedRunBatch(sqlText, params, {
-          admit: () => { admit(kind); },
-          reject: (error) => { rejected(kind, error); },
-        });
-      },
-    }),
-    ...(executeAtomicBatch === undefined ? {} : {
-      executeAtomicBatch<Result>(statements: readonly CompiledSqlQuery[]) {
-        return runPromise("effect", () => executeAtomicBatch<Result>(statements));
-      },
-    }),
-    ...(prepare === undefined ? {} : {
-      prepare(sqlText: string): PreparedSqlStatement {
-        const prepared = prepare(sqlText);
-        const kind = classifyDispatchSql(sqlText);
-        return {
-          execute<Result>(params: readonly unknown[]) {
-            return runPromise(kind, () => prepared.execute<Result>(params));
-          },
-        };
-      },
-    }),
-  };
-}
-
 function createTransactionBackend(
   options: CreateSqliteTransactionBackendOptions,
 ): SqliteTransactionBinding<InternalOperationBackend> {
-  let closed = false;
-  let dispatchNative: NativeTransactionState | undefined;
-  let engineOpen = options.transactionProbe?.isTransactionOpen;
-  function isClosed(): boolean {
-    return closed;
-  }
-  const baseExecutionAdapter =
+  const txExecutionAdapter =
     options.executionAdapter ??
     createSqliteExecutionAdapter(options.db, {
       profileHints: options.profileHints,
     });
-  const txExecutionAdapter = guardSqliteTransactionAdapter(baseExecutionAdapter, options.db, {
-    native: () => dispatchNative,
-    closed: isClosed,
-    engineOpen: () => engineOpen,
-  });
 
   // The transaction-scoped backend shares the outer backend's
   // contribution materializer: the per-field vector table is provisioned
@@ -3410,6 +3231,10 @@ function createTransactionBackend(
   // or an engine member other than a read is running there, and held as
   // running until it settles (`admitBindingStatement`,
   // `root-savepoint-units.ts`). It serializes nothing.
+  let closed = false;
+  function isClosed(): boolean {
+    return closed;
+  }
   function statementRefusal(): TransactionClosedError | undefined {
     return closed ? new TransactionClosedError() : undefined;
   }
@@ -3452,17 +3277,15 @@ function createTransactionBackend(
       self: () => txBackend,
     }),
   );
-  recordSqliteNativeTransaction(txBackend, options);
-  registerTransactionDispatchBinder(txBackend, (native) => {
-    dispatchNative = native;
-  });
-  if (options.nativeTransaction === undefined) {
-    const handle = sqliteNativeHandle(options.db, options.serializedResource);
-    engineOpen =
-      handle.kind === "pinned" ? handle.isOpen
-      : handle.kind === "connection" ? handle.isTransactionOpen
-      : undefined;
-  }
+  // The adapter admits every physical statement against the native
+  // transaction the gate binds on this backend's own lazy state, the
+  // transaction's dispatch slot, with no object or closure of its own.
+  const dispatchSlot = requireTransactionDispatchSlot(txBackend);
+  dispatchSlot.dispatchEngineOpen = recordSqliteNativeTransaction(
+    txBackend,
+    options,
+  );
+  txExecutionAdapter.dispatch = dispatchSlot;
   const finalBackend =
     options.isFirstParty ? markFirstPartyFactory(txBackend) : txBackend;
   registerBundledTransactionBackend(finalBackend);
@@ -3470,6 +3293,15 @@ function createTransactionBackend(
     backend: finalBackend,
     closeStatements: () => {
       closed = true;
+      dispatchSlot.dispatchClosed = true;
+      // A connection-shared adapter runs the frame's own COMMIT or ROLLBACK
+      // next, outside any binding.
+      if (
+        options.executionAdapter !== undefined &&
+        txExecutionAdapter.dispatch === dispatchSlot
+      ) {
+        txExecutionAdapter.dispatch = undefined;
+      }
       return Promise.resolve();
     },
   };
@@ -3670,18 +3502,25 @@ function sqliteRootStatementRefusal(
  * transaction its opener is opening, and otherwise what the handle proves
  * (`sqliteNativeHandle`).
  */
+/**
+ * Records the native transaction `txBackend` runs on and returns the driver's
+ * reading of whether the engine still holds it open, from the same handle.
+ */
 function recordSqliteNativeTransaction(
   txBackend: object,
   options: CreateSqliteTransactionBackendOptions,
-): void {
+): (() => boolean) | undefined {
   if (options.nativeTransaction === undefined) {
-    recordNativeTransactionHandle(
-      txBackend,
-      sqliteNativeHandle(options.db, options.serializedResource),
+    const handle = sqliteNativeHandle(options.db, options.serializedResource);
+    recordNativeTransactionHandle(txBackend, handle);
+    return (
+      handle.kind === "pinned" ? handle.isOpen
+      : handle.kind === "connection" ? handle.isTransactionOpen
+      : undefined
     );
-  } else {
-    recordOpenedNativeTransaction(txBackend, options.nativeTransaction);
   }
+  recordOpenedNativeTransaction(txBackend, options.nativeTransaction);
+  return options.transactionProbe?.isTransactionOpen;
 }
 
 // Re-export schema utilities

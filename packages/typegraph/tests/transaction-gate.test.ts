@@ -29,16 +29,18 @@ import {
 import {
   isSavepointRecoveredError,
   markProvenZeroRowRejection,
+  markSavepointRecoveredError,
   registerBundledTransactionBackend,
 } from "../src/backend/native-transaction-handle";
 import { registerSavepointlessSession } from "../src/backend/session-savepoint";
 import { engineSerializedWriterSlotStatement } from "../src/backend/sqlite-writer-slot";
 import {
+  admitDispatch,
   classifyRawCall,
   classifySubObjectMember,
   doesStatementOutcomeCountAsEffect,
 } from "../src/backend/transaction-gate";
-import { DatabaseOperationError } from "../src/errors";
+import { DatabaseOperationError, TransactionDoomedError } from "../src/errors";
 import { sql } from "../src/query/sql-fragment";
 import {
   asCompiledControlRowsSql,
@@ -47,7 +49,13 @@ import {
   asCompiledSelectSql,
   asCompiledWriteRowsSql,
 } from "../src/query/sql-intent";
-import { markNativeTransactionNeedsProbe } from "../src/store/native-transaction-state";
+import {
+  doomNativeTransaction,
+  markNativeTransactionEngineAborted,
+  markNativeTransactionNeedsProbe,
+  popSavepointFrame,
+  pushSavepointFrame,
+} from "../src/store/native-transaction-state";
 import {
   enterCall,
   enterOperation,
@@ -59,13 +67,93 @@ import {
 import { requireDefined } from "../src/utils/presence";
 import { createTestBackend } from "./test-utils";
 
-function endNoopRecovery(): void {
-  // This fixture has no native engine-abort state to clear.
-}
+it("settles a wrapped recovered SQLSTATE failure from an untrusted member in its frame", async () => {
+  const root = createTestBackend();
+  await createStoreWithSchema(gateGraph, root);
+  const inner = new Error("recovered inner failure");
+  markSavepointRecoveredError(inner);
+  const failure = Object.assign(
+    new Error("wrapped database failure", { cause: inner }),
+    { code: "23505" },
+  );
+  let status: string | undefined;
+  const result = await root
+    .transaction(async (raw) => {
+      const decorated = deriveBackend(raw, {
+        getNode: async () => {
+          await requireDefined(raw.insertNode)({
+            graphId: gateGraph.id,
+            kind: "Note",
+            id: "wrapped-side",
+            props: { text: "side" },
+          });
+          throw failure;
+        },
+      });
+      const session = openTransactionSession(decorated);
+      const op = enterCall(enterOperation(session));
+      const frame = pushSavepointFrame(session.native);
+      try {
+        await expect(
+          op.backend.getNode(gateGraph.id, "Note", "absent"),
+        ).rejects.toBe(failure);
+        status = frame.status;
+      } finally {
+        popSavepointFrame(session.native, frame);
+        failWriteCall(op, failure);
+        exitCall(op);
+      }
+      throw failure;
+    })
+    .then(
+      () => "committed" as const,
+      (error: unknown) => error,
+    );
+  expect(status).toBe("pending");
+  expect(result).toBe(failure);
+  expect(
+    await root.getNode(gateGraph.id, "Note", "wrapped-side"),
+  ).toBeUndefined();
+});
 
-function beginNoopRecovery(): () => void {
-  return endNoopRecovery;
-}
+it.each(["aborted", "doomed"] as const)(
+  "refuses open-guarded cleanup on a %s transaction",
+  async (state) => {
+    const root = createTestBackend();
+    const failure = new Error("transaction is not live");
+    let openGuardedError: unknown;
+    let rollbackError: unknown;
+    let releaseError: unknown;
+    const transactionError = await root
+      .transaction((raw) => {
+        const native = openTransactionSession(raw).native;
+        if (state === "aborted")
+          markNativeTransactionEngineAborted(native, failure);
+        else doomNativeTransaction(native, failure);
+        try {
+          admitDispatch(native, "control", false, undefined, "open-guarded");
+        } catch (error) {
+          openGuardedError = error;
+        }
+        try {
+          admitDispatch(native, "control", false, undefined, "rollback");
+        } catch (error) {
+          rollbackError = error;
+        }
+        try {
+          admitDispatch(native, "control", false, undefined, "release");
+        } catch (error) {
+          releaseError = error;
+        }
+        return Promise.reject(failure);
+      })
+      .catch((error: unknown) => error);
+    expect(transactionError).toBe(failure);
+    expect(openGuardedError).toBeInstanceOf(TransactionDoomedError);
+    expect(rollbackError).toBeUndefined();
+    expect(releaseError).toBeUndefined();
+  },
+);
 
 const Note = defineNode("Note", { schema: z.object({ text: z.string() }) });
 const gateGraph = defineGraph({
@@ -1120,7 +1208,6 @@ describe("atomic batch savepoint open failure", () => {
     //    marked recovered after ROLLBACK TO SAVEPOINT, whereas a failure of
     //    SAVEPOINT itself is NOT marked recovered.
     const bodyAdapter = createSessionAtomicBatchAdapter({
-      beginRecovery: beginNoopRecovery,
       runExclusive: (run) => run(stubConnection),
       executeCompiled: <TRow>(statement: Readonly<{ sql: string }>) => {
         if (statement.sql === "INSERT INTO test VALUES (1)") {
@@ -1136,7 +1223,6 @@ describe("atomic batch savepoint open failure", () => {
     expect(isSavepointRecoveredError(caughtBodyError)).toBe(true);
 
     const openFailAdapter = createSessionAtomicBatchAdapter({
-      beginRecovery: beginNoopRecovery,
       runExclusive: (run) => run(stubConnection),
       executeCompiled: <TRow>(statement: Readonly<{ sql: string }>) => {
         if (statement.sql.startsWith("SAVEPOINT ")) {

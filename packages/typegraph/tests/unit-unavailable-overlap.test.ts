@@ -2,10 +2,18 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import { createStoreWithSchema, defineGraph, defineNode } from "../src";
+import { statementExecutionVerdict } from "../src/backend/capabilities/resolve";
 import { deriveBackend } from "../src/backend/derive-backend";
 import { createLocalPgliteBackend } from "../src/backend/postgres/pglite";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
 import { TransactionDoomedError, UniquenessError } from "../src/errors";
+import {
+  enterCall,
+  enterOperation,
+  exitCall,
+  openTransactionSession,
+} from "../src/store/operation-scope";
+import { runRecordedTransactionSavepoint } from "../src/store/recorded-capture";
 import { requireDefined } from "../src/utils/presence";
 
 const Note = defineNode("Note", { schema: z.object({ text: z.string() }) });
@@ -38,6 +46,45 @@ function deferred(): Readonly<{ promise: Promise<void>; resolve: () => void }> {
 describe.each(["sqlite", "pglite"] as const)(
   "%s S4 unit unavailable beside a sibling root call",
   (engine) => {
+    it("honors a rollback decision when the attempt unit is unavailable", async () => {
+      const created =
+        engine === "sqlite" ?
+          createLocalSqliteBackend()
+        : await createLocalPgliteBackend({ vector: false });
+      const failure = new Error("rollback requested without a unit");
+      try {
+        await created.backend.transaction(async (raw) => {
+          const statements = statementExecutionVerdict(created.backend);
+          expect(statements.supported).toBe(true);
+          if (!statements.supported) return;
+          const session = openTransactionSession(raw);
+          const sibling = enterCall(enterOperation(session));
+          const attempt = enterCall(enterOperation(session));
+          try {
+            await expect(
+              runRecordedTransactionSavepoint(
+                attempt,
+                attempt.control,
+                statements,
+                "unavailable_attempt_rollback",
+                () =>
+                  Promise.resolve({
+                    action: "rollback",
+                    value: "must-not-return",
+                    cause: failure,
+                  }),
+                "s4-attempt",
+              ),
+            ).rejects.toBe(failure);
+          } finally {
+            exitCall(attempt);
+            exitCall(sibling);
+          }
+        });
+      } finally {
+        await created.backend.close();
+      }
+    });
     it.each(["success", "unproved", "proven-no-change"] as const)(
       "%s",
       async (outcome) => {

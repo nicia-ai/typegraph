@@ -103,7 +103,6 @@ import {
 } from "../../query/sql-intent";
 import {
   markCommitOutcomeManaged,
-  type NativeTransactionState,
   refuseDoomedCommit,
   resolveNativeTransactionState,
   resolveNativeTransactionStateOfHandle,
@@ -246,11 +245,7 @@ import {
   SavepointRecoveryFailure,
 } from "../session-savepoint";
 import {
-  admitDispatch,
-  classifyDispatchSql,
-  dispatchCleanupKind,
-  type DispatchKind,
-  registerTransactionDispatchBinder,
+  requireTransactionDispatchSlot,
   settleMember,
 } from "../transaction-gate";
 import {
@@ -375,12 +370,7 @@ import {
 import { createPostgresTransactionSession } from "./execution/postgres-transaction-session";
 import { createSessionAtomicBatchAdapter } from "./execution/session-atomic-batch";
 import { createSerialExecutionAdapter } from "./execution/statement-queue";
-import {
-  type CompiledSqlQuery,
-  type ExecutableSql,
-  type SqlExecutionAdapter,
-  toDrizzleSql,
-} from "./execution/types";
+import { type ExecutableSql, toDrizzleSql } from "./execution/types";
 import { postgresInstantiateGraphTemplateStatement } from "./graph-template-sql";
 import {
   buildMaterializationInsertValues,
@@ -5699,99 +5689,6 @@ function resolvedSetOnlyEdgeMutationProgram(
   });
 }
 
-type PostgresDispatchQuery = CompiledSqlQuery & Readonly<{
-  dispatchKind?: DispatchKind;
-  dispatchCleanup?: "rollback" | "release" | "open-guarded";
-}>;
-
-/** Checks the pinned PostgreSQL session immediately before each driver call. */
-function guardPostgresTransactionAdapter(
-  base: SqlExecutionAdapter,
-  native: () => NativeTransactionState | undefined,
-  isClosed: () => boolean,
-): SqlExecutionAdapter {
-  function settleRejection(kind: DispatchKind, error: unknown): void {
-    const state = native();
-    if (state !== undefined) {
-      admitDispatch(state, kind, isClosed, undefined, undefined, {
-        status: "rejected",
-        error,
-      });
-    }
-  }
-
-  function submit<Result>(
-    kind: DispatchKind,
-    execute: () => Promise<Result>,
-    cleanup?: "rollback" | "release" | "open-guarded",
-  ): Promise<Result> {
-    const state = native();
-    if (state !== undefined) admitDispatch(state, kind, isClosed, undefined, cleanup);
-    try {
-      return execute().catch((error: unknown) => {
-        settleRejection(kind, error);
-        throw error;
-      });
-    } catch (error) {
-      settleRejection(kind, error);
-      throw error;
-    }
-  }
-
-  const executeCompiled = base.executeCompiled;
-  const prepare = base.prepare;
-  return {
-    ...base,
-    compile(query) {
-      const compiled = base.compile(query);
-      const kind = classifyDispatchSql(compiled.sql);
-      const state = native();
-      const cleanup =
-        kind === "control" && state !== undefined &&
-        /^\s*(?:ROLLBACK\s+TO|RELEASE)/i.test(compiled.sql) ?
-          dispatchCleanupKind(query, state)
-        : undefined;
-      return {
-        ...compiled,
-        dispatchKind: kind,
-        ...(cleanup === undefined ? {} : { dispatchCleanup: cleanup }),
-      };
-    },
-    execute<Result>(query: ExecutableSql) {
-      const compiled = base.compile(query);
-      const kind = classifyDispatchSql(compiled.sql);
-      const state = native();
-      const cleanup =
-        kind === "control" && state !== undefined &&
-        /^\s*(?:ROLLBACK\s+TO|RELEASE)/i.test(compiled.sql) ?
-          dispatchCleanupKind(query, state)
-        : undefined;
-      return submit(kind, () => base.execute<Result>(query), cleanup);
-    },
-    ...(executeCompiled === undefined ? {} : {
-      executeCompiled<Result>(compiled: CompiledSqlQuery) {
-        const marked = compiled as PostgresDispatchQuery;
-        return submit(
-          marked.dispatchKind ?? classifyDispatchSql(compiled.sql),
-          () => executeCompiled<Result>(compiled),
-          marked.dispatchCleanup,
-        );
-      },
-    }),
-    ...(prepare === undefined ? {} : {
-      prepare(sqlText: string) {
-        const statement = prepare(sqlText);
-        const kind = classifyDispatchSql(sqlText);
-        return {
-          execute<Result>(params: readonly unknown[]) {
-            return submit(kind, () => statement.execute<Result>(params));
-          },
-        };
-      },
-    }),
-  };
-}
-
 function createTransactionBackend(
   options: CreatePostgresTransactionBackendOptions,
 ): BoundTransactionBackend {
@@ -5806,20 +5703,7 @@ function createTransactionBackend(
     options.db,
     options.adapterOptions,
   );
-  let dispatchNative: NativeTransactionState | undefined;
-  let dispatchClosed = false;
-  const isDispatchClosed = (): boolean => dispatchClosed;
-  const guardedOperation = guardPostgresTransactionAdapter(
-    session.operation,
-    () => dispatchNative,
-    isDispatchClosed,
-  );
-  const guardedCompiled = guardPostgresTransactionAdapter(
-    session.compiled,
-    () => dispatchNative,
-    isDispatchClosed,
-  );
-  const executeCompiled = guardedCompiled.executeCompiled;
+  const executeCompiled = session.compiled.executeCompiled;
   const { enterDriverScope } = session;
   // TypeGraph's own savepoints on a transaction this backend opened restore
   // the transaction's commit evidence when they roll back past it.
@@ -5837,11 +5721,12 @@ function createTransactionBackend(
   // `root-savepoint-units.ts`). `backend` is the object the
   // native-transaction record below is kept on.
   const txExecutionAdapter = createSerialExecutionAdapter(
-    guardedOperation,
+    session.operation,
     options.connection ??
       getPinnedPostgresTransactionConnection(options.db) ??
       options.db,
     (submit, query) => admitBindingStatement(backend, submit, query),
+    session.outerOperation,
   );
   const runExclusive = txExecutionAdapter.runExclusive;
   const sessionAtomicBatchAdapter =
@@ -5851,30 +5736,10 @@ function createTransactionBackend(
         runExclusive,
         enterDriverScope,
         guardSavepoint,
-        beginRecovery: () => {
-          const state = resolveNativeTransactionState(backend);
-          const recovery: (typeof state.engineSavepointRecoveries)[number] = {
-            failure: undefined,
-          };
-          state.engineSavepointRecoveries.push(recovery);
-          return () => {
-            const index = state.engineSavepointRecoveries.indexOf(recovery);
-            if (index !== -1) state.engineSavepointRecoveries.splice(index, 1);
-          };
-        },
-        // The doom owner every session of the transaction reads
+        // The native transaction every session of it reads
         // (`native-transaction-state.ts`), resolved from this backend's
         // native-transaction record as a Store session over it resolves it.
-        doom: (failure) => {
-          settleMember(
-            resolveNativeTransactionState(backend),
-            "atomic-sql-program",
-            "effect",
-            undefined,
-            false,
-            { status: "unrecoverable", error: failure },
-          );
-        },
+        nativeState: () => resolveNativeTransactionState(backend),
       })
     );
   const sessionAtomicSqlProgramExecutor =
@@ -5943,9 +5808,12 @@ function createTransactionBackend(
       : undefined,
     self: () => txOperationBackend,
   });
-  registerTransactionDispatchBinder(txOperationBackend, (native) => {
-    dispatchNative = native;
-  });
+  // The session's driver adapters admit every physical statement against the
+  // native transaction the gate binds on this backend's own lazy state, the
+  // transaction's dispatch slot, with no object or closure of their own.
+  const dispatchSlot = requireTransactionDispatchSlot(txOperationBackend);
+  session.outerOperation.dispatch = dispatchSlot;
+  session.outerCompiled.dispatch = dispatchSlot;
   const backend =
     options.isFirstParty ?
       markFirstPartyFactory(txOperationBackend)
@@ -5982,10 +5850,7 @@ function createTransactionBackend(
 
   return {
     backend,
-    drainAndClose: async () => {
-      dispatchClosed = true;
-      await txExecutionAdapter.drainAndClose();
-    },
+    drainAndClose: txExecutionAdapter.drainAndClose,
   };
 }
 

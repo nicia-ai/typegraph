@@ -86,7 +86,10 @@ import {
   type SchemaClearFenceSession,
 } from "../backend/schema-clear-fence";
 import { schemaKindHasRows } from "../backend/schema-kind-emptiness";
-import { bindOperationGateTarget } from "../backend/transaction-gate";
+import {
+  bindOperationGateTarget,
+  settleMember,
+} from "../backend/transaction-gate";
 import {
   type AdapterBackend,
   type BackendCapabilities,
@@ -385,7 +388,6 @@ import {
 import { ensureFocusedStatusTable } from "./materialize-shared";
 import {
   assertNativeTransactionLive,
-  doomNativeTransaction,
   holdNativeTransactionEnd,
   holdReadOnlyTransaction,
   holdRecordedGraphCapture,
@@ -5954,7 +5956,17 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               // native transaction. Reject it intact and leave rollback to
               // the owner. The successful-callback flush has its own failure
               // handling below.
-              doomNativeTransaction(session.native, error);
+              settleMember(
+                session.native,
+                "adopted-store-callback",
+                "effect",
+                undefined,
+                false,
+                {
+                  status: "unrecoverable",
+                  error,
+                },
+              );
               throw error;
             } finally {
               executionScope?.seal();

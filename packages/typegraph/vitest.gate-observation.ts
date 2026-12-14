@@ -2,7 +2,7 @@ import type { Plugin } from "vitest/config";
 
 const GATE_MODULE = "/src/backend/transaction-gate.ts";
 const TRUST_MODULE = "/src/backend/bundled-member-trust.ts";
-const GATE_MARKER = /\/\* @testGateCall (state), ([^,]+), ([^*]+) \*\//g;
+const GATE_MARKER = /\/\* @testGateCall ([^,]+), ([^,]+), ([^*]+) \*\//g;
 const TRUST_FUNCTIONS = [
   "isTrustedBundledMember",
   "recordBundledMemberFunction",
@@ -122,9 +122,9 @@ export function gateObservationPlugin(): Plugin {
       const file = id.split("?")[0] ?? id;
       if (file.endsWith(GATE_MODULE)) {
         const markers = [...source.matchAll(GATE_MARKER)];
-        if (markers.length !== 8) {
+        if (markers.length !== 12) {
           throw new Error(
-            `Expected eight transaction gate observation sites; found ${markers.length}`,
+            `Expected twelve transaction gate observation sites; found ${markers.length}`,
           );
         }
         const edits: MappedEdit[] = [
