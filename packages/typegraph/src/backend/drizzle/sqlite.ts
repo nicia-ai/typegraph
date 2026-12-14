@@ -81,6 +81,7 @@ import {
 import {
   nativeReadOnlyWriteRefusal,
   refuseDoomedCommit,
+  resolveNativeTransactionState,
   resolveNativeTransactionStateOfHandle,
 } from "../../store/native-transaction-state";
 import {
@@ -164,7 +165,10 @@ import {
   rejectSyncError,
   RESOLVED_VOID_PROMISE,
 } from "../sync-promise";
-import { requireTransactionDispatchSlot } from "../transaction-gate";
+import {
+  bindUngatedTransactionDispatchSlot,
+  requireTransactionDispatchSlot,
+} from "../transaction-gate";
 import {
   type AdapterBackend,
   type AdoptedSchemaWriteTransaction,
@@ -3119,8 +3123,20 @@ export function buildSqliteEngineProfile(
                 tx,
                 tableNames,
               );
+              // The import's prepared statements are dispatches of the owned
+              // transaction (R1-SPEC D1): the session is built with that
+              // transaction's own binding, bound to its native state here
+              // because no Store gate wraps it, so a session kept past the
+              // transaction is refused once the binding closes.
               const result = await fn(
-                createSqliteTrustedImportSession(executionAdapter, tableNames),
+                createSqliteTrustedImportSession(
+                  executionAdapter,
+                  bindUngatedTransactionDispatchSlot(
+                    tx,
+                    resolveNativeTransactionState(tx),
+                  ),
+                  tableNames,
+                ),
               );
               await restoreSecondaryIndexes(tx, indexDefinitions);
               await analyzeImportedTables(tx, tableNames);

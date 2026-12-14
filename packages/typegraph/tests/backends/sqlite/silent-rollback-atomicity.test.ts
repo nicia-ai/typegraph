@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-
 import type BetterSqlite3 from "better-sqlite3";
 import { sql } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
@@ -43,16 +41,6 @@ const graph = defineGraph({
   nodes: { SilentItem: { type: SilentItem } },
   edges: {},
 });
-const D2_PRIME_ENABLED =
-  /const PROBE_ONLY_AFTER_UNTRUSTED:[^;]+;/
-    .exec(
-      readFileSync(
-        new URL("../../../src/backend/transaction-gate.ts", import.meta.url),
-        "utf8",
-      ),
-    )?.[0]
-    .includes("enabled: true") === true;
-
 async function trustedTransactionProbeReads(): Promise<number> {
   const { backend, db } = createLocalSqliteBackend();
   const client = (db as unknown as { $client: BetterSqlite3.Database }).$client;
@@ -285,23 +273,10 @@ describe("SQLite silent transaction rollback", () => {
     }
   });
 
-  it.skipIf(D2_PRIME_ENABLED)(
-    "D2 probes trusted effect dispatches",
-    async () => {
-      const reads = await trustedTransactionProbeReads();
-      process.stdout.write(`TRUSTED_PROBE_READS D2 ${reads}\n`);
-      expect(reads).toBeGreaterThan(0);
-    },
-  );
-
-  it.skipIf(!D2_PRIME_ENABLED)(
-    "D2′ leaves trusted effect dispatches unprobed",
-    async () => {
-      const reads = await trustedTransactionProbeReads();
-      process.stdout.write(`TRUSTED_PROBE_READS D2_PRIME ${reads}\n`);
-      expect(reads).toBe(0);
-    },
-  );
+  it("D2′ leaves trusted effect dispatches unprobed (O11c)", async () => {
+    const reads = await trustedTransactionProbeReads();
+    expect(reads).toBe(0);
+  });
 
   for (const route of ["decorated read", "caller SQL"] as const) {
     it(`refuses a later write after ${route} ends the engine transaction`, async () => {

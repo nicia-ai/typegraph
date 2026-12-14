@@ -502,8 +502,8 @@ it(
             `${label}.adapters`,
           ).toBeLessThanOrEqual(base.counts.adapters);
           // Admissions and driver probe reads are exactly this tree's: one
-          // admission per physical dispatch on a bound slot, and the D2
-          // reads on top of every read dff93bcc already made.
+          // admission per physical dispatch on a bound slot, and no D2′
+          // reads on a trusted-only transaction beyond those dff93bcc made.
           expect(measured.counts.admissions, `${label}.admissions`).toBe(
             head.counts.admissions,
           );

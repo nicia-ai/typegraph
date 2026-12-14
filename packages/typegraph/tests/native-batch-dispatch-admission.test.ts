@@ -177,35 +177,41 @@ describe.each(NATIVE_BATCHES)("$name dispatch admission", (batch) => {
     expect(submissions()).toBe(0);
   });
 
-  it("submits the batch once on a live binding, admitted as one dispatch", async () => {
-    const { adapter, submissions } = batch.open();
-    const native = resolveNativeTransactionState({});
-    let engineReads = 0;
-    bind(adapter, native, {
-      engineOpen: () => {
-        engineReads += 1;
-        return true;
-      },
-    });
+  it.each([
+    { untrustedRan: false, admissionReads: 0 },
+    { untrustedRan: true, admissionReads: 1 },
+  ])(
+    "submits the batch once on a live binding, admitted as one dispatch (untrustedRan $untrustedRan)",
+    async ({ untrustedRan, admissionReads }) => {
+      const { adapter, submissions } = batch.open();
+      const native = resolveNativeTransactionState({});
+      native.untrustedRan = untrustedRan;
+      let engineReads = 0;
+      bind(adapter, native, {
+        engineOpen: () => {
+          engineReads += 1;
+          return true;
+        },
+      });
 
-    expect(await executeBatch(adapter)).toBe("submitted");
-    expect(submissions()).toBeGreaterThan(0);
-    expect(native.engine.status).toBe("live");
-    // The binding's engine reading is taken once per effect admission: the
-    // whole batch is admitted exactly once, not per statement.
-    expect(engineReads).toBe(1);
-  });
+      expect(await executeBatch(adapter)).toBe("submitted");
+      expect(submissions()).toBeGreaterThan(0);
+      expect(native.engine.status).toBe("live");
+      // D2′: the binding's engine reading is taken once per admission after an
+      // untrusted path ran, never on a trusted-only transaction: the whole
+      // batch is admitted exactly once, not per statement.
+      expect(engineReads).toBe(admissionReads);
+    },
+  );
 
   it("records the batch's rejection on the binding before its caller resumes", async () => {
     const failure = batch.failure();
     const { adapter } = batch.open(failure);
     const native = resolveNativeTransactionState({});
-    // The engine reads open when the batch is admitted, then as the batch's
-    // own failure left it.
-    let engineReads = 0;
+    // A trusted-only transaction reads the engine first in the batch
+    // failure's own turn (D2′), as that failure left it.
     bind(adapter, native, {
-      engineOpen: () =>
-        engineReads++ === 0 ? true : batch.engineOpenAfterFailure,
+      engineOpen: () => batch.engineOpenAfterFailure,
     });
 
     expect(await executeBatch(adapter)).toBe(failure);

@@ -423,14 +423,28 @@ export function markNativeTransactionNeedsProbe(
   if (native.engine.status === "live") {
     native.engine.status = "needs-probe";
     native.engine.failure = { cause };
+  } else if (native.engine.status === "needs-probe") {
+    // A newer uncertainty: a fresh record, so a probe started for the older
+    // one cannot clear it. The first cause stays the reported one.
+    native.engine.failure = { cause: native.engine.failure?.cause ?? cause };
   }
 }
 
-/** Clears a pending liveness probe after `SELECT 1` succeeded. */
+/**
+ * Clears the pending liveness uncertainty `pending` after a probe started for
+ * it succeeded, only while `pending` is still the current uncertainty: never
+ * over an ended, aborted or doomed transaction, and never over a newer
+ * uncertainty recorded while the probe ran.
+ */
 export function clearNativeTransactionNeedsProbe(
   native: NativeTransactionState,
+  pending: NativeTransactionState["engine"]["failure"],
 ): void {
-  if (native.engine.status === "needs-probe") {
+  if (
+    native.engine.status === "needs-probe" &&
+    native.engine.failure === pending &&
+    native.doom.failure === undefined
+  ) {
     native.engine.status = "live";
     native.engine.failure = undefined;
   }

@@ -138,6 +138,7 @@ import {
   endSyncFulfilledCapture,
   RESOLVED_VOID_PROMISE,
 } from "./sync-promise";
+import { admission, FAST, isAdmissionRefusal } from "./transaction-decision";
 import {
   type AdapterBackend,
   type GraphBackend,
@@ -164,10 +165,6 @@ const GATE_RAW: unique symbol = Symbol("typegraph.gateRaw");
 const GATE_STATE: unique symbol = Symbol("typegraph.gateState");
 const GATE_OWNER_OP: unique symbol = Symbol("typegraph.gateOwnerOp");
 const GATE_CACHES: unique symbol = Symbol("typegraph.gateCaches");
-// Flip to true only for the local D2′ measurement build.
-const PROBE_ONLY_AFTER_UNTRUSTED: Readonly<{ enabled: boolean }> = {
-  enabled: false,
-};
 
 function markUntrustedMemberPath(native: NativeTransactionState): void {
   native.untrustedRan = true;
@@ -389,7 +386,6 @@ export function takeSlotCleanupGrant(
 export type DispatchKind = "read" | "control" | "effect";
 type DispatchOutcome =
   | Readonly<{ status: "rejected"; error: unknown }>
-  | Readonly<{ status: "probe-live" }>
   | Readonly<{ status: "probe-rejected"; error: unknown }>;
 
 const CHAR_SPACE = 32;
@@ -452,7 +448,16 @@ function hasRecoveredSavepointCause(error: unknown): boolean {
   return false;
 }
 
-/** Admits one physical statement and records its rejection in the driver's turn. */
+/**
+ * Admits one physical statement (R1-SPEC D1) and records its rejection in the
+ * driver's turn (D3). Admission is {@link admission}'s verdict; then, once an
+ * untrusted path has run on the transaction (D2′), the driver's synchronous
+ * engine-open reading must confirm the transaction before ANY ordinary
+ * dispatch, savepoint opening included: only an untrusted path can end a
+ * SQLite transaction silently, and a statement sent after that runs in
+ * autocommit (or `SAVEPOINT` opens a new transaction). The owning unit's
+ * `ROLLBACK TO` / `RELEASE` are exempt only from the doom and abort checks.
+ */
 export function admitDispatch(
   native: NativeTransactionState,
   kind: DispatchKind,
@@ -462,68 +467,63 @@ export function admitDispatch(
   outcome?: DispatchOutcome,
 ): void {
   if (outcome !== undefined) {
-    if (outcome.status === "probe-live") {
-      clearNativeTransactionNeedsProbe(native);
-      return;
-    }
-    const { error } = outcome;
-    if (outcome.status === "probe-rejected") {
-      if (isEngineOpen?.() === false) {
-        markNativeTransactionEngineEnded(native, error);
-      } else {
-        markNativeTransactionEngineAborted(native, error);
-      }
-      return;
-    }
-    if (isEngineOpen?.() === false) {
-      markNativeTransactionEngineEnded(native, error);
-    } else if (
-      carriesEngineSqlState(error) &&
-      !hasRecoveredSavepointCause(error)
-    ) {
-      const frame = activeSavepointFrame(native);
-      if (frame === undefined) {
-        const engineSavepoint = native.engineSavepointRecoveries.at(-1);
-        if (engineSavepoint === undefined) {
-          markNativeTransactionEngineAborted(native, error);
-        } else {
-          engineSavepoint.failure ??= { cause: error };
-        }
-      } else {
-        frame.status = "aborted";
-        frame.failure ??= { cause: error };
-      }
-    } else if (
-      kind !== "effect" &&
-      (!(error instanceof TypeGraphError) ||
-        error instanceof DatabaseOperationError)
-    ) {
-      markNativeTransactionNeedsProbe(native, error);
-    }
+    recordDispatchFailure(native, kind, isEngineOpen, outcome);
     return;
   }
   if (isClosed) throw new TransactionClosedError();
-  if (native.engine.status === "ended") {
-    throw new TransactionDoomedError({ cause: native.engine.failure?.cause });
-  }
-  if (cleanup === "rollback" || cleanup === "release") return;
-  if (native.engine.status === "aborted" || native.doom.failure !== undefined) {
-    throw new TransactionDoomedError({
-      cause: native.engine.failure?.cause ?? native.doom.failure?.cause,
-    });
-  }
-  const frame = activeSavepointFrame(native);
-  if (frame !== undefined && frame.status !== "open") {
-    throw new TransactionDoomedError({ cause: frame.failure?.cause });
-  }
-  if (
-    kind === "effect" &&
-    (!PROBE_ONLY_AFTER_UNTRUSTED.enabled || native.untrustedRan) &&
-    isEngineOpen?.() === false
-  ) {
+  const decision = admission(native, cleanup);
+  if (isAdmissionRefusal(decision)) throw decision;
+  if (decision === "unit-cleanup" && cleanup !== "open-guarded") return;
+  if (native.untrustedRan && isEngineOpen?.() === false) {
     const failure = new Error("The SQLite engine ended this transaction.");
     markNativeTransactionEngineEnded(native, failure);
     throw new TransactionDoomedError({ cause: failure });
+  }
+}
+
+/**
+ * THE termination classifier (D3): the only writer of `engine.status` for a
+ * driver-reported failure, run in the turn the driver reports it.
+ */
+function recordDispatchFailure(
+  native: NativeTransactionState,
+  kind: DispatchKind,
+  isEngineOpen: (() => boolean) | undefined,
+  outcome: DispatchOutcome,
+): void {
+  const { error } = outcome;
+  if (outcome.status === "probe-rejected") {
+    if (isEngineOpen?.() === false) {
+      markNativeTransactionEngineEnded(native, error);
+    } else {
+      markNativeTransactionEngineAborted(native, error);
+    }
+    return;
+  }
+  if (isEngineOpen?.() === false) {
+    markNativeTransactionEngineEnded(native, error);
+  } else if (
+    carriesEngineSqlState(error) &&
+    !hasRecoveredSavepointCause(error)
+  ) {
+    const frame = activeSavepointFrame(native);
+    if (frame === undefined) {
+      const engineSavepoint = native.engineSavepointRecoveries.at(-1);
+      if (engineSavepoint === undefined) {
+        markNativeTransactionEngineAborted(native, error);
+      } else {
+        engineSavepoint.failure ??= { cause: error };
+      }
+    } else {
+      frame.status = "aborted";
+      frame.failure ??= { cause: error };
+    }
+  } else if (
+    kind !== "effect" &&
+    (!(error instanceof TypeGraphError) ||
+      error instanceof DatabaseOperationError)
+  ) {
+    markNativeTransactionNeedsProbe(native, error);
   }
 }
 
@@ -1162,57 +1162,34 @@ function admitMember(
   state: GateState,
   cleanup: GateSavepointCleanup | undefined,
 ): "ok" | "needs-probe" {
-  const { native } = state;
-  if (native.engine.status === "ended") {
-    throw new TransactionDoomedError({
-      cause: native.engine.failure?.cause ?? native.doom.failure?.cause,
-    });
-  }
-  if (cleanup === undefined && native.engineSavepointRecoveries.length > 0) {
-    const engineSavepointFailure =
-      native.engineSavepointRecoveries.at(-1)?.failure;
-    if (engineSavepointFailure !== undefined) {
-      throw new TransactionDoomedError({ cause: engineSavepointFailure.cause });
-    }
-  }
-  if (cleanup !== undefined) {
-    if (cleanup.kind === "open-guarded" || cleanup.kind === "rollback") {
-      if (native.engine.status === "aborted") {
-        throw new TransactionDoomedError({
-          cause: native.engine.failure?.cause ?? native.doom.failure?.cause,
-        });
-      }
-      return "ok";
-    }
-    // Owned `RELEASE SAVEPOINT` — either normal release (caller verified frame
-    // open) or post-rollback release (cleanup after successful ROLLBACK TO).
-    return "ok";
-  }
-  if (native.doom.failure !== undefined) {
-    throw new TransactionDoomedError({ cause: native.doom.failure.cause });
-  }
-  if (native.engine.status === "aborted") {
-    throw new TransactionDoomedError({ cause: native.engine.failure?.cause });
-  }
-  const frame = activeSavepointFrame(native);
-  if (frame !== undefined && frame.status !== "open") {
-    throw new TransactionDoomedError({ cause: frame.failure?.cause });
-  }
-  if (native.engine.status === "needs-probe") {
-    return "needs-probe";
-  }
-  return "ok";
+  const decision = admission(state.native, cleanup?.kind);
+  if (isAdmissionRefusal(decision)) throw decision;
+  return decision === "needs-probe" ? "needs-probe" : "ok";
 }
 
+/**
+ * Starts, or joins, the liveness probe for the uncertainty pending now.
+ *
+ * The probe is admitted with `admission(native, "probe")`: it refuses once
+ * the transaction ended, aborted or was doomed. A successful probe clears
+ * only the uncertainty it was started for, and only while that uncertainty is
+ * still current (`clearNativeTransactionNeedsProbe`): it never overwrites an
+ * ended, aborted or doomed state, and a probe started before a newer
+ * uncertainty cannot clear it. A probe establishes liveness only: it never
+ * clears an effect failure, which continuation still needs (N) or (R) for.
+ */
 function startOrJoinLivenessProbe(state: GateState): Promise<void> {
   if (state.probePromise !== undefined) {
     return state.probePromise;
   }
   const { raw, native } = state;
-  const originalCause = native.engine.failure?.cause;
+  const pending = native.engine.failure;
+  const originalCause = pending?.cause;
   const probeQuery = asCompiledControlRowsSql(sql`SELECT 1`);
   const probe = Promise.resolve().then(async () => {
     try {
+      const decision = admission(native, "probe");
+      if (isAdmissionRefusal(decision)) throw decision;
       let execution: Promise<unknown>;
       state.probeDispatchQuery = probeQuery;
       try {
@@ -1221,10 +1198,9 @@ function startOrJoinLivenessProbe(state: GateState): Promise<void> {
         state.probeDispatchQuery = undefined;
       }
       await execution;
-      admitDispatch(native, "control", false, undefined, undefined, {
-        status: "probe-live",
-      });
+      clearNativeTransactionNeedsProbe(native, pending);
     } catch (probeError) {
+      if (probeError instanceof TransactionDoomedError) throw probeError;
       const cause = originalCause ?? probeError;
       admitDispatch(
         native,
@@ -1281,13 +1257,9 @@ function executeGatedMethod(
   /* @testGateCall state, member, args[0], "bundled-prototype" */
   const native = state.native;
   if (!memberTrustedBundled) markUntrustedMemberPath(native);
-  if (
-    cleanup === undefined &&
-    native.doom.failure === undefined &&
-    native.engine.status === "live" &&
-    native.savepointFrames.length === 0
-  ) {
-    // Fast path: live transaction, no open savepoint frame, not a cleanup call.
+  if (admission(native, cleanup?.kind) === FAST) {
+    // Fast path: the one admission decision found nothing to attribute,
+    // clean up or probe.
     if (kind !== "effect") {
       try {
         const result: unknown = Reflect.apply(fn, target, args);
@@ -1655,11 +1627,7 @@ function createFastBundledCommandPort(
 
   const gatedExecute: GraphCommandPort["execute"] = (command, context) => {
     /* @testGateCall state, "commands.execute", command, "fast-command-port" */
-    if (
-      native.doom.failure === undefined &&
-      native.engine.status === "live" &&
-      native.savepointFrames.length === 0
-    ) {
+    if (admission(native, undefined) === FAST) {
       const targetOwner = ownerOp ?? resolveOnlyActiveOwner(native);
       try {
         beginSyncFulfilledCapture();
@@ -2819,12 +2787,7 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
         /* @testGateCall state, key, a0, "lazy-in-place" */
         const statementKind = classifyRawCall(key, a0);
         const cleanup = resolveRawCleanup(key, a0, native);
-        if (
-          cleanup !== undefined ||
-          native.doom.failure !== undefined ||
-          native.engine.status !== "live" ||
-          native.savepointFrames.length > 0
-        ) {
+        if (admission(native, cleanup?.kind) !== FAST) {
           return runSlowInPlace(
             state,
             this,
@@ -2996,11 +2959,7 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
             // eslint-disable-next-line prefer-rest-params -- avoid rest-array allocation on the 0-3 arg hot path
             (Array.prototype.slice.call(arguments) as unknown[])
           : undefined;
-        if (
-          native.doom.failure !== undefined ||
-          native.engine.status !== "live" ||
-          native.savepointFrames.length > 0
-        ) {
+        if (admission(native, undefined) !== FAST) {
           return runSlowInPlace(
             state,
             this,
@@ -3068,11 +3027,7 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
           // eslint-disable-next-line prefer-rest-params -- avoid rest-array allocation on the 0-3 arg hot path
           (Array.prototype.slice.call(arguments) as unknown[])
         : undefined;
-      if (
-        native.doom.failure !== undefined ||
-        native.engine.status !== "live" ||
-        native.savepointFrames.length > 0
-      ) {
+      if (admission(native, undefined) !== FAST) {
         return runSlowInPlace(
           state,
           this,

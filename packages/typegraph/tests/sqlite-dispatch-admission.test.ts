@@ -81,6 +81,7 @@ const ENTRY_POINTS: readonly EntryPoint[] = [
     driver: "compiled",
     dispatch: (adapter, id) =>
       requireMember(adapter.executePreparedRunBatch, "executePreparedRunBatch")(
+        requireMember(adapter.dispatch, "dispatch"),
         "INSERT INTO admission_rows (id) VALUES (?)",
         [[id]],
       ),
@@ -137,7 +138,10 @@ function bind(
     dispatchNative: native,
     dispatchClosed: options.closed ?? false,
     dispatchEngineOpen: () =>
-      options.engineEndsInDispatch !== true || engineReads++ === 0,
+      options.engineEndsInDispatch !== true ||
+      // D2′: only a transaction an untrusted path ran on reads the engine
+      // at admission; a trusted one reads it first in the failure's turn.
+      (native?.untrustedRan === true && engineReads++ === 0),
     dispatchGrantedQuery: undefined,
     dispatchGrantedCleanup: undefined,
   };

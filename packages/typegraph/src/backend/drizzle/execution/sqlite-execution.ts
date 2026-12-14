@@ -11,6 +11,7 @@ import {
   admitSlotDispatch,
   classifyDispatchSql,
   type DispatchKind,
+  type DispatchSlot,
   isDispatchSlotActive,
   noteCompiledCleanupGrant,
   rejectSlotDispatch,
@@ -159,33 +160,38 @@ export type SqliteExecutionProfile = Readonly<{
 
 export type SqliteExecutionAdapter = DispatchAdmitting &
   Readonly<
-  SqlExecutionAdapter & {
-    clearStatementCache: () => void;
-    profile: SqliteExecutionProfile;
-    /** Executes a compiled single-row query through the prepared-statement cache. */
-    executeCompiledGet?: <TRow>(
-      compiledQuery: CompiledSqlQuery,
-    ) => Promise<TRow | undefined>;
-    /** Synchronously executes a compiled single-row query through the prepared-statement cache. */
-    executeCompiledGetSync?: <TRow>(
-      compiledQuery: CompiledSqlQuery,
-    ) => TRow | undefined;
-    /**
-     * Executes a compiled statement that returns no rows through the
-     * prepared-statement cache. Present only on synchronous drivers with a
-     * preparable client — the CRUD write path falls back to drizzle's
-     * `db.run()` when absent.
-     */
-    executeCompiledRun?: (compiledQuery: CompiledSqlQuery) => Promise<void>;
-    /** Rebinds one cached non-reader statement for every parameter row. */
-    executePreparedRunBatch?: (
-      sqlText: string,
-      params: readonly (readonly unknown[])[],
-    ) => Promise<void>;
-    /** Runs one statement through Drizzle on a driver with no compiled run. */
-    runDrizzle?: (query: ExecutableSql) => Promise<void>;
-  }
->;
+    SqlExecutionAdapter & {
+      clearStatementCache: () => void;
+      profile: SqliteExecutionProfile;
+      /** Executes a compiled single-row query through the prepared-statement cache. */
+      executeCompiledGet?: <TRow>(
+        compiledQuery: CompiledSqlQuery,
+      ) => Promise<TRow | undefined>;
+      /** Synchronously executes a compiled single-row query through the prepared-statement cache. */
+      executeCompiledGetSync?: <TRow>(
+        compiledQuery: CompiledSqlQuery,
+      ) => TRow | undefined;
+      /**
+       * Executes a compiled statement that returns no rows through the
+       * prepared-statement cache. Present only on synchronous drivers with a
+       * preparable client — the CRUD write path falls back to drizzle's
+       * `db.run()` when absent.
+       */
+      executeCompiledRun?: (compiledQuery: CompiledSqlQuery) => Promise<void>;
+      /**
+       * Rebinds one cached non-reader statement for every parameter row, each
+       * row a physical dispatch admitted on `binding`: the transaction binding
+       * the caller was constructed with, never one attached to the adapter.
+       */
+      executePreparedRunBatch?: (
+        binding: DispatchSlot,
+        sqlText: string,
+        params: readonly (readonly unknown[])[],
+      ) => Promise<void>;
+      /** Runs one statement through Drizzle on a driver with no compiled run. */
+      runDrizzle?: (query: ExecutableSql) => Promise<void>;
+    }
+  >;
 
 function isD1Client(client: unknown): client is D1Client {
   if (typeof client !== "object" || client === null) return false;
@@ -645,7 +651,7 @@ async function runAdmittedDrizzle<TRow>(
       await db.run(query);
       return [];
     }
-    return (await db.all(query));
+    return await db.all(query);
   } catch (error) {
     rejectAdapterDispatch(adapter, kind, error);
     throw error;
@@ -695,7 +701,7 @@ export function createSqliteExecutionAdapter(
 
   // Assigned once by the branch that builds the adapter; its own members read
   // the transaction binding it carries only when they run.
-   
+
   let adapter: SqliteExecutionAdapter;
 
   function compile(query: ExecutableSql): CompiledSqlQuery {
@@ -820,6 +826,7 @@ export function createSqliteExecutionAdapter(
     }
 
     function executePreparedRunBatch(
+      binding: DispatchSlot,
       sqlText: string,
       parameterRows: readonly (readonly unknown[])[],
     ): Promise<void> {
@@ -834,18 +841,13 @@ export function createSqliteExecutionAdapter(
           "Trusted SQLite import requires a prepared statement run() method.",
         );
       }
-      const slot = adapter.dispatch;
-      const activeSlot =
-        slot !== undefined && isDispatchSlotActive(slot) ? slot : undefined;
       const kind = classifyDispatchSql(sqlText);
       for (const params of parameterRows) {
-        if (activeSlot !== undefined) admitSlotDispatch(activeSlot, kind);
+        admitSlotDispatch(binding, kind);
         try {
           preparedStatement.run(...params);
         } catch (error) {
-          if (activeSlot !== undefined) {
-            rejectSlotDispatch(activeSlot, kind, error);
-          }
+          rejectSlotDispatch(binding, kind, error);
           throw error;
         }
       }

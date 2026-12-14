@@ -469,7 +469,7 @@
           "adapters": 0,
           "admissions": 3,
           "compiles": 5,
-          "probeReads": 8
+          "probeReads": 7
         },
         "dispatchFlattenAllocations": 0,
         "gateAndAdapterAllocations": 151,
@@ -481,7 +481,7 @@
           "adapters": 0,
           "admissions": 1,
           "compiles": 3,
-          "probeReads": 10
+          "probeReads": 9
         },
         "dispatchFlattenAllocations": 1,
         "gateAndAdapterAllocations": 162,
@@ -493,7 +493,7 @@
           "adapters": 0,
           "admissions": 3,
           "compiles": 5,
-          "probeReads": 12
+          "probeReads": 9
         },
         "dispatchFlattenAllocations": 3,
         "gateAndAdapterAllocations": 203,
@@ -505,7 +505,7 @@
           "adapters": 0,
           "admissions": 3,
           "compiles": 5,
-          "probeReads": 10
+          "probeReads": 9
         },
         "dispatchFlattenAllocations": 3,
         "gateAndAdapterAllocations": 193,
@@ -517,7 +517,7 @@
           "adapters": 0,
           "admissions": 7,
           "compiles": 9,
-          "probeReads": 12
+          "probeReads": 9
         },
         "dispatchFlattenAllocations": 7,
         "gateAndAdapterAllocations": 269,
@@ -529,7 +529,7 @@
           "adapters": 0,
           "admissions": 7,
           "compiles": 9,
-          "probeReads": 12
+          "probeReads": 7
         },
         "dispatchFlattenAllocations": 2,
         "gateAndAdapterAllocations": 197,
@@ -541,7 +541,7 @@
           "adapters": 0,
           "admissions": 8,
           "compiles": 10,
-          "probeReads": 12
+          "probeReads": 7
         },
         "dispatchFlattenAllocations": 3,
         "gateAndAdapterAllocations": 234,
@@ -553,7 +553,7 @@
           "adapters": 0,
           "admissions": 7,
           "compiles": 9,
-          "probeReads": 14
+          "probeReads": 9
         },
         "dispatchFlattenAllocations": 2,
         "gateAndAdapterAllocations": 226,
@@ -565,7 +565,7 @@
           "adapters": 0,
           "admissions": 9,
           "compiles": 11,
-          "probeReads": 16
+          "probeReads": 9
         },
         "dispatchFlattenAllocations": 4,
         "gateAndAdapterAllocations": 254,
@@ -577,7 +577,7 @@
           "adapters": 0,
           "admissions": 8,
           "compiles": 10,
-          "probeReads": 14
+          "probeReads": 9
         },
         "dispatchFlattenAllocations": 3,
         "gateAndAdapterAllocations": 240,
@@ -589,7 +589,7 @@
           "adapters": 0,
           "admissions": 12,
           "compiles": 14,
-          "probeReads": 16
+          "probeReads": 9
         },
         "dispatchFlattenAllocations": 7,
         "gateAndAdapterAllocations": 290,
