@@ -1,4 +1,4 @@
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { Session } from "node:inspector/promises";
 
 import type BetterSqlite3 from "better-sqlite3";
@@ -135,49 +135,85 @@ type Counts = Readonly<{
   probeReads: number;
 }>;
 
-type CellCounts = Readonly<Record<string, Counts>>;
+/**
+ * One cell's committed measurement: its counts, and its sampled allocations
+ * in total, in the gate and execution-adapter modules, and in the profiler's
+ * own frames.
+ */
+type FixtureCell = Readonly<{
+  counts: Counts;
+  /** Every sampled allocation outside the instrumentation's own frames. */
+  allocationTotal: number;
+  /** Gate and execution-adapter allocations, the SQL flatten excluded. */
+  gateAndAdapterAllocations: number;
+  /** The SQL text flatten `classifyDispatchSql` pays on first read. */
+  dispatchFlattenAllocations: number;
+  /** The profiler's and this counter's own wrappers' allocations. */
+  instrumentationAllocations: number;
+}>;
 
-/** Measured by running this exact test against dff93bcc's unchanged src. */
-const BASELINE_COUNTS: Readonly<Record<string, CellCounts>> = {
-  sqlite: {
-    "h0.rootCreate": { compiles: 1, adapters: 0, admissions: 0, probeReads: 0 },
-    "h0.rootUpdate": { compiles: 5, adapters: 0, admissions: 0, probeReads: 7 },
-    "h0.txCreate1": { compiles: 3, adapters: 0, admissions: 0, probeReads: 9 },
-    "h0.txCreate3": { compiles: 5, adapters: 0, admissions: 0, probeReads: 9 },
-    "h0.txUpdate1": { compiles: 5, adapters: 0, admissions: 0, probeReads: 9 },
-    "h0.txUpdate3": { compiles: 9, adapters: 0, admissions: 0, probeReads: 9 },
-    "h1.rootCreate": { compiles: 9, adapters: 0, admissions: 0, probeReads: 7 },
-    "h1.rootUpdate": {
-      compiles: 10,
-      adapters: 0,
-      admissions: 0,
-      probeReads: 7,
-    },
-    "h1.txCreate1": { compiles: 9, adapters: 0, admissions: 0, probeReads: 9 },
-    "h1.txCreate3": { compiles: 11, adapters: 0, admissions: 0, probeReads: 9 },
-    "h1.txUpdate1": { compiles: 10, adapters: 0, admissions: 0, probeReads: 9 },
-    "h1.txUpdate3": { compiles: 14, adapters: 0, admissions: 0, probeReads: 9 },
-  },
-  pglite: {
-    "h0.rootCreate": { compiles: 1, adapters: 0, admissions: 0, probeReads: 0 },
-    "h0.rootUpdate": { compiles: 3, adapters: 5, admissions: 0, probeReads: 0 },
-    "h0.txCreate1": { compiles: 1, adapters: 5, admissions: 0, probeReads: 0 },
-    "h0.txCreate3": { compiles: 3, adapters: 5, admissions: 0, probeReads: 0 },
-    "h0.txUpdate1": { compiles: 3, adapters: 5, admissions: 0, probeReads: 0 },
-    "h0.txUpdate3": { compiles: 7, adapters: 5, admissions: 0, probeReads: 0 },
-    "h1.rootCreate": { compiles: 9, adapters: 5, admissions: 0, probeReads: 0 },
-    "h1.rootUpdate": {
-      compiles: 10,
-      adapters: 5,
-      admissions: 0,
-      probeReads: 0,
-    },
-    "h1.txCreate1": { compiles: 9, adapters: 5, admissions: 0, probeReads: 0 },
-    "h1.txCreate3": { compiles: 12, adapters: 5, admissions: 0, probeReads: 0 },
-    "h1.txUpdate1": { compiles: 10, adapters: 5, admissions: 0, probeReads: 0 },
-    "h1.txUpdate3": { compiles: 15, adapters: 5, admissions: 0, probeReads: 0 },
-  },
-};
+/**
+ * How far one engine's sampled allocations move between runs of the same
+ * unchanged tree: the control measurement of dff93bcc run four times.
+ */
+type ControlSpread = Readonly<{ gateAndAdapter: number; total: number }>;
+
+type FixtureTree = Readonly<
+  Record<string, Readonly<Record<string, FixtureCell>>>
+>;
+
+/**
+ * The committed fixture: `base` is this exact test run against dff93bcc's
+ * unchanged `src` (the integration branch before dispatch admission), and
+ * `head` is the same test run against this tree. To regenerate either half,
+ * run this file with `DISPATCH_ALLOCATION_COUNTS_FILE` naming an output
+ * path, in that tree (for `base`, copy this file and the fixture into a clean
+ * dff93bcc checkout's `packages/typegraph/tests`), and copy the output's
+ * `fixture` object into the matching half of the fixture. `control` is the
+ * largest per-cell difference between any two of four runs of dff93bcc in the
+ * gate-and-adapter allocation sum and in the allocation total, per engine;
+ * regenerate it by running the base four times and taking those maxima.
+ *
+ * The total's run-to-run movement is not confined to the profiler's own
+ * frames: PGlite's emscripten file-system work and V8 inlining move tens of
+ * samples between runs of the same tree (up to about a hundred on PGlite).
+ * The gate-and-adapter sum, the modules dispatch admission changed, moves by
+ * about a dozen samples at most.
+ * Every total here excludes the instrumentation's own frames (the profiler
+ * and this counter's wrappers, which allocate only on a tree they wrap).
+ */
+const FIXTURE = JSON.parse(
+  readFileSync(
+    new URL("fixtures/transaction-dispatch-counts.json", import.meta.url),
+    "utf8",
+  ),
+) as Readonly<{
+  base: FixtureTree;
+  head: FixtureTree;
+  control: Readonly<Record<string, ControlSpread>>;
+}>;
+
+/**
+ * Frames that belong to the measurement, not the measured write: the heap
+ * profiler's own (the inspector session's `post`) and this counter's own
+ * admission-counting wrappers, which exist only on a tree with dispatch
+ * admission.
+ */
+function isInstrumentationFrame(url: string): boolean {
+  return (
+    url.startsWith("node:inspector") ||
+    url.endsWith("/transaction-dispatch-allocation-counts.test.ts")
+  );
+}
+
+/**
+ * The frame where the first read of freshly concatenated SQL text flattens
+ * it. Before dispatch admission the driver path paid the same flatten in a
+ * builtin frame (the statement cache's `Map.get` on SQLite, a builtin on
+ * PGlite); admission reads the text first, so the flatten moves here.
+ */
+const DISPATCH_FLATTEN_FRAME =
+  "src/backend/transaction-gate.ts:classifyDispatchSql";
 
 const GATE_AND_ADAPTER_MODULE =
   /\/src\/backend\/(?:transaction-gate|lazy-backend|drizzle\/(?:sqlite|postgres)|drizzle\/execution\/[\w-]+)\.ts$/;
@@ -201,6 +237,7 @@ type SamplingProfile = Readonly<{
 function sampledAllocations(profile: SamplingProfile): Readonly<{
   gateAndAdapter: Record<string, number>;
   byFrame: Record<string, number>;
+  instrumentation: number;
   all: number;
 }> {
   const frames = new Map<number, SamplingNode["callFrame"]>();
@@ -212,6 +249,7 @@ function sampledAllocations(profile: SamplingProfile): Readonly<{
   }
   const gateAndAdapter: Record<string, number> = {};
   const byFrame: Record<string, number> = {};
+  let instrumentation = 0;
   for (const sample of profile.samples) {
     const frame = frames.get(sample.nodeId);
     if (frame === undefined) continue;
@@ -222,11 +260,17 @@ function sampledAllocations(profile: SamplingProfile): Readonly<{
       : frame.url.slice(sourceIndex + 1);
     const key = `${file}:${frame.functionName === "" ? "(anonymous)" : frame.functionName}`;
     byFrame[key] = (byFrame[key] ?? 0) + 1;
+    if (isInstrumentationFrame(frame.url)) instrumentation += 1;
     if (GATE_AND_ADAPTER_MODULE.test(frame.url)) {
       gateAndAdapter[key] = (gateAndAdapter[key] ?? 0) + 1;
     }
   }
-  return { gateAndAdapter, byFrame, all: profile.samples.length };
+  return {
+    gateAndAdapter,
+    byFrame,
+    instrumentation,
+    all: profile.samples.length,
+  };
 }
 
 type Cell = Readonly<{
@@ -237,6 +281,7 @@ type Cell = Readonly<{
 type Measured = Readonly<{
   counts: Counts;
   allocationTotal: number;
+  instrumentationAllocations: number;
   allocations: Readonly<Record<string, number>>;
   allocationsByFrame: Readonly<Record<string, number>>;
 }>;
@@ -279,10 +324,12 @@ async function measureCell(
     const sampled = sampledAllocations(profile);
     if (fewest === undefined || sampled.all < fewest.all) fewest = sampled;
   }
-  const { gateAndAdapter, byFrame, all } = requireDefined(fewest);
+  const { gateAndAdapter, byFrame, instrumentation, all } =
+    requireDefined(fewest);
   return {
     counts,
     allocationTotal: all,
+    instrumentationAllocations: instrumentation,
     allocations: gateAndAdapter,
     allocationsByFrame: byFrame,
   };
@@ -406,41 +453,87 @@ it(
       } finally {
         await pglite.backend.close();
       }
-      const report = JSON.stringify({
-        sqlite: sqliteMeasured,
-        pglite: pgliteMeasured,
-      });
-      const reportPath = process.env["DISPATCH_ALLOCATION_COUNTS_FILE"];
-      if (reportPath !== undefined) writeFileSync(reportPath, report);
-      const summary: Record<string, string> = {};
-      for (const [dialect, measured] of Object.entries({
-        sqlite: sqliteMeasured,
-        pglite: pgliteMeasured,
-      })) {
-        for (const [cell, { counts, allocationTotal }] of Object.entries(
-          measured,
-        )) {
-          summary[`${dialect}.${cell}`] =
-            `compiles=${counts.compiles} adapters=${counts.adapters} admissions=${counts.admissions} probeReads=${counts.probeReads} allocations=${allocationTotal}`;
+      const live: Readonly<Record<string, Readonly<Record<string, Measured>>>> =
+        { sqlite: sqliteMeasured, pglite: pgliteMeasured };
+      const fixture: Record<string, Record<string, FixtureCell>> = {};
+      for (const [dialect, measured] of Object.entries(live)) {
+        const cells: Record<string, FixtureCell> = {};
+        for (const [cell, value] of Object.entries(measured)) {
+          const flatten = value.allocations[DISPATCH_FLATTEN_FRAME] ?? 0;
+          cells[cell] = {
+            counts: value.counts,
+            allocationTotal:
+              value.allocationTotal - value.instrumentationAllocations,
+            gateAndAdapterAllocations:
+              Object.values(value.allocations).reduce(
+                (sum, count) => sum + count,
+                0,
+              ) - flatten,
+            dispatchFlattenAllocations: flatten,
+            instrumentationAllocations: value.instrumentationAllocations,
+          };
         }
+        fixture[dialect] = cells;
       }
+      const reportPath = process.env["DISPATCH_ALLOCATION_COUNTS_FILE"];
+      if (reportPath !== undefined)
+        writeFileSync(reportPath, JSON.stringify({ fixture, measured: live }));
       process.stdout.write(
-        `DISPATCH_ALLOCATION_COUNTS ${JSON.stringify(summary, undefined, 1)}\n`,
+        `DISPATCH_ALLOCATION_COUNTS ${JSON.stringify(fixture, undefined, 1)}\n`,
       );
-      for (const [dialect, measured] of Object.entries({
-        sqlite: sqliteMeasured,
-        pglite: pgliteMeasured,
-      })) {
-        const baselineCells = requireDefined(BASELINE_COUNTS[dialect]);
-        for (const [cell, { counts }] of Object.entries(measured)) {
-          const baseline = baselineCells[cell];
-          expect(baseline, `${dialect}.${cell}`).toBeDefined();
-          for (const field of ["compiles", "adapters"] as const) {
-            expect(
-              counts[field],
-              `${dialect}.${cell}.${field}`,
-            ).toBeLessThanOrEqual(baseline?.[field] ?? -1);
-          }
+      for (const [dialect, cells] of Object.entries(fixture)) {
+        const baseCells = requireDefined(FIXTURE.base[dialect]);
+        const headCells = requireDefined(FIXTURE.head[dialect]);
+        const control = requireDefined(FIXTURE.control[dialect]);
+        expect(Object.keys(cells).toSorted()).toEqual(
+          Object.keys(baseCells).toSorted(),
+        );
+        for (const [cell, measured] of Object.entries(cells)) {
+          const label = `${dialect}.${cell}`;
+          const base = requireDefined(baseCells[cell]);
+          const head = requireDefined(headCells[cell]);
+          // No new compile or execution adapter object per trusted write.
+          expect(
+            measured.counts.compiles,
+            `${label}.compiles`,
+          ).toBeLessThanOrEqual(base.counts.compiles);
+          expect(
+            measured.counts.adapters,
+            `${label}.adapters`,
+          ).toBeLessThanOrEqual(base.counts.adapters);
+          // Admissions and driver probe reads are exactly this tree's: one
+          // admission per physical dispatch on a bound slot, and the D2
+          // reads on top of every read dff93bcc already made.
+          expect(measured.counts.admissions, `${label}.admissions`).toBe(
+            head.counts.admissions,
+          );
+          expect(measured.counts.probeReads, `${label}.probeReads`).toBe(
+            head.counts.probeReads,
+          );
+          expect(
+            measured.counts.probeReads,
+            `${label}.probeReads over base`,
+          ).toBeGreaterThanOrEqual(base.counts.probeReads);
+          // Allocations in the gate and execution-adapter modules stay at
+          // dff93bcc's, within that sum's own run-to-run movement; the SQL
+          // flatten admission's classification pays, moved from the driver
+          // path's builtin frame, is at most one per admitted dispatch; and
+          // the total outside the instrumentation stays within the control's
+          // total movement.
+          expect(
+            measured.gateAndAdapterAllocations,
+            `${label}.gateAndAdapterAllocations`,
+          ).toBeLessThanOrEqual(
+            base.gateAndAdapterAllocations + control.gateAndAdapter,
+          );
+          expect(
+            measured.dispatchFlattenAllocations,
+            `${label}.dispatchFlattenAllocations`,
+          ).toBeLessThanOrEqual(measured.counts.admissions);
+          expect(
+            measured.allocationTotal,
+            `${label}.allocationTotal`,
+          ).toBeLessThanOrEqual(base.allocationTotal + control.total);
         }
       }
     } finally {
