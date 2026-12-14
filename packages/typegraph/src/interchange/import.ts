@@ -200,7 +200,10 @@ import {
   constraintFenceRefusal,
   type WriteTransactionMode,
 } from "../store/operations/write-transaction";
-import { runRecordedTransactionSavepoint } from "../store/recorded-capture";
+import {
+  collectRecordedIdentityTransitionNotes,
+  runRecordedTransactionSavepoint,
+} from "../store/recorded-capture";
 import { type GraphWriteLock } from "../store/recorded-capture/clock";
 import {
   storeBackend,
@@ -2629,9 +2632,6 @@ type NodeWindowEndFrame = Pick<
   | "applyNodeWindowEnd"
 >;
 
-// Keep collection bound to this module copy's recorded capture scope.
-const recordedCaptureModule = import("../store/recorded-capture");
-
 /**
  * Runs one node update's row write under the identity half of the window end
  * its document states, so the two stand or fall together.
@@ -2667,8 +2667,6 @@ async function updateNodeUnderWindowEnd(
     !frame.statementExecution.supported ||
     isSavepointlessSession(frame.target)
   ) {
-    const { collectRecordedIdentityTransitionNotes } =
-      await recordedCaptureModule;
     const withdrawWindowEndNote = await collectRecordedIdentityTransitionNotes(
       frame.operation,
       frame.target,
