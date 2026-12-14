@@ -67,7 +67,7 @@ let client: PGlite;
 let db: AnyPgDatabase;
 
 beforeAll(async () => {
-  client = new PGlite();
+  client = await PGlite.create();
   db = drizzle(client);
   await client.exec("CREATE TABLE admission_rows (id TEXT PRIMARY KEY)");
 });
