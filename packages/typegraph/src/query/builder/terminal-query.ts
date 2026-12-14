@@ -96,6 +96,6 @@ export async function executeQueryTerminal(
       }));
     return Number(rows[0]?.[column] ?? 0);
   } finally {
-    exitQueryExecution(config);
+    exitQueryExecution(config, target);
   }
 }

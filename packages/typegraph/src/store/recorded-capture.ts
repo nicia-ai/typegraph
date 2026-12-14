@@ -83,6 +83,7 @@ import {
   closeOperationUnit,
   enterOperation,
   markOperationEffectApplied,
+  openAttemptUnit,
   openBoundTransactionSession,
   openOperationUnit,
   openTransactionSession,
@@ -900,6 +901,7 @@ export async function runRecordedTransactionSavepoint<T>(
   >,
   savepoint: string,
   fn: () => Promise<SavepointDecision<T>>,
+  purpose?: "s4-attempt",
 ): Promise<T> {
   const session = operationEntrySession(entry);
   const native = session?.native;
@@ -916,10 +918,17 @@ export async function runRecordedTransactionSavepoint<T>(
     statementExecution,
   );
   const decoratedGuard = resolveDecoratedSavepointGuard(control);
-  // Refused before the savepoint statement: on a doomed native transaction,
-  // beside another root call still running on the session, or inside another
-  // root call's unit.
-  openOperationUnit(entry);
+  // S4 attempts run without a unit if admission refuses one beside a sibling.
+  // Member settlement then supplies the only continuation proof: a trusted
+  // no-change refusal may continue; an unproved failure reaches S6 and dooms.
+  // Non-attempt callers retain the ordinary unit refusal.
+  if (purpose === "s4-attempt" && !openAttemptUnit(entry)) {
+    // S4 has no restore proof here. The member outcome settles on the call's
+    // owner; mayContinue and settleCall decide whether its failure dooms it.
+    const decision = await fn();
+    return decision.value;
+  }
+  if (purpose !== "s4-attempt") openOperationUnit(entry);
   try {
     const runInnerSavepoint = async (): Promise<
       Readonly<{ value: T; rolledBack: boolean }>

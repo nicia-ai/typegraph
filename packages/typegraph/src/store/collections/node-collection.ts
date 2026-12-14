@@ -606,14 +606,14 @@ export function createNodeCollection<
     ): Promise<Node<N> | undefined> {
       // A read is a call: admitted before its statement, in flight until it
       // settles.
-      enterReadCall(writes, parent);
+      const readBackend = enterReadCall(writes, parent);
       try {
-        const row = await heldBackend.getNode(graphId, kind, id);
+        const row = await readBackend.getNode(graphId, kind, id);
         if (!row) return undefined;
         if (!temporalRowMatcher(options)(row)) return undefined;
         return narrowNode<N>(rowToNode(row));
       } finally {
-        exitReadCall(writes, parent);
+        exitReadCall(writes, parent, readBackend);
       }
     },
 
@@ -623,10 +623,10 @@ export function createNodeCollection<
     ): Promise<readonly (Node<N> | undefined)[]> {
       if (ids.length === 0) return [];
 
-      enterReadCall(writes, parent);
+      const readBackend = enterReadCall(writes, parent);
       try {
         const rowsById = await getNodeRowsByIds(
-          heldBackend,
+          readBackend,
           batchPointRead,
           graphId,
           kind,
@@ -641,7 +641,7 @@ export function createNodeCollection<
           return narrowNode<N>(rowToNode(row));
         });
       } finally {
-        exitReadCall(writes, parent);
+        exitReadCall(writes, parent, readBackend);
       }
     },
 
@@ -979,12 +979,12 @@ export function createNodeCollection<
       if (filter?.limit !== undefined) params.limit = filter.limit;
       if (filter?.offset !== undefined) params.offset = filter.offset;
 
-      enterReadCall(writes, parent);
+      const readBackend = enterReadCall(writes, parent);
       try {
-        const rows = await heldBackend.findNodesByKind(params);
+        const rows = await readBackend.findNodesByKind(params);
         return rows.map((row) => narrowNode<N>(rowToNode(row)));
       } finally {
-        exitReadCall(writes, parent);
+        exitReadCall(writes, parent, readBackend);
       }
     },
 
@@ -997,11 +997,11 @@ export function createNodeCollection<
         kind,
         ...resolveTemporalReadParams(temporal, defaultTemporalMode),
       };
-      enterReadCall(writes, parent);
+      const readBackend = enterReadCall(writes, parent);
       try {
-        return await heldBackend.countNodesByKind(params);
+        return await readBackend.countNodesByKind(params);
       } finally {
-        exitReadCall(writes, parent);
+        exitReadCall(writes, parent, readBackend);
       }
     },
 
@@ -1620,17 +1620,17 @@ export function createNodeCollection<
       constraintName: string,
       props: PropsInput<N["schema"]>,
     ): Promise<Node<N> | undefined> {
-      enterReadCall(writes, parent);
+      const readBackend = enterReadCall(writes, parent);
       try {
         const result = await executeFindByConstraint(
           kind,
           constraintName,
           props,
-          heldBackend,
+          readBackend,
         );
         return result === undefined ? undefined : narrowNode<N>(result);
       } finally {
-        exitReadCall(writes, parent);
+        exitReadCall(writes, parent, readBackend);
       }
     },
 
@@ -1646,19 +1646,19 @@ export function createNodeCollection<
         props: item.props,
       }));
 
-      enterReadCall(writes, parent);
+      const readBackend = enterReadCall(writes, parent);
       try {
         const results = await executeBulkFindByConstraint(
           kind,
           constraintName,
           mappedItems,
-          heldBackend,
+          readBackend,
         );
         return results.map((result) =>
           result === undefined ? undefined : narrowNode<N>(result),
         );
       } finally {
-        exitReadCall(writes, parent);
+        exitReadCall(writes, parent, readBackend);
       }
     },
 
@@ -1675,18 +1675,18 @@ export function createNodeCollection<
         props: item.props,
       }));
 
-      enterReadCall(writes, parent);
+      const readBackend = enterReadCall(writes, parent);
       try {
         const results = await executeBulkFindByIndex(
           kind,
           indexName,
           mappedItems,
-          heldBackend,
+          readBackend,
           options,
         );
         return results.map((bucket) => narrowNodes<N>(bucket));
       } finally {
-        exitReadCall(writes, parent);
+        exitReadCall(writes, parent, readBackend);
       }
     },
 

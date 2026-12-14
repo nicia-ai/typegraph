@@ -19,6 +19,7 @@
  * transaction context, before the object stops being extensible.
  */
 import { CompilerInvariantError } from "../errors";
+import type { NativeTransactionState } from "../store/native-transaction-state";
 import {
   type BundledExecuteStatementFunction,
   recordBundledMemberFunction,
@@ -57,6 +58,33 @@ export type LazyGroupMembers<
 > = UnionToIntersection<ReturnType<Groups[number]["build"]>>;
 
 const LAZY_STATE = Symbol("lazyBackendState");
+const LAZY_DISPATCH_BINDER = Symbol("lazyBackendDispatchBinder");
+
+/** Carries a transaction-local dispatcher binder without changing the lazy member shape. */
+export function registerLazyBackendDispatchBinder(
+  backend: object,
+  binder: (native: NativeTransactionState) => void,
+): boolean {
+  if ((backend as { [LAZY_STATE]?: unknown })[LAZY_STATE] === undefined) {
+    return false;
+  }
+  Object.defineProperty(backend, LAZY_DISPATCH_BINDER, {
+    value: binder,
+    configurable: true,
+  });
+  return true;
+}
+
+/** Reads the private binder through the proxy's direct symbol path. */
+export function lazyBackendDispatchBinder(
+  backend: object,
+): ((native: NativeTransactionState) => void) | undefined {
+  return (
+    backend as {
+      [LAZY_DISPATCH_BINDER]?: (native: NativeTransactionState) => void;
+    }
+  )[LAZY_DISPATCH_BINDER];
+}
 const FLAG_BUNDLED = 1;
 const FLAG_MUTATED = 2;
 const FLAG_HAS_OWN_MEMBERS = 4;
@@ -432,7 +460,7 @@ type EagerKeysByGroup = readonly (readonly string[] | undefined)[];
 let buildingGroupName: string | undefined;
 
 function isPrivateKey(key: PropertyKey): boolean {
-  return key === LAZY_STATE;
+  return key === LAZY_STATE || key === LAZY_DISPATCH_BINDER;
 }
 
 function groupAt<Context>(
@@ -873,6 +901,12 @@ function createLazyHandler<Context>(
       return Reflect.set(target, key, value, receiver);
     },
     defineProperty(target, key, descriptor) {
+      if (key === LAZY_DISPATCH_BINDER) {
+        return Reflect.defineProperty(target, key, {
+          ...descriptor,
+          configurable: true,
+        });
+      }
       if (isTargetBundled(target)) {
         return false;
       }

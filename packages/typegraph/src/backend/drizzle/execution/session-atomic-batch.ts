@@ -17,6 +17,8 @@ type SessionAtomicBatchExecution = Readonly<{
   runExclusive: NonNullable<SqlExecutionAdapter["runExclusive"]>;
   enterDriverScope?: DriverSavepointScope | undefined;
   guardSavepoint?: SavepointGuard | undefined;
+  /** Binds driver rejection evidence to this program's recoverable unit. */
+  beginRecovery: () => () => void;
   /**
    * Dooms the native transaction the session runs on, with `failure` as
    * what doomed it: called when the program's savepoint could not be rolled
@@ -53,6 +55,7 @@ export function createSessionAtomicBatchAdapter(
     runExclusive,
     enterDriverScope,
     guardSavepoint,
+    beginRecovery,
     doom,
   } = execution;
   const port = {
@@ -69,6 +72,7 @@ export function createSessionAtomicBatchAdapter(
       if (statements.length === 0) return [];
       return runExclusive(async () => {
         const recovery = { rolledBack: false };
+        const endRecovery = beginRecovery();
         try {
           // PostgreSQL protocol- and SQL-level prepared statements survive
           // ROLLBACK TO SAVEPOINT (verified on PostgreSQL 18), so recovery
@@ -102,6 +106,8 @@ export function createSessionAtomicBatchAdapter(
             markSavepointRecoveredError(error);
           }
           throw error;
+        } finally {
+          endRecovery();
         }
       });
     },

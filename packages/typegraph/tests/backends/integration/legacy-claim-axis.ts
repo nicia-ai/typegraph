@@ -422,7 +422,7 @@ export function registerLegacyClaimAxisIntegrationTests(
         { onConflict: "update", batchSize: 1 },
       );
 
-      // The gate refused, so the claim it gated was compensated — and the
+      // The gate refused, so the attempt unit rolled its claim back — and the
       // refusal was per row, so everything else in the import committed.
       expect(result.nodes.updated).toBe(0);
       expect(result.errors.map((entry) => entry.id)).toEqual([employee.id]);
@@ -441,8 +441,8 @@ export function registerLegacyClaimAxisIntegrationTests(
       expect(priorClaim.nodeId).toBe(employee.id);
       expect(priorClaim.released).toBe(false);
 
-      // The row this write did take is given back.
-      const compensatedClaim = requireDefined(
+      // The row this write took was inside the restored unit.
+      expect(
         await readClaim(
           backend,
           employeeGraph.id,
@@ -450,10 +450,7 @@ export function registerLegacyClaimAxisIntegrationTests(
           EMPLOYEE_EMAIL_CONSTRAINT,
           movedKey,
         ),
-        "compensated claim row",
-      );
-      expect(compensatedClaim.nodeId).toBe(employee.id);
-      expect(compensatedClaim.released).toBe(true);
+      ).toBeUndefined();
     });
   });
 

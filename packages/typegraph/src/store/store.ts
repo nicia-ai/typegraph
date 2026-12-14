@@ -86,6 +86,7 @@ import {
   type SchemaClearFenceSession,
 } from "../backend/schema-clear-fence";
 import { schemaKindHasRows } from "../backend/schema-kind-emptiness";
+import { bindOperationGateTarget } from "../backend/transaction-gate";
 import {
   type AdapterBackend,
   type BackendCapabilities,
@@ -6876,12 +6877,17 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       // session, counted as running until the member's promise settles.
       backend: createTransactionReadBackend(txBackend, {
         enter: () => {
-          const operation = enterOperation(session);
-          countReadCall(operation);
-          return operation.backend;
-        },
-        exit: () => {
-          exitReadCall(session);
+          const operation = enterCall(enterOperation(session));
+          const backend =
+            session.untrustedReadMembers ?
+              bindOperationGateTarget(operation.backend, operation)
+            : operation.backend;
+          return {
+            backend,
+            release: () => {
+              exitCall(operation);
+            },
+          };
         },
       }),
       [TRANSACTION_RUNTIME]: outerSurface.runtime,
@@ -6954,6 +6960,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
                 clearState.externalSqlExposed = true;
               }
               markNativeTransactionExternalSqlExposed(session.native);
+              session.native.untrustedRan = true;
               return releaseNativeTransaction(exposedSql);
             },
             sqlAvailability: "available",
@@ -10257,14 +10264,23 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       enter: () => {
         const operation = enterOperation(session);
         const handle = operationEntryBackend(operation);
-        const entered = handle === backend ? decorated : decorate(handle);
+        const target =
+          session.untrustedReadMembers ?
+            bindOperationGateTarget(operation.backend, operation)
+          : handle;
+        const entered = target === backend ? decorated : decorate(target);
         // Counted once nothing left can throw: a read whose handle failed to
         // build rejects without ever being running, so it leaves no count
         // behind for its `exit` to miss.
-        countReadCall(operation);
+        if (session.untrustedReadMembers) enterCall(operation);
+        else countReadCall(operation);
         return entered;
       },
-      exit: () => {
+      exit: (entered) => {
+        if (session.untrustedReadMembers) {
+          exitReadCall(session, undefined, entered);
+          return;
+        }
         exitReadCall(session);
       },
     };

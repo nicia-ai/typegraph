@@ -167,7 +167,13 @@ export type SqliteExecutionAdapter = Readonly<
     executePreparedRunBatch?: (
       sqlText: string,
       params: readonly (readonly unknown[])[],
+      dispatch?: Readonly<{
+        admit: () => void;
+        reject: (error: unknown) => void;
+      }>,
     ) => Promise<void>;
+    /** Transaction binding's guarded Drizzle run fallback. */
+    runDrizzle?: (query: ExecutableSql) => Promise<void>;
   }
 >;
 
@@ -724,6 +730,10 @@ export function createSqliteExecutionAdapter(
     function executePreparedRunBatch(
       sqlText: string,
       parameterRows: readonly (readonly unknown[])[],
+      dispatch?: Readonly<{
+        admit: () => void;
+        reject: (error: unknown) => void;
+      }>,
     ): Promise<void> {
       const preparedStatement = getOrCreatePreparedStatement(
         statementCache,
@@ -737,7 +747,13 @@ export function createSqliteExecutionAdapter(
         );
       }
       for (const params of parameterRows) {
-        preparedStatement.run(...params);
+        dispatch?.admit();
+        try {
+          preparedStatement.run(...params);
+        } catch (error) {
+          dispatch?.reject(error);
+          throw error;
+        }
       }
       return Promise.resolve();
     }

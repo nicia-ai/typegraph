@@ -4288,6 +4288,7 @@ export function registerTransactionSessionHazardTests(
           });
           const statements = savepointStatements(backend);
           const originalFailure = new Error("the admitted unit failed");
+          const unitOpened = createGate();
           let unit: Promise<unknown> = Promise.resolve("never started");
           let adopted: unknown = "never settled";
           let laterCall: unknown = "never started";
@@ -4312,6 +4313,7 @@ export function registerTransactionSessionHazardTests(
                   statements,
                   "hazard_flush_doom",
                   async () => {
+                    unitOpened.open();
                     await adoptionSettled.opened;
                     if (cleanup === "rollback") throw originalFailure;
                     return { action: "release", value: 0 };
@@ -4320,6 +4322,12 @@ export function registerTransactionSessionHazardTests(
                   () => "fulfilled",
                   (error: unknown) => error,
                 );
+                await Promise.race([
+                  unitOpened.opened,
+                  unit.then(() => {
+                    throw new Error("The sibling unit settled before opening.");
+                  }),
+                ]);
               })
               .then(
                 () => "fulfilled",
@@ -5745,6 +5753,79 @@ export function registerEffectBearingReadFailureTests(
   context: IntegrationTestContext,
 ): void {
   describe("effect-bearing read failure settlement", () => {
+    it("settles a query terminal's decorated execution on its own read call", async () => {
+      const graph = buildGraph();
+      const root = context.getBackend();
+      await createStoreWithSchema(graph, root);
+      const failure = new Error("decorated query failed after writing");
+      let armed = false;
+      let sideWrites = 0;
+      const decorated = deriveBackend(
+        projectBackendWithout(root, []) as GraphBackend,
+        {
+          transaction: (run, options) =>
+            root.transaction((raw) => {
+              async function observed<T>(
+                next: () => Promise<readonly T[]>,
+              ): Promise<readonly T[]> {
+                if (armed) {
+                  armed = false;
+                  await raw.insertNode({
+                    graphId: graph.id,
+                    kind: "HzNote",
+                    id: "query-read-side-row",
+                    props: { body: "side effect" },
+                  });
+                  sideWrites += 1;
+                  throw failure;
+                }
+                return next();
+              }
+              return run(
+                deriveBackend(raw, {
+                  execute: <T>(query: Parameters<typeof raw.execute>[0]) =>
+                    observed(() => raw.execute<T>(query)),
+                  ...(raw.executeRaw === undefined ?
+                    {}
+                  : {
+                      executeRaw: <T>(
+                        sqlText: string,
+                        params: readonly unknown[],
+                      ) =>
+                        observed(() =>
+                          requireDefined(raw.executeRaw)<T>(sqlText, params),
+                        ),
+                    }),
+                }),
+              );
+            }, options),
+        },
+      );
+      const store = createStore(graph, decorated);
+      const outcome = await store
+        .transaction(async (tx) => {
+          armed = true;
+          await expect(
+            tx
+              .query()
+              .from("HzNote", "note")
+              .select((query) => ({ body: query.note.body }))
+              .execute(),
+          ).rejects.toBe(failure);
+          return "callback returned";
+        })
+        .then(
+          () => "committed" as const,
+          (error: unknown) => error,
+        );
+      expect(sideWrites).toBe(1);
+      expect(outcome).toBeInstanceOf(TransactionDoomedError);
+      expect((outcome as TransactionDoomedError).cause).toBe(failure);
+      expect(
+        await root.getNode(graph.id, "HzNote", "query-read-side-row"),
+      ).toBeUndefined();
+    });
+
     it("does not commit a side row from a caught direct backend read overlapping another call", async () => {
       const graph = buildGraph();
       const root = context.getBackend();
@@ -5803,11 +5884,12 @@ export function registerEffectBearingReadFailureTests(
         })
         .then(
           () => "committed" as const,
-          () => "refused" as const,
+          (error: unknown) => error,
         );
       expect(sideWrites).toBe(1);
+      expect(outcome).toBeInstanceOf(TransactionDoomedError);
+      expect((outcome as TransactionDoomedError).cause).toBe(failure);
       expect({
-        outcome,
         sideRow: await root.getNode(graph.id, "HzNote", "direct-read-side-row"),
       }).toMatchObject({ sideRow: undefined });
     });
@@ -5888,11 +5970,12 @@ export function registerEffectBearingReadFailureTests(
         })
         .then(
           () => "committed" as const,
-          () => "refused" as const,
+          (error: unknown) => error,
         );
       expect(sideWrites).toBe(1);
+      expect(outcome).toBeInstanceOf(TransactionDoomedError);
+      expect((outcome as TransactionDoomedError).cause).toBe(failure);
       expect({
-        outcome,
         sideRow: await root.getNode(
           graph.id,
           "HzNote",

@@ -530,7 +530,7 @@ export class ExecutableAggregateQuery<
 
       return this.#mapResults(rows);
     } finally {
-      exitQueryExecution(this.#config);
+      exitQueryExecution(this.#config, target);
     }
   }
 

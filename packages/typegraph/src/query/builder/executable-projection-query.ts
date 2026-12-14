@@ -188,12 +188,15 @@ export class ExecutableProjectionQuery<
 
   execute(): Promise<readonly Result[]> {
     this.#requireBackend();
-    return this.#executeOnStatementBackend(() => ({
-      backend: this.#enterExecution(),
-      release: () => {
-        exitQueryExecution(this.#config);
-      },
-    }));
+    return this.#executeOnStatementBackend(() => {
+      const backend = this.#enterExecution();
+      return {
+        backend,
+        release: () => {
+          exitQueryExecution(this.#config, backend);
+        },
+      };
+    });
   }
   /** Runs on an explicitly supplied target, including store.batch() transactions. */
   executeOn(
@@ -256,7 +259,7 @@ export class ExecutableProjectionQuery<
           const rows = await this.#fetchRows(backend, ast, bindings);
           return rows.map((row) => this.#decodeRow(row));
         } finally {
-          exitQueryExecution(this.#config);
+          exitQueryExecution(this.#config, backend);
         }
       },
     };
@@ -473,7 +476,7 @@ export class ExecutableProjectionQuery<
     try {
       return await this.#scalarTerminalOn(backend, ast, operation);
     } finally {
-      exitQueryExecution(this.#config);
+      exitQueryExecution(this.#config, backend);
     }
   }
   /** {@link #scalarTerminal} on the execution's admitted target. */

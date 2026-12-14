@@ -77,8 +77,10 @@ import {
 import { SavepointRecoveryFailure } from "../backend/session-savepoint";
 import {
   bindOperationGateTarget,
+  boundGateOwner,
   markGateSessionCallerOwned,
   registerGateUnitCallbacks,
+  settleMember,
   unwrapTransactionGate,
   wrapTransactionWithGate,
 } from "../backend/transaction-gate";
@@ -92,7 +94,11 @@ import type {
   SqlCompilationBackend,
   TransactionBackend,
 } from "../backend/types";
-import { TransactionClosedError, TransactionDoomedError } from "../errors";
+import {
+  TransactionCallRefusedError,
+  TransactionClosedError,
+  TransactionDoomedError,
+} from "../errors";
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 import {
   activeSavepointFrame,
@@ -302,6 +308,8 @@ export type TransactionSession<
      * session's own when it recorded none.
      */
     native: NativeTransactionState;
+    /** Whether this session can reach a custom or decorated read member. */
+    untrustedReadMembers: boolean;
     /**
      * The exact driver handle the session's transaction was bound over (a
      * caller's transaction object, or a savepoint handle of it), as the
@@ -419,10 +427,14 @@ export function openTransactionSession<
   Engine extends TransactionBackend = TransactionBackend,
 >(transaction: StoreTransactionBackend<Engine>): TransactionSession<Engine> {
   const native = resolveNativeTransactionState(transaction);
+  let trustedBundled = false;
   /* eslint-disable no-restricted-syntax -- This module is the mint: a session over a transaction the Store opened or joined is built here and nowhere else. */
   const gated = wrapTransactionWithGate(
     transaction as unknown as Engine,
     native,
+    (trusted) => {
+      trustedBundled = trusted;
+    },
   );
   return {
     [SESSION_TRANSACTION]: gated,
@@ -430,6 +442,7 @@ export function openTransactionSession<
     heldGraphWriteLocks: new Map<string, Promise<GraphWriteLock>>(),
     managedWrite: { writeSession: undefined, schemaFenceLeases: undefined },
     native,
+    untrustedReadMembers: !trustedBundled,
     boundHandle: resolveBoundTransactionHandle(transaction),
     recorded: { binding: undefined },
   } as TransactionSession<Engine>;
@@ -664,14 +677,37 @@ export function enterOperation(
   } as unknown as MintedOperation;
   operation[OPERATION_ROOT] = parent?.[OPERATION_ROOT] ?? operation;
   if (parent === undefined && session.native.calls.inFlight > 0) {
+    // The first root started on the shared handle. Once a second root can
+    // overlap it, give that first root its own handle before either sibling
+    // invokes another member. A later outcome must never be attributed through
+    // activeRoot while two calls are running.
+    const firstRoot = session.native.calls.activeRoot;
+    if (
+      firstRoot !== undefined &&
+      OPERATION_SESSION in firstRoot &&
+      OPERATION_ROOT in firstRoot &&
+      Reflect.get(firstRoot, OPERATION_SESSION) === session
+    ) {
+      const first = firstRoot as MintedOperation;
+      const firstSession = first[OPERATION_SESSION];
+      if (first.backend === firstSession[SESSION_TRANSACTION]) {
+        first.backend = bindOperationGateTarget(first.backend, first);
+      }
+      if (first.control === firstSession[SESSION_CONTROL]) {
+        first.control =
+          firstSession[SESSION_CONTROL] === firstSession[SESSION_TRANSACTION] ?
+            first.backend
+          : bindOperationGateTarget(first.control, first);
+      }
+    }
     operation.backend = bindOperationGateTarget(
       session[SESSION_TRANSACTION],
       operation,
     );
-    operation.control = bindOperationGateTarget(
-      session[SESSION_CONTROL],
-      operation,
-    );
+    operation.control =
+      session[SESSION_CONTROL] === session[SESSION_TRANSACTION] ?
+        operation.backend
+      : bindOperationGateTarget(session[SESSION_CONTROL], operation);
   }
   return operation;
 }
@@ -819,11 +855,49 @@ function shouldUpgradeRecordedFailure(
  * an explicit `SavepointRecoveryFailure` intact.
  */
 export function failWriteCall(entry: OperationEntry, failure: unknown): void {
+  settleCall(entry, { status: "rejected", failure });
+}
+
+/** Settles a public call's failure and releases its owner on completion. */
+export function settleCall(
+  entry: OperationEntry,
+  outcome:
+    | Readonly<{ status: "rejected"; failure: unknown }>
+    | Readonly<{ status: "complete" }>,
+): void {
   if (!(OPERATION_SESSION in entry) || entry[OPERATION_PARENT] !== undefined) {
     return;
   }
   const root = entry[OPERATION_ROOT];
   const session: SessionCallbackView = entry[OPERATION_SESSION];
+  if (outcome.status === "complete") {
+    if (!root[OPERATION_IN_FLIGHT]) return;
+    root[OPERATION_IN_FLIGHT] = false;
+    if (root.unprovedEffectFailure !== undefined) {
+      const frame = activeSavepointFrame(session.native);
+      if (frame === undefined) {
+        const engineSavepoint = session.native.engineSavepointRecoveries.at(-1);
+        if (engineSavepoint === undefined) {
+          doomNativeTransaction(
+            session.native,
+            root.unprovedEffectFailure.cause,
+          );
+        } else {
+          engineSavepoint.failure ??= root.unprovedEffectFailure;
+        }
+      } else {
+        if (frame.status === "open") frame.status = "pending";
+        frame.hasEffect = true;
+        frame.failure ??= root.unprovedEffectFailure;
+      }
+    }
+    if (session.native.calls.activeRoot === root) {
+      session.native.calls.activeRoot = undefined;
+    }
+    releaseRootCall(session);
+    return;
+  }
+  const { failure } = outcome;
   const frame = activeSavepointFrame(session.native);
   if (
     session.native.doom.failure !== undefined &&
@@ -872,32 +946,7 @@ export function failWriteCall(entry: OperationEntry, failure: unknown): void {
 
 /** Releases a call {@link enterCall} counted as running; idempotent. */
 export function exitCall(entry: OperationEntry): void {
-  if (!(OPERATION_SESSION in entry) || entry[OPERATION_PARENT] !== undefined) {
-    return;
-  }
-  const root = entry[OPERATION_ROOT];
-  if (!root[OPERATION_IN_FLIGHT]) return;
-  root[OPERATION_IN_FLIGHT] = false;
-  const session = entry[OPERATION_SESSION];
-  if (root.unprovedEffectFailure !== undefined) {
-    const frame = activeSavepointFrame(session.native);
-    if (frame === undefined) {
-      const engineSavepoint = session.native.engineSavepointRecoveries.at(-1);
-      if (engineSavepoint === undefined) {
-        doomNativeTransaction(session.native, root.unprovedEffectFailure.cause);
-      } else {
-        engineSavepoint.failure ??= root.unprovedEffectFailure;
-      }
-    } else {
-      if (frame.status === "open") frame.status = "pending";
-      frame.hasEffect = true;
-      frame.failure ??= root.unprovedEffectFailure;
-    }
-  }
-  if (session.native.calls.activeRoot === root) {
-    session.native.calls.activeRoot = undefined;
-  }
-  releaseRootCall(session);
+  settleCall(entry, { status: "complete" });
 }
 
 /**
@@ -933,6 +982,14 @@ export function enterReadCall(
   scope: EntryScope,
   parent?: Operation,
 ): StatementBackend {
+  if (
+    SESSION_TRANSACTION in scope &&
+    parent === undefined &&
+    scope.untrustedReadMembers
+  ) {
+    const operation = enterCall(enterOperation(scope));
+    return bindOperationGateTarget(operation.backend, operation);
+  }
   const admission = admitCall(scope, parent, "read");
   if (admission.root !== undefined) return admission.root;
   if (parent === undefined) countRootCall(admission.session);
@@ -1002,8 +1059,21 @@ export function countReadCall(entry: OperationEntry): void {
  * one {@link countReadCall} counted on `scope` (its entry's session, no
  * parent).
  */
-export function exitReadCall(scope: EntryScope, parent?: Operation): void {
+export function exitReadCall(
+  scope: EntryScope,
+  parent?: Operation,
+  backend?: StatementBackend,
+): void {
   if (!(SESSION_TRANSACTION in scope) || parent !== undefined) return;
+  if (backend !== undefined) {
+    const owner = backendDerivationChain(backend)
+      .map((source) => boundGateOwner(source))
+      .find((candidate) => candidate !== undefined);
+    if (owner !== undefined) {
+      exitCall(owner as MintedOperation);
+      return;
+    }
+  }
   releaseRootCall(scope);
 }
 
@@ -1152,6 +1222,9 @@ export function admitAdoptedSession<Engine extends TransactionBackend>(
     }
     throw refusal;
   }
+  // The caller retains the adopted SQL handle and may execute outside the
+  // Store gate. Treat the adopted session as untrusted from admission.
+  session.native.untrustedRan = true;
   return session;
 }
 
@@ -1194,6 +1267,17 @@ function closeSessionUnit(session: SessionUnitView): void {
 export function openOperationUnit(entry: OperationEntry): void {
   if (!(OPERATION_SESSION in entry)) return;
   openSessionUnit(entry[OPERATION_SESSION], entry[OPERATION_ROOT]);
+}
+
+/** S4: an attempt whose unit cannot open runs without restore proof. */
+export function openAttemptUnit(entry: OperationEntry): boolean {
+  try {
+    openOperationUnit(entry);
+    return true;
+  } catch (error) {
+    if (error instanceof TransactionCallRefusedError) return false;
+    throw error;
+  }
 }
 
 /**
@@ -1609,10 +1693,24 @@ export function operationEntrySession(
   return OPERATION_SESSION in entry ? entry[OPERATION_SESSION] : undefined;
 }
 
+/** Whether this call's transaction can invoke a custom or decorated member. */
+export function operationMayReachUntrustedMember(
+  entry: OperationEntry,
+): boolean {
+  return operationEntrySession(entry)?.untrustedReadMembers === true;
+}
+
 /** Propagates a released savepoint frame's effect flag to `entry`'s root call. */
 export function markOperationEffectApplied(entry: OperationEntry): void {
   if (OPERATION_SESSION in entry) {
-    entry[OPERATION_ROOT].hasEffect = true;
+    settleMember(
+      entry[OPERATION_SESSION].native,
+      "operation-unit",
+      "effect",
+      entry[OPERATION_ROOT],
+      false,
+      { status: "resolved", value: undefined },
+    );
   }
 }
 
@@ -1622,17 +1720,23 @@ export function markOperationEffectApplied(entry: OperationEntry): void {
  * failure as a per-row value (G2).
  */
 export function isOperationDoomed(entry: OperationEntry): boolean {
-  if (!(OPERATION_SESSION in entry)) return false;
+  return !mayContinue(entry);
+}
+
+/** Whether a caught member failure has proof permitting this call to continue. */
+export function mayContinue(entry: OperationEntry): boolean {
+  if (!(OPERATION_SESSION in entry)) return true;
   const native = entry[OPERATION_SESSION].native;
   if (
     native.doom.failure !== undefined ||
     native.engine.status === "aborted" ||
-    native.engine.status === "ended"
+    native.engine.status === "ended" ||
+    entry[OPERATION_ROOT].unprovedEffectFailure !== undefined
   ) {
-    return true;
+    return false;
   }
   const frame = activeSavepointFrame(native);
-  return frame !== undefined && frame.status !== "open";
+  return frame === undefined || frame.status === "open";
 }
 
 /** What `entry`'s statements go through: the root, or the operation's handle. */

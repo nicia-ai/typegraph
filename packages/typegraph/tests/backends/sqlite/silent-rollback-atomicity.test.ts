@@ -1,0 +1,405 @@
+import { readFileSync } from "node:fs";
+
+import type BetterSqlite3 from "better-sqlite3";
+import { sql } from "drizzle-orm";
+import { describe, expect, it } from "vitest";
+import { z } from "zod";
+
+import {
+  asNodeId,
+  createAdapterStore,
+  createAdapterStoreWithSchema,
+  createStore,
+  createStoreWithSchema,
+  defineGraph,
+  defineNode,
+} from "../../../src";
+import {
+  registerAtomicSqlProgram,
+  resolveRegisteredAtomicSqlBatchExecutor,
+} from "../../../src/backend/capabilities/atomic-sql-program";
+import { executeAuthoritativeGraphCommand } from "../../../src/backend/command-contract";
+import {
+  carryBackendEvidenceForGate,
+  deriveBackend,
+  projectGraphBackend,
+} from "../../../src/backend/derive-backend";
+import { registerSavepointlessSession } from "../../../src/backend/session-savepoint";
+import { createLocalSqliteBackend } from "../../../src/backend/sqlite/local";
+import { TransactionDoomedError } from "../../../src/errors";
+import {
+  enterCall,
+  enterOperation,
+  exitCall,
+  openTransactionSession,
+} from "../../../src/store/operation-scope";
+import { requireDefined } from "../../../src/utils/presence";
+
+const SilentItem = defineNode("SilentItem", {
+  schema: z.object({ name: z.string() }),
+});
+const graph = defineGraph({
+  id: "silent_rollback_atomicity",
+  nodes: { SilentItem: { type: SilentItem } },
+  edges: {},
+});
+const D2_PRIME_ENABLED =
+  /const PROBE_ONLY_AFTER_UNTRUSTED:[^;]+;/
+    .exec(
+      readFileSync(
+        new URL("../../../src/backend/transaction-gate.ts", import.meta.url),
+        "utf8",
+      ),
+    )?.[0]
+    .includes("enabled: true") === true;
+
+async function trustedTransactionProbeReads(): Promise<number> {
+  const { backend, db } = createLocalSqliteBackend();
+  const client = (db as unknown as { $client: BetterSqlite3.Database }).$client;
+  let reads = 0;
+  const countingClient = new Proxy(client, {
+    get(target, property) {
+      if (property === "inTransaction") reads += 1;
+      return Reflect.get(target, property, target) as unknown;
+    },
+  });
+  Object.defineProperty(db, "$client", { value: countingClient });
+  try {
+    const store = createStore(graph, backend);
+    let callbackReads = -1;
+    await store.transaction(async (tx) => {
+      reads = 0;
+      await tx.nodes.SilentItem.create({ name: "trusted" });
+      callbackReads = reads;
+    });
+    return callbackReads;
+  } finally {
+    await backend.close();
+  }
+}
+
+describe("SQLite silent transaction rollback", () => {
+  it("refuses a backend write after an untrusted atomic program silently rolls back", async () => {
+    const { backend: root, db } = createLocalSqliteBackend();
+    const sqlite = (db as unknown as { $client: BetterSqlite3.Database })
+      .$client;
+    await createStoreWithSchema(graph, root);
+    const originalPrepare = sqlite.prepare.bind(sqlite);
+    let rollbackSeen = false;
+    let laterDispatches = 0;
+    Object.defineProperty(sqlite, "prepare", {
+      configurable: true,
+      value: (sqlText: string) => {
+        if (rollbackSeen && /^\s*(?:INSERT|UPDATE|DELETE)/i.test(sqlText)) {
+          laterDispatches += 1;
+        }
+        return originalPrepare(sqlText);
+      },
+    });
+    try {
+      const outcome = await root
+        .transaction(async (raw) => {
+          const registered = Object.create(raw) as typeof raw;
+          Object.defineProperty(registered, "capabilities", {
+            value: {
+              ...raw.capabilities,
+              execution: {
+                ...raw.capabilities.execution,
+                atomicBatch: "session",
+              },
+            },
+          });
+          carryBackendEvidenceForGate(registered, raw);
+          registerAtomicSqlProgram(registered, {
+            executeAtomicBatch: () => {
+              sqlite.exec("ROLLBACK");
+              rollbackSeen = true;
+              return Promise.resolve([]);
+            },
+          });
+          const session = openTransactionSession(registered);
+          const operation = enterCall(enterOperation(session));
+          try {
+            const execute = requireDefined(
+              resolveRegisteredAtomicSqlBatchExecutor(operation.backend),
+            );
+            await execute([{ sql: "SELECT 1", params: [] }]);
+            return await operation.backend
+              .insertNode({
+                graphId: graph.id,
+                kind: "SilentItem",
+                id: "later-atomic",
+                props: { name: "later" },
+              })
+              .then(
+                () => "unexpected write" as const,
+                (error: unknown) => error,
+              );
+          } finally {
+            exitCall(operation);
+          }
+        })
+        .then(
+          () => "unexpected commit" as const,
+          (error: unknown) => error,
+        );
+      expect(rollbackSeen).toBe(true);
+      expect(outcome).toBeInstanceOf(TransactionDoomedError);
+      expect(laterDispatches).toBe(0);
+      expect(
+        await root.getNode(graph.id, "SilentItem", "later-atomic"),
+      ).toBeUndefined();
+    } finally {
+      await root.close();
+    }
+  });
+
+  it("refuses a backend write after a custom command silently rolls back", async () => {
+    const { backend: root, db } = createLocalSqliteBackend();
+    const sqlite = (db as unknown as { $client: BetterSqlite3.Database })
+      .$client;
+    await createStoreWithSchema(graph, root);
+    const originalPrepare = sqlite.prepare.bind(sqlite);
+    let rollbackSeen = false;
+    let laterDispatches = 0;
+    Object.defineProperty(sqlite, "prepare", {
+      configurable: true,
+      value: (sqlText: string) => {
+        if (rollbackSeen && /^\s*(?:INSERT|UPDATE|DELETE)/i.test(sqlText)) {
+          laterDispatches += 1;
+        }
+        return originalPrepare(sqlText);
+      },
+    });
+    try {
+      const outcome = await root
+        .transaction(async (raw) => {
+          const decorated = deriveBackend(raw, {
+            commands: {
+              session: "transaction",
+              async execute() {
+                await raw.insertNode({
+                  graphId: graph.id,
+                  kind: "SilentItem",
+                  id: "command-probe",
+                  props: { name: "rolled back" },
+                });
+                sqlite.exec("ROLLBACK");
+                rollbackSeen = true;
+                return {
+                  outcome: "unsupported",
+                  entity: "node",
+                  dimensions: ["claims"],
+                };
+              },
+            },
+          });
+          registerSavepointlessSession(decorated);
+          const session = openTransactionSession(decorated);
+          const operation = enterCall(enterOperation(session));
+          try {
+            await executeAuthoritativeGraphCommand(operation.backend.commands, {
+              kind: "node.create",
+              plan: {
+                entity: "node",
+                params: {
+                  graphId: graph.id,
+                  kind: "SilentItem",
+                  id: "command-probe",
+                  props: { name: "rolled back" },
+                },
+                idGenerated: false,
+                mode: { kind: "ordinary" },
+                claims: [],
+                projections: [],
+              },
+            });
+            return await operation.backend
+              .insertNode({
+                graphId: graph.id,
+                kind: "SilentItem",
+                id: "later-command",
+                props: { name: "later" },
+              })
+              .then(
+                () => "unexpected write" as const,
+                (error: unknown) => error,
+              );
+          } finally {
+            exitCall(operation);
+          }
+        })
+        .then(
+          () => "unexpected commit" as const,
+          (error: unknown) => error,
+        );
+      expect(rollbackSeen).toBe(true);
+      expect(outcome).toBeInstanceOf(TransactionDoomedError);
+      expect(laterDispatches).toBe(0);
+      expect(
+        await root.getNode(graph.id, "SilentItem", "later-command"),
+      ).toBeUndefined();
+    } finally {
+      await root.close();
+    }
+  });
+
+  it("refuses an adopted Store write after the caller rolls back its raw handle", async () => {
+    const { backend, db } = createLocalSqliteBackend();
+    const sqlite = (db as unknown as { $client: BetterSqlite3.Database })
+      .$client;
+    const [store] = await createAdapterStoreWithSchema(graph, backend);
+    const originalPrepare = sqlite.prepare.bind(sqlite);
+    let dispatchesAfterRollback = 0;
+    Object.defineProperty(sqlite, "prepare", {
+      configurable: true,
+      value: (sqlText: string) => {
+        if (
+          !sqlite.inTransaction &&
+          /^\s*(?:INSERT|UPDATE|DELETE)/i.test(sqlText)
+        ) {
+          dispatchesAfterRollback += 1;
+        }
+        return originalPrepare(sqlText);
+      },
+    });
+    try {
+      sqlite.exec("BEGIN");
+      const adopted = store.withTransaction(db);
+      sqlite.exec("ROLLBACK");
+      dispatchesAfterRollback = 0;
+      const refusal = await adopted.nodes.SilentItem.create(
+        { name: "later" },
+        { id: "adopted-later" },
+      ).then(
+        () => "unexpected success" as const,
+        (error: unknown) => error,
+      );
+      expect(refusal).toBeInstanceOf(TransactionDoomedError);
+      expect(dispatchesAfterRollback).toBe(0);
+      expect(
+        await store.nodes.SilentItem.getById(asNodeId("adopted-later")),
+      ).toBeUndefined();
+    } finally {
+      await backend.close();
+    }
+  });
+
+  it.skipIf(D2_PRIME_ENABLED)(
+    "D2 probes trusted effect dispatches",
+    async () => {
+      const reads = await trustedTransactionProbeReads();
+      process.stdout.write(`TRUSTED_PROBE_READS D2 ${reads}\n`);
+      expect(reads).toBeGreaterThan(0);
+    },
+  );
+
+  it.skipIf(!D2_PRIME_ENABLED)(
+    "D2′ leaves trusted effect dispatches unprobed",
+    async () => {
+      const reads = await trustedTransactionProbeReads();
+      process.stdout.write(`TRUSTED_PROBE_READS D2_PRIME ${reads}\n`);
+      expect(reads).toBe(0);
+    },
+  );
+
+  for (const route of ["decorated read", "caller SQL"] as const) {
+    it(`refuses a later write after ${route} ends the engine transaction`, async () => {
+      const { backend: root, db } = createLocalSqliteBackend();
+      const sqlite = (db as unknown as { $client: BetterSqlite3.Database })
+        .$client;
+      const originalPrepare = sqlite.prepare.bind(sqlite);
+      let rollbackSeen = false;
+      let dispatchesAfterRollback = 0;
+      Object.defineProperty(sqlite, "prepare", {
+        configurable: true,
+        value: (sqlText: string) => {
+          const statement = originalPrepare(sqlText);
+          return new Proxy(statement, {
+            get(target, property) {
+              const value: unknown = Reflect.get(target, property);
+              if (
+                (property === "all" || property === "run") &&
+                typeof value === "function"
+              ) {
+                return (...params: unknown[]) => {
+                  if (rollbackSeen) dispatchesAfterRollback += 1;
+                  return Reflect.apply(value, target, params) as unknown;
+                };
+              }
+              return typeof value === "function" ?
+                  (...params: unknown[]) =>
+                    Reflect.apply(value, target, params) as unknown
+                : value;
+            },
+          });
+        },
+      });
+      try {
+        const decorated = deriveBackend(projectGraphBackend(root), {
+          transaction: (run, options) =>
+            root.transaction(
+              (raw) =>
+                run(
+                  deriveBackend(raw, {
+                    getNodes: async (graphId, kind, ids) => {
+                      const rows = await requireDefined(raw.getNodes)(
+                        graphId,
+                        kind,
+                        ids,
+                      );
+                      if (route === "decorated read") {
+                        sqlite.exec("ROLLBACK");
+                        rollbackSeen = true;
+                      }
+                      return rows;
+                    },
+                  }),
+                ),
+              options,
+            ),
+        });
+        const store =
+          route === "caller SQL" ?
+            createAdapterStore(graph, root)
+          : createStore(graph, decorated);
+        const result = await store
+          .transaction(async (tx) => {
+            if (route === "decorated read") {
+              await tx.nodes.SilentItem.getByIds([]);
+              await tx.backend.getNodes?.(graph.id, "SilentItem", ["missing"]);
+            } else {
+              if (Reflect.get(tx, "sqlAvailability") !== "available") {
+                throw new Error("SQL handle unavailable");
+              }
+              const nativeSql = Reflect.get(tx, "sql") as Readonly<{
+                run: (statement: ReturnType<typeof sql>) => Promise<unknown>;
+              }>;
+              await nativeSql.run(sql`ROLLBACK`);
+              rollbackSeen = true;
+            }
+            return tx.nodes.SilentItem.create(
+              { name: "later" },
+              { id: "later" },
+            ).then(
+              () => "unexpected success" as const,
+              (error: unknown) => error,
+            );
+          })
+          .then(
+            () => "unexpected commit" as const,
+            (error: unknown) => error,
+          );
+        expect(rollbackSeen).toBe(true);
+        expect(result).toBeInstanceOf(TransactionDoomedError);
+        expect(dispatchesAfterRollback).toBe(0);
+        const verification = createStore(graph, root);
+        expect(
+          await verification.nodes.SilentItem.getById("later" as never),
+        ).toBeUndefined();
+      } finally {
+        await root.close();
+      }
+    });
+  }
+});

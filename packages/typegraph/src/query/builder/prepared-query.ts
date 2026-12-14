@@ -633,7 +633,7 @@ export class PreparedQuery<R> {
     try {
       return await this.#executeAdmitted(backend, bindings);
     } finally {
-      exitQueryExecution(this.#execution);
+      exitQueryExecution(this.#execution, backend);
     }
   }
 

@@ -192,7 +192,7 @@ export function registerTransactionSessionObservationTests(
       expect(outcome).toMatchObject({ code: "TRANSACTION_DOOMED" });
     });
 
-    it("a caught reopen reply failure preserves the tombstone", async () => {
+    it("a caught reopen reply failure restores the tombstone and leaves the transaction usable", async () => {
       const failure = new Error("injected reopen reply failure");
       let armed = false;
       let faults = 0;
@@ -209,6 +209,7 @@ export function registerTransactionSessionObservationTests(
       await seed(store);
       let caught: unknown;
       let subsequent: unknown;
+      let later: unknown;
       const outcome = await store
         .transaction(async (tx) => {
           armed = true;
@@ -222,15 +223,23 @@ export function registerTransactionSessionObservationTests(
           subsequent = await tx.nodes.Person.count().catch(
             (error: unknown) => error,
           );
+          later = await tx.nodes.Person.create(
+            { email: "after-reopen@x" },
+            { id: "after-reopen" },
+          );
         })
         .catch((error: unknown) => error);
       expect(faults).toBe(1);
       expect(caught).toBe(failure);
-      expect(subsequent).toMatchObject({ code: "TRANSACTION_DOOMED" });
+      expect(subsequent).toBe(2);
+      expect(later).toMatchObject({ email: "after-reopen@x" });
       expect(
         await store.nodes.Person.getById(asNodeId("gone")),
       ).toBeUndefined();
-      expect(outcome).toMatchObject({ code: "TRANSACTION_DOOMED" });
+      expect(outcome).toBeUndefined();
+      expect(
+        await store.nodes.Person.getById(asNodeId("after-reopen")),
+      ).toMatchObject({ email: "after-reopen@x" });
       await store.nodes.Person.upsertById("gone", { email: "back@x" });
       expect(await store.nodes.Person.getById(asNodeId("gone"))).toMatchObject({
         email: "back@x",

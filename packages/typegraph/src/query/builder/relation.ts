@@ -1187,7 +1187,7 @@ export class ExecutableRelationQuery<
     try {
       return await this.#scalarOn(backend, relation, operation);
     } finally {
-      exitQueryExecution(this.#definition.config);
+      exitQueryExecution(this.#definition.config, backend);
     }
   }
 
@@ -1303,10 +1303,11 @@ export class ExecutableRelationQuery<
    * its release (`exitQueryExecution`).
    */
   #enterConfiguredRead(): EnteredRead {
+    const backend = this.#enterExecution();
     return {
-      backend: this.#enterExecution(),
+      backend,
       release: () => {
-        exitQueryExecution(this.#definition.config);
+        exitQueryExecution(this.#definition.config, backend);
       },
     };
   }

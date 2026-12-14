@@ -756,7 +756,7 @@ export class ExecutableQuery<
         this.#selectFn,
       );
     } finally {
-      exitQueryExecution(this.#config);
+      exitQueryExecution(this.#config, backend);
     }
   }
 
@@ -790,7 +790,7 @@ export class ExecutableQuery<
         this.#selectFn,
       )[0];
     } finally {
-      exitQueryExecution(query.#config);
+      exitQueryExecution(query.#config, backend);
     }
   }
 
@@ -842,7 +842,7 @@ export class ExecutableQuery<
         this.#selectFn,
       );
     } finally {
-      exitQueryExecution(this.#config);
+      exitQueryExecution(this.#config, backend);
     }
   }
 
@@ -1980,7 +1980,7 @@ export class ExecutableQuery<
         isBackward,
       );
     } finally {
-      exitQueryExecution(this.#config);
+      exitQueryExecution(this.#config, backend);
     }
   }
 

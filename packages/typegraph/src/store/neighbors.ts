@@ -156,7 +156,7 @@ export function createNeighborRead<G extends GraphDef, K extends EdgeKinds<G>>(
           await target.execute<NeighborRow>(asCompiledReadRowsSql(query)),
         );
       } finally {
-        exitQueryExecution(ctx);
+        exitQueryExecution(ctx, target);
       }
     },
     compileOneStatementBatchItem: () => ({
@@ -210,7 +210,7 @@ export function createNeighborCountRead<
           await target.execute<NeighborRow>(asCompiledReadRowsSql(query)),
         );
       } finally {
-        exitQueryExecution(ctx);
+        exitQueryExecution(ctx, target);
       }
     },
     compileOneStatementBatchItem: () => ({

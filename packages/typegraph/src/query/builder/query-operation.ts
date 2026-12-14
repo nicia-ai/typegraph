@@ -58,7 +58,7 @@ const QUERY_OPERATION_SOURCE: unique symbol = Symbol(
  */
 export type QueryOperationSource<Backend = GraphBackend> = Readonly<{
   enter: () => Backend;
-  exit: () => void;
+  exit: (backend: Backend) => void;
 }>;
 
 type CarriesQueryOperationSource<Backend> = Readonly<{
@@ -128,8 +128,10 @@ export function enterQueryExecution<Backend>(
  * Releases the execution {@link enterQueryExecution} admitted on `value`,
  * once that execution has settled; nothing for a read without a source.
  */
-export function exitQueryExecution(
-  value: Readonly<{ backend?: unknown }>,
+export function exitQueryExecution<Backend>(
+  value: Readonly<{ backend?: Backend }>,
+  backend: NonNullable<Backend>,
 ): void {
-  if (carriesQueryOperationSource(value)) value[QUERY_OPERATION_SOURCE].exit();
+  if (carriesQueryOperationSource(value))
+    value[QUERY_OPERATION_SOURCE].exit(backend);
 }

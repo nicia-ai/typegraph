@@ -319,11 +319,12 @@ export type NativeTransactionState = Readonly<{
   };
   /** Stack of currently open TypeGraph-owned savepoint frames. */
   savepointFrames: SavepointFrame[];
-}>;
+}> & { untrustedRan: boolean };
 
 function createNativeTransactionState(): NativeTransactionState {
   return {
     [NATIVE_TRANSACTION_STATE]: true,
+    untrustedRan: false,
     calls: {
       inFlight: 0,
       unitDepth: 0,

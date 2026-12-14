@@ -9,7 +9,6 @@ import {
 } from "../src";
 import type { CompiledRowsSql, TransactionBackend } from "../src/backend";
 import { deriveBackend } from "../src/backend/derive-backend";
-import type { UpdateNodeParams } from "../src/backend/types";
 import { DatabaseOperationError } from "../src/errors-entry";
 import { type SqlFragment } from "../src/query/sql-fragment";
 import {
@@ -183,15 +182,48 @@ function customTransactionFenceBackend(): Readonly<{
   return { backend, schemaFenceCalls: () => calls };
 }
 
-function peerResurrectionBackend(targetId: string): GraphBackend {
+function peerResurrectionBackend(
+  targetId: string,
+  race: { plannedFromTombstone: boolean },
+): GraphBackend {
   const base = createTestBackend();
   return deriveBackend(base, {
     transaction: (fn, options) =>
-      base.transaction((transactionTarget) => {
-        let peerInjected = false;
+      base.transaction(async (transactionTarget) => {
+        const prePeerRow = await transactionTarget.getNode(
+          plainGraph.id,
+          "Person",
+          targetId,
+        );
+        if (prePeerRow?.deleted_at !== undefined) {
+          await transactionTarget.updateNode({
+            graphId: plainGraph.id,
+            kind: "Person",
+            id: targetId,
+            props: { name: "Peer" },
+            clearDeleted: true,
+            validFrom: PEER_RESURRECTION_VALID_FROM,
+          });
+        }
+        let prePeerReadServed = false;
         const racingTarget = new Proxy(transactionTarget, {
           get(source, property, receiver) {
             const value: unknown = Reflect.get(source, property, receiver);
+            if (property === "getNode" && typeof value === "function") {
+              const getNode = value as TransactionBackend["getNode"];
+              return async (graphId: string, kind: string, id: string) => {
+                if (
+                  !prePeerReadServed &&
+                  id === targetId &&
+                  prePeerRow?.deleted_at !== undefined
+                ) {
+                  prePeerReadServed = true;
+                  race.plannedFromTombstone = true;
+                  return prePeerRow;
+                }
+                return getNode(graphId, kind, id);
+              };
+            }
             if (property !== "updateNode" || typeof value !== "function") {
               return value;
             }
@@ -201,18 +233,6 @@ function peerResurrectionBackend(targetId: string): GraphBackend {
             return async (
               params: Parameters<GraphBackend["updateNode"]>[0],
             ) => {
-              if (
-                !peerInjected &&
-                params.id === targetId &&
-                params.clearDeleted === true
-              ) {
-                peerInjected = true;
-                await updateNode.call(source, {
-                  ...params,
-                  props: { name: "Peer" },
-                  validFrom: PEER_RESURRECTION_VALID_FROM,
-                });
-              }
               try {
                 return await updateNode.call(source, params);
               } catch (error) {
@@ -251,13 +271,44 @@ function peerResurrectionBackend(targetId: string): GraphBackend {
  * Both peer writes are real calls against the same target — the state
  * transitions a competitor would commit, not a masked read.
  */
-function resurrectThenRetombstoneBackend(targetId: string): GraphBackend {
+function resurrectThenRetombstoneBackend(
+  targetId: string,
+  race: { plannedFromPeerLiveRow: boolean },
+): GraphBackend {
   const base = createTestBackend();
   return deriveBackend(base, {
     transaction: (fn, options) =>
-      base.transaction((transactionTarget) => {
-        let peerResurrected = false;
-        let peerReTombstoned = false;
+      base.transaction(async (transactionTarget) => {
+        const prePeerRow = await transactionTarget.getNode(
+          plainGraph.id,
+          "Person",
+          targetId,
+        );
+        const peerLiveRow =
+          prePeerRow?.deleted_at === undefined ?
+            undefined
+          : await (async () => {
+              await transactionTarget.updateNode({
+                graphId: plainGraph.id,
+                kind: "Person",
+                id: targetId,
+                props: { name: "Peer" },
+                clearDeleted: true,
+                validFrom: RACED_RESURRECTION_VALID_FROM,
+              });
+              const live = await transactionTarget.getNode(
+                plainGraph.id,
+                "Person",
+                targetId,
+              );
+              await transactionTarget.deleteNode({
+                graphId: plainGraph.id,
+                kind: "Person",
+                id: targetId,
+              });
+              return live;
+            })();
+        let peerLiveReadServed = false;
         const racingTarget = new Proxy(transactionTarget, {
           get(source, property, receiver) {
             const value: unknown = Reflect.get(source, property, receiver);
@@ -265,42 +316,16 @@ function resurrectThenRetombstoneBackend(targetId: string): GraphBackend {
             if (property === "getNode") {
               const getNode = value as TransactionBackend["getNode"];
               return async (graphId: string, kind: string, id: string) => {
-                const row = await getNode(graphId, kind, id);
                 if (
-                  peerResurrected ||
-                  id !== targetId ||
-                  row?.deleted_at === undefined
+                  !peerLiveReadServed &&
+                  id === targetId &&
+                  peerLiveRow !== undefined
                 ) {
-                  return row;
+                  peerLiveReadServed = true;
+                  race.plannedFromPeerLiveRow = true;
+                  return peerLiveRow;
                 }
-                peerResurrected = true;
-                await transactionTarget.updateNode({
-                  graphId,
-                  kind,
-                  id,
-                  props: { name: "Peer" },
-                  clearDeleted: true,
-                  validFrom: RACED_RESURRECTION_VALID_FROM,
-                });
                 return getNode(graphId, kind, id);
-              };
-            }
-            if (property === "updateNode") {
-              const updateNode = value as TransactionBackend["updateNode"];
-              return async (params: UpdateNodeParams) => {
-                if (
-                  !peerReTombstoned &&
-                  params.id === targetId &&
-                  params.clearDeleted === true
-                ) {
-                  peerReTombstoned = true;
-                  await transactionTarget.deleteNode({
-                    graphId: params.graphId,
-                    kind: params.kind,
-                    id: params.id,
-                  });
-                }
-                return updateNode(params);
               };
             }
             return value;
@@ -387,9 +412,10 @@ describe("create-path round trips", () => {
   });
 
   it("does not overwrite a peer resurrection between re-read and update", async () => {
+    const race = { plannedFromTombstone: false };
     const store = await createInitializedStore(
       plainGraph,
-      peerResurrectionBackend("contended"),
+      peerResurrectionBackend("contended", race),
     );
     const original = await store.nodes.Person.create(
       { name: "Original" },
@@ -400,12 +426,14 @@ describe("create-path round trips", () => {
     await expect(
       store.nodes.Person.create({ name: "Late writer" }, { id: "contended" }),
     ).rejects.toThrow(/already exists/u);
+    expect(race.plannedFromTombstone).toBe(true);
   });
 
   it("lets an upsert overwrite a peer resurrection without replacing its validity window", async () => {
+    const race = { plannedFromTombstone: false };
     const store = await createInitializedStore(
       plainGraph,
-      peerResurrectionBackend("contended-upsert"),
+      peerResurrectionBackend("contended-upsert", race),
     );
     const original = await store.nodes.Person.create(
       { name: "Original" },
@@ -421,9 +449,11 @@ describe("create-path round trips", () => {
 
     expect(revived.name).toBe("Late writer");
     expect(revived.meta.validFrom).toBe(PEER_RESURRECTION_VALID_FROM);
+    expect(race.plannedFromTombstone).toBe(true);
   });
 
   it("refuses an upsert that loses a resurrection race while stating its own validFrom", async () => {
+    const race = { plannedFromTombstone: false };
     // The recovery path converts a lost resurrection into an ordinary update of
     // the peer's now-live row, and an ordinary update cannot store a lower
     // bound. This case asserted that the stated bound was dropped and the props
@@ -431,7 +461,7 @@ describe("create-path round trips", () => {
     // window the caller did not ask for.
     const store = await createInitializedStore(
       plainGraph,
-      peerResurrectionBackend("contended-refused"),
+      peerResurrectionBackend("contended-refused", race),
     );
     const original = await store.nodes.Person.create(
       { name: "Original" },
@@ -452,12 +482,14 @@ describe("create-path round trips", () => {
     // left tombstoned rather than revived — which is also the proof the late
     // writer's props did not half-apply.
     expect(await store.nodes.Person.getById(original.id)).toBeUndefined();
+    expect(race.plannedFromTombstone).toBe(true);
   });
 
   it("keeps the bound it accepted when the resurrection target is read live", async () => {
+    const race = { plannedFromPeerLiveRow: false };
     const store = await createInitializedStore(
       plainGraph,
-      resurrectThenRetombstoneBackend("raced-resurrection"),
+      resurrectThenRetombstoneBackend("raced-resurrection", race),
     );
     const original = await store.nodes.Person.create(
       { name: "Original" },
@@ -478,6 +510,7 @@ describe("create-path round trips", () => {
 
     expect(revived.name).toBe("Late writer");
     expect(revived.meta.validFrom).toBe(RACED_RESURRECTION_VALID_FROM);
+    expect(race.plannedFromPeerLiveRow).toBe(true);
   });
 
   it("skips the identity fold probe for generated ids", async () => {

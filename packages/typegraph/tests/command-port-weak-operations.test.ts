@@ -1,7 +1,15 @@
 import { expect, it, vi } from "vitest";
 import { z } from "zod";
 
-import { createStoreWithSchema, defineGraph, defineNode } from "../src";
+import {
+  createStoreWithSchema,
+  defineGraph,
+  defineNode,
+  type GraphBackend,
+  type NodeId,
+} from "../src";
+import { createLocalPgliteBackend } from "../src/backend/postgres/pglite";
+import { requireDefined } from "../src/utils/presence";
 import { createTestBackend } from "./test-utils";
 
 const Person = defineNode("Person", { schema: z.object({ name: z.string() }) });
@@ -11,40 +19,154 @@ const graph = defineGraph({
   edges: {},
 });
 
-type Counts = Readonly<{ adds: number; sets: number }>;
+type Counts = Readonly<{
+  mapGets: number;
+  mapHas: number;
+  mapSets: number;
+  setAdds: number;
+  setHas: number;
+}>;
+
+// Measured by running this exact test against dff93bcc's unchanged src.
+const BASELINE_COUNTS: Readonly<
+  Record<string, Readonly<Record<string, Counts>>>
+> = {
+  sqliteCounts: {
+    one: { mapGets: 53, mapHas: 10, mapSets: 16, setAdds: 5, setHas: 15 },
+    five: { mapGets: 71, mapHas: 10, mapSets: 15, setAdds: 5, setHas: 27 },
+    siblings: { mapGets: 89, mapHas: 13, mapSets: 20, setAdds: 17, setHas: 36 },
+    autocommit: { mapGets: 8, mapHas: 0, mapSets: 0, setAdds: 0, setHas: 5 },
+    historyCreate: {
+      mapGets: 180,
+      mapHas: 8,
+      mapSets: 11,
+      setAdds: 13,
+      setHas: 64,
+    },
+    historyUpdate: {
+      mapGets: 156,
+      mapHas: 8,
+      mapSets: 11,
+      setAdds: 11,
+      setHas: 55,
+    },
+  },
+  pgliteCounts: {
+    one: { mapGets: 1775, mapHas: 2166, mapSets: 461, setAdds: 5, setHas: 189 },
+    five: {
+      mapGets: 7616,
+      mapHas: 9302,
+      mapSets: 1795,
+      setAdds: 5,
+      setHas: 645,
+    },
+    siblings: {
+      mapGets: 6353,
+      mapHas: 7692,
+      mapSets: 1524,
+      setAdds: 17,
+      setHas: 564,
+    },
+    autocommit: {
+      mapGets: 1513,
+      mapHas: 1849,
+      mapSets: 344,
+      setAdds: 0,
+      setHas: 117,
+    },
+    historyCreate: {
+      mapGets: 6785,
+      mapHas: 8551,
+      mapSets: 2040,
+      setAdds: 15,
+      setHas: 1045,
+    },
+    historyUpdate: {
+      mapGets: 7460,
+      mapHas: 9305,
+      mapSets: 2093,
+      setAdds: 13,
+      setHas: 994,
+    },
+  },
+};
 
 async function countWeakOperations(
   action: () => Promise<unknown>,
 ): Promise<Counts> {
-  const add = Reflect.get(WeakSet.prototype, "add");
-  const set = Reflect.get(WeakMap.prototype, "set");
-  let adds = 0;
-  let sets = 0;
+  const setAdd = Reflect.get(WeakSet.prototype, "add");
+  const setHas = Reflect.get(WeakSet.prototype, "has");
+  const mapGet = Reflect.get(WeakMap.prototype, "get") as (
+    this: WeakMap<object, unknown>,
+    key: object,
+  ) => unknown;
+  const mapHas = Reflect.get(WeakMap.prototype, "has");
+  const mapSet = Reflect.get(WeakMap.prototype, "set") as (
+    this: WeakMap<object, unknown>,
+    key: object,
+    value: unknown,
+  ) => WeakMap<object, unknown>;
+  let setAdds = 0;
+  let setHasCount = 0;
+  let mapGets = 0;
+  let mapHasCount = 0;
+  let mapSets = 0;
   vi.spyOn(WeakSet.prototype, "add").mockImplementation(function (
     this: WeakSet<object>,
     value,
   ) {
-    adds += 1;
-    return Reflect.apply(add, this, [value]);
+    setAdds += 1;
+    return Reflect.apply(setAdd, this, [value]);
+  });
+  vi.spyOn(WeakSet.prototype, "has").mockImplementation(function (
+    this: WeakSet<object>,
+    value,
+  ) {
+    setHasCount += 1;
+    return Reflect.apply(setHas, this, [value]);
+  });
+  vi.spyOn(WeakMap.prototype, "get").mockImplementation(function (
+    this: WeakMap<object, unknown>,
+    key,
+  ) {
+    mapGets += 1;
+    return Reflect.apply(mapGet, this, [key]) as unknown;
+  });
+  vi.spyOn(WeakMap.prototype, "has").mockImplementation(function (
+    this: WeakMap<object, unknown>,
+    key,
+  ) {
+    mapHasCount += 1;
+    return Reflect.apply(mapHas, this, [key]);
   });
   vi.spyOn(WeakMap.prototype, "set").mockImplementation(function (
     this: WeakMap<object, unknown>,
     key,
     value,
   ) {
-    sets += 1;
-    return Reflect.apply(set, this, [key, value]);
+    mapSets += 1;
+    return Reflect.apply(mapSet, this, [key, value]) as WeakMap<
+      object,
+      unknown
+    >;
   });
   try {
     await action();
-    return { adds, sets };
+    return {
+      mapGets,
+      mapHas: mapHasCount,
+      mapSets,
+      setAdds,
+      setHas: setHasCount,
+    };
   } finally {
     vi.restoreAllMocks();
   }
 }
 
-it("counts all weak adds and sets for transaction and autocommit command paths", async () => {
-  const root = createTestBackend();
+async function countCells(
+  root: GraphBackend,
+): Promise<Readonly<Record<string, Counts>>> {
   const [store] = await createStoreWithSchema(graph, root);
   const one = await countWeakOperations(() =>
     store.transaction(async (tx) => {
@@ -69,9 +191,58 @@ it("counts all weak adds and sets for transaction and autocommit command paths",
   const autocommit = await countWeakOperations(async () => {
     await store.nodes.Person.create({ name: "autocommit" });
   });
-  expect(one.adds).toBe(5);
-  expect(five.adds).toBe(5);
-  expect(siblings.adds).toBe(17);
-  expect(autocommit.adds).toBe(0);
-  expect(autocommit.sets).toBe(0);
+  const [historyStore] = await createStoreWithSchema(graph, root, {
+    history: true,
+  });
+  let historyId: NodeId<typeof Person> | undefined;
+  const historyCreate = await countWeakOperations(async () => {
+    const created = await historyStore.nodes.Person.create(
+      { name: "history" },
+      { id: "history" },
+    );
+    historyId = created.id;
+  });
+  const historyUpdate = await countWeakOperations(async () => {
+    await historyStore.nodes.Person.update(requireDefined(historyId), {
+      name: "updated",
+    });
+  });
+  return { one, five, siblings, autocommit, historyCreate, historyUpdate };
+}
+
+it("counts weak lookups and writes on SQLite and PGlite across root and transaction paths", async () => {
+  const sqliteCounts = await countCells(createTestBackend());
+  const pglite = await createLocalPgliteBackend();
+  let pgliteCounts: Readonly<Record<string, Counts>>;
+  try {
+    pgliteCounts = await countCells(pglite.backend);
+  } finally {
+    await pglite.backend.close();
+  }
+  process.stdout.write(
+    `WEAK_OP_COUNTS ${JSON.stringify({ sqliteCounts, pgliteCounts })}\n`,
+  );
+  for (const [dialect, cells] of Object.entries({
+    sqliteCounts,
+    pgliteCounts,
+  })) {
+    const baselineCells = BASELINE_COUNTS[dialect];
+    expect(baselineCells).toBeDefined();
+    for (const [cell, counts] of Object.entries(cells)) {
+      const baseline = baselineCells?.[cell];
+      expect(baseline).toBeDefined();
+      for (const field of [
+        "mapGets",
+        "mapHas",
+        "mapSets",
+        "setAdds",
+        "setHas",
+      ] as const) {
+        expect(
+          counts[field],
+          `${dialect}.${cell}.${field}`,
+        ).toBeLessThanOrEqual(baseline?.[field] ?? -1);
+      }
+    }
+  }
 });

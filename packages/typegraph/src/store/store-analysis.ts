@@ -556,7 +556,7 @@ export async function describeStore<G extends GraphDef>(
   try {
     return await describeEntered(ctx);
   } finally {
-    exitQueryExecution(analysis);
+    exitQueryExecution(analysis, ctx.backend);
   }
 }
 
@@ -635,7 +635,7 @@ export async function validateStore<G extends GraphDef>(
   try {
     return await validateEntered(ctx, options, cursor, registration, pageSize);
   } finally {
-    exitQueryExecution(analysis);
+    exitQueryExecution(analysis, ctx.backend);
   }
 }
 

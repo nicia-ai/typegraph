@@ -53,10 +53,19 @@ import {
   enterOperation,
   exitCall,
   failWriteCall,
+  mayContinue,
   openTransactionSession,
 } from "../src/store/operation-scope";
 import { requireDefined } from "../src/utils/presence";
 import { createTestBackend } from "./test-utils";
+
+function endNoopRecovery(): void {
+  // This fixture has no native engine-abort state to clear.
+}
+
+function beginNoopRecovery(): () => void {
+  return endNoopRecovery;
+}
 
 const Note = defineNode("Note", { schema: z.object({ text: z.string() }) });
 const gateGraph = defineGraph({
@@ -247,6 +256,35 @@ describe("doesStatementOutcomeCountAsEffect", () => {
       ).toBe(true);
     }
   });
+
+  it("uses cross-copy error shape together with zero-row evidence", () => {
+    class OtherCopyNoRowError extends Error {
+      readonly code = "DATABASE_OPERATION_ERROR";
+      readonly details = {
+        operation: "update",
+        entity: "node",
+        reason: "no_row_returned",
+      } as const;
+    }
+
+    const proven = markProvenZeroRowRejection(
+      new OtherCopyNoRowError("missing"),
+    );
+    const matchingButUnproved = new OtherCopyNoRowError("unproved");
+    for (const [error, expectedEffect] of [
+      [proven, false],
+      [matchingButUnproved, true],
+    ] as const) {
+      expect(
+        doesStatementOutcomeCountAsEffect({
+          trustedBundled: true,
+          member: "updateNode",
+          kind: "effect",
+          outcome: { status: "rejected", error },
+        }),
+      ).toBe(expectedEffect);
+    }
+  });
 });
 
 describe("classifySubObjectMember", () => {
@@ -283,6 +321,61 @@ describe("classifySubObjectMember", () => {
 });
 
 describe("non-bundled refusal and sub-object fail-closed behavior", () => {
+  it("dooms a completed call after a decorated update refuses with a side effect", async () => {
+    const root = createTestBackend();
+    await createStoreWithSchema(gateGraph, root);
+    const refusal = markProvenZeroRowRejection(
+      new DatabaseOperationError("No row returned", {
+        operation: "update",
+        entity: "node",
+        reason: "no_row_returned",
+      }),
+    );
+    let canContinue = true;
+    const completion = await root
+      .transaction(async (raw) => {
+        const decorated = deriveBackend(raw, {
+          updateNode: async () => {
+            await raw.insertNode({
+              graphId: gateGraph.id,
+              kind: "Note",
+              id: "update-side-row",
+              props: { text: "side row" },
+            });
+            throw refusal;
+          },
+        });
+        const session = openTransactionSession(decorated);
+        const call = enterCall(enterOperation(session));
+        try {
+          await expect(
+            call.backend.updateNode({
+              graphId: gateGraph.id,
+              kind: "Note",
+              id: "absent",
+              props: { text: "updated" },
+            }),
+          ).rejects.toBe(refusal);
+          canContinue = mayContinue(call);
+        } finally {
+          exitCall(call);
+        }
+      })
+      .then(
+        () => "unexpected commit" as const,
+        (error: unknown) => error,
+      );
+    expect(canContinue).toBe(false);
+    expect(completion).toMatchObject({
+      code: "TRANSACTION_DOOMED",
+      cause: refusal,
+    });
+    expect(
+      await root.getNode(gateGraph.id, "Note", "update-side-row"),
+    ).toBeUndefined();
+    await root.close();
+  });
+
   const DECORATED_INSERT_MEMBERS = [
     "insertNodeIfAbsent",
     "insertNodeIfAbsentWithSchemaFence",
@@ -713,6 +806,62 @@ describe("liveness probe serialization for overlapping sibling calls", () => {
 });
 
 describe("lazy-gate port owner attribution across overlapping sibling calls", () => {
+  it("does not assign an unbound member failure to an overlapping call", async () => {
+    const root = createTestBackend();
+    await createStoreWithSchema(gateGraph, root);
+    const failure = new Error("unbound read failed after writing");
+    let doomedBeforeCallExit = false;
+    let firstCallFailure: unknown;
+
+    const completion = await root
+      .transaction(async (raw) => {
+        const decorated = deriveBackend(raw, {
+          getNode: async (graphId, kind, id) => {
+            await raw.insertNode({
+              graphId: gateGraph.id,
+              kind: "Note",
+              id: "unbound-read-side-row",
+              props: { text: "side row" },
+            });
+            void graphId;
+            void kind;
+            void id;
+            throw failure;
+          },
+        });
+        const session = openTransactionSession(decorated);
+        const first = enterCall(enterOperation(session));
+        const shared = first.backend;
+        const second = enterCall(enterOperation(session));
+        try {
+          expect(session.native.calls.inFlight).toBe(2);
+          await expect(
+            shared.getNode(gateGraph.id, "Note", "absent"),
+          ).rejects.toBe(failure);
+          doomedBeforeCallExit = session.native.doom.failure?.cause === failure;
+          firstCallFailure = first.unprovedEffectFailure;
+        } finally {
+          exitCall(second);
+          exitCall(first);
+        }
+      })
+      .then(
+        () => "unexpected commit" as const,
+        (error: unknown) => error,
+      );
+
+    expect(doomedBeforeCallExit).toBe(true);
+    expect(firstCallFailure).toBeUndefined();
+    expect(completion).toMatchObject({
+      code: "TRANSACTION_DOOMED",
+      cause: failure,
+    });
+    expect(
+      await root.getNode(gateGraph.id, "Note", "unbound-read-side-row"),
+    ).toBeUndefined();
+    await root.close();
+  });
+
   it("attributes a sibling's command-port effect to that sibling and dooms when it fails", async () => {
     const root = createTestBackend();
     await createStoreWithSchema(gateGraph, root);
@@ -971,6 +1120,7 @@ describe("atomic batch savepoint open failure", () => {
     //    marked recovered after ROLLBACK TO SAVEPOINT, whereas a failure of
     //    SAVEPOINT itself is NOT marked recovered.
     const bodyAdapter = createSessionAtomicBatchAdapter({
+      beginRecovery: beginNoopRecovery,
       runExclusive: (run) => run(stubConnection),
       executeCompiled: <TRow>(statement: Readonly<{ sql: string }>) => {
         if (statement.sql === "INSERT INTO test VALUES (1)") {
@@ -986,6 +1136,7 @@ describe("atomic batch savepoint open failure", () => {
     expect(isSavepointRecoveredError(caughtBodyError)).toBe(true);
 
     const openFailAdapter = createSessionAtomicBatchAdapter({
+      beginRecovery: beginNoopRecovery,
       runExclusive: (run) => run(stubConnection),
       executeCompiled: <TRow>(statement: Readonly<{ sql: string }>) => {
         if (statement.sql.startsWith("SAVEPOINT ")) {

@@ -353,7 +353,7 @@ export async function executeOneStatementBatch<
       await target.execute<BatchEnvelopeRow>(statement),
     );
   } finally {
-    exitQueryExecution(execution);
+    exitQueryExecution(execution, target);
   }
 }
 

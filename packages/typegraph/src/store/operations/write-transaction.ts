@@ -93,6 +93,7 @@ import {
   markGateSavepointCleanup,
   resolveDecoratedMemberSavepointGuard,
   resolveDecoratedSavepointGuard,
+  settleMember,
 } from "../../backend/transaction-gate";
 import { type GraphBackend } from "../../backend/types";
 import {
@@ -109,7 +110,6 @@ import { isSqliteStaleSnapshotError } from "../../utils/sql-errors";
 import { CONSTRAINT_FENCE_DECIDES_UNDER_LOCK_ONLY } from "../claims/backing";
 import { type ConstraintFenceReason } from "../constraints";
 import {
-  activeSavepointFrame,
   assertCommitNotDoomed,
   doomNativeTransaction,
   markNativeTransactionLowerOrderLock,
@@ -559,7 +559,11 @@ async function runWithDecoratedWriterSlotGuard<T>(
       guardState.bodyStarted = true;
       if (guardState.frame !== undefined) {
         guardState.fenceHadEffect = guardState.frame.hasEffect;
-        guardState.frame.hasEffect = false;
+        settleMember(native, "writer-slot-guard", "effect", undefined, false, {
+          status: "frame-effect",
+          frame: guardState.frame,
+          hasEffect: false,
+        });
       }
     };
     try {
@@ -597,7 +601,18 @@ async function runWithDecoratedWriterSlotGuard<T>(
           try {
             const result = await run(markBodyStart);
             if (guardState.frame !== undefined && guardState.fenceHadEffect) {
-              guardState.frame.hasEffect = true;
+              settleMember(
+                native,
+                "writer-slot-guard",
+                "effect",
+                undefined,
+                false,
+                {
+                  status: "frame-effect",
+                  frame: guardState.frame,
+                  hasEffect: true,
+                },
+              );
             }
             return { action: "release", value: result };
           } catch (bodyError) {
@@ -624,12 +639,7 @@ async function runWithDecoratedWriterSlotGuard<T>(
       if (guardState.frame !== undefined) {
         popSavepointFrame(native, guardState.frame);
         if (guardState.frame.hasEffect) {
-          const enclosing = activeSavepointFrame(native);
-          if (enclosing === undefined) {
-            markOperationEffectApplied(frame);
-          } else {
-            enclosing.hasEffect = true;
-          }
+          markOperationEffectApplied(frame);
         }
         guardState.frame = undefined;
       }

@@ -33,7 +33,9 @@ import {
   deriveBackend,
   projectGraphBackend,
 } from "../../../src/backend/derive-backend";
+import { registerSavepointlessSession } from "../../../src/backend/session-savepoint";
 import { type GraphBackend } from "../../../src/backend/types";
+import { TransactionDoomedError } from "../../../src/errors";
 import {
   FORMAT_VERSION,
   type GraphData,
@@ -799,6 +801,69 @@ function sideEffectGraph(id: string) {
 export function registerImportUpdateSideEffectIntegrationTests(
   context: IntegrationTestContext,
 ): void {
+  for (const savepoints of [true, false] as const) {
+    it(`${savepoints ? "restores" : "dooms"} a decorated node update attempt before retrying`, async () => {
+      graphIdCounter += 1;
+      const graph = sideEffectGraph(
+        `update_retry_side_effect_${graphIdCounter}`,
+      );
+      const root = context.getStore().backend;
+      const [seed] = await createStoreWithSchema(graph, root);
+      const source = await seed.nodes.SideEffectItem.create(
+        { name: "before" },
+        { id: "retry-source" },
+      );
+      let updateCalls = 0;
+      const decorated = deriveBackend(projectGraphBackend(root), {
+        transaction: (run, options) =>
+          root.transaction((tx) => {
+            const attempt = deriveBackend(tx, {
+              capabilities: tx.capabilities,
+              updateNode: async (params) => {
+                updateCalls += 1;
+                if (updateCalls === 1) {
+                  await tx.insertNode({
+                    graphId: graph.id,
+                    kind: "SideEffectItem",
+                    id: "retry-audit",
+                    props: { name: "audit" },
+                  });
+                  return tx.updateNode({
+                    ...params,
+                    expectedValidFrom: "1900-01-01T00:00:00.000Z",
+                  });
+                }
+                return tx.updateNode(params);
+              },
+            });
+            if (!savepoints) registerSavepointlessSession(attempt);
+            return run(attempt);
+          }, options),
+      });
+      const store = createStore(graph, decorated);
+      const result = await store
+        .transaction(async (tx) =>
+          tx.nodes.SideEffectItem.update(source.id, { name: "after" }).then(
+            (updated) => updated,
+            (error: unknown) => error,
+          ),
+        )
+        .then(
+          (updated) => updated,
+          (error: unknown) => error,
+        );
+      expect(result).toMatchObject(
+        savepoints ? { name: "after" } : { code: "TRANSACTION_DOOMED" },
+      );
+      expect(result instanceof TransactionDoomedError).toBe(!savepoints);
+      expect(updateCalls).toBe(savepoints ? 2 : 1);
+      const stored = await seed.nodes.SideEffectItem.getById(source.id);
+      expect(stored?.name).toBe(savepoints ? "after" : "before");
+      const allItems = await seed.nodes.SideEffectItem.find();
+      expect(allItems.some((node) => node.id === "retry-audit")).toBe(false);
+    });
+  }
+
   describe("import update side effects", () => {
     for (const member of ["updateNode", "updateEdge"] as const) {
       it(`does not commit a side row when a decorated ${member} reports no row returned`, async () => {
@@ -905,6 +970,11 @@ export function registerImportUpdateSideEffectIntegrationTests(
                   id: source.id,
                   properties: { name: "changed" },
                 },
+                {
+                  kind: "SideEffectItem",
+                  id: "other-node",
+                  properties: { name: "other" },
+                },
               ],
               [],
             )
@@ -918,6 +988,13 @@ export function registerImportUpdateSideEffectIntegrationTests(
                   to: { kind: "SideEffectItem", id: target.id },
                   properties: { name: "changed" },
                 },
+                {
+                  kind: "sideEffectLink",
+                  id: "other-link",
+                  from: { kind: "SideEffectItem", id: source.id },
+                  to: { kind: "SideEffectItem", id: target.id },
+                  properties: { name: "other" },
+                },
               ],
             );
         const outcome = await importGraph(store, data, options(1)).then(
@@ -925,12 +1002,18 @@ export function registerImportUpdateSideEffectIntegrationTests(
           (error: unknown) => ({ kind: "refused" as const, error }),
         );
         expect({ updateCalls, misses }).toEqual({ updateCalls: 1, misses: 1 });
+        expect(outcome.kind).toBe("reported");
         expect(
-          outcome.kind === "reported" ? outcome.errors : [outcome.error],
+          outcome.kind === "reported" ? outcome.errors : undefined,
         ).toHaveLength(1);
         expect(
           await root.getNode(graph.id, "SideEffectItem", auditId),
         ).toBeUndefined();
+        const other =
+          member === "updateNode" ?
+            await root.getNode(graph.id, "SideEffectItem", "other-node")
+          : await root.getEdge(graph.id, "other-link");
+        expect(other).toBeDefined();
       });
     }
   });

@@ -401,7 +401,7 @@ export class UnionableQuery<G extends GraphDef, R> {
         await this.#fetchRows(target, ast, "recorded-query"),
       );
     } finally {
-      exitQueryExecution(this.#config);
+      exitQueryExecution(this.#config, target);
     }
   }
 

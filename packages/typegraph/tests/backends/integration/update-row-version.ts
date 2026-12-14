@@ -27,10 +27,10 @@
  *
  * Two constructions of the concurrent write:
  *
- * - INJECTED, on every lane: the first read of the row after arming returns
- *   and then the same session commits a move of the row's unique value (with
- *   the version increment every store write makes) before the entry point's
- *   own write — the schedule READ COMMITTED allows.
+ * - INJECTED, on every lane: most cases intervene after a read on the same
+ *   session. The attempt-unit cases commit the peer change first and serve one
+ *   pre-peer snapshot, so a failed attempt cannot roll the peer change back.
+ *   Both forms make the first plan stale and require a version-fenced retry.
  * - TWO CONNECTIONS, on the server PostgreSQL lanes: one connection moves the
  *   value inside a transaction it holds open; the entry point runs on another
  *   connection, reads the committed row and parks on the row lock; the holder
@@ -569,18 +569,33 @@ function createReadInterleaver(
   backend: GraphBackend,
   intervene: (target: GraphBackend | TransactionBackend) => Promise<void>,
 ) {
-  const state = { armed: false, skip: 0 };
+  const state: {
+    armed: boolean;
+    skip: number;
+    preUnitRow: NodeRow | undefined;
+    preUnitReadServed: boolean;
+  } = {
+    armed: false,
+    skip: 0,
+    preUnitRow: undefined,
+    preUnitReadServed: false,
+  };
   async function afterRead(
     target: GraphBackend | TransactionBackend,
     ids: readonly string[],
-  ): Promise<void> {
-    if (!state.armed || !ids.includes(ROW_ID)) return;
+  ): Promise<boolean> {
+    if (!state.armed || !ids.includes(ROW_ID)) return false;
     if (state.skip > 0) {
       state.skip -= 1;
-      return;
+      return false;
     }
     state.armed = false;
+    if (state.preUnitRow !== undefined) {
+      state.preUnitReadServed = true;
+      return true;
+    }
     await intervene(target);
+    return false;
   }
   function interleaved<B extends GraphBackend | TransactionBackend>(target: B) {
     const getNodes = target.getNodes;
@@ -591,8 +606,7 @@ function createReadInterleaver(
       capabilities: target.capabilities,
       getNode: async (graphId: string, kind: string, id: string) => {
         const row = await target.getNode(graphId, kind, id);
-        await afterRead(target, [id]);
-        return row;
+        return (await afterRead(target, [id])) ? state.preUnitRow : row;
       },
       // Where writers do not serialize, an update's planning read is a
       // `lockNodes` read (`lockNodeRow` with `"update"`).
@@ -600,16 +614,22 @@ function createReadInterleaver(
         ...args: Parameters<GraphBackend["lockNodes"]>
       ): ReturnType<GraphBackend["lockNodes"]> => {
         const rows = await target.lockNodes(...args);
-        await afterRead(target, args[2]);
-        return rows;
+        return (await afterRead(target, args[2])) ?
+            rows.map((row) =>
+              row.id === ROW_ID ? requireDefined(state.preUnitRow) : row,
+            )
+          : rows;
       },
       ...(getNodes === undefined ?
         {}
       : {
           getNodes: async (graphId: string, kind: string, ids: string[]) => {
             const rows = await getNodes(graphId, kind, ids);
-            await afterRead(target, ids);
-            return rows;
+            return (await afterRead(target, ids)) ?
+                rows.map((row) =>
+                  row.id === ROW_ID ? requireDefined(state.preUnitRow) : row,
+                )
+              : rows;
           },
         }),
     } as never);
@@ -623,7 +643,18 @@ function createReadInterleaver(
     arm: (skip: number) => {
       state.armed = true;
       state.skip = skip;
+      state.preUnitRow = undefined;
     },
+    armBeforeUnit: async (graphId: string, kind: string, skip: number) => {
+      state.preUnitRow = requireDefined(
+        await backend.getNode(graphId, kind, ROW_ID),
+      );
+      await backend.transaction(async (target) => intervene(target));
+      state.preUnitReadServed = false;
+      state.armed = true;
+      state.skip = skip;
+    },
+    servedPreUnitRow: () => state.preUnitReadServed,
     fired: () => !state.armed,
   };
 }
@@ -1285,11 +1316,12 @@ export function registerUpdateRowVersionIntegrationTests(
             rowProps(shape, "row", shape.before) as never,
             { id: ROW_ID },
           );
-          interleaver.arm(0);
+          await interleaver.armBeforeUnit(graphId, shape.kind, 0);
           return entryOutcome(store, shape);
         });
 
         expect(interleaver.fired()).toBe(true);
+        expect(interleaver.servedPreUnitRow()).toBe(true);
         expect(seen.recreated).toEqual(seen.read);
         expect({
           outcome: result,
@@ -2658,10 +2690,15 @@ export function registerUpdateRowVersionIntegrationTests(
             { id: ROW_ID },
           );
 
-          interleaver.arm(entry.plannedFromRead);
+          await interleaver.armBeforeUnit(
+            graphId,
+            shape.kind,
+            entry.plannedFromRead,
+          );
           const result = await entry.run(store, shape);
 
           expect(interleaver.fired()).toBe(true);
+          expect(interleaver.servedPreUnitRow()).toBe(true);
           expect({
             outcome: result,
             ...(await survivingState(store, interleaver.backend, shape)),
@@ -2690,11 +2727,16 @@ export function registerUpdateRowVersionIntegrationTests(
               rowProps(shape, "row", shape.before) as never,
               { id: ROW_ID },
             );
-            interleaver.arm(entry.plannedFromRead);
+            await interleaver.armBeforeUnit(
+              graphId,
+              shape.kind,
+              entry.plannedFromRead,
+            );
             return entry.run(store, shape);
           });
 
           expect(interleaver.fired()).toBe(true);
+          expect(interleaver.servedPreUnitRow()).toBe(true);
           expect({
             outcome: result,
             ...(await survivingState(store, interleaver.backend, shape)),

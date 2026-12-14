@@ -987,7 +987,7 @@ export async function executeSubgraph<
     return await executeSubgraphPlan(params, plan, backend);
   } finally {
     // In flight from its admission until its last statement has settled.
-    exitQueryExecution(params);
+    exitQueryExecution(params, backend);
   }
 }
 
@@ -1263,7 +1263,7 @@ export function createSubgraphRead<
           ),
         );
       } finally {
-        exitQueryExecution(params);
+        exitQueryExecution(params, target);
       }
     },
     compileOneStatementBatchItem: () => {
