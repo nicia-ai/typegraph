@@ -200,7 +200,10 @@ import {
   constraintFenceRefusal,
   type WriteTransactionMode,
 } from "../store/operations/write-transaction";
-import { runRecordedTransactionSavepoint } from "../store/recorded-capture";
+import {
+  collectRecordedIdentityTransitionNotes,
+  runRecordedTransactionSavepoint,
+} from "../store/recorded-capture";
 import { type GraphWriteLock } from "../store/recorded-capture/clock";
 import {
   storeBackend,
@@ -2641,13 +2644,11 @@ type NodeWindowEndFrame = Pick<
  * transaction goes on, so a row that states an end and then fails (a
  * uniqueness refusal the row's own claim raises, a target that changed) would
  * otherwise leave a `window-end` transition for an end that never landed. The
- * pair therefore runs behind a savepoint, which restores the recorded state it
- * noted along with the SQL.
+ * pair therefore runs behind a savepoint where one is available, which
+ * restores the recorded state it noted along with the SQL. Without a
+ * savepoint, a refused row withdraws the note directly.
  *
- * A row that states no end has no identity half and takes no savepoint. Where
- * the target takes none either (no transaction, or no raw statement member)
- * the pair runs unguarded; no transaction means no recorded capture to leave a
- * note in.
+ * A row that states no end has no identity half and takes no savepoint.
  */
 async function updateNodeUnderWindowEnd(
   frame: NodeWindowEndFrame,
@@ -2666,8 +2667,19 @@ async function updateNodeUnderWindowEnd(
     !frame.statementExecution.supported ||
     isSavepointlessSession(frame.target)
   ) {
-    await applyWindowEnd();
-    return write(false);
+    const withdrawWindowEndNote = await collectRecordedIdentityTransitionNotes(
+      frame.operation,
+      frame.target,
+      applyWindowEnd,
+    );
+    try {
+      const rowError = await write(false);
+      if (rowError !== undefined) withdrawWindowEndNote();
+      return rowError;
+    } catch (error) {
+      withdrawWindowEndNote();
+      throw error;
+    }
   }
   return runRecordedTransactionSavepoint<string | undefined>(
     frame.operation,
