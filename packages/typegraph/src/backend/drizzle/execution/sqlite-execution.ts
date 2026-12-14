@@ -6,6 +6,7 @@ import { isSqlFragment } from "../../../query/sql-fragment";
 import { RESOLVED_VOID_PROMISE } from "../../sync-promise";
 import {
   admitCompiledDispatch,
+  admitNativeBatchDispatch,
   admitQueryDispatch,
   admitSlotDispatch,
   classifyDispatchSql,
@@ -713,9 +714,7 @@ export function createSqliteExecutionAdapter(
         }
         if (statements.length === 0) return [];
 
-        const slot = adapter.dispatch;
-        const admitted = slot !== undefined && isDispatchSlotActive(slot);
-        if (admitted) admitSlotDispatch(slot, "effect");
+        const kind = admitNativeBatchDispatch(adapter.dispatch);
         try {
           const results =
             atomicBatchClient.kind === "d1" ?
@@ -736,7 +735,7 @@ export function createSqliteExecutionAdapter(
             (result) => rowsFromBatchResult(result) as readonly TRow[],
           );
         } catch (error) {
-          if (admitted) rejectSlotDispatch(slot, "effect", error);
+          if (kind !== undefined) rejectAdapterDispatch(adapter, kind, error);
           throw error;
         }
       }

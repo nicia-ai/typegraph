@@ -12,6 +12,7 @@ import { shouldForceCustomPlan } from "../../../query/sql-intent";
 import { nativeTransactionRegistry } from "../../native-transaction-registry";
 import {
   admitCompiledDispatch,
+  admitNativeBatchDispatch,
   type DispatchKind,
   noteCompiledCleanupGrant,
   rejectSlotDispatch,
@@ -802,10 +803,18 @@ export function createPostgresExecutionAdapter(
           assertCompiledWithinBindParameterLimit(statement);
         }
         if (statements.length === 0) return [];
-        const queries = statements.map((statement) =>
-          neonHttpClient.query(statement.sql, statement.params),
-        );
-        const results = await neonHttpClient.transaction(queries);
+        // One indivisible dispatch (D1′): admitted once before submission.
+        const kind = admitNativeBatchDispatch(adapter.dispatch);
+        let results: readonly unknown[];
+        try {
+          const queries = statements.map((statement) =>
+            neonHttpClient.query(statement.sql, statement.params),
+          );
+          results = await neonHttpClient.transaction(queries);
+        } catch (error) {
+          if (kind !== undefined) rejectAdapterDispatch(adapter, kind, error);
+          throw error;
+        }
         return results.map((result) => {
           if (
             typeof result === "object" &&

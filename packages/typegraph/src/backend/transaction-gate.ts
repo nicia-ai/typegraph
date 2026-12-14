@@ -266,6 +266,23 @@ export function admitSlotDispatch(
 }
 
 /**
+ * THE admission of a native atomic batch (R1-SPEC D1′): a batch the driver
+ * applies all-or-nothing in a transaction of its own (a D1 or libSQL
+ * `batch`, an HTTP driver's `transaction` batch) is one indivisible effect-bearing
+ * dispatch, admitted once on `slot` immediately before submission. Returns
+ * the kind to record the batch's rejection with ({@link rejectSlotDispatch})
+ * in the turn its promise rejects (D3), or `undefined` when no transaction
+ * binding is active.
+ */
+export function admitNativeBatchDispatch(
+  slot: DispatchSlot | undefined,
+): DispatchKind | undefined {
+  if (slot === undefined || !isDispatchSlotActive(slot)) return undefined;
+  admitSlotDispatch(slot, "effect");
+  return "effect";
+}
+
+/**
  * Admits one compiled statement on an adapter's bound slot and returns its
  * dispatch kind, or `undefined` when no transaction binding is active.
  */
