@@ -43,6 +43,7 @@ import {
   type EntryScope,
   exitCall,
   exitReadCall,
+  failReadCall,
   failWriteCall,
   type Operation,
   type OperationEntry,
@@ -612,6 +613,9 @@ export function createNodeCollection<
         if (!row) return undefined;
         if (!temporalRowMatcher(options)(row)) return undefined;
         return narrowNode<N>(rowToNode(row));
+      } catch (error) {
+        failReadCall(writes, parent, readBackend, error);
+        throw error;
       } finally {
         exitReadCall(writes, parent, readBackend);
       }
@@ -640,6 +644,9 @@ export function createNodeCollection<
           if (!matches(row)) return;
           return narrowNode<N>(rowToNode(row));
         });
+      } catch (error) {
+        failReadCall(writes, parent, readBackend, error);
+        throw error;
       } finally {
         exitReadCall(writes, parent, readBackend);
       }
@@ -983,6 +990,9 @@ export function createNodeCollection<
       try {
         const rows = await readBackend.findNodesByKind(params);
         return rows.map((row) => narrowNode<N>(rowToNode(row)));
+      } catch (error) {
+        failReadCall(writes, parent, readBackend, error);
+        throw error;
       } finally {
         exitReadCall(writes, parent, readBackend);
       }
@@ -1000,6 +1010,9 @@ export function createNodeCollection<
       const readBackend = enterReadCall(writes, parent);
       try {
         return await readBackend.countNodesByKind(params);
+      } catch (error) {
+        failReadCall(writes, parent, readBackend, error);
+        throw error;
       } finally {
         exitReadCall(writes, parent, readBackend);
       }
@@ -1629,6 +1642,9 @@ export function createNodeCollection<
           readBackend,
         );
         return result === undefined ? undefined : narrowNode<N>(result);
+      } catch (error) {
+        failReadCall(writes, parent, readBackend, error);
+        throw error;
       } finally {
         exitReadCall(writes, parent, readBackend);
       }
@@ -1657,6 +1673,9 @@ export function createNodeCollection<
         return results.map((result) =>
           result === undefined ? undefined : narrowNode<N>(result),
         );
+      } catch (error) {
+        failReadCall(writes, parent, readBackend, error);
+        throw error;
       } finally {
         exitReadCall(writes, parent, readBackend);
       }
@@ -1685,6 +1704,9 @@ export function createNodeCollection<
           options,
         );
         return results.map((bucket) => narrowNodes<N>(bucket));
+      } catch (error) {
+        failReadCall(writes, parent, readBackend, error);
+        throw error;
       } finally {
         exitReadCall(writes, parent, readBackend);
       }

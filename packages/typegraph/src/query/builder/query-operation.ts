@@ -53,11 +53,14 @@ const QUERY_OPERATION_SOURCE: unique symbol = Symbol(
  * How one execution of a read built in a transaction is admitted on that
  * transaction's session: `enter` admits it as a read call and returns the
  * backend its statements go through for that execution (the same kind of
- * backend as the `backend` the carrying object names), and `exit` releases
- * it once the execution has settled.
+ * backend as the `backend` the carrying object names), `fail` settles the
+ * execution's rejection on the read call's owner (a read is settled like a
+ * write: a rejection after an untrusted member resolved dooms the
+ * transaction), and `exit` releases it once the execution has settled.
  */
 export type QueryOperationSource<Backend = GraphBackend> = Readonly<{
   enter: () => Backend;
+  fail: (backend: Backend, failure: unknown) => void;
   exit: (backend: Backend) => void;
 }>;
 
@@ -122,6 +125,22 @@ export function enterQueryExecution<Backend>(
   return carriesQueryOperationSource(value) ?
       value[QUERY_OPERATION_SOURCE].enter()
     : value.backend;
+}
+
+/**
+ * Settles the rejection of the execution {@link enterQueryExecution}
+ * admitted on `value`: call it in a `catch`, before rethrowing, for every
+ * failure after admission, row mapping and caller selectors included. Pair
+ * it with {@link exitQueryExecution} in the same call's `finally`; nothing
+ * for a read without a source.
+ */
+export function failQueryExecution<Backend>(
+  value: Readonly<{ backend?: Backend }>,
+  backend: NonNullable<Backend>,
+  failure: unknown,
+): void {
+  if (carriesQueryOperationSource(value))
+    value[QUERY_OPERATION_SOURCE].fail(backend, failure);
 }
 
 /**

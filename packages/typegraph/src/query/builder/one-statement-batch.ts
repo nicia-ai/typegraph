@@ -24,7 +24,11 @@ import {
   groupOneStatementBatchItems,
   type OneStatementBatchGroup,
 } from "./one-statement-sharing";
-import { enterQueryExecution, exitQueryExecution } from "./query-operation";
+import {
+  enterQueryExecution,
+  exitQueryExecution,
+  failQueryExecution,
+} from "./query-operation";
 import type {
   EmbeddableOneStatementRead,
   OneStatementBatchableQuery,
@@ -352,6 +356,9 @@ export async function executeOneStatementBatch<
       groups,
       await target.execute<BatchEnvelopeRow>(statement),
     );
+  } catch (error) {
+    failQueryExecution(execution, target, error);
+    throw error;
   } finally {
     exitQueryExecution(execution, target);
   }

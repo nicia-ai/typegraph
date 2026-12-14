@@ -33,7 +33,11 @@ import type {
   PreparedParameterDeclaration,
 } from "./prepared-bindings";
 import { hasParameterReferences } from "./prepared-query";
-import { enterQueryExecution, exitQueryExecution } from "./query-operation";
+import {
+  enterQueryExecution,
+  exitQueryExecution,
+  failQueryExecution,
+} from "./query-operation";
 import {
   buildQueryTemplate,
   type CompiledTemplate,
@@ -529,6 +533,9 @@ export class ExecutableAggregateQuery<
           );
 
       return this.#mapResults(rows);
+    } catch (error) {
+      failQueryExecution(this.#config, target, error);
+      throw error;
     } finally {
       exitQueryExecution(this.#config, target);
     }

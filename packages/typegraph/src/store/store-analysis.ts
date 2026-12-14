@@ -17,6 +17,7 @@ import {
 import {
   enterQueryExecution,
   exitQueryExecution,
+  failQueryExecution,
 } from "../query/builder/query-operation";
 import type { SqlSchema } from "../query/compiler/schema";
 import { compileTemporalFilter } from "../query/compiler/temporal";
@@ -555,6 +556,9 @@ export async function describeStore<G extends GraphDef>(
   const ctx = enteredAnalysisContext(analysis);
   try {
     return await describeEntered(ctx);
+  } catch (error) {
+    failQueryExecution(analysis, ctx.backend, error);
+    throw error;
   } finally {
     exitQueryExecution(analysis, ctx.backend);
   }
@@ -634,6 +638,9 @@ export async function validateStore<G extends GraphDef>(
   const ctx = enteredAnalysisContext(analysis);
   try {
     return await validateEntered(ctx, options, cursor, registration, pageSize);
+  } catch (error) {
+    failQueryExecution(analysis, ctx.backend, error);
+    throw error;
   } finally {
     exitQueryExecution(analysis, ctx.backend);
   }

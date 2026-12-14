@@ -115,6 +115,7 @@ import { hasParameterReferences, PreparedQuery } from "./prepared-query";
 import {
   enterQueryExecution,
   exitQueryExecution,
+  failQueryExecution,
   queryOperationSourceOf,
   withQueryOperationSource,
 } from "./query-operation";
@@ -755,6 +756,9 @@ export class ExecutableQuery<
         this.#state.traversals,
         this.#selectFn,
       );
+    } catch (error) {
+      failQueryExecution(this.#config, backend, error);
+      throw error;
     } finally {
       exitQueryExecution(this.#config, backend);
     }
@@ -789,6 +793,9 @@ export class ExecutableQuery<
         this.#state.traversals,
         this.#selectFn,
       )[0];
+    } catch (error) {
+      failQueryExecution(query.#config, backend, error);
+      throw error;
     } finally {
       exitQueryExecution(query.#config, backend);
     }
@@ -841,6 +848,9 @@ export class ExecutableQuery<
         this.#state.traversals,
         this.#selectFn,
       );
+    } catch (error) {
+      failQueryExecution(this.#config, backend, error);
+      throw error;
     } finally {
       exitQueryExecution(this.#config, backend);
     }
@@ -1979,6 +1989,9 @@ export class ExecutableQuery<
         cursor,
         isBackward,
       );
+    } catch (error) {
+      failQueryExecution(this.#config, backend, error);
+      throw error;
     } finally {
       exitQueryExecution(this.#config, backend);
     }

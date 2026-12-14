@@ -28,7 +28,11 @@ import {
   hasParameterReferences,
   validateQueryBindings,
 } from "./prepared-query";
-import { enterQueryExecution, exitQueryExecution } from "./query-operation";
+import {
+  enterQueryExecution,
+  exitQueryExecution,
+  failQueryExecution,
+} from "./query-operation";
 import {
   buildQueryTemplate,
   buildReadInstantTemplate,
@@ -192,6 +196,9 @@ export class ExecutableProjectionQuery<
       const backend = this.#enterExecution();
       return {
         backend,
+        fail: (failure) => {
+          failQueryExecution(this.#config, backend, failure);
+        },
         release: () => {
           exitQueryExecution(this.#config, backend);
         },
@@ -224,6 +231,9 @@ export class ExecutableProjectionQuery<
     try {
       const rows = await this.#fetchRows(entered.backend, ast);
       return rows.map((row) => this.#decodeRow(row));
+    } catch (error) {
+      entered.fail(error);
+      throw error;
     } finally {
       entered.release();
     }
@@ -258,6 +268,9 @@ export class ExecutableProjectionQuery<
         try {
           const rows = await this.#fetchRows(backend, ast, bindings);
           return rows.map((row) => this.#decodeRow(row));
+        } catch (error) {
+          failQueryExecution(this.#config, backend, error);
+          throw error;
         } finally {
           exitQueryExecution(this.#config, backend);
         }
@@ -475,6 +488,9 @@ export class ExecutableProjectionQuery<
     const backend = this.#enterExecution();
     try {
       return await this.#scalarTerminalOn(backend, ast, operation);
+    } catch (error) {
+      failQueryExecution(this.#config, backend, error);
+      throw error;
     } finally {
       exitQueryExecution(this.#config, backend);
     }

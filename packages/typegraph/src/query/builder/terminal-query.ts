@@ -11,7 +11,11 @@ import { buildQueryAst } from "./ast-builder";
 import { buildCompileOptions } from "./compile-options";
 import { getQueryBuilderInternalContext } from "./internal-context";
 import { hasParameterReferences } from "./prepared-query";
-import { enterQueryExecution, exitQueryExecution } from "./query-operation";
+import {
+  enterQueryExecution,
+  exitQueryExecution,
+  failQueryExecution,
+} from "./query-operation";
 import type { QueryBuilderConfig, QueryBuilderState } from "./types";
 
 /** COUNT operates on groups when grouping is present, otherwise on match rows. */
@@ -95,6 +99,9 @@ export async function executeQueryTerminal(
         surface: `recorded-query-${operation}`,
       }));
     return Number(rows[0]?.[column] ?? 0);
+  } catch (error) {
+    failQueryExecution(config, target, error);
+    throw error;
   } finally {
     exitQueryExecution(config, target);
   }

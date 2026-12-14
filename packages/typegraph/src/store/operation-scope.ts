@@ -966,16 +966,18 @@ export function exitCall(entry: OperationEntry): void {
  * so a unit another call tries to open meanwhile, through any binding of the
  * transaction, is refused (`"siblings-in-flight"`).
  *
- * No operation is minted: for a read whose statements go through the
- * session's transaction handle as it already holds it (a collection's point
- * and list reads), admission costs a counter update. A read that routes its
- * statements through an operation's handle enters one and is counted with
- * {@link countReadCall} instead, by the same decision. A read with a
- * `parent` (merge apply's own collection reads) is that call's child:
- * checked against the parent's root, and not counted, as it runs within its
- * root call's extent. Call
- * {@link exitReadCall} with the same arguments in a `finally` once the read
- * has settled; a stream admits each page on its own.
+ * On a session whose members are all trusted bundled no operation is
+ * minted: the read's statements go through the session's transaction handle
+ * as it already holds it, and admission costs a counter update. On a session
+ * that can reach a custom or decorated read member (S5), the read enters an
+ * operation of its own, counted as a call, and runs on a handle bound to it,
+ * so its member outcomes settle on that owner. A read with a `parent` (merge
+ * apply's own collection reads) is that call's child: checked against the
+ * parent's root, not counted, as it runs within its root call's extent, and
+ * run on the parent's handle when a member it reaches may be untrusted. Call
+ * {@link failReadCall} in a `catch` and {@link exitReadCall} in a `finally`,
+ * each with the same arguments, once the read has settled; a stream admits
+ * each page on its own.
  */
 export function enterReadCall<Engine extends TransactionBackend>(
   scope: TransactionSession<Engine>,
@@ -994,12 +996,18 @@ export function enterReadCall(
     parent === undefined &&
     scope.untrustedReadMembers
   ) {
-    const operation = enterCall(enterOperation(scope));
-    return bindOperationGateTarget(operation.backend, operation);
+    return ownBoundBackend(enterCall(enterOperation(scope)));
   }
   const admission = admitCall(scope, parent, "read");
   if (admission.root !== undefined) return admission.root;
-  if (parent === undefined) countRootCall(admission.session);
+  if (parent === undefined) {
+    countRootCall(admission.session);
+  } else if (admission.session.untrustedReadMembers) {
+    // A child read is part of its parent's call: an untrusted member it
+    // reaches settles on the parent's own handle (S5), which its mint bound
+    // when a sibling overlaps, never on whichever call is active.
+    return parent.backend;
+  }
   return admission.session[SESSION_TRANSACTION];
 }
 
@@ -1072,16 +1080,67 @@ export function exitReadCall(
   backend?: StatementBackend,
 ): void {
   if (!(SESSION_TRANSACTION in scope) || parent !== undefined) return;
-  if (backend !== undefined) {
-    const owner = backendDerivationChain(backend)
-      .map((source) => boundGateOwner(source))
-      .find((candidate) => candidate !== undefined);
-    if (owner !== undefined) {
-      exitCall(owner as MintedOperation);
-      return;
-    }
+  const owner = readCallOwner(backend);
+  if (owner !== undefined) {
+    exitCall(owner);
+    return;
   }
   releaseRootCall(scope);
+}
+
+/**
+ * The handle a read call that can reach an untrusted member runs on: its
+ * operation's handle bound to the operation as the owner of every member
+ * outcome (S5), reused when {@link enterOperation} already bound it beside an
+ * overlapping sibling.
+ */
+function ownBoundBackend<Engine extends TransactionBackend>(
+  operation: Operation<Engine>,
+): OperationScoped<Engine> {
+  return boundGateOwner(operation.backend) === operation ?
+      operation.backend
+    : bindOperationGateTarget(operation.backend, operation);
+}
+
+/**
+ * Settles the rejection of a read call {@link enterReadCall} admitted with
+ * the same arguments, before {@link exitReadCall} releases it: a read is a
+ * call like a write (S6). When the read reached an untrusted member through
+ * its own operation-bound handle, that member's resolved effect is on the
+ * read's owner, and a read that then rejects (its row decoding or a caller's
+ * selector failed after the member resolved) dooms the transaction, or marks
+ * the open savepoint frame or engine savepoint failed, exactly as
+ * {@link failWriteCall} does for a write. A read with no owner of its own (a
+ * child read, or a read of a session whose members are all trusted bundled)
+ * has nothing to settle: its parent settles a child's failure, and a trusted
+ * read is never effect-bearing.
+ */
+export function failReadCall(
+  scope: EntryScope,
+  parent: Operation | undefined,
+  backend: StatementBackend,
+  failure: unknown,
+): void {
+  if (!(SESSION_TRANSACTION in scope) || parent !== undefined) return;
+  const owner = readCallOwner(backend);
+  if (owner !== undefined) failWriteCall(owner, failure);
+}
+
+/**
+ * THE owner of a read call's member outcomes: the operation the read's
+ * statement target was bound to ({@link bindOperationGateTarget}), found
+ * through the decorations a read lays over that target, or `undefined` for a
+ * read that runs on the session's shared handle.
+ */
+function readCallOwner(
+  backend: StatementBackend | undefined,
+): MintedOperation | undefined {
+  if (backend === undefined) return undefined;
+  for (const source of backendDerivationChain(backend)) {
+    const owner = boundGateOwner(source);
+    if (owner !== undefined) return owner as MintedOperation;
+  }
+  return undefined;
 }
 
 // Only the lifetime helpers see this view of the session. The key still
@@ -1333,45 +1392,75 @@ export function enterTargetOperation(
 }
 
 /**
- * A read call entered on its target: what its statements go through, and the
- * release to call in a `finally` once the read, its row decoding included,
- * has settled.
+ * A read call entered on its target: what its statements go through, the
+ * settlement of its rejection to call in a `catch` (before rethrowing), and
+ * the release to call in a `finally` once the read, its row decoding
+ * included, has settled.
  */
 export type EnteredRead = Readonly<{
   backend: StatementBackend;
+  fail: (failure: unknown) => void;
   release: () => void;
 }>;
 
 /**
- * Counts the read a public `executeOn` makes on the outside target it is
+ * Enters the read a public `executeOn` makes on the outside target it is
  * handed as a read call of its own: `entry` is what
  * {@link enterTargetOperation} entered for that target (refused there, before
  * any statement, on a doomed native transaction or while another root call's
- * savepoint unit is open on it), and it is counted as running on the native
- * transaction the target joins until its release ({@link countReadCall}).
- * Sessions over one native transaction share its call state, so a unit
- * another binding of that transaction tries to open while the read runs is
- * refused (`"siblings-in-flight"`).
+ * savepoint unit is open on it). Sessions over one native transaction share
+ * its call state, so a unit another binding of that transaction tries to
+ * open while the read runs is refused (`"siblings-in-flight"`).
  *
- * The one owner of an `executeOn` read's count: the query, projection,
+ * A target whose session can reach a custom or decorated read member (S5)
+ * runs on a handle bound to `entry` as the read's own owner, counted as a
+ * call ({@link enterCall}): the member's outcome settles on that owner, never
+ * on another call's, and a read that rejects after the member resolved is
+ * settled like a write ({@link failWriteCall}) before its release. A target
+ * whose members are all trusted bundled is only counted
+ * ({@link countReadCall}): its reads cannot be effect-bearing, so no owner or
+ * bound handle is built for them.
+ *
+ * The one owner of an `executeOn` read's admission: the query, projection,
  * relation, set-operation and edge batch-read terminals hand their entry
  * here ({@link runTargetRead}), after their own refusals.
  */
 export function enterTargetRead(entry: OperationEntry): EnteredRead {
+  if (
+    OPERATION_SESSION in entry &&
+    entry[OPERATION_SESSION].untrustedReadMembers
+  ) {
+    const operation = enterCall(entry);
+    return {
+      backend: ownBoundBackend(operation),
+      fail: (failure) => {
+        failWriteCall(operation, failure);
+      },
+      release: () => {
+        exitCall(operation);
+      },
+    };
+  }
   countReadCall(entry);
   const session = operationEntrySession(entry);
   return {
     backend: operationEntryBackend(entry),
+    fail: settlesNoReadFailure,
     release: () => {
       if (session !== undefined) exitReadCall(session);
     },
   };
 }
 
+/** The rejection settlement of a read that has no owner of its own. */
+function settlesNoReadFailure(): void {
+  // A trusted read is never effect-bearing; a pooled-root read has no session.
+}
+
 /**
- * Runs `read` as the read call {@link enterTargetRead} counts for `entry`,
- * released once `read` has settled. `read` receives what its statements go
- * through.
+ * Runs `read` as the read call {@link enterTargetRead} enters for `entry`,
+ * settling its rejection and releasing it once `read` has settled. `read`
+ * receives what its statements go through.
  */
 export async function runTargetRead<T>(
   entry: OperationEntry,
@@ -1380,6 +1469,9 @@ export async function runTargetRead<T>(
   const entered = enterTargetRead(entry);
   try {
     return await read(entered.backend);
+  } catch (error) {
+    entered.fail(error);
+    throw error;
   } finally {
     entered.release();
   }

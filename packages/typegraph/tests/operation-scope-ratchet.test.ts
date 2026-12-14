@@ -110,8 +110,10 @@ const MINT_SITES = [
   { file: MINT_MODULE, function: "openTransactionSession", route: "assertion" },
   // enterOperation builds the session's root or child operation at admission.
   { file: MINT_MODULE, function: "enterOperation", route: "assertion" },
-  // exitReadCall recovers the already minted owner bound to its gate handle.
-  { file: MINT_MODULE, function: "exitReadCall", route: "assertion" },
+  // readCallOwner recovers the already minted owner bound to a read's gate
+  // handle, for both its release (exitReadCall) and its rejection
+  // (failReadCall).
+  { file: MINT_MODULE, function: "readCallOwner", route: "assertion" },
   { file: MINT_MODULE, function: "scopeWriteFrameTarget", route: "assertion" },
 ] as const;
 

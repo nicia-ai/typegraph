@@ -10,6 +10,7 @@ import { ValidationError } from "../errors";
 import {
   enterQueryExecution,
   exitQueryExecution,
+  failQueryExecution,
 } from "../query/builder/query-operation";
 import type { ExecutableOneStatementRead } from "../query/builder/types";
 import { compileKindFilter } from "../query/compiler/predicate-utils";
@@ -155,6 +156,9 @@ export function createNeighborRead<G extends GraphDef, K extends EdgeKinds<G>>(
         return mapRows(
           await target.execute<NeighborRow>(asCompiledReadRowsSql(query)),
         );
+      } catch (error) {
+        failQueryExecution(ctx, target, error);
+        throw error;
       } finally {
         exitQueryExecution(ctx, target);
       }
@@ -209,6 +213,9 @@ export function createNeighborCountRead<
         return mapNeighborCountRows(
           await target.execute<NeighborRow>(asCompiledReadRowsSql(query)),
         );
+      } catch (error) {
+        failQueryExecution(ctx, target, error);
+        throw error;
       } finally {
         exitQueryExecution(ctx, target);
       }

@@ -40,6 +40,7 @@ import {
   type EntryScope,
   exitCall,
   exitReadCall,
+  failReadCall,
   failWriteCall,
   type Operation,
   type OperationEntry,
@@ -675,6 +676,9 @@ export function createEdgeCollection<
             [...bucket]
           : bucket.slice(0, limitPerInput);
       });
+    } catch (error) {
+      failReadCall(writes, parent, readBackend, error);
+      throw error;
     } finally {
       exitReadCall(writes, parent, readBackend);
     }
@@ -736,6 +740,9 @@ export function createEdgeCollection<
         if (row.kind !== kind) return undefined; // Edge is a different type
         if (!temporalRowMatcher(options)(row)) return undefined;
         return narrowEdge<E>(rowToEdge(row));
+      } catch (error) {
+        failReadCall(writes, parent, readBackend, error);
+        throw error;
       } finally {
         exitReadCall(writes, parent, readBackend);
       }
@@ -764,6 +771,9 @@ export function createEdgeCollection<
           if (!matches(row)) return;
           return narrowEdge<E>(rowToEdge(row));
         });
+      } catch (error) {
+        failReadCall(writes, parent, readBackend, error);
+        throw error;
       } finally {
         exitReadCall(writes, parent, readBackend);
       }
@@ -787,6 +797,9 @@ export function createEdgeCollection<
       const readBackend = enterReadCall(writes, parent);
       try {
         return await findEdgesFrom(from, readBackend, options);
+      } catch (error) {
+        failReadCall(writes, parent, readBackend, error);
+        throw error;
       } finally {
         exitReadCall(writes, parent, readBackend);
       }
@@ -796,6 +809,9 @@ export function createEdgeCollection<
       const readBackend = enterReadCall(writes, parent);
       try {
         return await findEdgesTo(to, readBackend, options);
+      } catch (error) {
+        failReadCall(writes, parent, readBackend, error);
+        throw error;
       } finally {
         exitReadCall(writes, parent, readBackend);
       }
@@ -914,6 +930,9 @@ export function createEdgeCollection<
       try {
         const rows = await readBackend.findEdgesByKind(params);
         return mapRows(rows);
+      } catch (error) {
+        failReadCall(writes, parent, readBackend, error);
+        throw error;
       } finally {
         exitReadCall(writes, parent, readBackend);
       }
@@ -946,6 +965,9 @@ export function createEdgeCollection<
       const readBackend = enterReadCall(writes, parent);
       try {
         return await readBackend.countEdgesByKind(params);
+      } catch (error) {
+        failReadCall(writes, parent, readBackend, error);
+        throw error;
       } finally {
         exitReadCall(writes, parent, readBackend);
       }
@@ -1366,6 +1388,9 @@ export function createEdgeCollection<
           buildFindByEndpointsOptions(options, temporal),
         );
         return result === undefined ? undefined : narrowEdge<E>(result);
+      } catch (error) {
+        failReadCall(writes, parent, readBackend, error);
+        throw error;
       } finally {
         exitReadCall(writes, parent, readBackend);
       }

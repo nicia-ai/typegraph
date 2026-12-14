@@ -419,6 +419,7 @@ import {
   type EntryScope,
   exitCall,
   exitReadCall,
+  failReadCall,
   failWriteCall,
   markOwnSchemaWriteAdoption,
   markTransactionSessionCallerOwned,
@@ -10287,6 +10288,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         if (session.untrustedReadMembers) enterCall(operation);
         else countReadCall(operation);
         return entered;
+      },
+      fail: (entered, failure) => {
+        if (session.untrustedReadMembers)
+          failReadCall(session, undefined, entered, failure);
       },
       exit: (entered) => {
         if (session.untrustedReadMembers) {

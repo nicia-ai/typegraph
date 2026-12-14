@@ -34,6 +34,7 @@ import {
 import {
   enterQueryExecution,
   exitQueryExecution,
+  failQueryExecution,
 } from "../query/builder/query-operation";
 import type { ExecutableOneStatementRead } from "../query/builder/types";
 import { compileKindFilter } from "../query/compiler/predicate-utils";
@@ -985,6 +986,9 @@ export async function executeSubgraph<
   const backend = enterQueryExecution(params);
   try {
     return await executeSubgraphPlan(params, plan, backend);
+  } catch (error) {
+    failQueryExecution(params, backend, error);
+    throw error;
   } finally {
     // In flight from its admission until its last statement has settled.
     exitQueryExecution(params, backend);
@@ -1262,6 +1266,9 @@ export function createSubgraphRead<
             asCompiledReadRowsSql(query),
           ),
         );
+      } catch (error) {
+        failQueryExecution(params, target, error);
+        throw error;
       } finally {
         exitQueryExecution(params, target);
       }

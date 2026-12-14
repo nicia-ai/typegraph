@@ -58,7 +58,11 @@ import {
   substituteDatabaseExpression,
   validateQueryBindings,
 } from "./prepared-query";
-import { enterQueryExecution, exitQueryExecution } from "./query-operation";
+import {
+  enterQueryExecution,
+  exitQueryExecution,
+  failQueryExecution,
+} from "./query-operation";
 import {
   buildReadInstantTemplate,
   type CompiledTemplate,
@@ -1186,6 +1190,9 @@ export class ExecutableRelationQuery<
     const backend = this.#enterExecution();
     try {
       return await this.#scalarOn(backend, relation, operation);
+    } catch (error) {
+      failQueryExecution(this.#definition.config, backend, error);
+      throw error;
     } finally {
       exitQueryExecution(this.#definition.config, backend);
     }
@@ -1306,6 +1313,9 @@ export class ExecutableRelationQuery<
     const backend = this.#enterExecution();
     return {
       backend,
+      fail: (failure) => {
+        failQueryExecution(this.#definition.config, backend, failure);
+      },
       release: () => {
         exitQueryExecution(this.#definition.config, backend);
       },
@@ -1376,6 +1386,9 @@ export class ExecutableRelationQuery<
         bindings,
       );
       return rows.map((row) => decode(row));
+    } catch (error) {
+      entered.fail(error);
+      throw error;
     } finally {
       // `enter` admitted the read: released once the read and its decoding
       // have settled.

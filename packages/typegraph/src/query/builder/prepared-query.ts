@@ -74,6 +74,7 @@ import { assertComparedOperand } from "./order-by-field";
 import {
   enterQueryExecution,
   exitQueryExecution,
+  failQueryExecution,
   queryOperationSourceOf,
   withQueryOperationSource,
 } from "./query-operation";
@@ -632,6 +633,9 @@ export class PreparedQuery<R> {
     const backend = enterQueryExecution(this.#execution);
     try {
       return await this.#executeAdmitted(backend, bindings);
+    } catch (error) {
+      failQueryExecution(this.#execution, backend, error);
+      throw error;
     } finally {
       exitQueryExecution(this.#execution, backend);
     }
