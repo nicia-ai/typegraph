@@ -151,8 +151,8 @@ export function createSerialExecutionAdapter(
       return adapter.compile(query);
     },
 
-    execute<TRow>(query: ExecutableSql): Promise<readonly TRow[]> {
-      return enqueue(() => adapter.execute<TRow>(query), query);
+    execute<TRow>(query: ExecutableSql, compiledQuery?: CompiledSqlQuery): Promise<readonly TRow[]> {
+      return enqueue(() => adapter.execute<TRow>(query, compiledQuery), query);
     },
 
     runExclusive<T>(

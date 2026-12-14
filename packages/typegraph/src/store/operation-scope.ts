@@ -427,25 +427,25 @@ export function openTransactionSession<
   Engine extends TransactionBackend = TransactionBackend,
 >(transaction: StoreTransactionBackend<Engine>): TransactionSession<Engine> {
   const native = resolveNativeTransactionState(transaction);
-  let trustedBundled = false;
+  const session = {
+    [SESSION_TRANSACTION]: transaction as unknown as Engine,
+    [SESSION_CONTROL]: transaction as unknown as Engine,
+    heldGraphWriteLocks: new Map<string, Promise<GraphWriteLock>>(),
+    managedWrite: { writeSession: undefined, schemaFenceLeases: undefined },
+    native,
+    untrustedReadMembers: true,
+    boundHandle: resolveBoundTransactionHandle(transaction),
+    recorded: { binding: undefined },
+  };
   /* eslint-disable no-restricted-syntax -- This module is the mint: a session over a transaction the Store opened or joined is built here and nowhere else. */
   const gated = wrapTransactionWithGate(
     transaction as unknown as Engine,
     native,
-    (trusted) => {
-      trustedBundled = trusted;
-    },
+    session,
   );
-  return {
-    [SESSION_TRANSACTION]: gated,
-    [SESSION_CONTROL]: gated,
-    heldGraphWriteLocks: new Map<string, Promise<GraphWriteLock>>(),
-    managedWrite: { writeSession: undefined, schemaFenceLeases: undefined },
-    native,
-    untrustedReadMembers: !trustedBundled,
-    boundHandle: resolveBoundTransactionHandle(transaction),
-    recorded: { binding: undefined },
-  } as TransactionSession<Engine>;
+  session[SESSION_TRANSACTION] = gated;
+  session[SESSION_CONTROL] = gated;
+  return session as TransactionSession<Engine>;
   /* eslint-enable no-restricted-syntax */
 }
 

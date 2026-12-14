@@ -91,8 +91,8 @@ function routeThroughCurrentScope(
     compile(query: ExecutableSql): CompiledSqlQuery {
       return current().compile(query);
     },
-    execute<TRow>(query: ExecutableSql): Promise<readonly TRow[]> {
-      return current().execute<TRow>(query);
+    execute<TRow>(query: ExecutableSql, compiledQuery?: CompiledSqlQuery): Promise<readonly TRow[]> {
+      return current().execute<TRow>(query, compiledQuery);
     },
     ...(outer.executeCompiled === undefined ?
       {}

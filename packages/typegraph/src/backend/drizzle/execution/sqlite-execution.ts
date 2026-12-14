@@ -565,11 +565,11 @@ function detectOrderedAggregates(
 
 // Uses unconditional `await` because Drizzle returns SQLiteRaw thenables
 // that fail `instanceof Promise` checks (drizzle-team/drizzle-orm#2275).
-async function executeDrizzleQuery<TRow>(
+function executeDrizzleQuery<TRow>(
   db: AnySqliteDatabase,
   query: DrizzleSql,
 ): Promise<readonly TRow[]> {
-  return await db.all(query);
+  return Promise.resolve(db.all(query));
 }
 
 function createPreparedStatementExecutor(
@@ -763,9 +763,8 @@ export function createSqliteExecutionAdapter(
         statementCache.clear();
       },
       compile,
-      execute<TRow>(query: ExecutableSql): Promise<readonly TRow[]> {
-        const compiledQuery = compile(query);
-        return executeCompiled<TRow>(compiledQuery);
+      execute<TRow>(query: ExecutableSql, compiledQuery?: CompiledSqlQuery): Promise<readonly TRow[]> {
+        return executeCompiled<TRow>(compiledQuery ?? compile(query));
       },
       executeCompiled,
       executeCompiledGet,

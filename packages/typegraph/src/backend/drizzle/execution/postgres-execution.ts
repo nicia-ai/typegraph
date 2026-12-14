@@ -829,8 +829,8 @@ export function createPostgresExecutionAdapter(
   if (pgClient === undefined) {
     return {
       compile,
-      async execute<TRow>(query: ExecutableSql): Promise<readonly TRow[]> {
-        assertCompiledWithinBindParameterLimit(compile(query));
+      async execute<TRow>(query: ExecutableSql, compiledQuery?: CompiledSqlQuery): Promise<readonly TRow[]> {
+        assertCompiledWithinBindParameterLimit(compiledQuery ?? compile(query));
         return executeDrizzleQuery<TRow>(
           db,
           isSqlFragment(query) ? toDrizzleSql(query, "postgres") : query,
@@ -855,14 +855,14 @@ export function createPostgresExecutionAdapter(
 
   return {
     compile,
-    async execute<TRow>(query: ExecutableSql): Promise<readonly TRow[]> {
+    async execute<TRow>(query: ExecutableSql, compiledQuery?: CompiledSqlQuery): Promise<readonly TRow[]> {
       // Fast path: compile via Drizzle's dialect, then execute through
       // the wrapped client directly. Bypasses Drizzle's session
       // overhead (logging spans, plan-cache bookkeeping for typed
       // queries we don't use), and on node-postgres this also enables
       // the server-side prepared-statement path because the wrapped
       // client assigns each unique SQL a stable statement name.
-      const compiled = compile(query);
+      const compiled = compiledQuery ?? compile(query);
       assertCompiledWithinBindParameterLimit(compiled);
       if (isSqlFragment(query) && shouldForceCustomPlan(query)) {
         const result = await pgQueryClient.queryUnnamed(

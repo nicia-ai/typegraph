@@ -33,7 +33,10 @@ export type PreparedSqlStatement = Readonly<{
 
 export type SqlExecutionAdapter = Readonly<{
   compile: (query: ExecutableSql) => CompiledSqlQuery;
-  execute: <TRow>(query: ExecutableSql) => Promise<readonly TRow[]>;
+  execute: <TRow>(
+    query: ExecutableSql,
+    compiledQuery?: CompiledSqlQuery,
+  ) => Promise<readonly TRow[]>;
   executeCompiled?: <TRow>(
     compiledQuery: CompiledSqlQuery,
   ) => Promise<readonly TRow[]>;

@@ -5699,17 +5699,20 @@ function resolvedSetOnlyEdgeMutationProgram(
   });
 }
 
-type PostgresDispatchQuery = CompiledSqlQuery & Readonly<{
-  dispatchKind?: DispatchKind;
-  dispatchCleanup?: "rollback" | "release" | "open-guarded";
-}>;
-
 /** Checks the pinned PostgreSQL session immediately before each driver call. */
 function guardPostgresTransactionAdapter(
   base: SqlExecutionAdapter,
   native: () => NativeTransactionState | undefined,
   isClosed: () => boolean,
 ): SqlExecutionAdapter {
+  const dispatchClass = new Map<CompiledSqlQuery, DispatchKind | "rollback" | "release">();
+  function classOf(compiled: CompiledSqlQuery): DispatchKind | "rollback" | "release" {
+    const cached = dispatchClass.get(compiled);
+    if (cached !== undefined) return cached;
+    const kind = classifyDispatchSql(compiled.sql);
+    dispatchClass.set(compiled, kind);
+    return kind;
+  }
   function settleRejection(kind: DispatchKind, error: unknown): void {
     const state = native();
     if (state !== undefined) {
@@ -5751,11 +5754,8 @@ function guardPostgresTransactionAdapter(
         /^\s*(?:ROLLBACK\s+TO|RELEASE)/i.test(compiled.sql) ?
           dispatchCleanupKind(query, state)
         : undefined;
-      return {
-        ...compiled,
-        dispatchKind: kind,
-        ...(cleanup === undefined ? {} : { dispatchCleanup: cleanup }),
-      };
+      dispatchClass.set(compiled, cleanup === "rollback" || cleanup === "release" ? cleanup : kind);
+      return compiled;
     },
     execute<Result>(query: ExecutableSql) {
       const compiled = base.compile(query);
@@ -5766,15 +5766,15 @@ function guardPostgresTransactionAdapter(
         /^\s*(?:ROLLBACK\s+TO|RELEASE)/i.test(compiled.sql) ?
           dispatchCleanupKind(query, state)
         : undefined;
-      return submit(kind, () => base.execute<Result>(query), cleanup);
+      return submit(kind, () => base.execute<Result>(query, compiled), cleanup);
     },
     ...(executeCompiled === undefined ? {} : {
       executeCompiled<Result>(compiled: CompiledSqlQuery) {
-        const marked = compiled as PostgresDispatchQuery;
+        const classification = classOf(compiled);
         return submit(
-          marked.dispatchKind ?? classifyDispatchSql(compiled.sql),
+          classification === "rollback" || classification === "release" ? "control" : classification,
           () => executeCompiled<Result>(compiled),
-          marked.dispatchCleanup,
+          classification === "rollback" || classification === "release" ? classification : undefined,
         );
       },
     }),
@@ -5857,9 +5857,22 @@ function createTransactionBackend(
             failure: undefined,
           };
           state.engineSavepointRecoveries.push(recovery);
-          return () => {
+          return (restoredFailure?: unknown) => {
             const index = state.engineSavepointRecoveries.indexOf(recovery);
             if (index !== -1) state.engineSavepointRecoveries.splice(index, 1);
+            if (
+              recovery.failure !== undefined &&
+              recovery.failure.cause !== restoredFailure
+            ) {
+              settleMember(
+                state,
+                "atomic-sql-program",
+                "effect",
+                undefined,
+                false,
+                { status: "unrecoverable", error: recovery.failure.cause },
+              );
+            }
           };
         },
         // The doom owner every session of the transaction reads

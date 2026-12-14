@@ -111,7 +111,6 @@ import { CONSTRAINT_FENCE_DECIDES_UNDER_LOCK_ONLY } from "../claims/backing";
 import { type ConstraintFenceReason } from "../constraints";
 import {
   assertCommitNotDoomed,
-  doomNativeTransaction,
   markNativeTransactionLowerOrderLock,
   popSavepointFrame,
   pushSavepointFrame,
@@ -650,9 +649,15 @@ async function runWithDecoratedWriterSlotGuard<T>(
         guardState.frame = undefined;
       }
       if (error instanceof SavepointRecoveryFailure) {
-        doomNativeTransaction(native, error);
+        settleMember(native, "write-savepoint", "effect", undefined, false, {
+          status: "unrecoverable",
+          error,
+        });
       } else if (guardState.shouldDoomAfterRollback) {
-        doomNativeTransaction(native, guardState.doomAfterRollbackCause);
+        settleMember(native, "write-savepoint", "effect", undefined, false, {
+          status: "unrecoverable",
+          error: guardState.doomAfterRollbackCause,
+        });
       }
       throw error;
     }

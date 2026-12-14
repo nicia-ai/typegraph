@@ -891,12 +891,10 @@ describe("runtime enumeration of bundled transaction backend member trust", () =
             (scenario.memberKey === "getNode" ||
               scenario.memberKey === "checkUnique") &&
             !replacementPrevented;
-          expect(
-            restoredRead ? callError instanceof UniquenessError : true,
-          ).toBe(true);
-          expect(restoredRead ? ids.includes("later" as never) : true).toBe(
-            true,
+          expect(restoredRead && callError instanceof UniquenessError).toBe(
+            restoredRead,
           );
+          expect(ids.includes("later" as never)).toBe(!expectedDoomed);
           expect({
             assignmentRefused:
               style === "bundled-reassignment" ?
@@ -934,6 +932,60 @@ describe("runtime enumeration of bundled transaction backend member trust", () =
                 });
               }
               return raw.getNode(graphId, kind, id);
+            },
+          });
+          registerSavepointlessSession(decorated);
+          return callback(decorated);
+        }, options);
+      },
+    });
+    const [store] = await createStoreWithSchema(graph, backend);
+    await store.nodes.Note.create({ text: "a-text" }, { id: "a" });
+    await store.nodes.Note.create({ text: "b-text" }, { id: "b" });
+    let refusal: unknown;
+    let later: unknown;
+    await expect(
+      store.transaction(async (tx) => {
+        armed = true;
+        refusal = await tx.nodes.Note.update("a" as never, {
+          text: "b-text",
+        }).then(
+          () => "resolved" as const,
+          (error: unknown) => error,
+        );
+        later = await tx.nodes.Note.create(
+          { text: "later" },
+          { id: "later" },
+        ).then(
+          () => "committed" as const,
+          (error: unknown) => error,
+        );
+      }),
+    ).rejects.toBeInstanceOf(TransactionDoomedError);
+    expect(refusal).toBeInstanceOf(UniquenessError);
+    expect(later).toBeInstanceOf(TransactionDoomedError);
+    const rows = await store.nodes.Note.find();
+    expect(rows.map((row) => row.id).toSorted()).toEqual(["a", "b"]);
+  });
+
+  it("dooms a savepointless decorated checkUnique refusal after its side write", async () => {
+    const root = createTestBackend();
+    let armed = false;
+    const backend = deriveBackend(root, {
+      transaction(callback, options) {
+        return root.transaction((raw) => {
+          const decorated = deriveBackend(raw, {
+            checkUnique: async (params) => {
+              if (armed) {
+                armed = false;
+                await requireDefined(raw.insertNode)({
+                  graphId: graph.id,
+                  kind: "Note",
+                  id: "savepointless-side",
+                  props: { text: "side" },
+                });
+              }
+              return raw.checkUnique(params);
             },
           });
           registerSavepointlessSession(decorated);

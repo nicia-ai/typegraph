@@ -1197,7 +1197,8 @@ function createSqliteOperationGroups(constants: SqliteOperationConstants) {
         function executeFallback<T>(
           query: CompiledRowsSql,
         ): Promise<readonly T[]> {
-          if (isClosed?.()) return rejectSyncError(new TransactionClosedError());
+          if (isClosed?.())
+            return rejectSyncError(new TransactionClosedError());
           return runWithSerializedQueue(serializedQueue, async () =>
             executionAdapter.execute<T>(query),
           );
@@ -1381,7 +1382,10 @@ function createSqliteOperationGroups(constants: SqliteOperationConstants) {
           }),
           execute<T>(query: CompiledRowsSql): Promise<readonly T[]> {
             const executeCompiled = executionAdapter.executeCompiled;
-            if (serializedQueue === undefined && executeCompiled !== undefined) {
+            if (
+              serializedQueue === undefined &&
+              executeCompiled !== undefined
+            ) {
               if (isClosed?.()) {
                 return rejectSyncError(new TransactionClosedError());
               }
@@ -1418,7 +1422,8 @@ function createSqliteOperationGroups(constants: SqliteOperationConstants) {
           sqlText: string,
           params: readonly unknown[],
         ): Promise<readonly T[]> {
-          if (isClosed?.()) return rejectSyncError(new TransactionClosedError());
+          if (isClosed?.())
+            return rejectSyncError(new TransactionClosedError());
           return runWithSerializedQueue(serializedQueue, async () =>
             compiled<T>({ params, sql: sqlText }),
           );
@@ -2481,8 +2486,12 @@ export function buildSqliteEngineProfile(
         return runWithSerializedQueue(serializedQueue, async () => {
           // Write-lock is held here, so the schema-write-capable
           // InternalOperationBackend is used intentionally (see its type).
-          const transactionProbe = sqliteConnectionProbe(db, serializedResource);
-          const nativeTransaction = createNativeTransactionToken(transactionProbe);
+          const transactionProbe = sqliteConnectionProbe(
+            db,
+            serializedResource,
+          );
+          const nativeTransaction =
+            createNativeTransactionToken(transactionProbe);
           const { backend: txBackend, closeStatements } =
             createTransactionBackend({
               serializedResource,
@@ -2679,8 +2688,12 @@ export function buildSqliteEngineProfile(
               // composes and Drizzle's `db.transaction()` (which for those
               // libsql clients abandons the client's connection — fatal for
               // `:memory:`) must be avoided.
-              const transactionProbe = sqliteConnectionProbe(db, serializedResource);
-              const nativeTransaction = createNativeTransactionToken(transactionProbe);
+              const transactionProbe = sqliteConnectionProbe(
+                db,
+                serializedResource,
+              );
+              const nativeTransaction =
+                createNativeTransactionToken(transactionProbe);
               const { backend: txBackend, closeStatements } =
                 createTransactionBackend({
                   serializedResource,
@@ -3204,19 +3217,6 @@ function runWithSqliteStatementLifetime<T>(
   return refusal === undefined ? work() : Promise.reject(refusal);
 }
 
-type DispatchCompiledSqlQuery = CompiledSqlQuery &
-  Readonly<{
-    dispatchKind?: DispatchKind;
-    dispatchCleanup?: "rollback" | "release" | "open-guarded";
-  }>;
-
-function kindOfDispatch(compiled: CompiledSqlQuery): DispatchKind {
-  return (
-    (compiled as DispatchCompiledSqlQuery).dispatchKind ??
-    classifyDispatchSql(compiled.sql)
-  );
-}
-
 /** Binds every statement of one SQLite transaction to its native admission. */
 function guardSqliteTransactionAdapter(
   base: SqliteExecutionAdapter,
@@ -3227,6 +3227,33 @@ function guardSqliteTransactionAdapter(
     engineOpen: () => (() => boolean) | undefined;
   }>,
 ): SqliteExecutionAdapter {
+  const dispatchClass = new Map<
+    CompiledSqlQuery,
+    DispatchKind | "rollback" | "release"
+  >();
+  function classOf(
+    compiled: CompiledSqlQuery,
+  ): DispatchKind | "rollback" | "release" {
+    const cached = dispatchClass.get(compiled);
+    if (cached !== undefined) return cached;
+    const kind = classifyDispatchSql(compiled.sql);
+    dispatchClass.set(compiled, kind);
+    return kind;
+  }
+  function kindOfDispatch(compiled: CompiledSqlQuery): DispatchKind {
+    const classification = classOf(compiled);
+    return classification === "rollback" || classification === "release" ?
+        "control"
+      : classification;
+  }
+  function cleanupOf(
+    compiled: CompiledSqlQuery,
+  ): "rollback" | "release" | undefined {
+    const classification = classOf(compiled);
+    return classification === "rollback" || classification === "release" ?
+        classification
+      : undefined;
+  }
   function admit(
     kind: DispatchKind,
     cleanup?: "rollback" | "release" | "open-guarded",
@@ -3257,7 +3284,6 @@ function guardSqliteTransactionAdapter(
     admit(kind, cleanup);
     try {
       const result = execute();
-      if (base.profile.isSync) return result;
       return result.catch((error: unknown) => {
         rejected(kind, error);
         throw error;
@@ -3279,103 +3305,133 @@ function guardSqliteTransactionAdapter(
   function cleanupGrant(
     query: ExecutableSql,
     kind: DispatchKind,
-  ): "rollback" | "release" | "open-guarded" | undefined {
+  ): "rollback" | "release" | undefined {
     const native = state.native();
-    return kind === "control" && native !== undefined ?
-        dispatchCleanupKind(query, native)
-      : undefined;
+    if (kind !== "control" || native === undefined) return undefined;
+    const grant = dispatchCleanupKind(query, native);
+    return grant === "rollback" || grant === "release" ? grant : undefined;
   }
 
   return {
     ...base,
     runDrizzle(query) {
-      const kind = classifyDispatchSql(base.compile(query).sql);
-      return runPromise(kind, async () => {
-        await db.run(
-          isSqlFragment(query) ? toDrizzleSql(query, "sqlite") : query,
-        );
-      }, cleanupGrant(query, kind));
+      const native = state.native();
+      const grant =
+        native === undefined ? undefined : dispatchCleanupKind(query, native);
+      const kind = grant === undefined ? "effect" : "control";
+      return runPromise(
+        kind,
+        () =>
+          Promise.resolve(
+            db.run(
+              isSqlFragment(query) ? toDrizzleSql(query, "sqlite") : query,
+            ),
+          ).then(() => {
+            /* Discard the driver write result. */
+          }),
+        grant === "rollback" || grant === "release" ? grant : undefined,
+      );
     },
     compile(query) {
       const compiled = base.compile(query);
       const kind = classifyDispatchSql(compiled.sql);
       const cleanup = cleanupGrant(query, kind);
-      return {
-        ...compiled,
-        dispatchKind: kind,
-        ...(cleanup === undefined ? {} : { dispatchCleanup: cleanup }),
-      };
+      dispatchClass.set(compiled, cleanup ?? kind);
+      return compiled;
     },
     execute<Result>(query: ExecutableSql): Promise<readonly Result[]> {
       const compiled = base.compile(query);
       return runPromise(classifyDispatchSql(compiled.sql), () =>
-        base.execute<Result>(query),
+        base.execute<Result>(query, compiled),
       );
     },
-    ...(executeCompiled === undefined ? {} : {
-      executeCompiled<Result>(compiled: CompiledSqlQuery) {
-        return runPromise(
-          kindOfDispatch(compiled),
-          () => executeCompiled<Result>(compiled),
-          (compiled as DispatchCompiledSqlQuery).dispatchCleanup,
-        );
-      },
-    }),
-    ...(executeCompiledGet === undefined ? {} : {
-      executeCompiledGet<Result>(compiled: CompiledSqlQuery) {
-        return runPromise(
-          kindOfDispatch(compiled),
-          () => executeCompiledGet<Result>(compiled),
-          (compiled as DispatchCompiledSqlQuery).dispatchCleanup,
-        );
-      },
-    }),
-    ...(executeCompiledGetSync === undefined ? {} : {
-      executeCompiledGetSync<Result>(compiled: CompiledSqlQuery) {
-        const kind = kindOfDispatch(compiled);
-        admit(kind, (compiled as DispatchCompiledSqlQuery).dispatchCleanup);
-        try {
-          return executeCompiledGetSync<Result>(compiled);
-        } catch (error) {
-          rejected(kind, error);
-          throw error;
-        }
-      },
-    }),
-    ...(executeCompiledRun === undefined ? {} : {
-      executeCompiledRun(compiled: CompiledSqlQuery) {
-        return runPromise(
-          kindOfDispatch(compiled),
-          () => executeCompiledRun(compiled),
-          (compiled as DispatchCompiledSqlQuery).dispatchCleanup,
-        );
-      },
-    }),
-    ...(executePreparedRunBatch === undefined ? {} : {
-      executePreparedRunBatch(sqlText: string, params: readonly (readonly unknown[])[]) {
-        const kind = classifyDispatchSql(sqlText);
-        return executePreparedRunBatch(sqlText, params, {
-          admit: () => { admit(kind); },
-          reject: (error) => { rejected(kind, error); },
-        });
-      },
-    }),
-    ...(executeAtomicBatch === undefined ? {} : {
-      executeAtomicBatch<Result>(statements: readonly CompiledSqlQuery[]) {
-        return runPromise("effect", () => executeAtomicBatch<Result>(statements));
-      },
-    }),
-    ...(prepare === undefined ? {} : {
-      prepare(sqlText: string): PreparedSqlStatement {
-        const prepared = prepare(sqlText);
-        const kind = classifyDispatchSql(sqlText);
-        return {
-          execute<Result>(params: readonly unknown[]) {
-            return runPromise(kind, () => prepared.execute<Result>(params));
-          },
-        };
-      },
-    }),
+    ...(executeCompiled === undefined ?
+      {}
+    : {
+        executeCompiled<Result>(compiled: CompiledSqlQuery) {
+          return runPromise(
+            kindOfDispatch(compiled),
+            () => executeCompiled<Result>(compiled),
+            cleanupOf(compiled),
+          );
+        },
+      }),
+    ...(executeCompiledGet === undefined ?
+      {}
+    : {
+        executeCompiledGet<Result>(compiled: CompiledSqlQuery) {
+          return runPromise(
+            kindOfDispatch(compiled),
+            () => executeCompiledGet<Result>(compiled),
+            cleanupOf(compiled),
+          );
+        },
+      }),
+    ...(executeCompiledGetSync === undefined ?
+      {}
+    : {
+        executeCompiledGetSync<Result>(compiled: CompiledSqlQuery) {
+          const kind = kindOfDispatch(compiled);
+          admit(kind, cleanupOf(compiled));
+          try {
+            return executeCompiledGetSync<Result>(compiled);
+          } catch (error) {
+            rejected(kind, error);
+            throw error;
+          }
+        },
+      }),
+    ...(executeCompiledRun === undefined ?
+      {}
+    : {
+        executeCompiledRun(compiled: CompiledSqlQuery) {
+          return runPromise(
+            kindOfDispatch(compiled),
+            () => executeCompiledRun(compiled),
+            cleanupOf(compiled),
+          );
+        },
+      }),
+    ...(executePreparedRunBatch === undefined ?
+      {}
+    : {
+        executePreparedRunBatch(
+          sqlText: string,
+          params: readonly (readonly unknown[])[],
+        ) {
+          const kind = classifyDispatchSql(sqlText);
+          return executePreparedRunBatch(sqlText, params, {
+            admit: () => {
+              admit(kind);
+            },
+            reject: (error) => {
+              rejected(kind, error);
+            },
+          });
+        },
+      }),
+    ...(executeAtomicBatch === undefined ?
+      {}
+    : {
+        executeAtomicBatch<Result>(statements: readonly CompiledSqlQuery[]) {
+          return runPromise("effect", () =>
+            executeAtomicBatch<Result>(statements),
+          );
+        },
+      }),
+    ...(prepare === undefined ?
+      {}
+    : {
+        prepare(sqlText: string): PreparedSqlStatement {
+          const prepared = prepare(sqlText);
+          const kind = classifyDispatchSql(sqlText);
+          return {
+            execute<Result>(params: readonly unknown[]) {
+              return runPromise(kind, () => prepared.execute<Result>(params));
+            },
+          };
+        },
+      }),
   };
 }
 
@@ -3393,11 +3449,15 @@ function createTransactionBackend(
     createSqliteExecutionAdapter(options.db, {
       profileHints: options.profileHints,
     });
-  const txExecutionAdapter = guardSqliteTransactionAdapter(baseExecutionAdapter, options.db, {
-    native: () => dispatchNative,
-    closed: isClosed,
-    engineOpen: () => engineOpen,
-  });
+  const txExecutionAdapter = guardSqliteTransactionAdapter(
+    baseExecutionAdapter,
+    options.db,
+    {
+      native: () => dispatchNative,
+      closed: isClosed,
+      engineOpen: () => engineOpen,
+    },
+  );
 
   // The transaction-scoped backend shares the outer backend's
   // contribution materializer: the per-field vector table is provisioned

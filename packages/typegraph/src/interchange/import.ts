@@ -158,6 +158,7 @@ import {
   isOperationDoomed,
   mayContinue,
   type OperationEntry,
+  operationMayReachUntrustedMember,
 } from "../store/operation-scope";
 import { compositionRowEndpoints } from "../store/operations/composition-cascade";
 import {
@@ -500,7 +501,8 @@ async function runImportUpdateAttempt<Value>(
   if (
     frame.transactionMode === "none" ||
     !frame.statementExecution.supported ||
-    isSavepointlessSession(frame.target)
+    isSavepointlessSession(frame.target) ||
+    !operationMayReachUntrustedMember(frame.operation)
   ) {
     return work();
   }

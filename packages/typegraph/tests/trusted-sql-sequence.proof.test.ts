@@ -13,6 +13,11 @@ import {
 } from "../src";
 import { createLocalPgliteBackend } from "../src/backend/postgres/pglite";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
+import {
+  exportGraph,
+  importGraph,
+  ImportOptionsSchema,
+} from "../src/interchange";
 
 const Person = defineNode("Person", { schema: z.object({ name: z.string() }) });
 const knows = defineEdge("knows", { schema: z.object({}) });
@@ -83,6 +88,27 @@ it("records trusted write SQL at the driver", async () => {
   const output: Record<string, string[]> = {};
   for (const engine of ["sqlite", "pglite"] as const) {
     for (const history of [false, true]) {
+      const sourceLocal = createLocalSqliteBackend();
+      const [sourceStore] = await createStoreWithSchema(
+        graph,
+        sourceLocal.backend,
+      );
+      const sourceA = await sourceStore.nodes.Person.create(
+        { name: "source-a" },
+        { id: "import-a" },
+      );
+      const sourceB = await sourceStore.nodes.Person.create(
+        { name: "source-b" },
+        { id: "import-b" },
+      );
+      await sourceStore.edges.knows.create(
+        sourceA,
+        sourceB,
+        {},
+        { id: "import-edge" },
+      );
+      const exported = await exportGraph(sourceStore);
+      await sourceLocal.backend.close();
       const local =
         engine === "sqlite" ?
           createLocalSqliteBackend()
@@ -168,19 +194,42 @@ it("records trusted write SQL at the driver", async () => {
             ]),
           );
         }
+        const nodeData = { ...exported, edges: [] };
+        const edgeData = { ...exported, nodes: [] };
+        const options = ImportOptionsSchema.parse({ onConflict: "update" });
+        const captureImport = async (name: string, data: typeof exported) => {
+          statements.length = 0;
+          const result = await importGraph(store, data, options);
+          expect(result.success).toBe(true);
+          output[`${engine}/${history}/import/${name}`] = [...statements];
+        };
+        await captureImport("node-create", nodeData);
+        await captureImport("edge-create", edgeData);
+        await store.nodes.Person.update(sourceA.id, { name: "target-a" });
+        await captureImport("node-update", nodeData);
+        await captureImport("edge-update", edgeData);
       } finally {
         await local.backend.close();
       }
     }
   }
-  expect(Object.keys(output)).toHaveLength(64);
+  expect(Object.keys(output)).toHaveLength(80);
   expect(
     Object.values(output).every((statements) => statements.length > 0),
   ).toBe(true);
   const path = process.env["SQL_SEQUENCE_OUT"];
   const log = JSON.stringify(output, undefined, 2);
   if (path !== undefined) writeFileSync(path, log);
+  expect(
+    Object.entries(output)
+      .filter(([key]) => key.includes("/import/"))
+      .every(([, statements]) =>
+        statements.every(
+          (statement) => !/\b(?:SAVEPOINT|RELEASE)\b/i.test(statement),
+        ),
+      ),
+  ).toBe(true);
   expect(createHash("sha256").update(log).digest("hex")).toBe(
-    "90724013777bc8bd98a04642b2912ebb8ab7c757301d76d82f3d19c9e9809593",
+    "4db06fd5ade92b4f9cb0d66a4c1279482f8d159b3dbba4e8fed1781f715a8a2f",
   );
 });

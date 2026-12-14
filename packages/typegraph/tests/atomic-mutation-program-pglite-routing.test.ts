@@ -14,11 +14,18 @@ import {
   resolveRegisteredAtomicSqlBatchExecutor,
 } from "../src/backend/capabilities/atomic-sql-program";
 import { deriveBackend } from "../src/backend/derive-backend";
+import {
+  type AnyPgDatabase,
+  getPinnedPostgresTransactionClient,
+} from "../src/backend/drizzle/execution/postgres-execution";
 import { createPostgresBackend } from "../src/backend/drizzle/postgres";
+import { resolveBoundTransactionHandle } from "../src/backend/native-transaction-handle";
 import { createLocalPgliteBackend } from "../src/backend/postgres/pglite";
+import { admitDispatch } from "../src/backend/transaction-gate";
 import { defineEdge, defineGraph, defineNode } from "../src/core";
-import { EndpointNotFoundError } from "../src/errors";
+import { EndpointNotFoundError, TransactionDoomedError } from "../src/errors";
 import { createStoreWithSchema, createVerifiedStore } from "../src/store";
+import { resolveNativeTransactionState } from "../src/store/native-transaction-state";
 import {
   enterOperation,
   openTransactionSession,
@@ -49,6 +56,74 @@ const graph = defineGraph({
 });
 
 describe("interactive PostgreSQL atomic mutation routing", () => {
+  it("retains an unowned rejection recorded while a real PGlite atomic program runs", async () => {
+    const local = await createLocalPgliteBackend({ vector: false });
+    let enterProgram: (() => void) | undefined;
+    let resumeProgram: (() => void) | undefined;
+    const entered = new Promise<void>((resolve) => {
+      enterProgram = resolve;
+    });
+    const resume = new Promise<void>((resolve) => {
+      resumeProgram = resolve;
+    });
+    let intercepted = 0;
+    const backend = createPostgresBackend(local.db, { vector: false });
+    const failure = Object.assign(new Error("unowned program rejection"), {
+      code: "23505",
+    });
+    try {
+      const result = await backend
+        .transaction(async (raw) => {
+          const handle = resolveBoundTransactionHandle(raw) as AnyPgDatabase;
+          const client = getPinnedPostgresTransactionClient(handle) as
+            typeof local.client | undefined;
+          expect(client).toBeDefined();
+          if (client === undefined)
+            throw new Error("Missing pinned PGlite client");
+          const query = client.query.bind(client);
+          client.query = ((
+            sqlText: string,
+            params?: unknown[],
+            options?: never,
+          ) => {
+            if (sqlText === "SELECT 42") {
+              intercepted += 1;
+              enterProgram?.();
+              return resume.then(() => query(sqlText, params, options));
+            }
+            return query(sqlText, params, options);
+          }) as typeof client.query;
+          const batch = requireDefined(
+            resolveRegisteredAtomicSqlBatchExecutor(raw),
+          );
+          const program = batch([{ sql: "SELECT 42", params: [] }]);
+          await entered;
+          admitDispatch(
+            resolveNativeTransactionState(raw),
+            "read",
+            () => false,
+            undefined,
+            undefined,
+            {
+              status: "rejected",
+              error: failure,
+            },
+          );
+          resumeProgram?.();
+          await program;
+        })
+        .then(
+          () => "committed" as const,
+          (error: unknown) => error,
+        );
+      expect(intercepted).toBe(1);
+      expect(result).toBeInstanceOf(TransactionDoomedError);
+      expect((result as TransactionDoomedError).cause).toBe(failure);
+    } finally {
+      resumeProgram?.();
+      await local.backend.close();
+    }
+  });
   it("reuses program metadata layout while preserving each session's values", async () => {
     const local = await createLocalPgliteBackend({ vector: false });
     const backend = createPostgresBackend(local.db, { vector: false });

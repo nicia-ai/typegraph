@@ -283,7 +283,7 @@ export function admitDispatch(
   if (native.engine.status === "ended") {
     throw new TransactionDoomedError({ cause: native.engine.failure?.cause });
   }
-  if (cleanup !== undefined) return;
+  if (cleanup === "rollback" || cleanup === "release") return;
   if (native.engine.status === "aborted" || native.doom.failure !== undefined) {
     throw new TransactionDoomedError({
       cause: native.engine.failure?.cause ?? native.doom.failure?.cause,
@@ -869,7 +869,7 @@ export function settleMember(
     (isBundledAtomicProgramRefusal(error) || isSavepointRecoveredError(error))
   )
     return;
-  if (carriesEngineSqlState(error) && !isSavepointRecoveredError(error)) {
+  if (carriesEngineSqlState(error) && !hasRecoveredSavepointCause(error)) {
     if (
       kind === "effect" &&
       native.savepointFrames.length === 0 &&
@@ -2991,7 +2991,7 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
 export function wrapTransactionWithGate<Engine extends TransactionBackend>(
   raw: Engine,
   native: NativeTransactionState,
-  reportTrustedBundled?: (trusted: boolean) => void,
+  trustTarget?: { untrustedReadMembers: boolean },
 ): Engine {
   const dispatchBinder =
     lazyBackendDispatchBinder(raw) ??
@@ -3025,11 +3025,11 @@ export function wrapTransactionWithGate<Engine extends TransactionBackend>(
     IN_PLACE_LAZY_GATE_HANDLER,
   );
   if (lazyAttempt === "already-gated") {
-    reportTrustedBundled?.(false);
+    if (trustTarget !== undefined) trustTarget.untrustedReadMembers = true;
     return raw;
   }
   if (lazyAttempt === "attached") {
-    reportTrustedBundled?.(true);
+    if (trustTarget !== undefined) trustTarget.untrustedReadMembers = false;
     if (lazyState !== undefined) {
       const rawSqlBatch = resolveRegisteredAtomicSqlBatchExecutor(raw);
       const rawMutationPrograms = resolveAtomicMutationPrograms(raw);
@@ -3061,7 +3061,7 @@ export function wrapTransactionWithGate<Engine extends TransactionBackend>(
 
   const existingCarrier = raw as unknown as Partial<GatedCarrier>;
   if (existingCarrier[GATE_STATE]?.native === native) {
-    reportTrustedBundled?.(false);
+    if (trustTarget !== undefined) trustTarget.untrustedReadMembers = true;
     return raw;
   }
   const state: GateState = {
@@ -3082,7 +3082,8 @@ export function wrapTransactionWithGate<Engine extends TransactionBackend>(
     lazyAttempt !== "fallback-custom" &&
     hasBundledTransactionEvidence(raw) &&
     !isLazyBackendMutated(raw);
-  reportTrustedBundled?.(trustedBundled);
+  if (trustTarget !== undefined)
+    trustTarget.untrustedReadMembers = !trustedBundled;
   if (!trustedBundled) {
     return wrapCustomTransactionWithProxy(raw, state);
   }
