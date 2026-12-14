@@ -37,8 +37,6 @@ const graph = defineGraph({
   edges: { link: { type: link, from: [Note], to: [Note], cardinality: "one" } },
 });
 
-const GUARD_ROLLBACK = /^ROLLBACK TO SAVEPOINT tg_writer_slot_guard_/u;
-
 type Fault = "restore" | "failed-rollback" | "engine-ended";
 
 async function outcomeOf(work: () => Promise<unknown>): Promise<unknown> {
@@ -57,13 +55,16 @@ async function runScenario(fault: Fault) {
   let failGuardRollback = false;
   let countDispatches = false;
   let dispatchesAfterFault = 0;
-  client.prepare = ((source: string) => {
+  client.prepare = (source: string) => {
     if (countDispatches) dispatchesAfterFault += 1;
-    if (failGuardRollback && source.startsWith("ROLLBACK TO SAVEPOINT tg_writer_slot_guard_")) {
+    if (
+      failGuardRollback &&
+      source.startsWith("ROLLBACK TO SAVEPOINT tg_writer_slot_guard_")
+    ) {
       throw new Error("injected ROLLBACK TO failure");
     }
     return prepare(source);
-  });
+  };
   try {
     const [seed] = await createStoreWithSchema(graph, root);
     const a = await seed.nodes.Note.create({ text: "a" }, { id: "a" });
@@ -83,7 +84,7 @@ async function runScenario(fault: Fault) {
           const member: unknown = Reflect.get(transaction, key);
           if (typeof member !== "function") continue;
           members[key] = (...args: readonly unknown[]): unknown =>
-            Reflect.apply(member, transaction, args);
+            Reflect.apply(member, transaction, args) as unknown;
         }
         const insertEdge = requireDefined(transaction.insertEdge);
         return deriveBackend(transaction, {
@@ -124,8 +125,10 @@ async function runScenario(fault: Fault) {
     );
     countDispatches = false;
     failGuardRollback = false;
-    const ids = (await seed.nodes.Note.find()).map((note) => String(note.id));
-    const edges = (await seed.edges.link.find()).map((edge) => String(edge.id));
+    const notes = await seed.nodes.Note.find();
+    const links = await seed.edges.link.find();
+    const ids = notes.map((note) => String(note.id));
+    const edges = links.map((edge) => String(edge.id));
     return {
       memberFault,
       writeOutcome,
