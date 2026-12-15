@@ -130,6 +130,7 @@ export default defineConfig({
   },
   test: {
     globals: false,
+    globalSetup: ["./tests/helpers/coverage-flag-setup.ts"],
     // `--shard` splits by recorded duration, not by vitest's path hash.
     sequence: { sequencer: DurationBalancedSequencer },
     coverage: {

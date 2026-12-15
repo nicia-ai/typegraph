@@ -380,12 +380,16 @@ describe.runIf(process.env["POSTGRES_URL"])(
               cutShort: isStatementCutShortError(refusal.cause),
               followup,
             }).toEqual(
+              // The cancelled diagnostic read aborted only the write's guard
+              // savepoint, whose own `ROLLBACK TO` restored the transaction:
+              // the refusal keeps its cause and the caller's transaction
+              // continues (a restored guard is not a doom).
               interrupt ?
                 {
                   hasCause: true,
                   diagnosticCause: true,
                   cutShort: true,
-                  followup: { doomedTransaction: true },
+                  followup: { rowCount: 2 },
                 }
               : {
                   hasCause: false,

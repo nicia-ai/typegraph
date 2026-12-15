@@ -103,6 +103,7 @@ import {
 } from "../../query/sql-intent";
 import {
   closeEngineSavepointRecovery,
+  doomNativeTransaction,
   type EngineSavepointRecovery,
   markCommitOutcomeManaged,
   openEngineSavepointRecovery,
@@ -249,7 +250,11 @@ import {
   type SavepointGuard,
   SavepointRecoveryFailure,
 } from "../session-savepoint";
-import { settleMember } from "../transaction-gate";
+import {
+  clearGateSavepointCleanup,
+  markGateSavepointCleanup,
+  settleMember,
+} from "../transaction-gate";
 import {
   recordTypeGraphOwnedTransaction,
   withTransactionLocalSettings,
@@ -4553,22 +4558,47 @@ function createPostgresOperationHelpers(
     await openPostgresEngineTransaction(
       rootDatabase,
       async (waitTx) => {
+        const waitHandle = postgresNativeHandle(waitTx, undefined);
         const waitSession = createPostgresTransactionSession(
           waitTx,
           adapterOptions,
-          postgresNativeHandle(waitTx, undefined),
+          waitHandle,
         );
+        const waitNative = resolveNativeTransactionStateOfHandle(waitHandle);
+        const waitDispatch = adoptedHandleDispatch(waitHandle);
         for (const table of drainTables) {
           const nowaitQuery = toDrizzleSql(
             postgresClearTableDrainSql([table], { nowait: true }),
             "postgres",
           );
           let busy = false;
+          // The probe savepoint is this transaction's own recoverable unit: a
+          // refused NOWAIT is recorded on it rather than aborting the
+          // transaction, and the unit's own `ROLLBACK TO` / `RELEASE` carry
+          // its cleanup grant, so the restore is admitted after that failure.
+          const recovery: EngineSavepointRecovery & { rolledBack: boolean } = {
+            failure: undefined,
+            rolledBack: false,
+          };
+          openEngineSavepointRecovery(waitNative, recovery);
           try {
             await runSessionSavepoint(
               {
                 executeControl: (statement) =>
                   waitSession.operation.execute(sql.raw(statement)),
+                executeCleanup: async (statement) => {
+                  const query = sql.raw(statement);
+                  markGateSavepointCleanup(
+                    query,
+                    statement.startsWith("ROLLBACK") ? "rollback" : "release",
+                    waitNative,
+                  );
+                  try {
+                    await waitDispatch.execute(query);
+                  } finally {
+                    clearGateSavepointCleanup(query);
+                  }
+                },
                 enterDriverScope: waitSession.enterDriverScope,
               },
               "typegraph_clear_drain_probe",
@@ -4583,6 +4613,9 @@ function createPostgresOperationHelpers(
                   cause: undefined,
                 };
               },
+              () => {
+                recovery.rolledBack = true;
+              },
             );
           } catch (error) {
             if (
@@ -4592,6 +4625,13 @@ function createPostgresOperationHelpers(
               throw error;
             }
             busy = true;
+          } finally {
+            closeEngineSavepointRecovery(waitNative, recovery);
+            // A failure the probe's rollback did not restore stays the
+            // transaction's: it is doomed, never silently live again.
+            if (recovery.failure !== undefined && !recovery.rolledBack) {
+              doomNativeTransaction(waitNative, recovery.failure.cause);
+            }
           }
           if (busy) {
             // Zero locks are held in this transaction (in-degree 0 in the
