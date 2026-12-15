@@ -23,7 +23,7 @@ import {
  * - `transaction-backend`: the execution kept on the transaction backend
  *   `backend` (its trusted import's private adapter);
  * - `opening-transaction`: the transaction backend being built over the
- *   handle, which binds it (`bindTransactionAdapter`,
+ *   handle, which binds it (`lendSqliteAdapter`,
  *   `bindTransactionSession`); until then every dispatch is refused.
  */
 export type AdapterScope =

@@ -1,6 +1,6 @@
 /**
  * A SQLite execution adapter of a database on loan to a transaction, as a
- * SQL-mode backend lends it (`bindTransactionAdapter`: a transaction
+ * SQL-mode backend lends it (`lendSqliteAdapter`: a transaction
  * execution is set on the adapter, and the adapter returns to the root
  * execution it rests on when the transaction closes), here with a bound
  * execution and no transaction backend. Shared by the tests that prove

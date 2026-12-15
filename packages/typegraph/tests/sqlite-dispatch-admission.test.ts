@@ -51,7 +51,7 @@ const ENTRY_POINTS: readonly EntryPoint[] = [
     driver: "compiled",
     dispatch: (adapter, id) =>
       requireMember(
-        adapter.executeCompiled,
+        adapter.executeCompiled?.bind(adapter),
         "executeCompiled",
       )(adapter.compile(insertReturning(id))),
   },
@@ -60,7 +60,7 @@ const ENTRY_POINTS: readonly EntryPoint[] = [
     driver: "compiled",
     dispatch: (adapter, id) =>
       requireMember(
-        adapter.executeCompiledGetSync,
+        adapter.executeCompiledGetSync?.bind(adapter),
         "executeCompiledGetSync",
       )(adapter.compile(insertReturning(id))),
   },
@@ -69,7 +69,7 @@ const ENTRY_POINTS: readonly EntryPoint[] = [
     driver: "compiled",
     dispatch: (adapter, id) =>
       requireMember(
-        adapter.executeCompiledGet,
+        adapter.executeCompiledGet?.bind(adapter),
         "executeCompiledGet",
       )(adapter.compile(insertReturning(id))),
   },
@@ -78,7 +78,7 @@ const ENTRY_POINTS: readonly EntryPoint[] = [
     driver: "compiled",
     dispatch: (adapter, id) =>
       requireMember(
-        adapter.executeCompiledRun,
+        adapter.executeCompiledRun?.bind(adapter),
         "executeCompiledRun",
       )(adapter.compile(insertPlain(id))),
   },
@@ -101,7 +101,7 @@ const ENTRY_POINTS: readonly EntryPoint[] = [
     driver: "compiled",
     dispatch: (adapter, id) =>
       requireMember(
-        adapter.prepare,
+        adapter.prepare?.bind(adapter),
         "prepare",
       )("INSERT INTO admission_rows (id) VALUES (?) RETURNING id").execute([
         id,
@@ -115,8 +115,7 @@ const ENTRY_POINTS: readonly EntryPoint[] = [
   {
     name: "runDrizzle",
     driver: "drizzle",
-    dispatch: (adapter, id) =>
-      requireMember(adapter.runDrizzle, "runDrizzle")(insertPlain(id)),
+    dispatch: (adapter, id) => adapter.runDrizzle(insertPlain(id)),
   },
 ];
 

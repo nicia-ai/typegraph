@@ -490,7 +490,8 @@ function takeCleanupGrant(
  * for it here: an adapter has no execution member, so code outside this
  * module can neither read the execution an adapter dispatches on nor hand it
  * to a helper that pairs it with a handle. The adapter's own members read
- * `current` when they dispatch; only {@link setAdapterExecution} replaces it.
+ * `current` when they dispatch. Only this module replaces it: a SQLite
+ * adapter's loan (`lendSqliteAdapter`), and {@link setAdapterExecution}.
  */
 export interface ExecutionCell {
   current: Execution;
@@ -533,16 +534,28 @@ export function registerAdapterExecution(
   return cell;
 }
 
-function adapterExecutionCell(adapter: object): ExecutionCell {
-  const cell = (adapter as { [EXECUTION_CELL]?: ExecutionCell })[
-    EXECUTION_CELL
-  ];
+function adapterExecutionCell(adapter: unknown): ExecutionCell {
+  const cell =
+    typeof adapter === "object" && adapter !== null ?
+      (adapter as { [EXECUTION_CELL]?: ExecutionCell })[EXECUTION_CELL]
+    : undefined;
   if (cell === undefined) {
     throw new CompilerInvariantError(
       "An object that is not an execution adapter was asked for its execution.",
     );
   }
   return cell;
+}
+
+/**
+ * Where `adapter`, an execution adapter's surface, reads the execution it
+ * dispatches on. Anything else (a member called off its surface) is refused
+ * before it can send.
+ */
+export function adapterExecutionSource(
+  adapter: unknown,
+): Readonly<ExecutionCell> {
+  return adapterExecutionCell(adapter);
 }
 
 /** The execution `adapter`, an execution adapter, dispatches on now. */

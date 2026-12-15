@@ -68,7 +68,9 @@ function createRecordedSession(openerFailure?: () => Error | undefined) {
   const execution = mintBoundTransactionExecution(native, undefined);
   setAdapterExecution(session.outerOperation, execution);
   setAdapterExecution(session.outerCompiled, execution);
-  const executeCompiled = requireDefined(session.compiled.executeCompiled);
+  const executeCompiled = requireDefined(
+    session.compiled.executeCompiled?.bind(session.compiled),
+  );
   return {
     log,
     native,

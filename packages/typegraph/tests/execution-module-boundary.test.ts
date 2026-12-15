@@ -639,6 +639,33 @@ const RAW_SQL_MEMBERS: Readonly<Record<string, string>> = {
   "index.ts#createSqliteExecutionAdapter().handle.run": "its current execution",
   "index.ts#createSqliteExecutionAdapter().prepare": "its current execution",
   "index.ts#createSqliteExecutionAdapter().runDrizzle": "its current execution",
+  // A transaction's loan of a SQLite adapter: the loan's own surface,
+  // fixed on that transaction's execution when lent; refused once the
+  // loan is released, and never on root or a later transaction. It has
+  // no frame member.
+  "index.ts#lendSqliteAdapter().adapter.compile": "sends nothing",
+  "index.ts#lendSqliteAdapter().adapter.execute":
+    "the loan's transaction, fixed",
+  "index.ts#lendSqliteAdapter().adapter.executeAtomicBatch":
+    "the loan's transaction, fixed",
+  "index.ts#lendSqliteAdapter().adapter.executeCompiled":
+    "the loan's transaction, fixed",
+  "index.ts#lendSqliteAdapter().adapter.executeCompiledGet":
+    "the loan's transaction, fixed",
+  "index.ts#lendSqliteAdapter().adapter.executeCompiledGetSync":
+    "the loan's transaction, fixed",
+  "index.ts#lendSqliteAdapter().adapter.executeCompiledRun":
+    "the loan's transaction, fixed",
+  "index.ts#lendSqliteAdapter().adapter.executePreparedRunBatch":
+    "the execution of the transaction backend it is handed",
+  "index.ts#lendSqliteAdapter().adapter.handle.all":
+    "the loan's transaction, fixed",
+  "index.ts#lendSqliteAdapter().adapter.handle.run":
+    "the loan's transaction, fixed",
+  "index.ts#lendSqliteAdapter().adapter.prepare":
+    "the loan's transaction, fixed",
+  "index.ts#lendSqliteAdapter().adapter.runDrizzle":
+    "the loan's transaction, fixed",
   // Root on a handle that cannot be a transaction: each refuses the
   // driver's transaction client before any SQL.
   "index.ts#executeLibsqlProvisioningStatement":

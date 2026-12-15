@@ -51,7 +51,7 @@ const ENTRY_POINTS: readonly EntryPoint[] = [
     name: "executeCompiled",
     dispatch: (adapter, id) =>
       requireMember(
-        adapter.executeCompiled,
+        adapter.executeCompiled?.bind(adapter),
         "executeCompiled",
       )(adapter.compile(insert(id))),
   },
@@ -59,7 +59,7 @@ const ENTRY_POINTS: readonly EntryPoint[] = [
     name: "prepared statement",
     dispatch: (adapter, id) =>
       requireMember(
-        adapter.prepare,
+        adapter.prepare?.bind(adapter),
         "prepare",
       )("INSERT INTO admission_rows (id) VALUES ($1) RETURNING id").execute([
         id,
@@ -90,7 +90,7 @@ async function storedIds(): Promise<readonly string[]> {
 async function createAdapter(): Promise<PostgresDispatchAdapter> {
   await client.exec("DELETE FROM admission_rows");
   const adapter = createPostgresExecutionAdapter(db);
-  expect(adapter.executeCompiled).toBeDefined();
+  expect(typeof adapter.executeCompiled).toBe("function");
   return adapter;
 }
 

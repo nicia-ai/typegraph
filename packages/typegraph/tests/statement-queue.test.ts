@@ -285,8 +285,8 @@ describe("createSerialExecutionAdapter", () => {
     // A Drizzle transaction carries no `$client`, so the Postgres adapter
     // falls back to the session path and exposes neither member. The wrapper
     // must not synthesize them — `executeRaw` presence is derived from this.
-    expect(serial.executeCompiled).toBeUndefined();
-    expect(serial.prepare).toBeUndefined();
+    expect(typeof serial.executeCompiled).toBe("undefined");
+    expect(typeof serial.prepare).toBe("undefined");
     expect(Object.hasOwn(serial, "executeCompiled")).toBe(false);
     expect(Object.hasOwn(serial, "prepare")).toBe(false);
   });

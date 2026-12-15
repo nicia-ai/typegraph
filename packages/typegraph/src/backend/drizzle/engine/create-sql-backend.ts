@@ -39,6 +39,7 @@ import type {
   TransactionBackend,
 } from "../../types";
 import { gateFulltextMethods } from "../contribution-materializations";
+import type { ExecutableSql } from "../execution/types";
 import { resolveEngineAssembly } from "./assembly";
 import { finalizeEngineCapabilities } from "./capabilities";
 import { applyEngineMarks } from "./marks";
@@ -560,7 +561,8 @@ export function createSqlBackend<TTx>(
     vectorStrategy: profile.vector,
     fenceTarget,
     ensureTable: profile.provisioning.ensureTable,
-    execute: profile.execution.execute,
+    execute: <TRow>(query: ExecutableSql) =>
+      profile.execution.execute<TRow>(query),
     operationStrategy: profile.strategy,
     // Withheld rather than wired-and-throwing when the driver cannot hold a
     // session: the rebuild must refuse with its own typed error naming the

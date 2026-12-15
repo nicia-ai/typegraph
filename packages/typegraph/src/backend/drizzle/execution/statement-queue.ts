@@ -138,7 +138,10 @@ export function createSerialExecutionAdapter(
       createStatementQueue()
     : queueForTransaction(transactionOwner);
   let closed = false;
-  const { executeCompiled, prepare } = adapter;
+  // Bound, not detached: an adapter's dispatch methods read the execution of
+  // the surface they are called on.
+  const executeCompiled = adapter.executeCompiled?.bind(adapter);
+  const prepare = adapter.prepare?.bind(adapter);
 
   function enqueue<T>(
     task: () => Promise<T>,

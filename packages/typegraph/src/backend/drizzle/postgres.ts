@@ -3564,7 +3564,10 @@ function buildPostgresEngineProfileInternal(
                   scope: { kind: "transaction-backend", backend: tx },
                 },
               );
-              const executeCompiled = trustedExecutionAdapter.executeCompiled;
+              const executeCompiled =
+                trustedExecutionAdapter.executeCompiled?.bind(
+                  trustedExecutionAdapter,
+                );
               if (executeCompiled === undefined) {
                 throw new ConfigurationError(
                   "Trusted import could not bind raw execution to the PostgreSQL transaction.",
@@ -5545,7 +5548,8 @@ function createPostgresOperationGroups(constants: PostgresOperationConstants) {
       build: ({
         executionAdapter,
       }: PostgresOperationContext): Pick<TransactionBackend, "executeRaw"> => {
-        const executeCompiled = executionAdapter.executeCompiled;
+        const executeCompiled =
+          executionAdapter.executeCompiled?.bind(executionAdapter);
         const executeRawMethod: Pick<TransactionBackend, "executeRaw"> =
           executeCompiled === undefined ?
             {}
@@ -5800,7 +5804,9 @@ function createTransactionBackend(
     options.db,
     options.adapterOptions,
   );
-  const executeCompiled = session.compiled.executeCompiled;
+  const executeCompiled = session.compiled.executeCompiled?.bind(
+    session.compiled,
+  );
   const { enterDriverScope } = session;
   // TypeGraph's own savepoints on a transaction this backend opened restore
   // the transaction's commit evidence when they roll back past it.

@@ -81,9 +81,8 @@ function bindScopeExecution(
   };
 }
 
-function requireScopeMember<T>(member: T | undefined, name: string): T {
-  if (member !== undefined) return member;
-  throw new CompilerInvariantError(
+function missingScopeMember(name: string): CompilerInvariantError {
+  return new CompilerInvariantError(
     `A PostgreSQL driver savepoint scope lost the ${name} execution member its transaction exposes.`,
     { member: name },
   );
@@ -120,10 +119,11 @@ function routeThroughCurrentScope(
         executeCompiled<TRow>(
           compiledQuery: CompiledSqlQuery,
         ): Promise<readonly TRow[]> {
-          return requireScopeMember(
-            current().executeCompiled,
-            "executeCompiled",
-          )<TRow>(compiledQuery);
+          const scope = current();
+          if (scope.executeCompiled === undefined) {
+            throw missingScopeMember("executeCompiled");
+          }
+          return scope.executeCompiled<TRow>(compiledQuery);
         },
       }),
     ...(outer.prepare === undefined ?
@@ -134,10 +134,11 @@ function routeThroughCurrentScope(
             execute<TRow>(
               params: readonly unknown[],
             ): Promise<readonly TRow[]> {
-              return requireScopeMember(
-                current().prepare,
-                "prepare",
-              )(sqlText).execute<TRow>(params);
+              const scope = current();
+              if (scope.prepare === undefined) {
+                throw missingScopeMember("prepare");
+              }
+              return scope.prepare(sqlText).execute<TRow>(params);
             },
           };
         },

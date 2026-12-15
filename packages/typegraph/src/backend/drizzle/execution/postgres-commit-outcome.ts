@@ -90,6 +90,7 @@ import {
 import { sql } from "../../../query/sql-fragment";
 import {
   carriesEngineSqlState,
+  errorChain,
   isPostgresFailedTransactionError,
   isTransactionOutcomeUnknown,
 } from "../../../utils/sql-errors";
@@ -920,9 +921,10 @@ async function createTransactionEvidence(
  * Without a raw-SQL port handed out:
  *
  * - a statement refused because the transaction was already aborted
- *   (`25P02`, or TypeGraph's own refusal of it before the driver,
- *   `isEngineAbortRefusal`), wherever it surfaced, is the rolled-back
- *   transaction it reveals (`detectedBy: "refused-statement"`);
+ *   (`25P02`, or TypeGraph's own refusal of it before the driver when the
+ *   abort is this attempt's own, {@link isOwnEngineAbortRefusal}), wherever
+ *   it surfaced, is the rolled-back transaction it reveals
+ *   (`detectedBy: "refused-statement"`);
  * - the driver rolling back and rethrowing a failure the transaction's own
  *   statements met, rather than committing (postgres-js), is the rolled-back
  *   transaction it reports (`detectedBy: "driver"`);
@@ -954,7 +956,8 @@ function attemptFailure(
     error !== null &&
     evidence.failures.has(error);
   const refusedAsAborted =
-    isPostgresFailedTransactionError(error) || isEngineAbortRefusal(error);
+    isPostgresFailedTransactionError(error) ||
+    isOwnEngineAbortRefusal(evidence, error);
   if (evidence.released) {
     if (refusedAsAborted) {
       return releasedAttemptFailed(evidence.firstEngineError ?? error);
@@ -966,6 +969,32 @@ function attemptFailure(
   if (substitutedByDriver) return rolledBack(evidence, "driver");
   if (refusedAsAborted) return rolledBack(evidence, "refused-statement");
   return error;
+}
+
+/**
+ * Whether `error` is TypeGraph's refusal of a statement because the engine
+ * had aborted the transaction ({@link isEngineAbortRefusal}) AND that abort
+ * is this attempt's: the engine failure the refusal carries as its cause is
+ * one this attempt's own client returned (`evidence.failures`, recorded by
+ * the attempt's statement observer). The marker says why the refusal was
+ * made, not which transaction earned it; a refusal another transaction
+ * earned, rethrown from this attempt's callback, is not evidence about this
+ * attempt and propagates as the callback's own error.
+ */
+function isOwnEngineAbortRefusal(
+  evidence: AttemptEvidence,
+  error: unknown,
+): boolean {
+  if (!isEngineAbortRefusal(error)) return false;
+  for (const link of errorChain(Reflect.get(error as object, "cause"))) {
+    if (
+      typeof link === "object" &&
+      link !== null &&
+      evidence.failures.has(link)
+    )
+      return true;
+  }
+  return false;
 }
 
 /**

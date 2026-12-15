@@ -942,7 +942,8 @@ export function createPostgresExecutionAdapterOn(
               tx,
               { ...options, useTransactionClient: true },
             );
-            const executeCompiled = transactionAdapter.executeCompiled;
+            const executeCompiled =
+              transactionAdapter.executeCompiled?.bind(transactionAdapter);
             if (executeCompiled === undefined) {
               throw new ConfigurationError(
                 "PostgreSQL atomic batch execution could not bind to its transaction client.",
