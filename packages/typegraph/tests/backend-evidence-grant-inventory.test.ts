@@ -22,6 +22,7 @@ const LAZY_WRITE_STORES: ReadonlySet<string> = new Set([
   "LAZY_FROZEN_EAGER_KEYS",
   "LAZY_CAPTURED_EXECUTE_STATEMENTS",
 ]);
+// <module>:typeGraphTransactionBody is the caller-body slot: only bodies TypeGraph opened are trusted, any other body marks caller-held SQL (D2′).
 const EXPECTED_REGISTRY_ACCESSES = `
 backend/bundled-member-trust.ts#<module>:bundledCommandPorts
 backend/bundled-member-trust.ts#<module>:bundledFrozenStrategyObjects
@@ -99,6 +100,7 @@ backend/session-savepoint.ts#<module>:savepointlessSessions
 backend/session-savepoint.ts#executeOwnedSavepointCleanup:savepointCleanup
 backend/session-savepoint.ts#takeOwnedSavepointCleanup:savepointCleanup
 store/evolution.ts#withAdoptedTransactionScope:activeAdoptions
+store/native-transaction-state.ts#<module>:typeGraphTransactionBody
 store/native-transaction-state.ts#holdReadOnlyTransaction:activeReadOnlyScopes
 store/native-transaction-state.ts#holdReadOnlyTransaction:activeReadOnlyScopes
 store/native-transaction-state.ts#nativeBackendReadOnlyGraph:activeReadOnlyScopes

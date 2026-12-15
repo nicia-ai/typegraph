@@ -22,7 +22,7 @@ import {
   defineGraph,
   defineNode,
 } from "../src";
-import { deriveBackend } from "../src/backend/derive-backend";
+import { backendKeys, deriveBackend } from "../src/backend/derive-backend";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
 import type { AdapterBackend } from "../src/backend/types";
 import { TransactionDoomedError } from "../src/errors";
@@ -80,7 +80,8 @@ async function runScenario(fault: Fault) {
         // writer slot through a decorated `executeStatement` and runs inside
         // the guard savepoint, and its body reaches the decorated members.
         const members: Record<string, unknown> = {};
-        for (const key of Object.keys(transaction)) {
+        for (const key of backendKeys(transaction)) {
+          if (typeof key !== "string") continue;
           const member: unknown = Reflect.get(transaction, key);
           if (typeof member !== "function") continue;
           members[key] = (...args: readonly unknown[]): unknown =>

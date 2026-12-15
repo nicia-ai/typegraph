@@ -437,14 +437,20 @@ describe("SQLite silent transaction rollback", () => {
    * through the rows-returning `execute` / `executeRaw` before running it.) The later write must be refused
    * before it reaches the driver (D2′ engaged by the caller-held backend).
    */
-  const callerSqlRoutes = {
-    executeStatement: (tx: TransactionBackend) =>
-      requireDefined(tx.executeStatement)(
-        asCompiledStatementSql(portableSql`ROLLBACK`),
-      ),
-  } as const;
+  const callerSqlRoutes: readonly (readonly [
+    route: string,
+    rollback: (tx: TransactionBackend) => Promise<unknown>,
+  ])[] = [
+    [
+      "executeStatement",
+      (tx) =>
+        requireDefined(tx.executeStatement)(
+          asCompiledStatementSql(portableSql`ROLLBACK`),
+        ),
+    ],
+  ];
 
-  for (const [route, rollback] of Object.entries(callerSqlRoutes)) {
+  for (const [route, rollback] of callerSqlRoutes) {
     it(`refuses a later write after caller SQL through tx.${route} ends the engine transaction`, async () => {
       const { backend: root, db } = createLocalSqliteBackend();
       const sqlite = (db as unknown as { $client: BetterSqlite3.Database })
