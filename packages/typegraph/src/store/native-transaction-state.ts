@@ -64,6 +64,7 @@ import {
 } from "../backend/native-transaction-handle";
 import { nativeTransactionRegistry } from "../backend/native-transaction-registry";
 import { type SchemaClearFenceMode } from "../backend/schema-clear-fence";
+import { transactionRefusal } from "../backend/transaction-decision";
 import { settingScopeOfTransaction } from "../backend/transaction-local-settings";
 import {
   ConfigurationError,
@@ -628,15 +629,16 @@ export function pendingLivenessUncertainty(
 
 /**
  * Raises {@link TransactionDoomedError}, with what doomed it as the cause,
- * when the native transaction of `native` is doomed
- * ({@link doomNativeTransaction}). Called where a call enters the
+ * when the transaction-level refusal of THE admission decision
+ * (`transactionRefusal`, `transaction-decision.ts`) holds for the native
+ * transaction of `native`. Called where a call enters the
  * transaction (`operation-scope.ts`), where a savepoint unit opens, and on
  * the commit path of a transaction TypeGraph owns, before its commit.
  */
 export function assertNativeTransactionLive(
   native: NativeTransactionState,
 ): void {
-  const refusal = nativeTransactionDoomRefusal(native);
+  const refusal = transactionRefusal(native);
   if (refusal !== undefined) throw refusal;
 }
 
@@ -800,27 +802,6 @@ export async function refuseDoomedCommit<T>(
   }
   assertCommitNotDoomed(native);
   return result;
-}
-
-/**
- * THE doom decision: the {@link TransactionDoomedError} a start on the native
- * transaction of `native` is refused with once it is doomed (with what doomed
- * it as the cause), `undefined` while it is live. Read by
- * {@link assertNativeTransactionLive} and by the start predicate every
- * binding of the transaction shares (`root-savepoint-units.ts`).
- */
-export function nativeTransactionDoomRefusal(
-  native: NativeTransactionState,
-): TransactionDoomedError | undefined {
-  const failure =
-    native.doom.failure ??
-    native.engineSavepointRecoveries.at(-1)?.failure ??
-    (native.engine.status === "aborted" || native.engine.status === "ended" ?
-      native.engine.failure
-    : undefined);
-  return failure === undefined ? undefined : (
-      new TransactionDoomedError({ cause: failure.cause })
-    );
 }
 
 function isNativeTransactionState(

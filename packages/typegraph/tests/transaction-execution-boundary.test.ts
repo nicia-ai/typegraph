@@ -422,7 +422,7 @@ function callersOf(symbol: ts.Symbol): readonly (ts.Node | undefined)[] {
     const sites = new Map<ts.Symbol, (ts.Node | undefined)[]>();
     scan(
       () => true,
-      (node) => {
+      (node): string | undefined => {
         if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
           let callee = checker.getSymbolAtLocation(node.expression);
           if (callee !== undefined && callee.flags & ts.SymbolFlags.Alias) {

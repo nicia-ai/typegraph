@@ -54,6 +54,7 @@ import { takeOwnedSavepointCleanup } from "../backend/session-savepoint";
 import {
   engineEndedRefusal,
   savepointUnitRefusal,
+  transactionRefusal,
 } from "../backend/transaction-decision";
 import { TransactionCallRefusedError, TransactionClosedError } from "../errors";
 import {
@@ -64,7 +65,6 @@ import {
 import {
   isNativeTransactionEnding,
   nativeReadOnlyWriteRefusal,
-  nativeTransactionDoomRefusal,
   type NativeTransactionState,
   resolveNativeTransactionState,
   resolveNativeTransactionStateOfHandle,
@@ -151,17 +151,17 @@ export function nativeTransactionStartRefusal(
 ): Error | undefined {
   if (start.at !== undefined && hasWitnessedTransactionEnded(start.at))
     return new TransactionClosedError();
-  const ended = engineEndedRefusal(state);
-  if (ended !== undefined) return ended;
   const engineKind = start.layer === "engine" ? start.kind : undefined;
   const admittedCleanup = start.layer === "binding" && start.cleanup;
-  if (
-    !admittedCleanup &&
-    (start.layer !== "engine" || start.kind !== "statement")
-  ) {
-    const doomed = nativeTransactionDoomRefusal(state);
-    if (doomed !== undefined) return doomed;
-  }
+  // An ordinary start consumes the transaction-level refusal of THE
+  // admission decision; a unit's admitted cleanup and a statement an engine
+  // issues on the handle directly (which its own dispatch admits) are
+  // refused here only once the engine ended the transaction, its first
+  // clause. A pending frame is a unit rule, checked last.
+  const ordinary = !admittedCleanup && engineKind !== "statement";
+  const refusal =
+    ordinary ? transactionRefusal(state) : engineEndedRefusal(state);
+  if (refusal !== undefined) return refusal;
   if (
     isNativeTransactionEnding(state) &&
     ((start.layer === "store" && start.root === undefined) ||

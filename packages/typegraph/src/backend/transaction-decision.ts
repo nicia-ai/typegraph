@@ -87,6 +87,31 @@ function slowAdmission(
     }
     return "needs-probe";
   }
+  const refused = transactionRefusal(native);
+  if (refused !== undefined) return refused;
+  const frame = native.savepointFrames.at(-1);
+  if (frame !== undefined && frame.status !== "open") {
+    return new TransactionDoomedError({ cause: frame.failure?.cause });
+  }
+  if (engine.status === "needs-probe") return "needs-probe";
+  if (cleanup === "open-guarded") return "unit-cleanup";
+  return frame === undefined ? FAST : "framed";
+}
+
+/**
+ * THE refusal {@link admission} gives an ordinary dispatch for the state of
+ * the transaction itself, before any savepoint frame: the engine ended it,
+ * the innermost engine savepoint recovery holds a failure, it is doomed, or
+ * the engine aborted it. `undefined` while none holds. A call entry
+ * consumes this before its sibling and unit rules; a pending TypeGraph
+ * frame refuses only work inside its unit ({@link savepointUnitRefusal}).
+ */
+export function transactionRefusal(
+  native: NativeTransactionState,
+): TransactionDoomedError | undefined {
+  const { engine } = native;
+  const ended = engineEndedRefusal(native);
+  if (ended !== undefined) return ended;
   const engineSavepointFailure =
     native.engineSavepointRecoveries.at(-1)?.failure;
   if (engineSavepointFailure !== undefined) {
@@ -95,16 +120,9 @@ function slowAdmission(
   if (native.doom.failure !== undefined) {
     return new TransactionDoomedError({ cause: native.doom.failure.cause });
   }
-  if (engine.status === "aborted") {
-    return new TransactionDoomedError({ cause: engine.failure?.cause });
-  }
-  const frame = native.savepointFrames.at(-1);
-  if (frame !== undefined && frame.status !== "open") {
-    return new TransactionDoomedError({ cause: frame.failure?.cause });
-  }
-  if (engine.status === "needs-probe") return "needs-probe";
-  if (cleanup === "open-guarded") return "unit-cleanup";
-  return frame === undefined ? FAST : "framed";
+  return engine.status === "aborted" ?
+      new TransactionDoomedError({ cause: engine.failure?.cause })
+    : undefined;
 }
 
 /**
