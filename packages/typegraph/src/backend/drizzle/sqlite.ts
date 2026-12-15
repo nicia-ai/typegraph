@@ -2546,18 +2546,21 @@ export function buildSqliteEngineProfile(
           );
           const nativeTransaction =
             createNativeTransactionToken(transactionProbe);
-          const { backend: txBackend, closeStatements } =
-            lendTransactionBackend(executionAdapter, {
-              serializedResource,
-              db,
-              profileHints: { isSync },
-              factory: transactionBackendFactory,
-              contributionMaterializer: ctx.contributionMaterializer,
-              gateFulltext: false,
-              isFirstParty,
-              nativeTransaction,
-              transactionProbe,
-            });
+          const {
+            backend: txBackend,
+            closeStatements,
+            releaseLoan,
+          } = lendTransactionBackend(executionAdapter, {
+            serializedResource,
+            db,
+            profileHints: { isSync },
+            factory: transactionBackendFactory,
+            contributionMaterializer: ctx.contributionMaterializer,
+            gateFulltext: false,
+            isFirstParty,
+            nativeTransaction,
+            transactionProbe,
+          });
           // This opener owns the loan: it is released on every exit below,
           // a failed BEGIN included.
           try {
@@ -2585,8 +2588,9 @@ export function buildSqliteEngineProfile(
               },
             );
           } finally {
-            // The release is synchronous: nothing to wait for.
-            void closeStatements();
+            // The frame's COMMIT or ROLLBACK has finished (or BEGIN failed):
+            // the connection's ordinary statements run as the root again.
+            releaseLoan();
           }
         });
       }
@@ -2760,18 +2764,21 @@ export function buildSqliteEngineProfile(
               );
               const nativeTransaction =
                 createNativeTransactionToken(transactionProbe);
-              const { backend: txBackend, closeStatements } =
-                lendTransactionBackend(executionAdapter, {
-                  serializedResource,
-                  db,
-                  profileHints: { isSync },
-                  factory: transactionBackendFactory,
-                  contributionMaterializer: ctx.contributionMaterializer,
-                  gateFulltext: true,
-                  isFirstParty,
-                  nativeTransaction,
-                  transactionProbe,
-                });
+              const {
+                backend: txBackend,
+                closeStatements,
+                releaseLoan,
+              } = lendTransactionBackend(executionAdapter, {
+                serializedResource,
+                db,
+                profileHints: { isSync },
+                factory: transactionBackendFactory,
+                contributionMaterializer: ctx.contributionMaterializer,
+                gateFulltext: true,
+                isFirstParty,
+                nativeTransaction,
+                transactionProbe,
+              });
               // This opener owns the loan: it is released on every exit below,
               // a failed BEGIN included.
               try {
@@ -2817,8 +2824,10 @@ export function buildSqliteEngineProfile(
                   },
                 );
               } finally {
-                // The release is synchronous: nothing to wait for.
-                void closeStatements();
+                // The frame's COMMIT or ROLLBACK has finished (or BEGIN
+                // failed): the connection's ordinary statements run as the
+                // root again.
+                releaseLoan();
               }
             });
           }
@@ -3296,7 +3305,19 @@ type SqliteTransactionBinding<
   T extends TransactionBackend = TransactionBackend,
 > = Readonly<{
   backend: T;
+  /**
+   * Closes the transaction's ordinary statements, once its calls drained.
+   * A connection lent to the transaction stays on loan (see `releaseLoan`).
+   */
   closeStatements: () => Promise<void>;
+  /**
+   * Closes the statements and releases the connection's loan. The opener
+   * that frames the transaction on a connection-shared adapter calls it once
+   * the frame's COMMIT or ROLLBACK has finished, or BEGIN failed: until then
+   * an ordinary statement of the shared adapter would run inside the open
+   * frame, so it is refused.
+   */
+  releaseLoan: () => void;
 }>;
 
 function runWithSqliteStatementLifetime<T>(
@@ -3329,9 +3350,10 @@ function createTransactionBackend(
  * Lends the connection-shared adapter `executionAdapter` to a transaction
  * framed with manual BEGIN and COMMIT on the connection itself, and builds
  * the transaction backend on the loan. The opener that calls this owns the
- * loan: it calls the returned `closeStatements` in a `finally` around
+ * loan: it calls the returned `releaseLoan` in a `finally` around
  * everything after this call, so the loan is released on every exit (a
- * failed BEGIN, a refused or failed callback, COMMIT or ROLLBACK). A
+ * failed BEGIN, a refused or failed callback, COMMIT or ROLLBACK), and only
+ * once the frame's own COMMIT or ROLLBACK has finished. A
  * transaction that never opened leaves no transaction execution on the
  * shared adapter, and the next loan starts from its resting execution.
  */
@@ -3345,8 +3367,8 @@ function lendTransactionBackend(
 /**
  * Builds the transaction backend over `loan` and binds the loan to it. A
  * failure while building releases the loan before it is rethrown. The
- * returned `closeStatements` closes the backend and releases the loan; it is
- * idempotent.
+ * returned `closeStatements` closes the backend's statements and the loan's
+ * execution; `releaseLoan` also releases the loan. Both are idempotent.
  */
 function buildTransactionBackend(
   options: CreateSqliteTransactionBackendOptions,
@@ -3434,10 +3456,14 @@ function bindLoanedTransactionBackend(
     backend: finalBackend,
     closeStatements: () => {
       closed = true;
-      // A connection-shared adapter returns to its own execution and runs
-      // the frame's own COMMIT or ROLLBACK next.
-      loan.release();
+      // A connection-shared adapter stays on the closed execution: its
+      // ordinary statements are refused until the frame completes.
+      loan.close();
       return RESOLVED_VOID_PROMISE;
+    },
+    releaseLoan: () => {
+      closed = true;
+      loan.release();
     },
   };
 }
