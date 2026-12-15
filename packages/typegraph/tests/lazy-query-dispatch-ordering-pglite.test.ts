@@ -98,7 +98,7 @@ describe("a lazy Drizzle query admitted on a PostgreSQL transaction's execution"
   let db: AnyPgDatabase;
 
   beforeAll(async () => {
-    client = new PGlite();
+    client = await PGlite.create();
     await client.exec("CREATE TABLE lazy_rows (id TEXT PRIMARY KEY)");
     db = drizzle(client, {
       logger: { logQuery: () => void events.push("statement") },
