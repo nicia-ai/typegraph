@@ -14,9 +14,9 @@ import {
   UnsupportedPredicateError,
   ValidationError,
 } from "../../errors";
+import { runTargetRead } from "../../store/call-runner";
 import {
   enterTargetOperation,
-  runTargetRead,
   type StatementBackend,
   type StoreTransactionBackend,
 } from "../../store/operation-scope";
@@ -113,9 +113,8 @@ import {
 } from "./order-by-field";
 import { hasParameterReferences, PreparedQuery } from "./prepared-query";
 import {
-  enterQueryExecution,
-  exitQueryExecution,
   queryOperationSourceOf,
+  runQueryExecution,
   withQueryOperationSource,
 } from "./query-operation";
 import {
@@ -585,19 +584,19 @@ export class ExecutableQuery<
   }
 
   /**
-   * The statement target of one execution (`enterQueryExecution`): call it
-   * once per public terminal call, after the call's synchronous refusals, and
-   * hand the result to every statement the call runs.
+   * Runs `body` as one execution of this query (`runQueryExecution`): call
+   * it once per public terminal call, after the call's synchronous refusals,
+   * and hand its backend to every statement the call runs.
    */
-  #enterExecution(): GraphBackend {
-    const backend = enterQueryExecution(this.#config);
+  #runExecution<T>(body: (backend: GraphBackend) => Promise<T>): Promise<T> {
+    const backend = this.#config.backend;
     if (backend === undefined) {
       throw new Error(
         "Cannot execute query: no backend configured. " +
           "Provide a backend when creating the QueryBuilder.",
       );
     }
-    return backend;
+    return runQueryExecution(this.#config, body, backend);
   }
 
   #executeOnBackend<T>(
@@ -728,8 +727,7 @@ export class ExecutableQuery<
     ).expectedSchemaVersion;
     if (checked !== undefined) return this.executeChecked(checked.value);
 
-    const backend = this.#enterExecution();
-    try {
+    return this.#runExecution(async (backend) => {
       // Phase 1: Try optimized execution
       const optimizedResult = await this.#tryOptimizedExecutionOn(
         backend,
@@ -755,9 +753,7 @@ export class ExecutableQuery<
         this.#state.traversals,
         this.#selectFn,
       );
-    } finally {
-      exitQueryExecution(this.#config);
-    }
+    });
   }
 
   /** Returns the first mapped row, preserving an existing zero limit. */
@@ -775,8 +771,7 @@ export class ExecutableQuery<
       const rows = await query.executeChecked(checked.value);
       return rows[0];
     }
-    const backend = query.#enterExecution();
-    try {
+    return query.#runExecution(async (backend) => {
       const rows = await query.#fetchRows(
         backend,
         query.toAst(),
@@ -789,9 +784,7 @@ export class ExecutableQuery<
         this.#state.traversals,
         this.#selectFn,
       )[0];
-    } finally {
-      exitQueryExecution(query.#config);
-    }
+    });
   }
 
   /** Counts SQL match rows after grouping, offset, and limit, without running the selector. */
@@ -822,8 +815,7 @@ export class ExecutableQuery<
       );
     }
     const ast = this.toAst();
-    const backend = this.#enterExecution();
-    try {
+    return this.#runExecution(async (backend) => {
       const rows = await this.#executeOnBackend(
         backend,
         executeSchemaCheckedRead({
@@ -841,9 +833,7 @@ export class ExecutableQuery<
         this.#state.traversals,
         this.#selectFn,
       );
-    } finally {
-      exitQueryExecution(this.#config);
-    }
+    });
   }
 
   /**
@@ -1968,8 +1958,7 @@ export class ExecutableQuery<
     const fetchLimit = limit + 1;
 
     const direction = isBackward ? "backward" : "forward";
-    const backend = this.#enterExecution();
-    try {
+    return this.#runExecution(async (backend) => {
       return await this.#paginateOn(
         backend,
         cursorData,
@@ -1979,9 +1968,7 @@ export class ExecutableQuery<
         cursor,
         isBackward,
       );
-    } finally {
-      exitQueryExecution(this.#config);
-    }
+    });
   }
 
   /** One page of {@link paginate}, run on the execution's admitted target. */

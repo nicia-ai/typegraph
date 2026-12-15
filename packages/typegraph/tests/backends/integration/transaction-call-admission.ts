@@ -1403,21 +1403,12 @@ export function registerTransactionCallAdmissionTests(
           "tx.identity.areDifferent",
         ]),
       );
-      const doomedByDecoratedRead = {
-        error: "TransactionDoomedError",
-        code: "TRANSACTION_DOOMED",
-        details: {},
-        cause: `Error: ${INJECTED_FAILURE}`,
-      };
       expect(observed).toEqual(
         Object.fromEntries(
           Object.keys(observed).map((name) => [
             name,
             {
-              unit:
-                name === "tx.subgraph (composition)" ?
-                  doomedByDecoratedRead
-                : SIBLINGS_IN_FLIGHT_REFUSAL,
+              unit: SIBLINGS_IN_FLIGHT_REFUSAL,
               unitStatements: [],
               read: INJECTED_FAILURE,
             },
@@ -1500,20 +1491,12 @@ export function registerTransactionCallAdmissionTests(
           observed = { settledBeforeItsPendingRead, unit, read: await read };
         }),
       ).rejects.toBeInstanceOf(TransactionDoomedError);
-      // `pointReads` decorates `getNode` (effect-bearing under CONTRACT.md
-      // Terms + G2), so its synchronous throw immediately dooms the
-      // transaction; the later `bulkHardDelete` is refused with
-      // `TransactionDoomedError` (carrying the synchronous throw as cause)
-      // while `settledBeforeItsPendingRead: false` still proves the fan-out
-      // remained in flight until the pending branch settled.
+      // The pending branch keeps the root read in flight, so the sibling
+      // delete is refused before dispatch. Once the read settles, its
+      // synchronous member failure dooms the transaction.
       expect(observed).toEqual({
         settledBeforeItsPendingRead: false,
-        unit: {
-          error: "TransactionDoomedError",
-          code: "TRANSACTION_DOOMED",
-          details: {},
-          cause: String(thrown),
-        },
+        unit: SIBLINGS_IN_FLIGHT_REFUSAL,
         read: String(thrown),
       });
       // The refused delete removed nothing.

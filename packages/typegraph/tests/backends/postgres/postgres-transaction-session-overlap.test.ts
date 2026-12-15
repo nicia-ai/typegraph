@@ -49,7 +49,9 @@ async function overlapThenWrite(label: string) {
     .transaction(async (transaction) => {
       const session = createPostgresTransactionSession(transaction, undefined);
       const enterDriverScope = requireDefined(session.enterDriverScope);
-      const executeCompiled = requireDefined(session.compiled.executeCompiled);
+      const executeCompiled = requireDefined(
+        session.compiled.executeCompiled?.bind(session.compiled),
+      );
       const write = async (text: string) =>
         executeCompiled({
           sql: `INSERT INTO ${TABLE} (label) VALUES ('${text}')`,
@@ -129,7 +131,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
           );
           const enterDriverScope = requireDefined(session.enterDriverScope);
           const executeCompiled = requireDefined(
-            session.compiled.executeCompiled,
+            session.compiled.executeCompiled?.bind(session.compiled),
           );
           let releaseSecond!: () => void;
           const secondGate = new Promise<void>((resolve) => {

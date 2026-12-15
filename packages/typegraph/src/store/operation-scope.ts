@@ -75,10 +75,13 @@ import {
   usesObservedAdoptionInterval,
 } from "../backend/native-transaction-handle";
 import { SavepointRecoveryFailure } from "../backend/session-savepoint";
+import { mayContinueOn } from "../backend/transaction-decision";
 import {
   bindOperationGateTarget,
+  boundGateOwner,
   markGateSessionCallerOwned,
   registerGateUnitCallbacks,
+  settleMember,
   unwrapTransactionGate,
   wrapTransactionWithGate,
 } from "../backend/transaction-gate";
@@ -92,18 +95,24 @@ import type {
   SqlCompilationBackend,
   TransactionBackend,
 } from "../backend/types";
-import { TransactionClosedError, TransactionDoomedError } from "../errors";
+import {
+  TransactionCallRefusedError,
+  TransactionClosedError,
+  TransactionDoomedError,
+} from "../errors";
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 import {
-  activeSavepointFrame,
   assertCommitNotDoomed,
   assertNativeTransactionLive,
+  attributeUnprovedEffectFailure,
   closeNativeTransactionCalls,
   doomNativeTransaction,
   isNativeTransactionEnding,
   type NativeTransactionState,
+  openTypeGraphTransaction,
   releaseNativeTransactionWork,
   resolveNativeTransactionState,
+  upgradeRecordedTransactionFailures,
 } from "./native-transaction-state";
 import type { ManagedWriteState } from "./operations/managed-write-state";
 import type { GraphWriteLock } from "./recorded-capture/clock";
@@ -302,6 +311,8 @@ export type TransactionSession<
      * session's own when it recorded none.
      */
     native: NativeTransactionState;
+    /** Whether this session can reach a custom or decorated read member. */
+    untrustedReadMembers: boolean;
     /**
      * The exact driver handle the session's transaction was bound over (a
      * caller's transaction object, or a savepoint handle of it), as the
@@ -419,20 +430,27 @@ export function openTransactionSession<
   Engine extends TransactionBackend = TransactionBackend,
 >(transaction: StoreTransactionBackend<Engine>): TransactionSession<Engine> {
   const native = resolveNativeTransactionState(transaction);
+  // The computed keys come last: the literal's static fields are then laid
+  // out in the object itself rather than added one by one after them.
+  const session = {
+    heldGraphWriteLocks: new Map<string, Promise<GraphWriteLock>>(),
+    managedWrite: { writeSession: undefined, schemaFenceLeases: undefined },
+    native,
+    untrustedReadMembers: true,
+    boundHandle: resolveBoundTransactionHandle(transaction),
+    recorded: { binding: undefined },
+    [SESSION_TRANSACTION]: transaction as unknown as Engine,
+    [SESSION_CONTROL]: transaction as unknown as Engine,
+  };
   /* eslint-disable no-restricted-syntax -- This module is the mint: a session over a transaction the Store opened or joined is built here and nowhere else. */
   const gated = wrapTransactionWithGate(
     transaction as unknown as Engine,
     native,
+    session,
   );
-  return {
-    [SESSION_TRANSACTION]: gated,
-    [SESSION_CONTROL]: gated,
-    heldGraphWriteLocks: new Map<string, Promise<GraphWriteLock>>(),
-    managedWrite: { writeSession: undefined, schemaFenceLeases: undefined },
-    native,
-    boundHandle: resolveBoundTransactionHandle(transaction),
-    recorded: { binding: undefined },
-  } as TransactionSession<Engine>;
+  session[SESSION_TRANSACTION] = gated;
+  session[SESSION_CONTROL] = gated;
+  return session as TransactionSession<Engine>;
   /* eslint-enable no-restricted-syntax */
 }
 
@@ -604,11 +622,9 @@ export function openRootTransaction<T>(
     return result;
   };
   if (opener !== undefined) return opener(run, options);
-  return root.transaction(
-    (transaction: StoreTransactionBackend) =>
-      run(openTransactionSession(transaction)),
-    options,
-  );
+  const body = (transaction: StoreTransactionBackend) =>
+    run(openTransactionSession(transaction));
+  return openTypeGraphTransaction(body, () => root.transaction(body, options));
 }
 
 /**
@@ -664,14 +680,37 @@ export function enterOperation(
   } as unknown as MintedOperation;
   operation[OPERATION_ROOT] = parent?.[OPERATION_ROOT] ?? operation;
   if (parent === undefined && session.native.calls.inFlight > 0) {
+    // The first root started on the shared handle. Once a second root can
+    // overlap it, give that first root its own handle before either sibling
+    // invokes another member. A later outcome must never be attributed through
+    // activeRoot while two calls are running.
+    const firstRoot = session.native.calls.activeRoot;
+    if (
+      firstRoot !== undefined &&
+      OPERATION_SESSION in firstRoot &&
+      OPERATION_ROOT in firstRoot &&
+      Reflect.get(firstRoot, OPERATION_SESSION) === session
+    ) {
+      const first = firstRoot as MintedOperation;
+      const firstSession = first[OPERATION_SESSION];
+      if (first.backend === firstSession[SESSION_TRANSACTION]) {
+        first.backend = bindOperationGateTarget(first.backend, first);
+      }
+      if (first.control === firstSession[SESSION_CONTROL]) {
+        first.control =
+          firstSession[SESSION_CONTROL] === firstSession[SESSION_TRANSACTION] ?
+            first.backend
+          : bindOperationGateTarget(first.control, first);
+      }
+    }
     operation.backend = bindOperationGateTarget(
       session[SESSION_TRANSACTION],
       operation,
     );
-    operation.control = bindOperationGateTarget(
-      session[SESSION_CONTROL],
-      operation,
-    );
+    operation.control =
+      session[SESSION_CONTROL] === session[SESSION_TRANSACTION] ?
+        operation.backend
+      : bindOperationGateTarget(session[SESSION_CONTROL], operation);
   }
   return operation;
 }
@@ -819,48 +858,47 @@ function shouldUpgradeRecordedFailure(
  * an explicit `SavepointRecoveryFailure` intact.
  */
 export function failWriteCall(entry: OperationEntry, failure: unknown): void {
+  settleCall(entry, { status: "rejected", failure });
+}
+
+/** Settles a public call's failure and releases its owner on completion. */
+export function settleCall(
+  entry: OperationEntry,
+  outcome:
+    | Readonly<{ status: "rejected"; failure: unknown }>
+    | Readonly<{ status: "complete" }>,
+): void {
   if (!(OPERATION_SESSION in entry) || entry[OPERATION_PARENT] !== undefined) {
     return;
   }
   const root = entry[OPERATION_ROOT];
   const session: SessionCallbackView = entry[OPERATION_SESSION];
-  const frame = activeSavepointFrame(session.native);
-  if (
-    session.native.doom.failure !== undefined &&
-    shouldUpgradeRecordedFailure(session.native.doom.failure.cause, failure)
-  ) {
-    session.native.doom.failure = { cause: failure };
+  if (outcome.status === "complete") {
+    if (!root[OPERATION_IN_FLIGHT]) return;
+    root[OPERATION_IN_FLIGHT] = false;
+    if (root.unprovedEffectFailure !== undefined) {
+      attributeUnprovedEffectFailure(
+        session.native,
+        root.unprovedEffectFailure.cause,
+      );
+    }
+    if (session.native.calls.activeRoot === root) {
+      session.native.calls.activeRoot = undefined;
+    }
+    releaseRootCall(session);
+    return;
   }
-  if (
-    session.native.engine.failure !== undefined &&
-    shouldUpgradeRecordedFailure(session.native.engine.failure.cause, failure)
-  ) {
-    session.native.engine.failure = { cause: failure };
-  }
-  if (
-    frame?.failure !== undefined &&
-    shouldUpgradeRecordedFailure(frame.failure.cause, failure)
-  ) {
-    frame.failure = { cause: failure };
-  }
+  const { failure } = outcome;
+  upgradeRecordedTransactionFailures(session.native, failure, (recorded) =>
+    shouldUpgradeRecordedFailure(recorded, failure),
+  );
   if (root.hasEffect || root.unprovedEffectFailure !== undefined) {
     const rawCause = root.unprovedEffectFailure?.cause;
     const doomCause =
       rawCause === undefined ? failure
       : shouldUpgradeRecordedFailure(rawCause, failure) ? failure
       : rawCause;
-    if (frame === undefined) {
-      const engineSavepoint = session.native.engineSavepointRecoveries.at(-1);
-      if (engineSavepoint === undefined) {
-        doomNativeTransaction(session.native, doomCause);
-      } else {
-        engineSavepoint.failure ??= { cause: doomCause };
-      }
-    } else {
-      if (frame.status === "open") frame.status = "pending";
-      frame.hasEffect = true;
-      frame.failure ??= { cause: doomCause };
-    }
+    attributeUnprovedEffectFailure(session.native, doomCause);
   }
   if (
     session[SESSION_CALLBACK]?.refusal !== undefined ||
@@ -870,34 +908,14 @@ export function failWriteCall(entry: OperationEntry, failure: unknown): void {
   }
 }
 
+/** The one completed-call outcome, shared so a completing call builds none. */
+const CALL_COMPLETE: Readonly<{ status: "complete" }> = Object.freeze({
+  status: "complete",
+});
+
 /** Releases a call {@link enterCall} counted as running; idempotent. */
 export function exitCall(entry: OperationEntry): void {
-  if (!(OPERATION_SESSION in entry) || entry[OPERATION_PARENT] !== undefined) {
-    return;
-  }
-  const root = entry[OPERATION_ROOT];
-  if (!root[OPERATION_IN_FLIGHT]) return;
-  root[OPERATION_IN_FLIGHT] = false;
-  const session = entry[OPERATION_SESSION];
-  if (root.unprovedEffectFailure !== undefined) {
-    const frame = activeSavepointFrame(session.native);
-    if (frame === undefined) {
-      const engineSavepoint = session.native.engineSavepointRecoveries.at(-1);
-      if (engineSavepoint === undefined) {
-        doomNativeTransaction(session.native, root.unprovedEffectFailure.cause);
-      } else {
-        engineSavepoint.failure ??= root.unprovedEffectFailure;
-      }
-    } else {
-      if (frame.status === "open") frame.status = "pending";
-      frame.hasEffect = true;
-      frame.failure ??= root.unprovedEffectFailure;
-    }
-  }
-  if (session.native.calls.activeRoot === root) {
-    session.native.calls.activeRoot = undefined;
-  }
-  releaseRootCall(session);
+  settleCall(entry, CALL_COMPLETE);
 }
 
 /**
@@ -910,16 +928,18 @@ export function exitCall(entry: OperationEntry): void {
  * so a unit another call tries to open meanwhile, through any binding of the
  * transaction, is refused (`"siblings-in-flight"`).
  *
- * No operation is minted: for a read whose statements go through the
- * session's transaction handle as it already holds it (a collection's point
- * and list reads), admission costs a counter update. A read that routes its
- * statements through an operation's handle enters one and is counted with
- * {@link countReadCall} instead, by the same decision. A read with a
- * `parent` (merge apply's own collection reads) is that call's child:
- * checked against the parent's root, and not counted, as it runs within its
- * root call's extent. Call
- * {@link exitReadCall} with the same arguments in a `finally` once the read
- * has settled; a stream admits each page on its own.
+ * On a session whose members are all trusted bundled no operation is
+ * minted: the read's statements go through the session's transaction handle
+ * as it already holds it, and admission costs a counter update. On a session
+ * that can reach a custom or decorated read member (S5), the read enters an
+ * operation of its own, counted as a call, and runs on a handle bound to it,
+ * so its member outcomes settle on that owner. A read with a `parent` (merge
+ * apply's own collection reads) is that call's child: checked against the
+ * parent's root, not counted, as it runs within its root call's extent, and
+ * run on the parent's handle when a member it reaches may be untrusted. Call
+ * {@link failReadCall} in a `catch` and {@link exitReadCall} in a `finally`,
+ * each with the same arguments, once the read has settled; a stream admits
+ * each page on its own.
  */
 export function enterReadCall<Engine extends TransactionBackend>(
   scope: TransactionSession<Engine>,
@@ -933,9 +953,23 @@ export function enterReadCall(
   scope: EntryScope,
   parent?: Operation,
 ): StatementBackend {
+  if (
+    SESSION_TRANSACTION in scope &&
+    parent === undefined &&
+    scope.untrustedReadMembers
+  ) {
+    return ownBoundBackend(enterCall(enterOperation(scope)));
+  }
   const admission = admitCall(scope, parent, "read");
   if (admission.root !== undefined) return admission.root;
-  if (parent === undefined) countRootCall(admission.session);
+  if (parent === undefined) {
+    countRootCall(admission.session);
+  } else if (admission.session.untrustedReadMembers) {
+    // A child read is part of its parent's call: an untrusted member it
+    // reaches settles on the parent's own handle (S5), which its mint bound
+    // when a sibling overlaps, never on whichever call is active.
+    return parent.backend;
+  }
   return admission.session[SESSION_TRANSACTION];
 }
 
@@ -1002,9 +1036,73 @@ export function countReadCall(entry: OperationEntry): void {
  * one {@link countReadCall} counted on `scope` (its entry's session, no
  * parent).
  */
-export function exitReadCall(scope: EntryScope, parent?: Operation): void {
+export function exitReadCall(
+  scope: EntryScope,
+  parent?: Operation,
+  backend?: StatementBackend,
+): void {
   if (!(SESSION_TRANSACTION in scope) || parent !== undefined) return;
+  const owner = readCallOwner(backend);
+  if (owner !== undefined) {
+    exitCall(owner);
+    return;
+  }
   releaseRootCall(scope);
+}
+
+/**
+ * The handle a read call that can reach an untrusted member runs on: its
+ * operation's handle bound to the operation as the owner of every member
+ * outcome (S5), reused when {@link enterOperation} already bound it beside an
+ * overlapping sibling.
+ */
+export function ownBoundBackend<Engine extends TransactionBackend>(
+  operation: Operation<Engine>,
+): OperationScoped<Engine> {
+  return boundGateOwner(operation.backend) === operation ?
+      operation.backend
+    : bindOperationGateTarget(operation.backend, operation);
+}
+
+/**
+ * Settles the rejection of a read call {@link enterReadCall} admitted with
+ * the same arguments, before {@link exitReadCall} releases it: a read is a
+ * call like a write (S6). When the read reached an untrusted member through
+ * its own operation-bound handle, that member's resolved effect is on the
+ * read's owner, and a read that then rejects (its row decoding or a caller's
+ * selector failed after the member resolved) dooms the transaction, or marks
+ * the open savepoint frame or engine savepoint failed, exactly as
+ * {@link failWriteCall} does for a write. A read with no owner of its own (a
+ * child read, or a read of a session whose members are all trusted bundled)
+ * has nothing to settle: its parent settles a child's failure, and a trusted
+ * read is never effect-bearing.
+ */
+export function failReadCall(
+  scope: EntryScope,
+  parent: Operation | undefined,
+  backend: StatementBackend,
+  failure: unknown,
+): void {
+  if (!(SESSION_TRANSACTION in scope) || parent !== undefined) return;
+  const owner = readCallOwner(backend);
+  if (owner !== undefined) failWriteCall(owner, failure);
+}
+
+/**
+ * THE owner of a read call's member outcomes: the operation the read's
+ * statement target was bound to ({@link bindOperationGateTarget}), found
+ * through the decorations a read lays over that target, or `undefined` for a
+ * read that runs on the session's shared handle.
+ */
+function readCallOwner(
+  backend: StatementBackend | undefined,
+): MintedOperation | undefined {
+  if (backend === undefined) return undefined;
+  for (const source of backendDerivationChain(backend)) {
+    const owner = boundGateOwner(source);
+    if (owner !== undefined) return owner as MintedOperation;
+  }
+  return undefined;
 }
 
 // Only the lifetime helpers see this view of the session. The key still
@@ -1152,6 +1250,9 @@ export function admitAdoptedSession<Engine extends TransactionBackend>(
     }
     throw refusal;
   }
+  // The caller retains the adopted SQL handle and may execute outside the
+  // Store gate. Treat the adopted session as untrusted from admission.
+  session.native.untrustedRan = true;
   return session;
 }
 
@@ -1194,6 +1295,17 @@ function closeSessionUnit(session: SessionUnitView): void {
 export function openOperationUnit(entry: OperationEntry): void {
   if (!(OPERATION_SESSION in entry)) return;
   openSessionUnit(entry[OPERATION_SESSION], entry[OPERATION_ROOT]);
+}
+
+/** S4: an attempt whose unit cannot open runs without restore proof. */
+export function openAttemptUnit(entry: OperationEntry): boolean {
+  try {
+    openOperationUnit(entry);
+    return true;
+  } catch (error) {
+    if (error instanceof TransactionCallRefusedError) return false;
+    throw error;
+  }
 }
 
 /**
@@ -1242,56 +1354,21 @@ export function enterTargetOperation(
 }
 
 /**
- * A read call entered on its target: what its statements go through, and the
- * release to call in a `finally` once the read, its row decoding included,
- * has settled.
+ * The operation an `executeOn` read on `entry` runs as its own owner (S5):
+ * `entry` itself when its session can reach a custom or decorated read
+ * member, `undefined` when every member is trusted bundled (the read is then
+ * only counted, never owned) or `entry` is the pooled root. The read runs on
+ * {@link ownBoundBackend} of it (`runTargetRead`, `call-runner.ts`).
  */
-export type EnteredRead = Readonly<{
-  backend: StatementBackend;
-  release: () => void;
-}>;
-
-/**
- * Counts the read a public `executeOn` makes on the outside target it is
- * handed as a read call of its own: `entry` is what
- * {@link enterTargetOperation} entered for that target (refused there, before
- * any statement, on a doomed native transaction or while another root call's
- * savepoint unit is open on it), and it is counted as running on the native
- * transaction the target joins until its release ({@link countReadCall}).
- * Sessions over one native transaction share its call state, so a unit
- * another binding of that transaction tries to open while the read runs is
- * refused (`"siblings-in-flight"`).
- *
- * The one owner of an `executeOn` read's count: the query, projection,
- * relation, set-operation and edge batch-read terminals hand their entry
- * here ({@link runTargetRead}), after their own refusals.
- */
-export function enterTargetRead(entry: OperationEntry): EnteredRead {
-  countReadCall(entry);
-  const session = operationEntrySession(entry);
-  return {
-    backend: operationEntryBackend(entry),
-    release: () => {
-      if (session !== undefined) exitReadCall(session);
-    },
-  };
-}
-
-/**
- * Runs `read` as the read call {@link enterTargetRead} counts for `entry`,
- * released once `read` has settled. `read` receives what its statements go
- * through.
- */
-export async function runTargetRead<T>(
+export function untrustedTargetReadOperation(
   entry: OperationEntry,
-  read: (backend: StatementBackend) => Promise<T>,
-): Promise<T> {
-  const entered = enterTargetRead(entry);
-  try {
-    return await read(entered.backend);
-  } finally {
-    entered.release();
-  }
+): Operation | undefined {
+  return (
+      OPERATION_SESSION in entry &&
+        entry[OPERATION_SESSION].untrustedReadMembers
+    ) ?
+      entry
+    : undefined;
 }
 
 /**
@@ -1609,10 +1686,24 @@ export function operationEntrySession(
   return OPERATION_SESSION in entry ? entry[OPERATION_SESSION] : undefined;
 }
 
+/** Whether this call's transaction can invoke a custom or decorated member. */
+export function operationMayReachUntrustedMember(
+  entry: OperationEntry,
+): boolean {
+  return operationEntrySession(entry)?.untrustedReadMembers === true;
+}
+
 /** Propagates a released savepoint frame's effect flag to `entry`'s root call. */
 export function markOperationEffectApplied(entry: OperationEntry): void {
   if (OPERATION_SESSION in entry) {
-    entry[OPERATION_ROOT].hasEffect = true;
+    settleMember(
+      entry[OPERATION_SESSION].native,
+      "operation-unit",
+      "effect",
+      entry[OPERATION_ROOT],
+      false,
+      { status: "resolved", value: undefined },
+    );
   }
 }
 
@@ -1622,17 +1713,16 @@ export function markOperationEffectApplied(entry: OperationEntry): void {
  * failure as a per-row value (G2).
  */
 export function isOperationDoomed(entry: OperationEntry): boolean {
-  if (!(OPERATION_SESSION in entry)) return false;
-  const native = entry[OPERATION_SESSION].native;
-  if (
-    native.doom.failure !== undefined ||
-    native.engine.status === "aborted" ||
-    native.engine.status === "ended"
-  ) {
-    return true;
-  }
-  const frame = activeSavepointFrame(native);
-  return frame !== undefined && frame.status !== "open";
+  return !mayContinue(entry);
+}
+
+/** Whether a caught member failure has proof permitting this call to continue. */
+export function mayContinue(entry: OperationEntry): boolean {
+  if (!(OPERATION_SESSION in entry)) return true;
+  return (
+    entry[OPERATION_ROOT].unprovedEffectFailure === undefined &&
+    mayContinueOn(entry[OPERATION_SESSION].native)
+  );
 }
 
 /** What `entry`'s statements go through: the root, or the operation's handle. */

@@ -1,4 +1,10 @@
-import { type SQL as DrizzleSql, sql as drizzleSql } from "drizzle-orm";
+import {
+  is,
+  type SQL as DrizzleSql,
+  SQL,
+  sql as drizzleSql,
+  StringChunk,
+} from "drizzle-orm";
 
 import { bindSqlValue } from "../../../query/dialect/profile";
 import { type SqlDialect } from "../../../query/dialect/types";
@@ -31,15 +37,23 @@ export type PreparedSqlStatement = Readonly<{
   execute: <TRow>(params: readonly unknown[]) => Promise<readonly TRow[]>;
 }>;
 
-export type SqlExecutionAdapter = Readonly<{
-  compile: (query: ExecutableSql) => CompiledSqlQuery;
-  execute: <TRow>(query: ExecutableSql) => Promise<readonly TRow[]>;
-  executeCompiled?: <TRow>(
+/**
+ * The execution adapter a backend dispatches through. Its dispatch members
+ * (`execute`, `executeCompiled`, `prepare`) are declared as methods rather
+ * than function-valued properties: a SQLite adapter's dispatch methods read
+ * the execution of the surface they are called on, so they must never be
+ * detached from it, and as methods `@typescript-eslint/unbound-method`
+ * refuses a detached read at every consumer.
+ */
+export interface SqlExecutionAdapter {
+  readonly compile: (query: ExecutableSql) => CompiledSqlQuery;
+  execute<TRow>(query: ExecutableSql): Promise<readonly TRow[]>;
+  executeCompiled?<TRow>(
     compiledQuery: CompiledSqlQuery,
-  ) => Promise<readonly TRow[]>;
+  ): Promise<readonly TRow[]>;
   /** Executes all statements atomically when the native driver supports it. */
-  executeAtomicBatch?: AtomicSqlBatchExecutor;
-  prepare?: (sqlText: string) => PreparedSqlStatement;
+  readonly executeAtomicBatch?: AtomicSqlBatchExecutor;
+  prepare?(sqlText: string): PreparedSqlStatement;
   /**
    * Runs `critical` with exclusive use of the connection: no statement from
    * anywhere else can interleave with the ones it issues.
@@ -55,7 +69,7 @@ export type SqlExecutionAdapter = Readonly<{
    * adapters; a pooled adapter needs no exclusion because every statement gets
    * its own connection.
    */
-  runExclusive?: <T>(
+  readonly runExclusive?: <T>(
     critical: (connection: SqlExecutionAdapter) => Promise<T>,
   ) => Promise<T>;
   /**
@@ -67,8 +81,8 @@ export type SqlExecutionAdapter = Readonly<{
    * SQLSTATE/message rules, so there remains ONE predicate every retry owner
    * calls, never a second inline check for engines this covers.
    */
-  serializationFailure?: (error: unknown) => boolean;
-}>;
+  readonly serializationFailure?: (error: unknown) => boolean;
+}
 
 type SqlCompiler = Readonly<{
   sqlToQuery: (query: DrizzleSql) => CompiledSqlQuery;
@@ -136,4 +150,24 @@ export function toDrizzleSql(
     }
   });
   return drizzleSql.join(chunks);
+}
+
+/**
+ * The leading SQL text of a statement that has not been compiled, for
+ * dispatch classification without a second compile: the first text chunk of
+ * the fragment or of the Drizzle statement, descending into a leading nested
+ * statement. Empty when the statement does not start with text.
+ */
+export function leadingSqlText(query: ExecutableSql): string {
+  if (isSqlFragment(query)) {
+    const first = query.chunks[0];
+    return first?.kind === "text" ? first.value : "";
+  }
+  let current: DrizzleSql = query;
+  for (;;) {
+    const first: unknown = current.queryChunks[0];
+    if (is(first, StringChunk)) return first.value[0] ?? "";
+    if (!is(first, SQL)) return "";
+    current = first;
+  }
 }

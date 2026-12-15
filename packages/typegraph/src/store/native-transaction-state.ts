@@ -64,6 +64,7 @@ import {
 } from "../backend/native-transaction-handle";
 import { nativeTransactionRegistry } from "../backend/native-transaction-registry";
 import { type SchemaClearFenceMode } from "../backend/schema-clear-fence";
+import { transactionRefusal } from "../backend/transaction-decision";
 import { settingScopeOfTransaction } from "../backend/transaction-local-settings";
 import {
   ConfigurationError,
@@ -319,11 +320,13 @@ export type NativeTransactionState = Readonly<{
   };
   /** Stack of currently open TypeGraph-owned savepoint frames. */
   savepointFrames: SavepointFrame[];
-}>;
+}> & { untrustedRan: boolean };
 
 function createNativeTransactionState(): NativeTransactionState {
+  // The computed brand comes last: the literal's static fields are then laid
+  // out in the object itself rather than added one by one after it.
   return {
-    [NATIVE_TRANSACTION_STATE]: true,
+    untrustedRan: false,
     calls: {
       inFlight: 0,
       unitDepth: 0,
@@ -341,6 +344,7 @@ function createNativeTransactionState(): NativeTransactionState {
     doom: { failure: undefined },
     engine: { status: "live", failure: undefined, commitOutcomeManaged: false },
     savepointFrames: [],
+    [NATIVE_TRANSACTION_STATE]: true,
   };
 }
 
@@ -420,14 +424,28 @@ export function markNativeTransactionNeedsProbe(
   if (native.engine.status === "live") {
     native.engine.status = "needs-probe";
     native.engine.failure = { cause };
+  } else if (native.engine.status === "needs-probe") {
+    // A newer uncertainty: a fresh record, so a probe started for the older
+    // one cannot clear it. The first cause stays the reported one.
+    native.engine.failure = { cause: native.engine.failure?.cause ?? cause };
   }
 }
 
-/** Clears a pending liveness probe after `SELECT 1` succeeded. */
+/**
+ * Clears the pending liveness uncertainty `pending` after a probe started for
+ * it succeeded, only while `pending` is still the current uncertainty: never
+ * over an ended, aborted or doomed transaction, and never over a newer
+ * uncertainty recorded while the probe ran.
+ */
 export function clearNativeTransactionNeedsProbe(
   native: NativeTransactionState,
+  pending: NativeTransactionState["engine"]["failure"],
 ): void {
-  if (native.engine.status === "needs-probe") {
+  if (
+    native.engine.status === "needs-probe" &&
+    native.engine.failure === pending &&
+    native.doom.failure === undefined
+  ) {
     native.engine.status = "live";
     native.engine.failure = undefined;
   }
@@ -459,17 +477,168 @@ export function activeSavepointFrame(
   return native.savepointFrames.at(-1);
 }
 
+/** One acquired driver savepoint's recovery record. */
+export type EngineSavepointRecovery =
+  NativeTransactionState["engineSavepointRecoveries"][number];
+
+/**
+ * Opens `recovery` as the innermost acquired driver savepoint of `native`:
+ * driver rejections inside its scope record their failure on it.
+ */
+export function openEngineSavepointRecovery(
+  native: NativeTransactionState,
+  recovery: EngineSavepointRecovery,
+): void {
+  native.engineSavepointRecoveries.push(recovery);
+}
+
+/** Closes `recovery` once its driver savepoint is released or rolled back. */
+export function closeEngineSavepointRecovery(
+  native: NativeTransactionState,
+  recovery: EngineSavepointRecovery,
+): void {
+  const index = native.engineSavepointRecoveries.indexOf(recovery);
+  if (index !== -1) native.engineSavepointRecoveries.splice(index, 1);
+}
+
+/**
+ * Records `cause` on the innermost acquired driver savepoint of `native`,
+ * whose rollback then owns restoring it, or dooms the transaction when no
+ * driver savepoint is open.
+ */
+export function recordRecoveryFailureOrDoom(
+  native: NativeTransactionState,
+  cause: unknown,
+): void {
+  const recovery = native.engineSavepointRecoveries.at(-1);
+  if (recovery === undefined) doomNativeTransaction(native, cause);
+  else recovery.failure ??= { cause };
+}
+
+/**
+ * Records an effect-bearing failure no proof cleared on the active savepoint
+ * frame of `native`, which may then only be rolled back. Returns whether a
+ * frame was open to record it.
+ */
+export function recordFrameEffectFailure(
+  native: NativeTransactionState,
+  cause: unknown,
+): boolean {
+  const frame = native.savepointFrames.at(-1);
+  if (frame === undefined) return false;
+  if (frame.status === "open") frame.status = "pending";
+  frame.hasEffect = true;
+  frame.failure ??= { cause };
+  return true;
+}
+
+/**
+ * THE attribution of an effect-bearing failure no proof cleared to the
+ * innermost unit that can restore it: the active savepoint frame, else the
+ * innermost acquired driver savepoint, else the transaction itself (doom).
+ */
+export function attributeUnprovedEffectFailure(
+  native: NativeTransactionState,
+  cause: unknown,
+): void {
+  if (!recordFrameEffectFailure(native, cause)) {
+    recordRecoveryFailureOrDoom(native, cause);
+  }
+}
+
+/**
+ * Records that the engine aborted the innermost unit of `native` with
+ * `cause` (an engine SQLSTATE the driver reported): the active savepoint
+ * frame, else the innermost acquired driver savepoint, else the transaction,
+ * whose engine is then aborted.
+ */
+export function recordEngineAbort(
+  native: NativeTransactionState,
+  cause: unknown,
+): void {
+  const frame = native.savepointFrames.at(-1);
+  if (frame !== undefined) {
+    frame.status = "aborted";
+    frame.failure ??= { cause };
+    return;
+  }
+  const recovery = native.engineSavepointRecoveries.at(-1);
+  if (recovery === undefined) markNativeTransactionEngineAborted(native, cause);
+  else recovery.failure ??= { cause };
+}
+
+/**
+ * Replaces each failure recorded on `native` (its doom, its engine failure
+ * and its active savepoint frame's failure) with `failure` where `upgrades`
+ * says the newer failure explains it better.
+ */
+export function upgradeRecordedTransactionFailures(
+  native: NativeTransactionState,
+  failure: unknown,
+  upgrades: (recorded: unknown) => boolean,
+): void {
+  if (
+    native.doom.failure !== undefined &&
+    upgrades(native.doom.failure.cause)
+  ) {
+    native.doom.failure = { cause: failure };
+  }
+  if (
+    native.engine.failure !== undefined &&
+    upgrades(native.engine.failure.cause)
+  ) {
+    native.engine.failure = { cause: failure };
+  }
+  const frame = native.savepointFrames.at(-1);
+  if (frame?.failure !== undefined && upgrades(frame.failure.cause)) {
+    frame.failure = { cause: failure };
+  }
+}
+
+/** Whether the engine itself ended the native transaction of `native`. */
+export function isNativeTransactionEngineEnded(
+  native: NativeTransactionState,
+): boolean {
+  return native.engine.status === "ended";
+}
+
+/**
+ * Whether no recoverable unit is open on `native`: no TypeGraph savepoint
+ * frame and no acquired driver savepoint, so a failure can only be the
+ * transaction's own.
+ */
+export function isOutsideRecoverableUnits(
+  native: NativeTransactionState,
+): boolean {
+  return (
+    native.savepointFrames.length === 0 &&
+    native.engineSavepointRecoveries.length === 0
+  );
+}
+
+/**
+ * The pending liveness uncertainty of `native`: the failure record a probe
+ * is started for, which {@link clearNativeTransactionNeedsProbe} clears only
+ * while it is still current.
+ */
+export function pendingLivenessUncertainty(
+  native: NativeTransactionState,
+): NativeTransactionState["engine"]["failure"] {
+  return native.engine.failure;
+}
+
 /**
  * Raises {@link TransactionDoomedError}, with what doomed it as the cause,
- * when the native transaction of `native` is doomed
- * ({@link doomNativeTransaction}). Called where a call enters the
+ * when the transaction-level refusal of THE admission decision
+ * (`transactionRefusal`, `transaction-decision.ts`) holds for the native
+ * transaction of `native`. Called where a call enters the
  * transaction (`operation-scope.ts`), where a savepoint unit opens, and on
  * the commit path of a transaction TypeGraph owns, before its commit.
  */
 export function assertNativeTransactionLive(
   native: NativeTransactionState,
 ): void {
-  const refusal = nativeTransactionDoomRefusal(native);
+  const refusal = transactionRefusal(native);
   if (refusal !== undefined) throw refusal;
 }
 
@@ -561,6 +730,51 @@ export function closeNativeTransactionCalls(
   }));
 }
 
+const TYPEGRAPH_BODY = nativeTransactionRegistry.typeGraphTransactionBody;
+
+/**
+ * Records that caller code holds a route to send SQL text into `native` (a
+ * transaction backend's SQL members, or the native handle itself), so the
+ * transaction has run untrusted code before its next dispatch: SQLite's
+ * engine-open reading must confirm it before every ordinary dispatch (D2′).
+ */
+export function markCallerHeldTransaction(
+  native: NativeTransactionState,
+): void {
+  native.untrustedRan = true;
+}
+
+/**
+ * Whose code a transaction opener runs as its body: TypeGraph's own
+ * (`"typegraph"`, {@link openTypeGraphTransaction}) or a caller's
+ * (`"caller"`), which holds the transaction backend and its SQL members.
+ */
+export type TransactionBody = "typegraph" | "caller";
+
+/**
+ * Calls `open`, which passes `body` to a bundled transaction opener in this
+ * synchronous turn: that opener runs `body` as TypeGraph's own code. Any
+ * other body an opener receives, including one a decorating layer wraps
+ * around `body`, is the caller's.
+ */
+export function openTypeGraphTransaction<T>(body: object, open: () => T): T {
+  const previous = TYPEGRAPH_BODY.current;
+  TYPEGRAPH_BODY.current = body;
+  try {
+    return open();
+  } finally {
+    TYPEGRAPH_BODY.current = previous;
+  }
+}
+
+/**
+ * THE decision whose code `body`, the function a bundled transaction opener
+ * received, is. Read synchronously when the opener is called.
+ */
+export function transactionBodyOf(body: object): TransactionBody {
+  return body === TYPEGRAPH_BODY.current ? "typegraph" : "caller";
+}
+
 /**
  * Commit gate of a bundled driver. An owned native transaction stops
  * admitting new Store calls once its callback settles. Earlier calls and
@@ -571,9 +785,13 @@ export function closeNativeTransactionCalls(
 export async function refuseDoomedCommit<T>(
   transaction: object,
   work: () => Promise<T>,
-  endStatements?: () => Promise<void>,
+  endStatements: (() => Promise<void>) | undefined,
+  body: TransactionBody,
 ): Promise<T> {
   const native = resolveNativeTransactionState(transaction);
+  // A caller's body holds the transaction backend itself: its SQL members
+  // forward caller SQL text, transaction control included.
+  if (body === "caller") markCallerHeldTransaction(native);
   let result: T;
   try {
     result = await work();
@@ -584,27 +802,6 @@ export async function refuseDoomedCommit<T>(
   }
   assertCommitNotDoomed(native);
   return result;
-}
-
-/**
- * THE doom decision: the {@link TransactionDoomedError} a start on the native
- * transaction of `native` is refused with once it is doomed (with what doomed
- * it as the cause), `undefined` while it is live. Read by
- * {@link assertNativeTransactionLive} and by the start predicate every
- * binding of the transaction shares (`root-savepoint-units.ts`).
- */
-export function nativeTransactionDoomRefusal(
-  native: NativeTransactionState,
-): TransactionDoomedError | undefined {
-  const failure =
-    native.doom.failure ??
-    native.engineSavepointRecoveries.at(-1)?.failure ??
-    (native.engine.status === "aborted" || native.engine.status === "ended" ?
-      native.engine.failure
-    : undefined);
-  return failure === undefined ? undefined : (
-      new TransactionDoomedError({ cause: failure.cause })
-    );
 }
 
 function isNativeTransactionState(

@@ -9,9 +9,11 @@
  * carried through `deriveBackend`, an owned transaction, or adoption of a
  * caller-owned transaction.
  */
+import { nativeTransactionRegistry } from "../native-transaction-registry";
 import type { GraphBackend, TransactionBackend } from "../types";
 
-const BUNDLED_ROOT_AUTOCOMMIT_BACKENDS = new WeakSet<object>();
+const BUNDLED_ROOT_AUTOCOMMIT_BACKENDS =
+  nativeTransactionRegistry.bundledRootAutocommitBackends;
 
 /** @internal Called only by bundled factories after their root backend exists. */
 export function markBundledRootAutocommitEligible<T extends object>(

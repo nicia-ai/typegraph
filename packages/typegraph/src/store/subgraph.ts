@@ -31,10 +31,7 @@ import {
   type OneStatementCombinedItem,
   registerOneStatementSharing,
 } from "../query/builder/one-statement-sharing";
-import {
-  enterQueryExecution,
-  exitQueryExecution,
-} from "../query/builder/query-operation";
+import { runQueryExecution } from "../query/builder/query-operation";
 import type { ExecutableOneStatementRead } from "../query/builder/types";
 import { compileKindFilter } from "../query/compiler/predicate-utils";
 import { MAX_EXPLICIT_RECURSIVE_DEPTH } from "../query/compiler/recursive";
@@ -982,13 +979,9 @@ export async function executeSubgraph<
   // Entered once the plan's refusals have run: every statement below (the
   // closure fetch, the composition walk, the node and edge fetches) goes
   // through this one execution's target.
-  const backend = enterQueryExecution(params);
-  try {
+  return runQueryExecution(params, async (backend) => {
     return await executeSubgraphPlan(params, plan, backend);
-  } finally {
-    // In flight from its admission until its last statement has settled.
-    exitQueryExecution(params);
-  }
+  });
 }
 
 /** {@link executeSubgraph}'s statements, through the call's entered target. */
@@ -1255,16 +1248,13 @@ export function createSubgraphRead<
   }
   return {
     execute: async () => {
-      const target = enterQueryExecution(params);
-      try {
+      return runQueryExecution(params, async (target) => {
         return mapRows(
           await target.execute<OneStatementSubgraphRow>(
             asCompiledReadRowsSql(query),
           ),
         );
-      } finally {
-        exitQueryExecution(params);
-      }
+      });
     },
     compileOneStatementBatchItem: () => {
       const item: OneStatementBatchItem<

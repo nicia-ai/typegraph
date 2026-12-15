@@ -1,10 +1,9 @@
 import { backendDerivationRoot } from "../../backend/derive-backend";
 import type { GraphBackend, TransactionBackend } from "../../backend/types";
 import { ConfigurationError } from "../../errors";
+import { type ReadRunner, runTargetRead } from "../../store/call-runner";
 import {
-  type EnteredRead,
   enterTargetOperation,
-  enterTargetRead,
   type StatementBackend,
   type StoreTransactionBackend,
 } from "../../store/operation-scope";
@@ -28,7 +27,7 @@ import {
   hasParameterReferences,
   validateQueryBindings,
 } from "./prepared-query";
-import { enterQueryExecution, exitQueryExecution } from "./query-operation";
+import { runQueryExecution } from "./query-operation";
 import {
   buildQueryTemplate,
   buildReadInstantTemplate,
@@ -188,12 +187,9 @@ export class ExecutableProjectionQuery<
 
   execute(): Promise<readonly Result[]> {
     this.#requireBackend();
-    return this.#executeOnStatementBackend(() => ({
-      backend: this.#enterExecution(),
-      release: () => {
-        exitQueryExecution(this.#config);
-      },
-    }));
+    return this.#executeOnStatementBackend((body) =>
+      this.#runExecution((backend) => body(backend)),
+    );
   }
   /** Runs on an explicitly supplied target, including store.batch() transactions. */
   executeOn(
@@ -202,28 +198,24 @@ export class ExecutableProjectionQuery<
   executeOn(
     backend: GraphBackend | StoreTransactionBackend,
   ): Promise<readonly Result[]> {
-    return this.#executeOnStatementBackend(() =>
-      enterTargetRead(enterTargetOperation(backend)),
+    return this.#executeOnStatementBackend((body) =>
+      runTargetRead(enterTargetOperation(backend), body),
     );
   }
   /**
-   * One row read: refuses an unbound query, then `enter` admits the read and
-   * supplies its statement target, once; a read that refuses enters no
-   * operation. The read is released once it and its row decoding have
-   * settled.
+   * One row read: refuses an unbound query, then `run` runs the read as one
+   * call on its statement target; a read that refuses enters no operation.
+   * Row decoding runs inside the call, so the call settles after it.
    */
   async #executeOnStatementBackend(
-    enter: () => EnteredRead,
+    run: ReadRunner,
   ): Promise<readonly Result[]> {
     const ast = this.toAst();
     this.#assertBound(ast);
-    const entered = enter();
-    try {
-      const rows = await this.#fetchRows(entered.backend, ast);
+    return run(async (backend) => {
+      const rows = await this.#fetchRows(backend, ast);
       return rows.map((row) => this.#decodeRow(row));
-    } finally {
-      entered.release();
-    }
+    });
   }
   async first(): Promise<Result | undefined> {
     const rows = await this.limit(
@@ -251,13 +243,10 @@ export class ExecutableProjectionQuery<
     return {
       execute: async (bindings) => {
         validateQueryBindings([ast], bindings);
-        const backend = this.#enterExecution();
-        try {
+        return this.#runExecution(async (backend) => {
           const rows = await this.#fetchRows(backend, ast, bindings);
           return rows.map((row) => this.#decodeRow(row));
-        } finally {
-          exitQueryExecution(this.#config);
-        }
+        });
       },
     };
   }
@@ -312,17 +301,9 @@ export class ExecutableProjectionQuery<
       );
     return this.#config.backend;
   }
-  /**
-   * The statement target of one execution (`enterQueryExecution`): call it
-   * once per public terminal call, after the call's refusals.
-   */
-  #enterExecution(): GraphBackend {
-    const backend = enterQueryExecution(this.#config);
-    if (backend === undefined)
-      throw new ConfigurationError(
-        "Projection execution requires a backend; use store.query().",
-      );
-    return backend;
+  /** Runs `body` as one execution of this projection (`runQueryExecution`). */
+  #runExecution<T>(body: (backend: GraphBackend) => Promise<T>): Promise<T> {
+    return runQueryExecution(this.#config, body, this.#requireBackend());
   }
   #assertBound(ast: QueryAst): void {
     if (hasParameterReferences(ast))
@@ -469,12 +450,9 @@ export class ExecutableProjectionQuery<
     const ast = this.toAst();
     this.#assertBound(ast);
     this.#requireBackend();
-    const backend = this.#enterExecution();
-    try {
+    return this.#runExecution(async (backend) => {
       return await this.#scalarTerminalOn(backend, ast, operation);
-    } finally {
-      exitQueryExecution(this.#config);
-    }
+    });
   }
   /** {@link #scalarTerminal} on the execution's admitted target. */
   async #scalarTerminalOn(

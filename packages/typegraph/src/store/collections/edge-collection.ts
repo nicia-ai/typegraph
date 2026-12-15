@@ -31,20 +31,14 @@ import { type QueryBuilder } from "../../query/builder";
 import type { BatchableQuery } from "../../query/builder/types";
 import { requireDefined } from "../../utils/presence";
 import { encodeTupleKey } from "../../utils/tuple-key";
+import { runCall, runReadCall, runTargetRead } from "../call-runner";
 import { getEdgeRowsByIds, groupEndpointIdsByKind } from "../edge-fetch";
 import {
-  enterCall,
-  enterOperation,
-  enterReadCall,
   enterTargetOperation,
   type EntryScope,
-  exitCall,
-  exitReadCall,
-  failWriteCall,
   type Operation,
   type OperationEntry,
   operationEntryBackend,
-  runTargetRead,
   type StatementBackend,
   type StoreTransactionBackend,
 } from "../operation-scope";
@@ -505,23 +499,15 @@ export function createEdgeCollection<
    * savepoint unit another call opens can therefore never checkpoint the
    * receipt between this write and its count.
    */
-  async function runWrite<T>(
+  function runWrite<T>(
     method: EdgeWriteMethodName,
     args: WriteIntentArguments,
     run: (call: OperationEntry) => Promise<T>,
   ): Promise<T> {
+    // Every caller is an async member, so a synchronous throw here still
+    // rejects that member's promise.
     const record = pinEdgeWriteIntent(receiptRecorders, kind, method, args);
-    const call = enterCall(enterOperation(writes, parent));
-    try {
-      const result = await run(call);
-      record();
-      return result;
-    } catch (error) {
-      failWriteCall(call, error);
-      throw error;
-    } finally {
-      exitCall(call);
-    }
+    return runCall(writes, parent, run, record);
   }
 
   const mapRows = (rows: readonly EdgeRow[]): Edge<E>[] =>
@@ -590,11 +576,10 @@ export function createEdgeCollection<
   ): Promise<Edge<E>[][]> {
     if (references.length === 0) return [];
 
-    enterReadCall(writes, parent);
-    try {
+    return runReadCall(writes, parent, async (readBackend) => {
       const method = side === "from" ? "bulkFindFrom" : "bulkFindTo";
       const endpointReadBinding = endpointSetReadMembers(
-        heldBackend,
+        readBackend,
         config.endpointSetRead,
       );
       const endpointRead = endpointReadBinding.findEdgesByEndpointSet;
@@ -605,7 +590,7 @@ export function createEdgeCollection<
             `findEdgesByEndpointSet.`,
           {
             code: "ENDPOINT_SET_READ_UNSUPPORTED",
-            backend: heldBackend.dialect,
+            backend: readBackend.dialect,
             capability: "findEdgesByEndpointSet",
             kind,
             operation: method,
@@ -636,40 +621,34 @@ export function createEdgeCollection<
       const limitPerEndpoint =
         (
           limitPerInput !== undefined &&
-          heldBackend.capabilities.windowFunctions
+          readBackend.capabilities.windowFunctions
         ) ?
           { limitPerEndpoint: limitPerInput }
         : {};
 
       const edgesByEndpoint = new Map<string, Edge<E>[]>();
-      // One read call, admitted once its refusals have run and in flight
-      // across every per-kind statement.
-      enterReadCall(writes, parent);
-      try {
-        for (const [endpointKind, endpointIds] of groupEndpointIdsByKind(
-          references,
-        )) {
-          const rows = await endpointRead({
-            graphId,
-            kind,
-            side,
-            endpointKind,
-            endpointIds,
-            ...limitPerEndpoint,
-            ...temporal,
-          });
-          for (const edge of mapRows(rows)) {
-            const key =
-              side === "from" ?
-                endpointKey(edge.fromKind, edge.fromId)
-              : endpointKey(edge.toKind, edge.toId);
-            const bucket = edgesByEndpoint.get(key);
-            if (bucket === undefined) edgesByEndpoint.set(key, [edge]);
-            else bucket.push(edge);
-          }
+      // This read call remains in flight across every per-kind statement.
+      for (const [endpointKind, endpointIds] of groupEndpointIdsByKind(
+        references,
+      )) {
+        const rows = await endpointRead({
+          graphId,
+          kind,
+          side,
+          endpointKind,
+          endpointIds,
+          ...limitPerEndpoint,
+          ...temporal,
+        });
+        for (const edge of mapRows(rows)) {
+          const key =
+            side === "from" ?
+              endpointKey(edge.fromKind, edge.fromId)
+            : endpointKey(edge.toKind, edge.toId);
+          const bucket = edgesByEndpoint.get(key);
+          if (bucket === undefined) edgesByEndpoint.set(key, [edge]);
+          else bucket.push(edge);
         }
-      } finally {
-        exitReadCall(writes, parent);
       }
 
       // Each input position gets its own array: repeated inputs share an
@@ -681,9 +660,7 @@ export function createEdgeCollection<
             [...bucket]
           : bucket.slice(0, limitPerInput);
       });
-    } finally {
-      exitReadCall(writes, parent);
-    }
+    });
   }
 
   function buildFindByEndpointsOptions(
@@ -735,16 +712,13 @@ export function createEdgeCollection<
     ): Promise<Edge<E> | undefined> {
       // A read is a call: admitted before its statement, in flight until it
       // settles.
-      enterReadCall(writes, parent);
-      try {
-        const row = await heldBackend.getEdge(graphId, id);
-        if (!row) return undefined;
-        if (row.kind !== kind) return undefined; // Edge is a different type
-        if (!temporalRowMatcher(options)(row)) return undefined;
+      return runReadCall(writes, parent, async (readBackend) => {
+        const row = await readBackend.getEdge(graphId, id);
+        if (!row) return;
+        if (row.kind !== kind) return; // Edge is a different type
+        if (!temporalRowMatcher(options)(row)) return;
         return narrowEdge<E>(rowToEdge(row));
-      } finally {
-        exitReadCall(writes, parent);
-      }
+      });
     },
 
     async getByIds(
@@ -753,10 +727,9 @@ export function createEdgeCollection<
     ): Promise<readonly (Edge<E> | undefined)[]> {
       if (ids.length === 0) return [];
 
-      enterReadCall(writes, parent);
-      try {
+      return runReadCall(writes, parent, async (readBackend) => {
         const rowsById = await getEdgeRowsByIds(
-          heldBackend,
+          readBackend,
           batchPointRead,
           graphId,
           ids,
@@ -770,9 +743,7 @@ export function createEdgeCollection<
           if (!matches(row)) return;
           return narrowEdge<E>(rowToEdge(row));
         });
-      } finally {
-        exitReadCall(writes, parent);
-      }
+      });
     },
 
     async update(
@@ -790,21 +761,15 @@ export function createEdgeCollection<
     },
 
     async findFrom(from: NodeRef, options?: QueryOptions): Promise<Edge<E>[]> {
-      enterReadCall(writes, parent);
-      try {
-        return await findEdgesFrom(from, heldBackend, options);
-      } finally {
-        exitReadCall(writes, parent);
-      }
+      return runReadCall(writes, parent, async (readBackend) => {
+        return await findEdgesFrom(from, readBackend, options);
+      });
     },
 
     async findTo(to: NodeRef, options?: QueryOptions): Promise<Edge<E>[]> {
-      enterReadCall(writes, parent);
-      try {
-        return await findEdgesTo(to, heldBackend, options);
-      } finally {
-        exitReadCall(writes, parent);
-      }
+      return runReadCall(writes, parent, async (readBackend) => {
+        return await findEdgesTo(to, readBackend, options);
+      });
     },
 
     async bulkFindFrom(
@@ -916,13 +881,10 @@ export function createEdgeCollection<
       if (filter?.limit !== undefined) params.limit = filter.limit;
       if (filter?.offset !== undefined) params.offset = filter.offset;
 
-      enterReadCall(writes, parent);
-      try {
-        const rows = await heldBackend.findEdgesByKind(params);
+      return runReadCall(writes, parent, async (readBackend) => {
+        const rows = await readBackend.findEdgesByKind(params);
         return mapRows(rows);
-      } finally {
-        exitReadCall(writes, parent);
-      }
+      });
     },
 
     async count(
@@ -949,12 +911,9 @@ export function createEdgeCollection<
       if (filter?.to?.kind !== undefined) params.toKind = filter.to.kind;
       if (filter?.to?.id !== undefined) params.toId = filter.to.id;
 
-      enterReadCall(writes, parent);
-      try {
-        return await heldBackend.countEdgesByKind(params);
-      } finally {
-        exitReadCall(writes, parent);
-      }
+      return runReadCall(writes, parent, async (readBackend) => {
+        return await readBackend.countEdgesByKind(params);
+      });
     },
 
     async bulkCreate(
@@ -1360,21 +1319,18 @@ export function createEdgeCollection<
       options?: EdgeFindByEndpointsOptions<E>,
       temporal?: QueryOptions,
     ): Promise<Edge<E> | undefined> {
-      enterReadCall(writes, parent);
-      try {
+      return runReadCall(writes, parent, async (readBackend) => {
         const result = await config.executeFindByEndpoints(
           kind,
           from.kind,
           from.id,
           to.kind,
           to.id,
-          heldBackend,
+          readBackend,
           buildFindByEndpointsOptions(options, temporal),
         );
         return result === undefined ? undefined : narrowEdge<E>(result);
-      } finally {
-        exitReadCall(writes, parent);
-      }
+      });
     },
 
     async getOrCreateByEndpoints(

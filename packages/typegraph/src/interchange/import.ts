@@ -156,7 +156,9 @@ import {
 } from "../store/edge-match-key";
 import {
   isOperationDoomed,
+  mayContinue,
   type OperationEntry,
+  operationMayReachUntrustedMember,
 } from "../store/operation-scope";
 import { compositionRowEndpoints } from "../store/operations/composition-cascade";
 import {
@@ -483,6 +485,52 @@ type ImportWriteFrame = Readonly<{
    */
   endpointLocksContend: boolean;
 }>;
+
+/** Restores one import update attempt before its caller classifies a refusal. */
+async function runImportUpdateAttempt<Value>(
+  frame: Pick<
+    ImportWriteFrame,
+    | "operation"
+    | "target"
+    | "allocateEdgeSavepoint"
+    | "transactionMode"
+    | "statementExecution"
+  >,
+  work: () => Promise<Value>,
+): Promise<Value> {
+  if (
+    frame.transactionMode === "none" ||
+    !frame.statementExecution.supported ||
+    isSavepointlessSession(frame.target) ||
+    !operationMayReachUntrustedMember(frame.operation)
+  ) {
+    return work();
+  }
+  const outcome = await runRecordedTransactionSavepoint<
+    | Readonly<{ kind: "resolved"; value: Value }>
+    | Readonly<{ kind: "rejected"; error: unknown }>
+  >(
+    frame.operation,
+    frame.target,
+    frame.statementExecution,
+    frame.allocateEdgeSavepoint(),
+    async () => {
+      try {
+        const value = await work();
+        return { action: "release", value: { kind: "resolved", value } };
+      } catch (error) {
+        return {
+          action: "rollback",
+          value: { kind: "rejected", error },
+          cause: error,
+        };
+      }
+    },
+    "s4-attempt",
+  );
+  if (outcome.kind === "rejected") throw outcome.error;
+  return outcome.value;
+}
 
 /**
  * How a node the import accounted for became a valid edge endpoint:
@@ -2227,13 +2275,24 @@ async function processNodeSlice(
             record(node, { status: "error", error: updateWindow.error });
             break;
           }
-          const update = await updateImportedNode(overlaidSession, node, {
-            existing,
-            schema: schemaEntry.registration.type.schema,
-            validatedProps: props,
-            uniqueConstraints,
-            windowFence: updateWindow.value,
-            windowEndFrame: frame,
+          const update = await runImportUpdateAttempt(frame, () =>
+            updateImportedNode(overlaidSession, node, {
+              existing,
+              schema: schemaEntry.registration.type.schema,
+              validatedProps: props,
+              uniqueConstraints,
+              windowFence: updateWindow.value,
+              windowEndFrame: frame,
+            }),
+          ).catch((error: unknown) => {
+            if (
+              mayContinue(frame.operation) &&
+              error instanceof DatabaseOperationError &&
+              error.details.reason === "no_row_returned"
+            ) {
+              return { outcome: "refused" as const, error: error.message };
+            }
+            throw error;
           });
           // Whatever the outcome, the real backend's uniqueness rows may no
           // longer match what the slice primed for this row; reconcile the
@@ -2991,34 +3050,36 @@ async function updateImportedEdge(
     // appliers — rather than assembled into the params here. The five identity
     // components because they are immutable and this import checked them; the
     // stored lower bound because the window guard read it.
-    await session.reviseEdge(
-      {
-        id: edge.id,
-        props,
-        ...(edge.validTo !== undefined && { validTo: edge.validTo }),
-        // Import re-admits no row to a counted population here (see below),
-        // so it owes no claim.
-        claims: [],
-      },
-      {
-        validityLowerBound: windowFence,
-        // Import re-admits no row to a counted population — it never resurrects
-        // and never clears an end — so it reads no stored `valid_to` and asserts
-        // none. `{}` is the stated decision, not an omission.
-        validityUpperBound: {},
-        edgeIdentity: {
-          kind: edge.kind,
-          fromKind: edge.from.kind,
-          fromId: edge.from.id,
-          toKind: edge.to.kind,
-          toId: edge.to.id,
+    await runImportUpdateAttempt(frame, () =>
+      session.reviseEdge(
+        {
+          id: edge.id,
+          props,
+          ...(edge.validTo !== undefined && { validTo: edge.validTo }),
+          // Import re-admits no row to a counted population here (see below),
+          // so it owes no claim.
+          claims: [],
         },
-      },
+        {
+          validityLowerBound: windowFence,
+          // Import re-admits no row to a counted population — it never resurrects
+          // and never clears an end — so it reads no stored `valid_to` and asserts
+          // none. `{}` is the stated decision, not an omission.
+          validityUpperBound: {},
+          edgeIdentity: {
+            kind: edge.kind,
+            fromKind: edge.from.kind,
+            fromId: edge.from.id,
+            toKind: edge.to.kind,
+            toId: edge.to.id,
+          },
+        },
+      ),
     );
     return undefined;
   } catch (error) {
     if (
-      isOperationDoomed(frame.operation) ||
+      !mayContinue(frame.operation) ||
       !(error instanceof DatabaseOperationError) ||
       error.details.reason !== "no_row_returned"
     ) {

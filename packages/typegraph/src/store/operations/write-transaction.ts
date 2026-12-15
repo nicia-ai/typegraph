@@ -93,13 +93,13 @@ import {
   markGateSavepointCleanup,
   resolveDecoratedMemberSavepointGuard,
   resolveDecoratedSavepointGuard,
+  settleMember,
 } from "../../backend/transaction-gate";
 import { type GraphBackend } from "../../backend/types";
 import {
   CompilerInvariantError,
   ConfigurationError,
   StaleVersionError,
-  TypeGraphError,
   UnsupportedBackendCapabilityError,
 } from "../../errors";
 import { type SqlSchema } from "../../query/compiler/schema";
@@ -109,9 +109,7 @@ import { isSqliteStaleSnapshotError } from "../../utils/sql-errors";
 import { CONSTRAINT_FENCE_DECIDES_UNDER_LOCK_ONLY } from "../claims/backing";
 import { type ConstraintFenceReason } from "../constraints";
 import {
-  activeSavepointFrame,
   assertCommitNotDoomed,
-  doomNativeTransaction,
   markNativeTransactionLowerOrderLock,
   popSavepointFrame,
   pushSavepointFrame,
@@ -546,20 +544,20 @@ async function runWithDecoratedWriterSlotGuard<T>(
       frame: SavepointFrame | undefined;
       fenceHadEffect: boolean;
       bodyStarted: boolean;
-      shouldDoomAfterRollback: boolean;
-      doomAfterRollbackCause: unknown;
     } = {
       frame: undefined,
       fenceHadEffect: false,
       bodyStarted: false,
-      shouldDoomAfterRollback: false,
-      doomAfterRollbackCause: undefined,
     };
     const markBodyStart = (): void => {
       guardState.bodyStarted = true;
       if (guardState.frame !== undefined) {
         guardState.fenceHadEffect = guardState.frame.hasEffect;
-        guardState.frame.hasEffect = false;
+        settleMember(native, "writer-slot-guard", "effect", undefined, false, {
+          status: "frame-effect",
+          frame: guardState.frame,
+          hasEffect: false,
+        });
       }
     };
     try {
@@ -594,25 +592,22 @@ async function runWithDecoratedWriterSlotGuard<T>(
         },
         savepointName,
         async () => {
-          try {
-            const result = await run(markBodyStart);
-            if (guardState.frame !== undefined && guardState.fenceHadEffect) {
-              guardState.frame.hasEffect = true;
-            }
-            return { action: "release", value: result };
-          } catch (bodyError) {
-            if (guardState.bodyStarted && guardState.frame !== undefined) {
-              const bodyAborted = guardState.frame.status === "aborted";
-              const bodyHadUntrustedError =
-                guardState.frame.hasEffect &&
-                !(bodyError instanceof TypeGraphError);
-              if (bodyAborted || bodyHadUntrustedError) {
-                guardState.shouldDoomAfterRollback = true;
-                guardState.doomAfterRollbackCause = bodyError;
-              }
-            }
-            throw bodyError;
+          const result = await run(markBodyStart);
+          if (guardState.frame !== undefined && guardState.fenceHadEffect) {
+            settleMember(
+              native,
+              "writer-slot-guard",
+              "effect",
+              undefined,
+              false,
+              {
+                status: "frame-effect",
+                frame: guardState.frame,
+                hasEffect: true,
+              },
+            );
           }
+          return { action: "release", value: result };
         },
         () => {
           if (guardState.frame !== undefined) {
@@ -624,12 +619,7 @@ async function runWithDecoratedWriterSlotGuard<T>(
       if (guardState.frame !== undefined) {
         popSavepointFrame(native, guardState.frame);
         if (guardState.frame.hasEffect) {
-          const enclosing = activeSavepointFrame(native);
-          if (enclosing === undefined) {
-            markOperationEffectApplied(frame);
-          } else {
-            enclosing.hasEffect = true;
-          }
+          markOperationEffectApplied(frame);
         }
         guardState.frame = undefined;
       }
@@ -639,10 +629,16 @@ async function runWithDecoratedWriterSlotGuard<T>(
         popSavepointFrame(native, guardState.frame);
         guardState.frame = undefined;
       }
+      // A body failure whose guard savepoint `ROLLBACK TO` and cleanup
+      // succeeded is restored (R): the transaction continues and the failed
+      // operation rejects with its original error (F6 L2). A failed restore
+      // or cleanup, or an ended transaction whose cleanup is refused, is a
+      // recovery failure and dooms.
       if (error instanceof SavepointRecoveryFailure) {
-        doomNativeTransaction(native, error);
-      } else if (guardState.shouldDoomAfterRollback) {
-        doomNativeTransaction(native, guardState.doomAfterRollbackCause);
+        settleMember(native, "write-savepoint", "effect", undefined, false, {
+          status: "unrecoverable",
+          error,
+        });
       }
       throw error;
     }

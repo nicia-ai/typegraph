@@ -72,9 +72,8 @@ import {
 import { type SchemaIntrospector } from "../schema-introspector";
 import { assertComparedOperand } from "./order-by-field";
 import {
-  enterQueryExecution,
-  exitQueryExecution,
   queryOperationSourceOf,
+  runQueryExecution,
   withQueryOperationSource,
 } from "./query-operation";
 import {
@@ -629,12 +628,9 @@ export class PreparedQuery<R> {
     bindings: Readonly<Record<string, unknown>> = {},
   ): Promise<readonly R[]> {
     validateBindings(bindings, this.#parameterMetadata);
-    const backend = enterQueryExecution(this.#execution);
-    try {
+    return runQueryExecution(this.#execution, async (backend) => {
       return await this.#executeAdmitted(backend, bindings);
-    } finally {
-      exitQueryExecution(this.#execution);
-    }
+    });
   }
 
   /** One {@link execute}, on the execution's admitted target. */

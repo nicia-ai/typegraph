@@ -52,10 +52,11 @@ import {
 } from "../backend/native-transaction-handle";
 import { takeOwnedSavepointCleanup } from "../backend/session-savepoint";
 import {
-  TransactionCallRefusedError,
-  TransactionClosedError,
-  TransactionDoomedError,
-} from "../errors";
+  engineEndedRefusal,
+  savepointUnitRefusal,
+  transactionRefusal,
+} from "../backend/transaction-decision";
+import { TransactionCallRefusedError, TransactionClosedError } from "../errors";
 import {
   settleAll,
   type SettleBranch,
@@ -64,7 +65,6 @@ import {
 import {
   isNativeTransactionEnding,
   nativeReadOnlyWriteRefusal,
-  nativeTransactionDoomRefusal,
   type NativeTransactionState,
   resolveNativeTransactionState,
   resolveNativeTransactionStateOfHandle,
@@ -151,20 +151,17 @@ export function nativeTransactionStartRefusal(
 ): Error | undefined {
   if (start.at !== undefined && hasWitnessedTransactionEnded(start.at))
     return new TransactionClosedError();
-  if (state.engine.status === "ended") {
-    return new TransactionDoomedError({
-      cause: state.engine.failure?.cause ?? state.doom.failure?.cause,
-    });
-  }
   const engineKind = start.layer === "engine" ? start.kind : undefined;
   const admittedCleanup = start.layer === "binding" && start.cleanup;
-  if (
-    !admittedCleanup &&
-    (start.layer !== "engine" || start.kind !== "statement")
-  ) {
-    const doomed = nativeTransactionDoomRefusal(state);
-    if (doomed !== undefined) return doomed;
-  }
+  // An ordinary start consumes the transaction-level refusal of THE
+  // admission decision; a unit's admitted cleanup and a statement an engine
+  // issues on the handle directly (which its own dispatch admits) are
+  // refused here only once the engine ended the transaction, its first
+  // clause. A pending frame is a unit rule, checked last.
+  const ordinary = !admittedCleanup && engineKind !== "statement";
+  const refusal =
+    ordinary ? transactionRefusal(state) : engineEndedRefusal(state);
+  if (refusal !== undefined) return refusal;
   if (
     isNativeTransactionEnding(state) &&
     ((start.layer === "store" && start.root === undefined) ||
@@ -216,14 +213,7 @@ export function nativeTransactionStartRefusal(
     })
   )
     return new TransactionCallRefusedError("siblings-in-flight");
-  const frame = state.savepointFrames.at(-1);
-  if (frame !== undefined && frame.status !== "open" && !admittedCleanup) {
-    return new TransactionDoomedError({ cause: frame.failure?.cause });
-  }
-  const pending = state.engineSavepointRecoveries.at(-1)?.failure;
-  return pending === undefined || admittedCleanup ?
-      undefined
-    : new TransactionDoomedError({ cause: pending.cause });
+  return admittedCleanup ? undefined : savepointUnitRefusal(state);
 }
 
 /** How many entries of `inFlight` are `at`. */

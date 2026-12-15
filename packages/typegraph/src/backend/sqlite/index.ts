@@ -68,4 +68,4 @@ export { generateSqliteDDL, generateSqliteMigrationSQL } from "../drizzle/ddl";
  * specifier. Entrypoints whose declarations name them load this entrypoint's
  * declarations (contract 3 in `tests/public-type-reachability.test.ts`).
  */
-export type { SqliteExecutionProfileHints } from "../drizzle/execution/sqlite-execution";
+export type { SqliteExecutionProfileHints } from "../drizzle/execution";

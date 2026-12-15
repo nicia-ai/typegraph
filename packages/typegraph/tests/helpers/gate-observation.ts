@@ -3,8 +3,8 @@
  *
  * observeTransactionGateCalls(rawTransaction, callback) observes the exact
  * raw transaction backend at each gate dispatch, before the member executes.
- * The callback receives the member key and first argument. It may throw to
- * inject a fault. The returned function removes that registration.
+ * The callback receives the member key, the first argument and the gate
+ * route whose wrapper took the call. It may throw to inject a fault. The returned function removes that registration.
  *
  * observeBundledTrustOperations(callback) observes G2 work. Events are
  * { kind: "function", name } for calls to isTrustedBundledMember,
@@ -20,7 +20,19 @@
 export type GateCallObserver = (
   member: PropertyKey,
   firstArgument: unknown,
+  route: GateRoute,
 ) => void;
+
+/** The gate wrapper whose observation site saw the call. */
+export type GateRoute =
+  | "bundled-prototype"
+  | "fast-command-port"
+  | "gated-command-port"
+  | "savepoint-guarded-command"
+  | "custom-proxy"
+  | "lazy-in-place"
+  | "sub-object"
+  | "atomic-program";
 
 export type BundledTrustOperation =
   | Readonly<{ kind: "function"; name: string }>
@@ -76,8 +88,9 @@ export function observeGateCall(
   rawTransaction: object,
   member: PropertyKey,
   firstArgument: unknown,
+  route: GateRoute,
 ): void {
-  gateObservers.get(rawTransaction)?.(member, firstArgument);
+  gateObservers.get(rawTransaction)?.(member, firstArgument, route);
 }
 
 /** Called only by the Vitest-transformed trust module. */
@@ -93,7 +106,7 @@ export function observeTrustRegistryOperation(
   trustObserver?.({ kind: "registry", name, operation });
 }
 
-/** Wraps a module-private registry in the Vitest transform only. */
+/** Wraps a trust registry reference in the Vitest transform only. */
 export function observeTrustRegistry<Registry extends object>(
   name: string,
   registry: Registry,

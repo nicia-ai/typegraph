@@ -22,7 +22,10 @@ function createSessionAdapter(
     return critical(connection);
   };
   return {
-    execution: { executeCompiled, runExclusive },
+    execution: {
+      executeCompiled,
+      runExclusive,
+    },
     exclusiveCalls: () => exclusiveCalls,
   };
 }

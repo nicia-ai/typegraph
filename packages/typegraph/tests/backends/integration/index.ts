@@ -91,7 +91,10 @@ export { registerImportCompositionMoveIntegrationTests } from "./import-composit
 export { registerImportDuplicateEdgeOrderIntegrationTests } from "./import-duplicate-edge-order";
 export { registerImportRequiredPartPurgeIntegrationTests } from "./import-required-part-purge";
 export { registerImportTargetCardinalityIntegrationTests } from "./import-target-cardinality";
-export { registerImportUniquenessIntegrationTests } from "./import-uniqueness";
+export {
+  registerImportUniquenessIntegrationTests,
+  registerImportUpdateSideEffectIntegrationTests,
+} from "./import-uniqueness";
 export { registerLateMaterializationIntegrationTests } from "./late-materialization";
 export { registerLegacyClaimAxisIntegrationTests } from "./legacy-claim-axis";
 export { registerLineageConformanceIntegrationTests } from "./lineage-conformance";
@@ -180,7 +183,10 @@ export { registerTransactionCommitOutcomeIntegrationTests } from "./transaction-
 export { registerTransactionLocalSettingIntegrationTests } from "./transaction-local-settings";
 export { registerTransactionReceiptIntegrationTests } from "./transaction-receipt";
 export { registerTransactionRootAdmissionTests } from "./transaction-root-admission";
-export { registerTransactionSessionHazardTests } from "./transaction-session-hazards";
+export {
+  registerEffectBearingReadFailureTests,
+  registerTransactionSessionHazardTests,
+} from "./transaction-session-hazards";
 export { registerTransactionSessionObservationTests } from "./transaction-session-observations";
 export { registerTransactionPortCallBudgetTests } from "./transaction-statement-budget";
 export { registerTraversalLimitPushdownIntegrationTests } from "./traversal-limit-pushdown";

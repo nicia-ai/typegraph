@@ -71,10 +71,13 @@ import { backendDerivationChain } from "./derive-backend";
 import { markLazyBackendBundled } from "./lazy-backend";
 import { nativeTransactionRegistry } from "./native-transaction-registry";
 
-const BUNDLED_TRANSACTION_BACKENDS = new WeakSet<object>();
-const PROVEN_ZERO_ROW_REJECTIONS = new WeakSet<object>();
-const SAVEPOINT_RECOVERED_ERRORS = new WeakSet<object>();
-const INTERVAL_PROBES = new WeakMap<object, () => boolean>();
+const BUNDLED_TRANSACTION_BACKENDS =
+  nativeTransactionRegistry.bundledTransactionBackends;
+const PROVEN_ZERO_ROW_REJECTIONS =
+  nativeTransactionRegistry.provenZeroRowRejections;
+const SAVEPOINT_RECOVERED_ERRORS =
+  nativeTransactionRegistry.savepointRecoveredErrors;
+const INTERVAL_PROBES = nativeTransactionRegistry.intervalProbes;
 
 /**
  * Marks an error minted by TypeGraph's bundled `UPDATE ... RETURNING *`

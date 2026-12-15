@@ -8,9 +8,11 @@
  * neither is eligible by inference. Factory-owned root backends and the
  * transaction handles those factories open carry this out-of-band evidence.
  */
+import { nativeTransactionRegistry } from "../native-transaction-registry";
 import type { WriteFencePlan } from "./write-fence";
 
-const ELIGIBLE_SCHEMA_FENCED_INSERT_BACKENDS = new WeakSet<object>();
+const ELIGIBLE_SCHEMA_FENCED_INSERT_BACKENDS =
+  nativeTransactionRegistry.eligibleSchemaFencedInsertBackends;
 
 /**
  * Every caller that could mark a backend or transaction handle eligible goes

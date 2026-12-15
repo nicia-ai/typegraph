@@ -52,7 +52,7 @@ import {
 import type Database from "better-sqlite3";
 
 import { type GraphBackend, TypeGraphError } from "../../src";
-import { detectLibsqlTransactionMode } from "../../src/backend/drizzle/libsql-client";
+import { detectLibsqlTransactionMode } from "../../src/backend/drizzle/execution/libsql-client";
 import { createSqliteBackend } from "../../src/backend/drizzle/sqlite";
 import { createLocalPgliteBackend } from "../../src/backend/postgres/pglite";
 import { createLibsqlBackend } from "../../src/backend/sqlite/libsql";

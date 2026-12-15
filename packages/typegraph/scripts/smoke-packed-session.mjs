@@ -10,12 +10,14 @@ const esm = {
   backend: await import("@nicia-ai/typegraph/backend"),
   errors: await import("@nicia-ai/typegraph/errors"),
   sqlite: await import("@nicia-ai/typegraph/adapters/drizzle/sqlite"),
+  local: await import("@nicia-ai/typegraph/adapters/drizzle/sqlite/local"),
 };
 const cjs = {
   graph: require("@nicia-ai/typegraph"),
   backend: require("@nicia-ai/typegraph/backend"),
   errors: require("@nicia-ai/typegraph/errors"),
   sqlite: require("@nicia-ai/typegraph/adapters/drizzle/sqlite"),
+  local: require("@nicia-ai/typegraph/adapters/drizzle/sqlite/local"),
 };
 const { createLocalSqliteBackend } =
   await import("@nicia-ai/typegraph/adapters/drizzle/sqlite/local");
@@ -27,6 +29,65 @@ const graph = esm.graph.defineGraph({
   nodes: { Note: { type: Note } },
   edges: {},
 });
+
+async function checkOrdinaryDecorationDoesNotGrantTrust(adapter, owner) {
+  const local = adapter.local.createLocalSqliteBackend();
+  const registry =
+    globalThis[Symbol.for("@nicia-ai/typegraph/native-transaction-registry")];
+  const brand = registry.fastBundledCommandPortBrand;
+  const port = new brand({ execute: async () => undefined });
+  assert.equal(brand.has(port), true);
+  assert.equal(brand.has(new Proxy(port, {})), false);
+  assert.equal(brand.has(Object.create(port)), false);
+  try {
+    await local.backend.transaction(async (transaction) => {
+      const original = transaction.executeStatement;
+      const decorated = owner.backend.decorateBackend(transaction, {
+        executeStatement: async () => undefined,
+      });
+      assert.equal(
+        registry.bundledMemberKeys.get(original),
+        "executeStatement",
+      );
+      assert.equal(
+        registry.bundledMemberKeys.get(decorated.executeStatement),
+        undefined,
+      );
+      assert.equal(
+        Reflect.set(transaction, "executeStatement", async () => undefined),
+        false,
+      );
+      assert.equal(
+        Reflect.defineProperty(transaction, "executeStatement", {
+          value: async () => undefined,
+        }),
+        false,
+      );
+      assert.equal(
+        Reflect.deleteProperty(transaction, "executeStatement"),
+        false,
+      );
+    });
+    const userFulltextMember = (...args) =>
+      adapter.sqlite.fts5Strategy.matchCondition(...args);
+    const customBackend = adapter.sqlite.createSqliteBackend(local.db, {
+      fulltext: {
+        ...adapter.sqlite.fts5Strategy,
+        matchCondition: userFulltextMember,
+      },
+    });
+    const [store] = await owner.graph.createAdapterStoreWithSchema(
+      graph,
+      customBackend,
+    );
+    await store.transaction(async (transaction) => {
+      await transaction.nodes.Note.create({ text: "user strategy" });
+    });
+    assert.equal(registry.bundledMemberKeys.get(userFulltextMember), undefined);
+  } finally {
+    await local.backend.close();
+  }
+}
 
 async function checkSessionSharing(owner, adopter) {
   const local = createLocalSqliteBackend();
@@ -175,7 +236,94 @@ async function checkPartialChunkFailureDooms(adapter, owner) {
   }
 }
 
+// An undecorated bundled adapter sees the incumbent during duplicate preflight.
+// The refusal precedes every write, so the same transaction can still commit.
+async function checkPreflightRefusalLeavesTransactionUsable(adapter, owner) {
+  const local = createLocalSqliteBackend();
+  try {
+    const backend = adapter.sqlite.createSqliteBackend(local.db);
+    const [store] = await owner.graph.createStoreWithSchema(graph, backend);
+    await store.nodes.Note.create({ text: "incumbent" }, { id: "occupied" });
+
+    await store.transaction(async (tx) => {
+      await assert.rejects(
+        tx.nodes.Note.bulkCreate([
+          { id: "occupied", props: { text: "duplicate" } },
+        ]),
+        (error) => {
+          assert.equal(error.code, "VALIDATION_ERROR");
+          assert.equal(error.details?.id, "occupied");
+          assert.match(error.message, /already exists/);
+          return true;
+        },
+      );
+      await tx.nodes.Note.create({ text: "continued" }, { id: "continued" });
+    });
+
+    const rows = await store.nodes.Note.find();
+    assert.deepEqual(
+      Object.fromEntries(rows.map(({ id, text }) => [id, text])),
+      { occupied: "incumbent", continued: "continued" },
+    );
+    console.log(
+      `checkPreflightRefusalLeavesTransactionUsable (${adapter === esm ? "ESM" : "CJS"} adapter, ${owner === esm ? "ESM" : "CJS"} Store) passed`,
+    );
+  } finally {
+    await local.backend.close();
+  }
+}
+
+async function concurrentDeleteUpdateOutcome(adapter, owner) {
+  const local = createLocalSqliteBackend();
+  try {
+    const backend = adapter.sqlite.createSqliteBackend(local.db);
+    const [store] = await owner.graph.createStoreWithSchema(graph, backend);
+    await store.nodes.Note.create({ text: "incumbent" }, { id: "p0" });
+    let settled;
+    let outcome = "committed";
+    try {
+      await store.transaction(async (tx) => {
+        settled = await Promise.allSettled([
+          tx.nodes.Note.delete("p0"),
+          tx.nodes.Note.update("p0", { text: "updated" }),
+        ]);
+      });
+    } catch (error) {
+      outcome = `rejected:${error.code ?? error.name}`;
+    }
+    const rows = await store.nodes.Note.find();
+    return {
+      settled: settled.map((result) =>
+        result.status === "fulfilled" ?
+          "fulfilled"
+        : `rejected:${result.reason.code ?? result.reason.name}`,
+      ),
+      outcome,
+      rows: rows.map(({ id, text }) => ({ id, text })),
+    };
+  } finally {
+    await local.backend.close();
+  }
+}
+
 await checkSessionSharing(esm, cjs);
 await checkSessionSharing(cjs, esm);
 await checkPartialChunkFailureDooms(esm, cjs);
 await checkPartialChunkFailureDooms(cjs, esm);
+for (const adapter of [esm, cjs]) {
+  for (const owner of [esm, cjs]) {
+    await checkOrdinaryDecorationDoesNotGrantTrust(adapter, owner);
+    await checkPreflightRefusalLeavesTransactionUsable(adapter, owner);
+  }
+}
+
+const reference = await concurrentDeleteUpdateOutcome(esm, esm);
+for (const adapter of [esm, cjs]) {
+  for (const owner of [esm, cjs]) {
+    const outcome = await concurrentDeleteUpdateOutcome(adapter, owner);
+    console.log(
+      `concurrentDeleteUpdateOutcome (${adapter === esm ? "ESM" : "CJS"} adapter, ${owner === esm ? "ESM" : "CJS"} Store): ${JSON.stringify(outcome)}`,
+    );
+    assert.deepEqual(outcome, reference);
+  }
+}

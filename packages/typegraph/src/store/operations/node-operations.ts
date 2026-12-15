@@ -80,6 +80,7 @@ import {
 } from "../../backend/capabilities/write-fence";
 import { deriveBackend } from "../../backend/derive-backend";
 import { resolvedNodeUpdateBatchFitsBindBudget } from "../../backend/resolved-node-update-batch";
+import { isSavepointlessSession } from "../../backend/session-savepoint";
 import { isBundledInsertNodeIfAbsentMember } from "../../backend/transaction-gate";
 import {
   type EdgeRow as BackendEdgeRow,
@@ -220,13 +221,18 @@ import {
 import { resolveNodeFulltextProjection } from "../fulltext-sync";
 import { getNodeRowsByIds } from "../node-fetch";
 import {
+  mayContinue,
   type OperationEntry,
   operationEntryBackend,
+  operationMayReachUntrustedMember,
   type OperationScoped,
   runOperationUnit,
   type StatementBackend,
 } from "../operation-scope";
-import { collectRecordedIdentityTransitionNotes } from "../recorded-capture";
+import {
+  collectRecordedIdentityTransitionNotes,
+  runRecordedTransactionSavepoint,
+} from "../recorded-capture";
 import {
   type GraphWriteLock,
   uncapturedGraphWriteLock,
@@ -2334,6 +2340,42 @@ async function prepareNodeUpdate<G extends GraphDef>(
 const NODE_UPDATE_ATTEMPTS = 2;
 
 /**
+ * One update attempt inside its own recorded savepoint, for a call that may
+ * reach an untrusted member: the unit restores the attempt's writes before a
+ * retry. A call that reaches only trusted members runs the attempt directly.
+ */
+async function performProtectedNodeUpdateAttempt<G extends GraphDef>(
+  ctx: NodeOperationContext<G>,
+  input: UpsertUpdateNodeInput,
+  session: NodeWriteSession,
+  target: WriteTarget,
+  frame: OperationEntry,
+  statementExecution: Parameters<typeof runRecordedTransactionSavepoint>[2],
+  attempt: number,
+  options: NodeUpdateExecutionOptions | undefined,
+  resolvedExisting: BackendNodeRow | undefined,
+): Promise<Node> {
+  return runRecordedTransactionSavepoint(
+    frame,
+    target,
+    statementExecution,
+    `tg_node_update_attempt_${attempt}`,
+    async () => ({
+      action: "release",
+      value: await performNodeUpdate(
+        ctx,
+        input,
+        session,
+        target,
+        options,
+        resolvedExisting,
+      ),
+    }),
+    "s4-attempt",
+  );
+}
+
+/**
  * Runs a node update and CONVERGES on the row that is actually there when a
  * predicated UPDATE matches nothing.
  *
@@ -2377,6 +2419,7 @@ async function performNodeUpdateWithResurrectionRecovery<G extends GraphDef>(
   input: UpsertUpdateNodeInput,
   session: NodeWriteSession,
   target: WriteTarget,
+  frame: OperationEntry,
   options?: NodeUpdateExecutionOptions,
   resolvedExisting?: BackendNodeRow,
 ): Promise<Node> {
@@ -2385,20 +2428,40 @@ async function performNodeUpdateWithResurrectionRecovery<G extends GraphDef>(
   // revived, wrote and deleted it again after this call read it, so the write
   // missed on the version — resurrects it again when this call was allowed to.
   const attemptState = { resurrects: options?.clearDeleted === true };
+  const protectUntrustedAttempt =
+    operationMayReachUntrustedMember(frame) &&
+    !isSavepointlessSession(target) &&
+    ctx.statementExecution.supported;
   for (let attempt = 1; attempt <= NODE_UPDATE_ATTEMPTS; attempt += 1) {
     try {
-      return await performNodeUpdate(
-        ctx,
-        input,
-        session,
-        target,
+      const attemptOptions =
         attempt === 1 ? options
         : attemptState.resurrects ? { ...options, clearDeleted: true }
         : options?.replacementProps === undefined ? undefined
-        : { replacementProps: options.replacementProps },
-        attempt === 1 ? resolvedExisting : undefined,
-      );
+        : { replacementProps: options.replacementProps };
+      const attemptExisting = attempt === 1 ? resolvedExisting : undefined;
+      return await (protectUntrustedAttempt ?
+        performProtectedNodeUpdateAttempt(
+          ctx,
+          input,
+          session,
+          target,
+          frame,
+          ctx.statementExecution,
+          attempt,
+          attemptOptions,
+          attemptExisting,
+        )
+      : performNodeUpdate(
+          ctx,
+          input,
+          session,
+          target,
+          attemptOptions,
+          attemptExisting,
+        ));
     } catch (error) {
+      if (!mayContinue(frame)) throw error;
       if (!isNodeUpdateNoRowError(error) || attempt === NODE_UPDATE_ATTEMPTS) {
         throw nodeUpdateRaceError(input, error);
       }
@@ -2575,6 +2638,44 @@ async function prepareNodeUpdateSet<G extends GraphDef>(
   return prepared;
 }
 
+/** Writes one entry of a node update set, restoring its fold when it resurrects. */
+async function writeNodeUpdateSetEntry<G extends GraphDef>(
+  ctx: NodeOperationContext<G>,
+  session: NodeWriteSession,
+  frame: OperationEntry,
+  target: WriteTarget,
+  entry: NodeUpsertUpdateBatchEntry,
+  preparedEntry: NodeUpdateSetEntry,
+  restoresFold: boolean | undefined,
+): Promise<Node> {
+  const { prepared: update, preparedAgainstStoredRow } = preparedEntry;
+  // Decide against the folds the earlier restores wrote, before this row's write.
+  const foldRestored =
+    restoresFold === true ?
+      await prepareNodeFold(ctx, frame, target, [
+        { kind: entry.input.kind, id: entry.input.id },
+      ])
+    : undefined;
+  const node = await writeNodeRowMovingWindowEnd(
+    ctx,
+    frame,
+    target,
+    entry.input,
+    () =>
+      preparedAgainstStoredRow ?
+        writePreparedNodeUpdate(session, update)
+      : performNodeUpdate(
+          ctx,
+          entry.input,
+          session,
+          target,
+          nodeUpdateBatchEntryOptions(entry),
+        ),
+  );
+  await foldRestored?.("restore");
+  return node;
+}
+
 /**
  * Writes a set of node updates, every one of them prepared before the first
  * is written ({@link prepareNodeUpdateSet}), and CONVERGES as
@@ -2595,6 +2696,10 @@ async function writeNodeUpdateSet<G extends GraphDef>(
   storedRows: ReadonlyMap<string, BackendNodeRow> | undefined,
 ): Promise<readonly Node[]> {
   const nodes: Node[] = [];
+  const protectUntrustedAttempt =
+    operationMayReachUntrustedMember(frame) &&
+    !isSavepointlessSession(target) &&
+    ctx.statementExecution.supported;
   // Per retried entry, whether its retry still resurrects: only an entry
   // allowed to, whose row a peer left deleted again after it was read.
   const retriedEntries = new Map<number, boolean>();
@@ -2623,38 +2728,44 @@ async function writeNodeUpdateSet<G extends GraphDef>(
     );
     try {
       for (const [offset, entry] of remaining.entries()) {
-        const { prepared: update, preparedAgainstStoredRow } = requireDefined(
-          prepared[offset],
-        );
-        // Decided again here, against the folds the set's earlier restores
-        // wrote, and before this row's own write.
-        const foldRestored =
-          requireDefined(entries[written + offset]).clearDeleted ?
-            await prepareNodeFold(ctx, frame, target, [
-              { kind: entry.input.kind, id: entry.input.id },
-            ])
-          : undefined;
-        nodes.push(
-          await writeNodeRowMovingWindowEnd(
-            ctx,
-            frame,
-            target,
-            entry.input,
-            () =>
-              preparedAgainstStoredRow ?
-                writePreparedNodeUpdate(session, update)
-              : performNodeUpdate(
+        const preparedEntry = requireDefined(prepared[offset]);
+        const restoresFold = requireDefined(
+          entries[written + offset],
+        ).clearDeleted;
+        const node =
+          protectUntrustedAttempt ?
+            await runRecordedTransactionSavepoint(
+              frame,
+              target,
+              ctx.statementExecution,
+              `tg_node_update_set_attempt_${written + offset}`,
+              async () => ({
+                action: "release",
+                value: await writeNodeUpdateSetEntry(
                   ctx,
-                  entry.input,
                   session,
+                  frame,
                   target,
-                  nodeUpdateBatchEntryOptions(entry),
+                  entry,
+                  preparedEntry,
+                  restoresFold,
                 ),
-          ),
-        );
-        await foldRestored?.("restore");
+              }),
+              "s4-attempt",
+            )
+          : await writeNodeUpdateSetEntry(
+              ctx,
+              session,
+              frame,
+              target,
+              entry,
+              preparedEntry,
+              restoresFold,
+            );
+        nodes.push(node);
       }
     } catch (error) {
+      if (!mayContinue(frame)) throw error;
       if (!isNodeUpdateNoRowError(error)) throw error;
       const movedIndex = nodes.length;
       const moved = requireDefined(entries[movedIndex]).input;
@@ -6958,6 +7069,7 @@ export async function executeNodeUpdate<G extends GraphDef>(
             input,
             session,
             target,
+            frame,
             options,
           ),
       );
@@ -7448,6 +7560,7 @@ export async function executeNodeUpsertUpdate<G extends GraphDef>(
               input,
               session,
               target,
+              frame,
               options,
             ),
           };

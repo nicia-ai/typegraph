@@ -30,7 +30,12 @@ describe("test-only gate observation", () => {
     observeTransactionGateCalls(rawTransaction, () => {
       observedCalls += 1;
     });
-    observeGateCall(rawTransaction, "insertNode", undefined);
+    observeGateCall(
+      rawTransaction,
+      "insertNode",
+      undefined,
+      "bundled-prototype",
+    );
     expect(observedCalls).toBe(1);
 
     observeBundledTrustOperations((operation) => {
@@ -88,14 +93,24 @@ describe("test-only gate observation", () => {
     observeBundledTrustOperations((operation) => {
       operations.push(operation);
     });
-    observeGateCall(rawTransaction, "insertNode", undefined);
+    observeGateCall(
+      rawTransaction,
+      "insertNode",
+      undefined,
+      "bundled-prototype",
+    );
     expect(observedCalls).toBe(1);
     recordBundledMemberFunction("insertNode", memberFunction);
     expect(isTrustedBundledMember("insertNode", memberFunction)).toBe(true);
     expect(operations.length).toBeGreaterThan(0);
 
     onTestFinished(() => {
-      observeGateCall(rawTransaction, "insertNode", undefined);
+      observeGateCall(
+        rawTransaction,
+        "insertNode",
+        undefined,
+        "bundled-prototype",
+      );
       expect(observedCalls).toBe(1);
       const priorOperations = operations.length;
       recordBundledMemberFunction("insertNode", memberFunction);

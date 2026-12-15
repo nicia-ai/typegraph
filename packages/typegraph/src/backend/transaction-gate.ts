@@ -32,9 +32,9 @@
  */
 import {
   DatabaseOperationError,
+  TransactionClosedError,
   TransactionDoomedError,
   TypeGraphError,
-  UniquenessError,
 } from "../errors";
 import { sql } from "../query/sql-fragment";
 import {
@@ -48,12 +48,18 @@ import {
   activeSavepointFrame,
   clearNativeTransactionNeedsProbe,
   doomNativeTransaction,
+  isNativeTransactionEngineEnded,
+  isOutsideRecoverableUnits,
   markNativeTransactionEngineAborted,
   markNativeTransactionEngineEnded,
   markNativeTransactionNeedsProbe,
   type NativeTransactionState,
+  pendingLivenessUncertainty,
   popSavepointFrame,
   pushSavepointFrame,
+  recordEngineAbort,
+  recordFrameEffectFailure,
+  recordRecoveryFailureOrDoom,
   type SavepointFrame,
 } from "../store/native-transaction-state";
 import { createDataKeyedBag } from "../utils/object";
@@ -98,6 +104,10 @@ import {
   carryBackendEvidenceForGate,
 } from "./derive-backend";
 import {
+  backendExecutionProbe,
+  bindBackendExecution,
+} from "./drizzle/execution/transaction-binding";
+import {
   getAttachedLazyBackendGateState,
   getLazyBackendShapeToken,
   isLazyBackendMutated,
@@ -109,7 +119,6 @@ import {
 import { GRAPH_BACKEND_MEMBER_CLASSES } from "./member-classes";
 import {
   isBundledTransactionBackend,
-  isNativeTransactionEndedByEngine,
   isProvenZeroRowRejectionError,
   isSavepointRecoveredError,
 } from "./native-transaction-handle";
@@ -135,6 +144,7 @@ import {
   endSyncFulfilledCapture,
   RESOLVED_VOID_PROMISE,
 } from "./sync-promise";
+import { admission, FAST, isAdmissionRefusal } from "./transaction-decision";
 import {
   type AdapterBackend,
   type GraphBackend,
@@ -150,10 +160,167 @@ export interface OperationEffectOwner {
   unprovedEffectFailure: Readonly<{ cause: unknown }> | undefined;
 }
 
+/** The call owner carried by an operation-bound gate handle. */
+export function boundGateOwner(
+  handle: object,
+): OperationEffectOwner | undefined {
+  return (handle as Partial<GatedCarrier>)[GATE_OWNER_OP];
+}
+
 const GATE_RAW: unique symbol = Symbol("typegraph.gateRaw");
 const GATE_STATE: unique symbol = Symbol("typegraph.gateState");
 const GATE_OWNER_OP: unique symbol = Symbol("typegraph.gateOwnerOp");
 const GATE_CACHES: unique symbol = Symbol("typegraph.gateCaches");
+/** The liveness probe's statement where no synchronous engine reading exists. */
+const LIVENESS_PROBE_QUERY = asCompiledControlRowsSql(sql`SELECT 1`);
+
+function markUntrustedMemberPath(native: NativeTransactionState): void {
+  native.untrustedRan = true;
+}
+
+function markUntrustedCommandPath(native: NativeTransactionState): void {
+  native.untrustedRan = true;
+}
+
+function markUntrustedAtomicPath(native: NativeTransactionState): void {
+  native.untrustedRan = true;
+}
+
+/** One lookup seam for the native registry's bundled transaction evidence. */
+function hasBundledTransactionEvidence(raw: object): boolean {
+  return isBundledTransactionBackend(raw);
+}
+
+export type DispatchKind = "read" | "control" | "effect";
+type DispatchOutcome =
+  | Readonly<{ status: "rejected"; error: unknown }>
+  | Readonly<{
+      status: "probe-live";
+      /** The uncertainty the probe was started for. */
+      pending: NativeTransactionState["engine"]["failure"];
+    }>
+  | Readonly<{ status: "probe-rejected"; error: unknown }>;
+
+const CHAR_SPACE = 32;
+const CHAR_LOWER_OFFSET = 32;
+const CHAR_UPPER_A = 65;
+const CHAR_UPPER_Z = 90;
+const CHAR_LOWER_A = 97;
+const CHAR_LOWER_Z = 122;
+
+/** The upper-cased letter at `index`, or 0 past the leading word. */
+function upperLetterAt(sqlText: string, index: number): number {
+  const code = sqlText.codePointAt(index) ?? 0;
+  if (code >= CHAR_UPPER_A && code <= CHAR_UPPER_Z) return code;
+  if (code >= CHAR_LOWER_A && code <= CHAR_LOWER_Z) {
+    return code - CHAR_LOWER_OFFSET;
+  }
+  return 0;
+}
+
+/** Whether the leading word starting at `start` is exactly `word`. */
+function leadingWordIs(sqlText: string, start: number, word: string): boolean {
+  for (let offset = 0; offset < word.length; offset += 1) {
+    if (upperLetterAt(sqlText, start + offset) !== word.codePointAt(offset)) {
+      return false;
+    }
+  }
+  return upperLetterAt(sqlText, start + word.length) === 0;
+}
+
+/**
+ * Classifies the SQL text before a physical dispatch by its leading keyword:
+ * a scan of one word that allocates nothing.
+ */
+export function classifyDispatchSql(sqlText: string): DispatchKind {
+  let start = 0;
+  while ((sqlText.codePointAt(start) ?? CHAR_LOWER_A) <= CHAR_SPACE) start += 1;
+  if (leadingWordIs(sqlText, start, "SELECT")) return "read";
+  if (
+    leadingWordIs(sqlText, start, "BEGIN") ||
+    leadingWordIs(sqlText, start, "COMMIT") ||
+    leadingWordIs(sqlText, start, "ROLLBACK") ||
+    leadingWordIs(sqlText, start, "SAVEPOINT") ||
+    leadingWordIs(sqlText, start, "RELEASE")
+  ) {
+    return "control";
+  }
+  return "effect";
+}
+
+/** A typed refusal can wrap the driver error whose savepoint was restored. */
+function hasRecoveredSavepointCause(error: unknown): boolean {
+  const seen = new Set<object>();
+  let current = error;
+  while (typeof current === "object" && current !== null) {
+    if (seen.has(current)) return false;
+    seen.add(current);
+    if (isSavepointRecoveredError(current)) return true;
+    current = "cause" in current ? current.cause : undefined;
+  }
+  return false;
+}
+
+/**
+ * Admits one physical statement (D1) and records its rejection in the
+ * driver's turn (D3). Admission is {@link admission}'s verdict; then, once an
+ * untrusted path has run on the transaction (D2′), the driver's synchronous
+ * engine-open reading must confirm the transaction before ANY ordinary
+ * dispatch, savepoint opening included: only an untrusted path can end a
+ * SQLite transaction silently, and a statement sent after that runs in
+ * autocommit (or `SAVEPOINT` opens a new transaction). The owning unit's
+ * `ROLLBACK TO` / `RELEASE` are exempt only from the doom and abort checks:
+ * an ended engine refuses them too, so no restore proof can be minted.
+ */
+export function admitDispatch(
+  native: NativeTransactionState,
+  kind: DispatchKind,
+  isClosed: boolean,
+  isEngineOpen: (() => boolean) | undefined,
+  cleanup?: "rollback" | "release" | "open-guarded",
+  outcome?: DispatchOutcome,
+): void {
+  if (outcome !== undefined) {
+    // D3, THE termination classifier: the only writer of `engine.status` for
+    // a driver-reported failure, run in the turn the driver reports it.
+    if (outcome.status === "probe-live") {
+      clearNativeTransactionNeedsProbe(native, outcome.pending);
+      return;
+    }
+    const { error } = outcome;
+    if (outcome.status === "probe-rejected") {
+      if (isEngineOpen?.() === false) {
+        markNativeTransactionEngineEnded(native, error);
+      } else {
+        markNativeTransactionEngineAborted(native, error);
+      }
+      return;
+    }
+    if (isEngineOpen?.() === false) {
+      markNativeTransactionEngineEnded(native, error);
+    } else if (
+      carriesEngineSqlState(error) &&
+      !hasRecoveredSavepointCause(error)
+    ) {
+      recordEngineAbort(native, error);
+    } else if (
+      kind !== "effect" &&
+      (!(error instanceof TypeGraphError) ||
+        error instanceof DatabaseOperationError)
+    ) {
+      markNativeTransactionNeedsProbe(native, error);
+    }
+    return;
+  }
+  if (isClosed) throw new TransactionClosedError();
+  const decision = admission(native, cleanup);
+  if (isAdmissionRefusal(decision)) throw decision;
+  if (native.untrustedRan && isEngineOpen?.() === false) {
+    const failure = new Error("The SQLite engine ended this transaction.");
+    markNativeTransactionEngineEnded(native, failure);
+    throw new TransactionDoomedError({ cause: failure });
+  }
+}
 
 interface GatedCarrierCaches {
   commands?: GraphCommandPort | undefined;
@@ -185,6 +352,15 @@ export function markGateSavepointCleanup(
 /** Clears a savepoint cleanup grant after dispatch settles. */
 export function clearGateSavepointCleanup(query: object): void {
   OWNED_SAVEPOINT_CLEANUP.delete(query);
+}
+
+/** The cleanup grant the dispatcher may honor for this exact statement. */
+export function grantedDispatchCleanup(
+  query: object,
+  native: NativeTransactionState,
+): "rollback" | "release" | "open-guarded" | undefined {
+  const grant = OWNED_SAVEPOINT_CLEANUP.get(query);
+  return grant?.native === native ? grant.kind : undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -326,7 +502,6 @@ interface GateState {
   session: object | undefined;
   callerSession: boolean;
   probePromise: Promise<void> | undefined;
-  probeDispatchQuery: object | undefined;
   rawAtomicSqlBatch: AtomicSqlBatchExecutor | undefined;
   rawAtomicSqlBatchBundled: boolean;
   rawAtomicMutationPrograms: AtomicMutationProgramRegistration | undefined;
@@ -350,6 +525,13 @@ function resolveOwnerOperation(
   native: NativeTransactionState,
 ): OperationEffectOwner | undefined {
   if (carrier[GATE_OWNER_OP] !== undefined) return carrier[GATE_OWNER_OP];
+  return resolveOnlyActiveOwner(native);
+}
+
+function resolveOnlyActiveOwner(
+  native: NativeTransactionState,
+): OperationEffectOwner | undefined {
+  if (native.calls.inFlight > 1) return undefined;
   const active = native.calls.activeRoot;
   if (active !== undefined && "hasEffect" in active) {
     return active as OperationEffectOwner;
@@ -493,13 +675,62 @@ const NODE_INSERT_RECEIPT_MEMBERS: ReadonlySet<PropertyKey> = new Set([
   "insertNodesBatchReturning",
 ]);
 
+function hasErrorCodeAndDetails(
+  error: unknown,
+  code: "DATABASE_OPERATION_ERROR" | "UNIQUENESS_VIOLATION",
+): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const value = error as Readonly<{ code?: unknown; details?: unknown }>;
+  if (
+    value.code !== code ||
+    typeof value.details !== "object" ||
+    value.details === null
+  )
+    return false;
+  const details = value.details as Readonly<{
+    operation?: unknown;
+    entity?: unknown;
+    constraintName?: unknown;
+    kind?: unknown;
+    existingId?: unknown;
+    newId?: unknown;
+    fields?: unknown;
+  }>;
+  if (code === "DATABASE_OPERATION_ERROR") {
+    return (
+      typeof details.operation === "string" &&
+      typeof details.entity === "string"
+    );
+  }
+  return (
+    typeof details.constraintName === "string" &&
+    typeof details.kind === "string" &&
+    typeof details.existingId === "string" &&
+    typeof details.newId === "string" &&
+    Array.isArray(details.fields) &&
+    details.fields.every((field: unknown) => typeof field === "string")
+  );
+}
+
+function databaseOperationDetails(
+  error: unknown,
+): Readonly<{ operation?: unknown; reason?: unknown }> | undefined {
+  return hasErrorCodeAndDetails(error, "DATABASE_OPERATION_ERROR") ?
+      (
+        error as Readonly<{
+          details: Readonly<{ operation?: unknown; reason?: unknown }>;
+        }>
+      ).details
+    : undefined;
+}
+
 function isUpdateNoRowError(member: PropertyKey, error: unknown): boolean {
+  const details = databaseOperationDetails(error);
   return (
     (member === "updateNode" || member === "updateEdge") &&
-    (isProvenZeroRowRejectionError(error) ||
-      (error instanceof DatabaseOperationError &&
-        error.details.operation === "update" &&
-        error.details.reason === "no_row_returned"))
+    isProvenZeroRowRejectionError(error) &&
+    details?.operation === "update" &&
+    details.reason === "no_row_returned"
   );
 }
 
@@ -513,16 +744,16 @@ function isProvenBundledNoChangeRefusal(
   }
   if (
     (member === "insertUnique" || member === "commands.execute") &&
-    (isProvenZeroRowRejectionError(error) || error instanceof UniquenessError)
+    isProvenZeroRowRejectionError(error) &&
+    hasErrorCodeAndDetails(error, "UNIQUENESS_VIOLATION")
   ) {
     return true;
   }
   if (
     insertContext !== undefined &&
     NODE_INSERT_RECEIPT_MEMBERS.has(member) &&
-    error instanceof DatabaseOperationError &&
-    error.details.operation === "insert" &&
-    error.details.reason === "duplicate_key"
+    databaseOperationDetails(error)?.operation === "insert" &&
+    databaseOperationDetails(error)?.reason === "duplicate_key"
   ) {
     const submitted =
       member === "insertNodesBatch" || member === "insertNodesBatchReturning" ?
@@ -544,9 +775,8 @@ function isProvenBundledNoChangeRefusal(
   if (
     SINGLE_ROW_INSERT_MEMBERS.has(member) &&
     !NODE_INSERT_RECEIPT_MEMBERS.has(member) &&
-    error instanceof DatabaseOperationError &&
-    error.details.operation === "insert" &&
-    error.details.reason === "duplicate_key"
+    databaseOperationDetails(error)?.operation === "insert" &&
+    databaseOperationDetails(error)?.reason === "duplicate_key"
   ) {
     return true;
   }
@@ -581,6 +811,97 @@ export function doesStatementOutcomeCountAsEffect(
   );
 }
 
+export function settleMember(
+  state: GateState | NativeTransactionState,
+  member: PropertyKey,
+  kind: StatementKind,
+  ownerOp: OperationEffectOwner | undefined,
+  memberTrustedBundled: boolean,
+  outcome:
+    | Readonly<{ status: "resolved"; value: unknown }>
+    | Readonly<{ status: "unrecoverable"; error: unknown }>
+    | Readonly<{ status: "recovery-failure"; error: unknown }>
+    | Readonly<{
+        status: "frame-effect";
+        frame: SavepointFrame;
+        hasEffect: boolean;
+      }>
+    | Readonly<{
+        status: "rejected";
+        error: unknown;
+        isAtomicProgram: boolean;
+        insertContext?: InsertRejectionContext | undefined;
+      }>,
+): void {
+  const native = "native" in state ? state.native : state;
+  if (outcome.status === "frame-effect") {
+    outcome.frame.hasEffect = outcome.hasEffect;
+    return;
+  }
+  if (outcome.status === "resolved") {
+    if (
+      !doesStatementOutcomeCountAsEffect({
+        trustedBundled: memberTrustedBundled,
+        member,
+        kind,
+        outcome,
+      })
+    )
+      return;
+    const frame = activeSavepointFrame(native);
+    if (frame !== undefined) frame.hasEffect = true;
+    else if (ownerOp !== undefined) ownerOp.hasEffect = true;
+    return;
+  }
+  if (outcome.status === "unrecoverable") {
+    doomNativeTransaction(native, outcome.error);
+    return;
+  }
+  if (outcome.status === "recovery-failure") {
+    recordRecoveryFailureOrDoom(native, outcome.error);
+    return;
+  }
+  // The rejected outcome: effect attribution only. Termination was decided
+  // by the physical dispatch that failed (D3), the one classifier; a member
+  // rejection never re-classifies it. An untrusted rejection is effect-bearing
+  // and never proven no-change, so without (R) it cannot be continued past.
+  {
+    const { error } = outcome;
+    if (isNativeTransactionEngineEnded(native)) return;
+    if (
+      outcome.isAtomicProgram &&
+      memberTrustedBundled &&
+      (isBundledAtomicProgramRefusal(error) || isSavepointRecoveredError(error))
+    )
+      return;
+    if (carriesEngineSqlState(error) && !hasRecoveredSavepointCause(error)) {
+      if (kind === "effect" && isOutsideRecoverableUnits(native))
+        doomNativeTransaction(native, error);
+      return;
+    }
+    if (
+      !doesStatementOutcomeCountAsEffect({
+        trustedBundled: memberTrustedBundled,
+        member,
+        kind,
+        outcome: {
+          status: "rejected",
+          error,
+          insertContext: outcome.insertContext,
+        },
+      })
+    )
+      return;
+    if (recordFrameEffectFailure(native, error)) return;
+    if (ownerOp !== undefined) {
+      ownerOp.hasEffect = true;
+      ownerOp.unprovedEffectFailure ??= { cause: error };
+      return;
+    }
+    recordRecoveryFailureOrDoom(native, error);
+  }
+}
+
 function recordResolvedOutcome(
   state: GateState,
   member: PropertyKey,
@@ -589,144 +910,98 @@ function recordResolvedOutcome(
   ownerOp: OperationEffectOwner | undefined,
   memberTrustedBundled: boolean,
 ): void {
-  if (
-    doesStatementOutcomeCountAsEffect({
-      trustedBundled: memberTrustedBundled,
-      member,
-      kind,
-      outcome: { status: "resolved", value: resolved },
-    })
-  ) {
-    recordEffectApplied(state.native, ownerOp);
-  }
-}
-
-function recordEffectApplied(
-  native: NativeTransactionState,
-  ownerOp: OperationEffectOwner | undefined,
-): void {
-  const frame = activeSavepointFrame(native);
-  if (frame !== undefined) {
-    frame.hasEffect = true;
-    return;
-  }
-  if (ownerOp !== undefined) {
-    ownerOp.hasEffect = true;
-  }
-}
-
-function recordEffectFailure(
-  native: NativeTransactionState,
-  cause: unknown,
-): void {
-  const frame = activeSavepointFrame(native);
-  if (frame !== undefined) {
-    if (frame.status === "open") frame.status = "pending";
-    frame.hasEffect = true;
-    frame.failure ??= { cause };
-    return;
-  }
-  const engineSavepoint = native.engineSavepointRecoveries.at(-1);
-  if (engineSavepoint !== undefined) {
-    engineSavepoint.failure ??= { cause };
-    return;
-  }
-  doomNativeTransaction(native, cause);
-}
-
-function recordEngineSqlStateAbort(
-  native: NativeTransactionState,
-  cause: unknown,
-): void {
-  const frame = activeSavepointFrame(native);
-  if (frame !== undefined) {
-    frame.status = "aborted";
-    frame.failure ??= { cause };
-    return;
-  }
-  const engineSavepoint = native.engineSavepointRecoveries.at(-1);
-  if (engineSavepoint !== undefined) {
-    engineSavepoint.failure ??= { cause };
-    return;
-  }
-  markNativeTransactionEngineAborted(native, cause);
+  settleMember(state, member, kind, ownerOp, memberTrustedBundled, {
+    status: "resolved",
+    value: resolved,
+  });
 }
 
 type GateSavepointCleanup = Readonly<{
   kind: "open-guarded" | "rollback" | "release";
 }>;
 
-function checkPreStatementSync(
+function admitMember(
   state: GateState,
   cleanup: GateSavepointCleanup | undefined,
 ): "ok" | "needs-probe" {
-  const { native } = state;
-  if (native.engine.status === "ended") {
-    throw new TransactionDoomedError({
-      cause: native.engine.failure?.cause ?? native.doom.failure?.cause,
-    });
-  }
-  if (cleanup === undefined && native.engineSavepointRecoveries.length > 0) {
-    const engineSavepointFailure =
-      native.engineSavepointRecoveries.at(-1)?.failure;
-    if (engineSavepointFailure !== undefined) {
-      throw new TransactionDoomedError({ cause: engineSavepointFailure.cause });
-    }
-  }
-  if (cleanup !== undefined) {
-    if (cleanup.kind === "open-guarded" || cleanup.kind === "rollback") {
-      if (native.engine.status === "aborted") {
-        throw new TransactionDoomedError({
-          cause: native.engine.failure?.cause ?? native.doom.failure?.cause,
-        });
-      }
-      return "ok";
-    }
-    // Owned `RELEASE SAVEPOINT` — either normal release (caller verified frame
-    // open) or post-rollback release (cleanup after successful ROLLBACK TO).
-    return "ok";
-  }
-  if (native.doom.failure !== undefined) {
-    throw new TransactionDoomedError({ cause: native.doom.failure.cause });
-  }
-  if (native.engine.status === "aborted") {
-    throw new TransactionDoomedError({ cause: native.engine.failure?.cause });
-  }
-  const frame = activeSavepointFrame(native);
-  if (frame !== undefined && frame.status !== "open") {
-    throw new TransactionDoomedError({ cause: frame.failure?.cause });
-  }
-  if (native.engine.status === "needs-probe") {
-    return "needs-probe";
-  }
-  return "ok";
+  const decision = admission(state.native, cleanup?.kind);
+  if (isAdmissionRefusal(decision)) throw decision;
+  return decision === "needs-probe" ? "needs-probe" : "ok";
 }
 
+/**
+ * The transaction's liveness-probe capability: the transaction execution of
+ * the session's bundled base, admitting on this very native transaction with
+ * its executor. `undefined` on a backend with no bundled base (a fully
+ * custom one), where the probe fails closed.
+ */
+function probeCapability(
+  state: GateState,
+): ReturnType<typeof backendExecutionProbe> {
+  const owner = state.bundledSavepointOwner;
+  if (owner === undefined) return undefined;
+  return backendExecutionProbe(owner, state.native);
+}
+
+/**
+ * Starts, or joins, the liveness probe for the uncertainty pending now (F6 L4).
+ *
+ * The probe is a control dispatch of the transaction's own capability
+ * ({@link probeCapability}), admitted with `admission(native, "probe")`: it
+ * refuses once the transaction ended, aborted or was doomed, and it never
+ * runs through a member, so it cannot join itself and never sends SQL
+ * through caller code. On SQLite the driver's synchronous engine-open
+ * reading is the probe; elsewhere `SELECT 1`. A backend without the
+ * capability fails closed: the probe is a failed one, and the next call is
+ * refused with the original cause.
+ *
+ * A successful probe clears only the uncertainty it was started for, and
+ * only while that uncertainty is still current (the `probe-live` outcome):
+ * it never overwrites an ended, aborted or doomed state, and a probe started
+ * before a newer uncertainty cannot clear it. A probe establishes liveness
+ * only: it never clears an effect failure, which continuation still needs
+ * (N) or (R) for.
+ */
 function startOrJoinLivenessProbe(state: GateState): Promise<void> {
   if (state.probePromise !== undefined) {
     return state.probePromise;
   }
-  const { raw, native } = state;
-  const originalCause = native.engine.failure?.cause;
-  const probeQuery = asCompiledControlRowsSql(sql`SELECT 1`);
+  const { native } = state;
+  const pending = pendingLivenessUncertainty(native);
+  const originalCause = pending?.cause;
   const probe = Promise.resolve().then(async () => {
+    const binding = probeCapability(state);
+    const isEngineOpen = binding?.engineOpen;
     try {
-      let execution: Promise<unknown>;
-      state.probeDispatchQuery = probeQuery;
-      try {
-        execution = raw.execute(probeQuery);
-      } finally {
-        state.probeDispatchQuery = undefined;
+      const decision = admission(native, "probe");
+      if (isAdmissionRefusal(decision)) throw decision;
+      if (binding === undefined) {
+        throw new Error(
+          "This transaction has no liveness-probe capability to establish that it is still live.",
+        );
       }
-      await execution;
-      clearNativeTransactionNeedsProbe(native);
+      if (binding.closed) throw new TransactionClosedError();
+      if (isEngineOpen === undefined) {
+        await binding.executor.execute(LIVENESS_PROBE_QUERY);
+      } else if (!isEngineOpen()) {
+        throw new Error("The SQLite engine ended this transaction.");
+      }
+      admitDispatch(native, "control", false, undefined, undefined, {
+        status: "probe-live",
+        pending,
+      });
     } catch (probeError) {
-      const cause = originalCause ?? probeError;
-      if (isNativeTransactionEndedByEngine(raw)) {
-        markNativeTransactionEngineEnded(native, cause);
-      } else {
-        markNativeTransactionEngineAborted(native, cause);
+      if (
+        probeError instanceof TransactionDoomedError ||
+        probeError instanceof TransactionClosedError
+      ) {
+        throw probeError;
       }
+      const cause = originalCause ?? probeError;
+      admitDispatch(native, "control", false, isEngineOpen, undefined, {
+        status: "probe-rejected",
+        error: cause,
+      });
       throw new TransactionDoomedError({ cause });
     } finally {
       if (state.probePromise === probe) {
@@ -748,87 +1023,12 @@ function handleStatementRejection(
   ownerOp?: OperationEffectOwner,
   insertContext?: InsertRejectionContext,
 ): never {
-  const { raw, native } = state;
-
-  // 1. Check whether the database engine itself ended the transaction
-  //    (e.g., SQLite trigger `RAISE(ROLLBACK)` or closed libSQL tx handle).
-  if (isNativeTransactionEndedByEngine(raw)) {
-    markNativeTransactionEngineEnded(native, error);
-    throw error;
-  }
-
-  // 2. A bundled atomic mutation or SQL program wraps its own SQL in an
-  //    internal savepoint; its typed refusal classes and any error already
-  //    recovered by `runSessionSavepoint`'s `ROLLBACK TO SAVEPOINT` are
-  //    thrown only after that savepoint rolled back cleanly.
-  if (
-    isAtomicProgram &&
-    memberTrustedBundled &&
-    (isBundledAtomicProgramRefusal(error) || isSavepointRecoveredError(error))
-  ) {
-    throw error;
-  }
-
-  // 3. PostgreSQL server statement error (SQLSTATE): aborts the active
-  //    savepoint frame (if one is open) or the entire native transaction,
-  //    unless an engine-internal savepoint (`runSessionSavepoint`) already
-  //    rolled back cleanly. Effect-bearing aborts outside a savepoint also
-  //    set `doom.failure` so commit settlement refuses with
-  //    `TransactionDoomedError` before any capture flush.
-  if (carriesEngineSqlState(error) && !isSavepointRecoveredError(error)) {
-    recordEngineSqlStateAbort(native, error);
-    if (
-      kind === "effect" &&
-      native.savepointFrames.length === 0 &&
-      native.engineSavepointRecoveries.length === 0
-    ) {
-      doomNativeTransaction(native, error);
-    }
-    throw error;
-  }
-
-  // 4. Effect-bearing statement failure: unless it is a proven no-change
-  //    refusal, we cannot prove tables are unchanged. Inside a savepoint frame
-  //    mark the frame pending immediately; outside a frame, when an active
-  //    Store operation owns this call and the engine is still live, record
-  //    the unproved effect on the owner so in-call cleanup can finish before
-  //    `failWriteCall`/`exitCall` dooms the transaction before returning.
-  if (kind === "effect") {
-    if (
-      doesStatementOutcomeCountAsEffect({
-        trustedBundled: memberTrustedBundled,
-        member,
-        kind,
-        outcome: { status: "rejected", error, insertContext },
-      })
-    ) {
-      if (!memberTrustedBundled && isUpdateNoRowError(member, error)) {
-        // On a decorated/custom backend, a zero-row update error cannot prove
-        // the wrapper had no side effects if the Store call ultimately fails,
-        // so mark `hasEffect` without dooming mid-call: if the Store retries
-        // and succeeds the call resolves cleanly; if retries are exhausted,
-        // `failWriteCall` dooms the transaction with the call's error.
-        recordEffectApplied(native, ownerOp);
-      } else if (native.savepointFrames.length > 0 || ownerOp === undefined) {
-        recordEffectFailure(native, error);
-      } else {
-        ownerOp.hasEffect = true;
-        ownerOp.unprovedEffectFailure ??= { cause: error };
-      }
-    }
-    throw error;
-  }
-
-  // 5. Read or control statement rejected with an error that carries neither
-  //    a SQLSTATE nor a client-side TypeGraphError classification (for
-  //    example, a wrapper that stripped SQLSTATE): probe with `SELECT 1`
-  //    before admitting the next statement.
-  if (
-    !(error instanceof TypeGraphError) ||
-    error instanceof DatabaseOperationError
-  ) {
-    markNativeTransactionNeedsProbe(native, error);
-  }
+  settleMember(state, member, kind, ownerOp, memberTrustedBundled, {
+    status: "rejected",
+    error,
+    isAtomicProgram,
+    insertContext,
+  });
   throw error;
 }
 
@@ -843,15 +1043,12 @@ function executeGatedMethod(
   memberTrustedBundled: boolean,
 ): unknown {
   const state = carrier[GATE_STATE];
-  /* @testGateCall state, member, args[0] */
+  /* @testGateCall state, member, args[0], "bundled-prototype" */
   const native = state.native;
-  if (
-    cleanup === undefined &&
-    native.doom.failure === undefined &&
-    native.engine.status === "live" &&
-    native.savepointFrames.length === 0
-  ) {
-    // Fast path: live transaction, no open savepoint frame, not a cleanup call.
+  if (!memberTrustedBundled) markUntrustedMemberPath(native);
+  if (admission(native, cleanup?.kind) === FAST) {
+    // Fast path: the one admission decision found nothing to attribute,
+    // clean up or probe.
     if (kind !== "effect") {
       try {
         const result: unknown = Reflect.apply(fn, target, args);
@@ -961,9 +1158,15 @@ function executeGatedCall(
   syncOnly = false,
 ): unknown {
   const state = carrier[GATE_STATE];
+  if (!memberTrustedBundled) {
+    if (isAtomicProgram) markUntrustedAtomicPath(state.native);
+    else if (member === "commands.execute")
+      markUntrustedCommandPath(state.native);
+    else markUntrustedMemberPath(state.native);
+  }
   let preCheck: "ok" | "needs-probe";
   try {
-    preCheck = checkPreStatementSync(state, cleanup);
+    preCheck = admitMember(state, cleanup);
   } catch (error) {
     const wrappedError =
       error instanceof Error ? error : new Error(String(error));
@@ -1047,11 +1250,11 @@ function executeGatedCall(
   if (preCheck === "needs-probe") {
     if (syncOnly) {
       throw new TransactionDoomedError({
-        cause: state.native.engine.failure?.cause,
+        cause: pendingLivenessUncertainty(state.native)?.cause,
       });
     }
     return startOrJoinLivenessProbe(state).then(() => {
-      const postCheck = checkPreStatementSync(state, cleanup);
+      const postCheck = admitMember(state, cleanup);
       if (postCheck === "needs-probe") {
         return startOrJoinLivenessProbe(state).then(() => runAfterProbe());
       }
@@ -1082,6 +1285,7 @@ async function executeSavepointGuardedCustomCommand(
   ordinal: number,
 ): ReturnType<GraphCommandPort["execute"]> {
   const state = carrier[GATE_STATE];
+  /* @testGateCall state, "commands.execute", command, "savepoint-guarded-command" */
   const session = state.session;
   const unitCallbacks = gateUnitCallbacks;
   if (
@@ -1190,7 +1394,10 @@ async function executeSavepointGuardedCustomCommand(
       frame = undefined;
     }
     if (error instanceof SavepointRecoveryFailure) {
-      doomNativeTransaction(state.native, error);
+      settleMember(state, "commands.execute", "effect", ownerOp, false, {
+        status: "unrecoverable",
+        error,
+      });
     }
     throw error;
   } finally {
@@ -1208,15 +1415,9 @@ function createFastBundledCommandPort(
   let slowCarrier: GatedCarrier | undefined;
 
   const gatedExecute: GraphCommandPort["execute"] = (command, context) => {
-    /* @testGateCall state, "commands.execute", command */
-    if (
-      native.doom.failure === undefined &&
-      native.engine.status === "live" &&
-      native.savepointFrames.length === 0
-    ) {
-      const targetOwner =
-        ownerOp ??
-        (native.calls.activeRoot as OperationEffectOwner | undefined);
+    /* @testGateCall state, "commands.execute", command, "fast-command-port" */
+    if (admission(native, undefined) === FAST) {
+      const targetOwner = ownerOp ?? resolveOnlyActiveOwner(native);
       try {
         beginSyncFulfilledCapture();
         const result = bundledExecute(command, context);
@@ -1306,7 +1507,8 @@ function createGatedCommandPort(
     isTrustedBundledMember("commands.execute", executeFunction);
   let probeCounter = 0;
   const gatedExecute: GraphCommandPort["execute"] = (command, context) => {
-    /* @testGateCall state, "commands.execute", command */
+    /* @testGateCall state, "commands.execute", command, "gated-command-port" */
+    if (!trustedCall) markUntrustedCommandPath(state.native);
     if (executeFunction === undefined) {
       return executeGatedCall(
         carrier,
@@ -1377,7 +1579,14 @@ function createGatedCommandPort(
         const cause = new Error(
           "Untrusted command port rejected without savepoint recovery.",
         );
-        doomNativeTransaction(state.native, cause);
+        settleMember(
+          state,
+          "commands.execute",
+          "effect",
+          resolveOwnerOperation(carrier, state.native),
+          false,
+          { status: "unrecoverable", error: cause },
+        );
         throw new TransactionDoomedError({ cause });
       }
       return result;
@@ -1495,8 +1704,9 @@ function createGatedSubObject(
         memberName,
         property,
       );
-      const gatedMethod = (...args: readonly unknown[]) =>
-        executeGatedCall(
+      const gatedMethod = (...args: readonly unknown[]) => {
+        /* @testGateCall carrier[GATE_STATE], qualified, args[0], "sub-object" */
+        return executeGatedCall(
           carrier,
           qualified,
           statementKind,
@@ -1507,6 +1717,7 @@ function createGatedSubObject(
           undefined,
           allowSyncReturn,
         );
+      };
       methodCache ??= new Map();
       methodCache.set(property, { source: value, wrapped: gatedMethod });
       return gatedMethod;
@@ -1688,8 +1899,9 @@ function registerGatedAtomicPrograms(
       );
     const gatedBatchExecutor: AtomicSqlBatchExecutor = <TRow>(
       statements: Parameters<AtomicSqlBatchExecutor>[0],
-    ): Promise<readonly (readonly TRow[])[]> =>
-      executeGatedCall(
+    ): Promise<readonly (readonly TRow[])[]> => {
+      /* @testGateCall carrier[GATE_STATE], "atomicSqlProgram.executeAtomicBatch", statements, "atomic-program" */
+      return executeGatedCall(
         carrier,
         "atomicSqlProgram.executeAtomicBatch",
         "effect",
@@ -1698,6 +1910,7 @@ function registerGatedAtomicPrograms(
         true,
         sqlBatchTrusted,
       ) as Promise<readonly (readonly TRow[])[]>;
+    };
     if (inPlace) {
       replaceRegisteredAtomicSqlProgram(
         gated,
@@ -1740,8 +1953,9 @@ function registerGatedAtomicPrograms(
         const fnTrusted =
           programsBundled || isTrustedBundledMember(qualified, fn);
         if (!fnTrusted) allTrusted = false;
-        const wrapped = (...args: readonly unknown[]) =>
-          executeGatedCall(
+        const wrapped = (...args: readonly unknown[]) => {
+          /* @testGateCall carrier[GATE_STATE], qualified, args[0], "atomic-program" */
+          return executeGatedCall(
             carrier,
             qualified,
             "effect",
@@ -1750,6 +1964,7 @@ function registerGatedAtomicPrograms(
             true,
             fnTrusted,
           );
+        };
         if (cached === undefined) {
           for (const property of atomicProgramProperties(fn)) {
             Object.defineProperty(wrapped, property.key, property.descriptor);
@@ -2149,7 +2364,7 @@ function wrapCustomTransactionWithProxy<Engine extends TransactionBackend>(
     const memberTrustedBundled = isTrustedBundledMember(property, fn);
     if (memberClass === "raw") {
       const wrappedRaw = (...args: readonly unknown[]) => {
-        /* @testGateCall state, property, args[0] */
+        /* @testGateCall state, property, args[0], "custom-proxy" */
         const statementKind: StatementKind =
           memberTrustedBundled ? classifyRawCall(property, args[0]) : "effect";
         const cleanup = resolveRawCleanup(property, args[0], state.native);
@@ -2172,7 +2387,7 @@ function wrapCustomTransactionWithProxy<Engine extends TransactionBackend>(
     const statementKind: StatementKind =
       memberTrustedBundled ? memberClass : "effect";
     const wrappedFunction = (...args: readonly unknown[]) => {
-      /* @testGateCall state, property, args[0] */
+      /* @testGateCall state, property, args[0], "custom-proxy" */
       return executeGatedCall(
         ownerCarrier,
         property,
@@ -2352,21 +2567,10 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
             // eslint-disable-next-line prefer-rest-params -- avoid rest-array allocation on the 0-3 arg hot path
             (Array.prototype.slice.call(arguments) as unknown[])
           : undefined;
-        if (
-          state.probeDispatchQuery !== undefined &&
-          a0 === state.probeDispatchQuery
-        ) {
-          return invokeDirect(fn, target, argc, a0, a1, a2, rest);
-        }
-        /* @testGateCall state, key, a0 */
+        /* @testGateCall state, key, a0, "lazy-in-place" */
         const statementKind = classifyRawCall(key, a0);
         const cleanup = resolveRawCleanup(key, a0, native);
-        if (
-          cleanup !== undefined ||
-          native.doom.failure !== undefined ||
-          native.engine.status !== "live" ||
-          native.savepointFrames.length > 0
-        ) {
+        if (admission(native, cleanup?.kind) !== FAST) {
           return runSlowInPlace(
             state,
             this,
@@ -2435,9 +2639,7 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
         const ownerOp =
           receiverHasOwner ? (this as GatedCarrier)[GATE_OWNER_OP] : undefined;
         const targetOwner =
-          receiverHasOwner ? ownerOp : (
-            (native.calls.activeRoot as OperationEffectOwner | undefined)
-          );
+          receiverHasOwner ? ownerOp : resolveOnlyActiveOwner(native);
         try {
           beginSyncFulfilledCapture();
           const result = invokeDirect(fn, target, argc, a0, a1, a2, rest);
@@ -2473,7 +2675,7 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
                     key,
                     "effect",
                     resolved,
-                    native.calls.activeRoot as OperationEffectOwner | undefined,
+                    resolveOnlyActiveOwner(native),
                     true,
                   );
                   return resolved;
@@ -2497,7 +2699,7 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
                     false,
                     error,
                     true,
-                    native.calls.activeRoot as OperationEffectOwner | undefined,
+                    resolveOnlyActiveOwner(native),
                   )),
             );
           }
@@ -2533,18 +2735,14 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
         a1?: unknown,
         a2?: unknown,
       ) {
-        /* @testGateCall state, key, a0 */
+        /* @testGateCall state, key, a0, "lazy-in-place" */
         const argc = arguments.length;
         const rest =
           argc > 3 ?
             // eslint-disable-next-line prefer-rest-params -- avoid rest-array allocation on the 0-3 arg hot path
             (Array.prototype.slice.call(arguments) as unknown[])
           : undefined;
-        if (
-          native.doom.failure !== undefined ||
-          native.engine.status !== "live" ||
-          native.savepointFrames.length > 0
-        ) {
+        if (admission(native, undefined) !== FAST) {
           return runSlowInPlace(
             state,
             this,
@@ -2605,18 +2803,14 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
       a1?: unknown,
       a2?: unknown,
     ) {
-      /* @testGateCall state, key, a0 */
+      /* @testGateCall state, key, a0, "lazy-in-place" */
       const argc = arguments.length;
       const rest =
         argc > 3 ?
           // eslint-disable-next-line prefer-rest-params -- avoid rest-array allocation on the 0-3 arg hot path
           (Array.prototype.slice.call(arguments) as unknown[])
         : undefined;
-      if (
-        native.doom.failure !== undefined ||
-        native.engine.status !== "live" ||
-        native.savepointFrames.length > 0
-      ) {
+      if (admission(native, undefined) !== FAST) {
         return runSlowInPlace(
           state,
           this,
@@ -2641,9 +2835,7 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
       const ownerOp =
         receiverHasOwner ? (this as GatedCarrier)[GATE_OWNER_OP] : undefined;
       const targetOwner =
-        receiverHasOwner ? ownerOp : (
-          (native.calls.activeRoot as OperationEffectOwner | undefined)
-        );
+        receiverHasOwner ? ownerOp : resolveOnlyActiveOwner(native);
       try {
         beginSyncFulfilledCapture();
         const result = invokeDirect(fn, target, argc, a0, a1, a2, rest);
@@ -2682,7 +2874,7 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
                   key,
                   "effect",
                   resolved,
-                  native.calls.activeRoot as OperationEffectOwner | undefined,
+                  resolveOnlyActiveOwner(native),
                   true,
                 );
                 return resolved;
@@ -2709,7 +2901,7 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
                   false,
                   error,
                   true,
-                  native.calls.activeRoot as OperationEffectOwner | undefined,
+                  resolveOnlyActiveOwner(native),
                 )),
           );
         }
@@ -2773,7 +2965,9 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
 export function wrapTransactionWithGate<Engine extends TransactionBackend>(
   raw: Engine,
   native: NativeTransactionState,
+  trustTarget?: { untrustedReadMembers: boolean },
 ): Engine {
+  bindBackendExecution(raw, native);
   let lazyState: GateState | undefined;
   const lazyAttempt = tryAttachBundledLazyGate(
     raw,
@@ -2787,7 +2981,6 @@ export function wrapTransactionWithGate<Engine extends TransactionBackend>(
         session: undefined,
         callerSession: false,
         probePromise: undefined,
-        probeDispatchQuery: undefined,
         rawAtomicSqlBatch: undefined,
         rawAtomicSqlBatchBundled: false,
         rawAtomicMutationPrograms: undefined,
@@ -2798,9 +2991,11 @@ export function wrapTransactionWithGate<Engine extends TransactionBackend>(
     IN_PLACE_LAZY_GATE_HANDLER,
   );
   if (lazyAttempt === "already-gated") {
+    if (trustTarget !== undefined) trustTarget.untrustedReadMembers = true;
     return raw;
   }
   if (lazyAttempt === "attached") {
+    if (trustTarget !== undefined) trustTarget.untrustedReadMembers = false;
     if (lazyState !== undefined) {
       const rawSqlBatch = resolveRegisteredAtomicSqlBatchExecutor(raw);
       const rawMutationPrograms = resolveAtomicMutationPrograms(raw);
@@ -2832,6 +3027,7 @@ export function wrapTransactionWithGate<Engine extends TransactionBackend>(
 
   const existingCarrier = raw as unknown as Partial<GatedCarrier>;
   if (existingCarrier[GATE_STATE]?.native === native) {
+    if (trustTarget !== undefined) trustTarget.untrustedReadMembers = true;
     return raw;
   }
   const state: GateState = {
@@ -2841,18 +3037,19 @@ export function wrapTransactionWithGate<Engine extends TransactionBackend>(
     session: undefined,
     callerSession: false,
     probePromise: undefined,
-    probeDispatchQuery: undefined,
     rawAtomicSqlBatch: undefined,
     rawAtomicSqlBatchBundled: false,
     rawAtomicMutationPrograms: undefined,
     rawAtomicMutationProgramsBundled: false,
   };
 
-  if (
-    lazyAttempt === "fallback-custom" ||
-    !isBundledTransactionBackend(raw) ||
-    isLazyBackendMutated(raw)
-  ) {
+  const trustedBundled =
+    lazyAttempt !== "fallback-custom" &&
+    hasBundledTransactionEvidence(raw) &&
+    !isLazyBackendMutated(raw);
+  if (trustTarget !== undefined)
+    trustTarget.untrustedReadMembers = !trustedBundled;
+  if (!trustedBundled) {
     return wrapCustomTransactionWithProxy(raw, state);
   }
 
@@ -2921,14 +3118,16 @@ export function bindOperationGateTarget<Engine extends TransactionBackend>(
     const shell = Object.create(Reflect.getPrototypeOf(gated)) as Engine;
     bound = new Proxy(shell, {
       get(_target, property) {
+        if (property === GATE_OWNER_OP) return ownerOp;
         if (property === "commands") {
           const gatedPort: unknown = Reflect.get(gated, property, gated);
           if (typeof gatedPort !== "object" || gatedPort === null) {
             return gatedPort;
           }
-          const fastPort =
-            isFastBundledCommandPort(gatedPort) &&
-            !GATED_PORT_RAW.has(gatedPort);
+          // Only createFastBundledCommandPort marks this form. That factory
+          // never enters GATED_PORT_RAW, so a second WeakMap probe adds no
+          // evidence here.
+          const fastPort = isFastBundledCommandPort(gatedPort);
           const rawPort = (
             fastPort ?
               readRawLazyMember(attachedLazyState.raw, "commands")

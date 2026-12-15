@@ -20,7 +20,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import { createStoreWithSchema, defineGraph, defineNode } from "../../../src";
-import { detectLibsqlTransactionMode } from "../../../src/backend/drizzle/libsql-client";
+import { detectLibsqlTransactionMode } from "../../../src/backend/drizzle/execution/libsql-client";
 import { createLibsqlBackend } from "../../../src/backend/sqlite/libsql";
 
 const Person = defineNode("Person", {

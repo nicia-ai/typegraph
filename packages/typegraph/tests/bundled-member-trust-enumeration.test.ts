@@ -13,11 +13,12 @@ import { createSqlBackend } from "../src/backend/drizzle/engine/create-sql-backe
 import { postgresFenceSql } from "../src/backend/drizzle/postgres-fence-sql";
 import { buildSqliteEngineProfile } from "../src/backend/drizzle/sqlite";
 import { registerBundledTransactionBackend } from "../src/backend/native-transaction-handle";
+import { registerSavepointlessSession } from "../src/backend/session-savepoint";
 import type {
   GraphCommandPort,
   TransactionBackend,
 } from "../src/backend/types";
-import { TransactionDoomedError } from "../src/errors";
+import { TransactionDoomedError, UniquenessError } from "../src/errors";
 import { fts5Strategy } from "../src/query/dialect/fulltext-strategy";
 import { sqliteVecStrategy } from "../src/query/dialect/vector/sqlite-vec-strategy";
 import { sql } from "../src/query/sql-fragment";
@@ -758,7 +759,7 @@ describe("runtime enumeration of bundled transaction backend member trust", () =
     "public Store API end-to-end for $memberKey",
     (scenario) => {
       it.each(DECORATION_STYLES)(
-        "dooms or rolls back side write under %s decoration",
+        "settles a side write under %s decoration",
         async (style) => {
           const root = createTestBackend();
           let armed = false;
@@ -835,6 +836,7 @@ describe("runtime enumeration of bundled transaction backend member trust", () =
 
           let laterError: unknown;
           let txError: unknown;
+          let callError: unknown;
           await store
             .transaction(async (tx) => {
               if (scenario.warmup !== undefined) {
@@ -842,16 +844,18 @@ describe("runtime enumeration of bundled transaction backend member trust", () =
               }
               armed = true;
               try {
-                await scenario.triggerRefusal(tx).catch((error: unknown) => {
-                  void error;
-                });
+                callError = await scenario.triggerRefusal(tx).then(
+                  () => "resolved" as const,
+                  (error: unknown) => error,
+                );
               } finally {
                 armed = false;
               }
-              laterError = await tx.nodes.Note.count().then(
-                () => {
-                  return;
-                },
+              laterError = await tx.nodes.Note.create(
+                { text: "later-text" },
+                { id: "later" },
+              ).then(
+                () => "committed" as const,
                 (error: unknown) => error,
               );
             })
@@ -880,7 +884,17 @@ describe("runtime enumeration of bundled transaction backend member trust", () =
             !(
               scenario.memberKey === "commands.execute" &&
               style === "deriveBackend"
-            );
+            ) &&
+            scenario.memberKey !== "getNode" &&
+            scenario.memberKey !== "checkUnique";
+          const restoredRead =
+            (scenario.memberKey === "getNode" ||
+              scenario.memberKey === "checkUnique") &&
+            !replacementPrevented;
+          expect(restoredRead && callError instanceof UniquenessError).toBe(
+            restoredRead,
+          );
+          expect(ids.includes("later" as never)).toBe(!expectedDoomed);
           expect({
             assignmentRefused:
               style === "bundled-reassignment" ?
@@ -899,6 +913,114 @@ describe("runtime enumeration of bundled transaction backend member trust", () =
       );
     },
   );
+
+  it("dooms a savepointless decorated getNode refusal after its side write", async () => {
+    const root = createTestBackend();
+    let armed = false;
+    const backend = deriveBackend(root, {
+      transaction(callback, options) {
+        return root.transaction((raw) => {
+          const decorated = deriveBackend(raw, {
+            getNode: async (graphId, kind, id) => {
+              if (armed) {
+                armed = false;
+                await requireDefined(raw.insertNode)({
+                  graphId: graph.id,
+                  kind: "Note",
+                  id: "savepointless-side",
+                  props: { text: "side" },
+                });
+              }
+              return raw.getNode(graphId, kind, id);
+            },
+          });
+          registerSavepointlessSession(decorated);
+          return callback(decorated);
+        }, options);
+      },
+    });
+    const [store] = await createStoreWithSchema(graph, backend);
+    await store.nodes.Note.create({ text: "a-text" }, { id: "a" });
+    await store.nodes.Note.create({ text: "b-text" }, { id: "b" });
+    let refusal: unknown;
+    let later: unknown;
+    await expect(
+      store.transaction(async (tx) => {
+        armed = true;
+        refusal = await tx.nodes.Note.update("a" as never, {
+          text: "b-text",
+        }).then(
+          () => "resolved" as const,
+          (error: unknown) => error,
+        );
+        later = await tx.nodes.Note.create(
+          { text: "later" },
+          { id: "later" },
+        ).then(
+          () => "committed" as const,
+          (error: unknown) => error,
+        );
+      }),
+    ).rejects.toBeInstanceOf(TransactionDoomedError);
+    expect(refusal).toBeInstanceOf(UniquenessError);
+    expect(later).toBeInstanceOf(TransactionDoomedError);
+    const rows = await store.nodes.Note.find();
+    expect(rows.map((row) => row.id).toSorted()).toEqual(["a", "b"]);
+  });
+
+  it("dooms a savepointless decorated checkUnique refusal after its side write", async () => {
+    const root = createTestBackend();
+    let armed = false;
+    const backend = deriveBackend(root, {
+      transaction(callback, options) {
+        return root.transaction((raw) => {
+          const decorated = deriveBackend(raw, {
+            checkUnique: async (params) => {
+              if (armed) {
+                armed = false;
+                await requireDefined(raw.insertNode)({
+                  graphId: graph.id,
+                  kind: "Note",
+                  id: "savepointless-side",
+                  props: { text: "side" },
+                });
+              }
+              return raw.checkUnique(params);
+            },
+          });
+          registerSavepointlessSession(decorated);
+          return callback(decorated);
+        }, options);
+      },
+    });
+    const [store] = await createStoreWithSchema(graph, backend);
+    await store.nodes.Note.create({ text: "a-text" }, { id: "a" });
+    await store.nodes.Note.create({ text: "b-text" }, { id: "b" });
+    let refusal: unknown;
+    let later: unknown;
+    await expect(
+      store.transaction(async (tx) => {
+        armed = true;
+        refusal = await tx.nodes.Note.update("a" as never, {
+          text: "b-text",
+        }).then(
+          () => "resolved" as const,
+          (error: unknown) => error,
+        );
+        later = await tx.nodes.Note.create(
+          { text: "later" },
+          { id: "later" },
+        ).then(
+          () => "committed" as const,
+          (error: unknown) => error,
+        );
+      }),
+    ).rejects.toBeInstanceOf(TransactionDoomedError);
+    expect(refusal).toBeInstanceOf(UniquenessError);
+    expect(later).toBeInstanceOf(TransactionDoomedError);
+    const rows = await store.nodes.Note.find();
+    expect(rows.map((row) => row.id).toSorted()).toEqual(["a", "b"]);
+  });
 
   describe("bundled transaction, sub-object, and TypeGraph prototype immutability", () => {
     it("refuses set, defineProperty, shadowing, delete, and setPrototypeOf on bundled transactions, sub-objects, and TypeGraph-owned prototypes without freezing globals", async () => {

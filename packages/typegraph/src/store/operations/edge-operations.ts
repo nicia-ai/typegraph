@@ -98,6 +98,7 @@ import {
   executeAuthoritativeGraphCommand,
 } from "../../backend/command-contract";
 import { assertEdgeMatchIdentityBackendSupport } from "../../backend/edge-match-identity";
+import { isSavepointlessSession } from "../../backend/session-savepoint";
 import {
   type ClaimEdgeCardinalityParams,
   type EdgeConvergeCreateCommand,
@@ -218,11 +219,14 @@ import {
   resolveEdgeMatchIdentityStorage,
 } from "../edge-match-key";
 import {
+  mayContinue,
   type OperationEntry,
   operationEntryBackend,
+  operationMayReachUntrustedMember,
   type OperationScoped,
   type StatementBackend,
 } from "../operation-scope";
+import { runRecordedTransactionSavepoint } from "../recorded-capture";
 import {
   type GraphWriteLock,
   graphWriteLockCoordinationFor,
@@ -3355,6 +3359,72 @@ async function writePreparedEdgeUpdate<G extends GraphDef>(
 const EDGE_UPDATE_ATTEMPTS = 2;
 
 /**
+ * One edge update attempt inside its own recorded savepoint, for a call that
+ * may reach an untrusted member: the unit restores the attempt's writes
+ * before a retry. A call that reaches only trusted members runs the attempt
+ * directly.
+ */
+async function performProtectedEdgeUpdateAttempt<G extends GraphDef>(
+  ctx: EdgeOperationContext<G>,
+  input: UpsertUpdateEdgeInput,
+  session: EdgeWriteSession,
+  target: WriteTarget,
+  attemptFrame: OperationEntry,
+  statementExecution: Parameters<typeof runRecordedTransactionSavepoint>[2],
+  attempt: number,
+  options: EdgeUpdateOptions | undefined,
+  resolvedExisting: BackendEdgeRow | undefined,
+  lock: GraphWriteLock | undefined,
+): Promise<Edge> {
+  let preparedForDiagnosis: EdgeUpdatePrepared | undefined;
+  try {
+    return await runRecordedTransactionSavepoint(
+      attemptFrame,
+      target,
+      statementExecution,
+      `tg_edge_update_attempt_${attempt}`,
+      async () => {
+        const prepared = await prepareEdgeUpdate(
+          ctx,
+          input,
+          target,
+          options,
+          resolvedExisting,
+          lock,
+        );
+        preparedForDiagnosis = prepared;
+        if (ctx.registry.isCompositionEdge(prepared.rowAfter.kind)) {
+          await assertFrameCompositionWindows(
+            ctx,
+            target,
+            requireDefined(lock),
+            { revisions: edgeUpdateTransitions([{ prepared }]) },
+            options?.decidedCompositionWindows,
+          );
+        }
+        const row = await session.reviseEdge(prepared.work, prepared.fences);
+        return { action: "release", value: rowToEdge(row) };
+      },
+      "s4-attempt",
+    );
+  } catch (error) {
+    const prepared = preparedForDiagnosis;
+    if (prepared === undefined) throw error;
+    const row = await withUnmatchedEdgeUpdateRefusal(
+      ctx.graphId,
+      target,
+      input.id,
+      input.identity,
+      assertsStoredWindowState(prepared.fences),
+      () => {
+        throw error;
+      },
+    );
+    return rowToEdge(row);
+  }
+}
+
+/**
  * Runs {@link performEdgeUpdate} and CONVERGES on the row that is actually
  * there when the asserted validity bound stopped matching.
  *
@@ -3378,19 +3448,40 @@ async function performEdgeUpdateConverging<G extends GraphDef>(
   options?: EdgeUpdateOptions,
   resolvedExisting?: BackendEdgeRow,
   lock?: GraphWriteLock,
+  frame?: OperationEntry,
 ): Promise<Edge> {
+  const protectUntrustedAttempt =
+    frame !== undefined &&
+    operationMayReachUntrustedMember(frame) &&
+    !isSavepointlessSession(target) &&
+    ctx.statementExecution.supported;
   for (let attempt = 1; attempt <= EDGE_UPDATE_ATTEMPTS; attempt += 1) {
     try {
-      return await performEdgeUpdate(
+      if (!protectUntrustedAttempt) {
+        return await performEdgeUpdate(
+          ctx,
+          input,
+          session,
+          target,
+          options,
+          attempt === 1 ? resolvedExisting : undefined,
+          lock,
+        );
+      }
+      return await performProtectedEdgeUpdateAttempt(
         ctx,
         input,
         session,
         target,
+        requireDefined(frame),
+        ctx.statementExecution,
+        attempt,
         options,
         attempt === 1 ? resolvedExisting : undefined,
         lock,
       );
     } catch (error) {
+      if (frame !== undefined && !mayContinue(frame)) throw error;
       if (!(error instanceof EdgeUpdateTargetMoved)) throw error;
       if (attempt === EDGE_UPDATE_ATTEMPTS) {
         throw unstableEdgeUpdateTargetError(input.id, error);
@@ -3548,6 +3639,85 @@ async function prepareEdgeUpdateSet<G extends GraphDef>(
 }
 
 /**
+ * One entry of an edge update set inside its own recorded savepoint, for a
+ * call that may reach an untrusted member.
+ */
+async function performProtectedEdgeUpdateSetAttempt<G extends GraphDef>(
+  ctx: EdgeOperationContext<G>,
+  session: EdgeWriteSession,
+  target: WriteTarget,
+  lock: GraphWriteLock,
+  frame: OperationEntry,
+  statementExecution: Parameters<typeof runRecordedTransactionSavepoint>[2],
+  entry: EdgeUpsertUpdateBatchEntry,
+  preparedEntry: EdgeUpdateSetEntry,
+  decidedCompositionWindows: CompositionWindowVerdict,
+  attemptIndex: number,
+): Promise<Edge> {
+  const { prepared: update, preparedAgainstStoredRow } = preparedEntry;
+  let preparedForDiagnosis: EdgeUpdatePrepared | undefined;
+  try {
+    return await runRecordedTransactionSavepoint(
+      frame,
+      target,
+      statementExecution,
+      `tg_edge_update_set_attempt_${attemptIndex}`,
+      async () => {
+        const attemptPrepared =
+          preparedAgainstStoredRow ? update : (
+            await prepareEdgeUpdate(
+              ctx,
+              entry.input,
+              target,
+              {
+                ...edgeUpdateBatchEntryOptions(entry),
+                decidedCompositionWindows,
+              },
+              undefined,
+              lock,
+            )
+          );
+        preparedForDiagnosis = attemptPrepared;
+        if (
+          !preparedAgainstStoredRow &&
+          ctx.registry.isCompositionEdge(attemptPrepared.rowAfter.kind)
+        ) {
+          await assertFrameCompositionWindows(
+            ctx,
+            target,
+            lock,
+            {
+              revisions: edgeUpdateTransitions([{ prepared: attemptPrepared }]),
+            },
+            decidedCompositionWindows,
+          );
+        }
+        const row = await session.reviseEdge(
+          attemptPrepared.work,
+          attemptPrepared.fences,
+        );
+        return { action: "release", value: rowToEdge(row) };
+      },
+      "s4-attempt",
+    );
+  } catch (error) {
+    const attemptPrepared = preparedForDiagnosis;
+    if (attemptPrepared === undefined) throw error;
+    const row = await withUnmatchedEdgeUpdateRefusal(
+      ctx.graphId,
+      target,
+      entry.input.id,
+      entry.input.identity,
+      assertsStoredWindowState(attemptPrepared.fences),
+      () => {
+        throw error;
+      },
+    );
+    return rowToEdge(row);
+  }
+}
+
+/**
  * Writes a set of edge updates, every one of them prepared before the first
  * is written ({@link prepareEdgeUpdateSet}), and CONVERGES as
  * {@link performEdgeUpdateConverging} does for one: when a row's asserted
@@ -3563,8 +3733,13 @@ async function writeEdgeUpdateSet<G extends GraphDef>(
   target: WriteTarget,
   lock: GraphWriteLock,
   storedRows: ReadonlyMap<string, BackendEdgeRow> | undefined,
+  frame: OperationEntry,
 ): Promise<readonly Edge[]> {
   const edges: Edge[] = [];
+  const protectUntrustedAttempt =
+    operationMayReachUntrustedMember(frame) &&
+    !isSavepointlessSession(target) &&
+    ctx.statementExecution.supported;
   const movedEntries = new Set<number>();
   // `let` earns its place: once a row moved, the rows read before the first
   // write no longer describe the entries still to be written.
@@ -3587,7 +3762,20 @@ async function writeEdgeUpdateSet<G extends GraphDef>(
           prepared[offset],
         );
         edges.push(
-          preparedAgainstStoredRow ?
+          protectUntrustedAttempt ?
+            await performProtectedEdgeUpdateSetAttempt(
+              ctx,
+              session,
+              target,
+              lock,
+              frame,
+              ctx.statementExecution,
+              entry,
+              requireDefined(prepared[offset]),
+              decidedCompositionWindows,
+              written + offset,
+            )
+          : preparedAgainstStoredRow ?
             await writePreparedEdgeUpdate(
               ctx,
               entry.input,
@@ -3610,6 +3798,7 @@ async function writeEdgeUpdateSet<G extends GraphDef>(
         );
       }
     } catch (error) {
+      if (!mayContinue(frame)) throw error;
       if (!(error instanceof EdgeUpdateTargetMoved)) throw error;
       const movedIndex = edges.length;
       if (movedEntries.has(movedIndex)) {
@@ -3812,7 +4001,7 @@ export async function executeEdgeUpdate<G extends GraphDef>(
       edgeWindowEndFenceReason(ctx, gate.kind, input.validTo),
     ]),
     entry,
-    (session, target, _overlaidSession, lock) =>
+    (session, target, _overlaidSession, lock, _transactionMode, frame) =>
       performEdgeUpdateConverging(
         ctx,
         input,
@@ -3821,6 +4010,7 @@ export async function executeEdgeUpdate<G extends GraphDef>(
         undefined,
         undefined,
         lock,
+        frame,
       ),
     { didWrite: writeResultAlwaysChanges },
   );
@@ -3881,7 +4071,14 @@ async function executeEdgeUpsertUpdateWithOutcome<G extends GraphDef>(
       edgeWindowEndFenceReason(ctx, input.identity.kind, input.validTo),
     ]),
     entry,
-    async (session, target, _overlaidSession, lock) => {
+    async (
+      session,
+      target,
+      _overlaidSession,
+      lock,
+      _transactionMode,
+      frame,
+    ) => {
       if (options?.coalesceUnchanged === true && !options.clearDeleted) {
         const existing =
           options.matchOn !== undefined && options.matchProps !== undefined ?
@@ -3915,6 +4112,7 @@ async function executeEdgeUpsertUpdateWithOutcome<G extends GraphDef>(
         options,
         undefined,
         lock,
+        frame,
       );
       return { edge, wrote: true };
     },
@@ -4158,7 +4356,14 @@ export async function executeEdgeUpsertUpdateBatch<G extends GraphDef>(
       ),
     ]),
     entry,
-    async (session, target, _overlaidSession, lock) => {
+    async (
+      session,
+      target,
+      _overlaidSession,
+      lock,
+      _transactionMode,
+      frame,
+    ) => {
       const resolvedRows =
         (
           target.capabilities.execution.interactiveTransactions &&
@@ -4176,6 +4381,7 @@ export async function executeEdgeUpsertUpdateBatch<G extends GraphDef>(
         target,
         lock,
         resolvedRows,
+        frame,
       );
     },
     { didWrite: writeResultAlwaysChanges },

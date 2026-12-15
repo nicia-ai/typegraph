@@ -56,6 +56,27 @@ createAdapterTestSuite("libsql", async () => {
 // ============================================================
 
 describe("libsql Backend - Specific", () => {
+  it("refuses a statement after the client transaction silently ends", async () => {
+    const client = createClient({ url: "file::memory:" });
+    try {
+      await client.execute("CREATE TABLE ended_transaction_probe (id TEXT)");
+      const transaction = await client.transaction("write");
+      await transaction.execute("ROLLBACK");
+      await expect(
+        transaction.execute(
+          "INSERT INTO ended_transaction_probe (id) VALUES ('later')",
+        ),
+      ).rejects.toMatchObject({ code: "TRANSACTION_CLOSED" });
+      transaction.close();
+      const rows = await client.execute(
+        "SELECT id FROM ended_transaction_probe",
+      );
+      expect(rows.rows).toEqual([]);
+    } finally {
+      client.close();
+    }
+  });
+
   it("preserves committed data when a fixture file is closed and reopened", async () => {
     const dbPath = createTemporaryDbPath();
     const client = createClient({ url: `file:${dbPath}` });

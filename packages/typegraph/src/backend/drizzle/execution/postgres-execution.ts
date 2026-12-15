@@ -1,16 +1,33 @@
-import { entityKind, type SQL as DrizzleSql } from "drizzle-orm";
+import { entityKind, is } from "drizzle-orm";
 import {
   type PgDatabase,
   type PgQueryResultHKT,
-  type PgTransaction,
+  PgTransaction,
 } from "drizzle-orm/pg-core";
 import { type ExtractTablesWithRelations } from "drizzle-orm/relations";
 
-import { ConfigurationError } from "../../../errors";
+import { CompilerInvariantError, ConfigurationError } from "../../../errors";
 import { isSqlFragment } from "../../../query/sql-fragment";
 import { shouldForceCustomPlan } from "../../../query/sql-intent";
+import type { NativeHandle } from "../../native-transaction-handle";
 import { nativeTransactionRegistry } from "../../native-transaction-registry";
+import { rejectSyncError } from "../../sync-promise";
+import { type AdapterScope, executionForScope } from "./execution-scope";
+import {
+  createPostgresHandleDispatch,
+  openTransactionOn,
+  type PostgresHandleDispatch,
+} from "./handle-dispatch";
 import { getOrCreateLru } from "./lru";
+import {
+  admitThenDispatch,
+  adoptCallerTransaction,
+  type Execution,
+  type ExecutionCell,
+  noteCompiledCleanupGrant,
+  registerAdapterExecution,
+  ROOT_EXECUTION,
+} from "./transaction-execution";
 import {
   type CompiledSqlQuery,
   compileQueryWithDialect,
@@ -149,6 +166,16 @@ export type AnyPgTransaction = PgTransaction<
 >;
 
 export type PostgresExecutionAdapter = SqlExecutionAdapter;
+
+/** A driver adapter that admits its own physical dispatches. */
+export type PostgresDispatchAdapter = SqlExecutionAdapter &
+  Readonly<{
+    /**
+     * The statements a backend issues on the adapter's handle itself, on
+     * the execution the adapter dispatches on (`handle-dispatch.ts`).
+     */
+    handle: PostgresHandleDispatch;
+  }>;
 
 /**
  * Duck-typing primitive for the client-shape predicates: `value` carries a
@@ -646,11 +673,7 @@ function resolvePgClient(
  * The backend contract is "a row array." Normalize here so every caller
  * downstream can assume the same shape.
  */
-async function executeDrizzleQuery<TRow>(
-  db: AnyPgDatabase,
-  query: DrizzleSql,
-): Promise<readonly TRow[]> {
-  const result = await db.execute(query);
+function drizzleQueryRows<TRow>(result: unknown): readonly TRow[] {
   if (Array.isArray(result)) {
     return result as readonly TRow[];
   }
@@ -661,11 +684,15 @@ function createPgPreparedStatement(
   pgClient: PgQueryClient,
   sqlText: string,
   maxBindParameters: number | undefined,
+  execution: Readonly<ExecutionCell>,
 ): PreparedSqlStatement {
+  const statement = { sql: sqlText };
   return {
     async execute<TRow>(params: readonly unknown[]): Promise<readonly TRow[]> {
       assertWithinBindParameterLimit(params.length, maxBindParameters);
-      const result = await pgClient.query(sqlText, params);
+      const result = await admitThenDispatch(execution.current, statement, () =>
+        pgClient.query(sqlText, params),
+      );
       return result.rows as readonly TRow[];
     },
   };
@@ -721,12 +748,92 @@ export type PostgresExecutionAdapterOptions = Readonly<{
    * not expose a new raw-execution surface that would change routing behavior.
    */
   useTransactionClient?: boolean;
+  /**
+   * The transaction an adapter over a transaction handle dispatches for
+   * (`execution-scope.ts`); absent for an adapter over a database.
+   */
+  scope?: AdapterScope;
 }>;
 
+/**
+ * The execution adapter of `db`: over a database it dispatches on the root
+ * execution; over a transaction handle, on the transaction `options.scope`
+ * names (a transaction handle without one is refused).
+ */
 export function createPostgresExecutionAdapter(
   db: AnyPgDatabase,
   options: PostgresExecutionAdapterOptions = {},
-): PostgresExecutionAdapter {
+): PostgresDispatchAdapter {
+  return createPostgresExecutionAdapterOn(
+    executionForScope(options.scope, is(db, PgTransaction)),
+    db,
+    options,
+  );
+}
+
+/**
+ * The dispatcher of the PostgreSQL transaction handle `handle` names: every
+ * statement on it is a dispatch of the native transaction the handle runs
+ * in, adopted here (`adoptCallerTransaction`).
+ */
+export function adoptedHandleDispatch(
+  handle: NativeHandle,
+): PostgresHandleDispatch {
+  return createPostgresHandleDispatch(
+    adoptCallerTransaction(handle),
+    handle.handle as AnyPgDatabase,
+  );
+}
+
+/**
+ * Opens a transaction on the PostgreSQL database `db` (the driver's own
+ * BEGIN, never a dispatch of another transaction) and runs `run` in it. A
+ * transaction handle is refused: a savepoint of a transaction is a dispatch
+ * of that transaction ({@link adoptedHandleDispatch}).
+ */
+export function openDatabaseTransaction<T>(
+  db: AnyPgDatabase,
+  run: (tx: AnyPgTransaction) => Promise<T>,
+  config?: object,
+): Promise<T> {
+  if (is(db, PgTransaction)) {
+    return rejectSyncError(
+      new CompilerInvariantError(
+        "A database transaction was opened on a transaction handle; a savepoint is a dispatch of its transaction.",
+      ),
+    );
+  }
+  return openTransactionOn(ROOT_EXECUTION, db, run, config);
+}
+
+/**
+ * Executes `query`, a statement PostgreSQL refuses inside a transaction
+ * block (`DROP INDEX CONCURRENTLY`), on the database `db` itself: never a
+ * dispatch of any transaction. A transaction handle is refused.
+ */
+export async function executeOutsideTransaction(
+  db: AnyPgDatabase,
+  query: ExecutableSql,
+): Promise<void> {
+  if (is(db, PgTransaction)) {
+    throw new CompilerInvariantError(
+      "A statement that must run outside any transaction was handed a transaction handle.",
+    );
+  }
+  await createPostgresHandleDispatch(ROOT_EXECUTION, db).execute(query);
+}
+
+/**
+ * The execution adapter of `db` dispatching on `execution`: the execution
+ * module's own construction, for an adapter whose execution it already
+ * holds (a driver savepoint scope's, the commit-outcome evidence session's,
+ * one native atomic batch's inner adapter).
+ */
+export function createPostgresExecutionAdapterOn(
+  restingExecution: Execution,
+  db: AnyPgDatabase,
+  options: PostgresExecutionAdapterOptions = {},
+): PostgresDispatchAdapter {
   const prepareStatements = options.prepareStatements ?? true;
   const cacheMax =
     options.preparedStatementCacheMax ?? DEFAULT_POSTGRES_STATEMENT_CACHE_MAX;
@@ -746,8 +853,25 @@ export function createPostgresExecutionAdapter(
     isRecognizedInteractivePostgresDatabase(db) &&
     hasFunctionProperty(db, "transaction");
 
+  // Assigned once by the branch that builds the adapter; its own members read
+  // the transaction binding it carries only when they run.
+
+  let adapter: PostgresDispatchAdapter;
+  /**
+   * The execution the adapter dispatches on, held by the execution module,
+   * never a member of the adapter.
+   */
+  const execution: ExecutionCell = { current: restingExecution };
+  let handle: PostgresHandleDispatch | undefined;
+  function handleDispatch(): PostgresHandleDispatch {
+    handle ??= createPostgresHandleDispatch(execution, db);
+    return handle;
+  }
+
   function compile(query: ExecutableSql): CompiledSqlQuery {
-    return compileQueryWithDialect(db, query, "PostgreSQL");
+    const compiled = compileQueryWithDialect(db, query, "PostgreSQL");
+    noteCompiledCleanupGrant(execution.current, query, compiled);
+    return compiled;
   }
 
   function assertCompiledWithinBindParameterLimit(
@@ -768,10 +892,17 @@ export function createPostgresExecutionAdapter(
           assertCompiledWithinBindParameterLimit(statement);
         }
         if (statements.length === 0) return [];
-        const queries = statements.map((statement) =>
-          neonHttpClient.query(statement.sql, statement.params),
+        // One indivisible dispatch (D1′): admitted once before submission.
+        const results = await admitThenDispatch(
+          execution.current,
+          "effect",
+          () =>
+            neonHttpClient.transaction(
+              statements.map((statement) =>
+                neonHttpClient.query(statement.sql, statement.params),
+              ),
+            ),
         );
-        const results = await neonHttpClient.transaction(queries);
         return results.map((result) => {
           if (
             typeof result === "object" &&
@@ -799,45 +930,63 @@ export function createPostgresExecutionAdapter(
           assertCompiledWithinBindParameterLimit(statement);
         }
         if (statements.length === 0) return [];
-        return db.transaction(async (tx) => {
-          const transactionAdapter = createPostgresExecutionAdapter(tx, {
-            ...options,
-            useTransactionClient: true,
-          });
-          const executeCompiled = transactionAdapter.executeCompiled;
-          if (executeCompiled === undefined) {
-            throw new ConfigurationError(
-              "PostgreSQL atomic batch execution could not bind to its transaction client.",
-              {
-                capability: "execution.atomicBatch",
-                driver: transactionSession(tx as PgClientCarrier)?.constructor
-                  ?.name,
-              },
+        // One indivisible dispatch of the adapter's execution (D1′): the
+        // batch's own transaction (a savepoint over a caller's transaction)
+        // applies it all-or-nothing.
+        return await admitThenDispatch(execution.current, "effect", () =>
+          db.transaction(async (tx) => {
+            // The batch was admitted as a whole: its own statements are the
+            // batch's, not further dispatches of any transaction.
+            const transactionAdapter = createPostgresExecutionAdapterOn(
+              ROOT_EXECUTION,
+              tx,
+              { ...options, useTransactionClient: true },
             );
-          }
-          const results: (readonly TRow[])[] = [];
-          for (const statement of statements) {
-            results.push(await executeCompiled<TRow>(statement));
-          }
-          return results;
-        });
+            const executeCompiled =
+              transactionAdapter.executeCompiled?.bind(transactionAdapter);
+            if (executeCompiled === undefined) {
+              throw new ConfigurationError(
+                "PostgreSQL atomic batch execution could not bind to its transaction client.",
+                {
+                  capability: "execution.atomicBatch",
+                  driver: transactionSession(tx as PgClientCarrier)?.constructor
+                    ?.name,
+                },
+              );
+            }
+            const results: (readonly TRow[])[] = [];
+            for (const statement of statements) {
+              results.push(await executeCompiled<TRow>(statement));
+            }
+            return results;
+          }),
+        );
       }
     : undefined;
   const executeAtomicBatch =
     executeNeonAtomicBatch ?? executeInteractiveAtomicBatch;
 
   if (pgClient === undefined) {
-    return {
+    adapter = {
+      get handle(): PostgresHandleDispatch {
+        return handleDispatch();
+      },
       compile,
       async execute<TRow>(query: ExecutableSql): Promise<readonly TRow[]> {
-        assertCompiledWithinBindParameterLimit(compile(query));
-        return executeDrizzleQuery<TRow>(
-          db,
-          isSqlFragment(query) ? toDrizzleSql(query, "postgres") : query,
+        const compiled = compile(query);
+        assertCompiledWithinBindParameterLimit(compiled);
+        const drizzleQuery =
+          isSqlFragment(query) ? toDrizzleSql(query, "postgres") : query;
+        return drizzleQueryRows<TRow>(
+          await admitThenDispatch(execution.current, compiled, () =>
+            db.execute(drizzleQuery),
+          ),
         );
       },
       ...(executeAtomicBatch === undefined ? {} : { executeAtomicBatch }),
     };
+    registerAdapterExecution(adapter, execution);
+    return adapter;
   }
 
   const pgQueryClient = pgClient;
@@ -846,14 +995,18 @@ export function createPostgresExecutionAdapter(
     compiledQuery: CompiledSqlQuery,
   ): Promise<readonly TRow[]> {
     assertCompiledWithinBindParameterLimit(compiledQuery);
-    const result = await pgQueryClient.query(
-      compiledQuery.sql,
-      compiledQuery.params,
+    const result = await admitThenDispatch(
+      execution.current,
+      compiledQuery,
+      () => pgQueryClient.query(compiledQuery.sql, compiledQuery.params),
     );
     return result.rows as readonly TRow[];
   }
 
-  return {
+  adapter = {
+    get handle(): PostgresHandleDispatch {
+      return handleDispatch();
+    },
     compile,
     async execute<TRow>(query: ExecutableSql): Promise<readonly TRow[]> {
       // Fast path: compile via Drizzle's dialect, then execute through
@@ -865,9 +1018,10 @@ export function createPostgresExecutionAdapter(
       const compiled = compile(query);
       assertCompiledWithinBindParameterLimit(compiled);
       if (isSqlFragment(query) && shouldForceCustomPlan(query)) {
-        const result = await pgQueryClient.queryUnnamed(
-          compiled.sql,
-          compiled.params,
+        const result = await admitThenDispatch(
+          execution.current,
+          compiled,
+          () => pgQueryClient.queryUnnamed(compiled.sql, compiled.params),
         );
         return result.rows as readonly TRow[];
       }
@@ -880,9 +1034,12 @@ export function createPostgresExecutionAdapter(
         pgQueryClient,
         sqlText,
         maxBindParameters,
+        execution,
       );
     },
   };
+  registerAdapterExecution(adapter, execution);
+  return adapter;
 }
 
 function assertWithinBindParameterLimit(
@@ -905,4 +1062,26 @@ function assertWithinBindParameterLimit(
         "Split the operation into smaller batches or lower the batch size before retrying.",
     },
   );
+}
+
+/** A PGlite instance as catalog provisioning drives it. */
+type PgliteScriptClient = Readonly<{
+  exec: (script: string) => Promise<unknown>;
+}>;
+
+/**
+ * Runs the multi-statement catalog-provisioning script `script` on the
+ * PGlite instance `client` it was opened with, in one round trip, before any
+ * backend or transaction exists. A PGlite transaction object is refused.
+ */
+export async function runPgliteProvisioningScript(
+  client: PgliteScriptClient,
+  script: string,
+): Promise<void> {
+  if (hasFunctionProperty(client, "rollback")) {
+    throw new CompilerInvariantError(
+      "PGlite catalog provisioning was handed a transaction instead of the database instance.",
+    );
+  }
+  await admitThenDispatch(ROOT_EXECUTION, "effect", () => client.exec(script));
 }

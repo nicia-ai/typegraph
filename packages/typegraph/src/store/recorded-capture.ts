@@ -30,6 +30,7 @@ import {
   clearGateSavepointCleanup,
   markGateSavepointCleanup,
   resolveDecoratedSavepointGuard,
+  settleMember,
 } from "../backend/transaction-gate";
 import {
   type DeleteEdgesBatchParams,
@@ -71,18 +72,21 @@ import {
 import {
   activeSavepointFrame,
   assertNativeTransactionLive,
-  doomNativeTransaction,
   holdRecordedGraphCapture,
   type NativeTransactionState,
+  openTypeGraphTransaction,
   popSavepointFrame,
   pushSavepointFrame,
   type SavepointFrame,
+  type TransactionBody,
+  transactionBodyOf,
 } from "./native-transaction-state";
 import {
   assertTransactionSessionOpen,
   closeOperationUnit,
   enterOperation,
   markOperationEffectApplied,
+  openAttemptUnit,
   openBoundTransactionSession,
   openOperationUnit,
   openTransactionSession,
@@ -900,6 +904,7 @@ export async function runRecordedTransactionSavepoint<T>(
   >,
   savepoint: string,
   fn: () => Promise<SavepointDecision<T>>,
+  purpose?: "s4-attempt",
 ): Promise<T> {
   const session = operationEntrySession(entry);
   const native = session?.native;
@@ -916,10 +921,23 @@ export async function runRecordedTransactionSavepoint<T>(
     statementExecution,
   );
   const decoratedGuard = resolveDecoratedSavepointGuard(control);
-  // Refused before the savepoint statement: on a doomed native transaction,
-  // beside another root call still running on the session, or inside another
-  // root call's unit.
-  openOperationUnit(entry);
+  // S4 attempts run without a unit if admission refuses one beside a sibling.
+  // Member settlement then supplies the only continuation proof: a trusted
+  // no-change refusal may continue; an unproved failure reaches S6 and dooms.
+  // Non-attempt callers retain the ordinary unit refusal.
+  if (purpose === "s4-attempt" && !openAttemptUnit(entry)) {
+    // S4 has no restore proof here. The member outcome settles on the call's
+    // owner; mayContinue and settleCall decide whether its failure dooms it.
+    const decision = await fn();
+    if (decision.action === "rollback") {
+      throw (
+        decision.cause ??
+        new Error("An attempt without a savepoint cannot roll back.")
+      );
+    }
+    return decision.value;
+  }
+  if (purpose !== "s4-attempt") openOperationUnit(entry);
   try {
     const runInnerSavepoint = async (): Promise<
       Readonly<{ value: T; rolledBack: boolean }>
@@ -1017,7 +1035,18 @@ export async function runRecordedTransactionSavepoint<T>(
               if (enclosing === undefined) {
                 markOperationEffectApplied(entry);
               } else {
-                enclosing.hasEffect = true;
+                settleMember(
+                  native,
+                  "recorded-savepoint",
+                  "effect",
+                  undefined,
+                  false,
+                  {
+                    status: "frame-effect",
+                    frame: enclosing,
+                    hasEffect: true,
+                  },
+                );
               }
             }
             frame = undefined;
@@ -1038,7 +1067,17 @@ export async function runRecordedTransactionSavepoint<T>(
             native !== undefined &&
             error instanceof SavepointRecoveryFailure
           ) {
-            doomNativeTransaction(native, error);
+            settleMember(
+              native,
+              "recorded-savepoint",
+              "effect",
+              undefined,
+              false,
+              {
+                status: "unrecoverable",
+                error,
+              },
+            );
           }
           throw error;
         }
@@ -1137,7 +1176,18 @@ export async function runRecordedTransactionSavepoint<T>(
           if (enclosing === undefined) {
             markOperationEffectApplied(entry);
           } else {
-            enclosing.hasEffect = true;
+            settleMember(
+              native,
+              "recorded-savepoint",
+              "effect",
+              undefined,
+              false,
+              {
+                status: "frame-effect",
+                frame: enclosing,
+                hasEffect: true,
+              },
+            );
           }
         }
         guardFrame = undefined;
@@ -1152,7 +1202,10 @@ export async function runRecordedTransactionSavepoint<T>(
         throw innerRecoveryFailure;
       }
       if (error instanceof SavepointRecoveryFailure) {
-        doomNativeTransaction(native, error);
+        settleMember(native, "recorded-savepoint", "effect", undefined, false, {
+          status: "unrecoverable",
+          error,
+        });
       }
       throw error;
     }
@@ -1660,7 +1713,12 @@ function doomUnflushedCapture(
   unflushed: boolean,
   cause: unknown,
 ): void {
-  if (unflushed) doomNativeTransaction(native, cause);
+  if (unflushed) {
+    settleMember(native, "recorded-capture", "effect", undefined, false, {
+      status: "unrecoverable",
+      error: cause,
+    });
+  }
 }
 
 async function runCapturedAutocommit<T>(
@@ -1733,12 +1791,13 @@ export function createRecordedBackend(
   async function runRecordedTransaction<T>(
     fn: (session: TransactionSession, surface: OperationBackend) => Promise<T>,
     options: InternalTransactionOptions | undefined,
+    body: TransactionBody,
   ): Promise<T> {
     const observer = readRecordedFlushObserver(options);
     const firePreCommitHook = claimTransactionPreCommitHook(options);
     const backendOptions = stripRecordedFlushOptions(options);
     assertRequestedRecordedIsolation(backend, backendOptions);
-    return backend.transaction(async (transaction: StoreTransactionBackend) => {
+    const recorded = async (transaction: StoreTransactionBackend) => {
       let releaseGraphCapture: (() => void) | undefined;
       try {
         const {
@@ -1786,7 +1845,11 @@ export function createRecordedBackend(
       } finally {
         releaseGraphCapture?.();
       }
-    }, backendOptions);
+    };
+    const open = () => backend.transaction(recorded, backendOptions);
+    return body === "typegraph" ?
+        openTypeGraphTransaction(recorded, open)
+      : open();
   }
 
   const projectedBackend = projectGraphBackend(backend);
@@ -2079,9 +2142,14 @@ export function createRecordedBackend(
 
     transaction: withSessionOpener(
       (fn, options) =>
-        runRecordedTransaction((_session, surface) => fn(surface), options),
+        runRecordedTransaction(
+          (_session, surface) => fn(surface),
+          options,
+          transactionBodyOf(fn),
+        ),
+      // The session opener's `fn` is `openRootTransaction`'s own body.
       (fn, options) =>
-        runRecordedTransaction((session) => fn(session), options),
+        runRecordedTransaction((session) => fn(session), options, "typegraph"),
     ),
   });
 }

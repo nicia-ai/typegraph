@@ -1,9 +1,7 @@
 import { ConfigurationError } from "../errors";
+import { runEnteredCall } from "../store/call-runner";
 import {
-  enterCall,
   enterTransactionOperation,
-  exitCall,
-  failWriteCall,
   type Operation,
   transactionContextNativeState,
 } from "../store/operation-scope";
@@ -84,21 +82,24 @@ export async function runInProvenanceSection<T>(
       call.graphId,
     );
   }
-  const entry = enterCall(enterTransactionOperation(tx));
   const holders = held ?? {
     mode: call.mode,
     operations: new Map<object, string>(),
   };
-  holders.operations.set(entry, call.operation);
-  sections.set(call.graphId, holders);
-  try {
-    return await fn(entry);
-  } catch (error) {
-    if (call.mode === "exclusive") failWriteCall(entry, error);
-    throw error;
-  } finally {
-    holders.operations.delete(entry);
-    if (holders.operations.size === 0) sections.delete(call.graphId);
-    exitCall(entry);
-  }
+  // A shared section's failure is not its call's effect failure: only an
+  // exclusive section settles its rejection on the call.
+  return runEnteredCall(
+    enterTransactionOperation(tx),
+    async (entry) => {
+      holders.operations.set(entry, call.operation);
+      sections.set(call.graphId, holders);
+      try {
+        return await fn(entry);
+      } finally {
+        holders.operations.delete(entry);
+        if (holders.operations.size === 0) sections.delete(call.graphId);
+      }
+    },
+    call.mode === "exclusive",
+  );
 }

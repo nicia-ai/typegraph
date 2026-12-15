@@ -754,6 +754,41 @@ export function registerCommitOutcomeWiringTests(fixture: DriverFixture): void {
       ]);
     });
 
+    it("takes an engine-abort refusal as the rollback only of the transaction that earned it", async () => {
+      await requireDefined(storePromise);
+      const captured = withCapturedTransactionTarget(
+        requireDefined(opened).backend,
+      );
+      const refusalStore = createAdapterStore(wiringGraph, captured.backend);
+
+      // Transaction A: a caught failing read aborts it, and its next
+      // statement is refused before the driver. A rethrows its own refusal,
+      // which is the rolled-back transaction it reveals.
+      let refusal: unknown;
+      const outcomeOfA = await refusalStore
+        .transaction(async () => {
+          await captured.runStatements(MISSING_RELATION_SQL).catch(() => {
+            // The read's failure aborted the transaction.
+          });
+          refusal = await captured.runStatements("select 1").then(
+            () => "the statement was not refused",
+            (error: unknown) => error,
+          );
+          throw refusal;
+        })
+        .catch((error: unknown) => error);
+      expect(refusal).toBeInstanceOf(TransactionDoomedError);
+      expect(outcomeOfA).toBeInstanceOf(TransactionRolledBackError);
+
+      // Transaction B, a separate clean transaction, rethrows A's refusal
+      // from its callback: it says nothing about B, so it propagates as the
+      // callback's own error.
+      const outcomeOfB = await refusalStore
+        .transaction(() => Promise.reject(refusal as Error))
+        .catch((error: unknown) => error);
+      expect(outcomeOfB).toBe(refusal);
+    });
+
     it("decides only after a failing read the callback left running has finished", async () => {
       await requireDefined(storePromise);
       const captured = withCapturedTransactionTarget(

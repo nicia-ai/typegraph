@@ -13,7 +13,7 @@ import type {
   TransactionBackend,
   TrustedImportSession,
 } from "../types";
-import type { SqliteExecutionAdapter } from "./execution/sqlite-execution";
+import type { SqliteExecutionAdapter } from "./execution";
 
 type TrustedImportTableNames = Readonly<{
   nodes: string;
@@ -291,6 +291,7 @@ function postgresArray(values: readonly (string | null)[]): string {
  */
 export function createSqliteTrustedImportSession(
   executionAdapter: SqliteExecutionAdapter,
+  transactionBackend: TransactionBackend,
   tableNames: TrustedImportTableNames,
 ): TrustedImportSession {
   const executePreparedRunBatch = executionAdapter.executePreparedRunBatch;
@@ -313,14 +314,18 @@ export function createSqliteTrustedImportSession(
       if (params.length === 0) return;
       const timestamp = new Date().toISOString();
       await executePreparedRunBatch(
+        transactionBackend,
         nodeSql,
         params.map((item) => [
           item.graphId,
           item.kind,
           item.id,
           JSON.stringify(item.props),
-          resolveStampedValidityLowerBound(item.validFrom, item.validTo, timestamp) ??
-            DATABASE_NULL,
+          resolveStampedValidityLowerBound(
+            item.validFrom,
+            item.validTo,
+            timestamp,
+          ) ?? DATABASE_NULL,
           item.validTo ?? DATABASE_NULL,
           timestamp,
           timestamp,
@@ -331,6 +336,7 @@ export function createSqliteTrustedImportSession(
       if (params.length === 0) return;
       const timestamp = new Date().toISOString();
       await executePreparedRunBatch(
+        transactionBackend,
         edgeSql,
         params.map((item) => [
           item.graphId,
@@ -343,8 +349,11 @@ export function createSqliteTrustedImportSession(
           JSON.stringify(item.props),
           item.matchIdentity?.name ?? DATABASE_NULL,
           item.matchIdentity?.key ?? DATABASE_NULL,
-          resolveStampedValidityLowerBound(item.validFrom, item.validTo, timestamp) ??
-            DATABASE_NULL,
+          resolveStampedValidityLowerBound(
+            item.validFrom,
+            item.validTo,
+            timestamp,
+          ) ?? DATABASE_NULL,
           item.validTo ?? DATABASE_NULL,
           timestamp,
           timestamp,
@@ -391,8 +400,11 @@ export function createPostgresTrustedImportSession(
         postgresArray(
           params.map(
             (item) =>
-              resolveStampedValidityLowerBound(item.validFrom, item.validTo, timestamp) ??
-              DATABASE_NULL,
+              resolveStampedValidityLowerBound(
+                item.validFrom,
+                item.validTo,
+                timestamp,
+              ) ?? DATABASE_NULL,
           ),
         ),
         postgresArray(params.map((item) => item.validTo ?? DATABASE_NULL)),
@@ -420,8 +432,11 @@ export function createPostgresTrustedImportSession(
         postgresArray(
           params.map(
             (item) =>
-              resolveStampedValidityLowerBound(item.validFrom, item.validTo, timestamp) ??
-              DATABASE_NULL,
+              resolveStampedValidityLowerBound(
+                item.validFrom,
+                item.validTo,
+                timestamp,
+              ) ?? DATABASE_NULL,
           ),
         ),
         postgresArray(params.map((item) => item.validTo ?? DATABASE_NULL)),

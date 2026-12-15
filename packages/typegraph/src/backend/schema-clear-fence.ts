@@ -11,6 +11,7 @@
  */
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 import { backendDerivationChain } from "./derive-backend";
+import { nativeTransactionRegistry } from "./native-transaction-registry";
 import type { GraphWriteFenceAcquisition } from "./types";
 
 /**
@@ -142,7 +143,7 @@ export type SchemaClearFence = (
   params: SchemaClearFenceParams,
 ) => Promise<SchemaClearFenceSession>;
 
-const SCHEMA_CLEAR_FENCES = new WeakMap<object, SchemaClearFence>();
+const SCHEMA_CLEAR_FENCES = nativeTransactionRegistry.schemaClearFences;
 
 /**
  * Registers the transaction-scoped schema-clear fence for one transaction

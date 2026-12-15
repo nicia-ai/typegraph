@@ -4288,6 +4288,7 @@ export function registerTransactionSessionHazardTests(
           });
           const statements = savepointStatements(backend);
           const originalFailure = new Error("the admitted unit failed");
+          const unitOpened = createGate();
           let unit: Promise<unknown> = Promise.resolve("never started");
           let adopted: unknown = "never settled";
           let laterCall: unknown = "never started";
@@ -4312,6 +4313,7 @@ export function registerTransactionSessionHazardTests(
                   statements,
                   "hazard_flush_doom",
                   async () => {
+                    unitOpened.open();
                     await adoptionSettled.opened;
                     if (cleanup === "rollback") throw originalFailure;
                     return { action: "release", value: 0 };
@@ -4320,6 +4322,12 @@ export function registerTransactionSessionHazardTests(
                   () => "fulfilled",
                   (error: unknown) => error,
                 );
+                await Promise.race([
+                  unitOpened.opened,
+                  unit.then(() => {
+                    throw new Error("The sibling unit settled before opening.");
+                  }),
+                ]);
               })
               .then(
                 () => "fulfilled",
@@ -5737,6 +5745,243 @@ export function registerTransactionSessionHazardTests(
           "s2",
         ]);
       });
+    });
+  });
+}
+
+export function registerEffectBearingReadFailureTests(
+  context: IntegrationTestContext,
+): void {
+  describe("effect-bearing read failure settlement", () => {
+    it("settles a query terminal's decorated execution on its own read call", async () => {
+      const graph = buildGraph();
+      const root = context.getBackend();
+      await createStoreWithSchema(graph, root);
+      const failure = new Error("decorated query failed after writing");
+      let armed = false;
+      let sideWrites = 0;
+      const decorated = deriveBackend(
+        projectBackendWithout(root, []) as GraphBackend,
+        {
+          transaction: (run, options) =>
+            root.transaction((raw) => {
+              async function observed<T>(
+                next: () => Promise<readonly T[]>,
+              ): Promise<readonly T[]> {
+                if (armed) {
+                  armed = false;
+                  await raw.insertNode({
+                    graphId: graph.id,
+                    kind: "HzNote",
+                    id: "query-read-side-row",
+                    props: { body: "side effect" },
+                  });
+                  sideWrites += 1;
+                  throw failure;
+                }
+                return next();
+              }
+              return run(
+                deriveBackend(raw, {
+                  execute: <T>(query: Parameters<typeof raw.execute>[0]) =>
+                    observed(() => raw.execute<T>(query)),
+                  ...(raw.executeRaw === undefined ?
+                    {}
+                  : {
+                      executeRaw: <T>(
+                        sqlText: string,
+                        params: readonly unknown[],
+                      ) =>
+                        observed(() =>
+                          requireDefined(raw.executeRaw)<T>(sqlText, params),
+                        ),
+                    }),
+                }),
+              );
+            }, options),
+        },
+      );
+      const store = createStore(graph, decorated);
+      const outcome = await store
+        .transaction(async (tx) => {
+          armed = true;
+          await expect(
+            tx
+              .query()
+              .from("HzNote", "note")
+              .select((query) => ({ body: query.note.body }))
+              .execute(),
+          ).rejects.toBe(failure);
+          return "callback returned";
+        })
+        .then(
+          () => "committed" as const,
+          (error: unknown) => error,
+        );
+      expect(sideWrites).toBe(1);
+      expect(outcome).toBeInstanceOf(TransactionDoomedError);
+      expect((outcome as TransactionDoomedError).cause).toBe(failure);
+      expect(
+        await root.getNode(graph.id, "HzNote", "query-read-side-row"),
+      ).toBeUndefined();
+    });
+
+    it("does not commit a side row from a caught direct backend read overlapping another call", async () => {
+      const graph = buildGraph();
+      const root = context.getBackend();
+      const [seed] = await createStoreWithSchema(graph, root);
+      await seed.nodes.HzNote.create({ body: "held" }, { id: "held-read" });
+      const entered = createGate();
+      const resume = createGate();
+      const failure = new Error("decorated direct read failed after writing");
+      let sideWrites = 0;
+      const decorated = deriveBackend(
+        projectBackendWithout(root, []) as GraphBackend,
+        {
+          transaction: (run, options) =>
+            root.transaction(
+              (raw) =>
+                run(
+                  deriveBackend(raw, {
+                    getNode: async (graphId, kind, id) => {
+                      if (id === "held-read") {
+                        entered.open();
+                        await resume.opened;
+                        return raw.getNode(graphId, kind, id);
+                      }
+                      if (id === "failing-read") {
+                        await raw.insertNode({
+                          graphId,
+                          kind: "HzNote",
+                          id: "direct-read-side-row",
+                          props: { body: "side effect" },
+                        });
+                        sideWrites += 1;
+                        throw failure;
+                      }
+                      return raw.getNode(graphId, kind, id);
+                    },
+                  }),
+                ),
+              options,
+            ),
+        },
+      );
+      const store = createStore(graph, decorated);
+      const outcome = await store
+        .transaction(async (tx) => {
+          const held = tx.nodes.HzNote.getById(asNodeId("held-read"));
+          await entered.opened;
+          try {
+            await expect(
+              tx.backend.getNode(graph.id, "HzNote", "failing-read"),
+            ).rejects.toBe(failure);
+          } finally {
+            resume.open();
+          }
+          await held;
+          return "callback returned";
+        })
+        .then(
+          () => "committed" as const,
+          (error: unknown) => error,
+        );
+      expect(sideWrites).toBe(1);
+      expect(outcome).toBeInstanceOf(TransactionDoomedError);
+      expect((outcome as TransactionDoomedError).cause).toBe(failure);
+      expect({
+        sideRow: await root.getNode(graph.id, "HzNote", "direct-read-side-row"),
+      }).toMatchObject({ sideRow: undefined });
+    });
+
+    it("attributes a collection read failure to the read after a sibling write completes", async () => {
+      const graph = buildGraph();
+      const root = context.getBackend();
+      const [seed] = await createStoreWithSchema(graph, root);
+      await seed.nodes.HzNote.create(
+        { body: "held" },
+        { id: "collection-read-target" },
+      );
+      const writeEntered = createGate();
+      const resumeWrite = createGate();
+      const readEntered = createGate();
+      const resumeRead = createGate();
+      const failure = new Error(
+        "decorated collection read failed after writing",
+      );
+      let sideWrites = 0;
+      const decorated = deriveBackend(
+        projectBackendWithout(root, []) as GraphBackend,
+        {
+          transaction: (run, options) =>
+            root.transaction(
+              (raw) =>
+                run(
+                  deriveBackend(raw, {
+                    insertNodesBatchReturning: async (params) => {
+                      const rows = await requireDefined(
+                        raw.insertNodesBatchReturning,
+                      )(params);
+                      if (
+                        params.some((entry) => entry.id === "sibling-write")
+                      ) {
+                        writeEntered.open();
+                        await resumeWrite.opened;
+                      }
+                      return rows;
+                    },
+                    getNode: async (graphId, kind, id) => {
+                      if (id === "collection-read-target") {
+                        readEntered.open();
+                        await resumeRead.opened;
+                        await raw.insertNode({
+                          graphId,
+                          kind: "HzNote",
+                          id: "collection-read-side-row",
+                          props: { body: "side effect" },
+                        });
+                        sideWrites += 1;
+                        throw failure;
+                      }
+                      return raw.getNode(graphId, kind, id);
+                    },
+                  }),
+                ),
+              options,
+            ),
+        },
+      );
+      const store = createStore(graph, decorated);
+      const outcome = await store
+        .transaction(async (tx) => {
+          const write = tx.nodes.HzNote.bulkCreate([
+            { props: { body: "sibling" }, id: "sibling-write" },
+          ]);
+          await writeEntered.opened;
+          const read = tx.nodes.HzNote.getById(
+            asNodeId("collection-read-target"),
+          );
+          resumeWrite.open();
+          await write;
+          await readEntered.opened;
+          resumeRead.open();
+          await expect(read).rejects.toBe(failure);
+          return "callback returned";
+        })
+        .then(
+          () => "committed" as const,
+          (error: unknown) => error,
+        );
+      expect(sideWrites).toBe(1);
+      expect(outcome).toBeInstanceOf(TransactionDoomedError);
+      expect((outcome as TransactionDoomedError).cause).toBe(failure);
+      expect({
+        sideRow: await root.getNode(
+          graph.id,
+          "HzNote",
+          "collection-read-side-row",
+        ),
+      }).toMatchObject({ sideRow: undefined });
     });
   });
 }

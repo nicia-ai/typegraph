@@ -13,6 +13,7 @@ import {
   type GraphBackend,
   searchable,
 } from "../../../src";
+import { registerSavepointlessSession } from "../../../src/backend/session-savepoint";
 import { graph, seed } from "../../formal/session-scenarios";
 import type { IntegrationTestContext } from "./test-context";
 
@@ -21,31 +22,30 @@ function withTransactionFault(
   memberName: string,
   fault: (arguments_: readonly unknown[]) => void,
   timing: "before" | "after" = "after",
+  savepointless = false,
 ): GraphBackend {
   const transaction: GraphBackend["transaction"] = (callback, options) =>
-    backend.transaction(
-      (raw) =>
-        callback(
-          new Proxy(raw, {
-            get(target, property, receiver) {
-              const member: unknown = Reflect.get(target, property, receiver);
-              if (property !== memberName || typeof member !== "function")
-                return member;
-              return async (...arguments_: readonly unknown[]) => {
-                if (timing === "before") fault(arguments_);
-                const result: unknown = await Reflect.apply(
-                  member,
-                  target,
-                  arguments_,
-                );
-                if (timing === "after") fault(arguments_);
-                return result;
-              };
-            },
-          }),
-        ),
-      options,
-    );
+    backend.transaction((raw) => {
+      const decorated = new Proxy(raw, {
+        get(target, property, receiver) {
+          const member: unknown = Reflect.get(target, property, receiver);
+          if (property !== memberName || typeof member !== "function")
+            return member;
+          return async (...arguments_: readonly unknown[]) => {
+            if (timing === "before") fault(arguments_);
+            const result: unknown = await Reflect.apply(
+              member,
+              target,
+              arguments_,
+            );
+            if (timing === "after") fault(arguments_);
+            return result;
+          };
+        },
+      });
+      if (savepointless) registerSavepointlessSession(decorated);
+      return callback(decorated);
+    }, options);
   return new Proxy(backend, {
     get(target, property, receiver) {
       if (property === "transaction") return transaction;
@@ -192,50 +192,76 @@ export function registerTransactionSessionObservationTests(
       expect(outcome).toMatchObject({ code: "TRANSACTION_DOOMED" });
     });
 
-    it("a caught reopen reply failure preserves the tombstone", async () => {
-      const failure = new Error("injected reopen reply failure");
-      let armed = false;
-      let faults = 0;
-      const backend = withTransactionFault(
-        context.getBackend(),
-        "updateNode",
-        () => {
-          if (!armed) return;
-          faults++;
-          throw failure;
-        },
-      );
-      const [store] = await createStoreWithSchema(graph, backend);
-      await seed(store);
-      let caught: unknown;
-      let subsequent: unknown;
-      const outcome = await store
-        .transaction(async (tx) => {
-          armed = true;
-          try {
-            caught = await tx.nodes.Person.upsertById("gone", {
-              email: "back@x",
-            }).catch((error: unknown) => error);
-          } finally {
-            armed = false;
-          }
-          subsequent = await tx.nodes.Person.count().catch(
-            (error: unknown) => error,
-          );
-        })
-        .catch((error: unknown) => error);
-      expect(faults).toBe(1);
-      expect(caught).toBe(failure);
-      expect(subsequent).toMatchObject({ code: "TRANSACTION_DOOMED" });
-      expect(
-        await store.nodes.Person.getById(asNodeId("gone")),
-      ).toBeUndefined();
-      expect(outcome).toMatchObject({ code: "TRANSACTION_DOOMED" });
-      await store.nodes.Person.upsertById("gone", { email: "back@x" });
-      expect(await store.nodes.Person.getById(asNodeId("gone"))).toMatchObject({
-        email: "back@x",
-      });
-    });
+    it.each([false, true] as const)(
+      "a caught reopen reply failure %s savepointless",
+      async (savepointless) => {
+        const failure = new Error("injected reopen reply failure");
+        let armed = false;
+        let faults = 0;
+        const backend = withTransactionFault(
+          context.getBackend(),
+          "updateNode",
+          () => {
+            if (!armed) return;
+            faults++;
+            throw failure;
+          },
+          "after",
+          savepointless,
+        );
+        const [store] = await createStoreWithSchema(graph, backend);
+        await seed(store);
+        let caught: unknown;
+        let subsequent: unknown;
+        let later: unknown;
+        const outcome = await store
+          .transaction(async (tx) => {
+            armed = true;
+            try {
+              caught = await tx.nodes.Person.upsertById("gone", {
+                email: "back@x",
+              }).catch((error: unknown) => error);
+            } finally {
+              armed = false;
+            }
+            subsequent = await tx.nodes.Person.count().catch(
+              (error: unknown) => error,
+            );
+            later = await tx.nodes.Person.create(
+              { email: "after-reopen@x" },
+              { id: "after-reopen" },
+            ).catch((error: unknown) => error);
+          })
+          .catch((error: unknown) => error);
+        expect(faults).toBe(1);
+        expect(caught).toBe(failure);
+        const doomed: unknown = expect.objectContaining({
+          code: "TRANSACTION_DOOMED",
+        });
+        const reopened: unknown = expect.objectContaining({
+          email: "after-reopen@x",
+        });
+        expect(subsequent).toEqual(savepointless ? doomed : 2);
+        expect(later).toMatchObject(
+          savepointless ?
+            { code: "TRANSACTION_DOOMED" }
+          : { email: "after-reopen@x" },
+        );
+        expect(
+          await store.nodes.Person.getById(asNodeId("gone")),
+        ).toBeUndefined();
+        expect(outcome).toEqual(savepointless ? doomed : undefined);
+        expect(
+          await store.nodes.Person.getById(asNodeId("after-reopen")),
+        ).toEqual(savepointless ? undefined : reopened);
+        await store.nodes.Person.upsertById("gone", { email: "back@x" });
+        expect(
+          await store.nodes.Person.getById(asNodeId("gone")),
+        ).toMatchObject({
+          email: "back@x",
+        });
+      },
+    );
 
     it("a caught fulltext write failure restores the searchable node", async () => {
       const Article = defineNode("Article", {

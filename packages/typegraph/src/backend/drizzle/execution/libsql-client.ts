@@ -1,9 +1,17 @@
 /**
- * Structural identity checks for @libsql/client.
+ * Structural identity checks for @libsql/client, and the statements TypeGraph
+ * sends on a libSQL database client itself (transaction-mode detection,
+ * catalog provisioning) before any backend or transaction exists.
  *
  * This module intentionally has no @libsql/client import: the Drizzle
  * adapter is bundled for runtimes where that optional peer is not installed.
  */
+import { CompilerInvariantError } from "../../../errors";
+import { admitThenDispatch, ROOT_EXECUTION } from "./transaction-execution";
+
+/** A read-only statement that compiles only where ORDER BY is accepted within an aggregate. */
+export const ORDERED_AGGREGATE_PROBE_SQL =
+  "SELECT json_group_array(value ORDER BY value) FROM (SELECT 1 AS value)";
 
 export type LibsqlClient = Readonly<{
   protocol: string;
@@ -44,9 +52,14 @@ export function isLocalLibsqlClient(client: unknown): client is LibsqlClient {
 async function localExecuteSharesSession(
   client: LibsqlClient,
 ): Promise<boolean> {
-  await client.execute("BEGIN");
+  // A fresh client before any backend exists: its own BEGIN and ROLLBACK.
+  await admitThenDispatch(ROOT_EXECUTION, "control", () =>
+    client.execute("BEGIN"),
+  );
   try {
-    await client.execute("ROLLBACK");
+    await admitThenDispatch(ROOT_EXECUTION, "control", () =>
+      client.execute("ROLLBACK"),
+    );
     return true;
   } catch {
     return false;
@@ -82,4 +95,72 @@ export function isLibsqlTransaction(value: unknown): value is object {
     typeof candidate["rollback"] === "function" &&
     typeof candidate["closed"] === "boolean"
   );
+}
+
+/** A libSQL database client as catalog provisioning drives it. */
+type ProvisioningClient<TResult> = Readonly<{
+  execute: (statement: string) => Promise<TResult>;
+  executeMultiple: (script: string) => Promise<unknown>;
+}>;
+
+/**
+ * Refuses a libSQL transaction object: catalog provisioning runs on a
+ * database client, never as a statement of a caller's transaction.
+ */
+function provisioningClient<TResult>(
+  client: ProvisioningClient<TResult>,
+): ProvisioningClient<TResult> {
+  if (isLibsqlTransaction(client)) {
+    throw new CompilerInvariantError(
+      "libSQL catalog provisioning was handed a transaction instead of a database client.",
+    );
+  }
+  return client;
+}
+
+/**
+ * Executes one catalog-provisioning statement (a catalog read or an additive
+ * column adoption) on the libSQL database client `client`, before any
+ * backend or transaction exists. Returns the driver's result.
+ */
+export async function executeLibsqlProvisioningStatement<TResult>(
+  client: ProvisioningClient<TResult>,
+  statement: string,
+): Promise<TResult> {
+  const database = provisioningClient(client);
+  return await admitThenDispatch(ROOT_EXECUTION, "effect", () =>
+    database.execute(statement),
+  );
+}
+
+/**
+ * Runs the multi-statement catalog-provisioning script `script` on the
+ * libSQL database client `client` in one round trip.
+ */
+export async function runLibsqlProvisioningScript(
+  client: ProvisioningClient<unknown>,
+  script: string,
+): Promise<void> {
+  const database = provisioningClient(client);
+  await admitThenDispatch(ROOT_EXECUTION, "effect", () =>
+    database.executeMultiple(script),
+  );
+}
+
+/**
+ * Whether the libSQL database client `client` accepts ORDER BY within an
+ * aggregate call: runs the read-only probe statement once.
+ */
+export async function detectLibsqlOrderedAggregates(
+  client: ProvisioningClient<unknown>,
+): Promise<boolean> {
+  const database = provisioningClient(client);
+  try {
+    await admitThenDispatch(ROOT_EXECUTION, "read", () =>
+      database.execute(ORDERED_AGGREGATE_PROBE_SQL),
+    );
+    return true;
+  } catch {
+    return false;
+  }
 }

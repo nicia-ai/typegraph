@@ -1325,29 +1325,40 @@ function registerPatchStatementCases(context: IntegrationTestContext): void {
 }
 
 /**
- * A backend whose next `getNode` (or locked `lockNodes`) read, once armed,
- * runs `intervene` on the
- * same target right after the read returns: a write committed by another
- * session between an update's read of the row and its own row write, as
- * READ COMMITTED allows on a server PostgreSQL. The two-connection form of the
- * same schedule, and every other update entry point, live in
- * `update-row-version.ts`.
+ * Commits the peer's move before the writer's attempt unit opens, then serves
+ * the pre-move row once. The first attempt must replan against the committed
+ * peer state. The two-connection form lives in `update-row-version.ts`.
  */
 function createReadInterleaver(
   backend: GraphBackend,
+  graphId: string,
+  kind: string,
+  id: string,
   intervene: (target: GraphBackend | TransactionBackend) => Promise<void>,
 ) {
-  let armed = false;
+  let preMoveRow: Awaited<ReturnType<GraphBackend["getNode"]>>;
+  let staleReadPending = false;
+  let staleReadServed = false;
   function interleaved<B extends GraphBackend | TransactionBackend>(target: B) {
     return deriveBackend(target, {
-      // Forwards `lockNodes` unchanged, so it restates what the target
-      // declares (`nodeUpdatePrecondition`).
+      // The stale row keeps the target's row-precondition capability; later
+      // reads forward to the target unchanged.
       capabilities: target.capabilities,
-      getNode: async (graphId: string, kind: string, id: string) => {
-        const row = await target.getNode(graphId, kind, id);
-        if (armed) {
-          armed = false;
-          await intervene(target);
+      getNode: async (
+        readGraphId: string,
+        readKind: string,
+        readId: string,
+      ) => {
+        const row = await target.getNode(readGraphId, readKind, readId);
+        if (
+          staleReadPending &&
+          readGraphId === graphId &&
+          readKind === kind &&
+          readId === id
+        ) {
+          staleReadPending = false;
+          staleReadServed = true;
+          return preMoveRow;
         }
         return row;
       },
@@ -1356,9 +1367,18 @@ function createReadInterleaver(
         ...args: Parameters<GraphBackend["lockNodes"]>
       ): ReturnType<GraphBackend["lockNodes"]> => {
         const rows = await target.lockNodes(...args);
-        if (armed) {
-          armed = false;
-          await intervene(target);
+        if (
+          staleReadPending &&
+          args[0] === graphId &&
+          args[1] === kind &&
+          args[2].includes(id) &&
+          preMoveRow !== undefined
+        ) {
+          staleReadPending = false;
+          staleReadServed = true;
+          return rows.map((row) =>
+            row.id === id ? requireDefined(preMoveRow) : row,
+          );
         }
         return rows;
       },
@@ -1369,9 +1389,13 @@ function createReadInterleaver(
       transaction: (fn, options) =>
         backend.transaction((tx) => fn(interleaved(tx)), options),
     }),
-    arm: () => {
-      armed = true;
+    arm: async () => {
+      preMoveRow = requireDefined(await backend.getNode(graphId, kind, id));
+      await backend.transaction(async (target) => intervene(target));
+      staleReadPending = true;
+      staleReadServed = false;
     },
+    servedPreMoveRow: () => staleReadServed,
   };
 }
 
@@ -1440,6 +1464,9 @@ function registerInterleavedUpdateCases(context: IntegrationTestContext): void {
         });
         const interleaver = createReadInterleaver(
           context.getBackend(),
+          graphId,
+          shape.kind,
+          "row",
           async (target) => {
             // A store write, version increment included: the predicate the
             // update's own row write carries is what this move falsifies.
@@ -1461,10 +1488,11 @@ function registerInterleavedUpdateCases(context: IntegrationTestContext): void {
         const nodes = store.nodes[shape.kind] as unknown as EventCollection;
         await nodes.create(shape.created as never, { id: "row" });
 
-        interleaver.arm();
+        await interleaver.arm();
         const updated = await nodes.update("row" as EventId, {
           name: "renamed",
         });
+        expect(interleaver.servedPreMoveRow()).toBe(true);
 
         expect({
           name: (updated as Record<string, unknown>)["name"],

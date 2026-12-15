@@ -8,9 +8,9 @@ import {
 } from "../../backend/types";
 import { type GraphDef } from "../../core/define-graph";
 import { ConfigurationError } from "../../errors";
+import { runTargetRead } from "../../store/call-runner";
 import {
   enterTargetOperation,
-  runTargetRead,
   type StatementBackend,
   type StoreTransactionBackend,
 } from "../../store/operation-scope";
@@ -33,7 +33,7 @@ import { buildCompileOptions } from "./compile-options";
 import { getQueryBuilderInternalContext } from "./internal-context";
 import { assertCompatibleSetOperationProvenance } from "./one-statement-provenance";
 import { composableQueryHasParameterReferences } from "./prepared-query";
-import { enterQueryExecution, exitQueryExecution } from "./query-operation";
+import { runQueryExecution } from "./query-operation";
 import {
   buildReadInstantTemplate,
   type CompiledTemplate,
@@ -395,14 +395,15 @@ export class UnionableQuery<G extends GraphDef, R> {
       );
     }
 
-    const target = enterQueryExecution(this.#config) ?? backend;
-    try {
-      return this.#mapRows(
-        await this.#fetchRows(target, ast, "recorded-query"),
-      );
-    } finally {
-      exitQueryExecution(this.#config);
-    }
+    return runQueryExecution(
+      this.#config,
+      async (target) => {
+        return this.#mapRows(
+          await this.#fetchRows(target, ast, "recorded-query"),
+        );
+      },
+      backend,
+    );
   }
 
   /**
