@@ -286,6 +286,9 @@ describe("sqlite execution adapter", () => {
           export: () => new Uint8Array(),
           getRowsModified: () => 0,
         },
+        // drizzle-orm/sql-js builds a synchronous database: `all` returns
+        // its rows directly.
+        resultKind: "sync",
         get: () => ({}),
         all,
       } as unknown as AnySqliteDatabase;
@@ -658,11 +661,14 @@ describe("postgres execution adapter", () => {
   });
 
   it("falls back to drizzle execution when raw client is unavailable", async () => {
-    const execute = vi.fn(() =>
-      Promise.resolve({
-        rows: [{ id: "row-1" }],
-      }),
-    );
+    // Drizzle's `execute` returns a lazy PgRaw, which starts the statement
+    // when its own `execute` is called.
+    const execute = vi.fn(() => ({
+      execute: () =>
+        Promise.resolve({
+          rows: [{ id: "row-1" }],
+        }),
+    }));
     const db = {
       dialect: {
         sqlToQuery() {
