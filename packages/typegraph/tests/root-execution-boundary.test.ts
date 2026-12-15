@@ -1,33 +1,35 @@
 /**
  * The root execution and the bootstrap statements that run on it are pinned
- * (design §C). The design's separate
- * `TransactionBootstrap` capability is not a type of its own: the opener's
- * own statements and the PostgreSQL commit-outcome evidence name
- * `ROOT_EXECUTION` explicitly. That stays sound only while transaction-scoped
- * code cannot obtain the root execution, so a statement it sends is always a
- * dispatch admitted on the transaction's execution. Pinned here:
+ * (design §C). The design's separate `TransactionBootstrap` capability is not
+ * a type of its own: the execution module's bootstrap statements name
+ * `ROOT_EXECUTION` explicitly. Outside `backend/drizzle/execution/` no module
+ * can name it, or reach a helper that takes an execution
+ * (`tests/execution-module-boundary.test.ts`), so this pins only who names it
+ * inside:
  *
- * 1. **Who names `ROOT_EXECUTION`.** Only the files below, each for the stated
- *    bootstrap reason, and no barrel re-exports the execution module. A new
- *    transaction-scoped reference fails here.
- * 2. **Who builds a driver adapter.** An adapter starts on the root
- *    execution, so every construction site is pinned too: each either
- *    assigns a transaction execution before its first statement, is the root
- *    backend's own, or is one of the two bootstrap sessions named below.
+ * 1. **Who names `ROOT_EXECUTION`.** Only the execution-module files below,
+ *    each for the stated bootstrap reason. A new use, under any alias, fails
+ *    here.
+ * 2. **No adapter runs a transaction handle's statements as the root.** An
+ *    adapter factory given a Drizzle transaction handle without the
+ *    transaction it dispatches for refuses to build one.
  * 3. **The commit-outcome evidence session runs only its two statements.**
  *    Its adapter is local to `createTransactionEvidence`; it executes only
  *    the marker plant (a validated marker value inlined into a fixed
  *    `SET LOCAL`) and the fixed marker read, and the session it returns
  *    exposes no member that takes SQL.
  *
- * Every check is syntactic (one parse per file), so it is fast and needs no
- * type program.
+ * The name checks are syntactic (one parse per file), so they are fast and
+ * need no type program.
  */
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 import ts from "typescript";
 import { expect, it } from "vitest";
+
+import { createSqliteExecutionAdapter } from "../src/backend/drizzle/execution";
+import { createTestDatabase } from "./test-utils";
 
 const SOURCE_ROOT = path.resolve(import.meta.dirname, "../src");
 
@@ -127,76 +129,37 @@ function referenceCounts(name: string): Record<string, number> {
  * change here changes what may run on the root execution.
  */
 const ROOT_EXECUTION_USES: Readonly<Record<string, number>> = {
-  // An adapter's construction default: a root backend's adapter keeps it; a
-  // transaction's adapter is assigned its minted execution before any
-  // statement (pinned by ADAPTER_CONSTRUCTIONS below).
-  "backend/drizzle/execution/postgres-execution.ts": 2,
-  "backend/drizzle/execution/sqlite-execution.ts": 2,
-  // The opener's BEGIN (`openDrizzleTransaction` on a database, never a
-  // transaction handle) and `dropInvalidIndex`, which refuses a transaction
-  // handle before it runs.
-  "backend/drizzle/postgres.ts": 2,
-  // Fresh-client provisioning before any backend or transaction exists.
-  "backend/sqlite/libsql.ts": 4,
-  "backend/postgres/pglite.ts": 1,
-};
-
-/**
- * Every construction of an execution adapter, and how its execution is
- * established. A change here changes what may run on the root
- * execution.
- */
-const ADAPTER_CONSTRUCTIONS: Readonly<Record<string, number>> = {
-  // The commit-outcome evidence session (bootstrap; pinned below).
+  // An adapter over a database (no scope) dispatches on the root execution.
+  "backend/drizzle/execution/execution-scope.ts": 1,
+  // The commit-outcome evidence session (pinned below).
   "backend/drizzle/execution/postgres-commit-outcome.ts": 1,
-  // The inner adapter of one native atomic batch, admitted once as a whole
-  // (D1′) before its driver transaction opens.
-  "backend/drizzle/execution/postgres-execution.ts": 1,
-  // The driver savepoint scope's adapters; their execution is assigned the
-  // outer session's before any statement (`postgres-transaction-session.ts`).
-  "backend/drizzle/execution/postgres-transaction-session.ts": 2,
-  // The root backend's adapter (adopted over a caller's transaction handle),
-  // the transaction handle adapter (`transactionHandleExecution`), and the
-  // trusted import's adapter (`requireTransactionExecution`).
-  "backend/drizzle/postgres.ts": 3,
-  // The root backend's adapter (adopted over a caller's transaction handle)
-  // and a transaction backend's own adapter (`mintTransactionExecution`).
-  "backend/drizzle/sqlite.ts": 2,
+  // A fresh libSQL client before any backend exists: the session probe's
+  // own BEGIN and ROLLBACK, catalog provisioning (a statement and a script)
+  // and the ordered-aggregate probe.
+  "backend/drizzle/execution/libsql-client.ts": 5,
+  // The database's own BEGIN (`openDatabaseTransaction`, refusing a
+  // transaction handle), a statement PostgreSQL refuses inside a transaction
+  // (`executeOutsideTransaction`, refusing one too), the inner adapter of one
+  // native atomic batch admitted as a whole (D1′), and PGlite provisioning.
+  "backend/drizzle/execution/postgres-execution.ts": 4,
+  // Adapter construction: the sync probe, the two bind-limit probes, the
+  // ordered-aggregate compile probe, and the trusted import's statement
+  // compile (sends nothing).
+  "backend/drizzle/execution/sqlite-execution.ts": 5,
+  // The Durable Object opener's BEGIN, on the storage itself.
+  "backend/drizzle/execution/transaction-execution.ts": 1,
 };
-
-function callCounts(names: ReadonlySet<string>): Record<string, number> {
-  const counts: Record<string, number> = {};
-  for (const filename of sourceFiles(SOURCE_ROOT)) {
-    const source = parse(filename);
-    forEachNode(source, (node) => {
-      if (
-        ts.isCallExpression(node) &&
-        ts.isIdentifier(node.expression) &&
-        names.has(node.expression.text)
-      ) {
-        const key = relative(filename);
-        counts[key] = (counts[key] ?? 0) + 1;
-      }
-    });
-  }
-  return counts;
-}
 
 it("names ROOT_EXECUTION only at the pinned bootstrap sites", () => {
   expect(referenceCounts("ROOT_EXECUTION")).toEqual(ROOT_EXECUTION_USES);
 });
 
-it("counts a reference to ROOT_EXECUTION through an import alias and a wrapper call", () => {
-  // The bypass shape: transaction-scoped code takes the root execution
-  // under another name and hands it to an already-exported wrapper.
+it("counts a use of ROOT_EXECUTION through an import alias", () => {
   const mutation = ts.createSourceFile(
-    path.join(SOURCE_ROOT, "store/mutation-root-alias.ts"),
+    path.join(SOURCE_ROOT, "backend/drizzle/execution/mutation-root-alias.ts"),
     `
-import { runOnSqliteHandle } from "../backend/drizzle/execution/drizzle-dispatch";
-import { ROOT_EXECUTION as root } from "../backend/drizzle/execution/transaction-execution";
-export function runAsRoot(handle: never, query: never): unknown {
-  return runOnSqliteHandle(root, handle, query);
-}
+import { ROOT_EXECUTION as root } from "./transaction-execution";
+export const leaked = root;
 `,
     ts.ScriptTarget.Latest,
     true,
@@ -204,33 +167,14 @@ export function runAsRoot(handle: never, query: never): unknown {
   expect(referenceCount(mutation, "ROOT_EXECUTION")).toBe(1);
 });
 
-it("re-exports the transaction execution module from no barrel", () => {
-  const reExports: string[] = [];
-  for (const filename of sourceFiles(SOURCE_ROOT)) {
-    const source = parse(filename);
-    for (const statement of source.statements) {
-      if (
-        ts.isExportDeclaration(statement) &&
-        statement.moduleSpecifier !== undefined &&
-        ts.isStringLiteral(statement.moduleSpecifier) &&
-        statement.moduleSpecifier.text.endsWith("/transaction-execution")
-      ) {
-        reExports.push(relative(filename));
-      }
-    }
-  }
-  expect(reExports).toEqual([]);
-});
-
-it("constructs execution adapters only at the pinned sites", () => {
-  expect(
-    callCounts(
-      new Set([
-        "createPostgresExecutionAdapter",
-        "createSqliteExecutionAdapter",
-      ]),
-    ),
-  ).toEqual(ADAPTER_CONSTRUCTIONS);
+it("refuses an execution adapter over a transaction handle without its transaction", () => {
+  const db = createTestDatabase();
+  const refusal = /built without the transaction it dispatches for/;
+  db.transaction((tx) => {
+    expect(() => createSqliteExecutionAdapter(tx)).toThrow(refusal);
+  });
+  // Over the database itself it dispatches on the root execution.
+  expect(() => createSqliteExecutionAdapter(db)).not.toThrow();
 });
 
 it("runs only the marker plant and the marker read on the commit-outcome evidence session", () => {

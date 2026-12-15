@@ -199,32 +199,24 @@ import {
   type VectorSearchParams,
 } from "../types";
 import {
-  allOnSqliteHandle,
-  awaitBuilderOn,
-  openDrizzleTransaction,
-  runOnSqliteHandle,
-} from "./execution/drizzle-dispatch";
-import { isLibsqlTransaction, isLocalLibsqlClient } from "./execution/libsql-client";
-import {
   type AnySqliteDatabase,
+  bindTransactionAdapter,
   createSqliteExecutionAdapter,
+  type ExecutableSql,
   getDurableObjectStorageClient,
   isBetterSqlite3Client,
   isBunSqliteClient,
+  isLibsqlTransaction,
+  isLocalLibsqlClient,
   isSqlJsClient,
+  openStorageTransaction,
   type SqliteExecutionAdapter,
   type SqliteExecutionProfile,
   type SqliteExecutionProfileHints,
-} from "./execution/sqlite-execution";
-import {
-  adoptCallerTransaction,
-  closeTransactionExecution,
-  type Execution,
-  mintTransactionExecution,
-  openStorageTransaction,
-  requireTransactionExecution,
-} from "./execution/transaction-execution";
-import { type ExecutableSql, toDrizzleSql } from "./execution/types";
+  type SqliteHandleDispatch,
+  toDrizzleSql,
+  transactionBackendHandleDispatch,
+} from "./execution";
 import {
   copyGraphTemplateContributionMarkersStatement,
   sqliteInstantiateGraphTemplateStatement,
@@ -235,7 +227,7 @@ import {
   mapVectorWriteError,
   vectorSlotFromParams,
 } from "./vector-runtime";
-export type { SqliteTransactionMode } from "./execution/sqlite-execution";
+export type { SqliteTransactionMode } from "./execution";
 import {
   createEdgeRowMapper,
   createNodeRowMapper,
@@ -958,13 +950,12 @@ function createSqliteOperationContext(
 }
 
 function createSqliteExecutionHelpers({
-  db,
   executionAdapter,
   serializedQueue,
   isClosed,
 }: Pick<
   SqliteOperationContext,
-  "db" | "executionAdapter" | "serializedQueue" | "isClosed"
+  "executionAdapter" | "serializedQueue" | "isClosed"
 >): SqliteExecutionHelpers {
   // CRUD statements route through the execution adapter's compiled path on
   // synchronous drivers so a repeated operation shape re-binds parameters
@@ -1045,11 +1036,7 @@ function createSqliteExecutionHelpers({
       serializedQueue,
       async () => {
         if (compiledRun === undefined) {
-          if (executionAdapter.runDrizzle === undefined) {
-            await runOnSqliteHandle(executionAdapter.execution, db, query);
-          } else {
-            await executionAdapter.runDrizzle(query);
-          }
+          await executionAdapter.runDrizzle(query);
           return;
         }
         await compiledRun(executionAdapter.compile(query));
@@ -1612,7 +1599,7 @@ function createSqliteOperationBackend(
  * one connection, and for a pooled file the mark refuses concurrent streams
  * conservatively rather than risk one waiting on the other's lock.
  */
-export { isLocalLibsqlClient } from "./execution/libsql-client";
+export { isLocalLibsqlClient } from "./execution";
 
 /**
  * Returns the single connection a Drizzle database serializes every statement
@@ -1732,25 +1719,32 @@ export function buildSqliteEngineProfile(
   const fulltextStrategy =
     options.fulltext === false ? undefined : (options.fulltext ?? fts5Strategy);
   const profileHints = options.executionProfile ?? {};
-  const executionAdapter = createSqliteExecutionAdapter(db, { profileHints });
   // Over a caller's transaction object, every statement this backend issues
-  // on it directly is a dispatch of the caller's native transaction: its
-  // execution is adopted once, here, so its DDL, statistics, catalog and
-  // query-builder routes are admitted like any transaction statement.
-  if (isSqliteTransactionHandle(db)) {
-    const callerHandle = sqliteNativeHandle(db, serializedResource);
-    executionAdapter.execution = adoptCallerTransaction(callerHandle);
+  // on it directly is a dispatch of the caller's native transaction: the
+  // adapter adopts it once, at construction, so its DDL, statistics, catalog
+  // and query-builder routes are admitted like any transaction statement.
+  const callerHandle =
+    isSqliteTransactionHandle(db) ?
+      sqliteNativeHandle(db, serializedResource)
+    : undefined;
+  const executionAdapter = createSqliteExecutionAdapter(db, {
+    profileHints,
+    ...(callerHandle === undefined ?
+      {}
+    : { scope: { kind: "caller-transaction", handle: callerHandle } }),
+  });
+  if (callerHandle !== undefined) {
     // The caller keeps the transaction object and can end it on its handle.
     markCallerHeldTransaction(
       resolveNativeTransactionStateOfHandle(callerHandle),
     );
   }
   /**
-   * The execution every statement this backend issues on `db` itself admits
-   * through: its DDL, statistics, catalog and query-builder routes. Captured
-   * here, before a transaction can lend a connection-shared adapter its own.
+   * The statements this backend issues on `db` itself: its DDL, statistics,
+   * catalog and query-builder routes, on the execution the adapter was built
+   * on even while a transaction has a connection-shared adapter on loan.
    */
-  const rootExecution = executionAdapter.execution;
+  const handleDispatch: SqliteHandleDispatch = executionAdapter.handle;
   const atomicSqlProgramExecutor =
     createAtomicSqlProgramExecutor(executionAdapter);
   const { isSync, transactionMode } = executionAdapter.profile;
@@ -1903,7 +1897,7 @@ export function buildSqliteEngineProfile(
     // while another call's savepoint unit is open on it.
     const refusal = sqliteRootStatementRefusal(db, serializedResource);
     if (refusal !== undefined) throw refusal;
-    await runOnSqliteHandle(rootExecution, db, sql.raw(ddl));
+    await handleDispatch.run(sql.raw(ddl));
   };
 
   // Deps for `createContributionMembers` (`./engine/members/contribution-members`),
@@ -1921,45 +1915,56 @@ export function buildSqliteEngineProfile(
     timestamps: SQLITE_CONTRIBUTION_MAT_TIMESTAMPS,
     contributionMarkerColumns: matTable,
     contributionMarkerRows: {
-      selectWhere: (condition) => awaitBuilderOn(rootExecution, db.select().from(matTable).where(condition)),
+      selectWhere: (condition) =>
+        handleDispatch.build((handle) =>
+          handle.select().from(matTable).where(condition),
+        ),
       async upsert(params) {
-        await awaitBuilderOn(rootExecution, db
-          .insert(matTable)
-          .values(
-            buildContributionInsertValues(
-              params,
-              SQLITE_CONTRIBUTION_MAT_TIMESTAMPS.encode,
-            ),
-          )
-          .onConflictDoUpdate({
-            target: [
-              matTable.graphId,
-              matTable.logicalName,
-              matTable.owner,
-              matTable.tableName,
-            ],
-            set: buildContributionOnConflictSet(
-              matTable.materializedAt,
-              params.materializedAt,
-            ),
-          }));
+        await handleDispatch.build((handle) =>
+          handle
+            .insert(matTable)
+            .values(
+              buildContributionInsertValues(
+                params,
+                SQLITE_CONTRIBUTION_MAT_TIMESTAMPS.encode,
+              ),
+            )
+            .onConflictDoUpdate({
+              target: [
+                matTable.graphId,
+                matTable.logicalName,
+                matTable.owner,
+                matTable.tableName,
+              ],
+              set: buildContributionOnConflictSet(
+                matTable.materializedAt,
+                params.materializedAt,
+              ),
+            }),
+        );
       },
       async deleteWhere(condition) {
-        await awaitBuilderOn(rootExecution, db.delete(matTable).where(condition));
+        await handleDispatch.build((handle) =>
+          handle.delete(matTable).where(condition),
+        );
       },
     },
     reconciliationMarkerColumns: tables.reconciliationMarkers,
     reconciliationMarkerRows: {
       selectWhere: (condition) =>
-        awaitBuilderOn(rootExecution, db.select().from(tables.reconciliationMarkers).where(condition)),
+        handleDispatch.build((handle) =>
+          handle.select().from(tables.reconciliationMarkers).where(condition),
+        ),
       async upsert(graphId, version) {
-        await awaitBuilderOn(rootExecution, db
-          .insert(tables.reconciliationMarkers)
-          .values({ graphId, reconciledToVersion: version })
-          .onConflictDoUpdate({
-            target: tables.reconciliationMarkers.graphId,
-            set: { reconciledToVersion: version },
-          }));
+        await handleDispatch.build((handle) =>
+          handle
+            .insert(tables.reconciliationMarkers)
+            .values({ graphId, reconciledToVersion: version })
+            .onConflictDoUpdate({
+              target: tables.reconciliationMarkers.graphId,
+              set: { reconciledToVersion: version },
+            }),
+        );
       },
     },
   };
@@ -2067,7 +2072,7 @@ export function buildSqliteEngineProfile(
           sql`PRAGMA table_info(${sql.identifier(tableName)})`,
         ),
       execute: async (statement: string) => {
-        await runOnSqliteHandle(rootExecution, db, sql.raw(statement));
+        await handleDispatch.run(sql.raw(statement));
       },
     };
   }
@@ -2099,13 +2104,11 @@ export function buildSqliteEngineProfile(
    * default, or a caller-owned transaction a schema-write adoption checks on.
    */
   async function readBaseSchemaVersion(
-    session: Pick<AnySqliteDatabase, "select"> = db,
-    sessionExecution: Execution = rootExecution,
+    session: SqliteHandleDispatch = handleDispatch,
   ): Promise<number | undefined> {
     try {
-      const rows = await awaitBuilderOn(
-        sessionExecution,
-        session
+      const rows = await session.build((handle) =>
+        handle
           .select({ version: tables.baseSchemaVersions.version })
           .from(tables.baseSchemaVersions)
           .where(eq(tables.baseSchemaVersions.installation, 1)),
@@ -2122,14 +2125,16 @@ export function buildSqliteEngineProfile(
   ): Promise<number | undefined> {
     const marker = tables.baseSchemaVersions;
     const timestamp = nowIso();
-    await awaitBuilderOn(rootExecution, db
-      .insert(marker)
-      .values({ installation: 1, version, updatedAt: timestamp })
-      .onConflictDoUpdate({
-        target: marker.installation,
-        set: { version, updatedAt: timestamp },
-        setWhere: lte(marker.version, version),
-      }));
+    await handleDispatch.build((handle) =>
+      handle
+        .insert(marker)
+        .values({ installation: 1, version, updatedAt: timestamp })
+        .onConflictDoUpdate({
+          target: marker.installation,
+          set: { version, updatedAt: timestamp },
+          setWhere: lte(marker.version, version),
+        }),
+    );
     // Read back on this backend's primary connection: remote adapters do not
     // all support RETURNING. The monotonic upsert plus same-primary read makes
     // this two-statement observation safe when a concurrent adopter is ahead.
@@ -2168,22 +2173,23 @@ export function buildSqliteEngineProfile(
     rowAccess: {
       async insertIgnoringConflict(params) {
         const t = tables.graphTemplates;
-        await awaitBuilderOn(rootExecution, db
-          .insert(t)
-          .values({
-            templateId: params.templateId,
-            schemaHash: params.schemaHash,
-            schemaDoc: JSON.stringify(params.schemaDoc),
-            createdAt: nowIso(),
-          })
-          .onConflictDoNothing());
+        await handleDispatch.build((handle) =>
+          handle
+            .insert(t)
+            .values({
+              templateId: params.templateId,
+              schemaHash: params.schemaHash,
+              schemaDoc: JSON.stringify(params.schemaDoc),
+              createdAt: nowIso(),
+            })
+            .onConflictDoNothing(),
+        );
       },
       async selectByTemplateId(templateId) {
         const t = tables.graphTemplates;
-        const templateRows = await awaitBuilderOn(rootExecution, db
-          .select()
-          .from(t)
-          .where(eq(t.templateId, templateId)));
+        const templateRows = await handleDispatch.build((handle) =>
+          handle.select().from(t).where(eq(t.templateId, templateId)),
+        );
         const row = templateRows.at(0);
         if (row === undefined) return;
         return {
@@ -2273,29 +2279,35 @@ export function buildSqliteEngineProfile(
     rowAccess: {
       async selectByIndexName(indexName) {
         const t = tables.indexMaterializations;
-        return awaitBuilderOn(rootExecution, db.select().from(t).where(eq(t.indexName, indexName)));
+        return handleDispatch.build((handle) =>
+          handle.select().from(t).where(eq(t.indexName, indexName)),
+        );
       },
       async selectByIndexNames(indexNames) {
         const t = tables.indexMaterializations;
-        return awaitBuilderOn(rootExecution, db
-          .select()
-          .from(t)
-          .where(inArray(t.indexName, [...indexNames])));
+        return handleDispatch.build((handle) =>
+          handle
+            .select()
+            .from(t)
+            .where(inArray(t.indexName, [...indexNames])),
+        );
       },
       async upsert(params) {
         const t = tables.indexMaterializations;
-        await awaitBuilderOn(rootExecution, db
-          .insert(t)
-          .values(
-            buildMaterializationInsertValues(
-              params,
-              SQLITE_INDEX_MAT_TIMESTAMPS.encode,
-            ),
-          )
-          .onConflictDoUpdate({
-            target: t.indexName,
-            set: buildMaterializationOnConflictSet(params.materializedAt),
-          }));
+        await handleDispatch.build((handle) =>
+          handle
+            .insert(t)
+            .values(
+              buildMaterializationInsertValues(
+                params,
+                SQLITE_INDEX_MAT_TIMESTAMPS.encode,
+              ),
+            )
+            .onConflictDoUpdate({
+              target: t.indexName,
+              set: buildMaterializationOnConflictSet(params.materializedAt),
+            }),
+        );
       },
     },
   };
@@ -2307,29 +2319,35 @@ export function buildSqliteEngineProfile(
     rowAccess: {
       async selectPending(graphId) {
         const t = tables.kindRemovals;
-        return awaitBuilderOn(rootExecution, db
-          .select()
-          .from(t)
-          .where(and(eq(t.graphId, graphId), isNull(t.removedAt))));
+        return handleDispatch.build((handle) =>
+          handle
+            .select()
+            .from(t)
+            .where(and(eq(t.graphId, graphId), isNull(t.removedAt))),
+        );
       },
       async selectAll(graphId) {
         const t = tables.kindRemovals;
-        return awaitBuilderOn(rootExecution, db.select().from(t).where(eq(t.graphId, graphId)));
+        return handleDispatch.build((handle) =>
+          handle.select().from(t).where(eq(t.graphId, graphId)),
+        );
       },
       async upsert(params: RecordKindRemovalParams) {
         const t = tables.kindRemovals;
-        await awaitBuilderOn(rootExecution, db
-          .insert(t)
-          .values(
-            buildKindRemovalInsertValues(
-              params,
-              SQLITE_KIND_REMOVAL_TIMESTAMPS.encode,
-            ),
-          )
-          .onConflictDoUpdate({
-            target: [t.graphId, t.kindName, t.entity, t.schemaVersion],
-            set: buildKindRemovalOnConflictSet(t.removedAt, params.removedAt),
-          }));
+        await handleDispatch.build((handle) =>
+          handle
+            .insert(t)
+            .values(
+              buildKindRemovalInsertValues(
+                params,
+                SQLITE_KIND_REMOVAL_TIMESTAMPS.encode,
+              ),
+            )
+            .onConflictDoUpdate({
+              target: [t.graphId, t.kindName, t.entity, t.schemaVersion],
+              set: buildKindRemovalOnConflictSet(t.removedAt, params.removedAt),
+            }),
+        );
       },
     },
   };
@@ -2409,32 +2427,14 @@ export function buildSqliteEngineProfile(
      * These are the hottest statements on the per-write path (every single
      * write is its own transaction). Local libsql also uses "sql" transaction
      * mode but is async (no compiled path) and keeps the drizzle fallback.
-     */
-    async function runDrizzleFrameStatement(query: SQL): Promise<void> {
-      await runOnSqliteHandle(rootExecution, db, query);
-    }
-
-    /**
+     *
      * The frame statements are the opener's own: they open and close the
      * transaction, so they are never dispatches of it, even while a
-     * transaction backend has the connection-shared adapter on loan. The
-     * compiled run executes synchronously within the call, so the root
-     * execution it runs on is restored before anything else can dispatch.
+     * transaction backend has the connection-shared adapter on loan
+     * (`runFrameStatement` runs them on the adapter's own execution).
      */
     function runFrameStatement(query: SQL): Promise<void> {
-      const compiledRun = executionAdapter.executeCompiledRun;
-      if (compiledRun === undefined) {
-        return runDrizzleFrameStatement(query);
-      }
-      const lent = executionAdapter.execution;
-      executionAdapter.execution = rootExecution;
-      try {
-        return compiledRun(executionAdapter.compile(query));
-      } catch (error) {
-        return rejectSyncError(error);
-      } finally {
-        executionAdapter.execution = lent;
-      }
+      return executionAdapter.runFrameStatement(query);
     }
 
     /**
@@ -2608,33 +2608,29 @@ export function buildSqliteEngineProfile(
       // BEGIN EXCLUSIVE; "immediate" is what we need to acquire a reserved
       // write lock at the start of the transaction.
       return runSqliteEngineTransaction(db, serializedResource, () =>
-        runWithSerializedQueue(
-          serializedQueue,
-          async () =>
-            openDrizzleTransaction(
-              rootExecution,
-              db,
-              async (tx: AnySqliteDatabase) => {
-                recordSqliteEngineSavepoint(db, tx, serializedResource);
-                const { backend: txBackend, closeStatements } =
-                  createTransactionBackend({
-                    serializedResource,
-                    db: tx,
-                    profileHints: { isSync },
-                    factory: transactionBackendFactory,
-                    contributionMaterializer: ctx.contributionMaterializer,
-                    gateFulltext: false,
-                    isFirstParty,
-                  });
-                return refuseDoomedCommit(
-                  txBackend,
-                  () => fn(txBackend),
-                  closeStatements,
-                  body,
-                );
-              },
-              { behavior: "immediate" },
-            ),
+        runWithSerializedQueue(serializedQueue, async () =>
+          handleDispatch.openTransaction(
+            async (tx: AnySqliteDatabase) => {
+              recordSqliteEngineSavepoint(db, tx, serializedResource);
+              const { backend: txBackend, closeStatements } =
+                createTransactionBackend({
+                  serializedResource,
+                  db: tx,
+                  profileHints: { isSync },
+                  factory: transactionBackendFactory,
+                  contributionMaterializer: ctx.contributionMaterializer,
+                  gateFulltext: false,
+                  isFirstParty,
+                });
+              return refuseDoomedCommit(
+                txBackend,
+                () => fn(txBackend),
+                closeStatements,
+                body,
+              );
+            },
+            { behavior: "immediate" },
+          ),
         ),
       );
     }
@@ -2830,43 +2826,39 @@ export function buildSqliteEngineProfile(
           // transactionMode === "drizzle". Read-only work uses a deferred snapshot;
           // business transactions retain BEGIN IMMEDIATE for safe lock upgrades.
           return runSqliteEngineTransaction(db, serializedResource, () =>
-            runWithSerializedQueue(
-              serializedQueue,
-              async () =>
-                openDrizzleTransaction(
-                  rootExecution,
-                  db,
-                  async (tx: AnySqliteDatabase) => {
-                    recordSqliteEngineSavepoint(db, tx, serializedResource);
-                    const { backend: txBackend, closeStatements } =
-                      bindTransactionBackend(tx, isFirstParty);
-                    const target = markSchemaFencedInsertEligibleUnderFence(
-                      txBackend,
-                      fencePlan,
-                    );
-                    // A nested opener creates a savepoint. Only the top-level
-                    // libSQL default write opener pins a new writer here.
-                    const reservedWriter =
-                      writeTransaction &&
-                      !isSqliteTransactionHandle(db) &&
-                      pinnedLibsqlTransaction(tx) !== undefined;
-                    // Doomed by any session of it, Drizzle rolls it back.
-                    return refuseDoomedCommit(
-                      txBackend,
-                      () =>
-                        reservedWriter ?
-                          withOwnedSqliteWriterSlot(target, () =>
-                            callback(target, tx),
-                          )
-                        : callback(target, tx),
-                      closeStatements,
-                      body,
-                    );
-                  },
-                  {
-                    behavior: writeTransaction ? "immediate" : "deferred",
-                  },
-                ),
+            runWithSerializedQueue(serializedQueue, async () =>
+              handleDispatch.openTransaction(
+                async (tx: AnySqliteDatabase) => {
+                  recordSqliteEngineSavepoint(db, tx, serializedResource);
+                  const { backend: txBackend, closeStatements } =
+                    bindTransactionBackend(tx, isFirstParty);
+                  const target = markSchemaFencedInsertEligibleUnderFence(
+                    txBackend,
+                    fencePlan,
+                  );
+                  // A nested opener creates a savepoint. Only the top-level
+                  // libSQL default write opener pins a new writer here.
+                  const reservedWriter =
+                    writeTransaction &&
+                    !isSqliteTransactionHandle(db) &&
+                    pinnedLibsqlTransaction(tx) !== undefined;
+                  // Doomed by any session of it, Drizzle rolls it back.
+                  return refuseDoomedCommit(
+                    txBackend,
+                    () =>
+                      reservedWriter ?
+                        withOwnedSqliteWriterSlot(target, () =>
+                          callback(target, tx),
+                        )
+                      : callback(target, tx),
+                    closeStatements,
+                    body,
+                  );
+                },
+                {
+                  behavior: writeTransaction ? "immediate" : "deferred",
+                },
+              ),
             ),
           );
         },
@@ -2966,7 +2958,9 @@ export function buildSqliteEngineProfile(
                 const backend = bindPrivilegedTransactionBackend(externalTx);
                 // The caller keeps `externalTx` and can end the transaction
                 // on it.
-                markCallerHeldTransaction(resolveNativeTransactionState(backend));
+                markCallerHeldTransaction(
+                  resolveNativeTransactionState(backend),
+                );
                 if (!(await backend.tableExists(tableNames.nodes))) {
                   throw new ConfigurationError(
                     "Schema adoption requires TypeGraph bootstrap storage before the caller transaction.",
@@ -2978,13 +2972,16 @@ export function buildSqliteEngineProfile(
                 // caller's transaction, as everything this adoption decides is.
                 // Every statement this adoption issues on the caller's
                 // transaction is a dispatch of the transaction it adopts.
-                const adoptedExecution = requireTransactionExecution(backend);
-                assertBaseSchemaVersionCurrent(
-                  await readBaseSchemaVersion(externalTx, adoptedExecution),
+                const adoptedDispatch = transactionBackendHandleDispatch(
+                  backend,
+                  externalTx,
                 );
-                const [busyTimeout] = await allOnSqliteHandle<{
+                assertBaseSchemaVersionCurrent(
+                  await readBaseSchemaVersion(adoptedDispatch),
+                );
+                const [busyTimeout] = await adoptedDispatch.all<{
                   timeout: number;
-                }>(adoptedExecution, externalTx, sql`PRAGMA busy_timeout`);
+                }>(sql`PRAGMA busy_timeout`);
                 if (
                   busyTimeout === undefined ||
                   !Number.isFinite(busyTimeout.timeout)
@@ -2998,9 +2995,7 @@ export function buildSqliteEngineProfile(
                   busyTimeout.timeout,
                   options.waitBudgetMs,
                 );
-                await runOnSqliteHandle(
-                  adoptedExecution,
-                  externalTx,
+                await adoptedDispatch.run(
                   sql.raw(`PRAGMA busy_timeout = ${effectiveTimeout}`),
                 );
                 const deadline = performance.now() + options.waitBudgetMs;
@@ -3020,9 +3015,7 @@ export function buildSqliteEngineProfile(
                 try {
                   // busy_timeout belongs to the connection, not the transaction;
                   // even a failed or rolled-back frame must leave it unchanged.
-                  await runOnSqliteHandle(
-                    adoptedExecution,
-                    externalTx,
+                  await adoptedDispatch.run(
                     sql.raw(`PRAGMA busy_timeout = ${busyTimeout.timeout}`),
                   );
                 } catch (restoreError) {
@@ -3134,7 +3127,9 @@ export function buildSqliteEngineProfile(
           // `sql.raw` is safe; SQLite's `PRAGMA` does not accept bound
           // parameters for its value.
           try {
-            await runOnSqliteHandle(rootExecution, db, portableSql`PRAGMA analysis_limit = ${portableSql.raw(String(SQLITE_ANALYZE_ROW_LIMIT))}`);
+            await handleDispatch.run(
+              portableSql`PRAGMA analysis_limit = ${portableSql.raw(String(SQLITE_ANALYZE_ROW_LIMIT))}`,
+            );
           } catch (error) {
             // Cloudflare D1 and Durable Object SQLite reject this performance-only
             // tuning PRAGMA through their authorizer. Continue with scoped ANALYZE,
@@ -3142,7 +3137,9 @@ export function buildSqliteEngineProfile(
             if (!isSqliteNotAuthorizedError(error)) throw error;
           }
           for (const tableName of coreAnalyzeTables) {
-            await runOnSqliteHandle(rootExecution, db, portableSql`ANALYZE ${portableSql.identifier(tableName)}`);
+            await handleDispatch.run(
+              portableSql`ANALYZE ${portableSql.identifier(tableName)}`,
+            );
           }
           // The recorded and identity relations may be absent on a schema
           // created before recorded-time history or Operational Identity landed
@@ -3150,7 +3147,9 @@ export function buildSqliteEngineProfile(
           // table errors, so skip those.
           for (const tableName of guardedAnalyzeTables) {
             try {
-              await runOnSqliteHandle(rootExecution, db, portableSql`ANALYZE ${portableSql.identifier(tableName)}`);
+              await handleDispatch.run(
+                portableSql`ANALYZE ${portableSql.identifier(tableName)}`,
+              );
             } catch (error) {
               if (!isMissingTableError(error)) throw error;
             }
@@ -3188,7 +3187,7 @@ export function buildSqliteEngineProfile(
               const result = await fn(
                 createSqliteTrustedImportSession(
                   executionAdapter,
-                  requireTransactionExecution(tx),
+                  tx,
                   tableNames,
                 ),
               );
@@ -3291,6 +3290,7 @@ function createTransactionBackend(
     options.executionAdapter ??
     createSqliteExecutionAdapter(options.db, {
       profileHints: options.profileHints,
+      scope: { kind: "opening-transaction" },
     });
 
   // The transaction-scoped backend shares the outer backend's
@@ -3354,13 +3354,11 @@ function createTransactionBackend(
   // own execution (`transaction-execution.ts`), minted here and kept on this
   // backend's lazy state for the gate that binds it. A connection-shared
   // adapter returns to its resting execution once the transaction closes.
-  const execution = mintTransactionExecution(
-    txBackend,
+  const closeExecution = bindTransactionAdapter(
     txExecutionAdapter,
+    txBackend,
     recordSqliteNativeTransaction(txBackend, options),
   );
-  const restingExecution = txExecutionAdapter.execution;
-  txExecutionAdapter.execution = execution;
   const finalBackend =
     options.isFirstParty ? markFirstPartyFactory(txBackend) : txBackend;
   registerBundledTransactionBackend(finalBackend);
@@ -3368,15 +3366,9 @@ function createTransactionBackend(
     backend: finalBackend,
     closeStatements: () => {
       closed = true;
-      closeTransactionExecution(execution);
-      // A connection-shared adapter runs the frame's own COMMIT or ROLLBACK
-      // next, on its resting execution.
-      if (
-        options.executionAdapter !== undefined &&
-        txExecutionAdapter.execution === execution
-      ) {
-        txExecutionAdapter.execution = restingExecution;
-      }
+      // A connection-shared adapter returns to its own execution and runs
+      // the frame's own COMMIT or ROLLBACK next.
+      closeExecution();
       return Promise.resolve();
     },
   };

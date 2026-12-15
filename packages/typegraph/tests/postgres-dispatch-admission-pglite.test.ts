@@ -18,6 +18,7 @@ import { createSerialExecutionAdapter } from "../src/backend/drizzle/execution/s
 import {
   closeTransactionExecution,
   mintBoundTransactionExecution,
+  setAdapterExecution,
 } from "../src/backend/drizzle/execution/transaction-execution";
 import { TransactionClosedError, TransactionDoomedError } from "../src/errors";
 import {
@@ -110,7 +111,7 @@ function bind(
       (native?.untrustedRan === true && engineReads++ === 0),
   );
   if (options.closed === true) closeTransactionExecution(execution);
-  adapter.execution = execution;
+  setAdapterExecution(adapter, execution);
 }
 
 function deferred(): Readonly<{ promise: Promise<void>; resolve: () => void }> {

@@ -2,7 +2,10 @@ import { describe, expect, it } from "vitest";
 
 import { type AnyPgDatabase } from "../src/backend/drizzle/execution/postgres-execution";
 import { createPostgresTransactionSession } from "../src/backend/drizzle/execution/postgres-transaction-session";
-import { mintBoundTransactionExecution } from "../src/backend/drizzle/execution/transaction-execution";
+import {
+  mintBoundTransactionExecution,
+  setAdapterExecution,
+} from "../src/backend/drizzle/execution/transaction-execution";
 import { admitDispatch } from "../src/backend/transaction-gate";
 import { CompilerInvariantError, TransactionDoomedError } from "../src/errors";
 import { resolveNativeTransactionState } from "../src/store/native-transaction-state";
@@ -63,8 +66,8 @@ function createRecordedSession(openerFailure?: () => Error | undefined) {
   );
   const native = resolveNativeTransactionState({});
   const execution = mintBoundTransactionExecution(native, undefined);
-  session.outerOperation.execution = execution;
-  session.outerCompiled.execution = execution;
+  setAdapterExecution(session.outerOperation, execution);
+  setAdapterExecution(session.outerCompiled, execution);
   const executeCompiled = requireDefined(session.compiled.executeCompiled);
   return {
     log,

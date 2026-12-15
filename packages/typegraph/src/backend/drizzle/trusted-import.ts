@@ -13,8 +13,7 @@ import type {
   TransactionBackend,
   TrustedImportSession,
 } from "../types";
-import type { SqliteExecutionAdapter } from "./execution/sqlite-execution";
-import type { TransactionExecution } from "./execution/transaction-execution";
+import type { SqliteExecutionAdapter } from "./execution";
 
 type TrustedImportTableNames = Readonly<{
   nodes: string;
@@ -292,7 +291,7 @@ function postgresArray(values: readonly (string | null)[]): string {
  */
 export function createSqliteTrustedImportSession(
   executionAdapter: SqliteExecutionAdapter,
-  binding: TransactionExecution,
+  transactionBackend: TransactionBackend,
   tableNames: TrustedImportTableNames,
 ): TrustedImportSession {
   const executePreparedRunBatch = executionAdapter.executePreparedRunBatch;
@@ -315,7 +314,7 @@ export function createSqliteTrustedImportSession(
       if (params.length === 0) return;
       const timestamp = new Date().toISOString();
       await executePreparedRunBatch(
-        binding,
+        transactionBackend,
         nodeSql,
         params.map((item) => [
           item.graphId,
@@ -337,7 +336,7 @@ export function createSqliteTrustedImportSession(
       if (params.length === 0) return;
       const timestamp = new Date().toISOString();
       await executePreparedRunBatch(
-        binding,
+        transactionBackend,
         edgeSql,
         params.map((item) => [
           item.graphId,

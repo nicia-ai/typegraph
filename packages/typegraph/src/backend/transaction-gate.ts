@@ -104,10 +104,9 @@ import {
   carryBackendEvidenceForGate,
 } from "./derive-backend";
 import {
-  bindTransactionExecution,
-  executionProbe,
-  transactionExecutionOf,
-} from "./drizzle/execution/transaction-execution";
+  backendExecutionProbe,
+  bindBackendExecution,
+} from "./drizzle/execution/transaction-binding";
 import {
   getAttachedLazyBackendGateState,
   getLazyBackendShapeToken,
@@ -936,10 +935,12 @@ function admitMember(
  * its executor. `undefined` on a backend with no bundled base (a fully
  * custom one), where the probe fails closed.
  */
-function probeCapability(state: GateState): ReturnType<typeof executionProbe> {
+function probeCapability(
+  state: GateState,
+): ReturnType<typeof backendExecutionProbe> {
   const owner = state.bundledSavepointOwner;
   if (owner === undefined) return undefined;
-  return executionProbe(transactionExecutionOf(owner), state.native);
+  return backendExecutionProbe(owner, state.native);
 }
 
 /**
@@ -2966,8 +2967,7 @@ export function wrapTransactionWithGate<Engine extends TransactionBackend>(
   native: NativeTransactionState,
   trustTarget?: { untrustedReadMembers: boolean },
 ): Engine {
-  const execution = transactionExecutionOf(raw);
-  if (execution !== undefined) bindTransactionExecution(execution, native);
+  bindBackendExecution(raw, native);
   let lazyState: GateState | undefined;
   const lazyAttempt = tryAttachBundledLazyGate(
     raw,

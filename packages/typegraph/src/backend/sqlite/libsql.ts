@@ -40,15 +40,12 @@ import {
 } from "../drizzle/ddl";
 import {
   type AnySqliteDatabase,
-  ORDERED_AGGREGATE_PROBE_SQL,
+  detectLibsqlOrderedAggregates,
+  detectLibsqlTransactionMode,
+  executeLibsqlProvisioningStatement,
+  runLibsqlProvisioningScript,
 } from "../drizzle/execution";
 export type { AnySqliteDatabase } from "../drizzle/execution";
-import { detectLibsqlTransactionMode } from "../drizzle/execution/libsql-client";
-import {
-  executeOnClient,
-  executeScriptOnClient,
-  ROOT_EXECUTION,
-} from "../drizzle/execution/transaction-execution";
 import {
   createSqliteBackend,
   type SqliteTables,
@@ -86,15 +83,14 @@ async function installLibsqlBaseSchema(
         recordedAnchorRetentionColumnAdoption(clockTable),
         {
           async readColumns() {
-            const result = await executeOnClient(
-              ROOT_EXECUTION,
+            const result = await executeLibsqlProvisioningStatement(
               client,
               `PRAGMA table_info(${quoteDdlIdentifier(clockTable)})`,
             );
             return result.rows.map((row) => ({ name: row["name"] }));
           },
           async execute(statement) {
-            await executeOnClient(ROOT_EXECUTION, client, statement);
+            await executeLibsqlProvisioningStatement(client, statement);
           },
         },
       );
@@ -102,7 +98,7 @@ async function installLibsqlBaseSchema(
   }
   const installationSql = generateSqliteMigrationSQL(tables);
   try {
-    await executeScriptOnClient(ROOT_EXECUTION, client, installationSql);
+    await runLibsqlProvisioningScript(client, installationSql);
     await assertCurrent();
   } catch (error) {
     const requiresLifecycleAdoption =
@@ -116,15 +112,6 @@ async function installLibsqlBaseSchema(
     // marker-error arm is intentionally dormant at v1: it becomes reachable
     // when a later release can observe a missing or stale older marker.
     await requireDefined(backend.bootstrapTables)();
-  }
-}
-
-async function detectOrderedAggregates(client: Client): Promise<boolean> {
-  try {
-    await executeOnClient(ROOT_EXECUTION, client, ORDERED_AGGREGATE_PROBE_SQL);
-    return true;
-  } catch {
-    return false;
   }
 }
 
@@ -208,7 +195,7 @@ export async function createLibsqlBackend(
   const tables = options.tables ?? defaultTables;
   const db = drizzle(client);
   const transactionMode = await detectLibsqlTransactionMode(client);
-  const orderedAggregates = await detectOrderedAggregates(client);
+  const orderedAggregates = await detectLibsqlOrderedAggregates(client);
   const backend = createSqliteBackend(db, {
     ...(options.schemaProvisioning === undefined ?
       {}

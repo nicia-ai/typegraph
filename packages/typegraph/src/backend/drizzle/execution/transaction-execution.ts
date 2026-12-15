@@ -23,7 +23,10 @@
  * An object without the brand (a forged one) is refused before any SQL.
  */
 
-import { CompilerInvariantError, TransactionClosedError } from "../../../errors";
+import {
+  CompilerInvariantError,
+  TransactionClosedError,
+} from "../../../errors";
 import type { SqlFragment } from "../../../query/sql-fragment";
 import {
   type NativeTransactionState,
@@ -139,20 +142,54 @@ function recordNative(record: ExecutionRecord): NativeTransactionState {
  * `engineOpen` as the driver's engine-open reading and `executor` as the
  * transaction's liveness-probe capability. Kept on `backend` for the gate
  * and the transaction's own trusted import.
+ *
+ * Without a backend the execution is pending: every dispatch through it is
+ * refused until {@link bindPendingTransactionExecution} binds it to the
+ * transaction backend built over it. An adapter for a transaction that is
+ * being opened carries it from construction, so no statement it sends before
+ * the binding can run as anything but a refused dispatch.
  */
 export function mintTransactionExecution(
-  backend: object,
-  executor: ProbeExecutor,
+  backend: object | undefined,
+  executor: ProbeExecutor | undefined,
   engineOpen: (() => boolean) | undefined,
 ): TransactionExecution {
   const record = createRecord("transaction", undefined, backend, engineOpen);
   record.executor = executor;
+  if (backend !== undefined) attachToBackend(backend, record);
+  return record as unknown as TransactionExecution;
+}
+
+function attachToBackend(backend: object, record: ExecutionRecord): void {
   if (!attachLazyBackendExecution(backend, record)) {
     throw new CompilerInvariantError(
       "A bundled transaction backend has no lazy state to keep its transaction execution on.",
     );
   }
-  return record as unknown as TransactionExecution;
+}
+
+/**
+ * Binds `execution`, pending since {@link mintTransactionExecution} minted it
+ * without a backend, to the transaction backend `backend` built over it, with
+ * `executor` as its liveness-probe capability and `engineOpen` as the
+ * driver's engine-open reading. An execution binds once.
+ */
+export function bindPendingTransactionExecution(
+  execution: TransactionExecution,
+  backend: object,
+  executor: ProbeExecutor,
+  engineOpen: (() => boolean) | undefined,
+): void {
+  const record = execution as unknown as ExecutionRecord;
+  if (record.nativeSource !== undefined || record.native !== undefined) {
+    throw new CompilerInvariantError(
+      "A transaction execution was bound to a second transaction backend.",
+    );
+  }
+  record.nativeSource = backend;
+  record.executor = executor;
+  record.engineOpen = engineOpen;
+  attachToBackend(backend, record);
 }
 
 /**
@@ -273,6 +310,19 @@ export function executionProbe(
   };
 }
 
+/**
+ * Whether `execution` is a transaction execution still waiting for the
+ * backend it was minted for ({@link bindPendingTransactionExecution}).
+ */
+export function isPendingTransactionExecution(execution: Execution): boolean {
+  const record = transactionRecord(execution);
+  return (
+    record !== undefined &&
+    record.native === undefined &&
+    record.nativeSource === undefined
+  );
+}
+
 /** Whether `execution` is a transaction's (not the root execution). */
 export function isTransactionExecution(
   execution: Execution,
@@ -293,13 +343,7 @@ export function admitExecutionDispatch(
   const record = transactionRecord(execution);
   if (record === undefined) return undefined;
   if (record.closed) throw new TransactionClosedError();
-  admitDispatch(
-    recordNative(record),
-    kind,
-    false,
-    record.engineOpen,
-    cleanup,
-  );
+  admitDispatch(recordNative(record), kind, false, record.engineOpen, cleanup);
   return kind;
 }
 
@@ -423,6 +467,97 @@ function takeCleanupGrant(
   return cleanup;
 }
 
+/**
+ * Sets the execution `adapter` admits its dispatches through. Only the
+ * execution module assigns one: outside it an adapter's execution is read-only.
+ */
+export function setAdapterExecution(
+  adapter: Readonly<{ execution: Execution }>,
+  execution: Execution,
+): void {
+  (adapter as { execution: Execution }).execution = execution;
+}
+
+/**
+ * What one physical dispatch admits: its kind, stated; a compiled statement
+ * (its kind read from its SQL, and the cleanup grant `compile` resolved for
+ * that exact object); or an uncompiled `query` whose leading SQL text is
+ * `sqlText` (its cleanup grant carried by the query itself).
+ */
+export type DispatchStatement =
+  | DispatchKind
+  | Readonly<{ sql: string }>
+  | Readonly<{ query: object; sqlText: string }>;
+
+function admitStatement(
+  execution: Execution,
+  statement: DispatchStatement,
+): DispatchKind | undefined {
+  if (typeof statement === "string") {
+    return admitExecutionDispatch(execution, statement);
+  }
+  return "query" in statement ?
+      admitQueryDispatch(execution, statement.query, statement.sqlText)
+    : admitCompiledDispatch(execution, statement);
+}
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (
+    ((typeof value === "object" && value !== null) ||
+      typeof value === "function") &&
+    typeof (value as Readonly<{ then?: unknown }>).then === "function"
+  );
+}
+
+async function classifyRejection<T>(
+  execution: Execution,
+  kind: DispatchKind,
+  pending: PromiseLike<T>,
+  passesThrough: ((error: unknown) => boolean) | undefined,
+): Promise<T> {
+  try {
+    return await pending;
+  } catch (error) {
+    if (passesThrough?.(error) !== true) {
+      rejectExecutionDispatch(execution, kind, error);
+    }
+    throw error;
+  }
+}
+
+/**
+ * THE admit-then-dispatch primitive: every driver call of the execution
+ * module is the one call `send` makes. `statement` is admitted on `execution`
+ * (D1/D2′) immediately before `send` runs, so a refusal sends nothing; a
+ * driver rejection, thrown synchronously or by the promise `send` returns, is
+ * recorded on `execution` in the driver's own turn (D3) unless
+ * `passesThrough` names it an error the driver only relays (a scope body's
+ * own failure). On the root execution nothing is admitted or recorded.
+ *
+ * A promise-like result is returned as a promise of its value.
+ */
+export function admitThenDispatch<T>(
+  execution: Execution,
+  statement: DispatchStatement,
+  send: () => T,
+  passesThrough?: (error: unknown) => boolean,
+): T {
+  const kind = admitStatement(execution, statement);
+  if (kind === undefined) return send();
+  let result: T;
+  try {
+    result = send();
+  } catch (error) {
+    if (passesThrough?.(error) !== true) {
+      rejectExecutionDispatch(execution, kind, error);
+    }
+    throw error;
+  }
+  return isThenable(result) ?
+      (classifyRejection(execution, kind, result, passesThrough) as T)
+    : result;
+}
+
 /** A Durable Object storage client's async transaction runner. */
 type StorageTransactionRunner = Readonly<{
   transaction: <T>(run: () => Promise<T>) => Promise<T>;
@@ -437,60 +572,7 @@ export function openStorageTransaction<T>(
   storage: StorageTransactionRunner,
   run: () => Promise<T>,
 ): Promise<T> {
-  return storage.transaction(run);
-}
-
-/** A driver client that executes one SQL text (libSQL `execute`). */
-type TextExecuteClient<TResult> = Readonly<{
-  execute: (statement: string) => Promise<TResult>;
-}>;
-
-/**
- * Executes the SQL text `statement` on the driver client `client`, a
- * dispatch admitted on `execution` whose rejection is recorded in its own
- * turn. Returns the driver's raw result.
- */
-export async function executeOnClient<TResult>(
-  execution: Execution,
-  client: TextExecuteClient<TResult>,
-  statement: string,
-): Promise<TResult> {
-  const kind = admitExecutionDispatch(
-    execution,
-    classifyDispatchSql(statement),
+  return admitThenDispatch(ROOT_EXECUTION, "control", () =>
+    storage.transaction(run),
   );
-  try {
-    return await client.execute(statement);
-  } catch (error) {
-    if (kind !== undefined) rejectExecutionDispatch(execution, kind, error);
-    throw error;
-  }
-}
-
-/**
- * A driver client that runs a multi-statement script in one round trip:
- * libSQL's `executeMultiple` or PGlite's `exec`.
- */
-type ScriptClient =
-  | Readonly<{ executeMultiple: (script: string) => Promise<unknown> }>
-  | Readonly<{ exec: (script: string) => Promise<unknown> }>;
-
-/**
- * Runs the multi-statement script `script` on `client`: provisioning DDL, one
- * effect-bearing dispatch admitted on `execution` and recorded on rejection.
- */
-export async function executeScriptOnClient(
-  execution: Execution,
-  client: ScriptClient,
-  script: string,
-): Promise<void> {
-  const kind = admitExecutionDispatch(execution, "effect");
-  try {
-    await ("executeMultiple" in client ?
-      client.executeMultiple(script)
-    : client.exec(script));
-  } catch (error) {
-    if (kind !== undefined) rejectExecutionDispatch(execution, kind, error);
-    throw error;
-  }
 }

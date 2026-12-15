@@ -49,11 +49,10 @@ import {
   generatePostgresMigrationSQL,
   generateVectorlessPostgresMigrationSQL,
 } from "../drizzle/ddl";
-import { type AnyPgTransaction } from "../drizzle/execution";
 import {
-  executeScriptOnClient,
-  ROOT_EXECUTION,
-} from "../drizzle/execution/transaction-execution";
+  type AnyPgTransaction,
+  runPgliteProvisioningScript,
+} from "../drizzle/execution";
 export type { AnyPgDatabase, AnyPgTransaction } from "../drizzle/execution";
 import {
   createPostgresBackend,
@@ -220,7 +219,7 @@ export async function createLocalPgliteBackend(
       vectorEnabled ?
         generatePostgresMigrationSQL(tables, options.fulltext)
       : generateVectorlessPostgresMigrationSQL(tables, options.fulltext);
-    await executeScriptOnClient(ROOT_EXECUTION, client, migrationSql);
+    await runPgliteProvisioningScript(client, migrationSql);
 
     const db = drizzle(client);
     const backend = createPostgresBackend(db, {

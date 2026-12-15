@@ -75,6 +75,14 @@ vi.mock(
         counters.adapters += 1;
         return original.createPostgresExecutionAdapter(...args);
       },
+      // The execution module's own construction on an execution it holds
+      // (a transaction session's adapters, the commit-outcome evidence).
+      createPostgresExecutionAdapterOn(
+        ...args: Parameters<typeof original.createPostgresExecutionAdapterOn>
+      ) {
+        counters.adapters += 1;
+        return original.createPostgresExecutionAdapterOn(...args);
+      },
     };
   },
 );
@@ -96,17 +104,18 @@ vi.mock(
 );
 
 // The execution module's admission entry points, each imported across the
-// module boundary by the adapters and `drizzle-dispatch.ts`: every call on a
+// module boundary by the adapters and `handle-dispatch.ts`: every call on a
 // transaction's execution is one admission of one physical dispatch (the
-// module's own delegation between them is not intercepted, so nothing is
-// counted twice). One transaction execution record is minted per opened
-// transaction.
+// module's own delegation between them, `admitThenDispatch` admitting
+// through them, is not intercepted, so nothing is counted twice). One
+// transaction execution record is minted per opened transaction.
 vi.mock(
   "../src/backend/drizzle/execution/transaction-execution",
   async (importOriginal) => {
     const original = await importOriginal<typeof TransactionExecution>();
     const counted: Record<string, unknown> = { ...original };
     for (const name of [
+      "admitThenDispatch",
       "admitExecutionDispatch",
       "admitNativeBatchDispatch",
       "admitCompiledDispatch",

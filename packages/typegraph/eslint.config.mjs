@@ -571,7 +571,7 @@ export const DRIZZLE_ZONE = [
     reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
   },
   {
-    file: "src/backend/drizzle/execution/drizzle-dispatch.ts",
+    file: "src/backend/drizzle/execution/handle-dispatch.ts",
     reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
   },
   {

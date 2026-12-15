@@ -100,7 +100,7 @@ import {
 import {
   type AnyPgDatabase,
   type AnyPgTransaction,
-  createPostgresExecutionAdapter,
+  createPostgresExecutionAdapterOn,
   getPgliteClient,
   getPinnedPostgresTransactionClient,
   getPinnedPostgresTransactionConnection,
@@ -110,6 +110,7 @@ import {
   replacePinnedPostgresTransactionClient,
 } from "./postgres-execution";
 import { createSerialExecutionAdapter } from "./statement-queue";
+import { ROOT_EXECUTION } from "./transaction-execution";
 
 /**
  * The transaction-local setting that carries the marker. Namespaced so it
@@ -765,8 +766,11 @@ async function createTransactionEvidence(
   observed: ObservedClient | undefined,
   plantUpFront: boolean,
 ): Promise<TransactionEvidenceSession> {
+  // The evidence statements are the opener's own, never dispatches of the
+  // transaction they witness (bootstrap; pinned by
+  // tests/root-execution-boundary.test.ts).
   const session = createSerialExecutionAdapter(
-    createPostgresExecutionAdapter(transaction),
+    createPostgresExecutionAdapterOn(ROOT_EXECUTION, transaction),
     getPinnedPostgresTransactionConnection(transaction) ?? transaction,
   );
   // This attempt's marker value, once something planted it.

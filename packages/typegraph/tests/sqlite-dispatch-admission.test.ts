@@ -14,8 +14,9 @@ import {
 import {
   closeTransactionExecution,
   mintBoundTransactionExecution,
-  type TransactionExecution,
+  setAdapterExecution,
 } from "../src/backend/drizzle/execution/transaction-execution";
+import { nativeTransactionRegistry } from "../src/backend/native-transaction-registry";
 import { TransactionClosedError, TransactionDoomedError } from "../src/errors";
 import {
   markNativeTransactionEngineEnded,
@@ -85,7 +86,11 @@ const ENTRY_POINTS: readonly EntryPoint[] = [
     driver: "compiled",
     dispatch: (adapter, id) =>
       requireMember(adapter.executePreparedRunBatch, "executePreparedRunBatch")(
-        adapter.execution as TransactionExecution,
+        // The transaction backend the batch's binding is kept on.
+        {
+          [nativeTransactionRegistry.transactionExecutionKey]:
+            adapter.execution,
+        },
         "INSERT INTO admission_rows (id) VALUES (?)",
         [[id]],
       ),
@@ -148,7 +153,7 @@ function bind(
   );
   if (options.closed === true) closeTransactionExecution(execution);
   // The execution adapter's execution is the one mutable member.
-  adapter.execution = execution;
+  setAdapterExecution(adapter, execution);
 }
 
 /** The dispatch's synchronous throw or eventual rejection, if any. */

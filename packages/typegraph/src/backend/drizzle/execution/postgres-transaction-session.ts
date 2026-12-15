@@ -1,8 +1,9 @@
 import { CompilerInvariantError } from "../../../errors";
+import type { NativeHandle } from "../../native-transaction-handle";
 import { type DriverSavepointScope } from "../../session-savepoint";
 import {
   type AnyPgDatabase,
-  createPostgresExecutionAdapter,
+  createPostgresExecutionAdapterOn,
   getPinnedPostgresTransactionClient,
   isPostgresJsClient,
   type PostgresDispatchAdapter,
@@ -10,7 +11,12 @@ import {
 } from "./postgres-execution";
 import {
   admitExecutionDispatch,
-  rejectExecutionDispatch,
+  admitThenDispatch,
+  adoptCallerTransaction,
+  bindPendingTransactionExecution,
+  type Execution,
+  isPendingTransactionExecution,
+  mintTransactionExecution,
 } from "./transaction-execution";
 import type {
   CompiledSqlQuery,
@@ -60,13 +66,14 @@ type PostgresTransactionSession = Readonly<{
 }>;
 
 function bindScopeExecution(
+  execution: Execution,
   db: AnyPgDatabase,
   options: PostgresExecutionAdapterOptions | undefined,
 ): ScopeExecution {
   return {
     db,
-    operation: createPostgresExecutionAdapter(db, options),
-    compiled: createPostgresExecutionAdapter(db, {
+    operation: createPostgresExecutionAdapterOn(execution, db, options),
+    compiled: createPostgresExecutionAdapterOn(execution, db, {
       ...options,
       useTransactionClient: true,
     }),
@@ -126,9 +133,10 @@ function routeThroughCurrentScope(
             execute<TRow>(
               params: readonly unknown[],
             ): Promise<readonly TRow[]> {
-              return requireScopeMember(current().prepare, "prepare")(
-                sqlText,
-              ).execute<TRow>(params);
+              return requireScopeMember(
+                current().prepare,
+                "prepare",
+              )(sqlText).execute<TRow>(params);
             },
           };
         },
@@ -136,11 +144,23 @@ function routeThroughCurrentScope(
   };
 }
 
+/**
+ * The session of the transaction `db` is a handle of. Its adapters dispatch
+ * on the caller's transaction `callerTransaction` names, adopted here; or,
+ * without one, on the execution of the transaction backend built over the
+ * session, which binds it ({@link bindTransactionSession}) and until then
+ * refuses every dispatch.
+ */
 export function createPostgresTransactionSession(
   db: AnyPgDatabase,
   options: PostgresExecutionAdapterOptions | undefined,
+  callerTransaction?: NativeHandle,
 ): PostgresTransactionSession {
-  const outer = bindScopeExecution(db, options);
+  const execution =
+    callerTransaction === undefined ?
+      mintTransactionExecution(undefined, undefined, undefined)
+    : adoptCallerTransaction(callerTransaction);
+  const outer = bindScopeExecution(execution, db, options);
   if (!isPostgresJsClient(getPinnedPostgresTransactionClient(db))) {
     return {
       operation: outer.operation,
@@ -193,32 +213,28 @@ export function createPostgresTransactionSession(
   async function enterDriverScope<T>(scope: () => Promise<T>): Promise<T> {
     const { execution } = outer.operation;
     const scopeDb = current().db;
-    const kind = admitExecutionDispatch(execution, "control");
     let scopeFailure: Readonly<{ error: unknown }> | undefined;
-    try {
-      return await scopeDb.transaction(async (nested) => {
-        const entered = bindScopeExecution(nested, options);
-        entered.operation.execution = execution;
-        entered.compiled.execution = execution;
-        openScopes.push(entered);
-        try {
-          return await runInScope(entered, scope);
-        } catch (error) {
-          // The driver closes a failed scope with its own `rollback to`.
-          scopeFailure = { error };
-          admitExecutionDispatch(execution, "control", "rollback");
-          throw error;
-        }
-      });
-    } catch (error) {
+    return await admitThenDispatch(
+      execution,
+      "control",
+      () =>
+        scopeDb.transaction(async (nested) => {
+          const entered = bindScopeExecution(execution, nested, options);
+          openScopes.push(entered);
+          try {
+            return await runInScope(entered, scope);
+          } catch (error) {
+            // The driver closes a failed scope with its own `rollback to`.
+            scopeFailure = { error };
+            admitExecutionDispatch(execution, "control", "rollback");
+            throw error;
+          }
+        }),
       // Only an error the driver raised itself, from its own opener or
       // closer, is a rejection of a dispatch this scope admitted; the
       // scope's own failure was recorded by the statement that raised it.
-      if (kind !== undefined && error !== scopeFailure?.error) {
-        rejectExecutionDispatch(execution, kind, error);
-      }
-      throw error;
-    }
+      (error) => error === scopeFailure?.error,
+    );
   }
 
   return {
@@ -234,4 +250,28 @@ export function createPostgresTransactionSession(
     outerOperation: outer.operation,
     outerCompiled: outer.compiled,
   };
+}
+
+/**
+ * Binds `session`, opened for the transaction backend `backend` built over
+ * it, to that backend: every dispatch of its adapters is admitted on the
+ * backend's transaction execution, kept on `backend` for the gate that binds
+ * it, with the session's own adapter as its liveness-probe capability.
+ */
+export function bindTransactionSession(
+  session: PostgresTransactionSession,
+  backend: object,
+): void {
+  const { execution } = session.outerOperation;
+  if (!isPendingTransactionExecution(execution)) {
+    throw new CompilerInvariantError(
+      "A PostgreSQL transaction session was bound to a transaction backend twice, or after it adopted a caller's transaction.",
+    );
+  }
+  bindPendingTransactionExecution(
+    execution as never,
+    backend,
+    session.outerOperation,
+    undefined,
+  );
 }

@@ -56,12 +56,17 @@ const SESSION_SAVEPOINT =
 /** Every site, by `file#receiver.member` or `file#SQL <statement>`. */
 const SAVEPOINT_SITES: Readonly<Record<string, Site>> = {
   "drizzle/postgres.ts#db.transaction": {
-    count: 2,
-    reason: `openPostgresEngineTransaction, ${OWNER}`,
+    count: 1,
+    reason: `openPostgresEngineTransaction on a database (openDatabaseTransaction refuses a transaction handle), ${OWNER}`,
     routedBy: UNIT_OWNER,
     databaseGuard: "isPostgresTransactionHandle",
   },
-  "drizzle/sqlite.ts#db.transaction": {
+  "drizzle/postgres.ts#adoptedHandleDispatch(handle).openTransaction": {
+    count: 1,
+    reason: `openPostgresEngineTransaction on a transaction handle, ${OWNER}`,
+    routedBy: UNIT_OWNER,
+  },
+  "drizzle/sqlite.ts#handleDispatch.openTransaction": {
     count: 2,
     reason:
       "the Drizzle-framed transaction openers, each inside runSqliteEngineTransaction(db, ...), which opens it through runRootSavepointUnit on a transaction object",
@@ -79,9 +84,14 @@ const SAVEPOINT_SITES: Readonly<Record<string, Site>> = {
       "openStorageTransaction's own call of the storage runner it is handed; each caller is listed by its handle",
   },
   "drizzle/execution/postgres-execution.ts#db.transaction": {
-    count: 1,
+    count: 2,
     reason:
-      "the interactive atomic batch, opened only on a recognized database (isRecognizedInteractivePostgresDatabase): a BEGIN of its own, never a savepoint",
+      "the interactive atomic batch, opened only on a recognized database (isRecognizedInteractivePostgresDatabase): a BEGIN of its own, never a savepoint; and openDatabaseTransaction, which refuses a transaction handle",
+  },
+  "drizzle/execution/handle-dispatch.ts#db.transaction": {
+    count: 2,
+    reason:
+      "a handle dispatcher's openTransaction (SQLite and PostgreSQL) on the handle it was minted for; each caller is listed by its dispatcher",
   },
   "drizzle/execution/postgres-execution.ts#neonHttpClient.transaction": {
     count: 1,
@@ -203,13 +213,16 @@ function declaresRoutingWrapper(source: ts.SourceFile, name: string): boolean {
 }
 
 /**
- * The execution module's transaction openers (`drizzle-dispatch.ts`,
- * `transaction-execution.ts`): each opens a transaction on the handle it is
- * handed, at that argument position, so a call of one is an opener of that
- * handle exactly as a direct `handle.transaction(...)` call is.
+ * The execution module's transaction openers (`handle-dispatch.ts`,
+ * `postgres-execution.ts`, `transaction-execution.ts`): each opens a
+ * transaction on the handle it is handed, at that argument position, so a
+ * call of one is an opener of that handle exactly as a direct
+ * `handle.transaction(...)` call is. A handle dispatcher's `openTransaction`
+ * opens one on the handle it was minted for, and is listed by its receiver.
  */
 const OPENER_FUNCTIONS: Readonly<Record<string, number>> = {
-  openDrizzleTransaction: 1,
+  openTransactionOn: 1,
+  openDatabaseTransaction: 0,
   openStorageTransaction: 0,
 };
 
@@ -226,6 +239,12 @@ function openerOf(node: ts.Node, source: ts.SourceFile): string | undefined {
       node.expression.name.text === "transactionSync")
   ) {
     return `${node.expression.expression.getText(source)}.${node.expression.name.text}`;
+  }
+  if (
+    ts.isPropertyAccessExpression(node.expression) &&
+    node.expression.name.text === "openTransaction"
+  ) {
+    return `${node.expression.expression.getText(source)}.openTransaction`;
   }
   if (!ts.isIdentifier(node.expression)) return undefined;
   const handleIndex = OPENER_FUNCTIONS[node.expression.text];

@@ -26,9 +26,10 @@ export type ExecutableSql = DrizzleSql | SqlFragment;
  * The execution an adapter admits its own physical dispatches through
  * (`transaction-execution.ts`): the root execution on a backend over a
  * database, a transaction execution on a transaction backend or a backend
- * over a caller's transaction handle.
+ * over a caller's transaction handle. Read-only outside the execution
+ * module, which alone assigns it (`setAdapterExecution`).
  */
-export interface DispatchAdmitting { execution: Execution }
+export type DispatchAdmitting = Readonly<{ execution: Execution }>;
 
 export type CompiledSqlQuery = CompiledAtomicSqlStatement;
 

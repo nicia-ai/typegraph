@@ -5,31 +5,42 @@
  * 1. **Driver calls only in `backend/drizzle/execution/*`.** Outside it, no
  *    call hands SQL to a driver handle: no `execute | run | all | get |
  *    values | batch | transaction | prepare | query | exec |
- *    executeMultiple` on a Drizzle
- *    database or transaction or a driver client, and no Drizzle query
- *    builder (`select | selectDistinct | insert | update | delete`) unless it
- *    is the builder `awaitBuilderOn` admits, whether called as a property,
- *    by a literal element key or through `Reflect.get`. Every such call
- *    lives in the execution module, and there it runs on an admitted path:
- *    its function admits the dispatch on an execution (`admit*Dispatch`,
- *    D1) and classifies its rejection (`reject*Dispatch`, D3), or every
- *    call of its function anywhere in the source runs on one, or its
- *    function implements a driver client shape whose own calls are checked
- *    where they are made. The few calls that are not dispatches of a native
- *    transaction (adapter-construction probes, the Durable Object opener)
- *    are listed by name with their reason.
- * 2. **Transaction state is read only by its decision modules.** `doom`,
+ *    executeMultiple` on a Drizzle database or transaction or a driver
+ *    client, whether called as a property, by a literal element key or
+ *    through `Reflect.get`, and no Drizzle query builder (`select |
+ *    selectDistinct | insert | update | delete`) except one built, in the
+ *    callback a handle dispatcher's `build` is handed, on the handle that
+ *    callback receives.
+ * 2. **Inside it, every driver call goes through the one admit-then-dispatch
+ *    primitive.** Each driver call is made by the `send` callback of an
+ *    `admitThenDispatch` call (resolved by symbol, so an alias is the same
+ *    primitive), and a `send` makes one driver call on any path (calls that
+ *    build the one call's argument, such as a native batch's statements, are
+ *    part of it; a `prepare`, which compiles and sends nothing, is made by a
+ *    send but is not its dispatch). The primitive admits the statement before `send` runs and
+ *    records a driver rejection in the driver's own turn (D1/D3). The only
+ *    other driver calls are a driver client shape's own implementation,
+ *    whose calls are driver calls checked where they are made. There is no
+ *    exception list: the bootstrap statements (adapter-construction probes,
+ *    the libSQL session probe, the Durable Object opener, provisioning) name
+ *    the root execution in their own `send`, and who names it is pinned by
+ *    `tests/root-execution-boundary.test.ts`.
+ * 3. **Transaction state is read only by its decision modules.** `doom`,
  *    `engine`, `savepointFrames` and `engineSavepointRecoveries` of a native
  *    transaction state are read only in `transaction-decision.ts` and
  *    `native-transaction-state.ts`; every other consumer branches on what
  *    those modules decide (this extends O9 from writers to readers).
+ *
+ * Who may import the execution module's internals, and that no entry point
+ * exports or takes an execution, is pinned by
+ * `tests/execution-module-boundary.test.ts`.
  *
  * Receivers are classified by their checked type, not their name: a
  * TypeGraph backend's own `execute` member is not a driver call. Negative
  * mutations compiled into the same program pin that each check reports the
  * bypass shape it guards.
  */
-import { readdirSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 import ts from "typescript";
@@ -89,9 +100,6 @@ const DRIVER_INTERFACES: ReadonlySet<string> = new Set([
   "StorageTransactionRunner",
   "TextExecuteClient",
 ]);
-/** The calls that admit a builder they are handed. */
-const BUILDER_ADMITTERS: ReadonlySet<string> = new Set(["awaitBuilderOn"]);
-
 const STATE_FIELDS: ReadonlySet<string> = new Set([
   "doom",
   "engine",
@@ -124,13 +132,52 @@ const MUTATION_REFLECT_GET = path.join(
   SOURCE_ROOT,
   "backend/mutation-reflect-get.ts",
 );
+const MUTATION_SECOND_SCOPE_OPENER = path.join(
+  EXECUTION_DIRECTORY,
+  "mutation-second-scope-opener.ts",
+);
+const MUTATION_PROBE_STATEMENT = path.join(
+  EXECUTION_DIRECTORY,
+  "mutation-probe-statement.ts",
+);
+const MUTATION_FOREIGN_BUILDER = path.join(
+  SOURCE_ROOT,
+  "backend/mutation-foreign-builder.ts",
+);
+
+/**
+ * A mutated copy of the execution module's `file`: `anchor`, which must
+ * occur exactly once, replaced by `replacement`.
+ */
+function mutatedCopy(
+  file: string,
+  anchor: string,
+  replacement: string,
+): string {
+  const text = readFileSync(path.join(EXECUTION_DIRECTORY, file), "utf8");
+  if (text.split(anchor).length !== 2) {
+    throw new Error(`Mutation anchor not found exactly once in ${file}`);
+  }
+  return text.replace(anchor, replacement);
+}
+
 const MUTATIONS: Readonly<Record<string, string>> = {
-  // A nested driver transaction opener inside the execution module with no
-  // admission or classification (the shape of the driver-scope bypass).
+  // A nested driver transaction opener inside the execution module, outside
+  // the primitive (the shape of the driver-scope bypass), and a statement
+  // sent from the body of an admitted opener rather than through a send.
   [MUTATION_NESTED_OPENER]: `
+import { sql } from "drizzle-orm";
 import type { AnyPgDatabase } from "./postgres-execution";
+import { admitThenDispatch as dispatch, ROOT_EXECUTION } from "./transaction-execution";
 export async function openNestedScope(db: AnyPgDatabase): Promise<void> {
   await db.transaction(async () => undefined);
+}
+export async function sendFromBody(db: AnyPgDatabase): Promise<void> {
+  await dispatch(ROOT_EXECUTION, "control", () =>
+    db.transaction(async (tx) => {
+      await tx.execute(sql\`DELETE FROM typegraph_nodes\`);
+    }),
+  );
 }
 `,
   // A driver method read reflectively outside the execution module.
@@ -139,6 +186,54 @@ import type { AnyPgDatabase } from "./drizzle/execution/postgres-execution";
 export function reflectExecute(db: AnyPgDatabase): unknown {
   const execute = Reflect.get(db, "execute") as (query: string) => unknown;
   return execute.call(db, "DELETE FROM typegraph_nodes");
+}
+`,
+  // enterDriverScope with a second driver scope opened after its admitted
+  // one, in the same send: admitted by the first opener's admission and
+  // classified by its handler, but not admitted itself.
+  [MUTATION_SECOND_SCOPE_OPENER]: mutatedCopy(
+    "postgres-transaction-session.ts",
+    `      () =>
+        scopeDb.transaction(async (nested) => {`,
+    `      async () => {
+        await scopeDb.transaction(async () => undefined);
+        return scopeDb.transaction(async (nested) => {`,
+  ).replace(
+    `            throw error;
+          }
+        }),`,
+    `            throw error;
+          }
+        });
+      },`,
+  ),
+  // The libSQL session probe with a statement of its own between its BEGIN
+  // and ROLLBACK, outside any send.
+  [MUTATION_PROBE_STATEMENT]: mutatedCopy(
+    "libsql-client.ts",
+    `  try {
+    await admitThenDispatch(ROOT_EXECUTION, "control", () =>
+      client.execute("ROLLBACK"),
+    );`,
+    `  await client.execute("DELETE FROM typegraph_nodes");
+  try {
+    await admitThenDispatch(ROOT_EXECUTION, "control", () =>
+      client.execute("ROLLBACK"),
+    );`,
+  ),
+  // A builder handed to a dispatcher's build that was built on a handle the
+  // callback captured, not the one it is handed.
+  [MUTATION_FOREIGN_BUILDER]: `
+import { sql } from "drizzle-orm";
+import type { AnySqliteDatabase, SqliteHandleDispatch } from "./drizzle/execution";
+export function readThroughForeignHandle(
+  dispatch: SqliteHandleDispatch,
+  other: AnySqliteDatabase,
+): Promise<unknown> {
+  return dispatch.build((handle) => {
+    void handle;
+    return other.select({ one: sql<number>\`1\` }).from(sql\`typegraph_nodes\`);
+  });
 }
 `,
 };
@@ -244,22 +339,6 @@ function memberOfDriver(receiver: ts.Type, member: string): boolean {
   );
 }
 
-function admittedBuilder(node: ts.Node): boolean {
-  let parent = Reflect.get(node, "parent") as ts.Node | undefined;
-  while (parent !== undefined) {
-    if (
-      ts.isCallExpression(parent) &&
-      ts.isIdentifier(parent.expression) &&
-      BUILDER_ADMITTERS.has(parent.expression.text)
-    ) {
-      return true;
-    }
-    if (ts.isFunctionLike(parent)) return false;
-    parent = Reflect.get(parent, "parent");
-  }
-  return false;
-}
-
 function location(source: ts.SourceFile, node: ts.Node): string {
   const line =
     source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
@@ -287,209 +366,6 @@ function scan(
 }
 
 /**
- * The driver call `node` makes, as `method`, or `undefined` when it makes
- * none: a property call on a driver handle (`db.execute(…)`), an element
- * call with a literal key (`db["execute"](…)`), or a method read through
- * `Reflect.get(db, "execute")`.
- */
-function driverCall(node: ts.Node): string | undefined {
-  if (ts.isCallExpression(node)) {
-    const callee = node.expression;
-    if (ts.isPropertyAccessExpression(callee)) {
-      const method = callee.name.text;
-      if (
-        (DRIVER_METHODS.has(method) || BUILDER_METHODS.has(method)) &&
-        memberOfDriver(checker.getTypeAtLocation(callee.expression), method)
-      ) {
-        return method;
-      }
-      // `Reflect.get(handle, "execute")` / `Reflect.apply(handle.execute, …)`
-      if (
-        ts.isIdentifier(callee.expression) &&
-        callee.expression.text === "Reflect" &&
-        (method === "get" || method === "apply")
-      ) {
-        const [target, key] = node.arguments;
-        if (
-          method === "get" &&
-          target !== undefined &&
-          key !== undefined &&
-          ts.isStringLiteralLike(key) &&
-          DRIVER_METHODS.has(key.text) &&
-          memberOfDriver(checker.getTypeAtLocation(target), key.text)
-        ) {
-          return key.text;
-        }
-      }
-      return undefined;
-    }
-    if (
-      ts.isElementAccessExpression(callee) &&
-      ts.isStringLiteralLike(callee.argumentExpression) &&
-      DRIVER_METHODS.has(callee.argumentExpression.text) &&
-      memberOfDriver(
-        checker.getTypeAtLocation(callee.expression),
-        callee.argumentExpression.text,
-      )
-    ) {
-      return callee.argumentExpression.text;
-    }
-  }
-  return undefined;
-}
-
-/** The function `node` runs in, or `undefined` at module level. */
-function enclosingFunction(node: ts.Node): ts.Node | undefined {
-  return ts.findAncestor(Reflect.get(node, "parent"), (ancestor) =>
-    ts.isFunctionLike(ancestor),
-  );
-}
-
-/**
- * The function whose body `node` runs in, counting a callback handed inline
- * to a call (`statements.map((statement) => client.query(…))`) as part of
- * the function that makes that call.
- */
-function effectiveFunction(node: ts.Node): ts.Node | undefined {
-  let scope = enclosingFunction(node);
-  while (
-    scope !== undefined &&
-    (ts.isArrowFunction(scope) || ts.isFunctionExpression(scope)) &&
-    ts.isCallExpression(scope.parent) &&
-    scope.parent.arguments.includes(scope)
-  ) {
-    scope = enclosingFunction(scope);
-  }
-  return scope;
-}
-
-/** The names of every function `scope` calls, inline callbacks included. */
-function calledNames(scope: ts.Node): ReadonlySet<string> {
-  const names = new Set<string>();
-  const visit = (node: ts.Node): void => {
-    if (
-      node !== scope &&
-      ts.isFunctionLike(node) &&
-      !(
-        (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) &&
-        ts.isCallExpression(node.parent) &&
-        node.parent.arguments.includes(node) &&
-        effectiveFunction(node.parent) === scope
-      )
-    ) {
-      return;
-    }
-    if (ts.isCallExpression(node)) {
-      const callee = node.expression;
-      if (ts.isIdentifier(callee)) names.add(callee.text);
-      else if (ts.isPropertyAccessExpression(callee)) {
-        names.add(callee.name.text);
-      }
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(scope);
-  return names;
-}
-
-/** An admission (D1) of a physical dispatch on an execution. */
-const ADMISSION = /^admit\w*Dispatch$/;
-/** The rejection classification (D3) of a dispatch the driver rejected. */
-const CLASSIFICATIONS: ReadonlySet<string> = new Set([
-  "rejectExecutionDispatch",
-  "rejectAdapterDispatch",
-]);
-
-/** The symbol a function is called by, when it has a name to call it by. */
-function functionSymbol(scope: ts.Node): ts.Symbol | undefined {
-  const named = Reflect.get(scope, "name") as ts.Node | undefined;
-  const parent = Reflect.get(scope, "parent");
-  const nameNode =
-    named !== undefined && ts.isIdentifier(named) ? named
-    : ts.isVariableDeclaration(parent) && ts.isIdentifier(parent.name) ?
-      parent.name
-    : undefined;
-  return nameNode === undefined ? undefined : (
-      checker.getSymbolAtLocation(nameNode)
-    );
-}
-
-let callSitesBySymbol: Map<ts.Symbol, (ts.Node | undefined)[]> | undefined;
-
-/** The functions that call the function `symbol` names, across the source. */
-function callersOf(symbol: ts.Symbol): readonly (ts.Node | undefined)[] {
-  if (callSitesBySymbol === undefined) {
-    const sites = new Map<ts.Symbol, (ts.Node | undefined)[]>();
-    scan(
-      () => true,
-      (node): string | undefined => {
-        if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
-          let callee = checker.getSymbolAtLocation(node.expression);
-          if (callee !== undefined && callee.flags & ts.SymbolFlags.Alias) {
-            callee = checker.getAliasedSymbol(callee);
-          }
-          if (callee !== undefined) {
-            const list = sites.get(callee) ?? [];
-            list.push(effectiveFunction(node));
-            sites.set(callee, list);
-          }
-        }
-        return;
-      },
-    );
-    callSitesBySymbol = sites;
-  }
-  return callSitesBySymbol.get(symbol) ?? [];
-}
-
-/** Whether `scope` classifies a rejection itself or through a callee that does. */
-function classifies(scope: ts.Node): boolean {
-  const names = calledNames(scope);
-  if ([...names].some((name) => CLASSIFICATIONS.has(name))) return true;
-  const source = scope.getSourceFile();
-  return [...names].some((name) => {
-    let found = false;
-    const visit = (node: ts.Node): void => {
-      if (found) return;
-      if (
-        ts.isFunctionDeclaration(node) &&
-        node.name?.text === name &&
-        [...calledNames(node)].some((called) => CLASSIFICATIONS.has(called))
-      ) {
-        found = true;
-        return;
-      }
-      ts.forEachChild(node, visit);
-    };
-    visit(source);
-    return found;
-  });
-}
-
-/**
- * Whether code in `scope` runs on an admitted path: `scope` admits the
- * dispatch on an execution and classifies its rejection, or every call of
- * `scope` anywhere in the source comes from a function that runs on one.
- */
-function onAdmittedPath(
-  scope: ts.Node | undefined,
-  seen = new Set<ts.Node>(),
-): boolean {
-  if (scope === undefined || seen.has(scope)) return false;
-  seen.add(scope);
-  if ([...calledNames(scope)].some((name) => ADMISSION.test(name))) {
-    return classifies(scope);
-  }
-  const symbol = functionSymbol(scope);
-  if (symbol === undefined) return false;
-  const callers = callersOf(symbol);
-  return (
-    callers.length > 0 &&
-    callers.every((caller) => onAdmittedPath(caller, new Set(seen)))
-  );
-}
-
-/**
  * Whether `scope` implements a driver client shape (its function returns
  * one): the client's own surface, whose every call is a driver call checked
  * at its call site.
@@ -513,43 +389,230 @@ function implementsDriverShape(scope: ts.Node | undefined): boolean {
   return false;
 }
 
-/** The name of the function `node` runs in, for the allowlist key. */
-function functionName(node: ts.Node): string {
-  for (
-    let scope = effectiveFunction(node);
-    scope !== undefined;
-    scope = enclosingFunction(scope)
-  ) {
-    const symbol = functionSymbol(scope);
-    if (symbol !== undefined) return symbol.getName();
-    const parent = Reflect.get(scope, "parent");
-    if (ts.isPropertyAssignment(parent) && ts.isIdentifier(parent.name)) {
-      return parent.name.text;
+/**
+ * The driver call `node` makes, as `method`, or `undefined` when it makes
+ * none: a property call on a driver handle (`db.execute(…)`), an element
+ * call with a literal key (`db["execute"](…)`), or a method read through
+ * `Reflect.get(db, "execute")`.
+ */
+function driverCall(node: ts.Node): string | undefined {
+  if (!ts.isCallExpression(node)) return undefined;
+  const callee = node.expression;
+  if (ts.isPropertyAccessExpression(callee)) {
+    const method = callee.name.text;
+    if (
+      (DRIVER_METHODS.has(method) || BUILDER_METHODS.has(method)) &&
+      memberOfDriver(checker.getTypeAtLocation(callee.expression), method)
+    ) {
+      return method;
     }
+    // `Reflect.get(handle, "execute")`
+    if (
+      ts.isIdentifier(callee.expression) &&
+      callee.expression.text === "Reflect" &&
+      method === "get"
+    ) {
+      const [target, key] = node.arguments;
+      if (
+        target !== undefined &&
+        key !== undefined &&
+        ts.isStringLiteralLike(key) &&
+        DRIVER_METHODS.has(key.text) &&
+        memberOfDriver(checker.getTypeAtLocation(target), key.text)
+      ) {
+        return key.text;
+      }
+    }
+    return undefined;
   }
-  return "<module>";
+  if (
+    ts.isElementAccessExpression(callee) &&
+    ts.isStringLiteralLike(callee.argumentExpression) &&
+    DRIVER_METHODS.has(callee.argumentExpression.text) &&
+    memberOfDriver(
+      checker.getTypeAtLocation(callee.expression),
+      callee.argumentExpression.text,
+    )
+  ) {
+    return callee.argumentExpression.text;
+  }
+  return undefined;
+}
+
+function parentOf(node: ts.Node): ts.Node | undefined {
+  return Reflect.get(node, "parent");
+}
+
+/** The function `node` runs in, or `undefined` at module level. */
+function enclosingFunction(node: ts.Node): ts.Node | undefined {
+  return ts.findAncestor(parentOf(node), (ancestor) =>
+    ts.isFunctionLike(ancestor),
+  );
+}
+
+/** The symbol `node` names, through an import alias. */
+function resolvedSymbol(node: ts.Node): ts.Symbol | undefined {
+  const symbol = checker.getSymbolAtLocation(node);
+  return symbol !== undefined && symbol.flags & ts.SymbolFlags.Alias ?
+      checker.getAliasedSymbol(symbol)
+    : symbol;
+}
+
+/** The exported symbol `name` of the execution module's `file`. */
+function executionExport(file: string, name: string): ts.Symbol {
+  const source = program.getSourceFile(path.join(EXECUTION_DIRECTORY, file));
+  const moduleSymbol =
+    source === undefined ? undefined : checker.getSymbolAtLocation(source);
+  const found =
+    moduleSymbol === undefined ? undefined : (
+      checker
+        .getExportsOfModule(moduleSymbol)
+        .find((symbol) => symbol.getName() === name)
+    );
+  if (found === undefined) throw new Error(`No export ${name} in ${file}`);
+  return found;
+}
+
+/** Whether `call` calls the admit-then-dispatch primitive. */
+function callsPrimitive(call: ts.CallExpression): boolean {
+  return (
+    resolvedSymbol(call.expression) ===
+    executionExport("transaction-execution.ts", "admitThenDispatch")
+  );
+}
+
+/** The call `fn` is handed to inline as an argument, if it is. */
+function callHandedTo(fn: ts.Node): ts.CallExpression | undefined {
+  const parent = parentOf(fn);
+  return (
+      (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) &&
+        parent !== undefined &&
+        ts.isCallExpression(parent) &&
+        parent.arguments.some((argument) => argument === fn)
+    ) ?
+      parent
+    : undefined;
 }
 
 /**
- * The driver calls inside the execution module that run on no admitted
- * path, by `file#function.method`, each with why it is not a dispatch of a
- * native transaction. Every other driver call there must be admitted and
- * classified (check #1).
+ * The function a driver call in `node` is made by: its enclosing function,
+ * counting a callback handed inline to a call that is not itself a driver
+ * call or the primitive (`statements.map((statement) => …)`) as part of the
+ * function that makes that call. A callback handed to a driver call (a
+ * transaction body) is a function of its own.
  */
-const UNADMITTED_EXECUTION_CALLS: Readonly<Record<string, string>> = {
-  "libsql-client.ts#localExecuteSharesSession.execute":
-    "transaction-mode detection on a fresh local libSQL client, before any backend exists: its own BEGIN and ROLLBACK",
-  "sqlite-execution.ts#detectSyncProfile.get":
-    "adapter construction: a read-only `SELECT 1` telling a sync driver from an async one, before the adapter has an execution",
-  "sqlite-execution.ts#detectMaxBindParameters.prepare":
-    "adapter construction: the read-only compile-option and version probes for the bind-parameter limit",
-  "sqlite-execution.ts#detectMaxBindParameters.all":
-    "adapter construction: the read-only compile-option and version probes for the bind-parameter limit",
-  "sqlite-execution.ts#detectOrderedAggregates.prepare":
-    "adapter construction: compiles (never runs) a probe statement for ordered-aggregate support",
-  "transaction-execution.ts#openStorageTransaction.transaction":
-    "the Durable Object opener's BEGIN, on the storage itself, never a dispatch of another transaction",
-};
+function makingFunction(node: ts.Node): ts.Node | undefined {
+  let scope = enclosingFunction(node);
+  for (;;) {
+    if (scope === undefined) return undefined;
+    const handedTo = callHandedTo(scope);
+    if (
+      handedTo === undefined ||
+      driverCall(handedTo) !== undefined ||
+      callsPrimitive(handedTo)
+    ) {
+      return scope;
+    }
+    scope = enclosingFunction(handedTo);
+  }
+}
+
+/** Whether `scope` is the `send` callback of an admitThenDispatch call. */
+function isPrimitiveSend(scope: ts.Node): boolean {
+  const handedTo = callHandedTo(scope);
+  return (
+    handedTo !== undefined &&
+    callsPrimitive(handedTo) &&
+    handedTo.arguments[2] === scope
+  );
+}
+
+/** Whether `inner` lies inside the driver call `outer` (its receiver or arguments). */
+function within(inner: ts.Node, outer: ts.Node): boolean {
+  return (
+    ts.findAncestor(parentOf(inner), (ancestor) => ancestor === outer) !==
+    undefined
+  );
+}
+
+/**
+ * Whether `first` and `second` sit in different branches of one `if` or
+ * conditional expression: no path runs both.
+ */
+function exclusive(first: ts.Node, second: ts.Node): boolean {
+  for (
+    let ancestor = parentOf(first);
+    ancestor !== undefined;
+    ancestor = parentOf(ancestor)
+  ) {
+    if (!within(second, ancestor)) continue;
+    const branches =
+      ts.isIfStatement(ancestor) ?
+        [ancestor.thenStatement, ancestor.elseStatement]
+      : ts.isConditionalExpression(ancestor) ?
+        [ancestor.whenTrue, ancestor.whenFalse]
+      : undefined;
+    if (branches === undefined) return false;
+    const branchOf = (node: ts.Node): number =>
+      branches.findIndex(
+        (branch) =>
+          branch !== undefined && (branch === node || within(node, branch)),
+      );
+    const firstBranch = branchOf(first);
+    const secondBranch = branchOf(second);
+    return (
+      firstBranch !== -1 && secondBranch !== -1 && firstBranch !== secondBranch
+    );
+  }
+  return false;
+}
+
+/**
+ * Whether `call`, a builder call outside the execution module, is built in
+ * the callback a handle dispatcher's `build` is handed, on the handle that
+ * callback receives: the root of its receiver chain is the callback's own
+ * parameter.
+ */
+function dispatchedBuilder(call: ts.CallExpression): boolean {
+  const scope = enclosingFunction(call);
+  const handedTo = scope === undefined ? undefined : callHandedTo(scope);
+  if (
+    scope === undefined ||
+    handedTo === undefined ||
+    !ts.isPropertyAccessExpression(handedTo.expression) ||
+    handedTo.arguments[0] !== scope
+  ) {
+    return false;
+  }
+  const build = resolvedSymbol(handedTo.expression.name);
+  const declaredByDispatcher =
+    build?.declarations?.some(
+      (declaration) =>
+        declaration.getSourceFile().fileName ===
+          path.join(EXECUTION_DIRECTORY, "handle-dispatch.ts") &&
+        build.getName() === "build",
+    ) ?? false;
+  if (!declaredByDispatcher) return false;
+  let receiver: ts.Expression = call.expression;
+  for (;;) {
+    if (
+      ts.isPropertyAccessExpression(receiver) ||
+      ts.isElementAccessExpression(receiver)
+    ) {
+      receiver = receiver.expression;
+    } else if (ts.isCallExpression(receiver)) {
+      receiver = receiver.expression;
+    } else {
+      break;
+    }
+  }
+  const parameter = (scope as ts.SignatureDeclaration).parameters[0];
+  return (
+    parameter !== undefined &&
+    ts.isIdentifier(receiver) &&
+    resolvedSymbol(receiver) === checker.getSymbolAtLocation(parameter.name)
+  );
+}
 
 /** The driver calls outside the execution module (check #1). */
 function outsideViolations(
@@ -561,29 +624,45 @@ function outsideViolations(
     (node, source) => {
       const method = driverCall(node);
       if (method === undefined) return;
-      // The builder's own chain (`insert(…).values(…)`) is part of the
-      // builder the admitter is handed.
-      if (admittedBuilder(node)) return;
+      if (ts.isCallExpression(node) && dispatchedBuilder(node)) return;
       return `${location(source, node)} ${method}`;
     },
     files,
   );
 }
 
+/**
+ * The driver calls inside the execution module not made through the
+ * primitive (check #2): made by a function that is not a `send`, or a second
+ * call a `send` makes on a path that already made one.
+ */
 function executionViolations(
   filter: (filename: string) => boolean,
   files?: readonly string[],
 ): readonly string[] {
+  const sendCalls = new Map<ts.Node, ts.Node[]>();
   return scan(
     filter,
     (node, source) => {
       const method = driverCall(node);
-      if (method === undefined || admittedBuilder(node)) return;
-      const scope = effectiveFunction(node);
-      if (implementsDriverShape(scope) || onAdmittedPath(scope)) return;
-      const key = `${path.relative(EXECUTION_DIRECTORY, source.fileName)}#${functionName(node)}.${method}`;
-      if (Object.hasOwn(UNADMITTED_EXECUTION_CALLS, key)) return;
-      return `${location(source, node)} ${key}`;
+      if (method === undefined) return;
+      const scope = makingFunction(node);
+      if (implementsDriverShape(scope)) return;
+      if (scope === undefined || !isPrimitiveSend(scope)) {
+        return `${location(source, node)} ${method} outside the primitive`;
+      }
+      // `prepare` compiles a statement and sends nothing: it must be made by
+      // a send, but it is not the send's one dispatch.
+      if (method === "prepare") return;
+      const made = sendCalls.get(scope) ?? [];
+      sendCalls.set(scope, made);
+      // Part of a call the send already makes (a batch's own statements).
+      if (made.some((earlier) => within(node, earlier))) return;
+      const conflicting = made.find((earlier) => !exclusive(earlier, node));
+      made.push(node);
+      return conflicting === undefined ? undefined : (
+          `${location(source, node)} ${method} is a second driver call of one send`
+        );
     },
     files,
   );
@@ -602,7 +681,7 @@ it(
 );
 
 it(
-  "admits and classifies every driver call inside the execution module",
+  "makes every driver call inside the execution module through the admit-then-dispatch primitive",
   () => {
     expect(
       executionViolations((filename) =>
@@ -614,20 +693,47 @@ it(
 );
 
 it(
-  "reports a nested driver opener without admission inside the execution module",
+  "reports a nested driver opener, and a statement sent from an opener's body, outside the primitive",
   () => {
     expect(executionViolations(() => true, [MUTATION_NESTED_OPENER])).toEqual([
-      "backend/drizzle/execution/mutation-nested-opener.ts:4 mutation-nested-opener.ts#openNestedScope.transaction",
+      "backend/drizzle/execution/mutation-nested-opener.ts:6 transaction outside the primitive",
+      "backend/drizzle/execution/mutation-nested-opener.ts:11 execute outside the primitive",
     ]);
   },
   PROGRAM_SCAN_TIMEOUT_MS,
 );
 
 it(
-  "reports a driver method read through Reflect.get outside the execution module",
+  "reports a second driver call in an admitted send, and calls beside or inside a probe's sends",
   () => {
-    expect(outsideViolations(() => true, [MUTATION_REFLECT_GET])).toEqual([
+    expect(
+      executionViolations(
+        () => true,
+        [MUTATION_SECOND_SCOPE_OPENER, MUTATION_PROBE_STATEMENT],
+      ),
+    ).toEqual([
+      expect.stringMatching(
+        /^backend\/drizzle\/execution\/mutation-second-scope-opener\.ts:\d+ transaction is a second driver call of one send$/,
+      ),
+      expect.stringMatching(
+        /^backend\/drizzle\/execution\/mutation-probe-statement\.ts:\d+ execute outside the primitive$/,
+      ),
+    ]);
+  },
+  PROGRAM_SCAN_TIMEOUT_MS,
+);
+
+it(
+  "reports a driver method read through Reflect.get, and a builder on a foreign handle, outside the execution module",
+  () => {
+    expect(
+      outsideViolations(
+        () => true,
+        [MUTATION_REFLECT_GET, MUTATION_FOREIGN_BUILDER],
+      ),
+    ).toEqual([
       "backend/mutation-reflect-get.ts:4 execute",
+      "backend/mutation-foreign-builder.ts:10 select",
     ]);
   },
   PROGRAM_SCAN_TIMEOUT_MS,
