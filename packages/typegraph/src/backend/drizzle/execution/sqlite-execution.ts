@@ -1,4 +1,9 @@
-import { is, type SQL as DrizzleSql, sql } from "drizzle-orm";
+import {
+  is,
+  type QueryPromise,
+  type SQL as DrizzleSql,
+  sql,
+} from "drizzle-orm";
 import {
   type BaseSQLiteDatabase,
   SQLiteTransaction,
@@ -17,6 +22,7 @@ import {
 import { type AdapterScope, executionForScope } from "./execution-scope";
 import {
   createSqliteHandleDispatch,
+  returnsLazySqliteRaw,
   type SqliteHandleDispatch,
 } from "./handle-dispatch";
 import {
@@ -928,7 +934,9 @@ export function createSqliteExecutionAdapter(
     // Drizzle returns SQLiteRaw thenables that fail `instanceof Promise`
     // checks (drizzle-team/drizzle-orm#2275), so this awaits unconditionally.
     await admitThenDispatch(dispatchExecution, queryStatement(query), () =>
-      db.run(drizzleQuery),
+      returnsLazySqliteRaw(db) ?
+        (db.run(drizzleQuery) as QueryPromise<unknown>).execute()
+      : db.run(drizzleQuery),
     );
   }
 
@@ -997,7 +1005,9 @@ export function createSqliteExecutionAdapter(
     // thenable.
     return Promise.resolve(
       admitThenDispatch(dispatchExecution, queryStatement(query), () =>
-        db.all(drizzleQuery),
+        returnsLazySqliteRaw(db) ?
+          (db.all<TRow>(drizzleQuery) as QueryPromise<TRow[]>).execute()
+        : db.all<TRow>(drizzleQuery),
       ),
     );
   }

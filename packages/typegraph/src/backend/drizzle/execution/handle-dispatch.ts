@@ -6,10 +6,14 @@
  * adapter is on loan to one) or from a named entry point below; it never names an
  * execution itself, so it cannot run a statement on a transaction handle as
  * the root execution. Every method is one dispatch through
- * `admitThenDispatch` (D1/D3). Kept apart from `transaction-execution.ts` so
+ * `admitThenDispatch` (D1/D3), and starts its statement inside the admitted
+ * callback: Drizzle's builders, `SQLiteRaw` and `PgRaw` are lazy (their
+ * `then` calls `execute`), so returning one unstarted would leave a microtask
+ * between admission and the statement, in which the transaction could end or
+ * its connection loan be released. Kept apart from `transaction-execution.ts` so
  * the transaction gate, which reads executions, never reaches Drizzle.
  */
-import type { Column, SQL as DrizzleSql } from "drizzle-orm";
+import type { Column, QueryPromise, SQL as DrizzleSql } from "drizzle-orm";
 import type {
   PgColumn,
   PgInsertValue,
@@ -223,6 +227,17 @@ function isColumnList<TColumn>(
   return Array.isArray(target);
 }
 
+/**
+ * Whether Drizzle's `run` / `all` on `db` return a lazy `SQLiteRaw` (a
+ * `QueryPromise` that starts only when awaited) rather than the data: the
+ * result kind Drizzle itself branches on, async on every driver but a sync
+ * one. A send on such a handle starts the raw statement with `execute()` in
+ * the same call expression.
+ */
+export function returnsLazySqliteRaw(db: AnySqliteDatabase): boolean {
+  return Reflect.get(db, "resultKind") !== "sync";
+}
+
 function queryStatement(
   query: ExecutableSql,
 ): Readonly<{ query: object; sqlText: string }> {
@@ -247,7 +262,10 @@ export function createSqliteHandleDispatch(
       await admitThenDispatch(
         currentExecution(execution),
         queryStatement(query),
-        () => db.run(drizzleQuery),
+        () =>
+          returnsLazySqliteRaw(db) ?
+            (db.run(drizzleQuery) as QueryPromise<unknown>).execute()
+          : db.run(drizzleQuery),
       );
     },
     async all<TRow>(query: ExecutableSql): Promise<readonly TRow[]> {
@@ -256,7 +274,10 @@ export function createSqliteHandleDispatch(
       return await admitThenDispatch(
         currentExecution(execution),
         queryStatement(query),
-        () => db.all(drizzleQuery),
+        () =>
+          returnsLazySqliteRaw(db) ?
+            (db.all<TRow>(drizzleQuery) as QueryPromise<TRow[]>).execute()
+          : db.all<TRow>(drizzleQuery),
       );
     },
     select: (async (
@@ -265,11 +286,12 @@ export function createSqliteHandleDispatch(
     ): Promise<readonly unknown[]> =>
       await admitThenDispatch(currentExecution(execution), "read", () =>
         description.columns === undefined ?
-          db.select().from(description.from).where(description.where)
+          db.select().from(description.from).where(description.where).all()
         : db
             .select(description.columns)
             .from(description.from)
-            .where(description.where),
+            .where(description.where)
+            .all(),
       )) as SqliteHandleDispatch["select"],
     insert: async (
       description: InsertDescription<
@@ -279,24 +301,37 @@ export function createSqliteHandleDispatch(
       >,
     ): Promise<void> => {
       await admitThenDispatch(currentExecution(execution), "effect", () => {
-        const insert = db.insert(description.into).values(description.values);
         const conflict = description.onConflict;
-        if (conflict === undefined) return insert;
-        if (conflict === "doNothing") return insert.onConflictDoNothing();
-        return insert.onConflictDoUpdate({
-          target: conflictTarget(conflict.target),
-          set: conflict.set,
-          ...(conflict.setWhere === undefined ?
-            {}
-          : { setWhere: conflict.setWhere }),
-        });
+        // One statement per path, started here: a plain insert, or one with
+        // its conflict clause.
+        return (
+          conflict === undefined ?
+            db.insert(description.into).values(description.values).run()
+          : conflict === "doNothing" ?
+            db
+              .insert(description.into)
+              .values(description.values)
+              .onConflictDoNothing()
+              .run()
+          : db
+              .insert(description.into)
+              .values(description.values)
+              .onConflictDoUpdate({
+                target: conflictTarget(conflict.target),
+                set: conflict.set,
+                ...(conflict.setWhere === undefined ?
+                  {}
+                : { setWhere: conflict.setWhere }),
+              })
+              .run()
+        );
       });
     },
     async deleteFrom(
       description: DeleteDescription<SQLiteTable>,
     ): Promise<void> {
       await admitThenDispatch(currentExecution(execution), "effect", () =>
-        db.delete(description.from).where(description.where),
+        db.delete(description.from).where(description.where).run(),
       );
     },
     openTransaction<Tx, T>(
@@ -323,7 +358,7 @@ export function createPostgresHandleDispatch(
       return await admitThenDispatch(
         currentExecution(execution),
         queryStatement(query),
-        () => db.execute(drizzleQuery),
+        () => db.execute(drizzleQuery).execute(),
       );
     },
     select: (async (
@@ -332,11 +367,12 @@ export function createPostgresHandleDispatch(
     ): Promise<readonly unknown[]> =>
       await admitThenDispatch(currentExecution(execution), "read", () =>
         description.columns === undefined ?
-          db.select().from(description.from).where(description.where)
+          db.select().from(description.from).where(description.where).execute()
         : db
             .select(description.columns)
             .from(description.from)
-            .where(description.where),
+            .where(description.where)
+            .execute(),
       )) as PostgresHandleDispatch["select"],
     insert: async (
       description: InsertDescription<
@@ -346,22 +382,35 @@ export function createPostgresHandleDispatch(
       >,
     ): Promise<void> => {
       await admitThenDispatch(currentExecution(execution), "effect", () => {
-        const insert = db.insert(description.into).values(description.values);
         const conflict = description.onConflict;
-        if (conflict === undefined) return insert;
-        if (conflict === "doNothing") return insert.onConflictDoNothing();
-        return insert.onConflictDoUpdate({
-          target: conflictTarget(conflict.target),
-          set: conflict.set,
-          ...(conflict.setWhere === undefined ?
-            {}
-          : { setWhere: conflict.setWhere }),
-        });
+        // One statement per path, started here: a plain insert, or one with
+        // its conflict clause.
+        return (
+          conflict === undefined ?
+            db.insert(description.into).values(description.values).execute()
+          : conflict === "doNothing" ?
+            db
+              .insert(description.into)
+              .values(description.values)
+              .onConflictDoNothing()
+              .execute()
+          : db
+              .insert(description.into)
+              .values(description.values)
+              .onConflictDoUpdate({
+                target: conflictTarget(conflict.target),
+                set: conflict.set,
+                ...(conflict.setWhere === undefined ?
+                  {}
+                : { setWhere: conflict.setWhere }),
+              })
+              .execute()
+        );
       });
     },
     async deleteFrom(description: DeleteDescription<PgTable>): Promise<void> {
       await admitThenDispatch(currentExecution(execution), "effect", () =>
-        db.delete(description.from).where(description.where),
+        db.delete(description.from).where(description.where).execute(),
       );
     },
     openTransaction<T>(

@@ -979,7 +979,7 @@ export function createPostgresExecutionAdapterOn(
           isSqlFragment(query) ? toDrizzleSql(query, "postgres") : query;
         return drizzleQueryRows<TRow>(
           await admitThenDispatch(execution.current, compiled, () =>
-            db.execute(drizzleQuery),
+            db.execute(drizzleQuery).execute(),
           ),
         );
       },
