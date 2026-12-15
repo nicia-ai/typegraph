@@ -208,37 +208,23 @@ type FixtureTree = Readonly<
  * and this counter's wrappers, which allocate only on a tree they wrap).
  */
 /**
- * A runtime's exceptions to the gate-and-adapter bound, keyed by
- * `dialect.cell`. Every other cell, every flatten bound, every total and
- * every counter stays enforced.
+ * How a runtime treats the gate-and-adapter sum: `"bounded"` holds every
+ * cell to its gross-regression bound; `"report-only"` reports every cell's
+ * sum and bounds none, for a runtime whose per-frame attribution moves
+ * between processes of one tree. Totals, the flatten bound and the counters
+ * are enforced either way.
  */
-type FrameAttribution = Readonly<{
-  /**
-   * Cells whose gate-and-adapter sum rises deterministically over base by
-   * design: the bound is the recorded value, not the computed one.
-   */
-  allowances?: Readonly<
-    Record<
-      string,
-      Readonly<{ gateAndAdapterAllocations: number; reason: string }>
-    >
-  >;
-  /**
-   * Cells whose gate-and-adapter sum moves between processes of one tree
-   * because frame attribution follows inlining: the sum is reported, not
-   * bounded. Their total and flatten bounds still apply.
-   */
-  unstable?: Readonly<Record<string, string>>;
-}>;
+type GateAndAdapterPolicy = "bounded" | "report-only";
 
 type RuntimeFixture = Readonly<{
   /**
-   * This runtime's exceptions to the gate-and-adapter bound. Node 24 has
-   * none. Node 22 has one deterministic allowance and two cells whose
-   * attribution is unstable; the fixture's `note` records why. Counts stay
-   * exact on every runtime.
+   * Node 24 bounds the gate-and-adapter sum on every cell. Node 22 reports
+   * it only: its per-frame attribution follows inlining and moves between
+   * runs on different cells (the fixture's `note` records the measurements,
+   * and why the SQLite root create measures 19 there). Counts stay exact on
+   * every runtime.
    */
-  frameAttribution?: FrameAttribution;
+  gateAndAdapter: GateAndAdapterPolicy;
   base: FixtureTree;
   head: FixtureTree;
   control: Readonly<Record<string, ControlSpread>>;
@@ -361,26 +347,24 @@ function grossRegressionBound(base: number, control: number): number {
 
 /**
  * The bounds on frame-attributed allocations a cell exceeds: the gate and
- * adapter sum over its gross-regression bound (or over its recorded
- * allowance), unless the runtime marks the cell's attribution unstable, and a
- * flatten paid more often than once per admission, which is one frame and
- * bounded on every cell.
+ * adapter sum over its gross-regression bound, on a runtime that bounds it,
+ * and a flatten paid more often than once per admission, which is one frame
+ * and bounded on every runtime.
  */
 function frameAttributionViolations(
-  label: string,
   measured: FixtureCell,
   base: FixtureCell,
   control: ControlSpread,
-  attribution: FrameAttribution | undefined,
+  policy: GateAndAdapterPolicy,
 ): readonly string[] {
   const violations: string[] = [];
-  if (attribution?.unstable?.[label] === undefined) {
-    const gateAndAdapterBound =
-      attribution?.allowances?.[label]?.gateAndAdapterAllocations ??
-      grossRegressionBound(
-        base.gateAndAdapterAllocations,
-        control.gateAndAdapter,
-      );
+  // Anything but an explicit "report-only" is bounded, so a section missing
+  // the field cannot silently stop bounding.
+  if (policy !== "report-only") {
+    const gateAndAdapterBound = grossRegressionBound(
+      base.gateAndAdapterAllocations,
+      control.gateAndAdapter,
+    );
     if (measured.gateAndAdapterAllocations > gateAndAdapterBound) {
       violations.push(
         `gateAndAdapterAllocations ${measured.gateAndAdapterAllocations} > ${gateAndAdapterBound}`,
@@ -601,21 +585,6 @@ it.skipIf(inject("coverageEnabled"))(
       process.stdout.write(
         `DISPATCH_ALLOCATION_COUNTS ${JSON.stringify(fixture, undefined, 1)}\n`,
       );
-      // Every exception to the gate-and-adapter bound names a measured cell,
-      // so a renamed cell cannot leave a stale exception silently unbounded.
-      const measuredLabels = new Set(
-        Object.entries(fixture).flatMap(([dialect, cells]) =>
-          Object.keys(cells).map((cell) => `${dialect}.${cell}`),
-        ),
-      );
-      const attribution = runtimeFixture.frameAttribution;
-      expect(
-        [
-          ...Object.keys(attribution?.allowances ?? {}),
-          ...Object.keys(attribution?.unstable ?? {}),
-        ].filter((label) => !measuredLabels.has(label)),
-        "frame-attribution exceptions naming no measured cell",
-      ).toEqual([]);
       for (const [dialect, cells] of Object.entries(fixture)) {
         const baseCells = requireDefined(runtimeFixture.base[dialect]);
         const headCells = requireDefined(runtimeFixture.head[dialect]);
@@ -662,11 +631,10 @@ it.skipIf(inject("coverageEnabled"))(
           // transaction is counted by construction above (`executions`).
           expect(
             frameAttributionViolations(
-              label,
               measured,
               base,
               control,
-              attribution,
+              runtimeFixture.gateAndAdapter,
             ),
             `${label} frame-attributed bounds`,
           ).toEqual([]);

@@ -1,18 +1,7 @@
 {
   "node22": {
-    "note": "Node 22 bounds every cell's allocationTotal, every cell's flatten (at most one per admission) and every exact counter, and bounds the gate-and-adapter sum on every cell except the two listed in frameAttribution.unstable. V8 22 and Node 22 allocate far more in builtin frames (async_hooks promise tracking alone is about 250 samples of a SQLite root create), and which source frame an allocation is attributed to depends on inlining. So the gate-and-adapter sum of those two cells moves between processes of one tree: sqlite.h1.rootCreate is bimodal at 214/291 samples, and sqlite.h0.txCreate1 measured 173 in five of six runs and 186 in one. frameAttribution.allowances records the one deterministic increase: the SQLite root create measures 19 gate-and-adapter samples in every run against base 16 (computed bound 18), because admitStatement and readCompiledOn are separate allocating frames on V8 22 (Node 24 inlines them); root admission is by design.",
-    "frameAttribution": {
-      "allowances": {
-        "sqlite.h0.rootCreate": {
-          "gateAndAdapterAllocations": 19,
-          "reason": "admitStatement and readCompiledOn are separate allocating frames on V8 22; 19 in every one of six runs, base 16"
-        }
-      },
-      "unstable": {
-        "sqlite.h0.txCreate1": "gate-and-adapter 173 in five of six runs, 186 in one",
-        "sqlite.h1.rootCreate": "gate-and-adapter bimodal at 214/291 across processes"
-      }
-    },
+    "note": "Node 22 reports the gate-and-adapter sum of every cell and bounds none of them; it bounds every cell's allocationTotal and flatten (at most one per admission), and every counter stays exact. V8 22 and Node 22 allocate far more in builtin frames (async_hooks promise tracking alone is about 250 samples of a SQLite root create), and which source frame an allocation is attributed to depends on inlining, so the per-frame sum moves between processes of one tree, on different cells from run to run: locally sqlite.h1.rootCreate is bimodal at 214/291 samples and sqlite.h0.txCreate1 measured 173 and 186; on CI, one run measured pglite.h0.txCreate1 at 461 against a computed bound of 451 and the next failed sqlite.h1.txUpdate1 instead. The SQLite root create measures 19 gate-and-adapter samples in every run against base 16, because admitStatement and readCompiledOn are separate allocating frames on V8 22 (Node 24 inlines them); root admission is by design.",
+    "gateAndAdapter": "report-only",
     "base": {
       "pglite": {
         "h0.rootCreate": {
@@ -637,6 +626,7 @@
     }
   },
   "node24": {
+    "gateAndAdapter": "bounded",
     "base": {
       "pglite": {
         "h0.rootCreate": {
