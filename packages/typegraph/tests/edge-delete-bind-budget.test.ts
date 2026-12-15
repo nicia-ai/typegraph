@@ -277,9 +277,13 @@ describe("collection bulkHardDelete honors the bind budget", () => {
 describe("kind-scoped edge delete honors the D1 bind budget", () => {
   it("reserves and carries the asserted kind for soft and hard chunks", async () => {
     const dialect = new SQLiteSyncDialect();
-    const run = vi.fn((_query: SQL) => Promise.resolve());
+    // An async driver's `run` and `all` return Drizzle's lazy SQLiteRaw,
+    // which starts the statement when `execute` is called.
+    const run = vi.fn((_query: SQL) => ({ execute: () => Promise.resolve() }));
     // The hard delete returns the ids it removed, so it runs through `all`.
-    const all = vi.fn((_query: SQL) => Promise.resolve([]));
+    const all = vi.fn((_query: SQL) => ({
+      execute: () => Promise.resolve([]),
+    }));
     const db = {
       $client: {},
       session: { constructor: { name: "SQLiteD1Session" } },

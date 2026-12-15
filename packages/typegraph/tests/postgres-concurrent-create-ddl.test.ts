@@ -79,6 +79,16 @@ function concurrentTupleUpdateError(): Error {
 }
 
 /**
+ * A Drizzle-shaped lazy query: like PgRaw and the query builders, its
+ * statement starts when `execute` is called.
+ */
+function lazyQuery<T>(start: () => Promise<T>): Readonly<{
+  execute: () => Promise<T>;
+}> {
+  return { execute: start };
+}
+
+/**
  * A Drizzle-shaped Postgres handle whose `execute` fails the FIRST attempt at
  * each distinct statement with `error()` (23505 by default) and succeeds on the
  * retry — exactly what the loser of a concurrent CREATE observes.
@@ -102,42 +112,47 @@ function stubPostgresDatabase(
     select: (selection?: Readonly<Record<string, unknown>>) => ({
       from: (table: Table) => ({
         where: () =>
-          Promise.resolve(
-            (
-              getTableName(table) === "typegraph_base_schema_versions" &&
-                selection !== undefined &&
-                Object.keys(selection).length === 1 &&
-                selection["version"] !== undefined &&
-                baseSchemaVersion !== undefined
-            ) ?
-              [{ version: baseSchemaVersion }]
-            : [],
+          lazyQuery(() =>
+            Promise.resolve(
+              (
+                getTableName(table) === "typegraph_base_schema_versions" &&
+                  selection !== undefined &&
+                  Object.keys(selection).length === 1 &&
+                  selection["version"] !== undefined &&
+                  baseSchemaVersion !== undefined
+              ) ?
+                [{ version: baseSchemaVersion }]
+              : [],
+            ),
           ),
       }),
     }),
     insert: () => ({
       values: (values: Readonly<Record<string, unknown>>) => ({
-        onConflictDoUpdate: () => {
-          // This DDL-retry stub is not the marker-protocol specification;
-          // base-schema-adoption.test.ts owns monotonic race coverage.
-          if (
-            values["installation"] === 1 &&
-            typeof values["version"] === "number"
-          ) {
-            baseSchemaVersion = values["version"];
-          }
-          return Promise.resolve(undefined);
-        },
+        onConflictDoUpdate: () =>
+          lazyQuery(() => {
+            // This DDL-retry stub is not the marker-protocol specification;
+            // base-schema-adoption.test.ts owns monotonic race coverage.
+            if (
+              values["installation"] === 1 &&
+              typeof values["version"] === "number"
+            ) {
+              baseSchemaVersion = values["version"];
+            }
+            return Promise.resolve(undefined);
+          }),
       }),
     }),
     execute(statement: unknown) {
-      const text = statementText(statement);
-      attempts.push(text);
-      if (!options.failFirstAttempt || failed.has(text)) {
-        return Promise.resolve({ rows: [] as readonly unknown[] });
-      }
-      failed.add(text);
-      return Promise.reject((options.error ?? duplicateKeyError)());
+      return lazyQuery(() => {
+        const text = statementText(statement);
+        attempts.push(text);
+        if (!options.failFirstAttempt || failed.has(text)) {
+          return Promise.resolve({ rows: [] as readonly unknown[] });
+        }
+        failed.add(text);
+        return Promise.reject((options.error ?? duplicateKeyError)());
+      });
     },
   } as unknown as AnyPgDatabase;
   return { db, attempts };
@@ -235,10 +250,11 @@ describe("Postgres concurrent CREATE DDL", () => {
       $client: { query: () => Promise.resolve({ rows: [] }) },
       select: () => ({
         from: () => ({
-          where: () => Promise.resolve([] as readonly unknown[]),
+          where: () =>
+            lazyQuery(() => Promise.resolve([] as readonly unknown[])),
         }),
       }),
-      execute: () => Promise.reject(duplicateKeyError()),
+      execute: () => lazyQuery(() => Promise.reject(duplicateKeyError())),
     } as unknown as AnyPgDatabase;
     const backend = createPostgresBackend(db, { vector: false });
 
@@ -305,15 +321,16 @@ describe("Postgres concurrent CREATE DDL", () => {
     const attempts: string[] = [];
     const db = {
       $client: { query: () => Promise.resolve({ rows: [] }) },
-      execute: (statement: unknown) => {
-        attempts.push(statementText(statement));
-        return Promise.reject(
-          Object.assign(new Error("permission denied to create extension"), {
-            code: "42501",
-            severity: "ERROR",
-          }),
-        );
-      },
+      execute: (statement: unknown) =>
+        lazyQuery(() => {
+          attempts.push(statementText(statement));
+          return Promise.reject(
+            Object.assign(new Error("permission denied to create extension"), {
+              code: "42501",
+              severity: "ERROR",
+            }),
+          );
+        }),
     } as unknown as AnyPgDatabase;
     const backend = createPostgresBackend(db, {
       capabilities: { execution: { interactiveTransactions: false } },

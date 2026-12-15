@@ -2136,28 +2136,7 @@ exports[`engine-profile parity: ordered compiled-SQL capture > PGlite: efSearch 
       "typegraph_recorded_edges_adjacency_to_idx",
       "typegraph_recorded_edges_since_idx",
     ],
-    "sql": "
-          SELECT c.relname AS name, i.indisvalid AS valid
-          FROM pg_class c
-          JOIN pg_index i ON i.indexrelid = c.oid
-          WHERE c.relname IN ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)
-            AND pg_catalog.pg_table_is_visible(c.oid)
-        ",
-  },
-  {
-    "params": [
-      "typegraph_nodes",
-      "typegraph_edges",
-      "typegraph_recorded_nodes",
-      "typegraph_recorded_edges",
-    ],
-    "sql": "
-          SELECT c.relname AS name
-          FROM pg_class c
-          WHERE c.relname IN ($1, $2, $3, $4)
-            AND c.relkind IN ('r', 'p')
-            AND pg_catalog.pg_table_is_visible(c.oid)
-        ",
+    "sql": "select "index_name", "graph_id", "entity", "kind", "signature", "schema_version", "materialized_at", "last_attempted_at", "last_error", "building_since", "claim_token" from "typegraph_index_materializations" where "typegraph_index_materializations"."index_name" in ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)",
   },
   {
     "params": [
@@ -2187,7 +2166,28 @@ exports[`engine-profile parity: ordered compiled-SQL capture > PGlite: efSearch 
       "typegraph_recorded_edges_adjacency_to_idx",
       "typegraph_recorded_edges_since_idx",
     ],
-    "sql": "select "index_name", "graph_id", "entity", "kind", "signature", "schema_version", "materialized_at", "last_attempted_at", "last_error", "building_since", "claim_token" from "typegraph_index_materializations" where "typegraph_index_materializations"."index_name" in ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)",
+    "sql": "
+          SELECT c.relname AS name, i.indisvalid AS valid
+          FROM pg_class c
+          JOIN pg_index i ON i.indexrelid = c.oid
+          WHERE c.relname IN ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)
+            AND pg_catalog.pg_table_is_visible(c.oid)
+        ",
+  },
+  {
+    "params": [
+      "typegraph_nodes",
+      "typegraph_edges",
+      "typegraph_recorded_nodes",
+      "typegraph_recorded_edges",
+    ],
+    "sql": "
+          SELECT c.relname AS name
+          FROM pg_class c
+          WHERE c.relname IN ($1, $2, $3, $4)
+            AND c.relkind IN ('r', 'p')
+            AND pg_catalog.pg_table_is_visible(c.oid)
+        ",
   },
   {
     "params": [],
@@ -3492,28 +3492,7 @@ exports[`engine-profile parity: ordered compiled-SQL capture > PGlite: graph-tem
       "typegraph_recorded_edges_adjacency_to_idx",
       "typegraph_recorded_edges_since_idx",
     ],
-    "sql": "
-          SELECT c.relname AS name, i.indisvalid AS valid
-          FROM pg_class c
-          JOIN pg_index i ON i.indexrelid = c.oid
-          WHERE c.relname IN ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)
-            AND pg_catalog.pg_table_is_visible(c.oid)
-        ",
-  },
-  {
-    "params": [
-      "typegraph_nodes",
-      "typegraph_edges",
-      "typegraph_recorded_nodes",
-      "typegraph_recorded_edges",
-    ],
-    "sql": "
-          SELECT c.relname AS name
-          FROM pg_class c
-          WHERE c.relname IN ($1, $2, $3, $4)
-            AND c.relkind IN ('r', 'p')
-            AND pg_catalog.pg_table_is_visible(c.oid)
-        ",
+    "sql": "select "index_name", "graph_id", "entity", "kind", "signature", "schema_version", "materialized_at", "last_attempted_at", "last_error", "building_since", "claim_token" from "typegraph_index_materializations" where "typegraph_index_materializations"."index_name" in ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)",
   },
   {
     "params": [
@@ -3543,7 +3522,28 @@ exports[`engine-profile parity: ordered compiled-SQL capture > PGlite: graph-tem
       "typegraph_recorded_edges_adjacency_to_idx",
       "typegraph_recorded_edges_since_idx",
     ],
-    "sql": "select "index_name", "graph_id", "entity", "kind", "signature", "schema_version", "materialized_at", "last_attempted_at", "last_error", "building_since", "claim_token" from "typegraph_index_materializations" where "typegraph_index_materializations"."index_name" in ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)",
+    "sql": "
+          SELECT c.relname AS name, i.indisvalid AS valid
+          FROM pg_class c
+          JOIN pg_index i ON i.indexrelid = c.oid
+          WHERE c.relname IN ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)
+            AND pg_catalog.pg_table_is_visible(c.oid)
+        ",
+  },
+  {
+    "params": [
+      "typegraph_nodes",
+      "typegraph_edges",
+      "typegraph_recorded_nodes",
+      "typegraph_recorded_edges",
+    ],
+    "sql": "
+          SELECT c.relname AS name
+          FROM pg_class c
+          WHERE c.relname IN ($1, $2, $3, $4)
+            AND c.relkind IN ('r', 'p')
+            AND pg_catalog.pg_table_is_visible(c.oid)
+        ",
   },
   {
     "params": [

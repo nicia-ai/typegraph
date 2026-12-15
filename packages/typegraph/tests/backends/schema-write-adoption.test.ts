@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import { type SQL, sql } from "drizzle-orm";
+import { QueryPromise, type SQL, sql } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -20,6 +20,17 @@ type StatementRunner = (
   run: () => Promise<unknown>,
 ) => Promise<unknown>;
 
+/** A Drizzle query whose statement starts through `start` when executed. */
+class InterceptedQuery extends QueryPromise<unknown> {
+  constructor(private readonly start: () => Promise<unknown>) {
+    super();
+  }
+
+  override execute(): Promise<unknown> {
+    return this.start();
+  }
+}
+
 /**
  * Routes every `execute` on `nativeTx` through `intercept` with the
  * statement's SQL text. The object itself is patched, not wrapped, so the
@@ -31,10 +42,14 @@ function interceptStatements(
 ): void {
   const execute = nativeTx.execute.bind(nativeTx);
   const dialect = new PgDialect();
+  // Drizzle's `execute` returns a lazy PgRaw: the statement starts when its
+  // own `execute` is called, or when it is awaited.
   Object.defineProperty(nativeTx, "execute", {
     configurable: true,
     value: (query: SQL) =>
-      intercept(dialect.sqlToQuery(query).sql, () => execute(query)),
+      new InterceptedQuery(() =>
+        intercept(dialect.sqlToQuery(query).sql, () => execute(query)),
+      ),
   });
 }
 

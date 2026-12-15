@@ -1,4 +1,9 @@
-import { is, type SQL as DrizzleSql, sql } from "drizzle-orm";
+import {
+  is,
+  type QueryPromise,
+  type SQL as DrizzleSql,
+  sql,
+} from "drizzle-orm";
 import {
   type BaseSQLiteDatabase,
   SQLiteTransaction,
@@ -17,6 +22,7 @@ import {
 import { type AdapterScope, executionForScope } from "./execution-scope";
 import {
   createSqliteHandleDispatch,
+  returnsLazySqliteRaw,
   type SqliteHandleDispatch,
 } from "./handle-dispatch";
 import {
@@ -727,9 +733,19 @@ export type SqliteAdapterLoan = Readonly<{
    */
   bind: (backend: object, engineOpen: (() => boolean) | undefined) => void;
   /**
-   * Ends the loan: the transaction's execution closes, so every later
-   * dispatch through {@link adapter} is refused, and a connection-shared
-   * adapter returns to the execution it was built on. Idempotent.
+   * Closes the transaction's ordinary statements: its execution closes, so
+   * every later dispatch through {@link adapter} is refused. The connection
+   * stays on loan: a connection-shared adapter still dispatches on that
+   * closed execution, so an ordinary statement its general handle sends is
+   * refused too, until {@link release}. Its frame entry still runs the
+   * frame's own COMMIT or ROLLBACK. Idempotent.
+   */
+  close: () => void;
+  /**
+   * Ends the loan, once the frame's COMMIT or ROLLBACK has finished (or the
+   * transaction never opened): closes as {@link close} does, and a
+   * connection-shared adapter returns to the execution it was built on.
+   * Idempotent.
    */
   release: () => void;
 }>;
@@ -928,7 +944,9 @@ export function createSqliteExecutionAdapter(
     // Drizzle returns SQLiteRaw thenables that fail `instanceof Promise`
     // checks (drizzle-team/drizzle-orm#2275), so this awaits unconditionally.
     await admitThenDispatch(dispatchExecution, queryStatement(query), () =>
-      db.run(drizzleQuery),
+      returnsLazySqliteRaw(db) ?
+        (db.run(drizzleQuery) as QueryPromise<unknown>).execute()
+      : db.run(drizzleQuery),
     );
   }
 
@@ -997,7 +1015,9 @@ export function createSqliteExecutionAdapter(
     // thenable.
     return Promise.resolve(
       admitThenDispatch(dispatchExecution, queryStatement(query), () =>
-        db.all(drizzleQuery),
+        returnsLazySqliteRaw(db) ?
+          (db.all<TRow>(drizzleQuery) as QueryPromise<TRow[]>).execute()
+        : db.all<TRow>(drizzleQuery),
       ),
     );
   }
@@ -1172,9 +1192,11 @@ export function createSqliteExecutionAdapter(
   /**
    * What a loan of this adapter does, shared by every loan: `bind` binds the
    * loan's pending execution to the transaction backend built over the
-   * loan's surface; `release` closes it, so the surface refuses everything
-   * from then on, and returns this adapter to its resting execution if it
-   * still dispatches on the loan's. Both are idempotent in effect.
+   * loan's surface; `close` closes it, so the surface (and this adapter,
+   * while it still dispatches on the loan's execution) refuses everything
+   * from then on; `release` closes it and returns this adapter to its resting
+   * execution if it still dispatches on the loan's. All are idempotent in
+   * effect.
    */
   const loanPrototype: object = {
     bind(
@@ -1189,11 +1211,14 @@ export function createSqliteExecutionAdapter(
         engineOpen,
       );
     },
+    close(this: LentState): void {
+      closeTransactionExecution(this[LENT_EXECUTION]);
+    },
     release(this: LentState): void {
       const lent = this[LENT_EXECUTION];
       closeTransactionExecution(lent);
-      // The shared adapter runs the frame's own COMMIT or ROLLBACK next, on
-      // the execution it was built on.
+      // The frame's own COMMIT or ROLLBACK has finished: ordinary statements
+      // of the shared adapter run on the execution it was built on again.
       if (lent !== restingExecution && execution.current === lent) {
         execution.current = restingExecution;
       }
