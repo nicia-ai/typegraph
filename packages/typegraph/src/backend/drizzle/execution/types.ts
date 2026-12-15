@@ -38,54 +38,51 @@ export type PreparedSqlStatement = Readonly<{
 }>;
 
 /**
- * The dispatch members of an execution adapter, declared as methods rather
- * than function-valued properties. A SQLite adapter's dispatch methods read
+ * The execution adapter a backend dispatches through. Its dispatch members
+ * (`execute`, `executeCompiled`, `prepare`) are declared as methods rather
+ * than function-valued properties: a SQLite adapter's dispatch methods read
  * the execution of the surface they are called on, so they must never be
- * detached from it; as methods, `@typescript-eslint/unbound-method` refuses a
- * detached read at every consumer.
+ * detached from it, and as methods `@typescript-eslint/unbound-method`
+ * refuses a detached read at every consumer.
  */
-export interface SqlDispatchMethods {
+export interface SqlExecutionAdapter {
+  readonly compile: (query: ExecutableSql) => CompiledSqlQuery;
   execute<TRow>(query: ExecutableSql): Promise<readonly TRow[]>;
   executeCompiled?<TRow>(
     compiledQuery: CompiledSqlQuery,
   ): Promise<readonly TRow[]>;
+  /** Executes all statements atomically when the native driver supports it. */
+  readonly executeAtomicBatch?: AtomicSqlBatchExecutor;
   prepare?(sqlText: string): PreparedSqlStatement;
+  /**
+   * Runs `critical` with exclusive use of the connection: no statement from
+   * anywhere else can interleave with the ones it issues.
+   *
+   * Statement-at-a-time serialization is not enough for a *sequence* that must
+   * be atomic. `SET LOCAL` around a query is the motivating case — snapshot,
+   * set, select, restore. Two searches whose statements merely take turns can
+   * still interleave as `A snapshot → B snapshot → A set → B set → A select`,
+   * and `A` then runs under `B`'s settings.
+   *
+   * `critical` is handed the unqueued adapter, so it must not attempt to
+   * re-enter the queue. Present only on transaction-scoped (serialized)
+   * adapters; a pooled adapter needs no exclusion because every statement gets
+   * its own connection.
+   */
+  readonly runExclusive?: <T>(
+    critical: (connection: SqlExecutionAdapter) => Promise<T>,
+  ) => Promise<T>;
+  /**
+   * Recognizes this engine's own commit-conflict shape when it is not
+   * PostgreSQL's `40001`/`40P01` SQLSTATE (or the fixed message fallback for
+   * a driver that drops the code). `createSqlBackend` registers this
+   * classifier against the exact backend object it returns; `isSerializationFailure`
+   * (`src/utils/sql-errors.ts`) consults it before falling back to its own
+   * SQLSTATE/message rules, so there remains ONE predicate every retry owner
+   * calls, never a second inline check for engines this covers.
+   */
+  readonly serializationFailure?: (error: unknown) => boolean;
 }
-
-export type SqlExecutionAdapter = SqlDispatchMethods &
-  Readonly<{
-    compile: (query: ExecutableSql) => CompiledSqlQuery;
-    /** Executes all statements atomically when the native driver supports it. */
-    executeAtomicBatch?: AtomicSqlBatchExecutor;
-    /**
-     * Runs `critical` with exclusive use of the connection: no statement from
-     * anywhere else can interleave with the ones it issues.
-     *
-     * Statement-at-a-time serialization is not enough for a *sequence* that must
-     * be atomic. `SET LOCAL` around a query is the motivating case — snapshot,
-     * set, select, restore. Two searches whose statements merely take turns can
-     * still interleave as `A snapshot → B snapshot → A set → B set → A select`,
-     * and `A` then runs under `B`'s settings.
-     *
-     * `critical` is handed the unqueued adapter, so it must not attempt to
-     * re-enter the queue. Present only on transaction-scoped (serialized)
-     * adapters; a pooled adapter needs no exclusion because every statement gets
-     * its own connection.
-     */
-    runExclusive?: <T>(
-      critical: (connection: SqlExecutionAdapter) => Promise<T>,
-    ) => Promise<T>;
-    /**
-     * Recognizes this engine's own commit-conflict shape when it is not
-     * PostgreSQL's `40001`/`40P01` SQLSTATE (or the fixed message fallback for
-     * a driver that drops the code). `createSqlBackend` registers this
-     * classifier against the exact backend object it returns; `isSerializationFailure`
-     * (`src/utils/sql-errors.ts`) consults it before falling back to its own
-     * SQLSTATE/message rules, so there remains ONE predicate every retry owner
-     * calls, never a second inline check for engines this covers.
-     */
-    serializationFailure?: (error: unknown) => boolean;
-  }>;
 
 type SqlCompiler = Readonly<{
   sqlToQuery: (query: DrizzleSql) => CompiledSqlQuery;

@@ -10571,16 +10571,6 @@ type SqlChunk = SqlTextChunk | SqlParameterChunk | SqlIdentifierChunk | SqlPlace
 type SqlDialect = "sqlite" | "postgres";
 
 // @public
-interface SqlDispatchMethods {
-    // (undocumented)
-    execute<TRow>(query: ExecutableSql): Promise<readonly TRow[]>;
-    // (undocumented)
-    executeCompiled?<TRow>(compiledQuery: CompiledSqlQuery): Promise<readonly TRow[]>;
-    // (undocumented)
-    prepare?(sqlText: string): PreparedSqlStatement;
-}
-
-// @public
 export type SqlEngineProfile<TTx> = Readonly<{
     dialect: SqlDialect;
     tableNames: EngineTableNames;
@@ -10606,13 +10596,20 @@ export type SqlEngineProfile<TTx> = Readonly<{
     assembly: EngineAssembly<TTx>;
 }>;
 
-// @public (undocumented)
-type SqlExecutionAdapter = SqlDispatchMethods & Readonly<{
-    compile: (query: ExecutableSql) => CompiledSqlQuery;
-    executeAtomicBatch?: AtomicSqlBatchExecutor;
-    runExclusive?: <T>(critical: (connection: SqlExecutionAdapter) => Promise<T>) => Promise<T>;
-    serializationFailure?: (error: unknown) => boolean;
-}>;
+// @public
+interface SqlExecutionAdapter {
+    // (undocumented)
+    readonly compile: (query: ExecutableSql) => CompiledSqlQuery;
+    // (undocumented)
+    execute<TRow>(query: ExecutableSql): Promise<readonly TRow[]>;
+    readonly executeAtomicBatch?: AtomicSqlBatchExecutor;
+    // (undocumented)
+    executeCompiled?<TRow>(compiledQuery: CompiledSqlQuery): Promise<readonly TRow[]>;
+    // (undocumented)
+    prepare?(sqlText: string): PreparedSqlStatement;
+    readonly runExclusive?: <T>(critical: (connection: SqlExecutionAdapter) => Promise<T>) => Promise<T>;
+    readonly serializationFailure?: (error: unknown) => boolean;
+}
 
 // @public
 type SqlFragment = Readonly<{

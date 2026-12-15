@@ -1356,11 +1356,9 @@ const FORGOTTEN_EXPORT_DEBT: Readonly<Record<string, ForgottenExportDebt>> = {
   // The caller transaction root a backend admits its calls on rides in the
   // opaque engine assembly, not on `SqlEngineProfile`, so the profile no
   // longer renders `RootCallAdmission` or its `NativeHandle` (-2).
-  // `SqlExecutionAdapter` declares its dispatch members as methods through
-  // `SqlDispatchMethods`, which this entrypoint renders and does not export (+1).
   "./adapters/drizzle/engine": {
-    count: 357,
-    sha256: "9004ab32174fd71241ab8428bfa0602f1223c7f73e50c45b6230667cac2e58f8",
+    count: 356,
+    sha256: "6c03db1ae210b6f22f0e655d84a56555a00f6c73ab415b916be7e14cf0eaa486",
   },
   // #956: the Drizzle index-table types its builders name
   // (`EdgeIndexTable`, `NodeIndexTable`, `NamedSqlWrapper`) are now exported
