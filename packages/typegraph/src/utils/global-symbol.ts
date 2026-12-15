@@ -27,6 +27,7 @@ type TypeGraphGlobalSymbolName =
   | "engine-recorded-read-source-v1"
   | "retryable-transaction-conflict-v1"
   | "clear-table-drain-conflict-v1"
+  | "engine-abort-refusal-v1"
   | "transaction-callback-end-v1"
   | "transaction-runtime-v2"
   | "transaction-runtime-records-v1"

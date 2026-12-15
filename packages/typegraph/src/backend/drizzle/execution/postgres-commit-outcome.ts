@@ -97,6 +97,7 @@ import {
   type NativeTransactionReleasePort,
   registerNativeTransactionRelease,
 } from "../../native-transaction-release";
+import { isEngineAbortRefusal } from "../../transaction-decision";
 import {
   type AnyPgDatabase,
   type AnyPgTransaction,
@@ -911,8 +912,9 @@ async function createTransactionEvidence(
  * Without a raw-SQL port handed out:
  *
  * - a statement refused because the transaction was already aborted
- *   (`25P02`), wherever it surfaced, is the rolled-back transaction it
- *   reveals (`detectedBy: "refused-statement"`);
+ *   (`25P02`, or TypeGraph's own refusal of it before the driver,
+ *   `isEngineAbortRefusal`), wherever it surfaced, is the rolled-back
+ *   transaction it reveals (`detectedBy: "refused-statement"`);
  * - the driver rolling back and rethrowing a failure the transaction's own
  *   statements met, rather than committing (postgres-js), is the rolled-back
  *   transaction it reports (`detectedBy: "driver"`);
@@ -943,7 +945,8 @@ function attemptFailure(
     typeof error === "object" &&
     error !== null &&
     evidence.failures.has(error);
-  const refusedAsAborted = isPostgresFailedTransactionError(error);
+  const refusedAsAborted =
+    isPostgresFailedTransactionError(error) || isEngineAbortRefusal(error);
   if (evidence.released) {
     if (refusedAsAborted) {
       return releasedAttemptFailed(evidence.firstEngineError ?? error);

@@ -10,6 +10,7 @@
  */
 import { TransactionDoomedError } from "../errors";
 import type { NativeTransactionState } from "../store/native-transaction-state";
+import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 
 /** Admissible with no frame attribution, cleanup grant or probe first. */
 export const FAST = "fast";
@@ -121,8 +122,43 @@ export function transactionRefusal(
     return new TransactionDoomedError({ cause: native.doom.failure.cause });
   }
   return engine.status === "aborted" ?
-      new TransactionDoomedError({ cause: engine.failure?.cause })
+      engineAbortRefusal(engine.failure?.cause)
     : undefined;
+}
+
+/**
+ * Cross-copy symbol marking the refusal {@link transactionRefusal} gives for
+ * the one reason the engine itself aborted the transaction (PostgreSQL), with
+ * nothing ended, doomed or held by an engine savepoint recovery.
+ */
+const ENGINE_ABORT_REFUSAL: unique symbol = typeGraphGlobalSymbol(
+  "engine-abort-refusal-v1",
+);
+
+function engineAbortRefusal(cause: unknown): TransactionDoomedError {
+  const refusal = new TransactionDoomedError({ cause });
+  Object.defineProperty(refusal, ENGINE_ABORT_REFUSAL, {
+    value: true,
+    enumerable: false,
+    configurable: false,
+  });
+  return refusal;
+}
+
+/**
+ * Whether `error` is a statement refused, before the driver, only because the
+ * engine had already aborted its transaction: TypeGraph's own counterpart of
+ * the `25P02` the engine would have answered had the statement been sent. A
+ * commit-outcome-managed PostgreSQL transaction classifies the two alike
+ * (`postgres-commit-outcome.ts`), as `assertCommitNotDoomed` leaves such an
+ * abort to it.
+ */
+export function isEngineAbortRefusal(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    Reflect.get(error, ENGINE_ABORT_REFUSAL) === true
+  );
 }
 
 /**
