@@ -207,21 +207,38 @@ type FixtureTree = Readonly<
  * Every total here excludes the instrumentation's own frames (the profiler
  * and this counter's wrappers, which allocate only on a tree they wrap).
  */
+/**
+ * A runtime's exceptions to the gate-and-adapter bound, keyed by
+ * `dialect.cell`. Every other cell, every flatten bound, every total and
+ * every counter stays enforced.
+ */
+type FrameAttribution = Readonly<{
+  /**
+   * Cells whose gate-and-adapter sum rises deterministically over base by
+   * design: the bound is the recorded value, not the computed one.
+   */
+  allowances?: Readonly<
+    Record<
+      string,
+      Readonly<{ gateAndAdapterAllocations: number; reason: string }>
+    >
+  >;
+  /**
+   * Cells whose gate-and-adapter sum moves between processes of one tree
+   * because frame attribution follows inlining: the sum is reported, not
+   * bounded. Their total and flatten bounds still apply.
+   */
+  unstable?: Readonly<Record<string, string>>;
+}>;
+
 type RuntimeFixture = Readonly<{
   /**
-   * Whether this runtime's per-frame attribution is stable enough to bound
-   * the gate-and-adapter sum (and the flatten frame inside it). Node 22 is
-   * bounded on `allocationTotal` only: V8 22 and Node 22 allocate far more in
-   * builtin frames (async_hooks promise tracking alone is about 250 samples
-   * of a SQLite root create), and which source frame an allocation is
-   * attributed to depends on inlining, so the gate-and-adapter sum moves
-   * between processes of one tree (h1.rootCreate is bimodal at 214/291
-   * samples). The SQLite root create gains 3 gate-and-adapter samples over
-   * base there because `admitStatement` and `readCompiledOn` are separate
-   * allocating frames on V8 22 (Node 24 inlines them); root admission is by
-   * design. Counts stay exact on every runtime.
+   * This runtime's exceptions to the gate-and-adapter bound. Node 24 has
+   * none. Node 22 has one deterministic allowance and two cells whose
+   * attribution is unstable; the fixture's `note` records why. Counts stay
+   * exact on every runtime.
    */
-  boundsGateAndAdapter: boolean;
+  frameAttribution?: FrameAttribution;
   base: FixtureTree;
   head: FixtureTree;
   control: Readonly<Record<string, ControlSpread>>;
@@ -344,24 +361,31 @@ function grossRegressionBound(base: number, control: number): number {
 
 /**
  * The bounds on frame-attributed allocations a cell exceeds: the gate and
- * adapter sum over its gross-regression bound, and a flatten paid more often
- * than once per admission. Applied only on a runtime whose fixture section
- * sets `boundsGateAndAdapter`.
+ * adapter sum over its gross-regression bound (or over its recorded
+ * allowance), unless the runtime marks the cell's attribution unstable, and a
+ * flatten paid more often than once per admission, which is one frame and
+ * bounded on every cell.
  */
 function frameAttributionViolations(
+  label: string,
   measured: FixtureCell,
   base: FixtureCell,
   control: ControlSpread,
+  attribution: FrameAttribution | undefined,
 ): readonly string[] {
   const violations: string[] = [];
-  const gateAndAdapterBound = grossRegressionBound(
-    base.gateAndAdapterAllocations,
-    control.gateAndAdapter,
-  );
-  if (measured.gateAndAdapterAllocations > gateAndAdapterBound) {
-    violations.push(
-      `gateAndAdapterAllocations ${measured.gateAndAdapterAllocations} > ${gateAndAdapterBound}`,
-    );
+  if (attribution?.unstable?.[label] === undefined) {
+    const gateAndAdapterBound =
+      attribution?.allowances?.[label]?.gateAndAdapterAllocations ??
+      grossRegressionBound(
+        base.gateAndAdapterAllocations,
+        control.gateAndAdapter,
+      );
+    if (measured.gateAndAdapterAllocations > gateAndAdapterBound) {
+      violations.push(
+        `gateAndAdapterAllocations ${measured.gateAndAdapterAllocations} > ${gateAndAdapterBound}`,
+      );
+    }
   }
   if (measured.dispatchFlattenAllocations > measured.counts.admissions) {
     violations.push(
@@ -577,6 +601,21 @@ it.skipIf(inject("coverageEnabled"))(
       process.stdout.write(
         `DISPATCH_ALLOCATION_COUNTS ${JSON.stringify(fixture, undefined, 1)}\n`,
       );
+      // Every exception to the gate-and-adapter bound names a measured cell,
+      // so a renamed cell cannot leave a stale exception silently unbounded.
+      const measuredLabels = new Set(
+        Object.entries(fixture).flatMap(([dialect, cells]) =>
+          Object.keys(cells).map((cell) => `${dialect}.${cell}`),
+        ),
+      );
+      const attribution = runtimeFixture.frameAttribution;
+      expect(
+        [
+          ...Object.keys(attribution?.allowances ?? {}),
+          ...Object.keys(attribution?.unstable ?? {}),
+        ].filter((label) => !measuredLabels.has(label)),
+        "frame-attribution exceptions naming no measured cell",
+      ).toEqual([]);
       for (const [dialect, cells] of Object.entries(fixture)) {
         const baseCells = requireDefined(runtimeFixture.base[dialect]);
         const headCells = requireDefined(runtimeFixture.head[dialect]);
@@ -622,9 +661,13 @@ it.skipIf(inject("coverageEnabled"))(
           // control margin is not stably measurable. What this tree adds per
           // transaction is counted by construction above (`executions`).
           expect(
-            runtimeFixture.boundsGateAndAdapter ?
-              frameAttributionViolations(measured, base, control)
-            : [],
+            frameAttributionViolations(
+              label,
+              measured,
+              base,
+              control,
+              attribution,
+            ),
             `${label} frame-attributed bounds`,
           ).toEqual([]);
           expect(
