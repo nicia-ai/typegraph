@@ -26,10 +26,12 @@
  * Edge-safe: no `node:*` imports (loaded on Workers via neon-serverless).
  */
 import { TransactionClosedError } from "../../../errors";
-import { closeTransactionExecution } from "./transaction-execution";
+import {
+  adapterExecution,
+  closeTransactionExecution,
+} from "./transaction-execution";
 import {
   type CompiledSqlQuery,
-  type DispatchAdmitting,
   type ExecutableSql,
   type PreparedSqlStatement,
   type SqlExecutionAdapter,
@@ -106,7 +108,10 @@ function queueForTransaction(owner: object): StatementQueue {
  * Admits one statement `submit` would queue: rejects without calling it, or
  * calls it and settles as it does.
  */
-export type StatementAdmission = <T>(submit: () => Promise<T>, query?: ExecutableSql) => Promise<T>;
+export type StatementAdmission = <T>(
+  submit: () => Promise<T>,
+  query?: ExecutableSql,
+) => Promise<T>;
 
 /**
  * Wraps `adapter` so at most one statement is in flight on its connection.
@@ -126,7 +131,7 @@ export function createSerialExecutionAdapter(
   adapter: SqlExecutionAdapter,
   transactionOwner?: object,
   admit?: StatementAdmission,
-  dispatchAdapter?: DispatchAdmitting,
+  dispatchAdapter?: object,
 ): SerialExecutionAdapter {
   const queue =
     transactionOwner === undefined ?
@@ -135,7 +140,10 @@ export function createSerialExecutionAdapter(
   let closed = false;
   const { executeCompiled, prepare } = adapter;
 
-  function enqueue<T>(task: () => Promise<T>, query?: ExecutableSql): Promise<T> {
+  function enqueue<T>(
+    task: () => Promise<T>,
+    query?: ExecutableSql,
+  ): Promise<T> {
     if (closed) return Promise.reject(new TransactionClosedError());
     return admit === undefined ?
         queue.enqueue(task)
@@ -149,7 +157,7 @@ export function createSerialExecutionAdapter(
       // statement queued before the close is refused at its dispatch.
       closed = true;
       if (dispatchAdapter !== undefined) {
-        closeTransactionExecution(dispatchAdapter.execution);
+        closeTransactionExecution(adapterExecution(dispatchAdapter));
       }
       await queue.drain();
     },

@@ -2,7 +2,8 @@
  * Handle dispatchers: a Drizzle database or transaction handle paired, here
  * and only here, with the execution its statements admit on. A backend gets
  * one from an execution adapter (`adapter.handle`, the execution the adapter
- * was built on) or from a named entry point below; it never names an
+ * dispatches on when each statement is sent, so the transaction's while the
+ * adapter is on loan to one) or from a named entry point below; it never names an
  * execution itself, so it cannot run a statement on a transaction handle as
  * the root execution. Every method is one dispatch through
  * `admitThenDispatch` (D1/D3). Kept apart from `transaction-execution.ts` so
@@ -16,7 +17,9 @@ import type { AnyPgDatabase, AnyPgTransaction } from "./postgres-execution";
 import type { AnySqliteDatabase } from "./sqlite-execution";
 import {
   admitThenDispatch,
+  currentExecution,
   type Execution,
+  type ExecutionSource,
   isTransactionExecution,
   requireTransactionExecution,
 } from "./transaction-execution";
@@ -128,9 +131,13 @@ function queryStatement(
   return { query, sqlText: leadingSqlText(query) };
 }
 
-/** The dispatcher of `db`, a SQLite handle, admitting on `execution`. */
+/**
+ * The dispatcher of `db`, a SQLite handle, admitting each statement on the
+ * execution `execution` names when the statement is sent: an adapter's
+ * dispatcher follows the adapter onto the transaction it is lent to.
+ */
 export function createSqliteHandleDispatch(
-  execution: Execution,
+  execution: ExecutionSource,
   db: AnySqliteDatabase,
 ): SqliteHandleDispatch {
   return {
@@ -139,52 +146,61 @@ export function createSqliteHandleDispatch(
         isSqlFragment(query) ? toDrizzleSql(query, "sqlite") : query;
       // Drizzle returns SQLiteRaw thenables that are not Promise instances
       // (drizzle-team/drizzle-orm#2275), so this awaits unconditionally.
-      await admitThenDispatch(execution, queryStatement(query), () =>
-        db.run(drizzleQuery),
+      await admitThenDispatch(
+        currentExecution(execution),
+        queryStatement(query),
+        () => db.run(drizzleQuery),
       );
     },
     async all<TRow>(query: ExecutableSql): Promise<readonly TRow[]> {
       const drizzleQuery: DrizzleSql =
         isSqlFragment(query) ? toDrizzleSql(query, "sqlite") : query;
-      return await admitThenDispatch(execution, queryStatement(query), () =>
-        db.all(drizzleQuery),
+      return await admitThenDispatch(
+        currentExecution(execution),
+        queryStatement(query),
+        () => db.all(drizzleQuery),
       );
     },
     build<T>(
       build: (handle: AnySqliteDatabase) => DrizzleBuilder<T>,
     ): Promise<T> {
-      return awaitBuilderOn(execution, build(db));
+      return awaitBuilderOn(currentExecution(execution), build(db));
     },
     openTransaction<Tx, T>(
       run: (tx: Tx) => Promise<T>,
       config?: object,
     ): Promise<T> {
-      return openTransactionOn(execution, db, run, config);
+      return openTransactionOn(currentExecution(execution), db, run, config);
     },
   };
 }
 
-/** The dispatcher of `db`, a PostgreSQL handle, admitting on `execution`. */
+/**
+ * The dispatcher of `db`, a PostgreSQL handle, admitting each statement on
+ * the execution `execution` names when the statement is sent.
+ */
 export function createPostgresHandleDispatch(
-  execution: Execution,
+  execution: ExecutionSource,
   db: AnyPgDatabase,
 ): PostgresHandleDispatch {
   return {
     async execute(query: ExecutableSql): Promise<unknown> {
       const drizzleQuery: DrizzleSql =
         isSqlFragment(query) ? toDrizzleSql(query, "postgres") : query;
-      return await admitThenDispatch(execution, queryStatement(query), () =>
-        db.execute(drizzleQuery),
+      return await admitThenDispatch(
+        currentExecution(execution),
+        queryStatement(query),
+        () => db.execute(drizzleQuery),
       );
     },
     build<T>(build: (handle: AnyPgDatabase) => DrizzleBuilder<T>): Promise<T> {
-      return awaitBuilderOn(execution, build(db));
+      return awaitBuilderOn(currentExecution(execution), build(db));
     },
     openTransaction<T>(
       run: (tx: AnyPgTransaction) => Promise<T>,
       config?: object,
     ): Promise<T> {
-      return openTransactionOn(execution, db, run, config);
+      return openTransactionOn(currentExecution(execution), db, run, config);
     },
   };
 }

@@ -60,6 +60,7 @@ export {
   type SqliteExecutionAdapter,
   type SqliteExecutionProfile,
   type SqliteExecutionProfileHints,
+  type SqliteFrameStatement,
   type SqliteTransactionMode,
 } from "./sqlite-execution";
 export { createSerialExecutionAdapter } from "./statement-queue";

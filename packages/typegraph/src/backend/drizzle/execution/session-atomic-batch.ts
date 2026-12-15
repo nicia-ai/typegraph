@@ -17,8 +17,8 @@ import {
   SavepointRecoveryFailure,
 } from "../../session-savepoint";
 import { settleMember } from "../../transaction-gate";
-import { grantUnitCleanup } from "./transaction-execution";
-import type { DispatchAdmitting, SqlExecutionAdapter } from "./types";
+import { adapterExecution, grantUnitCleanup } from "./transaction-execution";
+import type { SqlExecutionAdapter } from "./types";
 
 type SessionAtomicBatchExecution = Readonly<{
   executeCompiled: NonNullable<SqlExecutionAdapter["executeCompiled"]>;
@@ -30,7 +30,7 @@ type SessionAtomicBatchExecution = Readonly<{
    * program savepoint's own `ROLLBACK TO` and `RELEASE` are granted the
    * program's unit token there, as the cleanup of the unit it owns.
    */
-  cleanupGrantTarget?: DispatchAdmitting | undefined;
+  cleanupGrantTarget?: object | undefined;
   /**
    * The native transaction the session runs on. A program binds the driver
    * rejections of its statements to its own recoverable unit there, and
@@ -110,7 +110,7 @@ export function createSessionAtomicBatchAdapter(
         (statement: string) => {
           const compiled = { sql: statement, params: [] };
           grantUnitCleanup(
-            cleanupGrantTarget.execution,
+            adapterExecution(cleanupGrantTarget),
             compiled,
             statement.startsWith("ROLLBACK") ? "rollback" : "release",
           );

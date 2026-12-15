@@ -10,6 +10,7 @@ import {
   type PostgresExecutionAdapterOptions,
 } from "./postgres-execution";
 import {
+  adapterExecution,
   admitExecutionDispatch,
   admitThenDispatch,
   adoptCallerTransaction,
@@ -211,7 +212,7 @@ export function createPostgresTransactionSession(
   // scope's own cleanup, and a driver rejection of either is recorded on it
   // in the driver's turn (D3).
   async function enterDriverScope<T>(scope: () => Promise<T>): Promise<T> {
-    const { execution } = outer.operation;
+    const execution = adapterExecution(outer.operation);
     const scopeDb = current().db;
     let scopeFailure: Readonly<{ error: unknown }> | undefined;
     return await admitThenDispatch(
@@ -262,7 +263,7 @@ export function bindTransactionSession(
   session: PostgresTransactionSession,
   backend: object,
 ): void {
-  const { execution } = session.outerOperation;
+  const execution = adapterExecution(session.outerOperation);
   if (!isPendingTransactionExecution(execution)) {
     throw new CompilerInvariantError(
       "A PostgreSQL transaction session was bound to a transaction backend twice, or after it adopted a caller's transaction.",

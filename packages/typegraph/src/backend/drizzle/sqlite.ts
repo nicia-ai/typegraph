@@ -46,7 +46,6 @@ import {
   is,
   isNull,
   lte,
-  type SQL,
   sql,
 } from "drizzle-orm";
 import { BaseSQLiteDatabase, SQLiteTransaction } from "drizzle-orm/sqlite-core";
@@ -213,6 +212,7 @@ import {
   type SqliteExecutionAdapter,
   type SqliteExecutionProfile,
   type SqliteExecutionProfileHints,
+  type SqliteFrameStatement,
   type SqliteHandleDispatch,
   toDrizzleSql,
   transactionBackendHandleDispatch,
@@ -1741,8 +1741,10 @@ export function buildSqliteEngineProfile(
   }
   /**
    * The statements this backend issues on `db` itself: its DDL, statistics,
-   * catalog and query-builder routes, on the execution the adapter was built
-   * on even while a transaction has a connection-shared adapter on loan.
+   * catalog and query-builder routes, each admitted on the execution the
+   * adapter dispatches on when it is sent: the transaction's while a
+   * transaction has the connection-shared adapter on loan, since on one
+   * connection such a statement runs inside that transaction.
    */
   const handleDispatch: SqliteHandleDispatch = executionAdapter.handle;
   const atomicSqlProgramExecutor =
@@ -2431,10 +2433,30 @@ export function buildSqliteEngineProfile(
      * The frame statements are the opener's own: they open and close the
      * transaction, so they are never dispatches of it, even while a
      * transaction backend has the connection-shared adapter on loan
-     * (`runFrameStatement` runs them on the adapter's own execution).
+     * (`runFrame` sends only these named statements, on the execution the
+     * adapter rests on).
      */
-    function runFrameStatement(query: SQL): Promise<void> {
-      return executionAdapter.runFrameStatement(query);
+    function runFrameStatement(statement: SqliteFrameStatement): Promise<void> {
+      return executionAdapter.runFrame(statement);
+    }
+
+    /**
+     * Opens the frame of the transaction `closeStatements` closes. When the
+     * BEGIN fails there is no transaction to commit or roll back, so the
+     * transaction's statements are closed at once: the connection-shared
+     * adapter returns to the execution it rests on instead of staying on
+     * loan to a transaction that never opened.
+     */
+    async function openFrame(
+      statement: "BEGIN" | "BEGIN IMMEDIATE",
+      closeStatements: () => Promise<void>,
+    ): Promise<void> {
+      try {
+        await runFrameStatement(statement);
+      } catch (error) {
+        await closeStatements();
+        throw error;
+      }
     }
 
     /**
@@ -2470,7 +2492,7 @@ export function buildSqliteEngineProfile(
         // An unavailable driver reading leaves the original rollback attempt.
       }
       try {
-        await runFrameStatement(sql`ROLLBACK`);
+        await runFrameStatement("ROLLBACK");
       } catch (rollbackError) {
         console.warn(
           "typegraph: ROLLBACK failed while unwinding a failed SQLite " +
@@ -2548,7 +2570,7 @@ export function buildSqliteEngineProfile(
               nativeTransaction,
               transactionProbe,
             });
-          await runFrameStatement(sql`BEGIN IMMEDIATE`);
+          await openFrame("BEGIN IMMEDIATE", closeStatements);
           // Published from BEGIN succeeding to COMMIT or ROLLBACK finishing:
           // a bind on this connection records this transaction only while it
           // is open.
@@ -2563,7 +2585,7 @@ export function buildSqliteEngineProfile(
                   closeStatements,
                   body,
                 );
-                await runFrameStatement(sql`COMMIT`);
+                await runFrameStatement("COMMIT");
                 return result;
               } catch (error) {
                 await rollbackFrameQuietly(transactionProbe);
@@ -2759,8 +2781,9 @@ export function buildSqliteEngineProfile(
               // Read-only multi-statement operations need one snapshot but must not
               // reserve SQLite's single writer slot. Business transactions retain
               // BEGIN IMMEDIATE so read-then-write cannot lose a lock-upgrade race.
-              await runFrameStatement(
-                writeTransaction ? sql`BEGIN IMMEDIATE` : sql`BEGIN`,
+              await openFrame(
+                writeTransaction ? "BEGIN IMMEDIATE" : "BEGIN",
+                closeStatements,
               );
 
               // Published from BEGIN succeeding to COMMIT or ROLLBACK
@@ -2788,7 +2811,7 @@ export function buildSqliteEngineProfile(
                       closeStatements,
                       body,
                     );
-                    await runFrameStatement(sql`COMMIT`);
+                    await runFrameStatement("COMMIT");
                     return result;
                   } catch (error) {
                     await rollbackFrameQuietly(transactionProbe);

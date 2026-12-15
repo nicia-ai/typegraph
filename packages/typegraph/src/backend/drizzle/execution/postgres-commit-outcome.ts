@@ -687,6 +687,14 @@ function ignoreSettlement(): void {
  * - node-postgres, neon-serverless and PGlite (`query`): the plant is sent
  *   once every statement already handed to the client has settled, and every
  *   statement handed to the client meanwhile waits for the plant first.
+ *
+ * Its two driver sends are named exceptions to the admit-then-dispatch
+ * primitive (`RAW_SEND_EXCEPTIONS` in
+ * tests/transaction-execution-boundary.test.ts): the plant is the opener's
+ * own evidence statement, never a dispatch of the transaction it witnesses,
+ * is sent at most once per release, is ordered by {@link SendGate} rather
+ * than by the primitive, and its outcome is read from `COMMIT`'s reply, so it
+ * must not record a doom on the transaction.
  */
 function sendPlant(
   statement: string,

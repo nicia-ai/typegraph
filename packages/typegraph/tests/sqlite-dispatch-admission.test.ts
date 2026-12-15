@@ -12,6 +12,7 @@ import {
   type SqliteExecutionAdapter,
 } from "../src/backend/drizzle/execution/sqlite-execution";
 import {
+  adapterExecution,
   closeTransactionExecution,
   mintBoundTransactionExecution,
   setAdapterExecution,
@@ -89,7 +90,7 @@ const ENTRY_POINTS: readonly EntryPoint[] = [
         // The transaction backend the batch's binding is kept on.
         {
           [nativeTransactionRegistry.transactionExecutionKey]:
-            adapter.execution,
+            adapterExecution(adapter),
         },
         "INSERT INTO admission_rows (id) VALUES (?)",
         [[id]],

@@ -142,10 +142,11 @@ const ROOT_EXECUTION_USES: Readonly<Record<string, number>> = {
   // (`executeOutsideTransaction`, refusing one too), the inner adapter of one
   // native atomic batch admitted as a whole (D1′), and PGlite provisioning.
   "backend/drizzle/execution/postgres-execution.ts": 4,
-  // Adapter construction: the sync probe, the two bind-limit probes, the
-  // ordered-aggregate compile probe, and the trusted import's statement
-  // compile (sends nothing).
-  "backend/drizzle/execution/sqlite-execution.ts": 5,
+  // Adapter construction: the read-only probes (sync, bind limit, ordered
+  // aggregates), chosen once, after the adapter's scope is decided and only
+  // while its transaction admits dispatches; and the trusted import's
+  // statement compile (sends nothing).
+  "backend/drizzle/execution/sqlite-execution.ts": 2,
   // The Durable Object opener's BEGIN, on the storage itself.
   "backend/drizzle/execution/transaction-execution.ts": 1,
 };

@@ -18,8 +18,8 @@ import {
 } from "../src/backend/drizzle/execution/sqlite-execution";
 import {
   closeTransactionExecution,
-  type Execution,
   mintBoundTransactionExecution,
+  setAdapterExecution,
 } from "../src/backend/drizzle/execution/transaction-execution";
 import type { CompiledSqlQuery } from "../src/backend/drizzle/execution/types";
 import { TransactionClosedError, TransactionDoomedError } from "../src/errors";
@@ -30,7 +30,6 @@ import {
 } from "../src/store/native-transaction-state";
 
 interface BatchAdapter {
-  execution: Execution;
   executeAtomicBatch?: (
     statements: readonly CompiledSqlQuery[],
   ) => Promise<readonly (readonly unknown[])[]>;
@@ -147,7 +146,7 @@ function bind(
     options.engineOpen,
   );
   if (options.closed === true) closeTransactionExecution(execution);
-  adapter.execution = execution;
+  setAdapterExecution(adapter, execution);
 }
 
 function executeBatch(adapter: BatchAdapter): Promise<unknown> {

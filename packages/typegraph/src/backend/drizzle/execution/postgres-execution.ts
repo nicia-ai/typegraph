@@ -23,13 +23,14 @@ import {
   admitThenDispatch,
   adoptCallerTransaction,
   type Execution,
+  type ExecutionCell,
   noteCompiledCleanupGrant,
+  registerAdapterExecution,
   ROOT_EXECUTION,
 } from "./transaction-execution";
 import {
   type CompiledSqlQuery,
   compileQueryWithDialect,
-  type DispatchAdmitting,
   type ExecutableSql,
   type PreparedSqlStatement,
   type SqlExecutionAdapter,
@@ -168,11 +169,10 @@ export type PostgresExecutionAdapter = SqlExecutionAdapter;
 
 /** A driver adapter that admits its own physical dispatches. */
 export type PostgresDispatchAdapter = SqlExecutionAdapter &
-  DispatchAdmitting &
   Readonly<{
     /**
      * The statements a backend issues on the adapter's handle itself, on
-     * the execution the adapter was built on (`handle-dispatch.ts`).
+     * the execution the adapter dispatches on (`handle-dispatch.ts`).
      */
     handle: PostgresHandleDispatch;
   }>;
@@ -684,13 +684,13 @@ function createPgPreparedStatement(
   pgClient: PgQueryClient,
   sqlText: string,
   maxBindParameters: number | undefined,
-  adapter: DispatchAdmitting,
+  execution: Readonly<ExecutionCell>,
 ): PreparedSqlStatement {
   const statement = { sql: sqlText };
   return {
     async execute<TRow>(params: readonly unknown[]): Promise<readonly TRow[]> {
       assertWithinBindParameterLimit(params.length, maxBindParameters);
-      const result = await admitThenDispatch(adapter.execution, statement, () =>
+      const result = await admitThenDispatch(execution.current, statement, () =>
         pgClient.query(sqlText, params),
       );
       return result.rows as readonly TRow[];
@@ -830,7 +830,7 @@ export async function executeOutsideTransaction(
  * one native atomic batch's inner adapter).
  */
 export function createPostgresExecutionAdapterOn(
-  execution: Execution,
+  restingExecution: Execution,
   db: AnyPgDatabase,
   options: PostgresExecutionAdapterOptions = {},
 ): PostgresDispatchAdapter {
@@ -857,6 +857,11 @@ export function createPostgresExecutionAdapterOn(
   // the transaction binding it carries only when they run.
 
   let adapter: PostgresDispatchAdapter;
+  /**
+   * The execution the adapter dispatches on, held by the execution module,
+   * never a member of the adapter.
+   */
+  const execution: ExecutionCell = { current: restingExecution };
   let handle: PostgresHandleDispatch | undefined;
   function handleDispatch(): PostgresHandleDispatch {
     handle ??= createPostgresHandleDispatch(execution, db);
@@ -865,7 +870,7 @@ export function createPostgresExecutionAdapterOn(
 
   function compile(query: ExecutableSql): CompiledSqlQuery {
     const compiled = compileQueryWithDialect(db, query, "PostgreSQL");
-    noteCompiledCleanupGrant(adapter.execution, query, compiled);
+    noteCompiledCleanupGrant(execution.current, query, compiled);
     return compiled;
   }
 
@@ -889,7 +894,7 @@ export function createPostgresExecutionAdapterOn(
         if (statements.length === 0) return [];
         // One indivisible dispatch (D1′): admitted once before submission.
         const results = await admitThenDispatch(
-          adapter.execution,
+          execution.current,
           "effect",
           () =>
             neonHttpClient.transaction(
@@ -928,7 +933,7 @@ export function createPostgresExecutionAdapterOn(
         // One indivisible dispatch of the adapter's execution (D1′): the
         // batch's own transaction (a savepoint over a caller's transaction)
         // applies it all-or-nothing.
-        return await admitThenDispatch(adapter.execution, "effect", () =>
+        return await admitThenDispatch(execution.current, "effect", () =>
           db.transaction(async (tx) => {
             // The batch was admitted as a whole: its own statements are the
             // batch's, not further dispatches of any transaction.
@@ -962,7 +967,6 @@ export function createPostgresExecutionAdapterOn(
 
   if (pgClient === undefined) {
     adapter = {
-      execution,
       get handle(): PostgresHandleDispatch {
         return handleDispatch();
       },
@@ -973,13 +977,14 @@ export function createPostgresExecutionAdapterOn(
         const drizzleQuery =
           isSqlFragment(query) ? toDrizzleSql(query, "postgres") : query;
         return drizzleQueryRows<TRow>(
-          await admitThenDispatch(adapter.execution, compiled, () =>
+          await admitThenDispatch(execution.current, compiled, () =>
             db.execute(drizzleQuery),
           ),
         );
       },
       ...(executeAtomicBatch === undefined ? {} : { executeAtomicBatch }),
     };
+    registerAdapterExecution(adapter, execution);
     return adapter;
   }
 
@@ -990,7 +995,7 @@ export function createPostgresExecutionAdapterOn(
   ): Promise<readonly TRow[]> {
     assertCompiledWithinBindParameterLimit(compiledQuery);
     const result = await admitThenDispatch(
-      adapter.execution,
+      execution.current,
       compiledQuery,
       () => pgQueryClient.query(compiledQuery.sql, compiledQuery.params),
     );
@@ -998,7 +1003,6 @@ export function createPostgresExecutionAdapterOn(
   }
 
   adapter = {
-    execution,
     get handle(): PostgresHandleDispatch {
       return handleDispatch();
     },
@@ -1014,7 +1018,7 @@ export function createPostgresExecutionAdapterOn(
       assertCompiledWithinBindParameterLimit(compiled);
       if (isSqlFragment(query) && shouldForceCustomPlan(query)) {
         const result = await admitThenDispatch(
-          adapter.execution,
+          execution.current,
           compiled,
           () => pgQueryClient.queryUnnamed(compiled.sql, compiled.params),
         );
@@ -1029,10 +1033,11 @@ export function createPostgresExecutionAdapterOn(
         pgQueryClient,
         sqlText,
         maxBindParameters,
-        adapter,
+        execution,
       );
     },
   };
+  registerAdapterExecution(adapter, execution);
   return adapter;
 }
 

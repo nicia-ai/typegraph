@@ -20,10 +20,19 @@
  *    send but is not its dispatch). The primitive admits the statement before `send` runs and
  *    records a driver rejection in the driver's own turn (D1/D3). The only
  *    other driver calls are a driver client shape's own implementation,
- *    whose calls are driver calls checked where they are made. There is no
- *    exception list: the bootstrap statements (adapter-construction probes,
- *    the libSQL session probe, the Durable Object opener, provisioning) name
- *    the root execution in their own `send`, and who names it is pinned by
+ *    whose calls are driver calls checked where they are made, and the
+ *    named, bounded exceptions in {@link RAW_SEND_EXCEPTIONS}. **The
+ *    exception list is not empty**: the commit-outcome marker plant
+ *    (`sendPlant` in `postgres-commit-outcome.ts`) hands its one marker
+ *    statement straight to the transaction's pinned driver client, outside
+ *    the primitive. Each exception is pinned by file, function and method,
+ *    so a new raw send anywhere else, or a second one in `sendPlant`, fails
+ *    here; a receiver whose type was erased by a duck-type guard
+ *    (`hasFunctionProperty(client, "query")`) is a driver handle for this
+ *    check. The bootstrap statements (adapter-construction probes, the
+ *    libSQL session probe, the Durable Object opener, provisioning, the
+ *    commit-outcome evidence session) are not exceptions: they name the root
+ *    execution in their own `send`, and who names it is pinned by
  *    `tests/root-execution-boundary.test.ts`.
  * 3. **Transaction state is read only by its decision modules.** `doom`,
  *    `engine`, `savepointFrames` and `engineSavepointRecoveries` of a native
@@ -100,6 +109,37 @@ const DRIVER_INTERFACES: ReadonlySet<string> = new Set([
   "StorageTransactionRunner",
   "TextExecuteClient",
 ]);
+/**
+ * The driver calls inside the execution module made outside the
+ * admit-then-dispatch primitive, by `file function method`, each with why it
+ * is bounded. They are the only ones; the positive check fails on any other
+ * and on an entry no longer made.
+ */
+const RAW_SEND_EXCEPTIONS: ReadonlyMap<string, string> = new Map([
+  [
+    "backend/drizzle/execution/postgres-commit-outcome.ts sendPlant unsafe",
+    "postgres-js marker plant: the commit-outcome evidence of the transaction TypeGraph opened writes its own marker row on the pinned client once a raw-SQL port is released. It is the opener's evidence statement, never a dispatch of the transaction, and is sent at most once per release (the marker value is planted once until a savepoint rollback undoes it). Its outcome is classified by COMMIT's reply (CONTRACT G4), not by D3, so routing it through the primitive would let a failed plant doom the transaction it witnesses.",
+  ],
+  [
+    "backend/drizzle/execution/postgres-commit-outcome.ts sendPlant query",
+    "node-postgres / neon-serverless / PGlite marker plant: the same evidence statement, sent through the raw client behind the observing gate (it must be ordered after every statement already handed over, which the gate, not the primitive, owns). Bounded and classified as the postgres-js plant is.",
+  ],
+]);
+
+/**
+ * Whether `property` was synthesized by a duck-type guard: a member of a
+ * mapped type over a literal key (`hasFunctionProperty(client, "query")`
+ * narrows `client` to `Readonly<Record<"query", F>>`), which has no
+ * declaration of its own. A homomorphic mapped type (`Readonly<Shape>`)
+ * keeps its source member's declarations, so a declared shape is not one.
+ */
+function declaredByDuckTypeGuard(property: ts.Symbol | undefined): boolean {
+  return (
+    property !== undefined &&
+    (property.declarations === undefined || property.declarations.length === 0)
+  );
+}
+
 const STATE_FIELDS: ReadonlySet<string> = new Set([
   "doom",
   "engine",
@@ -143,6 +183,10 @@ const MUTATION_PROBE_STATEMENT = path.join(
 const MUTATION_FOREIGN_BUILDER = path.join(
   SOURCE_ROOT,
   "backend/mutation-foreign-builder.ts",
+);
+const MUTATION_RAW_SEND = path.join(
+  EXECUTION_DIRECTORY,
+  "mutation-raw-send.ts",
 );
 
 /**
@@ -221,6 +265,22 @@ export function reflectExecute(db: AnyPgDatabase): unknown {
       client.execute("ROLLBACK"),
     );`,
   ),
+  // Raw sends on a receiver whose type a duck-type guard erased: a second
+  // one in a function that has an exception, and one in a function that has
+  // none.
+  [MUTATION_RAW_SEND]: `
+import { hasFunctionProperty } from "./postgres-execution";
+export function sendPlant(rawClient: object, statement: string): void {
+  if (!hasFunctionProperty(rawClient, "query")) return;
+  void rawClient.query(statement);
+  void rawClient.query("DELETE FROM typegraph_nodes");
+}
+export function sendElsewhere(client: object): void {
+  if (hasFunctionProperty(client, "unsafe")) {
+    void client.unsafe("DELETE FROM typegraph_nodes");
+  }
+}
+`,
   // A builder handed to a dispatcher's build that was built on a handle the
   // callback captured, not the one it is handed.
   [MUTATION_FOREIGN_BUILDER]: `
@@ -318,6 +378,7 @@ function memberOfDriver(receiver: ts.Type, member: string): boolean {
     checker.getApparentType(receiver),
     member,
   );
+  if (declaredByDuckTypeGuard(property)) return true;
   return (
     property?.declarations?.some((declaration) => {
       if (DRIVER_PACKAGE.test(declaration.getSourceFile().fileName)) {
@@ -614,6 +675,25 @@ function dispatchedBuilder(call: ts.CallExpression): boolean {
   );
 }
 
+/**
+ * The `file function method` key of a driver call: the named function
+ * declaration it is made in (an exception names one function, not a line).
+ */
+function rawSendKey(
+  source: ts.SourceFile,
+  node: ts.Node,
+  method: string,
+): string {
+  const declaration = ts.findAncestor(node, (ancestor) =>
+    ts.isFunctionDeclaration(ancestor),
+  );
+  const name =
+    declaration !== undefined && ts.isFunctionDeclaration(declaration) ?
+      (declaration.name?.text ?? "<anonymous>")
+    : "<module>";
+  return `${path.relative(SOURCE_ROOT, source.fileName)} ${name} ${method}`;
+}
+
 /** The driver calls outside the execution module (check #1). */
 function outsideViolations(
   filter: (filename: string) => boolean,
@@ -639,6 +719,8 @@ function outsideViolations(
 function executionViolations(
   filter: (filename: string) => boolean,
   files?: readonly string[],
+  exceptionsMade = new Set<string>(),
+  exceptions: ReadonlyMap<string, string> = RAW_SEND_EXCEPTIONS,
 ): readonly string[] {
   const sendCalls = new Map<ts.Node, ts.Node[]>();
   return scan(
@@ -649,6 +731,11 @@ function executionViolations(
       const scope = makingFunction(node);
       if (implementsDriverShape(scope)) return;
       if (scope === undefined || !isPrimitiveSend(scope)) {
+        const exception = rawSendKey(source, node, method);
+        if (exceptions.has(exception) && !exceptionsMade.has(exception)) {
+          exceptionsMade.add(exception);
+          return;
+        }
         return `${location(source, node)} ${method} outside the primitive`;
       }
       // `prepare` compiles a statement and sends nothing: it must be made by
@@ -681,13 +768,48 @@ it(
 );
 
 it(
-  "makes every driver call inside the execution module through the admit-then-dispatch primitive",
+  "makes every driver call inside the execution module through the admit-then-dispatch primitive, but the named raw-send exceptions",
   () => {
+    const exceptionsMade = new Set<string>();
     expect(
-      executionViolations((filename) =>
-        filename.startsWith(EXECUTION_DIRECTORY),
+      executionViolations(
+        (filename) => filename.startsWith(EXECUTION_DIRECTORY),
+        undefined,
+        exceptionsMade,
       ),
     ).toEqual([]);
+    // Every exception is still made: a stale entry would let a new raw send
+    // of the same key in through it.
+    expect([...exceptionsMade].toSorted()).toEqual(
+      [...RAW_SEND_EXCEPTIONS.keys()].toSorted(),
+    );
+  },
+  PROGRAM_SCAN_TIMEOUT_MS,
+);
+
+it(
+  "reports a raw send on a duck-typed client outside the primitive, beyond the one its exception names",
+  () => {
+    const exceptionsMade = new Set<string>();
+    expect(
+      executionViolations(
+        () => true,
+        [MUTATION_RAW_SEND],
+        exceptionsMade,
+        new Map([
+          [
+            "backend/drizzle/execution/mutation-raw-send.ts sendPlant query",
+            "the named exception",
+          ],
+        ]),
+      ),
+    ).toEqual([
+      "backend/drizzle/execution/mutation-raw-send.ts:6 query outside the primitive",
+      "backend/drizzle/execution/mutation-raw-send.ts:10 unsafe outside the primitive",
+    ]);
+    expect([...exceptionsMade]).toEqual([
+      "backend/drizzle/execution/mutation-raw-send.ts sendPlant query",
+    ]);
   },
   PROGRAM_SCAN_TIMEOUT_MS,
 );

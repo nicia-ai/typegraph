@@ -39,6 +39,7 @@ import {
 } from "../../lazy-backend";
 import type { NativeHandle } from "../../native-transaction-handle";
 import { nativeTransactionRegistry } from "../../native-transaction-registry";
+import { transactionRefusal } from "../../transaction-decision";
 import {
   admitDispatch,
   classifyDispatchSql,
@@ -323,6 +324,23 @@ export function isPendingTransactionExecution(execution: Execution): boolean {
   );
 }
 
+/**
+ * Whether the transaction `execution` dispatches for already refuses it: the
+ * execution is closed, or its transaction ended, aborted or is doomed
+ * ({@link transactionRefusal}, the one owner of that decision). A pure read:
+ * it admits, records and probes nothing. `false` for the root execution and
+ * for a pending execution, whose transaction is still being opened.
+ */
+export function isExecutionTransactionRefused(execution: Execution): boolean {
+  const record = transactionRecord(execution);
+  if (record === undefined || isPendingTransactionExecution(execution)) {
+    return false;
+  }
+  return (
+    record.closed || transactionRefusal(recordNative(record)) !== undefined
+  );
+}
+
 /** Whether `execution` is a transaction's (not the root execution). */
 export function isTransactionExecution(
   execution: Execution,
@@ -468,14 +486,79 @@ function takeCleanupGrant(
 }
 
 /**
+ * The execution an execution adapter admits its dispatches through, held
+ * for it here: an adapter has no execution member, so code outside this
+ * module can neither read the execution an adapter dispatches on nor hand it
+ * to a helper that pairs it with a handle. The adapter's own members read
+ * `current` when they dispatch; only {@link setAdapterExecution} replaces it.
+ */
+export interface ExecutionCell {
+  current: Execution;
+}
+
+/**
+ * Where a dispatcher reads its execution: a fixed execution, or an adapter's
+ * {@link ExecutionCell}, read at each dispatch so a dispatcher of an adapter
+ * on loan to a transaction dispatches on that transaction's execution.
+ */
+export type ExecutionSource = Execution | Readonly<ExecutionCell>;
+
+/** The execution `source` names right now. */
+export function currentExecution(source: ExecutionSource): Execution {
+  return "current" in source ? source.current : source;
+}
+
+/**
+ * Where an adapter this module built keeps its {@link ExecutionCell}: a
+ * non-enumerable slot under a symbol no other module can name, so the
+ * adapter's type has no execution member and a lookup is a property read
+ * (the per-write weak-operation budget, `command-port-weak-operations`).
+ */
+const EXECUTION_CELL: unique symbol = Symbol("typegraph.adapterExecution");
+
+/**
+ * Registers `cell` as the execution of `adapter`, an execution adapter this
+ * module is building, and returns it.
+ */
+export function registerAdapterExecution(
+  adapter: object,
+  cell: ExecutionCell,
+): ExecutionCell {
+  Object.defineProperty(adapter, EXECUTION_CELL, {
+    value: cell,
+    enumerable: false,
+    writable: false,
+    configurable: false,
+  });
+  return cell;
+}
+
+function adapterExecutionCell(adapter: object): ExecutionCell {
+  const cell = (adapter as { [EXECUTION_CELL]?: ExecutionCell })[
+    EXECUTION_CELL
+  ];
+  if (cell === undefined) {
+    throw new CompilerInvariantError(
+      "An object that is not an execution adapter was asked for its execution.",
+    );
+  }
+  return cell;
+}
+
+/** The execution `adapter`, an execution adapter, dispatches on now. */
+export function adapterExecution(adapter: object): Execution {
+  return adapterExecutionCell(adapter).current;
+}
+
+/**
  * Sets the execution `adapter` admits its dispatches through. Only the
- * execution module assigns one: outside it an adapter's execution is read-only.
+ * execution module assigns one.
  */
 export function setAdapterExecution(
-  adapter: Readonly<{ execution: Execution }>,
+  adapter: object,
   execution: Execution,
 ): void {
-  (adapter as { execution: Execution }).execution = execution;
+  adapterExecutionCell(adapter).current = execution;
 }
 
 /**
