@@ -103,7 +103,6 @@ import {
 } from "../../query/sql-intent";
 import {
   closeEngineSavepointRecovery,
-  doomNativeTransaction,
   type EngineSavepointRecovery,
   markCommitOutcomeManaged,
   openEngineSavepointRecovery,
@@ -4630,7 +4629,14 @@ function createPostgresOperationHelpers(
             // A failure the probe's rollback did not restore stays the
             // transaction's: it is doomed, never silently live again.
             if (recovery.failure !== undefined && !recovery.rolledBack) {
-              doomNativeTransaction(waitNative, recovery.failure.cause);
+              settleMember(
+                waitNative,
+                "postgres-savepoint",
+                "effect",
+                undefined,
+                false,
+                { status: "unrecoverable", error: recovery.failure.cause },
+              );
             }
           }
           if (busy) {
