@@ -67,6 +67,8 @@ pnpm test:property        # Run property-based tests
 pnpm test:postgres        # Run PostgreSQL tests (starts Docker automatically)
 pnpm test:coverage        # Run tests with coverage
 pnpm test:mutation        # Run mutation testing
+pnpm spec                 # Model-check every TLA+ spec in specs/
+pnpm spec:lock            # Refresh specs/spec-lock.json after reviewing a spec against a source change
 ```
 
 # Before Committing
@@ -247,6 +249,7 @@ of the change.
 - Unit tests: `tests/*.test.ts`
 - Property tests: `tests/property/*.test.ts`
 - Backend-specific: `tests/backends/{sqlite,postgres}/*.test.ts`
+- Formal (TLA+ model checks, trace conformance, spec-lock): `tests/formal/*.test.ts`
 
 ## Test Utilities
 
@@ -293,6 +296,54 @@ describe("Feature", () => {
 - Branches: 64%
 - Functions: 74%
 - Lines: 75%
+
+# Formal Specifications
+
+A protocol gets a TLA+ spec in `packages/typegraph/specs/` when concurrency,
+async interleaving, shared-resource ownership, retries, or crash recovery can
+violate one of its invariants. Those are the defects a test of one interleaving
+certifies as absent while the next interleaving still has them; the model
+checker (`everystate`) visits every one. Sequential logic, however intricate,
+does not need a spec — it needs tests.
+
+**The spec comes first.** Before implementing a change to a modeled protocol,
+write or extend the spec, and check the proposed design in the model — its
+invariants and its deadlock freedom — before spending an implementation turn
+on it. A design the checker refutes in seconds is not worth a day of code, and
+a spec written after the code describes what the code does rather than what it
+must do. The existing specs and what they model are listed in
+[Formal specs](docs/TESTING.md#formal-specs).
+
+Every spec ships with all five layers, each in `tests/formal/`:
+
+1. **Exhaustive model check.** `check()` on every `specs/<Name>*.cfg`, asserting
+   `status: "ok"` and `queue: 0` — an empty queue is what makes the search
+   exhaustive rather than a sample.
+2. **One mutant per rule.** The spec takes a `Mutant` constant; each value
+   weakens exactly one rule, and the test names the invariant that must catch
+   it. An invariant no mutant violates is not known to guard
+   anything.
+3. **Trace conformance of the real code.** The test records what the code
+   actually did, from outside it (driver taps, public calls, never the code's
+   own bookkeeping), and `conform()` decides whether that trace is a behaviour
+   of the spec. Scripted scenarios cover the named cases; `fast-check` drives
+   the interleavings nobody thought to name.
+4. **A known-non-conformance ledger.** A scenario the code is known to get
+   wrong is listed in `KNOWN_NONCONFORMANCE` with the defect, and the test
+   asserts it still **fails** conformance. The fix therefore flips the test,
+   and deletes the entry in the same diff. An empty ledger is the goal, not a
+   reason to drop the mechanism.
+5. **The spec-lock.** `SPEC_SOURCES` in `tests/formal/spec-lock.ts` names the
+   source files each spec models, and `specs/spec-lock.json` holds a hash of
+   each one's code (comments and formatting excluded). Changing a modeled file
+   fails `spec-lock.test.ts` until the spec and conformance tests have been
+   read against the change and `pnpm spec:lock` has recorded that. Never
+   refresh the lock to quiet the test: the refresh is the claim that the review
+   happened.
+
+A new spec registers its modeled files in `SPEC_SOURCES` and its row in the
+table in `docs/TESTING.md`; the lock test refuses a `specs/*.tla` that names
+none.
 
 # Contract Discipline
 
