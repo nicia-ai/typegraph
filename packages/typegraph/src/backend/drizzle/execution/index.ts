@@ -9,7 +9,6 @@
  */
 export { type AdapterScope } from "./execution-scope";
 export {
-  type DrizzleBuilder,
   type PostgresHandleDispatch,
   type SqliteHandleDispatch,
   transactionBackendHandleDispatch,

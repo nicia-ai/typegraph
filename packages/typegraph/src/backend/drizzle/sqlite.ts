@@ -1943,55 +1943,48 @@ export function buildSqliteEngineProfile(
     contributionMarkerColumns: matTable,
     contributionMarkerRows: {
       selectWhere: (condition) =>
-        handleDispatch.build((handle) =>
-          handle.select().from(matTable).where(condition),
-        ),
+        handleDispatch.select({ from: matTable, where: condition }),
       async upsert(params) {
-        await handleDispatch.build((handle) =>
-          handle
-            .insert(matTable)
-            .values(
-              buildContributionInsertValues(
-                params,
-                SQLITE_CONTRIBUTION_MAT_TIMESTAMPS.encode,
-              ),
-            )
-            .onConflictDoUpdate({
-              target: [
-                matTable.graphId,
-                matTable.logicalName,
-                matTable.owner,
-                matTable.tableName,
-              ],
-              set: buildContributionOnConflictSet(
-                matTable.materializedAt,
-                params.materializedAt,
-              ),
-            }),
-        );
+        await handleDispatch.insert({
+          into: matTable,
+          values: buildContributionInsertValues(
+            params,
+            SQLITE_CONTRIBUTION_MAT_TIMESTAMPS.encode,
+          ),
+          onConflict: {
+            target: [
+              matTable.graphId,
+              matTable.logicalName,
+              matTable.owner,
+              matTable.tableName,
+            ],
+            set: buildContributionOnConflictSet(
+              matTable.materializedAt,
+              params.materializedAt,
+            ),
+          },
+        });
       },
       async deleteWhere(condition) {
-        await handleDispatch.build((handle) =>
-          handle.delete(matTable).where(condition),
-        );
+        await handleDispatch.deleteFrom({ from: matTable, where: condition });
       },
     },
     reconciliationMarkerColumns: tables.reconciliationMarkers,
     reconciliationMarkerRows: {
       selectWhere: (condition) =>
-        handleDispatch.build((handle) =>
-          handle.select().from(tables.reconciliationMarkers).where(condition),
-        ),
+        handleDispatch.select({
+          from: tables.reconciliationMarkers,
+          where: condition,
+        }),
       async upsert(graphId, version) {
-        await handleDispatch.build((handle) =>
-          handle
-            .insert(tables.reconciliationMarkers)
-            .values({ graphId, reconciledToVersion: version })
-            .onConflictDoUpdate({
-              target: tables.reconciliationMarkers.graphId,
-              set: { reconciledToVersion: version },
-            }),
-        );
+        await handleDispatch.insert({
+          into: tables.reconciliationMarkers,
+          values: { graphId, reconciledToVersion: version },
+          onConflict: {
+            target: tables.reconciliationMarkers.graphId,
+            set: { reconciledToVersion: version },
+          },
+        });
       },
     },
   };
@@ -2134,12 +2127,11 @@ export function buildSqliteEngineProfile(
     session: SqliteHandleDispatch = handleDispatch,
   ): Promise<number | undefined> {
     try {
-      const rows = await session.build((handle) =>
-        handle
-          .select({ version: tables.baseSchemaVersions.version })
-          .from(tables.baseSchemaVersions)
-          .where(eq(tables.baseSchemaVersions.installation, 1)),
-      );
+      const rows = await session.select({
+        from: tables.baseSchemaVersions,
+        where: eq(tables.baseSchemaVersions.installation, 1),
+        columns: { version: tables.baseSchemaVersions.version },
+      });
       return rows.at(0)?.version;
     } catch (error) {
       if (isMissingTableError(error)) return undefined;
@@ -2152,16 +2144,15 @@ export function buildSqliteEngineProfile(
   ): Promise<number | undefined> {
     const marker = tables.baseSchemaVersions;
     const timestamp = nowIso();
-    await handleDispatch.build((handle) =>
-      handle
-        .insert(marker)
-        .values({ installation: 1, version, updatedAt: timestamp })
-        .onConflictDoUpdate({
-          target: marker.installation,
-          set: { version, updatedAt: timestamp },
-          setWhere: lte(marker.version, version),
-        }),
-    );
+    await handleDispatch.insert({
+      into: marker,
+      values: { installation: 1, version, updatedAt: timestamp },
+      onConflict: {
+        target: marker.installation,
+        set: { version, updatedAt: timestamp },
+        setWhere: lte(marker.version, version),
+      },
+    });
     // Read back on this backend's primary connection: remote adapters do not
     // all support RETURNING. The monotonic upsert plus same-primary read makes
     // this two-statement observation safe when a concurrent adopter is ahead.
@@ -2200,23 +2191,23 @@ export function buildSqliteEngineProfile(
     rowAccess: {
       async insertIgnoringConflict(params) {
         const t = tables.graphTemplates;
-        await handleDispatch.build((handle) =>
-          handle
-            .insert(t)
-            .values({
-              templateId: params.templateId,
-              schemaHash: params.schemaHash,
-              schemaDoc: JSON.stringify(params.schemaDoc),
-              createdAt: nowIso(),
-            })
-            .onConflictDoNothing(),
-        );
+        await handleDispatch.insert({
+          into: t,
+          values: {
+            templateId: params.templateId,
+            schemaHash: params.schemaHash,
+            schemaDoc: JSON.stringify(params.schemaDoc),
+            createdAt: nowIso(),
+          },
+          onConflict: "doNothing",
+        });
       },
       async selectByTemplateId(templateId) {
         const t = tables.graphTemplates;
-        const templateRows = await handleDispatch.build((handle) =>
-          handle.select().from(t).where(eq(t.templateId, templateId)),
-        );
+        const templateRows = await handleDispatch.select({
+          from: t,
+          where: eq(t.templateId, templateId),
+        });
         const row = templateRows.at(0);
         if (row === undefined) return;
         return {
@@ -2306,35 +2297,31 @@ export function buildSqliteEngineProfile(
     rowAccess: {
       async selectByIndexName(indexName) {
         const t = tables.indexMaterializations;
-        return handleDispatch.build((handle) =>
-          handle.select().from(t).where(eq(t.indexName, indexName)),
-        );
+        return handleDispatch.select({
+          from: t,
+          where: eq(t.indexName, indexName),
+        });
       },
       async selectByIndexNames(indexNames) {
         const t = tables.indexMaterializations;
-        return handleDispatch.build((handle) =>
-          handle
-            .select()
-            .from(t)
-            .where(inArray(t.indexName, [...indexNames])),
-        );
+        return handleDispatch.select({
+          from: t,
+          where: inArray(t.indexName, [...indexNames]),
+        });
       },
       async upsert(params) {
         const t = tables.indexMaterializations;
-        await handleDispatch.build((handle) =>
-          handle
-            .insert(t)
-            .values(
-              buildMaterializationInsertValues(
-                params,
-                SQLITE_INDEX_MAT_TIMESTAMPS.encode,
-              ),
-            )
-            .onConflictDoUpdate({
-              target: t.indexName,
-              set: buildMaterializationOnConflictSet(params.materializedAt),
-            }),
-        );
+        await handleDispatch.insert({
+          into: t,
+          values: buildMaterializationInsertValues(
+            params,
+            SQLITE_INDEX_MAT_TIMESTAMPS.encode,
+          ),
+          onConflict: {
+            target: t.indexName,
+            set: buildMaterializationOnConflictSet(params.materializedAt),
+          },
+        });
       },
     },
   };
@@ -2346,35 +2333,31 @@ export function buildSqliteEngineProfile(
     rowAccess: {
       async selectPending(graphId) {
         const t = tables.kindRemovals;
-        return handleDispatch.build((handle) =>
-          handle
-            .select()
-            .from(t)
-            .where(and(eq(t.graphId, graphId), isNull(t.removedAt))),
-        );
+        return handleDispatch.select({
+          from: t,
+          where: and(eq(t.graphId, graphId), isNull(t.removedAt)),
+        });
       },
       async selectAll(graphId) {
         const t = tables.kindRemovals;
-        return handleDispatch.build((handle) =>
-          handle.select().from(t).where(eq(t.graphId, graphId)),
-        );
+        return handleDispatch.select({
+          from: t,
+          where: eq(t.graphId, graphId),
+        });
       },
       async upsert(params: RecordKindRemovalParams) {
         const t = tables.kindRemovals;
-        await handleDispatch.build((handle) =>
-          handle
-            .insert(t)
-            .values(
-              buildKindRemovalInsertValues(
-                params,
-                SQLITE_KIND_REMOVAL_TIMESTAMPS.encode,
-              ),
-            )
-            .onConflictDoUpdate({
-              target: [t.graphId, t.kindName, t.entity, t.schemaVersion],
-              set: buildKindRemovalOnConflictSet(t.removedAt, params.removedAt),
-            }),
-        );
+        await handleDispatch.insert({
+          into: t,
+          values: buildKindRemovalInsertValues(
+            params,
+            SQLITE_KIND_REMOVAL_TIMESTAMPS.encode,
+          ),
+          onConflict: {
+            target: [t.graphId, t.kindName, t.entity, t.schemaVersion],
+            set: buildKindRemovalOnConflictSet(t.removedAt, params.removedAt),
+          },
+        });
       },
     },
   };

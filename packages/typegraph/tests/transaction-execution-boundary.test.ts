@@ -281,19 +281,17 @@ export function sendElsewhere(client: object): void {
   }
 }
 `,
-  // A builder handed to a dispatcher's build that was built on a handle the
-  // callback captured, not the one it is handed.
+  // A Drizzle builder made outside the execution module, on a handle the
+  // code holds: there is no dispatcher route that takes one.
   [MUTATION_FOREIGN_BUILDER]: `
 import { sql } from "drizzle-orm";
-import type { AnySqliteDatabase, SqliteHandleDispatch } from "./drizzle/execution";
+import type { AnySqliteDatabase } from "./drizzle/execution";
 export function readThroughForeignHandle(
-  dispatch: SqliteHandleDispatch,
   other: AnySqliteDatabase,
 ): Promise<unknown> {
-  return dispatch.build((handle) => {
-    void handle;
-    return other.select({ one: sql<number>\`1\` }).from(sql\`typegraph_nodes\`);
-  });
+  return Promise.resolve(
+    other.select({ one: sql<number>\`1\` }).from(sql\`typegraph_nodes\`),
+  );
 }
 `,
 };
@@ -629,53 +627,6 @@ function exclusive(first: ts.Node, second: ts.Node): boolean {
 }
 
 /**
- * Whether `call`, a builder call outside the execution module, is built in
- * the callback a handle dispatcher's `build` is handed, on the handle that
- * callback receives: the root of its receiver chain is the callback's own
- * parameter.
- */
-function dispatchedBuilder(call: ts.CallExpression): boolean {
-  const scope = enclosingFunction(call);
-  const handedTo = scope === undefined ? undefined : callHandedTo(scope);
-  if (
-    scope === undefined ||
-    handedTo === undefined ||
-    !ts.isPropertyAccessExpression(handedTo.expression) ||
-    handedTo.arguments[0] !== scope
-  ) {
-    return false;
-  }
-  const build = resolvedSymbol(handedTo.expression.name);
-  const declaredByDispatcher =
-    build?.declarations?.some(
-      (declaration) =>
-        declaration.getSourceFile().fileName ===
-          path.join(EXECUTION_DIRECTORY, "handle-dispatch.ts") &&
-        build.getName() === "build",
-    ) ?? false;
-  if (!declaredByDispatcher) return false;
-  let receiver: ts.Expression = call.expression;
-  for (;;) {
-    if (
-      ts.isPropertyAccessExpression(receiver) ||
-      ts.isElementAccessExpression(receiver)
-    ) {
-      receiver = receiver.expression;
-    } else if (ts.isCallExpression(receiver)) {
-      receiver = receiver.expression;
-    } else {
-      break;
-    }
-  }
-  const parameter = (scope as ts.SignatureDeclaration).parameters[0];
-  return (
-    parameter !== undefined &&
-    ts.isIdentifier(receiver) &&
-    resolvedSymbol(receiver) === checker.getSymbolAtLocation(parameter.name)
-  );
-}
-
-/**
  * The `file function method` key of a driver call: the named function
  * declaration it is made in (an exception names one function, not a line).
  */
@@ -704,7 +655,6 @@ function outsideViolations(
     (node, source) => {
       const method = driverCall(node);
       if (method === undefined) return;
-      if (ts.isCallExpression(node) && dispatchedBuilder(node)) return;
       return `${location(source, node)} ${method}`;
     },
     files,
@@ -855,7 +805,7 @@ it(
       ),
     ).toEqual([
       "backend/mutation-reflect-get.ts:4 execute",
-      "backend/mutation-foreign-builder.ts:10 select",
+      "backend/mutation-foreign-builder.ts:8 select",
     ]);
   },
   PROGRAM_SCAN_TIMEOUT_MS,

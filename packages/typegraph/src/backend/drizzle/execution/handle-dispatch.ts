@@ -9,7 +9,19 @@
  * `admitThenDispatch` (D1/D3). Kept apart from `transaction-execution.ts` so
  * the transaction gate, which reads executions, never reaches Drizzle.
  */
-import type { SQL as DrizzleSql } from "drizzle-orm";
+import type { Column, SQL as DrizzleSql } from "drizzle-orm";
+import type {
+  PgColumn,
+  PgInsertValue,
+  PgTable,
+  PgUpdateSetSource,
+} from "drizzle-orm/pg-core";
+import type {
+  SQLiteColumn,
+  SQLiteInsertValue,
+  SQLiteTable,
+  SQLiteUpdateSetSource,
+} from "drizzle-orm/sqlite-core";
 
 import { isSqlFragment } from "../../../query/sql-fragment";
 import { rejectSyncError } from "../../sync-promise";
@@ -25,9 +37,55 @@ import {
 } from "./transaction-execution";
 import { type ExecutableSql, leadingSqlText, toDrizzleSql } from "./types";
 
-/** A Drizzle query builder: renders its SQL and runs when awaited. */
-export type DrizzleBuilder<T> = PromiseLike<T> &
-  Readonly<{ toSQL: () => Readonly<{ sql: string }> }>;
+/** The row a partial select of `TColumns` reads. */
+type SelectedRow<TColumns extends Record<string, Column>> = {
+  [Key in keyof TColumns]: TColumns[Key]["_"]["notNull"] extends true ?
+    TColumns[Key]["_"]["data"]
+  : TColumns[Key]["_"]["data"] | null;
+};
+
+/**
+ * A read of the rows of `from` that match `where`, described as data: the
+ * dispatcher builds the statement on its own handle and sends it as one
+ * admitted read. Nothing in it can execute SQL.
+ */
+type SelectDescription<TTable> = Readonly<{
+  from: TTable;
+  where: DrizzleSql | undefined;
+}>;
+
+/** A {@link SelectDescription} of the `columns` it reads, by result key. */
+type ColumnsSelectDescription<TTable, TColumns> = SelectDescription<TTable> &
+  Readonly<{ columns: TColumns }>;
+
+/**
+ * What an insert does on a conflict: nothing, or update the conflicting row
+ * of `target` with `set` (only where `setWhere` holds, when given).
+ */
+type InsertConflict<TColumn, TSet> =
+  | "doNothing"
+  | Readonly<{
+      target: TColumn | readonly TColumn[];
+      set: TSet;
+      setWhere?: DrizzleSql;
+    }>;
+
+/**
+ * An insert of `values` into `into`, described as data: the dispatcher
+ * builds the statement on its own handle and sends it as one admitted
+ * effect-bearing dispatch.
+ */
+type InsertDescription<TTable, TValues, TConflict> = Readonly<{
+  into: TTable;
+  values: TValues;
+  onConflict?: TConflict;
+}>;
+
+/** A delete of the rows of `from` that match `where`, described as data. */
+type DeleteDescription<TTable> = Readonly<{
+  from: TTable;
+  where: DrizzleSql | undefined;
+}>;
 
 /** The statements a backend issues on its SQLite handle. */
 export type SqliteHandleDispatch = Readonly<{
@@ -35,8 +93,27 @@ export type SqliteHandleDispatch = Readonly<{
   run: (query: ExecutableSql) => Promise<void>;
   /** Reads the rows of `query` on the handle. */
   all: <TRow>(query: ExecutableSql) => Promise<readonly TRow[]>;
-  /** Awaits the query builder `build` makes on the handle it is handed. */
-  build: <T>(build: (db: AnySqliteDatabase) => DrizzleBuilder<T>) => Promise<T>;
+  /** Reads the rows a select describes. */
+  select: {
+    <TTable extends SQLiteTable>(
+      description: SelectDescription<TTable>,
+    ): Promise<TTable["$inferSelect"][]>;
+    <TTable extends SQLiteTable, TColumns extends Record<string, SQLiteColumn>>(
+      description: ColumnsSelectDescription<TTable, TColumns>,
+    ): Promise<SelectedRow<TColumns>[]>;
+  };
+  /** Runs the insert an insert description describes. */
+  insert: <TTable extends SQLiteTable>(
+    description: InsertDescription<
+      TTable,
+      SQLiteInsertValue<TTable>,
+      InsertConflict<SQLiteColumn, SQLiteUpdateSetSource<TTable>>
+    >,
+  ) => Promise<void>;
+  /** Runs the delete a delete description describes. */
+  deleteFrom: <TTable extends SQLiteTable>(
+    description: DeleteDescription<TTable>,
+  ) => Promise<void>;
   /**
    * Opens a transaction through Drizzle's `transaction` on the handle: the
    * driver's own BEGIN on a database, a `SAVEPOINT` on a transaction handle.
@@ -51,8 +128,27 @@ export type SqliteHandleDispatch = Readonly<{
 export type PostgresHandleDispatch = Readonly<{
   /** Executes `query` on the handle; returns the driver's raw result. */
   execute: (query: ExecutableSql) => Promise<unknown>;
-  /** Awaits the query builder `build` makes on the handle it is handed. */
-  build: <T>(build: (db: AnyPgDatabase) => DrizzleBuilder<T>) => Promise<T>;
+  /** Reads the rows a select describes. */
+  select: {
+    <TTable extends PgTable>(
+      description: SelectDescription<TTable>,
+    ): Promise<TTable["$inferSelect"][]>;
+    <TTable extends PgTable, TColumns extends Record<string, PgColumn>>(
+      description: ColumnsSelectDescription<TTable, TColumns>,
+    ): Promise<SelectedRow<TColumns>[]>;
+  };
+  /** Runs the insert an insert description describes. */
+  insert: <TTable extends PgTable>(
+    description: InsertDescription<
+      TTable,
+      PgInsertValue<TTable>,
+      InsertConflict<PgColumn, PgUpdateSetSource<TTable>>
+    >,
+  ) => Promise<void>;
+  /** Runs the delete a delete description describes. */
+  deleteFrom: <TTable extends PgTable>(
+    description: DeleteDescription<TTable>,
+  ) => Promise<void>;
   /**
    * Opens a transaction through Drizzle's `transaction` on the handle: the
    * driver's own BEGIN on a database, a `SAVEPOINT` on a transaction handle.
@@ -114,15 +210,17 @@ export function openTransactionOn<Tx, T>(
   }
 }
 
-async function awaitBuilderOn<T>(
-  execution: Execution,
-  builder: DrizzleBuilder<T>,
-): Promise<T> {
-  return await admitThenDispatch(
-    execution,
-    isTransactionExecution(execution) ? { sql: builder.toSQL().sql } : "read",
-    () => builder,
-  );
+/** A conflict target as Drizzle takes it: one column or a mutable list. */
+function conflictTarget<TColumn>(
+  target: TColumn | readonly TColumn[],
+): TColumn | TColumn[] {
+  return isColumnList(target) ? [...target] : target;
+}
+
+function isColumnList<TColumn>(
+  target: TColumn | readonly TColumn[],
+): target is readonly TColumn[] {
+  return Array.isArray(target);
 }
 
 function queryStatement(
@@ -161,10 +259,45 @@ export function createSqliteHandleDispatch(
         () => db.all(drizzleQuery),
       );
     },
-    build<T>(
-      build: (handle: AnySqliteDatabase) => DrizzleBuilder<T>,
-    ): Promise<T> {
-      return awaitBuilderOn(currentExecution(execution), build(db));
+    select: (async (
+      description: SelectDescription<SQLiteTable> &
+        Readonly<{ columns?: Record<string, SQLiteColumn> }>,
+    ): Promise<readonly unknown[]> =>
+      await admitThenDispatch(currentExecution(execution), "read", () =>
+        description.columns === undefined ?
+          db.select().from(description.from).where(description.where)
+        : db
+            .select(description.columns)
+            .from(description.from)
+            .where(description.where),
+      )) as SqliteHandleDispatch["select"],
+    insert: async (
+      description: InsertDescription<
+        SQLiteTable,
+        SQLiteInsertValue<SQLiteTable>,
+        InsertConflict<SQLiteColumn, SQLiteUpdateSetSource<SQLiteTable>>
+      >,
+    ): Promise<void> => {
+      await admitThenDispatch(currentExecution(execution), "effect", () => {
+        const insert = db.insert(description.into).values(description.values);
+        const conflict = description.onConflict;
+        if (conflict === undefined) return insert;
+        if (conflict === "doNothing") return insert.onConflictDoNothing();
+        return insert.onConflictDoUpdate({
+          target: conflictTarget(conflict.target),
+          set: conflict.set,
+          ...(conflict.setWhere === undefined ?
+            {}
+          : { setWhere: conflict.setWhere }),
+        });
+      });
+    },
+    async deleteFrom(
+      description: DeleteDescription<SQLiteTable>,
+    ): Promise<void> {
+      await admitThenDispatch(currentExecution(execution), "effect", () =>
+        db.delete(description.from).where(description.where),
+      );
     },
     openTransaction<Tx, T>(
       run: (tx: Tx) => Promise<T>,
@@ -193,8 +326,43 @@ export function createPostgresHandleDispatch(
         () => db.execute(drizzleQuery),
       );
     },
-    build<T>(build: (handle: AnyPgDatabase) => DrizzleBuilder<T>): Promise<T> {
-      return awaitBuilderOn(currentExecution(execution), build(db));
+    select: (async (
+      description: SelectDescription<PgTable> &
+        Readonly<{ columns?: Record<string, PgColumn> }>,
+    ): Promise<readonly unknown[]> =>
+      await admitThenDispatch(currentExecution(execution), "read", () =>
+        description.columns === undefined ?
+          db.select().from(description.from).where(description.where)
+        : db
+            .select(description.columns)
+            .from(description.from)
+            .where(description.where),
+      )) as PostgresHandleDispatch["select"],
+    insert: async (
+      description: InsertDescription<
+        PgTable,
+        PgInsertValue<PgTable>,
+        InsertConflict<PgColumn, PgUpdateSetSource<PgTable>>
+      >,
+    ): Promise<void> => {
+      await admitThenDispatch(currentExecution(execution), "effect", () => {
+        const insert = db.insert(description.into).values(description.values);
+        const conflict = description.onConflict;
+        if (conflict === undefined) return insert;
+        if (conflict === "doNothing") return insert.onConflictDoNothing();
+        return insert.onConflictDoUpdate({
+          target: conflictTarget(conflict.target),
+          set: conflict.set,
+          ...(conflict.setWhere === undefined ?
+            {}
+          : { setWhere: conflict.setWhere }),
+        });
+      });
+    },
+    async deleteFrom(description: DeleteDescription<PgTable>): Promise<void> {
+      await admitThenDispatch(currentExecution(execution), "effect", () =>
+        db.delete(description.from).where(description.where),
+      );
     },
     openTransaction<T>(
       run: (tx: AnyPgTransaction) => Promise<T>,

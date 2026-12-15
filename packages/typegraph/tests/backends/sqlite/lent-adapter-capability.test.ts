@@ -18,7 +18,7 @@
  *   nothing, neither on the root execution nor while the adapter dispatches
  *   on a later transaction, and it has no frame entry at all.
  */
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -29,6 +29,7 @@ import {
 import { TransactionDoomedError } from "../../../src/errors";
 import { resolveNativeTransactionState } from "../../../src/store/native-transaction-state";
 import {
+  type CountedDatabase,
   countedDatabase,
   insertText,
   lend,
@@ -63,11 +64,9 @@ describe("a SQLite execution adapter on loan to a transaction", () => {
         ),
     },
     {
-      name: "handle.build",
+      name: "handle.insert",
       send: (adapter) =>
-        adapter.handle.build((handle) =>
-          handle.insert(LENT_ROWS).values({ id: "build" }),
-        ),
+        adapter.handle.insert({ into: LENT_ROWS, values: { id: "insert" } }),
     },
   ];
 
@@ -133,9 +132,22 @@ const SURFACE_ROUTES: readonly Readonly<{
       adapter.handle.all(sql.raw(`${insertText(id)} RETURNING id`)),
   },
   {
-    name: "handle.build",
+    name: "handle.insert",
     send: (adapter, id) =>
-      adapter.handle.build((handle) => handle.insert(LENT_ROWS).values({ id })),
+      adapter.handle.insert({ into: LENT_ROWS, values: { id } }),
+  },
+  {
+    name: "handle.select",
+    send: (adapter, id) =>
+      adapter.handle.select({ from: LENT_ROWS, where: eq(LENT_ROWS.id, id) }),
+  },
+  {
+    name: "handle.deleteFrom",
+    send: (adapter, id) =>
+      adapter.handle.deleteFrom({
+        from: LENT_ROWS,
+        where: eq(LENT_ROWS.id, id),
+      }),
   },
   {
     name: "execute",
@@ -257,5 +269,106 @@ describe("a transaction's loan of a connection-shared SQLite adapter", () => {
     await adapter.handle.run(sql.raw(insertText("root-after-loans")));
     expect(Reflect.get(sqlite, "inTransaction")).toBe(false);
     expect(durableIds()).toEqual(["root-after-loans"]);
+  });
+});
+
+/**
+ * Calls every function member of `handle` with a callback that, when it is
+ * handed anything able to build a Drizzle insert, executes one itself at
+ * once (`.run()`), outside any admission, and hands back a builder for the
+ * dispatcher to await. Returns the names of the members whose callback was
+ * handed such a value. A member that hands out an executable handle lets the
+ * callback write without the execution's authority; no member may.
+ */
+async function smuggleThrough(
+  handle: object,
+  id: string,
+): Promise<readonly string[]> {
+  const handedExecutable: string[] = [];
+  const names = new Set<string>();
+  for (
+    let level: object | null = handle;
+    level !== null && level !== Object.prototype;
+    level = Reflect.getPrototypeOf(level)
+  ) {
+    for (const name of Object.getOwnPropertyNames(level)) names.add(name);
+  }
+  for (const name of [...names].toSorted()) {
+    const member: unknown = Reflect.get(handle, name);
+    if (typeof member !== "function" || name === "constructor") continue;
+    const smuggler = (handed: unknown): unknown => {
+      if (
+        typeof handed !== "object" ||
+        handed === null ||
+        typeof Reflect.get(handed, "insert") !== "function"
+      ) {
+        return undefined;
+      }
+      handedExecutable.push(name);
+      const executable = handed as CountedDatabase["db"];
+      executable
+        .insert(LENT_ROWS)
+        .values({ id: `${id}-${name}` })
+        .run();
+      return executable.select().from(LENT_ROWS);
+    };
+    await refusalOf(() =>
+      Promise.resolve().then(
+        () => Reflect.apply(member, handle, [smuggler]) as unknown,
+      ),
+    );
+  }
+  return handedExecutable;
+}
+
+describe("a handle surface hands no callback an executable handle", () => {
+  it("writes nothing through any handle member after a silent end under D2′", async () => {
+    const { adapter, close, durableIds } = lentAfterSilentEnd();
+
+    const handed = await smuggleThrough(adapter.handle, "after-silent-end");
+    close();
+
+    expect({ handed, durable: durableIds() }).toEqual({
+      handed: [],
+      durable: [],
+    });
+  });
+
+  it("writes nothing through a handle retained after its loan is released", async () => {
+    const { db, durableIds } = countedDatabase();
+    const adapter = createSqliteExecutionAdapter(db);
+    const loanA = lendSqliteAdapter(adapter);
+    const retainedHandle = loanA.adapter.handle;
+    loanA.release();
+
+    const handed = await smuggleThrough(retainedHandle, "after-close");
+
+    expect({ handed, durable: durableIds() }).toEqual({
+      handed: [],
+      durable: [],
+    });
+  });
+
+  it("writes nothing into a later loan B through loan A's retained handle", async () => {
+    const { db, sqlite, durableIds } = countedDatabase();
+    const adapter = createSqliteExecutionAdapter(db);
+    const loanA = lendSqliteAdapter(adapter);
+    const retainedHandle = loanA.adapter.handle;
+    loanA.release();
+
+    sqlite.exec("BEGIN IMMEDIATE");
+    const closeB = lend(adapter, resolveNativeTransactionState({}), () =>
+      Reflect.get(sqlite, "inTransaction"),
+    );
+    const handed = await smuggleThrough(retainedHandle, "a-in-b");
+    // Positive control: B's own statement through the shared handle.
+    await adapter.handle.run(sql.raw(insertText("b-own")));
+    closeB();
+    sqlite.exec("COMMIT");
+
+    expect({ handed, durable: durableIds() }).toEqual({
+      handed: [],
+      durable: ["b-own"],
+    });
   });
 });
