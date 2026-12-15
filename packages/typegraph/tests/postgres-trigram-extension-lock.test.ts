@@ -62,9 +62,7 @@ function statementText(statement: unknown): string {
  */
 function lazyExecute(
   run: (statement: unknown) => Promise<Readonly<{ rows: readonly unknown[] }>>,
-): (
-  statement: unknown,
-) => Readonly<{
+): (statement: unknown) => Readonly<{
   execute: () => Promise<Readonly<{ rows: readonly unknown[] }>>;
 }> {
   return (statement) => ({ execute: () => run(statement) });
