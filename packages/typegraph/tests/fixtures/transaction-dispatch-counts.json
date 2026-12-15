@@ -1,5 +1,7 @@
 {
   "node22": {
+    "note": "Node 22 is bounded on allocationTotal only. V8 22 and Node 22 allocate far more in builtin frames (async_hooks promise tracking alone is about 250 samples of a SQLite root create), and which source frame an allocation is attributed to depends on inlining, so the gate-and-adapter sum moves between processes of one tree (h1.rootCreate is bimodal at 214/291 samples). The SQLite root create gains 3 gate-and-adapter samples over base because admitStatement and readCompiledOn are separate allocating frames on V8 22 (Node 24 inlines them); root admission is by design.",
+    "boundsGateAndAdapter": false,
     "base": {
       "pglite": {
         "h0.rootCreate": {
@@ -624,6 +626,7 @@
     }
   },
   "node24": {
+    "boundsGateAndAdapter": true,
     "base": {
       "pglite": {
         "h0.rootCreate": {

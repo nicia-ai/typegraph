@@ -208,6 +208,20 @@ type FixtureTree = Readonly<
  * and this counter's wrappers, which allocate only on a tree they wrap).
  */
 type RuntimeFixture = Readonly<{
+  /**
+   * Whether this runtime's per-frame attribution is stable enough to bound
+   * the gate-and-adapter sum (and the flatten frame inside it). Node 22 is
+   * bounded on `allocationTotal` only: V8 22 and Node 22 allocate far more in
+   * builtin frames (async_hooks promise tracking alone is about 250 samples
+   * of a SQLite root create), and which source frame an allocation is
+   * attributed to depends on inlining, so the gate-and-adapter sum moves
+   * between processes of one tree (h1.rootCreate is bimodal at 214/291
+   * samples). The SQLite root create gains 3 gate-and-adapter samples over
+   * base there because `admitStatement` and `readCompiledOn` are separate
+   * allocating frames on V8 22 (Node 24 inlines them); root admission is by
+   * design. Counts stay exact on every runtime.
+   */
+  boundsGateAndAdapter: boolean;
   base: FixtureTree;
   head: FixtureTree;
   control: Readonly<Record<string, ControlSpread>>;
@@ -326,6 +340,35 @@ const GROSS_REGRESSION_FRACTION = 0.1;
 /** The sampled-allocation bound for a cell measured at `base`. */
 function grossRegressionBound(base: number, control: number): number {
   return base + Math.max(control, Math.ceil(base * GROSS_REGRESSION_FRACTION));
+}
+
+/**
+ * The bounds on frame-attributed allocations a cell exceeds: the gate and
+ * adapter sum over its gross-regression bound, and a flatten paid more often
+ * than once per admission. Applied only on a runtime whose fixture section
+ * sets `boundsGateAndAdapter`.
+ */
+function frameAttributionViolations(
+  measured: FixtureCell,
+  base: FixtureCell,
+  control: ControlSpread,
+): readonly string[] {
+  const violations: string[] = [];
+  const gateAndAdapterBound = grossRegressionBound(
+    base.gateAndAdapterAllocations,
+    control.gateAndAdapter,
+  );
+  if (measured.gateAndAdapterAllocations > gateAndAdapterBound) {
+    violations.push(
+      `gateAndAdapterAllocations ${measured.gateAndAdapterAllocations} > ${gateAndAdapterBound}`,
+    );
+  }
+  if (measured.dispatchFlattenAllocations > measured.counts.admissions) {
+    violations.push(
+      `dispatchFlattenAllocations ${measured.dispatchFlattenAllocations} > admissions ${measured.counts.admissions}`,
+    );
+  }
+  return violations;
 }
 
 const WARMUP_ITERATIONS = 30;
@@ -579,18 +622,11 @@ it.skipIf(inject("coverageEnabled"))(
           // control margin is not stably measurable. What this tree adds per
           // transaction is counted by construction above (`executions`).
           expect(
-            measured.gateAndAdapterAllocations,
-            `${label}.gateAndAdapterAllocations`,
-          ).toBeLessThanOrEqual(
-            grossRegressionBound(
-              base.gateAndAdapterAllocations,
-              control.gateAndAdapter,
-            ),
-          );
-          expect(
-            measured.dispatchFlattenAllocations,
-            `${label}.dispatchFlattenAllocations`,
-          ).toBeLessThanOrEqual(measured.counts.admissions);
+            runtimeFixture.boundsGateAndAdapter ?
+              frameAttributionViolations(measured, base, control)
+            : [],
+            `${label} frame-attributed bounds`,
+          ).toEqual([]);
           expect(
             measured.allocationTotal,
             `${label}.allocationTotal`,
