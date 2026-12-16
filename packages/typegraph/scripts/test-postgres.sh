@@ -122,6 +122,7 @@ vitest_args+=(
   tests/atomic-program-savepoint-recovery.test.ts
   tests/command-port-mark-not-copyable.test.ts
   tests/formal/surface-lifetime-conformance.test.ts
+  tests/formal/surface-lifetime-mutants.test.ts
   tests/backends/l2-score-scale-parity.test.ts
   tests/hybrid-single-statement.test.ts
   tests/identity-frontier-bounded.test.ts
