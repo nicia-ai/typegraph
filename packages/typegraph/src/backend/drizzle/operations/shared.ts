@@ -8,8 +8,9 @@ import {
 
 import { getDialect } from "../../../query/dialect";
 import type { SqlFragment } from "../../../query/sql-fragment";
+import { resolveStampedValidityLowerBound } from "../../../utils/date";
 import type { PrimaryKeyRelation } from "../../../utils/sql-errors";
-import type { NodeRowLock, SqlDialect } from "../../types";
+import type { NodeRowLock, SqlDialect, UpdateNodeParams } from "../../types";
 import { toDrizzleSql } from "../execution/types";
 import type { PostgresTables } from "../schema/postgres";
 import type { SqliteTables } from "../schema/sqlite";
@@ -112,6 +113,14 @@ export function edgePrimaryKeyConstraint(
  */
 export function sqlNull(value: string | undefined): SQL | string {
   return value ?? sql.raw("NULL");
+}
+
+/** Reuses the node builder's lower-bound owner when binding cached SQL. */
+export function nodeUpdateStampedLowerBound(
+  params: UpdateNodeParams,
+  timestamp: string,
+): string | undefined {
+  return resolveStampedValidityLowerBound(params.validFrom, params.validTo, timestamp);
 }
 
 /**

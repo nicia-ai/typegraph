@@ -1,4 +1,6 @@
 import { getTableName, type SQL, sql } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
+import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 
 import type { FulltextStrategy } from "../../../query/dialect/fulltext-strategy";
 import type { VectorStrategy } from "../../../query/dialect/vector-strategy";
@@ -186,6 +188,7 @@ import {
   buildUpdateNode,
   buildUpdateNodeSet,
 } from "./nodes";
+import { createPrecompiledNodeWriteStatements } from "./precompiled-node-write";
 import {
   buildGetActiveSchema,
   buildGetSchemaVersion,
@@ -415,7 +418,7 @@ export type CommonOperationStrategy = Readonly<{
     schemaFence: SchemaWriteFenceParams,
     schemaLockClause: SQL,
   ) => SQL;
-  buildGetNode: (graphId: string, kind: string, id: string) => SQL;
+  buildGetNode: (graphId: string, kind: string, id: string) => SqlFragment;
   buildGetNodes: (graphId: string, kind: string, ids: readonly string[]) => SQL;
   /**
    * The dialect's own spelling of each node-row lock (see `NodeRowLock`). The
@@ -430,7 +433,7 @@ export type CommonOperationStrategy = Readonly<{
     ids: readonly string[],
     rowLock: RowLockClause,
   ) => SQL;
-  buildUpdateNode: (params: UpdateNodeParams, timestamp: string) => SQL;
+  buildUpdateNode: (params: UpdateNodeParams, timestamp: string) => SqlFragment;
   buildAtomicNodeResolvedUpdateBatch: (
     entries: readonly AtomicNodeResolvedUpdateEntry[],
     timestamp: string,
@@ -761,7 +764,7 @@ export type CommonOperationStrategy = Readonly<{
     edgeKind: string,
     allowedPairs: readonly (readonly [string, string])[],
   ) => SQL;
-  buildGetActiveSchema: (graphId: string) => SQL;
+  buildGetActiveSchema: (graphId: string) => SqlFragment;
   /**
    * PostgreSQL-only dependent schema-row + graph-advisory fence. `fenceSql`
    * is the resolved fence target's own spelling — never spelled by this
@@ -1007,15 +1010,31 @@ export const NODE_ROW_LOCK_CLAUSES = {
   sqlite: NO_NODE_ROW_LOCK_CLAUSES,
 } satisfies Record<SqlDialect, NodeRowLockClauses>;
 
+const NODE_WRITE_DIALECT_COMPILERS = {
+  postgres: new PgDialect(),
+  sqlite: new SQLiteSyncDialect(),
+} as const;
+
+type NodeWriteSqlCompiler = (query: SQL) => Readonly<{
+  sql: string;
+  params: readonly unknown[];
+}>;
+
 function createCommonOperationStrategy(
   tables: Tables,
   dialect: SqlDialect,
   fulltextStrategy: FulltextStrategy | undefined,
   vectorStrategy: VectorStrategy | undefined,
+  compileNodeWriteSql?: NodeWriteSqlCompiler,
 ): CommonOperationStrategy {
   const tableOperations = bindTableOperationBuilders(
     tables,
     COMMON_TABLE_OPERATION_BUILDERS,
+  );
+  const precompiledNodeWrite = createPrecompiledNodeWriteStatements(
+    tables,
+    compileNodeWriteSql ?? ((query) => NODE_WRITE_DIALECT_COMPILERS[dialect].sqlToQuery(query)),
+    (graphId) => buildGetActiveSchema(tables, graphId, dialect),
   );
   const fulltextTable = tables.fulltextTableName;
   const contributionMaterializations = tables.contributionMaterializations;
@@ -1220,6 +1239,8 @@ function createCommonOperationStrategy(
   } as const;
   return {
     ...tableOperations,
+    buildGetNode: precompiledNodeWrite.getNode,
+    buildUpdateNode: precompiledNodeWrite.updateNode,
     ...fulltextBuilders,
     atomicNodeProjectionFamilies: [
       ...(vectorStrategy === undefined ? [] : (["embedding"] as const)),
@@ -1678,8 +1699,8 @@ function createCommonOperationStrategy(
         allowedPairs,
       );
     },
-    buildGetActiveSchema(graphId: string): SQL {
-      return buildGetActiveSchema(tables, graphId, dialect);
+    buildGetActiveSchema(graphId: string): SqlFragment {
+      return precompiledNodeWrite.getActiveSchema(graphId);
     },
     buildInsertSchema(params: InsertSchemaParams, timestamp: string): SQL {
       return buildInsertSchema(tables, params, timestamp, dialect);
@@ -1761,12 +1782,14 @@ export function createSqliteOperationStrategy(
   tables: SqliteTables,
   fulltextStrategy: FulltextStrategy | undefined,
   vectorStrategy?: VectorStrategy,
+  compileNodeWriteSql?: NodeWriteSqlCompiler,
 ): SqliteOperationStrategy {
   return createCommonOperationStrategy(
     tables,
     "sqlite",
     fulltextStrategy,
     vectorStrategy,
+    compileNodeWriteSql,
   );
 }
 
@@ -1798,6 +1821,7 @@ export function createPostgresOperationStrategy(
   tables: PostgresTables,
   fulltextStrategy: FulltextStrategy | undefined,
   vectorStrategy?: VectorStrategy,
+  compileNodeWriteSql?: NodeWriteSqlCompiler,
 ): PostgresOperationStrategy {
   return {
     ...createCommonOperationStrategy(
@@ -1805,6 +1829,7 @@ export function createPostgresOperationStrategy(
       "postgres",
       fulltextStrategy,
       vectorStrategy,
+      compileNodeWriteSql,
     ),
     ...createPostgresNodeProjectionBuilders(
       tables,
