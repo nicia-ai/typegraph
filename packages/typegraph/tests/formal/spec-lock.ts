@@ -32,6 +32,12 @@ export const SPEC_SOURCES = {
     "src/backend/drizzle/execution/sqlite-execution.ts",
     "src/backend/drizzle/execution/statement-queue.ts",
   ],
+  SurfaceLifetime: [
+    "src/backend/bundled-member-trust.ts",
+    "src/backend/native-transaction-registry.ts",
+    "src/backend/transaction-gate.ts",
+    "src/store/recorded-capture/write-touch.ts",
+  ],
   TransactionSession: [
     "src/backend/transaction-decision.ts",
     "src/store/native-transaction-state.ts",
