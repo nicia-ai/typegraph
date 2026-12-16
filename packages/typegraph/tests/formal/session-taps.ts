@@ -20,7 +20,7 @@ export const INJECTED_FAILURE_MESSAGE = "injected statement failure";
  * replacement text it runs that text in its place (a tap whose injection is
  * `"server-rejects"` honors it).
  */
-type StatementObserver = (
+export type StatementObserver = (
   sql: string,
   execute: (replacementSql?: string) => unknown,
 ) => unknown;
@@ -49,6 +49,9 @@ export type DriverTap = Readonly<{
   /** Whether the engine still has a transaction open on the connection. */
   inTransaction?: () => boolean;
 }>;
+
+/** What a recorder that only watches the connection's statements needs. */
+export type StatementTap = Pick<DriverTap, "attach" | "inTransaction">;
 
 // ---------------------------------------------------------------------------
 // SQLite (better-sqlite3)

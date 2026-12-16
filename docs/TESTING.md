@@ -195,6 +195,107 @@ run-count knob for deep runs:
 TYPEGRAPH_ORACLE_RUNS=100 pnpm test
 ```
 
+### Formal specs
+
+A protocol whose invariants depend on interleaving — who holds a connection,
+which call may run beside which, what survives a failed step — is specified in
+TLA+ under `packages/typegraph/specs/` and model-checked with `everystate`.
+[AGENTS.md](../AGENTS.md#formal-specifications) states when a spec is required,
+the five layers each one ships with, and the rule that the spec is written
+before the change it governs.
+
+| Spec | Models | Invariants | Tests (`tests/formal/`) |
+| --- | --- | --- | --- |
+| `TransactionSession.tla` (`TransactionSession.cfg` SQLite, `TransactionSessionPg.cfg` PostgreSQL) | The calls inside one TypeGraph-owned transaction: which are admitted, what dooms the transaction, when a savepoint unit may open, what must drain before it settles. | `NoPartialCommit`, `NoCommitAfterLateFailure`, `NoCommitOnLostGeneration`, `NoCommitAfterFailedRecovery`, `NoStrayCommit`, `NoMisadmission`, `NoNeedlessDoom`, `NoStatementOnDeadGeneration`, `NoUnitBesideSibling`, `DrainBeforeSettle` | `transaction-session-spec.test.ts`, `transaction-session-conformance.test.ts`, `transaction-session-conformance-pglite.test.ts` |
+| `ConnectionOwnership.tla` (`ConnectionOwnership.cfg` wait design, `ConnectionOwnershipRefuse.cfg` refuse design) | Who may send on one physical connection while a TypeGraph-opened transaction frame is open on it. | `NoForeignStatement`, `NoNestedBegin`, `KnownOutcome`, `OwnOutcome`, `Atomic`, `NoSelfWait` | `connection-ownership-spec.test.ts`, `connection-ownership-conformance.test.ts`, `connection-ownership-conformance-pglite.test.ts` |
+
+Every configuration also checks `TypeOK`. `tests/formal/spec-lock.test.ts`
+guards both specs.
+
+#### Running them
+
+```bash
+# From packages/typegraph
+
+# Model-check every specs/*.cfg and print the checker's report
+pnpm spec
+
+# The same checks plus mutants, trace conformance and the spec-lock, as tests
+VITE_CONFIG_NATIVE_IGNORE_WARNING=true npx vitest run tests/formal
+
+# Record that a modeled source change was reviewed against its spec
+pnpm spec:lock
+```
+
+`pnpm spec` is the loop for writing a spec; `pnpm test` runs the formal tests
+with everything else, so CI enforces all five layers without a separate job.
+The checker needs no JVM (a native binary on the command line, WebAssembly
+inside the tests), and both specs finish in well under a second. A
+configuration file is named after the module it checks, with an optional
+suffix (`TransactionSessionPg.cfg` checks `TransactionSession.tla`).
+
+To check a single configuration, or a design that is not written down yet, call
+the checker directly:
+
+```bash
+npx everystate -config specs/ConnectionOwnershipRefuse.cfg \
+  specs/ConnectionOwnership.tla
+```
+
+#### Reading a counterexample
+
+A violated invariant prints `Error: Invariant <Name> is violated.` followed by
+the shortest behaviour that reaches it: numbered states, each headed by the
+action that produced it and listing every variable.
+
+1. **Read the invariant name first.** It says which rule broke; the last state
+   is where it broke. The specs keep history variables (`misadmit`, `foreign`,
+   `nested`, ...) that the invariants read, so the last state usually has
+   exactly one of them newly true.
+2. **Walk the actions, not the variables.** The sequence of action names is the
+   interleaving — `Issue`, `Close`, a sibling's `Statement`, `End`. Find the
+   step where the history variable flips and look at what the step before it
+   allowed.
+3. **Decide which side is wrong.** If the behaviour is one the code must never
+   produce, the design is refuted: change the design, not the invariant. If the
+   behaviour is legitimate, the invariant or an action guard is too strong.
+   Weakening an invariant to pass is a contract change and needs the same
+   review as one.
+
+A mutant test that fails reads the other way round: `status: "ok"` under a
+mutant means no invariant noticed the weakened rule, so the invariant that was
+supposed to guard it does not.
+
+A conformance failure is a different report. `conform()` returns
+`status: "mismatch"` with `failed` (the first observation no action of the spec
+can produce), `before` (the observed variables going into that step) and
+`nearest` (the closest steps the spec does allow, and the variables on which
+each differs from what was observed). The trace up to that observation is real:
+the code did that. Either the code broke the contract at that step — a
+defect, which goes in the `KNOWN_NONCONFORMANCE` ledger with its reason if it
+is not fixed in the same change — or the recorder attributed a step wrongly, or
+the spec forbids something the contract allows.
+
+#### The spec-lock
+
+`specs/spec-lock.json` holds a SHA-256 of the non-trivia TypeScript tokens of
+each source file a spec models; `SPEC_SOURCES` in `tests/formal/spec-lock.ts`
+is the list. Comments, JSDoc and formatting do not move the hash; any change to
+the code does. When `spec-lock.test.ts` fails it names the `Spec: file` pairs
+that moved:
+
+1. Read `specs/<Spec>.tla` against the change. If the protocol changed, the
+   spec changes first — with a mutant for each new rule — and `pnpm spec` must
+   pass.
+2. Run that spec's conformance tests, extending the trace recorder if the
+   change added an observable step.
+3. Run `pnpm spec:lock` and commit `specs/spec-lock.json` with the change.
+
+`SPEC_SOURCES` lists the files that own a modeled decision, not every file on
+the path. A file of several thousand lines that changes daily would fail the
+lock on work unrelated to the protocol and teach everyone to refresh it
+unread; such a file is covered by trace conformance instead.
+
 ## Running Tests
 
 ```bash

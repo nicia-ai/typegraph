@@ -56,7 +56,7 @@ function classifyCallResult(error: unknown): CallResult {
   return "failure";
 }
 
-type StatementClass =
+export type StatementClass =
   | "begin"
   | "commit"
   | "rollback"
@@ -69,7 +69,7 @@ type StatementClass =
 const WRITE_VERB = /\b(insert|update|delete|replace)\b/i;
 
 /** What a SQL statement does to the session, read off its text. */
-function classifyStatement(sql: string): StatementClass {
+export function classifyStatement(sql: string): StatementClass {
   const text = sql.trim().toLowerCase();
   if (text.startsWith("begin")) return "begin";
   if (text.startsWith("commit") || text.startsWith("end")) return "commit";
@@ -477,7 +477,7 @@ function actionFor(kind: StatementClass): string {
   }
 }
 
-function describeError(error: unknown): string {
+export function describeError(error: unknown): string {
   if (error instanceof TypeGraphError) return `${error.name}(${error.code})`;
   return error instanceof Error ? error.name : typeof error;
 }
