@@ -209,9 +209,10 @@ before the change it governs.
 | `TransactionSession.tla` (`TransactionSession.cfg` SQLite, `TransactionSessionPg.cfg` PostgreSQL) | The calls inside one TypeGraph-owned transaction: which are admitted, what dooms the transaction, when a savepoint unit may open, what must drain before it settles. | `NoPartialCommit`, `NoCommitAfterLateFailure`, `NoCommitOnLostGeneration`, `NoCommitAfterFailedRecovery`, `NoStrayCommit`, `NoMisadmission`, `NoNeedlessDoom`, `NoStatementOnDeadGeneration`, `NoUnitBesideSibling`, `DrainBeforeSettle` | `transaction-session-spec.test.ts`, `transaction-session-conformance.test.ts`, `transaction-session-conformance-pglite.test.ts` |
 | `ConnectionOwnership.tla` (`ConnectionOwnership.cfg` wait design, `ConnectionOwnershipRefuse.cfg` refuse design) | Who may send on one physical connection while a TypeGraph-opened transaction frame is open on it. | `NoForeignStatement`, `NoNestedBegin`, `KnownOutcome`, `OwnOutcome`, `Atomic`, `NoSelfWait` | `connection-ownership-spec.test.ts`, `connection-ownership-conformance.test.ts`, `connection-ownership-conformance-pglite.test.ts` |
 | `SurfaceLifetime.tla` (`SurfaceLifetime.cfg` reuse design, `SurfaceLifetimePerWrite.cfg` per-write design) | Which transaction an object handed to user code may act for, and how often TypeGraph may build and mark the functions behind it. | `NoForeignDispatch`, `NoStrayDispatch`, `CustomCodeIsKnown`, `TrustOnlyByConstruction`, `SurfaceOnlyForBundled`, `MintsOncePerBase` (reuse only) | `surface-lifetime-spec.test.ts`, `surface-lifetime-conformance.test.ts` |
+| `LockOrder.tla` (`LockOrderWriters.cfg` ordinary writers, `LockOrderClear.cfg` with `clear()`, `LockOrderClaimDrainNowait.cfg`, `LockOrderEnablementDrainNowait.cfg`, `LockOrderBatchEndpointsSorted.cfg` and `LockOrderBatchEndpointsFirst.cfg` one proposed change each, `LockOrderProposed.cfg` every family with every change) | The order concurrent PostgreSQL transactions take schema-row, advisory, table and row locks in, under PostgreSQL's lock conflict tables, with `NOWAIT` distinct from a blocking request. It models order only, and names what it assumes of PostgreSQL. | `DeadlockFree` (no cycle in the wait-for graph) | `lock-order-spec.test.ts`, whose `KNOWN_DEADLOCKS` ledger lists the orders the code takes today that the checker deadlocks |
 
 Every configuration also checks `TypeOK`. `tests/formal/spec-lock.test.ts`
-guards both specs.
+guards every spec.
 
 #### Running them
 
@@ -231,7 +232,8 @@ pnpm spec:lock
 `pnpm spec` is the loop for writing a spec; `pnpm test` runs the formal tests
 with everything else, so CI enforces all five layers without a separate job.
 The checker needs no JVM (a native binary on the command line, WebAssembly
-inside the tests), and both specs finish in well under a second. A
+inside the tests), and each spec finishes in well under a second, except
+`LockOrder`, whose configurations take about twenty seconds together. A
 configuration file is named after the module it checks, with an optional
 suffix (`TransactionSessionPg.cfg` checks `TransactionSession.tla`).
 
