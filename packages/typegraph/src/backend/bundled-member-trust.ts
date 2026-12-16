@@ -113,7 +113,12 @@ export function recordTrustedBundledCommandPort(port: object): void {
   BUNDLED_COMMAND_PORTS.add(port);
 }
 
-/** Marks a TypeGraph-owned frozen bundled command port wrapper for O(1) lookup. */
+/**
+ * Marks a TypeGraph-owned bundled command port wrapper for O(1) lookup and
+ * freezes it. `port` must be a fresh object this module's caller just built
+ * and has not shared: the brand is stamped onto it, and the returned port is
+ * that same, now frozen, object.
+ */
 export function markFastBundledCommandPort<T extends object>(port: T): T {
   return new FastBundledCommandPortBrand(port) as T;
 }

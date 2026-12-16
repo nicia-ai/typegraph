@@ -135,12 +135,25 @@ type NativeTransactionRegistry = Readonly<{
 }>;
 
 function createNativeTransactionRegistry(): NativeTransactionRegistry {
-  class FastBundledCommandPortBrand {
+  /**
+   * Returns the object it is constructed over, so a subclass's private field
+   * is installed on that object itself rather than on a fresh instance.
+   */
+  // eslint-disable-next-line @typescript-eslint/no-extraneous-class -- a base whose constructor returns its argument is the only way to install a private field on an existing object.
+  class BrandTarget {
+    constructor(target: object) {
+      return target;
+    }
+  }
+
+  // Brands the fresh, TypeGraph-built port it is constructed over and freezes
+  // it: the result is that same object, so it keeps its own members and
+  // prototype without a copy or a prototype change on the per-write path.
+  class FastBundledCommandPortBrand extends BrandTarget {
     readonly #brand = true;
 
     constructor(port: object) {
-      Object.setPrototypeOf(this, Reflect.getPrototypeOf(port));
-      Object.defineProperties(this, Object.getOwnPropertyDescriptors(port));
+      super(port);
       Object.freeze(this);
     }
 
