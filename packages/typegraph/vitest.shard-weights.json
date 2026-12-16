@@ -549,7 +549,7 @@
     "tests/kind-removal-readd-reconcile.test.ts": 147,
     "tests/kind-schema-shape.test.ts": 1617,
     "tests/known-defect.test.ts": 9,
-    "tests/lazy-backend-heap.test.ts": 12122,
+    "tests/lazy-backend-heap.test.ts": 36366,
     "tests/lazy-backend.test.ts": 79,
     "tests/lazy-transaction-backends.test.ts": 16024,
     "tests/lineage-capability.test.ts": 68,
