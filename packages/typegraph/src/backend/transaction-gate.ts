@@ -228,24 +228,43 @@ function leadingWordIs(sqlText: string, start: number, word: string): boolean {
   return upperLetterAt(sqlText, start + word.length) === 0;
 }
 
+const CHAR_UPPER_B = 66;
+const CHAR_UPPER_C = 67;
+const CHAR_UPPER_R = 82;
+const CHAR_UPPER_S = 83;
+
 /**
  * Classifies the SQL text before a physical dispatch by its leading keyword:
- * a scan of one word that allocates nothing.
+ * a scan of one word that allocates nothing. The leading letter selects the
+ * only keywords the word can be, so an INSERT, UPDATE, DELETE or WITH is
+ * classified after one read.
  */
 export function classifyDispatchSql(sqlText: string): DispatchKind {
   let start = 0;
   while ((sqlText.codePointAt(start) ?? CHAR_LOWER_A) <= CHAR_SPACE) start += 1;
-  if (leadingWordIs(sqlText, start, "SELECT")) return "read";
-  if (
-    leadingWordIs(sqlText, start, "BEGIN") ||
-    leadingWordIs(sqlText, start, "COMMIT") ||
-    leadingWordIs(sqlText, start, "ROLLBACK") ||
-    leadingWordIs(sqlText, start, "SAVEPOINT") ||
-    leadingWordIs(sqlText, start, "RELEASE")
-  ) {
-    return "control";
+  switch (upperLetterAt(sqlText, start)) {
+    case CHAR_UPPER_S: {
+      if (leadingWordIs(sqlText, start, "SELECT")) return "read";
+      return leadingWordIs(sqlText, start, "SAVEPOINT") ? "control" : "effect";
+    }
+    case CHAR_UPPER_B: {
+      return leadingWordIs(sqlText, start, "BEGIN") ? "control" : "effect";
+    }
+    case CHAR_UPPER_C: {
+      return leadingWordIs(sqlText, start, "COMMIT") ? "control" : "effect";
+    }
+    case CHAR_UPPER_R: {
+      return (
+          leadingWordIs(sqlText, start, "ROLLBACK") ||
+            leadingWordIs(sqlText, start, "RELEASE")
+        ) ?
+          "control"
+        : "effect";
+    }
+    default: {
+      return "effect";
+    }
   }
-  return "effect";
 }
 
 /** A typed refusal can wrap the driver error whose savepoint was restored. */
