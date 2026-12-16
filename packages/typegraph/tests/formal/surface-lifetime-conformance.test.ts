@@ -872,25 +872,11 @@ type RecordedGap = Readonly<{
   persists: boolean;
 }>;
 
-const NATIVE_HANDLE_OUTLIVES_TRANSACTION =
-  "tx.sql hands out the driver's own connection-level handle, which TypeGraph does not seal: after its transaction ended it still sends, in autocommit while the connection is idle and inside transaction 2 while that is open";
-
 /**
  * Entry points that do not meet the contract today, by name, with exactly
  * what each does instead.
  */
-const KNOWN_NONCONFORMANCE: Readonly<Record<string, RecordedGap>> =
-  Object.fromEntries(
-    [NATIVE_SQL_WRITE, ...NATIVE_SQL_READS].map((name) => [
-      `${NATIVE_SQL}.${name}`,
-      {
-        gap: NATIVE_HANDLE_OUTLIVES_TRANSACTION,
-        outcome: RETURNED,
-        sent: 1,
-        persists: name === NATIVE_SQL_WRITE,
-      },
-    ]),
-  );
+const KNOWN_NONCONFORMANCE: Readonly<Record<string, RecordedGap>> = {};
 
 function expectedAfterEnd(name: string): Verdict {
   const gap = KNOWN_NONCONFORMANCE[name];

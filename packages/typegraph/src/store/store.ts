@@ -393,6 +393,7 @@ import {
   type MaterializeRemovalsResult,
 } from "./materialize-removals";
 import { ensureFocusedStatusTable } from "./materialize-shared";
+import { sealNativeSqlHandle } from "./native-sql-facade";
 import {
   assertNativeTransactionLive,
   holdNativeTransactionEnd,
@@ -6938,6 +6939,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       );
     } else {
       const exposedSql = this.#exposedTransactionSql(sql);
+      let sealedSql: TNativeTransaction | undefined;
       withSql =
         exposedSql === undefined ?
           { ...base, sqlAvailability: "unavailable" }
@@ -6953,7 +6955,12 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               }
               markNativeTransactionExternalSqlExposed(session.native);
               session.native.untrustedRan = true;
-              return releaseNativeTransaction(exposedSql);
+              const native = releaseNativeTransaction(exposedSql);
+              return clearState === undefined ? native : (
+                  (sealedSql ??= sealNativeSqlHandle(native, () => {
+                    assertTransactionSessionAdmitting(session);
+                  }))
+                );
             },
             sqlAvailability: "available",
           };
