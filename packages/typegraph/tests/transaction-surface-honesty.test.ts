@@ -196,11 +196,15 @@ describe("portable runtime capability boundaries", () => {
     expect(
       Object.prototype.propertyIsEnumerable.call(store, STORE_RUNTIME),
     ).toBe(false);
+    expect(Object.isFrozen(store[STORE_RUNTIME])).toBe(true);
+    expect(Reflect.ownKeys(store[STORE_RUNTIME])).toEqual([]);
 
     await store.transaction((tx) => {
       expect(
         Object.prototype.propertyIsEnumerable.call(tx, TRANSACTION_RUNTIME),
       ).toBe(false);
+      expect(Object.isFrozen(tx[TRANSACTION_RUNTIME])).toBe(true);
+      expect(Reflect.ownKeys(tx[TRANSACTION_RUNTIME])).toEqual([]);
       for (const capability of [
         "insertNode",
         "executeRaw",

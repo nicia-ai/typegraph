@@ -111,7 +111,7 @@ import {
   lockRecordedGraphDecision,
   lockRecordedGraphWrite,
 } from "../src/store/recorded-capture/clock";
-import { STORE_RUNTIME } from "../src/store/runtime-port";
+import { storeRuntime } from "../src/store/runtime-port";
 import {
   ADVISORY_ONLY_CAPABILITIES,
   createLoggedPostgresBackend,
@@ -395,7 +395,7 @@ describe("T15 — J1 lockRecordedGraphWrite", () => {
       const unfencedTarget = unfencedLoggedBackend(logged).backend;
       logged.reset();
       await expect(
-        store[STORE_RUNTIME].applyResolvedNodeUniqueness(
+        storeRuntime(store).applyResolvedNodeUniqueness(
           // The member runs in the operation it is handed: one of a session
           // over the unfenced target, as a caller holding it would pass.
           enterOperation(openTransactionSession(unfencedTarget)),

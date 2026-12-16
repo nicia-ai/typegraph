@@ -82,11 +82,11 @@ describe("sqlite execution adapter", () => {
 
     expect(adapter.profile.isSync).toBe(true);
     expect(adapter.profile.supportsCompiledExecution).toBe(true);
-    expect(adapter.executeCompiled).toBeDefined();
-    expect(adapter.prepare).toBeDefined();
+    expect(typeof adapter.executeCompiled).toBe("function");
+    expect(typeof adapter.prepare).toBe("function");
 
     const compiled = adapter.compile(sql`SELECT ${1} AS value`);
-    const executeCompiled = adapter.executeCompiled;
+    const executeCompiled = adapter.executeCompiled?.bind(adapter);
     expect(executeCompiled).toBeDefined();
     if (executeCompiled === undefined) {
       throw new Error(
@@ -286,6 +286,9 @@ describe("sqlite execution adapter", () => {
           export: () => new Uint8Array(),
           getRowsModified: () => 0,
         },
+        // drizzle-orm/sql-js builds a synchronous database: `all` returns
+        // its rows directly.
+        resultKind: "sync",
         get: () => ({}),
         all,
       } as unknown as AnySqliteDatabase;
@@ -293,7 +296,7 @@ describe("sqlite execution adapter", () => {
       const adapter = createSqliteExecutionAdapter(db);
 
       expect(adapter.profile.supportsCompiledExecution).toBe(false);
-      expect(adapter.executeCompiled).toBeUndefined();
+      expect(typeof adapter.executeCompiled).toBe("undefined");
       await expect(
         adapter.execute<{ value: number }>(sql`SELECT 1 AS value`),
       ).resolves.toEqual([{ value: 1 }]);
@@ -658,11 +661,14 @@ describe("postgres execution adapter", () => {
   });
 
   it("falls back to drizzle execution when raw client is unavailable", async () => {
-    const execute = vi.fn(() =>
-      Promise.resolve({
-        rows: [{ id: "row-1" }],
-      }),
-    );
+    // Drizzle's `execute` returns a lazy PgRaw, which starts the statement
+    // when its own `execute` is called.
+    const execute = vi.fn(() => ({
+      execute: () =>
+        Promise.resolve({
+          rows: [{ id: "row-1" }],
+        }),
+    }));
     const db = {
       dialect: {
         sqlToQuery() {
@@ -676,8 +682,8 @@ describe("postgres execution adapter", () => {
     } as unknown as AnyPgDatabase;
 
     const adapter = createPostgresExecutionAdapter(db);
-    expect(adapter.executeCompiled).toBeUndefined();
-    expect(adapter.prepare).toBeUndefined();
+    expect(typeof adapter.executeCompiled).toBe("undefined");
+    expect(typeof adapter.prepare).toBe("undefined");
 
     const rows = await adapter.execute<{ id: string }>(sql`SELECT ${1}`);
     expect(rows[0]?.id).toBe("row-1");
@@ -763,10 +769,10 @@ describe("postgres execution adapter", () => {
     } as unknown as AnyPgDatabase;
 
     const adapter = createPostgresExecutionAdapter(db);
-    expect(adapter.executeCompiled).toBeDefined();
-    expect(adapter.prepare).toBeDefined();
+    expect(typeof adapter.executeCompiled).toBe("function");
+    expect(typeof adapter.prepare).toBe("function");
 
-    const executeCompiled = adapter.executeCompiled;
+    const executeCompiled = adapter.executeCompiled?.bind(adapter);
     if (executeCompiled === undefined) {
       throw new Error(
         "Expected postgres execution adapter to support executeCompiled",
@@ -790,7 +796,7 @@ describe("postgres execution adapter", () => {
       }),
     );
 
-    const prepare = adapter.prepare;
+    const prepare = adapter.prepare?.bind(adapter);
     if (prepare === undefined) {
       throw new Error(
         "Expected postgres execution adapter to expose prepare()",

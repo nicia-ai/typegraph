@@ -1,6 +1,9 @@
 import type { GraphDef } from "../../core/define-graph";
 import { sql, type SqlFragment } from "../../query/sql-fragment";
-import { asCompiledRowsSql } from "../../query/sql-intent";
+import {
+  asCompiledControlRowsSql,
+  asCompiledReadRowsSql,
+} from "../../query/sql-intent";
 import {
   type AlgorithmContext,
   assertEdgeKinds,
@@ -224,7 +227,7 @@ function applyNextLabels(
   iteration: number,
 ): Promise<readonly ChangedRow[]> {
   return context.backend.execute<ChangedRow>(
-    asCompiledRowsSql(sql`
+    asCompiledControlRowsSql(sql`
       UPDATE ${context.workingTable}
       SET label_id = next_label_id,
           label_kind = next_label_kind,
@@ -255,7 +258,7 @@ async function extractMemberships(
       sql.empty()
     : sql`WHERE component_size >= ${minComponentSize}`;
   const rows = await context.backend.execute<MembershipRow>(
-    asCompiledRowsSql(sql`
+    asCompiledReadRowsSql(sql`
       WITH memberships AS (
         SELECT
           node_id,

@@ -28,7 +28,7 @@ import {
   partOf,
 } from "../src";
 import { projectBackendWithout } from "../src/backend/derive-backend";
-import type { GraphBackend } from "../src/backend/types";
+import type { GraphBackend, TransactionBackend } from "../src/backend/types";
 import * as preparedQueryModule from "../src/query/builder/prepared-query";
 import type * as OperationScopeModule from "../src/store/operation-scope";
 import {
@@ -40,7 +40,7 @@ import {
   operationEntrySession,
   type TransactionSession,
 } from "../src/store/operation-scope";
-import { TRANSACTION_RUNTIME } from "../src/store/types";
+import { transactionBackend } from "../src/store/runtime-port";
 import { requireDefined } from "../src/utils/presence";
 import { createTestBackend } from "./test-utils";
 
@@ -487,7 +487,9 @@ describe("a read enters its operation at execution", () => {
         );
         clearMints();
         expect(
-          await query.executeOn(tx[TRANSACTION_RUNTIME].backend),
+          await query.executeOn(
+            transactionBackend(tx) as unknown as TransactionBackend,
+          ),
         ).toContainEqual({ name: "Frank" });
         const [entry] = targetEntries();
         if (entry === undefined) throw new Error("no entry");

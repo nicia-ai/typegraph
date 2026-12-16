@@ -1,4 +1,3 @@
-import { takeNodeInsertStatementRefusal } from "../backend/node-insert-refusal";
 import {
   type EdgeRow,
   type InsertEdgeParams,
@@ -6,11 +5,7 @@ import {
   type NodeRow,
 } from "../backend/types";
 import { requireDefined } from "../utils/presence";
-import {
-  observeOperationEffectDispatch,
-  type OperationEntry,
-  type StatementBackend,
-} from "./operation-scope";
+import { type OperationEntry, type StatementBackend } from "./operation-scope";
 
 export type InsertDispatch<Params, Row> = Readonly<{
   one: (params: Params) => Promise<Row>;
@@ -23,41 +18,18 @@ export type InsertDispatch<Params, Row> = Readonly<{
 
 type InsertBackend = StatementBackend;
 
-/**
- * A successful insert can be followed by a failing claim, projection, or
- * revision write. A lost reply can have the same effects. A classified
- * SQLite duplicate proves the refused statement left no row. A batch member
- * may already have written earlier chunks that still owe other writes.
- */
-export async function observeNodeInsert<T>(
-  operation: OperationEntry | undefined,
-  submitted: readonly InsertNodeParams[],
-  member: object,
+export function observeNodeInsert<T>(
+  _operation: OperationEntry | undefined,
+  _submitted: readonly InsertNodeParams[],
+  _member: object,
   insert: () => Promise<T>,
-  options?: Readonly<{
+  _options?: Readonly<{
     didWrite?: (result: T) => boolean;
     completeEarlierRows?: boolean;
     trackSuccessfulWrite?: boolean;
   }>,
 ): Promise<T> {
-  if (operation === undefined) return insert();
-  try {
-    const result = await insert();
-    if (
-      options?.trackSuccessfulWrite !== false &&
-      (options?.didWrite?.(result) ?? true)
-    )
-      observeOperationEffectDispatch(operation);
-    return result;
-  } catch (error) {
-    const refusal = takeNodeInsertStatementRefusal(error, submitted, member);
-    if (
-      refusal === undefined ||
-      (refusal === "failed-chunk" && options?.completeEarlierRows === false)
-    )
-      observeOperationEffectDispatch(operation);
-    throw error;
-  }
+  return insert();
 }
 
 export function nodeInsertDispatch(

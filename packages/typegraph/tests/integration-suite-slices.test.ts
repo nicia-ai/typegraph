@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 import { requireDefined } from "../src/utils/presence";
+import { GATE_OBSERVATION_SLICE_FILES } from "../vitest.gate-observation-slices";
 import {
   INTEGRATION_REGISTRATIONS,
   type IntegrationRegistration,
@@ -41,6 +42,20 @@ const EXPECTED_LANES = [
   "tests/backends/sqlite/libsql",
   "tests/backends/sqlite/sqlite",
 ] as const;
+
+const OBSERVER_DEPENDENT_REGISTRATIONS = [
+  "registerTransactionPortCallBudgetTests",
+  "registerTransactionBoundaryIntegrationTests",
+] as const;
+
+const OBSERVER_HELPER_IMPORT = 'from "../../helpers/gate-observation"';
+const OBSERVER_CALL_SOURCES = ["transaction-statement-budget.ts"];
+const PORT_RECORDER_SOURCES = [
+  "transaction-boundaries.ts",
+  "transaction-statement-budget.ts",
+];
+const GATE_OBSERVATION_INCLUDES: readonly string[] =
+  GATE_OBSERVATION_SLICE_FILES;
 
 const SHARED_SUITES_DIRECTORY = "tests/backends/integration";
 
@@ -171,7 +186,43 @@ describe("integration suite slices", () => {
     ]);
   });
 
+  it("tracks every integration module that imports the gate observer", () => {
+    const directory = path.join(PACKAGE_ROOT, SHARED_SUITES_DIRECTORY);
+    const directUsers = readdirSync(directory)
+      .filter((file) => file.endsWith(".ts"))
+      .filter((file) =>
+        readFileSync(path.join(directory, file), "utf8").includes(
+          OBSERVER_HELPER_IMPORT,
+        ),
+      );
+    expect(directUsers).toEqual(OBSERVER_CALL_SOURCES);
+    const recorderUsers = readdirSync(directory)
+      .filter((file) => file.endsWith(".ts"))
+      .filter((file) =>
+        readFileSync(path.join(directory, file), "utf8").includes(
+          "recordTransactionPortCalls(",
+        ),
+      );
+    expect(recorderUsers).toEqual(PORT_RECORDER_SOURCES);
+  });
+
   describe.each(EXPECTED_LANES)("lane %s", (lane) => {
+    it("runs observer-dependent registrations in the gate-observation project", () => {
+      const count = laneSliceCount(lane);
+      for (const registrationName of OBSERVER_DEPENDENT_REGISTRATIONS) {
+        const includedSlices = Array.from({ length: count }, (_, index) => {
+          const file = `${lane}-integration-slice-${index}.test.ts`;
+          if (!GATE_OBSERVATION_INCLUDES.includes(file)) return [];
+          return registrationNames(
+            selectIntegrationRegistrations({ index, count }),
+          );
+        }).flat();
+        expect(
+          includedSlices,
+          `${registrationName} in ${lane} must run in gate-observation`,
+        ).toContain(registrationName);
+      }
+    });
     it("has one slice file per index 0..count-1, each stating its own index and the lane's count", () => {
       const sliceFiles = requireDefined(
         sliceFilesByLane().get(lane),

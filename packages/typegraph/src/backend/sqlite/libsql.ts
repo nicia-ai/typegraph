@@ -40,10 +40,12 @@ import {
 } from "../drizzle/ddl";
 import {
   type AnySqliteDatabase,
-  ORDERED_AGGREGATE_PROBE_SQL,
+  detectLibsqlOrderedAggregates,
+  detectLibsqlTransactionMode,
+  executeLibsqlProvisioningStatement,
+  runLibsqlProvisioningScript,
 } from "../drizzle/execution";
 export type { AnySqliteDatabase } from "../drizzle/execution";
-import { detectLibsqlTransactionMode } from "../drizzle/libsql-client";
 import {
   createSqliteBackend,
   type SqliteTables,
@@ -81,13 +83,14 @@ async function installLibsqlBaseSchema(
         recordedAnchorRetentionColumnAdoption(clockTable),
         {
           async readColumns() {
-            const result = await client.execute(
+            const result = await executeLibsqlProvisioningStatement(
+              client,
               `PRAGMA table_info(${quoteDdlIdentifier(clockTable)})`,
             );
             return result.rows.map((row) => ({ name: row["name"] }));
           },
           async execute(statement) {
-            await client.execute(statement);
+            await executeLibsqlProvisioningStatement(client, statement);
           },
         },
       );
@@ -95,7 +98,7 @@ async function installLibsqlBaseSchema(
   }
   const installationSql = generateSqliteMigrationSQL(tables);
   try {
-    await client.executeMultiple(installationSql);
+    await runLibsqlProvisioningScript(client, installationSql);
     await assertCurrent();
   } catch (error) {
     const requiresLifecycleAdoption =
@@ -109,15 +112,6 @@ async function installLibsqlBaseSchema(
     // marker-error arm is intentionally dormant at v1: it becomes reachable
     // when a later release can observe a missing or stale older marker.
     await requireDefined(backend.bootstrapTables)();
-  }
-}
-
-async function detectOrderedAggregates(client: Client): Promise<boolean> {
-  try {
-    await client.execute(ORDERED_AGGREGATE_PROBE_SQL);
-    return true;
-  } catch {
-    return false;
   }
 }
 
@@ -201,7 +195,7 @@ export async function createLibsqlBackend(
   const tables = options.tables ?? defaultTables;
   const db = drizzle(client);
   const transactionMode = await detectLibsqlTransactionMode(client);
-  const orderedAggregates = await detectOrderedAggregates(client);
+  const orderedAggregates = await detectLibsqlOrderedAggregates(client);
   const backend = createSqliteBackend(db, {
     ...(options.schemaProvisioning === undefined ?
       {}

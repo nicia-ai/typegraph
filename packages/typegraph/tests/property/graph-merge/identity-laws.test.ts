@@ -1552,7 +1552,9 @@ const REFUSAL_MESSAGES: Readonly<Record<ModelRefusalRule, string>> = {
  * so every window is distinct and the outcome never depends on how many
  * writes landed in one millisecond.
  */
-const MODEL_CLOCK_START = Date.parse("2026-01-01T00:00:00.000Z");
+// Keep the model near the real clock: PGlite schedules timers against real time,
+// and a distant fake Date overflows Node's 32-bit timer delay.
+const MODEL_CLOCK_START = Date.now() - 24 * 60 * 60 * 1000;
 const MODEL_CLOCK_STEP_MS = 60_000;
 
 function tickModelClock(): void {

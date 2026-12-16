@@ -13,7 +13,7 @@ import { UniquenessError } from "../../../src/errors";
 import { createSqlSchema } from "../../../src/query/compiler/schema";
 import { sql } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
-import { STORE_RUNTIME } from "../../../src/store/runtime-port";
+import { storeBackend } from "../../../src/store/runtime-port";
 import {
   type HistoryIntegrationStore,
   type IntegrationStore,
@@ -144,7 +144,7 @@ async function readRecordedRevisions(
   kind: string,
   id: string,
 ): Promise<RecordedRevision[]> {
-  const backend = store[STORE_RUNTIME].backend;
+  const backend = storeBackend(store);
   const table = createSqlSchema(backend.tableNames).recordedNodesTable;
   const rows = await backend.execute<RecordedRow>(
     asCompiledRowsSql(sql`

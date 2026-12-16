@@ -1,5 +1,5 @@
 /**
- * Transaction port-call budgets, run on every backend lane.
+ * Transaction port-call budgets, run in each backend's gate-observation lane.
  *
  * Exact per-member counts of the calls a store makes on the transaction
  * port for four fixed scenarios: a schema-managed ten-write transaction, an
@@ -30,7 +30,6 @@ import {
 } from "../../../src";
 import { RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE } from "../../../src/backend/advisory-lock-namespaces";
 import type { EngineRecordedTimeMembers } from "../../../src/backend/capabilities/recorded-time";
-import { backendKeys } from "../../../src/backend/derive-backend";
 import { generateVectorlessPostgresMigrationSQL } from "../../../src/backend/drizzle/ddl";
 import { createSqlBackend } from "../../../src/backend/drizzle/engine";
 import { buildPostgresEngineProfile } from "../../../src/backend/drizzle/postgres";
@@ -41,6 +40,7 @@ import type {
 } from "../../../src/backend/types";
 import { isSqlFragment, sql } from "../../../src/query/sql-fragment";
 import { attachEngineNativeRecordedTime } from "../../engine-native-recorded-time-fixture";
+import { observeTransactionGateCalls } from "../../helpers/gate-observation";
 import type { IntegrationTestContext } from "./test-context";
 
 /** One call a store made on a transaction-scoped backend port. */
@@ -57,11 +57,10 @@ export type PortCall = Readonly<{
  * schema-write adoption is itself recorded too, since it takes the exclusive
  * schema fence before returning the backend the evolving body writes through.
  *
- * Recorded IN PLACE with spies rather than through a derived wrapper: fence
- * leases, lock memos and write sessions are keyed on the exact transaction
- * object, so a counting wrapper would change the very path it measures. A
- * member that cannot be replaced in place (non-writable or non-configurable)
- * is left unrecorded.
+ * Observed through the test-only gate seam so the exact bundled transaction
+ * backend object is passed through
+ * unchanged — never wrapped in `deriveBackend`, which would divert the run off
+ * the bundled path being budgeted.
  */
 export type PortCallRecorder = Readonly<{
   calls: readonly PortCall[];
@@ -83,48 +82,30 @@ export function recordTransactionPortCalls(
   const instrumented = new WeakSet<object>();
   let openBackendTransactions = 0;
 
-  function spyOnMember(
-    owner: object,
-    member: string,
-    toCall: (args: readonly unknown[]) => PortCall,
-  ): void {
-    // A lazy transaction backend reports a member it has not built yet as an
-    // accessor; reading it builds the member into a data property to spy on.
-    Reflect.get(owner, member);
-    const descriptor = Object.getOwnPropertyDescriptor(owner, member);
-    if (
-      descriptor?.configurable !== true ||
-      descriptor.writable !== true ||
-      typeof descriptor.value !== "function"
-    ) {
-      return;
-    }
-    const original: unknown = descriptor.value;
-    const invoke = original as (...args: unknown[]) => unknown;
-    spies.push(
-      vi
-        .spyOn(owner as Record<string, (...args: unknown[]) => unknown>, member)
-        .mockImplementation((...args: unknown[]) => {
-          calls.push(toCall(args));
-          return invoke(...args);
-        }),
-    );
-  }
-
   function instrument<T extends TransactionBackend>(tx: T): T {
     if (instrumented.has(tx)) return tx;
     instrumented.add(tx);
-    for (const member of backendKeys(tx)) {
-      if (typeof member !== "string") continue;
-      spyOnMember(tx, member, ([query]) =>
-        member === "execute" && compile !== undefined && isSqlFragment(query) ?
-          { member, statement: compile(query) }
+    const release = observeTransactionGateCalls(tx, (member, firstArgument) => {
+      if (typeof member !== "string") return;
+      if (member === "commands.execute") {
+        const kind = (firstArgument as Readonly<{ kind?: string }> | undefined)
+          ?.kind;
+        calls.push({
+          member: kind === undefined ? member : `commands.execute:${kind}`,
+        });
+        return;
+      }
+      calls.push(
+        (
+          member === "execute" &&
+            compile !== undefined &&
+            isSqlFragment(firstArgument)
+        ) ?
+          { member, statement: compile(firstArgument) }
         : { member },
       );
-    }
-    spyOnMember(tx.commands, "execute", ([command]) => ({
-      member: `commands.execute:${(command as Readonly<{ kind: string }>).kind}`,
-    }));
+    });
+    spies.push({ mockRestore: release });
     return tx;
   }
 
@@ -177,8 +158,10 @@ export function recordTransactionPortCalls(
             graphId,
             options,
           );
-          instrument(adopted.backend);
-          return adopted;
+          return {
+            ...adopted,
+            backend: instrument(adopted.backend),
+          };
         }),
     );
   }
@@ -305,12 +288,9 @@ const BUDGETS = {
     },
   },
   "owned capture on an adapter store": {
-    // `lockSchemaVersionForWrite` reads the active schema through the
-    // transaction backend it belongs to, which is the object measured here.
     sqlite: {
       execute: 3,
       executeStatement: 4,
-      getActiveSchema: 1,
       insertNode: 10,
       lockSchemaVersionForWrite: 1,
     },

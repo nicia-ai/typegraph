@@ -72,6 +72,7 @@
  *    `oneActive` population — asserted only for that decision; other
  *    cardinalities do not turn an unconditional clear into a stale-value CAS.
  */
+import { isTrustedBundledMember } from "../../backend/bundled-member-trust";
 import {
   AtomicEdgeBatchCardinalityRefusalError,
   AtomicEdgeBatchEndpointRefusalError,
@@ -97,6 +98,7 @@ import {
   executeAuthoritativeGraphCommand,
 } from "../../backend/command-contract";
 import { assertEdgeMatchIdentityBackendSupport } from "../../backend/edge-match-identity";
+import { isSavepointlessSession } from "../../backend/session-savepoint";
 import {
   type ClaimEdgeCardinalityParams,
   type EdgeConvergeCreateCommand,
@@ -217,11 +219,14 @@ import {
   resolveEdgeMatchIdentityStorage,
 } from "../edge-match-key";
 import {
+  mayContinue,
   type OperationEntry,
   operationEntryBackend,
+  operationMayReachUntrustedMember,
   type OperationScoped,
   type StatementBackend,
 } from "../operation-scope";
+import { runRecordedTransactionSavepoint } from "../recorded-capture";
 import {
   type GraphWriteLock,
   graphWriteLockCoordinationFor,
@@ -248,7 +253,10 @@ import {
   assertValidityEndMutation,
   validityEndAfterMutation,
 } from "../validity-end";
-import { withAlreadyExistsTranslation } from "./already-exists";
+import {
+  createAlreadyExistsError,
+  withAlreadyExistsTranslation,
+} from "./already-exists";
 import {
   assertAtomicDeleteSchemaFenceMatched,
   type AtomicEdgeBatchExecutor,
@@ -1086,27 +1094,33 @@ async function findConvergenceMatch(
   return matchedRow;
 }
 
+function hasDurableEdgeIdentity(
+  row: BackendEdgeRow | undefined,
+  identity: Readonly<{ name: string; key: string }>,
+  kind: string,
+): boolean {
+  return (
+    row?.kind === kind &&
+    row.match_identity_name === identity.name &&
+    row.match_identity_key === identity.key
+  );
+}
+
 /**
  * A durable direct create with the incumbent's explicit id is intentionally
  * omitted by the identity upsert's `DO UPDATE ... WHERE` clause. That keeps a
  * same-id incumbent distinguishable from a newly inserted row, but the
  * resulting empty RETURNING set is otherwise indistinguishable from a failed
- * endpoint predicate. Re-read the id only in that refusal case and preserve
- * the public durable-identity conflict contract (including tombstones).
+ * endpoint predicate. Compare the existing id row, including tombstones, to
+ * preserve the public durable-identity conflict contract.
  */
-async function durableIdentityIdConflict(
-  target: Pick<GraphReadBackend, "getEdge">,
-  graphId: string,
+function durableIdentityIdConflict(
+  row: BackendEdgeRow | undefined,
   id: string,
   identity: Readonly<{ name: string; key: string }>,
   kind: string,
-): Promise<EdgeMatchIdentityConflictError | undefined> {
-  const row = await target.getEdge(graphId, id);
-  if (
-    row?.kind === kind &&
-    row.match_identity_name === identity.name &&
-    row.match_identity_key === identity.key
-  ) {
+): EdgeMatchIdentityConflictError | undefined {
+  if (hasDurableEdgeIdentity(row, identity, kind)) {
     return new EdgeMatchIdentityConflictError({
       attempted: [{ id, identityName: identity.name, kind }],
     });
@@ -1253,9 +1267,11 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
     // one axis row) — a kind declaring BOTH axes always takes the portable
     // claim-then-insert path, on every engine, per the fused command port's
     // arity contract (`ManagedEdgeCreatePlan.cardinalityClaims`).
+    const claimMode = edgeCardinalityClaimMode(target, ctx.claimsVerdict());
     const usesGuardedCardinalityClaim =
       constrainedAxisCount === 1 &&
-      edgeCardinalityClaimMode(target, ctx.claimsVerdict()).kind === "guarded";
+      claimMode.kind === "guarded" &&
+      isTrustedBundledMember("claimEdgeCardinalityGuarded", claimMode.claim);
     const usesFusedCardinalityInsert = usesGuardedCardinalityClaim;
     // A constrained convergence has to see an incumbent match before it
     // derives a cardinality refusal. Otherwise a stale root dispatcher turns a
@@ -1296,6 +1312,56 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
       lock,
       decidedCompositionWindows: options?.decidedCompositionWindows,
     });
+
+    // The occupied-id read includes tombstones, which can still own a durable
+    // match identity. Keep its row for the conflict check below.
+    const occupiedIdRow =
+      (
+        input.id !== undefined &&
+        convergeOn === undefined &&
+        !(autocommitSingleStatement && transactionMode === "none")
+      ) ?
+        await target.getEdge(ctx.graphId, input.id)
+      : undefined;
+    if (occupiedIdRow !== undefined && input.id !== undefined) {
+      if (canFuseEndpointCheck || !probesCardinalityBeforeWrite) {
+        await validateAndPrepareEdgeCreate(ctx, input, id, target, {
+          endpoints: "read",
+          validateCardinality: constrainedAxisCount > 0,
+          validateRelations: false,
+        });
+      }
+      const matchIdentity = prepared.insertParams.matchIdentity;
+      if (durableIdentityArbitratedCreate && matchIdentity !== undefined) {
+        const idConflict = durableIdentityIdConflict(
+          occupiedIdRow,
+          input.id,
+          matchIdentity,
+          kind,
+        );
+        if (idConflict !== undefined) {
+          throw idConflict;
+        }
+        const candidates = await target.findEdgesByKind({
+          graphId: ctx.graphId,
+          kind,
+          fromKind: prepared.insertParams.fromKind,
+          fromId: prepared.insertParams.fromId,
+          toKind: prepared.insertParams.toKind,
+          toId: prepared.insertParams.toId,
+        });
+        if (
+          candidates.some((row) =>
+            hasDurableEdgeIdentity(row, matchIdentity, kind),
+          )
+        ) {
+          throw new EdgeMatchIdentityConflictError({
+            attempted: [{ id, identityName: matchIdentity.name, kind }],
+          });
+        }
+      }
+      throw createAlreadyExistsError("edge", input.kind, input.id);
+    }
 
     // A converging create owns both the match-key read and the endpoint
     // predicate in one semantic backend command. A matched row becomes the
@@ -1462,9 +1528,8 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
           command.match.kind === "durable" &&
           convergeOn === undefined
         ) {
-          const identityConflict = await durableIdentityIdConflict(
-            target,
-            ctx.graphId,
+          const identityConflict = durableIdentityIdConflict(
+            await target.getEdge(ctx.graphId, id),
             id,
             command.match.identity,
             kind,
@@ -1757,6 +1822,8 @@ async function prepareEdgeBatchCreates<G extends GraphDef>(
     );
   }
 
+  await assertSuppliedEdgeIdsAvailable(ctx, inputs, backend);
+
   // The batch's insert UNITS: each row's params paired with the claim it owes.
   // The session issues ONE sorted claim statement for the group — after this
   // preparation loop, never inside it, so no claim is taken for a row the loop
@@ -1785,6 +1852,7 @@ async function prepareAtomicEdgeBatchCreates<G extends GraphDef>(
   ctx: EdgeOperationContext<G>,
   inputs: readonly CreateEdgeInput[],
   backend: WriteTarget,
+  options?: Readonly<{ suppliedIdsVerifiedAbsent?: boolean }>,
 ): Promise<AtomicEdgeBatchPreparation> {
   const preparedCreates: EdgeCreatePrepared[] = [];
   const claims: ClaimEdgeCardinalityParams[] = [];
@@ -1828,6 +1896,9 @@ async function prepareAtomicEdgeBatchCreates<G extends GraphDef>(
     await refuseCardinalityAfterEndpoints(ctx, inputs, backend, () =>
       Promise.reject(repeatRefusal),
     );
+  }
+  if (options?.suppliedIdsVerifiedAbsent !== true) {
+    await assertSuppliedEdgeIdsAvailable(ctx, inputs, backend);
   }
   return { claims: sortedByClaimTarget(claims), preparedCreates };
 }
@@ -2151,12 +2222,62 @@ function assertDurableBatchRows(
  * throw the same `ValidationError` regardless of earlier endpoint failures.
  */
 function assertBatchSuppliedEdgeIds(inputs: readonly CreateEdgeInput[]): void {
+  const seen = new Set<string>();
   for (const input of inputs) {
     if (input.id !== undefined) {
       assertNonEmptyId(input.id, "id", {
         entityType: "edge",
         kind: input.kind,
       });
+      if (seen.has(input.id)) {
+        throw createAlreadyExistsError("edge", input.kind, input.id);
+      }
+      seen.add(input.id);
+    }
+  }
+}
+
+/**
+ * Probes caller-supplied edge IDs before any claim or edge write so an
+ * already-taken ID refuses without modifying tables or aborting a transaction.
+ * Generated-id inputs skip this check completely.
+ */
+async function assertSuppliedEdgeIdsAvailable<G extends GraphDef>(
+  ctx: EdgeOperationContext<G>,
+  inputs: readonly CreateEdgeInput[],
+  backend: WriteTarget,
+): Promise<void> {
+  const supplied: { id: string; kind: string }[] = [];
+  for (const input of inputs) {
+    if (
+      input.id !== undefined &&
+      getEdgeRegistration(ctx.graph, input.kind).matchIdentity === undefined
+    ) {
+      supplied.push({ id: input.id, kind: input.kind });
+    }
+  }
+  if (supplied.length === 0) return;
+  if (supplied.length === 1) {
+    const [only] = supplied;
+    if (
+      only !== undefined &&
+      (await backend.getEdge(ctx.graphId, only.id)) !== undefined
+    ) {
+      await diagnoseEdgeEndpointsLive(ctx, inputs, backend);
+      throw createAlreadyExistsError("edge", only.kind, only.id);
+    }
+    return;
+  }
+  const existing = await getEdgeRowsByIds(
+    backend,
+    ctx.batchPointRead,
+    ctx.graphId,
+    supplied.map((input) => input.id),
+  );
+  for (const input of supplied) {
+    if (existing.has(input.id)) {
+      await diagnoseEdgeEndpointsLive(ctx, inputs, backend);
+      throw createAlreadyExistsError("edge", input.kind, input.id);
     }
   }
 }
@@ -3238,6 +3359,72 @@ async function writePreparedEdgeUpdate<G extends GraphDef>(
 const EDGE_UPDATE_ATTEMPTS = 2;
 
 /**
+ * One edge update attempt inside its own recorded savepoint, for a call that
+ * may reach an untrusted member: the unit restores the attempt's writes
+ * before a retry. A call that reaches only trusted members runs the attempt
+ * directly.
+ */
+async function performProtectedEdgeUpdateAttempt<G extends GraphDef>(
+  ctx: EdgeOperationContext<G>,
+  input: UpsertUpdateEdgeInput,
+  session: EdgeWriteSession,
+  target: WriteTarget,
+  attemptFrame: OperationEntry,
+  statementExecution: Parameters<typeof runRecordedTransactionSavepoint>[2],
+  attempt: number,
+  options: EdgeUpdateOptions | undefined,
+  resolvedExisting: BackendEdgeRow | undefined,
+  lock: GraphWriteLock | undefined,
+): Promise<Edge> {
+  let preparedForDiagnosis: EdgeUpdatePrepared | undefined;
+  try {
+    return await runRecordedTransactionSavepoint(
+      attemptFrame,
+      target,
+      statementExecution,
+      `tg_edge_update_attempt_${attempt}`,
+      async () => {
+        const prepared = await prepareEdgeUpdate(
+          ctx,
+          input,
+          target,
+          options,
+          resolvedExisting,
+          lock,
+        );
+        preparedForDiagnosis = prepared;
+        if (ctx.registry.isCompositionEdge(prepared.rowAfter.kind)) {
+          await assertFrameCompositionWindows(
+            ctx,
+            target,
+            requireDefined(lock),
+            { revisions: edgeUpdateTransitions([{ prepared }]) },
+            options?.decidedCompositionWindows,
+          );
+        }
+        const row = await session.reviseEdge(prepared.work, prepared.fences);
+        return { action: "release", value: rowToEdge(row) };
+      },
+      "s4-attempt",
+    );
+  } catch (error) {
+    const prepared = preparedForDiagnosis;
+    if (prepared === undefined) throw error;
+    const row = await withUnmatchedEdgeUpdateRefusal(
+      ctx.graphId,
+      target,
+      input.id,
+      input.identity,
+      assertsStoredWindowState(prepared.fences),
+      () => {
+        throw error;
+      },
+    );
+    return rowToEdge(row);
+  }
+}
+
+/**
  * Runs {@link performEdgeUpdate} and CONVERGES on the row that is actually
  * there when the asserted validity bound stopped matching.
  *
@@ -3261,19 +3448,40 @@ async function performEdgeUpdateConverging<G extends GraphDef>(
   options?: EdgeUpdateOptions,
   resolvedExisting?: BackendEdgeRow,
   lock?: GraphWriteLock,
+  frame?: OperationEntry,
 ): Promise<Edge> {
+  const protectUntrustedAttempt =
+    frame !== undefined &&
+    operationMayReachUntrustedMember(frame) &&
+    !isSavepointlessSession(target) &&
+    ctx.statementExecution.supported;
   for (let attempt = 1; attempt <= EDGE_UPDATE_ATTEMPTS; attempt += 1) {
     try {
-      return await performEdgeUpdate(
+      if (!protectUntrustedAttempt) {
+        return await performEdgeUpdate(
+          ctx,
+          input,
+          session,
+          target,
+          options,
+          attempt === 1 ? resolvedExisting : undefined,
+          lock,
+        );
+      }
+      return await performProtectedEdgeUpdateAttempt(
         ctx,
         input,
         session,
         target,
+        requireDefined(frame),
+        ctx.statementExecution,
+        attempt,
         options,
         attempt === 1 ? resolvedExisting : undefined,
         lock,
       );
     } catch (error) {
+      if (frame !== undefined && !mayContinue(frame)) throw error;
       if (!(error instanceof EdgeUpdateTargetMoved)) throw error;
       if (attempt === EDGE_UPDATE_ATTEMPTS) {
         throw unstableEdgeUpdateTargetError(input.id, error);
@@ -3431,6 +3639,85 @@ async function prepareEdgeUpdateSet<G extends GraphDef>(
 }
 
 /**
+ * One entry of an edge update set inside its own recorded savepoint, for a
+ * call that may reach an untrusted member.
+ */
+async function performProtectedEdgeUpdateSetAttempt<G extends GraphDef>(
+  ctx: EdgeOperationContext<G>,
+  session: EdgeWriteSession,
+  target: WriteTarget,
+  lock: GraphWriteLock,
+  frame: OperationEntry,
+  statementExecution: Parameters<typeof runRecordedTransactionSavepoint>[2],
+  entry: EdgeUpsertUpdateBatchEntry,
+  preparedEntry: EdgeUpdateSetEntry,
+  decidedCompositionWindows: CompositionWindowVerdict,
+  attemptIndex: number,
+): Promise<Edge> {
+  const { prepared: update, preparedAgainstStoredRow } = preparedEntry;
+  let preparedForDiagnosis: EdgeUpdatePrepared | undefined;
+  try {
+    return await runRecordedTransactionSavepoint(
+      frame,
+      target,
+      statementExecution,
+      `tg_edge_update_set_attempt_${attemptIndex}`,
+      async () => {
+        const attemptPrepared =
+          preparedAgainstStoredRow ? update : (
+            await prepareEdgeUpdate(
+              ctx,
+              entry.input,
+              target,
+              {
+                ...edgeUpdateBatchEntryOptions(entry),
+                decidedCompositionWindows,
+              },
+              undefined,
+              lock,
+            )
+          );
+        preparedForDiagnosis = attemptPrepared;
+        if (
+          !preparedAgainstStoredRow &&
+          ctx.registry.isCompositionEdge(attemptPrepared.rowAfter.kind)
+        ) {
+          await assertFrameCompositionWindows(
+            ctx,
+            target,
+            lock,
+            {
+              revisions: edgeUpdateTransitions([{ prepared: attemptPrepared }]),
+            },
+            decidedCompositionWindows,
+          );
+        }
+        const row = await session.reviseEdge(
+          attemptPrepared.work,
+          attemptPrepared.fences,
+        );
+        return { action: "release", value: rowToEdge(row) };
+      },
+      "s4-attempt",
+    );
+  } catch (error) {
+    const attemptPrepared = preparedForDiagnosis;
+    if (attemptPrepared === undefined) throw error;
+    const row = await withUnmatchedEdgeUpdateRefusal(
+      ctx.graphId,
+      target,
+      entry.input.id,
+      entry.input.identity,
+      assertsStoredWindowState(attemptPrepared.fences),
+      () => {
+        throw error;
+      },
+    );
+    return rowToEdge(row);
+  }
+}
+
+/**
  * Writes a set of edge updates, every one of them prepared before the first
  * is written ({@link prepareEdgeUpdateSet}), and CONVERGES as
  * {@link performEdgeUpdateConverging} does for one: when a row's asserted
@@ -3446,8 +3733,13 @@ async function writeEdgeUpdateSet<G extends GraphDef>(
   target: WriteTarget,
   lock: GraphWriteLock,
   storedRows: ReadonlyMap<string, BackendEdgeRow> | undefined,
+  frame: OperationEntry,
 ): Promise<readonly Edge[]> {
   const edges: Edge[] = [];
+  const protectUntrustedAttempt =
+    operationMayReachUntrustedMember(frame) &&
+    !isSavepointlessSession(target) &&
+    ctx.statementExecution.supported;
   const movedEntries = new Set<number>();
   // `let` earns its place: once a row moved, the rows read before the first
   // write no longer describe the entries still to be written.
@@ -3470,7 +3762,20 @@ async function writeEdgeUpdateSet<G extends GraphDef>(
           prepared[offset],
         );
         edges.push(
-          preparedAgainstStoredRow ?
+          protectUntrustedAttempt ?
+            await performProtectedEdgeUpdateSetAttempt(
+              ctx,
+              session,
+              target,
+              lock,
+              frame,
+              ctx.statementExecution,
+              entry,
+              requireDefined(prepared[offset]),
+              decidedCompositionWindows,
+              written + offset,
+            )
+          : preparedAgainstStoredRow ?
             await writePreparedEdgeUpdate(
               ctx,
               entry.input,
@@ -3493,6 +3798,7 @@ async function writeEdgeUpdateSet<G extends GraphDef>(
         );
       }
     } catch (error) {
+      if (!mayContinue(frame)) throw error;
       if (!(error instanceof EdgeUpdateTargetMoved)) throw error;
       const movedIndex = edges.length;
       if (movedEntries.has(movedIndex)) {
@@ -3695,7 +4001,7 @@ export async function executeEdgeUpdate<G extends GraphDef>(
       edgeWindowEndFenceReason(ctx, gate.kind, input.validTo),
     ]),
     entry,
-    (session, target, _overlaidSession, lock) =>
+    (session, target, _overlaidSession, lock, _transactionMode, frame) =>
       performEdgeUpdateConverging(
         ctx,
         input,
@@ -3704,6 +4010,7 @@ export async function executeEdgeUpdate<G extends GraphDef>(
         undefined,
         undefined,
         lock,
+        frame,
       ),
     { didWrite: writeResultAlwaysChanges },
   );
@@ -3764,7 +4071,14 @@ async function executeEdgeUpsertUpdateWithOutcome<G extends GraphDef>(
       edgeWindowEndFenceReason(ctx, input.identity.kind, input.validTo),
     ]),
     entry,
-    async (session, target, _overlaidSession, lock) => {
+    async (
+      session,
+      target,
+      _overlaidSession,
+      lock,
+      _transactionMode,
+      frame,
+    ) => {
       if (options?.coalesceUnchanged === true && !options.clearDeleted) {
         const existing =
           options.matchOn !== undefined && options.matchProps !== undefined ?
@@ -3798,6 +4112,7 @@ async function executeEdgeUpsertUpdateWithOutcome<G extends GraphDef>(
         options,
         undefined,
         lock,
+        frame,
       );
       return { edge, wrote: true };
     },
@@ -3915,6 +4230,7 @@ export async function executeEdgeResolvedMutationSet<G extends GraphDef>(
     ctx,
     creates,
     backend,
+    { suppliedIdsVerifiedAbsent: true },
   );
   if (preparation.claims.length > 0) {
     throw new CompilerInvariantError(
@@ -4040,7 +4356,14 @@ export async function executeEdgeUpsertUpdateBatch<G extends GraphDef>(
       ),
     ]),
     entry,
-    async (session, target, _overlaidSession, lock) => {
+    async (
+      session,
+      target,
+      _overlaidSession,
+      lock,
+      _transactionMode,
+      frame,
+    ) => {
       const resolvedRows =
         (
           target.capabilities.execution.interactiveTransactions &&
@@ -4058,6 +4381,7 @@ export async function executeEdgeUpsertUpdateBatch<G extends GraphDef>(
         target,
         lock,
         resolvedRows,
+        frame,
       );
     },
     { didWrite: writeResultAlwaysChanges },
@@ -4470,7 +4794,6 @@ export async function executeEdgeHardDelete<G extends GraphDef>(
         holdsCardinalityClaim,
       });
     },
-    { trackEffectDispatch: true },
   );
 }
 

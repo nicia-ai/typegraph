@@ -35,15 +35,10 @@ import type { CompositionViaRef } from "../../registry/composition-relation";
 import { nowIso } from "../../utils/date";
 import { requireDefined } from "../../utils/presence";
 import { settleAll } from "../../utils/settle-all";
+import { runCall, runReadCall } from "../call-runner";
 import { getNodeRowsByIds } from "../node-fetch";
 import {
-  enterCall,
-  enterOperation,
-  enterReadCall,
   type EntryScope,
-  exitCall,
-  exitReadCall,
-  failWriteCall,
   type Operation,
   type OperationEntry,
   operationEntryBackend,
@@ -57,7 +52,6 @@ import { lockNodeRowsById } from "../operations/node-row-locks";
 import {
   runInWriteEntryTransaction,
   runOwnedMutationSetTransaction,
-  runRefusingCommitOnFailure,
 } from "../operations/write-transaction";
 import {
   type ResolvedMutationSetAttempt,
@@ -561,23 +555,15 @@ export function createNodeCollection<
    * savepoint unit another call opens can therefore never checkpoint the
    * receipt between this write and its count.
    */
-  async function runWrite<T>(
+  function runWrite<T>(
     method: NodeWriteMethodName,
     args: WriteIntentArguments,
     run: (call: OperationEntry) => Promise<T>,
   ): Promise<T> {
+    // Every caller is an async member, so a synchronous throw here still
+    // rejects that member's promise.
     const record = pinNodeWriteIntent(receiptRecorders, kind, method, args);
-    const call = enterCall(enterOperation(writes, parent));
-    try {
-      const result = await run(call);
-      record();
-      return result;
-    } catch (error) {
-      failWriteCall(call, error);
-      throw error;
-    } finally {
-      exitCall(call);
-    }
+    return runCall(writes, parent, run, record);
   }
 
   return {
@@ -607,15 +593,12 @@ export function createNodeCollection<
     ): Promise<Node<N> | undefined> {
       // A read is a call: admitted before its statement, in flight until it
       // settles.
-      enterReadCall(writes, parent);
-      try {
-        const row = await heldBackend.getNode(graphId, kind, id);
-        if (!row) return undefined;
-        if (!temporalRowMatcher(options)(row)) return undefined;
+      return runReadCall(writes, parent, async (readBackend) => {
+        const row = await readBackend.getNode(graphId, kind, id);
+        if (!row) return;
+        if (!temporalRowMatcher(options)(row)) return;
         return narrowNode<N>(rowToNode(row));
-      } finally {
-        exitReadCall(writes, parent);
-      }
+      });
     },
 
     async getByIds(
@@ -624,10 +607,9 @@ export function createNodeCollection<
     ): Promise<readonly (Node<N> | undefined)[]> {
       if (ids.length === 0) return [];
 
-      enterReadCall(writes, parent);
-      try {
+      return runReadCall(writes, parent, async (readBackend) => {
         const rowsById = await getNodeRowsByIds(
-          heldBackend,
+          readBackend,
           batchPointRead,
           graphId,
           kind,
@@ -641,9 +623,7 @@ export function createNodeCollection<
           if (!matches(row)) return;
           return narrowNode<N>(rowToNode(row));
         });
-      } finally {
-        exitReadCall(writes, parent);
-      }
+      });
     },
 
     async update(
@@ -916,12 +896,9 @@ export function createNodeCollection<
     },
 
     async planDelete(id: NodeId<N>): Promise<NodeDeletePlan | undefined> {
-      const call = enterCall(enterOperation(writes, parent));
-      try {
-        return await executeNodeDeletePlan(kind, id, call);
-      } finally {
-        exitCall(call);
-      }
+      return runCall(writes, parent, (call) =>
+        executeNodeDeletePlan(kind, id, call),
+      );
     },
 
     async find(
@@ -980,13 +957,10 @@ export function createNodeCollection<
       if (filter?.limit !== undefined) params.limit = filter.limit;
       if (filter?.offset !== undefined) params.offset = filter.offset;
 
-      enterReadCall(writes, parent);
-      try {
-        const rows = await heldBackend.findNodesByKind(params);
+      return runReadCall(writes, parent, async (readBackend) => {
+        const rows = await readBackend.findNodesByKind(params);
         return rows.map((row) => narrowNode<N>(rowToNode(row)));
-      } finally {
-        exitReadCall(writes, parent);
-      }
+      });
     },
 
     async count(temporal?: QueryOptions): Promise<number> {
@@ -998,12 +972,9 @@ export function createNodeCollection<
         kind,
         ...resolveTemporalReadParams(temporal, defaultTemporalMode),
       };
-      enterReadCall(writes, parent);
-      try {
-        return await heldBackend.countNodesByKind(params);
-      } finally {
-        exitReadCall(writes, parent);
-      }
+      return runReadCall(writes, parent, async (readBackend) => {
+        return await readBackend.countNodesByKind(params);
+      });
     },
 
     async upsertById(
@@ -1244,12 +1215,10 @@ export function createNodeCollection<
                     results.set(row.id, narrowNode<N>(row));
                 }
                 if (updateEntries.length > 0) {
-                  // See the same step of `bulkUpsertById`.
-                  const writeUpdates = () =>
-                    executeNodeUpsertUpdateBatch(updateEntries, frame);
-                  const updated = await (creates.length > 0 ?
-                    runRefusingCommitOnFailure(frame, writeUpdates)
-                  : writeUpdates());
+                  const updated = await executeNodeUpsertUpdateBatch(
+                    updateEntries,
+                    frame,
+                  );
                   for (const row of updated)
                     results.set(row.id, narrowNode<N>(row));
                 }
@@ -1523,17 +1492,10 @@ export function createNodeCollection<
           }
 
           if (toUpdate.length > 0) {
-            // Every refusal of the update half that a read reaches came
-            // before the create half wrote (its `pairedUpdates` preflight,
-            // against the rows it holds). One that still follows it, a claim
-            // another session takes between that preflight and this write,
-            // refuses the caller's commit instead of leaving the created rows
-            // committed without the updates (`runRefusingCommitOnFailure`).
-            const writeUpdates = () =>
-              executeNodeUpsertUpdateBatch(updateEntries, frame);
-            const updated = await (toCreate.length > 0 ?
-              runRefusingCommitOnFailure(frame, writeUpdates)
-            : writeUpdates());
+            const updated = await executeNodeUpsertUpdateBatch(
+              updateEntries,
+              frame,
+            );
             for (const [updateIndex, entry] of toUpdate.entries()) {
               const result = requireDefined(updated[updateIndex]);
               results[entry.index] = narrowNode<N>(result);
@@ -1630,18 +1592,15 @@ export function createNodeCollection<
       constraintName: string,
       props: PropsInput<N["schema"]>,
     ): Promise<Node<N> | undefined> {
-      enterReadCall(writes, parent);
-      try {
+      return runReadCall(writes, parent, async (readBackend) => {
         const result = await executeFindByConstraint(
           kind,
           constraintName,
           props,
-          heldBackend,
+          readBackend,
         );
         return result === undefined ? undefined : narrowNode<N>(result);
-      } finally {
-        exitReadCall(writes, parent);
-      }
+      });
     },
 
     async bulkFindByConstraint(
@@ -1656,20 +1615,17 @@ export function createNodeCollection<
         props: item.props,
       }));
 
-      enterReadCall(writes, parent);
-      try {
+      return runReadCall(writes, parent, async (readBackend) => {
         const results = await executeBulkFindByConstraint(
           kind,
           constraintName,
           mappedItems,
-          heldBackend,
+          readBackend,
         );
         return results.map((result) =>
           result === undefined ? undefined : narrowNode<N>(result),
         );
-      } finally {
-        exitReadCall(writes, parent);
-      }
+      });
     },
 
     async bulkFindByIndex(
@@ -1685,19 +1641,16 @@ export function createNodeCollection<
         props: item.props,
       }));
 
-      enterReadCall(writes, parent);
-      try {
+      return runReadCall(writes, parent, async (readBackend) => {
         const results = await executeBulkFindByIndex(
           kind,
           indexName,
           mappedItems,
-          heldBackend,
+          readBackend,
           options,
         );
         return results.map((bucket) => narrowNodes<N>(bucket));
-      } finally {
-        exitReadCall(writes, parent);
-      }
+      });
     },
 
     async getOrCreateByConstraint(

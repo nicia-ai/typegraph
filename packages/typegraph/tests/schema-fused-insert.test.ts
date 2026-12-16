@@ -8,6 +8,7 @@
  */
 import { PGlite } from "@electric-sql/pglite";
 import Database from "better-sqlite3";
+import { sql } from "drizzle-orm";
 import { drizzle as drizzleSqlite } from "drizzle-orm/better-sqlite3";
 import { drizzle as drizzlePglite } from "drizzle-orm/pglite";
 import { describe, expect, it, vi } from "vitest";
@@ -603,9 +604,16 @@ describe("schema-fenced insert budget", () => {
         graph("schema_fused_adopted"),
         observed.backend,
       );
-      const txStore = store.withTransaction(db);
-      await txStore.nodes.Person.create({ name: "Alice" });
-      expect(observed.counts).toEqual({ edge: 0, fence: 1, node: 1 });
+      db.run(sql.raw("BEGIN IMMEDIATE"));
+      try {
+        const txStore = store.withTransaction(db);
+        await txStore.nodes.Person.create({ name: "Alice" });
+        expect(observed.counts).toEqual({ edge: 0, fence: 1, node: 1 });
+        db.run(sql.raw("COMMIT"));
+      } catch (error) {
+        db.run(sql.raw("ROLLBACK"));
+        throw error;
+      }
     } finally {
       await backend.close();
     }

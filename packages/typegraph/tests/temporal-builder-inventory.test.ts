@@ -196,8 +196,24 @@ function countCalls(source: string, owner: string): number {
   return withoutComments(source).split(`${owner}(`).length - 1;
 }
 
+/**
+ * Joins an owner call's argument list onto the call's line, so a mention that
+ * the formatter wrapped onto its own line inside the call still counts as
+ * routed through the owner. A mention outside an owner call stays on its own
+ * line and is still checked.
+ */
+function withOwnerCallsOnOneLine(source: string): string {
+  return source.replaceAll(
+    new RegExp(
+      String.raw`(?:${STAMPING_OWNER}|${STATED_OWNER})\([^()]*\)`,
+      "g",
+    ),
+    (call) => call.replaceAll(/\s*\n\s*/g, " "),
+  );
+}
+
 function columnLines(source: string): readonly string[] {
-  return withoutComments(source)
+  return withOwnerCallsOnOneLine(withoutComments(source))
     .split("\n")
     .map((line) => line.trim())
     .filter((line) => COLUMN_MENTION.test(line));

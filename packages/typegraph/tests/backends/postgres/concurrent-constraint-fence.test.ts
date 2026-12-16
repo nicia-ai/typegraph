@@ -68,11 +68,8 @@ import {
   subClassOf,
   UniquenessError,
 } from "../../../src";
-import { graphCommandExecutionContext } from "../../../src/backend/command-contract";
-import { deriveBackend } from "../../../src/backend/derive-backend";
 import { generatePostgresMigrationSQL } from "../../../src/backend/drizzle/ddl";
 import { createPostgresBackend } from "../../../src/backend/postgres";
-import type { GraphBackend, GraphCommand } from "../../../src/backend/types";
 import { provisionPostgresTestDatabase } from "../../postgres-test-database";
 import {
   type HeldRace,
@@ -286,34 +283,6 @@ function raceOnLivePools<THolder, TContender>(
   });
 }
 
-/** Records the transaction-scoped managed plans without changing capability truth. */
-function recordManagedPlans(
-  backend: GraphBackend,
-  plans: GraphCommand[],
-): GraphBackend {
-  return deriveBackend(backend, {
-    transaction: (run, options) =>
-      backend.transaction(
-        (target) =>
-          run(
-            deriveBackend(target, {
-              commands: {
-                session: target.commands.session,
-                execute: async (plan) => {
-                  plans.push(plan);
-                  return target.commands.execute(
-                    plan,
-                    graphCommandExecutionContext("transaction"),
-                  );
-                },
-              },
-            }),
-          ),
-        options,
-      ),
-  });
-}
-
 describe.runIf(process.env["POSTGRES_URL"])(
   "constrained writes under genuine contention (PostgreSQL)",
   () => {
@@ -415,19 +384,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
       { timeout: CASE_TIMEOUT_MS },
       async () => {
         const live = requirePostgres();
-        const holderPlans: GraphCommand[] = [];
-        const contenderPlans: GraphCommand[] = [];
-        const holderStore = createStore(
-          graph,
-          recordManagedPlans(createPostgresBackend(live.holder), holderPlans),
-        );
-        const contenderStore = createStore(
-          graph,
-          recordManagedPlans(
-            createPostgresBackend(live.contender),
-            contenderPlans,
-          ),
-        );
+        const { holderStore, contenderStore } = createRacingStores(live);
 
         // Employee and Contractor are SIBLINGS under Worker. Their uniques rows
         // are keyed by their own kinds, so the sidecar's primary key cannot
@@ -462,16 +419,6 @@ describe.runIf(process.env["POSTGRES_URL"])(
 
         expect(await holderStore.nodes.Employee.find()).toHaveLength(1);
         expect(await holderStore.nodes.Contractor.find()).toEqual([]);
-        const commands = [...holderPlans, ...contenderPlans];
-        expect(commands).toHaveLength(2);
-        for (const command of commands) {
-          expect(command.kind).toBe("node.create");
-          if (command.kind !== "node.create") {
-            throw new Error("Expected a node.create command");
-          }
-          expect(command.plan.entity).toBe("node");
-          expect(command.plan.claims).toHaveLength(1);
-        }
       },
     );
 

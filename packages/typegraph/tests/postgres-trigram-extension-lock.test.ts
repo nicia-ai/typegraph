@@ -56,18 +56,30 @@ function statementText(statement: unknown): string {
   return chunks.map((chunk) => chunkText(chunk)).join("");
 }
 
+/**
+ * A Drizzle-shaped `execute`: like PgRaw, the statement `run` performs starts
+ * when the returned query's own `execute` is called.
+ */
+function lazyExecute(
+  run: (statement: unknown) => Promise<Readonly<{ rows: readonly unknown[] }>>,
+): (statement: unknown) => Readonly<{
+  execute: () => Promise<Readonly<{ rows: readonly unknown[] }>>;
+}> {
+  return (statement) => ({ execute: () => run(statement) });
+}
+
 function stubTransactionalDatabase(): Readonly<{
   db: AnyPgDatabase;
   statements: readonly string[];
 }> {
   const statements: string[] = [];
   const transaction = {
-    execute(
-      statement: unknown,
-    ): Promise<Readonly<{ rows: readonly unknown[] }>> {
-      statements.push(statementText(statement));
-      return Promise.resolve({ rows: [] });
-    },
+    execute: lazyExecute(
+      (statement: unknown): Promise<Readonly<{ rows: readonly unknown[] }>> => {
+        statements.push(statementText(statement));
+        return Promise.resolve({ rows: [] });
+      },
+    ),
   };
   const db = {
     $client: { query: () => Promise.resolve({ rows: [] }) },
@@ -201,16 +213,18 @@ describe("Postgres pg_trgm extension prerequisite", () => {
   it("retries a concurrent extension catalog race the lock did not prevent", async () => {
     const statements: string[] = [];
     const transaction = {
-      execute(
-        statement: unknown,
-      ): Promise<Readonly<{ rows: readonly unknown[] }>> {
-        const text = statementText(statement);
-        statements.push(text);
-        if (text.includes("CREATE EXTENSION") && statements.length === 2) {
-          return Promise.reject(duplicateKeyError());
-        }
-        return Promise.resolve({ rows: [] });
-      },
+      execute: lazyExecute(
+        (
+          statement: unknown,
+        ): Promise<Readonly<{ rows: readonly unknown[] }>> => {
+          const text = statementText(statement);
+          statements.push(text);
+          if (text.includes("CREATE EXTENSION") && statements.length === 2) {
+            return Promise.reject(duplicateKeyError());
+          }
+          return Promise.resolve({ rows: [] });
+        },
+      ),
     };
     const db = {
       $client: { query: () => Promise.resolve({ rows: [] }) },
@@ -232,13 +246,16 @@ describe("Postgres pg_trgm extension prerequisite", () => {
     const statements: string[] = [];
     const db = {
       $client: { query: () => Promise.resolve({ rows: [] }) },
-      execute(
-        statement: unknown,
-      ): Promise<Readonly<{ rows: readonly unknown[] }>> {
-        statements.push(statementText(statement));
-        if (statements.length === 1) return Promise.reject(duplicateKeyError());
-        return Promise.resolve({ rows: [] });
-      },
+      execute: lazyExecute(
+        (
+          statement: unknown,
+        ): Promise<Readonly<{ rows: readonly unknown[] }>> => {
+          statements.push(statementText(statement));
+          if (statements.length === 1)
+            return Promise.reject(duplicateKeyError());
+          return Promise.resolve({ rows: [] });
+        },
+      ),
     } as unknown as AnyPgDatabase;
     const backend = createPostgresBackend(db, {
       capabilities: { execution: { interactiveTransactions: false } },
@@ -339,13 +356,16 @@ describe("Postgres pg_trgm extension prerequisite", () => {
     const statements: string[] = [];
     const db = {
       $client: { query: () => Promise.resolve({ rows: [] }) },
-      execute(
-        statement: unknown,
-      ): Promise<Readonly<{ rows: readonly unknown[] }>> {
-        statements.push(statementText(statement));
-        if (statements.length === 1) return Promise.reject(duplicateKeyError());
-        return Promise.resolve({ rows: [] });
-      },
+      execute: lazyExecute(
+        (
+          statement: unknown,
+        ): Promise<Readonly<{ rows: readonly unknown[] }>> => {
+          statements.push(statementText(statement));
+          if (statements.length === 1)
+            return Promise.reject(duplicateKeyError());
+          return Promise.resolve({ rows: [] });
+        },
+      ),
     } as unknown as AnyPgDatabase;
     const baseProfile = buildPostgresEngineProfile(db, { vector: false });
     const derivedProfile = deriveEngineProfile(baseProfile, {

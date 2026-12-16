@@ -3,7 +3,7 @@ import { compileKindFilter } from "../../query/compiler/predicate-utils";
 import { withPinnedReadInstant } from "../../query/compiler/temporal";
 import type { DialectAdapter } from "../../query/dialect/types";
 import { sql, type SqlFragment } from "../../query/sql-fragment";
-import { asCompiledRowsSql } from "../../query/sql-intent";
+import { asCompiledReadRowsSql } from "../../query/sql-intent";
 import { compareCodePoints } from "../../utils/compare";
 import { requireDefined } from "../../utils/presence";
 import {
@@ -72,7 +72,9 @@ export async function loadDirectedWorkingGraph(
   const query = withPinnedReadInstant(() =>
     compileWorkingSet(ctx, options, maxWorkingSetSize + 1),
   );
-  const rows = await ctx.backend.execute<WorkingRow>(asCompiledRowsSql(query));
+  const rows = await ctx.backend.execute<WorkingRow>(
+    asCompiledReadRowsSql(query),
+  );
   if (rows.length > maxWorkingSetSize) {
     throw new GraphAlgorithmWorkingSetLimitError(algorithm, maxWorkingSetSize);
   }

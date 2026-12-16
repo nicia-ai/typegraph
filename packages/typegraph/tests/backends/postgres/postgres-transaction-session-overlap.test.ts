@@ -9,6 +9,7 @@ import postgres, { type Sql } from "postgres";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { createPostgresTransactionSession } from "../../../src/backend/drizzle/execution/postgres-transaction-session";
+import type { NativeHandle } from "../../../src/backend/native-transaction-handle";
 import { CompilerInvariantError } from "../../../src/errors";
 import { requireDefined } from "../../../src/utils/presence";
 import { provisionPostgresTestDatabase } from "../../postgres-test-database";
@@ -19,6 +20,23 @@ const TABLE = "overlap_session_rows";
 
 let client: Sql;
 let db: PostgresJsDatabase;
+
+/**
+ * A session over `transaction` that adopts it as the caller's transaction,
+ * as a backend built on a caller's transaction does: a session neither
+ * adopting nor bound to a transaction backend refuses every dispatch.
+ */
+function adoptingSession(transaction: PostgresJsDatabase) {
+  const callerTransaction: NativeHandle = {
+    kind: "transaction",
+    handle: transaction,
+  };
+  return createPostgresTransactionSession(
+    transaction,
+    undefined,
+    callerTransaction,
+  );
+}
 
 async function settle(scope: Promise<void>): Promise<unknown> {
   const [outcome] = await Promise.allSettled([scope]);
@@ -47,9 +65,11 @@ async function overlapThenWrite(label: string) {
   let outcome: OverlapOutcome | undefined;
   const transactionFailure = await db
     .transaction(async (transaction) => {
-      const session = createPostgresTransactionSession(transaction, undefined);
+      const session = adoptingSession(transaction);
       const enterDriverScope = requireDefined(session.enterDriverScope);
-      const executeCompiled = requireDefined(session.compiled.executeCompiled);
+      const executeCompiled = requireDefined(
+        session.compiled.executeCompiled?.bind(session.compiled),
+      );
       const write = async (text: string) =>
         executeCompiled({
           sql: `INSERT INTO ${TABLE} (label) VALUES ('${text}')`,
@@ -123,13 +143,10 @@ describe.runIf(process.env["POSTGRES_URL"])(
     it("leaves nothing behind when the caller lets the transaction roll back", async () => {
       await expect(
         db.transaction(async (transaction) => {
-          const session = createPostgresTransactionSession(
-            transaction,
-            undefined,
-          );
+          const session = adoptingSession(transaction);
           const enterDriverScope = requireDefined(session.enterDriverScope);
           const executeCompiled = requireDefined(
-            session.compiled.executeCompiled,
+            session.compiled.executeCompiled?.bind(session.compiled),
           );
           let releaseSecond!: () => void;
           const secondGate = new Promise<void>((resolve) => {

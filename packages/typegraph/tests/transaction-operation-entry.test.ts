@@ -24,10 +24,12 @@ import {
   defineGraph,
   defineNode,
 } from "../src";
+import { isBackendDerivedFrom } from "../src/backend/derive-backend";
 import { UnsupportedBackendCapabilityError } from "../src/errors";
 import { createRetractionCapability } from "../src/provenance";
 import type * as OperationScopeModule from "../src/store/operation-scope";
 import {
+  createTransactionRuntimeHandle,
   enterOperation,
   enterTransactionOperation,
   type EntryScope,
@@ -317,19 +319,31 @@ describe("a transaction-bound internal enters an operation of its transaction's 
       const session = await sessionOf(() =>
         tx.nodes.Source.create({ label: "other", retracted: false }),
       );
-      // The runtime port as another copy of TypeGraph builds it: the public
-      // runtime members, no session.
+      // The runtime port as another copy of TypeGraph builds it: an opaque
+      // handle registered without this copy's module-private session symbol.
       const foreign = {
-        [TRANSACTION_RUNTIME]: { backend: transactionBackend(tx) },
+        [TRANSACTION_RUNTIME]: createTransactionRuntimeHandle({
+          backend: transactionBackend(tx),
+        }),
       };
       const operation = enterTransactionOperation(foreign);
       const joined = requireDefined(operationEntrySession(operation));
       expect(joined).not.toBe(session);
-      expect(operation.backend).toBe(transactionBackend(tx));
+      expect(
+        operation.backend === transactionBackend(tx) ||
+          isBackendDerivedFrom(operation.backend, transactionBackend(tx)),
+      ).toBe(true);
       // Two entries from the foreign context are two operations of two
       // bindings: nothing is looked up from the transaction object.
       const again = enterTransactionOperation(foreign);
       expect(operationEntrySession(again)).not.toBe(joined);
+      // An unminted/forged handle is refused with TypeError.
+      const forged = {
+        [TRANSACTION_RUNTIME]: {
+          backend: transactionBackend(tx),
+        } as unknown as (typeof tx)[typeof TRANSACTION_RUNTIME],
+      };
+      expect(() => enterTransactionOperation(forged)).toThrow(TypeError);
       // The context itself enters from its own session.
       expect(operationEntrySession(enterTransactionOperation(tx))).toBe(
         session,

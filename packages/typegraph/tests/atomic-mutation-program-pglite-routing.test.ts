@@ -1,17 +1,35 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import {
+  isBundledAtomicMutationPrograms,
   reachableAtomicMutationProgramVariants,
+  replaceRegisteredAtomicMutationPrograms,
   resolveAtomicMutationPrograms,
   withAtomicMutationProgramDispatchObserver,
 } from "../src/backend/capabilities/atomic-mutation-program";
+import {
+  isBundledAtomicSqlProgram,
+  replaceRegisteredAtomicSqlProgram,
+  resolveRegisteredAtomicSqlBatchExecutor,
+} from "../src/backend/capabilities/atomic-sql-program";
 import { deriveBackend } from "../src/backend/derive-backend";
+import {
+  type AnyPgDatabase,
+  getPinnedPostgresTransactionClient,
+} from "../src/backend/drizzle/execution/postgres-execution";
 import { createPostgresBackend } from "../src/backend/drizzle/postgres";
+import { resolveBoundTransactionHandle } from "../src/backend/native-transaction-handle";
 import { createLocalPgliteBackend } from "../src/backend/postgres/pglite";
+import { admitDispatch } from "../src/backend/transaction-gate";
 import { defineEdge, defineGraph, defineNode } from "../src/core";
-import { EndpointNotFoundError } from "../src/errors";
+import { EndpointNotFoundError, TransactionDoomedError } from "../src/errors";
 import { createStoreWithSchema, createVerifiedStore } from "../src/store";
+import { resolveNativeTransactionState } from "../src/store/native-transaction-state";
+import {
+  enterOperation,
+  openTransactionSession,
+} from "../src/store/operation-scope";
 import { requireDefined } from "../src/utils/presence";
 
 const Person = defineNode("Person", {
@@ -38,6 +56,158 @@ const graph = defineGraph({
 });
 
 describe("interactive PostgreSQL atomic mutation routing", () => {
+  it("retains an unowned rejection recorded while a real PGlite atomic program runs", async () => {
+    const local = await createLocalPgliteBackend({ vector: false });
+    let enterProgram: (() => void) | undefined;
+    let resumeProgram: (() => void) | undefined;
+    const entered = new Promise<void>((resolve) => {
+      enterProgram = resolve;
+    });
+    const resume = new Promise<void>((resolve) => {
+      resumeProgram = resolve;
+    });
+    let intercepted = 0;
+    const backend = createPostgresBackend(local.db, { vector: false });
+    const failure = Object.assign(new Error("unowned program rejection"), {
+      code: "23505",
+    });
+    try {
+      const result = await backend
+        .transaction(async (raw) => {
+          const handle = resolveBoundTransactionHandle(raw) as AnyPgDatabase;
+          const client = getPinnedPostgresTransactionClient(handle) as
+            typeof local.client | undefined;
+          expect(client).toBeDefined();
+          if (client === undefined)
+            throw new Error("Missing pinned PGlite client");
+          const query = client.query.bind(client);
+          client.query = ((
+            sqlText: string,
+            params?: unknown[],
+            options?: never,
+          ) => {
+            if (sqlText === "SELECT 42") {
+              intercepted += 1;
+              enterProgram?.();
+              return resume.then(() => query(sqlText, params, options));
+            }
+            return query(sqlText, params, options);
+          }) as typeof client.query;
+          const batch = requireDefined(
+            resolveRegisteredAtomicSqlBatchExecutor(raw),
+          );
+          const program = batch([{ sql: "SELECT 42", params: [] }]);
+          await entered;
+          admitDispatch(
+            resolveNativeTransactionState(raw),
+            "read",
+            false,
+            undefined,
+            undefined,
+            {
+              status: "rejected",
+              error: failure,
+            },
+          );
+          resumeProgram?.();
+          await program;
+        })
+        .then(
+          () => "committed" as const,
+          (error: unknown) => error,
+        );
+      expect(intercepted).toBe(1);
+      expect(result).toBeInstanceOf(TransactionDoomedError);
+      expect((result as TransactionDoomedError).cause).toBe(failure);
+    } finally {
+      resumeProgram?.();
+      await local.backend.close();
+    }
+  });
+  it("reuses program metadata layout while preserving each session's values", async () => {
+    const local = await createLocalPgliteBackend({ vector: false });
+    const backend = createPostgresBackend(local.db, { vector: false });
+    const rawFunctions = new Set<unknown>();
+    const descriptors = vi.spyOn(Object, "getOwnPropertyDescriptors");
+    const entries = vi.spyOn(Object, "entries");
+    const readsByTransaction: number[] = [];
+    const entriesByTransaction: number[] = [];
+    try {
+      for (const transactionIndex of [0, 1]) {
+        await backend.transaction((raw) => {
+          const rawProfile = requireDefined(resolveAtomicMutationPrograms(raw));
+          for (const fn of Object.values(rawProfile)) rawFunctions.add(fn);
+          const gated = enterOperation(openTransactionSession(raw)).backend;
+          const gatedProfile = requireDefined(
+            resolveAtomicMutationPrograms(gated),
+          );
+          expect(gatedProfile).not.toBe(rawProfile);
+          expect(gatedProfile.replaceNodes?.maxEntries).toBe(
+            rawProfile.replaceNodes?.maxEntries,
+          );
+          expect(gatedProfile.mutateNodes?.maxEntries).toBe(
+            rawProfile.mutateNodes?.maxEntries,
+          );
+          expect(gatedProfile.mutateEdges?.maxEntries).toBe(
+            rawProfile.mutateEdges?.maxEntries,
+          );
+          entriesByTransaction[transactionIndex] = entries.mock.calls.filter(
+            ([value]) => value === rawProfile,
+          ).length;
+          return Promise.resolve();
+        });
+        const reads = descriptors.mock.calls.filter(([value]) =>
+          rawFunctions.has(value),
+        );
+        readsByTransaction[transactionIndex] = reads.length;
+      }
+      expect(readsByTransaction[0]).toBeGreaterThan(0);
+      expect(readsByTransaction[1]).toBe(readsByTransaction[0]);
+      expect(entriesByTransaction[0]).toBeGreaterThan(0);
+      expect(entriesByTransaction[1]).toBe(0);
+    } finally {
+      entries.mockRestore();
+      descriptors.mockRestore();
+      await local.backend.close();
+    }
+  });
+
+  it("checks each session's bundled registrations after the shape is cached", async () => {
+    const local = await createLocalPgliteBackend({ vector: false });
+    const backend = createPostgresBackend(local.db, { vector: false });
+    try {
+      await backend.transaction((raw) => {
+        enterOperation(openTransactionSession(raw));
+        return Promise.resolve();
+      });
+      for (const unbundled of ["mutation", "sql"] as const) {
+        await backend.transaction((raw) => {
+          if (unbundled === "mutation") {
+            replaceRegisteredAtomicMutationPrograms(
+              raw,
+              requireDefined(resolveAtomicMutationPrograms(raw)),
+              false,
+            );
+          } else {
+            replaceRegisteredAtomicSqlProgram(
+              raw,
+              requireDefined(resolveRegisteredAtomicSqlBatchExecutor(raw)),
+              false,
+            );
+          }
+          const gated = enterOperation(openTransactionSession(raw)).backend;
+          expect(isBundledAtomicMutationPrograms(gated)).toBe(
+            unbundled !== "mutation",
+          );
+          expect(isBundledAtomicSqlProgram(gated)).toBe(unbundled !== "sql");
+          return Promise.resolve();
+        });
+      }
+    } finally {
+      await local.backend.close();
+    }
+  });
+
   it("dispatches every reachable family variant on a real engine", async () => {
     const local = await createLocalPgliteBackend({ vector: false });
     const backend = createPostgresBackend(local.db, { vector: false });

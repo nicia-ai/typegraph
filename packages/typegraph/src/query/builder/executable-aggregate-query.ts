@@ -33,7 +33,7 @@ import type {
   PreparedParameterDeclaration,
 } from "./prepared-bindings";
 import { hasParameterReferences } from "./prepared-query";
-import { enterQueryExecution, exitQueryExecution } from "./query-operation";
+import { runQueryExecution } from "./query-operation";
 import {
   buildQueryTemplate,
   type CompiledTemplate,
@@ -504,34 +504,35 @@ export class ExecutableAggregateQuery<
       );
     }
 
-    const target = enterQueryExecution(this.#config) ?? backend;
-    try {
-      const executeRaw = target.executeRaw;
-      const template =
-        executeRaw === undefined ? undefined : this.#resolveTemplate(ast);
-      const rows =
-        template !== undefined && executeRaw !== undefined ?
-          await executeRaw<Record<string, unknown>>(
-            template.sql,
-            fillTemplateParams(
-              template.params,
-              {},
-              this.#config.dialect ?? "sqlite",
-            ),
-          )
-        : await target.execute<Record<string, unknown>>(
-            compileNameCheckedQuery(
-              ast,
-              this.#config.graphId,
-              this.#compileOptions(),
-              "decoded",
-            ),
-          );
+    return runQueryExecution(
+      this.#config,
+      async (target) => {
+        const executeRaw = target.executeRaw;
+        const template =
+          executeRaw === undefined ? undefined : this.#resolveTemplate(ast);
+        const rows =
+          template !== undefined && executeRaw !== undefined ?
+            await executeRaw<Record<string, unknown>>(
+              template.sql,
+              fillTemplateParams(
+                template.params,
+                {},
+                this.#config.dialect ?? "sqlite",
+              ),
+            )
+          : await target.execute<Record<string, unknown>>(
+              compileNameCheckedQuery(
+                ast,
+                this.#config.graphId,
+                this.#compileOptions(),
+                "decoded",
+              ),
+            );
 
-      return this.#mapResults(rows);
-    } finally {
-      exitQueryExecution(this.#config);
-    }
+        return this.#mapResults(rows);
+      },
+      backend,
+    );
   }
 
   /**

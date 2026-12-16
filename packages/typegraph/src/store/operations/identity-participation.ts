@@ -18,7 +18,7 @@ import {
 } from "../../identity/sql-target";
 import { type SqlSchema } from "../../query/compiler/schema";
 import { sql } from "../../query/sql-fragment";
-import { asCompiledRowsSql } from "../../query/sql-intent";
+import { asCompiledReadRowsSql } from "../../query/sql-intent";
 import { chunk } from "../../utils/array";
 
 /**
@@ -55,7 +55,7 @@ export async function readIdentityParticipants(
     const asserted = await target.execute<
       Readonly<{ a_kind: string; a_id: string; b_kind: string; b_id: string }>
     >(
-      asCompiledRowsSql(sql`
+      asCompiledReadRowsSql(sql`
         SELECT a_kind, a_id, b_kind, b_id
         FROM ${ctx.schema.identityAssertionsTable}
         WHERE graph_id = ${ctx.graphId}
@@ -70,7 +70,7 @@ export async function readIdentityParticipants(
       if (row.b_kind === kind) participants.add(row.b_id);
     }
     const materialized = await target.execute<Readonly<{ member_id: string }>>(
-      asCompiledRowsSql(sql`
+      asCompiledReadRowsSql(sql`
         SELECT member_id
         FROM ${ctx.schema.identityClosureTable}
         WHERE graph_id = ${ctx.graphId}

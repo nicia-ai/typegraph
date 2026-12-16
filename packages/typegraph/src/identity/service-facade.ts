@@ -7,14 +7,11 @@ import {
 import { type SqlSchema } from "../query/compiler/schema";
 import { getDialect } from "../query/dialect";
 import { sql } from "../query/sql-fragment";
-import { asCompiledRowsSql } from "../query/sql-intent";
+import { asCompiledReadRowsSql } from "../query/sql-intent";
+import { runCall } from "../store/call-runner";
 import { markNativeTransactionLowerOrderLock } from "../store/native-transaction-state";
 import {
-  enterCall,
-  enterOperation,
   type EntryScope,
-  exitCall,
-  failWriteCall,
   type OperationEntry,
   operationEntryBackend,
   operationEntrySession,
@@ -377,7 +374,7 @@ async function findCurrentAssertionById(
   id: string,
 ): Promise<IdentityAssertionStorageRow | undefined> {
   const rows = await target.execute<RawIdentityAssertionRow>(
-    asCompiledRowsSql(sql`
+    asCompiledReadRowsSql(sql`
       SELECT ${IDENTITY_ASSERTION_COLUMNS}
       FROM ${schema.identityAssertionsTable}
       WHERE graph_id = ${graphId}
@@ -451,7 +448,7 @@ async function retractCurrentAssertions(
       sql`, `,
     );
     const rows = await target.execute<RawIdentityAssertionRow>(
-      asCompiledRowsSql(sql`
+      asCompiledReadRowsSql(sql`
         SELECT ${IDENTITY_ASSERTION_COLUMNS}
         FROM ${ctx.schema.identityAssertionsTable}
         WHERE graph_id = ${ctx.graphId}
@@ -691,7 +688,7 @@ async function loadCurrentIdentityClassPage<G extends GraphDef>(
   // Without MATERIALIZED, SQLite may inline its node scan into the correlated
   // eligibility check for every representative.
   const rows = await ctx.backend.execute<CurrentIdentityClassPageRow>(
-    asCompiledRowsSql(sql`
+    asCompiledReadRowsSql(sql`
       WITH node_snapshot AS (${nodeSource}), visible_nodes AS (
         SELECT n.kind, n.id
         FROM node_snapshot n
@@ -853,15 +850,12 @@ async function runIdentityRead<G extends GraphDef, T>(
   source: IdentityFacadeSource<G>,
   run: (call: IdentityCall<G>) => Promise<T>,
 ): Promise<T> {
-  const entry = enterCall(enterOperation(source.scope));
-  try {
-    return await run({
+  return runCall(source.scope, undefined, (entry) =>
+    run({
       entry,
       ctx: source.callContext(operationEntryBackend(entry)),
-    });
-  } finally {
-    exitCall(entry);
-  }
+    }),
+  );
 }
 
 export function createIdentityReadFacade<G extends GraphDef>(
@@ -938,7 +932,7 @@ export function createIdentityReadFacade<G extends GraphDef>(
           coordinate,
         );
         const rows = await call.backend.execute<PlainNodeRef>(
-          asCompiledRowsSql(sql`
+          asCompiledReadRowsSql(sql`
             WITH node_snapshot AS (${nodeSource})
             SELECT n.kind, n.id
             FROM node_snapshot n
@@ -1480,8 +1474,7 @@ export function createIdentityFacade<G extends GraphDef>(
     count: (result: T) => number,
     fn: IdentityMutationBody<T>,
   ): Promise<T> {
-    const entry = enterCall(enterOperation(source.scope));
-    try {
+    return runCall(source.scope, undefined, async (entry) => {
       await source.beforeMutation?.(operationEntryBackend(entry));
       const result = await runIdentityMutation(
         source.callContext(operationEntryBackend(entry)),
@@ -1490,12 +1483,7 @@ export function createIdentityFacade<G extends GraphDef>(
       );
       recordWrite?.(counter, count(result));
       return result;
-    } catch (error) {
-      failWriteCall(entry, error);
-      throw error;
-    } finally {
-      exitCall(entry);
-    }
+    });
   }
   return {
     ...createIdentityReadFacade(source),

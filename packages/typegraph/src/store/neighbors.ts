@@ -7,10 +7,7 @@ import type { GraphBackend, RowProps } from "../backend/types";
 import type { AllNodeTypes, EdgeKinds, GraphDef } from "../core/define-graph";
 import type { TemporalMode } from "../core/types";
 import { ValidationError } from "../errors";
-import {
-  enterQueryExecution,
-  exitQueryExecution,
-} from "../query/builder/query-operation";
+import { runQueryExecution } from "../query/builder/query-operation";
 import type { ExecutableOneStatementRead } from "../query/builder/types";
 import { compileKindFilter } from "../query/compiler/predicate-utils";
 import type { SqlSchema } from "../query/compiler/schema";
@@ -24,7 +21,7 @@ import { jsonPointer } from "../query/json-pointer";
 import type { FieldTypeInfo } from "../query/schema-introspector";
 import { createSchemaIntrospector } from "../query/schema-introspector";
 import { sql, type SqlFragment } from "../query/sql-fragment";
-import { asCompiledRowsSql } from "../query/sql-intent";
+import { asCompiledReadRowsSql } from "../query/sql-intent";
 import type { KindRegistry } from "../registry";
 import { rowToEdge, rowToNode } from "./row-mappers";
 import type {
@@ -150,17 +147,14 @@ export function createNeighborRead<G extends GraphDef, K extends EdgeKinds<G>>(
   return {
     execute: async () => {
       if (options.edges.length === 0) return [];
-      const target = enterQueryExecution(ctx);
-      try {
+      return runQueryExecution(ctx, async (target) => {
         return mapRows(
-          await target.execute<NeighborRow>(asCompiledRowsSql(query)),
+          await target.execute<NeighborRow>(asCompiledReadRowsSql(query)),
         );
-      } finally {
-        exitQueryExecution(ctx);
-      }
+      });
     },
     compileOneStatementBatchItem: () => ({
-      query: asCompiledRowsSql(query),
+      query: asCompiledReadRowsSql(query),
       provenance: {
         graphId: ctx.graphId,
         executionTarget: backendDerivationRoot(ctx.backend),
@@ -204,17 +198,14 @@ export function createNeighborCountRead<
   return {
     execute: async () => {
       if (options.edges.length === 0) return 0;
-      const target = enterQueryExecution(ctx);
-      try {
+      return runQueryExecution(ctx, async (target) => {
         return mapNeighborCountRows(
-          await target.execute<NeighborRow>(asCompiledRowsSql(query)),
+          await target.execute<NeighborRow>(asCompiledReadRowsSql(query)),
         );
-      } finally {
-        exitQueryExecution(ctx);
-      }
+      });
     },
     compileOneStatementBatchItem: () => ({
-      query: asCompiledRowsSql(query),
+      query: asCompiledReadRowsSql(query),
       provenance: {
         graphId: ctx.graphId,
         executionTarget: backendDerivationRoot(ctx.backend),

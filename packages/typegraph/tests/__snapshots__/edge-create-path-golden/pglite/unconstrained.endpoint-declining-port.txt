@@ -17,6 +17,8 @@ hook end create edge:link <id1> written
 ### edge.create on free axes, supplied id
 hook start create edge:link link-new
 sql BEGIN
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = $2
+    ["<graph1>","link-new"]
 port transaction edge.create claims=0 +schemaFence -> declined endpointPredicate
 sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE
     ["<graph1>"]
@@ -33,6 +35,8 @@ hook end create edge:link link-new written
 ### edge.create born ended on free axes
 hook start create edge:link link-ended
 sql BEGIN
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = $2
+    ["<graph1>","link-ended"]
 port transaction edge.create claims=0 +schemaFence -> declined endpointPredicate
 sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE
     ["<graph1>"]
@@ -167,15 +171,10 @@ hook error create edge EndpointNotFoundError[ENDPOINT_NOT_FOUND]
 ### edge.create with an occupied id
 hook start create edge:link link-live
 sql BEGIN
-port transaction edge.create claims=0 +schemaFence -> declined endpointPredicate
-sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE
-    ["<graph1>"]
-sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
-    ["<graph1>"]
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = $2
+    ["<graph1>","link-live"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
     ["<graph1>","Item","item-b","item-c"]
-sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( $1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, $9, NULL, $10, $11 ) RETURNING *
-    ["<graph1>","link-live","link","Item","item-b","Item","item-c","{\"label\":\"fresh\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql ROLLBACK
 hook error create edge ValidationError[VALIDATION_ERROR]
 => ValidationError[VALIDATION_ERROR]

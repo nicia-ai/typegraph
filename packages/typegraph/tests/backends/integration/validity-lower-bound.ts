@@ -938,48 +938,42 @@ export function registerValidityLowerBoundIntegrationTests(
       // the answer, and the fenced UPDATE has to match nothing rather than
       // persist an end below a start nobody judged it against.
       //
-      // Driven deterministically at the operations/backend boundary, on the
-      // TRANSACTION target: the write runs against the backend
-      // `runInWriteTransaction` yields, not against the outer object. The peer's
-      // two statements run on that same target, so they need no second
-      // connection and cannot deadlock on any driver in the matrix — and they
-      // share this write's fate, so a refusal rolls them back too. That is why
-      // the stored-state assertion below is "the row is untouched" rather than
-      // "the peer's bound survived": what the fence has to prevent is this
-      // caller's `valid_to` landing under a `valid_from` nobody judged it
-      // against, and unfenced it commits exactly that.
+      // Commit the peer's transition before the attempt unit opens, then
+      // serve the pre-peer row at the attempt's first read. Its stale window
+      // verdict must lose the row fence and replan against the committed bound.
       const backend = context.getBackend();
       const id = "vlb-born-ended-fenced";
       let interceptions = 0;
+      let staleReadPending = false;
 
       const racingBackend = deriveBackend(backend, {
         transaction: (fn, options) =>
           backend.transaction((transactionTarget) => {
             const racingTarget = deriveBackend(transactionTarget, {
-              // Restated: the wrapper forwards the read-row precondition.
               capabilities: transactionTarget.capabilities,
-              updateNode: async (params) => {
-                if (
-                  params.id === id &&
-                  params.clearDeleted !== true &&
-                  interceptions === 0
-                ) {
+              getNode: async (graphId, kind, readId) => {
+                const row = await transactionTarget.getNode(
+                  graphId,
+                  kind,
+                  readId,
+                );
+                if (staleReadPending && readId === id) {
+                  staleReadPending = false;
                   interceptions += 1;
-                  await transactionTarget.deleteNode({
-                    graphId: params.graphId,
-                    kind: params.kind,
-                    id: params.id,
-                  });
-                  await transactionTarget.updateNode({
-                    graphId: params.graphId,
-                    kind: params.kind,
-                    id: params.id,
-                    props: { name: "Peer", age: 9 },
-                    clearDeleted: true,
-                    validFrom: RECREATED_VALID_FROM,
-                  });
+                  return prePeerRow;
                 }
-                return transactionTarget.updateNode(params);
+                return row;
+              },
+              lockNodes: async (...args) => {
+                const rows = await transactionTarget.lockNodes(...args);
+                if (staleReadPending && args[2].includes(id)) {
+                  staleReadPending = false;
+                  interceptions += 1;
+                  return rows.map((row) =>
+                    row.id === id ? requireDefined(prePeerRow) : row,
+                  );
+                }
+                return rows;
               },
             });
             return fn(racingTarget);
@@ -988,6 +982,25 @@ export function registerValidityLowerBoundIntegrationTests(
 
       const store = createStore(integrationTestGraph, racingBackend);
       await seedBornEndedPerson(store, id);
+      const prePeerRow = requireDefined(
+        await backend.getNode(integrationTestGraph.id, "Person", id),
+      );
+      await backend.transaction(async (target) => {
+        await target.deleteNode({
+          graphId: integrationTestGraph.id,
+          kind: "Person",
+          id,
+        });
+        await target.updateNode({
+          graphId: integrationTestGraph.id,
+          kind: "Person",
+          id,
+          props: { name: "Peer", age: 9 },
+          clearDeleted: true,
+          validFrom: RECREATED_VALID_FROM,
+        });
+      });
+      staleReadPending = true;
 
       // `FOREIGN_VALID_FROM` is before the bound the peer installs, so the
       // update the fence forces this caller to re-derive is one the row's real
@@ -1005,10 +1018,11 @@ export function registerValidityLowerBoundIntegrationTests(
       const stored = await store.nodes.Person.getById(personId(id), {
         temporalMode: "includeEnded",
       });
-      expect(stored?.meta.validFrom).toBeUndefined();
-      expect(canonicalizeDatabaseTimestamp(stored?.meta.validTo)).toBe(
-        REVIVED_VALID_TO,
+      expect(canonicalizeDatabaseTimestamp(stored?.meta.validFrom)).toBe(
+        RECREATED_VALID_FROM,
       );
+      expect(stored?.meta.validTo).toBeUndefined();
+      expect(stored?.name).toBe("Peer");
     });
   });
 }

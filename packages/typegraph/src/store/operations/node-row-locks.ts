@@ -20,16 +20,14 @@ import {
   resolveWriteFencePlan,
   type WriteFenceTarget,
 } from "../../backend/capabilities/write-fence";
+import { settleMember } from "../../backend/transaction-gate";
 import {
   type GraphBackend,
   type NodeRow,
   type NodeRowLock,
 } from "../../backend/types";
 import { compareCodePoints } from "../../utils/compare";
-import {
-  doomNativeTransaction,
-  resolveNativeTransactionState,
-} from "../native-transaction-state";
+import { resolveNativeTransactionState } from "../native-transaction-state";
 import { getNodeRowsByIds } from "../node-fetch";
 import { type OperationEntry, operationEntryBackend } from "../operation-scope";
 import { getRowsByIds } from "../row-fetch";
@@ -145,7 +143,17 @@ async function forwardRowLockMisses(
     "ordered node-row planning read",
     `A ${kind} row reappeared below held row "${highestHeld}". Retry from a fresh transaction to lock it in the correct order.`,
   );
-  doomNativeTransaction(resolveNativeTransactionState(backend), error);
+  settleMember(
+    resolveNativeTransactionState(backend),
+    "node-row-lock",
+    "effect",
+    undefined,
+    false,
+    {
+      status: "unrecoverable",
+      error,
+    },
+  );
   throw error;
 }
 

@@ -9,6 +9,8 @@ hook error create edge ConfigurationError[CONFIGURATION_ERROR:DURABLE_EDGE_MATCH
 ### edge.create on free axes, supplied id
 hook start create edge:link link-new
 libsql transaction default
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" = ?
+    ["<graph1>","link-new"]
 port transaction edge.converge-create claims=0 +schemaFence match=durable -> declined endpointPredicate
 libsql rollback
 hook error create edge ConfigurationError[CONFIGURATION_ERROR:DURABLE_EDGE_MATCH_IDENTITY_COMMAND_UNSUPPORTED]
@@ -17,6 +19,8 @@ hook error create edge ConfigurationError[CONFIGURATION_ERROR:DURABLE_EDGE_MATCH
 ### edge.create born ended on free axes
 hook start create edge:link link-ended
 libsql transaction default
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" = ?
+    ["<graph1>","link-ended"]
 port transaction edge.converge-create claims=0 +schemaFence match=durable -> declined endpointPredicate
 libsql rollback
 hook error create edge ConfigurationError[CONFIGURATION_ERROR:DURABLE_EDGE_MATCH_IDENTITY_COMMAND_UNSUPPORTED]
@@ -89,10 +93,15 @@ hook error create edge ConfigurationError[CONFIGURATION_ERROR:DURABLE_EDGE_MATCH
 ### edge.create with an occupied id
 hook start create edge:link link-live
 libsql transaction default
-port transaction edge.converge-create claims=0 +schemaFence match=durable -> declined endpointPredicate
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" = ?
+    ["<graph1>","link-live"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" IN (?, ?) ORDER BY "id"
+    ["<graph1>","Item","item-b","item-c"]
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."kind" = ? AND "typegraph_edges"."deleted_at" IS NULL AND "typegraph_edges"."from_kind" = ? AND "typegraph_edges"."from_id" = ? AND "typegraph_edges"."to_kind" = ? AND "typegraph_edges"."to_id" = ? ORDER BY "typegraph_edges"."created_at" DESC, "typegraph_edges"."id" DESC
+    ["<graph1>","link","Item","item-b","Item","item-c"]
 libsql rollback
-hook error create edge ConfigurationError[CONFIGURATION_ERROR:DURABLE_EDGE_MATCH_IDENTITY_COMMAND_UNSUPPORTED]
-=> ConfigurationError[CONFIGURATION_ERROR:DURABLE_EDGE_MATCH_IDENTITY_COMMAND_UNSUPPORTED]
+hook error create edge ValidationError[VALIDATION_ERROR]
+=> ValidationError[VALIDATION_ERROR]
 
 ### edge.create duplicating a durable identity
 hook start create edge:link <id1>

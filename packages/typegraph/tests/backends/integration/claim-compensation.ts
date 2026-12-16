@@ -213,15 +213,13 @@ export function registerClaimCompensationIntegrationTests(
             () => ({ kind: "committed" as const }),
             (error: unknown) => ({ kind: "aborted" as const, error }),
           );
-        const transactionAbortsOnConstraintError =
-          store.backend.dialect === "postgres";
-        expect(outcome.kind).toBe(
-          transactionAbortsOnConstraintError ? "aborted" : "committed",
-        );
+        // Both engines issued a pre-insert `insertUnique` effect before the
+        // generated-ID collision failed outside a savepoint unit, so G2 dooms
+        // the transaction and rolls back `earlier-write` on every backend.
+        expect(outcome.kind).toBe("aborted");
         expect(
-          (await store.nodes.CompEmployee.getById("earlier-write" as never)) ===
-            undefined,
-        ).toBe(transactionAbortsOnConstraintError);
+          await store.nodes.CompEmployee.getById("earlier-write" as never),
+        ).toBeUndefined();
       } finally {
         generatedId.mockRestore();
       }

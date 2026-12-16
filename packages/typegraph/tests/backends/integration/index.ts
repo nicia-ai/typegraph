@@ -91,7 +91,10 @@ export { registerImportCompositionMoveIntegrationTests } from "./import-composit
 export { registerImportDuplicateEdgeOrderIntegrationTests } from "./import-duplicate-edge-order";
 export { registerImportRequiredPartPurgeIntegrationTests } from "./import-required-part-purge";
 export { registerImportTargetCardinalityIntegrationTests } from "./import-target-cardinality";
-export { registerImportUniquenessIntegrationTests } from "./import-uniqueness";
+export {
+  registerImportUniquenessIntegrationTests,
+  registerImportUpdateSideEffectIntegrationTests,
+} from "./import-uniqueness";
 export { registerLateMaterializationIntegrationTests } from "./late-materialization";
 export { registerLegacyClaimAxisIntegrationTests } from "./legacy-claim-axis";
 export { registerLineageConformanceIntegrationTests } from "./lineage-conformance";
@@ -146,6 +149,7 @@ export { registerRecursiveRelevancePredicateIntegrationTests } from "./recursive
 export { registerRecursiveSharedIdIntegrationTests } from "./recursive-shared-ids";
 export { registerRecursiveStopExpansionIntegrationTests } from "./recursive-stop-expansion";
 export { registerRefusedCreateClaimIntegrationTests } from "./refused-create-claims";
+export { registerRefusedMemberTablesUnchangedIntegrationTests } from "./refused-member-tables-unchanged";
 export { registerRelationalCompositionIntegrationTests } from "./relational-composition";
 export { registerReleasedClaimLookupIntegrationTests } from "./released-claim-lookup";
 export { registerRemovalMaterializationIntegrationTests } from "./removal-materialization";
@@ -179,7 +183,11 @@ export { registerTransactionCommitOutcomeIntegrationTests } from "./transaction-
 export { registerTransactionLocalSettingIntegrationTests } from "./transaction-local-settings";
 export { registerTransactionReceiptIntegrationTests } from "./transaction-receipt";
 export { registerTransactionRootAdmissionTests } from "./transaction-root-admission";
-export { registerTransactionSessionHazardTests } from "./transaction-session-hazards";
+export {
+  registerEffectBearingReadFailureTests,
+  registerTransactionSessionHazardTests,
+} from "./transaction-session-hazards";
+export { registerTransactionSessionObservationTests } from "./transaction-session-observations";
 export { registerTransactionPortCallBudgetTests } from "./transaction-statement-budget";
 export { registerTraversalLimitPushdownIntegrationTests } from "./traversal-limit-pushdown";
 export { registerTraversalIntegrationTests } from "./traversals";
@@ -192,4 +200,5 @@ export { registerValidityLowerBoundIntegrationTests } from "./validity-lower-bou
 export { registerVectorSearchFreshSessionIntegrationTests } from "./vector-search-fresh-session";
 export { registerVersionComparisonRecipeTests } from "./version-comparison-recipe";
 export { registerWeightedShortestPathExtractionIntegrationTests } from "./weighted-shortest-path-extraction";
+export { registerWriteFaultInjectionIntegrationTests } from "./write-fault-injection";
 export { registerWriteFenceConformanceIntegrationTests } from "./write-fence-conformance";

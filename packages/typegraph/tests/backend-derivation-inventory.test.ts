@@ -54,6 +54,7 @@ const SOURCE_ROOT = path.resolve(
  * backend, and therefore every function that carries the audit.
  */
 const SEAM_CONSTRUCTORS = [
+  "carryBackendEvidenceForGate",
   "decorateBackend",
   "deriveBackend",
   "deriveTransactionSessionBackend",
@@ -85,7 +86,7 @@ type InventoryEntry = Readonly<{
 const INVENTORY: readonly InventoryEntry[] = [
   {
     file: "backend/drizzle/engine/root-call-admission.ts",
-    line: "return deriveTransactionSessionBackend(backend, overlay as Backend);",
+    line: "const wrapped = deriveTransactionSessionBackend(",
     reason:
       "The transaction backend an adapter's adoptTransaction returns, with each member held as running at its bound handle from its call until it settles; deriving keeps its session, resource and native-transaction records.",
   },
@@ -142,6 +143,18 @@ const INVENTORY: readonly InventoryEntry[] = [
     line: "const trustedTx = deriveBackend(tx, {",
     reason:
       "Trusted import runs its bulk path against the caller's transaction with the temporary-write members overridden; the rest of the transaction backend must stay reachable.",
+  },
+  {
+    file: "backend/drizzle/postgres.ts",
+    line: "const adoptedBackend = deriveTransactionSessionBackend(",
+    reason:
+      "Schema-write adoption attaches `ensureVectorSlotContributions` onto the immutable adopted transaction backend via session derivation rather than mutating the bundled transaction object.",
+  },
+  {
+    file: "backend/drizzle/sqlite.ts",
+    line: "const adoptedBackend = deriveTransactionSessionBackend(",
+    reason:
+      "Schema-write adoption attaches `ensureVectorSlotContributions` onto the immutable adopted transaction backend via session derivation rather than mutating the bundled transaction object.",
   },
   {
     file: "backend/drizzle/postgres-working-copy.ts",
@@ -276,8 +289,26 @@ const INVENTORY: readonly InventoryEntry[] = [
       "The hooked query backend: `execute`/`executeRaw` are wrapped in the query hooks, and the object must still answer the serialized-connection question its source answers.",
   },
   {
+    file: "backend/transaction-gate.ts",
+    line: "carryBackendEvidenceForGate(proxy, raw);",
+    reason:
+      "The unified transaction statement gate's custom-backend Proxy wrapper carries derivation and serialized-resource evidence from the underlying transaction.",
+  },
+  {
+    file: "backend/transaction-gate.ts",
+    line: "carryBackendEvidenceForGate(gated, raw);",
+    reason:
+      "The unified transaction statement gate's bundled-backend carrier preserves derivation and serialized-resource evidence from the underlying transaction.",
+  },
+  {
+    file: "backend/transaction-gate.ts",
+    line: "carryBackendEvidenceForGate(bound, gated);",
+    reason:
+      "A concurrent sibling call's operation-bound gate view preserves derivation and serialized-resource evidence from the session's gated transaction.",
+  },
+  {
     file: "store/store.ts",
-    line: ": Object.freeze(projectGraphBackend(this[STORE_RUNTIME].backend));",
+    line: ": Object.freeze(projectGraphBackend(storeBackend(this)));",
     reason:
       "`store.backend` is the portable port a caller may hold, frozen so a consumer cannot decorate the store's own backend in place.",
   },

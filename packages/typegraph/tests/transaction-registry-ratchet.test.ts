@@ -103,6 +103,16 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
     reason: "Records that a root backend's DDL was ensured; process lifetime.",
   },
   // --- keyed by a transaction callback's runtime ------------------------
+  "store/operation-scope.ts#transactionRuntimeRegistry": {
+    keyedBy: "callback-context",
+    reason:
+      "Process-wide registry mapping opaque frozen TransactionRuntime handles to their internal runtime records, so tx[TRANSACTION_RUNTIME] exposes no backend, session, or native handle.",
+  },
+  "store/runtime-port.ts#storeRuntimeRegistry": {
+    keyedBy: "other",
+    reason:
+      "Process-wide registry mapping opaque frozen StoreRuntime handles to their internal runtime records, so store[STORE_RUNTIME] exposes no backend or internal ports.",
+  },
   "store/runtime-port.ts#transactionStoreOwners": {
     keyedBy: "callback-context",
     reason: "Which Store owns one callback's context: per binding/view.",

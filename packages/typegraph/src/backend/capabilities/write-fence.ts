@@ -10,8 +10,13 @@ import { ConfigurationError } from "../../errors";
 import { type SqlTableNames } from "../../query/compiler/schema";
 import { type SqlDialect } from "../../query/dialect/types";
 import { sql, type SqlFragment } from "../../query/sql-fragment";
+import {
+  asCompiledControlRowsSql,
+  asCompiledControlStatementSql,
+} from "../../query/sql-intent";
 import { requireDefined } from "../../utils/presence";
 import { FENCE_ISOLATION_COLUMN } from "../command-contract";
+import { nativeTransactionRegistry } from "../native-transaction-registry";
 import { type BackendCapabilities } from "../types";
 
 /**
@@ -360,33 +365,49 @@ export function resolveFenceStatements(
         "resolveFenceStatements: an advisory fenceSql's isolationFactExpression was validated present above",
       );
     }
+    const rawLockTables = fenceSql.lockTables;
+    const lockTables: FenceSql["lockTables"] =
+      rawLockTables === undefined ? undefined : (
+        (tables, mode) =>
+          asCompiledControlStatementSql(rawLockTables(tables, mode))
+      );
     return {
       ...fenceSql,
+      ...(lockTables === undefined ? {} : { lockTables }),
       acquireKeyed: (namespace: string, key: string | number) =>
-        advisoryAcquireKeyedStatement(
-          requiredAdvisoryLockExpression(),
-          namespace,
-          key,
+        asCompiledControlRowsSql(
+          advisoryAcquireKeyedStatement(
+            requiredAdvisoryLockExpression(),
+            namespace,
+            key,
+          ),
         ),
       acquireKeyedWithIsolation: (namespace: string, key: string | number) =>
-        advisoryAcquireKeyedWithIsolationStatement(
-          requiredAdvisoryLockExpression(),
-          requiredIsolationFactExpression(),
-          namespace,
-          key,
+        asCompiledControlRowsSql(
+          advisoryAcquireKeyedWithIsolationStatement(
+            requiredAdvisoryLockExpression(),
+            requiredIsolationFactExpression(),
+            namespace,
+            key,
+          ),
         ),
       acquireKeyedSnapshotFence:
         fencesTableName === undefined ? undefined : (
           (namespace: string, key: string | number) =>
-            advisoryAcquireKeyedSnapshotFenceStatement(
-              requiredAdvisoryLockExpression(),
-              requiredIsolationFactExpression(),
-              sql.identifier(fencesTableName),
-              namespace,
-              key,
+            asCompiledControlRowsSql(
+              advisoryAcquireKeyedSnapshotFenceStatement(
+                requiredAdvisoryLockExpression(),
+                requiredIsolationFactExpression(),
+                sql.identifier(fencesTableName),
+                namespace,
+                key,
+              ),
             )
         ),
-      isolationFact: () => isolationFactStatement(isolationFactExpression),
+      isolationFact: () =>
+        asCompiledControlRowsSql(
+          isolationFactStatement(isolationFactExpression),
+        ),
     };
   }
   // Resolved lazily, inside the two closures below, rather than eagerly
@@ -416,20 +437,32 @@ export function resolveFenceStatements(
     namespace: string,
     key: string | number,
   ): SqlFragment =>
-    fenceRowAcquireStatement(
-      requiredFencesTable(),
-      namespace,
-      key,
-      isolationFactExpression,
+    asCompiledControlRowsSql(
+      fenceRowAcquireStatement(
+        requiredFencesTable(),
+        namespace,
+        key,
+        isolationFactExpression,
+      ),
+    );
+  const rawLockTables = fenceSql.lockTables;
+  const lockTables: FenceSql["lockTables"] =
+    rawLockTables === undefined ? undefined : (
+      (tables, mode) =>
+        asCompiledControlStatementSql(rawLockTables(tables, mode))
     );
   return {
     ...fenceSql,
+    ...(lockTables === undefined ? {} : { lockTables }),
     acquireKeyed: (namespace: string, key: string | number) =>
-      fenceRowAcquireStatement(requiredFencesTable(), namespace, key),
+      asCompiledControlRowsSql(
+        fenceRowAcquireStatement(requiredFencesTable(), namespace, key),
+      ),
     acquireKeyedWithIsolation,
     // A `row` acquisition IS the fence-row write.
     acquireKeyedSnapshotFence: acquireKeyedWithIsolation,
-    isolationFact: () => isolationFactStatement(isolationFactExpression),
+    isolationFact: () =>
+      asCompiledControlRowsSql(isolationFactStatement(isolationFactExpression)),
   };
 }
 
@@ -592,11 +625,13 @@ export type WriteFenceTarget = Readonly<{
  * through to a possibly-frozen base, so a symbol property written at
  * construction is not guaranteed to survive every derivation the same way a
  * side-table entry does, and a `WeakSet` is unforgeable by a custom
- * backend in a way a plain property is not. Module-private and NOT
- * barrelled: nothing outside this module and `derive-backend.ts` may mark or
+ * backend in a way a plain property is not. The mark is
+ * shared across module copies through the versioned registry and not
+ * barrelled: only factory construction and `derive-backend.ts` may mark or
  * carry the mark.
  */
-const FIRST_PARTY_FACTORY_BACKENDS = new WeakSet<object>();
+const FIRST_PARTY_FACTORY_BACKENDS =
+  nativeTransactionRegistry.firstPartyFactoryBackends;
 
 /**
  * The two first-party factories call this on the backend object they are

@@ -341,17 +341,19 @@ async function claimRowsOf(
 async function caughtMixedUpsert(
   store: HrStore,
   code: string,
-): Promise<string> {
+): Promise<Readonly<{ caught: string; committed: string }>> {
   let caught = "written";
-  await store.transaction(async (tx) => {
-    caught = await outcome(() =>
-      tx.nodes.HrRange.bulkUpsertById([
-        { id: FRESH_ID, props: { name: "fresh", code, min: 0 } },
-        { id: ROW_ID, props: { name: "row", code: "code-1", min: 5 } },
-      ]),
-    );
-  });
-  return caught;
+  const committed = await outcome(() =>
+    store.transaction(async (tx) => {
+      caught = await outcome(() =>
+        tx.nodes.HrRange.bulkUpsertById([
+          { id: FRESH_ID, props: { name: "fresh", code, min: 0 } },
+          { id: ROW_ID, props: { name: "row", code: "code-1", min: 5 } },
+        ]),
+      );
+    }),
+  );
+  return { caught, committed };
 }
 
 /** What a mixed batch left: the fresh row, its claim rows, and the row. */
@@ -927,17 +929,23 @@ export function registerHeldReadConsequencesIntegrationTests(
       );
 
       intervening.arm();
-      const caught = await caughtMixedUpsert(store, FRESH_CODE);
+      const { caught, committed } = await caughtMixedUpsert(store, FRESH_CODE);
 
+      // `interveningAfterRead` decorates read members (and here writes `max: 3`
+      // inside that decorated read). Under CONTRACT.md Terms + G2 the refusal
+      // after a decorated member dooms the transaction and rolls back both
+      // halves and the decorated read's side-write.
       expect(intervening.fired()).toBe(true);
       expect({
         caught,
+        committed,
         ...(await mixedUpsertState(context.getBackend(), graphId, FRESH_CODE)),
       }).toEqual({
         caught: "ValidationError",
+        committed: "TransactionDoomedError",
         fresh: undefined,
         freshClaims: [],
-        row: { name: "row", code: "code-1", min: 1, max: 3 },
+        row: { name: "row", code: "code-1", min: 1, max: 10 },
       });
       expect(await store.verifyConstraintFences()).toEqual([]);
     });
@@ -1089,11 +1097,18 @@ export function registerHeldReadConsequencesIntegrationTests(
         );
 
         intervening.arm();
-        const caught = await caughtMixedUpsert(store, FRESH_CODE);
+        const { caught, committed } = await caughtMixedUpsert(
+          store,
+          FRESH_CODE,
+        );
 
+        // `interveningAfterRead` decorates read members, which fail closed as
+        // effect-bearing under CONTRACT.md Terms + G2; the refusal therefore
+        // dooms our transaction while the peer's separate connection commits.
         expect(intervening.fired()).toBe(true);
         expect({
           caught,
+          committed,
           ...(await mixedUpsertState(
             context.getBackend(),
             graphId,
@@ -1101,6 +1116,7 @@ export function registerHeldReadConsequencesIntegrationTests(
           )),
         }).toEqual({
           caught: "ValidationError",
+          committed: "TransactionDoomedError",
           fresh: undefined,
           freshClaims: [],
           row: { name: "row", code: "code-1", min: 1, max: 3 },

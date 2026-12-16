@@ -6,7 +6,10 @@ import {
   UnsupportedBackendCapabilityError,
 } from "../../errors";
 import { sql, type SqlFragment } from "../../query/sql-fragment";
-import { asCompiledRowsSql } from "../../query/sql-intent";
+import {
+  asCompiledControlRowsSql,
+  asCompiledReadRowsSql,
+} from "../../query/sql-intent";
 import { assertSnapshotIsolation } from "../snapshot-isolation";
 import {
   type AlgorithmContext,
@@ -181,7 +184,7 @@ async function seedWorkingTable(
 ): Promise<number> {
   const { operation, workingTable, graphId, runId } = context;
   const seeded = await context.backend.execute<Readonly<{ node_id: string }>>(
-    asCompiledRowsSql(sql`
+    asCompiledControlRowsSql(sql`
       INSERT INTO ${workingTable}
         (graph_id, run_id, node_id, node_kind, improved_round)
       SELECT ${graphId}, ${runId}, visible.id, visible.kind, 0
@@ -211,7 +214,7 @@ async function relaxWorkingTableRound(
   }
 
   const improved = await context.backend.execute<Readonly<{ node_id: string }>>(
-    asCompiledRowsSql(sql`
+    asCompiledControlRowsSql(sql`
       UPDATE ${workingTable}
       SET score = pending_score, pending_score = NULL, improved_round = ${iteration}
       WHERE graph_id = ${graphId}
@@ -277,7 +280,7 @@ async function readWorkingTableScores({
   runId,
 }: IterativeGraphRunContext): Promise<readonly WidestPathScore[]> {
   const rows = await backend.execute<ScoreRow>(
-    asCompiledRowsSql(sql`
+    asCompiledReadRowsSql(sql`
       SELECT node_id, node_kind, score
       FROM ${workingTable}
       WHERE graph_id = ${graphId} AND run_id = ${runId} AND score IS NOT NULL
@@ -299,7 +302,7 @@ function scoreInline(
   return withInlineIterativeGraphOperation(ctx, options, async (operation) => {
     await auditWeightsInSnapshot(operation, options);
     const sourceRows = await operation.backend.execute<PathNode>(
-      asCompiledRowsSql(selectVisibleSource(operation, source)),
+      asCompiledReadRowsSql(selectVisibleSource(operation, source)),
     );
     if (sourceRows.length === 0) return [];
 

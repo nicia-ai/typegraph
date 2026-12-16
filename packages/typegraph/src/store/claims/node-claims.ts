@@ -21,6 +21,7 @@ import {
   type BundleVerdictOf,
   type ClaimsVerdictThunk,
 } from "../../backend/capabilities/resolve";
+import { mayContinueOn } from "../../backend/transaction-decision";
 import {
   type InsertUniqueParams,
   type KeptUniqueClaim,
@@ -45,14 +46,11 @@ import { requireDefined } from "../../utils/presence";
 import { isPostgresFailedTransactionError } from "../../utils/sql-errors";
 import { encodeTupleKey } from "../../utils/tuple-key";
 import {
-  observeOperationEffectDispatch,
   type OperationEntry,
+  operationEntrySession,
   type StatementBackend,
 } from "../operation-scope";
-import {
-  constraintFenceRefusal,
-  markWriteTransactionAborted,
-} from "../operations/write-transaction";
+import { constraintFenceRefusal } from "../operations/write-transaction";
 import { type GraphWriteLock } from "../recorded-capture/clock";
 import {
   type ClaimOwner,
@@ -871,6 +869,11 @@ async function issueClaimsBatched(
  * given back, and each is named in full (owner pair and claim axis), so nothing
  * a namesake under another kind or an older axis holds is touched.
  */
+function canCompensateClaimWrite(operation: OperationEntry): boolean {
+  const session = operationEntrySession(operation);
+  return session === undefined || mayContinueOn(session.native);
+}
+
 async function claimGroupThenWrite<T>(
   ctx: UniquenessContext,
   operation: OperationEntry,
@@ -879,38 +882,27 @@ async function claimGroupThenWrite<T>(
   gatedWrite: () => Promise<T>,
 ): Promise<T> {
   const issued: PlacedClaim[] = [];
-  let issuing = true;
   try {
     await issue(ctx, gating, (landed) => {
       issued.push(...landed);
     });
-    issuing = false;
     return await gatedWrite();
   } catch (error) {
-    // A classified claim refusal leaves no new reservation. A lost reply
-    // during issuance can leave a reservation missing from `issued`.
-    if (
-      issuing &&
-      !(error instanceof UniquenessError || error instanceof DisjointError)
-    )
-      observeOperationEffectDispatch(operation);
-    try {
-      for (const claim of issued.toReversed()) {
-        await releaseClaimedUniqueKeys(ctx, claim.item.kind, claim.item.id, [
-          {
-            axis: claim.entry.axis,
-            constraintName: claim.entry.constraintName,
-            key: claim.entry.key,
-          },
-        ]);
+    if (issued.length > 0 && canCompensateClaimWrite(operation)) {
+      try {
+        for (const claim of issued.toReversed()) {
+          await releaseClaimedUniqueKeys(ctx, claim.item.kind, claim.item.id, [
+            {
+              axis: claim.entry.axis,
+              constraintName: claim.entry.constraintName,
+              key: claim.entry.key,
+            },
+          ]);
+        }
+      } catch (compensationError) {
+        if (!isPostgresFailedTransactionError(compensationError))
+          throw compensationError;
       }
-    } catch (compensationError) {
-      observeOperationEffectDispatch(operation);
-      // PostgreSQL has already doomed the transaction. Rollback removes the
-      // reservations, and its 25P02 must not replace the insert's diagnosis.
-      if (!isPostgresFailedTransactionError(compensationError))
-        throw compensationError;
-      markWriteTransactionAborted(operation, error);
     }
     throw error;
   }
@@ -1457,7 +1449,6 @@ async function claimUniqueKeysThen<T>(
   const claimed: ClaimedKey[] = [];
   try {
     for (const claim of plan.claims) {
-      observeOperationEffectDispatch(operation);
       await issuingClaims([claim], () =>
         ctx.backend.insertUnique({
           graphId: ctx.graphId,
@@ -1502,17 +1493,18 @@ async function claimUniqueKeysThen<T>(
     // error that then surfaces is a raw backend failure no per-row consumer
     // catches — the enclosing transaction aborts, which is the only honest
     // outcome left.
-    try {
-      await releaseClaimedUniqueKeys(
-        ctx,
-        kind,
-        id,
-        await claimsToGiveBack(claimed, heldByRow),
-      );
-    } catch (compensationError) {
-      if (!isPostgresFailedTransactionError(compensationError))
-        throw compensationError;
-      markWriteTransactionAborted(operation, error);
+    if (claimed.length > 0 && canCompensateClaimWrite(operation)) {
+      try {
+        await releaseClaimedUniqueKeys(
+          ctx,
+          kind,
+          id,
+          await claimsToGiveBack(claimed, heldByRow),
+        );
+      } catch (compensationError) {
+        if (!isPostgresFailedTransactionError(compensationError))
+          throw compensationError;
+      }
     }
     throw error;
   }

@@ -15,12 +15,9 @@
  * graph_id = ? AND id = ? AND kind = ?`. The row the statement resolves and the
  * row it mutates are then the same resolution, so the window has no interior.
  *
- * These tests inject the substitution at the ONE point that still matters —
- * between the verdict and the write statement — by swapping the row through the
- * write transaction's own target immediately before the write method runs. That
- * is precisely the interleaving the issue describes, made deterministic: no
- * second connection is needed to prove the statement refuses the wrong row,
- * only that the wrong row is there when the statement runs.
+ * These tests put the peer's substitution in the transaction before the
+ * attempted write. The first read can still report the pre-substitution row,
+ * so the write must reject an id now held by a different edge.
  */
 import { beforeEach, describe, expect, it } from "vitest";
 import { z } from "zod";
@@ -28,7 +25,10 @@ import { z } from "zod";
 import { asEdgeId, defineEdge, defineGraph, defineNode } from "../src";
 import { deriveBackend } from "../src/backend/derive-backend";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
-import { type GraphBackend } from "../src/backend/types";
+import {
+  type GraphBackend,
+  type TransactionBackend,
+} from "../src/backend/types";
 import { createStore } from "../src/store";
 
 const Person = defineNode("Person", {
@@ -58,10 +58,9 @@ const LIKES_ID = asEdgeId<typeof likes>(EDGE_ID);
 type EdgeWriteMethod = "deleteEdge" | "hardDeleteEdge" | "updateEdge";
 
 /**
- * Substitutes the edge behind `EDGE_ID` — hard delete, then recreate under the
- * OTHER kind — immediately before the named write method runs, through the
- * transaction's own target so the substitution is committed state as far as the
- * write statement is concerned.
+ * Substitutes the edge behind `EDGE_ID` through the transaction's own target.
+ * Updates make the substitution before the attempt starts, then serve the
+ * prior row on the first read. Deletes retain the write-method injection.
  *
  * One-shot, and interception is on the transaction target rather than the outer
  * backend because that is what the write runs against.
@@ -71,6 +70,7 @@ function substitutingBackend(
   method: EdgeWriteMethod,
   endpoints: Readonly<{ fromId: string; toId: string }>,
   substitute?: Readonly<{ kind: string; fromId: string; toId: string }>,
+  race?: { sawPrePeerSnapshot: boolean },
 ): GraphBackend {
   // Default: the OTHER kind, same endpoints — the cross-kind substitution.
   const replacement = substitute ?? {
@@ -82,30 +82,70 @@ function substitutingBackend(
     transaction: (fn, options) =>
       base.transaction(async (transactionTarget) => {
         let substituted = false;
+        const prePeerRow =
+          method === "updateEdge" ?
+            await transactionTarget.getEdge(graph.id, EDGE_ID)
+          : undefined;
+        let prePeerReadServed = false;
+        async function substituteOnce(): Promise<void> {
+          if (substituted) return;
+          substituted = true;
+          await transactionTarget.hardDeleteEdge({
+            graphId: graph.id,
+            id: EDGE_ID,
+          });
+          await transactionTarget.insertEdge({
+            graphId: graph.id,
+            id: EDGE_ID,
+            kind: replacement.kind,
+            fromKind: "Person",
+            fromId: replacement.fromId,
+            toKind: "Person",
+            toId: replacement.toId,
+            props: { note: "substituted" },
+          });
+        }
+        if (prePeerRow !== undefined) await substituteOnce();
         const proxied = new Proxy(transactionTarget, {
           get(source, property, receiver) {
             const value: unknown = Reflect.get(source, property, receiver);
+            if (method === "updateEdge" && property === "getEdge") {
+              return async (
+                ...args: Parameters<TransactionBackend["getEdge"]>
+              ) => {
+                if (
+                  !prePeerReadServed &&
+                  args[1] === EDGE_ID &&
+                  prePeerRow !== undefined
+                ) {
+                  prePeerReadServed = true;
+                  if (race !== undefined) race.sawPrePeerSnapshot = true;
+                  return prePeerRow;
+                }
+                return source.getEdge(...args);
+              };
+            }
+            if (method === "updateEdge" && property === "findEdgesByKind") {
+              return async (
+                ...args: Parameters<TransactionBackend["findEdgesByKind"]>
+              ) => {
+                const rows = await source.findEdgesByKind(...args);
+                if (!prePeerReadServed && prePeerRow !== undefined) {
+                  prePeerReadServed = true;
+                  if (race !== undefined) race.sawPrePeerSnapshot = true;
+                  return [
+                    ...rows.filter((row) => row.id !== EDGE_ID),
+                    prePeerRow,
+                  ];
+                }
+                return rows;
+              };
+            }
             if (property !== method || typeof value !== "function")
               return value;
             const original = value as (...args: unknown[]) => Promise<unknown>;
             return async (...args: unknown[]) => {
-              if (!substituted) {
-                substituted = true;
-                await source.hardDeleteEdge({
-                  graphId: graph.id,
-                  id: EDGE_ID,
-                });
-                await source.insertEdge({
-                  graphId: graph.id,
-                  id: EDGE_ID,
-                  kind: replacement.kind,
-                  fromKind: "Person",
-                  fromId: replacement.fromId,
-                  toKind: "Person",
-                  toId: replacement.toId,
-                  props: { note: "substituted" },
-                });
-              }
+              if (method !== "updateEdge") await substituteOnce();
               return original.apply(source, args);
             };
           },
@@ -172,8 +212,9 @@ describe("kind-scoped edge writes carry their own identity predicate", () => {
   });
 
   it("refuses — and writes nothing — when another kind takes the id before the UPDATE", async () => {
+    const race = { sawPrePeerSnapshot: false };
     const { store } = await seed((endpoints) =>
-      substitutingBackend(raw, "updateEdge", endpoints),
+      substitutingBackend(raw, "updateEdge", endpoints, undefined, race),
     );
 
     // Without the kind in its WHERE the UPDATE would have SUCCEEDED, writing
@@ -183,6 +224,7 @@ describe("kind-scoped edge writes carry their own identity predicate", () => {
     await expect(
       store.edges.knows.update(KNOWS_ID, { note: "caller" }),
     ).rejects.toThrow(/belongs to likes/u);
+    expect(race.sawPrePeerSnapshot).toBe(true);
 
     // The refusal aborts the transaction, so the substitution rolls back with
     // it — and nothing anywhere carries the caller's props.
@@ -192,6 +234,7 @@ describe("kind-scoped edge writes carry their own identity predicate", () => {
   });
 
   it("refuses a SAME-KIND substitution that moved the endpoints an upsert asserted", async () => {
+    const race = { sawPrePeerSnapshot: false };
     // The case a kind-only predicate cannot see. `getOrCreateByEndpoints`
     // resolves an edge BY its endpoints, so its update asserts them; a
     // competitor that hard-deletes and recreates the id under the SAME kind
@@ -219,6 +262,7 @@ describe("kind-scoped edge writes carry their own identity predicate", () => {
         { fromId: alice.id, toId: bob.id },
         // Same kind, DIFFERENT target endpoint.
         { kind: "knows", fromId: alice.id, toId: carol.id },
+        race,
       ),
     );
 
@@ -230,6 +274,7 @@ describe("kind-scoped edge writes carry their own identity predicate", () => {
         { ifExists: "update" },
       ),
     ).rejects.toThrow(/belongs to knows/u);
+    expect(race.sawPrePeerSnapshot).toBe(true);
   });
 
   it("still refuses a cross-collection write on the ordinary path", async () => {

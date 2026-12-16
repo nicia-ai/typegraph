@@ -2,7 +2,10 @@ import { resolveRecursiveTraversal } from "../../backend/capabilities/recursive-
 import type { GraphDef } from "../../core/define-graph";
 import { GraphAlgorithmConvergenceError } from "../../errors";
 import { sql, type SqlFragment } from "../../query/sql-fragment";
-import { asCompiledRowsSql } from "../../query/sql-intent";
+import {
+  asCompiledControlRowsSql,
+  asCompiledReadRowsSql,
+} from "../../query/sql-intent";
 import type { AlgorithmContext, InternalTraversalOptions } from "./context";
 import { assertEdgeKinds, resolveMaxIterations } from "./context";
 import {
@@ -235,7 +238,7 @@ async function hasVisibleNode(
   nodeId: string,
 ): Promise<boolean> {
   const rows = await operation.backend.execute<Readonly<{ id: string }>>(
-    asCompiledRowsSql(sql`
+    asCompiledReadRowsSql(sql`
       SELECT n.id FROM ${operation.schema.nodesTable} n
       WHERE n.graph_id = ${operation.ctx.graphId}
         AND n.id = ${nodeId}
@@ -271,7 +274,7 @@ async function seedDistances(
 ): Promise<readonly SeededRow[]> {
   const { operation, workingTable, graphId, runId } = context;
   return context.backend.execute<SeededRow>(
-    asCompiledRowsSql(sql`
+    asCompiledControlRowsSql(sql`
       INSERT INTO ${workingTable}
         (graph_id, run_id, node_id, node_kind, distance, hops,
          predecessor_id, predecessor_kind, improved_round)
@@ -327,7 +330,7 @@ async function relaxFrontierRound(
       edgeKinds,
     );
     const rows = await context.backend.execute<ImprovedRow>(
-      asCompiledRowsSql(sql`
+      asCompiledControlRowsSql(sql`
         INSERT INTO ${workingTable}
           (graph_id, run_id, node_id, node_kind, distance, hops,
            predecessor_id, predecessor_kind, improved_round)
@@ -401,7 +404,7 @@ async function extractPathFromWorkingTable(
 ): Promise<WeightedShortestPathResult | undefined> {
   const { workingTable, graphId, runId } = context;
   const rows = await context.backend.execute<ChainRow>(
-    asCompiledRowsSql(sql`
+    asCompiledReadRowsSql(sql`
       WITH RECURSIVE chain AS (
         SELECT best.node_id, best.node_kind, best.distance, best.hops,
           best.predecessor_id, best.predecessor_kind, 0 AS position
@@ -527,7 +530,7 @@ async function extractPathByPredecessorWalk(
   maxIterations: number,
 ): Promise<WeightedShortestPathResult | undefined> {
   const rows = await context.backend.execute<PredecessorChainRow>(
-    asCompiledRowsSql(selectCheapestTargetRowSql(context, targetId)),
+    asCompiledReadRowsSql(selectCheapestTargetRowSql(context, targetId)),
   );
   const first = rows[0];
   if (first === undefined) return undefined;
@@ -538,7 +541,7 @@ async function extractPathByPredecessorWalk(
     async (predecessor) => {
       const predecessorRows =
         await context.backend.execute<PredecessorChainRow>(
-          asCompiledRowsSql(sql`
+          asCompiledReadRowsSql(sql`
             SELECT node_id, node_kind, distance, hops,
               predecessor_id, predecessor_kind
             FROM ${workingTable}

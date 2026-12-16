@@ -5,7 +5,7 @@ import {
 } from "../backend/graph-storage";
 import { UnsupportedBackendCapabilityError } from "../errors";
 import { sql } from "../query/sql-fragment";
-import { asCompiledRowsSql } from "../query/sql-intent";
+import { asCompiledControlRowsSql } from "../query/sql-intent";
 import type { StatementBackend } from "./operation-scope";
 
 /** Assert that reads through this transaction-bound target share one snapshot. */
@@ -20,7 +20,9 @@ export async function assertSnapshotIsolation(
     expression === undefined ?
       []
     : await target.execute<Readonly<{ transaction_isolation: unknown }>>(
-        asCompiledRowsSql(sql`SELECT ${expression} AS "transaction_isolation"`),
+        asCompiledControlRowsSql(
+          sql`SELECT ${expression} AS "transaction_isolation"`,
+        ),
       );
   const isolation = normalizeGraphCommandIsolation(
     isolationRows[0]?.transaction_isolation,

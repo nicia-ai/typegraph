@@ -102,12 +102,18 @@ const RAW_STATEMENT_TARGET_BASELINE = {
   "search-sync": 0,
   collections: 0,
   // Iterative algorithms hold a root or operation-scoped statement target.
-  store: 28,
+  store: 16,
 } as const satisfies Record<StoreFamily, number>;
 
 /** The forge sites `src` may contain: one assertion per mint. */
 const MINT_SITES = [
   { file: MINT_MODULE, function: "openTransactionSession", route: "assertion" },
+  // enterOperation builds the session's root or child operation at admission.
+  { file: MINT_MODULE, function: "enterOperation", route: "assertion" },
+  // readCallOwner recovers the already minted owner bound to a read's gate
+  // handle, for both its release (exitReadCall) and its rejection
+  // (failReadCall).
+  { file: MINT_MODULE, function: "readCallOwner", route: "assertion" },
   { file: MINT_MODULE, function: "scopeWriteFrameTarget", route: "assertion" },
 ] as const;
 
@@ -786,40 +792,34 @@ const RAW_TRANSACTION_DECLARATIONS: Readonly<
     sites: 1,
     route: "signature",
     reason:
-      "The public overload of `executeOn`. The implementation receives the Store-facing transaction, so a statement on it is a type error; the body enters the target's read call once (`enterTargetRead`), counted on the native transaction it joins until the read settles.",
+      "The public overload of `executeOn`. The implementation receives the Store-facing transaction, so a statement on it is a type error; the body runs the target's read call once (`runTargetRead`), counted on the native transaction it joins until the read settles.",
   },
   "src/query/builder/executable-projection-query.ts#ExecutableProjectionQuery.executeOn":
     {
       sites: 1,
       route: "signature",
       reason:
-        "The public overload of `executeOn`. The implementation receives the Store-facing transaction, so a statement on it is a type error; the body enters the target's read call once (`enterTargetRead`), counted on the native transaction it joins until the read settles.",
+        "The public overload of `executeOn`. The implementation receives the Store-facing transaction, so a statement on it is a type error; the body runs the target's read call once (`runTargetRead`), counted on the native transaction it joins until the read settles.",
     },
   "src/query/builder/relation.ts#ExecutableRelationQuery.executeOn": {
     sites: 1,
     route: "signature",
     reason:
-      "The public overload of `executeOn`. The implementation receives the Store-facing transaction, so a statement on it is a type error; the body enters the target's read call once (`enterTargetRead`), counted on the native transaction it joins until the read settles.",
+      "The public overload of `executeOn`. The implementation receives the Store-facing transaction, so a statement on it is a type error; the body runs the target's read call once (`runTargetRead`), counted on the native transaction it joins until the read settles.",
   },
   "src/query/builder/unionable-query.ts#UnionableQuery.executeOn": {
     sites: 1,
     route: "signature",
     reason:
-      "The public overload of `executeOn`. The implementation receives the Store-facing transaction, so a statement on it is a type error; the body enters the target's read call once (`enterTargetRead`), counted on the native transaction it joins until the read settles.",
+      "The public overload of `executeOn`. The implementation receives the Store-facing transaction, so a statement on it is a type error; the body runs the target's read call once (`runTargetRead`), counted on the native transaction it joins until the read settles.",
   },
   "src/query/builder/executable-aggregate-query.ts#ExecutableAggregateQuery.executeOn":
     {
       sites: 1,
       route: "signature",
       reason:
-        "The public overload of `executeOn`. The implementation receives the Store-facing transaction and runs the relation's `executeOn` work on it (`executeRelationOn`), which enters the target's read call once (`enterTargetRead`).",
+        "The public overload of `executeOn`. The implementation receives the Store-facing transaction and runs the relation's `executeOn` work on it (`executeRelationOn`), which runs the target's read call once (`runTargetRead`).",
     },
-  "src/store/types.ts#TransactionRuntime": {
-    sites: 1,
-    route: "property",
-    reason:
-      "`TransactionRuntime.backend` appears in the store reports. A property has one type for every reader and no overload, so the type checker cannot narrow it for Store code; each read is checked by this scan instead. Its one reader, `transactionBackend()`, returns `StoreTransactionBackend`.",
-  },
   "src/identity/service-types.ts#IdentityServiceContext": {
     sites: 1,
     route: "property",

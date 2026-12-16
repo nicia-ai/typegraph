@@ -30,7 +30,6 @@
 import { describe, expect, it } from "vitest";
 
 import { asNodeId } from "../../../src";
-import { TransactionDoomedError } from "../../../src/errors";
 import { FORMAT_VERSION, importGraph } from "../../../src/interchange";
 import {
   buildEdgeCreatePathGraph,
@@ -77,43 +76,6 @@ function cardinality(
 ): string {
   return `CardinalityError[CARDINALITY_ERROR] ${direction} incumbent=${incumbent}`;
 }
-
-/**
- * D2: on the SQLite drivers a refused one-axis create leaves the claim it
- * issued before its row was refused; with the error caught inside
- * `store.transaction` that claim commits.
- */
-function d2ClaimResidue(
-  error: string,
-  claims: readonly string[],
-): CreateDefect {
-  return {
-    label: "D2",
-    on: { dialect: ["sqlite"], receiver: ["transaction"] },
-    today: { error, added: { edges: [], claims } },
-  };
-}
-
-/**
- * D7 (not in the design note): on PostgreSQL a duplicate-id INSERT fails
- * inside the caller's transaction with no savepoint around it, so catching
- * the refusal cannot keep the transaction: the sentinel is lost. The
- * single-edge insert reports shared doom before subsequent Store work.
- */
-const D7_POISONED_TRANSACTION: readonly CreateDefect[] = [
-  {
-    label: "D7",
-    on: {
-      lane: ["PGlite", "PostgreSQL", "PostgreSQL (postgres-js)"],
-      receiver: ["transaction"],
-    },
-    today: {
-      error: DUPLICATE_ID,
-      commit: "TransactionDoomedError[TRANSACTION_DOOMED]",
-      sentinel: "lost",
-    },
-  },
-];
 
 /** Born ended: a window that closed before any case runs. */
 const ENDED = {
@@ -300,13 +262,6 @@ const REFUSAL_CASES: readonly MatrixCase[] = [
     causes: ["dupId"],
     carrier: "mxAxes c->d id e-ab",
     wins: DUPLICATE_ID,
-    defects: [
-      d2ClaimResidue(DUPLICATE_ID, [
-        'one:mxAxes ["MxItem","c"] -> e-ab',
-        'to:one:mxAxes ["MxItem","d"] -> e-ab',
-      ]),
-      ...D7_POISONED_TRANSACTION,
-    ],
     run: (s) =>
       s.edges.mxAxes.create(ITEM.c, ITEM.d, { label: "x" }, { id: "e-ab" }),
   },
@@ -339,9 +294,6 @@ const REFUSAL_CASES: readonly MatrixCase[] = [
     causes: ["dead"],
     carrier: "mxSource c->dead",
     wins: ENDPOINT,
-    defects: [
-      d2ClaimResidue(ENDPOINT, ['one:mxSource ["MxItem","c"] -> <generated>']),
-    ],
     run: (s) => s.edges.mxSource.create(ITEM.c, ITEM.dead, { label: "x" }),
   },
   {
@@ -354,10 +306,6 @@ const REFUSAL_CASES: readonly MatrixCase[] = [
     causes: ["dupId"],
     carrier: "mxSource c->d id e-ab",
     wins: DUPLICATE_ID,
-    defects: [
-      d2ClaimResidue(DUPLICATE_ID, ['one:mxSource ["MxItem","c"] -> e-ab']),
-      ...D7_POISONED_TRANSACTION,
-    ],
     run: (s) =>
       s.edges.mxSource.create(ITEM.c, ITEM.d, { label: "x" }, { id: "e-ab" }),
   },
@@ -371,7 +319,6 @@ const REFUSAL_CASES: readonly MatrixCase[] = [
     causes: ["dupId"],
     carrier: "mxPlain c->d id e-ab",
     wins: DUPLICATE_ID,
-    defects: D7_POISONED_TRANSACTION,
     run: (s) =>
       s.edges.mxPlain.create(ITEM.c, ITEM.d, { label: "x" }, { id: "e-ab" }),
   },
@@ -379,7 +326,6 @@ const REFUSAL_CASES: readonly MatrixCase[] = [
     causes: ["dupId"],
     carrier: "mxIdentitySource c->d id e-ab",
     wins: DUPLICATE_ID,
-    defects: D7_POISONED_TRANSACTION,
     run: (s) =>
       s.edges.mxIdentitySource.create(
         ITEM.c,
@@ -392,11 +338,6 @@ const REFUSAL_CASES: readonly MatrixCase[] = [
     causes: ["dead"],
     carrier: "mxIdentitySource c->dead",
     wins: ENDPOINT,
-    defects: [
-      d2ClaimResidue(ENDPOINT, [
-        'one:mxIdentitySource ["MxItem","c"] -> <generated>',
-      ]),
-    ],
     run: (s) =>
       s.edges.mxIdentitySource.create(ITEM.c, ITEM.dead, { label: "x" }),
   },
@@ -476,9 +417,6 @@ const REFUSAL_CASES: readonly MatrixCase[] = [
     causes: ["dead", "dupId"],
     carrier: "mxSource c->dead id e-ab",
     wins: ENDPOINT,
-    defects: [
-      d2ClaimResidue(ENDPOINT, ['one:mxSource ["MxItem","c"] -> e-ab']),
-    ],
     run: (s) =>
       s.edges.mxSource.create(
         ITEM.c,
@@ -742,10 +680,9 @@ export function registerEdgeCreateRefusalMatrixIntegrationTests(
             receiver,
             run,
           );
-          const doom = expect.any(TransactionDoomedError) as unknown;
-          const isPg = lane["dialect"] === "postgres";
-          const expectedNext = isPg ? [doom, doom] : ["read", "wrote"];
-          expect(next).toEqual(inspectDuplicate ? expectedNext : undefined);
+          expect(next).toEqual(
+            inspectDuplicate ? ["read", "wrote"] : undefined,
+          );
           expectCreateOutcome({
             lane,
             receiver,

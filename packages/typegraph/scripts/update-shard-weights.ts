@@ -69,7 +69,12 @@ function weightsFromReports(reports: readonly JsonReport[]): ShardWeights {
         ] as const,
     );
   return Object.fromEntries(
-    entries.toSorted(([left], [right]) => (left < right ? -1 : 1)),
+    // A path can appear in two projects. Keep the longer, owning-project
+    // run rather than a near-empty observer copy of the same file.
+    entries.toSorted(
+      ([leftPath, leftDuration], [rightPath, rightDuration]) =>
+        leftPath.localeCompare(rightPath) || leftDuration - rightDuration,
+    ),
   );
 }
 

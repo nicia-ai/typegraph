@@ -22,10 +22,8 @@ import {
   ReadSetUnverifiableError,
   UnsupportedBackendCapabilityError,
 } from "../errors";
+import { runCall } from "./call-runner";
 import {
-  enterCall,
-  enterOperation,
-  exitCall,
   type OperationBackend,
   type TransactionSession,
 } from "./operation-scope";
@@ -151,9 +149,7 @@ export async function assertReadSetUnchangedSince<G extends GraphDef>(
   // A call of its own on the transaction's session, entered once its
   // statement-free refusals have run: refused while another call's savepoint
   // unit is open, and in flight until its last statement has settled.
-  const operation = enterCall(enterOperation(session));
-  let delta: Awaited<ReturnType<typeof changesInReadSet>>;
-  try {
+  const delta = await runCall(session, undefined, async (operation) => {
     const txBackend = operation.backend;
     // The open engine callback must have reserved the writer slot. A plan or
     // a Store callback entered on an external savepoint does not prove it.
@@ -183,15 +179,13 @@ export async function assertReadSetUnchangedSince<G extends GraphDef>(
         freshSnapshotUnprovableError(graphId, isolation),
       staleSchemaError: (cause) => cause,
     });
-    delta = await changesInReadSet(
+    return changesInReadSet(
       ctx.lineageStore,
       operation.backend,
       anchor,
       regions,
     );
-  } finally {
-    exitCall(operation);
-  }
+  });
   if (delta.kind === "unbounded") {
     throw new ReadSetUnverifiableError({ graphId, anchor });
   }

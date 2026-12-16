@@ -10596,16 +10596,20 @@ export type SqlEngineProfile<TTx> = Readonly<{
     assembly: EngineAssembly<TTx>;
 }>;
 
-// @public (undocumented)
-type SqlExecutionAdapter = Readonly<{
-    compile: (query: ExecutableSql) => CompiledSqlQuery;
-    execute: <TRow>(query: ExecutableSql) => Promise<readonly TRow[]>;
-    executeCompiled?: <TRow>(compiledQuery: CompiledSqlQuery) => Promise<readonly TRow[]>;
-    executeAtomicBatch?: AtomicSqlBatchExecutor;
-    prepare?: (sqlText: string) => PreparedSqlStatement;
-    runExclusive?: <T>(critical: (connection: SqlExecutionAdapter) => Promise<T>) => Promise<T>;
-    serializationFailure?: (error: unknown) => boolean;
-}>;
+// @public
+interface SqlExecutionAdapter {
+    // (undocumented)
+    readonly compile: (query: ExecutableSql) => CompiledSqlQuery;
+    // (undocumented)
+    execute<TRow>(query: ExecutableSql): Promise<readonly TRow[]>;
+    readonly executeAtomicBatch?: AtomicSqlBatchExecutor;
+    // (undocumented)
+    executeCompiled?<TRow>(compiledQuery: CompiledSqlQuery): Promise<readonly TRow[]>;
+    // (undocumented)
+    prepare?(sqlText: string): PreparedSqlStatement;
+    readonly runExclusive?: <T>(critical: (connection: SqlExecutionAdapter) => Promise<T>) => Promise<T>;
+    readonly serializationFailure?: (error: unknown) => boolean;
+}
 
 // @public
 type SqlFragment = Readonly<{

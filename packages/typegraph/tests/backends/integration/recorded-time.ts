@@ -32,6 +32,7 @@ import {
 } from "../../../src/backend/types";
 import {
   type AnyEdgeType,
+  type GraphDef,
   type RecordedInstant,
   recordedInstant,
   recordedInstantRevision,
@@ -80,8 +81,13 @@ import {
   readRecordedClock as readGraphRecordedClock,
   readRevisionOrigin,
 } from "../../../src/store/recorded-capture";
-import { STORE_RUNTIME } from "../../../src/store/runtime-port";
-import { TRANSACTION_RUNTIME } from "../../../src/store/types";
+import {
+  type STORE_RUNTIME,
+  storeBackend,
+  type StoreRuntime,
+  storeRuntime,
+  transactionBackend as resolveTransactionBackend,
+} from "../../../src/store/runtime-port";
 import type { StoreSearch } from "../../../src/store-entry";
 import { requireDefined } from "../../../src/utils/presence";
 import { createGate } from "../../concurrency-utils";
@@ -163,9 +169,9 @@ type CountRow = Readonly<{ count: unknown }>;
 type RecordedToRow = Readonly<{ recorded_to: unknown }>;
 type RecordedFromRow = Readonly<{ recorded_from: unknown }>;
 type RecordedOpRow = Readonly<{ op: string }>;
-type RecordedSqlStore = Readonly<{
+type RecordedSqlStore<G extends GraphDef = GraphDef> = Readonly<{
   graphId: string;
-  [STORE_RUNTIME]: Readonly<{ backend: GraphBackend }>;
+  [STORE_RUNTIME]?: StoreRuntime<G>;
 }>;
 type RuntimeTarget = Readonly<Record<string, unknown>>;
 
@@ -574,8 +580,8 @@ async function rawHelperOutcome<T>(
 async function readRecordedClock(
   store: RecordedSqlStore,
 ): Promise<RecordedInstant> {
-  const schema = createSqlSchema(store[STORE_RUNTIME].backend.tableNames);
-  const rows = await store[STORE_RUNTIME].backend.execute<ClockRow>(
+  const schema = createSqlSchema(storeBackend(store).tableNames);
+  const rows = await storeBackend(store).execute<ClockRow>(
     asCompiledRowsSql(sql`
       SELECT revision, recorded_at
       FROM ${schema.recordedClockTable}
@@ -592,11 +598,7 @@ async function readRecordedClock(
     await recordedAnchorOwner(
       schema,
       requireDefined(
-        await readRevisionOrigin(
-          store[STORE_RUNTIME].backend,
-          schema,
-          store.graphId,
-        ),
+        await readRevisionOrigin(storeBackend(store), schema, store.graphId),
       ),
     ),
   );
@@ -607,8 +609,8 @@ async function countRecordedNodeRows(
   nodeId: string,
   kind = "Person",
 ): Promise<number> {
-  const schema = createSqlSchema(store[STORE_RUNTIME].backend.tableNames);
-  const rows = await store[STORE_RUNTIME].backend.execute<CountRow>(
+  const schema = createSqlSchema(storeBackend(store).tableNames);
+  const rows = await storeBackend(store).execute<CountRow>(
     asCompiledRowsSql(sql`
       SELECT COUNT(*) AS count
       FROM ${schema.recordedNodesTable}
@@ -624,8 +626,8 @@ async function countOpenRecordedNodeRowsByKind(
   store: RecordedSqlStore,
   kind: string,
 ): Promise<number> {
-  const schema = createSqlSchema(store[STORE_RUNTIME].backend.tableNames);
-  const rows = await store[STORE_RUNTIME].backend.execute<CountRow>(
+  const schema = createSqlSchema(storeBackend(store).tableNames);
+  const rows = await storeBackend(store).execute<CountRow>(
     asCompiledRowsSql(sql`
       SELECT COUNT(*) AS count
       FROM ${schema.recordedNodesTable}
@@ -642,8 +644,8 @@ async function countRecordedEdgeRows(
   edgeId: string,
   kind = "knows",
 ): Promise<number> {
-  const schema = createSqlSchema(store[STORE_RUNTIME].backend.tableNames);
-  const rows = await store[STORE_RUNTIME].backend.execute<CountRow>(
+  const schema = createSqlSchema(storeBackend(store).tableNames);
+  const rows = await storeBackend(store).execute<CountRow>(
     asCompiledRowsSql(sql`
       SELECT COUNT(*) AS count
       FROM ${schema.recordedEdgesTable}
@@ -658,8 +660,8 @@ async function countRecordedEdgeRows(
 async function countRecordedClockRows(
   store: RecordedSqlStore,
 ): Promise<number> {
-  const schema = createSqlSchema(store[STORE_RUNTIME].backend.tableNames);
-  const rows = await store[STORE_RUNTIME].backend.execute<CountRow>(
+  const schema = createSqlSchema(storeBackend(store).tableNames);
+  const rows = await storeBackend(store).execute<CountRow>(
     asCompiledRowsSql(sql`
       SELECT COUNT(*) AS count
       FROM ${schema.recordedClockTable}
@@ -674,8 +676,8 @@ async function readRecordedNodeClosedAt(
   kind: string,
   nodeId: string,
 ): Promise<number> {
-  const schema = createSqlSchema(store[STORE_RUNTIME].backend.tableNames);
-  const rows = await store[STORE_RUNTIME].backend.execute<RecordedToRow>(
+  const schema = createSqlSchema(storeBackend(store).tableNames);
+  const rows = await storeBackend(store).execute<RecordedToRow>(
     asCompiledRowsSql(sql`
       SELECT recorded_to
       FROM ${schema.recordedNodesTable}
@@ -694,8 +696,8 @@ async function readRecordedEdgeClosedAt(
   kind: string,
   edgeId: string,
 ): Promise<number> {
-  const schema = createSqlSchema(store[STORE_RUNTIME].backend.tableNames);
-  const rows = await store[STORE_RUNTIME].backend.execute<RecordedToRow>(
+  const schema = createSqlSchema(storeBackend(store).tableNames);
+  const rows = await storeBackend(store).execute<RecordedToRow>(
     asCompiledRowsSql(sql`
       SELECT recorded_to
       FROM ${schema.recordedEdgesTable}
@@ -714,8 +716,8 @@ async function readRecordedNodeOpenFrom(
   kind: string,
   nodeId: string,
 ): Promise<number> {
-  const schema = createSqlSchema(store[STORE_RUNTIME].backend.tableNames);
-  const rows = await store[STORE_RUNTIME].backend.execute<RecordedFromRow>(
+  const schema = createSqlSchema(storeBackend(store).tableNames);
+  const rows = await storeBackend(store).execute<RecordedFromRow>(
     asCompiledRowsSql(sql`
       SELECT recorded_from
       FROM ${schema.recordedNodesTable}
@@ -737,8 +739,8 @@ async function readRecordedEdgeOpenFrom(
   kind: string,
   edgeId: string,
 ): Promise<number> {
-  const schema = createSqlSchema(store[STORE_RUNTIME].backend.tableNames);
-  const rows = await store[STORE_RUNTIME].backend.execute<RecordedFromRow>(
+  const schema = createSqlSchema(storeBackend(store).tableNames);
+  const rows = await storeBackend(store).execute<RecordedFromRow>(
     asCompiledRowsSql(sql`
       SELECT recorded_from
       FROM ${schema.recordedEdgesTable}
@@ -760,8 +762,8 @@ async function readRecordedNodeOps(
   kind: string,
   nodeId: string,
 ): Promise<readonly string[]> {
-  const schema = createSqlSchema(store[STORE_RUNTIME].backend.tableNames);
-  const rows = await store[STORE_RUNTIME].backend.execute<RecordedOpRow>(
+  const schema = createSqlSchema(storeBackend(store).tableNames);
+  const rows = await storeBackend(store).execute<RecordedOpRow>(
     asCompiledRowsSql(sql`
       SELECT op
       FROM ${schema.recordedNodesTable}
@@ -3017,13 +3019,12 @@ export function registerRecordedTimeIntegrationTests(
       };
 
       await expect(
-        store[STORE_RUNTIME].algorithmsAtCoordinate(invalidCoordinate).degree(
-          alice.id,
-          {
+        storeRuntime(store)
+          .algorithmsAtCoordinate(invalidCoordinate)
+          .degree(alice.id, {
             edges: ["knows"],
             recordedAsOf: RECORDED_MAX_REVISION as unknown as RecordedInstant,
-          } as never,
-        ),
+          } as never),
       ).rejects.toThrow("canonical versioned recorded instant");
     });
 
@@ -3126,7 +3127,7 @@ export function registerRecordedTimeIntegrationTests(
                 alice,
                 recordedOptions,
               ]),
-              store[STORE_RUNTIME].backend,
+              storeBackend(store),
             ),
           message: "Broad collection reads cannot honor recorded-time",
         },
@@ -3135,7 +3136,7 @@ export function registerRecordedTimeIntegrationTests(
           invoke: async () =>
             executeBatchable(
               invokeRuntimeMethod(knows, "batchFindTo", [bob, recordedOptions]),
-              store[STORE_RUNTIME].backend,
+              storeBackend(store),
             ),
           message: "Broad collection reads cannot honor recorded-time",
         },
@@ -3149,7 +3150,7 @@ export function registerRecordedTimeIntegrationTests(
                 undefined,
                 recordedOptions,
               ]),
-              store[STORE_RUNTIME].backend,
+              storeBackend(store),
             ),
           message: "Broad collection reads cannot honor recorded-time",
         },
@@ -3518,8 +3519,7 @@ export function registerRecordedTimeIntegrationTests(
           .execute(),
       ).rejects.toThrow("Recorded-time queries cannot use vector or fulltext");
 
-      if (store[STORE_RUNTIME].backend.capabilities.vector?.supported !== true)
-        return;
+      if (storeBackend(store).capabilities.vector?.supported !== true) return;
 
       await expect(
         recorded
@@ -3565,8 +3565,7 @@ export function registerRecordedTimeIntegrationTests(
           .execute(),
       ).rejects.toThrow("Recorded-time queries cannot use vector or fulltext");
 
-      if (store[STORE_RUNTIME].backend.capabilities.vector?.supported !== true)
-        return;
+      if (storeBackend(store).capabilities.vector?.supported !== true) return;
 
       await expect(
         recorded
@@ -3997,9 +3996,9 @@ export function registerRecordedTimeIntegrationTests(
 
     it("compiles current-mode reads against the live tables only", async () => {
       const store = await createHistoryStore(context);
-      const schema = createSqlSchema(store[STORE_RUNTIME].backend.tableNames);
+      const schema = createSqlSchema(storeBackend(store).tableNames);
       const compileSql = requireBackendHelper(
-        store[STORE_RUNTIME].backend.compileSql,
+        storeBackend(store).compileSql,
         "compileSql",
       );
 
@@ -4014,7 +4013,7 @@ export function registerRecordedTimeIntegrationTests(
         .select((ctx) => ctx.person.id)
         .toAst();
       const compiled = compileQuery(ast, store.graphId, {
-        dialect: store[STORE_RUNTIME].backend.dialect,
+        dialect: storeBackend(store).dialect,
         schema,
       });
       const { sql: text } = compileSql(compiled);
@@ -4104,7 +4103,7 @@ export function registerRecordedTimeIntegrationTests(
     it("refuses backend.executeStatement on the history-wrapped backend", async () => {
       const store = await createHistoryStore(context);
       const executeStatement = requireBackendHelper(
-        store[STORE_RUNTIME].backend.executeStatement,
+        storeBackend(store).executeStatement,
         "backend.executeStatement",
       );
 
@@ -4120,7 +4119,7 @@ export function registerRecordedTimeIntegrationTests(
       await expect(
         rawHelperOutcome(
           "backend.executeDdl",
-          store[STORE_RUNTIME].backend.executeDdl,
+          storeBackend(store).executeDdl,
           (run) => run("SELECT 1"),
         ),
       ).resolves.toMatch(/backend\.executeDdl (is not available|unavailable)/);
@@ -4129,8 +4128,8 @@ export function registerRecordedTimeIntegrationTests(
     it("does not expose an adapter-native handle on the portable backend transaction", async () => {
       const store = await createHistoryStore(context);
 
-      await store[STORE_RUNTIME].backend.transaction((target) => {
-        expect(target.dialect).toBe(store[STORE_RUNTIME].backend.dialect);
+      await storeBackend(store).transaction((target) => {
+        expect(target.dialect).toBe(storeBackend(store).dialect);
         return Promise.resolve(undefined);
       });
     });
@@ -4139,7 +4138,9 @@ export function registerRecordedTimeIntegrationTests(
       const store = await createHistoryStore(context);
 
       await store.transaction(async (tx) => {
-        const transactionBackend = tx[TRANSACTION_RUNTIME].backend;
+        const transactionBackend = resolveTransactionBackend(
+          tx,
+        ) as unknown as TransactionBackend;
         const executeStatement = requireBackendHelper(
           transactionBackend.executeStatement,
           "tx.backend.executeStatement",
@@ -4365,19 +4366,19 @@ export function registerRecordedTimeIntegrationTests(
         { history: true },
       );
       const insertNodesBatch = requireBackendHelper(
-        store[STORE_RUNTIME].backend.insertNodesBatch,
+        storeBackend(store).insertNodesBatch,
         "backend.insertNodesBatch",
       );
       const insertNodesBatchReturning = requireBackendHelper(
-        store[STORE_RUNTIME].backend.insertNodesBatchReturning,
+        storeBackend(store).insertNodesBatchReturning,
         "backend.insertNodesBatchReturning",
       );
       const insertEdgesBatch = requireBackendHelper(
-        store[STORE_RUNTIME].backend.insertEdgesBatch,
+        storeBackend(store).insertEdgesBatch,
         "backend.insertEdgesBatch",
       );
       const insertEdgesBatchReturning = requireBackendHelper(
-        store[STORE_RUNTIME].backend.insertEdgesBatchReturning,
+        storeBackend(store).insertEdgesBatchReturning,
         "backend.insertEdgesBatchReturning",
       );
 
@@ -4456,7 +4457,7 @@ export function registerRecordedTimeIntegrationTests(
         { history: true },
       );
       const insertNodesBatchReturning = requireBackendHelper(
-        store[STORE_RUNTIME].backend.insertNodesBatchReturning,
+        storeBackend(store).insertNodesBatchReturning,
         "backend.insertNodesBatchReturning",
       );
       const sharedId = "outer-returning-shared-cross-kind";
@@ -4506,11 +4507,11 @@ export function registerRecordedTimeIntegrationTests(
         { history: true },
       );
       const insertNodesBatchReturning = requireBackendHelper(
-        storeA[STORE_RUNTIME].backend.insertNodesBatchReturning,
+        storeBackend(storeA).insertNodesBatchReturning,
         "backend.insertNodesBatchReturning",
       );
       const insertEdgesBatchReturning = requireBackendHelper(
-        storeA[STORE_RUNTIME].backend.insertEdgesBatchReturning,
+        storeBackend(storeA).insertEdgesBatchReturning,
         "backend.insertEdgesBatchReturning",
       );
       const sharedEdgeId = "outer-returning-shared-cross-graph-edge";
@@ -4688,18 +4689,14 @@ export function registerRecordedTimeIntegrationTests(
         "expected importGraph recorded instant",
       );
 
-      const schema = createSqlSchema(store[STORE_RUNTIME].backend.tableNames);
-      const nodeFroms = await store[
-        STORE_RUNTIME
-      ].backend.execute<RecordedFromRow>(
+      const schema = createSqlSchema(storeBackend(store).tableNames);
+      const nodeFroms = await storeBackend(store).execute<RecordedFromRow>(
         asCompiledRowsSql(sql`
           SELECT recorded_from FROM ${schema.recordedNodesTable}
           WHERE graph_id = ${store.graphId}
         `),
       );
-      const edgeFroms = await store[
-        STORE_RUNTIME
-      ].backend.execute<RecordedFromRow>(
+      const edgeFroms = await storeBackend(store).execute<RecordedFromRow>(
         asCompiledRowsSql(sql`
           SELECT recorded_from FROM ${schema.recordedEdgesTable}
           WHERE graph_id = ${store.graphId}
@@ -4734,7 +4731,7 @@ export function registerRecordedTimeIntegrationTests(
         since: "2020",
       });
 
-      await store[STORE_RUNTIME].backend.hardDeleteNode({
+      await storeBackend(store).hardDeleteNode({
         graphId: store.graphId,
         kind: "Person",
         id: alice.id,

@@ -27,7 +27,7 @@ import { createLocalPgliteBackend } from "../src/backend/postgres/pglite";
 import { defineEdge, defineGraph, defineNode } from "../src/core";
 import { NodeDeletePlanMismatchError } from "../src/errors";
 import { createStoreWithSchema } from "../src/store";
-import { STORE_RUNTIME } from "../src/store/runtime-port";
+import { storeRuntime } from "../src/store/runtime-port";
 import { requireDefined } from "../src/utils/presence";
 
 // Deliberately atomic-eligible: `onDelete: "restrict"`, no uniques, no
@@ -64,7 +64,7 @@ describe("NodeDeletePolicy bypasses the fused atomic delete on a root backend", 
         backend,
         (variant) => dispatched.push(variant),
         () =>
-          store[STORE_RUNTIME].deleteNodeWithPolicy(
+          storeRuntime(store).deleteNodeWithPolicy(
             backend,
             { kind: "RestrictNode", id: restrictNode.id },
             { enforceDeleteBehavior: false },
@@ -99,7 +99,7 @@ describe("NodeDeletePolicy bypasses the fused atomic delete on a root backend", 
         backend,
         (variant) => dispatched.push(variant),
         () =>
-          store[STORE_RUNTIME].deleteNodeWithPolicy(
+          storeRuntime(store).deleteNodeWithPolicy(
             backend,
             { kind: "RestrictNode", id: restrictNode.id },
             {
@@ -136,7 +136,7 @@ describe("NodeDeletePolicy bypasses the fused atomic delete on a root backend", 
         backend,
         (variant) => dispatched.push(variant),
         () =>
-          store[STORE_RUNTIME].deleteNodeWithPolicy(
+          storeRuntime(store).deleteNodeWithPolicy(
             backend,
             { kind: "RestrictNode", id: restrictNode.id },
             {
@@ -169,7 +169,7 @@ describe("NodeDeletePolicy bypasses the fused atomic delete on a root backend", 
         backend,
         (variant) => dispatched.push(variant),
         () =>
-          store[STORE_RUNTIME].deleteNodeWithPolicy(backend, {
+          storeRuntime(store).deleteNodeWithPolicy(backend, {
             kind: "RestrictNode",
             id: restrictNode.id,
           }),

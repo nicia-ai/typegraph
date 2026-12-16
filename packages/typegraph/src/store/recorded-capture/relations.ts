@@ -9,7 +9,7 @@ import { type IdentityAssertionStorageRow } from "../../identity/storage-types";
 import { IDENTITY_TRANSITION_COLUMN_NAMES } from "../../identity/transition-log";
 import { type SqlSchema } from "../../query/compiler/schema";
 import { sql, type SqlFragment } from "../../query/sql-fragment";
-import { asCompiledRowsSql } from "../../query/sql-intent";
+import { asCompiledReadRowsSql } from "../../query/sql-intent";
 import { generateId } from "../../utils/id";
 import type { OperationBackend } from "../operation-scope";
 import { executeStatement } from "./guards";
@@ -37,7 +37,7 @@ export async function graphCapturesRecordedHistory(
   graphId: string,
 ): Promise<boolean> {
   const rows = await session.execute<Readonly<{ captured: unknown }>>(
-    asCompiledRowsSql(sql`
+    asCompiledReadRowsSql(sql`
       SELECT 1 AS captured
       FROM ${schema.recordedNodesTable}
       WHERE graph_id = ${graphId}

@@ -1051,9 +1051,6 @@ type CheckedReadScopeBoundary<G extends GraphDef> = Readonly<{
 }>;
 
 // @public
-type Checkpoint = () => () => void;
-
-// @public
 type CheckUniqueBatchParams = Readonly<{
     graphId: string;
     nodeKind: string;
@@ -2882,42 +2879,6 @@ type EncodeSlash<S extends string> = S extends `${infer Head}/${infer Tail}` ? `
 type EncodeTilde<S extends string> = S extends `${infer Head}~${infer Tail}` ? `${EncodeTilde<Head>}~0${EncodeTilde<Tail>}` : S;
 
 // @public
-const ENDPOINT_SET_READ: {
-    readonly id: "endpointSetRead";
-    readonly kind: "graduated";
-    readonly crossCheck: "none";
-    readonly portSurfaceCode: "BUNDLE_PORT_SURFACE_MISMATCH";
-    readonly extras: readonly [{
-        readonly id: "findEdgesByEndpointSet";
-        readonly members: readonly ["findEdgesByEndpointSet"];
-        readonly disposition: {
-            readonly kind: "refuse";
-            readonly code: "ENDPOINT_SET_READ_UNSUPPORTED";
-        };
-    }];
-    readonly operations: readonly [{
-        readonly operation: "bulk endpoint read";
-        readonly disposition: {
-            readonly kind: "refuse";
-            readonly code: "ENDPOINT_SET_READ_UNSUPPORTED";
-        };
-        readonly requires: readonly ["findEdgesByEndpointSet"];
-        readonly sites: readonly [{
-            readonly file: "store/collections/edge-collection.ts";
-            readonly member: "findEdgesByEndpointSet";
-        }];
-    }, {
-        readonly operation: "endpoint edge fetch";
-        readonly disposition: {
-            readonly kind: "fallback";
-            readonly fallback: "per-endpoint findEdgesByKind";
-        };
-        readonly requires: readonly ["findEdgesByEndpointSet"];
-        readonly sites: readonly [];
-    }];
-};
-
-// @public
 type EndpointKindErased<Endpoint> = Endpoint extends string ? false : Endpoint extends {
     kind: infer Kind extends string;
 } ? string extends Kind ? true : false : true;
@@ -2932,14 +2893,6 @@ const ENGINE_RECORDED_READ_SOURCE: unique symbol;
 
 // @public (undocumented)
 const ENGINE_REVISION_BRAND: unique symbol;
-
-// @public (undocumented)
-const ENGINE_TRANSACTION: unique symbol;
-
-// @public
-type EngineRecord<Engine extends TransactionBackend> = Readonly<{
-    [ENGINE_TRANSACTION]: Engine;
-}>;
 
 // @public
 type EngineRecordedInstantParts = Readonly<{
@@ -2966,13 +2919,6 @@ type EngineRecordedTimeMembers = Readonly<{
     source: (this: void, table: RecordedSourceTable, revision: EngineRecordedRevision) => SqlFragment;
     revisionNow: (this: void, session: RecordedTimeSession) => Promise<EngineRecordedRevision>;
 }>;
-
-// @public
-type EngineRecordOf<T> = [
-T
-] extends [GraphBackend] ? unknown : [T] extends [TransactionBackend] ? [
-Exclude<keyof T, keyof TransactionBackend>
-] extends [never] ? unknown : EngineRecord<T> : unknown;
 
 // @public
 type EngineRevision = string & Readonly<{
@@ -3995,9 +3941,6 @@ const GRAPH_COMMAND_COORDINATION_BRAND: unique symbol;
 // @public
 const GRAPH_DEF_BRAND: "__graphDef";
 
-// @public
-const GRAPH_WRITE_LOCK_BRAND: unique symbol;
-
 // @public (undocumented)
 type GraphAlgorithms<G extends GraphDef> = Readonly<{
     shortestPath: (from: NodeIdentifier, to: NodeIdentifier, options: ShortestPathOptions<G>) => Promise<ShortestPathResult | undefined>;
@@ -4381,13 +4324,6 @@ type GraphWriteFenceAcquisition = Readonly<{
     fenceRow: "advanced" | "none";
 }>;
 
-// @public (undocumented)
-type GraphWriteLock = Readonly<{
-    [GRAPH_WRITE_LOCK_BRAND]: true;
-    coordination: GraphCommandCoordination | undefined;
-    graphLocks: RecordedGraphLockMemo | undefined;
-}>;
-
 // @public
 type GroupBySpec = Readonly<{
     fields: readonly (DatabaseExpression | FieldRef)[];
@@ -4732,22 +4668,6 @@ type IdentitySamePathStep<G extends GraphDef> = Readonly<{
     }>;
 }>;
 
-// @public (undocumented)
-type IdentityServiceContext<G extends GraphDef> = Readonly<{
-    graph: G;
-    graphId: string;
-    schemaVersion: number | undefined;
-    registry: KindRegistry;
-    backend: GraphBackend | TransactionBackend;
-    schema: SqlSchema;
-    historyEnabled: boolean;
-    recordedTimeOwnership: RecordedTimeOwnership;
-    revisionTrackingEnabled: boolean;
-    sameIdAcrossKinds: "fold" | "ignore";
-    coordinate?: ReadCoordinate;
-    loadNodes: (references: readonly PlainNodeRef[], coordinate?: ReadCoordinate) => Promise<readonly (IdentityNode<G> | undefined)[]>;
-}>;
-
 // @public
 type IdentityTableNames = Readonly<{
     identityAssertions: string;
@@ -4776,41 +4696,10 @@ type IdentityTransition<G extends GraphDef> = RecordedIdentityTransition<G> | Re
 type IdentityTransitionCause = "assert" | "retract" | "fold" | "detach" | "restore" | "window-end" | "kind-drop" | "schema-transition" | "reconcile";
 
 // @public
-type IdentityTransitionCursor = Readonly<{
-    recordedRevision: number;
-    transitionId: string;
-}>;
-
-// @public
-type IdentityTransitionCut = Readonly<{
-    revision: number;
-    recordedAt: string;
-}>;
-
-// @public
 type IdentityTransitionHistory<G extends GraphDef> = Readonly<{
     transitions: readonly IdentityTransition<G>[];
     nextCursor?: TransitionPageCursor | undefined;
     completeness: IdentityHistoryCompleteness;
-}>;
-
-// @public
-type IdentityTransitionRetention = Readonly<{
-    pruned?: IdentityTransitionCut | undefined;
-    restoredPruned?: IdentityTransitionCut | undefined;
-}>;
-
-// @public
-type IdentityTransitionTransfer = Readonly<{
-    transitionId: string;
-    cause: IdentityTransitionCause;
-    recordedRevision: number;
-    recordedAt: string;
-    validAt: string;
-    class: PlainNodeRef;
-    priorClass?: PlainNodeRef | undefined;
-    assertionIds: readonly string[];
-    decision?: IdentityDecisionProvenance | undefined;
 }>;
 
 // @public
@@ -5092,11 +4981,6 @@ type InternalShortestPathOptions<G extends GraphDef> = InternalBaseTraversalOpti
 
 // @public (undocumented)
 type InternalStronglyConnectedComponentsOptions<G extends GraphDef> = InternalTemporalAlgorithmOptions & Omit<StronglyConnectedComponentsOptions<G>, keyof TemporalAlgorithmOptions>;
-
-// @public
-type InternalSubgraphOptions<G extends GraphDef, EK extends EdgeKinds<G>, NK extends NodeKinds<G>, P extends SubgraphProjectFor<G, NK, EK, C> | undefined = undefined, C extends SubgraphCompositionSelection | undefined = undefined> = Omit<SubgraphOptions<G, EK, NK, P, C>, "recordedAsOf"> & Readonly<{
-    recordedAsOf?: RecordedInstant;
-}>;
 
 // @public (undocumented)
 type InternalTemporalAlgorithmOptions = Omit<TemporalAlgorithmOptions, "recordedAsOf"> & Readonly<{
@@ -5459,12 +5343,6 @@ type ManagedNodeCreatePlan = Readonly<{
     claims: readonly NodeInsertClaim[];
     projections: readonly NodeInsertProjection[];
 }>;
-
-// @public
-interface ManagedWriteState {
-    schemaFenceLeases: Map<string, Promise<void>> | undefined;
-    writeSession: WriteTransactionSession | undefined;
-}
 
 // @public
 type MapRowToMeta<R extends Readonly<Record<string, unknown>>, M extends Readonly<Record<string, string>>> = Readonly<{
@@ -6514,50 +6392,6 @@ export type NamespaceForkProof = Readonly<{
     copiedAt: string;
 }>;
 
-// @public (undocumented)
-const NATIVE_TRANSACTION_STATE: unique symbol;
-
-// @public
-interface NativeTransactionCalls {
-    adoptionsInFlight?: number;
-    ending?: {
-        drain?: Promise<void>;
-        resolve?: () => void;
-    };
-    externalSqlExposed?: true;
-    inFlight: number;
-    lowerOrderLockGraphs?: Set<string>;
-    readOnlyScopes?: {
-        graphId: string;
-    }[];
-    recordedGraphCaptures?: Set<string>;
-    unitDepth: number;
-    unitRoot: object | undefined;
-}
-
-// @public
-type NativeTransactionState = Readonly<{
-    [NATIVE_TRANSACTION_STATE]: true;
-    calls: NativeTransactionCalls;
-    savepoints: SavepointRegistry;
-    engineSavepointLevels: object[];
-    engineSavepointRecoveries: {
-        failure: Readonly<{
-            cause: unknown;
-        }> | undefined;
-    }[];
-    engineReadsInFlight: object[];
-    engineCallsInFlight: object[];
-    storeCallsInFlight: object[];
-    schemaWriteAdoptingCalls: object[];
-    bindingStatementsInFlight: object[];
-    doom: {
-        failure: Readonly<{
-            cause: unknown;
-        }> | undefined;
-    };
-}>;
-
 // @public
 type NeighborNodeOrderField<G extends GraphDef> = {
     [K in keyof G["nodes"] & string]: Exclude<keyof Node<G["nodes"][K]["type"]>, "id" | "kind" | "meta"> & string;
@@ -6801,14 +6635,6 @@ type NodeDeleteOptions = Readonly<{
 type NodeDeletePlan = Readonly<{
     cascadedParts: readonly CompositionCascadedPart[];
     removedEdgeIds: readonly string[];
-}>;
-
-// @public
-type NodeDeletePolicy = Readonly<{
-    enforceDeleteBehavior: boolean;
-    consumedEdgeIds?: ReadonlySet<string>;
-    cascadeComposition?: boolean;
-    identityAssertionEnds?: ReadonlyMap<string, string>;
 }>;
 
 // @public (undocumented)
@@ -7225,47 +7051,6 @@ export function operateDurableBranch<G extends GraphDef, TStoreDescriptor extend
 export function operateStore<G extends GraphDef>(store: Store<G>, input: StoreOperationRequest, apply: StoreOperationApply<NoInfer<G>>): Promise<Result<StoreOperationOutcome, DurableOperationError>>;
 
 // @public
-type Operation<Engine extends TransactionBackend = TransactionBackend> = OperationScoped<{
-    [OPERATION_IN_FLIGHT]: boolean;
-    [OPERATION_ROLLBACK_RECOVERY]: {
-        failure: Readonly<{
-            cause: unknown;
-        }> | undefined;
-    } | undefined;
-    [OPERATION_EFFECT_DISPATCH]?: (() => void) | undefined;
-} & Readonly<{
-    [OPERATION_SESSION]: TransactionSession<Engine>;
-    [OPERATION_ROOT]: Operation;
-    [OPERATION_PARENT]: Operation | undefined;
-    backend: OperationScoped<Engine>;
-    control: OperationScoped<Engine>;
-}>>;
-
-// @public (undocumented)
-const OPERATION_EFFECT_DISPATCH: unique symbol;
-
-// @public (undocumented)
-const OPERATION_IN_FLIGHT: unique symbol;
-
-// @public (undocumented)
-const OPERATION_PARENT: unique symbol;
-
-// @public (undocumented)
-const OPERATION_ROLLBACK_RECOVERY: unique symbol;
-
-// @public (undocumented)
-const OPERATION_ROOT: unique symbol;
-
-// @public (undocumented)
-const OPERATION_SCOPED: unique symbol;
-
-// @public (undocumented)
-const OPERATION_SESSION: unique symbol;
-
-// @public
-type OperationEntry = GraphBackend | Operation;
-
-// @public
 type OperationHookContext = HookContext & OperationOutcomeFacts & Readonly<{
     operation: "create" | "update" | "delete";
     entity: KindEntity;
@@ -7277,11 +7062,6 @@ type OperationHookContext = HookContext & OperationOutcomeFacts & Readonly<{
 type OperationOutcomeFacts = Readonly<{
     cascadedParts?: readonly CompositionCascadedPart[];
 }>;
-
-// @public
-type OperationScoped<T extends object> = T & Readonly<{
-    [OPERATION_SCOPED]: "operation";
-}> & EngineRecordOf<T>;
 
 // @public
 type OptionalGraphBackendMember = OptionalKeys<GraphBackend>;
@@ -8076,9 +7856,6 @@ export type RecordedForkPoint = Readonly<{
 }>;
 
 // @public
-type RecordedGraphLockMemo = Map<string, Promise<GraphWriteFenceAcquisition>>;
-
-// @public
 type RecordedIdentityTransition<G extends GraphDef> = Readonly<{
     transitionId: string;
     cause: IdentityTransitionCause;
@@ -8128,11 +7905,6 @@ type RecordedScanPage<T> = Readonly<{
     nextCursor: string | undefined;
     hasNextPage: boolean;
 }>;
-
-// @public
-interface RecordedSessionState {
-    binding: unknown;
-}
 
 // @public
 type RecordedSourceTable = "nodes" | "edges" | "identityAssertions";
@@ -8652,34 +8424,6 @@ type RuntimeNodeReferenceFor<T extends RuntimeNodeKind> = T extends RuntimeNodeK
 type RuntimeNodeTypeFor<T extends RuntimeNodeKind> = T extends RuntimeNodeKind<infer K, infer S> ? NodeType<K, S> : never;
 
 // @public (undocumented)
-type SavepointEffect = Readonly<{
-    publish: () => void;
-    discard: (cause: unknown) => void;
-}>;
-
-// @public
-interface SavepointRegistry {
-    // (undocumented)
-    readonly checkpoints: Set<Checkpoint>;
-    // (undocumented)
-    scope: SavepointScope | undefined;
-}
-
-// @public (undocumented)
-interface SavepointScope {
-    // (undocumented)
-    parent: SavepointScope | undefined;
-    // (undocumented)
-    pending: SavepointEffect[];
-    // (undocumented)
-    restores: (() => void)[];
-    // (undocumented)
-    rollback: Readonly<{
-        cause: unknown;
-    }> | undefined;
-}
-
-// @public (undocumented)
 type ScalarExpressionSubqueryRelation<T> = ExpressionSubqueryRelation<readonly [ExpressionProjectionEntry<T>]>;
 
 // @public (undocumented)
@@ -8954,12 +8698,6 @@ type SerializedUniqueConstraint = Readonly<{
     collation: Collation;
 }>;
 
-// @public (undocumented)
-const SESSION_CONTROL: unique symbol;
-
-// @public (undocumented)
-const SESSION_TRANSACTION: unique symbol;
-
 // @public
 type SetActiveVersionParams = Readonly<{
     graphId: string;
@@ -9217,6 +8955,9 @@ type Store<G extends GraphDef> = ResolvedStoreCore<G> & StoreTransactions<G> & S
 const STORE_RUNTIME: unique symbol;
 
 // @public (undocumented)
+const STORE_RUNTIME_HANDLE: unique symbol;
+
+// @public (undocumented)
 type StoreAnalysisSchemaCoordinate = Readonly<{
     schemaVersion?: number;
     schemaHash?: string;
@@ -9408,281 +9149,9 @@ interface StoreRef<in out T> {
     current: T;
 }
 
-// @internal
+// @public
 type StoreRuntime<G extends GraphDef> = Readonly<{
-    backend: GraphBackend;
-    recordedReadBinding?: RecordedReadBinding | undefined;
-    evolutionPlanningTarget?: (plan: EvolutionPlan) => Store<G>;
-    captureEnabled?: boolean;
-    uniqueSidecarBatch?: BundleVerdictOf<typeof UNIQUE_SIDECAR_BATCH> | undefined;
-    batchPointRead: BundleVerdictOf<typeof BATCH_POINT_READ>;
-    endpointSetRead: BundleVerdictOf<typeof ENDPOINT_SET_READ>;
-    queryBackend: (target?: OperationEntry) => GraphBackend;
-    sealedQuery: (coordinate: ReadCoordinate) => InitialQueryBuilder<G, "sealed">;
-    recordedNodeGetById: <N extends AnyNodeType>(kind: string, id: NodeId<N>, coordinate: ReadCoordinate) => Promise<Node<N> | undefined>;
-    recordedNodeGetByIds: <N extends AnyNodeType>(kind: string, ids: readonly NodeId<N>[], coordinate: ReadCoordinate) => Promise<readonly (Node<N> | undefined)[]>;
-    recordedNodeScan: <N extends AnyNodeType>(kind: string, coordinate: ReadCoordinate, options?: RecordedScanOptions) => Promise<RecordedScanPage<Node<N>>>;
-    recordedEdgeGetById: <E extends AnyEdgeType>(kind: string, id: EdgeId<E>, coordinate: ReadCoordinate) => Promise<Edge<E> | undefined>;
-    recordedEdgeGetByIds: <E extends AnyEdgeType>(kind: string, ids: readonly EdgeId<E>[], coordinate: ReadCoordinate) => Promise<readonly (Edge<E> | undefined)[]>;
-    recordedAdjacency?: (root: Readonly<{
-        kind: string;
-        id: string;
-    }>, coordinate: ReadCoordinate, edgeKinds: readonly string[], options?: RecordedAdjacencyOptions) => Promise<RecordedAdjacencyPage<Readonly<{
-        edge: Edge;
-        neighbor: Readonly<{
-            kind: string;
-            id: string;
-        }>;
-    }>>>;
-    recordedEdgeScan: <E extends AnyEdgeType>(kind: string, coordinate: ReadCoordinate, options?: RecordedScanOptions) => Promise<RecordedScanPage<Edge<E>>>;
-    subgraphAtCoordinate: <const EK extends EdgeKinds<G>, const NK extends NodeKinds<G> = NodeKinds<G>, const P extends SubgraphProjectFor<G, NK, EK, C> | undefined = undefined, const C extends SubgraphCompositionSelection | undefined = undefined>(root: GraphNodeReferenceInput<G>, options: InternalSubgraphOptions<G, EK, NK, P, C>) => Promise<SubgraphResult<G, NK, SubgraphResultEdgeKinds<G, EK, C>, P>>;
-    algorithmsAtCoordinate: (coordinate: ReadCoordinate) => InternalGraphAlgorithms<G>;
-    identityAtCoordinate: (coordinate: ReadCoordinate) => IdentityReadFacade<G>;
-    identityContext: () => IdentityServiceContext<G>;
-    rebuildIdentityClosure: () => Promise<void>;
-    validateIdentity: () => Promise<void>;
-    deleteNodeWithPolicy: (target: OperationEntry, work: Readonly<{
-        kind: string;
-        id: string;
-    }>, policy?: NodeDeletePolicy) => Promise<void>;
-    applyResolvedNodeUniqueness: <Output>(target: Operation, writes: Readonly<{
-        upserts: readonly Readonly<{
-            kind: string;
-            id: string;
-            props: Readonly<Record<string, unknown>>;
-        }>[];
-        releases: readonly Readonly<{
-            kind: string;
-            id: string;
-        }>[];
-    }>, apply: () => Promise<Output>) => Promise<Output>;
-    readCurrentIdentityAssertions: (mode: "state" | "archival", options?: Readonly<{
-        nodeKinds?: readonly string[];
-        includeDeleted?: boolean;
-    }>) => Promise<readonly Readonly<{
-        id: string;
-        relation: "same" | "different";
-        a: Readonly<{
-            kind: string;
-            id: string;
-        }>;
-        b: Readonly<{
-            kind: string;
-            id: string;
-        }>;
-        validFrom: string;
-        validTo?: string | undefined;
-        endedBy?: Readonly<{
-            kind: string;
-            id: string;
-        }> | undefined;
-    }>[]>;
-    liveNodesSharingIds: (ids: readonly string[], target?: OperationEntry) => Promise<readonly Readonly<{
-        kind: string;
-        id: string;
-    }>[]>;
-    identityAssertionRowsByIds: (ids: readonly string[], target?: OperationEntry) => Promise<ReadonlyMap<string, Readonly<{
-        id: string;
-        relation: "same" | "different";
-        a: Readonly<{
-            kind: string;
-            id: string;
-        }>;
-        b: Readonly<{
-            kind: string;
-            id: string;
-        }>;
-        validFrom: string;
-        validTo?: string | undefined;
-        endedBy?: Readonly<{
-            kind: string;
-            id: string;
-        }> | undefined;
-    }>>>;
-    structuralIdentityClasses: (references: readonly Readonly<{
-        kind: string;
-        id: string;
-    }>[], target?: OperationEntry) => Promise<ReadonlyMap<string, readonly Readonly<{
-        kind: string;
-        id: string;
-    }>[]>>;
-    identityAssertionsAtTarget: (target: OperationEntry, mode?: "state" | "archival") => Promise<readonly Readonly<{
-        id: string;
-        relation: "same" | "different";
-        a: Readonly<{
-            kind: string;
-            id: string;
-        }>;
-        b: Readonly<{
-            kind: string;
-            id: string;
-        }>;
-        validFrom: string;
-        validTo?: string | undefined;
-        endedBy?: Readonly<{
-            kind: string;
-            id: string;
-        }> | undefined;
-    }>[]>;
-    identityAssertionsTouchingAtTarget?: (target: OperationEntry, references: readonly Readonly<{
-        kind: string;
-        id: string;
-    }>[], mode?: "state" | "archival", options?: Readonly<{
-        includeDeleted?: boolean;
-    }>) => Promise<readonly Readonly<{
-        id: string;
-        relation: "same" | "different";
-        a: Readonly<{
-            kind: string;
-            id: string;
-        }>;
-        b: Readonly<{
-            kind: string;
-            id: string;
-        }>;
-        validFrom: string;
-        validTo?: string | undefined;
-        endedBy?: Readonly<{
-            kind: string;
-            id: string;
-        }> | undefined;
-    }>[]>;
-    interchangeIdentityAssertionsByIdsAtTarget?: (target: OperationEntry, ids: readonly string[], mode: "state" | "archival", options?: Readonly<{
-        includeDeleted?: boolean;
-    }>) => Promise<readonly Readonly<{
-        id: string;
-        relation: "same" | "different";
-        a: Readonly<{
-            kind: string;
-            id: string;
-        }>;
-        b: Readonly<{
-            kind: string;
-            id: string;
-        }>;
-        validFrom: string;
-        validTo?: string | undefined;
-        endedBy?: Readonly<{
-            kind: string;
-            id: string;
-        }> | undefined;
-    }>[]>;
-    readIdentityAssertionPageAtTarget: (target: OperationEntry, mode: "state" | "archival", options: Readonly<{
-        nodeKinds?: readonly string[];
-        includeDeleted?: boolean;
-        after?: string;
-        limit: number;
-    }>) => Promise<Readonly<{
-        assertions: readonly Readonly<{
-            id: string;
-            relation: "same" | "different";
-            a: Readonly<{
-                kind: string;
-                id: string;
-            }>;
-            b: Readonly<{
-                kind: string;
-                id: string;
-            }>;
-            validFrom: string;
-            validTo?: string | undefined;
-            endedBy?: Readonly<{
-                kind: string;
-                id: string;
-            }> | undefined;
-        }>[];
-        nextAfter?: string;
-        done: boolean;
-    }>>;
-    lockIdentityImportTarget: (target: Readonly<BackendIdentity & GraphEntityReadBackend & SchemaReadBackend & QueryExecutionBackend & SqlCompilationBackend & RawQueryExecutionBackend & Pick<GraphBackend, "executeStatement">>) => Promise<void>;
-    foldImportedIdentityNodes: (entry: OperationEntry, references: readonly Readonly<{
-        kind: string;
-        id: string;
-    }>[]) => Promise<void>;
-    applyImportedNodeWindowEnd: (entry: OperationEntry, input: Readonly<{
-        kind: string;
-        id: string;
-        validTo?: string;
-    }>) => Promise<void>;
-    detachDeletedImportedIdentityNode: (entry: OperationEntry, reference: Readonly<{
-        kind: string;
-        id: string;
-    }>) => Promise<void>;
-    importIdentityAssertionsAtTarget: (entry: OperationEntry, assertions: readonly Readonly<{
-        id: string;
-        relation: "same" | "different";
-        a: Readonly<{
-            kind: string;
-            id: string;
-        }>;
-        b: Readonly<{
-            kind: string;
-            id: string;
-        }>;
-        validFrom: string;
-        validTo?: string | undefined;
-        endedBy?: Readonly<{
-            kind: string;
-            id: string;
-        }> | undefined;
-    }>[], mode: "state" | "archival") => Promise<Readonly<{
-        created: number;
-        skipped: number;
-    }>>;
-    readIdentityTransitionPageAtTarget: (target: OperationEntry, options: Readonly<{
-        after?: IdentityTransitionCursor;
-        limit: number;
-    }>) => Promise<Readonly<{
-        transitions: readonly IdentityTransitionTransfer[];
-        nextAfter?: IdentityTransitionCursor;
-        done: boolean;
-    }>>;
-    identityTransitionRetentionAtTarget: (target: OperationEntry) => Promise<IdentityTransitionRetention>;
-    importIdentityTransitionsAtTarget: (entry: OperationEntry, transitions: readonly IdentityTransitionTransfer[], carriedCut: IdentityTransitionCut | undefined) => Promise<Readonly<{
-        created: number;
-    }>>;
-    applyIdentityMergeAtTarget: (target: OperationEntry, retractions: readonly Readonly<{
-        id: string;
-        relation: "same" | "different";
-        a: Readonly<{
-            kind: string;
-            id: string;
-        }>;
-        b: Readonly<{
-            kind: string;
-            id: string;
-        }>;
-        validFrom: string;
-        validTo?: string | undefined;
-        endedBy?: Readonly<{
-            kind: string;
-            id: string;
-        }> | undefined;
-    }>[], assertions: readonly Readonly<{
-        id: string;
-        relation: "same" | "different";
-        a: Readonly<{
-            kind: string;
-            id: string;
-        }>;
-        b: Readonly<{
-            kind: string;
-            id: string;
-        }>;
-        validFrom: string;
-        validTo?: string | undefined;
-        endedBy?: Readonly<{
-            kind: string;
-            id: string;
-        }> | undefined;
-    }>[], decision?: IdentityDecisionProvenance) => Promise<Readonly<{
-        created: number;
-        retracted: number;
-    }>>;
-    assertIdentityClassesConsistentAtTarget: (target: OperationEntry, seeds: readonly Readonly<{
-        kind: string;
-        id: string;
-    }>[]) => Promise<void>;
+    [STORE_RUNTIME_HANDLE]: G;
 }>;
 
 // @public
@@ -10150,6 +9619,9 @@ type TopPerPartitionRelation = Readonly<{
 // @public (undocumented)
 const TRANSACTION_RUNTIME: unique symbol;
 
+// @public (undocumented)
+const TRANSACTION_RUNTIME_HANDLE: unique symbol;
+
 // @public
 type TransactionBackend = Readonly<BackendIdentity & GraphEntityReadBackend & GraphEntityWriteBackend & UniqueConstraintBackend & Pick<GraphBackend, "claimEdgeCardinality" | "claimEdgeCardinalityGuarded" | "claimEdgeCardinalityBatch" | "purgeEdgeClaims"> & SchemaReadBackend & SchemaWriteFenceBackend & VectorOperationBackend & FulltextOperationBackend & IndexMaterializationBackend & CatalogBackend & LineageBackend & RecordedTimeBackend & ContributionMaterializationBackend & RemovalMaterializationBackend & GraphLifecycleBackend & QueryExecutionBackend & RawQueryExecutionBackend & RawStatementExecutionBackend>;
 
@@ -10210,40 +9682,10 @@ export type TransactionReceipt = Readonly<{
     recorded?: RecordedInstant;
 }>;
 
-// @public (undocumented)
-type TransactionRuntime = Readonly<{
-    backend: TransactionBackend;
-    deleteNodeWithPolicy: (work: Readonly<{
-        kind: string;
-        id: string;
-    }>, policy?: NodeDeletePolicy) => Promise<void>;
-    reviveNode: (work: Readonly<{
-        kind: string;
-        id: string;
-    }>) => Promise<void>;
-    acquireWriteFences: (refusal: Readonly<{
-        operation: string;
-        suggestion: string;
-    }>) => Promise<void>;
-    refuseReadOnlyWriteFences?: (refusal: Readonly<{
-        operation: string;
-        suggestion: string;
-    }>) => void;
-    acquireReadFences: (operation: string) => Promise<void>;
-    assertWritable: (operation: string) => void;
-}>;
-
 // @public
-type TransactionSession<Engine extends TransactionBackend = TransactionBackend> = OperationScoped<{
-    [SESSION_TRANSACTION]: OperationScoped<Engine>;
-} & Readonly<{
-    [SESSION_CONTROL]: OperationScoped<Engine>;
-    heldGraphWriteLocks: Map<string, Promise<GraphWriteLock>>;
-    managedWrite: ManagedWriteState;
-    native: NativeTransactionState;
-    boundHandle: object | undefined;
-    recorded: RecordedSessionState;
-}>>;
+type TransactionRuntime = Readonly<{
+    [TRANSACTION_RUNTIME_HANDLE]: true;
+}>;
 
 // @public (undocumented)
 const TRANSITION_PAGE_CURSOR_BRAND: unique symbol;
@@ -10448,124 +9890,6 @@ type UnionableQueryState = Readonly<{
     traversals?: readonly Traversal[];
     selectFn?: (context: SelectContext<AliasMap, EdgeAliasMap>) => unknown;
 }>;
-
-// @public
-const UNIQUE_SIDECAR_BATCH: {
-    readonly id: "uniqueSidecarBatch";
-    readonly kind: "graduated";
-    readonly crossCheck: "none";
-    readonly portSurfaceCode: "BUNDLE_PORT_SURFACE_MISMATCH";
-    readonly extras: readonly [{
-        readonly id: "insertUniqueBatch";
-        readonly members: readonly ["insertUniqueBatch"];
-        readonly disposition: {
-            readonly kind: "fallback";
-            readonly fallback: "issueClaimsIndividually";
-        };
-    }, {
-        readonly id: "checkUniqueBatch";
-        readonly members: readonly ["checkUniqueBatch"];
-        readonly disposition: {
-            readonly kind: "fallback";
-            readonly fallback: "per-key checkUnique loop";
-        };
-    }, {
-        readonly id: "hardDeleteUniquesByNodeIds";
-        readonly members: readonly ["hardDeleteUniquesByNodeIds"];
-        readonly disposition: {
-            readonly kind: "refuse";
-            readonly code: "UNIQUE_REAP_BY_NODE_IDS_UNSUPPORTED";
-        };
-    }];
-    readonly operations: readonly [{
-        readonly operation: "unique batch probe";
-        readonly disposition: {
-            readonly kind: "fallback";
-            readonly fallback: "per-key checkUnique loop";
-        };
-        readonly requires: readonly ["checkUniqueBatch"];
-        readonly sites: readonly [{
-            readonly file: "store/operations/node-operations.ts";
-            readonly member: "checkUniqueBatch";
-            readonly lines: readonly [1275, 1320];
-        }, {
-            readonly file: "store/operations/node-operations.ts";
-            readonly member: "checkUniqueBatch";
-            readonly lines: readonly [1575, 1593];
-        }];
-    }, {
-        readonly operation: "unique claim issue";
-        readonly disposition: {
-            readonly kind: "fallback";
-            readonly fallback: "issueClaimsIndividually";
-        };
-        readonly requires: readonly ["insertUniqueBatch"];
-        readonly sites: readonly [{
-            readonly file: "store/claims/node-claims.ts";
-            readonly member: "insertUniqueBatch";
-        }];
-    }, {
-        readonly operation: "unique reap by node ids";
-        readonly disposition: {
-            readonly kind: "refuse";
-            readonly code: "UNIQUE_REAP_BY_NODE_IDS_UNSUPPORTED";
-        };
-        readonly requires: readonly ["hardDeleteUniquesByNodeIds"];
-        readonly sites: readonly [{
-            readonly file: "store/claims/node-claims.ts";
-            readonly member: "hardDeleteUniquesByNodeIds";
-        }];
-    }, {
-        readonly operation: "set-based node update";
-        readonly disposition: {
-            readonly kind: "refuse";
-            readonly code: "SET_UPDATE_UNIQUENESS_UNSUPPORTED";
-        };
-        readonly requires: readonly ["hardDeleteUniquesByNodeIds", "insertUniqueBatch", "checkUniqueBatch"];
-        readonly sites: readonly [{
-            readonly file: "store/operations/node-write-pipeline.ts";
-            readonly member: "hardDeleteUniquesByNodeIds";
-        }, {
-            readonly file: "store/operations/node-write-pipeline.ts";
-            readonly member: "insertUniqueBatch";
-        }, {
-            readonly file: "store/operations/node-write-pipeline.ts";
-            readonly member: "checkUniqueBatch";
-        }, {
-            readonly file: "store/operations/node-operations.ts";
-            readonly member: "hardDeleteUniquesByNodeIds";
-        }, {
-            readonly file: "store/operations/node-operations.ts";
-            readonly member: "insertUniqueBatch";
-        }, {
-            readonly file: "store/operations/node-operations.ts";
-            readonly member: "checkUniqueBatch";
-            readonly lines: readonly [1993];
-        }];
-    }, {
-        readonly operation: "resolved node write";
-        readonly disposition: {
-            readonly kind: "refuse";
-            readonly code: "RESOLVED_NODE_UNIQUENESS_UNSUPPORTED";
-        };
-        readonly requires: readonly ["hardDeleteUniquesByNodeIds", "insertUniqueBatch", "checkUniqueBatch"];
-        readonly sites: readonly [{
-            readonly file: "store/claims/resolved-node-claims.ts";
-            readonly member: "checkUniqueBatch";
-            readonly lines: readonly [211];
-        }, {
-            readonly file: "store/claims/resolved-node-claims.ts";
-            readonly member: "checkUniqueBatch";
-            readonly lines: readonly [292];
-        }, {
-            readonly file: "store/claims/resolved-node-claims.ts";
-            readonly member: "hardDeleteUniquesByNodeIds";
-        }, {
-            readonly file: "store/claims/resolved-node-claims.ts";
-            readonly member: "insertUniqueBatch";
-        }];
-    }];
-};
 
 // @public
 type UniqueAlias<A extends string, Aliases extends AliasMap> = A extends keyof Aliases ? `Error: Alias '${A}' is already in use` : A;
@@ -11037,23 +10361,6 @@ type WriteFenceDeclaration = Readonly<{
 }> | Readonly<{
     mechanism: "caller-serialized";
 }>;
-
-// @public
-type WriteTransactionFenceEvidence = "reusable" | "per-write";
-
-// @public
-interface WriteTransactionSession {
-    // (undocumented)
-    aborted?: Readonly<{
-        error: unknown;
-    }>;
-    // (undocumented)
-    fenceEvidence: WriteTransactionFenceEvidence;
-    // (undocumented)
-    lock: GraphWriteLock | undefined;
-    // (undocumented)
-    wrote: boolean;
-}
 
 // (No @packageDocumentation comment for this package)
 

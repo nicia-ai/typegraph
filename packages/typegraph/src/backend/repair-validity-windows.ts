@@ -43,7 +43,7 @@ import type {
 } from "../query/compiler/schema";
 import { sql, type SqlFragment } from "../query/sql-fragment";
 import {
-  asCompiledRowsSql,
+  asCompiledReadRowsSql,
   asCompiledWriteStatementSql,
 } from "../query/sql-intent";
 import { statementExecutionMembers } from "./capabilities/bind";
@@ -266,7 +266,7 @@ async function countMatching(
   predicate: SqlFragment,
 ): Promise<number> {
   const rows = await target.execute<CountRow>(
-    asCompiledRowsSql(sql`
+    asCompiledReadRowsSql(sql`
       SELECT COUNT(*) AS matches
       FROM ${sql.identifier(table)}
       WHERE ${predicate}

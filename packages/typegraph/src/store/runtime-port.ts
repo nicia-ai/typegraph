@@ -50,6 +50,7 @@ import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 import { requireDefined } from "../utils/presence";
 import { type InternalGraphAlgorithms } from "./algorithms";
 import {
+  hasTransactionRuntimeRecord,
   type Operation,
   type OperationEntry,
   requireTransactionRuntime,
@@ -77,31 +78,23 @@ import {
 } from "./types";
 
 export const STORE_RUNTIME: unique symbol =
-  typeGraphGlobalSymbol("store-runtime-v2");
+  typeGraphGlobalSymbol("store-runtime-v3");
+
+declare const STORE_RUNTIME_HANDLE: unique symbol;
 
 /**
- * @internal Operations used by Store-owned views. The port is absent from the
- * public Store contract and non-enumerable at runtime. JavaScript reflection
- * can still discover symbol properties, so this is an unsupported internal
- * surface rather than a security boundary.
- *
- * A member that issues statements on a caller's behalf takes the caller's
- * {@link OperationEntry}: the root backend, or the {@link Operation} the
- * caller holds. It runs in that operation, of that operation's session, and
- * never opens a session of its own over a transaction its caller already
- * holds. An operation another copy of TypeGraph minted joins as a binding of
- * its own (`portOperationEntry`).
- *
- * `lockIdentityImportTarget` alone takes an import frame's narrow statement
- * projection, and opens no session.
- *
- * The port's symbol names its version (`store-runtime-v2`, under which the
- * members take an entry rather than the caller's transaction). A copy of
- * TypeGraph built against another version reads another symbol, finds no
- * port on this Store, and refuses it in {@link storeRuntime} before any
- * statement. Change the version whenever a member's call shape changes.
+ * Opaque handle carried under {@link STORE_RUNTIME} on a Store. Exposes no
+ * backend, session, or native transaction members.
  */
 export type StoreRuntime<G extends GraphDef> = Readonly<{
+  [STORE_RUNTIME_HANDLE]: G;
+}>;
+
+/**
+ * @internal Operations used by Store-owned views, stored privately behind the
+ * opaque {@link StoreRuntime} handle.
+ */
+export type InternalStoreRuntime<G extends GraphDef> = Readonly<{
   backend: GraphBackend;
   /** The Store's validated historical source, shared by all recorded reads. */
   recordedReadBinding?: RecordedReadBinding | undefined;
@@ -570,11 +563,11 @@ export type StoreRuntime<G extends GraphDef> = Readonly<{
 
 /** Optional scoped identity reads added after the original Store runtime port. */
 export function hasScopedIdentityReads<G extends GraphDef>(
-  runtime: StoreRuntime<G>,
-): runtime is StoreRuntime<G> &
+  runtime: InternalStoreRuntime<G>,
+): runtime is InternalStoreRuntime<G> &
   Required<
     Pick<
-      StoreRuntime<G>,
+      InternalStoreRuntime<G>,
       | "identityAssertionsTouchingAtTarget"
       | "interchangeIdentityAssertionsByIdsAtTarget"
     >
@@ -585,6 +578,33 @@ export function hasScopedIdentityReads<G extends GraphDef>(
   );
 }
 
+const STORE_RUNTIME_RECORDS: unique symbol = typeGraphGlobalSymbol(
+  "store-runtime-records-v1",
+);
+const globalWithStoreRuntimeRecords = globalThis as typeof globalThis &
+  Readonly<{
+    [STORE_RUNTIME_RECORDS]?: WeakMap<object, InternalStoreRuntime<GraphDef>>;
+  }>;
+const storeRuntimeRecords =
+  globalWithStoreRuntimeRecords[STORE_RUNTIME_RECORDS] ??
+  (() => {
+    const storeRuntimeRegistry = new WeakMap<
+      object,
+      InternalStoreRuntime<GraphDef>
+    >();
+    Object.defineProperty(
+      globalWithStoreRuntimeRecords,
+      STORE_RUNTIME_RECORDS,
+      {
+        configurable: false,
+        enumerable: false,
+        value: storeRuntimeRegistry,
+        writable: false,
+      },
+    );
+    return storeRuntimeRegistry;
+  })();
+
 /**
  * THE refusal of a Store whose runtime port this copy of TypeGraph cannot
  * read: a Store another port version built (see {@link StoreRuntime}), or an
@@ -593,14 +613,16 @@ export function hasScopedIdentityReads<G extends GraphDef>(
  */
 export function storeRuntime<G extends GraphDef>(
   store: Readonly<{ [STORE_RUNTIME]?: StoreRuntime<G> }>,
-): StoreRuntime<G> {
-  const runtime = store[STORE_RUNTIME];
+): InternalStoreRuntime<G> {
+  const handle = store[STORE_RUNTIME];
+  const runtime =
+    handle === undefined ? undefined : storeRuntimeRecords.get(handle);
   if (runtime === undefined) {
     throw new TypeError(
       "Cannot access this Store's runtime port. The Store may come from an incompatible TypeGraph version.",
     );
   }
-  return runtime;
+  return runtime as unknown as InternalStoreRuntime<G>;
 }
 
 /**
@@ -666,16 +688,22 @@ const storeCopyInterchanges =
   })();
 
 /**
- * @internal Records `runtime` as the port of a Store this copy of TypeGraph
- * built, with this copy's interchange entry points bound to that Store.
- * Called once, by the Store constructor, on the port it assigns.
+ * @internal Mints an opaque frozen {@link StoreRuntime} handle backed by
+ * `runtime`, registers it as built by this copy of TypeGraph, and associates
+ * this copy's interchange entry points with that handle.
  */
-export function registerOwnStoreRuntime<G extends GraphDef>(
-  runtime: StoreRuntime<G>,
+export function createStoreRuntimeHandle<G extends GraphDef>(
+  runtime: InternalStoreRuntime<G>,
   interchange: StoreCopyInterchange,
-): void {
-  ownStoreRuntimes.add(runtime);
-  storeCopyInterchanges.set(runtime, interchange);
+): StoreRuntime<G> {
+  const handle = Object.freeze({}) as unknown as StoreRuntime<G>;
+  storeRuntimeRecords.set(
+    handle,
+    runtime as unknown as InternalStoreRuntime<GraphDef>,
+  );
+  ownStoreRuntimes.add(handle);
+  storeCopyInterchanges.set(handle, interchange);
+  return handle;
 }
 
 /**
@@ -690,8 +718,8 @@ export function registerOwnStoreRuntime<G extends GraphDef>(
 export function isOwnStore<G extends GraphDef>(
   store: Readonly<{ [STORE_RUNTIME]?: StoreRuntime<G> }>,
 ): boolean {
-  const runtime = store[STORE_RUNTIME];
-  return runtime !== undefined && ownStoreRuntimes.has(runtime);
+  const handle = store[STORE_RUNTIME];
+  return handle !== undefined && ownStoreRuntimes.has(handle);
 }
 
 /**
@@ -712,9 +740,10 @@ export function isOwnStore<G extends GraphDef>(
 export function anotherCopyInterchange<G extends GraphDef>(
   store: Readonly<{ [STORE_RUNTIME]?: StoreRuntime<G> }>,
 ): StoreCopyInterchange | undefined {
-  const runtime = storeRuntime(store);
-  if (ownStoreRuntimes.has(runtime)) return undefined;
-  const owningCopy = storeCopyInterchanges.get(runtime);
+  storeRuntime(store);
+  const handle = requireDefined(store[STORE_RUNTIME]);
+  if (ownStoreRuntimes.has(handle)) return undefined;
+  const owningCopy = storeCopyInterchanges.get(handle);
   if (owningCopy === undefined) {
     // A Store whose copy registered no entry points under this call shape.
     throw new TypeError(
@@ -759,6 +788,27 @@ export function storeQueryBackend<G extends GraphDef>(
 ): GraphBackend {
   return storeRuntime(store).queryBackend(target);
 }
+
+/**
+ * @internal Operations held privately behind a transaction context's opaque
+ * {@link TransactionRuntime} handle.
+ */
+export type InternalTransactionRuntime = Readonly<{
+  backend: StoreTransactionBackend;
+  deleteNodeWithPolicy: (
+    work: Readonly<{ kind: string; id: string }>,
+    policy?: NodeDeletePolicy,
+  ) => Promise<void>;
+  reviveNode: (work: Readonly<{ kind: string; id: string }>) => Promise<void>;
+  acquireWriteFences: (
+    refusal: Readonly<{ operation: string; suggestion: string }>,
+  ) => Promise<void>;
+  refuseReadOnlyWriteFences?: (
+    refusal: Readonly<{ operation: string; suggestion: string }>,
+  ) => void;
+  acquireReadFences: (operation: string) => Promise<void>;
+  assertWritable: (operation: string) => void;
+}>;
 
 type TransactionRuntimePort = Readonly<{
   [TRANSACTION_RUNTIME]?: TransactionRuntime;
@@ -806,12 +856,14 @@ export function transactionChildSurfaceCarrier(
  * while a call started beside it through `transaction` itself still is.
  */
 export function transactionChildSurface(
-  transaction: Readonly<{ [TRANSACTION_RUNTIME]?: object }>,
+  transaction: TransactionRuntimePort,
   parent: Operation,
 ): TransactionChildSurface {
-  const runtime: Readonly<{
-    [TRANSACTION_CHILD_SURFACE]?: TransactionChildSurfaceBuilder;
-  }> = requireTransactionRuntime(transaction);
+  const runtime = requireTransactionRuntime<
+    Readonly<{
+      [TRANSACTION_CHILD_SURFACE]?: TransactionChildSurfaceBuilder;
+    }>
+  >(transaction);
   const build = runtime[TRANSACTION_CHILD_SURFACE];
   if (build === undefined) {
     throw new TypeError(
@@ -842,7 +894,7 @@ const storeRuntimeTokens = new WeakMap<object, symbol>();
 
 /** The identity token of one Store runtime, minted on first use. */
 function storeRuntimeToken<G extends GraphDef>(
-  runtime: StoreRuntime<G>,
+  runtime: InternalStoreRuntime<G>,
 ): symbol {
   const existing = storeRuntimeTokens.get(runtime);
   if (existing !== undefined) return existing;
@@ -915,7 +967,8 @@ export function isTransactionContext(
   value: unknown,
 ): value is TransactionRuntimePort {
   if (typeof value !== "object" || value === null) return false;
-  return (value as TransactionRuntimePort)[TRANSACTION_RUNTIME] !== undefined;
+  const handle = (value as TransactionRuntimePort)[TRANSACTION_RUNTIME];
+  return handle !== undefined && hasTransactionRuntimeRecord(handle);
 }
 
 /**
@@ -986,7 +1039,8 @@ export async function runInTransactionContext<
 export function transactionBackend(
   transaction: TransactionRuntimePort,
 ): StoreTransactionBackend {
-  return requireTransactionRuntime(transaction).backend;
+  return requireTransactionRuntime<InternalTransactionRuntime>(transaction)
+    .backend;
 }
 
 /**
@@ -1009,10 +1063,9 @@ export function transactionDeleteNodeWithPolicy(
   work: Readonly<{ kind: string; id: string }>,
   policy?: NodeDeletePolicy,
 ): Promise<void> {
-  return requireTransactionRuntime(transaction).deleteNodeWithPolicy(
-    work,
-    policy,
-  );
+  return requireTransactionRuntime<InternalTransactionRuntime>(
+    transaction,
+  ).deleteNodeWithPolicy(work, policy);
 }
 
 /**
@@ -1028,7 +1081,9 @@ export function transactionReviveNode(
   transaction: TransactionRuntimePort,
   work: Readonly<{ kind: string; id: string }>,
 ): Promise<void> {
-  return requireTransactionRuntime(transaction).reviveNode(work);
+  return requireTransactionRuntime<InternalTransactionRuntime>(
+    transaction,
+  ).reviveNode(work);
 }
 
 /**
@@ -1049,7 +1104,8 @@ export function transactionWriteFences(
   transaction: TransactionRuntimePort,
   refusal: Readonly<{ operation: string; suggestion: string }>,
 ): () => Promise<void> {
-  const runtime = requireTransactionRuntime(transaction);
+  const runtime =
+    requireTransactionRuntime<InternalTransactionRuntime>(transaction);
   runtime.refuseReadOnlyWriteFences?.(refusal);
   return () => runtime.acquireWriteFences(refusal);
 }
@@ -1063,7 +1119,9 @@ export function transactionAssertWritable(
   transaction: TransactionRuntimePort,
   operation: string,
 ): void {
-  requireTransactionRuntime(transaction).assertWritable(operation);
+  requireTransactionRuntime<InternalTransactionRuntime>(
+    transaction,
+  ).assertWritable(operation);
 }
 
 /**
@@ -1079,5 +1137,7 @@ export function transactionAcquireReadFences(
   transaction: TransactionRuntimePort,
   operation: string,
 ): Promise<void> {
-  return requireTransactionRuntime(transaction).acquireReadFences(operation);
+  return requireTransactionRuntime<InternalTransactionRuntime>(
+    transaction,
+  ).acquireReadFences(operation);
 }

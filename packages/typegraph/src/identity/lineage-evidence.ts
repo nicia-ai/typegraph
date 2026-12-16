@@ -16,7 +16,7 @@
  */
 import { type SqlSchema } from "../query/compiler/schema";
 import { sql } from "../query/sql-fragment";
-import { asCompiledRowsSql } from "../query/sql-intent";
+import { asCompiledReadRowsSql } from "../query/sql-intent";
 import { chunk } from "../utils/array";
 import { referenceCondition, refKey } from "./service-read";
 import {
@@ -56,7 +56,7 @@ async function readEverAssertedSameEndpoints(
   const endpoints: PlainNodeRef[] = [];
   for (const referenceChunk of chunk(references, chunkSize)) {
     const rows = await target.execute<RawAssertionEndpointsRow>(
-      asCompiledRowsSql(sql`
+      asCompiledReadRowsSql(sql`
         SELECT DISTINCT a_kind, a_id, b_kind, b_id
         FROM ${schema.recordedIdentityAssertionsTable}
         WHERE graph_id = ${graphId}
@@ -97,7 +97,7 @@ async function readEverRecordedSameIdReferences(
       sql`, `,
     );
     const rows = await target.execute<RawNodeReferenceRow>(
-      asCompiledRowsSql(sql`
+      asCompiledReadRowsSql(sql`
         SELECT DISTINCT kind, id
         FROM ${schema.recordedNodesTable}
         WHERE graph_id = ${graphId} AND id IN (${idList})

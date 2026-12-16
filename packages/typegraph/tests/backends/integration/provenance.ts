@@ -2770,30 +2770,9 @@ export function registerProvenanceIntegrationTests(
       await expect(sourceFlag(store, dropSource.id)).resolves.toBe(false);
     });
 
-    it.for([
-      {
-        label: "one miss",
-        forcedMisses: 1,
-        expected: {
-          transition: "resolved",
-          subsequent: 2,
-          commit: "callback returned",
-          sourceRetracted: false,
-        },
-      },
-      {
-        label: "exhausted",
-        forcedMisses: 2,
-        expected: {
-          transition: { stableRowFailure: true, causedByLastMiss: true },
-          subsequent: { code: "TRANSACTION_DOOMED", causedByTransition: true },
-          commit: { code: "TRANSACTION_DOOMED", causedByTransition: true },
-          sourceRetracted: true,
-        },
-      },
-    ])(
-      "unRetract preserves the typed no-row replan ($label)",
-      async ({ forcedMisses, expected }) => {
+    it.for([1, 2])(
+      "unRetract stops after one unproved no-row when its attempt unit is unavailable (budget %s)",
+      async (forcedMisses) => {
         const root = context.getBackend();
         const misses: unknown[] = [];
         let attempts = 0;
@@ -2855,8 +2834,8 @@ export function registerProvenanceIntegrationTests(
           })
           .catch((error: unknown) => error);
 
-        expect(attempts).toBe(2);
-        expect(misses).toHaveLength(forcedMisses);
+        expect(attempts).toBe(1);
+        expect(misses).toHaveLength(1);
         for (const miss of misses) {
           expect(miss).toMatchObject({
             details: { reason: "no_row_returned" },
@@ -2875,16 +2854,19 @@ export function registerProvenanceIntegrationTests(
           transition:
             transition instanceof DatabaseOperationError ?
               {
-                stableRowFailure: transition.message.includes(
-                  "could not be applied to a stable row",
-                ),
-                causedByLastMiss: transition.cause === misses.at(-1),
+                noRow: transition.details.reason === "no_row_returned",
+                sameAsMiss: transition === misses[0],
               }
             : transition,
           subsequent: observeOutcome(subsequent),
           commit: observeOutcome(commit),
           sourceRetracted: await sourceFlag(store, dropSource.id),
-        }).toEqual(expected);
+        }).toEqual({
+          transition: { noRow: true, sameAsMiss: true },
+          subsequent: { code: "TRANSACTION_DOOMED", causedByTransition: true },
+          commit: { code: "TRANSACTION_DOOMED", causedByTransition: true },
+          sourceRetracted: true,
+        });
       },
     );
 

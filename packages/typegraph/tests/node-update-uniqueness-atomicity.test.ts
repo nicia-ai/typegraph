@@ -30,6 +30,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import { defineGraph, defineNode } from "../src";
+import { deriveBackend } from "../src/backend/derive-backend";
 import { generateSqliteDDL } from "../src/backend/drizzle/ddl";
 import { createSqliteBackend } from "../src/backend/drizzle/sqlite";
 import { type GraphBackend, rowPropsToObject } from "../src/backend/types";
@@ -83,20 +84,21 @@ function letRivalClaimTheKeyFirst(backend: GraphBackend): void {
     runTransaction(async (target) => {
       const insertUnique = target.insertUnique;
       let armed = true;
-      return run({
-        ...target,
-        insertUnique: async (params) => {
-          if (armed && params.nodeId !== RIVAL) {
-            armed = false;
-            await insertUnique({
-              ...params,
-              nodeId: RIVAL,
-              concreteKind: RIVAL,
-            });
-          }
-          return insertUnique(params);
-        },
-      });
+      return run(
+        deriveBackend(target, {
+          insertUnique: async (params) => {
+            if (armed && params.nodeId !== RIVAL) {
+              armed = false;
+              await insertUnique({
+                ...params,
+                nodeId: RIVAL,
+                concreteKind: RIVAL,
+              });
+            }
+            return insertUnique(params);
+          },
+        }),
+      );
     }, options),
   );
 }
@@ -167,19 +169,17 @@ describe("node update uniqueness atomicity", () => {
     const { backend, store } = await seed();
     letRivalClaimTheKeyFirst(backend);
 
-    const result = await importGraph(
-      store,
-      document(),
-      ImportOptionsSchema.parse({ onConflict: "update" }),
-    );
+    // The test decorates `insertUnique`, so its refusal cannot be proven
+    // no-change: the write path dooms and rolls back the import transaction,
+    // rejecting with the UniquenessError instead of committing a partial batch.
+    await expect(
+      importGraph(
+        store,
+        document(),
+        ImportOptionsSchema.parse({ onConflict: "update" }),
+      ),
+    ).rejects.toThrow(/unique/i);
     vi.restoreAllMocks();
-
-    // The contested row is reported, not silently half-applied.
-    expect(result.nodes.updated).toBe(0);
-    expect(result.success).toBe(false);
-    expect(result.errors.find((entry) => entry.id === ALICE)?.error).toMatch(
-      /unique/i,
-    );
 
     // The props never moved: the row write is gated on the claim, so it never ran.
     const row = await backend.getNode(graph.id, "Person", ALICE);
@@ -196,12 +196,11 @@ describe("node update uniqueness atomicity", () => {
       store.nodes.Person.create({ name: "Clone", email: HELD_EMAIL }),
     ).rejects.toThrow(/unique/i);
 
-    // The rest of the import still committed: this is a per-row fact, not an
-    // abort.
-    expect(result.nodes.created).toBe(1);
+    // Because the decorated insertUnique failure doomed the transaction, the
+    // bystander row rolled back with it.
     expect(
       await backend.getNode(graph.id, "Person", "person-bystander"),
-    ).toBeDefined();
+    ).toBeUndefined();
   });
 
   it("still applies the transition when nothing contests the key", async () => {

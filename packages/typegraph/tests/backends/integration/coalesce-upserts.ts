@@ -14,7 +14,7 @@ import {
 import { createSqlSchema } from "../../../src/query/compiler/schema";
 import { sql } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
-import { STORE_RUNTIME } from "../../../src/store/runtime-port";
+import { storeBackend } from "../../../src/store/runtime-port";
 import { canonicalizeDatabaseTimestamp } from "../../../src/utils/date";
 import { requireDefined } from "../../../src/utils/presence";
 import {
@@ -81,7 +81,7 @@ async function countRecordedRows(
   kind: string,
   id: string,
 ): Promise<number> {
-  const backend = store[STORE_RUNTIME].backend;
+  const backend = storeBackend(store);
   const schema = createSqlSchema(backend.tableNames);
   const table =
     entity === "node" ? schema.recordedNodesTable : schema.recordedEdgesTable;

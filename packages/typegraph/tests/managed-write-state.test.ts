@@ -16,6 +16,8 @@ import {
   defineGraph,
   defineNode,
 } from "../src";
+import { deriveBackend } from "../src/backend/derive-backend";
+import { unwrapTransactionGate } from "../src/backend/transaction-gate";
 import {
   applyMergePlanInTransaction,
   branch,
@@ -95,9 +97,16 @@ describe("managed write state on the transaction session", () => {
     const ctx = writeContext(schemaVersion);
 
     const observed = await backend.transaction(async (transaction) => {
-      const session = openTransactionSession(transaction);
+      let fenceCalls = 0;
+      const lockSchema = requireDefined(transaction.lockSchemaVersionForWrite);
+      const observedTx = deriveBackend(transaction, {
+        lockSchemaVersionForWrite: (params) => {
+          fenceCalls += 1;
+          return lockSchema(params);
+        },
+      });
+      const session = openTransactionSession(observedTx);
       const first = enterOperation(session);
-      const fence = vi.spyOn(first.backend, "lockSchemaVersionForWrite");
       return withWriteTransactionSession(
         session,
         first.backend,
@@ -107,21 +116,23 @@ describe("managed write state on the transaction session", () => {
         async () => {
           const leasedBefore = hasLeasedSchemaFence(ctx, first);
           await lockSchemaVersionForStoreWrite(ctx, first);
-          const afterFirstCall = fence.mock.calls.length;
+          const afterFirstCall = fenceCalls;
 
           const next: Operation = enterOperation(session);
           const leasedForNext = hasLeasedSchemaFence(ctx, next);
           await lockSchemaVersionForStoreWrite(ctx, next);
-          const afterNextCall = fence.mock.calls.length;
+          const afterNextCall = fenceCalls;
 
           // Another session over the SAME transaction object: a second
           // binding of the transaction, as a target joining through a public
           // signature is.
-          const other = enterOperation(openTransactionSession(transaction));
-          const sameObject = other.backend === first.backend;
+          const other = enterOperation(openTransactionSession(observedTx));
+          const sameObject =
+            unwrapTransactionGate(other.backend) ===
+            unwrapTransactionGate(first.backend);
           const leasedForOther = hasLeasedSchemaFence(ctx, other);
           await lockSchemaVersionForStoreWrite(ctx, other);
-          const afterOtherCall = fence.mock.calls.length;
+          const afterOtherCall = fenceCalls;
           return {
             sameObject,
             leasedBefore,

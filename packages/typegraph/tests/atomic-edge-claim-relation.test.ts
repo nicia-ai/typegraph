@@ -460,30 +460,30 @@ function requireClaim(
 describe.each(DIALECTS)(
   "incumbent order on %s",
   (_dialectName, tables, dialect) => {
-    it.each([
-      [
-        "buildReadEdgeClaimIncumbents",
-        (entries: readonly ClaimEdgeCardinalityParams[]) =>
-          buildReadEdgeClaimIncumbents(tables, dialectOf(tables), entries)[0],
-      ],
-      [
-        "buildLockEdgeClaimGuarded",
-        (entries: readonly ClaimEdgeCardinalityParams[]) =>
-          buildLockEdgeClaimGuarded(
-            tables,
-            dialectOf(tables),
-            requireClaim(entries),
-            TIMESTAMP,
-          ),
-      ],
-    ] as const)("%s orders by code point", (_name, build) => {
-      const statement = build([claim(0, "one")]);
+    it("buildReadEdgeClaimIncumbents orders by code point", () => {
+      const statement = buildReadEdgeClaimIncumbents(
+        tables,
+        dialectOf(tables),
+        [claim(0, "one")],
+      )[0];
       if (statement === undefined) throw new Error("no statement");
       const rendered = render(dialect, statement).sql;
 
       expect(rendered.includes('COLLATE "C"')).toBe(
         dialectOf(tables) === "postgres",
       );
+    });
+
+    it("buildLockEdgeClaimGuarded guards the insert with WHERE NOT EXISTS", () => {
+      const statement = buildLockEdgeClaimGuarded(
+        tables,
+        dialectOf(tables),
+        requireClaim([claim(0, "one")]),
+        TIMESTAMP,
+      );
+      const rendered = render(dialect, statement).sql;
+
+      expect(rendered).toContain("WHERE NOT EXISTS");
     });
   },
 );

@@ -90,6 +90,7 @@ import {
 import { sql } from "../../../query/sql-fragment";
 import {
   carriesEngineSqlState,
+  errorChain,
   isPostgresFailedTransactionError,
   isTransactionOutcomeUnknown,
 } from "../../../utils/sql-errors";
@@ -97,10 +98,11 @@ import {
   type NativeTransactionReleasePort,
   registerNativeTransactionRelease,
 } from "../../native-transaction-release";
+import { isEngineAbortRefusal } from "../../transaction-decision";
 import {
   type AnyPgDatabase,
   type AnyPgTransaction,
-  createPostgresExecutionAdapter,
+  createPostgresExecutionAdapterOn,
   getPgliteClient,
   getPinnedPostgresTransactionClient,
   getPinnedPostgresTransactionConnection,
@@ -110,6 +112,7 @@ import {
   replacePinnedPostgresTransactionClient,
 } from "./postgres-execution";
 import { createSerialExecutionAdapter } from "./statement-queue";
+import { ROOT_EXECUTION } from "./transaction-execution";
 
 /**
  * The transaction-local setting that carries the marker. Namespaced so it
@@ -685,6 +688,14 @@ function ignoreSettlement(): void {
  * - node-postgres, neon-serverless and PGlite (`query`): the plant is sent
  *   once every statement already handed to the client has settled, and every
  *   statement handed to the client meanwhile waits for the plant first.
+ *
+ * Its two driver sends are named exceptions to the admit-then-dispatch
+ * primitive (`RAW_SEND_EXCEPTIONS` in
+ * tests/transaction-execution-boundary.test.ts): the plant is the opener's
+ * own evidence statement, never a dispatch of the transaction it witnesses,
+ * is sent at most once per release, is ordered by {@link SendGate} rather
+ * than by the primitive, and its outcome is read from `COMMIT`'s reply, so it
+ * must not record a doom on the transaction.
  */
 function sendPlant(
   statement: string,
@@ -765,8 +776,11 @@ async function createTransactionEvidence(
   observed: ObservedClient | undefined,
   plantUpFront: boolean,
 ): Promise<TransactionEvidenceSession> {
+  // The evidence statements are the opener's own, never dispatches of the
+  // transaction they witness (bootstrap; pinned by
+  // tests/root-execution-boundary.test.ts).
   const session = createSerialExecutionAdapter(
-    createPostgresExecutionAdapter(transaction),
+    createPostgresExecutionAdapterOn(ROOT_EXECUTION, transaction),
     getPinnedPostgresTransactionConnection(transaction) ?? transaction,
   );
   // This attempt's marker value, once something planted it.
@@ -907,8 +921,10 @@ async function createTransactionEvidence(
  * Without a raw-SQL port handed out:
  *
  * - a statement refused because the transaction was already aborted
- *   (`25P02`), wherever it surfaced, is the rolled-back transaction it
- *   reveals (`detectedBy: "refused-statement"`);
+ *   (`25P02`, or TypeGraph's own refusal of it before the driver when the
+ *   abort is this attempt's own, {@link isOwnEngineAbortRefusal}), wherever
+ *   it surfaced, is the rolled-back transaction it reveals
+ *   (`detectedBy: "refused-statement"`);
  * - the driver rolling back and rethrowing a failure the transaction's own
  *   statements met, rather than committing (postgres-js), is the rolled-back
  *   transaction it reports (`detectedBy: "driver"`);
@@ -939,7 +955,9 @@ function attemptFailure(
     typeof error === "object" &&
     error !== null &&
     evidence.failures.has(error);
-  const refusedAsAborted = isPostgresFailedTransactionError(error);
+  const refusedAsAborted =
+    isPostgresFailedTransactionError(error) ||
+    isOwnEngineAbortRefusal(evidence, error);
   if (evidence.released) {
     if (refusedAsAborted) {
       return releasedAttemptFailed(evidence.firstEngineError ?? error);
@@ -951,6 +969,32 @@ function attemptFailure(
   if (substitutedByDriver) return rolledBack(evidence, "driver");
   if (refusedAsAborted) return rolledBack(evidence, "refused-statement");
   return error;
+}
+
+/**
+ * Whether `error` is TypeGraph's refusal of a statement because the engine
+ * had aborted the transaction ({@link isEngineAbortRefusal}) AND that abort
+ * is this attempt's: the engine failure the refusal carries as its cause is
+ * one this attempt's own client returned (`evidence.failures`, recorded by
+ * the attempt's statement observer). The marker says why the refusal was
+ * made, not which transaction earned it; a refusal another transaction
+ * earned, rethrown from this attempt's callback, is not evidence about this
+ * attempt and propagates as the callback's own error.
+ */
+function isOwnEngineAbortRefusal(
+  evidence: AttemptEvidence,
+  error: unknown,
+): boolean {
+  if (!isEngineAbortRefusal(error)) return false;
+  for (const link of errorChain(Reflect.get(error as object, "cause"))) {
+    if (
+      typeof link === "object" &&
+      link !== null &&
+      evidence.failures.has(link)
+    )
+      return true;
+  }
+  return false;
 }
 
 /**

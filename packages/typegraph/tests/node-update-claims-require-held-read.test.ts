@@ -25,6 +25,7 @@ import {
 } from "../src";
 import { backendKeys, deriveBackend } from "../src/backend/derive-backend";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
+import { TransactionDoomedError } from "../src/errors";
 
 const Tag = defineNode("Tag", {
   schema: z.object({ name: z.string(), note: z.string().optional() }),
@@ -297,23 +298,29 @@ describe("an update of a claimed kind through an interactive backend that does n
     await seed.nodes.Tag.create({ name: "before" }, { id: "tag" });
     const [store] = await createStoreWithSchema(graph, backend);
 
+    // `customBackend()` wraps every member including `getNodes`; the
+    // `bulkUpsertById` refusal follows that decorated partition read, which is
+    // effect-bearing under CONTRACT.md Terms + G2, so settlement dooms the
+    // transaction and writes nothing.
     const caught: unknown[] = [];
-    await store.transaction(async (tx) => {
-      for (const run of [
-        () => tx.nodes.Tag.update("tag" as never, { name: "moved" }),
-        () =>
-          tx.nodes.Tag.bulkUpsertById([
-            { id: "tag", props: { name: "moved" } },
-            { id: "fresh", props: { name: "fresh" } },
-          ]),
-      ]) {
-        try {
-          await run();
-        } catch (error) {
-          caught.push(codeOf(error));
+    await expect(
+      store.transaction(async (tx) => {
+        for (const run of [
+          () => tx.nodes.Tag.update("tag" as never, { name: "moved" }),
+          () =>
+            tx.nodes.Tag.bulkUpsertById([
+              { id: "tag", props: { name: "moved" } },
+              { id: "fresh", props: { name: "fresh" } },
+            ]),
+        ]) {
+          try {
+            await run();
+          } catch (error) {
+            caught.push(codeOf(error));
+          }
         }
-      }
-    });
+      }),
+    ).rejects.toBeInstanceOf(TransactionDoomedError);
 
     expect({
       caught,

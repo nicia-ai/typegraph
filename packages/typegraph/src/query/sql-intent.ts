@@ -18,7 +18,7 @@ export function asCompiledRowsSql(query: SqlFragment): CompiledRowsSql {
 }
 
 export function asCompiledSelectSql(query: SqlFragment): CompiledSelectSql {
-  return asCompiledRowsSql(query);
+  return asCompiledReadRowsSql(query);
 }
 
 export function asCompiledStatementSql(
@@ -56,6 +56,8 @@ type SqlIntentRegistry = Readonly<{
   annIndexScanQueries: WeakMap<SqlFragment, readonly string[]>;
   forceCustomPlanQueries: WeakSet<SqlFragment>;
   writeIntentQueries?: WeakSet<SqlFragment>;
+  readIntentQueries?: WeakSet<SqlFragment>;
+  controlIntentQueries?: WeakSet<SqlFragment>;
 }>;
 
 const SQL_INTENT_REGISTRY: unique symbol = typeGraphGlobalSymbol(
@@ -121,6 +123,75 @@ export function asCompiledWriteStatementSql(
 export function asCompiledWriteRowsSql(query: SqlFragment): CompiledRowsSql {
   writeIntentQueries.add(query);
   return asCompiledRowsSql(query);
+}
+
+// Statements library code runs through a raw-SQL member as transaction control
+// (savepoints, session settings, liveness probes). Extended onto a registry
+// another package instance initialized, as above.
+const controlIntentQueries =
+  sqlIntentRegistry.controlIntentQueries ?? new WeakSet<SqlFragment>();
+if (sqlIntentRegistry.controlIntentQueries === undefined)
+  Object.defineProperty(sqlIntentRegistry, "controlIntentQueries", {
+    value: controlIntentQueries,
+  });
+
+/**
+ * Marks a statement library code runs through a raw-SQL member as a
+ * transaction-control statement (savepoints, session settings, liveness
+ * probes) so the transaction statement gate classifies it as control rather
+ * than effect-bearing.
+ */
+export function asCompiledControlStatementSql(
+  query: SqlFragment,
+): CompiledStatementSql {
+  controlIntentQueries.add(query);
+  return asCompiledStatementSql(query);
+}
+
+/**
+ * {@link asCompiledControlStatementSql} for a control query that returns rows
+ * (for example, a liveness probe `SELECT 1` or advisory lock acquisition).
+ */
+export function asCompiledControlRowsSql(query: SqlFragment): CompiledRowsSql {
+  controlIntentQueries.add(query);
+  return asCompiledRowsSql(query);
+}
+
+/** Whether library code marked `query` as a transaction-control statement. */
+export function hasControlIntent(query: unknown): boolean {
+  return (
+    typeof query === "object" &&
+    query !== null &&
+    controlIntentQueries.has(query as SqlFragment)
+  );
+}
+
+// Statements library code runs through a raw-SQL member as a read (`SELECT`).
+// Extended onto a registry another package instance initialized, as above.
+const readIntentQueries =
+  sqlIntentRegistry.readIntentQueries ?? new WeakSet<SqlFragment>();
+if (sqlIntentRegistry.readIntentQueries === undefined)
+  Object.defineProperty(sqlIntentRegistry, "readIntentQueries", {
+    value: readIntentQueries,
+  });
+
+/**
+ * Marks a rows-returning statement library code runs through `execute` as a
+ * read so the transaction statement gate classifies it as `"read"` instead of
+ * failing closed as effect-bearing.
+ */
+export function asCompiledReadRowsSql(query: SqlFragment): CompiledRowsSql {
+  readIntentQueries.add(query);
+  return asCompiledRowsSql(query);
+}
+
+/** Whether library code marked `query` as a read ({@link asCompiledReadRowsSql}). */
+export function hasReadIntent(query: unknown): boolean {
+  return (
+    typeof query === "object" &&
+    query !== null &&
+    readIntentQueries.has(query as SqlFragment)
+  );
 }
 
 /** Whether library code marked `query` as a write ({@link asCompiledWriteStatementSql}). */

@@ -1488,8 +1488,56 @@ export function registerTransactionSessionHazardTests(
 
       const gated = gatedBackend(root, { withoutTransactionStatements: true });
       const narrowed = createStore(graph, gated.backend);
-      await narrowed.transaction(async (tx) => {
-        const mark = gated.calls.length;
+      // `gatedBackend` decorates `getNodes`/`getEdges`, which are effect-bearing
+      // under CONTRACT.md Terms + G2; refusing after calling a decorated member
+      // therefore dooms the transaction at settlement.
+      await expect(
+        narrowed.transaction(async (tx) => {
+          const mark = gated.calls.length;
+          expect(
+            await refusalOf(
+              tx.nodes.HzNote.bulkHardDelete([first.id, second.id]),
+            ),
+          ).toEqual(STATEMENT_EXECUTION_REFUSAL);
+          expect(
+            gated.calls
+              .slice(mark)
+              .filter((call) => call.startsWith("hardDelete")),
+          ).toEqual([]);
+        }),
+      ).rejects.toBeInstanceOf(TransactionDoomedError);
+      await expect(
+        narrowed.transaction(async (tx) => {
+          const mark = gated.calls.length;
+          expect(
+            await refusalOf(tx.edges.hzLinks.bulkHardDelete([right.id])),
+          ).toEqual(STATEMENT_EXECUTION_REFUSAL);
+          expect(
+            gated.calls
+              .slice(mark)
+              .filter((call) => call.startsWith("hardDelete")),
+          ).toEqual([]);
+        }),
+      ).rejects.toBeInstanceOf(TransactionDoomedError);
+      // On an undecorated target lacking only `executeStatement`, the bundled
+      // pre-reads remain side-effect-free, so both refusals keep the
+      // transaction usable (CONTRACT.md G1).
+      const undecoratedNarrowed = createStore(
+        graph,
+        deriveBackend(root, {
+          transaction: (callback, options) =>
+            root.transaction(
+              (raw) =>
+                callback(
+                  projectBackendWithout(raw, [
+                    "executeStatement",
+                  ]) as unknown as TransactionBackend,
+                ),
+              options,
+            ),
+        }),
+      );
+      await undecoratedNarrowed.transaction(async (tx) => {
         expect(
           await refusalOf(
             tx.nodes.HzNote.bulkHardDelete([first.id, second.id]),
@@ -1498,11 +1546,6 @@ export function registerTransactionSessionHazardTests(
         expect(
           await refusalOf(tx.edges.hzLinks.bulkHardDelete([right.id])),
         ).toEqual(STATEMENT_EXECUTION_REFUSAL);
-        expect(
-          gated.calls
-            .slice(mark)
-            .filter((call) => call.startsWith("hardDelete")),
-        ).toEqual([]);
         await expect(tx.nodes.HzNote.count()).resolves.toBe(4);
       });
       await expect(
@@ -2525,15 +2568,20 @@ export function registerTransactionSessionHazardTests(
         await source.store.nodes.HzItem.create({ label: "m1" }, { id: "m1" });
         artifact = await planMerge(target, [source]);
         const mark = gated.trace.length;
-        const unit = await target.transaction(async (tx) => {
-          captured = tx;
-          const status = await statusOf(
-            tx.nodes.HzItem.bulkHardDelete([asNodeId("s1")]),
-          );
-          // The apply settles inside the callback that started it.
-          await apply;
-          return status;
-        });
+        // `gatedBackend` decorates pre-savepoint reads (`getNodes`/`findEdges`),
+        // which are effect-bearing under CONTRACT.md Terms + G2; failing inside
+        // the savepoint therefore dooms the transaction at settlement.
+        let unit: Status | undefined;
+        await expect(
+          target.transaction(async (tx) => {
+            captured = tx;
+            unit = await statusOf(
+              tx.nodes.HzItem.bulkHardDelete([asNodeId("s1")]),
+            );
+            // The apply settles inside the callback that started it.
+            await apply;
+          }),
+        ).rejects.toBeInstanceOf(TransactionDoomedError);
         const error = await requireDefined(apply);
         expect({
           unit,
@@ -2665,20 +2713,23 @@ export function registerTransactionSessionHazardTests(
         await store.nodes.HzItem.bulkCreate([
           { props: { label: "s1" }, id: "s1" },
         ]);
-        const result = await store.transaction(async (tx) => {
-          const unit = statusOf(
-            tx.nodes.HzItem.bulkHardDelete([asNodeId("s1")]),
-          );
-          // Started while the unit's savepoint is open.
-          await insideUnit.opened;
-          sibling = refusalOf(
-            tx.nodes.HzNote.create({ body: "sibling" }, { id: "sibling" }),
-          );
-          siblingStarted.open();
-          return { unit: await unit, sibling: await sibling };
-        });
+        let result: Readonly<{ unit: Status; sibling: Refusal }> | undefined;
+        await expect(
+          store.transaction(async (tx) => {
+            const unit = statusOf(
+              tx.nodes.HzItem.bulkHardDelete([asNodeId("s1")]),
+            );
+            // Started while the unit's savepoint is open.
+            await insideUnit.opened;
+            sibling = refusalOf(
+              tx.nodes.HzNote.create({ body: "sibling" }, { id: "sibling" }),
+            );
+            siblingStarted.open();
+            result = { unit: await unit, sibling: await sibling };
+          }),
+        ).rejects.toBeInstanceOf(TransactionDoomedError);
         expect({
-          ...result,
+          ...requireDefined(result),
           siblingStatements: statementsMentioning(gated.trace, "'sibling'"),
           notes: await ids(() => store.nodes.HzNote.find()),
           items: await ids(() => store.nodes.HzItem.find()),
@@ -2710,19 +2761,22 @@ export function registerTransactionSessionHazardTests(
         await store.nodes.HzItem.bulkCreate([
           { props: { label: "s1" }, id: "s1" },
         ]);
-        const result = await store.transaction(async (tx) => {
-          const unit = statusOf(
-            tx.nodes.HzItem.bulkHardDelete([asNodeId("s1")]),
-          );
-          await insideUnit.opened;
-          sibling = refusalOf(
-            tx.nodes.HzItem.upsertById("upserted", { label: "upserted" }),
-          );
-          siblingStarted.open();
-          return { unit: await unit, sibling: await sibling };
-        });
+        let result: Readonly<{ unit: Status; sibling: Refusal }> | undefined;
+        await expect(
+          store.transaction(async (tx) => {
+            const unit = statusOf(
+              tx.nodes.HzItem.bulkHardDelete([asNodeId("s1")]),
+            );
+            await insideUnit.opened;
+            sibling = refusalOf(
+              tx.nodes.HzItem.upsertById("upserted", { label: "upserted" }),
+            );
+            siblingStarted.open();
+            result = { unit: await unit, sibling: await sibling };
+          }),
+        ).rejects.toBeInstanceOf(TransactionDoomedError);
         expect({
-          ...result,
+          ...requireDefined(result),
           siblingStatements: statementsMentioning(gated.trace, "'upserted'"),
           items: await ids(() => store.nodes.HzItem.find()),
         }).toEqual({
@@ -2754,10 +2808,15 @@ export function registerTransactionSessionHazardTests(
         await store.nodes.HzItem.bulkCreate([
           { props: { label: "s1" }, id: "s1" },
         ]);
-        const unit = await store.transaction(async (tx) => {
-          captured = tx;
-          return statusOf(tx.nodes.HzItem.bulkHardDelete([asNodeId("s1")]));
-        });
+        let unit: Status | undefined;
+        await expect(
+          store.transaction(async (tx) => {
+            captured = tx;
+            unit = await statusOf(
+              tx.nodes.HzItem.bulkHardDelete([asNodeId("s1")]),
+            );
+          }),
+        ).rejects.toBeInstanceOf(TransactionDoomedError);
         expect({ unit, requestInsideUnit }).toEqual({
           unit: "rejected",
           requestInsideUnit: SAVEPOINT_OPEN_REFUSAL,
@@ -4229,6 +4288,7 @@ export function registerTransactionSessionHazardTests(
           });
           const statements = savepointStatements(backend);
           const originalFailure = new Error("the admitted unit failed");
+          const unitOpened = createGate();
           let unit: Promise<unknown> = Promise.resolve("never started");
           let adopted: unknown = "never settled";
           let laterCall: unknown = "never started";
@@ -4253,6 +4313,7 @@ export function registerTransactionSessionHazardTests(
                   statements,
                   "hazard_flush_doom",
                   async () => {
+                    unitOpened.open();
                     await adoptionSettled.opened;
                     if (cleanup === "rollback") throw originalFailure;
                     return { action: "release", value: 0 };
@@ -4261,6 +4322,12 @@ export function registerTransactionSessionHazardTests(
                   () => "fulfilled",
                   (error: unknown) => error,
                 );
+                await Promise.race([
+                  unitOpened.opened,
+                  unit.then(() => {
+                    throw new Error("The sibling unit settled before opening.");
+                  }),
+                ]);
               })
               .then(
                 () => "fulfilled",
@@ -4952,13 +5019,27 @@ export function registerTransactionSessionHazardTests(
               { history: true },
             );
             await store.nodes.HzItem.create({ label: "s1" }, { id: "s1" });
-            const observed = await inCallerTransaction(
+            let observed:
+              | Readonly<{
+                  first: Status | undefined;
+                  second: unknown;
+                  callbackRan: boolean;
+                  secondStatements: number;
+                }>
+              | undefined;
+            const outerOutcome = await inCallerTransaction(
               context,
               root,
               callerBegun,
               async (native) => {
-                const first = store.withRecordedTransaction(native, (tx) =>
-                  statusOf(tx.nodes.HzItem.bulkHardDelete([asNodeId("s1")])),
+                let firstStatus: Status | undefined;
+                const first = store.withRecordedTransaction(
+                  native,
+                  async (tx) => {
+                    firstStatus = await statusOf(
+                      tx.nodes.HzItem.bulkHardDelete([asNodeId("s1")]),
+                    );
+                  },
                 );
                 await reached.opened;
                 const mark = gated.trace.length;
@@ -4983,20 +5064,30 @@ export function registerTransactionSessionHazardTests(
                   "hz-second",
                 );
                 requireDefined(release)();
-                const firstOutcome = await first;
-                return {
-                  first: firstOutcome.result,
+                await expect(first).rejects.toBeInstanceOf(
+                  TransactionDoomedError,
+                );
+                observed = {
+                  first: firstStatus,
                   second,
                   callbackRan,
                   secondStatements: secondStatements.length,
                 };
               },
+            ).then(
+              () => "committed" as const,
+              (error: unknown) => error,
             );
+            expect(
+              outerOutcome instanceof TransactionDoomedError ? "doomed" : (
+                outerOutcome
+              ),
+            ).toBe(callerBegun ? "committed" : "doomed");
             expectOnLane(
               context,
               acceptedOr(
                 {
-                  ...observed,
+                  ...requireDefined(observed),
                   live: await ids(() => store.nodes.HzItem.find()),
                   recorded: await countRows(root, "recordedNodes", graph.id),
                 },
@@ -5351,9 +5442,17 @@ export function registerTransactionSessionHazardTests(
           { props: { label: "s1" }, id: "s1" },
         ]);
         gated.calls.length = 0;
-        const attempt = await store.transaction((tx) =>
-          refusalOf(tx.nodes.HzItem.bulkHardDelete([asNodeId("s1")])),
-        );
+        // `gatedBackend` decorates `getNodes`, which is effect-bearing under
+        // CONTRACT.md Terms + G2; refusing after calling it therefore dooms
+        // the transaction at settlement.
+        let attempt: Refusal | undefined;
+        await expect(
+          store.transaction(async (tx) => {
+            attempt = await refusalOf(
+              tx.nodes.HzItem.bulkHardDelete([asNodeId("s1")]),
+            );
+          }),
+        ).rejects.toBeInstanceOf(TransactionDoomedError);
         expect({
           attempt,
           rowWrites: gated.calls.filter((member) =>
@@ -5387,11 +5486,17 @@ export function registerTransactionSessionHazardTests(
           },
         );
         const [store] = await createStoreWithSchema(graph, gated.backend);
-        const attempt = await store.transaction((tx) =>
-          statusOf(
-            tx.nodes.HzItem.bulkHardDelete([asNodeId("s1"), asNodeId("s2")]),
-          ),
-        );
+        // `gatedBackend` decorates `getNodes`, which is effect-bearing under
+        // CONTRACT.md Terms + G2; refusing after calling it therefore dooms
+        // the transaction at settlement.
+        let attempt: Status | undefined;
+        await expect(
+          store.transaction(async (tx) => {
+            attempt = await statusOf(
+              tx.nodes.HzItem.bulkHardDelete([asNodeId("s1"), asNodeId("s2")]),
+            );
+          }),
+        ).rejects.toBeInstanceOf(TransactionDoomedError);
         expect({
           attempt,
           items: await ids(() => setup.nodes.HzItem.find()),
@@ -5567,18 +5672,23 @@ export function registerTransactionSessionHazardTests(
           { props: { label: "s2" }, id: "s2" },
           { props: { label: "s3" }, id: "s3" },
         ]);
-        const unit = await store.transaction(async (tx) => {
-          iterator = tx
-            .query()
-            .from("HzItem", "item")
-            .select((select) => select.item.id)
-            .orderBy("item", "id")
-            .stream({ batchSize: 1 })
-            [Symbol.asyncIterator]();
-          const first = await iterator.next();
-          yielded.push(first.value);
-          return statusOf(tx.nodes.HzItem.bulkHardDelete([asNodeId("s2")]));
-        });
+        let unit: Status | undefined;
+        await expect(
+          store.transaction(async (tx) => {
+            iterator = tx
+              .query()
+              .from("HzItem", "item")
+              .select((select) => select.item.id)
+              .orderBy("item", "id")
+              .stream({ batchSize: 1 })
+              [Symbol.asyncIterator]();
+            const first = await iterator.next();
+            yielded.push(first.value);
+            unit = await statusOf(
+              tx.nodes.HzItem.bulkHardDelete([asNodeId("s2")]),
+            );
+          }),
+        ).rejects.toBeInstanceOf(TransactionDoomedError);
         expect({
           unit,
           yielded,
@@ -5635,6 +5745,243 @@ export function registerTransactionSessionHazardTests(
           "s2",
         ]);
       });
+    });
+  });
+}
+
+export function registerEffectBearingReadFailureTests(
+  context: IntegrationTestContext,
+): void {
+  describe("effect-bearing read failure settlement", () => {
+    it("settles a query terminal's decorated execution on its own read call", async () => {
+      const graph = buildGraph();
+      const root = context.getBackend();
+      await createStoreWithSchema(graph, root);
+      const failure = new Error("decorated query failed after writing");
+      let armed = false;
+      let sideWrites = 0;
+      const decorated = deriveBackend(
+        projectBackendWithout(root, []) as GraphBackend,
+        {
+          transaction: (run, options) =>
+            root.transaction((raw) => {
+              async function observed<T>(
+                next: () => Promise<readonly T[]>,
+              ): Promise<readonly T[]> {
+                if (armed) {
+                  armed = false;
+                  await raw.insertNode({
+                    graphId: graph.id,
+                    kind: "HzNote",
+                    id: "query-read-side-row",
+                    props: { body: "side effect" },
+                  });
+                  sideWrites += 1;
+                  throw failure;
+                }
+                return next();
+              }
+              return run(
+                deriveBackend(raw, {
+                  execute: <T>(query: Parameters<typeof raw.execute>[0]) =>
+                    observed(() => raw.execute<T>(query)),
+                  ...(raw.executeRaw === undefined ?
+                    {}
+                  : {
+                      executeRaw: <T>(
+                        sqlText: string,
+                        params: readonly unknown[],
+                      ) =>
+                        observed(() =>
+                          requireDefined(raw.executeRaw)<T>(sqlText, params),
+                        ),
+                    }),
+                }),
+              );
+            }, options),
+        },
+      );
+      const store = createStore(graph, decorated);
+      const outcome = await store
+        .transaction(async (tx) => {
+          armed = true;
+          await expect(
+            tx
+              .query()
+              .from("HzNote", "note")
+              .select((query) => ({ body: query.note.body }))
+              .execute(),
+          ).rejects.toBe(failure);
+          return "callback returned";
+        })
+        .then(
+          () => "committed" as const,
+          (error: unknown) => error,
+        );
+      expect(sideWrites).toBe(1);
+      expect(outcome).toBeInstanceOf(TransactionDoomedError);
+      expect((outcome as TransactionDoomedError).cause).toBe(failure);
+      expect(
+        await root.getNode(graph.id, "HzNote", "query-read-side-row"),
+      ).toBeUndefined();
+    });
+
+    it("does not commit a side row from a caught direct backend read overlapping another call", async () => {
+      const graph = buildGraph();
+      const root = context.getBackend();
+      const [seed] = await createStoreWithSchema(graph, root);
+      await seed.nodes.HzNote.create({ body: "held" }, { id: "held-read" });
+      const entered = createGate();
+      const resume = createGate();
+      const failure = new Error("decorated direct read failed after writing");
+      let sideWrites = 0;
+      const decorated = deriveBackend(
+        projectBackendWithout(root, []) as GraphBackend,
+        {
+          transaction: (run, options) =>
+            root.transaction(
+              (raw) =>
+                run(
+                  deriveBackend(raw, {
+                    getNode: async (graphId, kind, id) => {
+                      if (id === "held-read") {
+                        entered.open();
+                        await resume.opened;
+                        return raw.getNode(graphId, kind, id);
+                      }
+                      if (id === "failing-read") {
+                        await raw.insertNode({
+                          graphId,
+                          kind: "HzNote",
+                          id: "direct-read-side-row",
+                          props: { body: "side effect" },
+                        });
+                        sideWrites += 1;
+                        throw failure;
+                      }
+                      return raw.getNode(graphId, kind, id);
+                    },
+                  }),
+                ),
+              options,
+            ),
+        },
+      );
+      const store = createStore(graph, decorated);
+      const outcome = await store
+        .transaction(async (tx) => {
+          const held = tx.nodes.HzNote.getById(asNodeId("held-read"));
+          await entered.opened;
+          try {
+            await expect(
+              tx.backend.getNode(graph.id, "HzNote", "failing-read"),
+            ).rejects.toBe(failure);
+          } finally {
+            resume.open();
+          }
+          await held;
+          return "callback returned";
+        })
+        .then(
+          () => "committed" as const,
+          (error: unknown) => error,
+        );
+      expect(sideWrites).toBe(1);
+      expect(outcome).toBeInstanceOf(TransactionDoomedError);
+      expect((outcome as TransactionDoomedError).cause).toBe(failure);
+      expect({
+        sideRow: await root.getNode(graph.id, "HzNote", "direct-read-side-row"),
+      }).toMatchObject({ sideRow: undefined });
+    });
+
+    it("attributes a collection read failure to the read after a sibling write completes", async () => {
+      const graph = buildGraph();
+      const root = context.getBackend();
+      const [seed] = await createStoreWithSchema(graph, root);
+      await seed.nodes.HzNote.create(
+        { body: "held" },
+        { id: "collection-read-target" },
+      );
+      const writeEntered = createGate();
+      const resumeWrite = createGate();
+      const readEntered = createGate();
+      const resumeRead = createGate();
+      const failure = new Error(
+        "decorated collection read failed after writing",
+      );
+      let sideWrites = 0;
+      const decorated = deriveBackend(
+        projectBackendWithout(root, []) as GraphBackend,
+        {
+          transaction: (run, options) =>
+            root.transaction(
+              (raw) =>
+                run(
+                  deriveBackend(raw, {
+                    insertNodesBatchReturning: async (params) => {
+                      const rows = await requireDefined(
+                        raw.insertNodesBatchReturning,
+                      )(params);
+                      if (
+                        params.some((entry) => entry.id === "sibling-write")
+                      ) {
+                        writeEntered.open();
+                        await resumeWrite.opened;
+                      }
+                      return rows;
+                    },
+                    getNode: async (graphId, kind, id) => {
+                      if (id === "collection-read-target") {
+                        readEntered.open();
+                        await resumeRead.opened;
+                        await raw.insertNode({
+                          graphId,
+                          kind: "HzNote",
+                          id: "collection-read-side-row",
+                          props: { body: "side effect" },
+                        });
+                        sideWrites += 1;
+                        throw failure;
+                      }
+                      return raw.getNode(graphId, kind, id);
+                    },
+                  }),
+                ),
+              options,
+            ),
+        },
+      );
+      const store = createStore(graph, decorated);
+      const outcome = await store
+        .transaction(async (tx) => {
+          const write = tx.nodes.HzNote.bulkCreate([
+            { props: { body: "sibling" }, id: "sibling-write" },
+          ]);
+          await writeEntered.opened;
+          const read = tx.nodes.HzNote.getById(
+            asNodeId("collection-read-target"),
+          );
+          resumeWrite.open();
+          await write;
+          await readEntered.opened;
+          resumeRead.open();
+          await expect(read).rejects.toBe(failure);
+          return "callback returned";
+        })
+        .then(
+          () => "committed" as const,
+          (error: unknown) => error,
+        );
+      expect(sideWrites).toBe(1);
+      expect(outcome).toBeInstanceOf(TransactionDoomedError);
+      expect((outcome as TransactionDoomedError).cause).toBe(failure);
+      expect({
+        sideRow: await root.getNode(
+          graph.id,
+          "HzNote",
+          "collection-read-side-row",
+        ),
+      }).toMatchObject({ sideRow: undefined });
     });
   });
 }

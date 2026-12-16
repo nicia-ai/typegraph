@@ -19,12 +19,12 @@ import {
   sql,
   type SqlFragment,
 } from "../sql-fragment";
-import { asCompiledRowsSql, recursivePlanCount } from "../sql-intent";
+import { asCompiledReadRowsSql, recursivePlanCount } from "../sql-intent";
 import {
   groupOneStatementBatchItems,
   type OneStatementBatchGroup,
 } from "./one-statement-sharing";
-import { enterQueryExecution, exitQueryExecution } from "./query-operation";
+import { runQueryExecution } from "./query-operation";
 import type {
   EmbeddableOneStatementRead,
   OneStatementBatchableQuery,
@@ -325,7 +325,7 @@ export async function executeOneStatementBatch<
     branches.push(sql`SELECT ${index} AS batch_index, ${payload} AS payload`);
   }
 
-  const statement = asCompiledRowsSql(
+  const statement = asCompiledReadRowsSql(
     sql`WITH ${sql.join(ctes, sql`, `)} SELECT * FROM (${sql.join(branches, sql` UNION ALL `)}) AS typegraph_batch_envelope ORDER BY batch_index`,
   );
   const bindCount = statement.chunks.filter(
@@ -342,8 +342,7 @@ export async function executeOneStatementBatch<
       },
     );
   }
-  const target = enterQueryExecution(execution);
-  try {
+  return runQueryExecution(execution, async (target) => {
     // Decoding runs the reads' result mappers, application selectors
     // included, so it stays inside the call: a unit a selector tries to open
     // is refused as it would be during the statement.
@@ -352,9 +351,7 @@ export async function executeOneStatementBatch<
       groups,
       await target.execute<BatchEnvelopeRow>(statement),
     );
-  } finally {
-    exitQueryExecution(execution);
-  }
+  });
 }
 
 /** The batch's results, decoded from its envelope rows in request order. */

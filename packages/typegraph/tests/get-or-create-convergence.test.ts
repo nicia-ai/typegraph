@@ -712,16 +712,18 @@ describe("getOrCreateByEndpoints convergence", () => {
     );
 
     let caught: unknown;
-    await store.transaction(async (tx) => {
-      try {
-        await tx.edges.knows.bulkGetOrCreateByEndpoints([
-          { from: alice, to: bob, props: { since: "2024" } },
-          { from: alice, to: carol, props: { since: "2020" } },
-        ]);
-      } catch (error) {
-        caught = error;
-      }
-    });
+    await expect(
+      store.transaction(async (tx) => {
+        try {
+          await tx.edges.knows.bulkGetOrCreateByEndpoints([
+            { from: alice, to: bob, props: { since: "2024" } },
+            { from: alice, to: carol, props: { since: "2020" } },
+          ]);
+        } catch (error) {
+          caught = error;
+        }
+      }),
+    ).rejects.toMatchObject({ code: "TRANSACTION_DOOMED" });
 
     expect(reported).toBe(true);
     expect(caught).toBeInstanceOf(CardinalityError);

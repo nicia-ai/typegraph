@@ -54,9 +54,14 @@ type Engine = Readonly<{
 
 const openedBackends: GraphBackend[] = [];
 
+async function openPgliteWithClient() {
+  const result = await createLocalPgliteBackend({ vector: false });
+  openedBackends.push(result.backend);
+  return result;
+}
+
 async function openPglite(): Promise<GraphBackend> {
-  const { backend } = await createLocalPgliteBackend({ vector: false });
-  openedBackends.push(backend);
+  const { backend } = await openPgliteWithClient();
   return backend;
 }
 
@@ -166,38 +171,91 @@ describe.each(ENGINES)("lazy transaction backends ($name)", (engine) => {
 
 describe("PostgreSQL transaction-scoped clear fence", () => {
   it("reads the active schema through the transaction backend it is registered on", async () => {
-    const backend = await openPglite();
-    const outcome = await backend.transaction(async (tx) => {
-      const getActiveSchema = vi.spyOn(tx, "getActiveSchema");
-      const fence = requireDefined(resolveSchemaClearFence(tx));
-      const refusal: unknown = await fence(clearFenceParams(1)).catch(
-        (error: unknown) => error,
+    const { backend, client } = await openPgliteWithClient();
+    const queries: Readonly<{ sql: string; params: readonly unknown[] }>[] = [];
+    const originalTransaction = client.transaction.bind(client);
+    const txSpy = vi
+      .spyOn(client, "transaction")
+      .mockImplementation((callback) =>
+        originalTransaction((pgliteTx) => {
+          const originalTxQuery = pgliteTx.query.bind(pgliteTx);
+          vi.spyOn(pgliteTx, "query").mockImplementation(
+            (query, params, options) => {
+              queries.push({ sql: query, params: params ?? [] });
+              return originalTxQuery(query, params, options);
+            },
+          );
+          return callback(pgliteTx);
+        }),
       );
-      return { refusal, reads: getActiveSchema.mock.calls };
-    });
-    console.log("clear fence getActiveSchema reads:", outcome.reads);
-    expect(outcome.refusal).toBeInstanceOf(StaleVersionError);
-    expect(outcome.reads).toEqual([[UNVERSIONED_GRAPH_ID]]);
+    try {
+      const outcome = await backend.transaction(async (tx) => {
+        expect(typeof tx.getActiveSchema).toBe("function");
+        const fence = requireDefined(resolveSchemaClearFence(tx));
+        const refusal: unknown = await fence(clearFenceParams(1)).catch(
+          (error: unknown) => error,
+        );
+        return { refusal };
+      });
+      const activeSchemaReads = queries.filter(
+        (entry) =>
+          entry.sql.includes("typegraph_schema_versions") &&
+          entry.sql.includes("is_active") &&
+          !entry.sql.includes("FOR UPDATE"),
+      );
+      console.log("clear fence getActiveSchema reads:", activeSchemaReads);
+      expect(outcome.refusal).toBeInstanceOf(StaleVersionError);
+      expect(activeSchemaReads).toHaveLength(1);
+      expect(activeSchemaReads[0]?.params).toContain(UNVERSIONED_GRAPH_ID);
+    } finally {
+      txSpy.mockRestore();
+    }
   });
 
   it("checks table existence through the transaction backend it is registered on", async () => {
-    const backend = await openPglite();
-    const outcome = await backend.transaction(async (tx) => {
-      // The business transaction's object is the operation backend itself,
-      // which carries the schema-write member the clear fence reads.
-      const tableExists = vi.spyOn(
-        tx as unknown as InternalOperationBackend,
-        "tableExists",
+    const { backend, client } = await openPgliteWithClient();
+    const queries: Readonly<{ sql: string; params: readonly unknown[] }>[] = [];
+    const originalTransaction = client.transaction.bind(client);
+    const txSpy = vi
+      .spyOn(client, "transaction")
+      .mockImplementation((callback) =>
+        originalTransaction((pgliteTx) => {
+          const originalTxQuery = pgliteTx.query.bind(pgliteTx);
+          vi.spyOn(pgliteTx, "query").mockImplementation(
+            (query, params, options) => {
+              queries.push({ sql: query, params: params ?? [] });
+              return originalTxQuery(query, params, options);
+            },
+          );
+          return callback(pgliteTx);
+        }),
       );
-      const fence = requireDefined(resolveSchemaClearFence(tx));
-      const session = await fence(clearFenceParams(undefined));
-      await session.drainWriters();
-      return {
-        reads: tableExists.mock.calls,
-        edgeClaims: tx.tableNames?.edgeClaims,
-      };
-    });
-    console.log("clear fence tableExists reads:", outcome.reads);
-    expect(outcome.reads).toEqual([[outcome.edgeClaims]]);
+    try {
+      const outcome = await backend.transaction(async (tx) => {
+        // The business transaction's object is the operation backend itself,
+        // which carries the schema-write member the clear fence reads.
+        expect(
+          typeof (tx as unknown as InternalOperationBackend).tableExists,
+        ).toBe("function");
+        const fence = requireDefined(resolveSchemaClearFence(tx));
+        const session = await fence(clearFenceParams(undefined));
+        await session.drainWriters();
+        return {
+          edgeClaims: tx.tableNames?.edgeClaims,
+        };
+      });
+      const tableExistsReads = queries.filter(
+        (entry) =>
+          entry.params.includes(outcome.edgeClaims) &&
+          (entry.sql.includes("to_regclass") ||
+            entry.sql.includes("information_schema") ||
+            entry.sql.includes("pg_class")),
+      );
+      console.log("clear fence tableExists reads:", tableExistsReads);
+      expect(tableExistsReads).toHaveLength(1);
+      expect(tableExistsReads[0]?.params).toContain(outcome.edgeClaims);
+    } finally {
+      txSpy.mockRestore();
+    }
   });
 });

@@ -273,7 +273,7 @@ SET LOCAL typegraph.transaction_marker = '<hex>'
 INSERT INTO "tra_edge_claims" ("graph_id", "axis", "key", "edge_id", "updated_at") VALUES ($1, $2, $3, $4, $5) ON CONFLICT ("graph_id", "axis", "key") DO UPDATE SET "updated_at" = "tra_edge_claims"."updated_at" RETURNING "axis" as axis, "key" as key, "edge_id" as holder_edge_id
 ### claimEdgeCardinalityGuarded: fulfilled
 SET LOCAL typegraph.transaction_marker = '<hex>'
-INSERT INTO "tra_edge_claims" ( "graph_id", "axis", "key", "edge_id", "updated_at" ) VALUES ( $1, $2, $3, $4, $5 ) ON CONFLICT ( "graph_id", "axis", "key" ) DO UPDATE SET "updated_at" = "tra_edge_claims"."updated_at" RETURNING "edge_id" AS holder_edge_id, ( SELECT "tra_edges"."id" FROM "tra_edges" WHERE "tra_edges"."graph_id" = $6 AND "tra_edges"."id" <> $7 AND "tra_edges"."deleted_at" IS NULL AND "tra_edges"."kind" = $8 AND "tra_edges"."from_kind" = $9 AND "tra_edges"."from_id" = $10 ORDER BY "tra_edges"."id" COLLATE "C" LIMIT 1 ) AS incumbent_edge_id
+INSERT INTO "tra_edge_claims" ( "graph_id", "axis", "key", "edge_id", "updated_at" ) SELECT $1, $2, $3, $4, $5 WHERE NOT EXISTS ( SELECT 1 FROM "tra_edges" WHERE "tra_edges"."graph_id" = $6 AND "tra_edges"."id" <> $7 AND "tra_edges"."deleted_at" IS NULL AND "tra_edges"."kind" = $8 AND "tra_edges"."from_kind" = $9 AND "tra_edges"."from_id" = $10 ) ON CONFLICT ( "graph_id", "axis", "key" ) DO UPDATE SET "updated_at" = "tra_edge_claims"."updated_at" RETURNING "edge_id" AS holder_edge_id
 ### claimEdgeCardinalityBatch: fulfilled
 SET LOCAL typegraph.transaction_marker = '<hex>'
 INSERT INTO "tra_edge_claims" ("graph_id", "axis", "key", "edge_id", "updated_at") VALUES ($1, $2, $3, $4, $5) ON CONFLICT ("graph_id", "axis", "key") DO UPDATE SET "updated_at" = "tra_edge_claims"."updated_at" RETURNING "axis" as axis, "key" as key, "edge_id" as holder_edge_id
@@ -606,33 +606,30 @@ select "graph_id", "logical_name", "owner", "table_name", "signature", "material
 select "graph_id", "logical_name", "owner", "table_name", "signature", "materialized_at", "last_attempted_at", "last_error" from "tra_contribution_materializations" where "tra_contribution_materializations"."graph_id" = $1
 select "graph_id", "logical_name", "owner", "table_name", "signature", "materialized_at", "last_attempted_at", "last_error" from "tra_contribution_materializations" where "tra_contribution_materializations"."graph_id" = $1
 select "graph_id", "logical_name", "owner", "table_name", "signature", "materialized_at", "last_attempted_at", "last_error" from "tra_contribution_materializations" where "tra_contribution_materializations"."graph_id" = $1
-### ensureVectorSlotContribution: rejected Error
+### ensureVectorSlotContribution: rejected TransactionDoomedError TRANSACTION_DOOMED
 SET LOCAL typegraph.transaction_marker = '<hex>'
 select "graph_id", "logical_name", "owner", "table_name", "signature", "materialized_at", "last_attempted_at", "last_error" from "tra_contribution_materializations" where "tra_contribution_materializations"."graph_id" = $1
 CREATE TABLE IF NOT EXISTS "tra_contribution_materializations" ( "graph_id" TEXT NOT NULL, "logical_name" TEXT NOT NULL, "owner" TEXT NOT NULL, "table_name" TEXT NOT NULL, "signature" TEXT NOT NULL, "materialized_at" TIMESTAMPTZ, "last_attempted_at" TIMESTAMPTZ NOT NULL, "last_error" TEXT, PRIMARY KEY ("graph_id", "logical_name", "owner", "table_name") );
 select "graph_id", "logical_name", "owner", "table_name", "signature", "materialized_at", "last_attempted_at", "last_error" from "tra_contribution_materializations" where "tra_contribution_materializations"."graph_id" = $1
 CREATE TABLE IF NOT EXISTS "tg_vec_<graph>_raperson_embe_5a44675c" ( "graph_id" TEXT NOT NULL, "node_id" TEXT NOT NULL, "embedding" vector(2) NOT NULL, "created_at" TIMESTAMPTZ NOT NULL, "updated_at" TIMESTAMPTZ NOT NULL, PRIMARY KEY ("graph_id", "node_id") );
-insert into "tra_contribution_materializations" ("graph_id", "logical_name", "owner", "table_name", "signature", "materialized_at", "last_attempted_at", "last_error") values ($1, $2, $3, $4, $5, default, $6, $7) on conflict ("graph_id","logical_name","owner","table_name") do update set "signature" = excluded."signature", "materialized_at" = COALESCE(excluded."materialized_at", "tra_contribution_materializations"."materialized_at"), "last_attempted_at" = excluded."last_attempted_at", "last_error" = excluded."last_error"
-### ensureVectorSlotContributions: rejected Error
+### ensureVectorSlotContributions: rejected TransactionDoomedError TRANSACTION_DOOMED
 SET LOCAL typegraph.transaction_marker = '<hex>'
 select "graph_id", "logical_name", "owner", "table_name", "signature", "materialized_at", "last_attempted_at", "last_error" from "tra_contribution_materializations" where "tra_contribution_materializations"."graph_id" = $1
 CREATE TABLE IF NOT EXISTS "tra_contribution_materializations" ( "graph_id" TEXT NOT NULL, "logical_name" TEXT NOT NULL, "owner" TEXT NOT NULL, "table_name" TEXT NOT NULL, "signature" TEXT NOT NULL, "materialized_at" TIMESTAMPTZ, "last_attempted_at" TIMESTAMPTZ NOT NULL, "last_error" TEXT, PRIMARY KEY ("graph_id", "logical_name", "owner", "table_name") );
 select "graph_id", "logical_name", "owner", "table_name", "signature", "materialized_at", "last_attempted_at", "last_error" from "tra_contribution_materializations" where "tra_contribution_materializations"."graph_id" = $1
 CREATE TABLE IF NOT EXISTS "tg_vec_<graph>_raperson_embe_5a44675c" ( "graph_id" TEXT NOT NULL, "node_id" TEXT NOT NULL, "embedding" vector(2) NOT NULL, "created_at" TIMESTAMPTZ NOT NULL, "updated_at" TIMESTAMPTZ NOT NULL, PRIMARY KEY ("graph_id", "node_id") );
-insert into "tra_contribution_materializations" ("graph_id", "logical_name", "owner", "table_name", "signature", "materialized_at", "last_attempted_at", "last_error") values ($1, $2, $3, $4, $5, default, $6, $7) on conflict ("graph_id","logical_name","owner","table_name") do update set "signature" = excluded."signature", "materialized_at" = COALESCE(excluded."materialized_at", "tra_contribution_materializations"."materialized_at"), "last_attempted_at" = excluded."last_attempted_at", "last_error" = excluded."last_error"
 ### deleteVectorSlotContribution: fulfilled
 SET LOCAL typegraph.transaction_marker = '<hex>'
 delete from "tra_contribution_materializations" where ("tra_contribution_materializations"."graph_id" = $1 and "tra_contribution_materializations"."logical_name" = $2 and "tra_contribution_materializations"."owner" = $3 and "tra_contribution_materializations"."table_name" = $4)
 ### deleteSchemaVectorSlotContribution: fulfilled
 SET LOCAL typegraph.transaction_marker = '<hex>'
 DELETE FROM "tra_contribution_materializations" WHERE graph_id = $1 AND logical_name = $2 AND owner = $3 AND table_name = $4
-### createVectorIndex: rejected Error
+### createVectorIndex: rejected TransactionDoomedError TRANSACTION_DOOMED
 SET LOCAL typegraph.transaction_marker = '<hex>'
 select "graph_id", "logical_name", "owner", "table_name", "signature", "materialized_at", "last_attempted_at", "last_error" from "tra_contribution_materializations" where "tra_contribution_materializations"."graph_id" = $1
 CREATE TABLE IF NOT EXISTS "tra_contribution_materializations" ( "graph_id" TEXT NOT NULL, "logical_name" TEXT NOT NULL, "owner" TEXT NOT NULL, "table_name" TEXT NOT NULL, "signature" TEXT NOT NULL, "materialized_at" TIMESTAMPTZ, "last_attempted_at" TIMESTAMPTZ NOT NULL, "last_error" TEXT, PRIMARY KEY ("graph_id", "logical_name", "owner", "table_name") );
 select "graph_id", "logical_name", "owner", "table_name", "signature", "materialized_at", "last_attempted_at", "last_error" from "tra_contribution_materializations" where "tra_contribution_materializations"."graph_id" = $1
 CREATE TABLE IF NOT EXISTS "tg_vec_<graph>_raperson_embe_5a44675c" ( "graph_id" TEXT NOT NULL, "node_id" TEXT NOT NULL, "embedding" vector(2) NOT NULL, "created_at" TIMESTAMPTZ NOT NULL, "updated_at" TIMESTAMPTZ NOT NULL, PRIMARY KEY ("graph_id", "node_id") );
-insert into "tra_contribution_materializations" ("graph_id", "logical_name", "owner", "table_name", "signature", "materialized_at", "last_attempted_at", "last_error") values ($1, $2, $3, $4, $5, default, $6, $7) on conflict ("graph_id","logical_name","owner","table_name") do update set "signature" = excluded."signature", "materialized_at" = COALESCE(excluded."materialized_at", "tra_contribution_materializations"."materialized_at"), "last_attempted_at" = excluded."last_attempted_at", "last_error" = excluded."last_error"
 ### dropVectorIndex: fulfilled
 SET LOCAL typegraph.transaction_marker = '<hex>'
 DROP INDEX IF EXISTS "tg_vecidx_<graph>_raperson_e_5a44675c"

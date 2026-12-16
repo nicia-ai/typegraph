@@ -31,10 +31,7 @@ import {
   type OneStatementCombinedItem,
   registerOneStatementSharing,
 } from "../query/builder/one-statement-sharing";
-import {
-  enterQueryExecution,
-  exitQueryExecution,
-} from "../query/builder/query-operation";
+import { runQueryExecution } from "../query/builder/query-operation";
 import type { ExecutableOneStatementRead } from "../query/builder/types";
 import { compileKindFilter } from "../query/compiler/predicate-utils";
 import { MAX_EXPLICIT_RECURSIVE_DEPTH } from "../query/compiler/recursive";
@@ -63,7 +60,10 @@ import {
   type SchemaIntrospector,
 } from "../query/schema-introspector";
 import { sql, type SqlFragment } from "../query/sql-fragment";
-import { asCompiledRowsSql, markForceCustomPlan } from "../query/sql-intent";
+import {
+  asCompiledReadRowsSql,
+  markForceCustomPlan,
+} from "../query/sql-intent";
 import {
   compositionEdgeKindMembers,
   compositionViaKind,
@@ -979,13 +979,9 @@ export async function executeSubgraph<
   // Entered once the plan's refusals have run: every statement below (the
   // closure fetch, the composition walk, the node and edge fetches) goes
   // through this one execution's target.
-  const backend = enterQueryExecution(params);
-  try {
+  return runQueryExecution(params, async (backend) => {
     return await executeSubgraphPlan(params, plan, backend);
-  } finally {
-    // In flight from its admission until its last statement has settled.
-    exitQueryExecution(params);
-  }
+  });
 }
 
 /** {@link executeSubgraph}'s statements, through the call's entered target. */
@@ -1252,22 +1248,19 @@ export function createSubgraphRead<
   }
   return {
     execute: async () => {
-      const target = enterQueryExecution(params);
-      try {
+      return runQueryExecution(params, async (target) => {
         return mapRows(
           await target.execute<OneStatementSubgraphRow>(
-            asCompiledRowsSql(query),
+            asCompiledReadRowsSql(query),
           ),
         );
-      } finally {
-        exitQueryExecution(params);
-      }
+      });
     },
     compileOneStatementBatchItem: () => {
       const item: OneStatementBatchItem<
         SubgraphResult<G, NK, SubgraphResultEdgeKinds<G, EK, C>, P>
       > = {
-        query: asCompiledRowsSql(query),
+        query: asCompiledReadRowsSql(query),
         provenance: {
           graphId: params.graphId,
           executionTarget: backendDerivationRoot(params.backend),
@@ -1400,7 +1393,7 @@ function combineSubgraphBatchItems(
   `;
   if (!sharePayloads) {
     return {
-      query: asCompiledRowsSql(sql`
+      query: asCompiledReadRowsSql(sql`
         ${commonCtes}
         SELECT ${sql.join(hydratedColumns, sql`, `)}, membership.request_id AS ${sql.identifier(SUBGRAPH_REQUEST_COLUMN)}
         FROM typegraph_shared_hydrated h
@@ -1423,7 +1416,7 @@ function combineSubgraphBatchItems(
       },
     };
   }
-  const query = asCompiledRowsSql(sql`
+  const query = asCompiledReadRowsSql(sql`
     ${commonCtes},
         typegraph_shared_ordered_membership AS (
           SELECT membership.*, request_id AS typegraph_shared_ordinal
@@ -1844,7 +1837,7 @@ async function fetchIncludedNodes(
   includedIdsCte: SqlFragment,
 ): Promise<readonly SubgraphNodeKey[]> {
   return ctx.backend.execute<SubgraphNodeKey>(
-    asCompiledRowsSql(
+    asCompiledReadRowsSql(
       sql`${reachableCte}${includedIdsCte} SELECT kind, id FROM included_ids`,
     ),
   );
@@ -2160,7 +2153,7 @@ async function fetchSubgraphNodes(
   if (membership.parameterDependentPlan) markForceCustomPlan(query);
 
   return ctx.backend.execute<SubgraphNodeFetchRow>(
-    asCompiledRowsSql(query),
+    asCompiledReadRowsSql(query),
   ) as Promise<SubgraphNodeFetchRow[]>;
 }
 
@@ -2203,7 +2196,7 @@ async function fetchSubgraphEdges(
   if (membership.parameterDependentPlan) markForceCustomPlan(query);
 
   return ctx.backend.execute<SubgraphEdgeFetchRow>(
-    asCompiledRowsSql(query),
+    asCompiledReadRowsSql(query),
   ) as Promise<SubgraphEdgeFetchRow[]>;
 }
 

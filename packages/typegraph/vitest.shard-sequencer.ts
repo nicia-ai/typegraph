@@ -22,6 +22,11 @@ export type ShardSelection = Readonly<{
   count: number;
 }>;
 
+export type ShardSpecification = Readonly<{
+  projectName: string;
+  filePath: string;
+}>;
+
 const PACKAGE_ROOT = path.dirname(fileURLToPath(import.meta.url));
 
 export const SHARD_WEIGHTS_FILE = path.join(
@@ -81,6 +86,34 @@ export function selectShardPaths(
   );
 }
 
+/** Select complete Vitest specifications, including their project identity. */
+export function selectShardSpecifications<T extends ShardSpecification>(
+  specifications: readonly T[],
+  weights: ShardWeights,
+  shard: ShardSelection,
+): readonly T[] {
+  const unrecordedWeight = meanWeight(weights);
+  const ordered = specifications.toSorted(
+    (left, right) =>
+      left.filePath.localeCompare(right.filePath) ||
+      left.projectName.localeCompare(right.projectName),
+  );
+  const bins = assignBalancedBins(
+    ordered.map(({ projectName, filePath }) => {
+      // The observer project's name filter makes its copy nearly free;
+      // path-keyed recordings belong to the normal project copy.
+      const duration = weights[filePath] ?? unrecordedWeight;
+      return (
+        (projectName === "gate-observation" ? 0 : duration) + FILE_OVERHEAD_MS
+      );
+    }),
+    shard.count,
+  );
+  return ordered.filter(
+    (_specification, position) => bins[position] === shard.index - 1,
+  );
+}
+
 export class DurationBalancedSequencer extends BaseSequencer {
   override shard(files: TestSpecification[]): Promise<TestSpecification[]> {
     const { shard, root } = this.ctx.config;
@@ -88,13 +121,15 @@ export class DurationBalancedSequencer extends BaseSequencer {
 
     const pathOf = (spec: TestSpecification): string =>
       path.relative(root, spec.moduleId).split(path.sep).join("/");
-    const selected = new Set(
-      selectShardPaths(
-        files.map((spec) => pathOf(spec)),
-        readShardWeights(currentLane()),
-        shard,
-      ),
+    const selected = selectShardSpecifications(
+      files.map((spec) => ({
+        spec,
+        projectName: spec.project.name,
+        filePath: pathOf(spec),
+      })),
+      readShardWeights(currentLane()),
+      shard,
     );
-    return Promise.resolve(files.filter((spec) => selected.has(pathOf(spec))));
+    return Promise.resolve(selected.map(({ spec }) => spec));
   }
 }

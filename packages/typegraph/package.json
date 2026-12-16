@@ -270,6 +270,7 @@
     "better-sqlite3": "^13.0.3",
     "drizzle-orm": "^0.45.3",
     "eslint": "^10.11.0",
+    "everystate": "0.4.6",
     "fast-check": "^4.10.2",
     "libsql-client-017": "npm:@libsql/client@^0.17.4",
     "pg": "^8.23.0",

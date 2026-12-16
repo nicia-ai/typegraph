@@ -201,7 +201,7 @@ import {
   sql,
   type SqlFragment,
 } from "../../query/sql-fragment";
-import { asCompiledRowsSql } from "../../query/sql-intent";
+import { asCompiledReadRowsSql } from "../../query/sql-intent";
 import { groupBy } from "../../utils/array";
 import { compareCodePoints } from "../../utils/compare";
 import { settleAll } from "../../utils/settle-all";
@@ -386,7 +386,7 @@ async function evidencedRevisionCount(
   const rows = await session.execute<
     Readonly<{ evidenced: bigint | number | string | null }>
   >(
-    asCompiledRowsSql(sql`
+    asCompiledReadRowsSql(sql`
       SELECT COUNT(DISTINCT rev) AS evidenced FROM (
         SELECT recorded_from AS rev FROM ${schema.recordedNodesTable}
           WHERE graph_id = ${graphId} AND recorded_from > ${sinceRevision} AND recorded_from <= ${currentRevision}
@@ -463,7 +463,7 @@ async function changedEntityKeys(
   sinceRevision: number,
 ): Promise<readonly EntityKey[]> {
   const rows = await session.execute<Readonly<{ kind: string; id: string }>>(
-    asCompiledRowsSql(sql`
+    asCompiledReadRowsSql(sql`
       ${changedKeysSelect(table, graphId, sinceRevision)}
       ORDER BY kind, id
     `),
@@ -492,7 +492,7 @@ async function recordedIdentityChangedSince<G extends GraphDef>(
   const parsed = parseLineageRevision(since);
   if (parsed === undefined) return true;
   const rows = await session.execute<Readonly<{ changed: unknown }>>(
-    asCompiledRowsSql(sql`
+    asCompiledReadRowsSql(sql`
       SELECT 1 AS changed
       FROM ${store.revisionSchema.recordedIdentityAssertionsTable}
       WHERE graph_id = ${store.graphId}
@@ -768,7 +768,7 @@ async function recordedRelationRegionKeys(
     const batchRows = await session.execute<
       Readonly<{ scope_index: number | string; kind: string; id: string }>
     >(
-      asCompiledRowsSql(sql`
+      asCompiledReadRowsSql(sql`
         SELECT scope_index, kind, id FROM (
           ${sql.join(batch, sql` UNION ALL `)}
         ) AS read_set_changed_keys
@@ -1179,7 +1179,7 @@ function revisionJournalSource<G extends GraphDef>(
         id: unknown;
       }>
     >(
-      asCompiledRowsSql(sql`
+      asCompiledReadRowsSql(sql`
         WITH changes AS (
           SELECT revision, entity, kind, id, complete
           FROM ${sql.identifier(resolveRevisionChangesTableName(schema.tables))}

@@ -8,9 +8,8 @@ import {
 import type { GraphDef } from "../core/define-graph";
 import { ConfigurationError, NodeNotFoundError } from "../errors";
 import {
-  observeOperationEffectDispatch,
+  markOperationEffectApplied,
   type Operation,
-  withOperationEffectBoundary,
 } from "../store/operation-scope";
 import { cascadeDeletionOrder } from "../store/operations/composition-cascade";
 import { type NodeDeletePolicy } from "../store/operations/node-write-pipeline";
@@ -501,20 +500,18 @@ async function transitionInExclusiveSection<
 
   const dependencies = supportGraph.compositionDependencies;
   const markWritten = () => {
-    observeOperationEffectDispatch(transitionOperation);
+    markOperationEffectApplied(transitionOperation);
   };
-  return withOperationEffectBoundary(transitionOperation, async () => {
-    await closeFacts(tx, dependencies, closing, markWritten);
-    for (const { source } of flipping) {
-      await setSourceRetractionState(tx, config, source, retracted);
-      markWritten();
-    }
-    await reopenFacts(tx, dependencies, after, affected, markWritten);
-    return buildReport<G, FactKind, JustificationKind>(
-      before,
-      after,
-      affected,
-      closing,
-    );
-  });
+  await closeFacts(tx, dependencies, closing, markWritten);
+  for (const { source } of flipping) {
+    await setSourceRetractionState(tx, config, source, retracted);
+    markWritten();
+  }
+  await reopenFacts(tx, dependencies, after, affected, markWritten);
+  return buildReport<G, FactKind, JustificationKind>(
+    before,
+    after,
+    affected,
+    closing,
+  );
 }

@@ -40,6 +40,7 @@ import { z } from "zod";
 
 import {
   asEdgeId,
+  asNodeId,
   createAdapterStoreWithSchema,
   createStore,
   defineEdge,
@@ -47,6 +48,15 @@ import {
   defineNode,
   searchable,
 } from "../../src";
+import {
+  deriveBackend,
+  projectGraphBackend,
+} from "../../src/backend/derive-backend";
+import {
+  FORMAT_VERSION,
+  type GraphData,
+  importGraph,
+} from "../../src/interchange";
 import type { TransactionBackend } from "../../src/backend/types";
 import {
   ContributionUnavailableError,
@@ -220,6 +230,141 @@ function expectMissingFulltextError(error: unknown): void {
 }
 
 describe("#140 do-sqlite transactions (Durable Objects, real workerd)", () => {
+  for (const member of ["updateNode", "updateEdge"] as const) {
+    it(`dooms a savepointless import after decorated ${member} writes and refuses no_row_returned`, async () => {
+      await inObject(
+        `import-side-effect-${member}`,
+        async ({ backend, store }) => {
+          const source = await store.nodes.Doc.create(
+            { title: "source" },
+            { id: "source" },
+          );
+          const target = await store.nodes.Doc.create(
+            { title: "target" },
+            { id: "target" },
+          );
+          if (member === "updateEdge") {
+            await store.edges.links_to.create(
+              source,
+              target,
+              { cost: 1 },
+              { id: "link" },
+            );
+          }
+          const auditId = `audit-${member}`;
+          let updateCalls = 0;
+          let caughtError: unknown;
+          const decorated = deriveBackend(projectGraphBackend(backend), {
+            transaction: (run, options) =>
+              backend.transaction((raw) => {
+                const writeAudit = async () => {
+                  await raw.insertNode({
+                    graphId: DocGraph.id,
+                    kind: "Doc",
+                    id: auditId,
+                    props: { title: "audit" },
+                  });
+                };
+                return run(
+                  deriveBackend(
+                    raw,
+                    member === "updateNode" ?
+                      {
+                        capabilities: raw.capabilities,
+                        updateNode: async (params) => {
+                          updateCalls += 1;
+                          await writeAudit();
+                          return raw.updateNode({
+                            ...params,
+                            expectedValidFrom: "1900-01-01T00:00:00.000Z",
+                          });
+                        },
+                      }
+                    : {
+                        updateEdge: async (params) => {
+                          updateCalls += 1;
+                          await writeAudit();
+                          return raw.updateEdge({
+                            ...params,
+                            expectedValidFrom: "1900-01-01T00:00:00.000Z",
+                          });
+                        },
+                      },
+                  ),
+                ).catch((error: unknown) => {
+                  caughtError = error;
+                  return undefined as never;
+                });
+              }, options),
+          });
+          const data: GraphData = {
+            formatVersion: FORMAT_VERSION,
+            exportedAt: new Date().toISOString(),
+            source: { type: "external", description: "DO import atomicity" },
+            nodes:
+              member === "updateNode" ?
+                [
+                  {
+                    kind: "Doc",
+                    id: source.id,
+                    properties: { title: "changed" },
+                  },
+                  { kind: "Doc", id: "other", properties: { title: "other" } },
+                ]
+              : [],
+            edges:
+              member === "updateEdge" ?
+                [
+                  {
+                    kind: "links_to",
+                    id: "link",
+                    from: { kind: "Doc", id: source.id },
+                    to: { kind: "Doc", id: target.id },
+                    properties: { cost: 2 },
+                  },
+                  {
+                    kind: "links_to",
+                    id: "other-link",
+                    from: { kind: "Doc", id: source.id },
+                    to: { kind: "Doc", id: target.id },
+                    properties: { cost: 3 },
+                  },
+                ]
+              : [],
+          };
+          const outcome = await importGraph(
+            createStore(DocGraph, decorated),
+            data,
+            {
+              onConflict: "update",
+              onUnknownProperty: "error",
+              validateReferences: true,
+              batchSize: 1,
+              refreshStatistics: false,
+            },
+          ).then(
+            () => "unexpected commit" as const,
+            (error: unknown) => error,
+          );
+          expect(updateCalls).toBe(1);
+          expect(caughtError).toMatchObject({
+            details: { reason: "no_row_returned" },
+          });
+          expect(outcome).toBeInstanceOf(TransactionDoomedError);
+          expect(
+            await store.nodes.Doc.getById(asNodeId(auditId)),
+          ).toBeUndefined();
+          expect(
+            await store.nodes.Doc.getById(asNodeId("other")),
+          ).toBeUndefined();
+          expect((await store.nodes.Doc.getById(source.id))?.title).toBe(
+            "source",
+          );
+        },
+      );
+    });
+  }
+
   // Every opener of the storage transaction consults the doom decision
   // before it lets the storage runner commit: once a session of the
   // transaction is doomed (as a TypeGraph savepoint unit whose rollback

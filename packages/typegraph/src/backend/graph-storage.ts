@@ -14,7 +14,7 @@ import { graphIdOrderIndexName } from "../indexes/system";
 import { getDialect } from "../query/dialect";
 import { type DialectAdapter } from "../query/dialect/types";
 import { sql, type SqlFragment } from "../query/sql-fragment";
-import { asCompiledRowsSql } from "../query/sql-intent";
+import { asCompiledReadRowsSql } from "../query/sql-intent";
 import { requireCatalog } from "./capabilities/catalog";
 import { resolveRecursiveTraversal } from "./capabilities/recursive-traversal";
 import {
@@ -432,7 +432,7 @@ export async function listGraphIds(
         resolveRecursiveTraversal(target.capabilities).supported &&
         (await byteOrderedWalkAvailable(target, dialect, tables));
       const rows = await target.execute<GraphIdRow>(
-        asCompiledRowsSql(
+        asCompiledReadRowsSql(
           listGraphIdsQuery(dialect, walkable ? "walk" : "scan", tables, {
             prefix: options.prefix ?? "",
             after: options.after ?? "",
@@ -611,7 +611,7 @@ async function countRows(
       sql``
     : sql`, ${isolationExpression} AS ${sql.identifier(FENCE_ISOLATION_COLUMN)}`;
   const [row] = await target.execute<CountRow>(
-    asCompiledRowsSql(
+    asCompiledReadRowsSql(
       sql`SELECT COUNT(*) AS cnt${isolationColumn} FROM ${sql.identifier(table)} WHERE ${sql.identifier(GRAPH_ID_COLUMN)} = ${graphId}`,
     ),
   );
