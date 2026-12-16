@@ -43,6 +43,7 @@ import {
   defineEdge,
   defineGraph,
   defineNode,
+  type NodeId,
   type TransactionContext,
   TypeGraphError,
 } from "../../src";
@@ -1378,6 +1379,11 @@ function barrier(): Readonly<{ reached: Promise<void>; reach: () => void }> {
   };
 }
 
+/** A Page id the interleave test chose itself, typed for the collection API. */
+function pageId(id: string): NodeId<typeof Page> {
+  return id as NodeId<typeof Page>;
+}
+
 /** The connection that ran `marker`'s statements: exactly one, or a failure. */
 function connectionsCarrying(
   statements: readonly PooledStatement[],
@@ -1433,7 +1439,7 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
           );
           firstWrote.reach();
           await secondRead.reached;
-          await tx.nodes.Page.update(`${FIRST_MARKER}-store`, {
+          await tx.nodes.Page.update(pageId(`${FIRST_MARKER}-store`), {
             key: `${FIRST_MARKER}-store-updated`,
           });
         });
@@ -1445,7 +1451,7 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
             { key: `${SECOND_MARKER}-store` },
             { id: `${SECOND_MARKER}-store` },
           );
-          await tx.nodes.Page.update(`${SECOND_MARKER}-store`, {
+          await tx.nodes.Page.update(pageId(`${SECOND_MARKER}-store`), {
             key: `${SECOND_MARKER}-store-updated`,
           });
         });
@@ -1515,9 +1521,11 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
 
       // Each node committed with its history.
       for (const marker of [FIRST_MARKER, SECOND_MARKER]) {
-        const node = await store.nodes.Page.getById(`${marker}-store`);
+        const node = await store.nodes.Page.getById(pageId(`${marker}-store`));
         expect(node?.key).toBe(`${marker}-store-updated`);
-        const history = await store.nodes.Page.getById(`${marker}-backend`);
+        const history = await store.nodes.Page.getById(
+          pageId(`${marker}-backend`),
+        );
         expect(history?.key).toBe(`${marker}-backend`);
       }
       const recordedRows = await connected.query<{ id: string }>(
