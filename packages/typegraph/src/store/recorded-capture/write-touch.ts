@@ -35,7 +35,7 @@ import {
   registerCommandPortDelegate,
 } from "../../backend/bundled-member-trust";
 import { assertCommandResultMatchesCommand } from "../../backend/command-contract";
-import { deriveBackend } from "../../backend/derive-backend";
+import { backendKeys, deriveBackend } from "../../backend/derive-backend";
 import {
   createDefinedMemberChecker,
   isUnmutatedBundledLazyBackend,
@@ -724,9 +724,10 @@ export function resolveRecordedWriteSurface(
   const members = Object.fromEntries(
     keys.map((key) => [key, RECORDED_WRITE_MEMBER_FUNCTIONS[key]] as const),
   ) as Partial<RecordedWriteMemberFunctions>;
+  const guards = rawWriteGuards(target, "tx.backend");
   const overlay = Object.fromEntries([
     ["capabilities", undefined],
-    ...Object.entries(rawWriteGuards(target, "tx.backend")),
+    ...backendKeys(guards).map((key) => [key, guards[key]] as const),
     ...keys.map((key) => [key, undefined] as const),
     ["commands", undefined],
   ]);
