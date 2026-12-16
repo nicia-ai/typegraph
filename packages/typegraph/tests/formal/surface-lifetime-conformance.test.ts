@@ -1370,7 +1370,12 @@ function barrier(): Readonly<{ reached: Promise<void>; reach: () => void }> {
   const reached = new Promise<void>((resolve) => {
     settle.resolve = resolve;
   });
-  return { reached, reach: () => { requireDefined(settle.resolve)(); } };
+  return {
+    reached,
+    reach: () => {
+      requireDefined(settle.resolve)();
+    },
+  };
 }
 
 /** The connection that ran `marker`'s statements: exactly one, or a failure. */
