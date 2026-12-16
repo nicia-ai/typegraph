@@ -138,10 +138,27 @@ export function isBundledSurface(value: object): boolean {
   return BundledSurfaceBrand.has(value);
 }
 
+/**
+ * A surface whose functions all take one transaction state type. The view
+ * factory is typed by it so a surface's functions keep demanding exactly the
+ * state they were written for: a state that carries a brand (an operation
+ * target) cannot be satisfied by an unbranded one through the view.
+ */
+export type TransactionSurfaceFor<State extends object> = Readonly<{
+  session: (state: State) => string;
+  execute: (state: State, command: never, context: never) => Promise<unknown>;
+  members: Readonly<
+    Record<
+      string,
+      (state: State, first: never, second: never) => Promise<unknown>
+    >
+  >;
+}>;
+
 /** One frozen view of a registered surface for one transaction's `state`. */
-export function createTransactionSurfaceView(
-  surface: TransactionSurfaceFunctions,
-  state: object,
+export function createTransactionSurfaceView<State extends object>(
+  surface: TransactionSurfaceFor<State>,
+  state: State,
 ): object {
   return TRANSACTION_SURFACE_VIEWS.create(surface, state);
 }
