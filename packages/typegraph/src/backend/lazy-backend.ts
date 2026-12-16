@@ -363,6 +363,26 @@ export function isUnmutatedBundledLazyBackend(backend: object): boolean {
 }
 
 /**
+ * The member-shape token of `backend` when it is an unmutated, immutable
+ * bundled lazy backend ({@link isUnmutatedBundledLazyBackend}), and
+ * `undefined` for any other backend: the eligibility decision and the shape
+ * it applies to, from one lookup.
+ */
+export function unmutatedBundledLazyBackendShape(
+  backend: object,
+): object | undefined {
+  const target = LAZY_TARGETS.get(backend);
+  if (
+    target === undefined ||
+    !isTargetBundled(target) ||
+    isTargetMutated(target)
+  ) {
+    return undefined;
+  }
+  return target[LAZY_STATE]?.meta?.resolveShapeToken(target);
+}
+
+/**
  * Single-lookup fast path for `wrapTransactionWithGate`: inspects `backend`
  * once in `LAZY_TARGETS` and either recognizes an existing gate for the same
  * native transaction, attaches `state` + `handler` in place on an unmutated
