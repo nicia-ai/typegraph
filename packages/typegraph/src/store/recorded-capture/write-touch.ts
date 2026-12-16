@@ -516,16 +516,25 @@ const REQUIRED_WRITE_MEMBER_KEYS = [
 /**
  * The optional members, each with how its presence on the target is read: a
  * lazy backend's defined-member check, which materializes nothing, or the
- * member itself.
+ * member itself, read by name so the bundle member access scan counts it.
  */
 const OPTIONAL_WRITE_MEMBER_PRESENCE = [
   ["insertNodeIfAbsent", "defined"],
-  ["insertNodeIfAbsentWithSchemaFence", "read"],
-  ["insertNodeWithSchemaFence", "read"],
+  [
+    "insertNodeIfAbsentWithSchemaFence",
+    (target) => target.insertNodeIfAbsentWithSchemaFence !== undefined,
+  ],
+  [
+    "insertNodeWithSchemaFence",
+    (target) => target.insertNodeWithSchemaFence !== undefined,
+  ],
   ["insertNodeNoReturn", "defined"],
   ["insertNodesBatch", "defined"],
   ["insertNodesBatchReturning", "defined"],
-  ["upsertHeterogeneousNodes", "read"],
+  [
+    "upsertHeterogeneousNodes",
+    (target) => target.upsertHeterogeneousNodes !== undefined,
+  ],
   ["updateResolvedNodesBatch", "defined"],
   ["updateNodeSet", "defined"],
   ["compareAndSetNode", "defined"],
@@ -538,7 +547,7 @@ const OPTIONAL_WRITE_MEMBER_PRESENCE = [
   ["hardDeleteEdgesBatch", "defined"],
 ] as const satisfies readonly (readonly [
   RecordedWriteMemberKey,
-  "defined" | "read",
+  "defined" | ((target: OperationBackend) => boolean),
 ])[];
 
 // Every overlay member is either required or optional, exactly once.
@@ -563,8 +572,7 @@ function recordedWriteMemberKeys(
   const hasMember = createDefinedMemberChecker(target);
   const keys: RecordedWriteMemberKey[] = [...REQUIRED_WRITE_MEMBER_KEYS];
   for (const [key, presence] of OPTIONAL_WRITE_MEMBER_PRESENCE) {
-    const present =
-      presence === "defined" ? hasMember(key) : target[key] !== undefined;
+    const present = presence === "defined" ? hasMember(key) : presence(target);
     if (present) keys.push(key);
   }
   return keys;
