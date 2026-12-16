@@ -1,0 +1,18 @@
+{
+  "algorithm": "ts-tokens-sha256",
+  "specs": {
+    "ConnectionOwnership": {
+      "files": {
+        "src/backend/drizzle/execution/postgres-transaction-session.ts": "09d346d5120fcc726bfb3f474eac5ba1aa422657b3f25e9548ac693969b54e22",
+        "src/backend/drizzle/execution/sqlite-execution.ts": "57f5d4d8f8b2f57097e25507fbfcdc2e39cecd583d9e88b6fcfebb01e241a5e3",
+        "src/backend/drizzle/execution/statement-queue.ts": "ebebe2c917aef852999b006aeba6029aab83378a21cf6b0d925c6298614c38fc"
+      }
+    },
+    "TransactionSession": {
+      "files": {
+        "src/backend/transaction-decision.ts": "eaa0950819cfdac6e117cb6e788933a68ab299bf5845a8e4d0a9360398f265ad",
+        "src/store/native-transaction-state.ts": "8c95c35cbe0555e2b6ed6d52f048a4b4d68f22a8e757e89d20a36746b4a6964f"
+      }
+    }
+  }
+}
