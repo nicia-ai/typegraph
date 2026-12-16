@@ -17,12 +17,13 @@ const PROBE_RUNS = 3;
 
 /**
  * Retaining one backend per operation grew the fitted heap by at least
- * 28,646,540 bytes per 1000 operations across Node 22 and 24. This 128 KiB
- * bound is less than 1/200 of that leak signal, while leaving over four times
- * the highest clean Node 22 slope measured locally. Three independent runs
- * make one noisy fit unable to decide the result alone.
+ * 28,646,540 bytes per 1000 operations across Node 22 and 24. This 64 KiB
+ * bound is less than 1/400 of that leak signal, so smaller per-operation
+ * leaks fail too, while leaving about twice the highest clean Node 22 slope
+ * seen (33,372 on CI). Three independent runs make one noisy fit unable to
+ * decide the result alone.
  */
-const MAX_SLOPE_BYTES_PER_THOUSAND_OPERATIONS = 128 * 1024;
+const MAX_SLOPE_BYTES_PER_THOUSAND_OPERATIONS = 64 * 1024;
 
 type ProbeReport = Readonly<{
   samples: readonly Readonly<{ operations: number; heapUsed: number }>[];
