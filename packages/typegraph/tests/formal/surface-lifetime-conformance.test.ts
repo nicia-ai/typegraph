@@ -32,7 +32,9 @@ import { isDeepStrictEqual } from "node:util";
 import { createLocalSqliteBackend } from "@nicia-ai/typegraph/adapters/drizzle/sqlite/local";
 import type BetterSqlite3 from "better-sqlite3";
 import { sql as nativeSql } from "drizzle-orm";
-import { beforeAll, describe, expect, it } from "vitest";
+import { drizzle as drizzleNodePostgres } from "drizzle-orm/node-postgres";
+import { Client as PgClient, Pool } from "pg";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import {
@@ -44,10 +46,26 @@ import {
   type TransactionContext,
   TypeGraphError,
 } from "../../src";
+import {
+  isBundledSurface,
+  isTrustedBundledCommandPort,
+  registerBundledSurface,
+} from "../../src/backend/bundled-member-trust";
+import { generatePostgresMigrationSQL } from "../../src/backend/drizzle/ddl";
+import { createPostgresBackend } from "../../src/backend/drizzle/postgres";
+import { nativeTransactionRegistry } from "../../src/backend/native-transaction-registry";
+import type { TransactionBackend } from "../../src/backend/types";
 import { ConfigurationError, TransactionClosedError } from "../../src/errors";
 import { defineNodeIndex } from "../../src/indexes";
 import { sql } from "../../src/query/sql-fragment";
+import { createRecordedBackend } from "../../src/store/recorded-capture";
+import {
+  executeRecordedCommand,
+  RECORDED_WRITE_MEMBER_FUNCTIONS,
+  recordedCommandSession,
+} from "../../src/store/recorded-capture/write-touch";
 import { requireDefined } from "../../src/utils/presence";
+import { provisionPostgresTestDatabase } from "../postgres-test-database";
 import { sqliteTap } from "./session-taps";
 
 // ---------------------------------------------------------------------------
@@ -1137,6 +1155,379 @@ describe.each(VARIANTS)(
         expect(rowsCarrying(rows, OWN_SECOND)).not.toEqual([]);
         expect(rowsCarrying(rows, OWN_LAST)).not.toEqual([]);
       });
+    });
+  },
+);
+
+// ---------------------------------------------------------------------------
+// Reuse design: no property path reaches a surface
+// ---------------------------------------------------------------------------
+
+/**
+ * The functions a recorded write surface is made of. A surface holds no
+ * transaction, so reaching one of these from an object user code holds would
+ * hand it a function that can be called with another transaction's state.
+ */
+const SURFACE_FUNCTIONS: ReadonlySet<unknown> = new Set<unknown>([
+  ...Object.values(RECORDED_WRITE_MEMBER_FUNCTIONS),
+  executeRecordedCommand,
+  recordedCommandSession,
+]);
+
+function isSurface(value: unknown): boolean {
+  return (
+    SURFACE_FUNCTIONS.has(value) || (isRecord(value) && isBundledSurface(value))
+  );
+}
+
+/** Built-ins hold no TypeGraph object; walking into them only adds noise. */
+function isBuiltIn(value: object): boolean {
+  return (
+    value === Object.prototype ||
+    value === Function.prototype ||
+    (typeof value === "function" &&
+      Function.prototype.toString.call(value).includes("[native code]"))
+  );
+}
+
+/**
+ * Every path from `roots` that ends at a surface: own and inherited keys,
+ * symbols included, through data properties, getters (invoked on the object
+ * they were read from, a throwing getter is a dead end) and the entries of
+ * Maps and Sets.
+ */
+function pathsToSurfaces(
+  roots: Readonly<Record<string, unknown>>,
+): Readonly<{ leaks: readonly string[]; visited: number }> {
+  const seen = new Set<unknown>();
+  const leaks: string[] = [];
+  const queue: [unknown, string][] = Object.entries(roots).map(
+    ([path, value]) => [value, path],
+  );
+  for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
+    const [value, path] = next;
+    if (isSurface(value)) leaks.push(path);
+    if (!isRecord(value) || seen.has(value) || isBuiltIn(value)) continue;
+    seen.add(value);
+    const reach = (child: unknown, step: string): void => {
+      if (isRecord(child) && !seen.has(child)) queue.push([child, step]);
+      else if (isSurface(child)) leaks.push(step);
+    };
+    for (
+      let owner: object | null = value;
+      owner !== null && !isBuiltIn(owner);
+      owner = Reflect.getPrototypeOf(owner)
+    ) {
+      const via = owner === value ? "" : "<proto>";
+      if (owner !== value) reach(owner, `${path}${via}`);
+      for (const key of Reflect.ownKeys(owner)) {
+        const step = `${path}${via}.${String(key)}`;
+        const descriptor = Reflect.getOwnPropertyDescriptor(owner, key);
+        if (descriptor === undefined) continue;
+        if ("value" in descriptor) {
+          reach(descriptor.value, step);
+          continue;
+        }
+        reach(descriptor.get, `${step}<get>`);
+        reach(descriptor.set, `${step}<set>`);
+        if (descriptor.get !== undefined) {
+          try {
+            reach(Reflect.apply(descriptor.get, value, []), step);
+          } catch {
+            // A getter that refuses this receiver leads nowhere.
+          }
+        }
+      }
+    }
+    if (value instanceof Map) {
+      for (const [key, entry] of value) {
+        reach(key, `${path}<key>`);
+        reach(entry, `${path}<entry>`);
+      }
+    } else if (value instanceof Set) {
+      for (const entry of value) reach(entry, `${path}<entry>`);
+    }
+  }
+  return { leaks, visited: seen.size };
+}
+
+describe("SurfaceLifetime conformance (reuse design, reachability)", () => {
+  it("finds a surface when one is reachable, so the walk below is not vacuous", () => {
+    const planted = registerBundledSurface({
+      session: () => "transaction",
+      execute: () => Promise.resolve(undefined),
+      members: {},
+    });
+    const holder = { nested: new Map([["key", { planted }]]) };
+    expect(pathsToSurfaces({ holder }).leaks).toEqual([
+      "holder.nested<entry>.planted",
+    ]);
+    const memberHolder = {
+      get member() {
+        return RECORDED_WRITE_MEMBER_FUNCTIONS.insertNode;
+      },
+    };
+    expect(pathsToSurfaces({ memberHolder }).leaks).toEqual([
+      "memberHolder.member",
+    ]);
+  });
+
+  it("reaches no surface from a view, the recorded transaction backend, a transaction context or tx.backend", async () => {
+    const { backend } = createLocalSqliteBackend();
+    try {
+      const [store] = await createStoreWithSchema(graph, backend, {
+        history: true,
+      });
+      const recorded = createRecordedBackend(backend, undefined, graph.id);
+      const fromBackend = await recorded.transaction((overlay) => {
+        const view = overlay.commands;
+        // The object under test is a view: a frozen, branded recorded port
+        // built over this store's bundled base.
+        expect(
+          nativeTransactionRegistry.transactionSurfaceViews.has(view),
+        ).toBe(true);
+        expect(isTrustedBundledCommandPort(view)).toBe(true);
+        expect(Object.isFrozen(view)).toBe(true);
+        return Promise.resolve(pathsToSurfaces({ view, overlay }));
+      });
+      const fromStore = await store.transaction((tx) =>
+        Promise.resolve(
+          pathsToSurfaces({
+            tx,
+            backend: tx.backend,
+            nodes: tx.nodes,
+            edges: tx.edges,
+          }),
+        ),
+      );
+      expect(fromBackend.leaks).toEqual([]);
+      expect(fromStore.leaks).toEqual([]);
+      expect(fromBackend.visited).toBeGreaterThan(1);
+      expect(fromStore.visited).toBeGreaterThan(1);
+    } finally {
+      await backend.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Reuse design: two transactions interleaved on two connections, one store
+// ---------------------------------------------------------------------------
+
+const POSTGRES_URL = await provisionPostgresTestDatabase(import.meta.url);
+
+/** One statement a pooled connection was asked to run. */
+type PooledStatement = Readonly<{
+  connection: object;
+  text: string;
+  values: readonly unknown[];
+}>;
+
+/** Taps every pooled connection below TypeGraph, at the driver's `query`. */
+function tapPooledConnections(): Readonly<{
+  statements: readonly PooledStatement[];
+  detach: () => void;
+}> {
+  const statements: PooledStatement[] = [];
+  const prototype = PgClient.prototype as unknown as Record<string, unknown>;
+  const original = prototype["query"] as (...args: unknown[]) => unknown;
+  prototype["query"] = function tappedQuery(
+    this: object,
+    ...args: unknown[]
+  ): unknown {
+    const [first, second] = args;
+    const config = isRecord(first) ? first : undefined;
+    const configText = config?.["text"];
+    const text =
+      typeof first === "string" ? first
+      : typeof configText === "string" ? configText
+      : "";
+    const values =
+      Array.isArray(second) ? second
+      : Array.isArray(config?.["values"]) ? (config["values"] as unknown[])
+      : [];
+    statements.push({ connection: this, text, values });
+    return Reflect.apply(original, this, args);
+  };
+  return {
+    statements,
+    detach: () => {
+      prototype["query"] = original;
+    },
+  };
+}
+
+function carries(statement: PooledStatement, marker: string): boolean {
+  return (
+    statement.text.includes(marker) ||
+    statement.values.some((value) => String(value).includes(marker))
+  );
+}
+
+/** A promise and the function that settles it, to interleave two bodies. */
+function barrier(): Readonly<{ reached: Promise<void>; reach: () => void }> {
+  const settle: { resolve?: () => void } = {};
+  const reached = new Promise<void>((resolve) => {
+    settle.resolve = resolve;
+  });
+  return { reached, reach: () => { requireDefined(settle.resolve)(); } };
+}
+
+/** The connection that ran `marker`'s statements: exactly one, or a failure. */
+function connectionsCarrying(
+  statements: readonly PooledStatement[],
+  marker: string,
+): ReadonlySet<object> {
+  return new Set(
+    statements
+      .filter((statement) => carries(statement, marker))
+      .map((statement) => statement.connection),
+  );
+}
+
+const FIRST_MARKER = "interleaved-first";
+const SECOND_MARKER = "interleaved-second";
+
+describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
+  "SurfaceLifetime conformance (server PostgreSQL pool, reuse design)",
+  () => {
+    let pool: Pool | undefined;
+
+    beforeAll(async () => {
+      pool = new Pool({ connectionString: POSTGRES_URL, max: 4 });
+      await pool.query(generatePostgresMigrationSQL());
+    });
+
+    afterAll(async () => {
+      await pool?.end();
+    });
+
+    it("runs two transactions interleaved on two connections over one store, each on its own connection", async () => {
+      const connected = requireDefined(pool);
+      const backend = createPostgresBackend(drizzleNodePostgres(connected), {
+        vector: false,
+      });
+      const [store] = await createStoreWithSchema(graph, backend, {
+        history: true,
+      });
+      const recorded = createRecordedBackend(backend, undefined, graph.id);
+      const tap = tapPooledConnections();
+      const views: object[] = [];
+      try {
+        // Through the store. History serializes writers of one graph on an
+        // advisory lock taken at the first write, so the second transaction
+        // reads while the first is open and holds that lock, and its writes
+        // wait for the first to commit. The first never waits on a write of
+        // the second.
+        const firstWrote = barrier();
+        const secondRead = barrier();
+        const first = store.transaction(async (tx) => {
+          await tx.nodes.Page.create(
+            { key: `${FIRST_MARKER}-store` },
+            { id: `${FIRST_MARKER}-store` },
+          );
+          firstWrote.reach();
+          await secondRead.reached;
+          await tx.nodes.Page.update(`${FIRST_MARKER}-store`, {
+            key: `${FIRST_MARKER}-store-updated`,
+          });
+        });
+        const second = store.transaction(async (tx) => {
+          await firstWrote.reached;
+          await tx.nodes.Page.count();
+          secondRead.reach();
+          await tx.nodes.Page.create(
+            { key: `${SECOND_MARKER}-store` },
+            { id: `${SECOND_MARKER}-store` },
+          );
+          await tx.nodes.Page.update(`${SECOND_MARKER}-store`, {
+            key: `${SECOND_MARKER}-store-updated`,
+          });
+        });
+        await Promise.all([first, second]);
+
+        // Through the recorded transaction backend: the same interleaving,
+        // holding each transaction's view and writing through its members.
+        const backendFirstWrote = barrier();
+        const backendSecondOpen = barrier();
+        const writeThrough =
+          (marker: string, before: Promise<void>, after: () => void) =>
+          async (overlay: TransactionBackend): Promise<void> => {
+            views.push(overlay.commands);
+            await before;
+            await overlay.insertNode({
+              graphId: graph.id,
+              kind: "Page",
+              id: `${marker}-backend`,
+              props: { key: `${marker}-backend` },
+            });
+            after();
+          };
+        await Promise.all([
+          recorded.transaction(
+            writeThrough(FIRST_MARKER, backendSecondOpen.reached, () => {
+              backendFirstWrote.reach();
+            }),
+          ),
+          recorded.transaction(async (overlay) => {
+            backendSecondOpen.reach();
+            await writeThrough(SECOND_MARKER, backendFirstWrote.reached, () => {
+              /* last write */
+            })(overlay);
+          }),
+        ]);
+      } finally {
+        tap.detach();
+      }
+
+      // Both backend-level transactions ran through views of the store's
+      // surface: two distinct, frozen, branded objects.
+      expect(views).toHaveLength(2);
+      expect(views[0]).not.toBe(views[1]);
+      for (const view of views) {
+        expect(
+          nativeTransactionRegistry.transactionSurfaceViews.has(view),
+        ).toBe(true);
+      }
+
+      // Ground truth at the driver: every statement carrying a transaction's
+      // marker, its history capture included, ran on that transaction's one
+      // connection, and the two connections differ.
+      for (const via of ["store", "backend"]) {
+        const firstConnections = connectionsCarrying(
+          tap.statements,
+          `${FIRST_MARKER}-${via}`,
+        );
+        const secondConnections = connectionsCarrying(
+          tap.statements,
+          `${SECOND_MARKER}-${via}`,
+        );
+        expect([firstConnections.size, secondConnections.size]).toEqual([1, 1]);
+        const [firstConnection] = firstConnections;
+        const [secondConnection] = secondConnections;
+        expect(firstConnection).not.toBe(secondConnection);
+      }
+
+      // Each node committed with its history.
+      for (const marker of [FIRST_MARKER, SECOND_MARKER]) {
+        const node = await store.nodes.Page.getById(`${marker}-store`);
+        expect(node?.key).toBe(`${marker}-store-updated`);
+        const history = await store.nodes.Page.getById(`${marker}-backend`);
+        expect(history?.key).toBe(`${marker}-backend`);
+      }
+      const recordedRows = await connected.query<{ id: string }>(
+        `SELECT id FROM typegraph_recorded_nodes WHERE id LIKE 'interleaved-%' ORDER BY id`,
+      );
+      expect(
+        [...new Set(recordedRows.rows.map((row) => row.id))].toSorted(),
+      ).toEqual(
+        [
+          `${FIRST_MARKER}-backend`,
+          `${FIRST_MARKER}-store`,
+          `${SECOND_MARKER}-backend`,
+          `${SECOND_MARKER}-store`,
+        ].toSorted(),
+      );
     });
   },
 );
