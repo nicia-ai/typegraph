@@ -591,17 +591,19 @@ export function buildRecordedWriteMembers(
   hooks: WriteMemberHooks = {},
 ): RecordedWriteMembersOverlay {
   const state: RecordedWriteState = { target, sink, hooks };
-  const members: Partial<Record<RecordedWriteMemberKey, unknown>> = {};
-  for (const key of recordedWriteMemberKeys(target)) {
-    const member = RECORDED_WRITE_MEMBER_FUNCTIONS[key] as (
-      state: RecordedWriteState,
-      first: never,
-      second: never,
-    ) => Promise<unknown>;
-    members[key] = (first: never, second: never) =>
-      member(state, first, second);
-  }
-  return members as RecordedWriteMembersOverlay;
+  return Object.fromEntries(
+    recordedWriteMemberKeys(target).map((key) => {
+      const member = RECORDED_WRITE_MEMBER_FUNCTIONS[key] as (
+        state: RecordedWriteState,
+        first: never,
+        second: never,
+      ) => Promise<unknown>;
+      return [
+        key,
+        (first: never, second: never) => member(state, first, second),
+      ];
+    }),
+  ) as RecordedWriteMembersOverlay;
 }
 
 /** THE recorded `commands.execute`: the command, then what it created. */
