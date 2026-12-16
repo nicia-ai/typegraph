@@ -393,7 +393,7 @@ import {
   type MaterializeRemovalsResult,
 } from "./materialize-removals";
 import { ensureFocusedStatusTable } from "./materialize-shared";
-import { sealNativeSqlHandle } from "./native-sql-facade";
+import * as nativeSqlFacade from "./native-sql-facade";
 import {
   assertNativeTransactionLive,
   holdNativeTransactionEnd,
@@ -5572,11 +5572,14 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // graph-owned `transaction()` path.
     // The Store joins the caller's transaction here: its session opens here,
     // refused while another call holds a savepoint unit open on it.
+    const recognizedTx = nativeSqlFacade.nativeSqlTargetForAdoption(externalTx);
     return this.#buildTransactionContext(
       admitAdoptedSession(
-        openTransactionSession(adoptTransactionWithCapture(adopt, externalTx)),
+        openTransactionSession(
+          adoptTransactionWithCapture(adopt, recognizedTx),
+        ),
         this.#baseBackend,
-        externalTx,
+        recognizedTx,
       ),
       externalTx,
       undefined,
@@ -5706,9 +5709,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         },
       );
     }
-    return withAdoptedTransactionScope(this.#baseBackend, externalTx, () =>
+    const recognizedTx = nativeSqlFacade.nativeSqlTargetForAdoption(externalTx);
+    return withAdoptedTransactionScope(this.#baseBackend, recognizedTx, () =>
       this.#runAdoptedRecordedTransaction(
-        adoptTransactionWithCapture(adopt, externalTx),
+        adoptTransactionWithCapture(adopt, recognizedTx),
         externalTx,
         fn,
       ),
@@ -6957,9 +6961,12 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               session.native.untrustedRan = true;
               const native = releaseNativeTransaction(exposedSql);
               return clearState === undefined ? native : (
-                  (sealedSql ??= sealNativeSqlHandle(native, () => {
-                    assertTransactionSessionAdmitting(session);
-                  }))
+                  (sealedSql ??= nativeSqlFacade.sealNativeSqlHandle(
+                    native,
+                    () => {
+                      assertTransactionSessionAdmitting(session);
+                    },
+                  ))
                 );
             },
             sqlAvailability: "available",

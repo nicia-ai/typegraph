@@ -112,7 +112,7 @@ export function registerNativeTransactionHandleProbeTests(
       });
     });
 
-    it("exposes a distinct tx.sql per store.transaction attempt only on per-BEGIN drivers", async () => {
+    it("exposes a distinct tx.sql per store.transaction attempt on every driver", async () => {
       const [store] = await createAdapterStoreWithSchema(
         probeGraph,
         context.getBackend(),
@@ -130,11 +130,11 @@ export function registerNativeTransactionHandleProbeTests(
       expect({
         driver: context.driver,
         exposed: first !== undefined && second !== undefined,
-        distinctPerBegin: first !== second,
+        distinctPerAttempt: first !== second,
       }).toEqual({
         driver: context.driver,
         exposed: true,
-        distinctPerBegin: PER_BEGIN_NATIVE_DRIVERS.has(context.driver),
+        distinctPerAttempt: true,
       });
     });
   });

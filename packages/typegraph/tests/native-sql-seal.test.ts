@@ -428,6 +428,131 @@ describe("TypeGraph-opened native SQL lifetime", () => {
   }
 });
 
+describe("adopting a guarded live SQL handle", () => {
+  it("keeps SQLite adoption live and refuses both adoption paths after close", async () => {
+    const { backend, db } = createLocalSqliteBackend();
+    const database = (db as unknown as { $client: Database.Database }).$client;
+    try {
+      const [store] = await createAdapterStoreWithSchema(graph, backend);
+      const [history] = await createAdapterStoreWithSchema(graph, backend, {
+        history: true,
+      });
+      const statements: string[] = [];
+      const detach = sqliteTap(database).attach((statement, execute) => {
+        statements.push(statement);
+        return execute();
+      });
+      try {
+        let handout: object | undefined;
+        let adopted: object | undefined;
+        await store.transaction(async (context) => {
+          handout = sqlHandle(context);
+          const live = handout as Parameters<typeof store.withTransaction>[0];
+          const adoptedContext = store.withTransaction(live);
+          adopted = adoptedContext;
+          expect(sqlHandle(adoptedContext)).toBe(live);
+          await adoptedContext.nodes.Item.count();
+          await history.withRecordedTransaction(live, async (recorded) => {
+            await recorded.nodes.Item.count();
+          });
+        });
+        if (handout === undefined || adopted === undefined)
+          throw new Error("Adoption was not captured");
+        const stale = handout;
+        const adoptedContext = adopted;
+        await expectClosed(
+          statements,
+          () => call(sqlHandle(adoptedContext), "run", sql.raw("SELECT 1")),
+          "SQLite adopted context after owner close",
+        );
+        await expectClosed(
+          statements,
+          () =>
+            store.withTransaction(
+              stale as Parameters<typeof store.withTransaction>[0],
+            ),
+          "SQLite stale plain adoption",
+        );
+        await expectClosed(
+          statements,
+          () =>
+            history.withRecordedTransaction(
+              stale as Parameters<typeof history.withRecordedTransaction>[0],
+              () => Promise.resolve(1),
+            ),
+          "SQLite stale recorded adoption",
+        );
+      } finally {
+        detach();
+      }
+    } finally {
+      await backend.close();
+    }
+  });
+
+  it("keeps PGlite adoption live and refuses both adoption paths after close", async () => {
+    const { backend, client } = await createLocalPgliteBackend({
+      vector: false,
+    });
+    try {
+      const [store] = await createAdapterStoreWithSchema(graph, backend);
+      const [history] = await createAdapterStoreWithSchema(graph, backend, {
+        history: true,
+      });
+      const statements: string[] = [];
+      const detach = pgliteTap(client).attach((statement, execute) => {
+        statements.push(statement);
+        return execute();
+      });
+      try {
+        let handout: object | undefined;
+        let adopted: object | undefined;
+        await store.transaction(async (context) => {
+          handout = sqlHandle(context);
+          const live = handout as Parameters<typeof store.withTransaction>[0];
+          const adoptedContext = store.withTransaction(live);
+          adopted = adoptedContext;
+          expect(sqlHandle(adoptedContext)).toBe(live);
+          await adoptedContext.nodes.Item.count();
+          await history.withRecordedTransaction(live, async (recorded) => {
+            await recorded.nodes.Item.count();
+          });
+        });
+        if (handout === undefined || adopted === undefined)
+          throw new Error("Adoption was not captured");
+        const stale = handout;
+        const adoptedContext = adopted;
+        await expectClosed(
+          statements,
+          () => call(sqlHandle(adoptedContext), "execute", sql.raw("SELECT 1")),
+          "PGlite adopted context after owner close",
+        );
+        await expectClosed(
+          statements,
+          () =>
+            store.withTransaction(
+              stale as Parameters<typeof store.withTransaction>[0],
+            ),
+          "PGlite stale plain adoption",
+        );
+        await expectClosed(
+          statements,
+          () =>
+            history.withRecordedTransaction(
+              stale as Parameters<typeof history.withRecordedTransaction>[0],
+              () => Promise.resolve(1),
+            ),
+          "PGlite stale recorded adoption",
+        );
+      } finally {
+        detach();
+      }
+    } finally {
+      await backend.close();
+    }
+  });
+});
+
 describe("caller-owned native SQL handles", () => {
   it("keeps the SQLite withTransaction handle identical and usable", async () => {
     const { backend, db } = createLocalSqliteBackend();

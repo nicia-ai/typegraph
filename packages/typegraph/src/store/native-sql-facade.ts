@@ -1,3 +1,5 @@
+import { isInteropProbeKey } from "../utils/object";
+
 /** Calls that return rows or an execution result, never a reusable SQL surface.
  * SQLite `exec` is excluded because it returns the database handle itself.
  */
@@ -10,6 +12,24 @@ const RESULT_METHODS = new Set<PropertyKey>([
   "run",
   "values",
 ]);
+
+const FACADE_TARGETS = new WeakMap<
+  object,
+  Readonly<{ target: object; assertOpen: () => void }>
+>();
+
+/** Resolves a live handout only where a backend recognizes an adopted transaction. */
+export function nativeSqlTargetForAdoption<T>(candidate: T): T {
+  if (
+    (typeof candidate !== "object" || candidate === null) &&
+    typeof candidate !== "function"
+  )
+    return candidate;
+  const entry = FACADE_TARGETS.get(candidate);
+  if (entry === undefined) return candidate;
+  entry.assertOpen();
+  return entry.target as T;
+}
 
 /** Guards the native SQL handle and objects obtained through it. */
 export function sealNativeSqlHandle<T>(handle: T, assertOpen: () => void): T {
@@ -38,7 +58,25 @@ export function sealNativeSqlHandle<T>(handle: T, assertOpen: () => void): T {
 
     const facade = new Proxy(value, {
       get(target, key) {
+        // Promise and JSON probe absent members even while carrying an ended
+        // handle as a result. A missing probe cannot send SQL.
+        if (
+          typeof key === "string" &&
+          isInteropProbeKey(key) &&
+          !Reflect.has(target, key)
+        )
+          return;
         assertOpen();
+        const descriptor = Reflect.getOwnPropertyDescriptor(target, key);
+        if (
+          descriptor !== undefined &&
+          !descriptor.configurable &&
+          "value" in descriptor &&
+          !descriptor.writable
+        ) {
+          const requiredValue: unknown = descriptor.value;
+          return requiredValue;
+        }
         const result: unknown = Reflect.get(target, key, target);
         if (key === "transaction" && typeof result === "function") {
           return (
@@ -128,6 +166,7 @@ export function sealNativeSqlHandle<T>(handle: T, assertOpen: () => void): T {
     });
     facades.set(value, facade);
     originals.set(facade, value);
+    FACADE_TARGETS.set(facade, { target: value, assertOpen });
     return facade;
   }
 
