@@ -4,8 +4,8 @@
  * Measures the write shapes the read-oriented perf suite never touches —
  * per-op creates and updates with history off/on, transaction-amortized
  * creates, multi-row bulkCreate, search-indexed (fulltext + vector) creates,
- * and interchange import — on
- * the same lane matrix as the main suite (sqlite memory/file, postgres).
+ * and interchange import — on the same lane matrix as the main suite
+ * (sqlite memory/file, postgres).
  *
  * Run:
  *   pnpm --filter @nicia-ai/typegraph-benchmarks bench:write
@@ -187,28 +187,11 @@ async function assertHistoryCapture(store: PerfStore): Promise<void> {
   }
 }
 
-const SHAPES: readonly WriteShape[] = [
+const EXISTING_SHAPES: readonly WriteShape[] = [
   {
     label: "write:single-create",
     ops: SINGLE_CREATE_OPS,
     prepare: (store) => prepareSingleCreate(store),
-  },
-  {
-    label: "write:single-create-history",
-    ops: SINGLE_CREATE_OPS,
-    history: true,
-    prepare: (store) => prepareSingleCreate(store),
-  },
-  {
-    label: "write:single-update",
-    ops: SINGLE_UPDATE_OPS,
-    prepare: (store) => prepareSingleUpdate(store),
-  },
-  {
-    label: "write:single-update-history",
-    ops: SINGLE_UPDATE_OPS,
-    history: true,
-    prepare: (store) => prepareSingleUpdate(store),
   },
   {
     label: "write:txn-create",
@@ -297,6 +280,32 @@ const SHAPES: readonly WriteShape[] = [
   },
 ];
 
+// Adjacent off/on rows compare at similar table sizes; updates seed targets alike.
+const HISTORY_SHAPES: readonly WriteShape[] = [
+  {
+    label: "write:create",
+    ops: SINGLE_CREATE_OPS,
+    prepare: (store) => prepareSingleCreate(store),
+  },
+  {
+    label: "write:create-history",
+    ops: SINGLE_CREATE_OPS,
+    history: true,
+    prepare: (store) => prepareSingleCreate(store),
+  },
+  {
+    label: "write:update",
+    ops: SINGLE_UPDATE_OPS,
+    prepare: (store) => prepareSingleUpdate(store),
+  },
+  {
+    label: "write:update-history",
+    ops: SINGLE_UPDATE_OPS,
+    history: true,
+    prepare: (store) => prepareSingleUpdate(store),
+  },
+];
+
 async function measureShape(
   store: PerfStore,
   shape: WriteShape,
@@ -323,6 +332,23 @@ async function measureShape(
     perOpP95: percentile(samples, 0.95),
     samples,
   };
+}
+
+async function recordShape(
+  store: PerfStore,
+  shape: WriteShape,
+  latencies: LatencyRecord,
+): Promise<void> {
+  const { perOpMedian, perOpP95, samples } = await measureShape(store, shape);
+  latencies.set(shape.label, {
+    median: perOpMedian,
+    p95: perOpP95,
+    samples,
+  });
+  const opsPerSecond = perOpMedian > 0 ? Math.round(1000 / perOpMedian) : 0;
+  console.log(
+    `${shape.label.padEnd(22)} ${formatMs(perOpMedian).padStart(8)}/op  p95 ${formatMs(perOpP95).padStart(8)}/op  (~${opsPerSecond} ops/s, ${shape.ops} ops/sample)`,
+  );
 }
 
 async function main(argv: readonly string[]): Promise<void> {
@@ -352,25 +378,21 @@ async function main(argv: readonly string[]): Promise<void> {
   }
 
   try {
+    const latencies: LatencyRecord = new Map();
+    for (const shape of EXISTING_SHAPES) {
+      await recordShape(resources.store, shape, latencies);
+    }
+
     const historyStore = createStore(perfGraph, resources.backend, {
       history: true,
       queryDefaults: { traversalExpansion: "none" },
     });
     await assertHistoryCapture(historyStore);
-    const latencies: LatencyRecord = new Map();
-    for (const shape of SHAPES) {
-      const { perOpMedian, perOpP95, samples } = await measureShape(
+    for (const shape of HISTORY_SHAPES) {
+      await recordShape(
         shape.history === true ? historyStore : resources.store,
         shape,
-      );
-      latencies.set(shape.label, {
-        median: perOpMedian,
-        p95: perOpP95,
-        samples,
-      });
-      const opsPerSecond = perOpMedian > 0 ? Math.round(1000 / perOpMedian) : 0;
-      console.log(
-        `${shape.label.padEnd(22)} ${formatMs(perOpMedian).padStart(8)}/op  p95 ${formatMs(perOpP95).padStart(8)}/op  (~${opsPerSecond} ops/s, ${shape.ops} ops/sample)`,
+        latencies,
       );
     }
 
