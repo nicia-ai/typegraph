@@ -1,4 +1,7 @@
 /* eslint-disable unicorn/no-null -- null is an explicit expectedValidFrom and resurrection contract state. */
+import { isDeepStrictEqual } from "node:util";
+
+import { sql } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import fc from "fast-check";
@@ -7,6 +10,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildGetNode,
   buildUpdateNode,
+  nodeUpdateShape,
 } from "../../src/backend/drizzle/operations/nodes";
 import { createPrecompiledNodeWriteStatements } from "../../src/backend/drizzle/operations/precompiled-node-write";
 import { buildGetActiveSchema } from "../../src/backend/drizzle/operations/schema";
@@ -14,26 +18,42 @@ import type { Tables } from "../../src/backend/drizzle/operations/shared";
 import { createPostgresTables } from "../../src/backend/drizzle/schema/postgres";
 import { createSqliteTables } from "../../src/backend/drizzle/schema/sqlite";
 import type { SqlDialect, UpdateNodeParams } from "../../src/backend/types";
-import { type RenderedSql, renderSql } from "../../src/query/sql-fragment";
+import type { RenderedSql } from "../../src/query/sql-fragment";
 
 const timestamp = "2026-12-16T12:34:56.789Z";
+const arbitraryIdentifier = fc.oneof(
+  fc.string({ unit: "grapheme", maxLength: 24 }),
+  fc
+    .string({ unit: "grapheme", maxLength: 20 })
+    .map((value) => `${value}'"?$1🦊`),
+);
 const sourceValues = fc.record({
-  graphId: fc.constantFrom("gráph'\"?", "graph_β"),
-  id: fc.constantFrom("id'\"?🦊", "id_β"),
-  kind: fc.constantFrom("Kind'\"?", "Node_β"),
-  props: fc.constantFrom(
-    { "quo'te\"🦊": "a'\"?雪" },
-    { nested: { "β'": ["🦊", "?"] } },
+  writeTimestamp: fc.constantFrom(timestamp, "2026-12-20T12:34:56.789Z"),
+  graphId: arbitraryIdentifier,
+  id: arbitraryIdentifier,
+  kind: arbitraryIdentifier,
+  props: fc.oneof(
+    fc.constant({}),
+    fc.dictionary(arbitraryIdentifier, fc.jsonValue(), { maxKeys: 6 }),
   ),
-  expectedProps: fc.constantFrom('{"q\'":"🦊?"}', '{"β":1}'),
+  expectedProps: fc
+    .dictionary(arbitraryIdentifier, fc.jsonValue(), { maxKeys: 6 })
+    .map((value) => JSON.stringify(value)),
+  expectedVersion: fc.oneof(
+    fc.constant(0),
+    fc.constant(Number.MAX_SAFE_INTEGER),
+    fc.integer({ min: 0, max: Number.MAX_SAFE_INTEGER }),
+  ),
 });
 
 type SourceValues = Readonly<{
+  writeTimestamp: string;
   graphId: string;
   id: string;
   kind: string;
   props: Readonly<Record<string, unknown>>;
   expectedProps: string;
+  expectedVersion: number;
 }>;
 type Shape = Readonly<{
   clearDeleted: boolean;
@@ -105,7 +125,9 @@ function paramsFor(shape: Shape, source: SourceValues): UpdateNodeParams {
     ...(shape.expectedValidFrom === "null" ? { expectedValidFrom: null }
     : shape.expectedValidFrom === "bound" ? { expectedValidFrom: timestamp }
     : {}),
-    ...(shape.expectedVersion ? { expectedVersion: 7 } : {}),
+    ...(shape.expectedVersion ?
+      { expectedVersion: source.expectedVersion }
+    : {}),
     ...(shape.expectedProps ? { expectedProps: source.expectedProps } : {}),
   };
   if (shape.window === "clear") return { ...common, clearValidTo: true };
@@ -135,7 +157,8 @@ function createCache(tables: Tables, dialect: SqlDialect) {
   return createPrecompiledNodeWriteStatements(
     tables,
     (query) => compileOracle(query, dialect),
-    (graphId) => buildGetActiveSchema(tables, graphId, dialect),
+    (graphId, placeholder) =>
+      buildGetActiveSchema(tables, graphId, dialect, placeholder),
   );
 }
 
@@ -165,13 +188,16 @@ function matchesFreshBuilder(
         nodes: "wrong_nodes",
         schemaVersions: "wrong_schema",
       });
-  const actual = renderSql(cache.updateNode(params, timestamp), dialect);
-  const compared = mutant?.(actual, alternateTables, source, dialect) ?? actual;
-  const expected = compileOracle(
-    buildUpdateNode(tables, params, timestamp),
+  const actual = compileOracle(
+    cache.updateNode(params, source.writeTimestamp),
     dialect,
   );
-  const nodeRead = renderSql(
+  const compared = mutant?.(actual, alternateTables, source, dialect) ?? actual;
+  const expected = compileOracle(
+    buildUpdateNode(tables, params, source.writeTimestamp),
+    dialect,
+  );
+  const nodeRead = compileOracle(
     cache.getNode(source.graphId, source.kind, source.id),
     dialect,
   );
@@ -179,25 +205,158 @@ function matchesFreshBuilder(
     buildGetNode(tables, source.graphId, source.kind, source.id),
     dialect,
   );
-  const schemaRead = renderSql(cache.getActiveSchema(source.graphId), dialect);
+  const schemaRead = compileOracle(
+    cache.getActiveSchema(source.graphId),
+    dialect,
+  );
   const expectedSchemaRead = compileOracle(
     buildGetActiveSchema(tables, source.graphId, dialect),
     dialect,
   );
   return (
     compared.sql === expected.sql &&
-    JSON.stringify(compared.params) === JSON.stringify(expected.params) &&
+    isDeepStrictEqual(compared.params, expected.params) &&
     nodeRead.sql === expectedNodeRead.sql &&
-    JSON.stringify(nodeRead.params) ===
-      JSON.stringify(expectedNodeRead.params) &&
+    isDeepStrictEqual(nodeRead.params, expectedNodeRead.params) &&
     schemaRead.sql === expectedSchemaRead.sql &&
-    JSON.stringify(schemaRead.params) ===
-      JSON.stringify(expectedSchemaRead.params)
+    isDeepStrictEqual(schemaRead.params, expectedSchemaRead.params)
   );
 }
 
 describe("precompiled node-write SQL", () => {
+  it("keeps each distinct SQL shape in a distinct cache key", () => {
+    const tables = createSqliteTables();
+    const source: SourceValues = {
+      writeTimestamp: timestamp,
+      graphId: "graph",
+      kind: "Person",
+      id: "one",
+      props: {},
+      expectedProps: "{}",
+      expectedVersion: 0,
+    };
+    const sqlByKey = new Map<string, string>();
+    for (const shape of shapes) {
+      const params = paramsFor(shape, source);
+      const key = nodeUpdateShape(params, timestamp).key;
+      const sqlText = compileOracle(
+        buildUpdateNode(tables, params, timestamp),
+        "sqlite",
+      ).sql;
+      const previous = sqlByKey.get(key);
+      expect(sqlText).toBe(previous ?? sqlText);
+      sqlByKey.set(key, sqlText);
+    }
+  });
+
+  it("keeps the public SQL result composable in Drizzle statements", () => {
+    const shape = shapes[239];
+    if (shape === undefined) throw new Error("Missing final node-update shape");
+    for (const dialect of ["sqlite", "postgres"] as const) {
+      const tables =
+        dialect === "sqlite" ? createSqliteTables() : createPostgresTables();
+      const cache = createCache(tables, dialect);
+      const params = paramsFor(shape, {
+        writeTimestamp: timestamp,
+        graphId: "graph?",
+        kind: "Person",
+        id: "id$1",
+        props: { nested: ["🦊"] },
+        expectedProps: "{}",
+        expectedVersion: 0,
+      });
+      expect(
+        compileOracle(sql`${cache.updateNode(params, timestamp)}`, dialect),
+      ).toEqual(
+        compileOracle(
+          sql`${buildUpdateNode(tables, params, timestamp)}`,
+          dialect,
+        ),
+      );
+      expect(
+        compileOracle(
+          sql`${cache.getNode(params.graphId, params.kind, params.id)}`,
+          dialect,
+        ),
+      ).toEqual(
+        compileOracle(
+          sql`${buildGetNode(tables, params.graphId, params.kind, params.id)}`,
+          dialect,
+        ),
+      );
+      expect(
+        compileOracle(sql`${cache.getActiveSchema(params.graphId)}`, dialect),
+      ).toEqual(
+        compileOracle(
+          sql`${buildGetActiveSchema(tables, params.graphId, dialect)}`,
+          dialect,
+        ),
+      );
+      expect(
+        compileOracle(
+          cache
+            .getNode(params.graphId, params.kind, params.id)
+            .append(sql` LIMIT ${1}`),
+          dialect,
+        ),
+      ).toEqual(
+        compileOracle(
+          buildGetNode(tables, params.graphId, params.kind, params.id).append(
+            sql` LIMIT ${1}`,
+          ),
+          dialect,
+        ),
+      );
+      expect(
+        compileOracle(
+          cache.getNode(params.graphId, params.kind, params.id).inlineParams(),
+          dialect,
+        ),
+      ).toEqual(
+        compileOracle(
+          buildGetNode(
+            tables,
+            params.graphId,
+            params.kind,
+            params.id,
+          ).inlineParams(),
+          dialect,
+        ),
+      );
+    }
+  });
+
+  it("treats an untyped null validTo as absent during resurrection", () => {
+    for (const dialect of ["sqlite", "postgres"] as const) {
+      const tables =
+        dialect === "sqlite" ? createSqliteTables() : createPostgresTables();
+      const cache = createCache(tables, dialect);
+      const params: UpdateNodeParams = {
+        graphId: "graph",
+        kind: "Person",
+        id: "one",
+        props: {},
+        clearDeleted: true,
+        validTo: null as unknown as string,
+      };
+      expect(
+        compileOracle(cache.updateNode(params, timestamp), dialect),
+      ).toEqual(
+        compileOracle(buildUpdateNode(tables, params, timestamp), dialect),
+      );
+    }
+  });
+
   it("matches fresh Drizzle builds for every shape on both dialects and custom tables", () => {
+    const sentinel: SourceValues = {
+      writeTimestamp: timestamp,
+      graphId: "graph?'$1🦊",
+      kind: 'Kind"β',
+      id: "node?$1雪",
+      props: { nested: ["🦊", { empty: {} }] },
+      expectedProps: "{}",
+      expectedVersion: 0,
+    };
     for (const dialect of ["sqlite", "postgres"] as const) {
       for (const tableName of ['nodes_"?β', "second_$1_nodes"] as const) {
         const tables =
@@ -212,6 +371,9 @@ describe("precompiled node-write SQL", () => {
             });
         const cache = createCache(tables, dialect);
         for (const shape of shapes) {
+          expect(
+            matchesFreshBuilder(cache, tables, dialect, shape, sentinel),
+          ).toBe(true);
           fc.assert(
             fc.property(sourceValues, (source) =>
               matchesFreshBuilder(cache, tables, dialect, shape, source),
@@ -249,10 +411,10 @@ describe("precompiled node-write SQL", () => {
         ),
       }),
       wrongTable: (_actual, wrongTables, source, dialect) =>
-        renderSql(
+        compileOracle(
           createCache(wrongTables, dialect).updateNode(
             paramsFor(shape, source),
-            timestamp,
+            source.writeTimestamp,
           ),
           dialect,
         ),

@@ -1,4 +1,4 @@
-import { type SQL, sql } from "drizzle-orm";
+import { type Placeholder, type SQL, sql } from "drizzle-orm";
 
 import { CompilerInvariantError } from "../../../errors";
 import { getDialect } from "../../../query/dialect";
@@ -590,14 +590,15 @@ export function buildGetNode(
   graphId: string,
   kind: string,
   id: string,
+  placeholders?: Readonly<{ graphId: Placeholder; kind: Placeholder; id: Placeholder }>,
 ): SQL {
   const { nodes } = tables;
 
   return sql`
     SELECT * FROM ${nodes}
-    WHERE ${nodes.graphId} = ${graphId}
-      AND ${nodes.kind} = ${kind}
-      AND ${nodes.id} = ${id}
+    WHERE ${nodes.graphId} = ${placeholders?.graphId ?? graphId}
+      AND ${nodes.kind} = ${placeholders?.kind ?? kind}
+      AND ${nodes.id} = ${placeholders?.id ?? id}
   `;
 }
 
@@ -685,20 +686,82 @@ function nodeIdLockOrder(dialect: SqlDialect): SQL {
  * Builds an UPDATE query for a node.
  * Uses raw column names in SET clause (required by SQL syntax).
  */
+export type NodeUpdateShape = Readonly<{
+  key: string;
+  incrementVersion: boolean;
+  validToLeg: "resurrection" | "clear" | "keep" | "set";
+  stampedLowerBound: string | undefined;
+  validToIsNull: boolean;
+  expectedValidFromLeg: "absent" | "null" | "bound";
+  hasExpectedVersion: boolean;
+  hasExpectedProps: boolean;
+}>;
+
+/** The builder and cache share every decision that changes statement structure. */
+export function nodeUpdateShape(
+  params: UpdateNodeParams,
+  timestamp: string,
+): NodeUpdateShape {
+  const shape: Omit<NodeUpdateShape, "key"> = {
+    incrementVersion: Boolean(params.incrementVersion),
+    validToLeg:
+      params.clearDeleted ? "resurrection"
+      : params.clearValidTo === true ? "clear"
+      : params.validTo === undefined ? "keep"
+      : "set",
+    stampedLowerBound:
+      params.clearDeleted ? resolveStampedValidityLowerBound(params.validFrom, params.validTo, timestamp) : undefined,
+    validToIsNull: params.validTo == undefined,
+    expectedValidFromLeg:
+      params.expectedValidFrom === undefined ? "absent"
+      : params.expectedValidFrom === null ? "null"
+      : "bound",
+    hasExpectedVersion: params.expectedVersion !== undefined,
+    hasExpectedProps: params.expectedProps !== undefined,
+  };
+  return {
+    ...shape,
+    key: [
+      shape.incrementVersion ? "1" : "0",
+      shape.validToLeg,
+      shape.stampedLowerBound === undefined ? "null" : "bound",
+      shape.validToIsNull ? "null" : "bound",
+      shape.expectedValidFromLeg,
+      shape.hasExpectedVersion ? "1" : "0",
+      shape.hasExpectedProps ? "1" : "0",
+    ].join(":"),
+  };
+}
+
+export type NodeUpdatePlaceholders = Readonly<{
+  props: Placeholder;
+  timestamp: Placeholder;
+  lowerBound: Placeholder;
+  validTo: Placeholder;
+  graphId: Placeholder;
+  kind: Placeholder;
+  id: Placeholder;
+  expectedValidFrom: Placeholder;
+  expectedVersion: Placeholder;
+  expectedProps: Placeholder;
+}>;
+
 export function buildUpdateNode(
   tables: Tables,
   params: UpdateNodeParams,
   timestamp: string,
+  placeholders?: NodeUpdatePlaceholders,
+  shape: NodeUpdateShape = nodeUpdateShape(params, timestamp),
 ): SQL {
   const { nodes } = tables;
-  const propsJson = JSON.stringify(params.props);
+  const propsJson = placeholders?.props ?? JSON.stringify(params.props);
 
   const setParts: SQL[] = [
     sql`${quotedColumn(nodes.props)} = ${propsJson}`,
-    sql`${quotedColumn(nodes.updatedAt)} = ${timestamp}`,
+    sql`${quotedColumn(nodes.updatedAt)} = ${placeholders?.timestamp ?? timestamp}`,
   ];
 
-  if (params.incrementVersion) {
+  if (shape.incrementVersion) {
     setParts.push(
       sql`${quotedColumn(nodes.version)} = ${quotedColumn(nodes.version)} + 1`,
     );
@@ -715,18 +778,29 @@ export function buildUpdateNode(
   // instant its inverted-window guard measured against as an explicit
   // `validFrom`, so the bound this stores is the bound that was checked rather
   // than a strictly later sample the guard never saw (issue #413).
-  if (params.clearDeleted) {
-    setParts.push(
-      sql`${quotedColumn(nodes.validFrom)} = ${sqlNull(resolveStampedValidityLowerBound(params.validFrom, params.validTo, timestamp))}`,
-      sql`${quotedColumn(nodes.validTo)} = ${sqlNull(params.validTo)}`,
-    );
-  } else if (params.clearValidTo === true) {
-    setParts.push(sql`${quotedColumn(nodes.validTo)} = NULL`);
-  } else if (params.validTo !== undefined) {
-    setParts.push(sql`${quotedColumn(nodes.validTo)} = ${params.validTo}`);
+  switch (shape.validToLeg) {
+    case "resurrection": {
+      setParts.push(
+        sql`${quotedColumn(nodes.validFrom)} = ${shape.stampedLowerBound === undefined ? sql.raw("NULL") : placeholders?.lowerBound ?? shape.stampedLowerBound}`,
+        sql`${quotedColumn(nodes.validTo)} = ${shape.validToIsNull ? sql.raw("NULL") : placeholders?.validTo ?? params.validTo}`,
+      );
+      break;
+    }
+    case "clear": {
+      setParts.push(sql`${quotedColumn(nodes.validTo)} = NULL`);
+      break;
+    }
+    case "set": {
+      setParts.push(sql`${quotedColumn(nodes.validTo)} = ${placeholders?.validTo ?? params.validTo}`);
+      break;
+    }
+    case "keep": {
+      break;
+    }
+    // No default
   }
 
-  if (params.clearDeleted) {
+  if (shape.validToLeg === "resurrection") {
     setParts.push(sql`${quotedColumn(nodes.deletedAt)} = NULL`);
   }
 
@@ -737,7 +811,9 @@ export function buildUpdateNode(
   // as a live-row update.
   const expectedValidFrom = expectedValidFromPredicate(
     nodes.validFrom,
-    params.expectedValidFrom,
+    shape.expectedValidFromLeg === "absent" ? undefined
+    : shape.expectedValidFromLeg === "null" ? params.expectedValidFrom
+    : placeholders?.expectedValidFrom ?? params.expectedValidFrom,
   );
   // The version and stored props of the row the caller planned this write
   // from — see `UpdateNodeParams.expectedVersion` / `expectedProps`. They
@@ -746,23 +822,23 @@ export function buildUpdateNode(
   const expectedRow = sql.join(
     nodePreimageComparisons(nodeRowPreimageOperands(nodes), {
       version:
-        params.expectedVersion === undefined ?
-          undefined
-        : sql`${params.expectedVersion}`,
+        shape.hasExpectedVersion ?
+          sql`${placeholders?.expectedVersion ?? params.expectedVersion}`
+        : undefined,
       props:
-        params.expectedProps === undefined ?
-          undefined
-        : castBoundValueForColumn(nodes.props, params.expectedProps),
+        shape.hasExpectedProps ?
+          castBoundValueForColumn(nodes.props, placeholders?.expectedProps ?? params.expectedProps)
+        : undefined,
     }).map((comparison) => sql` AND ${comparison}`),
   );
 
-  if (params.clearDeleted) {
+  if (shape.validToLeg === "resurrection") {
     return sql`
       UPDATE ${nodes}
       SET ${setClause}
-      WHERE ${nodes.graphId} = ${params.graphId}
-        AND ${nodes.kind} = ${params.kind}
-        AND ${nodes.id} = ${params.id}${expectedValidFrom}${expectedRow}
+      WHERE ${nodes.graphId} = ${placeholders?.graphId ?? params.graphId}
+        AND ${nodes.kind} = ${placeholders?.kind ?? params.kind}
+        AND ${nodes.id} = ${placeholders?.id ?? params.id}${expectedValidFrom}${expectedRow}
         AND ${nodes.deletedAt} IS NOT NULL
       RETURNING *
     `;
@@ -771,9 +847,9 @@ export function buildUpdateNode(
   return sql`
     UPDATE ${nodes}
     SET ${setClause}
-    WHERE ${nodes.graphId} = ${params.graphId}
-      AND ${nodes.kind} = ${params.kind}
-      AND ${nodes.id} = ${params.id}${expectedValidFrom}${expectedRow}
+    WHERE ${nodes.graphId} = ${placeholders?.graphId ?? params.graphId}
+      AND ${nodes.kind} = ${placeholders?.kind ?? params.kind}
+      AND ${nodes.id} = ${placeholders?.id ?? params.id}${expectedValidFrom}${expectedRow}
       AND ${nodes.deletedAt} IS NULL
     RETURNING *
   `;

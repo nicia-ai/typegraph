@@ -418,7 +418,7 @@ export type CommonOperationStrategy = Readonly<{
     schemaFence: SchemaWriteFenceParams,
     schemaLockClause: SQL,
   ) => SQL;
-  buildGetNode: (graphId: string, kind: string, id: string) => SqlFragment;
+  buildGetNode: (graphId: string, kind: string, id: string) => SQL;
   buildGetNodes: (graphId: string, kind: string, ids: readonly string[]) => SQL;
   /**
    * The dialect's own spelling of each node-row lock (see `NodeRowLock`). The
@@ -433,7 +433,7 @@ export type CommonOperationStrategy = Readonly<{
     ids: readonly string[],
     rowLock: RowLockClause,
   ) => SQL;
-  buildUpdateNode: (params: UpdateNodeParams, timestamp: string) => SqlFragment;
+  buildUpdateNode: (params: UpdateNodeParams, timestamp: string) => SQL;
   buildAtomicNodeResolvedUpdateBatch: (
     entries: readonly AtomicNodeResolvedUpdateEntry[],
     timestamp: string,
@@ -764,7 +764,7 @@ export type CommonOperationStrategy = Readonly<{
     edgeKind: string,
     allowedPairs: readonly (readonly [string, string])[],
   ) => SQL;
-  buildGetActiveSchema: (graphId: string) => SqlFragment;
+  buildGetActiveSchema: (graphId: string) => SQL;
   /**
    * PostgreSQL-only dependent schema-row + graph-advisory fence. `fenceSql`
    * is the resolved fence target's own spelling — never spelled by this
@@ -1034,7 +1034,7 @@ function createCommonOperationStrategy(
   const precompiledNodeWrite = createPrecompiledNodeWriteStatements(
     tables,
     compileNodeWriteSql ?? ((query) => NODE_WRITE_DIALECT_COMPILERS[dialect].sqlToQuery(query)),
-    (graphId) => buildGetActiveSchema(tables, graphId, dialect),
+    (graphId, placeholder) => buildGetActiveSchema(tables, graphId, dialect, placeholder),
   );
   const fulltextTable = tables.fulltextTableName;
   const contributionMaterializations = tables.contributionMaterializations;
@@ -1699,7 +1699,7 @@ function createCommonOperationStrategy(
         allowedPairs,
       );
     },
-    buildGetActiveSchema(graphId: string): SqlFragment {
+    buildGetActiveSchema(graphId: string): SQL {
       return precompiledNodeWrite.getActiveSchema(graphId);
     },
     buildInsertSchema(params: InsertSchemaParams, timestamp: string): SQL {

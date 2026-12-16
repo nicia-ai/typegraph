@@ -8,9 +8,8 @@ import {
 
 import { getDialect } from "../../../query/dialect";
 import type { SqlFragment } from "../../../query/sql-fragment";
-import { resolveStampedValidityLowerBound } from "../../../utils/date";
 import type { PrimaryKeyRelation } from "../../../utils/sql-errors";
-import type { NodeRowLock, SqlDialect, UpdateNodeParams } from "../../types";
+import type { NodeRowLock, SqlDialect } from "../../types";
 import { toDrizzleSql } from "../execution/types";
 import type { PostgresTables } from "../schema/postgres";
 import type { SqliteTables } from "../schema/sqlite";
@@ -115,14 +114,6 @@ export function sqlNull(value: string | undefined): SQL | string {
   return value ?? sql.raw("NULL");
 }
 
-/** Reuses the node builder's lower-bound owner when binding cached SQL. */
-export function nodeUpdateStampedLowerBound(
-  params: UpdateNodeParams,
-  timestamp: string,
-): string | undefined {
-  return resolveStampedValidityLowerBound(params.validFrom, params.validTo, timestamp);
-}
-
 /**
  * Gives a bound value the destination column's declared SQL type before it
  * enters a CTE. PostgreSQL otherwise resolves JSON and timestamp parameters in
@@ -159,7 +150,7 @@ export function castBoundValueForColumn(
  */
 export function expectedValidFromPredicate(
   column: SQLWrapper,
-  expected: string | null | undefined,
+  expected: string | SQLWrapper | null | undefined,
 ): SQL {
   if (expected === undefined) return sql.empty();
   if (expected === null) return sql` AND ${column} IS NULL`;

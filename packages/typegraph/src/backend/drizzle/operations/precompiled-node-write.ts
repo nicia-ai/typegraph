@@ -1,152 +1,154 @@
-import { CompilerInvariantError } from "../../../errors";
-import { sql, type SqlFragment } from "../../../query/sql-fragment";
+import {
+  fillPlaceholders,
+  type Placeholder,
+  SQL,
+  sql,
+  type SQLWrapper,
+} from "drizzle-orm";
+
 import type { UpdateNodeParams } from "../../types";
-import { buildGetNode, buildUpdateNode } from "./nodes";
-import { nodeUpdateStampedLowerBound, type Tables } from "./shared";
+import { buildGetNode, buildUpdateNode, nodeUpdateShape } from "./nodes";
+import type { Tables } from "./shared";
 
 type StatementFamily = "getNode" | "getActiveSchema" | "updateNode";
 type StatementTemplate = Readonly<{
-  strings: TemplateStringsArray;
-  parameterCount: number;
+  sql: string;
+  placeholders: readonly unknown[];
+  typings?: ReturnType<SQL["toQuery"]>["typings"];
 }>;
 
-/** The cache belongs to one operation strategy and therefore one tables object. */
+const NODE_READ_PLACEHOLDERS = {
+  graphId: sql.placeholder("graphId"),
+  kind: sql.placeholder("kind"),
+  id: sql.placeholder("id"),
+} as const;
+const SCHEMA_READ_PLACEHOLDER = sql.placeholder("graphId");
+const NODE_WRITE_PLACEHOLDERS = {
+  props: sql.placeholder("props"),
+  timestamp: sql.placeholder("timestamp"),
+  lowerBound: sql.placeholder("lowerBound"),
+  validTo: sql.placeholder("validTo"),
+  graphId: sql.placeholder("graphId"),
+  kind: sql.placeholder("kind"),
+  id: sql.placeholder("id"),
+  expectedValidFrom: sql.placeholder("expectedValidFrom"),
+  expectedVersion: sql.placeholder("expectedVersion"),
+  expectedProps: sql.placeholder("expectedProps"),
+} as const;
+
+/** Direct compilation uses the cached text; composition asks the builder for SQL. */
+class BoundNodeWriteSql extends SQL {
+  constructor(
+    template: StatementTemplate,
+    values: Readonly<Record<string, unknown>>,
+    buildBound: () => SQL,
+  ) {
+    super([lazyBoundQuery(buildBound)]);
+    this.template = template;
+    this.values = values;
+  }
+
+  private readonly template: StatementTemplate;
+  private readonly values: Readonly<Record<string, unknown>>;
+  private fallbackToDrizzle = false;
+
+  override append(query: SQL): this {
+    this.fallbackToDrizzle = true;
+    return super.append(query);
+  }
+
+  override inlineParams(): this {
+    this.fallbackToDrizzle = true;
+    return super.inlineParams();
+  }
+
+  override toQuery(config: Parameters<SQL["toQuery"]>[0]): ReturnType<SQL["toQuery"]> {
+    if (this.fallbackToDrizzle) return super.toQuery(config);
+    // Drizzle maps this list without mutating it, despite its mutable type.
+    const params = fillPlaceholders(this.template.placeholders as unknown[], this.values);
+    if (this.template.typings === undefined)
+      return { sql: this.template.sql, params };
+    return { sql: this.template.sql, params, typings: this.template.typings };
+  }
+}
+
+function lazyBoundQuery(buildBound: () => SQL): SQLWrapper {
+  return {
+    getSQL() {
+      return buildBound();
+    },
+    shouldOmitSQLParens() {
+      return true;
+    },
+  };
+}
+
+/** Each operation strategy owns a bounded cache for its tables and dialect. */
 export function createPrecompiledNodeWriteStatements(
   tables: Tables,
-  compile: (query: ReturnType<typeof buildGetNode>) => Readonly<{
-    sql: string;
-    params: readonly unknown[];
-  }>,
-  buildActiveSchema: (graphId: string) => ReturnType<typeof buildGetNode>,
+  compile: (query: SQL) => Readonly<{ sql: string; params: readonly unknown[]; typings?: ReturnType<SQL["toQuery"]>["typings"] }>,
+  buildActiveSchema: (graphId: string, placeholder?: Placeholder) => SQL,
 ): Readonly<{
-  getNode: (graphId: string, kind: string, id: string) => SqlFragment;
-  getActiveSchema: (graphId: string) => SqlFragment;
-  updateNode: (params: UpdateNodeParams, timestamp: string) => SqlFragment;
+  getNode: (graphId: string, kind: string, id: string) => SQL;
+  getActiveSchema: (graphId: string) => SQL;
+  updateNode: (params: UpdateNodeParams, timestamp: string) => SQL;
 }> {
   const templates = new Map<string, StatementTemplate>();
 
   function template(
     family: StatementFamily,
     shape: string,
-    build: () => ReturnType<typeof buildGetNode>,
+    build: () => SQL,
   ): StatementTemplate {
     const key = `${family}:${shape}`;
     const cached = templates.get(key);
     if (cached !== undefined) return cached;
-    const compiled = compile(build());
-    const parts = splitParameters(compiled.sql);
-    if (parts.length !== compiled.params.length + 1)
-      throw new CompilerInvariantError("Node-write SQL parameter layout changed");
+    const query = build();
+    const compiled = compile(query);
     const created = {
-      strings: templateStrings(parts),
-      parameterCount: compiled.params.length,
+      sql: compiled.sql,
+      placeholders: compiled.params,
+      typings: compiled.typings,
     };
     templates.set(key, created);
     return created;
   }
 
-  function getNode(graphId: string, kind: string, id: string): SqlFragment {
-    return bind(
-      template("getNode", "", () => buildGetNode(tables, graphId, kind, id)),
-      [graphId, kind, id],
+  function getNode(graphId: string, kind: string, id: string): SQL {
+    return new BoundNodeWriteSql(
+      template("getNode", "", () => buildGetNode(tables, graphId, kind, id, NODE_READ_PLACEHOLDERS)),
+      { graphId, kind, id },
+      () => buildGetNode(tables, graphId, kind, id),
     );
   }
 
-  function getActiveSchema(graphId: string): SqlFragment {
-    return bind(
-      template("getActiveSchema", "", () => buildActiveSchema(graphId)),
-      [graphId],
+  function getActiveSchema(graphId: string): SQL {
+    return new BoundNodeWriteSql(
+      template("getActiveSchema", "", () => buildActiveSchema(graphId, SCHEMA_READ_PLACEHOLDER)),
+      { graphId },
+      () => buildActiveSchema(graphId),
     );
   }
 
-  function updateNode(
-    params: UpdateNodeParams,
-    timestamp: string,
-  ): SqlFragment {
-    const lowerBound =
-      params.clearDeleted ? nodeUpdateStampedLowerBound(params, timestamp) : undefined;
-    const validToLeg =
-      params.clearDeleted ? "resurrection"
-      : params.clearValidTo === true ? "clear"
-      : params.validTo === undefined ? "keep"
-      : "set";
-    const shape = [
-      params.incrementVersion ? "1" : "0",
-      validToLeg,
-      lowerBound === undefined ? "null" : "bound",
-      params.validTo === undefined ? "null" : "bound",
-      params.expectedValidFrom === undefined ? "absent"
-      : params.expectedValidFrom === null ? "null"
-      : "bound",
-      params.expectedVersion === undefined ? "0" : "1",
-      params.expectedProps === undefined ? "0" : "1",
-    ].join(":");
-    const values: unknown[] = [JSON.stringify(params.props), timestamp];
-    if (params.clearDeleted) {
-      if (lowerBound !== undefined) values.push(lowerBound);
-      if (params.validTo !== undefined) values.push(params.validTo);
-    } else if (validToLeg === "set") {
-      values.push(params.validTo);
-    }
-    values.push(params.graphId, params.kind, params.id);
-    if (typeof params.expectedValidFrom === "string")
-      values.push(params.expectedValidFrom);
-    if (params.expectedVersion !== undefined) values.push(params.expectedVersion);
-    if (params.expectedProps !== undefined) values.push(params.expectedProps);
-    return bind(
-      template("updateNode", shape, () =>
-        buildUpdateNode(tables, params, timestamp),
-      ),
-      values,
+  function updateNode(params: UpdateNodeParams, timestamp: string): SQL {
+    const shape = nodeUpdateShape(params, timestamp);
+    return new BoundNodeWriteSql(
+      template("updateNode", shape.key, () => buildUpdateNode(tables, params, timestamp, NODE_WRITE_PLACEHOLDERS, shape)),
+      {
+        props: JSON.stringify(params.props),
+        timestamp,
+        lowerBound: shape.stampedLowerBound,
+        validTo: params.validTo,
+        graphId: params.graphId,
+        kind: params.kind,
+        id: params.id,
+        expectedValidFrom: params.expectedValidFrom,
+        expectedVersion: params.expectedVersion,
+        expectedProps: params.expectedProps,
+      },
+      () => buildUpdateNode(tables, params, timestamp, undefined, shape),
     );
   }
 
   return { getNode, getActiveSchema, updateNode };
-}
-
-/** Split only real bind markers, skipping quoted custom relation names. */
-function splitParameters(text: string): readonly string[] {
-  const parts: string[] = [];
-  let start = 0;
-  let position = 0;
-  let quoted = false;
-  while (position < text.length) {
-    const character = text[position];
-    if (character === '"') {
-      if (quoted && text[position + 1] === '"') {
-        position += 2;
-        continue;
-      }
-      quoted = !quoted;
-    } else if (!quoted) {
-      const marker =
-        character === "?" ? 1
-        : character === "$" ? /^\$\d+/.exec(text.slice(position))?.[0].length ?? 0
-        : 0;
-      if (marker > 0) {
-        parts.push(text.slice(start, position));
-        position += marker;
-        start = position;
-        continue;
-      }
-    }
-    position += 1;
-  }
-  parts.push(text.slice(start));
-  return parts;
-}
-
-function templateStrings(parts: readonly string[]): TemplateStringsArray {
-  return Object.freeze(
-    Object.defineProperty([...parts], "raw", { value: Object.freeze([...parts]) }),
-  ) as TemplateStringsArray;
-}
-
-function bind(
-  template: StatementTemplate,
-  values: readonly unknown[],
-): SqlFragment {
-  if (values.length !== template.parameterCount)
-    throw new CompilerInvariantError("Node-write SQL binding layout changed");
-  return sql(template.strings, ...values);
 }
