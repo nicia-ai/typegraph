@@ -13,14 +13,17 @@ import { describe, expect, it } from "vitest";
 
 const packageRoot = path.resolve(import.meta.dirname, "..");
 const PROBE = "tests/fixtures/lazy-backend-heap-probe.ts";
+const PROBE_RUNS = 3;
 
 /**
- * Bytes of heap growth per 1000 operations the samples' trend may show. The
- * samples oscillate by a few hundred KB on main as well, which puts the trend
- * of a flat heap between -12 KB and +9 KB; one retained transaction backend
- * per operation would add several KB per operation.
+ * Retaining one backend per operation grew the fitted heap by at least
+ * 28,646,540 bytes per 1000 operations across Node 22 and 24. This 64 KiB
+ * bound is less than 1/400 of that leak signal, so smaller per-operation
+ * leaks fail too, while leaving about twice the highest clean Node 22 slope
+ * seen (33,372 on CI). Three independent runs make one noisy fit unable to
+ * decide the result alone.
  */
-const MAX_SLOPE_BYTES_PER_THOUSAND_OPERATIONS = 32 * 1024;
+const MAX_SLOPE_BYTES_PER_THOUSAND_OPERATIONS = 64 * 1024;
 
 type ProbeReport = Readonly<{
   samples: readonly Readonly<{ operations: number; heapUsed: number }>[];
@@ -57,15 +60,23 @@ function slopePerThousandOperations(samples: ProbeReport["samples"]): number {
 
 describe("lazy backend heap", () => {
   it("keeps the heap flat and pins no transaction backend", () => {
-    const report = runProbe();
-    const slope = slopePerThousandOperations(report.samples);
-    console.log(
-      "heap samples (KB):",
-      report.samples.map((sample) => Math.round(sample.heapUsed / 1024)),
+    const reports = Array.from({ length: PROBE_RUNS }, () => runProbe());
+    const slopes = reports.map((report) =>
+      slopePerThousandOperations(report.samples),
     );
-    console.log("slope (bytes per 1000 operations):", Math.round(slope));
-    console.log("transaction backends collected:", report.collected);
-    expect(slope).toBeLessThan(MAX_SLOPE_BYTES_PER_THOUSAND_OPERATIONS);
-    expect(report.collected).toEqual([true, true]);
+    const medianSlope = slopes.toSorted((left, right) => left - right)[1];
+    if (medianSlope === undefined) throw new Error("missing median heap slope");
+    console.log(
+      "slopes (bytes per 1000 operations):",
+      slopes.map((slope) => Math.round(slope)),
+    );
+    console.log(
+      "median slope (bytes per 1000 operations):",
+      Math.round(medianSlope),
+    );
+    expect(medianSlope).toBeLessThan(MAX_SLOPE_BYTES_PER_THOUSAND_OPERATIONS);
+    for (const report of reports) {
+      expect(report.collected).toEqual([true, true]);
+    }
   }, 300_000);
 });
