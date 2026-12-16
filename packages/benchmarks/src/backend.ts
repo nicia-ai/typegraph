@@ -62,6 +62,9 @@ const POSTGRES_RESET_DDL = `
     END LOOP;
   END $$;
   DROP TABLE IF EXISTS typegraph_node_uniques CASCADE;
+  DROP TABLE IF EXISTS typegraph_recorded_clock CASCADE;
+  DROP TABLE IF EXISTS typegraph_recorded_edges CASCADE;
+  DROP TABLE IF EXISTS typegraph_recorded_nodes CASCADE;
   DROP TABLE IF EXISTS typegraph_edges CASCADE;
   DROP TABLE IF EXISTS typegraph_nodes CASCADE;
   DROP TABLE IF EXISTS typegraph_schema_versions CASCADE;
