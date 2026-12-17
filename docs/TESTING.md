@@ -214,6 +214,17 @@ before the change it governs.
 Every configuration also checks `TypeOK`. `tests/formal/spec-lock.test.ts`
 guards every spec.
 
+Each spec's conformance tests also record what the real code does as a trace
+and check the recording as a behaviour of the spec with `conform()`. The
+recorders are `session-trace.ts`, `connection-ownership-trace.ts` and
+`surface-lifetime-trace.ts`; each names the variables it observes below
+TypeGraph and the ones it leaves unconstrained. The surface-lifetime recorder
+observes `phase`, `holder`, `foreign` and `stray` at the driver and checks
+every entry point of a transaction, and a copy of each, used inside the
+transaction and after it committed or rolled back. A ledgered gap is recorded
+as a trace of its own, which the contract must reject and the weakened rule it
+stands for must allow.
+
 #### Running them
 
 ```bash

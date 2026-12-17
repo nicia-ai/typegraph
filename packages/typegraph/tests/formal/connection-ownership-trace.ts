@@ -78,7 +78,23 @@ export const OWNERSHIP_INVARIANTS: readonly string[] = readModelConfig("wait")
  * Which invariants a check applies: all of the configuration's, none (is the
  * trace a behaviour of the rule at all), or the named ones alone.
  */
-type InvariantSelection = "all" | "none" | readonly string[];
+export type InvariantSelection = "all" | "none" | readonly string[];
+
+/** `config` with only the invariants `selection` names left to check. */
+export function selectInvariants(
+  config: string,
+  selection: InvariantSelection,
+): string {
+  if (selection === "all") return config;
+  const kept: readonly string[] = selection === "none" ? [] : selection;
+  return config
+    .split("\n")
+    .filter((line) => {
+      const name = INVARIANT_LINE.exec(line)?.[1];
+      return name === undefined || kept.includes(name);
+    })
+    .join("\n");
+}
 
 export type CheckOptions = Readonly<{
   mutant?: Mutant;
@@ -649,16 +665,10 @@ function conformanceConfig(
   design: Design,
   { mutant = "none", invariants = "all" }: CheckOptions,
 ): string {
-  const config = readModelConfig(design)
-    .replace(/^\s*Ops = .*$/m, `  Ops = {${OWNERSHIP_OP_SLOTS.join(", ")}}`)
-    .replace(/Mutant = "none"/, `Mutant = "${mutant}"`);
-  if (invariants === "all") return config;
-  const kept: readonly string[] = invariants === "none" ? [] : invariants;
-  return config
-    .split("\n")
-    .filter((line) => {
-      const name = INVARIANT_LINE.exec(line)?.[1];
-      return name === undefined || kept.includes(name);
-    })
-    .join("\n");
+  return selectInvariants(
+    readModelConfig(design)
+      .replace(/^\s*Ops = .*$/m, `  Ops = {${OWNERSHIP_OP_SLOTS.join(", ")}}`)
+      .replace(/Mutant = "none"/, `Mutant = "${mutant}"`),
+    invariants,
+  );
 }

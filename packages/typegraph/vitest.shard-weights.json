@@ -378,7 +378,7 @@
     "tests/formal/connection-ownership-conformance.test.ts": 3445,
     "tests/formal/connection-ownership-spec.test.ts": 1152,
     "tests/formal/lock-order-spec.test.ts": 19000,
-    "tests/formal/surface-lifetime-conformance.test.ts": 2600,
+    "tests/formal/surface-lifetime-conformance.test.ts": 3223,
     "tests/formal/surface-lifetime-spec.test.ts": 1400,
     "tests/formal/transaction-session-conformance-pglite.test.ts": 10834,
     "tests/formal/transaction-session-conformance.test.ts": 4048,
