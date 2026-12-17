@@ -4963,6 +4963,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * Await each `tx.sql` statement before starting the next write. TypeGraph
    * cannot police this: it never sees the raw handle's traffic, so it also
    * cannot drain a raw statement still in flight when the transaction commits.
+   * Do not use a `tx.sql` handle after its transaction ends.
    *
    * **Backends without transactions.** When `backend.capabilities.execution.interactiveTransactions`
    * is `false` (Cloudflare D1, `drizzle-orm/neon-http`), this method refuses

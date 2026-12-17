@@ -182,6 +182,9 @@ jobs:
       - name: Run SQLite perf sanity
         run: pnpm --filter @nicia-ai/typegraph-benchmarks perf:check
 
+      - name: Check transaction dispatch allocations
+        run: pnpm --filter @nicia-ai/typegraph exec vitest run tests/transaction-dispatch-allocation-counts.test.ts --project pglite
+
       - name: Run all SQLite examples
         run: pnpm test:examples
 
