@@ -1,7 +1,7 @@
 import { getTableName, type SQL, sql } from "drizzle-orm";
 
 import { CompilerInvariantError } from "../../../errors";
-import { compareCodePoints } from "../../../utils/compare";
+import { sql as portableSql } from "../../../query/sql-fragment";
 import {
   resolveStampedValidityLowerBound,
   resolveStatedValidityLowerBound,
@@ -12,6 +12,7 @@ import type {
   AtomicEdgeDeleteBatchInput,
   AtomicEdgeResolvedUpdateEntry,
 } from "../../capabilities/atomic-mutation-program";
+import { compareNodeRowLockTargets } from "../../capabilities/node-row-lock-plan";
 import type {
   CountEdgesAtEndpointParams,
   DeleteEdgeParams,
@@ -23,6 +24,7 @@ import type {
   HardDeleteEdgeParams,
   InsertEdgeParams,
   SchemaWriteFenceParams,
+  SqlDialect,
   UpdateEdgeParams,
 } from "../../types";
 import { rowPropsToJsonText } from "../../types";
@@ -31,6 +33,7 @@ import {
   edgeAtEitherEndpoint,
   edgeColumnList,
   expectedValidFromPredicate,
+  nodeRowLockOrderBy,
   qualifiedColumn,
   quotedColumn,
   quotedTableName,
@@ -131,10 +134,64 @@ const LIVE_ENDPOINT_ALIASES = ["from_node", "to_node"] as const;
 export function liveEndpointLockOrder(
   params: Pick<InsertEdgeParams, "fromKind" | "fromId" | "toKind" | "toId">,
 ): readonly string[] {
-  const byKind = compareCodePoints(params.fromKind, params.toKind);
-  const order =
-    byKind === 0 ? compareCodePoints(params.fromId, params.toId) : byKind;
-  return order <= 0 ? LIVE_ENDPOINT_ALIASES : ["to_node", "from_node"];
+  return (
+    compareNodeRowLockTargets(
+      { kind: params.fromKind, id: params.fromId },
+      { kind: params.toKind, id: params.toId },
+    ) <= 0 ?
+      LIVE_ENDPOINT_ALIASES
+    : ["to_node", "from_node"]
+  );
+}
+
+/**
+ * CTE pair that deduplicates every source and target endpoint in `"input_rows"`
+ * and locks all live endpoint rows in one global `(kind, id)` code-point order
+ * via {@link nodeRowLockOrderBy} — matching node-delete lock order so
+ * concurrent edge batches and node deletes cannot deadlock on overlapping
+ * endpoints. Gated on `EXISTS (SELECT 1 FROM "schema_fence")` so the schema row
+ * is always locked before any node row and a stale fence locks no endpoints.
+ */
+function buildLockedBatchEndpointsCtes(
+  tables: Tables,
+  dialect: SqlDialect,
+  endpointLock: RowLockClause,
+): SQL {
+  const { edges, nodes } = tables;
+  const kindColumn = nodes.kind.name.replaceAll('"', '""');
+  const idColumn = nodes.id.name.replaceAll('"', '""');
+  return sql`
+    "endpoint_keys" AS MATERIALIZED (
+      SELECT
+        ${qualifiedColumn("input_rows", edges.graphId)} AS "graph_id",
+        ${qualifiedColumn("input_rows", edges.fromKind)} AS "kind",
+        ${qualifiedColumn("input_rows", edges.fromId)} AS "id"
+      FROM "input_rows"
+      UNION
+      SELECT
+        ${qualifiedColumn("input_rows", edges.graphId)} AS "graph_id",
+        ${qualifiedColumn("input_rows", edges.toKind)} AS "kind",
+        ${qualifiedColumn("input_rows", edges.toId)} AS "id"
+      FROM "input_rows"
+    ), "locked_endpoints" AS MATERIALIZED (
+      SELECT
+        ${qualifiedColumn("endpoint", nodes.graphId)} AS "graph_id",
+        ${qualifiedColumn("endpoint", nodes.kind)} AS "kind",
+        ${qualifiedColumn("endpoint", nodes.id)} AS "id"
+      FROM ${nodes} AS "endpoint"
+      JOIN "endpoint_keys"
+        ON ${qualifiedColumn("endpoint", nodes.graphId)} = "endpoint_keys"."graph_id"
+        AND ${qualifiedColumn("endpoint", nodes.kind)} = "endpoint_keys"."kind"
+        AND ${qualifiedColumn("endpoint", nodes.id)} = "endpoint_keys"."id"
+      WHERE ${qualifiedColumn("endpoint", nodes.deletedAt)} IS NULL
+        AND EXISTS (SELECT 1 FROM "schema_fence")
+      ORDER BY ${nodeRowLockOrderBy(dialect, {
+        kind: portableSql.raw(`"endpoint"."${kindColumn}"`),
+        id: portableSql.raw(`"endpoint"."${idColumn}"`),
+      })}
+      ${endpointLock(["endpoint"])}
+    )
+  `;
 }
 
 /**
@@ -404,10 +461,11 @@ export function buildConvergeEdgeCreate(
  */
 export function buildAtomicConvergeEdges(
   tables: Tables,
+  dialect: SqlDialect,
   input: AtomicConvergeEdgesParams,
   endpointLock: RowLockClause,
 ): SQL {
-  const { edges, nodes, schemaVersions } = tables;
+  const { edges, schemaVersions } = tables;
   const { entries, timestamp, schemaFence, schemaLockClause } = input;
   if (
     entries.length === 0 ||
@@ -483,18 +541,21 @@ export function buildAtomicConvergeEdges(
     sql`, `,
   );
   const endpointPredicate = sql`
-    EXISTS (
-      SELECT 1 FROM ${nodes} AS "from_node"
-      CROSS JOIN ${nodes} AS "to_node"
-      WHERE ${qualifiedColumn("from_node", nodes.graphId)} = ${qualifiedColumn("input_rows", edges.graphId)}
-        AND ${qualifiedColumn("from_node", nodes.kind)} = ${qualifiedColumn("input_rows", edges.fromKind)}
-        AND ${qualifiedColumn("from_node", nodes.id)} = ${qualifiedColumn("input_rows", edges.fromId)}
-        AND ${qualifiedColumn("from_node", nodes.deletedAt)} IS NULL
-        AND ${qualifiedColumn("to_node", nodes.graphId)} = ${qualifiedColumn("input_rows", edges.graphId)}
-        AND ${qualifiedColumn("to_node", nodes.kind)} = ${qualifiedColumn("input_rows", edges.toKind)}
-        AND ${qualifiedColumn("to_node", nodes.id)} = ${qualifiedColumn("input_rows", edges.toId)}
-        AND ${qualifiedColumn("to_node", nodes.deletedAt)} IS NULL
-      ${endpointLock(LIVE_ENDPOINT_ALIASES)}
+    (
+      EXISTS (
+        SELECT 1
+        FROM "locked_endpoints" AS "from_node"
+        WHERE "from_node"."graph_id" = ${qualifiedColumn("input_rows", edges.graphId)}
+          AND "from_node"."kind" = ${qualifiedColumn("input_rows", edges.fromKind)}
+          AND "from_node"."id" = ${qualifiedColumn("input_rows", edges.fromId)}
+      )
+      AND EXISTS (
+        SELECT 1
+        FROM "locked_endpoints" AS "to_node"
+        WHERE "to_node"."graph_id" = ${qualifiedColumn("input_rows", edges.graphId)}
+          AND "to_node"."kind" = ${qualifiedColumn("input_rows", edges.toKind)}
+          AND "to_node"."id" = ${qualifiedColumn("input_rows", edges.toId)}
+      )
     )
   `;
   const identityOwnerPredicate = sql`
@@ -517,9 +578,10 @@ export function buildAtomicConvergeEdges(
     ${schemaLockClause}
   `;
   return sql`
-    WITH "schema_fence" AS (${fence}),
+    WITH "schema_fence" AS MATERIALIZED (${fence}),
     "input_rows" (${inputColumnList}) AS (VALUES ${values}),
-    "valid_rows" AS (
+    ${buildLockedBatchEndpointsCtes(tables, dialect, endpointLock)},
+    "valid_rows" AS MATERIALIZED (
       SELECT "input_rows".*
       FROM "input_rows"
       CROSS JOIN "schema_fence"
@@ -529,7 +591,14 @@ export function buildAtomicConvergeEdges(
       SELECT "input_rows".*
       FROM "input_rows"
       CROSS JOIN "schema_fence"
-      WHERE NOT (${endpointPredicate} OR ${identityOwnerPredicate})
+      WHERE NOT EXISTS (
+        SELECT 1
+        FROM "valid_rows"
+        WHERE ${qualifiedColumn("valid_rows", edges.graphId)} = ${qualifiedColumn("input_rows", edges.graphId)}
+          AND ${qualifiedColumn("valid_rows", edges.kind)} = ${qualifiedColumn("input_rows", edges.kind)}
+          AND ${qualifiedColumn("valid_rows", edges.matchIdentityName)} = ${qualifiedColumn("input_rows", edges.matchIdentityName)}
+          AND ${qualifiedColumn("valid_rows", edges.matchIdentityKey)} = ${qualifiedColumn("input_rows", edges.matchIdentityKey)}
+      )
     ), "write_rows" AS (
       SELECT * FROM "valid_rows"
       UNION ALL
@@ -727,6 +796,7 @@ export function buildInsertEdgesBatchReturning(
 
 function buildInsertEdgesBatchWithSchemaFenceStatement(
   tables: Tables,
+  dialect: SqlDialect,
   params: readonly InsertEdgeParams[],
   timestamp: string,
   schemaFence: SchemaWriteFenceParams,
@@ -734,7 +804,7 @@ function buildInsertEdgesBatchWithSchemaFenceStatement(
   endpointLock: RowLockClause,
   returning: boolean,
 ): SQL {
-  const { edges, nodes, schemaVersions } = tables;
+  const { edges, schemaVersions } = tables;
   const inputColumns = [
     edges.graphId,
     edges.id,
@@ -818,7 +888,7 @@ function buildInsertEdgesBatchWithSchemaFenceStatement(
   // later chunk quietly returns zero rows. A missing schema fence produces no
   // guard row, preserving the all-zero stale-fence sentinel for the store.
   return sql`
-    WITH "schema_fence" AS (
+    WITH "schema_fence" AS MATERIALIZED (
       SELECT ${schemaVersions.version}
       FROM ${schemaVersions}
       WHERE ${schemaVersions.graphId} = ${schemaFence.graphId}
@@ -827,33 +897,16 @@ function buildInsertEdgesBatchWithSchemaFenceStatement(
       ${schemaLockClause}
     ), "input_rows" (${inputColumnList}) AS (
       VALUES ${sql.join(values, sql`, `)}
-    ), "valid_rows" AS (
+    ), ${buildLockedBatchEndpointsCtes(tables, dialect, endpointLock)},
+    "valid_rows" AS (
       SELECT "input_rows".*
       FROM "input_rows"
       CROSS JOIN "schema_fence"
-      WHERE EXISTS (
-        SELECT 1
-        FROM ${nodes} AS "from_node"
-        WHERE ${qualifiedColumn("from_node", nodes.graphId)} = ${qualifiedColumn("input_rows", edges.graphId)}
-          AND ${qualifiedColumn("from_node", nodes.kind)} = ${qualifiedColumn("input_rows", edges.fromKind)}
-          AND ${qualifiedColumn("from_node", nodes.id)} = ${qualifiedColumn("input_rows", edges.fromId)}
-          AND ${qualifiedColumn("from_node", nodes.deletedAt)} IS NULL
-        ${endpointLock(["from_node"])}
-      )
-        AND EXISTS (
-          SELECT 1
-          FROM ${nodes} AS "to_node"
-          WHERE ${qualifiedColumn("to_node", nodes.graphId)} = ${qualifiedColumn("input_rows", edges.graphId)}
-            AND ${qualifiedColumn("to_node", nodes.kind)} = ${qualifiedColumn("input_rows", edges.toKind)}
-            AND ${qualifiedColumn("to_node", nodes.id)} = ${qualifiedColumn("input_rows", edges.toId)}
-            AND ${qualifiedColumn("to_node", nodes.deletedAt)} IS NULL
-          ${endpointLock(["to_node"])}
-        )
+      WHERE (SELECT COUNT(*) FROM "locked_endpoints") = (SELECT COUNT(*) FROM "endpoint_keys")
     ), "invalid_endpoint" AS (
       SELECT 1 AS "present"
-      FROM "input_rows"
-      CROSS JOIN "schema_fence"
-      WHERE (SELECT COUNT(*) FROM "valid_rows") <> (SELECT COUNT(*) FROM "input_rows")
+      FROM "schema_fence"
+      WHERE (SELECT COUNT(*) FROM "locked_endpoints") <> (SELECT COUNT(*) FROM "endpoint_keys")
       LIMIT 1
     )
     INSERT INTO ${edges} (${edgeColumnList(edges)})
@@ -861,9 +914,9 @@ function buildInsertEdgesBatchWithSchemaFenceStatement(
     FROM "valid_rows"
     UNION ALL
     SELECT ${sentinelSelect}
-    FROM "input_rows"
+    FROM (SELECT * FROM "input_rows" LIMIT 1) AS "input_rows"
     CROSS JOIN "invalid_endpoint"
-    LIMIT (SELECT COUNT(*) FROM "valid_rows") + (SELECT COUNT(*) FROM "invalid_endpoint")
+    WHERE TRUE
     ${durableConflictRefusal}
     ${result}
   `;
@@ -876,6 +929,7 @@ function buildInsertEdgesBatchWithSchemaFenceStatement(
  */
 export function buildInsertEdgesBatchWithSchemaFence(
   tables: Tables,
+  dialect: SqlDialect,
   params: readonly InsertEdgeParams[],
   timestamp: string,
   schemaFence: SchemaWriteFenceParams,
@@ -884,6 +938,7 @@ export function buildInsertEdgesBatchWithSchemaFence(
 ): SQL {
   return buildInsertEdgesBatchWithSchemaFenceStatement(
     tables,
+    dialect,
     params,
     timestamp,
     schemaFence,
@@ -896,6 +951,7 @@ export function buildInsertEdgesBatchWithSchemaFence(
 /** Schema-fenced edge batch variant returning inserted edge rows. */
 export function buildInsertEdgesBatchReturningWithSchemaFence(
   tables: Tables,
+  dialect: SqlDialect,
   params: readonly InsertEdgeParams[],
   timestamp: string,
   schemaFence: SchemaWriteFenceParams,
@@ -904,6 +960,7 @@ export function buildInsertEdgesBatchReturningWithSchemaFence(
 ): SQL {
   return buildInsertEdgesBatchWithSchemaFenceStatement(
     tables,
+    dialect,
     params,
     timestamp,
     schemaFence,

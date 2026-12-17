@@ -55,6 +55,21 @@ export const NODE_ROW_FENCE_NAMESPACE = "typegraph:node-row";
 export type NodeRowLockTarget = Readonly<{ kind: string; id: string }>;
 
 /**
+ * The canonical `(kind, id)` code-point order every node-row lock path
+ * acquires node rows in — fence-row acquisitions, single-edge
+ * `FOR KEY SHARE OF` alias ordering, and SQL `ORDER BY` clauses.
+ */
+export function compareNodeRowLockTargets(
+  left: NodeRowLockTarget,
+  right: NodeRowLockTarget,
+): number {
+  return (
+    compareCodePoints(left.kind, right.kind) ||
+    compareCodePoints(left.id, right.id)
+  );
+}
+
+/**
  * The fence-row acquisitions that lock `nodes`, deduplicated and in (kind, id)
  * code-point order — the order every node-row lock statement takes its rows
  * in, so concurrent acquirers of overlapping sets cannot each hold one row
@@ -71,10 +86,6 @@ export function nodeRowFenceAcquisitions(
     keys.set(JSON.stringify([graphId, node.kind, node.id]), node);
   }
   return [...keys]
-    .toSorted(
-      ([, left], [, right]) =>
-        compareCodePoints(left.kind, right.kind) ||
-        compareCodePoints(left.id, right.id),
-    )
+    .toSorted(([, left], [, right]) => compareNodeRowLockTargets(left, right))
     .map(([key]) => sql.acquireKeyed(NODE_ROW_FENCE_NAMESPACE, key));
 }

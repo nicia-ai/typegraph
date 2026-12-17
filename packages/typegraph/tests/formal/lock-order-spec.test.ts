@@ -3,7 +3,7 @@
  * transactions take their locks in, and whether it can leave them waiting on
  * each other.
  *
- * Every `specs/LockOrder*.cfg` must be deadlock-free. Four of them carry a
+ * Every `specs/LockOrder*.cfg` must be deadlock-free. Three of them carry a
  * proposed change the code does not make yet; {@link KNOWN_DEADLOCKS} is the
  * ledger of what the code does today instead, each entry with the wait cycle
  * the checker returns for it. An entry that stops deadlocking fails this
@@ -153,16 +153,6 @@ const KNOWN_DEADLOCKS: Readonly<Record<string, KnownDeadlock>> = {
       "IdentityEnablement waits for SHARE on table nodes, held by FusedNodeCreate",
     ],
   },
-  "edge batch endpoints in input order against a sorted node delete": {
-    gap: "buildInsertEdgesBatchWithSchemaFenceStatement (backend/drizzle/operations/edges.ts) locks each input row's source, then its target, in VALUES order; a node delete locks its rows in (kind, id) order.",
-    fixedBy: "LockOrderBatchEndpointsSorted.cfg",
-    today: { constant: "BatchEndpoints", value: '"input"' },
-    families: ["EdgeBatchDescending", "NodeHardDeleteBatch"],
-    cycle: [
-      "EdgeBatchDescending waits for FOR KEY SHARE on row nodes n1, held by NodeHardDeleteBatch",
-      "NodeHardDeleteBatch waits for FOR UPDATE on row nodes n2, held by EdgeBatchDescending",
-    ],
-  },
   "edge batch claims before endpoints against a node delete": {
     gap: "executeAtomicEdgeBatch (backend/drizzle/operation-backend-core.ts) runs its claim statements before the INSERT that locks the endpoints; hardDeleteNode locks the node row, then purges the claims of its edges.",
     fixedBy: "LockOrderBatchEndpointsFirst.cfg",
@@ -202,6 +192,11 @@ const MUTANTS: readonly MutantExpectation[] = [
     mutant: "claim-drain-share",
     rule: "the provenance claim's table lock is self-exclusive",
     config: "LockOrderClaimDrainNowait.cfg",
+  },
+  {
+    mutant: "batch-endpoints-in-input-order",
+    rule: "an edge batch locks its endpoints in (kind, id) order",
+    config: "LockOrderBatchEndpointsSorted.cfg",
   },
 ];
 

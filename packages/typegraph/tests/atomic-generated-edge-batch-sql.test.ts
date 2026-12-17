@@ -3,7 +3,10 @@ import { PgDialect } from "drizzle-orm/pg-core";
 import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import { describe, expect, it } from "vitest";
 
-import { buildInsertEdgesBatchWithSchemaFence } from "../src/backend/drizzle/operations/edges";
+import {
+  buildAtomicConvergeEdges,
+  buildInsertEdgesBatchWithSchemaFence,
+} from "../src/backend/drizzle/operations/edges";
 import { NODE_ROW_LOCK_CLAUSES } from "../src/backend/drizzle/operations/strategy";
 import { tables as postgresTables } from "../src/backend/drizzle/schema/postgres";
 import { tables as sqliteTables } from "../src/backend/drizzle/schema/sqlite";
@@ -34,9 +37,10 @@ const params = [
 const schemaFence = { graphId: "graph-1", expectedVersion: 7 } as const;
 
 describe("schema-fenced generated edge batch SQL", () => {
-  it("renders one endpoint-guarded multi-row INSERT for PostgreSQL", () => {
+  it("renders one endpoint-guarded multi-row INSERT with globally sorted endpoint locks for PostgreSQL", () => {
     const query = buildInsertEdgesBatchWithSchemaFence(
       postgresTables,
+      "postgres",
       params,
       "2026-08-24T00:00:00.000Z",
       schemaFence,
@@ -46,12 +50,17 @@ describe("schema-fenced generated edge batch SQL", () => {
     const rendered = new PgDialect().sqlToQuery(query);
     const statement = rendered.sql.toLowerCase();
 
-    expect(statement).toContain('with "schema_fence" as');
+    expect(statement).toContain('with "schema_fence" as materialized');
     expect(statement).toContain('"input_rows"');
+    expect(statement).toContain('"endpoint_keys" as materialized');
+    expect(statement).toContain("union");
+    expect(statement).toContain('"locked_endpoints" as materialized');
+    expect(statement).toContain(
+      'order by "endpoint"."kind" collate "c", "endpoint"."id" collate "c"',
+    );
+    expect(statement).toContain('for key share of "endpoint"');
     expect(statement).toContain('insert into "typegraph_edges"');
     expect(statement).toContain('cross join "schema_fence"');
-    expect(statement).toContain('"from_node"');
-    expect(statement).toContain('"to_node"');
     expect(statement).toContain("deleted_at");
     expect(statement).toContain('returning 1 as "inserted"');
     expect(statement).not.toContain("returning *");
@@ -65,6 +74,7 @@ describe("schema-fenced generated edge batch SQL", () => {
   it("keeps the same fenced endpoint shape on SQLite without a lock clause", () => {
     const query = buildInsertEdgesBatchWithSchemaFence(
       sqliteTables,
+      "sqlite",
       params,
       "2026-08-24T00:00:00.000Z",
       schemaFence,
@@ -74,14 +84,56 @@ describe("schema-fenced generated edge batch SQL", () => {
     const rendered = new SQLiteSyncDialect().sqlToQuery(query);
     const statement = rendered.sql.toLowerCase();
 
-    expect(statement).toContain('with "schema_fence" as');
+    expect(statement).toContain('with "schema_fence" as materialized');
     expect(statement).toContain('"input_rows"');
+    expect(statement).toContain('"endpoint_keys" as materialized');
+    expect(statement).toContain('"locked_endpoints" as materialized');
+    expect(statement).toContain('order by "endpoint"."kind", "endpoint"."id"');
     expect(statement).toContain('cross join "schema_fence"');
-    expect(statement).toContain('"from_node"');
-    expect(statement).toContain('"to_node"');
     expect(statement).toContain('returning 1 as "inserted"');
     expect(statement).not.toContain("returning *");
     expect(statement).not.toContain("for share");
+    expect(statement).not.toContain("for key share");
+    expect(statement).not.toContain('collate "c"');
     expect(rendered.params).toContain(7);
+  });
+
+  it("locks atomic converge endpoints globally in (kind, id) COLLATE C order on PostgreSQL", () => {
+    const query = buildAtomicConvergeEdges(
+      postgresTables,
+      "postgres",
+      {
+        entries: params.map((edgeParams) => ({
+          params: {
+            ...edgeParams,
+            matchIdentity: {
+              name: "role",
+              key: JSON.stringify([edgeParams.props.role]),
+            },
+          },
+          match: {
+            kind: "durable",
+            identity: {
+              name: "role",
+              key: JSON.stringify([edgeParams.props.role]),
+            },
+          },
+        })),
+        timestamp: "2026-08-24T00:00:00.000Z",
+        schemaFence,
+        schemaLockClause: drizzleSql`FOR SHARE`,
+      },
+      NODE_ROW_LOCK_CLAUSES.postgres.edgeEndpoint,
+    );
+    const rendered = new PgDialect().sqlToQuery(query);
+    const statement = rendered.sql.toLowerCase();
+
+    expect(statement).toContain('"endpoint_keys" as materialized');
+    expect(statement).toContain('"locked_endpoints" as materialized');
+    expect(statement).toContain(
+      'order by "endpoint"."kind" collate "c", "endpoint"."id" collate "c"',
+    );
+    expect(statement).toContain('for key share of "endpoint"');
+    expect(statement).not.toContain('for key share of "from_node", "to_node"');
   });
 });

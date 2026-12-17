@@ -32,10 +32,10 @@ import { toDrizzleSql } from "../execution/types";
 import type { AtomicContributionEvidence } from "./contribution-evidence";
 import {
   castBoundValueForColumn,
-  codePointOrderKey,
   edgeAtEitherEndpoint,
   expectedValidFromPredicate,
   nodeColumnList,
+  nodeRowLockOrderBy,
   qualifiedColumn,
   quotedColumn,
   type RowLockClause,
@@ -678,7 +678,7 @@ export function buildLockNodeIds(
  * collation, so chunk order and in-statement order agree on every database.
  */
 function nodeIdLockOrder(dialect: SqlDialect): SQL {
-  return codePointOrderKey(portableSql.identifier("id"), dialect);
+  return nodeRowLockOrderBy(dialect, { id: portableSql.identifier("id") });
 }
 
 /**

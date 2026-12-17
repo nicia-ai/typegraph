@@ -1229,7 +1229,7 @@ function createCommonOperationStrategy(
     buildConvergeEdgeCreate: (params, endpointLock) =>
       buildConvergeEdgeCreate(tables, params, endpointLock),
     buildAtomicConvergeEdges: (params, endpointLock) =>
-      buildAtomicConvergeEdges(tables, params, endpointLock),
+      buildAtomicConvergeEdges(tables, dialect, params, endpointLock),
     buildInsertEdgeIfEndpointsLive: (params, timestamp, endpointLock) =>
       buildInsertEdgeIfEndpointsLive(tables, params, timestamp, endpointLock),
     buildInsertEdgeIfEndpointsLiveWithSchemaFence: (
@@ -1256,6 +1256,7 @@ function createCommonOperationStrategy(
     ) =>
       buildInsertEdgesBatchWithSchemaFence(
         tables,
+        dialect,
         params,
         timestamp,
         schemaFence,
@@ -1271,6 +1272,7 @@ function createCommonOperationStrategy(
     ) =>
       buildInsertEdgesBatchReturningWithSchemaFence(
         tables,
+        dialect,
         params,
         timestamp,
         schemaFence,
