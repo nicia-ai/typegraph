@@ -253,11 +253,22 @@ async function settle(writer: Writer, op: Op): Promise<string> {
   }
 }
 
+type SequenceRun = Readonly<{
+  outcomes: readonly string[];
+  /**
+   * Writes that persisted: a single write that returned, and each write that
+   * returned inside a transaction that then committed. A write inside a
+   * transaction that rolled back or failed persisted nothing.
+   */
+  persistedWrites: number;
+}>;
+
 async function runSequence(
   store: OracleStore,
   sequence: readonly Step[],
-): Promise<readonly string[]> {
+): Promise<SequenceRun> {
   const outcomes: string[] = [];
+  let persistedWrites = 0;
   let tick = 0;
   const advance = (): void => {
     tick += 1;
@@ -266,7 +277,9 @@ async function runSequence(
   for (const step of sequence) {
     advance();
     if (step.step === "single") {
-      outcomes.push(await settle(store, step.op));
+      const outcome = await settle(store, step.op);
+      if (outcome === "ok") persistedWrites += 1;
+      outcomes.push(outcome);
       continue;
     }
     const inner: string[] = [];
@@ -278,6 +291,7 @@ async function runSequence(
         }
         if (step.outcome === "rollback") throw new RolledBack("rollback");
       });
+      persistedWrites += inner.filter((outcome) => outcome === "ok").length;
       outcomes.push(`committed [${inner.join(" | ")}]`);
     } catch (error) {
       outcomes.push(
@@ -287,7 +301,7 @@ async function runSequence(
       );
     }
   }
-  return outcomes;
+  return { outcomes, persistedWrites };
 }
 
 // ---------------------------------------------------------------------------
@@ -493,7 +507,10 @@ async function readPgliteState(
 
 const PGLITE: Engine = {
   label: "PGlite",
-  numRuns: 8,
+  // Enough sequences that the persisted-write control (more persisted
+  // writes than runs) holds by a wide margin: a sequence persists about two
+  // writes on average, and about one in five persists none.
+  numRuns: 32,
   open: async () => {
     const { backend, client } = await createLocalPgliteBackend({
       vector: false,
@@ -513,6 +530,7 @@ const PGLITE: Engine = {
 
 type Observation = Readonly<{
   outcomes: readonly string[];
+  persistedWrites: number;
   statements: readonly SentStatement[];
   state: Readonly<Record<string, readonly string[]>>;
   surfacesHandedOut: number;
@@ -580,14 +598,14 @@ async function observe(
     );
     const statements: SentStatement[] = [];
     const stop = opened.record(statements);
-    let outcomes: readonly string[];
+    let run: SequenceRun;
     try {
-      outcomes = await runSequence(store, sequence);
+      run = await runSequence(store, sequence);
     } finally {
       stop();
     }
     return canonicalizeGeneratedIds({
-      outcomes,
+      ...run,
       statements,
       state: await opened.readState(),
       surfacesHandedOut: seam.surfacesHandedOut,
@@ -668,26 +686,23 @@ describe.each(ENGINES)(
       "sends the same statements and leaves the same state as the per-write overlay ($label)",
       async ({ history }) => {
         let transactionsReachingSurface = 0;
-        let writesThatLanded = 0;
+        let persistedWrites = 0;
         await fc.assert(
           fc.asyncProperty(sequenceArbitrary, async (sequence) => {
             const { found, reused } = await compare(engine, history, sequence);
             transactionsReachingSurface += reused.surfacesHandedOut;
-            writesThatLanded += reused.outcomes
-              .join(" | ")
-              .split(/\[|\]| \| /u)
-              .filter((outcome) => outcome === "ok").length;
+            persistedWrites += reused.persistedWrites;
             expect(found).toEqual([]);
           }),
           { numRuns: engine.numRuns },
         );
-        // The sequences are not all refusals.
-        expect(writesThatLanded).toBeGreaterThan(engine.numRuns);
+        // The sequences are not all refusals or rolled back: writes persisted.
+        expect(persistedWrites).toBeGreaterThan(engine.numRuns);
         // With history on the reused surface must actually have been reached;
         // with it off no surface exists, and both modes are one path.
         expect(transactionsReachingSurface > 0).toBe(history);
       },
-      120_000,
+      300_000,
     );
 
     it("reports a divergence when a reused view leaks the previous transaction's sink", async () => {
