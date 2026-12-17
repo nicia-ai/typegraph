@@ -38,11 +38,13 @@ export type Workload = Readonly<{
   history: boolean;
   steps: readonly Step[];
 }>;
-type Verdict =
-  | Readonly<{
-      value: unknown;
-    }>
-  | Readonly<{ error: Readonly<{ name: string; code?: string }> }>;
+type Verdict = Readonly<{ nested?: readonly Verdict[] }> &
+  (
+    | Readonly<{
+        value: unknown;
+      }>
+    | Readonly<{ error: Readonly<{ name: string; code?: string }> }>
+  );
 export type Observation = Readonly<{
   results: readonly Verdict[];
   state: Readonly<{ nodes: readonly unknown[]; edges: readonly unknown[] }>;
@@ -103,11 +105,12 @@ const transaction = fc.record({
 });
 
 /** A seed program makes every mandatory operation and both transaction outcomes
- * reachable even at the smoke budget. fast-check shrinks the generated suffix.
+ * reachable even at the smoke budget. Include a conflicting unique key.
  */
-const SEED_STEPS: readonly Step[] = [
+const SEED_STEPS: Step[] = [
   { kind: "createNode", node: "User", id: "user-0", key: "u0", label: "alpha" },
   { kind: "createNode", node: "User", id: "user-1", key: "u1", label: "beta" },
+  { kind: "createNode", node: "User", id: "user-2", key: "u1", label: "alpha" },
   {
     kind: "createNode",
     node: "Article",
@@ -160,21 +163,46 @@ const SEED_STEPS: readonly Step[] = [
   { kind: "deleteNode", node: "Article", id: "article-1" },
 ];
 
-/** Use with fc.asyncModelRun, then append the builder's steps to SEED_STEPS. */
+// Generate the full prefix every time, but let fast-check drop unrelated
+// setup operations when shrinking a failure, including failures in the prefix.
+class SeedSteps extends fc.Arbitrary<Step[]> {
+  private readonly subsets = fc.subarray(SEED_STEPS);
+
+  generate(): fc.Value<Step[]> {
+    return new fc.Value(SEED_STEPS, undefined);
+  }
+
+  canShrinkWithoutContext(value: unknown): value is Step[] {
+    return this.subsets.canShrinkWithoutContext(value);
+  }
+
+  shrink(value: Step[], context: unknown) {
+    return this.subsets.shrink(value, context);
+  }
+}
+
+/** Materialize inside fc.asyncProperty so the command shrinker sees execution.
+ * Replay the resulting steps with runWorkload and a reference implementation,
+ * then pass both observations to an Oracle. An assertion drives shrinking.
+ */
 export function workloadCommands(maxCommands: number) {
-  return fc.commands(
-    [
-      atomic.map((step) => new AppendStep(step)),
-      transaction.map((step) => new AppendStep(step)),
-    ],
-    { maxCommands, size: "max" },
+  return fc.tuple(
+    fc.commands(
+      [
+        atomic.map((step) => new AppendStep(step)),
+        transaction.map((step) => new AppendStep(step)),
+      ],
+      { maxCommands, size: "max" },
+    ),
+    new SeedSteps(),
   );
 }
 
-export async function materializeCommands(
-  commands: Iterable<fc.AsyncCommand<Builder, Runner>>,
-): Promise<readonly Step[]> {
+export async function materializeCommands([commands, prefix]: readonly [
+  Iterable<fc.AsyncCommand<Builder, Runner>>,
+  readonly Step[],
+]): Promise<readonly Step[]> {
   const builder: Builder = { steps: [] };
   await fc.asyncModelRun(() => ({ model: builder, real: {} }), commands);
-  return [...SEED_STEPS, ...builder.steps];
+  return [...prefix, ...builder.steps];
 }

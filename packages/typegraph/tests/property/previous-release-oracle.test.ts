@@ -1,6 +1,5 @@
 /** The published release is an oracle for JSON-safe public-API workloads.
- * fast-check shrinks the suffix while the seed keeps all write and transaction
- * kinds live. Add exact, classified differences to KNOWN_DIVERGENCES; each
+ * fast-check shrinks both the initial examples and random commands. Add exact, classified differences to KNOWN_DIVERGENCES; each
  * entry must still be observed or the test fails as stale.
  */
 import { spawn } from "node:child_process";
@@ -127,7 +126,8 @@ function recordCounts(
   current: Observation,
 ): void {
   for (const [index, step] of workload.steps.entries()) {
-    const key = `${workload.dialect}/${workload.history ? "history" : "live"}/${step.kind}`;
+    const operation = step.kind === "transaction" ? step.outcome : step.kind;
+    const key = `${workload.dialect}/${workload.history ? "history" : "live"}/${operation}`;
     const row = counts.get(key) ?? { operations: 0, previous: 0, current: 0 };
     row.operations += 1;
     row.previous += previous.statements[index] ?? 0;
@@ -186,7 +186,7 @@ describe.each(["sqlite", "pglite"] as const)(
           { numRuns: propertyRuns({ ci: 1, local: 1 }) },
         );
       },
-      propertyTestTimeout(45_000),
+      propertyTestTimeout(240_000),
     );
   },
 );

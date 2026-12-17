@@ -1,6 +1,7 @@
 /** Executes a serialized program through collections and store.transaction.
  * The runtime is injected so another package build can run in its own process.
  */
+import type { PGlite } from "@electric-sql/pglite";
 import type BetterSqlite3 from "better-sqlite3";
 
 import type * as Core from "../../../src";
@@ -24,27 +25,31 @@ const MASKED_TIMESTAMP_FIELDS = new Set([
   "deletedAt",
   "validFrom",
   "validTo",
-  "recordedAt",
-  "recordedFrom",
-  "recordedTo",
 ]);
 
-/** Every omitted field is a clock value minted by the store or database.
- * The workload supplies no timestamps and supplies every id, so ids, explicit
- * properties, versions, and error codes are never masked. Validity ends arise
- * only from generated deletion instants in this vocabulary. Undefined uses a
- * tagged JSON value so a child-process round trip cannot turn it into null.
+/** Only the store supplies meta.createdAt, updatedAt, deletedAt and the
+ * default validity bounds. Keep their presence (especially tombstones), type
+ * and missing values. User fields and explicit ids are never masked.
  */
-function normalize(value: unknown): unknown {
+function normalize(value: unknown, metadata = false): unknown {
   if (value === undefined) return { $undefined: true };
   if (value instanceof Date) return value.toISOString();
   if (Array.isArray(value)) return value.map((element) => normalize(element));
   if (typeof value === "object" && value !== null) {
     return Object.fromEntries(
       Object.entries(value)
-        .filter(([key]) => !MASKED_TIMESTAMP_FIELDS.has(key))
         .toSorted(([left], [right]) => left.localeCompare(right))
-        .map(([key, member]) => [key, normalize(member)]),
+        .map(([key, member]) => [
+          key,
+          (
+            metadata &&
+            MASKED_TIMESTAMP_FIELDS.has(key) &&
+            typeof member === "string" &&
+            Number.isFinite(Date.parse(member))
+          ) ?
+            "<clock>"
+          : normalize(member, key === "meta"),
+        ]),
     );
   }
   return value;
@@ -71,6 +76,30 @@ function sorted(values: readonly unknown[]): readonly unknown[] {
     .toSorted((left, right) =>
       JSON.stringify(left).localeCompare(JSON.stringify(right)),
     );
+}
+
+// The session tap observes transaction handles only. Fused writes also run
+// directly on the client, so count both routes on this workload's own client.
+function countPglite(client: PGlite, increment: () => void): () => void {
+  const query = client.query.bind(client);
+  const exec = client.exec.bind(client);
+  client.query = ((...args: Parameters<typeof query>) => {
+    increment();
+    return query(...args);
+  }) as typeof client.query;
+  client.exec = (...args: Parameters<typeof exec>) => {
+    increment();
+    return exec(...args);
+  };
+  const detach = pgliteTap(client).attach((_sql, execute) => {
+    increment();
+    return execute();
+  });
+  return () => {
+    detach();
+    client.query = query;
+    client.exec = exec;
+  };
 }
 
 export async function runWorkload(
@@ -108,21 +137,19 @@ export async function runWorkload(
     const [store] = await createStoreWithSchema(graph, opened.backend, {
       history: workload.history,
     });
-    const tap =
-      workload.dialect === "sqlite" ?
-        sqliteTap(
-          (opened.db as unknown as { $client: BetterSqlite3.Database }).$client,
-        )
-      : pgliteTap(
-          (opened as Awaited<ReturnType<typeof createLocalPgliteBackend>>)
-            .client,
-        );
     const counts: number[] = [];
     let count = 0;
-    const detach = tap.attach((_sql, execute) => {
-      count += 1;
-      return execute();
-    });
+    const detach =
+      "client" in opened ?
+        countPglite(opened.client, () => {
+          count += 1;
+        })
+      : sqliteTap(
+          (opened.db as unknown as { $client: BetterSqlite3.Database }).$client,
+        ).attach((_sql, execute) => {
+          count += 1;
+          return execute();
+        });
     try {
       type Surface = Pick<typeof store, "nodes" | "edges">;
       async function runAtomic(
@@ -163,24 +190,36 @@ export async function runWorkload(
           }
         }
       }
-      async function runStep(step: Step): Promise<unknown> {
+      async function runStep(
+        step: Step,
+        nestedResults: Observation["results"][number][],
+      ): Promise<unknown> {
         if (step.kind !== "transaction") return runAtomic(store, step);
         return store.transaction(async (transaction) => {
           const values: unknown[] = [];
-          for (const nested of step.steps)
-            values.push(normalize(await runAtomic(transaction, nested)));
+          for (const nested of step.steps) {
+            try {
+              const value = await runAtomic(transaction, nested);
+              nestedResults.push({ value: normalize(value) });
+              values.push(value);
+            } catch (error) {
+              nestedResults.push(failure(error));
+              throw error;
+            }
+          }
           if (step.outcome === "rollback") throw new Error("oracle rollback");
           return values;
         });
       }
       const results: Observation["results"][number][] = [];
       for (const step of workload.steps) {
+        const nested: Observation["results"][number][] = [];
         count = 0;
         try {
-          const value = await runStep(step);
-          results.push({ value: normalize(value) });
+          const value = await runStep(step, nested);
+          results.push({ value: normalize(value), nested });
         } catch (error) {
-          results.push(failure(error));
+          results.push({ ...failure(error), nested });
         }
         counts.push(count);
       }
