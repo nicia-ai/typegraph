@@ -682,10 +682,6 @@ function nodeIdLockOrder(dialect: SqlDialect): SQL {
   return codePointOrderKey(portableSql.identifier("id"), dialect);
 }
 
-/**
- * Builds an UPDATE query for a node.
- * Uses raw column names in SET clause (required by SQL syntax).
- */
 export type NodeUpdateShape = Readonly<{
   key: string;
   incrementVersion: boolean;
@@ -746,6 +742,10 @@ export type NodeUpdatePlaceholders = Readonly<{
   expectedProps: Placeholder;
 }>;
 
+/**
+ * Builds an UPDATE query for a node.
+ * Uses raw column names in SET clause (required by SQL syntax).
+ */
 export function buildUpdateNode(
   tables: Tables,
   params: UpdateNodeParams,

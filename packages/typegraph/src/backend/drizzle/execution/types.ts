@@ -23,6 +23,9 @@ export type ExecutableSql = DrizzleSql | SqlFragment;
 
 export type CompiledSqlQuery = CompiledAtomicSqlStatement;
 
+/** Cached statements expose their compiled text for pre-compilation dispatch. */
+export const CACHED_DISPATCH_SQL_TEXT = Symbol("cachedDispatchSqlText");
+
 /**
  * A driver-native, all-or-nothing group of compiled statements.
  *
@@ -162,6 +165,10 @@ export function leadingSqlText(query: ExecutableSql): string {
   if (isSqlFragment(query)) {
     const first = query.chunks[0];
     return first?.kind === "text" ? first.value : "";
+  }
+  if (CACHED_DISPATCH_SQL_TEXT in query) {
+    const cachedText = query[CACHED_DISPATCH_SQL_TEXT];
+    if (typeof cachedText === "string") return cachedText;
   }
   let current: DrizzleSql = query;
   for (;;) {

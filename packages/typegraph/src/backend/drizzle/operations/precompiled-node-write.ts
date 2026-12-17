@@ -7,6 +7,7 @@ import {
 } from "drizzle-orm";
 
 import type { UpdateNodeParams } from "../../types";
+import { CACHED_DISPATCH_SQL_TEXT } from "../execution/types";
 import { buildGetNode, buildUpdateNode, nodeUpdateShape } from "./nodes";
 import type { Tables } from "./shared";
 
@@ -52,6 +53,10 @@ class BoundNodeWriteSql extends SQL {
   private readonly values: Readonly<Record<string, unknown>>;
   private fallbackToDrizzle = false;
 
+  get [CACHED_DISPATCH_SQL_TEXT](): string {
+    return this.template.sql;
+  }
+
   override append(query: SQL): this {
     this.fallbackToDrizzle = true;
     return super.append(query);
@@ -64,6 +69,7 @@ class BoundNodeWriteSql extends SQL {
 
   override toQuery(config: Parameters<SQL["toQuery"]>[0]): ReturnType<SQL["toQuery"]> {
     if (this.fallbackToDrizzle) return super.toQuery(config);
+    // Each strategy's cache is tied to the one compiler and dialect that built it.
     // Drizzle maps this list without mutating it, despite its mutable type.
     const params = fillPlaceholders(this.template.placeholders as unknown[], this.values);
     if (this.template.typings === undefined)

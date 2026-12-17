@@ -7,6 +7,7 @@ import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
+import { leadingSqlText } from "../../src/backend/drizzle/execution/types";
 import {
   buildGetNode,
   buildUpdateNode,
@@ -17,6 +18,7 @@ import { buildGetActiveSchema } from "../../src/backend/drizzle/operations/schem
 import type { Tables } from "../../src/backend/drizzle/operations/shared";
 import { createPostgresTables } from "../../src/backend/drizzle/schema/postgres";
 import { createSqliteTables } from "../../src/backend/drizzle/schema/sqlite";
+import { classifyDispatchSql } from "../../src/backend/transaction-gate";
 import type { SqlDialect, UpdateNodeParams } from "../../src/backend/types";
 import type { RenderedSql } from "../../src/query/sql-fragment";
 
@@ -224,6 +226,57 @@ function matchesFreshBuilder(
 }
 
 describe("precompiled node-write SQL", () => {
+  it("classifies cached reads and guarded updates before compilation", () => {
+    for (const dialect of ["sqlite", "postgres"] as const) {
+      for (const customNames of [false, true] as const) {
+        const names =
+          customNames ?
+            {
+              nodes: 'nodes_"?β',
+              schemaVersions: "schema_$1_雪",
+            }
+          : undefined;
+        const tables =
+          dialect === "sqlite" ?
+            createSqliteTables(names)
+          : createPostgresTables(names);
+        const cache = createCache(tables, dialect);
+        const params: UpdateNodeParams = {
+          graphId: "graph",
+          kind: "Person",
+          id: "one",
+          props: { name: "Ada" },
+          expectedVersion: 2,
+          expectedProps: '{"name":"Before"}',
+        };
+        expect
+          .soft(
+            classifyDispatchSql(
+              leadingSqlText(
+                cache.getNode(params.graphId, params.kind, params.id),
+              ),
+            ),
+            `${dialect} custom=${customNames} getNode`,
+          )
+          .toBe("read");
+        expect
+          .soft(
+            classifyDispatchSql(
+              leadingSqlText(cache.getActiveSchema(params.graphId)),
+            ),
+            `${dialect} custom=${customNames} getActiveSchema`,
+          )
+          .toBe("read");
+        expect(
+          classifyDispatchSql(
+            leadingSqlText(cache.updateNode(params, timestamp)),
+          ),
+          `${dialect} custom=${customNames} updateNode`,
+        ).toBe("effect");
+      }
+    }
+  });
+
   it("keeps each distinct SQL shape in a distinct cache key", () => {
     const tables = createSqliteTables();
     const source: SourceValues = {
