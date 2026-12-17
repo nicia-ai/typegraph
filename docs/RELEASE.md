@@ -26,7 +26,10 @@ changelog generation, npm publishing, and GitHub Releases.
 3. If unreleased changesets exist, the action creates or updates a `Version Packages` PR.
 4. For substantial releases, commit Highlights and Upgrade notes to the generated
    package changelog on the release PR branch and align the PR description with it.
-5. Merge the `Version Packages` PR.
+5. Merge the `Version Packages` PR. Before merging, run the write benchmark
+   (`pnpm --filter @nicia-ai/typegraph-benchmarks bench:write`) on a quiet machine for
+   the release and for the last published tag; if a row moved by more than roughly
+   10-15%, bisect before releasing.
 6. Workflow publishes to npm and creates GitHub Releases.
 7. Verify the GitHub Release against the changelog and correct any drift.
 8. After the new release tag is available, run the API compatibility check
