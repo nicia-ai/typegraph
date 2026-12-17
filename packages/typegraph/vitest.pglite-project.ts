@@ -6,6 +6,7 @@
  */
 export const PGLITE_TEST_FILES = [
   "tests/atomic-create-row-lock-order-pglite.test.ts",
+  "tests/atomic-edge-batch-outcome-equivalence-pglite.test.ts",
   "tests/atomic-edge-target-cardinality.test.ts",
   "tests/atomic-generated-edge-batch-pglite.test.ts",
   "tests/atomic-generated-node-batch-pglite.test.ts",
