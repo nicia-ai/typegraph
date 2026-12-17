@@ -1,0 +1,357 @@
+------------------------------ MODULE LockOrder ------------------------------
+(***************************************************************************)
+(* The order concurrent PostgreSQL transactions take their locks in, and   *)
+(* whether that order can leave them waiting on each other.                *)
+(*                                                                         *)
+(* A transaction runs one operation family. A family is the sequence of    *)
+(* lock requests its statements make, explicit and implicit: an INSERT,    *)
+(* UPDATE or DELETE takes ROW EXCLUSIVE on its target table before it      *)
+(* locks a row, a locking SELECT takes ROW SHARE. A request that conflicts *)
+(* with a lock another transaction holds waits, unless it is NOWAIT: then  *)
+(* it fails, and the transaction rolls back and starts again. Locks are    *)
+(* held until commit.                                                      *)
+(*                                                                         *)
+(* This models order only. It says nothing about what the statements read  *)
+(* or write, and a livelock of NOWAIT retries is not a deadlock.           *)
+(*                                                                         *)
+(* The database holds two graphs. g1 has no history: its writers take the  *)
+(* schema row and row locks, on two node rows n1 < n2 (in (kind, id)       *)
+(* code-point order) and one stale edge-claim row c1. g2 records history   *)
+(* and identity: its writers take the per-graph advisory locks, which      *)
+(* serialize them, so their row locks are left out. The `nodes` and        *)
+(* `edges` tables are shared by every graph.                               *)
+(*                                                                         *)
+(* Conflicts are PostgreSQL's (Explicit Locking, section 13.3: table 13.2  *)
+(* "Conflicting Lock Modes" for tables, table 13.3 "Conflicting Row-Level  *)
+(* Locks" for rows; advisory locks, 13.3.5, are exclusive here). ACCESS    *)
+(* SHARE and SHARE UPDATE EXCLUSIVE are left out: no modeled request takes *)
+(* the second, and the first conflicts only with ACCESS EXCLUSIVE, which   *)
+(* no modeled family requests.                                             *)
+(*                                                                         *)
+(* ASSUMPTIONS. What the model takes from PostgreSQL beyond that section:  *)
+(*                                                                         *)
+(*   RelationLocksAtStatementStart  A statement takes its table locks when *)
+(*     it is parsed and planned, the target table first, before it waits   *)
+(*     on any row. So an INSERT whose source SELECT locks the schema row   *)
+(*     holds ROW EXCLUSIVE on its target while it waits for that row.      *)
+(*     Section 13.3.1 documents which commands take which mode, not when.  *)
+(*   RowLocksInScanOrder  Row locks inside one statement are taken in the  *)
+(*     order the executor reaches the rows: `ORDER BY ... FOR UPDATE` in   *)
+(*     sort order, `FOR KEY SHARE OF a, b` as named, and a correlated      *)
+(*     `EXISTS (... FOR KEY SHARE)` per outer row in VALUES order, with    *)
+(*     `a AND b` evaluated left to right. A sub-select's row lock is taken *)
+(*     before the row locks of the query that reads it. Undocumented.      *)
+(*   MultiTableLockIsSequential  `LOCK TABLE a, b` takes a, then b, and    *)
+(*     holds a while it waits for b. The LOCK reference documents the      *)
+(*     one-at-a-time acquisition in its NOWAIT discussion.                 *)
+(*   HardEdgesOnly  A transaction waits only for holders of a conflicting  *)
+(*     lock. PostgreSQL also queues a request behind earlier conflicting   *)
+(*     waiters, but its deadlock detector resolves a cycle that needs such *)
+(*     an edge by reordering the queue, without aborting anyone.           *)
+(*   ReadCommitted  No request fails with a serialization error; a waiter  *)
+(*     proceeds when the holder commits.                                   *)
+(*   StaleClaimRow  c1 exists and names an edge of n1 that is no longer    *)
+(*     live, so both an edge write claiming its axis and a hard delete of  *)
+(*     n1 lock that row. Without such a row the two do not meet on claims. *)
+(*                                                                         *)
+(* The constants ClaimDrain, EnablementDrain, BatchEndpoints and           *)
+(* BatchClaims each choose between what the code does and a proposed       *)
+(* change; tests/formal/lock-order-spec.test.ts keeps the ledger of which  *)
+(* current choices deadlock. Mutant names a deliberately weakened rule:    *)
+(* "none" is the contract; each other value must violate DeadlockFree.     *)
+(***************************************************************************)
+EXTENDS Naturals, Sequences, FiniteSets
+
+CONSTANTS
+  Txs,              \* concurrent transactions; each runs one family once
+  Families,         \* the families a transaction may run
+  ClaimDrain,       \* "blocking" | "nowait": the provenance claim's LOCK TABLE
+  EnablementDrain,  \* "blocking" | "nowait": identity enablement's LOCK TABLE
+  BatchEndpoints,   \* "input" | "sorted": an edge batch's endpoint lock order
+  BatchClaims,      \* "before-endpoints" | "after-endpoints": its claim rows
+  Mutant
+
+ASSUME ClaimDrain \in {"blocking", "nowait"}
+ASSUME EnablementDrain \in {"blocking", "nowait"}
+ASSUME BatchEndpoints \in {"input", "sorted"}
+ASSUME BatchClaims \in {"before-endpoints", "after-endpoints"}
+
+-----------------------------------------------------------------------------
+(* Lock modes and their conflicts.                                         *)
+
+RowShare == "ROW SHARE"
+RowExclusive == "ROW EXCLUSIVE"
+Share == "SHARE"
+ShareRowExclusive == "SHARE ROW EXCLUSIVE"
+Exclusive == "EXCLUSIVE"
+AccessExclusive == "ACCESS EXCLUSIVE"
+
+ForKeyShare == "FOR KEY SHARE"
+ForShare == "FOR SHARE"
+ForNoKeyUpdate == "FOR NO KEY UPDATE"
+ForUpdate == "FOR UPDATE"
+
+Advisory == "ADVISORY"
+
+TableModes == { RowShare, RowExclusive, Share, ShareRowExclusive, Exclusive,
+                AccessExclusive }
+RowModes == { ForKeyShare, ForShare, ForNoKeyUpdate, ForUpdate }
+Modes == TableModes \cup RowModes \cup {Advisory}
+
+(* Each conflicting pair once; a mode's class is fixed by its resource, so *)
+(* modes of different classes are never compared.                          *)
+ConflictingPairs ==
+  { << RowShare, Exclusive >>, << RowShare, AccessExclusive >>,
+    << RowExclusive, Share >>, << RowExclusive, ShareRowExclusive >>,
+    << RowExclusive, Exclusive >>, << RowExclusive, AccessExclusive >>,
+    << Share, ShareRowExclusive >>, << Share, Exclusive >>,
+    << Share, AccessExclusive >>,
+    << ShareRowExclusive, ShareRowExclusive >>,
+    << ShareRowExclusive, Exclusive >>,
+    << ShareRowExclusive, AccessExclusive >>,
+    << Exclusive, Exclusive >>, << Exclusive, AccessExclusive >>,
+    << AccessExclusive, AccessExclusive >>,
+    << ForKeyShare, ForUpdate >>,
+    << ForShare, ForNoKeyUpdate >>, << ForShare, ForUpdate >>,
+    << ForNoKeyUpdate, ForNoKeyUpdate >>, << ForNoKeyUpdate, ForUpdate >>,
+    << ForUpdate, ForUpdate >>,
+    << Advisory, Advisory >> }
+
+ModesConflict(left, right) ==
+  \/ << left, right >> \in ConflictingPairs
+  \/ << right, left >> \in ConflictingPairs
+
+-----------------------------------------------------------------------------
+(* Lock requests. A resource is << class, relation or namespace, key >>.   *)
+
+TableLock(table, mode) ==
+  [res |-> << "table", table, "*" >>, mode |-> mode, nowait |-> FALSE]
+RowLock(relation, key, mode) ==
+  [res |-> << "row", relation, key >>, mode |-> mode, nowait |-> FALSE]
+AdvisoryLock(namespace, graph) ==
+  [res |-> << "advisory", namespace, graph >>, mode |-> Advisory,
+   nowait |-> FALSE]
+
+(* A table lock taken blocking or NOWAIT, as a design constant says.       *)
+Drain(request, drain) == [request EXCEPT !.nowait = (drain = "nowait")]
+
+(* Position 0, write side: the active schema row, shared.                  *)
+SchemaShare(graph) == RowLock("schema_versions", graph, ForShare)
+(* Position 0, commit side: the one-argument advisory lock, then the row.  *)
+SchemaCommit(graph) ==
+  << AdvisoryLock("schema-commit", graph),
+     RowLock("schema_versions", graph, ForUpdate) >>
+GraphWrite(graph) == AdvisoryLock("recorded-graph-write", graph)   \* position 1
+Identity(graph) == AdvisoryLock("identity", graph)                 \* position 2
+RecordedClock(graph) == AdvisoryLock("recorded-clock", graph)      \* position 4
+
+NodeRows(order, mode) ==
+  << RowLock("nodes", order[1], mode), RowLock("nodes", order[2], mode) >>
+Ascending == << "n1", "n2" >>
+Descending == << "n2", "n1" >>
+
+-----------------------------------------------------------------------------
+(* The families.                                                           *)
+
+(* One INSERT whose source reads the schema row FOR SHARE: the target's    *)
+(* table lock is held before the row is waited on.                         *)
+FusedNodeCreate(graph) ==
+  << TableLock("nodes", RowExclusive), SchemaShare(graph) >>
+
+(* One INSERT of the edge n2 -> n1, its endpoints locked FOR KEY SHARE OF  *)
+(* in (kind, id) order.                                                    *)
+FusedEdgeCreate ==
+  << TableLock("edges", RowExclusive), TableLock("nodes", RowShare),
+     SchemaShare("g1") >> \o NodeRows(Ascending, ForKeyShare)
+
+(* A batch update: the schema row, a sorted locking read, the UPDATE.      *)
+NodeUpdateBatch ==
+  << SchemaShare("g1"), TableLock("nodes", RowShare) >>
+    \o NodeRows(Ascending, ForNoKeyUpdate)
+    \o << TableLock("nodes", RowExclusive) >>
+
+(* A hard delete of both nodes: the rows FOR UPDATE, then the connected    *)
+(* edges, their claims, and the node rows.                                 *)
+NodeHardDeleteBatch(input) ==
+  << SchemaShare("g1"), TableLock("nodes", RowShare) >>
+    \o NodeRows(IF Mutant = "delete-in-input-order" THEN input ELSE Ascending,
+                ForUpdate)
+    \o << TableLock("edges", RowExclusive), RowLock("claims", "c1", ForUpdate),
+          TableLock("nodes", RowExclusive) >>
+
+(* An atomic batch of one unconstrained edge, n2 -> n1: one INSERT that    *)
+(* locks each input row's endpoints, source then target.                   *)
+EdgeBatchDescending ==
+  << TableLock("edges", RowExclusive), TableLock("nodes", RowShare),
+     SchemaShare("g1") >>
+    \o NodeRows(IF BatchEndpoints = "sorted" THEN Ascending ELSE Descending,
+                ForKeyShare)
+
+(* An atomic batch of one constrained edge, n1 -> n2: the claim statements *)
+(* and the INSERT, in the order BatchClaims says.                          *)
+EdgeBatchAscending ==
+  IF BatchClaims = "before-endpoints"
+    THEN << SchemaShare("g1"), RowLock("claims", "c1", ForUpdate),
+            TableLock("edges", RowExclusive), TableLock("nodes", RowShare) >>
+           \o NodeRows(Ascending, ForKeyShare)
+    ELSE << SchemaShare("g1"), TableLock("nodes", RowShare) >>
+           \o NodeRows(Ascending, ForKeyShare)
+           \o << RowLock("claims", "c1", ForUpdate),
+                 TableLock("edges", RowExclusive) >>
+
+(* A writer of the recording graph: positions 0, 1, 2, row work, 4.        *)
+RecordedPositions ==
+  IF Mutant = "identity-before-graph-write"
+    THEN << Identity("g2"), GraphWrite("g2") >>
+    ELSE << GraphWrite("g2"), Identity("g2") >>
+RecordedNodeCreate ==
+  << SchemaShare("g2") >> \o RecordedPositions
+    \o << TableLock("nodes", RowExclusive), RecordedClock("g2") >>
+RecordedNodeDelete ==
+  << SchemaShare("g2"), GraphWrite("g2"), Identity("g2"),
+     TableLock("nodes", RowShare), TableLock("edges", RowExclusive),
+     TableLock("nodes", RowExclusive), RecordedClock("g2") >>
+
+(* The schema commit that first enables identity: it drains node writers   *)
+(* with a SHARE lock while it holds the schema row.                        *)
+IdentityEnablement ==
+  SchemaCommit("g1") \o << GraphWrite("g1"), Identity("g1"),
+                           Drain(TableLock("nodes", Share), EnablementDrain) >>
+
+(* The provenance sidecar claim: one LOCK TABLE nodes, edges behind the    *)
+(* schema-commit fence, then its marker INSERT.                            *)
+ClaimDrainMode ==
+  IF Mutant = "claim-drain-share" THEN Share ELSE ShareRowExclusive
+ProvenanceClaim(graph) ==
+  SchemaCommit(graph)
+    \o << Drain(TableLock("nodes", ClaimDrainMode), ClaimDrain),
+          Drain(TableLock("edges", ClaimDrainMode), ClaimDrain),
+          TableLock("nodes", RowExclusive) >>
+
+(* clear(): positions 0, 1, 2, then one LOCK TABLE ... NOWAIT.             *)
+ClearDrain == IF Mutant = "clear-drain-blocks" THEN "blocking" ELSE "nowait"
+Clear ==
+  SchemaCommit("g1") \o << GraphWrite("g1"), Identity("g1"),
+                           Drain(TableLock("nodes", Exclusive), ClearDrain),
+                           Drain(TableLock("edges", Exclusive), ClearDrain) >>
+
+FamilyNames ==
+  { "FusedNodeCreate", "FusedNodeCreateOther", "FusedEdgeCreate",
+    "NodeUpdateBatch", "NodeHardDeleteBatch", "NodeHardDeleteBatchReversed",
+    "EdgeBatchDescending", "EdgeBatchAscending", "RecordedNodeCreate",
+    "RecordedNodeDelete", "IdentityEnablement", "ProvenanceClaim",
+    "ProvenanceClaimOther", "Clear" }
+
+ASSUME Families \subseteq FamilyNames
+
+Program(family) ==
+  CASE family = "FusedNodeCreate" -> FusedNodeCreate("g1")
+    [] family = "FusedNodeCreateOther" -> FusedNodeCreate("g2")
+    [] family = "FusedEdgeCreate" -> FusedEdgeCreate
+    [] family = "NodeUpdateBatch" -> NodeUpdateBatch
+    [] family = "NodeHardDeleteBatch" -> NodeHardDeleteBatch(Ascending)
+    [] family = "NodeHardDeleteBatchReversed" -> NodeHardDeleteBatch(Descending)
+    [] family = "EdgeBatchDescending" -> EdgeBatchDescending
+    [] family = "EdgeBatchAscending" -> EdgeBatchAscending
+    [] family = "RecordedNodeCreate" -> RecordedNodeCreate
+    [] family = "RecordedNodeDelete" -> RecordedNodeDelete
+    [] family = "IdentityEnablement" -> IdentityEnablement
+    [] family = "ProvenanceClaim" -> ProvenanceClaim("g2")
+    [] family = "ProvenanceClaimOther" -> ProvenanceClaim("g1")
+    [] family = "Clear" -> Clear
+
+(* No program is longer than this; TypeOK bounds `next` with it.           *)
+MaxRequests == 8
+
+ASSUME \A name \in Families : Len(Program(name)) <= MaxRequests
+
+(* The configured programs, as one constant.                               *)
+Programs == [name \in Families |-> Program(name)]
+
+-----------------------------------------------------------------------------
+VARIABLES
+  family,  \* [Txs -> Families]: the family each transaction runs
+  next,    \* [Txs -> Nat]: its next request; 0 once it has committed
+  held,    \* [Txs -> SUBSET (resource \X mode)]: the locks it holds
+  waiting  \* who waits for whom, by family: derived, for reading a trace
+
+vars == << family, next, held, waiting >>
+
+IsResource(res) ==
+  /\ res[1] \in {"table", "row", "advisory"}
+  /\ Len(res) = 3
+
+TypeOK ==
+  /\ family \in [Txs -> Families]
+  /\ next \in [Txs -> 0..(MaxRequests + 1)]
+  /\ \A t \in Txs : \A lock \in held[t] :
+        IsResource(lock[1]) /\ lock[2] \in Modes
+  /\ \A edge \in waiting :
+        /\ edge[1] \in Families /\ edge[4] \in Families
+        /\ IsResource(edge[2]) /\ edge[3] \in Modes
+
+Init ==
+  /\ family \in [Txs -> Families]
+  /\ next = [t \in Txs |-> 1]
+  /\ held = [t \in Txs |-> {}]
+  /\ waiting = {}
+
+Running(t) == next[t] \in 1..Len(Programs[family[t]])
+Request(t) == Programs[family[t]][next[t]]
+
+(* The transactions holding a lock the request of t conflicts with.        *)
+Blockers(t) ==
+  { u \in Txs \ {t} :
+      \E lock \in held[u] :
+        /\ lock[1] = Request(t).res
+        /\ ModesConflict(lock[2], Request(t).mode) }
+
+(* t waits for u: its blocking request conflicts with a lock u holds.      *)
+WaitsFor(t, u) == Running(t) /\ ~Request(t).nowait /\ u \in Blockers(t)
+
+(* Each wait as << waiting family, resource, requested mode, holder >>.    *)
+WaitEdges ==
+  UNION { { << family[t], Request(t).res, Request(t).mode, family[u] >> :
+              u \in Blockers(t) } :
+            t \in { waiter \in Txs :
+                      Running(waiter) /\ ~Request(waiter).nowait } }
+
+(* The request is granted.                                                 *)
+Acquire(t) ==
+  /\ Running(t)
+  /\ Blockers(t) = {}
+  /\ held' = [held EXCEPT ![t] = @ \cup {<< Request(t).res, Request(t).mode >>}]
+  /\ next' = [next EXCEPT ![t] = @ + 1]
+  /\ UNCHANGED family
+  /\ waiting' = WaitEdges'
+
+(* A NOWAIT request meets a conflicting lock: the transaction rolls back,  *)
+(* releasing everything, and starts again.                                 *)
+Refuse(t) ==
+  /\ Running(t)
+  /\ Request(t).nowait
+  /\ Blockers(t) # {}
+  /\ held' = [held EXCEPT ![t] = {}]
+  /\ next' = [next EXCEPT ![t] = 1]
+  /\ UNCHANGED family
+  /\ waiting' = WaitEdges'
+
+(* Every request was granted: the transaction commits and releases.        *)
+Commit(t) ==
+  /\ next[t] = Len(Programs[family[t]]) + 1
+  /\ held' = [held EXCEPT ![t] = {}]
+  /\ next' = [next EXCEPT ![t] = 0]
+  /\ UNCHANGED family
+  /\ waiting' = WaitEdges'
+
+Next == \E t \in Txs : Acquire(t) \/ Refuse(t) \/ Commit(t)
+
+Spec == Init /\ [][Next]_vars
+
+-----------------------------------------------------------------------------
+(* No set of transactions in which every member waits for another member:  *)
+(* the wait-for graph has no cycle.                                        *)
+DeadlockFree ==
+  \A waiting \in SUBSET Txs :
+    waiting = {} \/ \E t \in waiting : \A u \in waiting : ~WaitsFor(t, u)
+=============================================================================

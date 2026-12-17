@@ -778,6 +778,8 @@ await store.transaction(async (tx) => {
 }); // one COMMIT / ROLLBACK across both layers
 ```
 
+Do not use a `tx.sql` handle after its transaction ends.
+
 Custom `AdapterBackend<TNativeTransaction>` implementations determine the
 inferred native handle through their generic parameter. Managed
 `/sqlite/local` and `/postgres/pglite` entrypoints return `Store`, whose
