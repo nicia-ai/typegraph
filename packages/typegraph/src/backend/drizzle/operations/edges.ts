@@ -1,7 +1,7 @@
 import { getTableName, type SQL, sql } from "drizzle-orm";
 
 import { CompilerInvariantError } from "../../../errors";
-import { sql as portableSql } from "../../../query/sql-fragment";
+import { compareCodePoints } from "../../../utils/compare";
 import {
   resolveStampedValidityLowerBound,
   resolveStatedValidityLowerBound,
@@ -12,7 +12,11 @@ import type {
   AtomicEdgeDeleteBatchInput,
   AtomicEdgeResolvedUpdateEntry,
 } from "../../capabilities/atomic-mutation-program";
-import { compareNodeRowLockTargets } from "../../capabilities/node-row-lock-plan";
+import {
+  compareNodeRowLockTargets,
+  type NodeRowLockTarget,
+  sortUniqueNodeRowLockTargets,
+} from "../../capabilities/node-row-lock-plan";
 import type {
   CountEdgesAtEndpointParams,
   DeleteEdgeParams,
@@ -33,7 +37,6 @@ import {
   edgeAtEitherEndpoint,
   edgeColumnList,
   expectedValidFromPredicate,
-  nodeRowLockOrderBy,
   qualifiedColumn,
   quotedColumn,
   quotedTableName,
@@ -155,95 +158,210 @@ const DIALECT_LOCKS_BATCH_ENDPOINTS = {
   sqlite: false,
 } satisfies Record<SqlDialect, boolean>;
 
+type OrderedBatchEndpoints =
+  | Readonly<{
+      singleGraphId: true;
+      count: number;
+      kindsArray: string;
+      idsArray: string;
+    }>
+  | Readonly<{
+      singleGraphId: false;
+      count: number;
+      graphIdsArray: string;
+      kindsArray: string;
+      idsArray: string;
+    }>;
+
 /**
- * CTE that deduplicates every source and target endpoint in `"input_rows"`,
- * orders the distinct keys globally in `(kind, id)` code-point order via
- * {@link nodeRowLockOrderBy}, and locks each live endpoint row via a
- * `LEFT JOIN LATERAL` index lookup — matching node-delete lock order so
- * concurrent edge batches and node deletes cannot deadlock on overlapping
- * endpoints while staying O(batch_endpoints * log(nodes)) even on unanalyzed
- * tables. Gated on `EXISTS (SELECT 1 FROM "schema_fence")` so the schema row
- * is always locked before any node row and a stale fence locks no endpoints.
+ * Encodes a string array as a standard double-quoted PostgreSQL `text[]`
+ * literal so every PostgreSQL driver (PGlite, `node-postgres`, `postgres.js`
+ * prepared and unnamed, `neon-http`) binds it uniformly as one text parameter
+ * cast to `text[]`.
+ */
+function formatPgTextArray(values: readonly string[]): string {
+  return `{${values
+    .map(
+      (value) => `"${value.replaceAll("\\", "\\\\").replaceAll('"', String.raw`\"`)}"`,
+    )
+    .join(",")}}`;
+}
+
+/**
+ * Deduplicates and globally sorts every source and target endpoint of a batch
+ * in JS using {@link sortUniqueNodeRowLockTargets} /
+ * {@link compareNodeRowLockTargets} — exact `(kind, id)` code-point order
+ * matching PostgreSQL `COLLATE "C"` byte order, with zero SQL `UNION` or
+ * `ORDER BY` sort overhead.
+ */
+function resolveOrderedBatchEndpoints(
+  rows: readonly Pick<
+    InsertEdgeParams,
+    "graphId" | "fromKind" | "fromId" | "toKind" | "toId"
+  >[],
+  schemaFenceGraphId: string,
+): OrderedBatchEndpoints {
+  const singleGraphId = rows.every(
+    (row) => row.graphId === schemaFenceGraphId,
+  );
+  if (singleGraphId) {
+    const rawTargets: NodeRowLockTarget[] = [];
+    for (const row of rows) {
+      rawTargets.push(
+        { kind: row.fromKind, id: row.fromId },
+        { kind: row.toKind, id: row.toId },
+      );
+    }
+    const ordered = sortUniqueNodeRowLockTargets(rawTargets);
+    return {
+      singleGraphId: true,
+      count: ordered.length,
+      kindsArray: formatPgTextArray(ordered.map((target) => target.kind)),
+      idsArray: formatPgTextArray(ordered.map((target) => target.id)),
+    };
+  }
+
+  const byGraph = new Map<string, NodeRowLockTarget[]>();
+  for (const row of rows) {
+    let list = byGraph.get(row.graphId);
+    if (list === undefined) {
+      list = [];
+      byGraph.set(row.graphId, list);
+    }
+    list.push(
+      { kind: row.fromKind, id: row.fromId },
+      { kind: row.toKind, id: row.toId },
+    );
+  }
+  const graphIds: string[] = [];
+  const kinds: string[] = [];
+  const ids: string[] = [];
+  for (const graphId of [...byGraph.keys()].toSorted((left, right) =>
+    compareCodePoints(left, right),
+  )) {
+    const ordered = sortUniqueNodeRowLockTargets(byGraph.get(graphId) ?? []);
+    for (const target of ordered) {
+      graphIds.push(graphId);
+      kinds.push(target.kind);
+      ids.push(target.id);
+    }
+  }
+  return {
+    singleGraphId: false,
+    count: ids.length,
+    graphIdsArray: formatPgTextArray(graphIds),
+    kindsArray: formatPgTextArray(kinds),
+    idsArray: formatPgTextArray(ids),
+  };
+}
+
+/**
+ * CTE that locks every distinct batch endpoint in the exact JS-sorted
+ * `(kind, id)` code-point sequence supplied via `unnest(...) WITH ORDINALITY`.
+ *
+ * Lock-acquisition order is structurally guaranteed, not plan-dependent:
+ * 1. The `LATERAL` subquery carries `FOR KEY SHARE OF "endpoint"` (`rowMarks`),
+ *    so PostgreSQL's `is_simple_subquery()` refuses to pull it up.
+ * 2. Because the non-pulled-up subquery has lateral references to both
+ *    `"schema_fence"` and `"ek"`, only a parameterized `Nested Loop` driven by
+ *    `("schema_fence" CROSS JOIN "ek")` can evaluate it — Hash Join and Merge
+ *    Join cannot satisfy lateral `PARAM_EXEC` dependencies, and `rowMarks` /
+ *    `INSERT` mark the query `PROPARALLEL_UNSAFE`.
+ * 3. `unnest(...) WITH ORDINALITY` emits array elements in strict subscript
+ *    order `1..K`, `"schema_fence"` yields at most 1 row (locked `FOR SHARE`
+ *    first), and each lateral invocation looks up at most 1 primary-key row
+ *    via `Index Scan` + `LockRows` before advancing to key `i + 1`.
  */
 function buildLockedBatchEndpointsCte(
   tables: Tables,
-  dialect: SqlDialect,
+  endpoints: OrderedBatchEndpoints,
   endpointLock: RowLockClause,
 ): SQL {
-  const { edges, nodes } = tables;
+  const { nodes } = tables;
+  if (endpoints.singleGraphId) {
+    return sql`
+      "locked_endpoints" AS MATERIALIZED (
+        SELECT
+          "locked"."graph_id",
+          "locked"."kind",
+          "locked"."id"
+        FROM "schema_fence"
+        CROSS JOIN unnest(
+          CAST(${endpoints.kindsArray} AS text[]),
+          CAST(${endpoints.idsArray} AS text[])
+        ) WITH ORDINALITY AS "ek"("kind", "id", "ord")
+        CROSS JOIN LATERAL (
+          SELECT
+            ${qualifiedColumn("endpoint", nodes.graphId)} AS "graph_id",
+            ${qualifiedColumn("endpoint", nodes.kind)} AS "kind",
+            ${qualifiedColumn("endpoint", nodes.id)} AS "id"
+          FROM ${nodes} AS "endpoint"
+          WHERE ${qualifiedColumn("endpoint", nodes.graphId)} = "schema_fence"."graph_id"
+            AND ${qualifiedColumn("endpoint", nodes.kind)} = "ek"."kind"
+            AND ${qualifiedColumn("endpoint", nodes.id)} = "ek"."id"
+            AND ${qualifiedColumn("endpoint", nodes.deletedAt)} IS NULL
+          ${endpointLock(["endpoint"])}
+        ) AS "locked"
+      )
+    `;
+  }
   return sql`
     "locked_endpoints" AS MATERIALIZED (
       SELECT
-        "endpoint_key"."graph_id",
-        "endpoint_key"."kind",
-        "endpoint_key"."id",
-        ("locked_endpoint"."id" IS NOT NULL) AS "is_live"
-      FROM (
+        "locked"."graph_id",
+        "locked"."kind",
+        "locked"."id"
+      FROM "schema_fence"
+      CROSS JOIN unnest(
+        CAST(${endpoints.graphIdsArray} AS text[]),
+        CAST(${endpoints.kindsArray} AS text[]),
+        CAST(${endpoints.idsArray} AS text[])
+      ) WITH ORDINALITY AS "ek"("graph_id", "kind", "id", "ord")
+      CROSS JOIN LATERAL (
         SELECT
-          "k"."graph_id",
-          "k"."kind",
-          "k"."id"
-        FROM (
-          SELECT
-            ${qualifiedColumn("input_rows", edges.graphId)} AS "graph_id",
-            ${qualifiedColumn("input_rows", edges.fromKind)} AS "kind",
-            ${qualifiedColumn("input_rows", edges.fromId)} AS "id"
-          FROM "input_rows"
-          UNION
-          SELECT
-            ${qualifiedColumn("input_rows", edges.graphId)} AS "graph_id",
-            ${qualifiedColumn("input_rows", edges.toKind)} AS "kind",
-            ${qualifiedColumn("input_rows", edges.toId)} AS "id"
-          FROM "input_rows"
-        ) AS "k"
-        ORDER BY ${nodeRowLockOrderBy(dialect, {
-          kind: portableSql.raw('"k"."kind"'),
-          id: portableSql.raw('"k"."id"'),
-        })}
-      ) AS "endpoint_key"
-      LEFT JOIN LATERAL (
-        SELECT ${qualifiedColumn("endpoint", nodes.id)} AS "id"
+          ${qualifiedColumn("endpoint", nodes.graphId)} AS "graph_id",
+          ${qualifiedColumn("endpoint", nodes.kind)} AS "kind",
+          ${qualifiedColumn("endpoint", nodes.id)} AS "id"
         FROM ${nodes} AS "endpoint"
-        WHERE ${qualifiedColumn("endpoint", nodes.graphId)} = "endpoint_key"."graph_id"
-          AND ${qualifiedColumn("endpoint", nodes.kind)} = "endpoint_key"."kind"
-          AND ${qualifiedColumn("endpoint", nodes.id)} = "endpoint_key"."id"
+        WHERE ${qualifiedColumn("endpoint", nodes.graphId)} = "ek"."graph_id"
+          AND ${qualifiedColumn("endpoint", nodes.kind)} = "ek"."kind"
+          AND ${qualifiedColumn("endpoint", nodes.id)} = "ek"."id"
           AND ${qualifiedColumn("endpoint", nodes.deletedAt)} IS NULL
-          AND EXISTS (SELECT 1 FROM "schema_fence")
+          AND "schema_fence"."version" IS NOT NULL
         ${endpointLock(["endpoint"])}
-      ) AS "locked_endpoint" ON TRUE
+      ) AS "locked"
     )
   `;
 }
 
 /**
  * Per-row endpoint liveness predicate against `"locked_endpoints"`. When every
- * distinct endpoint key was locked live, `NOT EXISTS (... WHERE NOT is_live)`
- * short-circuits per-row probes so valid batches avoid a CTE semi-join; when
- * any endpoint is missing or deleted, the fallback `EXISTS` arms preserve exact
- * per-row `"valid_rows"` membership for mixed batches.
+ * distinct endpoint key was locked live (`COUNT(*) = K`), the InitPlan
+ * short-circuits per-row probes so valid batches stream straight through; when
+ * any endpoint is missing or deleted, the fallback `EXISTS` arms (planned as
+ * hashed subplans over `"locked_endpoints"`) preserve exact per-row validity
+ * for mixed batches.
  */
-function buildLockedBatchEndpointsPredicate(edges: Tables["edges"]): SQL {
+function buildLockedBatchEndpointsPredicate(
+  edges: Tables["edges"],
+  endpointCount: number,
+  graphIdRef: SQL,
+): SQL {
   return sql`
     (
-      NOT EXISTS (
-        SELECT 1
-        FROM "locked_endpoints"
-        WHERE NOT "locked_endpoints"."is_live"
-      )
+      (SELECT COUNT(*) FROM "locked_endpoints") = ${sql.raw(String(endpointCount))}
       OR (
         EXISTS (
           SELECT 1
           FROM "locked_endpoints" AS "from_node"
-          WHERE "from_node"."is_live"
-            AND "from_node"."graph_id" = ${qualifiedColumn("input_rows", edges.graphId)}
+          WHERE "from_node"."graph_id" = ${graphIdRef}
             AND "from_node"."kind" = ${qualifiedColumn("input_rows", edges.fromKind)}
             AND "from_node"."id" = ${qualifiedColumn("input_rows", edges.fromId)}
         )
           AND EXISTS (
             SELECT 1
             FROM "locked_endpoints" AS "to_node"
-            WHERE "to_node"."is_live"
-              AND "to_node"."graph_id" = ${qualifiedColumn("input_rows", edges.graphId)}
+            WHERE "to_node"."graph_id" = ${graphIdRef}
               AND "to_node"."kind" = ${qualifiedColumn("input_rows", edges.toKind)}
               AND "to_node"."id" = ${qualifiedColumn("input_rows", edges.toId)}
           )
@@ -550,74 +668,91 @@ export function buildAtomicConvergeEdges(
     edges.createdAt,
     edges.updatedAt,
   ];
-  const inputColumnList = sql.raw(
-    inputColumns
-      .map((column) => `"${column.name.replaceAll('"', '""')}"`)
-      .join(", "),
-  );
-  const values = sql.join(
-    entries.map((entry) => {
-      const { params, match } = entry;
-      if (match.kind !== "durable") {
-        throw new CompilerInvariantError(
-          "Atomic edge convergence received a dynamic match key.",
-        );
-      }
-      return sql`
-        (
-                ${castBoundValueForColumn(edges.graphId, params.graphId)},
-                ${castBoundValueForColumn(edges.id, params.id)},
-                ${castBoundValueForColumn(edges.kind, params.kind)},
-                ${castBoundValueForColumn(edges.fromKind, params.fromKind)},
-                ${castBoundValueForColumn(edges.fromId, params.fromId)},
-                ${castBoundValueForColumn(edges.toKind, params.toKind)},
-                ${castBoundValueForColumn(edges.toId, params.toId)},
-                ${castBoundValueForColumn(edges.props, JSON.stringify(params.props))},
-                ${castBoundValueForColumn(edges.matchIdentityName, match.identity.name)},
-                ${castBoundValueForColumn(edges.matchIdentityKey, match.identity.key)},
-                ${castBoundValueForColumn(edges.validFrom, sqlNull(resolveStampedValidityLowerBound(params.validFrom, params.validTo, timestamp)))},
-                ${castBoundValueForColumn(edges.validTo, sqlNull(params.validTo))},
-                ${castBoundValueForColumn(edges.createdAt, timestamp)},
-                ${castBoundValueForColumn(edges.updatedAt, timestamp)}
-              )
-      `;
-    }),
-    sql`, `,
-  );
+  const convergePostimages = entries.map((entry) => {
+    const { params, match } = entry;
+    if (match.kind !== "durable") {
+      throw new CompilerInvariantError(
+        "Atomic edge convergence received a dynamic match key.",
+      );
+    }
+    return {
+      graphId: params.graphId,
+      id: params.id,
+      kind: params.kind,
+      fromKind: params.fromKind,
+      fromId: params.fromId,
+      toKind: params.toKind,
+      toId: params.toId,
+      propsJson: JSON.stringify(params.props),
+      matchIdentityName: match.identity.name,
+      matchIdentityKey: match.identity.key,
+      // prettier-ignore
+      storedLowerBound: resolveStampedValidityLowerBound(params.validFrom, params.validTo, timestamp),
+      storedUpperBound: params.validTo,
+    };
+  });
   const inputSelect = sql.join(
     inputColumns.map((column) =>
       sql.raw(`"write_rows"."${column.name.replaceAll('"', '""')}"`),
     ),
     sql`, `,
   );
-  const sentinelSelect = sql.join(
-    inputColumns.map((column) =>
-      column === edges.id ?
-        castBoundValueForColumn(column, sql.raw("NULL"))
-      : sql.raw(`"input_rows"."${column.name.replaceAll('"', '""')}"`),
-    ),
-    sql`, `,
-  );
-  const identityOwnerPredicate = sql`
-    EXISTS (
-      SELECT 1
-      FROM ${edges} AS "identity_owner"
-      WHERE ${qualifiedColumn("identity_owner", edges.graphId)} = ${qualifiedColumn("input_rows", edges.graphId)}
-        AND ${qualifiedColumn("identity_owner", edges.kind)} = ${qualifiedColumn("input_rows", edges.kind)}
-        AND ${qualifiedColumn("identity_owner", edges.matchIdentityName)} = ${qualifiedColumn("input_rows", edges.matchIdentityName)}
-        AND ${qualifiedColumn("identity_owner", edges.matchIdentityKey)} = ${qualifiedColumn("input_rows", edges.matchIdentityKey)}
-      ${endpointLock([IDENTITY_OWNER_ALIAS])}
-    )
-  `;
-  const fence = sql`
-    SELECT ${schemaVersions.version}
-    FROM ${schemaVersions}
-    WHERE ${schemaVersions.graphId} = ${schemaFence.graphId}
-      AND ${schemaVersions.version} = ${schemaFence.expectedVersion}
-      AND ${schemaVersions.isActive} = TRUE
-    ${schemaLockClause}
-  `;
   if (!DIALECT_LOCKS_BATCH_ENDPOINTS[dialect]) {
+    const inputColumnList = sql.raw(
+      inputColumns
+        .map((column) => `"${column.name.replaceAll('"', '""')}"`)
+        .join(", "),
+    );
+    const values = sql.join(
+      convergePostimages.map(
+        (postimage) => sql`
+          (
+                  ${castBoundValueForColumn(edges.graphId, postimage.graphId)},
+                  ${castBoundValueForColumn(edges.id, postimage.id)},
+                  ${castBoundValueForColumn(edges.kind, postimage.kind)},
+                  ${castBoundValueForColumn(edges.fromKind, postimage.fromKind)},
+                  ${castBoundValueForColumn(edges.fromId, postimage.fromId)},
+                  ${castBoundValueForColumn(edges.toKind, postimage.toKind)},
+                  ${castBoundValueForColumn(edges.toId, postimage.toId)},
+                  ${castBoundValueForColumn(edges.props, postimage.propsJson)},
+                  ${castBoundValueForColumn(edges.matchIdentityName, postimage.matchIdentityName)},
+                  ${castBoundValueForColumn(edges.matchIdentityKey, postimage.matchIdentityKey)},
+                  ${castBoundValueForColumn(edges.validFrom, sqlNull(postimage.storedLowerBound))},
+                  ${castBoundValueForColumn(edges.validTo, sqlNull(postimage.storedUpperBound))},
+                  ${castBoundValueForColumn(edges.createdAt, timestamp)},
+                  ${castBoundValueForColumn(edges.updatedAt, timestamp)}
+                )
+        `,
+      ),
+      sql`, `,
+    );
+    const sentinelSelect = sql.join(
+      inputColumns.map((column) =>
+        column === edges.id ?
+          castBoundValueForColumn(column, sql.raw("NULL"))
+        : sql.raw(`"input_rows"."${column.name.replaceAll('"', '""')}"`),
+      ),
+      sql`, `,
+    );
+    const identityOwnerPredicate = sql`
+      EXISTS (
+        SELECT 1
+        FROM ${edges} AS "identity_owner"
+        WHERE ${qualifiedColumn("identity_owner", edges.graphId)} = ${qualifiedColumn("input_rows", edges.graphId)}
+          AND ${qualifiedColumn("identity_owner", edges.kind)} = ${qualifiedColumn("input_rows", edges.kind)}
+          AND ${qualifiedColumn("identity_owner", edges.matchIdentityName)} = ${qualifiedColumn("input_rows", edges.matchIdentityName)}
+          AND ${qualifiedColumn("identity_owner", edges.matchIdentityKey)} = ${qualifiedColumn("input_rows", edges.matchIdentityKey)}
+        ${endpointLock([IDENTITY_OWNER_ALIAS])}
+      )
+    `;
+    const fence = sql`
+      SELECT ${schemaVersions.version}
+      FROM ${schemaVersions}
+      WHERE ${schemaVersions.graphId} = ${schemaFence.graphId}
+        AND ${schemaVersions.version} = ${schemaFence.expectedVersion}
+        AND ${schemaVersions.isActive} = TRUE
+      ${schemaLockClause}
+    `;
     const endpointPredicate = sql`
       EXISTS (
         SELECT 1 FROM ${nodes} AS "from_node"
@@ -670,25 +805,126 @@ export function buildAtomicConvergeEdges(
       RETURNING *
     `;
   }
-  const lockedEndpointPredicate = buildLockedBatchEndpointsPredicate(edges);
+
+  const orderedEndpoints = resolveOrderedBatchEndpoints(
+    entries.map((entry) => entry.params),
+    schemaFence.graphId,
+  );
+  const pgOmittedColumns = new Set<object>([
+    ...(orderedEndpoints.singleGraphId ? [edges.graphId] : []),
+    edges.createdAt,
+    edges.updatedAt,
+  ]);
+  const pgInputColumns = inputColumns.filter(
+    (column) => !pgOmittedColumns.has(column),
+  );
+  const pgInputColumnList = sql.raw(
+    pgInputColumns
+      .map((column) => `"${column.name.replaceAll('"', '""')}"`)
+      .join(", "),
+  );
+  const pgValues = sql.join(
+    convergePostimages.map((postimage) => {
+      const rowCells: SQL[] = [];
+      if (!orderedEndpoints.singleGraphId) {
+        rowCells.push(
+          castBoundValueForColumn(edges.graphId, postimage.graphId),
+        );
+      }
+      rowCells.push(
+        castBoundValueForColumn(edges.id, postimage.id),
+        castBoundValueForColumn(edges.kind, postimage.kind),
+        castBoundValueForColumn(edges.fromKind, postimage.fromKind),
+        castBoundValueForColumn(edges.fromId, postimage.fromId),
+        castBoundValueForColumn(edges.toKind, postimage.toKind),
+        castBoundValueForColumn(edges.toId, postimage.toId),
+        castBoundValueForColumn(edges.props, postimage.propsJson),
+        castBoundValueForColumn(
+          edges.matchIdentityName,
+          postimage.matchIdentityName,
+        ),
+        castBoundValueForColumn(
+          edges.matchIdentityKey,
+          postimage.matchIdentityKey,
+        ),
+        castBoundValueForColumn(
+          requireDefined(inputColumns[10]),
+          sqlNull(postimage.storedLowerBound),
+        ),
+        castBoundValueForColumn(edges.validTo, sqlNull(postimage.storedUpperBound)),
+      );
+      return sql`(${sql.join(rowCells, sql`, `)})`;
+    }),
+    sql`, `,
+  );
+  const graphIdRef = orderedEndpoints.singleGraphId ?
+    sql.raw('"schema_fence"."graph_id"')
+  : qualifiedColumn("input_rows", edges.graphId);
+  const pgFence = sql`
+    SELECT
+      ${schemaVersions.graphId} AS "graph_id",
+      ${schemaVersions.version},
+      ${castBoundValueForColumn(edges.createdAt, timestamp)} AS "ts"
+    FROM ${schemaVersions}
+    WHERE ${schemaVersions.graphId} = ${schemaFence.graphId}
+      AND ${schemaVersions.version} = ${schemaFence.expectedVersion}
+      AND ${schemaVersions.isActive} = TRUE
+    ${schemaLockClause}
+  `;
+  const pgRowSelect = sql.join(
+    inputColumns.map((column) => {
+      if (column === edges.graphId && orderedEndpoints.singleGraphId) {
+        return sql`${graphIdRef} AS ${quotedColumn(column)}`;
+      }
+      if (column === edges.createdAt || column === edges.updatedAt) {
+        return sql`"schema_fence"."ts" AS ${quotedColumn(column)}`;
+      }
+      return qualifiedColumn("input_rows", column);
+    }),
+    sql`, `,
+  );
+  const pgSentinelSelect = sql.join(
+    inputColumns.map((column) =>
+      column === edges.id ?
+        castBoundValueForColumn(column, sql.raw("NULL"))
+      : qualifiedColumn("input_rows", column),
+    ),
+    sql`, `,
+  );
+  const pgIdentityOwnerPredicate = sql`
+    EXISTS (
+      SELECT 1
+      FROM ${edges} AS "identity_owner"
+      WHERE ${qualifiedColumn("identity_owner", edges.graphId)} = ${graphIdRef}
+        AND ${qualifiedColumn("identity_owner", edges.kind)} = ${qualifiedColumn("input_rows", edges.kind)}
+        AND ${qualifiedColumn("identity_owner", edges.matchIdentityName)} = ${qualifiedColumn("input_rows", edges.matchIdentityName)}
+        AND ${qualifiedColumn("identity_owner", edges.matchIdentityKey)} = ${qualifiedColumn("input_rows", edges.matchIdentityKey)}
+      ${endpointLock([IDENTITY_OWNER_ALIAS])}
+    )
+  `;
+  const lockedEndpointPredicate = buildLockedBatchEndpointsPredicate(
+    edges,
+    orderedEndpoints.count,
+    graphIdRef,
+  );
   return sql`
-    WITH "schema_fence" AS MATERIALIZED (${fence}),
-    "input_rows" (${inputColumnList}) AS (VALUES ${values}),
-    ${buildLockedBatchEndpointsCte(tables, dialect, endpointLock)},
+    WITH "schema_fence" AS MATERIALIZED (${pgFence}),
+    ${buildLockedBatchEndpointsCte(tables, orderedEndpoints, endpointLock)},
+    "input_rows" (${pgInputColumnList}) AS (VALUES ${pgValues}),
     "valid_rows" AS MATERIALIZED (
-      SELECT "input_rows".*
+      SELECT ${pgRowSelect}
       FROM "input_rows"
       CROSS JOIN "schema_fence"
-      WHERE ${lockedEndpointPredicate} OR ${identityOwnerPredicate}
+      WHERE ${lockedEndpointPredicate} OR ${pgIdentityOwnerPredicate}
     ),
     "invalid_rows" AS (
-      SELECT "input_rows".*
+      SELECT ${pgRowSelect}
       FROM "input_rows"
       CROSS JOIN "schema_fence"
       WHERE NOT EXISTS (
         SELECT 1
         FROM "valid_rows"
-        WHERE ${qualifiedColumn("valid_rows", edges.graphId)} = ${qualifiedColumn("input_rows", edges.graphId)}
+        WHERE ${qualifiedColumn("valid_rows", edges.graphId)} = ${graphIdRef}
           AND ${qualifiedColumn("valid_rows", edges.id)} = ${qualifiedColumn("input_rows", edges.id)}
           AND ${qualifiedColumn("valid_rows", edges.kind)} = ${qualifiedColumn("input_rows", edges.kind)}
           AND ${qualifiedColumn("valid_rows", edges.matchIdentityName)} = ${qualifiedColumn("input_rows", edges.matchIdentityName)}
@@ -697,7 +933,7 @@ export function buildAtomicConvergeEdges(
     ), "write_rows" AS (
       SELECT * FROM "valid_rows"
       UNION ALL
-      SELECT ${sentinelSelect}
+      SELECT ${pgSentinelSelect}
       FROM "invalid_rows" AS "input_rows"
     )
     INSERT INTO ${edges} (${columns})
@@ -916,46 +1152,9 @@ function buildInsertEdgesBatchWithSchemaFenceStatement(
     edges.createdAt,
     edges.updatedAt,
   ];
-  const inputColumnList = sql.raw(
-    inputColumns
-      .map((column) => `"${column.name.replaceAll('"', '""')}"`)
-      .join(", "),
+  const postimages = params.map((edgeParams) =>
+    atomicEdgeCreatePostimage(edgeParams, timestamp),
   );
-  const inputSelect = sql.join(
-    inputColumns.map((column) =>
-      sql.raw(`"valid_rows"."${column.name.replaceAll('"', '""')}"`),
-    ),
-    sql`, `,
-  );
-  const sentinelSelect = sql.join(
-    inputColumns.map((column) =>
-      column === edges.id ?
-        castBoundValueForColumn(column, sql.raw("NULL"))
-      : sql.raw(`"input_rows"."${column.name.replaceAll('"', '""')}"`),
-    ),
-    sql`, `,
-  );
-  const values = params.map((edgeParams) => {
-    const postimage = atomicEdgeCreatePostimage(edgeParams, timestamp);
-    return sql`
-      (
-            ${castBoundValueForColumn(edges.graphId, postimage.graphId)},
-            ${castBoundValueForColumn(edges.id, postimage.id)},
-            ${castBoundValueForColumn(edges.kind, postimage.kind)},
-            ${castBoundValueForColumn(edges.fromKind, postimage.fromKind)},
-            ${castBoundValueForColumn(edges.fromId, postimage.fromId)},
-            ${castBoundValueForColumn(edges.toKind, postimage.toKind)},
-            ${castBoundValueForColumn(edges.toId, postimage.toId)},
-            ${castBoundValueForColumn(edges.props, postimage.propsJson)},
-            ${castBoundValueForColumn(edges.matchIdentityName, sqlNull(postimage.matchIdentityName))},
-            ${castBoundValueForColumn(edges.matchIdentityKey, sqlNull(postimage.matchIdentityKey))},
-            ${castBoundValueForColumn(edges.validFrom, sqlNull(postimage.storedLowerBound))},
-            ${castBoundValueForColumn(edges.validTo, sqlNull(postimage.storedUpperBound))},
-            ${castBoundValueForColumn(edges.createdAt, postimage.createdAt)},
-            ${castBoundValueForColumn(edges.updatedAt, postimage.updatedAt)}
-          )
-    `;
-  });
   const durableRowCount = params.filter(
     (edgeParams) => edgeParams.matchIdentity !== undefined,
   ).length;
@@ -983,6 +1182,45 @@ function buildInsertEdgesBatchWithSchemaFenceStatement(
   // later chunk quietly returns zero rows. A missing schema fence produces no
   // guard row, preserving the all-zero stale-fence sentinel for the store.
   if (!DIALECT_LOCKS_BATCH_ENDPOINTS[dialect]) {
+    const inputColumnList = sql.raw(
+      inputColumns
+        .map((column) => `"${column.name.replaceAll('"', '""')}"`)
+        .join(", "),
+    );
+    const inputSelect = sql.join(
+      inputColumns.map((column) =>
+        sql.raw(`"valid_rows"."${column.name.replaceAll('"', '""')}"`),
+      ),
+      sql`, `,
+    );
+    const sentinelSelect = sql.join(
+      inputColumns.map((column) =>
+        column === edges.id ?
+          castBoundValueForColumn(column, sql.raw("NULL"))
+        : sql.raw(`"input_rows"."${column.name.replaceAll('"', '""')}"`),
+      ),
+      sql`, `,
+    );
+    const values = postimages.map(
+      (postimage) => sql`
+        (
+              ${castBoundValueForColumn(edges.graphId, postimage.graphId)},
+              ${castBoundValueForColumn(edges.id, postimage.id)},
+              ${castBoundValueForColumn(edges.kind, postimage.kind)},
+              ${castBoundValueForColumn(edges.fromKind, postimage.fromKind)},
+              ${castBoundValueForColumn(edges.fromId, postimage.fromId)},
+              ${castBoundValueForColumn(edges.toKind, postimage.toKind)},
+              ${castBoundValueForColumn(edges.toId, postimage.toId)},
+              ${castBoundValueForColumn(edges.props, postimage.propsJson)},
+              ${castBoundValueForColumn(edges.matchIdentityName, sqlNull(postimage.matchIdentityName))},
+              ${castBoundValueForColumn(edges.matchIdentityKey, sqlNull(postimage.matchIdentityKey))},
+              ${castBoundValueForColumn(edges.validFrom, sqlNull(postimage.storedLowerBound))},
+              ${castBoundValueForColumn(edges.validTo, sqlNull(postimage.storedUpperBound))},
+              ${castBoundValueForColumn(edges.createdAt, postimage.createdAt)},
+              ${castBoundValueForColumn(edges.updatedAt, postimage.updatedAt)}
+            )
+      `,
+    );
     return sql`
       WITH "schema_fence" AS (
         SELECT ${schemaVersions.version}
@@ -1034,37 +1272,146 @@ function buildInsertEdgesBatchWithSchemaFenceStatement(
       ${result}
     `;
   }
+
+  const orderedEndpoints = resolveOrderedBatchEndpoints(
+    params,
+    schemaFence.graphId,
+  );
+  const hasDurable = durableRowCount > 0;
+  const allDefaultLowerBound = postimages.every(
+    (postimage) => postimage.storedLowerBound === timestamp,
+  );
+  const allNullValidTo = postimages.every(
+    (postimage) => postimage.storedUpperBound === undefined,
+  );
+  const graphIdRef = orderedEndpoints.singleGraphId ?
+    sql.raw('"schema_fence"."graph_id"')
+  : qualifiedColumn("input_rows", edges.graphId);
+  const hoistedColumnExprs = new Map<object, SQL>([
+    [edges.createdAt, sql.raw('"schema_fence"."ts"')],
+    [edges.updatedAt, sql.raw('"schema_fence"."ts"')],
+  ]);
+  if (orderedEndpoints.singleGraphId) {
+    hoistedColumnExprs.set(edges.graphId, graphIdRef);
+  }
+  if (!hasDurable) {
+    hoistedColumnExprs.set(
+      edges.matchIdentityName,
+      castBoundValueForColumn(edges.matchIdentityName, sql.raw("NULL")),
+    );
+    hoistedColumnExprs.set(
+      edges.matchIdentityKey,
+      castBoundValueForColumn(edges.matchIdentityKey, sql.raw("NULL")),
+    );
+  }
+  if (allDefaultLowerBound) {
+    hoistedColumnExprs.set(
+      requireDefined(inputColumns[10]),
+      sql.raw('"schema_fence"."ts"'),
+    );
+  }
+  if (allNullValidTo) {
+    hoistedColumnExprs.set(
+      edges.validTo,
+      castBoundValueForColumn(edges.validTo, sql.raw("NULL")),
+    );
+  }
+  const pgInputColumns = inputColumns.filter(
+    (column) => !hoistedColumnExprs.has(column),
+  );
+  const pgInputColumnList = sql.raw(
+    pgInputColumns
+      .map((column) => `"${column.name.replaceAll('"', '""')}"`)
+      .join(", "),
+  );
+  const pgValues = postimages.map((postimage) => {
+    const rowCells: SQL[] = [];
+    if (!orderedEndpoints.singleGraphId) {
+      rowCells.push(castBoundValueForColumn(edges.graphId, postimage.graphId));
+    }
+    rowCells.push(
+      castBoundValueForColumn(edges.id, postimage.id),
+      castBoundValueForColumn(edges.kind, postimage.kind),
+      castBoundValueForColumn(edges.fromKind, postimage.fromKind),
+      castBoundValueForColumn(edges.fromId, postimage.fromId),
+      castBoundValueForColumn(edges.toKind, postimage.toKind),
+      castBoundValueForColumn(edges.toId, postimage.toId),
+      castBoundValueForColumn(edges.props, postimage.propsJson),
+    );
+    if (hasDurable) {
+      rowCells.push(
+        castBoundValueForColumn(
+          edges.matchIdentityName,
+          sqlNull(postimage.matchIdentityName),
+        ),
+        castBoundValueForColumn(
+          edges.matchIdentityKey,
+          sqlNull(postimage.matchIdentityKey),
+        ),
+      );
+    }
+    if (!allDefaultLowerBound) {
+      rowCells.push(
+        castBoundValueForColumn(
+          requireDefined(inputColumns[10]),
+          sqlNull(postimage.storedLowerBound),
+        ),
+      );
+    }
+    if (!allNullValidTo) {
+      rowCells.push(
+        castBoundValueForColumn(
+          edges.validTo,
+          sqlNull(postimage.storedUpperBound),
+        ),
+      );
+    }
+    return sql`(${sql.join(rowCells, sql`, `)})`;
+  });
+  const pgRowSelect = sql.join(
+    inputColumns.map(
+      (column) =>
+        hoistedColumnExprs.get(column) ?? qualifiedColumn("input_rows", column),
+    ),
+    sql`, `,
+  );
+  const pgSentinelSelect = sql.join(
+    inputColumns.map((column) =>
+      column === edges.id ?
+        castBoundValueForColumn(column, sql.raw("NULL"))
+      : (hoistedColumnExprs.get(column) ??
+        qualifiedColumn("input_rows", column)),
+    ),
+    sql`, `,
+  );
   return sql`
     WITH "schema_fence" AS MATERIALIZED (
-      SELECT ${schemaVersions.version}
+      SELECT
+        ${schemaVersions.graphId} AS "graph_id",
+        ${schemaVersions.version},
+        ${castBoundValueForColumn(edges.createdAt, timestamp)} AS "ts"
       FROM ${schemaVersions}
       WHERE ${schemaVersions.graphId} = ${schemaFence.graphId}
         AND ${schemaVersions.version} = ${schemaFence.expectedVersion}
         AND ${schemaVersions.isActive} = TRUE
       ${schemaLockClause}
-    ), "input_rows" (${inputColumnList}) AS (
-      VALUES ${sql.join(values, sql`, `)}
-    ), ${buildLockedBatchEndpointsCte(tables, dialect, endpointLock)},
-    "valid_rows" AS (
-      SELECT "input_rows".*
-      FROM "input_rows"
-      CROSS JOIN "schema_fence"
-      WHERE ${buildLockedBatchEndpointsPredicate(edges)}
-    ), "invalid_endpoint" AS (
-      SELECT 1 AS "present"
-      FROM "input_rows"
-      CROSS JOIN "schema_fence"
-      WHERE (SELECT COUNT(*) FROM "valid_rows") <> (SELECT COUNT(*) FROM "input_rows")
-      LIMIT 1
+    ), ${buildLockedBatchEndpointsCte(tables, orderedEndpoints, endpointLock)},
+    "input_rows" (${pgInputColumnList}) AS (
+      VALUES ${sql.join(pgValues, sql`, `)}
     )
     INSERT INTO ${edges} (${edgeColumnList(edges)})
-    SELECT ${inputSelect}
-    FROM "valid_rows"
-    UNION ALL
-    SELECT ${sentinelSelect}
+    SELECT ${pgRowSelect}
     FROM "input_rows"
-    CROSS JOIN "invalid_endpoint"
-    LIMIT (SELECT COUNT(*) FROM "valid_rows") + (SELECT COUNT(*) FROM "invalid_endpoint")
+    CROSS JOIN "schema_fence"
+    WHERE ${buildLockedBatchEndpointsPredicate(edges, orderedEndpoints.count, graphIdRef)}
+    UNION ALL
+    (
+      SELECT ${pgSentinelSelect}
+      FROM "input_rows"
+      CROSS JOIN "schema_fence"
+      WHERE (SELECT COUNT(*) FROM "locked_endpoints") < ${sql.raw(String(orderedEndpoints.count))}
+      LIMIT 1
+    )
     ${durableConflictRefusal}
     ${result}
   `;

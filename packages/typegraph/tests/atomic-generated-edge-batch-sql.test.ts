@@ -37,7 +37,7 @@ const params = [
 const schemaFence = { graphId: "graph-1", expectedVersion: 7 } as const;
 
 describe("schema-fenced generated edge batch SQL", () => {
-  it("renders one endpoint-guarded multi-row INSERT with globally sorted endpoint locks for PostgreSQL", () => {
+  it("renders one endpoint-guarded multi-row INSERT with JS-sorted unnest endpoint locks for PostgreSQL", () => {
     const query = buildInsertEdgesBatchWithSchemaFence(
       postgresTables,
       "postgres",
@@ -53,11 +53,11 @@ describe("schema-fenced generated edge batch SQL", () => {
     expect(statement).toContain('with "schema_fence" as materialized');
     expect(statement).toContain('"input_rows"');
     expect(statement).toContain('"locked_endpoints" as materialized');
-    expect(statement).toContain(
-      'order by "k"."kind" collate "c", "k"."id" collate "c"',
-    );
-    expect(statement).toContain("left join lateral");
+    expect(statement).toContain("unnest(");
+    expect(statement).toContain('with ordinality as "ek"');
+    expect(statement).toContain("cross join lateral");
     expect(statement).toContain('for key share of "endpoint"');
+    expect(statement).not.toContain("order by");
     expect(statement).toContain('insert into "typegraph_edges"');
     expect(statement).toContain('cross join "schema_fence"');
     expect(statement).toContain("deleted_at");
@@ -65,9 +65,43 @@ describe("schema-fenced generated edge batch SQL", () => {
     expect(statement).not.toContain("returning *");
     expect(statement).toContain("for share");
     expect(rendered.params).toContain("graph-1");
+    expect(rendered.params).toContain('{"Company","Person","Person"}');
+    expect(rendered.params).toContain('{"company-1","person-1","person-2"}');
     expect(rendered.params).toContain("person-1");
     expect(rendered.params).toContain("company-1");
     expect(rendered.params).toContain('{"role":"Engineer"}');
+  });
+
+  it("orders deduplicated PostgreSQL endpoint arrays by Unicode code point (matching COLLATE C, not UTF-16)", () => {
+    const astralId = "\u{10000}";
+    const bmpHighId = "\uE000";
+    // Sanity check: default UTF-16 `.toSorted()` disagrees with code-point / UTF-8 order.
+    expect([astralId, bmpHighId].toSorted()).toEqual([astralId, bmpHighId]);
+
+    const query = buildInsertEdgesBatchWithSchemaFence(
+      postgresTables,
+      "postgres",
+      [
+        {
+          graphId: "graph-1",
+          id: "edge-astral",
+          kind: "worksAt",
+          fromKind: "Node",
+          fromId: astralId,
+          toKind: "Node",
+          toId: bmpHighId,
+          props: {},
+        },
+      ],
+      "2026-08-24T00:00:00.000Z",
+      schemaFence,
+      drizzleSql`FOR SHARE`,
+      NODE_ROW_LOCK_CLAUSES.postgres.edgeEndpoint,
+    );
+    const rendered = new PgDialect().sqlToQuery(query);
+
+    expect(rendered.params).toContain('{"Node","Node"}');
+    expect(rendered.params).toContain(`{"${bmpHighId}","${astralId}"}`);
   });
 
   it("keeps SQLite edge batch SQL byte-identical without ordered-endpoint lock CTEs", () => {
@@ -98,7 +132,7 @@ describe("schema-fenced generated edge batch SQL", () => {
     expect(rendered.params).toContain(7);
   });
 
-  it("locks atomic converge endpoints globally in (kind, id) COLLATE C order on PostgreSQL", () => {
+  it("locks atomic converge endpoints globally in JS-sorted (kind, id) code-point order on PostgreSQL", () => {
     const query = buildAtomicConvergeEdges(
       postgresTables,
       "postgres",
@@ -128,14 +162,15 @@ describe("schema-fenced generated edge batch SQL", () => {
     const rendered = new PgDialect().sqlToQuery(query);
     const statement = rendered.sql.toLowerCase();
 
-    expect(statement).toContain("union");
     expect(statement).toContain('"locked_endpoints" as materialized');
-    expect(statement).toContain(
-      'order by "k"."kind" collate "c", "k"."id" collate "c"',
-    );
-    expect(statement).toContain("left join lateral");
+    expect(statement).toContain("unnest(");
+    expect(statement).toContain('with ordinality as "ek"');
+    expect(statement).toContain("cross join lateral");
     expect(statement).toContain('for key share of "endpoint"');
+    expect(statement).not.toContain("order by");
     expect(statement).not.toContain('for key share of "from_node", "to_node"');
+    expect(rendered.params).toContain('{"Company","Person","Person"}');
+    expect(rendered.params).toContain('{"company-1","person-1","person-2"}');
   });
 
   it("keeps SQLite atomic converge SQL unchanged without ordered-endpoint lock CTEs", () => {

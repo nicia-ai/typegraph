@@ -70,6 +70,36 @@ export function compareNodeRowLockTargets(
 }
 
 /**
+ * Deduplicates `nodes` and returns them in canonical `(kind, id)` code-point
+ * order ({@link compareNodeRowLockTargets}) — the single JS ordering owner
+ * shared by fence-row acquisitions and PostgreSQL edge-batch endpoint locks.
+ */
+export function sortUniqueNodeRowLockTargets(
+  nodes: readonly NodeRowLockTarget[],
+): readonly NodeRowLockTarget[] {
+  const byKind = new Map<string, Map<string, NodeRowLockTarget>>();
+  for (const node of nodes) {
+    let byId = byKind.get(node.kind);
+    if (byId === undefined) {
+      byId = new Map();
+      byKind.set(node.kind, byId);
+    }
+    if (!byId.has(node.id)) {
+      byId.set(node.id, node);
+    }
+  }
+  const unique: NodeRowLockTarget[] = [];
+  for (const byId of byKind.values()) {
+    for (const node of byId.values()) {
+      unique.push(node);
+    }
+  }
+  return unique.toSorted((left, right) =>
+    compareNodeRowLockTargets(left, right),
+  );
+}
+
+/**
  * The fence-row acquisitions that lock `nodes`, deduplicated and in (kind, id)
  * code-point order — the order every node-row lock statement takes its rows
  * in, so concurrent acquirers of overlapping sets cannot each hold one row
@@ -81,11 +111,10 @@ export function nodeRowFenceAcquisitions(
   graphId: string,
   nodes: readonly NodeRowLockTarget[],
 ): readonly ReturnType<FenceStatements["acquireKeyed"]>[] {
-  const keys = new Map<string, NodeRowLockTarget>();
-  for (const node of nodes) {
-    keys.set(JSON.stringify([graphId, node.kind, node.id]), node);
-  }
-  return [...keys]
-    .toSorted(([, left], [, right]) => compareNodeRowLockTargets(left, right))
-    .map(([key]) => sql.acquireKeyed(NODE_ROW_FENCE_NAMESPACE, key));
+  return sortUniqueNodeRowLockTargets(nodes).map((node) =>
+    sql.acquireKeyed(
+      NODE_ROW_FENCE_NAMESPACE,
+      JSON.stringify([graphId, node.kind, node.id]),
+    ),
+  );
 }
