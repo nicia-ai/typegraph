@@ -8,6 +8,13 @@
         "src/backend/drizzle/execution/statement-queue.ts": "ebebe2c917aef852999b006aeba6029aab83378a21cf6b0d925c6298614c38fc"
       }
     },
+    "LockOrder": {
+      "files": {
+        "src/backend/drizzle/postgres-fence-sql.ts": "2c3ceaf3970f4d3c0736ab049428400a69dc1b85baf52a02e8368a32de6b7576",
+        "src/backend/drizzle/postgres-schema-write-fence.ts": "f900d90c71855045e606ac33b20af57a109d6ccea0041ed3f389ba6bbb76f58c",
+        "src/store/operations/autocommit-single-statement.ts": "652b518588d234daed244723ac5bc6ea969fb8a831c99a627b87203b1c11088e"
+      }
+    },
     "SurfaceLifetime": {
       "files": {
         "src/backend/bundled-member-trust.ts": "a42dc5e3b97d75870a4f3ca7acfae1f1a4167d7a43389d0a42cdfcf7f8dec585",
