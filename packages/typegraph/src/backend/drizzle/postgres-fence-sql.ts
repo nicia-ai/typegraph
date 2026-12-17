@@ -52,11 +52,18 @@ import { type FenceSql } from "../capabilities/write-fence";
 const LOCK_TABLE_MODE_CLAUSE = {
   share: "SHARE MODE",
   "share-row-exclusive": "SHARE ROW EXCLUSIVE MODE",
+  exclusive: "EXCLUSIVE MODE",
   "access-exclusive": "ACCESS EXCLUSIVE MODE",
 } as const satisfies Record<
-  "share" | "share-row-exclusive" | "access-exclusive",
+  "share" | "share-row-exclusive" | "exclusive" | "access-exclusive",
   string
 >;
+
+/** Modes supported by the PostgreSQL writer-drain table-lock helper. */
+export type PostgresTableDrainMode =
+  | "share"
+  | "share-row-exclusive"
+  | "exclusive";
 
 /**
  * `hashtext($key)` for a string key, or the bare integer literal for the
@@ -149,30 +156,45 @@ export function postgresTableLockSql(
 }
 
 /**
- * Relation-level writer drain for PostgreSQL `clear()` calls (both unversioned
- * and schema-managed, acquired at Position 3 strictly after Positions 0, 1,
- * and 2).
+ * Relation-level writer drain for bundled PostgreSQL lifecycle operations
+ * (`clear()`, provenance sidecar claim, etc.).
  *
- * Uses `EXCLUSIVE MODE`, which blocks concurrent row writers (`ROW EXCLUSIVE`)
- * and locking reads (`ROW SHARE`, e.g. `SELECT ... FOR UPDATE / FOR KEY SHARE`)
- * while leaving plain `SELECT` readers (`ACCESS SHARE`) unblocked. With
- * `nowait: true` (used on bundled wait-mode PostgreSQL for both fresh and
- * upgrade multi-table drains, as well as single-table probe steps), contention
- * surfaces immediately as PostgreSQL `55P03` instead of holding an earlier
- * table lock in the list and deadlocking with writers that touch tables in the
- * opposite order.
+ * With `nowait: true` (used on bundled wait-mode PostgreSQL for multi-table
+ * drains and single-table zero-lock probe steps), contention surfaces
+ * immediately as PostgreSQL `55P03` instead of holding an earlier table lock
+ * in the list (or an enclosing schema-row lock) and deadlocking with writers
+ * that touch relations in the opposite order or acquire their target table
+ * lock before waiting on the schema row.
  */
-export function postgresClearTableDrainSql(
+export function postgresTableDrainSql(
   tables: readonly string[],
+  mode: PostgresTableDrainMode,
   options?: Readonly<{ nowait?: boolean }>,
 ): SqlFragment {
   const tableList = sql.join(
     tables.map((table) => sql.identifier(table)),
     sql`, `,
   );
+  const modeClause = LOCK_TABLE_MODE_CLAUSE[mode];
   return options?.nowait === true ?
-      sql`LOCK TABLE ${tableList} IN EXCLUSIVE MODE NOWAIT`
-    : sql`LOCK TABLE ${tableList} IN EXCLUSIVE MODE`;
+      sql`LOCK TABLE ${tableList} IN ${sql.raw(modeClause)} NOWAIT`
+    : sql`LOCK TABLE ${tableList} IN ${sql.raw(modeClause)}`;
+}
+
+/**
+ * Relation-level writer drain for PostgreSQL `clear()` calls (both unversioned
+ * and schema-managed, acquired at Position 3 strictly after Positions 0, 1,
+ * and 2).
+ *
+ * Uses `EXCLUSIVE MODE`, which blocks concurrent row writers (`ROW EXCLUSIVE`)
+ * and locking reads (`ROW SHARE`, e.g. `SELECT ... FOR UPDATE / FOR KEY SHARE`)
+ * while leaving plain `SELECT` readers (`ACCESS SHARE`) unblocked.
+ */
+export function postgresClearTableDrainSql(
+  tables: readonly string[],
+  options?: Readonly<{ nowait?: boolean }>,
+): SqlFragment {
+  return postgresTableDrainSql(tables, "exclusive", options);
 }
 
 /**

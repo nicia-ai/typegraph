@@ -94,12 +94,18 @@ import {
   type VectorSlot,
   type VectorStrategy,
 } from "../../query/dialect/vector-strategy";
-import { isSqlFragment, sql as portableSql } from "../../query/sql-fragment";
+import {
+  isSqlFragment,
+  sql as portableSql,
+  type SqlFragment,
+} from "../../query/sql-fragment";
 import {
   annIndexScanTypes,
   asCompiledControlRowsSql,
+  asCompiledControlStatementSql,
   asCompiledRowsSql,
   type CompiledRowsSql,
+  type CompiledStatementSql,
 } from "../../query/sql-intent";
 import {
   closeEngineSavepointRecovery,
@@ -241,6 +247,8 @@ import {
   type SchemaClearFenceMode,
   type SchemaClearFenceParams,
   type SchemaClearFenceSession,
+  type TableDrainParams,
+  type TableDrainRunner,
 } from "../schema-clear-fence";
 import {
   registerDriverSavepointScope,
@@ -416,9 +424,10 @@ import {
 } from "./postgres-allocation-schema";
 import {
   advisoryLockSingleExpression,
-  postgresClearTableDrainSql,
   postgresDdlLockStatement,
   postgresFenceSql,
+  type PostgresTableDrainMode,
+  postgresTableDrainSql,
   tryAdvisoryLockExpression,
   tryAdvisoryLockSingleExpression,
 } from "./postgres-fence-sql";
@@ -787,6 +796,9 @@ const ROW_FENCE_UPGRADE_UNSUPPORTED_SUGGESTION =
 
 const CLEAR_TABLE_LOCK_NOWAIT_UNSUPPORTED_SUGGESTION =
   'A derived wait-mode PostgreSQL profile with drain: "table-lock" does not guarantee nonblocking table locks (NOWAIT) required to drain concurrent writers across multiple content tables without deadlocking. Use the bundled PostgreSQL backend, declare drain: "quiescent" when concurrent writers are excluded out of band, or declare writeFence: { mechanism: "row", conflict: "commit-time" } for an optimistic engine.';
+
+const TABLE_LOCK_NOWAIT_UNSUPPORTED_SUGGESTION =
+  'A derived wait-mode PostgreSQL profile with drain: "table-lock" does not guarantee nonblocking table locks (NOWAIT) required to drain concurrent writers without deadlocking. Use the bundled PostgreSQL backend, declare drain: "quiescent" when concurrent writers are excluded out of band, or declare writeFence: { mechanism: "row", conflict: "commit-time" } for an optimistic engine.';
 
 /**
  * The keyed-exclusion namespace both halves of the schema fence acquire
@@ -2612,6 +2624,7 @@ function buildPostgresEngineProfileInternal(
       schemaVersionsTable: tables.schemaVersions,
       fenceTarget,
       transactionScoped: true,
+      bundledTableDrainNowait: isFirstParty || transactionScoped,
       allocationSchema,
       lineage: provisioning.lineage,
       recordedTime: provisioning.recordedTime,
@@ -2905,6 +2918,10 @@ function buildPostgresEngineProfileInternal(
             createTransactionBackend({
               factory: transactionBackendFactory,
               db: tx,
+              rootDb:
+                isFirstParty && !isPostgresTransactionHandle(db) ?
+                  db
+                : undefined,
               serializedResource,
               connection: nestedTransactionConnection,
               adapterOptions,
@@ -4016,6 +4033,12 @@ type CreatePostgresOperationBackendOptions = Readonly<{
    * builds its own probes bound to the transaction's own session.
    */
   catalog?: BackendCatalogProbes | undefined;
+  /**
+   * True when this backend came directly from a bundled PostgreSQL factory
+   * (`createPostgresBackend` or `createPostgresTransactionBackend`) rather than
+   * a derived profile, so PostgreSQL `LOCK TABLE ... NOWAIT` is guaranteed.
+   */
+  bundledTableDrainNowait?: boolean | undefined;
   /** The allocation schema the backend's tables are bound to, if any; its catalog probes read there. */
   allocationSchema?: string | undefined;
   /**
@@ -4150,6 +4173,7 @@ type PostgresOperationHelpers = Readonly<{
   ) => Promise<readonly Row[]>;
   lockActiveSchemaVersion: (graphId: string) => Promise<number | undefined>;
   lockSchemaVersionForClear: SchemaClearFence;
+  drainTablesNowait: TableDrainRunner;
 }>;
 
 function createPostgresOperationContext(
@@ -4176,7 +4200,10 @@ function createPostgresOperationHelpers(
     schemaVersionsTable,
     fenceTarget,
     transactionScoped,
+    bundledTableDrainNowait,
   } = constants;
+  const supportsBundledNowait =
+    bundledTableDrainNowait === true || isFirstPartyFactory(fenceTarget);
   const { db, executionAdapter, capabilities, rootDb, self } = binding;
   // Route through the execution adapter so driver-specific result shapes
   // (`{rows}` for node-postgres / neon-serverless; bare array for
@@ -4536,23 +4563,24 @@ function createPostgresOperationHelpers(
   }
 
   /**
-   * Zero-lock waiter invoked by root `store.clear()` AFTER its failed clear
-   * transaction has completely rolled back and released Positions 0, 1, 2, and
-   * any Position 3 table locks.
+   * Zero-lock waiter invoked by root retry loops (`store.clear()`,
+   * `openProvenanceStore()`) AFTER a failed transaction has completely rolled
+   * back and released every lock it held.
    *
    * Opens a fresh `read committed` transaction holding zero locks and probes
-   * each content table one at a time behind a savepoint that is ALWAYS rolled
-   * back (even on success) so no probe lock is ever retained across tables. On
-   * the first contended table (`55P03`), the waiter transaction holds zero
-   * locks in the entire database (in-degree 0 in the wait-for graph -> cannot
+   * each relation one at a time behind a savepoint that is ALWAYS rolled back
+   * (even on success) so no probe lock is ever retained across tables. On the
+   * first contended table (`55P03`), the waiter transaction holds zero locks
+   * in the entire database (in-degree 0 in the wait-for graph -> cannot
    * deadlock with any writer on any graph), so it safely blocks on that single
-   * table (`EXCLUSIVE MODE`) until the active writer commits or rolls back,
-   * then immediately returns and releases the table lock so `store.clear()`
-   * can retry cleanly.
+   * table in `mode` until the active writer commits or rolls back, then
+   * immediately returns and releases the table lock so the caller can retry
+   * cleanly.
    */
-  async function waitForContendedClearDrain(
+  async function waitForContendedTableDrain(
     rootDatabase: AnyPgDatabase,
     drainTables: readonly string[],
+    mode: PostgresTableDrainMode,
   ): Promise<void> {
     await openPostgresEngineTransaction(
       rootDatabase,
@@ -4567,7 +4595,7 @@ function createPostgresOperationHelpers(
         const waitDispatch = adoptedHandleDispatch(waitHandle);
         for (const table of drainTables) {
           const nowaitQuery = toDrizzleSql(
-            postgresClearTableDrainSql([table], { nowait: true }),
+            postgresTableDrainSql([table], mode, { nowait: true }),
             "postgres",
           );
           let busy = false;
@@ -4644,7 +4672,7 @@ function createPostgresOperationHelpers(
             // wait-for graph), so blocking on this single contended table
             // cannot deadlock with any writer on any graph.
             const waitQuery = toDrizzleSql(
-              postgresClearTableDrainSql([table], { nowait: false }),
+              postgresTableDrainSql([table], mode, { nowait: false }),
               "postgres",
             );
             await waitSession.operation.execute(waitQuery);
@@ -4656,26 +4684,144 @@ function createPostgresOperationHelpers(
     );
   }
 
-  function assertClearTableDrainSupported(
+  function assertTableDrainSupported(
     plan: Extract<WriteFencePlan, { kind: "lock" | "row" }>,
-    params: SchemaClearFenceParams,
+    params: Readonly<{
+      operation: string;
+      feature: string;
+      code: string;
+      graphId: string;
+      mode?: SchemaClearFenceMode | undefined;
+      suggestion: string;
+    }>,
   ): void {
     if (plan.drain !== "table-lock") return;
     const isOptimisticCommitTime =
       plan.kind === "row" && plan.conflict === "commit-time";
-    if (isOptimisticCommitTime || isFirstPartyFactory(fenceTarget)) return;
+    if (isOptimisticCommitTime || supportsBundledNowait) return;
     throw new UnsupportedBackendCapabilityError(
       params.operation,
-      "nonblocking clear table-drain",
+      params.feature,
       {
-        code: "CLEAR_TABLE_LOCK_NOWAIT_UNSUPPORTED",
+        code: params.code,
         graphId: params.graphId,
         mechanism: plan.kind === "lock" ? "advisory" : "row",
         drain: plan.drain,
-        mode: params.mode,
+        ...(params.mode === undefined ? {} : { mode: params.mode }),
       },
-      CLEAR_TABLE_LOCK_NOWAIT_UNSUPPORTED_SUGGESTION,
+      params.suggestion,
     );
+  }
+
+  function assertClearTableDrainSupported(
+    plan: Extract<WriteFencePlan, { kind: "lock" | "row" }>,
+    params: SchemaClearFenceParams,
+  ): void {
+    assertTableDrainSupported(plan, {
+      operation: params.operation,
+      feature: "nonblocking clear table-drain",
+      code: "CLEAR_TABLE_LOCK_NOWAIT_UNSUPPORTED",
+      graphId: params.graphId,
+      mode: params.mode,
+      suggestion: CLEAR_TABLE_LOCK_NOWAIT_UNSUPPORTED_SUGGESTION,
+    });
+  }
+
+  /**
+   * Shared nonblocking table-drain implementation for bundled wait-mode
+   * PostgreSQL operations (`clear()`, provenance sidecar claim).
+   *
+   * Runs `LOCK TABLE <tables> IN <mode> NOWAIT` behind the caller's admitted
+   * savepoint so a refusal (`55P03`) immediately rolls back any earlier table
+   * lock acquired in the multi-table statement and surfaces a retryable
+   * {@link TransactionConflictError} marked for the zero-lock waiter retry
+   * loop. Optimistic `commit-time` profiles run the portable blocking table
+   * lock (no blocking lock waits exist on commit-time engines); derived
+   * wait-mode profiles with `drain: "table-lock"` are refused upfront because
+   * `FenceSql.lockTables` cannot guarantee `NOWAIT`.
+   */
+  async function acquireTableDrain(
+    plan: Extract<WriteFencePlan, { kind: "lock" | "row" }>,
+    params: Readonly<{
+      tables: readonly string[];
+      mode: PostgresTableDrainMode;
+      optimisticFallbackMode: "share" | "share-row-exclusive" | "access-exclusive";
+      operation: string;
+      siteName: string;
+      savepointName: string;
+      runSavepoint: AdmittedFenceSavepointRunner;
+      graphId: string;
+      clearMode?: SchemaClearFenceMode | undefined;
+      unsupportedCode: string;
+      unsupportedFeature: string;
+      unsupportedSuggestion: string;
+      executeStatement?:
+        ((statement: CompiledStatementSql) => Promise<void>) | undefined;
+      onDrainTables?: ((tables: readonly string[]) => void) | undefined;
+      onDrainWaiter?: ((waiter: () => Promise<void>) => void) | undefined;
+    }>,
+  ): Promise<void> {
+    if (plan.drain !== "table-lock") return;
+    assertTableDrainSupported(plan, {
+      operation: params.operation,
+      feature: params.unsupportedFeature,
+      code: params.unsupportedCode,
+      graphId: params.graphId,
+      mode: params.clearMode,
+      suggestion: params.unsupportedSuggestion,
+    });
+    const isOptimisticCommitTime =
+      plan.kind === "row" && plan.conflict === "commit-time";
+    const runStatement =
+      params.executeStatement === undefined ?
+        (fragment: SqlFragment) => execRun(toDrizzleSql(fragment, "postgres"))
+      : (fragment: SqlFragment) =>
+          requireDefined(params.executeStatement)(
+            asCompiledControlStatementSql(fragment),
+          );
+    if (isOptimisticCommitTime) {
+      const statement =
+        supportsBundledNowait ?
+          postgresTableDrainSql(params.tables, params.mode, { nowait: false })
+        : requireFenceLockTables(plan, params.siteName)(
+            params.tables,
+            params.optimisticFallbackMode,
+          );
+      await runStatement(statement);
+      return;
+    }
+    params.onDrainTables?.(params.tables);
+    if (params.onDrainWaiter !== undefined && rootDb !== undefined) {
+      const waiterRootDb = rootDb;
+      const waiterTables = params.tables;
+      const waiterMode = params.mode;
+      params.onDrainWaiter(() =>
+        waitForContendedTableDrain(waiterRootDb, waiterTables, waiterMode),
+      );
+    }
+    const nowaitFragment = postgresTableDrainSql(params.tables, params.mode, {
+      nowait: true,
+    });
+    try {
+      await params.runSavepoint(params.savepointName, async () => {
+        await runStatement(nowaitFragment);
+      });
+    } catch (error) {
+      if (
+        error instanceof SavepointRecoveryFailure ||
+        !isPostgresLockTimeout(error)
+      ) {
+        throw error;
+      }
+      throw markClearTableDrainConflictError(
+        markRetryableConflictError(
+          new TransactionConflictError(
+            { operation: params.operation, attempts: 1 },
+            { cause: error },
+          ),
+        ),
+      );
+    }
   }
 
   /**
@@ -4711,7 +4857,7 @@ function createPostgresOperationHelpers(
    *   surfacing contention as retryable {@link TransactionConflictError} — so
    *   `tx.clear()` fails fast / retries cleanly without deadlocking, and root
    *   `store.clear()` rolls back all locks, waits zero-lock via
-   *   {@link waitForContendedClearDrain}, and retries.
+   *   {@link waitForContendedTableDrain}, and retries.
    */
   async function acquireClearTableDrain(
     plan: Extract<WriteFencePlan, { kind: "lock" | "row" }>,
@@ -4720,8 +4866,6 @@ function createPostgresOperationHelpers(
   ): Promise<void> {
     if (plan.drain !== "table-lock") return;
     assertClearTableDrainSupported(plan, params);
-    const isOptimisticCommitTime =
-      plan.kind === "row" && plan.conflict === "commit-time";
     const edgeClaimsExists = await self().tableExists(tableNames.edgeClaims);
     const drainTables = [
       tableNames.nodes,
@@ -4729,42 +4873,56 @@ function createPostgresOperationHelpers(
       tableNames.uniques,
       ...(edgeClaimsExists ? [tableNames.edgeClaims] : []),
     ];
-    if (isOptimisticCommitTime) {
-      const statement =
-        isFirstPartyFactory(fenceTarget) ?
-          postgresClearTableDrainSql(drainTables, { nowait: false })
-        : requireFenceLockTables(plan, "lockSchemaVersionForClear")(
-            drainTables,
-            "access-exclusive",
-          );
-      await execRun(toDrizzleSql(statement, "postgres"));
-      return;
-    }
-    onDrainTables(drainTables);
-    const nowaitStatement = toDrizzleSql(
-      postgresClearTableDrainSql(drainTables, { nowait: true }),
-      "postgres",
-    );
-    try {
-      await params.runSavepoint("typegraph_clear_table_drain", async () => {
-        await execRun(nowaitStatement);
-      });
-    } catch (error) {
-      if (
-        error instanceof SavepointRecoveryFailure ||
-        !isPostgresLockTimeout(error)
-      ) {
-        throw error;
-      }
-      throw markClearTableDrainConflictError(
-        markRetryableConflictError(
-          new TransactionConflictError(
-            { operation: params.operation, attempts: 1 },
-            { cause: error },
-          ),
-        ),
+    await acquireTableDrain(plan, {
+      tables: drainTables,
+      mode: "exclusive",
+      optimisticFallbackMode: "access-exclusive",
+      operation: params.operation,
+      siteName: "lockSchemaVersionForClear",
+      savepointName: "typegraph_clear_table_drain",
+      runSavepoint: params.runSavepoint,
+      graphId: params.graphId,
+      clearMode: params.mode,
+      unsupportedCode: "CLEAR_TABLE_LOCK_NOWAIT_UNSUPPORTED",
+      unsupportedFeature: "nonblocking clear table-drain",
+      unsupportedSuggestion: CLEAR_TABLE_LOCK_NOWAIT_UNSUPPORTED_SUGGESTION,
+      onDrainTables,
+    });
+  }
+
+  /**
+   * Transaction-scoped nonblocking table-drain entry point exposed on the
+   * clear-fence seam so lifecycle drains (such as the provenance sidecar
+   * claim) reuse {@link acquireTableDrain} and
+   * {@link waitForContendedTableDrain} directly.
+   */
+  async function drainTablesNowait(params: TableDrainParams): Promise<void> {
+    if (!transactionScoped) {
+      throw new ConfigurationError(
+        "Nonblocking table drain requires an explicit PostgreSQL transaction.",
+        {
+          code: "SCHEMA_WRITE_FENCE_TRANSACTION_REQUIRED",
+          graphId: params.graphId,
+        },
       );
     }
+    const optimisticFallbackMode =
+      params.mode === "exclusive" ? "access-exclusive" : params.mode;
+    await acquireTableDrain(params.plan, {
+      tables: params.tables,
+      mode: params.mode,
+      optimisticFallbackMode,
+      operation: params.operation,
+      siteName: params.siteName,
+      savepointName: params.savepointName,
+      runSavepoint: params.runSavepoint,
+      graphId: params.graphId,
+      unsupportedCode: "TABLE_LOCK_NOWAIT_UNSUPPORTED",
+      unsupportedFeature: "nonblocking table-drain",
+      unsupportedSuggestion: TABLE_LOCK_NOWAIT_UNSUPPORTED_SUGGESTION,
+      executeStatement: params.executeStatement,
+      onDrainWaiter: params.onDrainWaiter,
+    });
   }
 
   /**
@@ -5064,9 +5222,10 @@ function createPostgresOperationHelpers(
       : {
           waitForContendedDrain: async () => {
             if (contendedDrainTables === undefined) return;
-            await waitForContendedClearDrain(
+            await waitForContendedTableDrain(
               waiterRootDb,
               contendedDrainTables,
+              "exclusive",
             );
           },
         }),
@@ -5084,6 +5243,7 @@ function createPostgresOperationHelpers(
     runVectorSearch,
     lockActiveSchemaVersion,
     lockSchemaVersionForClear,
+    drainTablesNowait,
   };
 }
 
@@ -5716,14 +5876,19 @@ function createPostgresOperationGroups(constants: PostgresOperationConstants) {
   ] as const;
 }
 
-/** A transaction-scoped backend's clear fence, run on that backend's own session. */
+/** A transaction-scoped backend's clear fence and table-drain seam, run on that backend's own session. */
 function registerTransactionScopedClearFence(
   backend: InternalOperationBackend,
   context: PostgresOperationContext,
 ): void {
-  registerSchemaClearFence(backend, (params) =>
-    context.helpers().lockSchemaVersionForClear(params),
-  );
+  function clearFence(
+    params: SchemaClearFenceParams,
+  ): Promise<SchemaClearFenceSession> {
+    return context.helpers().lockSchemaVersionForClear(params);
+  }
+  clearFence.drainTables = (params: TableDrainParams): Promise<void> =>
+    context.helpers().drainTablesNowait(params);
+  registerSchemaClearFence(backend, clearFence);
 }
 
 /** One connection's transaction backends, each built on first read of its members. */

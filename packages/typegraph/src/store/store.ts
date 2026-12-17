@@ -80,8 +80,8 @@ import {
   SQLITE_ROW_MAPPER_CONFIG,
 } from "../backend/row-mappers";
 import {
-  isClearTableDrainConflictError,
   resolveSchemaClearFence,
+  runWithTableDrainRetry,
   type SchemaClearFenceMode,
   type SchemaClearFenceSession,
 } from "../backend/schema-clear-fence";
@@ -154,7 +154,6 @@ import {
   KindNotFoundError,
   MigrationError,
   RuntimeKindTokenError,
-  TransactionConflictError,
   UnsupportedBackendCapabilityError,
   ValidationError,
 } from "../errors";
@@ -320,7 +319,6 @@ import { generateId } from "../utils/id";
 import { createDataKeyedBag, hasOwnKey } from "../utils/object";
 import { requireDefined } from "../utils/presence";
 import { settleAll } from "../utils/settle-all";
-import { markRetryableConflictError } from "../utils/sql-errors";
 import {
   createGraphAlgorithms,
   type GraphAlgorithms,
@@ -1618,7 +1616,6 @@ const IDENTITY_FACADES = new WeakMap<object, unknown>();
 
 const CLEAR_GRAPH_SAVEPOINT = "typegraph_clear_graph";
 const CLEAR_PREFLIGHT_SAVEPOINT = "typegraph_clear_preflight";
-const MAX_ROOT_CLEAR_DRAIN_ATTEMPTS = 16;
 
 /**
  * Whether `tx.clear()` ran in a transaction TypeGraph opened and commits
@@ -7175,51 +7172,25 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       // When that drain contends, this transaction rolls back completely
       // (releasing Positions 0, 1, 2, and 3), waits zero-lock on the first
       // contended table, and retries cleanly.
-      for (let attempt = 1; ; attempt += 1) {
-        let waitForContendedDrain: (() => Promise<void>) | undefined;
-        try {
-          ({ clearedVectorsInTransaction } =
-            await this.#baseBackend.transaction(
-              async (tx: StoreTransactionBackend) =>
-                this.#executeClearGraph(
-                  enterOperation(openTransactionSession(tx)),
-                  options,
-                  {
-                    mode: "root",
-                    ownsWriteLock: true,
-                    schemaVersion: undefined,
-                    externalSqlExposed: false,
-                    onDrainWaiter: (waiter) => {
-                      waitForContendedDrain = waiter;
-                    },
-                  },
-                ),
-              { isolationLevel: "read_committed" },
-            ));
-          break;
-        } catch (error) {
-          if (
-            !isClearTableDrainConflictError(error) ||
-            waitForContendedDrain === undefined
-          ) {
-            throw error;
-          }
-          if (attempt >= MAX_ROOT_CLEAR_DRAIN_ATTEMPTS) {
-            throw markRetryableConflictError(
-              new TransactionConflictError(
-                { operation: "store.clear()", attempts: attempt },
+      ({ clearedVectorsInTransaction } = await runWithTableDrainRetry(
+        "store.clear()",
+        (onDrainWaiter) =>
+          this.#baseBackend.transaction(
+            async (tx: StoreTransactionBackend) =>
+              this.#executeClearGraph(
+                enterOperation(openTransactionSession(tx)),
+                options,
                 {
-                  cause:
-                    error instanceof TransactionConflictError ?
-                      error.cause
-                    : error,
+                  mode: "root",
+                  ownsWriteLock: true,
+                  schemaVersion: undefined,
+                  externalSqlExposed: false,
+                  onDrainWaiter,
                 },
               ),
-            );
-          }
-          await waitForContendedDrain();
-        }
-      }
+            { isolationLevel: "read_committed" },
+          ),
+      ));
     } else {
       ({ clearedVectorsInTransaction } = await this.#executeClearGraph(
         this.#baseBackend,

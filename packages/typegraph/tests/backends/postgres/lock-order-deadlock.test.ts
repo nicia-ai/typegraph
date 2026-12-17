@@ -11,12 +11,15 @@
  *     `["n2", "n1"]` locks `n1` then `n2` `FOR UPDATE` in sorted order
  *     (`ORDER BY "id" COLLATE "C" FOR UPDATE`).
  *
- * (b) Provenance claim against a writer that deletes edges before nodes:
- *     `drainUnfencedRowWriters` (`src/graph-merge/provenance-store.ts`) runs
- *     `LOCK TABLE "typegraph_nodes", "typegraph_edges" IN SHARE ROW EXCLUSIVE MODE`,
- *     taking `typegraph_nodes` first and `typegraph_edges` second. A concurrent
- *     hard node delete with a connected edge takes `ROW EXCLUSIVE` on
- *     `typegraph_edges` before `ROW EXCLUSIVE` on `typegraph_nodes`.
+ * (b) Provenance claim against a writer that deletes edges before nodes (FIXED):
+ *     `drainUnfencedRowWriters` (`src/graph-merge/provenance-store.ts`) now runs
+ *     `LOCK TABLE "typegraph_nodes", "typegraph_edges" IN SHARE ROW EXCLUSIVE MODE NOWAIT`
+ *     behind an admitted savepoint, rolling back and waiting zero-lock on the
+ *     contended table before retrying. A concurrent hard node delete with a
+ *     connected edge takes `ROW EXCLUSIVE` on `typegraph_edges` before
+ *     `ROW EXCLUSIVE` on `typegraph_nodes`; because the claim never waits on
+ *     `typegraph_edges` while holding `typegraph_nodes`, both complete without
+ *     `40P01`.
  *
  * Each reproduction forces the modeled interleaving deterministically using a
  * third barrier session holding a row lock and waiting only on observed
@@ -775,7 +778,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
     );
 
     it(
-      "reproduces cycle (b): provenance claim table locks against hard node delete with connected edge (provenance claim aborted with 40P01)",
+      "prevents cycle (b): provenance claim NOWAIT drain + zero-lock waiter completes alongside hard node delete without 40P01",
       { timeout: CASE_TIMEOUT_MS },
       async () => {
         const live = requirePools();
@@ -865,14 +868,16 @@ describe.runIf(process.env["POSTGRES_URL"])(
             deleterWait.kind === "matched" ? deleterWait.value : -1;
 
           // Step 3: Start provenance claim (openProvenanceStore).
-          // Today (blocking LOCK TABLE typegraph_nodes, typegraph_edges IN SHARE ROW EXCLUSIVE MODE):
-          // acquires ShareRowExclusiveLock on typegraph_nodes and blocks on deleter for typegraph_edges.
-          // With NOWAIT: fails immediately with 55P03 (or retries) without holding nodes while waiting on edges.
+          // With NOWAIT + zero-lock waiter: the initial multi-table NOWAIT lock
+          // hits 55P03 on typegraph_edges, rolls back its savepoint and claim
+          // transaction (releasing typegraph_nodes), and the zero-lock waiter
+          // blocks on deleter for typegraph_edges while holding NO lock on
+          // typegraph_nodes.
           const claimPromise = openProvenanceStore(claimBackend, graph.id);
           const claimOutcomePromise = captureOutcome(claimPromise);
 
           const claimWait = await waitUntilObservedOrSettled(
-            "provenance claim holding ShareRowExclusiveLock on typegraph_nodes and blocked on deleter for typegraph_edges",
+            "provenance claim waiting on deleter for typegraph_edges",
             live.observer,
             [SIDE_A_APP, SIDE_B_APP, BARRIER_APP],
             [
@@ -906,14 +911,16 @@ describe.runIf(process.env["POSTGRES_URL"])(
                   lock.mode === "ShareRowExclusiveLock" &&
                   !lock.granted,
               );
-              return holdsNodesSre && waitsEdgesSre ?
-                  blockedRow.pid
+              return waitsEdgesSre ?
+                  { pid: blockedRow.pid, holdsNodesSre }
                 : undefined;
             },
           );
+          expect(claimWait.kind).toBe("matched");
 
-          // Step 4: Release barrier -> deleter finishes DELETE FROM typegraph_edges and requests
-          // RowExclusiveLock on typegraph_nodes, closing the cycle when claim is blocked on typegraph_edges.
+          // Step 4: Release barrier -> deleter finishes DELETE FROM typegraph_edges and
+          // DELETE FROM typegraph_nodes and commits cleanly; then the zero-lock waiter
+          // unblocks and the provenance claim retries and commits cleanly.
           await barrierClient.query("ROLLBACK");
 
           const [deleteOutcome, claimOutcome] = await Promise.all([
@@ -938,6 +945,10 @@ describe.runIf(process.env["POSTGRES_URL"])(
             lane: { server: "postgresql" },
             observed: {
               claimBlockedOnEdges: claimWait.kind === "matched",
+              claimHoldsNodesWhileWaitingOnEdges:
+                claimWait.kind === "matched" ?
+                  claimWait.value.holdsNodesSre
+                : false,
               abortedSide,
               deadlockSqlState:
                 claimOutcome.status === "error" ? claimOutcome.sqlState
@@ -951,28 +962,14 @@ describe.runIf(process.env["POSTGRES_URL"])(
                 : undefined,
             },
             correct: {
-              claimBlockedOnEdges: false,
+              claimBlockedOnEdges: true,
+              claimHoldsNodesWhileWaitingOnEdges: false,
               abortedSide: "none",
               deadlockSqlState: undefined,
               deleteStatus: "ok",
               claimStatus: "ok",
               claimErrorChain: undefined,
             },
-            defects: [
-              {
-                label:
-                  "lock-order-model#1060: provenance claim blocking LOCK TABLE nodes, edges",
-                on: { server: ["postgresql"] },
-                today: {
-                  claimBlockedOnEdges: true,
-                  abortedSide: "provenanceClaim",
-                  deadlockSqlState: DEADLOCK_DETECTED_SQLSTATE,
-                  deleteStatus: "ok",
-                  claimStatus: "error",
-                  claimErrorChain: ["DrizzleQueryError", "DatabaseError"],
-                },
-              },
-            ],
           });
         } finally {
           await rollbackQuietly(barrierClient);
