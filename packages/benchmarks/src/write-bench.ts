@@ -2,9 +2,10 @@
  * Write-throughput bench: the cost of getting data INTO TypeGraph.
  *
  * Measures the write shapes the read-oriented perf suite never touches —
- * per-op creates, transaction-amortized creates, multi-row bulkCreate,
- * search-indexed (fulltext + vector) creates, and interchange import — on
- * the same lane matrix as the main suite (sqlite memory/file, postgres).
+ * per-op creates and updates with history off/on, transaction-amortized
+ * creates, multi-row bulkCreate, search-indexed (fulltext + vector) creates,
+ * and interchange import — on the same lane matrix as the main suite
+ * (sqlite memory/file, postgres).
  *
  * Run:
  *   pnpm --filter @nicia-ai/typegraph-benchmarks bench:write
@@ -22,10 +23,11 @@ import {
   importGraph,
   type ImportOptions,
 } from "@nicia-ai/typegraph/interchange";
+import { createStore } from "@nicia-ai/typegraph";
 
 import { createBackendResources } from "./backend";
 import { parseCliOptions } from "./cli";
-import { EMBEDDING_DIMENSIONS, type PerfStore } from "./graph";
+import { EMBEDDING_DIMENSIONS, perfGraph, type PerfStore } from "./graph";
 import { writeHistoryEntry } from "./history";
 import { type LatencyRecord } from "./measurements";
 import { formatMs, median, nowMs, percentile } from "./utils";
@@ -34,6 +36,7 @@ const WARMUP_ITERATIONS = 1;
 const SAMPLE_ITERATIONS = 7;
 
 const SINGLE_CREATE_OPS = 200;
+const SINGLE_UPDATE_OPS = 200;
 const TXN_CREATE_OPS = 200;
 const BULK_CREATE_ROWS = 1000;
 const DOC_CREATE_OPS = 100;
@@ -114,26 +117,81 @@ function buildImportPayload(): GraphData {
 type WriteShape = Readonly<{
   label: string;
   ops: number;
+  history?: true;
   /** Prepares inputs OUTSIDE the timed region; returns the timed run. */
-  prepare: (store: PerfStore) => () => Promise<void>;
+  prepare: (
+    store: PerfStore,
+  ) => Promise<() => Promise<void>> | (() => Promise<void>);
 }>;
 
-const SHAPES: readonly WriteShape[] = [
+function prepareSingleCreate(store: PerfStore): () => Promise<void> {
+  const inputs = Array.from({ length: SINGLE_CREATE_OPS }, () => ({
+    name: nextId("single"),
+    city: "New York",
+    bio: USER_BIO,
+  }));
+  return async () => {
+    for (const input of inputs) {
+      await store.nodes.User.create(input);
+    }
+  };
+}
+
+async function prepareSingleUpdate(
+  store: PerfStore,
+): Promise<() => Promise<void>> {
+  const inputs = Array.from({ length: SINGLE_UPDATE_OPS }, () => ({
+    props: {
+      name: nextId("update"),
+      city: "New York",
+      bio: USER_BIO,
+    },
+  }));
+  const nodes = await store.nodes.User.bulkCreate(inputs);
+  return async () => {
+    for (const node of nodes) {
+      await store.nodes.User.update(node.id, { city: "San Francisco" });
+    }
+  };
+}
+
+/** Verify both recorded versions of a real update before measuring. */
+async function assertHistoryCapture(store: PerfStore): Promise<void> {
+  const node = await store.nodes.User.create({
+    name: nextId("history-check"),
+    city: "New York",
+    bio: USER_BIO,
+  });
+  const beforeUpdate = await store.recordedNow();
+  await store.nodes.User.update(node.id, { city: "San Francisco" });
+  const afterUpdate = await store.recordedNow();
+  if (
+    beforeUpdate === undefined ||
+    afterUpdate === undefined ||
+    beforeUpdate === afterUpdate
+  ) {
+    throw new Error(
+      "Write benchmark history check failed: update did not advance recorded time.",
+    );
+  }
+  const before = await store
+    .asOfRecorded(beforeUpdate)
+    .nodes.User.getById(node.id);
+  const after = await store
+    .asOfRecorded(afterUpdate)
+    .nodes.User.getById(node.id);
+  if (before?.city !== "New York" || after?.city !== "San Francisco") {
+    throw new Error(
+      "Write benchmark history check failed: updated node versions were not recorded.",
+    );
+  }
+}
+
+const EXISTING_SHAPES: readonly WriteShape[] = [
   {
     label: "write:single-create",
     ops: SINGLE_CREATE_OPS,
-    prepare: (store) => {
-      const inputs = Array.from({ length: SINGLE_CREATE_OPS }, () => ({
-        name: nextId("single"),
-        city: "New York",
-        bio: USER_BIO,
-      }));
-      return async () => {
-        for (const input of inputs) {
-          await store.nodes.User.create(input);
-        }
-      };
-    },
+    prepare: (store) => prepareSingleCreate(store),
   },
   {
     label: "write:txn-create",
@@ -222,6 +280,32 @@ const SHAPES: readonly WriteShape[] = [
   },
 ];
 
+// Adjacent off/on rows compare at similar table sizes; updates seed targets alike.
+const HISTORY_SHAPES: readonly WriteShape[] = [
+  {
+    label: "write:create",
+    ops: SINGLE_CREATE_OPS,
+    prepare: (store) => prepareSingleCreate(store),
+  },
+  {
+    label: "write:create-history",
+    ops: SINGLE_CREATE_OPS,
+    history: true,
+    prepare: (store) => prepareSingleCreate(store),
+  },
+  {
+    label: "write:update",
+    ops: SINGLE_UPDATE_OPS,
+    prepare: (store) => prepareSingleUpdate(store),
+  },
+  {
+    label: "write:update-history",
+    ops: SINGLE_UPDATE_OPS,
+    history: true,
+    prepare: (store) => prepareSingleUpdate(store),
+  },
+];
+
 async function measureShape(
   store: PerfStore,
   shape: WriteShape,
@@ -233,11 +317,12 @@ async function measureShape(
   }>
 > {
   for (let index = 0; index < WARMUP_ITERATIONS; index++) {
-    await shape.prepare(store)();
+    const run = await shape.prepare(store);
+    await run();
   }
   const samples: number[] = [];
   for (let index = 0; index < SAMPLE_ITERATIONS; index++) {
-    const run = shape.prepare(store);
+    const run = await shape.prepare(store);
     const start = nowMs();
     await run();
     samples.push((nowMs() - start) / shape.ops);
@@ -247,6 +332,23 @@ async function measureShape(
     perOpP95: percentile(samples, 0.95),
     samples,
   };
+}
+
+async function recordShape(
+  store: PerfStore,
+  shape: WriteShape,
+  latencies: LatencyRecord,
+): Promise<void> {
+  const { perOpMedian, perOpP95, samples } = await measureShape(store, shape);
+  latencies.set(shape.label, {
+    median: perOpMedian,
+    p95: perOpP95,
+    samples,
+  });
+  const opsPerSecond = perOpMedian > 0 ? Math.round(1000 / perOpMedian) : 0;
+  console.log(
+    `${shape.label.padEnd(22)} ${formatMs(perOpMedian).padStart(8)}/op  p95 ${formatMs(perOpP95).padStart(8)}/op  (~${opsPerSecond} ops/s, ${shape.ops} ops/sample)`,
+  );
 }
 
 async function main(argv: readonly string[]): Promise<void> {
@@ -277,19 +379,20 @@ async function main(argv: readonly string[]): Promise<void> {
 
   try {
     const latencies: LatencyRecord = new Map();
-    for (const shape of SHAPES) {
-      const { perOpMedian, perOpP95, samples } = await measureShape(
-        resources.store,
+    for (const shape of EXISTING_SHAPES) {
+      await recordShape(resources.store, shape, latencies);
+    }
+
+    const historyStore = createStore(perfGraph, resources.backend, {
+      history: true,
+      queryDefaults: { traversalExpansion: "none" },
+    });
+    await assertHistoryCapture(historyStore);
+    for (const shape of HISTORY_SHAPES) {
+      await recordShape(
+        shape.history === true ? historyStore : resources.store,
         shape,
-      );
-      latencies.set(shape.label, {
-        median: perOpMedian,
-        p95: perOpP95,
-        samples,
-      });
-      const opsPerSecond = perOpMedian > 0 ? Math.round(1000 / perOpMedian) : 0;
-      console.log(
-        `${shape.label.padEnd(22)} ${formatMs(perOpMedian).padStart(8)}/op  p95 ${formatMs(perOpP95).padStart(8)}/op  (~${opsPerSecond} ops/s, ${shape.ops} ops/sample)`,
+        latencies,
       );
     }
 

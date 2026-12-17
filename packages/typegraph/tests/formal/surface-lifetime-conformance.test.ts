@@ -29,6 +29,15 @@
  * in any state and is pinned as such. An entry point in
  * {@link KNOWN_NONCONFORMANCE} is a recorded gap: the ledger pins what it
  * does today, so closing the gap fails this suite until the entry is removed.
+ *
+ * The same uses are also recorded as traces of the spec
+ * (`surface-lifetime-trace.ts`) and checked with `everystate conform` under
+ * both designs: every entry point used inside its own transaction, and every
+ * entry point and a copy of each used after its transaction committed or
+ * rolled back, while the connection is idle and while transaction 2 is open.
+ * A ledgered gap is recorded apart: its trace must be rejected by the
+ * contract and be a behaviour of the weakened rule it stands for
+ * ({@link GAP_RULE}), under which it violates the dispatch invariants.
  */
 import { isDeepStrictEqual } from "node:util";
 
@@ -67,9 +76,18 @@ import { defineNodeIndex } from "../../src/indexes";
 import { sql } from "../../src/query/sql-fragment";
 import { createRecordedBackend } from "../../src/store/recorded-capture";
 import { RECORDED_WRITE_MEMBER_FUNCTIONS } from "../../src/store/recorded-capture/write-touch";
+import { chunk } from "../../src/utils/array";
 import { requireDefined } from "../../src/utils/presence";
 import { provisionPostgresTestDatabase } from "../postgres-test-database";
 import { sqliteTap, type StatementObserver } from "./session-taps";
+import { describeConformance } from "./session-trace";
+import {
+  SURFACE_LIFETIME_DESIGNS,
+  SurfaceLifetimeTrace,
+  type Through,
+  TRANSACTION_SLOTS,
+  type TransactionSlot,
+} from "./surface-lifetime-trace";
 import {
   interleavingDepartures,
   pathsToSurfaces,
@@ -200,6 +218,20 @@ function describeFailure(error: unknown): string {
   return error instanceof Error ? error.name : typeof error;
 }
 
+/**
+ * What user code holds after copying `owner` member by member, as a spread
+ * or an `Object.assign` does: its own members on a plain object. A member
+ * whose read is refused is left out.
+ */
+function shallowCopy(owner: object): object {
+  const copy: Record<PropertyKey, unknown> = {};
+  for (const key of Reflect.ownKeys(owner)) {
+    const read = readMember(owner, key);
+    if ("value" in read) copy[key] = read.value;
+  }
+  return copy;
+}
+
 function member(owner: unknown, key: string): Call {
   if (!isRecord(owner)) {
     throw new TypeError(`cannot read ${key} of ${typeof owner}`);
@@ -211,18 +243,27 @@ function member(owner: unknown, key: string): Call {
   return (...args) => Reflect.apply(value, owner, args) as unknown;
 }
 
+/** The object a captured member is called on, given the one it was read from. */
+type ReceiverOf = (owner: object) => object;
+
+function itself(owner: object): object {
+  return owner;
+}
+
 /**
  * Every function-valued member of `owner` as an entry point, called the way
  * `recipes` says, or without arguments when it has no recipe. A member in
  * `builderSteps` builds another object without running anything and is
- * recorded as inert.
+ * recorded as inert. Each member is called on `receiverOf(owner)`.
  */
 function captureMembers(
   owner: object,
   path: string,
   recipes: Recipes,
+  receiverOf: ReceiverOf,
   builderSteps: ReadonlySet<string> = new Set(),
 ): Surface {
+  const receiver = receiverOf(owner);
   const entryPoints: EntryPoint[] = [];
   const inert: string[] = [];
   for (const key of memberKeys(owner)) {
@@ -246,7 +287,7 @@ function captureMembers(
       name,
       invoke: (marker) =>
         recipe(
-          (...args) => Reflect.apply(value, owner, args) as unknown,
+          (...args) => Reflect.apply(value, receiver, args) as unknown,
           marker,
         ),
     });
@@ -518,24 +559,37 @@ function nodeCollectionPaths(kind: NodeKind): readonly [string, string] {
 
 /**
  * Everything user code can reach from the transaction context `tx`, captured
- * while its transaction is open.
+ * while its transaction is open. With {@link shallowCopy} as `receiverOf`,
+ * every TypeGraph member is called on a copy of the object it was read from;
+ * the adapter's own handle is a driver object and is never copied.
  */
-function captureSurface(tx: object, anchor: unknown, engine: Engine): Surface {
+function captureSurface(
+  tx: object,
+  anchor: unknown,
+  engine: Engine,
+  receiverOf: ReceiverOf = itself,
+): Surface {
   const backend = Reflect.get(tx, "backend") as object;
   const nodes = Reflect.get(tx, "nodes") as Record<string, object>;
   const edges = Reflect.get(tx, "edges") as Record<string, object>;
   const surfaces: Surface[] = [
-    captureMembers(tx, CONTEXT, contextRecipes(anchor)),
-    captureMembers(backend, BACKEND, BACKEND_RECIPES),
+    captureMembers(tx, CONTEXT, contextRecipes(anchor), receiverOf),
+    captureMembers(backend, BACKEND, BACKEND_RECIPES, receiverOf),
   ];
   for (const kind of NODE_KINDS) {
     const [direct, lookedUp] = nodeCollectionPaths(kind);
     surfaces.push(
-      captureMembers(requireDefined(nodes[kind]), direct, nodeRecipes(kind)),
+      captureMembers(
+        requireDefined(nodes[kind]),
+        direct,
+        nodeRecipes(kind),
+        receiverOf,
+      ),
       captureMembers(
         member(tx, "getNodeCollection")(kind) as object,
         lookedUp,
         nodeRecipes(kind),
+        receiverOf,
       ),
     );
   }
@@ -549,7 +603,12 @@ function captureSurface(tx: object, anchor: unknown, engine: Engine): Surface {
     ] as const;
     for (const [path, collection] of collections) {
       surfaces.push(
-        captureMembers(collection as object, path, edgeRecipes(backend)),
+        captureMembers(
+          collection as object,
+          path,
+          edgeRecipes(backend),
+          receiverOf,
+        ),
       );
     }
   }
@@ -559,11 +618,18 @@ function captureSurface(tx: object, anchor: unknown, engine: Engine): Surface {
       built,
       BUILT_QUERY,
       queryRecipes(backend),
+      receiverOf,
       QUERY_BUILDER_STEPS,
     ),
-    captureMembers(member(built, "prepare")() as object, PREPARED_QUERY, {}),
+    captureMembers(
+      member(built, "prepare")() as object,
+      PREPARED_QUERY,
+      {},
+      receiverOf,
+    ),
   );
   if (
+    receiverOf === itself &&
     Reflect.get(tx, "sqlAvailability") === "available" &&
     engine.nativeSqlSurface !== undefined
   ) {
@@ -813,6 +879,8 @@ type OpenedDatabase = Readonly<{
   startLog: () => StatementLog;
   createProbeTable: () => Promise<void>;
   readRows: () => Promise<TableRows>;
+  /** The SQLite connection, on SQLite: the trace recorder taps it. */
+  sqliteDatabase: BetterSqlite3.Database | undefined;
   close: () => Promise<void>;
 }>;
 
@@ -825,6 +893,11 @@ type Engine = Readonly<{
    * this suite walks it.
    */
   nativeSqlSurface: ((handle: object) => Surface) | undefined;
+  /**
+   * Whether this suite records the engine's uses as traces of the spec: the
+   * trace recorder taps the SQLite driver.
+   */
+  recordsTraces: boolean;
   open: () => Promise<OpenedDatabase>;
 }>;
 
@@ -832,6 +905,7 @@ const SQLITE: Engine = {
   label: "SQLite",
   upsertProgram: false,
   nativeSqlSurface,
+  recordsTraces: true,
   open: () => {
     const { backend, db } = createLocalSqliteBackend();
     const database = (db as unknown as { $client: BetterSqlite3.Database })
@@ -845,6 +919,7 @@ const SQLITE: Engine = {
         return Promise.resolve();
       },
       readRows: () => Promise.resolve(readEveryTable(database)),
+      sqliteDatabase: database,
       close: () => backend.close(),
     });
   },
@@ -907,6 +982,7 @@ const POSTGRES: Engine = {
   // unsealed on every engine (see KNOWN_NONCONFORMANCE), and sealing it,
   // with the cases that pin it, is separate work.
   nativeSqlSurface: undefined,
+  recordsTraces: false,
   open: async () => {
     const reader = new PgClient({ connectionString: POSTGRES_URL });
     await reader.connect();
@@ -950,6 +1026,7 @@ const POSTGRES: Engine = {
         );
         return rows;
       },
+      sqliteDatabase: undefined,
       close: async () => {
         await backend.close();
         await pool.end();
@@ -959,11 +1036,13 @@ const POSTGRES: Engine = {
   },
 };
 
-/** Opens a seeded store, runs `body` with its statements logged, and closes it. */
-async function withSession<T>(
+type OpenStore = Omit<Session, "log"> & Readonly<{ opened: OpenedDatabase }>;
+
+/** Opens a seeded store on `engine`, runs `body` with it, and closes it. */
+async function withStore<T>(
   engine: Engine,
   variant: Variant,
-  body: (session: Session) => Promise<T>,
+  body: (store: OpenStore) => Promise<T>,
 ): Promise<T> {
   const opened = await engine.open();
   try {
@@ -979,21 +1058,32 @@ async function withSession<T>(
     );
     await store.edges.links.create(page, tag, {}, { id: SEEDED_EDGE });
     const anchor = await store.lineageRevisionNow();
-    const log = opened.startLog();
-    try {
-      return await body({
-        transact: store.transact,
-        readRows: opened.readRows,
-        anchor,
-        log,
-        engine,
-      });
-    } finally {
-      log.detach();
-    }
+    return await body({
+      transact: store.transact,
+      readRows: opened.readRows,
+      anchor,
+      engine,
+      opened,
+    });
   } finally {
     await opened.close();
   }
+}
+
+/** Runs `body` on a seeded store with its statements logged. */
+async function withSession<T>(
+  engine: Engine,
+  variant: Variant,
+  body: (session: Session) => Promise<T>,
+): Promise<T> {
+  return withStore(engine, variant, async (store) => {
+    const log = store.opened.startLog();
+    try {
+      return await body({ ...store, log });
+    } finally {
+      log.detach();
+    }
+  });
 }
 
 class BodyRollback extends Error {}
@@ -1009,25 +1099,38 @@ const ENDINGS = [
   { ending: "rolled back", commit: false },
 ] as const;
 
-/** Runs transaction 1 to its end and returns what its callback captured. */
-async function captureInEndedTransaction(
-  session: Session,
+type Transacting = Pick<Session, "transact">;
+
+/** Runs transaction 1 to its end and returns what `capture` took from it. */
+async function endTransactionAfter<T>(
+  session: Transacting,
   commit: boolean,
-): Promise<Surface> {
-  const captured: Surface[] = [];
+  capture: (tx: Tx) => T,
+): Promise<T> {
+  const captured: T[] = [];
   const ended = session.transact(async (tx) => {
-    captured.push(captureSurface(tx, session.anchor, session.engine));
+    captured.push(capture(tx));
     await tx.nodes.Page.create({ key: OWN_FIRST }, { id: OWN_FIRST });
     if (!commit) throw new BodyRollback();
   });
   if (commit) await ended;
   else await expect(ended).rejects.toBeInstanceOf(BodyRollback);
-  return mergeSurfaces(captured);
+  return requireDefined(captured[0]);
+}
+
+/** Runs transaction 1 to its end and returns the surface its callback captured. */
+async function captureInEndedTransaction(
+  session: Session,
+  commit: boolean,
+): Promise<Surface> {
+  return endTransactionAfter(session, commit, (tx) =>
+    captureSurface(tx, session.anchor, session.engine),
+  );
 }
 
 /** Transaction 2's own work, around whatever `between` does inside it. */
 async function runSecondTransaction<T>(
-  session: Session,
+  session: Transacting,
   between: () => Promise<T>,
 ): Promise<T> {
   return session.transact(async (tx) => {
@@ -1183,6 +1286,237 @@ function silentWhenLive(
   return moves ?
       "the graph declares no composition"
     : variant.silentWhenLive(engine)[name];
+}
+
+// ---------------------------------------------------------------------------
+// Trace validation
+// ---------------------------------------------------------------------------
+
+/** A store whose transactions and captured calls are recorded as one trace. */
+type Recording = OpenStore & Readonly<{ trace: SurfaceLifetimeTrace }>;
+
+type Recorded<T> = Readonly<{ trace: SurfaceLifetimeTrace; result: T }>;
+
+/** Runs `body` on a store of its own, so the recording starts in the spec's `Init`. */
+async function withRecording<T>(
+  engine: Engine,
+  variant: Variant,
+  body: (recording: Recording) => Promise<T>,
+): Promise<Recorded<T>> {
+  return withStore(engine, variant, async (store) => {
+    const trace = new SurfaceLifetimeTrace(
+      sqliteTap(requireDefined(store.opened.sqliteDatabase)),
+    );
+    trace.attach();
+    try {
+      const result = await body({
+        ...store,
+        trace,
+        transact: (transactionBody) =>
+          trace.transaction(store.transact, transactionBody),
+      });
+      return { trace, result };
+    } finally {
+      trace.detach();
+    }
+  });
+}
+
+const THROUGHS = ["object", "copy"] as const satisfies readonly Through[];
+
+type CapturedView = Readonly<{ view: TransactionSlot; surface: Surface }>;
+
+/**
+ * Captures every object of `tx` as the trace's `Capture` step, or a copy of
+ * each as its `Copy` step as well.
+ */
+function captureView(
+  recording: Recording,
+  tx: Tx,
+  through: Through,
+): CapturedView {
+  const view = recording.trace.capture();
+  if (through === "object") {
+    return {
+      view,
+      surface: captureSurface(tx, recording.anchor, recording.engine),
+    };
+  }
+  recording.trace.copy(view);
+  return {
+    view,
+    surface: captureSurface(
+      tx,
+      recording.anchor,
+      recording.engine,
+      shallowCopy,
+    ),
+  };
+}
+
+type TracedCall = Verdict & Readonly<{ through: Through }>;
+
+async function recordCall(
+  trace: SurfaceLifetimeTrace,
+  view: TransactionSlot,
+  through: Through,
+  entryPoint: EntryPoint,
+  marker: string,
+): Promise<TracedCall> {
+  const { value: outcome, sent } = await trace.call(view, through, async () => {
+    try {
+      await runToCompletion(entryPoint.invoke(marker));
+      return RETURNED;
+    } catch (error) {
+      return describeOutcome(error);
+    }
+  });
+  return { name: entryPoint.name, outcome, sent, through };
+}
+
+/**
+ * Runs each entry point `names` lists after an awaited boundary of a
+ * transaction of its own, on one recorded store.
+ */
+async function recordLiveUse(
+  engine: Engine,
+  variant: Variant,
+  names: readonly string[],
+): Promise<Recorded<readonly TracedCall[]>> {
+  return withRecording(engine, variant, async (recording) => {
+    const recorded: TracedCall[] = [];
+    for (const [index, name] of names.entries()) {
+      const ended = recording.transact(async (tx) => {
+        const { view, surface } = captureView(recording, tx, "object");
+        await tx.nodes.Page.count();
+        await nextTurn();
+        recorded.push(
+          await recordCall(
+            recording.trace,
+            view,
+            "object",
+            requireDefined(
+              surface.entryPoints.find(
+                (entryPoint) => entryPoint.name === name,
+              ),
+            ),
+            `live-${index}`,
+          ),
+        );
+        throw new BodyRollback();
+      });
+      await expect(ended).rejects.toBeInstanceOf(BodyRollback);
+    }
+    return recorded;
+  });
+}
+
+/**
+ * Ends transaction 1 and then uses the entry points `selected` names that it
+ * captured, each on its object and on a copy of it: first while no
+ * transaction is open, then while transaction 2 is.
+ */
+async function recordStaleUse(
+  engine: Engine,
+  variant: Variant,
+  commit: boolean,
+  selected: (name: string) => boolean,
+): Promise<Recorded<readonly TracedCall[]>> {
+  return withRecording(engine, variant, async (recording) => {
+    const captured = await endTransactionAfter(recording, commit, (tx) =>
+      THROUGHS.map((through) => ({
+        through,
+        ...captureView(recording, tx, through),
+      })),
+    );
+    const useEach = async (phase: string): Promise<TracedCall[]> => {
+      const recorded: TracedCall[] = [];
+      for (const { through, view, surface } of captured) {
+        const entryPoints = surface.entryPoints.filter((entryPoint) =>
+          selected(entryPoint.name),
+        );
+        for (const [index, entryPoint] of entryPoints.entries()) {
+          recorded.push(
+            await recordCall(
+              recording.trace,
+              view,
+              through,
+              entryPoint,
+              `${STALE_MARKER}-${phase}-${through}-${index}`,
+            ),
+          );
+        }
+      }
+      return recorded;
+    };
+    const idle = await useEach("idle");
+    const foreign = await runSecondTransaction(recording, () =>
+      useEach("foreign"),
+    );
+    return [...idle, ...foreign];
+  });
+}
+
+/** Per design the trace is not a behaviour of, the checker's report. */
+function nonconformance(trace: SurfaceLifetimeTrace): readonly string[] {
+  return SURFACE_LIFETIME_DESIGNS.flatMap((design) => {
+    const result = trace.check(design);
+    return result.status === "conforms" ?
+        []
+      : [`${design}: ${describeConformance(result, trace.observations)}`];
+  });
+}
+
+/** The weakened rule a ledgered gap is a behaviour of. */
+const GAP_RULE = "view-outlives-transaction";
+const DISPATCH_INVARIANTS = ["NoStrayDispatch", "NoForeignDispatch"] as const;
+
+/**
+ * How a recording stands to the spec: under the contract, under the weakened
+ * rule with no invariant applied (is it a behaviour of that rule at all), and
+ * under the weakened rule with each dispatch invariant alone.
+ */
+function standing(trace: SurfaceLifetimeTrace) {
+  return SURFACE_LIFETIME_DESIGNS.map((design) => {
+    const contract = trace.check(design);
+    return {
+      design,
+      contract: contract.status,
+      rejectedAt: contract.failed?.observation.action,
+      weakenedRule: trace.check(design, {
+        mutant: GAP_RULE,
+        invariants: "none",
+      }).status,
+      violates: DISPATCH_INVARIANTS.filter(
+        (invariant) =>
+          trace.check(design, { mutant: GAP_RULE, invariants: [invariant] })
+            .name === invariant,
+      ),
+    };
+  });
+}
+
+type Standing = ReturnType<typeof standing>;
+
+const CONFORMING: Standing = SURFACE_LIFETIME_DESIGNS.map((design) => ({
+  design,
+  contract: "conforms",
+  rejectedAt: undefined,
+  weakenedRule: "conforms",
+  violates: [],
+}));
+
+/** A stale call that reached the driver, in a later transaction or outside any. */
+function outlivingItsTransaction(
+  violates: readonly (typeof DISPATCH_INVARIANTS)[number][],
+): Standing {
+  return SURFACE_LIFETIME_DESIGNS.map((design) => ({
+    design,
+    contract: "mismatch",
+    rejectedAt: "Call",
+    weakenedRule: "conforms",
+    violates: [...violates],
+  }));
 }
 
 // ---------------------------------------------------------------------------
@@ -1398,7 +1732,85 @@ function describeCapturedSurface(engine: Engine): void {
           expect(rowsCarrying(rows, OWN_SECOND)).not.toEqual([]);
           expect(rowsCarrying(rows, OWN_LAST)).not.toEqual([]);
         });
+
+        it.runIf(engine.recordsTraces)(
+          "records the use of every captured entry point, and of a copy of each, as a behaviour of the spec",
+          async () => {
+            const { trace, result: calls } = await recordStaleUse(
+              engine,
+              variant,
+              commit,
+              (name) => !(name in KNOWN_NONCONFORMANCE),
+            );
+            expect(trace.faults).toEqual([]);
+            expect(nonconformance(trace)).toEqual([]);
+            expect(calls.filter((call) => call.sent > 0)).toEqual([]);
+            const conforming = names.filter(
+              (name) => !(name in KNOWN_NONCONFORMANCE),
+            );
+            expect(
+              calls
+                .filter((call) => call.through === "object")
+                .map((call) => call.name),
+            ).toEqual([...conforming, ...conforming]);
+            expect(calls.filter((call) => call.through === "copy").length).toBe(
+              2 * conforming.length,
+            );
+          },
+        );
+
+        it.runIf(engine.recordsTraces)(
+          "records each ledgered gap as a trace the contract rejects and the rule it breaks allows",
+          async () => {
+            const { trace, result: calls } = await recordStaleUse(
+              engine,
+              variant,
+              commit,
+              (name) => name in KNOWN_NONCONFORMANCE,
+            );
+            const ledgered = names.filter(
+              (name) => name in KNOWN_NONCONFORMANCE,
+            );
+            expect(trace.faults).toEqual([]);
+            expect(
+              calls.map(({ name, outcome, sent }) => ({ name, outcome, sent })),
+            ).toEqual(
+              [...ledgered, ...ledgered].map((name) => expectedAfterEnd(name)),
+            );
+            expect(standing(trace)).toEqual(
+              ledgered.length === 0 ?
+                CONFORMING
+              : outlivingItsTransaction(DISPATCH_INVARIANTS),
+            );
+          },
+        );
       });
+
+      it.runIf(engine.recordsTraces)(
+        "records every entry point used inside its own transaction as a behaviour of the spec",
+        async () => {
+          const recordings: Recorded<readonly TracedCall[]>[] = [];
+          for (const transactions of chunk(names, TRANSACTION_SLOTS.length)) {
+            recordings.push(await recordLiveUse(engine, variant, transactions));
+          }
+          expect(recordings.flatMap(({ trace }) => trace.faults)).toEqual([]);
+          expect(
+            recordings.flatMap(({ trace }) => nonconformance(trace)),
+          ).toEqual([]);
+          // The recorder attributes a statement to a call wherever the driver
+          // log does: a refused call's silence is not an attribution it missed.
+          expect(
+            recordings
+              .flatMap(({ result }) => result)
+              .filter((call) => call.sent === 0)
+              .map((call) => call.name),
+          ).toEqual(
+            names.filter(
+              (name) => silentWhenLive(name, variant, engine) !== undefined,
+            ),
+          );
+        },
+      );
     },
   );
 }
@@ -1691,3 +2103,43 @@ describe.runIf(ON_SERVER_POSTGRES)(
     });
   },
 );
+
+describe("SurfaceLifetime trace recorder", () => {
+  const variant = requireDefined(VARIANTS[0]);
+
+  /** Stands in for an object that still reaches the driver after its transaction ended. */
+  async function recordReachingTheDriver(insideSecondTransaction: boolean) {
+    const { trace } = await withRecording(
+      SQLITE,
+      variant,
+      async (recording) => {
+        const view = await endTransactionAfter(recording, true, () =>
+          recording.trace.capture(),
+        );
+        const reach = () =>
+          recording.trace.call(view, "object", () =>
+            requireDefined(recording.opened.sqliteDatabase)
+              .prepare("SELECT 1")
+              .get(),
+          );
+        await (insideSecondTransaction ?
+          runSecondTransaction(recording, reach)
+        : reach());
+      },
+    );
+    expect(trace.faults).toEqual([]);
+    return standing(trace);
+  }
+
+  it("rejects a recording in which a stale call reaches the driver while no transaction is open", async () => {
+    expect(await recordReachingTheDriver(false)).toEqual(
+      outlivingItsTransaction(["NoStrayDispatch"]),
+    );
+  });
+
+  it("rejects a recording in which a stale call reaches the driver inside transaction 2", async () => {
+    expect(await recordReachingTheDriver(true)).toEqual(
+      outlivingItsTransaction(["NoForeignDispatch"]),
+    );
+  });
+});

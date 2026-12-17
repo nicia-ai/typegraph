@@ -11,6 +11,7 @@ import { resolveGraphVectorSlots } from "@nicia-ai/typegraph/core";
 import {
   createPostgresBackend,
   createPostgresTables,
+  generatePostgresDropSQL,
   generatePostgresMigrationSQL,
 } from "@nicia-ai/typegraph/adapters/drizzle/postgres";
 import { createSqliteTables } from "@nicia-ai/typegraph/adapters/drizzle/sqlite";
@@ -47,10 +48,9 @@ type BackendResources = Readonly<{
 // Embeddings live in per-`(graphId, kind, field)` tables (`tg_vec_*`),
 // provisioned by the privileged boot step, so a clean reset drops whatever
 // this graph materialized in a prior run — there is no single shared
-// embeddings table. The durable contribution markers are dropped in lockstep:
-// a marker that outlived its dropped `tg_vec_*` table would make the next
-// provisioning pass trust it and skip the CREATE.
-const POSTGRES_RESET_DDL = `
+// embeddings table. The generated drop below clears its durable contribution
+// markers alongside every fixed table the following migration recreates.
+const POSTGRES_VECTOR_RESET_DDL = `
   DO $$
   DECLARE tbl text;
   BEGIN
@@ -61,13 +61,6 @@ const POSTGRES_RESET_DDL = `
       EXECUTE format('DROP TABLE IF EXISTS %I CASCADE', tbl);
     END LOOP;
   END $$;
-  DROP TABLE IF EXISTS typegraph_node_uniques CASCADE;
-  DROP TABLE IF EXISTS typegraph_edges CASCADE;
-  DROP TABLE IF EXISTS typegraph_nodes CASCADE;
-  DROP TABLE IF EXISTS typegraph_schema_versions CASCADE;
-  DROP TABLE IF EXISTS typegraph_node_fulltext CASCADE;
-  DROP TABLE IF EXISTS typegraph_index_materializations CASCADE;
-  DROP TABLE IF EXISTS typegraph_contribution_materializations CASCADE;
 `;
 
 /**
@@ -87,14 +80,16 @@ async function materializePerfVectorSlots(
 }
 
 async function resetPostgresTablesViaPool(pool: Pool): Promise<void> {
-  await pool.query(POSTGRES_RESET_DDL);
   const tables = createPostgresTables({}, { indexes: perfIndexes });
+  await pool.query(POSTGRES_VECTOR_RESET_DDL);
+  await pool.query(generatePostgresDropSQL(tables));
   await pool.query(generatePostgresMigrationSQL(tables));
 }
 
 async function resetPostgresTablesViaSql(sql: Sql): Promise<void> {
-  await sql.unsafe(POSTGRES_RESET_DDL);
   const tables = createPostgresTables({}, { indexes: perfIndexes });
+  await sql.unsafe(POSTGRES_VECTOR_RESET_DDL);
+  await sql.unsafe(generatePostgresDropSQL(tables));
   await sql.unsafe(generatePostgresMigrationSQL(tables));
 }
 

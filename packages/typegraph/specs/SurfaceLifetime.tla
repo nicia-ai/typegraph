@@ -146,9 +146,10 @@ Copy(v) ==
 
 (* The state a call through v dispatches with. The contract passes the     *)
 (* object's own state on every call; a surface that reads a remembered     *)
-(* transaction acts for whichever began last.                              *)
+(* transaction acts for whichever began last. Only a call reads it, and a  *)
+(* captured object means a transaction has begun, so slot is one.          *)
 StateOf(v) ==
-  IF Mutant = "surface-state-slot" /\ Design = "reuse" /\ slot # None
+  IF Mutant = "surface-state-slot" /\ Design = "reuse"
     THEN slot
     ELSE bound[v]
 

@@ -38,7 +38,7 @@ import { requireDefined } from "../../src/utils/presence";
 const Page = defineNode("Page", { schema: z.object({ key: z.string() }) });
 
 /** The graph the oracles' own stores are built over. */
-export const reuseGraph = defineGraph({
+const reuseGraph = defineGraph({
   id: "formal_surface_reuse",
   nodes: { Page: { type: Page } },
   edges: {},
