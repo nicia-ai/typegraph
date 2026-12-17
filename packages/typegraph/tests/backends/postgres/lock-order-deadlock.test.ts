@@ -24,7 +24,10 @@
  * Each reproduction forces the modeled interleaving deterministically using a
  * third barrier session holding a row lock and waiting only on observed
  * `pg_locks` and `pg_stat_activity` / `pg_blocking_pids` states (no sleeps as
- * synchronization).
+ * synchronization). Each writer pool sets an explicit per-connection
+ * `deadlock_timeout` via connection `options` (5 s for the intended victim,
+ * 25 s for the other writer) so which side PostgreSQL aborts is structural
+ * rather than dependent on barrier-poll latency.
  *
  * Pool identification: TypeGraph's resource audit downgrades a `max: 1` pg Pool
  * to serialized mode and disables `capabilities.execution.atomicBatch` (which
@@ -64,12 +67,17 @@ import { runServerSuiteSetup } from "./server-suite-setup";
 
 const TEST_DATABASE_URL = await provisionPostgresTestDatabase(import.meta.url);
 
-const CASE_TIMEOUT_MS = 30_000;
+const CASE_TIMEOUT_MS = 45_000;
 const OBSERVATION_TIMEOUT_MS = 10_000;
 const POLL_INTERVAL_MS = 15;
 
-const SIDE_A_APP = "typegraph-lock-order-side-a";
-const SIDE_B_APP = "typegraph-lock-order-side-b";
+const VICTIM_DEADLOCK_TIMEOUT_MS = 5000;
+const SURVIVOR_DEADLOCK_TIMEOUT_MS = 25_000;
+const EXPECTED_VICTIM_DEADLOCK_TIMEOUT = "5s";
+const EXPECTED_SURVIVOR_DEADLOCK_TIMEOUT = "25s";
+
+const VICTIM_APP = "typegraph-lock-order-victim";
+const SURVIVOR_APP = "typegraph-lock-order-survivor";
 const BARRIER_APP = "typegraph-lock-order-barrier";
 const OBSERVER_APP = "typegraph-lock-order-observer";
 
@@ -98,8 +106,8 @@ const graph = defineGraph({
 });
 
 type SuitePools = Readonly<{
-  sideA: Pool;
-  sideB: Pool;
+  victim: Pool;
+  survivor: Pool;
   barrier: Pool;
   observer: Pool;
 }>;
@@ -115,31 +123,51 @@ function requirePools(): SuitePools {
   return pools;
 }
 
-function createLabeledPool(applicationName: string, max: number): Pool {
+function createLabeledPool(
+  applicationName: string,
+  max: number,
+  options?: string,
+): Pool {
   return new Pool({
     connectionString: TEST_DATABASE_URL,
     connectionTimeoutMillis: 5000,
     idleTimeoutMillis: 60_000,
     max,
     application_name: applicationName,
+    ...(options === undefined ? {} : { options }),
   });
+}
+
+async function showDeadlockTimeout(pool: Pool): Promise<string> {
+  const result = await pool.query<{ deadlock_timeout: string }>(
+    "SHOW deadlock_timeout",
+  );
+  return requireDefined(result.rows[0]?.deadlock_timeout);
 }
 
 beforeAll(async () => {
   if (!process.env["POSTGRES_URL"]) return;
-  const sideA = createLabeledPool(SIDE_A_APP, 2);
-  const sideB = createLabeledPool(SIDE_B_APP, 2);
+  const victim = createLabeledPool(
+    VICTIM_APP,
+    2,
+    `-c deadlock_timeout=${VICTIM_DEADLOCK_TIMEOUT_MS}`,
+  );
+  const survivor = createLabeledPool(
+    SURVIVOR_APP,
+    2,
+    `-c deadlock_timeout=${SURVIVOR_DEADLOCK_TIMEOUT_MS}`,
+  );
   const barrier = createLabeledPool(BARRIER_APP, 1);
   const observer = createLabeledPool(OBSERVER_APP, 2);
   await runServerSuiteSetup(
     "lock-order-deadlock",
-    [sideA, sideB, barrier, observer],
+    [victim, survivor, barrier, observer],
     async () => {
       await observer.query(generatePostgresMigrationSQL());
-      await sideA.query("SELECT 1");
-      await sideB.query("SELECT 1");
+      await victim.query("SELECT 1");
+      await survivor.query("SELECT 1");
       await barrier.query("SELECT 1");
-      pools = { sideA, sideB, barrier, observer };
+      pools = { victim, survivor, barrier, observer };
     },
   );
 });
@@ -147,8 +175,8 @@ beforeAll(async () => {
 afterAll(async () => {
   if (pools === undefined) return;
   await Promise.all([
-    pools.sideA.end(),
-    pools.sideB.end(),
+    pools.victim.end(),
+    pools.survivor.end(),
     pools.barrier.end(),
     pools.observer.end(),
   ]);
@@ -258,6 +286,12 @@ async function snapshotActivity(
   }));
 }
 
+function hasUngrantedRowTransactionWait(locks: readonly LockRow[]): boolean {
+  return locks.some(
+    (lock) => lock.locktype === "transactionid" && !lock.granted,
+  );
+}
+
 type WaitResult<T> =
   | Readonly<{ kind: "matched"; value: T }>
   | Readonly<{ kind: "settled"; label: string }>;
@@ -296,6 +330,7 @@ async function waitUntilObservedOrSettled<T>(
     if (firstSettled !== undefined) {
       return { kind: "settled", label: firstSettled };
     }
+    // Polling interval inside an observed-condition wait, not a synchronization step.
     await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
   }
   const pidLists = await Promise.all(
@@ -397,14 +432,26 @@ describe.runIf(process.env["POSTGRES_URL"])(
       { timeout: CASE_TIMEOUT_MS },
       async () => {
         const live = requirePools();
+        expect(await showDeadlockTimeout(live.victim)).toBe(
+          EXPECTED_VICTIM_DEADLOCK_TIMEOUT,
+        );
+        expect(await showDeadlockTimeout(live.survivor)).toBe(
+          EXPECTED_SURVIVOR_DEADLOCK_TIMEOUT,
+        );
         const [setupStore] = await createStoreWithSchema(
           graph,
           createPostgresBackend(drizzle(live.observer)),
         );
-        await setupStore.nodes.Item.create({ label: "first" }, { id: "n1" });
-        await setupStore.nodes.Item.create({ label: "second" }, { id: "n2" });
+        const n1 = await setupStore.nodes.Item.create(
+          { label: "first" },
+          { id: "n1" },
+        );
+        const n2 = await setupStore.nodes.Item.create(
+          { label: "second" },
+          { id: "n2" },
+        );
 
-        const creatorBackend = createPostgresBackend(drizzle(live.sideA));
+        const creatorBackend = createPostgresBackend(drizzle(live.victim));
         // Confirm the root atomic edge batch path (`buildInsertEdgesBatchWithSchemaFenceStatement`) is active.
         expect(creatorBackend.capabilities.execution.atomicBatch).toBe("root");
         const [creatorStore] = await createStoreWithSchema(
@@ -413,7 +460,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
         );
         const [deleterStore] = await createStoreWithSchema(
           graph,
-          createPostgresBackend(drizzle(live.sideB)),
+          createPostgresBackend(drizzle(live.survivor)),
         );
 
         const barrierClient = await live.barrier.connect();
@@ -437,21 +484,24 @@ describe.runIf(process.env["POSTGRES_URL"])(
           // Step 2: Start sorted node delete of ["n2", "n1"] in default store.transaction (1 attempt).
           // Locks n1 FOR UPDATE, then blocks on barrier for n2 FOR UPDATE.
           const deletePromise = deleterStore.transaction(async (tx) => {
-            await tx.nodes.Item.bulkHardDelete(["n2", "n1"] as never);
+            await tx.nodes.Item.bulkHardDelete([n2.id, n1.id]);
           });
           const deleteOutcomePromise = captureOutcome(deletePromise);
 
           const deleterWait = await waitUntilObservedOrSettled(
             "deleter blocked on barrier for n2",
             live.observer,
-            [SIDE_A_APP, SIDE_B_APP, BARRIER_APP],
+            [VICTIM_APP, SURVIVOR_APP, BARRIER_APP],
             [{ label: "nodeDelete", promise: deletePromise }],
             async () => {
-              const sideBPids = await pidsForApplication(
+              const deleterPids = await pidsForApplication(
                 live.observer,
-                SIDE_B_APP,
+                SURVIVOR_APP,
               );
-              const activity = await snapshotActivity(live.observer, sideBPids);
+              const activity = await snapshotActivity(
+                live.observer,
+                deleterPids,
+              );
               const blockedRow = activity.find(
                 (row) =>
                   row.waitEventType === "Lock" &&
@@ -461,7 +511,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
               const locks = await snapshotLocks(live.observer, [
                 blockedRow.pid,
               ]);
-              return locks.some((lock) => !lock.granted) ?
+              return hasUngrantedRowTransactionWait(locks) ?
                   blockedRow.pid
                 : undefined;
             },
@@ -475,8 +525,8 @@ describe.runIf(process.env["POSTGRES_URL"])(
           // With sorted endpoints it blocks on deleter for n1 BEFORE touching n2.
           const edgeBatchPromise = creatorStore.edges.links.bulkCreate([
             {
-              from: { kind: "Item", id: "n2" } as never,
-              to: { kind: "Item", id: "n1" } as never,
+              from: n2,
+              to: n1,
               props: {},
             },
           ]);
@@ -485,17 +535,20 @@ describe.runIf(process.env["POSTGRES_URL"])(
           const creatorWait = await waitUntilObservedOrSettled(
             "edge batch blocked on deleter for n1",
             live.observer,
-            [SIDE_A_APP, SIDE_B_APP, BARRIER_APP],
+            [VICTIM_APP, SURVIVOR_APP, BARRIER_APP],
             [
               { label: "nodeDelete", promise: deletePromise },
               { label: "edgeBatch", promise: edgeBatchPromise },
             ],
             async () => {
-              const sideAPids = await pidsForApplication(
+              const creatorPids = await pidsForApplication(
                 live.observer,
-                SIDE_A_APP,
+                VICTIM_APP,
               );
-              const activity = await snapshotActivity(live.observer, sideAPids);
+              const activity = await snapshotActivity(
+                live.observer,
+                creatorPids,
+              );
               const blockedRow = activity.find(
                 (row) =>
                   row.waitEventType === "Lock" &&
@@ -507,11 +560,12 @@ describe.runIf(process.env["POSTGRES_URL"])(
               ]);
               const holdsEdgesRe = locks.some(
                 (lock) =>
+                  lock.locktype === "relation" &&
                   lock.relation === "typegraph_edges" &&
                   lock.mode === "RowExclusiveLock" &&
                   lock.granted,
               );
-              return holdsEdgesRe && locks.some((lock) => !lock.granted) ?
+              return holdsEdgesRe && hasUngrantedRowTransactionWait(locks) ?
                   blockedRow.pid
                 : undefined;
             },
@@ -545,7 +599,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
             lane: { server: "postgresql" },
             observed: {
               abortedSide,
-              deadlockSqlState:
+              sqlState:
                 edgeBatchOutcome.status === "error" ? edgeBatchOutcome.sqlState
                 : deleteOutcome.status === "error" ? deleteOutcome.sqlState
                 : undefined,
@@ -558,7 +612,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
             },
             correct: {
               abortedSide: "none",
-              deadlockSqlState: undefined,
+              sqlState: undefined,
               deleteStatus: "ok",
               edgeBatchStatus: "error",
               edgeBatchError: "EndpointNotFoundError",
@@ -570,7 +624,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
                 on: { server: ["postgresql"] },
                 today: {
                   abortedSide: "edgeBatch",
-                  deadlockSqlState: DEADLOCK_DETECTED_SQLSTATE,
+                  sqlState: DEADLOCK_DETECTED_SQLSTATE,
                   deleteStatus: "ok",
                   edgeBatchStatus: "error",
                   edgeBatchError: "DatabaseError",
@@ -590,15 +644,30 @@ describe.runIf(process.env["POSTGRES_URL"])(
       { timeout: CASE_TIMEOUT_MS },
       async () => {
         const live = requirePools();
+        expect(await showDeadlockTimeout(live.survivor)).toBe(
+          EXPECTED_SURVIVOR_DEADLOCK_TIMEOUT,
+        );
+        expect(await showDeadlockTimeout(live.victim)).toBe(
+          EXPECTED_VICTIM_DEADLOCK_TIMEOUT,
+        );
         const [setupStore] = await createStoreWithSchema(
           graph,
           createPostgresBackend(drizzle(live.observer)),
         );
-        await setupStore.nodes.Item.create({ label: "first" }, { id: "n1" });
-        await setupStore.nodes.Item.create({ label: "second" }, { id: "n2" });
-        await setupStore.nodes.Item.create({ label: "third" }, { id: "n3" });
+        const n1 = await setupStore.nodes.Item.create(
+          { label: "first" },
+          { id: "n1" },
+        );
+        const n2 = await setupStore.nodes.Item.create(
+          { label: "second" },
+          { id: "n2" },
+        );
+        const n3 = await setupStore.nodes.Item.create(
+          { label: "third" },
+          { id: "n3" },
+        );
 
-        const creatorBackend = createPostgresBackend(drizzle(live.sideA));
+        const creatorBackend = createPostgresBackend(drizzle(live.survivor));
         expect(creatorBackend.capabilities.execution.atomicBatch).toBe("root");
         const [creatorStore] = await createStoreWithSchema(
           graph,
@@ -606,7 +675,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
         );
         const [deleterStore] = await createStoreWithSchema(
           graph,
-          createPostgresBackend(drizzle(live.sideB)),
+          createPostgresBackend(drizzle(live.victim)),
         );
 
         const barrierClient = await live.barrier.connect();
@@ -631,13 +700,13 @@ describe.runIf(process.env["POSTGRES_URL"])(
           // With batch-wide sorted endpoints it locks n1, n2, then blocks on barrier for n3.
           const edgeBatchPromise = creatorStore.edges.links.bulkInsert([
             {
-              from: { kind: "Item", id: "n2" } as never,
-              to: { kind: "Item", id: "n3" } as never,
+              from: n2,
+              to: n3,
               props: {},
             },
             {
-              from: { kind: "Item", id: "n3" } as never,
-              to: { kind: "Item", id: "n1" } as never,
+              from: n3,
+              to: n1,
               props: {},
             },
           ]);
@@ -646,14 +715,17 @@ describe.runIf(process.env["POSTGRES_URL"])(
           const creatorWait = await waitUntilObservedOrSettled(
             "edge batch holding n2 and blocked on barrier for n3",
             live.observer,
-            [SIDE_A_APP, SIDE_B_APP, BARRIER_APP],
+            [VICTIM_APP, SURVIVOR_APP, BARRIER_APP],
             [{ label: "edgeBatch", promise: edgeBatchPromise }],
             async () => {
-              const sideAPids = await pidsForApplication(
+              const creatorPids = await pidsForApplication(
                 live.observer,
-                SIDE_A_APP,
+                SURVIVOR_APP,
               );
-              const activity = await snapshotActivity(live.observer, sideAPids);
+              const activity = await snapshotActivity(
+                live.observer,
+                creatorPids,
+              );
               const blockedRow = activity.find(
                 (row) =>
                   row.waitEventType === "Lock" &&
@@ -663,7 +735,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
               const locks = await snapshotLocks(live.observer, [
                 blockedRow.pid,
               ]);
-              return locks.some((lock) => !lock.granted) ?
+              return hasUngrantedRowTransactionWait(locks) ?
                   blockedRow.pid
                 : undefined;
             },
@@ -674,28 +746,31 @@ describe.runIf(process.env["POSTGRES_URL"])(
 
           // Step 3: Start default store.transaction (1 attempt) running bulkHardDelete(["n2", "n1"]).
           // Today: locks n1 FOR UPDATE, then blocks on edge batch's FOR KEY SHARE on n2.
-          // Because deleter starts waiting on edge batch before barrier releases, deleter's
-          // deadlock_timeout fires first and PostgreSQL aborts store.transaction.
+          // Deleter uses the 5 s deadlock_timeout pool (vs 25 s for edge batch), so PostgreSQL
+          // structurally aborts store.transaction once the cycle closes.
           // Fixed: deleter blocks on edge batch's FOR KEY SHARE on n1, then both commit cleanly.
           const deletePromise = deleterStore.transaction(async (tx) => {
-            await tx.nodes.Item.bulkHardDelete(["n2", "n1"] as never);
+            await tx.nodes.Item.bulkHardDelete([n2.id, n1.id]);
           });
           const deleteOutcomePromise = captureOutcome(deletePromise);
 
           const deleterWait = await waitUntilObservedOrSettled(
             "deleter blocked on edge batch",
             live.observer,
-            [SIDE_A_APP, SIDE_B_APP, BARRIER_APP],
+            [VICTIM_APP, SURVIVOR_APP, BARRIER_APP],
             [
               { label: "edgeBatch", promise: edgeBatchPromise },
               { label: "nodeDelete", promise: deletePromise },
             ],
             async () => {
-              const sideBPids = await pidsForApplication(
+              const deleterPids = await pidsForApplication(
                 live.observer,
-                SIDE_B_APP,
+                VICTIM_APP,
               );
-              const activity = await snapshotActivity(live.observer, sideBPids);
+              const activity = await snapshotActivity(
+                live.observer,
+                deleterPids,
+              );
               const blockedRow = activity.find(
                 (row) =>
                   row.waitEventType === "Lock" &&
@@ -705,7 +780,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
               const locks = await snapshotLocks(live.observer, [
                 blockedRow.pid,
               ]);
-              return locks.some((lock) => !lock.granted) ?
+              return hasUngrantedRowTransactionWait(locks) ?
                   blockedRow.pid
                 : undefined;
             },
@@ -782,6 +857,12 @@ describe.runIf(process.env["POSTGRES_URL"])(
       { timeout: CASE_TIMEOUT_MS },
       async () => {
         const live = requirePools();
+        expect(await showDeadlockTimeout(live.victim)).toBe(
+          EXPECTED_VICTIM_DEADLOCK_TIMEOUT,
+        );
+        expect(await showDeadlockTimeout(live.survivor)).toBe(
+          EXPECTED_SURVIVOR_DEADLOCK_TIMEOUT,
+        );
         const [setupStore] = await createStoreWithSchema(
           graph,
           createPostgresBackend(drizzle(live.observer)),
@@ -796,10 +877,10 @@ describe.runIf(process.env["POSTGRES_URL"])(
         );
         await setupStore.edges.links.create(n1, n2, {}, { id: "e1" });
 
-        const claimBackend = createPostgresBackend(drizzle(live.sideA));
+        const claimBackend = createPostgresBackend(drizzle(live.victim));
         const [deleterStore] = await createStoreWithSchema(
           graph,
-          createPostgresBackend(drizzle(live.sideB)),
+          createPostgresBackend(drizzle(live.survivor)),
         );
 
         const barrierClient = await live.barrier.connect();
@@ -824,21 +905,24 @@ describe.runIf(process.env["POSTGRES_URL"])(
           // It takes RowShareLock on typegraph_nodes (FOR UPDATE on n1), then runs DELETE FROM typegraph_edges
           // (acquiring RowExclusiveLock on typegraph_edges) and blocks on barrier's FOR KEY SHARE on e1.
           const deletePromise = deleterStore.transaction(async (tx) => {
-            await tx.nodes.Item.hardDelete("n1" as never);
+            await tx.nodes.Item.hardDelete(n1.id);
           });
           const deleteOutcomePromise = captureOutcome(deletePromise);
 
           const deleterWait = await waitUntilObservedOrSettled(
             "hard delete holding RowExclusiveLock on typegraph_edges and blocked on barrier for e1",
             live.observer,
-            [SIDE_A_APP, SIDE_B_APP, BARRIER_APP],
+            [VICTIM_APP, SURVIVOR_APP, BARRIER_APP],
             [{ label: "nodeHardDelete", promise: deletePromise }],
             async () => {
-              const sideBPids = await pidsForApplication(
+              const deleterPids = await pidsForApplication(
                 live.observer,
-                SIDE_B_APP,
+                SURVIVOR_APP,
               );
-              const activity = await snapshotActivity(live.observer, sideBPids);
+              const activity = await snapshotActivity(
+                live.observer,
+                deleterPids,
+              );
               const blockedRow = activity.find(
                 (row) =>
                   row.waitEventType === "Lock" &&
@@ -850,17 +934,25 @@ describe.runIf(process.env["POSTGRES_URL"])(
               ]);
               const holdsEdgesRe = locks.some(
                 (lock) =>
+                  lock.locktype === "relation" &&
                   lock.relation === "typegraph_edges" &&
                   lock.mode === "RowExclusiveLock" &&
                   lock.granted,
               );
               const holdsNodesRe = locks.some(
                 (lock) =>
+                  lock.locktype === "relation" &&
                   lock.relation === "typegraph_nodes" &&
                   lock.mode === "RowExclusiveLock" &&
                   lock.granted,
               );
-              return holdsEdgesRe && !holdsNodesRe ? blockedRow.pid : undefined;
+              return (
+                  holdsEdgesRe &&
+                    !holdsNodesRe &&
+                    hasUngrantedRowTransactionWait(locks)
+                ) ?
+                  blockedRow.pid
+                : undefined;
             },
           );
           expect(deleterWait.kind).toBe("matched");
@@ -879,17 +971,17 @@ describe.runIf(process.env["POSTGRES_URL"])(
           const claimWait = await waitUntilObservedOrSettled(
             "provenance claim waiting on deleter for typegraph_edges",
             live.observer,
-            [SIDE_A_APP, SIDE_B_APP, BARRIER_APP],
+            [VICTIM_APP, SURVIVOR_APP, BARRIER_APP],
             [
               { label: "nodeHardDelete", promise: deletePromise },
               { label: "provenanceClaim", promise: claimPromise },
             ],
             async () => {
-              const sideAPids = await pidsForApplication(
+              const claimPids = await pidsForApplication(
                 live.observer,
-                SIDE_A_APP,
+                VICTIM_APP,
               );
-              const activity = await snapshotActivity(live.observer, sideAPids);
+              const activity = await snapshotActivity(live.observer, claimPids);
               const blockedRow = activity.find(
                 (row) =>
                   row.waitEventType === "Lock" &&
@@ -901,12 +993,14 @@ describe.runIf(process.env["POSTGRES_URL"])(
               ]);
               const holdsNodesSre = locks.some(
                 (lock) =>
+                  lock.locktype === "relation" &&
                   lock.relation === "typegraph_nodes" &&
                   lock.mode === "ShareRowExclusiveLock" &&
                   lock.granted,
               );
               const waitsEdgesSre = locks.some(
                 (lock) =>
+                  lock.locktype === "relation" &&
                   lock.relation === "typegraph_edges" &&
                   lock.mode === "ShareRowExclusiveLock" &&
                   !lock.granted,
@@ -950,7 +1044,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
                   claimWait.value.holdsNodesSre
                 : false,
               abortedSide,
-              deadlockSqlState:
+              sqlState:
                 claimOutcome.status === "error" ? claimOutcome.sqlState
                 : deleteOutcome.status === "error" ? deleteOutcome.sqlState
                 : undefined,
@@ -965,7 +1059,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
               claimBlockedOnEdges: true,
               claimHoldsNodesWhileWaitingOnEdges: false,
               abortedSide: "none",
-              deadlockSqlState: undefined,
+              sqlState: undefined,
               deleteStatus: "ok",
               claimStatus: "ok",
               claimErrorChain: undefined,
