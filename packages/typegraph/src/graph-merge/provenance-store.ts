@@ -546,6 +546,13 @@ type SidecarClaimPort = SidecarInspectionPort &
  *   - another CLAIM is still excluded by `SHARE ROW EXCLUSIVE`'s
  *     self-exclusivity (no lock-upgrade deadlock when inserting the marker).
  *
+ * Derived wait-mode PostgreSQL profiles (`deriveEngineProfile` over
+ * `buildPostgresEngineProfile` with `drain: "table-lock"`) do not register the
+ * bundled `NOWAIT` table-drain seam and therefore continue to execute the
+ * portable blocking `LOCK TABLE ... IN SHARE ROW EXCLUSIVE MODE` through
+ * `FenceSql.lockTables`, preserving existing behavior on custom/derived
+ * profiles (and the modeled cycle there).
+ *
  * SQLITE takes no lock: `BEGIN IMMEDIATE` — which every fence transaction here is
  * opened with — already owns the engine's single writer slot, so the drain is
  * complete before the callback runs. Unlike the identity path, this fence is

@@ -34,13 +34,15 @@ export const SPEC_SOURCES = {
   ],
   // The lock order is spread over files that mostly do other things
   // (`write-transaction.ts`, `operation-backend-core.ts`, `postgres.ts`, the
-  // statement builders). These three are the ones a lock statement's spelling
+  // statement builders). These four are the ones a lock statement's spelling
   // or position is the whole point of: the table-lock modes and NOWAIT, the
-  // schema row taken before the graph-write lock, and when the schema row
-  // rides inside a write's first INSERT.
+  // schema row taken before the graph-write lock, the provenance claim's
+  // table-drain site, and when the schema row rides inside a write's first
+  // INSERT.
   LockOrder: [
     "src/backend/drizzle/postgres-fence-sql.ts",
     "src/backend/drizzle/postgres-schema-write-fence.ts",
+    "src/graph-merge/provenance-store.ts",
     "src/store/operations/autocommit-single-statement.ts",
   ],
   SurfaceLifetime: [

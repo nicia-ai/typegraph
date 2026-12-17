@@ -85,7 +85,10 @@ import {
 } from "../../src/backend/drizzle/engine";
 import { buildPostgresEngineProfile } from "../../src/backend/drizzle/postgres";
 import { resolveGraphRelationNames } from "../../src/backend/graph-relations";
-import { createPostgresBackend } from "../../src/backend/postgres";
+import {
+  createPostgresBackend,
+  createPostgresTransactionBackend,
+} from "../../src/backend/postgres";
 import { installRevisionChangesJournal } from "../../src/backend/revision-journal";
 import { MAX_TABLE_DRAIN_ATTEMPTS } from "../../src/backend/schema-clear-fence";
 import { SavepointRecoveryFailure } from "../../src/backend/session-savepoint";
@@ -2550,57 +2553,209 @@ describe("provenance claim NOWAIT table drain (PGlite)", () => {
     }
   });
 
-  it("refuses a derived wait-mode table-lock profile upfront while admitting optimistic commit-time profiles", async () => {
+  it("keeps the portable blocking SRE table lock on derived wait-mode and commit-time PostgreSQL profiles for openProvenanceStore and merge(persistProvenance)", async () => {
     const { db, statements, close } = await openPgliteWithLogging();
     try {
       const baseProfile = buildPostgresEngineProfile(db, { vector: false });
-
-      const derivedWaitProfile = deriveEngineProfile(baseProfile, {
-        declaredCapabilities: {
-          ...baseProfile.declaredCapabilities,
-          writeFence: { mechanism: "advisory", drain: "table-lock" },
+      const derivedCases = [
+        {
+          label: "derived-advisory",
+          writeFence: { mechanism: "advisory", drain: "table-lock" } as const,
         },
-      });
-      const derivedWaitBackend = createSqlBackend(derivedWaitProfile);
-      statements.length = 0;
-
-      const waitError = await openProvenanceStore(
-        derivedWaitBackend,
-        "claim-derived-wait",
-      ).catch((error: unknown) => error);
-
-      expect(waitError).toBeInstanceOf(UnsupportedBackendCapabilityError);
-      expect(waitError).toMatchObject({
-        details: { code: "TABLE_LOCK_NOWAIT_UNSUPPORTED" },
-      });
-      expect(statements.some((query) => query.includes("LOCK TABLE"))).toBe(
-        false,
-      );
-
-      const commitTimeProfile = deriveEngineProfile(baseProfile, {
-        declaredCapabilities: {
-          ...baseProfile.declaredCapabilities,
+        {
+          label: "derived-row-wait",
+          writeFence: {
+            mechanism: "row",
+            drain: "table-lock",
+            conflict: "wait",
+          } as const,
+        },
+        {
+          label: "derived-row-commit-time",
           writeFence: {
             mechanism: "row",
             drain: "table-lock",
             conflict: "commit-time",
-          },
+          } as const,
         },
-      });
-      const commitTimeBackend = createSqlBackend(commitTimeProfile);
-      statements.length = 0;
+      ] as const;
 
-      await expect(
-        openProvenanceStore(commitTimeBackend, "claim-derived-commit-time"),
-      ).resolves.toBeDefined();
+      for (const testCase of derivedCases) {
+        const derivedProfile = deriveEngineProfile(baseProfile, {
+          declaredCapabilities: {
+            ...baseProfile.declaredCapabilities,
+            writeFence: testCase.writeFence,
+          },
+        });
+        const derivedBackend = createSqlBackend(derivedProfile);
+
+        // 1. Direct openProvenanceStore() succeeds and runs the blocking SRE lock.
+        statements.length = 0;
+        await expect(
+          openProvenanceStore(derivedBackend, `claim-${testCase.label}`),
+        ).resolves.toBeDefined();
+        expect(
+          statements.some(
+            (query) =>
+              query.includes("LOCK TABLE") &&
+              query.includes('"typegraph_nodes"') &&
+              query.includes('"typegraph_edges"') &&
+              query.includes("IN SHARE ROW EXCLUSIVE MODE") &&
+              !query.includes("NOWAIT"),
+          ),
+        ).toBe(true);
+
+        // 2. merge(..., { persistProvenance: true }) succeeds and runs the blocking SRE lock.
+        const mergeGraph = defineGraph({
+          id: `merge-${testCase.label}`,
+          nodes: {
+            Patient: { type: Patient },
+            Encounter: { type: Encounter },
+          },
+          edges: {
+            hadEncounter: {
+              type: hadEncounter,
+              from: [Patient],
+              to: [Encounter],
+            },
+          },
+        });
+        const [base] = await createStoreWithSchema(mergeGraph, derivedBackend);
+        const branchFixture = await pglitePool.makeFixture();
+        try {
+          const branchA = unwrap(
+            await branch<typeof mergeGraph>(
+              base,
+              () => Promise.resolve(branchFixture.backend),
+              {
+                id: BRANCH_A,
+              },
+            ),
+          );
+          await branchA.store.nodes.Patient.bulkCreate([
+            {
+              id: `pat-${testCase.label}`,
+              props: { name: "Anna Rivera", birthDate: "1974-03-09" },
+            },
+          ]);
+
+          statements.length = 0;
+          const mergeResult = await merge(base, [branchA], {
+            ...provMergeOptions(true),
+            branchOrder: [BRANCH_A],
+          });
+          expect(isOk(mergeResult)).toBe(true);
+          if (isOk(mergeResult)) {
+            expect(mergeResult.data.provenancePersisted?.count).toBeGreaterThan(
+              0,
+            );
+          }
+          expect(
+            statements.some(
+              (query) =>
+                query.includes("LOCK TABLE") &&
+                query.includes('"typegraph_nodes"') &&
+                query.includes('"typegraph_edges"') &&
+                query.includes("IN SHARE ROW EXCLUSIVE MODE") &&
+                !query.includes("NOWAIT"),
+            ),
+          ).toBe(true);
+        } finally {
+          await branchFixture.cleanup();
+        }
+      }
+    } finally {
+      await close();
+    }
+  });
+
+  it("preserves store.clear() refusals and ACCESS EXCLUSIVE commit-time locking on createPostgresTransactionBackend(tx)", async () => {
+    const { db, statements, close } = await openPgliteWithLogging();
+    try {
+      const clearGraph = defineGraph({
+        id: "tx-scoped-clear-pin",
+        nodes: { Patient: { type: Patient } },
+        edges: {},
+      });
+
+      // 1. Default capabilities and explicit advisory/table-lock refuse upfront with CLEAR_TABLE_LOCK_NOWAIT_UNSUPPORTED (mode: "upgrade") and send no LOCK.
+      for (const options of [
+        { vector: false } as const,
+        {
+          vector: false,
+          capabilities: {
+            writeFence: { mechanism: "advisory", drain: "table-lock" } as const,
+          },
+        } as const,
+      ]) {
+        let caughtError: unknown;
+        await db.transaction(async (tx) => {
+          const txBackend = createPostgresTransactionBackend(tx, options);
+          const store = createStore(clearGraph, txBackend);
+          statements.length = 0;
+          caughtError = await store.clear().catch((error: unknown) => error);
+        });
+        expect(caughtError).toBeInstanceOf(UnsupportedBackendCapabilityError);
+        expect(caughtError).toMatchObject({
+          details: {
+            code: "CLEAR_TABLE_LOCK_NOWAIT_UNSUPPORTED",
+            mode: "upgrade",
+          },
+        });
+        expect(statements.some((query) => query.includes("LOCK TABLE"))).toBe(
+          false,
+        );
+      }
+
+      // 2. row/table-lock/commit-time runs LOCK TABLE ... IN ACCESS EXCLUSIVE MODE through FenceSql.lockTables.
+      await db.transaction(async (tx) => {
+        const txBackend = createPostgresTransactionBackend(tx, {
+          vector: false,
+          capabilities: {
+            writeFence: {
+              mechanism: "row",
+              drain: "table-lock",
+              conflict: "commit-time",
+            },
+          },
+        });
+        const store = createStore(clearGraph, txBackend);
+        statements.length = 0;
+        await expect(store.clear()).resolves.toBeUndefined();
+      });
       expect(
         statements.some(
           (query) =>
             query.includes("LOCK TABLE") &&
-            query.includes("IN SHARE ROW EXCLUSIVE MODE") &&
+            query.includes("IN ACCESS EXCLUSIVE MODE") &&
             !query.includes("NOWAIT"),
         ),
       ).toBe(true);
+
+      // 3. row/wait refuses upfront with ROW_FENCE_UPGRADE_UNSUPPORTED and sends no LOCK.
+      let rowWaitError: unknown;
+      await db.transaction(async (tx) => {
+        const txBackend = createPostgresTransactionBackend(tx, {
+          vector: false,
+          capabilities: {
+            writeFence: {
+              mechanism: "row",
+              drain: "table-lock",
+              conflict: "wait",
+            },
+          },
+        });
+        const store = createStore(clearGraph, txBackend);
+        statements.length = 0;
+        rowWaitError = await store.clear().catch((error: unknown) => error);
+      });
+      expect(rowWaitError).toBeInstanceOf(UnsupportedBackendCapabilityError);
+      expect(rowWaitError).toMatchObject({
+        details: { code: "ROW_FENCE_UPGRADE_UNSUPPORTED" },
+      });
+      expect(statements.some((query) => query.includes("LOCK TABLE"))).toBe(
+        false,
+      );
     } finally {
       await close();
     }

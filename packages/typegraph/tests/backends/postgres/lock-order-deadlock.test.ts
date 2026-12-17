@@ -57,6 +57,7 @@ import {
   TransactionConflictError,
   TypeGraphError,
 } from "../../../src";
+import { deriveBackend } from "../../../src/backend/derive-backend";
 import { generatePostgresMigrationSQL } from "../../../src/backend/drizzle/ddl";
 import { createPostgresBackend } from "../../../src/backend/postgres";
 import { openProvenanceStore } from "../../../src/graph-merge/provenance-store";
@@ -82,6 +83,7 @@ const BARRIER_APP = "typegraph-lock-order-barrier";
 const OBSERVER_APP = "typegraph-lock-order-observer";
 
 const DEADLOCK_DETECTED_SQLSTATE = "40P01";
+const LOCK_NOT_AVAILABLE_SQLSTATE = "55P03";
 
 const Item = defineNode("Item", {
   schema: z.object({ label: z.string() }),
@@ -877,7 +879,21 @@ describe.runIf(process.env["POSTGRES_URL"])(
         );
         await setupStore.edges.links.create(n1, n2, {}, { id: "e1" });
 
-        const claimBackend = createPostgresBackend(drizzle(live.victim));
+        const baseClaimBackend = createPostgresBackend(drizzle(live.victim));
+        const baseSchemaWriteTransaction = requireDefined(
+          baseClaimBackend.schemaWriteTransaction,
+        );
+        const claimAttemptSqlStates: (string | undefined)[] = [];
+        const claimBackend = deriveBackend(baseClaimBackend, {
+          schemaWriteTransaction: async (targetGraphId, fn) => {
+            try {
+              return await baseSchemaWriteTransaction(targetGraphId, fn);
+            } catch (error) {
+              claimAttemptSqlStates.push(sqlStateOf(describeErrorChain(error)));
+              throw error;
+            }
+          },
+        });
         const [deleterStore] = await createStoreWithSchema(
           graph,
           createPostgresBackend(drizzle(live.survivor)),
@@ -1011,6 +1027,9 @@ describe.runIf(process.env["POSTGRES_URL"])(
             },
           );
           expect(claimWait.kind).toBe("matched");
+          const sawLockNotAvailableBeforeWait = claimAttemptSqlStates.includes(
+            LOCK_NOT_AVAILABLE_SQLSTATE,
+          );
 
           // Step 4: Release barrier -> deleter finishes DELETE FROM typegraph_edges and
           // DELETE FROM typegraph_nodes and commits cleanly; then the zero-lock waiter
@@ -1038,6 +1057,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
           expectObservation({
             lane: { server: "postgresql" },
             observed: {
+              sawLockNotAvailableBeforeWait,
               claimBlockedOnEdges: claimWait.kind === "matched",
               claimHoldsNodesWhileWaitingOnEdges:
                 claimWait.kind === "matched" ?
@@ -1056,6 +1076,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
                 : undefined,
             },
             correct: {
+              sawLockNotAvailableBeforeWait: true,
               claimBlockedOnEdges: true,
               claimHoldsNodesWhileWaitingOnEdges: false,
               abortedSide: "none",
