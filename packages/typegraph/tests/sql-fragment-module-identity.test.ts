@@ -41,6 +41,31 @@ describe("SQL fragment module identity", () => {
     expect(secondIntentModule.recursivePlanCount(fragment)).toBe(1);
   });
 
+  it("recognizes a recorded write built before dispatch across package copies", async () => {
+    const firstFragmentModule = await import("../src/query/sql-fragment");
+    const firstIntentModule = await import("../src/query/sql-intent");
+    const firstGuardsModule =
+      await import("../src/store/recorded-capture/guards");
+    const query = firstFragmentModule.writeStatementSql`INSERT INTO log VALUES (${1})`;
+    expect(firstIntentModule.hasWriteIntent(query)).toBe(true);
+
+    let dispatchedQuery: unknown;
+    await firstGuardsModule.executeStatement(
+      {
+        dialect: "sqlite",
+        executeStatement(statement) {
+          dispatchedQuery = statement;
+          return Promise.resolve();
+        },
+      },
+      query,
+    );
+
+    vi.resetModules();
+    const secondIntentModule = await import("../src/query/sql-intent");
+    expect(secondIntentModule.hasWriteIntent(dispatchedQuery)).toBe(true);
+  });
+
   it("adds recursive metadata when an older package initialized the registry", () => {
     const fragmentModule = new URL(
       "../src/query/sql-fragment.ts",

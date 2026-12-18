@@ -13,6 +13,19 @@ export type CompiledSelectSql = CompiledRowsSql;
 export type CompiledStatementSql = IntentSql<"statement">;
 export type CompiledTemporaryStatementSql = IntentSql<"temporary-statement">;
 
+/** Shared across package copies, like the SQL fragment brand. */
+export const RECORDED_WRITE_INTENT: unique symbol = typeGraphGlobalSymbol(
+  "recorded-write-intent",
+);
+
+function hasRecordedWriteIntent(query: SqlFragment): boolean {
+  return (
+    (
+      query as SqlFragment & Partial<Record<typeof RECORDED_WRITE_INTENT, true>>
+    )[RECORDED_WRITE_INTENT] === true
+  );
+}
+
 export function asCompiledRowsSql(query: SqlFragment): CompiledRowsSql {
   return query as CompiledRowsSql;
 }
@@ -112,7 +125,7 @@ if (sqlIntentRegistry.writeIntentQueries === undefined)
 export function asCompiledWriteStatementSql(
   query: SqlFragment,
 ): CompiledStatementSql {
-  writeIntentQueries.add(query);
+  if (!hasRecordedWriteIntent(query)) writeIntentQueries.add(query);
   return asCompiledStatementSql(query);
 }
 
@@ -199,7 +212,8 @@ export function hasWriteIntent(query: unknown): boolean {
   return (
     typeof query === "object" &&
     query !== null &&
-    writeIntentQueries.has(query as SqlFragment)
+    (hasRecordedWriteIntent(query as SqlFragment) ||
+      writeIntentQueries.has(query as SqlFragment))
   );
 }
 

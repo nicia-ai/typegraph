@@ -17,7 +17,11 @@ import {
 } from "../../identity/transition-log";
 import { sqlValueList } from "../../query/compiler/predicate-utils";
 import { type SqlSchema } from "../../query/compiler/schema";
-import { sql, type SqlFragment } from "../../query/sql-fragment";
+import {
+  sql,
+  type SqlFragment,
+  writeStatementSql,
+} from "../../query/sql-fragment";
 import {
   asCompiledReadRowsSql,
   asCompiledWriteRowsSql,
@@ -314,7 +318,7 @@ export async function flushIdentityTransitions(
       "capture-flush",
       executeStatement(
         target,
-        sql`
+        writeStatementSql`
           INSERT INTO ${schema.identityTransitionsTable} (${IDENTITY_TRANSITION_COLUMNS})
           VALUES ${sql.join(values, sql`, `)}
         `,
@@ -332,7 +336,7 @@ async function closeOpenByKind(
 ): Promise<void> {
   await executeStatement(
     target,
-    sql`
+    writeStatementSql`
       UPDATE ${table}
       SET recorded_to = ${recordedRevision}
       WHERE graph_id = ${graphId}
@@ -351,7 +355,7 @@ async function closeOpenEdgesByNodeKind(
 ): Promise<void> {
   await executeStatement(
     target,
-    sql`
+    writeStatementSql`
       UPDATE ${schema.recordedEdgesTable}
       SET recorded_to = ${recordedRevision}
       WHERE graph_id = ${graphId}

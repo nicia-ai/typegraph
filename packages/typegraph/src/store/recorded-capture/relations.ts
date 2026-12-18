@@ -8,7 +8,11 @@ import { ConfigurationError } from "../../errors";
 import { type IdentityAssertionStorageRow } from "../../identity/storage-types";
 import { IDENTITY_TRANSITION_COLUMN_NAMES } from "../../identity/transition-log";
 import { type SqlSchema } from "../../query/compiler/schema";
-import { sql, type SqlFragment } from "../../query/sql-fragment";
+import {
+  sql,
+  type SqlFragment,
+  writeStatementSql,
+} from "../../query/sql-fragment";
 import { asCompiledReadRowsSql } from "../../query/sql-intent";
 import { generateId } from "../../utils/id";
 import type { OperationBackend } from "../operation-scope";
@@ -317,7 +321,7 @@ async function insertRecordedRows<Row, Column extends string>(
   );
   await executeStatement(
     target,
-    sql`
+    writeStatementSql`
       INSERT INTO ${table} (${columnList})
       VALUES ${sql.join(values, sql`, `)}
     `,
