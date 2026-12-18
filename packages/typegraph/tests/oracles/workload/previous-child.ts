@@ -11,6 +11,10 @@ import type { Workload } from "./commands";
 import { type Runtime, runWorkload } from "./run";
 
 async function main(): Promise<void> {
+  if (
+    import.meta.resolve("typegraph-previous").includes("/packages/typegraph/")
+  )
+    throw new Error("Previous release resolves to the workspace package");
   const chunks: Buffer[] = [];
   for await (const chunk of stdin)
     chunks.push(Buffer.from(chunk as Uint8Array));

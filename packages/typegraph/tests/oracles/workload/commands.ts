@@ -26,12 +26,16 @@ export type AtomicStep =
     }>
   | Readonly<{ kind: "updateEdge"; edge: EdgeKind; id: string; label: string }>
   | Readonly<{ kind: "deleteEdge"; edge: EdgeKind; id: string }>;
+type NestedStep =
+  | AtomicStep
+  | Readonly<{ kind: "outer"; step: AtomicStep }>
+  | Readonly<{ kind: "outerTransaction"; step: AtomicStep }>;
 export type Step =
   | AtomicStep
   | Readonly<{
       kind: "transaction";
       outcome: "commit" | "rollback";
-      steps: readonly AtomicStep[];
+      steps: readonly NestedStep[];
     }>;
 export type Workload = Readonly<{
   dialect: "sqlite" | "pglite";
@@ -43,7 +47,14 @@ type Verdict = Readonly<{ nested?: readonly Verdict[] }> &
     | Readonly<{
         value: unknown;
       }>
-    | Readonly<{ error: Readonly<{ name: string; code?: string }> }>
+    | Readonly<{
+        error: Readonly<{
+          name: string;
+          code?: string;
+          message?: string;
+          details?: unknown;
+        }>;
+      }>
   );
 export type Observation = Readonly<{
   results: readonly Verdict[];
@@ -61,49 +72,96 @@ interface Builder {
 }
 type Runner = Record<string, never>;
 
-class AppendStep implements fc.AsyncCommand<Builder, Runner> {
-  constructor(readonly step: Step) {}
-
-  check(): boolean {
-    return true;
-  }
-  run(builder: Builder): Promise<void> {
-    builder.steps.push(this.step);
-    return Promise.resolve();
-  }
-  toString(): string {
-    return JSON.stringify(this.step);
-  }
+function appendStep(step: Step): fc.AsyncCommand<Builder, Runner> {
+  return {
+    check: () => true,
+    run(builder) {
+      builder.steps.push(step);
+      return Promise.resolve();
+    },
+    toString: () => JSON.stringify(step),
+  };
 }
 
-const id = fc.constantFrom("user-0", "user-1", "article-0", "article-1");
-const edgeId = fc.constantFrom("edge-0", "edge-1");
+const user = fc.constantFrom("user-0", "user-1", "user-2", "user-3");
+const article = fc.constantFrom(
+  "article-0",
+  "article-1",
+  "article-2",
+  "article-3",
+);
+const edgeId = fc.constantFrom(
+  "edge-0",
+  "edge-1",
+  "edge-2",
+  "edge-3",
+  "edge-4",
+  "edge-5",
+);
 const label = fc.constantFrom("alpha", "beta", "gamma");
-const node = fc.constantFrom("Article", "User" as const);
 const edge = fc.constantFrom("authored", "related" as const);
+const nodeRef = fc.oneof(
+  fc.record({ node: fc.constant("User"), id: user }),
+  fc.record({ node: fc.constant("Article"), id: article }),
+);
 
-const atomic: fc.Arbitrary<AtomicStep> = fc.oneof(
-  fc.record({ kind: fc.constant("createNode"), node, id, key: label, label }),
-  fc.record({ kind: fc.constant("updateNode"), node, id, label }),
-  fc.record({ kind: fc.constant("deleteNode"), node, id }),
+// Favor live endpoints while retaining missing and wrong-kind references.
+function endpoint(
+  live: string,
+  matching: fc.Arbitrary<string>,
+  wrong: fc.Arbitrary<string>,
+) {
+  return fc.oneof(
+    { weight: 6, arbitrary: fc.constant(live) },
+    { weight: 3, arbitrary: matching },
+    { weight: 1, arbitrary: wrong },
+  );
+}
+const articleEndpoint = endpoint("article-0", article, user);
+const createEdge = edge.chain((kind) =>
   fc.record({
     kind: fc.constant("createEdge"),
-    edge,
+    edge: fc.constant(kind),
     id: edgeId,
-    from: id,
-    to: id,
+    from:
+      kind === "authored" ? endpoint("user-0", user, article) : articleEndpoint,
+    to: articleEndpoint,
     label,
   }),
+);
+
+const atomic: fc.Arbitrary<AtomicStep> = fc.oneof(
+  fc
+    .record({
+      kind: fc.constant("createNode"),
+      ref: nodeRef,
+      key: label,
+      label,
+    })
+    .map(({ ref, ...step }) => ({ ...step, ...ref })),
+  fc
+    .record({ kind: fc.constant("updateNode"), ref: nodeRef, label })
+    .map(({ ref, ...step }) => ({ ...step, ...ref })),
+  nodeRef.map((ref) => ({ kind: "deleteNode" as const, ...ref })),
+  createEdge,
   fc.record({ kind: fc.constant("updateEdge"), edge, id: edgeId, label }),
   fc.record({ kind: fc.constant("deleteEdge"), edge, id: edgeId }),
 );
 
-const transaction = fc.record({
-  kind: fc.constant("transaction"),
-  outcome: fc.constantFrom("commit", "rollback" as const),
-  steps: fc.array(atomic, { minLength: 1, maxLength: 3 }),
-});
-
+const nested = fc.oneof(
+  { weight: 8, arbitrary: atomic },
+  {
+    weight: 1,
+    arbitrary: fc.record({ kind: fc.constant("outer"), step: atomic }),
+  },
+  {
+    weight: 1,
+    arbitrary: fc.record({
+      kind: fc.constant("outerTransaction"),
+      step: atomic,
+    }),
+  },
+);
 /** A seed program makes every mandatory operation and both transaction outcomes
  * reachable even at the smoke budget. Include a conflicting unique key.
  */
@@ -185,12 +243,26 @@ class SeedSteps extends fc.Arbitrary<Step[]> {
  * Replay the resulting steps with runWorkload and a reference implementation,
  * then pass both observations to an Oracle. An assertion drives shrinking.
  */
-export function workloadCommands(maxCommands: number) {
+export function workloadCommands(
+  maxCommands: number,
+  dialect: Workload["dialect"],
+) {
+  // SQLite rejects reentrancy. PGlite queues root calls behind the active
+  // transaction, so awaiting one in its own callback would never settle.
+  const transaction = fc.record({
+    kind: fc.constant("transaction"),
+    outcome: fc.constantFrom("commit", "rollback" as const),
+    steps: fc.array(dialect === "sqlite" ? nested : atomic, {
+      minLength: 1,
+      maxLength: 3,
+    }),
+  });
+
   return fc.tuple(
     fc.commands(
       [
-        atomic.map((step) => new AppendStep(step)),
-        transaction.map((step) => new AppendStep(step)),
+        atomic.map((step) => appendStep(step)),
+        transaction.map((step) => appendStep(step)),
       ],
       { maxCommands, size: "max" },
     ),

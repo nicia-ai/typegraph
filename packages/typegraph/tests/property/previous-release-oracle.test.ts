@@ -1,9 +1,9 @@
 /** The published release is an oracle for JSON-safe public-API workloads.
- * fast-check shrinks both the initial examples and random commands. Add exact, classified differences to KNOWN_DIVERGENCES; each
- * entry must still be observed or the test fails as stale.
+ * fast-check shrinks the initial examples and random commands. Each exact
+ * difference in KNOWN_DIVERGENCES must still occur or the test fails.
  */
 import { spawn } from "node:child_process";
-import { writeSync } from "node:fs";
+import { existsSync, writeSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 
@@ -30,8 +30,9 @@ type Difference = Readonly<{
 }>;
 type LedgerEntry = Difference &
   Readonly<{
-    classification: "INTENDED" | "DEFECT";
-    reason: string;
+    reason:
+      | Readonly<{ changeset: `.changeset/${string}.md` }>
+      | Readonly<{ defect: string }>;
   }>;
 
 /** Exact observations, each justified by a changeset or described as a defect. */
@@ -73,13 +74,20 @@ function differences(
   current: Observation,
 ): readonly Difference[] {
   return [
-    ...previous.results.flatMap((result, index) =>
-      compare(
-        result,
-        current.results[index],
-        `steps[${index}:${workload.steps[index]?.kind}].result`,
-      ),
+    ...compare(
+      previous.results.length,
+      current.results.length,
+      "results.length",
     ),
+    ...Array.from(
+      { length: Math.max(previous.results.length, current.results.length) },
+      (_value, index) =>
+        compare(
+          previous.results[index],
+          current.results[index],
+          `steps[*:${workload.steps[index]?.kind}].result`,
+        ),
+    ).flat(),
     ...compare(previous.state, current.state, "state"),
   ];
 }
@@ -173,17 +181,19 @@ describe.each(["sqlite", "pglite"] as const)(
       "matches history=%s",
       async (history) => {
         await fc.assert(
-          fc.asyncProperty(workloadCommands(4), async (commands) => {
+          fc.asyncProperty(workloadCommands(8, dialect), async (commands) => {
             const workload: Workload = {
               dialect,
               history,
               steps: await materializeCommands(commands),
             };
-            const previous = await runPrevious(workload);
-            const current = await runWorkload(runtime, workload);
+            const [previous, current] = await Promise.all([
+              runPrevious(workload),
+              runWorkload(runtime, workload),
+            ]);
             await previousReleaseOracle(workload, current, previous);
           }),
-          { numRuns: propertyRuns({ ci: 1, local: 1 }) },
+          { numRuns: propertyRuns({ ci: 3, local: 3 }) },
         );
       },
       propertyTestTimeout(240_000),
@@ -192,6 +202,14 @@ describe.each(["sqlite", "pglite"] as const)(
 );
 
 it("has no stale divergence ledger entries", () => {
+  const unjustified = KNOWN_DIVERGENCES.filter(({ reason }) => {
+    if ("defect" in reason) return reason.defect.trim() === "";
+    return (
+      !/^\.changeset\/[^/]+\.md$/u.test(reason.changeset) ||
+      !existsSync(new URL(`../../../../${reason.changeset}`, import.meta.url))
+    );
+  });
+  expect(unjustified).toEqual([]);
   const stale = KNOWN_DIVERGENCES.filter(
     (_entry, index) => !observedLedger.has(index),
   );

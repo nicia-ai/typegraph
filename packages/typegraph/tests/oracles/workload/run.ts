@@ -19,18 +19,37 @@ export type Runtime = Readonly<{
   pglite: typeof createLocalPgliteBackend;
 }>;
 
-const MASKED_TIMESTAMP_FIELDS = new Set([
-  "createdAt",
-  "updatedAt",
-  "deletedAt",
-  "validFrom",
-  "validTo",
-]);
+// Consecutive writes can tie within one millisecond in just one run.
+// Compare non-strict order within each record. Keeping missing fields
+// distinct also compares the presence of deletedAt and validTo separately.
+function normalizeClock(
+  meta: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): unknown {
+  if (typeof value !== "string" || !Number.isFinite(Date.parse(value)))
+    return normalize(value);
+  const start = key === "validTo" ? meta["validFrom"] : meta["createdAt"];
+  switch (key) {
+    case "updatedAt":
+    case "deletedAt":
+    case "validTo": {
+      return (
+          typeof start === "string" && Date.parse(value) >= Date.parse(start)
+        ) ?
+          "<at-or-after-start>"
+        : "<before-or-missing-start>";
+    }
+    case "createdAt":
+    case "validFrom": {
+      return "<start>";
+    }
+    default: {
+      return value;
+    }
+  }
+}
 
-/** Only the store supplies meta.createdAt, updatedAt, deletedAt and the
- * default validity bounds. Keep their presence (especially tombstones), type
- * and missing values. User fields and explicit ids are never masked.
- */
 function normalize(value: unknown, metadata = false): unknown {
   if (value === undefined) return { $undefined: true };
   if (value instanceof Date) return value.toISOString();
@@ -41,13 +60,8 @@ function normalize(value: unknown, metadata = false): unknown {
         .toSorted(([left], [right]) => left.localeCompare(right))
         .map(([key, member]) => [
           key,
-          (
-            metadata &&
-            MASKED_TIMESTAMP_FIELDS.has(key) &&
-            typeof member === "string" &&
-            Number.isFinite(Date.parse(member))
-          ) ?
-            "<clock>"
+          metadata ?
+            normalizeClock(value as Record<string, unknown>, key, member)
           : normalize(member, key === "meta"),
         ]),
     );
@@ -55,27 +69,28 @@ function normalize(value: unknown, metadata = false): unknown {
   return value;
 }
 
-function failure(
-  error: unknown,
-): Readonly<{ error: Readonly<{ name: string; code?: string }> }> {
+function failure(error: unknown) {
   if (error instanceof Error) {
     const code =
       "code" in error && typeof error.code === "string" ?
         error.code
       : undefined;
     return {
-      error: { name: error.name, ...(code === undefined ? {} : { code }) },
+      error: {
+        name: error.name,
+        message: error.message,
+        ...("details" in error ? { details: error.details } : {}),
+        ...(code === undefined ? {} : { code }),
+      },
     };
   }
   return { error: { name: typeof error } };
 }
 
 function sorted(values: readonly unknown[]): readonly unknown[] {
-  return values
-    .map((value) => normalize(value))
-    .toSorted((left, right) =>
-      JSON.stringify(left).localeCompare(JSON.stringify(right)),
-    );
+  return values.toSorted((left, right) =>
+    JSON.stringify(left).localeCompare(JSON.stringify(right)),
+  );
 }
 
 // The session tap observes transaction handles only. Fused writes also run
@@ -102,10 +117,7 @@ function countPglite(client: PGlite, increment: () => void): () => void {
   };
 }
 
-export async function runWorkload(
-  runtime: Runtime,
-  workload: Workload,
-): Promise<Observation> {
+async function openStore(runtime: Runtime, workload: Workload) {
   const { z } = await import("zod");
   const { defineNode, defineEdge, defineGraph, createStoreWithSchema } =
     runtime.core;
@@ -137,6 +149,23 @@ export async function runWorkload(
     const [store] = await createStoreWithSchema(graph, opened.backend, {
       history: workload.history,
     });
+    return { store, opened };
+  } catch (error) {
+    await opened.backend.close();
+    throw error;
+  }
+}
+
+type WorkloadStore = Awaited<ReturnType<typeof openStore>>["store"];
+
+/** Observe each completed top-level step, including refusals, before closing. */
+export async function runWorkload(
+  runtime: Runtime,
+  workload: Workload,
+  observe?: (store: WorkloadStore, stepIndex: number) => Promise<void>,
+): Promise<Observation> {
+  const { store, opened } = await openStore(runtime, workload);
+  try {
     const counts: number[] = [];
     let count = 0;
     const detach =
@@ -199,8 +228,14 @@ export async function runWorkload(
           const values: unknown[] = [];
           for (const nested of step.steps) {
             try {
-              const value = await runAtomic(transaction, nested);
-              nestedResults.push({ value: normalize(value) });
+              const value =
+                nested.kind === "outer" ? await runAtomic(store, nested.step)
+                : nested.kind === "outerTransaction" ?
+                  await store.transaction((inner) =>
+                    runAtomic(inner, nested.step),
+                  )
+                : await runAtomic(transaction, nested);
+              nestedResults.push({ value });
               values.push(value);
             } catch (error) {
               nestedResults.push(failure(error));
@@ -217,29 +252,42 @@ export async function runWorkload(
         count = 0;
         try {
           const value = await runStep(step, nested);
-          results.push({ value: normalize(value), nested });
+          results.push({ value, nested });
         } catch (error) {
           results.push({ ...failure(error), nested });
         }
         counts.push(count);
+        await observe?.(store, results.length - 1);
       }
-      const nodes = sorted([
+      const nodes = [
         ...(await store.nodes.User.find(undefined, {
           temporalMode: "includeTombstones",
         })),
         ...(await store.nodes.Article.find(undefined, {
           temporalMode: "includeTombstones",
         })),
-      ]);
-      const edges = sorted([
+      ];
+      const edges = [
         ...(await store.edges.authored.find(undefined, {
           temporalMode: "includeTombstones",
         })),
         ...(await store.edges.related.find(undefined, {
           temporalMode: "includeTombstones",
         })),
-      ]);
-      return { results, state: { nodes, edges }, statements: counts };
+      ];
+      const observation = {
+        results,
+        state: { nodes, edges },
+        statements: counts,
+      };
+      const normalized = normalize(observation) as Observation;
+      return {
+        ...normalized,
+        state: {
+          nodes: sorted(normalized.state.nodes),
+          edges: sorted(normalized.state.edges),
+        },
+      };
     } finally {
       detach();
     }
