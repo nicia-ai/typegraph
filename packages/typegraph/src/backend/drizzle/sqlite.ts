@@ -140,6 +140,7 @@ import {
   type ConnectionTransactionProbe,
   createNativeTransactionToken,
   isBoundAdoptedTransactionClosed,
+  markAdoptedTransactionSettlement,
   type NativeHandle,
   publishConnectionNativeTransaction,
   recordEngineSavepoint,
@@ -2915,9 +2916,8 @@ export function buildSqliteEngineProfile(
             );
           }
           assertAdoptedDialect(externalTx, isSqliteDrizzleHandle, "sqlite");
-          assertNativeAdoptionLive(
-            sqliteNativeHandle(externalTx, serializedResource),
-          );
+          const nativeHandle = sqliteNativeHandle(externalTx, serializedResource);
+          assertNativeAdoptionLive(nativeHandle);
           // serializedQueue is deliberately NOT applied to an adopted tx: a
           // sync better-sqlite3 driver runs the adopted statements on the
           // caller's stack, so wrapping a caller-driven tx in our queue
@@ -2929,6 +2929,7 @@ export function buildSqliteEngineProfile(
           // Each member holds its admission from its first statement to its
           // last (`holdBindingMembers`).
           const adopted = bindTransactionBackend(externalTx, false).backend;
+          markAdoptedTransactionSettlement(nativeHandle);
           // The caller keeps `externalTx` and can end the transaction on it.
           markCallerHeldTransaction(resolveNativeTransactionState(adopted));
           return holdBindingMembers(adopted);

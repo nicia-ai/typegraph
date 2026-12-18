@@ -536,9 +536,6 @@ export function recordNativeTransactionHandle(
 ): void {
   const nativeTransaction = resolveNativeTransactionOfHandle(handle);
   if (nativeTransaction !== undefined) {
-    const tokenProbe =
-      nativeTransactionRegistry.tokenProbes.get(nativeTransaction);
-    if (tokenProbe !== undefined) tokenProbe.adoptedSettlement = false;
     const record: BoundTransactionRecord = {
       nativeTransaction,
       handle: handle.handle,
@@ -548,6 +545,15 @@ export function recordNativeTransactionHandle(
       activeAdoptionCapture.record = record;
     }
   }
+}
+
+/** Marks only a SQLite token that an adopted bind will retain after settlement. */
+export function markAdoptedTransactionSettlement(handle: NativeHandle): void {
+  const nativeTransaction = resolveNativeTransactionOfHandle(handle);
+  if (nativeTransaction === undefined) return;
+  const tokenProbe =
+    nativeTransactionRegistry.tokenProbes.get(nativeTransaction);
+  if (tokenProbe !== undefined) tokenProbe.adoptedSettlement = false;
 }
 
 /**

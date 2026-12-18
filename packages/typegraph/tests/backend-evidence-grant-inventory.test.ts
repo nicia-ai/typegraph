@@ -83,6 +83,7 @@ backend/native-transaction-handle.ts#liveIdentity:endedIdentities
 backend/native-transaction-handle.ts#liveIdentity:endedIdentities
 backend/native-transaction-handle.ts#liveIdentity:pinnedProbes
 backend/native-transaction-handle.ts#liveIdentity:tokenProbes
+backend/native-transaction-handle.ts#markAdoptedTransactionSettlement:tokenProbes
 backend/native-transaction-handle.ts#publishConnectionNativeTransaction:endedIdentities
 backend/native-transaction-handle.ts#publishConnectionNativeTransaction:observedConnectionIntervals
 backend/native-transaction-handle.ts#publishConnectionNativeTransaction:publishedTokens
@@ -93,7 +94,6 @@ backend/native-transaction-handle.ts#readBoundTransactionRecord:boundTransaction
 backend/native-transaction-handle.ts#readBoundTransactionRecord:derivationSources
 backend/native-transaction-handle.ts#recordEngineSavepoint:engineSavepoints
 backend/native-transaction-handle.ts#recordNativeTransactionHandle:boundTransactions
-backend/native-transaction-handle.ts#recordNativeTransactionHandle:tokenProbes
 backend/native-transaction-handle.ts#recordOpenedNativeTransaction:boundTransactions
 backend/native-transaction-handle.ts#registerNativeAdoptionClassifier:adoptionClassifiers
 backend/native-transaction-handle.ts#usesObservedAdoptionInterval:observedConnectionIntervals
