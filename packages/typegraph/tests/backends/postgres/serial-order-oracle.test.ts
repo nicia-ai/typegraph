@@ -305,6 +305,11 @@ function matchesSnapshot(
   );
 }
 
+const FINDING_1_STATEMENT_PREFIX = 'WITH "node_post_claim_values"';
+const FINDING_1_LABEL = "unmodeled: finding 1 (node id vs unique claim)";
+const DEADLOCK_DETAIL_LINE =
+  /^Process (\d+) waits for ShareLock on transaction \d+; blocked by process (\d+)\.$/u;
+
 type Race = "snapshot" | "generated" | "guard" | "unique" | "retry" | "cycle";
 type Failure = Readonly<{ transaction: number; name: string; code?: string }>;
 type ServerError = Readonly<{
@@ -326,6 +331,9 @@ type Report = Readonly<{
   completed: readonly number[];
   waits: number;
   serializationFailures: number;
+  finding1Deadlocks: number;
+  lockClassifications: readonly string[];
+  deliberateRollback: boolean;
   serverErrors: readonly ServerError[];
 }>;
 const reports: Report[] = [];
@@ -357,6 +365,58 @@ type Wait = Readonly<{
   mode: string;
   transactionid: string;
 }>;
+
+function isFinding1Deadlock(
+  error: ServerError,
+  pids: readonly [number, number],
+  waits: readonly Wait[],
+): boolean {
+  if (error.code !== "40P01") return false;
+  if (!error.statement.trimStart().startsWith(FINDING_1_STATEMENT_PREFIX))
+    return false;
+  const lines = (error.detail ?? "")
+    .trim()
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (lines.length !== 2) return false;
+  const edges = lines.map((line) => {
+    const match = DEADLOCK_DETAIL_LINE.exec(line);
+    return match === null ? undefined : (
+        ([Number(match[1]), Number(match[2])] as const)
+      );
+  });
+  const [firstEdge, secondEdge] = edges;
+  if (firstEdge === undefined || secondEdge === undefined) return false;
+  const [waiterA, blockerA] = firstEdge;
+  const [waiterB, blockerB] = secondEdge;
+  if (waiterA === waiterB || waiterA !== blockerB || waiterB !== blockerA)
+    return false;
+  const [firstPid, secondPid] = pids;
+  const matchesPids =
+    (waiterA === firstPid && waiterB === secondPid) ||
+    (waiterA === secondPid && waiterB === firstPid);
+  if (!matchesPids) return false;
+  const hasWait = (waiter: number, blocker: number) =>
+    waits.some(
+      (wait) =>
+        wait.pid === waiter &&
+        wait.blocker === blocker &&
+        wait.locktype === "transactionid" &&
+        wait.mode === "ShareLock" &&
+        wait.query.trimStart().startsWith(FINDING_1_STATEMENT_PREFIX),
+    );
+  return hasWait(firstPid, secondPid) && hasWait(secondPid, firstPid);
+}
+
+function classifyLockConflict(
+  error: ServerError,
+  pids: readonly [number, number],
+  waits: readonly Wait[],
+): typeof FINDING_1_LABEL | undefined {
+  if (error.code === "55P03") return undefined;
+  return isFinding1Deadlock(error, pids, waits) ? FINDING_1_LABEL : undefined;
+}
 async function observe(
   observer: Pool,
   pids: readonly number[],
@@ -410,13 +470,29 @@ function summarizeReports(subset: readonly Report[]) {
     runs: subset.length,
     histogram,
     vacuous: subset.length === 0 ? 0 : (histogram[0] ?? 0) / subset.length,
+    bothCompletedOverlap: subset.filter(
+      (report) =>
+        (report.completed[0] ?? 0) > 0 && (report.completed[1] ?? 0) > 0,
+    ).length,
+    t1CompletedOverlap: subset.filter(
+      (report) => (report.completed[0] ?? 0) > 0,
+    ).length,
+    t2CompletedOverlap: subset.filter(
+      (report) => (report.completed[1] ?? 0) > 0,
+    ).length,
+    waitRuns: subset.filter((report) => report.waits > 0).length,
     deadlocks: codes.filter((code) => code === "40P01").length,
+    [FINDING_1_LABEL]: subset.reduce(
+      (sum, report) => sum + report.finding1Deadlocks,
+      0,
+    ),
     unavailable: codes.filter((code) => code === "55P03").length,
     serialization: codes.filter((code) => code === "40001").length,
     conflicts: subset
       .flatMap((report) => report.failures)
       .filter((error) => error.name === "TransactionConflictError").length,
-    deliberateRollbacks: subset.length,
+    deliberateRollbacks: subset.filter((report) => report.deliberateRollback)
+      .length,
   };
 }
 
@@ -632,7 +708,44 @@ async function checkRun(
     }
     const settled = await operations;
     const committed = settled.filter((entry) => entry !== undefined);
-    const report = {
+    // A deliberate rollback also proves that a successful write before failure is absent.
+    const rollbackId = `rolled-back-${graphNumber}`;
+    let deliberateRollback = false;
+    try {
+      await firstStore.transaction(async (transaction) => {
+        await transaction.nodes.User.create(
+          { key: rollbackId, label: "alpha" },
+          { id: rollbackId },
+        );
+        throw new Error("deliberate rollback");
+      });
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== "deliberate rollback")
+        throw error;
+      deliberateRollback =
+        (await firstStore.nodes.User.getById(rollbackId as never)) ===
+        undefined;
+    }
+    // This workload creates edges (via createEdges / executeAtomicEdgeBatch),
+    // but it has no identity enablement, no hard node deletes (store.delete is
+    // soft), and no provenance claims, so none of the ledgered KNOWN_DEADLOCKS
+    // entries can occur. Classify every 40P01/55P03 against finding 1's exact
+    // signature and fail immediately on any other deadlock or lock-unavailable.
+    const lockConflicts = serverErrors.filter(
+      (error) => error.code === "40P01" || error.code === "55P03",
+    );
+    const lockClassifications: string[] = [];
+    const unexpectedLockConflicts: ServerError[] = [];
+    for (const conflict of lockConflicts) {
+      const classification = classifyLockConflict(
+        conflict,
+        [firstPid, secondPid],
+        waits,
+      );
+      if (classification === undefined) unexpectedLockConflicts.push(conflict);
+      else lockClassifications.push(classification);
+    }
+    const report: Report = {
       race,
       isolationLevel,
       history,
@@ -645,38 +758,31 @@ async function checkRun(
       serializationFailures: serverErrors.filter(
         (error) => error.code === "40001",
       ).length,
+      finding1Deadlocks: lockClassifications.length,
+      lockClassifications,
+      deliberateRollback,
       serverErrors,
     };
     reports.push(report);
     process.stdout.write(`serial run ${JSON.stringify(report)}\n`);
-    if (
-      serverErrors.some(
-        (error) => error.code === "40P01" || error.code === "55P03",
-      )
-    ) {
-      // Neither identity enablement nor edge batches exist in this workload.
+    if (lockClassifications.length > 0) {
       process.stdout.write(
-        `UNMODELED ${JSON.stringify({ setup, bodies, pids, waits, serverErrors })}\n`,
+        `${FINDING_1_LABEL} ${JSON.stringify({ setup, bodies, pids, waits, serverErrors })}\n`,
       );
     }
-    // A deliberate rollback also proves that a successful write before failure is absent.
-    const rollbackId = `rolled-back-${graphNumber}`;
-    try {
-      await firstStore.transaction(async (transaction) => {
-        await transaction.nodes.User.create(
-          { key: rollbackId, label: "alpha" },
-          { id: rollbackId },
-        );
-        throw new Error("deliberate rollback");
-      });
-      throw new Error("rollback unexpectedly committed");
-    } catch (error) {
-      if (!(error instanceof Error) || error.message !== "deliberate rollback")
-        throw error;
+    if (unexpectedLockConflicts.length > 0) {
+      throw new Error(
+        `unexpected lock conflict: ${JSON.stringify({
+          unexpectedLockConflicts,
+          pids,
+          waits,
+          setup,
+          bodies,
+          serverErrors,
+        })}`,
+      );
     }
-    expect(
-      await firstStore.nodes.User.getById(rollbackId as never),
-    ).toBeUndefined();
+    expect(deliberateRollback).toBe(true);
     const actual: Observation["state"] = normalizePublicValue({
       nodes: [
         ...(await firstStore.nodes.User.find(undefined, {
@@ -854,14 +960,16 @@ describe.runIf(process.env["POSTGRES_URL"])(
     );
 
     // PostgreSQL recorded capture requires READ COMMITTED (limitations.md:1113).
-    it.each([
+    it.for([
       { isolation: "serializable", history: false },
       { isolation: "read_committed", history: false },
       { isolation: "read_committed", history: true },
     ] as const)(
       "checks generated transactions at $isolation with history=$history",
-      async ({ isolation, history }) => {
+      { timeout: propertyTestTimeout(240_000) },
+      async ({ isolation, history }, { annotate, task }) => {
         const runs: Report[] = [];
+        const runCount = propertyRuns({ ci: 60, local: 60 });
         // The pglite command vocabulary excludes reentrant root calls.
         // All transactions here execute against the server.
         await fc.assert(
@@ -886,18 +994,41 @@ describe.runIf(process.env["POSTGRES_URL"])(
               );
             },
           ),
-          { numRuns: propertyRuns({ ci: 40, local: 40 }) },
+          { numRuns: runCount },
         );
+        const summary = summarizeReports(runs);
+        (task.meta as Record<string, unknown>)["serialOracle"] = summary;
+        await annotate(
+          `serial summary (${isolation}, history=${String(history)}): ${JSON.stringify(summary)}`,
+        );
+        // Recorded capture serializes writers on the per-graph recorded-clock
+        // fence, so both cannot complete writes in one run; require both
+        // transactions to win the fence across the budget while the peer is open.
+        // Without recorded capture, require a run where both transactions
+        // completed a generated step while the peer was open.
+        const overlapSatisfied =
+          history ?
+            runs.some(
+              (run) =>
+                run.overlapping.every((count) => count > 0) &&
+                (run.completed[0] ?? 0) > 0,
+            ) &&
+            runs.some(
+              (run) =>
+                run.overlapping.every((count) => count > 0) &&
+                (run.completed[1] ?? 0) > 0,
+            )
+          : runs.some(
+              (run) =>
+                run.overlapping.every((count) => count > 0) &&
+                run.completed.every((count) => count > 0),
+            );
+        expect(overlapSatisfied).toBe(true);
+        const minDoubleCommits = runCount >= 60 ? 3 : 1;
         expect(
-          runs.some(
-            (run) =>
-              run.overlapping.every((count) => count > 0) &&
-              run.completed.some((count) => count > 0),
-          ),
-        ).toBe(true);
-        expect(runs.some((run) => run.committed === 2)).toBe(true);
+          runs.filter((run) => run.committed === 2).length,
+        ).toBeGreaterThanOrEqual(minDoubleCommits);
       },
-      propertyTestTimeout(240_000),
     );
   },
 );
@@ -983,4 +1114,79 @@ it("accepts split visibility under per-call checks while rejecting a lost guarde
       false,
     ),
   ).toThrow(/no per-call visibility explains outcome/u);
+});
+
+it("classifies finding 1 deadlocks and rejects any other 40P01 or 55P03", () => {
+  const pids = [100, 101] as const;
+  const statement = `${FINDING_1_STATEMENT_PREFIX} ("ordinal") AS (VALUES ($1))`;
+  const detail =
+    "Process 100 waits for ShareLock on transaction 10; blocked by process 101.\nProcess 101 waits for ShareLock on transaction 11; blocked by process 100.";
+  const waits: readonly Wait[] = [
+    {
+      pid: 100,
+      blocker: 101,
+      query: statement,
+      blocking_query: statement,
+      locktype: "transactionid",
+      mode: "ShareLock",
+      transactionid: "10",
+    },
+    {
+      pid: 101,
+      blocker: 100,
+      query: statement,
+      blocking_query: statement,
+      locktype: "transactionid",
+      mode: "ShareLock",
+      transactionid: "11",
+    },
+  ];
+  const finding1: ServerError = {
+    transaction: 2,
+    attempt: 1,
+    statement,
+    code: "40P01",
+    detail,
+    message: "deadlock detected",
+  };
+  expect(classifyLockConflict(finding1, pids, waits)).toBe(FINDING_1_LABEL);
+  expect(
+    classifyLockConflict(
+      { ...finding1, statement: 'INSERT INTO "typegraph_edges" VALUES ($1)' },
+      pids,
+      waits,
+    ),
+  ).toBeUndefined();
+  expect(
+    classifyLockConflict(
+      finding1,
+      pids,
+      waits.map((wait, index) =>
+        index === 1 ?
+          { ...wait, query: 'INSERT INTO "typegraph_edges" VALUES ($1)' }
+        : wait,
+      ),
+    ),
+  ).toBeUndefined();
+  expect(
+    classifyLockConflict(
+      {
+        ...finding1,
+        detail:
+          "Process 100 waits for ExclusiveLock on tuple (0,1); blocked by process 101.\nProcess 101 waits for ShareLock on transaction 11; blocked by process 100.",
+      },
+      pids,
+      waits,
+    ),
+  ).toBeUndefined();
+  expect(
+    classifyLockConflict(finding1, pids, waits.slice(0, 1)),
+  ).toBeUndefined();
+  expect(
+    classifyLockConflict(
+      { ...finding1, code: "55P03", message: "could not obtain lock" },
+      pids,
+      waits,
+    ),
+  ).toBeUndefined();
 });
