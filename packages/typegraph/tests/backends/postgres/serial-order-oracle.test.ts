@@ -307,18 +307,36 @@ function matchesSnapshot(
 
 const FINDING_1_STATEMENT_PREFIX = 'WITH "node_post_claim_values"';
 const FINDING_1_LABEL = "unmodeled: finding 1 (node id vs unique claim)";
+const CALLER_ORDER_LABEL = "caller-order (expected, retried)";
 const DEADLOCK_DETAIL_LINE =
-  /^Process (\d+) waits for ShareLock on transaction \d+; blocked by process (\d+)\.$/u;
+  /^Process (\d+) waits for ShareLock on transaction (\d+); blocked by process (\d+)\.$/u;
 
-type Race = "snapshot" | "generated" | "guard" | "unique" | "retry" | "cycle";
+type Race =
+  | "snapshot"
+  | "generated"
+  | "guard"
+  | "unique"
+  | "retry"
+  | "cycle"
+  | "callerOrder";
 type Failure = Readonly<{ transaction: number; name: string; code?: string }>;
 type ServerError = Readonly<{
   transaction: number;
   attempt: number;
+  stepIndex?: number | undefined;
   statement: string;
   code: string;
   detail?: string | undefined;
   message: string;
+}>;
+type AcquiredRowLock = Readonly<{
+  transaction: 1 | 2;
+  attempt: number;
+  transactionid: string;
+  row: string;
+  kind: string;
+  id: string;
+  stepIndex: number;
 }>;
 type Report = Readonly<{
   race: Race;
@@ -332,6 +350,7 @@ type Report = Readonly<{
   waits: number;
   serializationFailures: number;
   finding1Deadlocks: number;
+  callerOrderDeadlocks: number;
   lockClassifications: readonly string[];
   deliberateRollback: boolean;
   serverErrors: readonly ServerError[];
@@ -364,7 +383,50 @@ type Wait = Readonly<{
   locktype: string;
   mode: string;
   transactionid: string;
+  row?: string | undefined;
+  waiterAttempt?: number | undefined;
+  waiterStep?: number | undefined;
+  blockerAttempt?: number | undefined;
 }>;
+
+function parseDeadlockCycle(
+  detail: string | undefined,
+  pids: readonly [number, number],
+): Readonly<{ tx1Xid: string; tx2Xid: string }> | undefined {
+  const lines = (detail ?? "")
+    .trim()
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (lines.length !== 2) return undefined;
+  const edges = lines.map((line) => {
+    const match = DEADLOCK_DETAIL_LINE.exec(line);
+    return match === null ? undefined : (
+        ({
+          waiter: Number(match[1]),
+          xid: match[2] ?? "",
+          blocker: Number(match[3]),
+        } as const)
+      );
+  });
+  const [firstEdge, secondEdge] = edges;
+  if (firstEdge === undefined || secondEdge === undefined) return undefined;
+  if (
+    firstEdge.waiter === secondEdge.waiter ||
+    firstEdge.waiter !== secondEdge.blocker ||
+    secondEdge.waiter !== firstEdge.blocker ||
+    firstEdge.xid.length === 0 ||
+    secondEdge.xid.length === 0 ||
+    firstEdge.xid === secondEdge.xid
+  )
+    return undefined;
+  const [firstPid, secondPid] = pids;
+  if (firstEdge.waiter === firstPid && secondEdge.waiter === secondPid)
+    return { tx1Xid: secondEdge.xid, tx2Xid: firstEdge.xid };
+  if (firstEdge.waiter === secondPid && secondEdge.waiter === firstPid)
+    return { tx1Xid: firstEdge.xid, tx2Xid: secondEdge.xid };
+  return undefined;
+}
 
 function isFinding1Deadlock(
   error: ServerError,
@@ -374,29 +436,8 @@ function isFinding1Deadlock(
   if (error.code !== "40P01") return false;
   if (!error.statement.trimStart().startsWith(FINDING_1_STATEMENT_PREFIX))
     return false;
-  const lines = (error.detail ?? "")
-    .trim()
-    .split(/\r?\n/u)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
-  if (lines.length !== 2) return false;
-  const edges = lines.map((line) => {
-    const match = DEADLOCK_DETAIL_LINE.exec(line);
-    return match === null ? undefined : (
-        ([Number(match[1]), Number(match[2])] as const)
-      );
-  });
-  const [firstEdge, secondEdge] = edges;
-  if (firstEdge === undefined || secondEdge === undefined) return false;
-  const [waiterA, blockerA] = firstEdge;
-  const [waiterB, blockerB] = secondEdge;
-  if (waiterA === waiterB || waiterA !== blockerB || waiterB !== blockerA)
-    return false;
+  if (parseDeadlockCycle(error.detail, pids) === undefined) return false;
   const [firstPid, secondPid] = pids;
-  const matchesPids =
-    (waiterA === firstPid && waiterB === secondPid) ||
-    (waiterA === secondPid && waiterB === firstPid);
-  if (!matchesPids) return false;
   const hasWait = (waiter: number, blocker: number) =>
     waits.some(
       (wait) =>
@@ -409,34 +450,222 @@ function isFinding1Deadlock(
   return hasWait(firstPid, secondPid) && hasWait(secondPid, firstPid);
 }
 
+// Narrow caller-order proof: a 40P01 is caller-order ONLY when recorded
+// per-call evidence proves BOTH transactions held a distinct row lock acquired
+// in an earlier public call (smaller stepIndex) and blocked on the peer's held
+// row in a later public call (larger stepIndex), i.e. opposite row order across
+// public calls. Same-call cycles or incomplete evidence stay unexpected.
+function isCallerOrderDeadlock(
+  error: ServerError,
+  pids: readonly [number, number],
+  waits: readonly Wait[],
+  acquiredLocks: readonly AcquiredRowLock[],
+): boolean {
+  if (error.code !== "40P01") return false;
+  if (error.stepIndex === undefined) return false;
+  const cycle = parseDeadlockCycle(error.detail, pids);
+  if (cycle === undefined) return false;
+  const [firstPid, secondPid] = pids;
+  const tx1Waits = waits.filter(
+    (wait) =>
+      wait.pid === firstPid &&
+      wait.blocker === secondPid &&
+      wait.locktype === "transactionid" &&
+      wait.mode === "ShareLock" &&
+      wait.transactionid === cycle.tx2Xid &&
+      wait.row !== undefined &&
+      wait.waiterStep !== undefined &&
+      wait.waiterAttempt !== undefined &&
+      wait.blockerAttempt !== undefined,
+  );
+  const tx2Waits = waits.filter(
+    (wait) =>
+      wait.pid === secondPid &&
+      wait.blocker === firstPid &&
+      wait.locktype === "transactionid" &&
+      wait.mode === "ShareLock" &&
+      wait.transactionid === cycle.tx1Xid &&
+      wait.row !== undefined &&
+      wait.waiterStep !== undefined &&
+      wait.waiterAttempt !== undefined &&
+      wait.blockerAttempt !== undefined,
+  );
+  for (const tx1Wait of tx1Waits) {
+    for (const tx2Wait of tx2Waits) {
+      if (tx1Wait.row === undefined || tx2Wait.row === undefined) continue;
+      if (tx1Wait.waiterStep === undefined || tx2Wait.waiterStep === undefined)
+        continue;
+      if (tx1Wait.row === tx2Wait.row) continue;
+      const victimWait = error.transaction === 1 ? tx1Wait : tx2Wait;
+      if (
+        victimWait.waiterAttempt !== error.attempt ||
+        victimWait.waiterStep !== error.stepIndex
+      )
+        continue;
+      const tx1Held = acquiredLocks.find(
+        (lock) =>
+          lock.transaction === 1 &&
+          lock.attempt === tx2Wait.blockerAttempt &&
+          lock.transactionid === cycle.tx1Xid &&
+          lock.row === tx2Wait.row,
+      );
+      const tx2Held = acquiredLocks.find(
+        (lock) =>
+          lock.transaction === 2 &&
+          lock.attempt === tx1Wait.blockerAttempt &&
+          lock.transactionid === cycle.tx2Xid &&
+          lock.row === tx1Wait.row,
+      );
+      if (tx1Held === undefined || tx2Held === undefined) continue;
+      if (
+        tx1Held.stepIndex < tx1Wait.waiterStep &&
+        tx2Held.stepIndex < tx2Wait.waiterStep
+      )
+        return true;
+    }
+  }
+  return false;
+}
+
+type LockClassification = typeof FINDING_1_LABEL | typeof CALLER_ORDER_LABEL;
+
 function classifyLockConflict(
   error: ServerError,
   pids: readonly [number, number],
   waits: readonly Wait[],
-): typeof FINDING_1_LABEL | undefined {
+  acquiredLocks: readonly AcquiredRowLock[] = [],
+): LockClassification | undefined {
   if (error.code === "55P03") return undefined;
-  return isFinding1Deadlock(error, pids, waits) ? FINDING_1_LABEL : undefined;
+  if (isFinding1Deadlock(error, pids, waits)) return FINDING_1_LABEL;
+  if (isCallerOrderDeadlock(error, pids, waits, acquiredLocks))
+    return CALLER_ORDER_LABEL;
+  return undefined;
 }
+
+async function sampleHeldRowLocks(
+  observer: Pool,
+  graphId: string,
+  pid: number,
+  transaction: 1 | 2,
+  attempt: number,
+  stepIndex: number,
+  acquiredLocks: AcquiredRowLock[],
+) {
+  const result = await observer.query<{
+    xid: string;
+    relation: string;
+    ctid: string;
+    kind: string;
+    id: string;
+  }>(
+    `
+    WITH session_xid AS (
+      SELECT transactionid::text AS xid
+      FROM pg_locks
+      WHERE pid = $1 AND locktype = 'transactionid' AND granted
+      LIMIT 1
+    )
+    SELECT s.xid, 'typegraph_nodes'::regclass::text AS relation, n.ctid::text AS ctid, n.kind, n.id
+    FROM session_xid s
+    JOIN typegraph_nodes n ON n.graph_id = $2 AND n.xmax::text = s.xid
+    UNION ALL
+    SELECT s.xid, 'typegraph_edges'::regclass::text AS relation, e.ctid::text AS ctid, e.kind, e.id
+    FROM session_xid s
+    JOIN typegraph_edges e ON e.graph_id = $2 AND e.xmax::text = s.xid`,
+    [pid, graphId],
+  );
+  for (const entry of result.rows) {
+    const row = `${entry.relation}:${entry.ctid}`;
+    const alreadyRecorded = acquiredLocks.some(
+      (existing) =>
+        existing.transaction === transaction &&
+        existing.attempt === attempt &&
+        existing.transactionid === entry.xid &&
+        existing.row === row,
+    );
+    if (!alreadyRecorded) {
+      acquiredLocks.push({
+        transaction,
+        attempt,
+        transactionid: entry.xid,
+        row,
+        kind: entry.kind,
+        id: entry.id,
+        stepIndex,
+      });
+    }
+  }
+}
+
+type RawWait = Readonly<{
+  pid: number;
+  blocker: number;
+  query: string;
+  blocking_query: string;
+  locktype: string;
+  mode: string;
+  transactionid: string;
+  relation: string | null;
+  page: number | null;
+  tuple: number | null;
+}>;
 async function observe(
   observer: Pool,
-  pids: readonly number[],
+  pids: readonly [number, number],
   done: () => boolean,
   release: () => void,
   waits: Wait[],
+  attempts: readonly [number, number],
+  activeStep: readonly [number | undefined, number | undefined],
 ) {
   const deadline = Date.now() + 10_000;
   while (!done() && Date.now() < deadline) {
-    const result = await observer.query<Wait>(
+    const result = await observer.query<RawWait>(
       `
-   SELECT a.pid, b.pid AS blocker, a.query, b.query AS blocking_query, l.locktype, l.mode, l.transactionid
+   SELECT a.pid, b.pid AS blocker, a.query, b.query AS blocking_query,
+          l.locktype, l.mode, l.transactionid::text AS transactionid,
+          COALESCE(l.relation, t.relation)::regclass::text AS relation,
+          COALESCE(l.page, t.page) AS page,
+          COALESCE(l.tuple, t.tuple) AS tuple
    FROM pg_stat_activity a JOIN pg_locks l ON l.pid=a.pid AND NOT l.granted
    JOIN pg_stat_activity b ON b.pid=ANY(pg_blocking_pids(a.pid))
+   LEFT JOIN pg_locks t
+     ON t.pid=a.pid AND t.locktype='tuple' AND t.granted AND t.mode<>'SIReadLock'
    WHERE a.pid=ANY($1) AND b.pid=ANY($1) AND a.wait_event_type='Lock'`,
       [pids],
     );
-    for (const row of result.rows) {
+    for (const raw of result.rows) {
+      const waiterIndex =
+        raw.pid === pids[0] ? 0
+        : raw.pid === pids[1] ? 1
+        : undefined;
+      const blockerIndex =
+        raw.blocker === pids[0] ? 0
+        : raw.blocker === pids[1] ? 1
+        : undefined;
+      const row: Wait = {
+        pid: raw.pid,
+        blocker: raw.blocker,
+        query: raw.query,
+        blocking_query: raw.blocking_query,
+        locktype: raw.locktype,
+        mode: raw.mode,
+        transactionid: raw.transactionid,
+        ...(raw.relation !== null && raw.page !== null && raw.tuple !== null ?
+          { row: `${raw.relation}:(${raw.page},${raw.tuple})` }
+        : {}),
+        ...(waiterIndex === undefined ?
+          {}
+        : {
+            waiterAttempt: attempts[waiterIndex],
+            waiterStep: activeStep[waiterIndex],
+          }),
+        ...(blockerIndex === undefined ?
+          {}
+        : { blockerAttempt: attempts[blockerIndex] }),
+      };
       if (!waits.some((wait) => isDeepStrictEqual(wait, row))) waits.push(row);
-      if (row.pid === pids[1]) release();
+      if (raw.pid === pids[1]) release();
     }
     await setImmediate();
   }
@@ -454,7 +683,7 @@ beforeAll(async () => {
     max: 1,
     application_name: "serial_oracle_second",
   });
-  const observer = new Pool({ connectionString: databaseUrl, max: 1 });
+  const observer = new Pool({ connectionString: databaseUrl, max: 3 });
   pools = [first, second, observer];
   await observer.query(generatePostgresMigrationSQL());
 });
@@ -484,6 +713,10 @@ function summarizeReports(subset: readonly Report[]) {
     deadlocks: codes.filter((code) => code === "40P01").length,
     [FINDING_1_LABEL]: subset.reduce(
       (sum, report) => sum + report.finding1Deadlocks,
+      0,
+    ),
+    [CALLER_ORDER_LABEL]: subset.reduce(
+      (sum, report) => sum + report.callerOrderDeadlocks,
       0,
     ),
     unavailable: codes.filter((code) => code === "55P03").length,
@@ -560,17 +793,24 @@ async function checkRun(
   const releaseHolder = createGate();
   const secondSettled = createGate();
   const firstWritten = createGate();
+  const firstLocked = createGate();
+  const secondLocked = createGate();
   const start = createGate();
   const open = new Set<number>();
   const attempts: [number, number] = [0, 0];
+  const activeStep: [number | undefined, number | undefined] = [
+    undefined,
+    undefined,
+  ];
   const overlapping: [number, number] = [0, 0];
   const completed: [number, number] = [0, 0];
   const failures: Failure[] = [];
   const serverErrors: ServerError[] = [];
   const waits: Wait[] = [];
+  const acquiredLocks: AcquiredRowLock[] = [];
   const generated = race === "generated";
   const bodies =
-    race === "cycle" ?
+    race === "cycle" || race === "callerOrder" ?
       ([
         extras.filter((_, index) => index % 2 === 0),
         extras.filter((_, index) => index % 2 === 1),
@@ -595,6 +835,7 @@ async function checkRun(
         serverErrors.push({
           transaction: index + 1,
           attempt: attempts[index],
+          stepIndex: activeStep[index],
           statement,
           code,
           detail,
@@ -633,6 +874,7 @@ async function checkRun(
       firstPid === secondPid
     )
       throw new Error("expected two pinned sessions");
+    const sessionPids = [firstPid, secondPid] as const;
     const stores = [firstStore, secondStore] as const;
     const execute = async (index: 0 | 1): Promise<Commit | undefined> => {
       try {
@@ -648,7 +890,8 @@ async function checkRun(
               if (initial) {
                 if (open.size === 2) start.open();
                 await start.opened;
-                if (!generated && index === 1) await firstWritten.opened;
+                if (!generated && race !== "callerOrder" && index === 1)
+                  await firstWritten.opened;
               }
               const output: unknown[] = [];
               for (const [position, step] of steps.entries()) {
@@ -658,11 +901,36 @@ async function checkRun(
                   position < steps.length - 1 &&
                   open.size === 2;
                 if (measured) overlapping[index] += 1;
-                output.push(
-                  normalizePublicValue(await runAtomic(transaction, step)),
-                );
+                activeStep[index] = position;
+                try {
+                  output.push(
+                    normalizePublicValue(await runAtomic(transaction, step)),
+                  );
+                } finally {
+                  activeStep[index] = undefined;
+                }
                 if (measured && open.has(1 - index)) completed[index] += 1;
-                if (!generated && initial && index === 0 && position === 0) {
+                await sampleHeldRowLocks(
+                  observer,
+                  graph.id,
+                  sessionPids[index],
+                  index === 0 ? 1 : 2,
+                  attempts[index],
+                  position,
+                  acquiredLocks,
+                );
+                if (race === "callerOrder" && initial && position === 0) {
+                  if (index === 0) firstLocked.open();
+                  else secondLocked.open();
+                  await firstLocked.opened;
+                  await secondLocked.opened;
+                } else if (
+                  !generated &&
+                  race !== "callerOrder" &&
+                  initial &&
+                  index === 0 &&
+                  position === 0
+                ) {
                   firstWritten.open();
                   if (race === "snapshot") await secondSettled.opened;
                   else await releaseHolder.opened;
@@ -670,6 +938,7 @@ async function checkRun(
               }
               return output;
             } finally {
+              activeStep[index] = undefined;
               open.delete(index);
               if (index === 0) firstWritten.open();
             }
@@ -687,6 +956,8 @@ async function checkRun(
         if (index === 1) secondSettled.open();
         start.open();
         firstWritten.open();
+        firstLocked.open();
+        secondLocked.open();
         releaseHolder.open();
       }
     };
@@ -697,10 +968,12 @@ async function checkRun(
     try {
       await observe(
         observer,
-        [firstPid, secondPid],
+        sessionPids,
         () => done,
         releaseHolder.open,
         waits,
+        attempts,
+        activeStep,
       );
     } finally {
       releaseHolder.open();
@@ -730,20 +1003,34 @@ async function checkRun(
     // but it has no identity enablement, no hard node deletes (store.delete is
     // soft), and no provenance claims, so none of the ledgered KNOWN_DEADLOCKS
     // entries can occur. Classify every 40P01/55P03 against finding 1's exact
-    // signature and fail immediately on any other deadlock or lock-unavailable.
+    // signature or the narrow cross-call caller-order evidence rules, and fail
+    // immediately on any other deadlock or lock-unavailable.
     const lockConflicts = serverErrors.filter(
       (error) => error.code === "40P01" || error.code === "55P03",
     );
-    const lockClassifications: string[] = [];
+    const lockClassifications: LockClassification[] = [];
     const unexpectedLockConflicts: ServerError[] = [];
+    const unretriedCallerOrder: ServerError[] = [];
+    let finding1Deadlocks = 0;
+    let callerOrderDeadlocks = 0;
     for (const conflict of lockConflicts) {
       const classification = classifyLockConflict(
         conflict,
-        [firstPid, secondPid],
+        sessionPids,
         waits,
+        acquiredLocks,
       );
       if (classification === undefined) unexpectedLockConflicts.push(conflict);
-      else lockClassifications.push(classification);
+      else {
+        lockClassifications.push(classification);
+        if (classification === FINDING_1_LABEL) finding1Deadlocks += 1;
+        else {
+          callerOrderDeadlocks += 1;
+          const totalAttempts = attempts[conflict.transaction - 1] ?? 0;
+          if (conflict.attempt < 3 && totalAttempts <= conflict.attempt)
+            unretriedCallerOrder.push(conflict);
+        }
+      }
     }
     const report: Report = {
       race,
@@ -758,16 +1045,22 @@ async function checkRun(
       serializationFailures: serverErrors.filter(
         (error) => error.code === "40001",
       ).length,
-      finding1Deadlocks: lockClassifications.length,
+      finding1Deadlocks,
+      callerOrderDeadlocks,
       lockClassifications,
       deliberateRollback,
       serverErrors,
     };
     reports.push(report);
     process.stdout.write(`serial run ${JSON.stringify(report)}\n`);
-    if (lockClassifications.length > 0) {
+    if (finding1Deadlocks > 0) {
       process.stdout.write(
         `${FINDING_1_LABEL} ${JSON.stringify({ setup, bodies, pids, waits, serverErrors })}\n`,
+      );
+    }
+    if (callerOrderDeadlocks > 0) {
+      process.stdout.write(
+        `${CALLER_ORDER_LABEL} ${JSON.stringify({ setup, bodies, pids, waits, acquiredLocks, serverErrors })}\n`,
       );
     }
     if (unexpectedLockConflicts.length > 0) {
@@ -776,12 +1069,14 @@ async function checkRun(
           unexpectedLockConflicts,
           pids,
           waits,
+          acquiredLocks,
           setup,
           bodies,
           serverErrors,
         })}`,
       );
     }
+    expect(unretriedCallerOrder).toEqual([]);
     expect(deliberateRollback).toBe(true);
     const actual: Observation["state"] = normalizePublicValue({
       nodes: [
@@ -959,6 +1254,52 @@ describe.runIf(process.env["POSTGRES_URL"])(
       },
     );
 
+    it("classifies and retries a deterministic cross-call caller-order deadlock with a serial outcome", async () => {
+      const report = await checkRun(
+        false,
+        [
+          { kind: "updateNode", node: "User", id: "user-1", label: "beta" },
+          {
+            kind: "updateNode",
+            node: "Article",
+            id: "article-1",
+            label: "gamma",
+          },
+          {
+            kind: "updateNode",
+            node: "Article",
+            id: "article-1",
+            label: "beta",
+          },
+          { kind: "updateNode", node: "User", id: "user-1", label: "gamma" },
+        ],
+        "callerOrder",
+        [
+          {
+            kind: "createNode",
+            node: "User",
+            id: "user-1",
+            key: "u1",
+            label: "alpha",
+          },
+          {
+            kind: "createNode",
+            node: "Article",
+            id: "article-1",
+            key: "a1",
+            label: "alpha",
+          },
+        ],
+        "serializable",
+      );
+      expect(report.serverErrors.map((error) => error.code)).toContain("40P01");
+      expect(report.callerOrderDeadlocks).toBe(1);
+      expect(report.finding1Deadlocks).toBe(0);
+      expect(report.lockClassifications).toEqual([CALLER_ORDER_LABEL]);
+      expect(report.attempts.some((count) => count >= 2)).toBe(true);
+      expect(report.committed).toBe(2);
+    });
+
     // PostgreSQL recorded capture requires READ COMMITTED (limitations.md:1113).
     const generatedModeSummaries = new Map<
       string,
@@ -1033,7 +1374,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
                 run.completed.every((count) => count > 0),
             );
         const doubleCommits = summary.histogram[2] ?? 0;
-        const modeCounts = `${isolation} (history=${String(history)}): doubleCommits=${doubleCommits}/${summary.runs}, histogram=${summary.histogram.join("/")}, twoWayOverlap=${summary.bothCompletedOverlap}, completions=[T1:${summary.t1CompletedOverlap},T2:${summary.t2CompletedOverlap}], 40001=${summary.serialization}, 40P01=${summary.deadlocks}`;
+        const modeCounts = `${isolation} (history=${String(history)}): doubleCommits=${doubleCommits}/${summary.runs}, histogram=${summary.histogram.join("/")}, twoWayOverlap=${summary.bothCompletedOverlap}, completions=[T1:${summary.t1CompletedOverlap},T2:${summary.t2CompletedOverlap}], 40001=${summary.serialization}, 40P01=${summary.deadlocks} (finding1=${summary[FINDING_1_LABEL]}, callerOrder=${summary[CALLER_ORDER_LABEL]})`;
         expect(overlapSatisfied, `overlap guard failed for ${modeCounts}`).toBe(
           true,
         );
@@ -1063,7 +1404,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
         return `${key}=${doubleCommits}/${runs}`;
       });
       const minPooledDoubleCommits = pooledSummary.runs >= 180 ? 10 : 1;
-      const pooledDiagnostics = `pooled=${pooledDoubleCommits}/${pooledSummary.runs}, histogram=${pooledSummary.histogram.join("/")}, perMode=[${perModeCounts.join(", ")}]`;
+      const pooledDiagnostics = `pooled=${pooledDoubleCommits}/${pooledSummary.runs}, histogram=${pooledSummary.histogram.join("/")}, perMode=[${perModeCounts.join(", ")}], 40001=${pooledSummary.serialization}, 40P01=${pooledSummary.deadlocks} (finding1=${pooledSummary[FINDING_1_LABEL]}, callerOrder=${pooledSummary[CALLER_ORDER_LABEL]})`;
       (task.meta as Record<string, unknown>)["serialOracle"] = {
         ...pooledSummary,
         perMode: Object.fromEntries(
@@ -1236,6 +1577,146 @@ it("classifies finding 1 deadlocks and rejects any other 40P01 or 55P03", () => 
       { ...finding1, code: "55P03", message: "could not obtain lock" },
       pids,
       waits,
+    ),
+  ).toBeUndefined();
+});
+
+it("classifies cross-call caller-order deadlocks and rejects same-call or incomplete evidence", () => {
+  const pids = [200, 201] as const;
+  const statement =
+    'SELECT * FROM "typegraph_nodes" WHERE graph_id = $1 AND kind = $2 AND id = $3 FOR UPDATE';
+  const detail =
+    "Process 201 waits for ShareLock on transaction 501; blocked by process 200.\nProcess 200 waits for ShareLock on transaction 502; blocked by process 201.";
+  const waits: readonly Wait[] = [
+    {
+      pid: 200,
+      blocker: 201,
+      query: statement,
+      blocking_query: statement,
+      locktype: "transactionid",
+      mode: "ShareLock",
+      transactionid: "502",
+      row: "typegraph_nodes:(0,4)",
+      waiterAttempt: 1,
+      waiterStep: 1,
+      blockerAttempt: 1,
+    },
+    {
+      pid: 201,
+      blocker: 200,
+      query: statement,
+      blocking_query: statement,
+      locktype: "transactionid",
+      mode: "ShareLock",
+      transactionid: "501",
+      row: "typegraph_nodes:(0,2)",
+      waiterAttempt: 1,
+      waiterStep: 2,
+      blockerAttempt: 1,
+    },
+  ];
+  const acquiredLocks: readonly AcquiredRowLock[] = [
+    {
+      transaction: 1,
+      attempt: 1,
+      transactionid: "501",
+      row: "typegraph_nodes:(0,2)",
+      kind: "User",
+      id: "user-1",
+      stepIndex: 0,
+    },
+    {
+      transaction: 2,
+      attempt: 1,
+      transactionid: "502",
+      row: "typegraph_nodes:(0,4)",
+      kind: "Article",
+      id: "article-1",
+      stepIndex: 0,
+    },
+  ];
+  const callerOrderError: ServerError = {
+    transaction: 2,
+    attempt: 1,
+    stepIndex: 2,
+    statement,
+    code: "40P01",
+    detail,
+    message: "deadlock detected",
+  };
+  expect(
+    classifyLockConflict(callerOrderError, pids, waits, acquiredLocks),
+  ).toBe(CALLER_ORDER_LABEL);
+  // Same-call cycle: T1's held lock came from the same step that waits.
+  expect(
+    classifyLockConflict(
+      callerOrderError,
+      pids,
+      waits,
+      acquiredLocks.map((lock) =>
+        lock.transaction === 1 ? { ...lock, stepIndex: 1 } : lock,
+      ),
+    ),
+  ).toBeUndefined();
+  // Same-call cycle: T2's held lock came from the same step that waits.
+  expect(
+    classifyLockConflict(
+      callerOrderError,
+      pids,
+      waits,
+      acquiredLocks.map((lock) =>
+        lock.transaction === 2 ? { ...lock, stepIndex: 2 } : lock,
+      ),
+    ),
+  ).toBeUndefined();
+  // Same-call cycle inside step 0 for both transactions.
+  expect(
+    classifyLockConflict(
+      { ...callerOrderError, stepIndex: 0 },
+      pids,
+      waits.map((wait) => ({ ...wait, waiterStep: 0 })),
+      acquiredLocks,
+    ),
+  ).toBeUndefined();
+  // Incomplete evidence: missing acquisition record for one or both sides.
+  expect(
+    classifyLockConflict(callerOrderError, pids, waits, []),
+  ).toBeUndefined();
+  expect(
+    classifyLockConflict(
+      callerOrderError,
+      pids,
+      waits,
+      acquiredLocks.slice(0, 1),
+    ),
+  ).toBeUndefined();
+  // Incomplete evidence: missing waited row identity from pg_locks.
+  expect(
+    classifyLockConflict(
+      callerOrderError,
+      pids,
+      waits.map((wait, index) =>
+        index === 0 ? { ...wait, row: undefined } : wait,
+      ),
+      acquiredLocks,
+    ),
+  ).toBeUndefined();
+  // Same row on both waits (not opposite row order).
+  expect(
+    classifyLockConflict(
+      callerOrderError,
+      pids,
+      waits.map((wait) => ({ ...wait, row: "typegraph_nodes:(0,2)" })),
+      acquiredLocks,
+    ),
+  ).toBeUndefined();
+  // Any 55P03 still fails even when caller-order acquisitions exist.
+  expect(
+    classifyLockConflict(
+      { ...callerOrderError, code: "55P03", message: "could not obtain lock" },
+      pids,
+      waits,
+      acquiredLocks,
     ),
   ).toBeUndefined();
 });
