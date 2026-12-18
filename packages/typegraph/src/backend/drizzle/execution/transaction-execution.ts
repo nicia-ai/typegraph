@@ -375,42 +375,6 @@ export function admitNativeBatchDispatch(
   return admitExecutionDispatch(execution, "effect");
 }
 
-/** Admits one compiled statement and returns its dispatch kind. */
-export function admitCompiledDispatch(
-  execution: Execution,
-  compiled: Readonly<{ sql: string }>,
-): DispatchKind | undefined {
-  const record = transactionRecord(execution);
-  if (record === undefined) return undefined;
-  const kind = classifyDispatchSql(compiled.sql);
-  return admitExecutionDispatch(
-    execution,
-    kind,
-    kind === "control" ? takeCleanupGrant(record, compiled) : undefined,
-  );
-}
-
-/**
- * Admits one uncompiled statement whose leading SQL text is `sqlText`, with
- * the cleanup grant `query` itself carries.
- */
-export function admitQueryDispatch(
-  execution: Execution,
-  query: object,
-  sqlText: string,
-): DispatchKind | undefined {
-  const record = transactionRecord(execution);
-  if (record === undefined) return undefined;
-  const kind = classifyDispatchSql(sqlText);
-  return admitExecutionDispatch(
-    execution,
-    kind,
-    kind === "control" ?
-      resolveCleanupGrant(record, query)
-    : undefined,
-  );
-}
-
 /**
  * Grants `compiled`, a savepoint unit's own `ROLLBACK TO` or `RELEASE`, that
  * unit's token for its next admission on `execution`: the owning unit's
