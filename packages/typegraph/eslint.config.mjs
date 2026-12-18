@@ -644,6 +644,10 @@ export const DRIZZLE_ZONE = [
     reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
   },
   {
+    file: "src/backend/drizzle/operations/precompiled-node-write.ts",
+    reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
+  },
+  {
     file: "src/backend/drizzle/operations/schema.ts",
     reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
   },
@@ -1328,7 +1332,7 @@ const LINT_BLOCKS = [
 
 // The zone ban applies to every `src`/`tests/reference` block above by
 // default (installed alongside SOURCE_WIDE_RESTRICTIONS at every one of
-// those spreads); these generated blocks are what EXEMPTS the 30 real
+// those spreads); these generated blocks are what EXEMPTS the 37 real
 // Drizzle importers, and only from the zone ban itself — every other
 // guardrail their covering block installed stays in force. Appended last so
 // flat config's "last block wins" makes them authoritative for exactly

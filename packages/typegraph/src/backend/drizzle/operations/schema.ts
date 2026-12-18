@@ -1,4 +1,4 @@
-import { type SQL, sql } from "drizzle-orm";
+import { type Placeholder, type SQL, sql } from "drizzle-orm";
 
 import type {
   InsertSchemaParams,
@@ -74,13 +74,14 @@ export function buildGetActiveSchema(
   tables: Tables,
   graphId: string,
   dialect: SqlDialect = "sqlite",
+  graphIdPlaceholder?: Placeholder,
 ): SQL {
   const { schemaVersions } = tables;
   const strategy = SCHEMA_DIALECT_STRATEGIES[dialect];
 
   return sql`
     SELECT * FROM ${schemaVersions}
-    WHERE ${schemaVersions.graphId} = ${graphId}
+    WHERE ${schemaVersions.graphId} = ${graphIdPlaceholder ?? graphId}
       AND ${schemaVersions.isActive} = ${strategy.booleanLiteral(true)}
   `;
 }
