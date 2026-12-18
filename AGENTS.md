@@ -404,6 +404,21 @@ These rules are each distilled from a recurring class of real defects:
   this is not a style preference: calling a `Pick<TransactionBackend, …>`
   fragment `commonBackend` made the guardrail fire on a primitive construction,
   and calling a real backend `members` would make it silent on a real copy.
+- **A fast path ships with its slow path as oracle.** Every cache, fused
+  command, or reuse path keeps a test that runs generated inputs through both
+  the optimised path and the portable path it stands in for, and compares the
+  SQL sent (normalised text and parameters, in order) and the resulting
+  state. The test ships with a mutation check: break the fast path in one
+  field, show the oracle report the divergence, and commit that check with
+  the test. A fast path is only ever an optimization; a test of the fast path
+  alone certifies its current output, not that it equals what the slow path
+  would have done. The exemplars are the surface reuse slow-path oracle
+  (`tests/formal/surface-reuse-slow-path-oracle.test.ts`), which runs
+  generated transaction sequences through the reused recorded write surface
+  and the per-write overlay a custom backend takes, and the cached-equals-fresh
+  property of the node write SQL cache
+  (`tests/property/precompiled-node-write.test.ts`), which checks every cached
+  statement shape against a fresh Drizzle build.
 
 # Error Handling
 

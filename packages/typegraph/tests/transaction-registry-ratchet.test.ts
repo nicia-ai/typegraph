@@ -283,6 +283,11 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
     keyedBy: "other",
     reason: "KindRegistry.",
   },
+  "store/recorded-capture/write-touch.ts#surfaces": {
+    keyedBy: "other",
+    reason:
+      "One Store's recorded write surfaces, keyed by a lazy bundled factory's member-shape token (a null-prototype object, not a backend). A surface holds no transaction state; eligibility is re-decided for every transaction.",
+  },
 };
 
 /**

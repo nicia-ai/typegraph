@@ -21,7 +21,7 @@ const REGISTRY_KEY = typeGraphGlobalSymbol("native-transaction-registry");
 // Bump when the shared record or any of its payloads changes incompatibly.
 // That includes NativeTransactionState as later slices add or reinterpret
 // fields, as well as the kind and meaning of the identity evidence in each map.
-const REGISTRY_LAYOUT = 15;
+const REGISTRY_LAYOUT = 16;
 
 type BundledMemberFunction = (...args: readonly unknown[]) => unknown;
 
@@ -41,6 +41,52 @@ interface FastBundledCommandPortBrandConstructor {
   new (port: object): object;
   readonly has: (port: object) => boolean;
 }
+
+/**
+ * The functions of a long-lived transaction surface: built once per Store and
+ * unmutated bundled base, holding no transaction. Each takes the state of the
+ * transaction it acts for as its first argument; only a view supplies it.
+ */
+export type TransactionSurfaceFunctions = Readonly<{
+  session: (state: never) => string;
+  execute: (state: never, command: never, context: never) => Promise<unknown>;
+  members: Readonly<
+    Record<
+      string,
+      (state: never, first: never, second: never) => Promise<unknown>
+    >
+  >;
+}>;
+
+/**
+ * A surface's functions take the surface's own state type. A view passes back
+ * exactly the state it was built with, so the call is typed once, here.
+ */
+type SurfaceStateCall<Arguments extends readonly unknown[]> = (
+  state: object,
+  ...args: Arguments
+) => Promise<unknown>;
+
+interface BundledSurfaceBrandConstructor {
+  new (surface: object): object;
+  readonly has: (surface: object) => boolean;
+}
+
+/**
+ * Builds and recognizes transaction surface views. A view is the only object
+ * that pairs a surface with a transaction's state; nothing else can.
+ */
+type TransactionSurfaceViews = Readonly<{
+  /** One frozen view of `surface` for one transaction's `state`. */
+  create: (surface: TransactionSurfaceFunctions, state: object) => object;
+  /** Whether `value` is a view: its private brand, read without a weak lookup. */
+  has: (value: object) => boolean;
+  /**
+   * Adds to `into`, for every member of `view`'s surface, a receiver-free
+   * function acting through `view`: with its state, and no other.
+   */
+  bindMembers: (view: object, into: Record<string, unknown>) => void;
+}>;
 
 /**
  * What one bind records: the native transaction (or token) it runs on, and
@@ -97,6 +143,13 @@ type NativeTransactionRegistry = Readonly<{
   bundledFrozenStrategyObjects: WeakSet<object>;
   bundledCommandPorts: WeakSet<object>;
   fastBundledCommandPortBrand: FastBundledCommandPortBrandConstructor;
+  /**
+   * Mints a surface built over an unmutated bundled base, once, at its
+   * construction: stamps a private brand on it and freezes it. Only a minted
+   * surface gets a view.
+   */
+  bundledSurfaceBrand: BundledSurfaceBrandConstructor;
+  transactionSurfaceViews: TransactionSurfaceViews;
   lazySavepointResolvers: {
     current?: LazySavepointResolver;
     moduleToken?: object;
@@ -162,6 +215,86 @@ function createNativeTransactionRegistry(): NativeTransactionRegistry {
     }
   }
 
+  // Brands the fresh surface it is constructed over and freezes it, as the
+  // command-port brand does: read back without a weak lookup.
+  class BundledSurfaceBrand extends BrandTarget {
+    readonly #minted = true;
+
+    constructor(surface: object) {
+      super(surface);
+      Object.freeze(this);
+    }
+
+    static has(surface: object): boolean {
+      return #minted in surface;
+    }
+  }
+
+  // One view per surface and transaction. Its two private fields are written
+  // once, here, and the view is frozen: it never rebinds to another state,
+  // and no property of it, its prototype or its members leads to the surface.
+  // Spread, Object.assign, Object.create and Proxy carry neither field, so a
+  // copy is not a view.
+  class TransactionSurfaceView {
+    readonly #surface: TransactionSurfaceFunctions;
+    readonly #state: object;
+    /** Receiver-free, as `GraphCommandPort.execute` is declared. */
+    readonly execute: (command: never, context: never) => Promise<unknown>;
+
+    constructor(surface: TransactionSurfaceFunctions, state: object) {
+      this.#surface = surface;
+      this.#state = state;
+      const execute = surface.execute as SurfaceStateCall<[never, never]>;
+      this.execute = (command, context) => execute(state, command, context);
+      Object.freeze(this);
+    }
+
+    get session(): string {
+      return (this.#surface.session as (state: object) => string)(this.#state);
+    }
+
+    static has(value: object): boolean {
+      return #surface in value;
+    }
+
+    static bindMembers(
+      view: TransactionSurfaceView,
+      into: Record<string, unknown>,
+    ): void {
+      const state = view.#state;
+      const members = view.#surface.members;
+      for (const key of Object.keys(members)) {
+        const call = members[key] as SurfaceStateCall<[never, never]>;
+        into[key] = (first: never, second: never) => call(state, first, second);
+      }
+    }
+  }
+  // An instance must not hand out its constructor: a view is built only
+  // through `transactionSurfaceViews.create`, which refuses an unregistered
+  // surface.
+  Reflect.deleteProperty(TransactionSurfaceView.prototype, "constructor");
+  Object.freeze(TransactionSurfaceView.prototype);
+
+  const transactionSurfaceViews: TransactionSurfaceViews = Object.freeze({
+    create(surface: TransactionSurfaceFunctions, state: object): object {
+      if (!BundledSurfaceBrand.has(surface)) {
+        throw new ConfigurationError(
+          "A transaction surface view needs a surface minted over a bundled base.",
+        );
+      }
+      return new TransactionSurfaceView(surface, state);
+    },
+    has(value: object): boolean {
+      return TransactionSurfaceView.has(value);
+    },
+    bindMembers(view: object, into: Record<string, unknown>): void {
+      if (!TransactionSurfaceView.has(view)) {
+        throw new ConfigurationError("Not a transaction surface view.");
+      }
+      TransactionSurfaceView.bindMembers(view as TransactionSurfaceView, into);
+    },
+  });
+
   const registry: NativeTransactionRegistry = {
     layout: REGISTRY_LAYOUT,
     derivationSources: new WeakMap<object, object>(),
@@ -196,6 +329,8 @@ function createNativeTransactionRegistry(): NativeTransactionRegistry {
     bundledFrozenStrategyObjects: new WeakSet<object>(),
     bundledCommandPorts: new WeakSet<object>(),
     fastBundledCommandPortBrand: FastBundledCommandPortBrand,
+    bundledSurfaceBrand: BundledSurfaceBrand,
+    transactionSurfaceViews,
     lazySavepointResolvers: {},
     driverSavepointScopes: new WeakMap<object, DriverSavepointScope>(),
     savepointGuards: new WeakMap<object, SavepointGuard>(),
@@ -296,6 +431,13 @@ function isCompatibleRegistry(
     typeof value.fastBundledCommandPortBrand === "function" &&
     "has" in value.fastBundledCommandPortBrand &&
     typeof value.fastBundledCommandPortBrand.has === "function" &&
+    "bundledSurfaceBrand" in value &&
+    typeof value.bundledSurfaceBrand === "function" &&
+    "transactionSurfaceViews" in value &&
+    typeof value.transactionSurfaceViews === "object" &&
+    value.transactionSurfaceViews !== null &&
+    "create" in value.transactionSurfaceViews &&
+    typeof value.transactionSurfaceViews.create === "function" &&
     "lazySavepointResolvers" in value &&
     typeof value.lazySavepointResolvers === "object" &&
     value.lazySavepointResolvers !== null &&
