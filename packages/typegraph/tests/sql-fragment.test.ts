@@ -9,9 +9,12 @@ import {
   renderSqlInline,
   renderSqlite,
   sql,
+  writeStatementSql,
 } from "../src/query/sql-fragment";
 import {
   annIndexScanTypes,
+  asCompiledWriteStatementSql,
+  hasWriteIntent,
   markAnnIndexScan,
   markForceCustomPlan,
   shouldForceCustomPlan,
@@ -19,6 +22,39 @@ import {
 import { toSqlString } from "./sql-test-utils";
 
 describe("SQL fragments", () => {
+  it("registers an unmarked compiled write statement", () => {
+    const query = sql`DELETE FROM things WHERE id = ${1}`;
+    expect(hasWriteIntent(query)).toBe(false);
+
+    asCompiledWriteStatementSql(query);
+
+    expect(hasWriteIntent(query)).toBe(true);
+    expect(Reflect.ownKeys(query)).not.toContain(
+      Symbol.for("@nicia-ai/typegraph/recorded-write-intent"),
+    );
+  });
+
+  it("puts the recorded-write mark only on recorded fragments", () => {
+    const marker = Symbol.for("@nicia-ai/typegraph/recorded-write-intent");
+    expect(Reflect.ownKeys(sql`SELECT 1`)).not.toContain(marker);
+    expect(Reflect.ownKeys(writeStatementSql`DELETE FROM things`)).toContain(
+      marker,
+    );
+  });
+
+  it("does not invoke a caller's write-intent getter", () => {
+    const query = Object.defineProperty(
+      {},
+      Symbol.for("@nicia-ai/typegraph/recorded-write-intent"),
+      {
+        get: () => {
+          throw new Error("unexpected getter");
+        },
+      },
+    );
+    expect(hasWriteIntent(query)).toBe(false);
+  });
+
   it("renders nested SQLite fragments with escaped identifiers", () => {
     const fields = sql.join(
       [sql.identifier('person"name'), sql.identifier("age")],

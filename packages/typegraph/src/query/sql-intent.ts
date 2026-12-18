@@ -20,9 +20,8 @@ export const RECORDED_WRITE_INTENT: unique symbol = typeGraphGlobalSymbol(
 
 function hasRecordedWriteIntent(query: SqlFragment): boolean {
   return (
-    (
-      query as SqlFragment & Partial<Record<typeof RECORDED_WRITE_INTENT, true>>
-    )[RECORDED_WRITE_INTENT] === true
+    Object.getOwnPropertyDescriptor(query, RECORDED_WRITE_INTENT)?.value ===
+    true
   );
 }
 
@@ -212,8 +211,8 @@ export function hasWriteIntent(query: unknown): boolean {
   return (
     typeof query === "object" &&
     query !== null &&
-    (hasRecordedWriteIntent(query as SqlFragment) ||
-      writeIntentQueries.has(query as SqlFragment))
+    (writeIntentQueries.has(query as SqlFragment) ||
+      hasRecordedWriteIntent(query as SqlFragment))
   );
 }
 

@@ -64,7 +64,7 @@ export class Placeholder {
 
 class SqlFragmentValue implements SqlFragment {
   readonly [SQL_FRAGMENT_BRAND] = true as const;
-  readonly [RECORDED_WRITE_INTENT]?: true;
+  declare readonly [RECORDED_WRITE_INTENT]?: true;
 
   readonly chunks: readonly SqlChunk[];
 
