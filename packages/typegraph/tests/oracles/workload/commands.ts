@@ -14,7 +14,14 @@ export type AtomicStep =
       key: string;
       label: string;
     }>
-  | Readonly<{ kind: "updateNode"; node: NodeKind; id: string; label: string }>
+  | Readonly<{
+      kind: "updateNode";
+      node: NodeKind;
+      id: string;
+      label: string;
+      key?: string | undefined;
+      expectedLabel?: string | undefined;
+    }>
   | Readonly<{ kind: "deleteNode"; node: NodeKind; id: string }>
   | Readonly<{
       kind: "createEdge";
@@ -99,6 +106,10 @@ const edgeId = fc.constantFrom(
   "edge-5",
 );
 const label = fc.constantFrom("alpha", "beta", "gamma");
+const optionalLabel = fc.oneof(
+  { weight: 4, arbitrary: fc.constant(undefined) },
+  { weight: 1, arbitrary: label },
+);
 const edge = fc.constantFrom("authored", "related" as const);
 const nodeRef = fc.oneof(
   fc.record({ node: fc.constant("User"), id: user }),
@@ -140,7 +151,13 @@ const atomic: fc.Arbitrary<AtomicStep> = fc.oneof(
     })
     .map(({ ref, ...step }) => ({ ...step, ...ref })),
   fc
-    .record({ kind: fc.constant("updateNode"), ref: nodeRef, label })
+    .record({
+      kind: fc.constant("updateNode"),
+      ref: nodeRef,
+      label,
+      key: optionalLabel,
+      expectedLabel: optionalLabel,
+    })
     .map(({ ref, ...step }) => ({ ...step, ...ref })),
   nodeRef.map((ref) => ({ kind: "deleteNode" as const, ...ref })),
   createEdge,

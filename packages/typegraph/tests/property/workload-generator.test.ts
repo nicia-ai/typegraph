@@ -13,7 +13,7 @@ import {
 it.each([
   { dialect: "sqlite", seed: 42, numRuns: 100 },
   // This seed reaches all three outcomes in one PGlite database.
-  { dialect: "pglite", seed: 698, numRuns: 1 },
+  { dialect: "pglite", seed: 318, numRuns: 1 },
 ] as const)(
   "reaches successful random edge writes and deliberate rollbacks on $dialect",
   async ({ dialect, seed, numRuns }) => {

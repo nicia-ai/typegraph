@@ -193,9 +193,16 @@ export async function runWorkload(
             );
           }
           case "updateNode": {
-            return surface.nodes[step.node].update(step.id as never, {
+            const patch = {
               label: step.label,
-            });
+              ...(step.key === undefined ? {} : { key: step.key }),
+            };
+            return step.expectedLabel === undefined ?
+                surface.nodes[step.node].update(step.id as never, patch)
+              : surface.nodes[step.node].compareAndSet(step.id as never, {
+                  expected: { label: step.expectedLabel },
+                  patch,
+                });
           }
           case "deleteNode": {
             return surface.nodes[step.node].delete(step.id as never);
