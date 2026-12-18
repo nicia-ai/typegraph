@@ -26,7 +26,7 @@
     "TransactionSession": {
       "files": {
         "src/backend/transaction-decision.ts": "eaa0950819cfdac6e117cb6e788933a68ab299bf5845a8e4d0a9360398f265ad",
-        "src/store/native-transaction-state.ts": "8c95c35cbe0555e2b6ed6d52f048a4b4d68f22a8e757e89d20a36746b4a6964f"
+        "src/store/native-transaction-state.ts": "f1135d5a1fa9f7c4c306fc196cc3d2336c073456e29efda3d125c44a7794a531"
       }
     }
   }
