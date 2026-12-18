@@ -406,7 +406,7 @@ export function admitQueryDispatch(
     execution,
     kind,
     kind === "control" ?
-      resolveCleanupGrant(record, query, sqlText)
+      resolveCleanupGrant(record, query)
     : undefined,
   );
 }
@@ -436,7 +436,7 @@ export function noteCompiledCleanupGrant(
 ): void {
   const record = transactionRecord(execution);
   if (record === undefined) return;
-  resolveCleanupGrant(record, query, compiled.sql, compiled);
+  resolveCleanupGrant(record, query, compiled);
 }
 
 /** Records a driver rejection of a statement `execution` admitted (D3). */
@@ -460,10 +460,8 @@ export function rejectExecutionDispatch(
 function resolveCleanupGrant(
   record: ExecutionRecord,
   query: object,
-  sqlText: string,
   compiled?: object,
 ): "rollback" | "release" | undefined {
-  if (classifyDispatchSql(sqlText) !== "control") return undefined;
   const grant = grantedDispatchCleanup(query, recordNative(record));
   const cleanup =
     grant === "rollback" || grant === "release" ? grant : undefined;
@@ -585,18 +583,6 @@ export type DispatchStatement =
   | Readonly<{ sql: string }>
   | Readonly<{ query: object; sqlText: string }>;
 
-function admitStatement(
-  execution: Execution,
-  statement: DispatchStatement,
-): DispatchKind | undefined {
-  if (typeof statement === "string") {
-    return admitExecutionDispatch(execution, statement);
-  }
-  return "query" in statement ?
-      admitQueryDispatch(execution, statement.query, statement.sqlText)
-    : admitCompiledDispatch(execution, statement);
-}
-
 function isThenable(value: unknown): value is PromiseLike<unknown> {
   return (
     ((typeof value === "object" && value !== null) ||
@@ -638,8 +624,18 @@ export function admitThenDispatch<T>(
   send: () => T,
   passesThrough?: (error: unknown) => boolean,
 ): T {
-  const kind = admitStatement(execution, statement);
-  if (kind === undefined) return send();
+  const record = transactionRecord(execution);
+  if (record === undefined) return send();
+  if (record.closed) throw new TransactionClosedError();
+  const kind =
+    typeof statement === "string" ? statement
+    : "query" in statement ? classifyDispatchSql(statement.sqlText)
+    : classifyDispatchSql(statement.sql);
+  const cleanup =
+    kind !== "control" || typeof statement === "string" ? undefined
+    : "query" in statement ? resolveCleanupGrant(record, statement.query)
+    : takeCleanupGrant(record, statement);
+  admitDispatch(recordNative(record), kind, false, record.engineOpen, cleanup);
   let result: T;
   try {
     result = send();
@@ -649,9 +645,8 @@ export function admitThenDispatch<T>(
     }
     throw error;
   }
-  return isThenable(result) ?
-      (classifyRejection(execution, kind, result, passesThrough) as T)
-    : result;
+  if (!isThenable(result)) return result;
+  return classifyRejection(execution, kind, result, passesThrough) as T;
 }
 
 /** A Durable Object storage client's async transaction runner. */

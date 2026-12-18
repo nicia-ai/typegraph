@@ -13,13 +13,17 @@ import {
 } from "../src/backend/drizzle/execution/sqlite-execution";
 import {
   adapterExecution,
+  admitThenDispatch,
   closeTransactionExecution,
   mintBoundTransactionExecution,
+  noteCompiledCleanupGrant,
   setAdapterExecution,
 } from "../src/backend/drizzle/execution/transaction-execution";
 import { nativeTransactionRegistry } from "../src/backend/native-transaction-registry";
+import { markGateSavepointCleanup } from "../src/backend/transaction-gate";
 import { TransactionClosedError, TransactionDoomedError } from "../src/errors";
 import {
+  doomNativeTransaction,
   markNativeTransactionEngineEnded,
   type NativeTransactionState,
   resolveNativeTransactionState,
@@ -215,3 +219,30 @@ describe("SQLite execution adapter dispatch admission", () => {
     });
   }
 });
+
+it.each([
+  ["ROLLBACK TO SAVEPOINT own", true],
+  ["SELECT 1", false],
+  ["INSERT INTO admission_rows (id) VALUES ('a')", false],
+] as const)(
+  "honors an owned cleanup grant only for control SQL: %s",
+  (sqlText, allowed) => {
+    const native = resolveNativeTransactionState({});
+    const execution = mintBoundTransactionExecution(native, undefined);
+    const query = {};
+    const compiled = { sql: sqlText };
+    markGateSavepointCleanup(query, "rollback", native);
+    noteCompiledCleanupGrant(execution, query, compiled);
+    doomNativeTransaction(native, new Error("savepoint failure"));
+
+    const dispatch = () => admitThenDispatch(execution, compiled, () => "sent");
+    let outcome: unknown;
+    try {
+      outcome = dispatch();
+    } catch (error) {
+      outcome = error;
+    }
+    expect(outcome === "sent").toBe(allowed);
+    expect(outcome instanceof TransactionDoomedError).toBe(!allowed);
+  },
+);
