@@ -18,7 +18,7 @@
     "SurfaceLifetime": {
       "files": {
         "src/backend/bundled-member-trust.ts": "b6ce05136da49e8336fe7f07146004e08b793623ba1297e1263c17d52c1e1386",
-        "src/backend/native-transaction-registry.ts": "6e7087f5bef3994415168c6162fa7e4841d16e3a34df249e03b6128f1aac1201",
+        "src/backend/native-transaction-registry.ts": "7a099adfd92c5146586b67e93e4e2a9ea5adf46ff1c9887420061af481cb9f3a",
         "src/backend/transaction-gate.ts": "c23c6bf1ed4c8c723cefae68cb89920e347a8f645d4933298871978a01757576",
         "src/store/recorded-capture/write-touch.ts": "e3c25c8a2a1a4cb57496c54b44113fe2fd98b1c38851128e8a96858d6aa5e707"
       }

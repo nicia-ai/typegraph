@@ -69,7 +69,6 @@ backend/native-transaction-handle.ts#identifyNativeTransaction:pinnedProbes
 backend/native-transaction-handle.ts#identifyNativeTransaction:publishedTokens
 backend/native-transaction-handle.ts#identifyNativeTransaction:witnessedTransactions
 backend/native-transaction-handle.ts#identifyUnprovenConnectionHandle:observedConnectionIntervals
-backend/native-transaction-handle.ts#isAdoptedTransactionClosed:settledConnectionTokens
 backend/native-transaction-handle.ts#isAdoptedTransactionClosed:tokenProbes
 backend/native-transaction-handle.ts#isEngineSavepointBinding:engineSavepoints
 backend/native-transaction-handle.ts#isNativeTransactionEndedByEngine:pinnedProbes
@@ -87,7 +86,6 @@ backend/native-transaction-handle.ts#liveIdentity:tokenProbes
 backend/native-transaction-handle.ts#publishConnectionNativeTransaction:endedIdentities
 backend/native-transaction-handle.ts#publishConnectionNativeTransaction:observedConnectionIntervals
 backend/native-transaction-handle.ts#publishConnectionNativeTransaction:publishedTokens
-backend/native-transaction-handle.ts#publishConnectionNativeTransaction:settledConnectionTokens
 backend/native-transaction-handle.ts#publishConnectionNativeTransaction:publishedTokens
 backend/native-transaction-handle.ts#publishConnectionNativeTransaction:publishedTokens
 backend/native-transaction-handle.ts#publishConnectionNativeTransaction:tokenProbes
@@ -95,6 +93,7 @@ backend/native-transaction-handle.ts#readBoundTransactionRecord:boundTransaction
 backend/native-transaction-handle.ts#readBoundTransactionRecord:derivationSources
 backend/native-transaction-handle.ts#recordEngineSavepoint:engineSavepoints
 backend/native-transaction-handle.ts#recordNativeTransactionHandle:boundTransactions
+backend/native-transaction-handle.ts#recordNativeTransactionHandle:tokenProbes
 backend/native-transaction-handle.ts#recordOpenedNativeTransaction:boundTransactions
 backend/native-transaction-handle.ts#registerNativeAdoptionClassifier:adoptionClassifiers
 backend/native-transaction-handle.ts#usesObservedAdoptionInterval:observedConnectionIntervals

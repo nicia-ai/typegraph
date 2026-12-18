@@ -1,6 +1,6 @@
 import { createLocalSqliteBackend } from "@nicia-ai/typegraph/adapters/drizzle/sqlite/local";
 import type Database from "better-sqlite3";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import {
@@ -9,6 +9,8 @@ import {
   defineGraph,
   defineNode,
 } from "../../../src";
+import type { ConnectionTransactionProbe } from "../../../src/backend/native-transaction-handle";
+import { nativeTransactionRegistry } from "../../../src/backend/native-transaction-registry";
 import type {
   GraphBackend,
   TransactionBackend,
@@ -25,6 +27,39 @@ const graph = defineGraph({
 const ROLLBACK = new Error("roll back the second transaction");
 
 describe("stale adopted SQLite transaction", () => {
+  it("does not record adoption settlement for ordinary transaction or autocommit writes", async () => {
+    const { backend } = createLocalSqliteBackend();
+    try {
+      const [store] = await createAdapterStoreWithSchema(graph, backend);
+      const probes: ConnectionTransactionProbe[] = [];
+      const tokenProbes = nativeTransactionRegistry.tokenProbes;
+      const originalSet = tokenProbes.set.bind(tokenProbes);
+      const recordProbe = vi
+        .spyOn(tokenProbes, "set")
+        .mockImplementation((token, probe) => {
+          if (probe !== undefined) probes.push(probe);
+          return originalSet(token, probe);
+        });
+      try {
+        await store.transaction(async (transaction) => {
+          await transaction.nodes.Note.create({ label: "transaction" });
+        });
+        expect(probes.length).toBeGreaterThan(0);
+        expect(
+          probes.every((probe) => probe.adoptedSettlement === undefined),
+        ).toBe(true);
+        await store.nodes.Note.create({ label: "autocommit" });
+        expect(
+          probes.every((probe) => probe.adoptedSettlement === undefined),
+        ).toBe(true);
+      } finally {
+        recordProbe.mockRestore();
+      }
+    } finally {
+      await backend.close();
+    }
+  });
+
   // Public Store adoption is already refused by its context guard on main.
   // These cases retain that protection; the backend and type-asserted Store
   // cases below exercise the new stale-binding refusal.

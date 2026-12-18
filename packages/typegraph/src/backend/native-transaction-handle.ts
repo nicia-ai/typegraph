@@ -240,7 +240,10 @@ export function isNativeTransactionEndedByEngine(backend: object): boolean {
 export type ConnectionTransactionProbe = Readonly<{
   connection: object;
   isTransactionOpen: () => boolean;
-}>;
+}> & {
+  /** Set only when a backend adopts this token; true after its owner settles. */
+  adoptedSettlement?: boolean;
+};
 
 /** A bound backend's native handle, as its dialect classifies its proof. */
 export type NativeHandle =
@@ -431,9 +434,7 @@ export function isAdoptedTransactionClosed(
     );
   return (
     hasWitnessedTransactionEnded(handle) ||
-    (nativeTransaction !== undefined &&
-      tokenProbe !== undefined &&
-      nativeTransactionRegistry.settledConnectionTokens.has(nativeTransaction))
+    tokenProbe?.adoptedSettlement === true
   );
 }
 
@@ -535,6 +536,9 @@ export function recordNativeTransactionHandle(
 ): void {
   const nativeTransaction = resolveNativeTransactionOfHandle(handle);
   if (nativeTransaction !== undefined) {
+    const tokenProbe =
+      nativeTransactionRegistry.tokenProbes.get(nativeTransaction);
+    if (tokenProbe !== undefined) tokenProbe.adoptedSettlement = false;
     const record: BoundTransactionRecord = {
       nativeTransaction,
       handle: handle.handle,
@@ -648,7 +652,7 @@ export async function publishConnectionNativeTransaction<T>(
     return await run();
   } finally {
     nativeTransactionRegistry.endedIdentities.add(token);
-    nativeTransactionRegistry.settledConnectionTokens.add(token);
+    if (probe?.adoptedSettlement === false) probe.adoptedSettlement = true;
     if (
       probe !== undefined &&
       nativeTransactionRegistry.publishedTokens.get(probe.connection) === token
