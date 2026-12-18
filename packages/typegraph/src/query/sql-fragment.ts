@@ -7,7 +7,7 @@ import {
   inlineSqlStringLiteral,
 } from "./dialect/profile";
 import { type SqlDialect } from "./dialect/types";
-import { copySqlIntents } from "./sql-intent";
+import { copySqlIntents, RECORDED_WRITE_INTENT } from "./sql-intent";
 
 /** Nominal identity shared by every package entrypoint. */
 const SQL_FRAGMENT_BRAND: unique symbol = typeGraphGlobalSymbol("sql-fragment");
@@ -64,11 +64,13 @@ export class Placeholder {
 
 class SqlFragmentValue implements SqlFragment {
   readonly [SQL_FRAGMENT_BRAND] = true as const;
+  declare readonly [RECORDED_WRITE_INTENT]?: true;
 
   readonly chunks: readonly SqlChunk[];
 
-  constructor(chunks: readonly SqlChunk[]) {
+  constructor(chunks: readonly SqlChunk[], recordedWriteIntent = false) {
     this.chunks = Object.freeze([...chunks]);
+    if (recordedWriteIntent) this[RECORDED_WRITE_INTENT] = true;
     Object.freeze(this);
   }
 
@@ -83,8 +85,9 @@ class SqlFragmentValue implements SqlFragment {
 function createFragment(
   chunks: readonly SqlChunk[],
   intentSources: readonly SqlFragment[] = [],
+  recordedWriteIntent = false,
 ): SqlFragment {
-  const fragment = new SqlFragmentValue(chunks);
+  const fragment = new SqlFragmentValue(chunks, recordedWriteIntent);
   copySqlIntents(fragment, intentSources);
   return fragment;
 }
@@ -171,9 +174,10 @@ export function countSqlParameters(fragment: SqlFragment): number {
   return count;
 }
 
-function templateSql(
+function buildTemplateSql(
   strings: TemplateStringsArray,
-  ...values: readonly unknown[]
+  values: readonly unknown[],
+  recordedWriteIntent: boolean,
 ): SqlFragment {
   const chunks: SqlChunk[] = [];
   const intentSources: SqlFragment[] = [];
@@ -193,7 +197,22 @@ function templateSql(
     }
   }
 
-  return createFragment(chunks, intentSources);
+  return createFragment(chunks, intentSources, recordedWriteIntent);
+}
+
+function templateSql(
+  strings: TemplateStringsArray,
+  ...values: readonly unknown[]
+): SqlFragment {
+  return buildTemplateSql(strings, values, false);
+}
+
+/** Builds a recorded write statement with intent attached before dispatch. */
+export function writeStatementSql(
+  strings: TemplateStringsArray,
+  ...values: readonly unknown[]
+): SqlFragment {
+  return buildTemplateSql(strings, values, true);
 }
 
 function rawSql(value: string): SqlFragment {

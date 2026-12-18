@@ -41,7 +41,11 @@ import {
   recordedAnchorsTable,
   type SqlSchema,
 } from "../../query/compiler/schema";
-import { sql, type SqlFragment } from "../../query/sql-fragment";
+import {
+  sql,
+  type SqlFragment,
+  writeStatementSql,
+} from "../../query/sql-fragment";
 import {
   asCompiledReadRowsSql,
   asCompiledRowsSql,
@@ -983,7 +987,7 @@ async function initializeRevisionOriginRow(
 ): Promise<string> {
   await executeStatement(
     target,
-    sql`
+    writeStatementSql`
       INSERT INTO ${schema.revisionOriginsTable} (graph_id, origin)
       VALUES (${graphId}, ${generateId()})
       ON CONFLICT (graph_id) DO NOTHING
@@ -1026,7 +1030,7 @@ export async function resetRevisionOrigin(
 ): Promise<void> {
   await executeStatement(
     target,
-    sql`
+    writeStatementSql`
       DELETE FROM ${schema.revisionOriginsTable}
       WHERE graph_id = ${graphId}
     `,
@@ -1058,7 +1062,7 @@ async function writeRecordedClock(
 ): Promise<void> {
   await executeStatement(
     target,
-    sql`
+    writeStatementSql`
       INSERT INTO ${schema.recordedClockTable} (graph_id, revision, recorded_at)
       VALUES (${graphId}, ${parts.revision}, ${parts.recordedAt})
       ON CONFLICT (graph_id) DO UPDATE
@@ -1139,7 +1143,7 @@ async function lockRecordedClock(
       if (ownsWriteLock) return;
       await executeStatement(
         target,
-        sql`
+        writeStatementSql`
           INSERT INTO ${schema.recordedClockTable} (graph_id, revision, recorded_at)
           VALUES (${graphId}, ${RECORDED_MIN_REVISION}, ${RECORDED_MIN_TIME})
           ON CONFLICT (graph_id) DO UPDATE SET revision = revision
@@ -1224,7 +1228,7 @@ async function allocateRecordedCommitInternal(
   if (retainAnchor && target.capabilities.recordedAnchorLookup === true) {
     await executeStatement(
       target,
-      sql`
+      writeStatementSql`
         INSERT INTO ${recordedAnchorsTable(schema)} (graph_id, origin, revision, recorded_at)
         VALUES (${graphId}, ${origin}, ${revision}, ${recordedAt})
       `,

@@ -50,10 +50,12 @@ import { createPostgresBackend } from "../../../src/backend/postgres";
 import { createSqliteBackend } from "../../../src/backend/sqlite";
 import type {
   AdapterBackend,
+  TransactionBackend,
   TransactionOptions,
 } from "../../../src/backend/types";
 import { defineGraphExtension } from "../../../src/graph-extension";
 import { defineEdgeIndex, defineNodeIndex } from "../../../src/indexes";
+import { createSqlSchema } from "../../../src/query/compiler/schema";
 import { sql } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
 import {
@@ -61,6 +63,7 @@ import {
   registerGraphTemplate,
 } from "../../../src/schema/graph-templates";
 import { resolveNativeTransactionState } from "../../../src/store/native-transaction-state";
+import { resetRevisionOrigin } from "../../../src/store/recorded-capture/clock";
 import { requireDefined } from "../../../src/utils/presence";
 import { expectObservation } from "../../helpers/known-defect";
 import {
@@ -1852,6 +1855,53 @@ export function registerTransactionRootAdmissionTests(
               },
               { isolationLevel: "read_committed", accessMode: "read_only" },
             );
+          } finally {
+            await lane.connection.close();
+          }
+        },
+      );
+
+      it.runIf(context.driver === "libsql")(
+        "refuses a recorded write on a read-only caller transaction",
+        async () => {
+          const lane = await openLane();
+          try {
+            await createAdapterStoreWithSchema(lane.graph, lane.root, {
+              history: true,
+            });
+            const observed = await inCallerTransaction(lane, (overCaller) => {
+              let captured: TransactionBackend | undefined;
+              const decorated = deriveBackend(overCaller, {
+                transaction: (run, options) =>
+                  overCaller.transaction((transaction) => {
+                    captured = transaction;
+                    return run(transaction);
+                  }, options),
+              });
+              return createAdapterStore(lane.graph, decorated, {
+                history: true,
+              }).transaction(
+                async () => {
+                  try {
+                    await resetRevisionOrigin(
+                      requireDefined(captured),
+                      createSqlSchema(TABLE_NAMES),
+                      lane.graph.id,
+                    );
+                    return "accepted";
+                  } catch (error) {
+                    return typedErrorOf(error);
+                  }
+                },
+                {
+                  accessMode: "read_only",
+                  isolationLevel: "repeatable_read",
+                },
+              );
+            });
+            expect(observed).toMatchObject({
+              error: "UnsupportedBackendCapabilityError",
+            });
           } finally {
             await lane.connection.close();
           }
