@@ -111,6 +111,7 @@ describe("schema-fenced edge batches on a real PostgreSQL engine", () => {
           ),
           buildInsertEdgesBatchWithSchemaFence(
             tables,
+            "postgres",
             [params],
             timestamp,
             schemaFence,
@@ -226,6 +227,7 @@ describe("schema-fenced edge batches on a real PostgreSQL engine", () => {
       const returning = compile(
         buildInsertEdgesBatchReturningWithSchemaFence(
           tables,
+          "postgres",
           params,
           timestamp,
           schemaFence,
@@ -245,6 +247,7 @@ describe("schema-fenced edge batches on a real PostgreSQL engine", () => {
       const stale = compile(
         buildInsertEdgesBatchWithSchemaFence(
           tables,
+          "postgres",
           [{ ...params[0], id: "stale-edge" }],
           timestamp,
           { graphId: graph.id, expectedVersion: 99 },
@@ -258,6 +261,7 @@ describe("schema-fenced edge batches on a real PostgreSQL engine", () => {
       const missing = compile(
         buildInsertEdgesBatchWithSchemaFence(
           tables,
+          "postgres",
           [
             {
               ...params[0],

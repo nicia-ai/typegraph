@@ -222,6 +222,7 @@ describe("resolved update sets on a real PostgreSQL engine", () => {
           for (const query of [
             buildInsertEdgesBatchReturningWithSchemaFence(
               tables,
+              "postgres",
               edgeCreates,
               timestamp,
               schemaFence,

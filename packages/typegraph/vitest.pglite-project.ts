@@ -6,6 +6,7 @@
  */
 export const PGLITE_TEST_FILES = [
   "tests/atomic-create-row-lock-order-pglite.test.ts",
+  "tests/atomic-edge-batch-outcome-equivalence-pglite.test.ts",
   "tests/atomic-edge-target-cardinality.test.ts",
   "tests/atomic-generated-edge-batch-pglite.test.ts",
   "tests/atomic-generated-node-batch-pglite.test.ts",
@@ -37,6 +38,7 @@ export const PGLITE_TEST_FILES = [
   "tests/decorated-member-guard-siblings.test.ts",
   "tests/durable-edge-match-identity.test.ts",
   "tests/edge-acyclicity.test.ts",
+  "tests/edge-batch-endpoint-lock-order-collation.test.ts",
   "tests/edge-convergence-command.test.ts",
   "tests/edge-create-path-golden-pglite-claim-declining.test.ts",
   "tests/edge-create-path-golden-pglite-endpoint-declining.test.ts",
