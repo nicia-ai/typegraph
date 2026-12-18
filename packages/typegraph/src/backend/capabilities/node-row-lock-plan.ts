@@ -55,6 +55,51 @@ export const NODE_ROW_FENCE_NAMESPACE = "typegraph:node-row";
 export type NodeRowLockTarget = Readonly<{ kind: string; id: string }>;
 
 /**
+ * The canonical `(kind, id)` code-point order every node-row lock path
+ * acquires node rows in — fence-row acquisitions, single-edge
+ * `FOR KEY SHARE OF` alias ordering, and SQL `ORDER BY` clauses.
+ */
+export function compareNodeRowLockTargets(
+  left: NodeRowLockTarget,
+  right: NodeRowLockTarget,
+): number {
+  return (
+    compareCodePoints(left.kind, right.kind) ||
+    compareCodePoints(left.id, right.id)
+  );
+}
+
+/**
+ * Deduplicates `nodes` and returns them in canonical `(kind, id)` code-point
+ * order ({@link compareNodeRowLockTargets}) — the single JS ordering owner
+ * shared by fence-row acquisitions and PostgreSQL edge-batch endpoint locks.
+ */
+export function sortUniqueNodeRowLockTargets(
+  nodes: readonly NodeRowLockTarget[],
+): readonly NodeRowLockTarget[] {
+  const byKind = new Map<string, Map<string, NodeRowLockTarget>>();
+  for (const node of nodes) {
+    let byId = byKind.get(node.kind);
+    if (byId === undefined) {
+      byId = new Map();
+      byKind.set(node.kind, byId);
+    }
+    if (!byId.has(node.id)) {
+      byId.set(node.id, node);
+    }
+  }
+  const unique: NodeRowLockTarget[] = [];
+  for (const byId of byKind.values()) {
+    for (const node of byId.values()) {
+      unique.push(node);
+    }
+  }
+  return unique.toSorted((left, right) =>
+    compareNodeRowLockTargets(left, right),
+  );
+}
+
+/**
  * The fence-row acquisitions that lock `nodes`, deduplicated and in (kind, id)
  * code-point order — the order every node-row lock statement takes its rows
  * in, so concurrent acquirers of overlapping sets cannot each hold one row
@@ -66,15 +111,10 @@ export function nodeRowFenceAcquisitions(
   graphId: string,
   nodes: readonly NodeRowLockTarget[],
 ): readonly ReturnType<FenceStatements["acquireKeyed"]>[] {
-  const keys = new Map<string, NodeRowLockTarget>();
-  for (const node of nodes) {
-    keys.set(JSON.stringify([graphId, node.kind, node.id]), node);
-  }
-  return [...keys]
-    .toSorted(
-      ([, left], [, right]) =>
-        compareCodePoints(left.kind, right.kind) ||
-        compareCodePoints(left.id, right.id),
-    )
-    .map(([key]) => sql.acquireKeyed(NODE_ROW_FENCE_NAMESPACE, key));
+  return sortUniqueNodeRowLockTargets(nodes).map((node) =>
+    sql.acquireKeyed(
+      NODE_ROW_FENCE_NAMESPACE,
+      JSON.stringify([graphId, node.kind, node.id]),
+    ),
+  );
 }

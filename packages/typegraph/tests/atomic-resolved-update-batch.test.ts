@@ -840,6 +840,7 @@ describe("atomic resolved update batches", () => {
       ),
       buildInsertEdgesBatchReturningWithSchemaFence(
         sqliteTables,
+        "sqlite",
         edgeCreates,
         timestamp,
         schemaFence,
