@@ -549,15 +549,26 @@ function normalizeError(error: unknown): Readonly<{
     };
   }
   if (error instanceof Error) {
-    const record = error as Error & { code?: unknown; constraint?: unknown };
+    const record = error as Error & {
+      code?: unknown;
+      constraint?: unknown;
+      detail?: unknown;
+    };
+    const constraint =
+      typeof record.constraint === "string" ? record.constraint : undefined;
+    const detail =
+      typeof record.detail === "string" ? record.detail : undefined;
     return {
       constructorName: error.constructor.name,
       code: typeof record.code === "string" ? record.code : undefined,
       message: error.message,
       details:
-        typeof record.constraint === "string" ?
-          { constraint: record.constraint }
-        : undefined,
+        constraint === undefined && detail === undefined ?
+          undefined
+        : {
+            ...(constraint === undefined ? {} : { constraint }),
+            ...(detail === undefined ? {} : { detail }),
+          },
     };
   }
   return {
@@ -733,11 +744,11 @@ describe("PostgreSQL/PGlite edge-batch outcome equivalence against main", () => 
   ) {
     async function runDirect(
       instance: LocalPgliteBackendResult,
-      query: SQL,
+      buildQuery: () => SQL,
     ): Promise<NormalizedOutcome<readonly Record<string, unknown>[]>> {
       await seedCommonNodes(instance);
       if (setup !== undefined) await setup(instance);
-      const compiled = compilePg(query);
+      const compiled = compilePg(buildQuery());
       try {
         const result = await instance.client.query<Record<string, unknown>>(
           compiled.sql,
@@ -757,8 +768,8 @@ describe("PostgreSQL/PGlite edge-batch outcome equivalence against main", () => 
       }
     }
 
-    const oracleOutcome = await runDirect(oracleDb, buildOracle());
-    const currentOutcome = await runDirect(currentDb, buildCurrent());
+    const oracleOutcome = await runDirect(oracleDb, buildOracle);
+    const currentOutcome = await runDirect(currentDb, buildCurrent);
     expect(currentOutcome).toEqual(oracleOutcome);
     return currentOutcome;
   }
@@ -1414,5 +1425,179 @@ describe("PostgreSQL/PGlite edge-batch outcome equivalence against main", () => 
       "conv-z",
       "conv-a",
     ]);
+  });
+
+  it("matches main at the raw SQL converge level on sentinel row choice when multiple rows are invalid", async () => {
+    const timestamp = "2026-12-17T00:00:00.000Z";
+    const schemaFence = { graphId: graph.id, expectedVersion: 1 } as const;
+    const lock = NODE_ROW_LOCK_CLAUSES.postgres.edgeEndpoint;
+    const makeConvergeEntry = (
+      id: string,
+      fromId: string,
+      toId: string,
+      tag: string,
+    ) => {
+      const matchIdentity = {
+        name: "tag",
+        key: JSON.stringify([tag]),
+      };
+      return {
+        params: {
+          graphId: graph.id,
+          id,
+          kind: "durableLinks",
+          fromKind: "Item",
+          fromId,
+          toKind: "Item",
+          toId,
+          props: { tag },
+          matchIdentity,
+        },
+        match: {
+          kind: "durable" as const,
+          identity: matchIdentity,
+        },
+      };
+    };
+
+    const multiInvalidEntries = [
+      makeConvergeEntry("c0", "n1", "n2", "c0-ok"),
+      makeConvergeEntry("c1", "n1", "missing-1", "c1-bad"),
+      makeConvergeEntry("c2", "n2", "n1", "c2-ok"),
+      makeConvergeEntry("c3", "n4", "n1", "c3-bad"),
+      makeConvergeEntry("c4", "n1", "missing-4", "c4-bad"),
+      makeConvergeEntry("c5", "missing-5", "n2", "c5-bad"),
+      makeConvergeEntry("c6", "n2", "n2", "c6-ok"),
+      makeConvergeEntry("c7", "n4", "n2", "c7-bad"),
+    ] as const;
+
+    const multiInvalidOutcome = await assertEquivalentDirectSql(
+      () =>
+        buildMainOracleAtomicConvergeEdges(
+          postgresTables,
+          {
+            entries: multiInvalidEntries,
+            timestamp,
+            schemaFence,
+            schemaLockClause: sql`FOR SHARE`,
+          },
+          lock,
+        ),
+      () =>
+        buildAtomicConvergeEdges(
+          postgresTables,
+          "postgres",
+          {
+            entries: multiInvalidEntries,
+            timestamp,
+            schemaFence,
+            schemaLockClause: sql`FOR SHARE`,
+          },
+          lock,
+        ),
+    );
+    const multiInvalidError = expectError(multiInvalidOutcome);
+    expect(multiInvalidError.code).toBe("23502");
+    expect(
+      (multiInvalidError.details as Readonly<{ detail?: string }>).detail,
+    ).toContain('"c1-bad"');
+    expect(multiInvalidError.persisted).toEqual([]);
+  });
+
+  it("matches main at the raw SQL converge level when a live identity owner has a deleted or missing requested endpoint", async () => {
+    const timestamp = "2026-12-17T00:00:00.000Z";
+    const schemaFence = { graphId: graph.id, expectedVersion: 1 } as const;
+    const lock = NODE_ROW_LOCK_CLAUSES.postgres.edgeEndpoint;
+
+    for (const [label, toId] of [
+      ["deleted-endpoint", "n4"],
+      ["missing-endpoint", "missing-to"],
+    ] as const) {
+      await Promise.all([resetDatabase(oracleDb), resetDatabase(currentDb)]);
+
+      let incumbentIdentity: Readonly<{ name: string; key: string }> = {
+        name: "tag",
+        key: "",
+      };
+      const seedIncumbent = async (instance: LocalPgliteBackendResult) => {
+        const [store] = await createStoreWithSchema(
+          graph,
+          createPostgresBackend(instance.db, { vector: false }),
+        );
+        await store.edges.durableLinks.create(
+          { kind: "Item", id: "n1" as never },
+          { kind: "Item", id: "n2" as never },
+          { tag: `incumbent-${label}` },
+          { id: `edge-incumbent-${label}` },
+        );
+        const rows = await instance.client.query<{
+          match_identity_name: string;
+          match_identity_key: string;
+        }>(
+          `SELECT match_identity_name, match_identity_key
+             FROM ${getTableName(postgresTables.edges)}
+            WHERE id = $1`,
+          [`edge-incumbent-${label}`],
+        );
+        const row = rows.rows[0];
+        if (row === undefined) {
+          throw new Error("Expected seeded incumbent edge row");
+        }
+        incumbentIdentity = {
+          name: row.match_identity_name,
+          key: row.match_identity_key,
+        };
+      };
+
+      const makeOwnerEntry = () => ({
+        params: {
+          graphId: graph.id,
+          id: `conv-owner-${label}`,
+          kind: "durableLinks",
+          fromKind: "Item",
+          fromId: "n1",
+          toKind: "Item",
+          toId,
+          props: { tag: `incumbent-${label}` },
+          matchIdentity: incumbentIdentity,
+        },
+        match: {
+          kind: "durable" as const,
+          identity: incumbentIdentity,
+        },
+      });
+
+      const ownerInvalidOutcome = await assertEquivalentDirectSql(
+        () =>
+          buildMainOracleAtomicConvergeEdges(
+            postgresTables,
+            {
+              entries: [makeOwnerEntry()],
+              timestamp,
+              schemaFence,
+              schemaLockClause: sql`FOR SHARE`,
+            },
+            lock,
+          ),
+        () =>
+          buildAtomicConvergeEdges(
+            postgresTables,
+            "postgres",
+            {
+              entries: [makeOwnerEntry()],
+              timestamp,
+              schemaFence,
+              schemaLockClause: sql`FOR SHARE`,
+            },
+            lock,
+          ),
+        seedIncumbent,
+      );
+      const ownerInvalidError = expectError(ownerInvalidOutcome);
+      expect(ownerInvalidError.code).toBe("23502");
+      expect(
+        (ownerInvalidError.details as Readonly<{ detail?: string }>).detail,
+      ).toContain(`"incumbent-${label}"`);
+    }
   });
 });

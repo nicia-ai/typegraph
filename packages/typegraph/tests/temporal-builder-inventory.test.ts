@@ -125,6 +125,11 @@ const LEAK_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
     // The atomic create postimage owns the stamped value; the VALUES tuple only
     // forwards it into the physical column.
     "${castBoundValueForColumn(edges.validFrom, sqlNull(postimage.storedLowerBound))},",
+    // When every batch postimage's stamped lower bound equals the batch
+    // timestamp (decided by `atomicEdgeCreatePostimage`), PostgreSQL hoists the
+    // shared timestamp from `"schema_fence"."ts"` instead of repeating it per
+    // row in VALUES.
+    'hoistedColumnExprs.set(edges.validFrom, sql.raw(\'"schema_fence"."ts"\'));',
     // The update-only terminal assertion forwards the bound from the exact
     // preimage its guarded update already read; it chooses no new instant.
     "storedLowerBound: existing.valid_from,",

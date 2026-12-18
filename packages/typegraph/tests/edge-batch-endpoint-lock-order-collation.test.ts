@@ -168,7 +168,7 @@ async function verifyCollationParity(executor: QueryExecutor): Promise<void> {
   }
 
   // Ground-truth PostgreSQL COLLATE "C" order — the exact order used by
-  // nodeRowLockOrderBy in node-delete row-locking queries.
+  // codePointOrderKey in node-delete row-locking queries.
   const pgOrdered = await executor.query<{ kind: string; id: string }>(
     `SELECT kind, id
        FROM typegraph_nodes

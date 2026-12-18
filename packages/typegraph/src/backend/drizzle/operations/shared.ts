@@ -293,24 +293,6 @@ export function codePointOrderKey(
 }
 
 /**
- * The SQL `ORDER BY` key list every node-row lock statement acquires its rows
- * in: `(kind, id)` in code-point order (`COLLATE "C"` on PostgreSQL, binary on
- * SQLite), matching `compareNodeRowLockTargets`. Single-kind `WHERE kind = ?`
- * statements omit `kind` and sort by `id` alone.
- */
-export function nodeRowLockOrderBy(
-  dialect: SqlDialect,
-  columns: Readonly<{
-    kind?: SqlFragment;
-    id: SqlFragment;
-  }>,
-): SQL {
-  const idKey = codePointOrderKey(columns.id, dialect);
-  if (columns.kind === undefined) return idKey;
-  return sql`${codePointOrderKey(columns.kind, dialect)}, ${idKey}`;
-}
-
-/**
  * Subquery yielding the ids of CURRENT nodes of one kind — the candidate
  * set a facade search statement is allowed to return. Passed into the
  * fulltext and vector search builders so top-k is computed over current
