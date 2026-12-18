@@ -40,8 +40,6 @@ vi.mock(
       "admitThenDispatch",
       "admitExecutionDispatch",
       "admitNativeBatchDispatch",
-      "admitCompiledDispatch",
-      "admitQueryDispatch",
     ] as const) {
       const admit = original[name] as (...args: unknown[]) => unknown;
       counted[name] = (...args: unknown[]): unknown => {

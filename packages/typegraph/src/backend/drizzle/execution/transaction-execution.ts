@@ -375,42 +375,6 @@ export function admitNativeBatchDispatch(
   return admitExecutionDispatch(execution, "effect");
 }
 
-/** Admits one compiled statement and returns its dispatch kind. */
-export function admitCompiledDispatch(
-  execution: Execution,
-  compiled: Readonly<{ sql: string }>,
-): DispatchKind | undefined {
-  const record = transactionRecord(execution);
-  if (record === undefined) return undefined;
-  const kind = classifyDispatchSql(compiled.sql);
-  return admitExecutionDispatch(
-    execution,
-    kind,
-    kind === "control" ? takeCleanupGrant(record, compiled) : undefined,
-  );
-}
-
-/**
- * Admits one uncompiled statement whose leading SQL text is `sqlText`, with
- * the cleanup grant `query` itself carries.
- */
-export function admitQueryDispatch(
-  execution: Execution,
-  query: object,
-  sqlText: string,
-): DispatchKind | undefined {
-  const record = transactionRecord(execution);
-  if (record === undefined) return undefined;
-  const kind = classifyDispatchSql(sqlText);
-  return admitExecutionDispatch(
-    execution,
-    kind,
-    kind === "control" ?
-      resolveCleanupGrant(record, query, sqlText)
-    : undefined,
-  );
-}
-
 /**
  * Grants `compiled`, a savepoint unit's own `ROLLBACK TO` or `RELEASE`, that
  * unit's token for its next admission on `execution`: the owning unit's
@@ -585,18 +549,6 @@ export type DispatchStatement =
   | Readonly<{ sql: string }>
   | Readonly<{ query: object; sqlText: string }>;
 
-function admitStatement(
-  execution: Execution,
-  statement: DispatchStatement,
-): DispatchKind | undefined {
-  if (typeof statement === "string") {
-    return admitExecutionDispatch(execution, statement);
-  }
-  return "query" in statement ?
-      admitQueryDispatch(execution, statement.query, statement.sqlText)
-    : admitCompiledDispatch(execution, statement);
-}
-
 function isThenable(value: unknown): value is PromiseLike<unknown> {
   return (
     ((typeof value === "object" && value !== null) ||
@@ -638,8 +590,19 @@ export function admitThenDispatch<T>(
   send: () => T,
   passesThrough?: (error: unknown) => boolean,
 ): T {
-  const kind = admitStatement(execution, statement);
-  if (kind === undefined) return send();
+  const record = transactionRecord(execution);
+  if (record === undefined) return send();
+  if (record.closed) throw new TransactionClosedError();
+  const kind =
+    typeof statement === "string" ? statement
+    : "query" in statement ? classifyDispatchSql(statement.sqlText)
+    : classifyDispatchSql(statement.sql);
+  const cleanup =
+    kind !== "control" || typeof statement === "string" ? undefined
+    : "query" in statement ?
+        resolveCleanupGrant(record, statement.query, statement.sqlText)
+    : takeCleanupGrant(record, statement);
+  admitDispatch(recordNative(record), kind, false, record.engineOpen, cleanup);
   let result: T;
   try {
     result = send();
@@ -649,9 +612,8 @@ export function admitThenDispatch<T>(
     }
     throw error;
   }
-  return isThenable(result) ?
-      (classifyRejection(execution, kind, result, passesThrough) as T)
-    : result;
+  if (!isThenable(result)) return result;
+  return classifyRejection(execution, kind, result, passesThrough) as T;
 }
 
 /** A Durable Object storage client's async transaction runner. */

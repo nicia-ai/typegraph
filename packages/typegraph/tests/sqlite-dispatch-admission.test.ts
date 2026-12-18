@@ -13,13 +13,17 @@ import {
 } from "../src/backend/drizzle/execution/sqlite-execution";
 import {
   adapterExecution,
+  admitThenDispatch,
   closeTransactionExecution,
   mintBoundTransactionExecution,
+  noteCompiledCleanupGrant,
   setAdapterExecution,
 } from "../src/backend/drizzle/execution/transaction-execution";
 import { nativeTransactionRegistry } from "../src/backend/native-transaction-registry";
+import { markGateSavepointCleanup } from "../src/backend/transaction-gate";
 import { TransactionClosedError, TransactionDoomedError } from "../src/errors";
 import {
+  doomNativeTransaction,
   markNativeTransactionEngineEnded,
   type NativeTransactionState,
   resolveNativeTransactionState,
@@ -214,4 +218,48 @@ describe("SQLite execution adapter dispatch admission", () => {
       });
     });
   }
+
+  it("refuses a closed and doomed execution as closed", async () => {
+    const { adapter, storedIds } = createAdapter("drizzle");
+    const native = resolveNativeTransactionState({});
+    doomNativeTransaction(native, new Error("transaction failure"));
+    bind(adapter, native, { closed: true });
+
+    const outcome = await outcomeOf(() =>
+      adapter.execute(insertReturning("a")),
+    );
+
+    expect(outcome).toBeInstanceOf(TransactionClosedError);
+    expect(storedIds()).toEqual([]);
+  });
+
+  it.each([
+    ["ROLLBACK TO SAVEPOINT own", true, "compiled"],
+    ["SELECT 1", false, "compiled"],
+    ["INSERT INTO admission_rows (id) VALUES ('a')", false, "compiled"],
+    ["SELECT 1", false, "query"],
+  ] as const)(
+    "honors an owned cleanup grant only for control SQL: %s (%s)",
+    (sqlText, allowed, shape) => {
+      const native = resolveNativeTransactionState({});
+      const execution = mintBoundTransactionExecution(native, undefined);
+      const query = {};
+      const compiled = { sql: sqlText };
+      markGateSavepointCleanup(query, "rollback", native);
+      noteCompiledCleanupGrant(execution, query, compiled);
+      doomNativeTransaction(native, new Error("savepoint failure"));
+
+      const statement = shape === "query" ? { query, sqlText } : compiled;
+      const dispatch = () =>
+        admitThenDispatch(execution, statement, () => "sent");
+      let outcome: unknown;
+      try {
+        outcome = dispatch();
+      } catch (error) {
+        outcome = error;
+      }
+      expect(outcome === "sent").toBe(allowed);
+      expect(outcome instanceof TransactionDoomedError).toBe(!allowed);
+    },
+  );
 });
