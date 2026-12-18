@@ -1,7 +1,9 @@
 export {
+  type AtomicStep,
   materializeCommands,
   type Observation,
   type Oracle,
+  type Step,
   type Workload,
   workloadCommands,
 } from "./commands";
@@ -11,4 +13,4 @@ export {
   type ReferenceResult,
   runReferenceModel,
 } from "./reference-model";
-export { runWorkload } from "./run";
+export { normalizePublicValue, runAtomic, runWorkload } from "./run";

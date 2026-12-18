@@ -28,7 +28,7 @@ function normalizeClock(
   value: unknown,
 ): unknown {
   if (typeof value !== "string" || !Number.isFinite(Date.parse(value)))
-    return normalize(value);
+    return normalizePublicValue(value);
   const start = key === "validTo" ? meta["validFrom"] : meta["createdAt"];
   switch (key) {
     case "updatedAt":
@@ -50,10 +50,14 @@ function normalizeClock(
   }
 }
 
-function normalize(value: unknown, metadata = false): unknown {
+export function normalizePublicValue(
+  value: unknown,
+  metadata = false,
+): unknown {
   if (value === undefined) return { $undefined: true };
   if (value instanceof Date) return value.toISOString();
-  if (Array.isArray(value)) return value.map((element) => normalize(element));
+  if (Array.isArray(value))
+    return value.map((element) => normalizePublicValue(element));
   if (typeof value === "object" && value !== null) {
     return Object.fromEntries(
       Object.entries(value)
@@ -62,7 +66,7 @@ function normalize(value: unknown, metadata = false): unknown {
           key,
           metadata ?
             normalizeClock(value as Record<string, unknown>, key, member)
-          : normalize(member, key === "meta"),
+          : normalizePublicValue(member, key === "meta"),
         ]),
     );
   }
@@ -158,6 +162,53 @@ async function openStore(runtime: Runtime, workload: Workload) {
 
 type WorkloadStore = Awaited<ReturnType<typeof openStore>>["store"];
 
+type Surface = Pick<WorkloadStore, "nodes" | "edges">;
+export async function runAtomic(
+  surface: Surface,
+  step: AtomicStep,
+): Promise<unknown> {
+  switch (step.kind) {
+    case "createNode": {
+      return surface.nodes[step.node].create(
+        { key: step.key, label: step.label },
+        { id: step.id },
+      );
+    }
+    case "updateNode": {
+      const patch = {
+        label: step.label,
+        ...(step.key === undefined ? {} : { key: step.key }),
+      };
+      return step.expectedLabel === undefined ?
+          surface.nodes[step.node].update(step.id as never, patch)
+        : surface.nodes[step.node].compareAndSet(step.id as never, {
+            expected: { label: step.expectedLabel },
+            patch,
+          });
+    }
+    case "deleteNode": {
+      return surface.nodes[step.node].delete(step.id as never);
+    }
+    case "createEdge": {
+      const fromKind = step.edge === "authored" ? "User" : "Article";
+      return surface.edges[step.edge].create(
+        { kind: fromKind, id: step.from as never },
+        { kind: "Article", id: step.to as never },
+        { label: step.label },
+        { id: step.id },
+      );
+    }
+    case "updateEdge": {
+      return surface.edges[step.edge].update(step.id as never, {
+        label: step.label,
+      });
+    }
+    case "deleteEdge": {
+      return surface.edges[step.edge].delete(step.id as never);
+    }
+  }
+}
+
 /** Observe each completed top-level step, including refusals, before closing. */
 export async function runWorkload(
   runtime: Runtime,
@@ -180,52 +231,6 @@ export async function runWorkload(
           return execute();
         });
     try {
-      type Surface = Pick<typeof store, "nodes" | "edges">;
-      async function runAtomic(
-        surface: Surface,
-        step: AtomicStep,
-      ): Promise<unknown> {
-        switch (step.kind) {
-          case "createNode": {
-            return surface.nodes[step.node].create(
-              { key: step.key, label: step.label },
-              { id: step.id },
-            );
-          }
-          case "updateNode": {
-            const patch = {
-              label: step.label,
-              ...(step.key === undefined ? {} : { key: step.key }),
-            };
-            return step.expectedLabel === undefined ?
-                surface.nodes[step.node].update(step.id as never, patch)
-              : surface.nodes[step.node].compareAndSet(step.id as never, {
-                  expected: { label: step.expectedLabel },
-                  patch,
-                });
-          }
-          case "deleteNode": {
-            return surface.nodes[step.node].delete(step.id as never);
-          }
-          case "createEdge": {
-            const fromKind = step.edge === "authored" ? "User" : "Article";
-            return surface.edges[step.edge].create(
-              { kind: fromKind, id: step.from as never },
-              { kind: "Article", id: step.to as never },
-              { label: step.label },
-              { id: step.id },
-            );
-          }
-          case "updateEdge": {
-            return surface.edges[step.edge].update(step.id as never, {
-              label: step.label,
-            });
-          }
-          case "deleteEdge": {
-            return surface.edges[step.edge].delete(step.id as never);
-          }
-        }
-      }
       async function runStep(
         step: Step,
         nestedResults: Observation["results"][number][],
@@ -287,7 +292,7 @@ export async function runWorkload(
         state: { nodes, edges },
         statements: counts,
       };
-      const normalized = normalize(observation) as Observation;
+      const normalized = normalizePublicValue(observation) as Observation;
       return {
         ...normalized,
         state: {

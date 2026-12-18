@@ -141,7 +141,7 @@ const createEdge = edge.chain((kind) =>
   }),
 );
 
-const atomic: fc.Arbitrary<AtomicStep> = fc.oneof(
+export const atomic: fc.Arbitrary<AtomicStep> = fc.oneof(
   fc
     .record({
       kind: fc.constant("createNode"),
@@ -182,7 +182,7 @@ const nested = fc.oneof(
 /** A seed program makes every mandatory operation and both transaction outcomes
  * reachable even at the smoke budget. Include a conflicting unique key.
  */
-const SEED_STEPS: Step[] = [
+export const SEED_STEPS: Step[] = [
   { kind: "createNode", node: "User", id: "user-0", key: "u0", label: "alpha" },
   { kind: "createNode", node: "User", id: "user-1", key: "u1", label: "beta" },
   { kind: "createNode", node: "User", id: "user-2", key: "u1", label: "alpha" },
@@ -264,6 +264,13 @@ export function workloadCommands(
   maxCommands: number,
   dialect: Workload["dialect"],
 ) {
+  return fc.tuple(workloadTail(maxCommands, dialect), new SeedSteps());
+}
+
+export function workloadTail(
+  maxCommands: number,
+  dialect: Workload["dialect"],
+) {
   // Parity defect in 0.76.0 and the current build: on single-connection
   // PGlite, awaiting a root collection call or store.transaction inside a
   // transaction callback never settles and wedges the store. SQLite throws
@@ -278,15 +285,12 @@ export function workloadCommands(
     }),
   });
 
-  return fc.tuple(
-    fc.commands(
-      [
-        atomic.map((step) => appendStep(step)),
-        transaction.map((step) => appendStep(step)),
-      ],
-      { maxCommands, size: "max" },
-    ),
-    new SeedSteps(),
+  return fc.commands(
+    [
+      atomic.map((step) => appendStep(step)),
+      transaction.map((step) => appendStep(step)),
+    ],
+    { maxCommands, size: "max" },
   );
 }
 
