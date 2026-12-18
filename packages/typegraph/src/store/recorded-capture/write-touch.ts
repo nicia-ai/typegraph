@@ -28,30 +28,29 @@
  * single boolean flip).
  */
 import {
+  bindTransactionSurfaceViewMembers,
+  createTransactionSurfaceView,
   markFastBundledCommandPort,
+  registerBundledSurface,
   registerCommandPortDelegate,
 } from "../../backend/bundled-member-trust";
 import { assertCommandResultMatchesCommand } from "../../backend/command-contract";
-import { deriveBackend } from "../../backend/derive-backend";
+import { backendKeys, deriveBackend } from "../../backend/derive-backend";
 import {
   createDefinedMemberChecker,
   isUnmutatedBundledLazyBackend,
+  unmutatedBundledLazyBackendShape,
 } from "../../backend/lazy-backend";
 import {
-  type DeleteEdgesBatchParams,
   type EdgeRow,
   type GraphCommand,
   type GraphCommandExecutionContext,
   type GraphCommandPort,
   type GraphCommandResult,
   type HardDeleteNodeParams,
-  type HardDeleteNodesBatchParams,
-  type HardDeleteNodesBatchResult,
-  type HeterogeneousNodeUpsertParams,
   type InsertEdgeParams,
   type InsertNodeParams,
   type NodeRow,
-  type SchemaWriteFenceParams,
 } from "../../backend/types";
 import { type IdentityAssertionStorageRow } from "../../identity/storage-types";
 import { requireDefined } from "../../utils/presence";
@@ -72,6 +71,7 @@ import {
   registerSavepointState,
   releaseSavepointState,
 } from "../savepoint-state";
+import { rawWriteGuards } from "./guards";
 import type {
   RECORDED_OPTIONAL_WRITE_METHODS,
   RECORDED_REQUIRED_WRITE_METHODS,
@@ -215,221 +215,176 @@ type _writeTouchOverlayMatchesChecklist = Assert<
 >;
 
 /**
- * Builds the graph-entity write member overlay both recorded-time capture and
- * the engine-native mutation witness install on a transaction backend. See
- * the module doc comment for the division of responsibility between this
- * function, `sink`, and `hooks`.
+ * The transaction a write member acts for: the backend its statements go to,
+ * where its outcome is reported, and what runs before it. Every write member
+ * below takes this as its first argument; none reads it from anywhere else.
  */
-export function buildRecordedWriteMembers(
-  target: OperationBackend,
-  sink: WriteTouchSink,
-  hooks: WriteMemberHooks = {},
-): RecordedWriteMembersOverlay {
-  const hasMember = createDefinedMemberChecker(target);
-  let cachedNodeDispatch: ReturnType<typeof nodeInsertDispatch> | undefined;
-  const getNodeDispatch = (): ReturnType<typeof nodeInsertDispatch> =>
-    (cachedNodeDispatch ??= nodeInsertDispatch(target));
-  let cachedEdgeDispatch: ReturnType<typeof edgeInsertDispatch> | undefined;
-  const getEdgeDispatch = (): ReturnType<typeof edgeInsertDispatch> =>
-    (cachedEdgeDispatch ??= edgeInsertDispatch(target));
+export type RecordedWriteState = Readonly<{
+  target: OperationBackend;
+  sink: WriteTouchSink;
+  hooks: WriteMemberHooks;
+}>;
 
-  return {
-    async insertNode(params) {
+type RecordedWriteMemberKey = keyof RecordedWriteMembersOverlay;
+
+type RecordedWriteMember<Key extends RecordedWriteMemberKey> = (
+  state: RecordedWriteState,
+  ...args: Parameters<NonNullable<RecordedWriteMembersOverlay[Key]>>
+) => ReturnType<NonNullable<RecordedWriteMembersOverlay[Key]>>;
+
+type RecordedWriteMemberFunctions = Readonly<{
+  [Key in RecordedWriteMemberKey]-?: RecordedWriteMember<Key>;
+}>;
+
+/**
+ * THE per-member decision of whether a wrapped write changed a row, one
+ * function per member of the write-surface checklist. Each takes the state
+ * of the transaction it acts for as a parameter and holds none: the
+ * long-lived surface ({@link createRecordedWriteSurface}) and the per-write
+ * overlay ({@link buildRecordedWriteMembers}) both pass a state to these same
+ * functions, so the decision has one spelling whichever design runs it.
+ */
+export const RECORDED_WRITE_MEMBER_FUNCTIONS: RecordedWriteMemberFunctions =
+  Object.freeze({
+    async insertNode({ target, sink, hooks }, params) {
       if (hooks.beforeOne !== undefined) await hooks.beforeOne(params.graphId);
       const row = await target.insertNode(params);
       sink.touchNode(params.graphId, params.kind, params.id, row);
       return row;
     },
 
-    ...(hasMember("insertNodeIfAbsent") ?
-      {
-        async insertNodeIfAbsent(
-          params: InsertNodeParams,
-        ): Promise<NodeRow | undefined> {
-          if (hooks.beforeOne !== undefined) {
-            await hooks.beforeOne(params.graphId);
-          }
-          const row = await requireDefined(target.insertNodeIfAbsent)(params);
-          if (row !== undefined) {
-            sink.touchNode(params.graphId, params.kind, params.id, row);
-          }
-          return row;
-        },
+    async insertNodeIfAbsent({ target, sink, hooks }, params) {
+      if (hooks.beforeOne !== undefined) await hooks.beforeOne(params.graphId);
+      const row = await requireDefined(target.insertNodeIfAbsent)(params);
+      if (row !== undefined) {
+        sink.touchNode(params.graphId, params.kind, params.id, row);
       }
-    : {}),
+      return row;
+    },
 
-    ...(target.insertNodeIfAbsentWithSchemaFence === undefined ?
-      {}
-    : {
-        async insertNodeIfAbsentWithSchemaFence(
-          params: InsertNodeParams,
-          schemaFence: SchemaWriteFenceParams,
-        ): Promise<NodeRow | undefined> {
-          if (hooks.beforeOne !== undefined) {
-            await hooks.beforeOne(params.graphId);
-          }
-          const row = await requireDefined(
-            target.insertNodeIfAbsentWithSchemaFence,
-          )(params, schemaFence);
-          if (row !== undefined) {
-            sink.touchNode(params.graphId, params.kind, params.id, row);
-          }
-          return row;
-        },
-      }),
-
-    ...(target.insertNodeWithSchemaFence === undefined ?
-      {}
-    : {
-        async insertNodeWithSchemaFence(
-          params: InsertNodeParams,
-          schemaFence: SchemaWriteFenceParams,
-        ): Promise<NodeRow | undefined> {
-          if (hooks.beforeOne !== undefined) {
-            await hooks.beforeOne(params.graphId);
-          }
-          const row = await requireDefined(target.insertNodeWithSchemaFence)(
-            params,
-            schemaFence,
-          );
-          if (row !== undefined) {
-            sink.touchNode(params.graphId, params.kind, params.id, row);
-          }
-          return row;
-        },
-      }),
-
-    ...(hasMember("insertNodeNoReturn") ?
-      {
-        async insertNodeNoReturn(params: InsertNodeParams): Promise<void> {
-          if (hooks.beforeOne !== undefined) {
-            await hooks.beforeOne(params.graphId);
-          }
-          await runInsertNoReturn(getNodeDispatch(), params);
-          sink.touchNode(params.graphId, params.kind, params.id);
-        },
+    async insertNodeIfAbsentWithSchemaFence(
+      { target, sink, hooks },
+      params,
+      schemaFence,
+    ) {
+      if (hooks.beforeOne !== undefined) await hooks.beforeOne(params.graphId);
+      const row = await requireDefined(
+        target.insertNodeIfAbsentWithSchemaFence,
+      )(params, schemaFence);
+      if (row !== undefined) {
+        sink.touchNode(params.graphId, params.kind, params.id, row);
       }
-    : {}),
+      return row;
+    },
 
-    ...(hasMember("insertNodesBatch") ?
-      {
-        async insertNodesBatch(
-          params: readonly InsertNodeParams[],
-        ): Promise<void> {
-          if (hooks.beforeMany !== undefined) await hooks.beforeMany(params);
-          await runInsertBatch(getNodeDispatch(), params);
-          for (const node of params) {
-            sink.touchNode(node.graphId, node.kind, node.id);
-          }
-        },
+    async insertNodeWithSchemaFence(
+      { target, sink, hooks },
+      params,
+      schemaFence,
+    ) {
+      if (hooks.beforeOne !== undefined) await hooks.beforeOne(params.graphId);
+      const row = await requireDefined(target.insertNodeWithSchemaFence)(
+        params,
+        schemaFence,
+      );
+      if (row !== undefined) {
+        sink.touchNode(params.graphId, params.kind, params.id, row);
       }
-    : {}),
+      return row;
+    },
 
-    ...(hasMember("insertNodesBatchReturning") ?
-      {
-        async insertNodesBatchReturning(
-          params: readonly InsertNodeParams[],
-        ): Promise<readonly NodeRow[]> {
-          if (hooks.beforeMany !== undefined) await hooks.beforeMany(params);
-          const rows = await runInsertBatchReturning(getNodeDispatch(), params);
-          const rowsByIdentity = new Map(
-            rows.map((row) => [nodeRowIdentityKey(row), row] as const),
-          );
-          for (const node of params) {
-            sink.touchNode(
-              node.graphId,
-              node.kind,
-              node.id,
-              rowsByIdentity.get(nodeParamsIdentityKey(node)),
-            );
-          }
-          return rows;
-        },
+    async insertNodeNoReturn({ target, sink, hooks }, params) {
+      if (hooks.beforeOne !== undefined) await hooks.beforeOne(params.graphId);
+      await runInsertNoReturn(nodeInsertDispatch(target), params);
+      sink.touchNode(params.graphId, params.kind, params.id);
+    },
+
+    async insertNodesBatch({ target, sink, hooks }, params) {
+      if (hooks.beforeMany !== undefined) await hooks.beforeMany(params);
+      await runInsertBatch(nodeInsertDispatch(target), params);
+      for (const node of params) {
+        sink.touchNode(node.graphId, node.kind, node.id);
       }
-    : {}),
+    },
 
-    async updateNode(params) {
+    async insertNodesBatchReturning({ target, sink, hooks }, params) {
+      if (hooks.beforeMany !== undefined) await hooks.beforeMany(params);
+      const rows = await runInsertBatchReturning(
+        nodeInsertDispatch(target),
+        params,
+      );
+      const rowsByIdentity = new Map(
+        rows.map((row) => [nodeRowIdentityKey(row), row] as const),
+      );
+      for (const node of params) {
+        sink.touchNode(
+          node.graphId,
+          node.kind,
+          node.id,
+          rowsByIdentity.get(nodeParamsIdentityKey(node)),
+        );
+      }
+      return rows;
+    },
+
+    async updateNode({ target, sink, hooks }, params) {
       if (hooks.beforeOne !== undefined) await hooks.beforeOne(params.graphId);
       const row = await target.updateNode(params);
       sink.touchNode(params.graphId, params.kind, params.id, row);
       return row;
     },
 
-    ...(target.upsertHeterogeneousNodes === undefined ?
-      {}
-    : {
-        async upsertHeterogeneousNodes(
-          params: HeterogeneousNodeUpsertParams,
-        ): Promise<readonly NodeRow[]> {
-          if (hooks.beforeOne !== undefined) {
-            await hooks.beforeOne(params.schemaFence.graphId);
-          }
-          const rows = await requireDefined(target.upsertHeterogeneousNodes)(
-            params,
-          );
-          for (const row of rows) {
-            sink.touchNode(row.graph_id, row.kind, row.id, row);
-          }
-          return rows;
-        },
-      }),
-
-    ...(hasMember("updateResolvedNodesBatch") ?
-      {
-        async updateResolvedNodesBatch(params) {
-          if (params.entries.length === 0) return [];
-          const first = requireDefined(params.entries[0]);
-          if (hooks.beforeOne !== undefined) {
-            await hooks.beforeOne(first.graphId);
-          }
-          const rows = await requireDefined(target.updateResolvedNodesBatch)(
-            params,
-          );
-          for (const row of rows) {
-            sink.touchNode(row.graph_id, row.kind, row.id, row);
-          }
-          return rows;
-        },
+    async upsertHeterogeneousNodes({ target, sink, hooks }, params) {
+      if (hooks.beforeOne !== undefined) {
+        await hooks.beforeOne(params.schemaFence.graphId);
       }
-    : {}),
-
-    ...(hasMember("updateNodeSet") ?
-      {
-        async updateNodeSet(params) {
-          if (hooks.beforeOne !== undefined) {
-            await hooks.beforeOne(params.graphId);
-          }
-          const result = await requireDefined(target.updateNodeSet)(params);
-          for (const row of result.rows) {
-            sink.touchNode(row.graph_id, row.kind, row.id, row);
-          }
-          return result;
-        },
+      const rows = await requireDefined(target.upsertHeterogeneousNodes)(
+        params,
+      );
+      for (const row of rows) {
+        sink.touchNode(row.graph_id, row.kind, row.id, row);
       }
-    : {}),
+      return rows;
+    },
 
-    ...(hasMember("compareAndSetNode") ?
-      {
-        async compareAndSetNode(params) {
-          if (hooks.beforeOne !== undefined) {
-            await hooks.beforeOne(params.graphId);
-          }
-          const result = await requireDefined(target.compareAndSetNode)(params);
-          for (const row of result.rows) {
-            sink.touchNode(row.graph_id, row.kind, row.id, row);
-          }
-          return result;
-        },
+    async updateResolvedNodesBatch({ target, sink, hooks }, params) {
+      if (params.entries.length === 0) return [];
+      const first = requireDefined(params.entries[0]);
+      if (hooks.beforeOne !== undefined) await hooks.beforeOne(first.graphId);
+      const rows = await requireDefined(target.updateResolvedNodesBatch)(
+        params,
+      );
+      for (const row of rows) {
+        sink.touchNode(row.graph_id, row.kind, row.id, row);
       }
-    : {}),
+      return rows;
+    },
 
-    async deleteNode(params) {
+    async updateNodeSet({ target, sink, hooks }, params) {
+      if (hooks.beforeOne !== undefined) await hooks.beforeOne(params.graphId);
+      const result = await requireDefined(target.updateNodeSet)(params);
+      for (const row of result.rows) {
+        sink.touchNode(row.graph_id, row.kind, row.id, row);
+      }
+      return result;
+    },
+
+    async compareAndSetNode({ target, sink, hooks }, params) {
+      if (hooks.beforeOne !== undefined) await hooks.beforeOne(params.graphId);
+      const result = await requireDefined(target.compareAndSetNode)(params);
+      for (const row of result.rows) {
+        sink.touchNode(row.graph_id, row.kind, row.id, row);
+      }
+      return result;
+    },
+
+    async deleteNode({ target, sink, hooks }, params) {
       if (hooks.beforeOne !== undefined) await hooks.beforeOne(params.graphId);
       await target.deleteNode(params);
       sink.touchNode(params.graphId, params.kind, params.id);
     },
 
-    async hardDeleteNode(params) {
+    async hardDeleteNode({ target, sink, hooks }, params) {
       if (hooks.beforeOne !== undefined) await hooks.beforeOne(params.graphId);
       const connectedEdgeIds =
         (await hooks.connectedEdgeIdsForHardDelete?.(params)) ?? [];
@@ -443,195 +398,266 @@ export function buildRecordedWriteMembers(
     // The batch reports what it removed, so — unlike `hardDeleteNode` — no
     // connected-edge read precedes it: the removed incident edges are touched
     // from its own result.
-    ...(hasMember("hardDeleteNodesBatch") ?
-      {
-        async hardDeleteNodesBatch(
-          params: HardDeleteNodesBatchParams,
-        ): Promise<HardDeleteNodesBatchResult> {
-          if (hooks.beforeOne !== undefined) {
-            await hooks.beforeOne(params.graphId);
-          }
-          const removed = await requireDefined(target.hardDeleteNodesBatch)(
-            params,
-          );
-          for (const id of removed.removedNodeIds) {
-            sink.touchNode(params.graphId, params.kind, id);
-          }
-          for (const id of removed.removedEdgeIds) {
-            sink.touchEdge(params.graphId, id);
-          }
-          return removed;
-        },
+    async hardDeleteNodesBatch({ target, sink, hooks }, params) {
+      if (hooks.beforeOne !== undefined) await hooks.beforeOne(params.graphId);
+      const removed = await requireDefined(target.hardDeleteNodesBatch)(params);
+      for (const id of removed.removedNodeIds) {
+        sink.touchNode(params.graphId, params.kind, id);
       }
-    : {}),
+      for (const id of removed.removedEdgeIds) {
+        sink.touchEdge(params.graphId, id);
+      }
+      return removed;
+    },
 
-    async insertEdge(params) {
+    async insertEdge({ target, sink, hooks }, params) {
       if (hooks.beforeOne !== undefined) await hooks.beforeOne(params.graphId);
       const row = await target.insertEdge(params);
       sink.touchEdge(params.graphId, params.id, row);
       return row;
     },
 
-    ...(hasMember("insertEdgeNoReturn") ?
-      {
-        async insertEdgeNoReturn(params: InsertEdgeParams): Promise<void> {
-          if (hooks.beforeOne !== undefined) {
-            await hooks.beforeOne(params.graphId);
-          }
-          await runInsertNoReturn(getEdgeDispatch(), params);
-          sink.touchEdge(params.graphId, params.id);
-        },
-      }
-    : {}),
+    async insertEdgeNoReturn({ target, sink, hooks }, params) {
+      if (hooks.beforeOne !== undefined) await hooks.beforeOne(params.graphId);
+      await runInsertNoReturn(edgeInsertDispatch(target), params);
+      sink.touchEdge(params.graphId, params.id);
+    },
 
-    ...(hasMember("insertEdgesBatch") ?
-      {
-        async insertEdgesBatch(
-          params: readonly InsertEdgeParams[],
-        ): Promise<void> {
-          if (hooks.beforeMany !== undefined) await hooks.beforeMany(params);
-          await runInsertBatch(getEdgeDispatch(), params);
-          for (const edge of params) {
-            sink.touchEdge(edge.graphId, edge.id);
-          }
-        },
+    async insertEdgesBatch({ target, sink, hooks }, params) {
+      if (hooks.beforeMany !== undefined) await hooks.beforeMany(params);
+      await runInsertBatch(edgeInsertDispatch(target), params);
+      for (const edge of params) {
+        sink.touchEdge(edge.graphId, edge.id);
       }
-    : {}),
+    },
 
-    ...(hasMember("insertEdgesBatchReturning") ?
-      {
-        async insertEdgesBatchReturning(
-          params: readonly InsertEdgeParams[],
-        ): Promise<readonly EdgeRow[]> {
-          if (hooks.beforeMany !== undefined) await hooks.beforeMany(params);
-          const rows = await runInsertBatchReturning(getEdgeDispatch(), params);
-          const rowsByIdentity = new Map(
-            rows.map((row) => [edgeRowIdentityKey(row), row] as const),
-          );
-          for (const edge of params) {
-            sink.touchEdge(
-              edge.graphId,
-              edge.id,
-              rowsByIdentity.get(edgeParamsIdentityKey(edge)),
-            );
-          }
-          return rows;
-        },
+    async insertEdgesBatchReturning({ target, sink, hooks }, params) {
+      if (hooks.beforeMany !== undefined) await hooks.beforeMany(params);
+      const rows = await runInsertBatchReturning(
+        edgeInsertDispatch(target),
+        params,
+      );
+      const rowsByIdentity = new Map(
+        rows.map((row) => [edgeRowIdentityKey(row), row] as const),
+      );
+      for (const edge of params) {
+        sink.touchEdge(
+          edge.graphId,
+          edge.id,
+          rowsByIdentity.get(edgeParamsIdentityKey(edge)),
+        );
       }
-    : {}),
+      return rows;
+    },
 
-    ...(hasMember("insertEdgesDurableBatchReturning") ?
-      {
-        async insertEdgesDurableBatchReturning(
-          params: readonly InsertEdgeParams[],
-        ): Promise<readonly EdgeRow[]> {
-          if (hooks.beforeMany !== undefined) await hooks.beforeMany(params);
-          const rows = await requireDefined(
-            target.insertEdgesDurableBatchReturning,
-          )(params);
-          for (const row of rows) {
-            sink.touchEdge(row.graph_id, row.id, row);
-          }
-          return rows;
-        },
+    async insertEdgesDurableBatchReturning({ target, sink, hooks }, params) {
+      if (hooks.beforeMany !== undefined) await hooks.beforeMany(params);
+      const rows = await requireDefined(
+        target.insertEdgesDurableBatchReturning,
+      )(params);
+      for (const row of rows) {
+        sink.touchEdge(row.graph_id, row.id, row);
       }
-    : {}),
+      return rows;
+    },
 
-    async updateEdge(params) {
+    async updateEdge({ target, sink, hooks }, params) {
       if (hooks.beforeOne !== undefined) await hooks.beforeOne(params.graphId);
       const row = await target.updateEdge(params);
       sink.touchEdge(params.graphId, params.id, row);
       return row;
     },
 
-    async deleteEdge(params) {
+    async deleteEdge({ target, sink, hooks }, params) {
       if (hooks.beforeOne !== undefined) await hooks.beforeOne(params.graphId);
       await target.deleteEdge(params);
       sink.touchEdge(params.graphId, params.id);
     },
 
-    async hardDeleteEdge(params) {
+    async hardDeleteEdge({ target, sink, hooks }, params) {
       if (hooks.beforeOne !== undefined) await hooks.beforeOne(params.graphId);
       const removed = await target.hardDeleteEdge(params);
       sink.touchEdge(params.graphId, params.id);
       return removed;
     },
 
-    ...(hasMember("deleteEdgesBatch") ?
-      {
-        async deleteEdgesBatch(params: DeleteEdgesBatchParams): Promise<void> {
-          if (hooks.beforeOne !== undefined) {
-            await hooks.beforeOne(params.graphId);
-          }
-          await requireDefined(target.deleteEdgesBatch)(params);
-          for (const id of params.ids) {
-            sink.touchEdge(params.graphId, id);
-          }
-        },
+    async deleteEdgesBatch({ target, sink, hooks }, params) {
+      if (hooks.beforeOne !== undefined) await hooks.beforeOne(params.graphId);
+      await requireDefined(target.deleteEdgesBatch)(params);
+      for (const id of params.ids) {
+        sink.touchEdge(params.graphId, id);
       }
-    : {}),
+    },
 
-    ...(hasMember("hardDeleteEdgesBatch") ?
-      {
-        async hardDeleteEdgesBatch(
-          params: DeleteEdgesBatchParams,
-        ): Promise<readonly string[]> {
-          if (hooks.beforeOne !== undefined) {
-            await hooks.beforeOne(params.graphId);
-          }
-          const removedIds = await requireDefined(target.hardDeleteEdgesBatch)(
-            params,
-          );
-          for (const id of params.ids) {
-            sink.touchEdge(params.graphId, id);
-          }
-          return removedIds;
-        },
+    async hardDeleteEdgesBatch({ target, sink, hooks }, params) {
+      if (hooks.beforeOne !== undefined) await hooks.beforeOne(params.graphId);
+      const removedIds = await requireDefined(target.hardDeleteEdgesBatch)(
+        params,
+      );
+      for (const id of params.ids) {
+        sink.touchEdge(params.graphId, id);
       }
-    : {}),
-  };
+      return removedIds;
+    },
+  } satisfies RecordedWriteMemberFunctions);
+
+/** The members every write surface has. */
+const REQUIRED_WRITE_MEMBER_KEYS = [
+  "insertNode",
+  "updateNode",
+  "deleteNode",
+  "hardDeleteNode",
+  "insertEdge",
+  "updateEdge",
+  "deleteEdge",
+  "hardDeleteEdge",
+] as const satisfies readonly RecordedWriteMemberKey[];
+
+/**
+ * The optional members, each with how its presence on the target is read: a
+ * lazy backend's defined-member check, which materializes nothing, or the
+ * member itself, read by name so the bundle member access scan counts it.
+ */
+const OPTIONAL_WRITE_MEMBER_PRESENCE = [
+  ["insertNodeIfAbsent", "defined"],
+  [
+    "insertNodeIfAbsentWithSchemaFence",
+    (target) => target.insertNodeIfAbsentWithSchemaFence !== undefined,
+  ],
+  [
+    "insertNodeWithSchemaFence",
+    (target) => target.insertNodeWithSchemaFence !== undefined,
+  ],
+  ["insertNodeNoReturn", "defined"],
+  ["insertNodesBatch", "defined"],
+  ["insertNodesBatchReturning", "defined"],
+  [
+    "upsertHeterogeneousNodes",
+    (target) => target.upsertHeterogeneousNodes !== undefined,
+  ],
+  ["updateResolvedNodesBatch", "defined"],
+  ["updateNodeSet", "defined"],
+  ["compareAndSetNode", "defined"],
+  ["hardDeleteNodesBatch", "defined"],
+  ["insertEdgeNoReturn", "defined"],
+  ["insertEdgesBatch", "defined"],
+  ["insertEdgesBatchReturning", "defined"],
+  ["insertEdgesDurableBatchReturning", "defined"],
+  ["deleteEdgesBatch", "defined"],
+  ["hardDeleteEdgesBatch", "defined"],
+] as const satisfies readonly (readonly [
+  RecordedWriteMemberKey,
+  "defined" | ((target: OperationBackend) => boolean),
+])[];
+
+// Every overlay member is either required or optional, exactly once.
+// eslint-disable-next-line @typescript-eslint/no-unused-vars -- compile-time assertion
+type _writeMemberKeysAreTheOverlay = Assert<
+  Equal<
+    | (typeof REQUIRED_WRITE_MEMBER_KEYS)[number]
+    | (typeof OPTIONAL_WRITE_MEMBER_PRESENCE)[number][0],
+    RecordedWriteMemberKey
+  >
+>;
+
+/**
+ * THE decision of which write members an overlay over `target` carries: every
+ * required member, and each optional member `target` has. A member `target`
+ * lacks stays absent from the overlay, so a caller reads the same absence
+ * through it.
+ */
+function recordedWriteMemberKeys(
+  target: OperationBackend,
+): readonly RecordedWriteMemberKey[] {
+  const hasMember = createDefinedMemberChecker(target);
+  const keys: RecordedWriteMemberKey[] = [...REQUIRED_WRITE_MEMBER_KEYS];
+  for (const [key, presence] of OPTIONAL_WRITE_MEMBER_PRESENCE) {
+    const present = presence === "defined" ? hasMember(key) : presence(target);
+    if (present) keys.push(key);
+  }
+  return keys;
+}
+
+/**
+ * Builds the graph-entity write member overlay both recorded-time capture and
+ * the engine-native mutation witness install on a transaction backend, per
+ * write: each member is {@link RECORDED_WRITE_MEMBER_FUNCTIONS}'s, closed over
+ * this one state. See the module doc comment for the division of
+ * responsibility between this function, `sink`, and `hooks`.
+ */
+export function buildRecordedWriteMembers(
+  target: OperationBackend,
+  sink: WriteTouchSink,
+  hooks: WriteMemberHooks = {},
+): RecordedWriteMembersOverlay {
+  const state: RecordedWriteState = { target, sink, hooks };
+  return Object.fromEntries(
+    recordedWriteMemberKeys(target).map((key) => {
+      const member = RECORDED_WRITE_MEMBER_FUNCTIONS[key] as (
+        state: RecordedWriteState,
+        first: never,
+        second: never,
+      ) => Promise<unknown>;
+      return [
+        key,
+        (first: never, second: never) => member(state, first, second),
+      ];
+    }),
+  ) as RecordedWriteMembersOverlay;
+}
+
+/** THE recorded `commands.execute`: the command, then what it created. */
+export async function executeRecordedCommand(
+  { target, sink, hooks }: RecordedWriteState,
+  command: GraphCommand,
+  context: GraphCommandExecutionContext,
+): Promise<GraphCommandResult> {
+  await hooks.beforeOne?.(command.plan.params.graphId);
+  const result = await target.commands.execute(command, context);
+  assertCommandResultMatchesCommand(command, result);
+  if (result.outcome === "created") {
+    if (result.entity === "node") {
+      sink.touchNode(
+        command.plan.params.graphId,
+        command.plan.params.kind,
+        command.plan.params.id,
+        result.row,
+      );
+    } else {
+      sink.touchEdge(
+        command.plan.params.graphId,
+        command.plan.params.id,
+        result.row,
+      );
+    }
+  }
+  return result;
+}
+
+/** The session a recorded command port is bound to: its target's. */
+export function recordedCommandSession({
+  target,
+}: RecordedWriteState): GraphCommandPort["session"] {
+  return target.commands.session;
 }
 
 /**
  * Builds the `commands` port override both consumers install alongside
- * {@link buildRecordedWriteMembers} — a nested port rather than a plain
- * method, so it cannot join that function's returned object literal.
+ * {@link buildRecordedWriteMembers}, per write — a nested port rather than a
+ * plain method, so it cannot join that function's returned object literal.
  */
 export function buildRecordedCommandsPort(
   target: OperationBackend,
   sink: WriteTouchSink,
   hooks: WriteMemberHooks = {},
 ): GraphCommandPort {
-  const execute: GraphCommandPort["execute"] = async (
-    command: GraphCommand,
-    context: GraphCommandExecutionContext,
-  ): Promise<GraphCommandResult> => {
-    await hooks.beforeOne?.(command.plan.params.graphId);
-    const result = await target.commands.execute(command, context);
-    assertCommandResultMatchesCommand(command, result);
-    if (result.outcome === "created") {
-      if (result.entity === "node") {
-        sink.touchNode(
-          command.plan.params.graphId,
-          command.plan.params.kind,
-          command.plan.params.id,
-          result.row,
-        );
-      } else {
-        sink.touchEdge(
-          command.plan.params.graphId,
-          command.plan.params.id,
-          result.row,
-        );
-      }
-    }
-    return result;
-  };
+  const state: RecordedWriteState = { target, sink, hooks };
   const port: GraphCommandPort = {
     get session() {
-      return target.commands.session;
+      return recordedCommandSession(state);
     },
-    execute,
+    execute: (command, context) =>
+      executeRecordedCommand(state, command, context),
   };
   if (isUnmutatedBundledLazyBackend(target)) {
     return markFastBundledCommandPort(port);
@@ -640,6 +666,106 @@ export function buildRecordedCommandsPort(
     registerCommandPortDelegate(port, () => target.commands);
   }
   return port;
+}
+
+/**
+ * The long-lived recorded write surface of one Store over one unmutated
+ * bundled base: the write members its transactions' targets carry, and the
+ * recorded command port's functions. It holds no transaction and cannot
+ * dispatch: every function takes a {@link RecordedWriteState}, which only a
+ * view of it supplies.
+ */
+export type RecordedWriteSurface = Readonly<{
+  session: (state: RecordedWriteState) => GraphCommandPort["session"];
+  execute: typeof executeRecordedCommand;
+  /** Exactly the write members the base's transactions carry. */
+  members: Readonly<Partial<RecordedWriteMemberFunctions>>;
+  /**
+   * The overlay a transaction installs, as a template: every key it carries,
+   * in order, with the base's raw-write guards (which act for no
+   * transaction) and a placeholder for each value a view supplies. Cloning
+   * it gives each transaction's overlay one fixed shape.
+   */
+  overlay: Readonly<Record<string, unknown>>;
+}>;
+
+/**
+ * Holds a Store's recorded write surfaces, one per bundled base shape, for
+ * the Store's lifetime. A Store creates one slot and passes it to each
+ * capture scope it opens.
+ */
+export type RecordedWriteSurfaceSlot = Readonly<{
+  surfaces: Map<object, RecordedWriteSurface>;
+}>;
+
+export function createRecordedWriteSurfaceSlot(): RecordedWriteSurfaceSlot {
+  return { surfaces: new Map() };
+}
+
+/**
+ * The surface for `target`'s base, built and minted on first use. Only an
+ * unmutated bundled lazy base qualifies (the grant
+ * {@link buildRecordedCommandsPort} makes per write); any other target
+ * returns `undefined` and keeps the per-write overlay. Surfaces are keyed by
+ * the base's member shape, so a surface's keys are always its target's.
+ */
+export function resolveRecordedWriteSurface(
+  slot: RecordedWriteSurfaceSlot,
+  target: OperationBackend,
+): RecordedWriteSurface | undefined {
+  const shape = unmutatedBundledLazyBackendShape(target);
+  if (shape === undefined) return undefined;
+  const existing = slot.surfaces.get(shape);
+  if (existing !== undefined) return existing;
+  const keys = recordedWriteMemberKeys(target);
+  // Built from entries, not by keyed stores: an object filled one keyed store
+  // at a time past a handful of members drops to V8's dictionary mode, and
+  // every transaction would then clone and read a slow object.
+  const members = Object.fromEntries(
+    keys.map((key) => [key, RECORDED_WRITE_MEMBER_FUNCTIONS[key]] as const),
+  ) as Partial<RecordedWriteMemberFunctions>;
+  const guards = rawWriteGuards(target, "tx.backend");
+  const overlay = Object.fromEntries([
+    ["capabilities", undefined],
+    ...backendKeys(guards).map((key) => [key, guards[key]] as const),
+    ...keys.map((key) => [key, undefined] as const),
+    ["commands", undefined],
+  ]);
+  const surface = registerBundledSurface({
+    session: recordedCommandSession,
+    execute: executeRecordedCommand,
+    members: Object.freeze(members),
+    overlay: Object.freeze(overlay),
+  });
+  slot.surfaces.set(shape, surface);
+  return surface;
+}
+
+/** The overlay members a recorded transaction backend installs. */
+export type RecordedOverlayMembers = Pick<
+  OperationBackend,
+  "capabilities" | "commands"
+> &
+  Pick<Partial<OperationBackend>, "executeStatement" | "executeDdl"> &
+  RecordedWriteMembersOverlay;
+
+/**
+ * One transaction's view of `surface`, and the overlay members it hands out:
+ * the recorded command port is the view, and each write member acts through
+ * it, with `state`, and nothing else.
+ */
+export function buildRecordedWriteView(
+  surface: RecordedWriteSurface,
+  state: RecordedWriteState,
+): RecordedOverlayMembers {
+  const view = createTransactionSurfaceView(surface, state);
+  const overlayMembers: Record<string, unknown> = {
+    ...surface.overlay,
+    ["capabilities"]: state.target.capabilities,
+  };
+  bindTransactionSurfaceViewMembers(view, overlayMembers);
+  overlayMembers["commands"] = view;
+  return overlayMembers as RecordedOverlayMembers;
 }
 
 /**

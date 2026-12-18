@@ -8,8 +8,11 @@
  * dispatch), and nothing written through it reaches the database.
  *
  * Ground truth is taken below TypeGraph: the statements are the ones the
- * better-sqlite3 driver was asked to run (`session-taps.ts`), and the final
- * rows are read on the connection itself.
+ * driver was asked to run (better-sqlite3 through `session-taps.ts`, and
+ * node-postgres at its client's `query` for server PostgreSQL), and the final
+ * rows are read on the database itself. Every case runs on both engines, the
+ * PostgreSQL one when `POSTGRES_URL` names a server, and through both
+ * `store.transaction` and `store.transactionWithReceipt`.
  *
  * The surface is enumerated from the live transaction context, not listed:
  * every function-valued member of the context, of each node and edge
@@ -41,7 +44,9 @@ import { isDeepStrictEqual } from "node:util";
 import { createLocalSqliteBackend } from "@nicia-ai/typegraph/adapters/drizzle/sqlite/local";
 import type BetterSqlite3 from "better-sqlite3";
 import { sql as nativeSql } from "drizzle-orm";
-import { beforeAll, describe, expect, it } from "vitest";
+import { drizzle as drizzleNodePostgres } from "drizzle-orm/node-postgres";
+import { Client as PgClient, Pool } from "pg";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import {
@@ -53,12 +58,28 @@ import {
   type TransactionContext,
   TypeGraphError,
 } from "../../src";
-import { ConfigurationError, TransactionClosedError } from "../../src/errors";
+import { registerBundledSurface } from "../../src/backend/bundled-member-trust";
+import { generatePostgresMigrationSQL } from "../../src/backend/drizzle/ddl";
+import { createPostgresBackend } from "../../src/backend/drizzle/postgres";
+import type {
+  AdapterBackend,
+  GraphBackend,
+  GraphCommand,
+  TransactionBackend,
+} from "../../src/backend/types";
+import {
+  ConfigurationError,
+  TransactionClosedError,
+  TransactionDoomedError,
+} from "../../src/errors";
 import { defineNodeIndex } from "../../src/indexes";
 import { sql } from "../../src/query/sql-fragment";
+import { createRecordedBackend } from "../../src/store/recorded-capture";
+import { RECORDED_WRITE_MEMBER_FUNCTIONS } from "../../src/store/recorded-capture/write-touch";
 import { chunk } from "../../src/utils/array";
 import { requireDefined } from "../../src/utils/presence";
-import { sqliteTap } from "./session-taps";
+import { provisionPostgresTestDatabase } from "../postgres-test-database";
+import { sqliteTap, type StatementObserver } from "./session-taps";
 import { describeConformance } from "./session-trace";
 import {
   SURFACE_LIFETIME_DESIGNS,
@@ -67,6 +88,12 @@ import {
   TRANSACTION_SLOTS,
   type TransactionSlot,
 } from "./surface-lifetime-trace";
+import {
+  interleavingDepartures,
+  pathsToSurfaces,
+  reachabilityFromLiveTransactions,
+  runInterleavedTransactions,
+} from "./surface-reuse-oracles";
 
 // ---------------------------------------------------------------------------
 // Graph: every node kind has the same shape, so one recipe serves each of them.
@@ -409,6 +436,14 @@ function contextRecipes(anchor: unknown): Recipes {
     writeNodeUpsertBatch: (call, marker) =>
       call([{ kind: "Page", id: marker, props: { key: marker } }]),
     requestRecordedRevision: (call) => call(),
+    // `transactionWithReceipt` hands out a measurable context.
+    measure: (call, marker) =>
+      call((scoped: unknown) =>
+        member(
+          Reflect.get(Reflect.get(scoped as object, "nodes") as object, "Page"),
+          "create",
+        )({ key: marker }, { id: marker }),
+      ),
   };
 }
 
@@ -531,6 +566,7 @@ function nodeCollectionPaths(kind: NodeKind): readonly [string, string] {
 function captureSurface(
   tx: object,
   anchor: unknown,
+  engine: Engine,
   receiverOf: ReceiverOf = itself,
 ): Surface {
   const backend = Reflect.get(tx, "backend") as object;
@@ -594,9 +630,10 @@ function captureSurface(
   );
   if (
     receiverOf === itself &&
-    Reflect.get(tx, "sqlAvailability") === "available"
+    Reflect.get(tx, "sqlAvailability") === "available" &&
+    engine.nativeSqlSurface !== undefined
   ) {
-    surfaces.push(nativeSqlSurface(Reflect.get(tx, "sql") as object));
+    surfaces.push(engine.nativeSqlSurface(Reflect.get(tx, "sql") as object));
   }
   return mergeSurfaces(surfaces);
 }
@@ -626,13 +663,13 @@ async function runToCompletion(value: unknown): Promise<unknown> {
   return settled;
 }
 
-/** Every statement the driver was asked to run on one connection, in order. */
+/** Every statement the driver was asked to run for one store, in order. */
 class StatementLog {
   readonly #statements: string[] = [];
   readonly #detach: () => void;
 
-  constructor(database: BetterSqlite3.Database) {
-    this.#detach = sqliteTap(database).attach((statement, execute) => {
+  constructor(attach: (observe: StatementObserver) => () => void) {
+    this.#detach = attach((statement, execute) => {
       this.#statements.push(statement);
       return execute();
     });
@@ -708,10 +745,12 @@ async function observeEach(
 
 type Session = Readonly<{
   transact: <T>(body: (tx: Tx) => Promise<T>) => Promise<T>;
-  database: BetterSqlite3.Database;
+  /** Every row of every table, read beside the store, not through it. */
+  readRows: () => Promise<TableRows>;
   /** A read-set anchor, where the store has a lineage to mint one from. */
   anchor: unknown;
   log: StatementLog;
+  engine: Engine;
 }>;
 
 type SessionStore = Pick<Session, "transact"> &
@@ -721,18 +760,59 @@ type SessionStore = Pick<Session, "transact"> &
     lineageRevisionNow: () => Promise<unknown>;
   }>;
 
-type LocalBackend = ReturnType<typeof createLocalSqliteBackend>;
+/** Which store method opens the transactions a variant's callbacks run in. */
+type TransactionEntry = "transaction" | "transactionWithReceipt";
+
+/** The members every store kind shares that a session reaches. */
+type OpenedStore = Readonly<{
+  nodes: Tx["nodes"];
+  edges: Tx["edges"];
+  lineageRevisionNow: () => Promise<unknown>;
+  transaction: <T>(body: (tx: Tx) => Promise<T>) => Promise<T>;
+  transactionWithReceipt: <T>(
+    body: (tx: Tx) => Promise<T>,
+  ) => Promise<Readonly<{ result: T }>>;
+}>;
+
+function sessionStore(
+  store: OpenedStore,
+  entry: TransactionEntry,
+): SessionStore {
+  return {
+    nodes: store.nodes,
+    edges: store.edges,
+    lineageRevisionNow: () => store.lineageRevisionNow(),
+    transact:
+      entry === "transaction" ?
+        (body) => store.transaction((tx) => body(tx))
+      : async (body) => {
+          const { result } = await store.transactionWithReceipt((tx) =>
+            body(tx),
+          );
+          return result;
+        },
+  };
+}
+
+/** Opens one kind of store over an engine's backend, whatever its native transaction. */
+type StoreOpener = <TNative>(
+  backend: AdapterBackend<TNative>,
+) => Promise<OpenedStore>;
 
 type Variant = Readonly<{
   name: string;
-  createStore: (backend: LocalBackend["backend"]) => Promise<SessionStore>;
+  createStore: (database: OpenedDatabase) => Promise<SessionStore>;
   /** Entry points this kind of store answers without a statement while live. */
-  silentWhenLive: Readonly<Record<string, string>>;
+  silentWhenLive: (engine: Engine) => Readonly<Record<string, string>>;
 }>;
 
 const NO_UPSERT_PROGRAM = {
   [`${CONTEXT}.writeNodeUpsertBatch`]:
     "refused before any statement: needs history, and an engine with an exact-session heterogeneous upsert program, which SQLite has not",
+} as const;
+const UPSERT_REFUSES_CLAIMED_KINDS = {
+  [`${CONTEXT}.writeNodeUpsertBatch`]:
+    "refused before any statement: the graph's node kinds carry a uniqueness claim, which the exact-session heterogeneous upsert does not support",
 } as const;
 const WITHOUT_HISTORY = {
   ...NO_UPSERT_PROGRAM,
@@ -740,67 +820,234 @@ const WITHOUT_HISTORY = {
     "refused before any statement on a store without a lineage",
 } as const;
 
-const VARIANTS: readonly Variant[] = [
+/** The kinds of store, each opened through both transaction entries. */
+const STORE_KINDS: readonly Readonly<{
+  name: string;
+  open: StoreOpener;
+  silentWhenLive: (engine: Engine) => Readonly<Record<string, string>>;
+}>[] = [
   {
     name: "history disabled",
-    createStore: async (backend) => {
+    open: async (backend) => {
       const [store] = await createStoreWithSchema(graph, backend);
-      return {
-        nodes: store.nodes,
-        edges: store.edges,
-        lineageRevisionNow: () => store.lineageRevisionNow(),
-        transact: (body) => store.transaction((tx) => body(tx)),
-      };
+      return store;
     },
-    silentWhenLive: WITHOUT_HISTORY,
+    silentWhenLive: () => WITHOUT_HISTORY,
   },
   {
     name: "history enabled",
-    createStore: async (backend) => {
+    open: async (backend) => {
       const [store] = await createStoreWithSchema(graph, backend, {
         history: true,
       });
-      return {
-        nodes: store.nodes,
-        edges: store.edges,
-        lineageRevisionNow: () => store.lineageRevisionNow(),
-        transact: (body) => store.transaction((tx) => body(tx)),
-      };
+      return store;
     },
-    silentWhenLive: {
-      ...NO_UPSERT_PROGRAM,
+    silentWhenLive: (engine) => ({
+      ...(engine.upsertProgram ?
+        UPSERT_REFUSES_CLAIMED_KINDS
+      : NO_UPSERT_PROGRAM),
       [`${CONTEXT}.requestRecordedRevision`]:
         "records a request that the commit honours",
-    },
+    }),
   },
   {
     name: "adapter store exposing tx.sql",
-    createStore: async (backend) => {
+    open: async (backend) => {
       const [store] = await createAdapterStoreWithSchema(graph, backend);
-      return {
-        nodes: store.nodes,
-        edges: store.edges,
-        lineageRevisionNow: () => store.lineageRevisionNow(),
-        transact: (body) => store.transaction((tx) => body(tx)),
-      };
+      return store;
     },
-    silentWhenLive: WITHOUT_HISTORY,
+    silentWhenLive: () => WITHOUT_HISTORY,
   },
 ];
 
-type OpenStore = Omit<Session, "log">;
+const VARIANTS: readonly Variant[] = STORE_KINDS.flatMap((kind) =>
+  (["transaction", "transactionWithReceipt"] as const).map(
+    (entry): Variant => ({
+      name: entry === "transaction" ? kind.name : `${kind.name}, ${entry}`,
+      createStore: async (database) =>
+        sessionStore(await database.openStore(kind.open), entry),
+      silentWhenLive: kind.silentWhenLive,
+    }),
+  ),
+);
 
-/** Opens a seeded store, runs `body` with it, and closes it. */
+/** One empty database of an engine, and what reads it from beside the store. */
+type OpenedDatabase = Readonly<{
+  backend: GraphBackend;
+  openStore: (open: StoreOpener) => Promise<OpenedStore>;
+  /** Starts logging every statement the store's connections are asked to run. */
+  startLog: () => StatementLog;
+  createProbeTable: () => Promise<void>;
+  readRows: () => Promise<TableRows>;
+  /** The SQLite connection, on SQLite: the trace recorder taps it. */
+  sqliteDatabase: BetterSqlite3.Database | undefined;
+  close: () => Promise<void>;
+}>;
+
+type Engine = Readonly<{
+  label: string;
+  /** Whether history has an exact-session heterogeneous upsert program here. */
+  upsertProgram: boolean;
+  /**
+   * The statement surface of an adapter store's `tx.sql` on this engine, when
+   * this suite walks it.
+   */
+  nativeSqlSurface: ((handle: object) => Surface) | undefined;
+  /**
+   * Whether this suite records the engine's uses as traces of the spec: the
+   * trace recorder taps the SQLite driver.
+   */
+  recordsTraces: boolean;
+  open: () => Promise<OpenedDatabase>;
+}>;
+
+const SQLITE: Engine = {
+  label: "SQLite",
+  upsertProgram: false,
+  nativeSqlSurface,
+  recordsTraces: true,
+  open: () => {
+    const { backend, db } = createLocalSqliteBackend();
+    const database = (db as unknown as { $client: BetterSqlite3.Database })
+      .$client;
+    return Promise.resolve({
+      backend,
+      openStore: (open) => open(backend),
+      startLog: () => new StatementLog(sqliteTap(database).attach),
+      createProbeTable: () => {
+        database.exec(`CREATE TABLE ${PROBE_TABLE} (id TEXT PRIMARY KEY)`);
+        return Promise.resolve();
+      },
+      readRows: () => Promise.resolve(readEveryTable(database)),
+      sqliteDatabase: database,
+      close: () => backend.close(),
+    });
+  },
+};
+
+const POSTGRES_URL = await provisionPostgresTestDatabase(import.meta.url);
+/** Server PostgreSQL legs run only when the lane names a server. */
+const ON_SERVER_POSTGRES = process.env["POSTGRES_URL"] !== undefined;
+
+/**
+ * Taps node-postgres at its client's `query`, reporting only the statements
+ * of a client `isTapped` accepts: the store's pooled connections, not the
+ * connection the rows are read on.
+ */
+function pgClientTap(
+  isTapped: (client: object) => boolean,
+): (observe: StatementObserver) => () => void {
+  return (observe) => {
+    const prototype = PgClient.prototype as unknown as Record<string, unknown>;
+    const original = prototype["query"] as (...args: unknown[]) => unknown;
+    prototype["query"] = function tappedQuery(
+      this: object,
+      ...args: unknown[]
+    ): unknown {
+      if (!isTapped(this)) return Reflect.apply(original, this, args);
+      const [first] = args;
+      const configText = isRecord(first) ? first["text"] : undefined;
+      const text =
+        typeof first === "string" ? first
+        : typeof configText === "string" ? configText
+        : "";
+      return observe(text, () => Reflect.apply(original, this, args));
+    };
+    return () => {
+      prototype["query"] = original;
+    };
+  };
+}
+
+const POSTGRES_RESET = `DO $$
+DECLARE relation record;
+BEGIN
+  FOR relation IN SELECT tablename FROM pg_tables WHERE schemaname = current_schema() LOOP
+    EXECUTE format('TRUNCATE TABLE %I CASCADE', relation.tablename);
+  END LOOP;
+END $$`;
+
+/**
+ * Server PostgreSQL. Each session gets the suite's own database emptied, a
+ * pool of two connections for the store (a second connection lets a
+ * statement escape the transaction's, rather than wait for it) and one more
+ * connection to read the rows on.
+ */
+const POSTGRES: Engine = {
+  label: "server PostgreSQL",
+  upsertProgram: true,
+  // The adapter handle here is drizzle's node-postgres transaction, whose
+  // statement surface is `execute` and the query builders, not the SQLite
+  // handle's run/all/get/values. It is not walked: the native handle is
+  // unsealed on every engine (see KNOWN_NONCONFORMANCE), and sealing it,
+  // with the cases that pin it, is separate work.
+  nativeSqlSurface: undefined,
+  recordsTraces: false,
+  open: async () => {
+    const reader = new PgClient({ connectionString: POSTGRES_URL });
+    await reader.connect();
+    await reader.query(generatePostgresMigrationSQL());
+    await reader.query(POSTGRES_RESET);
+    const pool = new Pool({ connectionString: POSTGRES_URL, max: 2 });
+    const storeConnections = new Set<object>();
+    pool.on("connect", (client) => {
+      storeConnections.add(client);
+    });
+    const backend = createPostgresBackend(drizzleNodePostgres(pool), {
+      vector: false,
+    });
+    return {
+      backend,
+      openStore: (open) => open(backend),
+      startLog: () =>
+        new StatementLog(pgClientTap((client) => storeConnections.has(client))),
+      createProbeTable: async () => {
+        await reader.query(
+          `CREATE TABLE IF NOT EXISTS ${PROBE_TABLE} (id TEXT PRIMARY KEY)`,
+        );
+      },
+      readRows: async () => {
+        const tables = await reader.query<{ tablename: string }>(
+          "SELECT tablename FROM pg_tables WHERE schemaname = current_schema() ORDER BY tablename",
+        );
+        const rows: Record<string, readonly string[]> = Object.fromEntries(
+          await Promise.all(
+            tables.rows.map(async ({ tablename }) => {
+              const result = await reader.query<unknown[]>({
+                text: `SELECT * FROM "${tablename}"`,
+                rowMode: "array",
+              });
+              return [
+                tablename,
+                result.rows.map((row) => JSON.stringify(row)).toSorted(),
+              ] as const;
+            }),
+          ),
+        );
+        return rows;
+      },
+      sqliteDatabase: undefined,
+      close: async () => {
+        await backend.close();
+        await pool.end();
+        await reader.end();
+      },
+    };
+  },
+};
+
+type OpenStore = Omit<Session, "log"> & Readonly<{ opened: OpenedDatabase }>;
+
+/** Opens a seeded store on `engine`, runs `body` with it, and closes it. */
 async function withStore<T>(
+  engine: Engine,
   variant: Variant,
   body: (store: OpenStore) => Promise<T>,
 ): Promise<T> {
-  const { backend, db } = createLocalSqliteBackend();
-  const database = (db as unknown as { $client: BetterSqlite3.Database })
-    .$client;
+  const opened = await engine.open();
   try {
-    const store = await variant.createStore(backend);
-    database.exec(`CREATE TABLE ${PROBE_TABLE} (id TEXT PRIMARY KEY)`);
+    const store = await variant.createStore(opened);
+    await opened.createProbeTable();
     const page = await store.nodes.Page.create(
       { key: SEEDED_NODE.Page },
       { id: SEEDED_NODE.Page },
@@ -811,19 +1058,26 @@ async function withStore<T>(
     );
     await store.edges.links.create(page, tag, {}, { id: SEEDED_EDGE });
     const anchor = await store.lineageRevisionNow();
-    return await body({ transact: store.transact, database, anchor });
+    return await body({
+      transact: store.transact,
+      readRows: opened.readRows,
+      anchor,
+      engine,
+      opened,
+    });
   } finally {
-    await backend.close();
+    await opened.close();
   }
 }
 
 /** Runs `body` on a seeded store with its statements logged. */
 async function withSession<T>(
+  engine: Engine,
   variant: Variant,
   body: (session: Session) => Promise<T>,
 ): Promise<T> {
-  return withStore(variant, async (store) => {
-    const log = new StatementLog(store.database);
+  return withStore(engine, variant, async (store) => {
+    const log = store.opened.startLog();
     try {
       return await body({ ...store, log });
     } finally {
@@ -870,7 +1124,7 @@ async function captureInEndedTransaction(
   commit: boolean,
 ): Promise<Surface> {
   return endTransactionAfter(session, commit, (tx) =>
-    captureSurface(tx, session.anchor),
+    captureSurface(tx, session.anchor, session.engine),
   );
 }
 
@@ -1020,14 +1274,18 @@ function expectedStaleRows(observed: readonly Observed[]): readonly string[] {
 }
 
 /** Why an entry point sends nothing while its own transaction is open. */
-function silentWhenLive(name: string, variant: Variant): string | undefined {
+function silentWhenLive(
+  name: string,
+  variant: Variant,
+  engine: Engine,
+): string | undefined {
   if (name in SENDS_NOTHING) return "reaches no connection in any state";
   const moves = NODE_KINDS.flatMap((kind) => nodeCollectionPaths(kind)).some(
     (path) => COMPOSITION_MEMBERS.some((move) => name === `${path}.${move}`),
   );
   return moves ?
       "the graph declares no composition"
-    : variant.silentWhenLive[name];
+    : variant.silentWhenLive(engine)[name];
 }
 
 // ---------------------------------------------------------------------------
@@ -1041,11 +1299,14 @@ type Recorded<T> = Readonly<{ trace: SurfaceLifetimeTrace; result: T }>;
 
 /** Runs `body` on a store of its own, so the recording starts in the spec's `Init`. */
 async function withRecording<T>(
+  engine: Engine,
   variant: Variant,
   body: (recording: Recording) => Promise<T>,
 ): Promise<Recorded<T>> {
-  return withStore(variant, async (store) => {
-    const trace = new SurfaceLifetimeTrace(sqliteTap(store.database));
+  return withStore(engine, variant, async (store) => {
+    const trace = new SurfaceLifetimeTrace(
+      sqliteTap(requireDefined(store.opened.sqliteDatabase)),
+    );
     trace.attach();
     try {
       const result = await body({
@@ -1076,10 +1337,21 @@ function captureView(
 ): CapturedView {
   const view = recording.trace.capture();
   if (through === "object") {
-    return { view, surface: captureSurface(tx, recording.anchor) };
+    return {
+      view,
+      surface: captureSurface(tx, recording.anchor, recording.engine),
+    };
   }
   recording.trace.copy(view);
-  return { view, surface: captureSurface(tx, recording.anchor, shallowCopy) };
+  return {
+    view,
+    surface: captureSurface(
+      tx,
+      recording.anchor,
+      recording.engine,
+      shallowCopy,
+    ),
+  };
 }
 
 type TracedCall = Verdict & Readonly<{ through: Through }>;
@@ -1107,10 +1379,11 @@ async function recordCall(
  * transaction of its own, on one recorded store.
  */
 async function recordLiveUse(
+  engine: Engine,
   variant: Variant,
   names: readonly string[],
 ): Promise<Recorded<readonly TracedCall[]>> {
-  return withRecording(variant, async (recording) => {
+  return withRecording(engine, variant, async (recording) => {
     const recorded: TracedCall[] = [];
     for (const [index, name] of names.entries()) {
       const ended = recording.transact(async (tx) => {
@@ -1144,11 +1417,12 @@ async function recordLiveUse(
  * transaction is open, then while transaction 2 is.
  */
 async function recordStaleUse(
+  engine: Engine,
   variant: Variant,
   commit: boolean,
   selected: (name: string) => boolean,
 ): Promise<Recorded<readonly TracedCall[]>> {
-  return withRecording(variant, async (recording) => {
+  return withRecording(engine, variant, async (recording) => {
     const captured = await endTransactionAfter(recording, commit, (tx) =>
       THROUGHS.map((through) => ({
         through,
@@ -1283,230 +1557,549 @@ const REBIND_REFUSED = describeOutcome(
   new ConfigurationError("a read cannot be rebound to another transaction"),
 );
 
-describe.each(VARIANTS)(
-  "SurfaceLifetime conformance (SQLite, $name)",
-  (variant) => {
-    let names: readonly string[] = [];
+/** The captured-entry-point cases, on `engine`, for every variant. */
+function describeCapturedSurface(engine: Engine): void {
+  describe.each(VARIANTS)(
+    `SurfaceLifetime conformance (${engine.label}, $name)`,
+    (variant) => {
+      let names: readonly string[] = [];
 
-    beforeAll(async () => {
-      const surface = await withSession(variant, (session) =>
-        captureInEndedTransaction(session, true),
-      );
-      names = surface.entryPoints.map((entryPoint) => entryPoint.name);
-      process.stdout.write(describeSurface(variant, surface));
-    });
-
-    it("enumerates the surface a transaction callback can reach", () => {
-      expect(names.length).toBeGreaterThan(MINIMUM_ENTRY_POINTS);
-      expect(new Set(names).size).toBe(names.length);
-      const owners = new Set(names.map((name) => ownerOf(name)));
-      expect([...owners]).toEqual(
-        expect.arrayContaining([
-          CONTEXT,
-          BACKEND,
-          BUILT_QUERY,
-          PREPARED_QUERY,
-          ...NODE_KINDS.flatMap((kind) => nodeCollectionPaths(kind)),
-          ...EDGE_KINDS.map((kind) => `${CONTEXT}.edges.${kind}`),
-        ]),
-      );
-    });
-
-    it("keeps every captured entry point live across an awaited boundary of its own transaction", async () => {
-      const live = await withSession(variant, async (session) => {
-        const observed: Observed[] = [];
-        for (const index of names.keys()) {
-          const ended = session.transact(async (tx) => {
-            const surface = captureSurface(tx, session.anchor);
-            await tx.nodes.Page.count();
-            await nextTurn();
-            observed.push(
-              await observe(
-                session.log,
-                requireDefined(surface.entryPoints[index]),
-                `live-${index}`,
-              ),
-            );
-            throw new BodyRollback();
-          });
-          await expect(ended).rejects.toBeInstanceOf(BodyRollback);
-        }
-        return observed;
+      beforeAll(async () => {
+        const surface = await withSession(engine, variant, (session) =>
+          captureInEndedTransaction(session, true),
+        );
+        names = surface.entryPoints.map((entryPoint) => entryPoint.name);
+        process.stdout.write(describeSurface(variant, surface));
       });
-      expect(live.map((one) => one.name)).toEqual(names);
-      expect(live.filter((one) => one.outcome === REFUSED)).toEqual([]);
-      expect(
-        live
-          .filter((one) => one.name in SENDS_NOTHING)
-          .map((one) => verdictOf(one)),
-      ).toEqual(
-        names
-          .filter((name) => name in SENDS_NOTHING)
-          .map((name) => expectedAfterEnd(name)),
-      );
-      const silent = live
-        .filter((one) => one.end === one.start)
-        .map((one) => one.name);
-      expect(silent).toEqual(
-        names.filter((name) => silentWhenLive(name, variant) !== undefined),
-      );
-    });
 
-    it("refuses a read built in transaction 1 that transaction 2 is asked to run, sending nothing", async () => {
-      const observed = await withSession(variant, async (session) => {
-        const built: unknown[] = [];
-        await session.transact((tx) => {
-          built.push(selectPages(member(tx, "query")));
-          return Promise.resolve();
+      it("enumerates the surface a transaction callback can reach", () => {
+        expect(names.length).toBeGreaterThan(MINIMUM_ENTRY_POINTS);
+        expect(new Set(names).size).toBe(names.length);
+        const owners = new Set(names.map((name) => ownerOf(name)));
+        expect([...owners]).toEqual(
+          expect.arrayContaining([
+            CONTEXT,
+            BACKEND,
+            BUILT_QUERY,
+            PREPARED_QUERY,
+            ...NODE_KINDS.flatMap((kind) => nodeCollectionPaths(kind)),
+            ...EDGE_KINDS.map((kind) => `${CONTEXT}.edges.${kind}`),
+          ]),
+        );
+      });
+
+      it("keeps every captured entry point live across an awaited boundary of its own transaction", async () => {
+        const live = await withSession(engine, variant, async (session) => {
+          const observed: Observed[] = [];
+          for (const index of names.keys()) {
+            const ended = session.transact(async (tx) => {
+              const surface = captureSurface(
+                tx,
+                session.anchor,
+                session.engine,
+              );
+              await tx.nodes.Page.count();
+              await nextTurn();
+              observed.push(
+                await observe(
+                  session.log,
+                  requireDefined(surface.entryPoints[index]),
+                  `live-${index}`,
+                ),
+              );
+              throw new BodyRollback();
+            });
+            await expect(ended).rejects.toBeInstanceOf(BodyRollback);
+          }
+          return observed;
         });
-        return session.transact((tx) =>
-          observe(
-            session.log,
-            {
-              name: HANDED_TO_SECOND_TRANSACTION,
-              invoke: () => member(tx, "batchOnce")(() => built),
-            },
-            STALE_MARKER,
+        expect(live.map((one) => one.name)).toEqual(names);
+        expect(live.filter((one) => one.outcome === REFUSED)).toEqual([]);
+        expect(
+          live
+            .filter((one) => one.name in SENDS_NOTHING)
+            .map((one) => verdictOf(one)),
+        ).toEqual(
+          names
+            .filter((name) => name in SENDS_NOTHING)
+            .map((name) => expectedAfterEnd(name)),
+        );
+        const silent = live
+          .filter((one) => one.end === one.start)
+          .map((one) => one.name);
+        expect(silent).toEqual(
+          names.filter(
+            (name) => silentWhenLive(name, variant, engine) !== undefined,
           ),
         );
       });
-      expect(verdictOf(observed)).toEqual({
-        name: HANDED_TO_SECOND_TRANSACTION,
-        outcome: REBIND_REFUSED,
-        sent: 0,
-      });
-    });
 
-    describe.each(ENDINGS)("after transaction 1 $ending", ({ commit }) => {
-      it("refuses every captured entry point while no transaction is open, sending nothing", async () => {
-        const { observed, before, after } = await withSession(
-          variant,
-          async (session) => {
-            const surface = await captureInEndedTransaction(session, commit);
-            const rowsBefore = readEveryTable(session.database);
-            const calls = await observeEach(session.log, surface, "idle");
-            return {
-              observed: calls,
-              before: rowsBefore,
-              after: readEveryTable(session.database),
-            };
-          },
-        );
-        expect(observed.map((one) => one.name)).toEqual(names);
-        const { actual, expected } = departures(observed);
-        expect(actual).toEqual(expected);
-        expect(rowsCarrying(after, STALE_MARKER)).toEqual(
-          expectedStaleRows(observed),
-        );
-        expect(ownRowCounts(after)).toEqual(ownRowCounts(before));
-        expect(rowsCarrying(after, OWN_FIRST).length > 0).toBe(commit);
-      });
-
-      it("refuses every captured entry point while transaction 2 is open, sending nothing into it", async () => {
-        const control = await withSession(variant, async (session) => {
-          await captureInEndedTransaction(session, commit);
-          const start = session.log.length;
-          await runSecondTransaction(session, () => Promise.resolve());
-          return {
-            statements: session.log.since(start),
-            rows: readEveryTable(session.database),
-          };
+      it("refuses a read built in transaction 1 that transaction 2 is asked to run, sending nothing", async () => {
+        const observed = await withSession(engine, variant, async (session) => {
+          const built: unknown[] = [];
+          await session.transact((tx) => {
+            built.push(selectPages(member(tx, "query")));
+            return Promise.resolve();
+          });
+          return session.transact((tx) =>
+            observe(
+              session.log,
+              {
+                name: HANDED_TO_SECOND_TRANSACTION,
+                invoke: () => member(tx, "batchOnce")(() => built),
+              },
+              STALE_MARKER,
+            ),
+          );
         });
-        const { observed, own, rows } = await withSession(
-          variant,
-          async (session) => {
-            const surface = await captureInEndedTransaction(session, commit);
-            const start = session.log.length;
-            const calls = await runSecondTransaction(session, () =>
-              observeEach(session.log, surface, "foreign"),
+        expect(verdictOf(observed)).toEqual({
+          name: HANDED_TO_SECOND_TRANSACTION,
+          outcome: REBIND_REFUSED,
+          sent: 0,
+        });
+      });
+
+      describe.each(ENDINGS)("after transaction 1 $ending", ({ commit }) => {
+        it("refuses every captured entry point while no transaction is open, sending nothing", async () => {
+          const { observed, before, after } = await withSession(
+            engine,
+            variant,
+            async (session) => {
+              const surface = await captureInEndedTransaction(session, commit);
+              const rowsBefore = await session.readRows();
+              const calls = await observeEach(session.log, surface, "idle");
+              return {
+                observed: calls,
+                before: rowsBefore,
+                after: await session.readRows(),
+              };
+            },
+          );
+          expect(observed.map((one) => one.name)).toEqual(names);
+          const { actual, expected } = departures(observed);
+          expect(actual).toEqual(expected);
+          expect(rowsCarrying(after, STALE_MARKER)).toEqual(
+            expectedStaleRows(observed),
+          );
+          expect(ownRowCounts(after)).toEqual(ownRowCounts(before));
+          expect(rowsCarrying(after, OWN_FIRST).length > 0).toBe(commit);
+        });
+
+        it("refuses every captured entry point while transaction 2 is open, sending nothing into it", async () => {
+          const control = await withSession(
+            engine,
+            variant,
+            async (session) => {
+              await captureInEndedTransaction(session, commit);
+              const start = session.log.length;
+              await runSecondTransaction(session, () => Promise.resolve());
+              return {
+                statements: session.log.since(start),
+                rows: await session.readRows(),
+              };
+            },
+          );
+          const { observed, own, rows } = await withSession(
+            engine,
+            variant,
+            async (session) => {
+              const surface = await captureInEndedTransaction(session, commit);
+              const start = session.log.length;
+              const calls = await runSecondTransaction(session, () =>
+                observeEach(session.log, surface, "foreign"),
+              );
+              const sentByCapture = (index: number): boolean =>
+                calls.some((one) => one.start <= index && index < one.end);
+              return {
+                observed: calls,
+                own: session.log
+                  .since(start)
+                  .filter((_, offset) => !sentByCapture(start + offset)),
+                rows: await session.readRows(),
+              };
+            },
+          );
+          expect(observed.map((one) => one.name)).toEqual(names);
+          const { actual, expected } = departures(observed);
+          expect(actual).toEqual(expected);
+          // Outside the captured calls' own statements, transaction 2 sent
+          // exactly what it sends when nothing stale is used inside it.
+          expect(own).toEqual(control.statements);
+          expect(rowsCarrying(rows, STALE_MARKER)).toEqual(
+            expectedStaleRows(observed),
+          );
+          expect(ownRowCounts(rows)).toEqual(ownRowCounts(control.rows));
+          expect(rowsCarrying(rows, OWN_SECOND)).not.toEqual([]);
+          expect(rowsCarrying(rows, OWN_LAST)).not.toEqual([]);
+        });
+
+        it.runIf(engine.recordsTraces)(
+          "records the use of every captured entry point, and of a copy of each, as a behaviour of the spec",
+          async () => {
+            const { trace, result: calls } = await recordStaleUse(
+              engine,
+              variant,
+              commit,
+              (name) => !(name in KNOWN_NONCONFORMANCE),
             );
-            const sentByCapture = (index: number): boolean =>
-              calls.some((one) => one.start <= index && index < one.end);
-            return {
-              observed: calls,
-              own: session.log
-                .since(start)
-                .filter((_, offset) => !sentByCapture(start + offset)),
-              rows: readEveryTable(session.database),
-            };
+            expect(trace.faults).toEqual([]);
+            expect(nonconformance(trace)).toEqual([]);
+            expect(calls.filter((call) => call.sent > 0)).toEqual([]);
+            const conforming = names.filter(
+              (name) => !(name in KNOWN_NONCONFORMANCE),
+            );
+            expect(
+              calls
+                .filter((call) => call.through === "object")
+                .map((call) => call.name),
+            ).toEqual([...conforming, ...conforming]);
+            expect(calls.filter((call) => call.through === "copy").length).toBe(
+              2 * conforming.length,
+            );
           },
         );
-        expect(observed.map((one) => one.name)).toEqual(names);
-        const { actual, expected } = departures(observed);
-        expect(actual).toEqual(expected);
-        // Outside the captured calls' own statements, transaction 2 sent
-        // exactly what it sends when nothing stale is used inside it.
-        expect(own).toEqual(control.statements);
-        expect(rowsCarrying(rows, STALE_MARKER)).toEqual(
-          expectedStaleRows(observed),
-        );
-        expect(ownRowCounts(rows)).toEqual(ownRowCounts(control.rows));
-        expect(rowsCarrying(rows, OWN_SECOND)).not.toEqual([]);
-        expect(rowsCarrying(rows, OWN_LAST)).not.toEqual([]);
-      });
 
-      it("records the use of every captured entry point, and of a copy of each, as a behaviour of the spec", async () => {
-        const { trace, result: calls } = await recordStaleUse(
-          variant,
-          commit,
-          (name) => !(name in KNOWN_NONCONFORMANCE),
-        );
-        expect(trace.faults).toEqual([]);
-        expect(nonconformance(trace)).toEqual([]);
-        expect(calls.filter((call) => call.sent > 0)).toEqual([]);
-        const conforming = names.filter(
-          (name) => !(name in KNOWN_NONCONFORMANCE),
-        );
-        expect(
-          calls
-            .filter((call) => call.through === "object")
-            .map((call) => call.name),
-        ).toEqual([...conforming, ...conforming]);
-        expect(calls.filter((call) => call.through === "copy").length).toBe(
-          2 * conforming.length,
+        it.runIf(engine.recordsTraces)(
+          "records each ledgered gap as a trace the contract rejects and the rule it breaks allows",
+          async () => {
+            const { trace, result: calls } = await recordStaleUse(
+              engine,
+              variant,
+              commit,
+              (name) => name in KNOWN_NONCONFORMANCE,
+            );
+            const ledgered = names.filter(
+              (name) => name in KNOWN_NONCONFORMANCE,
+            );
+            expect(trace.faults).toEqual([]);
+            expect(
+              calls.map(({ name, outcome, sent }) => ({ name, outcome, sent })),
+            ).toEqual(
+              [...ledgered, ...ledgered].map((name) => expectedAfterEnd(name)),
+            );
+            expect(standing(trace)).toEqual(
+              ledgered.length === 0 ?
+                CONFORMING
+              : outlivingItsTransaction(DISPATCH_INVARIANTS),
+            );
+          },
         );
       });
 
-      it("records each ledgered gap as a trace the contract rejects and the rule it breaks allows", async () => {
-        const { trace, result: calls } = await recordStaleUse(
-          variant,
-          commit,
-          (name) => name in KNOWN_NONCONFORMANCE,
-        );
-        const ledgered = names.filter((name) => name in KNOWN_NONCONFORMANCE);
-        expect(trace.faults).toEqual([]);
-        expect(
-          calls.map(({ name, outcome, sent }) => ({ name, outcome, sent })),
-        ).toEqual(
-          [...ledgered, ...ledgered].map((name) => expectedAfterEnd(name)),
-        );
-        expect(standing(trace)).toEqual(
-          ledgered.length === 0 ?
-            CONFORMING
-          : outlivingItsTransaction(DISPATCH_INVARIANTS),
-        );
+      it.runIf(engine.recordsTraces)(
+        "records every entry point used inside its own transaction as a behaviour of the spec",
+        async () => {
+          const recordings: Recorded<readonly TracedCall[]>[] = [];
+          for (const transactions of chunk(names, TRANSACTION_SLOTS.length)) {
+            recordings.push(await recordLiveUse(engine, variant, transactions));
+          }
+          expect(recordings.flatMap(({ trace }) => trace.faults)).toEqual([]);
+          expect(
+            recordings.flatMap(({ trace }) => nonconformance(trace)),
+          ).toEqual([]);
+          // The recorder attributes a statement to a call wherever the driver
+          // log does: a refused call's silence is not an attribution it missed.
+          expect(
+            recordings
+              .flatMap(({ result }) => result)
+              .filter((call) => call.sent === 0)
+              .map((call) => call.name),
+          ).toEqual(
+            names.filter(
+              (name) => silentWhenLive(name, variant, engine) !== undefined,
+            ),
+          );
+        },
+      );
+    },
+  );
+}
+
+describeCapturedSurface(SQLITE);
+describe.runIf(ON_SERVER_POSTGRES)(
+  "captured surface on server PostgreSQL",
+  () => {
+    describeCapturedSurface(POSTGRES);
+  },
+);
+
+// ---------------------------------------------------------------------------
+// Reuse design: a recorded transaction's view refuses once it ended
+// ---------------------------------------------------------------------------
+
+const COMMAND_CONTEXT = {
+  session: "transaction",
+  coordination: "none",
+} as const;
+
+function nodeCreateCommand(id: string): GraphCommand {
+  return {
+    kind: "node.create",
+    plan: {
+      entity: "node",
+      params: { graphId: GRAPH_ID, kind: "Page", id, props: { key: id } },
+      idGenerated: false,
+      mode: { kind: "ordinary" },
+      claims: [],
+      projections: [],
+    },
+  };
+}
+
+/**
+ * What a recorded transaction backend's callback can keep of its view: the
+ * view itself (its `execute` called on it), the view's `execute` closure
+ * taken off it, a write member bound to the view's state taken off the
+ * overlay, and a write member called on the overlay.
+ */
+function captureViewHandles(overlay: TransactionBackend): Surface {
+  const view = overlay.commands;
+  const detachedExecute = view.execute;
+  const boundInsertNode = requireDefined(overlay.insertNode);
+  return {
+    entryPoints: [
+      {
+        name: "view.execute",
+        invoke: (marker) =>
+          view.execute(nodeCreateCommand(marker), COMMAND_CONTEXT),
+      },
+      {
+        name: "the view's execute closure",
+        invoke: (marker) =>
+          detachedExecute(nodeCreateCommand(marker), COMMAND_CONTEXT),
+      },
+      {
+        name: "a bound view member (insertNode)",
+        invoke: (marker) =>
+          boundInsertNode({
+            graphId: GRAPH_ID,
+            kind: "Page",
+            id: marker,
+            props: { key: marker },
+          }),
+      },
+      {
+        name: "an overlay write member (overlay.updateNode)",
+        invoke: (marker) =>
+          overlay.updateNode({
+            graphId: GRAPH_ID,
+            kind: "Page",
+            id: SEEDED_NODE.Page,
+            props: { key: marker },
+          }),
+      },
+    ],
+    inert: [],
+  };
+}
+
+const LIVE_VIEW_MARKER = "live-view";
+
+const CAPTURE_SEALED = describeOutcome(
+  new ConfigurationError(
+    "Recorded-time capture session is sealed: it cannot admit more graph work.",
+  ),
+);
+const DOOMED = describeOutcome(new TransactionDoomedError());
+
+/**
+ * How each captured handle is refused, in the order they are called. Every
+ * refusal comes before any statement; which typed error the caller meets is
+ * whichever seal answers first, exactly as on the per-write path. After a
+ * commit, the recorded capture session (sealed at commit) refuses every
+ * write before the transaction gate is reached. After a rollback, the gate
+ * refuses the first call as closed, and every later call on that ended
+ * transaction as doomed.
+ */
+function viewRefusals(commit: boolean): Readonly<{
+  idle: readonly string[];
+  foreign: readonly string[];
+}> {
+  const handles = 4;
+  if (commit) {
+    const sealed = Array.from({ length: handles }, () => CAPTURE_SEALED);
+    return { idle: sealed, foreign: sealed };
+  }
+  const doomed = Array.from({ length: handles }, () => DOOMED);
+  return { idle: [REFUSED, ...doomed.slice(1)], foreign: doomed };
+}
+
+/** Awaits transaction 1's end: its commit, or the rollback its body threw for. */
+async function awaitEnding(
+  ended: Promise<unknown>,
+  commit: boolean,
+): Promise<void> {
+  if (commit) await ended;
+  else await expect(ended).rejects.toBeInstanceOf(BodyRollback);
+}
+
+function describeCapturedView(engine: Engine): void {
+  describe.each(ENDINGS)(
+    `SurfaceLifetime conformance (${engine.label}, a recorded transaction's view after transaction 1 $ending)`,
+    ({ commit }) => {
+      it("refuses the captured view, its execute closure, a bound view member and an overlay write member, idle and inside transaction 2, sending nothing", async () => {
+        const opened = await engine.open();
+        try {
+          const [store] = await createStoreWithSchema(graph, opened.backend, {
+            history: true,
+          });
+          await store.nodes.Page.create(
+            { key: SEEDED_NODE.Page },
+            { id: SEEDED_NODE.Page },
+          );
+          const recorded = createRecordedBackend(
+            opened.backend,
+            undefined,
+            GRAPH_ID,
+          );
+          const log = opened.startLog();
+          try {
+            const captured: Surface[] = [];
+            const live: Observed[] = [];
+            const ended = recorded.transaction(async (overlay) => {
+              const handles = captureViewHandles(overlay);
+              captured.push(handles);
+              for (const [index, entryPoint] of handles.entryPoints.entries()) {
+                live.push(
+                  await observe(
+                    log,
+                    entryPoint,
+                    `${LIVE_VIEW_MARKER}-${index}`,
+                  ),
+                );
+              }
+              if (!commit) throw new BodyRollback();
+            });
+            await awaitEnding(ended, commit);
+            const surface = mergeSurfaces(captured);
+            const names = surface.entryPoints.map(
+              (entryPoint) => entryPoint.name,
+            );
+            const idle = await observeEach(log, surface, "view-idle");
+            const foreign = await recorded.transaction(async (overlay) => {
+              const own = (id: string) =>
+                requireDefined(overlay.insertNode)({
+                  graphId: GRAPH_ID,
+                  kind: "Page",
+                  id,
+                  props: { key: id },
+                });
+              await own(OWN_SECOND);
+              const calls = await observeEach(log, surface, "view-foreign");
+              await own(OWN_LAST);
+              return calls;
+            });
+            const rows = await opened.readRows();
+
+            // While transaction 1 was open each handle acted, and reached the
+            // driver: the refusals below are of handles that work.
+            expect(live.map((one) => [one.name, one.outcome])).toEqual(
+              names.map((name) => [name, RETURNED]),
+            );
+            expect(live.filter((one) => one.end === one.start)).toEqual([]);
+            const expected = viewRefusals(commit);
+            expect(idle.map((one) => verdictOf(one))).toEqual(
+              names.map((name, index) => ({
+                name,
+                outcome: requireDefined(expected.idle[index]),
+                sent: 0,
+              })),
+            );
+            expect(foreign.map((one) => verdictOf(one))).toEqual(
+              names.map((name, index) => ({
+                name,
+                outcome: requireDefined(expected.foreign[index]),
+                sent: 0,
+              })),
+            );
+            expect(rowsCarrying(rows, STALE_MARKER)).toEqual([]);
+            expect(rowsCarrying(rows, OWN_SECOND)).not.toEqual([]);
+            expect(rowsCarrying(rows, OWN_LAST)).not.toEqual([]);
+            expect(rowsCarrying(rows, LIVE_VIEW_MARKER).length > 0).toBe(
+              commit,
+            );
+          } finally {
+            log.detach();
+          }
+        } finally {
+          await opened.close();
+        }
       });
+    },
+  );
+}
+
+describeCapturedView(SQLITE);
+describe.runIf(ON_SERVER_POSTGRES)("captured view on server PostgreSQL", () => {
+  describeCapturedView(POSTGRES);
+});
+
+// ---------------------------------------------------------------------------
+// Reuse design: no property path reaches a surface
+// ---------------------------------------------------------------------------
+
+describe("SurfaceLifetime conformance (reuse design, reachability)", () => {
+  it("finds a surface when one is reachable, so the walk below is not vacuous", () => {
+    const planted = registerBundledSurface({
+      session: () => "transaction",
+      execute: () => Promise.resolve(undefined),
+      members: {},
+    });
+    const holder = { nested: new Map([["key", { planted }]]) };
+    expect(pathsToSurfaces({ holder }).leaks).toEqual([
+      "holder.nested<entry>.planted",
+    ]);
+    const memberHolder = {
+      get member() {
+        return RECORDED_WRITE_MEMBER_FUNCTIONS.insertNode;
+      },
+    };
+    expect(pathsToSurfaces({ memberHolder }).leaks).toEqual([
+      "memberHolder.member",
+    ]);
+  });
+
+  it("reaches no surface from a view, the recorded transaction backend, a transaction context or tx.backend", async () => {
+    const { view, fromBackend, fromStore } =
+      await reachabilityFromLiveTransactions();
+    // The object under test is a view: a frozen, branded recorded port built
+    // over a store's bundled base.
+    expect(view).toEqual({ registered: true, trusted: true, frozen: true });
+    expect(fromBackend.leaks).toEqual([]);
+    expect(fromStore.leaks).toEqual([]);
+    expect(fromBackend.visited).toBeGreaterThan(1);
+    expect(fromStore.visited).toBeGreaterThan(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Reuse design: two transactions interleaved on two connections, one store
+// ---------------------------------------------------------------------------
+
+describe.runIf(ON_SERVER_POSTGRES)(
+  "SurfaceLifetime conformance (server PostgreSQL pool, reuse design)",
+  () => {
+    let pool: Pool | undefined;
+
+    beforeAll(async () => {
+      pool = new Pool({ connectionString: POSTGRES_URL, max: 4 });
+      await pool.query(generatePostgresMigrationSQL());
     });
 
-    it("records every entry point used inside its own transaction as a behaviour of the spec", async () => {
-      const recordings: Recorded<readonly TracedCall[]>[] = [];
-      for (const transactions of chunk(names, TRANSACTION_SLOTS.length)) {
-        recordings.push(await recordLiveUse(variant, transactions));
-      }
-      expect(recordings.flatMap(({ trace }) => trace.faults)).toEqual([]);
-      expect(recordings.flatMap(({ trace }) => nonconformance(trace))).toEqual(
-        [],
+    afterAll(async () => {
+      await pool?.end();
+    });
+
+    it("runs two transactions interleaved on two connections over one store, each on its own connection", async () => {
+      // Through one Store, then through one recorded transaction backend
+      // (with its own surface slot) holding each transaction's view: see
+      // runInterleavedTransactions for the interleaving, and
+      // interleavingDepartures for everything that must hold of it.
+      const run = await runInterleavedTransactions(
+        requireDefined(pool),
+        "interleaved",
       );
-      // The recorder attributes a statement to a call wherever the driver
-      // log does: a refused call's silence is not an attribution it missed.
-      expect(
-        recordings
-          .flatMap(({ result }) => result)
-          .filter((call) => call.sent === 0)
-          .map((call) => call.name),
-      ).toEqual(
-        names.filter((name) => silentWhenLive(name, variant) !== undefined),
-      );
+      expect(interleavingDepartures(run)).toEqual([]);
     });
   },
 );
@@ -1516,18 +2109,24 @@ describe("SurfaceLifetime trace recorder", () => {
 
   /** Stands in for an object that still reaches the driver after its transaction ended. */
   async function recordReachingTheDriver(insideSecondTransaction: boolean) {
-    const { trace } = await withRecording(variant, async (recording) => {
-      const view = await endTransactionAfter(recording, true, () =>
-        recording.trace.capture(),
-      );
-      const reach = () =>
-        recording.trace.call(view, "object", () =>
-          recording.database.prepare("SELECT 1").get(),
+    const { trace } = await withRecording(
+      SQLITE,
+      variant,
+      async (recording) => {
+        const view = await endTransactionAfter(recording, true, () =>
+          recording.trace.capture(),
         );
-      await (insideSecondTransaction ?
-        runSecondTransaction(recording, reach)
-      : reach());
-    });
+        const reach = () =>
+          recording.trace.call(view, "object", () =>
+            requireDefined(recording.opened.sqliteDatabase)
+              .prepare("SELECT 1")
+              .get(),
+          );
+        await (insideSecondTransaction ?
+          runSecondTransaction(recording, reach)
+        : reach());
+      },
+    );
     expect(trace.faults).toEqual([]);
     return standing(trace);
   }
