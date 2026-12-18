@@ -11,12 +11,15 @@
  *     `["n2", "n1"]` locks `n1` then `n2` `FOR UPDATE` in sorted order
  *     (`ORDER BY "id" COLLATE "C" FOR UPDATE`).
  *
- * (b) Provenance claim against a writer that deletes edges before nodes:
- *     `drainUnfencedRowWriters` (`src/graph-merge/provenance-store.ts`) runs
- *     `LOCK TABLE "typegraph_nodes", "typegraph_edges" IN SHARE ROW EXCLUSIVE MODE`,
- *     taking `typegraph_nodes` first and `typegraph_edges` second. A concurrent
- *     hard node delete with a connected edge takes `ROW EXCLUSIVE` on
- *     `typegraph_edges` before `ROW EXCLUSIVE` on `typegraph_nodes`.
+ * (b) Provenance claim against a writer that deletes edges before nodes (FIXED):
+ *     `drainUnfencedRowWriters` (`src/graph-merge/provenance-store.ts`) now runs
+ *     `LOCK TABLE "typegraph_nodes", "typegraph_edges" IN SHARE ROW EXCLUSIVE MODE NOWAIT`
+ *     behind an admitted savepoint, rolling back and waiting zero-lock on the
+ *     contended table before retrying. A concurrent hard node delete with a
+ *     connected edge takes `ROW EXCLUSIVE` on `typegraph_edges` before
+ *     `ROW EXCLUSIVE` on `typegraph_nodes`; because the claim never waits on
+ *     `typegraph_edges` while holding `typegraph_nodes`, both complete without
+ *     `40P01`.
  *
  * Each reproduction forces the modeled interleaving deterministically using a
  * third barrier session holding a row lock and waiting only on observed
@@ -54,6 +57,7 @@ import {
   TransactionConflictError,
   TypeGraphError,
 } from "../../../src";
+import { deriveBackend } from "../../../src/backend/derive-backend";
 import { generatePostgresMigrationSQL } from "../../../src/backend/drizzle/ddl";
 import { createPostgresBackend } from "../../../src/backend/postgres";
 import { openProvenanceStore } from "../../../src/graph-merge/provenance-store";
@@ -79,6 +83,7 @@ const BARRIER_APP = "typegraph-lock-order-barrier";
 const OBSERVER_APP = "typegraph-lock-order-observer";
 
 const DEADLOCK_DETECTED_SQLSTATE = "40P01";
+const LOCK_NOT_AVAILABLE_SQLSTATE = "55P03";
 
 const Item = defineNode("Item", {
   schema: z.object({ label: z.string() }),
@@ -86,6 +91,10 @@ const Item = defineNode("Item", {
 
 const links = defineEdge("links", {
   schema: z.object({}),
+});
+
+const durableLinks = defineEdge("durableLinks", {
+  schema: z.object({ tag: z.string() }),
 });
 
 const graph = defineGraph({
@@ -98,6 +107,12 @@ const graph = defineGraph({
       type: links,
       from: [Item],
       to: [Item],
+    },
+    durableLinks: {
+      type: durableLinks,
+      from: [Item],
+      to: [Item],
+      matchIdentity: { name: "tag", fields: ["tag"] },
     },
   },
 });
@@ -425,7 +440,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
   "modeled lock-order deadlock reproductions (PostgreSQL)",
   () => {
     it(
-      "reproduces cycle (a): descending edge batch endpoints against sorted node hard delete (edge batch aborted with 40P01)",
+      "prevents cycle (a): descending edge batch endpoints against sorted node hard delete completes without 40P01",
       { timeout: CASE_TIMEOUT_MS },
       async () => {
         const live = requirePools();
@@ -570,8 +585,8 @@ describe.runIf(process.env["POSTGRES_URL"])(
           expect(creatorWait.kind).toBe("matched");
 
           // Step 4: Release barrier.
-          // Today: deleter wakes up and requests FOR UPDATE on n2 (held by edge batch) -> 40P01 deadlock.
-          // Fixed: deleter acquires n2 cleanly and commits; edge batch fails with EndpointNotFoundError.
+          // With sorted endpoints, edge batch blocked on n1 without locking n2,
+          // so deleter acquires n2 cleanly and commits; edge batch then fails with EndpointNotFoundError.
           await barrierClient.query("ROLLBACK");
 
           const [deleteOutcome, edgeBatchOutcome] = await Promise.all([
@@ -614,20 +629,6 @@ describe.runIf(process.env["POSTGRES_URL"])(
               edgeBatchStatus: "error",
               edgeBatchError: "EndpointNotFoundError",
             },
-            defects: [
-              {
-                label:
-                  "lock-order-model#1060: edge batch endpoints in input order",
-                on: { server: ["postgresql"] },
-                today: {
-                  abortedSide: "edgeBatch",
-                  sqlState: DEADLOCK_DETECTED_SQLSTATE,
-                  deleteStatus: "ok",
-                  edgeBatchStatus: "error",
-                  edgeBatchError: "DatabaseError",
-                },
-              },
-            ],
           });
         } finally {
           await rollbackQuietly(barrierClient);
@@ -637,7 +638,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
     );
 
     it(
-      "reproduces cycle (a) with default store.transaction aborted: surfaces TransactionConflictError (attempts: 1) wrapping 40P01",
+      "prevents cycle (a) with multi-edge batch against default store.transaction: both commit cleanly without 40P01",
       { timeout: CASE_TIMEOUT_MS },
       async () => {
         const live = requirePools();
@@ -822,25 +823,6 @@ describe.runIf(process.env["POSTGRES_URL"])(
               deleteAttempts: undefined,
               edgeBatchStatus: "ok",
             },
-            defects: [
-              {
-                label:
-                  "lock-order-model#1060: edge batch endpoints in input order (store.transaction victim)",
-                on: { server: ["postgresql"] },
-                today: {
-                  deleteStatus: "error",
-                  deleteSqlState: DEADLOCK_DETECTED_SQLSTATE,
-                  deleteErrorChain: [
-                    "TransactionConflictError",
-                    "DrizzleQueryError",
-                    "DatabaseError",
-                  ],
-                  deleteErrorCode: "TRANSACTION_CONFLICT",
-                  deleteAttempts: 1,
-                  edgeBatchStatus: "ok",
-                },
-              },
-            ],
           });
         } finally {
           await rollbackQuietly(barrierClient);
@@ -850,7 +832,201 @@ describe.runIf(process.env["POSTGRES_URL"])(
     );
 
     it(
-      "reproduces cycle (b): provenance claim table locks against hard node delete with connected edge (provenance claim aborted with 40P01)",
+      "prevents cycle (a) on atomic durable converge path: descending endpoints against sorted node hard delete completes without 40P01",
+      { timeout: CASE_TIMEOUT_MS },
+      async () => {
+        const live = requirePools();
+        expect(await showDeadlockTimeout(live.victim)).toBe(
+          EXPECTED_VICTIM_DEADLOCK_TIMEOUT,
+        );
+        expect(await showDeadlockTimeout(live.survivor)).toBe(
+          EXPECTED_SURVIVOR_DEADLOCK_TIMEOUT,
+        );
+        const [setupStore] = await createStoreWithSchema(
+          graph,
+          createPostgresBackend(drizzle(live.observer)),
+        );
+        const n1 = await setupStore.nodes.Item.create(
+          { label: "first" },
+          { id: "n1" },
+        );
+        const n2 = await setupStore.nodes.Item.create(
+          { label: "second" },
+          { id: "n2" },
+        );
+
+        const creatorBackend = createPostgresBackend(drizzle(live.victim));
+        expect(creatorBackend.capabilities.execution.atomicBatch).toBe("root");
+        const [creatorStore] = await createStoreWithSchema(
+          graph,
+          creatorBackend,
+        );
+        const [deleterStore] = await createStoreWithSchema(
+          graph,
+          createPostgresBackend(drizzle(live.survivor)),
+        );
+
+        const barrierClient = await live.barrier.connect();
+        try {
+          const barrierPidResult = await barrierClient.query<{ pid: number }>(
+            "SELECT pg_backend_pid() AS pid",
+          );
+          const barrierPid = requireDefined(barrierPidResult.rows[0]?.pid);
+
+          await barrierClient.query("BEGIN");
+          const locked = await barrierClient.query(
+            `SELECT id FROM typegraph_nodes
+              WHERE graph_id = $1 AND kind = 'Item' AND id = 'n2'
+              FOR KEY SHARE`,
+            [graph.id],
+          );
+          expect(locked.rowCount).toBe(1);
+
+          const deletePromise = deleterStore.transaction(async (tx) => {
+            await tx.nodes.Item.bulkHardDelete([n2.id, n1.id]);
+          });
+          const deleteOutcomePromise = captureOutcome(deletePromise);
+
+          const deleterWait = await waitUntilObservedOrSettled(
+            "deleter blocked on barrier for n2",
+            live.observer,
+            [VICTIM_APP, SURVIVOR_APP, BARRIER_APP],
+            [{ label: "nodeDelete", promise: deletePromise }],
+            async () => {
+              const deleterPids = await pidsForApplication(
+                live.observer,
+                SURVIVOR_APP,
+              );
+              const activity = await snapshotActivity(
+                live.observer,
+                deleterPids,
+              );
+              const blockedRow = activity.find(
+                (row) =>
+                  row.waitEventType === "Lock" &&
+                  row.blockingPids.includes(barrierPid),
+              );
+              if (blockedRow === undefined) return;
+              const locks = await snapshotLocks(live.observer, [
+                blockedRow.pid,
+              ]);
+              return hasUngrantedRowTransactionWait(locks) ?
+                  blockedRow.pid
+                : undefined;
+            },
+          );
+          expect(deleterWait.kind).toBe("matched");
+          const deleterPid =
+            deleterWait.kind === "matched" ? deleterWait.value : -1;
+
+          // Root bulkGetOrCreateByEndpoints on a durable-identity edge executes
+          // `buildAtomicConvergeEdges`. With sorted endpoints it blocks on n1
+          // before touching n2.
+          const convergePromise =
+            creatorStore.edges.durableLinks.bulkGetOrCreateByEndpoints(
+              [
+                {
+                  from: n2,
+                  to: n1,
+                  props: { tag: "t1" },
+                },
+              ],
+              { matchOn: ["tag"] },
+            );
+          const convergeOutcomePromise = captureOutcome(convergePromise);
+
+          const creatorWait = await waitUntilObservedOrSettled(
+            "atomic converge blocked on deleter for n1",
+            live.observer,
+            [VICTIM_APP, SURVIVOR_APP, BARRIER_APP],
+            [
+              { label: "nodeDelete", promise: deletePromise },
+              { label: "atomicConverge", promise: convergePromise },
+            ],
+            async () => {
+              const creatorPids = await pidsForApplication(
+                live.observer,
+                VICTIM_APP,
+              );
+              const activity = await snapshotActivity(
+                live.observer,
+                creatorPids,
+              );
+              const blockedRow = activity.find(
+                (row) =>
+                  row.waitEventType === "Lock" &&
+                  row.blockingPids.includes(deleterPid),
+              );
+              if (blockedRow === undefined) return;
+              const locks = await snapshotLocks(live.observer, [
+                blockedRow.pid,
+              ]);
+              const holdsEdgesRe = locks.some(
+                (lock) =>
+                  lock.locktype === "relation" &&
+                  lock.relation === "typegraph_edges" &&
+                  lock.mode === "RowExclusiveLock" &&
+                  lock.granted,
+              );
+              return holdsEdgesRe && hasUngrantedRowTransactionWait(locks) ?
+                  blockedRow.pid
+                : undefined;
+            },
+          );
+          expect(creatorWait.kind).toBe("matched");
+
+          await barrierClient.query("ROLLBACK");
+
+          const [deleteOutcome, convergeOutcome] = await Promise.all([
+            deleteOutcomePromise,
+            convergeOutcomePromise,
+          ]);
+
+          const abortedSide =
+            (
+              deleteOutcome.status === "error" &&
+              deleteOutcome.sqlState === DEADLOCK_DETECTED_SQLSTATE
+            ) ?
+              "nodeDelete"
+            : (
+              convergeOutcome.status === "error" &&
+              convergeOutcome.sqlState === DEADLOCK_DETECTED_SQLSTATE
+            ) ?
+              "atomicConverge"
+            : "none";
+
+          expectObservation({
+            lane: { server: "postgresql" },
+            observed: {
+              abortedSide,
+              sqlState:
+                convergeOutcome.status === "error" ? convergeOutcome.sqlState
+                : deleteOutcome.status === "error" ? deleteOutcome.sqlState
+                : undefined,
+              deleteStatus: deleteOutcome.status,
+              convergeStatus: convergeOutcome.status,
+              convergeError:
+                convergeOutcome.status === "error" ?
+                  convergeOutcome.chain[0]?.constructorName
+                : undefined,
+            },
+            correct: {
+              abortedSide: "none",
+              sqlState: undefined,
+              deleteStatus: "ok",
+              convergeStatus: "error",
+              convergeError: "EndpointNotFoundError",
+            },
+          });
+        } finally {
+          await rollbackQuietly(barrierClient);
+          barrierClient.release();
+        }
+      },
+    );
+
+    it(
+      "prevents cycle (b): provenance claim NOWAIT drain + zero-lock waiter completes alongside hard node delete without 40P01",
       { timeout: CASE_TIMEOUT_MS },
       async () => {
         const live = requirePools();
@@ -874,7 +1050,21 @@ describe.runIf(process.env["POSTGRES_URL"])(
         );
         await setupStore.edges.links.create(n1, n2, {}, { id: "e1" });
 
-        const claimBackend = createPostgresBackend(drizzle(live.victim));
+        const baseClaimBackend = createPostgresBackend(drizzle(live.victim));
+        const baseSchemaWriteTransaction = requireDefined(
+          baseClaimBackend.schemaWriteTransaction,
+        );
+        const claimAttemptSqlStates: (string | undefined)[] = [];
+        const claimBackend = deriveBackend(baseClaimBackend, {
+          schemaWriteTransaction: async (targetGraphId, fn) => {
+            try {
+              return await baseSchemaWriteTransaction(targetGraphId, fn);
+            } catch (error) {
+              claimAttemptSqlStates.push(sqlStateOf(describeErrorChain(error)));
+              throw error;
+            }
+          },
+        });
         const [deleterStore] = await createStoreWithSchema(
           graph,
           createPostgresBackend(drizzle(live.survivor)),
@@ -957,14 +1147,16 @@ describe.runIf(process.env["POSTGRES_URL"])(
             deleterWait.kind === "matched" ? deleterWait.value : -1;
 
           // Step 3: Start provenance claim (openProvenanceStore).
-          // Today (blocking LOCK TABLE typegraph_nodes, typegraph_edges IN SHARE ROW EXCLUSIVE MODE):
-          // acquires ShareRowExclusiveLock on typegraph_nodes and blocks on deleter for typegraph_edges.
-          // With NOWAIT: fails immediately with 55P03 (or retries) without holding nodes while waiting on edges.
+          // With NOWAIT + zero-lock waiter: the initial multi-table NOWAIT lock
+          // hits 55P03 on typegraph_edges, rolls back its savepoint and claim
+          // transaction (releasing typegraph_nodes), and the zero-lock waiter
+          // blocks on deleter for typegraph_edges while holding NO lock on
+          // typegraph_nodes.
           const claimPromise = openProvenanceStore(claimBackend, graph.id);
           const claimOutcomePromise = captureOutcome(claimPromise);
 
           const claimWait = await waitUntilObservedOrSettled(
-            "provenance claim holding ShareRowExclusiveLock on typegraph_nodes and blocked on deleter for typegraph_edges",
+            "provenance claim waiting on deleter for typegraph_edges",
             live.observer,
             [VICTIM_APP, SURVIVOR_APP, BARRIER_APP],
             [
@@ -1000,14 +1192,19 @@ describe.runIf(process.env["POSTGRES_URL"])(
                   lock.mode === "ShareRowExclusiveLock" &&
                   !lock.granted,
               );
-              return holdsNodesSre && waitsEdgesSre ?
-                  blockedRow.pid
+              return waitsEdgesSre ?
+                  { pid: blockedRow.pid, holdsNodesSre }
                 : undefined;
             },
           );
+          expect(claimWait.kind).toBe("matched");
+          const sawLockNotAvailableBeforeWait = claimAttemptSqlStates.includes(
+            LOCK_NOT_AVAILABLE_SQLSTATE,
+          );
 
-          // Step 4: Release barrier -> deleter finishes DELETE FROM typegraph_edges and requests
-          // RowExclusiveLock on typegraph_nodes, closing the cycle when claim is blocked on typegraph_edges.
+          // Step 4: Release barrier -> deleter finishes DELETE FROM typegraph_edges and
+          // DELETE FROM typegraph_nodes and commits cleanly; then the zero-lock waiter
+          // unblocks and the provenance claim retries and commits cleanly.
           await barrierClient.query("ROLLBACK");
 
           const [deleteOutcome, claimOutcome] = await Promise.all([
@@ -1031,7 +1228,12 @@ describe.runIf(process.env["POSTGRES_URL"])(
           expectObservation({
             lane: { server: "postgresql" },
             observed: {
+              sawLockNotAvailableBeforeWait,
               claimBlockedOnEdges: claimWait.kind === "matched",
+              claimHoldsNodesWhileWaitingOnEdges:
+                claimWait.kind === "matched" ?
+                  claimWait.value.holdsNodesSre
+                : false,
               abortedSide,
               sqlState:
                 claimOutcome.status === "error" ? claimOutcome.sqlState
@@ -1045,28 +1247,15 @@ describe.runIf(process.env["POSTGRES_URL"])(
                 : undefined,
             },
             correct: {
-              claimBlockedOnEdges: false,
+              sawLockNotAvailableBeforeWait: true,
+              claimBlockedOnEdges: true,
+              claimHoldsNodesWhileWaitingOnEdges: false,
               abortedSide: "none",
               sqlState: undefined,
               deleteStatus: "ok",
               claimStatus: "ok",
               claimErrorChain: undefined,
             },
-            defects: [
-              {
-                label:
-                  "lock-order-model#1060: provenance claim blocking LOCK TABLE nodes, edges",
-                on: { server: ["postgresql"] },
-                today: {
-                  claimBlockedOnEdges: true,
-                  abortedSide: "provenanceClaim",
-                  sqlState: DEADLOCK_DETECTED_SQLSTATE,
-                  deleteStatus: "ok",
-                  claimStatus: "error",
-                  claimErrorChain: ["DrizzleQueryError", "DatabaseError"],
-                },
-              },
-            ],
           });
         } finally {
           await rollbackQuietly(barrierClient);

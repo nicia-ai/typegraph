@@ -1375,12 +1375,12 @@ describe("T15 — J6 drainUnfencedRowWriters (via openProvenanceStore)", () => {
       );
       expect(lockStatements).toHaveLength(1);
       // Pins the exact tables AND lock MODE this site takes — either a mode
-      // swap or reverting to a single-table lock (which would reintroduce
-      // the lock-upgrade deadlock `provenance-store.ts` documents) would
-      // still satisfy `tableLockIndices`'s substring check but must fail
+      // swap, dropping NOWAIT, or reverting to a single-table lock (which would
+      // reintroduce the lock-upgrade deadlock `provenance-store.ts` documents)
+      // would still satisfy `tableLockIndices`'s substring check but must fail
       // here.
       expect(lockStatements[0]?.query).toBe(
-        'LOCK TABLE "typegraph_nodes", "typegraph_edges" IN SHARE ROW EXCLUSIVE MODE',
+        'LOCK TABLE "typegraph_nodes", "typegraph_edges" IN SHARE ROW EXCLUSIVE MODE NOWAIT',
       );
     } finally {
       await logged.close();

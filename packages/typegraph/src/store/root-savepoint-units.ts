@@ -46,7 +46,7 @@
  */
 import { backendDerivationChain } from "../backend/derive-backend";
 import {
-  hasWitnessedTransactionEnded,
+  isAdoptedTransactionClosed,
   type NativeHandle,
   resolveBoundTransactionHandle,
 } from "../backend/native-transaction-handle";
@@ -149,7 +149,7 @@ export function nativeTransactionStartRefusal(
   state: NativeTransactionState,
   start: NativeTransactionStart,
 ): Error | undefined {
-  if (start.at !== undefined && hasWitnessedTransactionEnded(start.at))
+  if (start.at !== undefined && isAdoptedTransactionClosed(start.at))
     return new TransactionClosedError();
   const engineKind = start.layer === "engine" ? start.kind : undefined;
   const admittedCleanup = start.layer === "binding" && start.cleanup;

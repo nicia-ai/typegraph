@@ -59,6 +59,8 @@
  * contribution hashes to, and that no identifying field is missing from the key
  * every collapse is keyed on.
  */
+import { PGlite } from "@electric-sql/pglite";
+import { vector as pgvectorExtension } from "@electric-sql/pglite-pgvector";
 import type { GraphBackend, Store } from "@nicia-ai/typegraph";
 import {
   createStore,
@@ -66,7 +68,9 @@ import {
   defineEdge,
   defineGraph,
   defineNode,
+  TransactionConflictError,
 } from "@nicia-ai/typegraph";
+import { drizzle as drizzlePglite } from "drizzle-orm/pglite";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 
@@ -74,10 +78,23 @@ import {
   deriveBackend,
   projectBackendWithout,
 } from "../../src/backend/derive-backend";
+import { generatePostgresMigrationSQL } from "../../src/backend/drizzle/ddl";
+import {
+  createSqlBackend,
+  deriveEngineProfile,
+} from "../../src/backend/drizzle/engine";
+import { buildPostgresEngineProfile } from "../../src/backend/drizzle/postgres";
 import { resolveGraphRelationNames } from "../../src/backend/graph-relations";
+import {
+  createPostgresBackend,
+  createPostgresTransactionBackend,
+} from "../../src/backend/postgres";
 import { installRevisionChangesJournal } from "../../src/backend/revision-journal";
+import { MAX_TABLE_DRAIN_ATTEMPTS } from "../../src/backend/schema-clear-fence";
+import { SavepointRecoveryFailure } from "../../src/backend/session-savepoint";
 import type { NodeRow } from "../../src/backend/types";
 import { asEdgeId } from "../../src/core/types";
+import { UnsupportedBackendCapabilityError } from "../../src/errors";
 import { branch } from "../../src/graph-merge/branch";
 import { parseRowProps } from "../../src/graph-merge/canonical-props";
 import { merge } from "../../src/graph-merge/merge";
@@ -101,6 +118,10 @@ import {
   asCompiledStatementSql,
 } from "../../src/query/sql-intent";
 import { requireDefined } from "../../src/utils/presence";
+import {
+  isPostgresLockTimeout,
+  isRetryableConflictError,
+} from "../../src/utils/sql-errors";
 import { createPgliteFixturePool } from "./pglite-fixture-pool";
 import { backendMatrix, getBackendProperty } from "./test-utils";
 
@@ -312,28 +333,22 @@ function backendRecordingFencedSql(backend: GraphBackend): Readonly<{
     graphId,
     fn,
   ) =>
-    fence(graphId, async (tx) =>
-      fn(
-        new Proxy(tx, {
-          get(target, property, _receiver) {
-            if (property === "executeStatement" || property === "execute") {
-              const original = getBackendProperty(
-                target as unknown as GraphBackend,
-                property,
-              ) as (query: never) => Promise<unknown>;
-              return (query: never) => {
-                recorded.push(compile(query).sql);
-                return original(query);
-              };
-            }
-            return getBackendProperty(
-              target as unknown as GraphBackend,
-              property,
-            );
+    fence(graphId, async (tx) => {
+      const originalExecuteStatement = tx.executeStatement;
+      const originalExecute = tx.execute;
+      return fn(
+        deriveBackend(tx, {
+          executeStatement: (query) => {
+            recorded.push(compile(query).sql);
+            return originalExecuteStatement(query);
+          },
+          execute: (query) => {
+            recorded.push(compile(query).sql);
+            return originalExecute(query);
           },
         }),
-      ),
-    );
+      );
+    });
   return {
     backend: deriveBackend(backend, { schemaWriteTransaction: recording }),
     statements: () => [...recorded],
@@ -1843,10 +1858,12 @@ describe.each(backendMatrix())("provenance persistence [$name]", (entry) => {
       expect(lockIndex).toBeGreaterThanOrEqual(0);
       expect(lockIndex).toBeLessThan(probeIndex);
       const lockStatement = requireDefined(statements[lockIndex]);
-      // SELF-exclusive by design: plain SHARE would let two concurrent claims
-      // both hold it and then deadlock upgrading to ROW EXCLUSIVE for their own
-      // marker INSERT.
-      expect(lockStatement).toContain("IN SHARE ROW EXCLUSIVE MODE");
+      // SELF-exclusive and NOWAIT by design: plain SHARE would let two
+      // concurrent claims both hold it and then deadlock upgrading to ROW
+      // EXCLUSIVE for their marker INSERT, while a blocking LOCK TABLE would
+      // deadlock against edges-before-nodes deletes or fused single-statement
+      // writes on the same graph.
+      expect(lockStatement).toContain("IN SHARE ROW EXCLUSIVE MODE NOWAIT");
       expect(lockStatement).toContain(
         createSqlSchema(backend.tableNames).tables.nodes,
       );
@@ -2300,5 +2317,468 @@ describe("provenance row identity", () => {
     expect(await provenanceNodeId("care-graph", left)).not.toBe(
       await provenanceNodeId("care-graph", right),
     );
+  });
+});
+
+function createLockNotAvailableError(): Error {
+  return Object.assign(new Error("could not obtain lock on relation"), {
+    code: "55P03",
+  });
+}
+
+describe("provenance claim NOWAIT table drain (PGlite)", () => {
+  async function openPgliteWithLogging() {
+    const client = await PGlite.create({
+      extensions: { vector: pgvectorExtension },
+    });
+    await client.exec(generatePostgresMigrationSQL());
+    const statements: string[] = [];
+    const db = drizzlePglite(client, {
+      logger: {
+        logQuery(query: string): void {
+          statements.push(query);
+        },
+      },
+    });
+    return {
+      client,
+      db,
+      statements,
+      close: () => client.close(),
+    };
+  }
+
+  it("retries after 55P03 via the zero-lock waiter and succeeds once contention clears", async () => {
+    const { db, statements, close } = await openPgliteWithLogging();
+    try {
+      const base = createPostgresBackend(db, { vector: false });
+      const fence = requireDefined(base.schemaWriteTransaction);
+      const compile = requireDefined(base.compileSql);
+      let drainCalls = 0;
+      const contending = deriveBackend(base, {
+        schemaWriteTransaction: (graphId, fn) =>
+          fence(graphId, async (tx) => {
+            const originalExecuteStatement = tx.executeStatement;
+            return fn(
+              deriveBackend(tx, {
+                executeStatement: (query) => {
+                  const rendered = compile(query).sql;
+                  if (
+                    rendered.includes("LOCK TABLE") &&
+                    rendered.includes("NOWAIT")
+                  ) {
+                    drainCalls += 1;
+                    if (drainCalls === 1) {
+                      return Promise.reject(createLockNotAvailableError());
+                    }
+                  }
+                  return originalExecuteStatement(query);
+                },
+              }),
+            );
+          }),
+      });
+
+      const store = await openProvenanceStore(
+        contending,
+        "claim-nowait-transient",
+      );
+      expect(store).toBeDefined();
+      expect(drainCalls).toBe(2);
+      expect(
+        statements.some((query) => query.includes("ROLLBACK TO SAVEPOINT")),
+      ).toBe(true);
+      expect(
+        statements.some((query) =>
+          query.includes("typegraph_clear_drain_probe"),
+        ),
+      ).toBe(true);
+    } finally {
+      await close();
+    }
+  });
+
+  it("surfaces retryable TransactionConflictError after exhausting MAX_TABLE_DRAIN_ATTEMPTS on persistent 55P03", async () => {
+    const { db, close } = await openPgliteWithLogging();
+    try {
+      const base = createPostgresBackend(db, { vector: false });
+      const fence = requireDefined(base.schemaWriteTransaction);
+      const compile = requireDefined(base.compileSql);
+      let drainCalls = 0;
+      const alwaysContended = deriveBackend(base, {
+        schemaWriteTransaction: (graphId, fn) =>
+          fence(graphId, async (tx) => {
+            const originalExecuteStatement = tx.executeStatement;
+            return fn(
+              deriveBackend(tx, {
+                executeStatement: (query) => {
+                  const rendered = compile(query).sql;
+                  if (
+                    rendered.includes("LOCK TABLE") &&
+                    rendered.includes("NOWAIT")
+                  ) {
+                    drainCalls += 1;
+                    return Promise.reject(createLockNotAvailableError());
+                  }
+                  return originalExecuteStatement(query);
+                },
+              }),
+            );
+          }),
+      });
+
+      const error = await openProvenanceStore(
+        alwaysContended,
+        "claim-nowait-exhausted",
+      ).catch((error_: unknown) => error_);
+
+      expect(drainCalls).toBe(MAX_TABLE_DRAIN_ATTEMPTS);
+      expect(error).toBeInstanceOf(TransactionConflictError);
+      expect(isRetryableConflictError(error)).toBe(true);
+      expect(isPostgresLockTimeout(error)).toBe(true);
+      expect((error as TransactionConflictError).code).toBe(
+        "TRANSACTION_CONFLICT",
+      );
+      expect((error as TransactionConflictError).details).toEqual({
+        operation: "openProvenanceStore()",
+        attempts: MAX_TABLE_DRAIN_ATTEMPTS,
+      });
+    } finally {
+      await close();
+    }
+  });
+
+  it("surfaces retryable TransactionConflictError on attempt 1 without waiting when opened over a caller transaction", async () => {
+    const { db, close } = await openPgliteWithLogging();
+    try {
+      const rootBackend = createPostgresBackend(db, { vector: false });
+      const openNative = requireDefined(rootBackend.transactionWithNative);
+      let drainCalls = 0;
+      let caughtError: unknown;
+      await openNative(async (_outerTx, native) => {
+        const txScopedBackend = createPostgresBackend(native, {
+          vector: false,
+        });
+        const fence = requireDefined(txScopedBackend.schemaWriteTransaction);
+        const compile = requireDefined(txScopedBackend.compileSql);
+        const contended = deriveBackend(txScopedBackend, {
+          schemaWriteTransaction: (graphId, fn) =>
+            fence(graphId, async (tx) => {
+              const originalExecuteStatement = tx.executeStatement;
+              return fn(
+                deriveBackend(tx, {
+                  executeStatement: (query) => {
+                    const rendered = compile(query).sql;
+                    if (
+                      rendered.includes("LOCK TABLE") &&
+                      rendered.includes("NOWAIT")
+                    ) {
+                      drainCalls += 1;
+                      return Promise.reject(createLockNotAvailableError());
+                    }
+                    return originalExecuteStatement(query);
+                  },
+                }),
+              );
+            }),
+        });
+
+        caughtError = await openProvenanceStore(
+          contended,
+          "claim-nowait-caller-tx",
+        ).catch((error: unknown) => error);
+      });
+
+      expect(caughtError).toMatchObject({
+        name: "TransactionConflictError",
+        code: "TRANSACTION_CONFLICT",
+      });
+      expect(caughtError).toBeInstanceOf(TransactionConflictError);
+      expect(drainCalls).toBe(1);
+      expect(isRetryableConflictError(caughtError)).toBe(true);
+      expect(isPostgresLockTimeout(caughtError)).toBe(true);
+      expect((caughtError as TransactionConflictError).details).toEqual({
+        operation: "openProvenanceStore()",
+        attempts: 1,
+      });
+    } finally {
+      await close();
+    }
+  });
+
+  it("does not misclassify SavepointRecoveryFailure during drain rollback as a retryable conflict", async () => {
+    const { db, close } = await openPgliteWithLogging();
+    try {
+      const base = createPostgresBackend(db, { vector: false });
+      const fence = requireDefined(base.schemaWriteTransaction);
+      const compile = requireDefined(base.compileSql);
+      let drainCalls = 0;
+      const brokenRollback = deriveBackend(base, {
+        schemaWriteTransaction: (graphId, fn) =>
+          fence(graphId, async (tx) => {
+            const originalExecuteStatement = tx.executeStatement;
+            return fn(
+              deriveBackend(tx, {
+                executeStatement: (query) => {
+                  const rendered = compile(query).sql;
+                  if (
+                    rendered.includes("LOCK TABLE") &&
+                    rendered.includes("NOWAIT")
+                  ) {
+                    drainCalls += 1;
+                    return Promise.reject(createLockNotAvailableError());
+                  }
+                  if (rendered.includes("ROLLBACK TO SAVEPOINT")) {
+                    return Promise.reject(
+                      new Error("injected savepoint rollback failure"),
+                    );
+                  }
+                  return originalExecuteStatement(query);
+                },
+              }),
+            );
+          }),
+      });
+
+      const error = await openProvenanceStore(
+        brokenRollback,
+        "claim-nowait-recovery-failure",
+      ).catch((error_: unknown) => error_);
+
+      expect(drainCalls).toBe(1);
+      expect(error).toBeInstanceOf(SavepointRecoveryFailure);
+      expect(error).not.toBeInstanceOf(TransactionConflictError);
+    } finally {
+      await close();
+    }
+  });
+
+  it("keeps the portable blocking SRE table lock on derived profiles and backends without outer executeStatement for openProvenanceStore and merge(persistProvenance)", async () => {
+    const { db, statements, close } = await openPgliteWithLogging();
+    try {
+      const baseProfile = buildPostgresEngineProfile(db, { vector: false });
+      const blockingClaimBackends: readonly Readonly<{
+        label: string;
+        backend: GraphBackend;
+      }>[] = [
+        ...(
+          [
+            {
+              label: "derived-advisory",
+              writeFence: {
+                mechanism: "advisory",
+                drain: "table-lock",
+              } as const,
+            },
+            {
+              label: "derived-row-wait",
+              writeFence: {
+                mechanism: "row",
+                drain: "table-lock",
+                conflict: "wait",
+              } as const,
+            },
+            {
+              label: "derived-row-commit-time",
+              writeFence: {
+                mechanism: "row",
+                drain: "table-lock",
+                conflict: "commit-time",
+              } as const,
+            },
+          ] as const
+        ).map((testCase) => ({
+          label: testCase.label,
+          backend: createSqlBackend(
+            deriveEngineProfile(baseProfile, {
+              declaredCapabilities: {
+                ...baseProfile.declaredCapabilities,
+                writeFence: testCase.writeFence,
+              },
+            }),
+          ),
+        })),
+        {
+          label: "stripped-outer-execute-statement",
+          backend: projectBackendWithout(
+            createPostgresBackend(db, { vector: false }),
+            ["executeStatement"],
+          ),
+        },
+      ];
+
+      for (const testCase of blockingClaimBackends) {
+        const targetBackend = testCase.backend;
+
+        // 1. Direct openProvenanceStore() succeeds and runs the blocking SRE lock.
+        statements.length = 0;
+        await expect(
+          openProvenanceStore(targetBackend, `claim-${testCase.label}`),
+        ).resolves.toBeDefined();
+        expect(
+          statements.some(
+            (query) =>
+              query.includes("LOCK TABLE") &&
+              query.includes('"typegraph_nodes"') &&
+              query.includes('"typegraph_edges"') &&
+              query.includes("IN SHARE ROW EXCLUSIVE MODE") &&
+              !query.includes("NOWAIT"),
+          ),
+        ).toBe(true);
+
+        // 2. merge(..., { persistProvenance: true }) succeeds and runs the blocking SRE lock.
+        const mergeGraph = defineGraph({
+          id: `merge-${testCase.label}`,
+          nodes: {
+            Patient: { type: Patient },
+            Encounter: { type: Encounter },
+          },
+          edges: {
+            hadEncounter: {
+              type: hadEncounter,
+              from: [Patient],
+              to: [Encounter],
+            },
+          },
+        });
+        const [base] = await createStoreWithSchema(mergeGraph, targetBackend);
+        const branchFixture = await pglitePool.makeFixture();
+        try {
+          const branchA = unwrap(
+            await branch<typeof mergeGraph>(
+              base,
+              () => Promise.resolve(branchFixture.backend),
+              {
+                id: BRANCH_A,
+              },
+            ),
+          );
+          await branchA.store.nodes.Patient.bulkCreate([
+            {
+              id: `pat-${testCase.label}`,
+              props: { name: "Anna Rivera", birthDate: "1974-03-09" },
+            },
+          ]);
+
+          statements.length = 0;
+          const mergeResult = await merge(base, [branchA], {
+            ...provMergeOptions(true),
+            branchOrder: [BRANCH_A],
+          });
+          expect(isOk(mergeResult)).toBe(true);
+          if (isOk(mergeResult)) {
+            expect(mergeResult.data.provenancePersisted?.count).toBeGreaterThan(
+              0,
+            );
+          }
+          expect(
+            statements.some(
+              (query) =>
+                query.includes("LOCK TABLE") &&
+                query.includes('"typegraph_nodes"') &&
+                query.includes('"typegraph_edges"') &&
+                query.includes("IN SHARE ROW EXCLUSIVE MODE") &&
+                !query.includes("NOWAIT"),
+            ),
+          ).toBe(true);
+        } finally {
+          await branchFixture.cleanup();
+        }
+      }
+    } finally {
+      await close();
+    }
+  });
+
+  it("preserves store.clear() refusals and ACCESS EXCLUSIVE commit-time locking on createPostgresTransactionBackend(tx)", async () => {
+    const { db, statements, close } = await openPgliteWithLogging();
+    try {
+      const clearGraph = defineGraph({
+        id: "tx-scoped-clear-pin",
+        nodes: { Patient: { type: Patient } },
+        edges: {},
+      });
+
+      // 1. Default capabilities and explicit advisory/table-lock refuse upfront with CLEAR_TABLE_LOCK_NOWAIT_UNSUPPORTED (mode: "upgrade") and send no LOCK.
+      for (const options of [
+        { vector: false } as const,
+        {
+          vector: false,
+          capabilities: {
+            writeFence: { mechanism: "advisory", drain: "table-lock" } as const,
+          },
+        } as const,
+      ]) {
+        let caughtError: unknown;
+        await db.transaction(async (tx) => {
+          const txBackend = createPostgresTransactionBackend(tx, options);
+          const store = createStore(clearGraph, txBackend);
+          statements.length = 0;
+          caughtError = await store.clear().catch((error: unknown) => error);
+        });
+        expect(caughtError).toBeInstanceOf(UnsupportedBackendCapabilityError);
+        expect(caughtError).toMatchObject({
+          details: {
+            code: "CLEAR_TABLE_LOCK_NOWAIT_UNSUPPORTED",
+            mode: "upgrade",
+          },
+        });
+        expect(statements.some((query) => query.includes("LOCK TABLE"))).toBe(
+          false,
+        );
+      }
+
+      // 2. row/table-lock/commit-time runs LOCK TABLE ... IN ACCESS EXCLUSIVE MODE through FenceSql.lockTables.
+      await db.transaction(async (tx) => {
+        const txBackend = createPostgresTransactionBackend(tx, {
+          vector: false,
+          capabilities: {
+            writeFence: {
+              mechanism: "row",
+              drain: "table-lock",
+              conflict: "commit-time",
+            },
+          },
+        });
+        const store = createStore(clearGraph, txBackend);
+        statements.length = 0;
+        await expect(store.clear()).resolves.toBeUndefined();
+      });
+      expect(
+        statements.some(
+          (query) =>
+            query.includes("LOCK TABLE") &&
+            query.includes("IN ACCESS EXCLUSIVE MODE") &&
+            !query.includes("NOWAIT"),
+        ),
+      ).toBe(true);
+
+      // 3. row/wait refuses upfront with ROW_FENCE_UPGRADE_UNSUPPORTED and sends no LOCK.
+      let rowWaitError: unknown;
+      await db.transaction(async (tx) => {
+        const txBackend = createPostgresTransactionBackend(tx, {
+          vector: false,
+          capabilities: {
+            writeFence: {
+              mechanism: "row",
+              drain: "table-lock",
+              conflict: "wait",
+            },
+          },
+        });
+        const store = createStore(clearGraph, txBackend);
+        statements.length = 0;
+        rowWaitError = await store.clear().catch((error: unknown) => error);
+      });
+      expect(rowWaitError).toBeInstanceOf(UnsupportedBackendCapabilityError);
+      expect(rowWaitError).toMatchObject({
+        details: { code: "ROW_FENCE_UPGRADE_UNSUPPORTED" },
+      });
+      expect(statements.some((query) => query.includes("LOCK TABLE"))).toBe(
+        false,
+      );
+    } finally {
+      await close();
+    }
   });
 });

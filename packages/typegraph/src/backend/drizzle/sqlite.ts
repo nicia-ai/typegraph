@@ -139,6 +139,8 @@ import {
   assertNativeAdoptionLive,
   type ConnectionTransactionProbe,
   createNativeTransactionToken,
+  isBoundAdoptedTransactionClosed,
+  markAdoptedTransactionSettlement,
   type NativeHandle,
   publishConnectionNativeTransaction,
   recordEngineSavepoint,
@@ -905,6 +907,8 @@ type CreateSqliteTransactionBackendOptions = Readonly<{
    * that is already open.
    */
   nativeTransaction?: object | undefined;
+  /** Only a binding created by adoptTransaction checks adopted settlement. */
+  adopted?: boolean | undefined;
   /** Reuses the opener's one detected driver probe, without a second registry lookup. */
   transactionProbe?: ConnectionTransactionProbe | undefined;
   /**
@@ -2671,6 +2675,7 @@ export function buildSqliteEngineProfile(
       tx: AnySqliteDatabase,
       txIsFirstParty: boolean,
       nativeTransaction?: object,
+      adopted = false,
     ): SqliteTransactionBinding {
       const binding = createTransactionBackend({
         serializedResource,
@@ -2681,6 +2686,7 @@ export function buildSqliteEngineProfile(
         gateFulltext: true,
         isFirstParty: txIsFirstParty,
         nativeTransaction,
+        adopted,
       });
       if (transactionMode === "do-sqlite")
         registerSavepointlessSession(binding.backend);
@@ -2914,9 +2920,8 @@ export function buildSqliteEngineProfile(
             );
           }
           assertAdoptedDialect(externalTx, isSqliteDrizzleHandle, "sqlite");
-          assertNativeAdoptionLive(
-            sqliteNativeHandle(externalTx, serializedResource),
-          );
+          const nativeHandle = sqliteNativeHandle(externalTx, serializedResource);
+          assertNativeAdoptionLive(nativeHandle);
           // serializedQueue is deliberately NOT applied to an adopted tx: a
           // sync better-sqlite3 driver runs the adopted statements on the
           // caller's stack, so wrapping a caller-driven tx in our queue
@@ -2927,7 +2932,13 @@ export function buildSqliteEngineProfile(
           // dialect-derivation fallback or the lazy schema-fence lease.
           // Each member holds its admission from its first statement to its
           // last (`holdBindingMembers`).
-          const adopted = bindTransactionBackend(externalTx, false).backend;
+          const adopted = bindTransactionBackend(
+            externalTx,
+            false,
+            undefined,
+            true,
+          ).backend;
+          markAdoptedTransactionSettlement(adopted);
           // The caller keeps `externalTx` and can end the transaction on it.
           markCallerHeldTransaction(resolveNativeTransactionState(adopted));
           return holdBindingMembers(adopted);
@@ -3402,10 +3413,17 @@ function bindLoanedTransactionBackend(
   // running until it settles (`admitBindingStatement`,
   // `root-savepoint-units.ts`). It serializes nothing.
   let closed = false;
+  const adopted = options.adopted === true;
   function isClosed(): boolean {
     return closed;
   }
   function statementRefusal(): TransactionClosedError | undefined {
+    // A TypeGraph copy sharing the registry but predating this flag never
+    // flips it; those bindings retain the earlier behavior and fail open.
+    if (adopted)
+      return closed || isBoundAdoptedTransactionClosed(txBackend) ?
+          new TransactionClosedError()
+        : undefined;
     return closed ? new TransactionClosedError() : undefined;
   }
   // An opened transaction (`options.nativeTransaction !== undefined`) is never

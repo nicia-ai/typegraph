@@ -10,8 +10,11 @@
     },
     "LockOrder": {
       "files": {
-        "src/backend/drizzle/postgres-fence-sql.ts": "2c3ceaf3970f4d3c0736ab049428400a69dc1b85baf52a02e8368a32de6b7576",
+        "src/backend/capabilities/node-row-lock-plan.ts": "2d456f4c54df8e4434fe0bdafec675feb5bb5308a00ea39dea30a89dd373d3bd",
+        "src/backend/drizzle/operations/edges.ts": "33f37446f4f7f48bc246ba694125b30f9a31a02839cb0da2592d69b9f7ff8516",
+        "src/backend/drizzle/postgres-fence-sql.ts": "8d95e05a00d7934df4f83053bcc1a571c71cef14c1aaecc10c8c59340b910a15",
         "src/backend/drizzle/postgres-schema-write-fence.ts": "f900d90c71855045e606ac33b20af57a109d6ccea0041ed3f389ba6bbb76f58c",
+        "src/graph-merge/provenance-store.ts": "940ba9b9394d748df35c8656eb6966998c5b374161fd07bb3392a4a257fa9cdd",
         "src/store/operations/autocommit-single-statement.ts": "652b518588d234daed244723ac5bc6ea969fb8a831c99a627b87203b1c11088e"
       }
     },
