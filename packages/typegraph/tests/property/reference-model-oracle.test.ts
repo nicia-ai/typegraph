@@ -17,6 +17,7 @@ import {
   type Oracle,
   publicState,
   publicVerdict,
+  type ReferenceResult,
   runReferenceModel,
   runWorkload,
   type Workload,
@@ -74,7 +75,7 @@ const referenceOracle: Oracle = (workload, current, reference) => {
 };
 
 async function checkWorkload(workload: Workload): Promise<void> {
-  const model = runReferenceModel(workload);
+  const model: ReferenceResult = runReferenceModel(workload);
   const anchors: (RecordedInstant | undefined)[] = [];
   const current = await runWorkload(runtime, workload, async (store, index) => {
     if (!workload.history) {
