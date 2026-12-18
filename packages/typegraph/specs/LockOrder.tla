@@ -180,12 +180,15 @@ NodeHardDeleteBatch(input) ==
           TableLock("nodes", RowExclusive) >>
 
 (* An atomic batch of one unconstrained edge, n2 -> n1: one INSERT that    *)
-(* locks each input row's endpoints, source then target.                   *)
+(* locks every distinct batch endpoint in global (kind, id) order.         *)
 EdgeBatchDescending ==
   << TableLock("edges", RowExclusive), TableLock("nodes", RowShare),
      SchemaShare("g1") >>
-    \o NodeRows(IF BatchEndpoints = "sorted" THEN Ascending ELSE Descending,
-                ForKeyShare)
+    \o NodeRows(
+         IF BatchEndpoints = "sorted" /\ Mutant # "batch-endpoints-in-input-order"
+           THEN Ascending
+           ELSE Descending,
+         ForKeyShare)
 
 (* An atomic batch of one constrained edge, n1 -> n2: the claim statements *)
 (* and the INSERT, in the order BatchClaims says.                          *)

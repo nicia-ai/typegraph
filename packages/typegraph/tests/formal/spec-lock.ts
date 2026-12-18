@@ -33,13 +33,15 @@ export const SPEC_SOURCES = {
     "src/backend/drizzle/execution/statement-queue.ts",
   ],
   // The lock order is spread over files that mostly do other things
-  // (`write-transaction.ts`, `operation-backend-core.ts`, `postgres.ts`, the
-  // statement builders). These four are the ones a lock statement's spelling
-  // or position is the whole point of: the table-lock modes and NOWAIT, the
-  // schema row taken before the graph-write lock, the provenance claim's
-  // table-drain site, and when the schema row rides inside a write's first
-  // INSERT.
+  // (`write-transaction.ts`, `operation-backend-core.ts`, `postgres.ts`).
+  // These six own the modeled lock decisions directly: the shared `(kind, id)`
+  // node-row lock order, the batched and single-edge endpoint locking SQL, the
+  // table-lock modes and NOWAIT, the schema row taken before the graph-write
+  // lock, the provenance claim's table-drain site, and when the schema row
+  // rides inside a write's first INSERT.
   LockOrder: [
+    "src/backend/capabilities/node-row-lock-plan.ts",
+    "src/backend/drizzle/operations/edges.ts",
     "src/backend/drizzle/postgres-fence-sql.ts",
     "src/backend/drizzle/postgres-schema-write-fence.ts",
     "src/graph-merge/provenance-store.ts",
