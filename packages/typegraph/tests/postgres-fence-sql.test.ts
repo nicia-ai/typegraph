@@ -28,6 +28,7 @@ import {
   advisoryLockSingleExpression,
   postgresClearTableDrainSql,
   postgresFenceSql,
+  postgresTableDrainSql,
   tryAdvisoryLockExpression,
   tryAdvisoryLockSingleExpression,
 } from "../src/backend/drizzle/postgres-fence-sql";
@@ -331,6 +332,28 @@ describe("postgresFenceSql: every lock site's real call, pinned", () => {
       ),
     ).toEqual({
       sql: 'LOCK TABLE "typegraph_nodes", "typegraph_edges", "typegraph_node_uniques", "typegraph_edge_claims" IN EXCLUSIVE MODE NOWAIT',
+      params: [],
+    });
+    expect(
+      renderPostgres(
+        postgresTableDrainSql(
+          ["typegraph_nodes", "typegraph_edges"],
+          "share-row-exclusive",
+          { nowait: true },
+        ),
+      ),
+    ).toEqual({
+      sql: 'LOCK TABLE "typegraph_nodes", "typegraph_edges" IN SHARE ROW EXCLUSIVE MODE NOWAIT',
+      params: [],
+    });
+    expect(
+      renderPostgres(
+        postgresTableDrainSql(["typegraph_edges"], "share-row-exclusive", {
+          nowait: false,
+        }),
+      ),
+    ).toEqual({
+      sql: 'LOCK TABLE "typegraph_edges" IN SHARE ROW EXCLUSIVE MODE',
       params: [],
     });
   });

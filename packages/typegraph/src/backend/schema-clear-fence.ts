@@ -9,10 +9,53 @@
  * exclusive schema row locks registers its clear fence here, and Store clear
  * resolves it along the derivation chain of the actual transaction target.
  */
+import { TransactionConflictError } from "../errors";
+import type { CompiledStatementSql } from "../query/sql-intent";
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
+import { markRetryableConflictError } from "../utils/sql-errors";
+import type { WriteFencePlan } from "./capabilities/write-fence";
 import { backendDerivationChain } from "./derive-backend";
 import { nativeTransactionRegistry } from "./native-transaction-registry";
 import type { GraphWriteFenceAcquisition } from "./types";
+
+/**
+ * Maximum root retry attempts when a bundled wait-mode PostgreSQL `NOWAIT`
+ * table drain hits contention (`55P03`), rolls back, waits zero-lock on the
+ * contended relation, and retries. Shared by `store.clear()` and the
+ * provenance sidecar claim.
+ */
+export const MAX_TABLE_DRAIN_ATTEMPTS = 16;
+
+/** Table lock modes supported by {@link TableDrainRunner}. */
+type TableDrainMode = "share" | "share-row-exclusive" | "exclusive";
+
+/** Parameters for a transaction-scoped nonblocking PostgreSQL table drain. */
+export type TableDrainParams = Readonly<{
+  plan: Extract<WriteFencePlan, { kind: "lock" | "row" }>;
+  graphId: string;
+  tables: readonly string[];
+  mode: TableDrainMode;
+  operation: string;
+  siteName: string;
+  savepointName: string;
+  runSavepoint: AdmittedFenceSavepointRunner;
+  /**
+   * Optional statement executor on the transaction backend so derived wrappers
+   * observing `executeStatement` see the `LOCK TABLE ... NOWAIT` statement in
+   * order. Falls back to the session's internal runner when omitted.
+   */
+  executeStatement?:
+    ((statement: CompiledStatementSql) => Promise<void>) | undefined;
+  /**
+   * Receives the zero-lock waiter before the `NOWAIT` lock runs when the
+   * enclosing transaction was opened from a root database handle and uses
+   * bundled wait-mode `NOWAIT` semantics.
+   */
+  onDrainWaiter?: ((waiter: () => Promise<void>) => void) | undefined;
+}>;
+
+/** Transaction-scoped writer-drain runner sharing clear()'s NOWAIT + waiter seam. */
+export type TableDrainRunner = (params: TableDrainParams) => Promise<void>;
 
 /**
  * How the clear fence should acquire the exclusive schema-deletion lock:
@@ -131,7 +174,7 @@ export function markClearTableDrainConflictError<E extends object>(
  * Whether `error` is a Position 3 `NOWAIT` clear-table-drain conflict marked
  * by {@link markClearTableDrainConflictError}.
  */
-export function isClearTableDrainConflictError(error: unknown): boolean {
+function isClearTableDrainConflictError(error: unknown): boolean {
   return (
     typeof error === "object" &&
     error !== null &&
@@ -139,9 +182,63 @@ export function isClearTableDrainConflictError(error: unknown): boolean {
   );
 }
 
-export type SchemaClearFence = (
+/**
+ * Retries a root transaction unit whose bundled wait-mode PostgreSQL `NOWAIT`
+ * table drain hit contention (`55P03`): after the failed transaction has
+ * completely rolled back and released all locks, waits zero-lock on the first
+ * contended table via the waiter supplied by the drain seam, then retries up
+ * to {@link MAX_TABLE_DRAIN_ATTEMPTS} times.
+ *
+ * When the retry budget is exhausted, surfaces a retryable
+ * {@link TransactionConflictError} preserving the underlying driver cause.
+ * When no zero-lock waiter was supplied (e.g. a backend over a caller-owned
+ * transaction), the first attempt's conflict error propagates immediately.
+ */
+export async function runWithTableDrainRetry<T>(
+  operation: string,
+  runAttempt: (
+    onDrainWaiter: (waiter: () => Promise<void>) => void,
+  ) => Promise<T>,
+): Promise<T> {
+  for (let attempt = 1; ; attempt += 1) {
+    let waitForContendedDrain: (() => Promise<void>) | undefined;
+    try {
+      return await runAttempt((waiter) => {
+        waitForContendedDrain = waiter;
+      });
+    } catch (error) {
+      if (
+        !isClearTableDrainConflictError(error) ||
+        waitForContendedDrain === undefined
+      ) {
+        throw error;
+      }
+      if (attempt >= MAX_TABLE_DRAIN_ATTEMPTS) {
+        throw markRetryableConflictError(
+          new TransactionConflictError(
+            { operation, attempts: attempt },
+            {
+              cause:
+                error instanceof TransactionConflictError ? error.cause : error,
+            },
+          ),
+        );
+      }
+      await waitForContendedDrain();
+    }
+  }
+}
+
+export type SchemaClearFence = ((
   params: SchemaClearFenceParams,
-) => Promise<SchemaClearFenceSession>;
+) => Promise<SchemaClearFenceSession>) &
+  Readonly<{
+    /**
+     * Shared `NOWAIT`-behind-savepoint table drain and zero-lock waiter seam
+     * on this transaction's PostgreSQL session.
+     */
+    drainTables?: TableDrainRunner | undefined;
+  }>;
 
 const SCHEMA_CLEAR_FENCES = nativeTransactionRegistry.schemaClearFences;
 
@@ -170,4 +267,14 @@ export function resolveSchemaClearFence(
     if (fence !== undefined) return fence;
   }
   return undefined;
+}
+
+/**
+ * Resolves the transaction-scoped nonblocking table-drain runner along
+ * `target`'s derivation chain, or `undefined` when the backend registers none.
+ */
+export function resolveTableDrain(
+  target: object,
+): TableDrainRunner | undefined {
+  return resolveSchemaClearFence(target)?.drainTables;
 }

@@ -103,13 +103,14 @@
  * committed its insert could commit between the claim's fenced re-inspection and
  * the claim's commit, and the claim would mark a graph id it saw empty and an
  * application saw as its own. That window is CLOSED, not accepted: the claim takes
- * `LOCK TABLE <nodes>, <edges> IN SHARE ROW EXCLUSIVE MODE` inside the fence and
- * before the re-inspection, which drains in-flight row writers and holds new ones
- * off until the marker commits. {@link drainUnfencedRowWriters} states the mode
- * choice, the deadlock analysis, and the cost — every node/edge write on the
- * database waits for the duration of a claim, which happens only when a sidecar is
- * created, upgraded, or resumed. SQLite needs no such lock: `BEGIN IMMEDIATE` owns
- * the single writer slot.
+ * `LOCK TABLE <nodes>, <edges> IN SHARE ROW EXCLUSIVE MODE NOWAIT` inside the
+ * fence (behind an admitted savepoint, rolling back and waiting zero-lock before
+ * retrying on contention) and before the re-inspection, which drains in-flight
+ * row writers and holds new ones off until the marker commits.
+ * {@link drainUnfencedRowWriters} states the mode choice, the deadlock analysis,
+ * and the cost — every node/edge write on the database waits for the duration of
+ * a claim, which happens only when a sidecar is created, upgraded, or resumed.
+ * SQLite needs no such lock: `BEGIN IMMEDIATE` owns the single writer slot.
  *
  * What remains is narrower and is stated as a residual rather than closed: a
  * writer that inserts ONLY into a secondary per-graph relation — identity
@@ -136,13 +137,24 @@
 
 import { z } from "zod";
 
+import type { STATEMENT_EXECUTION } from "../backend/capabilities/bundle-registry";
+import {
+  type BundleVerdictOf,
+  statementExecutionVerdict,
+} from "../backend/capabilities/resolve";
+import {
+  resolveTableDrain,
+  runWithTableDrainRetry,
+} from "../backend/schema-clear-fence";
 import type { SchemaWriteTransactionBackend } from "../backend/types";
 import {
   enterOperation,
   openTransactionSession,
+  type Operation,
   storeSchemaWriteTransaction,
   type StoreTransactionBackend,
 } from "../store/operation-scope";
+import { runRecordedTransactionSavepoint } from "../store/recorded-capture";
 import { settleAll } from "../utils/settle-all";
 import { encodeTupleKey } from "../utils/tuple-key";
 import { parseRowProps } from "./canonical-props";
@@ -356,8 +368,11 @@ export async function readProvenanceStore(
  * `backend.schemaWriteTransaction` is the fence: the same per-graph lock a schema
  * commit holds (SQLite `BEGIN IMMEDIATE`; PostgreSQL `pg_advisory_xact_lock` plus
  * `SELECT ... FOR UPDATE` on the graph's active schema row, which every
- * schema-managed Store write takes `FOR SHARE`). It BLOCKS a competing writer
- * rather than aborting on a serialization failure, so no retry loop is needed.
+ * schema-managed Store write takes `FOR SHARE`). Inside it, on bundled wait-mode
+ * PostgreSQL, {@link drainUnfencedRowWriters} takes its multi-table drain
+ * `NOWAIT` behind an admitted savepoint; on contention (`55P03`), this transaction
+ * rolls back completely, waits zero-lock on the first contended table via the
+ * shared clear-drain waiter, and retries through {@link runWithTableDrainRetry}.
  *
  * The marker is written with the backend's `insertNode` primitive rather than
  * `store.nodes.ProvenanceOwner.upsertById`: a Store write opens its own
@@ -369,6 +384,9 @@ export async function readProvenanceStore(
  * being a plain row in the shared nodes table, it needs no registered schema for
  * the graph id, which is what lets the claim run BEFORE the schema commit.
  */
+const PROVENANCE_CLAIM_OPERATION = "openProvenanceStore()";
+const PROVENANCE_CLAIM_DRAIN_SAVEPOINT = "typegraph_provenance_claim_drain";
+
 async function claimSidecarOwnership(
   backend: GraphBackend,
   graph: ReturnType<typeof buildOwnedProvenanceGraph>,
@@ -378,37 +396,47 @@ async function claimSidecarOwnership(
   if (fence === undefined) {
     throw provenanceClaimUnfenced(graph.id, targetGraphId);
   }
-  return fence(
-    graph.id,
-    async (
-      transaction: StoreTransactionBackend<SchemaWriteTransactionBackend>,
-    ) => {
-      // The claim opened this transaction: its session opens here, and the
-      // claim is its one operation.
-      const tx = enterOperation(
-        openTransactionSession<SchemaWriteTransactionBackend>(transaction),
-      ).backend;
-      // Before the re-inspection, not after it: the drain is only worth anything
-      // if no row can land between the read it authorizes and this transaction's
-      // commit.
-      await drainUnfencedRowWriters(tx);
-      const verdict = await inspectSidecarGraphId(tx, graph, targetGraphId);
-      // `owned`: a concurrent opener claimed the id first. Nothing to write, and
-      // its marker is the same durable claim this one would have made.
-      if (verdict.state === "refuse" || verdict.state === "owned")
+  const statements = statementExecutionVerdict(backend);
+  return runWithTableDrainRetry(PROVENANCE_CLAIM_OPERATION, (onDrainWaiter) =>
+    fence(
+      graph.id,
+      async (
+        transaction: StoreTransactionBackend<SchemaWriteTransactionBackend>,
+      ) => {
+        // The claim opened this transaction: its session opens here, and the
+        // claim is its one operation.
+        const operation = enterOperation(
+          openTransactionSession<SchemaWriteTransactionBackend>(transaction),
+        );
+        const tx = operation.backend;
+        // Before the re-inspection, not after it: the drain is only worth anything
+        // if no row can land between the read it authorizes and this transaction's
+        // commit.
+        await drainUnfencedRowWriters(
+          operation,
+          tx,
+          graph.id,
+          statements,
+          onDrainWaiter,
+        );
+        const verdict = await inspectSidecarGraphId(tx, graph, targetGraphId);
+        // `owned`: a concurrent opener claimed the id first. Nothing to write, and
+        // its marker is the same durable claim this one would have made.
+        if (verdict.state === "refuse" || verdict.state === "owned")
+          return verdict;
+        await tx.insertNode({
+          graphId: graph.id,
+          kind: PROVENANCE_OWNER_KIND,
+          id: PROVENANCE_OWNER_ID,
+          props: {
+            owner: PROVENANCE_OWNER,
+            version: PROVENANCE_OWNER_VERSION,
+            targetGraphId,
+          },
+        });
         return verdict;
-      await tx.insertNode({
-        graphId: graph.id,
-        kind: PROVENANCE_OWNER_KIND,
-        id: PROVENANCE_OWNER_ID,
-        props: {
-          owner: PROVENANCE_OWNER,
-          version: PROVENANCE_OWNER_VERSION,
-          targetGraphId,
-        },
-      });
-      return verdict;
-    },
+      },
+    ),
   );
 }
 
@@ -451,8 +479,8 @@ type SidecarClaimPort = SidecarInspectionPort &
  *     acquire it and then both request `ROW EXCLUSIVE` for their own marker
  *     INSERT — each blocked by the other's `SHARE`. That is a textbook
  *     lock-upgrade deadlock, and PostgreSQL would resolve it by aborting one
- *     claim. Under this mode the second claim waits at the lock, holding nothing
- *     the first needs;
+ *     claim. Under this mode the second claim refuses at the `NOWAIT` lock
+ *     (holding nothing the first needs) rather than upgrading concurrently;
  *   - it still admits readers (`ACCESS SHARE`) and row-level lockers
  *     (`ROW SHARE`), which `EXCLUSIVE` would block for no benefit here.
  *
@@ -464,22 +492,67 @@ type SidecarClaimPort = SidecarInspectionPort &
  * all. Its duration is the re-inspection's probes plus one INSERT, with no user
  * code and no I/O of the caller's inside it.
  *
- * DEADLOCK ANALYSIS, by writer class — the wait graph stays acyclic in each:
+ * DEADLOCK ANALYSIS — why a blocking `LOCK TABLE nodes, edges` deadlocks and
+ * why `NOWAIT` + zero-lock wait + retry removes every cycle:
  *
- *   - a raw, schema-less writer takes `ROW EXCLUSIVE` here and nothing else, so
- *     the wait is one-directional (this claim waits for it; it never waits for
- *     anything this claim holds);
- *   - a schema-MANAGED writer also takes the graph's active schema row
- *     `FOR SHARE`, which this fence holds `FOR UPDATE` — but it takes that row
- *     lock FIRST, as the opening statement of its write transaction
- *     (`lockSchemaVersionForStoreWrite`, run before any row write precisely so a
- *     rolled-back savepoint cannot drop the fence). It therefore can never be
- *     holding `ROW EXCLUSIVE` on these tables while waiting on the schema row,
- *     which is the only shape that would close a cycle;
- *   - a fence holder for ANOTHER graph id can hold `ROW EXCLUSIVE` here while
- *     this claim waits, but it never requests another graph's advisory lock;
- *   - another CLAIM is excluded by this mode's self-exclusivity before it holds
- *     anything (see above), which is the case a plain `SHARE` would deadlock.
+ * PostgreSQL acquires a multi-table `LOCK TABLE <nodes>, <edges>` ONE relation
+ * at a time — `nodes` first, then `edges` — holding `SHARE ROW EXCLUSIVE` on
+ * `nodes` while waiting for `edges`. Inside `schemaWriteTransaction`, this
+ * claim also holds the sidecar graph's per-graph advisory lock and (when a
+ * schema row exists for that graph) `FOR UPDATE` on its active `schema_versions`
+ * row BEFORE requesting the table locks. A blocking `LOCK TABLE` therefore
+ * forms two real cycles:
+ *
+ *   1. Cross-relation writer (`edges` before `nodes`, any graph): a hard node
+ *      delete with a connected edge runs `DELETE FROM edges` (`ROW EXCLUSIVE`
+ *      on `edges`) before `DELETE FROM nodes` (`ROW EXCLUSIVE` on `nodes`).
+ *      Blocking on `edges` while holding `nodes` closes a cycle (`claim` holds
+ *      `nodes` and waits on `edges`; `delete` holds `edges` and waits on
+ *      `nodes`).
+ *   2. Fused single-statement write on the same graph: a fused managed-entity
+ *      INSERT (`buildInsertNodeWithSchemaFence` / edge-batch siblings) takes
+ *      `ROW EXCLUSIVE` on its target relation (`nodes` or `edges`) at statement
+ *      start, BEFORE evaluating its schema-fence subquery that waits `FOR SHARE`
+ *      on the active `schema_versions` row. Blocking on `nodes` while holding
+ *      that graph's active `schema_versions` row `FOR UPDATE` closes a cycle
+ *      (`claim` holds `schema_versions` and waits on `nodes`; the fused write
+ *      holds `nodes` and waits on `schema_versions`).
+ *
+ * On bundled wait-mode PostgreSQL (`advisory` and `row` `conflict: "wait"`),
+ * this drain reuses the shared `postgres.ts` clear-drain seam:
+ *
+ *   - it runs `LOCK TABLE <nodes>, <edges> IN SHARE ROW EXCLUSIVE MODE NOWAIT`
+ *     inside an admitted savepoint (`runRecordedTransactionSavepoint`). Because
+ *     the request never waits while holding either `nodes` or the schema row,
+ *     neither cycle can form;
+ *   - on `55P03` (`lock_not_available`), the savepoint rolls back (releasing
+ *     `nodes` if it was already acquired before `edges` refused), the drain
+ *     throws a retryable `TransactionConflictError`, and `schemaWriteTransaction`
+ *     rolls back completely — releasing the advisory lock and any
+ *     `schema_versions FOR UPDATE` lock so a waiting fused write unblocks;
+ *   - on a root backend, {@link runWithTableDrainRetry} then invokes the shared
+ *     zero-lock waiter (`waitForContendedTableDrain`), which opens a fresh
+ *     `read committed` transaction holding zero locks, probes each table one at
+ *     a time behind a rolled-back savepoint, and blocks on the first contended
+ *     table in `SHARE ROW EXCLUSIVE MODE` with in-degree 0 in the wait-for
+ *     graph (cannot deadlock with any writer), then retries up to
+ *     `MAX_TABLE_DRAIN_ATTEMPTS` before surfacing retryable
+ *     `TransactionConflictError`;
+ *   - on a backend built over a caller-owned transaction (no root handle / no
+ *     zero-lock waiter), the first refusal surfaces retryable
+ *     `TransactionConflictError` (`attempts: 1`) immediately after rolling back
+ *     the claim's savepoint so the caller can retry from the top;
+ *   - another CLAIM is still excluded by `SHARE ROW EXCLUSIVE`'s
+ *     self-exclusivity (no lock-upgrade deadlock when inserting the marker).
+ *
+ * Derived wait-mode PostgreSQL profiles (`deriveEngineProfile` over
+ * `buildPostgresEngineProfile` with `drain: "table-lock"`) do not register the
+ * bundled `NOWAIT` table-drain seam, and bundled backends whose outer
+ * `executeStatement` has been stripped cannot open the recorded-transaction
+ * savepoint needed for `NOWAIT`; both therefore fall through to the portable
+ * blocking `LOCK TABLE ... IN SHARE ROW EXCLUSIVE MODE` through
+ * `FenceSql.lockTables`, preserving `origin/main` behavior (and the modeled
+ * cycle there).
  *
  * SQLITE takes no lock: `BEGIN IMMEDIATE` — which every fence transaction here is
  * opened with — already owns the engine's single writer slot, so the drain is
@@ -487,11 +560,18 @@ type SidecarClaimPort = SidecarInspectionPort &
  * always one TypeGraph opened itself, never one adopted from a caller's
  * `DEFERRED` transaction, so that premise holds unconditionally.
  *
- * Resolves a {@link resolveWriteFencePlan}: the `lock` arm takes the relation
- * lock below (needs `drain: "table-lock"`), and the `engine-serialized` arm
- * is the SQLite writer-slot case this doc already describes.
+ * Resolves a {@link resolveWriteFencePlan}: the `lock`/`row` arms take the
+ * relation drain below (needs `drain: "table-lock"`), and the
+ * `engine-serialized` arm is the SQLite writer-slot case this doc already
+ * describes.
  */
-async function drainUnfencedRowWriters(tx: SidecarClaimPort): Promise<void> {
+async function drainUnfencedRowWriters(
+  operation: Operation<SchemaWriteTransactionBackend>,
+  tx: SidecarClaimPort,
+  graphId: string,
+  statements: BundleVerdictOf<typeof STATEMENT_EXECUTION>,
+  onDrainWaiter: (waiter: () => Promise<void>) => void,
+): Promise<void> {
   const plan = resolveWriteFencePlan(tx);
   const fence = requireWriteFence(
     plan,
@@ -511,10 +591,35 @@ async function drainUnfencedRowWriters(tx: SidecarClaimPort): Promise<void> {
       // physical names `lockTables` needs) name the same relations
       // `schema.nodesTable/.edgesTable` would.
       const schema = createSqlSchema(tx.tableNames);
-      await tx.executeStatement(
+      const drainTables = [schema.tables.nodes, schema.tables.edges] as const;
+      const executeStatement = tx.executeStatement;
+      const tableDrain = resolveTableDrain(tx);
+      if (tableDrain !== undefined && statements.supported) {
+        await tableDrain({
+          plan: fence,
+          graphId,
+          tables: drainTables,
+          mode: "share-row-exclusive",
+          operation: PROVENANCE_CLAIM_OPERATION,
+          siteName: "drainUnfencedRowWriters",
+          savepointName: PROVENANCE_CLAIM_DRAIN_SAVEPOINT,
+          runSavepoint: (savepoint, scope) =>
+            runRecordedTransactionSavepoint(
+              operation,
+              operation.backend,
+              statements,
+              savepoint,
+              async () => ({ action: "release", value: await scope() }),
+            ),
+          executeStatement,
+          onDrainWaiter,
+        });
+        return;
+      }
+      await executeStatement(
         asCompiledStatementSql(
           requireFenceLockTables(fence, "drainUnfencedRowWriters")(
-            [schema.tables.nodes, schema.tables.edges],
+            drainTables,
             "share-row-exclusive",
           ),
         ),

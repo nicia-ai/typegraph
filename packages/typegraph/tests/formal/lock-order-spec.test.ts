@@ -3,7 +3,7 @@
  * transactions take their locks in, and whether it can leave them waiting on
  * each other.
  *
- * Every `specs/LockOrder*.cfg` must be deadlock-free. Three of them carry a
+ * Every `specs/LockOrder*.cfg` must be deadlock-free. Two of them carry a
  * proposed change the code does not make yet; {@link KNOWN_DEADLOCKS} is the
  * ledger of what the code does today instead, each entry with the wait cycle
  * the checker returns for it. An entry that stops deadlocking fails this
@@ -123,26 +123,6 @@ type KnownDeadlock = Readonly<{
 }>;
 
 const KNOWN_DEADLOCKS: Readonly<Record<string, KnownDeadlock>> = {
-  "provenance claim against a writer that deletes edges before nodes": {
-    gap: "drainUnfencedRowWriters (graph-merge/provenance-store.ts) takes one blocking LOCK TABLE nodes, edges IN SHARE ROW EXCLUSIVE MODE; a hard delete on any graph removes edges, then node rows.",
-    fixedBy: "LockOrderClaimDrainNowait.cfg",
-    today: { constant: "ClaimDrain", value: '"blocking"' },
-    families: ["ProvenanceClaim", "NodeHardDeleteBatch"],
-    cycle: [
-      "NodeHardDeleteBatch waits for ROW EXCLUSIVE on table nodes, held by ProvenanceClaim",
-      "ProvenanceClaim waits for SHARE ROW EXCLUSIVE on table edges, held by NodeHardDeleteBatch",
-    ],
-  },
-  "provenance claim against a fused write on its own graph": {
-    gap: "The claim holds its graph's schema row FOR UPDATE when it requests the table lock; a fused INSERT on that graph holds ROW EXCLUSIVE on its target before it waits for the schema row.",
-    fixedBy: "LockOrderClaimDrainNowait.cfg",
-    today: { constant: "ClaimDrain", value: '"blocking"' },
-    families: ["ProvenanceClaim", "FusedNodeCreateOther"],
-    cycle: [
-      "FusedNodeCreateOther waits for FOR SHARE on row schema_versions g2, held by ProvenanceClaim",
-      "ProvenanceClaim waits for SHARE ROW EXCLUSIVE on table nodes, held by FusedNodeCreateOther",
-    ],
-  },
   "identity enablement against a fused write": {
     gap: "lockIdentityEnablementNodes (identity/service-read.ts) takes a blocking LOCK TABLE nodes IN SHARE MODE inside the schema commit, which holds the schema row FOR UPDATE; a fused INSERT (buildInsertNodeWithSchemaFence) holds ROW EXCLUSIVE on nodes before it waits for that row.",
     fixedBy: "LockOrderEnablementDrainNowait.cfg",
