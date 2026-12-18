@@ -38,6 +38,7 @@ export const PGLITE_TEST_FILES = [
   "tests/decorated-member-guard-siblings.test.ts",
   "tests/durable-edge-match-identity.test.ts",
   "tests/edge-acyclicity.test.ts",
+  "tests/edge-batch-endpoint-lock-order-collation.test.ts",
   "tests/edge-convergence-command.test.ts",
   "tests/edge-create-path-golden-pglite-claim-declining.test.ts",
   "tests/edge-create-path-golden-pglite-endpoint-declining.test.ts",
