@@ -110,13 +110,10 @@ type Committed = Readonly<{
   index: number;
   steps: readonly AtomicStep[];
   values: readonly unknown[];
-  anchor?: RecordedInstant | undefined;
-  snapshot?: Observation["state"];
 }>;
 
 /** A failed transaction is absent from every candidate serial history. */
 function serialExplanation(
-  history: boolean,
   committed: readonly Committed[],
   actual: Observation["state"],
   setup: readonly AtomicStep[] = [seed],
@@ -124,7 +121,7 @@ function serialExplanation(
   for (const order of permutations(committed)) {
     const workload: Workload = {
       dialect: "pglite",
-      history,
+      history: false,
       steps: [
         ...setup,
         ...order.map((transaction) => ({
@@ -140,24 +137,6 @@ function serialExplanation(
         publicState(actual),
         publicState(model.observation.state),
       )
-    )
-      continue;
-    // Every generated opener writes a row. A receipt must describe its
-    // transaction's own prefix of this same serial explanation.
-    if (
-      history &&
-      !order.every(({ anchor, snapshot }, index) => {
-        const previous = order[index - 1]?.anchor;
-        const expected = model.visibleAfterStep[setup.length + index];
-        return (
-          anchor !== undefined &&
-          expected !== undefined &&
-          (previous === undefined ||
-            recordedInstantRevision(previous) <
-              recordedInstantRevision(anchor)) &&
-          isDeepStrictEqual(snapshot, projected(expected))
-        );
-      })
     )
       continue;
     if (
@@ -202,17 +181,143 @@ function projected(state: Observation["state"]): Observation["state"] {
   };
 }
 
+type Isolation = "serializable" | "read_committed" | "repeatable_read";
+type Commit = Committed &
+  Readonly<{
+    anchor?: RecordedInstant | undefined;
+    snapshot?: Observation["state"];
+  }>;
+
+// With two writers under READ COMMITTED, the first to commit sees only its own
+// writes while the other can observe that commit between any two calls. Retain
+// only actual writes across that boundary: a missed guard or no-op delete must
+// not be re-evaluated against the newer snapshot.
+function checkCalls(
+  setup: readonly AtomicStep[],
+  commits: readonly Commit[],
+  actual: Observation["state"],
+  history: boolean,
+) {
+  function replay(steps: readonly AtomicStep[]) {
+    return runReferenceModel({
+      dialect: "pglite",
+      history,
+      steps: [...setup, ...steps],
+    });
+  }
+  const initial = replay([]);
+  if (commits.length === 0) {
+    expect(publicState(actual)).toEqual(publicState(initial.observation.state));
+    return initial;
+  }
+  for (const [first, second] of permutations(commits)) {
+    if (!first) continue;
+    const firstState = replay(first.steps);
+    if (!matchesCalls(firstState.observation, first, 0, first.steps.length))
+      continue;
+    if (
+      history &&
+      (first.anchor === undefined || !matchesSnapshot(first, firstState))
+    )
+      continue;
+    if (
+      history &&
+      second &&
+      (second.anchor === undefined ||
+        first.anchor === undefined ||
+        recordedInstantRevision(second.anchor) <=
+          recordedInstantRevision(first.anchor))
+    )
+      continue;
+    const steps = second?.steps ?? [];
+    const earlyWrites: Readonly<{ step: AtomicStep; index: number }>[] = [];
+    let before = initial;
+    for (let cut = 0; cut <= steps.length; cut += 1) {
+      const candidate = replay([
+        ...first.steps,
+        ...earlyWrites.map((entry) => entry.step),
+        ...steps.slice(cut),
+      ]);
+      const earlyOffset = setup.length + first.steps.length;
+      const earlyMatch =
+        !second ||
+        earlyWrites.every((entry, position) => {
+          const result = candidate.observation.results[earlyOffset + position];
+          return (
+            result !== undefined &&
+            "value" in result &&
+            isDeepStrictEqual(result.value, second.values[entry.index])
+          );
+        });
+      if (
+        earlyMatch &&
+        (!second ||
+          (matchesCalls(candidate.observation, second, cut, steps.length) &&
+            (!history || matchesSnapshot(second, candidate)))) &&
+        isDeepStrictEqual(
+          publicState(actual),
+          publicState(candidate.observation.state),
+        )
+      )
+        return candidate;
+      const step = steps[cut];
+      if (!second || !step) break;
+      const after = replay(steps.slice(0, cut + 1));
+      if (!matchesCalls(after.observation, second, cut, cut + 1)) break;
+      if (!isDeepStrictEqual(before.observation.state, after.observation.state))
+        earlyWrites.push({ step, index: cut });
+      before = after;
+    }
+  }
+  throw new Error(
+    `no per-call visibility explains outcome: ${JSON.stringify({ commits, actual })}`,
+  );
+}
+
+function matchesCalls(
+  observation: Observation,
+  commit: Committed,
+  start: number,
+  end: number,
+) {
+  const offset = observation.results.length - (end - start);
+  return (
+    commit.steps.length === commit.values.length &&
+    commit.values.slice(start, end).every((value, index) => {
+      const result = observation.results[offset + index];
+      return (
+        result !== undefined &&
+        "value" in result &&
+        isDeepStrictEqual(result.value, value)
+      );
+    })
+  );
+}
+
+function matchesSnapshot(
+  commit: Commit,
+  model: ReturnType<typeof runReferenceModel>,
+) {
+  const expected = model.visibleAfterStep.at(-1);
+  return (
+    expected !== undefined &&
+    isDeepStrictEqual(commit.snapshot, projected(expected))
+  );
+}
+
 type Race = "snapshot" | "generated" | "guard" | "unique" | "retry" | "cycle";
 type Failure = Readonly<{ transaction: number; name: string; code?: string }>;
 type ServerError = Readonly<{
   transaction: number;
   attempt: number;
+  statement: string;
   code: string;
   detail?: string | undefined;
   message: string;
 }>;
 type Report = Readonly<{
   race: Race;
+  isolationLevel: Isolation;
   history: boolean;
   committed: number;
   failures: readonly Failure[];
@@ -220,6 +325,7 @@ type Report = Readonly<{
   overlapping: readonly number[];
   completed: readonly number[];
   waits: number;
+  serializationFailures: number;
   serverErrors: readonly ServerError[];
 }>;
 const reports: Report[] = [];
@@ -293,36 +399,74 @@ beforeAll(async () => {
   await observer.query(generatePostgresMigrationSQL());
 });
 
+function summarizeReports(subset: readonly Report[]) {
+  const histogram = [0, 1, 2].map(
+    (count) => subset.filter((report) => report.committed === count).length,
+  );
+  const codes = subset.flatMap((report) =>
+    report.serverErrors.map((error) => error.code),
+  );
+  return {
+    runs: subset.length,
+    histogram,
+    vacuous: subset.length === 0 ? 0 : (histogram[0] ?? 0) / subset.length,
+    deadlocks: codes.filter((code) => code === "40P01").length,
+    unavailable: codes.filter((code) => code === "55P03").length,
+    serialization: codes.filter((code) => code === "40001").length,
+    conflicts: subset
+      .flatMap((report) => report.failures)
+      .filter((error) => error.name === "TransactionConflictError").length,
+    deliberateRollbacks: subset.length,
+  };
+}
+
 afterAll(async () => {
   await Promise.all(pools.map((pool) => pool.end()));
   if (reports.length === 0) return;
-  const histogram = [0, 1, 2].map(
-    (count) => reports.filter((report) => report.committed === count).length,
-  );
-  const codes = reports.flatMap((report) =>
-    report.serverErrors.map((error) => error.code),
+  const generatedModes = [
+    { isolationLevel: "serializable", history: false },
+    { isolationLevel: "read_committed", history: false },
+    { isolationLevel: "read_committed", history: true },
+  ] as const;
+  const byGeneratedMode = Object.fromEntries(
+    generatedModes.map(({ isolationLevel, history }) => [
+      `${isolationLevel}:history=${String(history)}`,
+      summarizeReports(
+        reports.filter(
+          (report) =>
+            report.race === "generated" &&
+            report.isolationLevel === isolationLevel &&
+            report.history === history,
+        ),
+      ),
+    ]),
   );
   process.stdout.write(
     `serial summary ${JSON.stringify({
-      runs: reports.length,
-      histogram,
-      vacuous: (histogram[0] ?? 0) / reports.length,
-      deadlocks: codes.filter((code) => code === "40P01").length,
-      unavailable: codes.filter((code) => code === "55P03").length,
-      serialization: codes.filter((code) => code === "40001").length,
-      conflicts: reports
-        .flatMap((report) => report.failures)
-        .filter((error) => error.name === "TransactionConflictError").length,
-      deliberateRollbacks: reports.length,
+      ...summarizeReports(reports),
+      byGeneratedMode,
     })}\n`,
   );
 });
+
+function queryText(request: unknown): string {
+  if (typeof request === "string") return request;
+  if (
+    typeof request === "object" &&
+    request !== null &&
+    "text" in request &&
+    typeof request.text === "string"
+  )
+    return request.text;
+  return "";
+}
 
 async function checkRun(
   history: boolean,
   extras: readonly AtomicStep[],
   race: Race,
   setup: readonly AtomicStep[] = [seed],
+  isolationLevel: Isolation = "read_committed",
 ) {
   const [firstPool, secondPool, observer] = pools;
   if (
@@ -360,22 +504,37 @@ async function checkRun(
         [...extras.filter((_, index) => index % 2 === 1), guarded("gamma")],
       ] as const);
   // Observe the wire before the store translates or retries a server error.
-  function listen(index: 0 | 1) {
-    return ({ code, detail, message }: DatabaseError) => {
+  function trace(client: PoolClient, index: 0 | 1) {
+    let statement = "";
+    const originalDescriptor = Object.getOwnPropertyDescriptor(client, "query");
+    const boundQuery = client.query.bind(client) as (
+      ...args: unknown[]
+    ) => unknown;
+    client.query = ((...args: unknown[]) => {
+      statement = queryText(args[0]);
+      return boundQuery(...args);
+    }) as typeof client.query;
+    function record({ code, detail, message }: DatabaseError) {
       if (code)
         serverErrors.push({
           transaction: index + 1,
           attempt: attempts[index],
+          statement,
           code,
           detail,
           message,
         });
+    }
+    client.connection.on("errorMessage", record);
+    return () => {
+      client.connection.off("errorMessage", record);
+      if (originalDescriptor === undefined)
+        Reflect.deleteProperty(client, "query");
+      else Object.defineProperty(client, "query", originalDescriptor);
     };
   }
-  const firstListener = listen(0);
-  const secondListener = listen(1);
-  firstClient.connection.on("errorMessage", firstListener);
-  secondClient.connection.on("errorMessage", secondListener);
+  const detachFirst = trace(firstClient, 0);
+  const detachSecond = trace(secondClient, 1);
   try {
     const firstBackend = createPostgresBackend(drizzle(firstClient));
     const secondBackend = createPostgresBackend(drizzle(secondClient));
@@ -399,7 +558,7 @@ async function checkRun(
     )
       throw new Error("expected two pinned sessions");
     const stores = [firstStore, secondStore] as const;
-    const execute = async (index: 0 | 1): Promise<Committed | undefined> => {
+    const execute = async (index: 0 | 1): Promise<Commit | undefined> => {
       try {
         const steps = bodies[index];
         const { result, receipt } = await stores[index].transactionWithReceipt(
@@ -441,8 +600,7 @@ async function checkRun(
           },
           {
             retry: { attempts: 3 },
-            isolationLevel:
-              race === "retry" ? "repeatable_read" : "read_committed",
+            isolationLevel,
           },
         );
         return { index, steps, values: result, anchor: receipt.recorded };
@@ -476,6 +634,7 @@ async function checkRun(
     const committed = settled.filter((entry) => entry !== undefined);
     const report = {
       race,
+      isolationLevel,
       history,
       committed: committed.length,
       failures,
@@ -483,6 +642,9 @@ async function checkRun(
       overlapping,
       completed,
       waits: waits.length,
+      serializationFailures: serverErrors.filter(
+        (error) => error.code === "40001",
+      ).length,
       serverErrors,
     };
     reports.push(report);
@@ -544,7 +706,7 @@ async function checkRun(
         edges: [...authoredPage.data, ...relatedPage.data],
       });
     }
-    const observed: Committed[] = [];
+    const observed: Commit[] = [];
     for (const entry of committed) {
       observed.push(
         entry.anchor === undefined ?
@@ -552,7 +714,17 @@ async function checkRun(
         : { ...entry, snapshot: await readAt(entry.anchor) },
       );
     }
-    const model = serialExplanation(history, observed, actual, setup);
+    if (race === "snapshot")
+      expect(committed.map((entry) => entry.values)).toEqual([
+        [false, false],
+        [true],
+      ]);
+    // Finding 2 ("snapshot") intentionally tests serialExplanation against the
+    // READ COMMITTED default so unskipping it reproduces the serial-order gap.
+    const model =
+      isolationLevel === "serializable" || race === "snapshot" ?
+        serialExplanation(observed, actual, setup)
+      : checkCalls(setup, observed, actual, history);
     if (history) {
       const finalAnchor = await firstStore.recordedNow();
       if (seedAnchor === undefined || finalAnchor === undefined)
@@ -569,8 +741,8 @@ async function checkRun(
       expect(waits.some((wait) => wait.pid === secondPid)).toBe(true);
     return report;
   } finally {
-    firstClient.connection.off("errorMessage", firstListener);
-    secondClient.connection.off("errorMessage", secondListener);
+    detachFirst();
+    detachSecond();
     firstClient.release();
     secondClient.release();
   }
@@ -601,8 +773,9 @@ function createUser(id: string, key: string): AtomicStep {
 describe.runIf(process.env["POSTGRES_URL"])(
   "serial-order oracle on server PostgreSQL",
   () => {
-    // READ COMMITTED lets the two guards observe opposite sides of one commit.
-    it.skip("explains both guard results across a concurrent commit", async () => {
+    // apps/docs/src/content/docs/schemas-stores.md:3413-3414 documents the
+    // READ COMMITTED default. Only SERIALIZABLE requires a serial order.
+    it.skip("reproduces split visibility at the READ COMMITTED default (schemas-stores.md:3413-3414), with serial order checked under SERIALIZABLE", async () => {
       await checkRun(
         false,
         [
@@ -634,7 +807,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
         "40P01",
       );
     });
-    it("serializes minimal guarded updates", async () => {
+    it("rechecks a waiting guard at read committed", async () => {
       const report = await checkRun(false, [], "guard");
       expect(report.committed).toBe(2);
     });
@@ -663,18 +836,31 @@ describe.runIf(process.env["POSTGRES_URL"])(
       expect(report.committed).toBe(1);
       expect(report.failures).toMatchObject([{ name: "UniquenessError" }]);
     });
-    it("replays the waiting writer after a repeatable-read serialization failure", async () => {
-      const report = await checkRun(false, [], "retry");
-      expect(report.serverErrors).toContainEqual(
-        expect.objectContaining({ transaction: 2, code: "40001" }),
-      );
-      expect(report.attempts).toEqual([1, 2]);
-      expect(report.committed).toBe(2);
-    });
+    it.each(["repeatable_read", "serializable"] as const)(
+      "replays the waiting writer after a serialization failure at %s",
+      async (isolation) => {
+        const report = await checkRun(false, [], "retry", [seed], isolation);
+        expect(report.serializationFailures).toBeGreaterThanOrEqual(1);
+        const serializationFailure = report.serverErrors.find(
+          (error) => error.transaction === 2 && error.code === "40001",
+        );
+        expect(serializationFailure).toBeDefined();
+        expect(serializationFailure?.statement.trim().length).toBeGreaterThan(
+          0,
+        );
+        expect(report.attempts).toEqual([1, 2]);
+        expect(report.committed).toBe(2);
+      },
+    );
 
-    it.each([false, true])(
-      "checks generated transactions and history=%s",
-      async (history) => {
+    // PostgreSQL recorded capture requires READ COMMITTED (limitations.md:1113).
+    it.each([
+      { isolation: "serializable", history: false },
+      { isolation: "read_committed", history: false },
+      { isolation: "read_committed", history: true },
+    ] as const)(
+      "checks generated transactions at $isolation with history=$history",
+      async ({ isolation, history }) => {
         const runs: Report[] = [];
         // The pglite command vocabulary excludes reentrant root calls.
         // All transactions here execute against the server.
@@ -695,6 +881,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
                   [...pair, ...atomicSteps(steps)],
                   "generated",
                   setup,
+                  isolation,
                 ),
               );
             },
@@ -731,7 +918,6 @@ it("rejects a synthetic lost guarded update", () => {
   };
   expect(() =>
     serialExplanation(
-      false,
       [
         { index: 0, steps: [guarded("beta")], values: [true] },
         { index: 1, steps: [guarded("gamma")], values: [true] },
@@ -749,8 +935,52 @@ it("rejects impossible returns even when gamma at version two is serializable", 
   }).observation.state;
   const first = { index: 0, steps: [guarded("beta")], values: [false] };
   const second = { index: 1, steps: [guarded("gamma")], values: [true] };
-  expect(() => serialExplanation(false, [first, second], state)).not.toThrow();
+  expect(() => serialExplanation([first, second], state)).not.toThrow();
   expect(() =>
-    serialExplanation(false, [{ ...first, values: [true] }, second], state),
+    serialExplanation([{ ...first, values: [true] }, second], state),
   ).toThrow(/no serial order explains outcome/u);
+});
+
+it("accepts split visibility under per-call checks while rejecting a lost guarded update", () => {
+  const state = runReferenceModel({
+    dialect: "pglite",
+    history: false,
+    steps: [seed, guarded("gamma")],
+  }).observation.state;
+  const splitFirst: Commit = {
+    index: 0,
+    steps: [
+      {
+        kind: "updateNode",
+        node: "User",
+        id: "user-0",
+        label: "beta",
+        expectedLabel: "gamma",
+      },
+      guarded("beta"),
+    ],
+    values: [false, false],
+  };
+  const splitSecond: Commit = {
+    index: 1,
+    steps: [guarded("gamma")],
+    values: [true],
+  };
+  expect(() =>
+    checkCalls([seed], [splitFirst, splitSecond], state, false),
+  ).not.toThrow();
+  expect(() => serialExplanation([splitFirst, splitSecond], state)).toThrow(
+    /no serial order explains outcome/u,
+  );
+  expect(() =>
+    checkCalls(
+      [seed],
+      [
+        { index: 0, steps: [guarded("beta")], values: [true] },
+        { index: 1, steps: [guarded("gamma")], values: [true] },
+      ],
+      state,
+      false,
+    ),
+  ).toThrow(/no per-call visibility explains outcome/u);
 });
