@@ -139,6 +139,7 @@ import {
   assertNativeAdoptionLive,
   type ConnectionTransactionProbe,
   createNativeTransactionToken,
+  isBoundAdoptedTransactionClosed,
   type NativeHandle,
   publishConnectionNativeTransaction,
   recordEngineSavepoint,
@@ -3404,7 +3405,11 @@ function bindLoanedTransactionBackend(
     return closed;
   }
   function statementRefusal(): TransactionClosedError | undefined {
-    return closed ? new TransactionClosedError() : undefined;
+    return closed ||
+      (options.nativeTransaction === undefined &&
+        isBoundAdoptedTransactionClosed(txBackend)) ?
+        new TransactionClosedError()
+      : undefined;
   }
   // An opened transaction (`options.nativeTransaction !== undefined`) is never
   // bound over a caller's transaction handle, so `admitBindingStatement` would

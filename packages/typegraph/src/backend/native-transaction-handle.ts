@@ -413,10 +413,38 @@ export async function withWitnessedTransaction<T>(
 }
 
 /** A released savepoint handle closes even while its enclosing transaction lives. */
-export function hasWitnessedTransactionEnded(handle: object): boolean {
+function hasWitnessedTransactionEnded(handle: object): boolean {
   return (
     nativeTransactionRegistry.endedIdentities.has(handle) &&
     nativeTransactionRegistry.witnessedTransactions.has(handle)
+  );
+}
+
+/** Whether the witnessed handle or connection-token owner has settled. */
+export function isAdoptedTransactionClosed(
+  handle: object,
+  nativeTransaction?: object,
+): boolean {
+  const tokenProbe =
+    nativeTransaction === undefined ? undefined : (
+      nativeTransactionRegistry.tokenProbes.get(nativeTransaction)
+    );
+  return (
+    hasWitnessedTransactionEnded(handle) ||
+    (nativeTransaction !== undefined &&
+      tokenProbe !== undefined &&
+      nativeTransactionRegistry.endedIdentities.has(nativeTransaction) &&
+      nativeTransactionRegistry.publishedTokens.get(tokenProbe.connection) !==
+        nativeTransaction)
+  );
+}
+
+/** The same lifetime decision for a backend bound over an adopted handle. */
+export function isBoundAdoptedTransactionClosed(backend: object): boolean {
+  const bound = readBoundTransactionRecord(backend);
+  return (
+    bound?.handle !== undefined &&
+    isAdoptedTransactionClosed(bound.handle, bound.nativeTransaction)
   );
 }
 
@@ -425,6 +453,8 @@ export function hasWitnessedTransactionEnded(handle: object): boolean {
  * A connection-level flag alone cannot identify which transaction ended.
  */
 export function assertNativeAdoptionLive(handle: NativeHandle): void {
+  if (isAdoptedTransactionClosed(handle.handle))
+    throw new TransactionClosedError();
   if (
     handle.kind === "connection" ||
     identifyNativeTransaction(handle) !== undefined
@@ -641,10 +671,7 @@ export function resolveNativeTransactionHandle(
 ): object | undefined {
   const bound = readBoundTransactionRecord(backend);
   if (bound === undefined) return undefined;
-  if (
-    bound.handle !== undefined &&
-    hasWitnessedTransactionEnded(bound.handle)
-  ) {
+  if (bound.handle !== undefined && isAdoptedTransactionClosed(bound.handle)) {
     return undefined;
   }
   return liveIdentity(bound.nativeTransaction);
@@ -674,10 +701,7 @@ export function resolveBoundTransactionHandle(
 ): object | undefined {
   const bound = readBoundTransactionRecord(backend);
   if (bound === undefined) return undefined;
-  if (
-    bound.handle !== undefined &&
-    hasWitnessedTransactionEnded(bound.handle)
-  ) {
+  if (bound.handle !== undefined && isAdoptedTransactionClosed(bound.handle)) {
     return bound.handle;
   }
   return liveIdentity(bound.nativeTransaction) === undefined ? undefined : (
