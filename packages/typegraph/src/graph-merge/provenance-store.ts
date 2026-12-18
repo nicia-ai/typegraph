@@ -147,7 +147,6 @@ import {
   runWithTableDrainRetry,
 } from "../backend/schema-clear-fence";
 import type { SchemaWriteTransactionBackend } from "../backend/types";
-import { UnsupportedBackendCapabilityError } from "../errors";
 import {
   enterOperation,
   openTransactionSession,
@@ -548,10 +547,12 @@ type SidecarClaimPort = SidecarInspectionPort &
  *
  * Derived wait-mode PostgreSQL profiles (`deriveEngineProfile` over
  * `buildPostgresEngineProfile` with `drain: "table-lock"`) do not register the
- * bundled `NOWAIT` table-drain seam and therefore continue to execute the
- * portable blocking `LOCK TABLE ... IN SHARE ROW EXCLUSIVE MODE` through
- * `FenceSql.lockTables`, preserving existing behavior on custom/derived
- * profiles (and the modeled cycle there).
+ * bundled `NOWAIT` table-drain seam, and bundled backends whose outer
+ * `executeStatement` has been stripped cannot open the recorded-transaction
+ * savepoint needed for `NOWAIT`; both therefore fall through to the portable
+ * blocking `LOCK TABLE ... IN SHARE ROW EXCLUSIVE MODE` through
+ * `FenceSql.lockTables`, preserving `origin/main` behavior (and the modeled
+ * cycle there).
  *
  * SQLITE takes no lock: `BEGIN IMMEDIATE` — which every fence transaction here is
  * opened with — already owns the engine's single writer slot, so the drain is
@@ -593,15 +594,7 @@ async function drainUnfencedRowWriters(
       const drainTables = [schema.tables.nodes, schema.tables.edges] as const;
       const executeStatement = tx.executeStatement;
       const tableDrain = resolveTableDrain(tx);
-      if (tableDrain !== undefined) {
-        if (!statements.supported) {
-          throw new UnsupportedBackendCapabilityError(
-            PROVENANCE_CLAIM_OPERATION,
-            "executeStatement",
-            { graphId, dialect: tx.dialect },
-            "Use a backend whose transaction handle supports executeStatement.",
-          );
-        }
+      if (tableDrain !== undefined && statements.supported) {
         await tableDrain({
           plan: fence,
           graphId,

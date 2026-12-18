@@ -2553,46 +2553,67 @@ describe("provenance claim NOWAIT table drain (PGlite)", () => {
     }
   });
 
-  it("keeps the portable blocking SRE table lock on derived wait-mode and commit-time PostgreSQL profiles for openProvenanceStore and merge(persistProvenance)", async () => {
+  it("keeps the portable blocking SRE table lock on derived profiles and backends without outer executeStatement for openProvenanceStore and merge(persistProvenance)", async () => {
     const { db, statements, close } = await openPgliteWithLogging();
     try {
       const baseProfile = buildPostgresEngineProfile(db, { vector: false });
-      const derivedCases = [
+      const blockingClaimBackends: readonly Readonly<{
+        label: string;
+        backend: GraphBackend;
+      }>[] = [
+        ...(
+          [
+            {
+              label: "derived-advisory",
+              writeFence: {
+                mechanism: "advisory",
+                drain: "table-lock",
+              } as const,
+            },
+            {
+              label: "derived-row-wait",
+              writeFence: {
+                mechanism: "row",
+                drain: "table-lock",
+                conflict: "wait",
+              } as const,
+            },
+            {
+              label: "derived-row-commit-time",
+              writeFence: {
+                mechanism: "row",
+                drain: "table-lock",
+                conflict: "commit-time",
+              } as const,
+            },
+          ] as const
+        ).map((testCase) => ({
+          label: testCase.label,
+          backend: createSqlBackend(
+            deriveEngineProfile(baseProfile, {
+              declaredCapabilities: {
+                ...baseProfile.declaredCapabilities,
+                writeFence: testCase.writeFence,
+              },
+            }),
+          ),
+        })),
         {
-          label: "derived-advisory",
-          writeFence: { mechanism: "advisory", drain: "table-lock" } as const,
+          label: "stripped-outer-execute-statement",
+          backend: projectBackendWithout(
+            createPostgresBackend(db, { vector: false }),
+            ["executeStatement"],
+          ),
         },
-        {
-          label: "derived-row-wait",
-          writeFence: {
-            mechanism: "row",
-            drain: "table-lock",
-            conflict: "wait",
-          } as const,
-        },
-        {
-          label: "derived-row-commit-time",
-          writeFence: {
-            mechanism: "row",
-            drain: "table-lock",
-            conflict: "commit-time",
-          } as const,
-        },
-      ] as const;
+      ];
 
-      for (const testCase of derivedCases) {
-        const derivedProfile = deriveEngineProfile(baseProfile, {
-          declaredCapabilities: {
-            ...baseProfile.declaredCapabilities,
-            writeFence: testCase.writeFence,
-          },
-        });
-        const derivedBackend = createSqlBackend(derivedProfile);
+      for (const testCase of blockingClaimBackends) {
+        const targetBackend = testCase.backend;
 
         // 1. Direct openProvenanceStore() succeeds and runs the blocking SRE lock.
         statements.length = 0;
         await expect(
-          openProvenanceStore(derivedBackend, `claim-${testCase.label}`),
+          openProvenanceStore(targetBackend, `claim-${testCase.label}`),
         ).resolves.toBeDefined();
         expect(
           statements.some(
@@ -2620,7 +2641,7 @@ describe("provenance claim NOWAIT table drain (PGlite)", () => {
             },
           },
         });
-        const [base] = await createStoreWithSchema(mergeGraph, derivedBackend);
+        const [base] = await createStoreWithSchema(mergeGraph, targetBackend);
         const branchFixture = await pglitePool.makeFixture();
         try {
           const branchA = unwrap(
