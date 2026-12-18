@@ -133,6 +133,10 @@ import {
 import {
   buildRecordedCommandsPort,
   buildRecordedWriteMembers,
+  buildRecordedWriteView,
+  createRecordedWriteSurfaceSlot,
+  type RecordedWriteSurfaceSlot,
+  resolveRecordedWriteSurface,
   type WriteMemberHooks,
   type WriteTouchSink,
 } from "./recorded-capture/write-touch";
@@ -1471,6 +1475,7 @@ function createRecordedTransactionBackend(
   session: RecordedCaptureSession,
   schema: SqlSchema,
   owner: TransactionSession,
+  surfaceSlot: RecordedWriteSurfaceSlot | undefined,
 ): Readonly<{ overlay: OperationBackend; binding: RecordedSessionBinding }> {
   // One advisory-lock round trip per graph per transaction: the memo is
   // the binding's, so a lock path taken through any operation of the bound
@@ -1522,17 +1527,29 @@ function createRecordedTransactionBackend(
       queryConnectedEdgeIds(target, schema, params),
   };
 
+  // A Store's unmutated bundled base has a long-lived write surface: this
+  // transaction gets a view of it carrying this transaction's state, and the
+  // members the view hands out. Any other base builds its members for this
+  // transaction, as before; both run the same member functions.
+  const surface =
+    surfaceSlot === undefined ? undefined : (
+      resolveRecordedWriteSurface(surfaceSlot, target)
+    );
+  const overlayMembers =
+    surface === undefined ?
+      {
+        capabilities: target.capabilities,
+        ...rawWriteGuards(target, "tx.backend"),
+        ...buildRecordedWriteMembers(target, sink, hooks),
+        commands: buildRecordedCommandsPort(target, sink, hooks),
+      }
+    : buildRecordedWriteView(surface, { target, sink, hooks });
   // The surface is `owner`'s alone: an operation another copy of TypeGraph
   // opens over it re-enters `owner` at the runtime port
   // (`portOperationEntry`), so its recorded writes reach this binding.
   const overlay = deriveBackend(
     target,
-    sessionSurfaceMembers(owner, {
-      capabilities: target.capabilities,
-      ...rawWriteGuards(target, "tx.backend"),
-      ...buildRecordedWriteMembers(target, sink, hooks),
-      commands: buildRecordedCommandsPort(target, sink, hooks),
-    }),
+    sessionSurfaceMembers(owner, overlayMembers),
   );
   return {
     overlay,
@@ -1587,6 +1604,9 @@ export function createRecordedTransactionScope<
   // redundant seed-UPSERT. Defaults to false so an adopted (possibly deferred)
   // external transaction still seeds the lock — the safe choice.
   ownsWriteLock = false,
+  // The Store's long-lived recorded write surfaces. Absent, every
+  // transaction builds its own write members.
+  surfaceSlot?: RecordedWriteSurfaceSlot,
 ): RecordedTransactionScope {
   const flushTarget: OperationBackend = operation.backend;
   if (flushTarget !== target && !isBackendDerivedFrom(flushTarget, target)) {
@@ -1611,6 +1631,7 @@ export function createRecordedTransactionScope<
     session,
     resolvedSchema,
     owner,
+    surfaceSlot,
   );
   bindRecordedSession(owner, binding);
   const graphLocks = requireDefined(binding.capture).graphLocks;
@@ -1726,6 +1747,7 @@ async function runCapturedAutocommit<T>(
   schema: SqlSchema | undefined,
   graphId: string | undefined,
   batchPointRead: BundleVerdictOf<typeof BATCH_POINT_READ>,
+  surfaceSlot: RecordedWriteSurfaceSlot,
   fn: (target: OperationBackend) => Promise<T>,
   options?: InternalTransactionOptions,
 ): Promise<T> {
@@ -1748,6 +1770,7 @@ async function runCapturedAutocommit<T>(
         batchPointRead,
         schema,
         true,
+        surfaceSlot,
       );
       try {
         const result = await fn(scope.backend);
@@ -1773,10 +1796,20 @@ export function createRecordedBackend(
   // this overlay opens (ruling B8 spec item 2): the autocommit-wrapped single
   // write below and the multi-statement `transaction` override further down.
   const batchPointRead = batchPointReadVerdict(backend);
+  // This Store's long-lived recorded write surfaces, one per bundled base
+  // shape, shared by every transaction this overlay opens.
+  const surfaceSlot = createRecordedWriteSurfaceSlot();
   const capture = <T>(
     fn: (target: OperationBackend) => Promise<T>,
   ): Promise<T> =>
-    runCapturedAutocommit(backend, schema, graphId, batchPointRead, fn);
+    runCapturedAutocommit(
+      backend,
+      schema,
+      graphId,
+      batchPointRead,
+      surfaceSlot,
+      fn,
+    );
 
   /**
    * The capture overlay's transaction: it opens the transaction and its one
@@ -1824,6 +1857,7 @@ export function createRecordedBackend(
               batchPointRead,
               schema,
               !readOnly,
+              surfaceSlot,
             );
             return { statements: scope.backend, binding: { operation, scope } };
           },
