@@ -171,7 +171,7 @@ export default defineConfig({
           name: "pglite",
           testNamePattern: OTHER_TESTS,
           include: PGLITE_GLOBS,
-          exclude: SHARED_EXCLUDE,
+          exclude: [...SHARED_EXCLUDE, ...UNIT_PROPERTY_EXCLUDE],
           // These suites provision in-process Postgres instances and exercise
           // persistence plus bulk-write paths. Keep their normal startup and
           // teardown latency from competing with file-parallel unit tests or

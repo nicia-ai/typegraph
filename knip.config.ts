@@ -17,6 +17,8 @@ const config: KnipConfig = {
         // Run in a child process by lazy-backend-heap.test.ts, so its heap
         // is measured apart from the test runner's; never imported.
         "tests/fixtures/lazy-backend-heap-probe.ts",
+        // The previous-release oracle loads this entry in an isolated process.
+        "tests/oracles/workload/previous-child.ts",
       ],
       // `cloudflare:test` / `cloudflare:workers` are workerd virtual
       // modules provided by the pool at runtime, not npm packages.

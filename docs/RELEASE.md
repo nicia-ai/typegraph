@@ -39,6 +39,8 @@ changelog generation, npm publishing, and GitHub Releases.
    PR. Exceptions cover changes against the latest published tag; once those
    changes ship, they no longer need exceptions. Keep them until publication so
    the release PR still passes against the previous tag.
+9. Bump the `typegraph-previous` devDependency alias to the release just published.
+   Retire ledger entries for shipped changes and commit the lockfile with the bump.
 
 The [release announcement guidelines](../AGENTS.md#release-announcements) describe
 the editorial format and when it is useful. Editing only the PR description does

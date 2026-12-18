@@ -116,5 +116,6 @@ export const PGLITE_TEST_FILES = [
 
 export const PGLITE_GLOBS = [
   "tests/backends/postgres/pglite-*.test.ts",
+  "tests/property/previous-release-oracle.test.ts",
   ...PGLITE_TEST_FILES,
 ] as const;
