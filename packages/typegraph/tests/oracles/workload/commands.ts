@@ -106,6 +106,10 @@ const edgeId = fc.constantFrom(
   "edge-5",
 );
 const label = fc.constantFrom("alpha", "beta", "gamma");
+const optionalLabel = fc.oneof(
+  { weight: 4, arbitrary: fc.constant(undefined) },
+  { weight: 1, arbitrary: label },
+);
 const edge = fc.constantFrom("authored", "related" as const);
 const nodeRef = fc.oneof(
   fc.record({ node: fc.constant("User"), id: user }),
@@ -151,8 +155,8 @@ const atomic: fc.Arbitrary<AtomicStep> = fc.oneof(
       kind: fc.constant("updateNode"),
       ref: nodeRef,
       label,
-      key: fc.option(label, { nil: undefined, freq: 5 }),
-      expectedLabel: fc.option(label, { nil: undefined, freq: 5 }),
+      key: optionalLabel,
+      expectedLabel: optionalLabel,
     })
     .map(({ ref, ...step }) => ({ ...step, ...ref })),
   nodeRef.map((ref) => ({ kind: "deleteNode" as const, ...ref })),

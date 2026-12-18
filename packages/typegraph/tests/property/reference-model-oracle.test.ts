@@ -2,6 +2,8 @@
  * Recorded checkpoints are read back after the entire workload, so later
  * writes must not rewrite what an earlier checkpoint observes.
  */
+import { deepStrictEqual } from "node:assert";
+
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
@@ -54,10 +56,17 @@ function projectedState(state: Observation["state"]): Observation["state"] {
 }
 
 const referenceOracle: Oracle = (workload, current, reference) => {
-  expect(
-    current.results.map((result) => publicVerdict(result)),
-    `returned values: ${JSON.stringify(workload)}`,
-  ).toEqual(reference.results.map((result) => publicVerdict(result)));
+  // Keep the field diff in the exception message that fast-check captures.
+  try {
+    deepStrictEqual(
+      current.results.map((result) => publicVerdict(result)),
+      reference.results.map((result) => publicVerdict(result)),
+    );
+  } catch (error) {
+    if (error instanceof Error)
+      error.message = `returned values: ${JSON.stringify(workload)}\n${error.message}`;
+    throw error;
+  }
   expect(
     publicState(current.state),
     `final public state: ${JSON.stringify(workload)}`,
@@ -68,12 +77,30 @@ async function checkWorkload(workload: Workload): Promise<void> {
   const model = runReferenceModel(workload);
   const anchors: (RecordedInstant | undefined)[] = [];
   const current = await runWorkload(runtime, workload, async (store, index) => {
-    if (!workload.history) return;
+    if (!workload.history) {
+      if (index === workload.steps.length - 1)
+        await expect(store.recordedNow()).rejects.toMatchObject({
+          name: "ConfigurationError",
+          code: "CONFIGURATION_ERROR",
+          details: { code: "RECORDED_NOW_REQUIRES_HISTORY" },
+        });
+      return;
+    }
     anchors.push(await store.recordedNow());
     if (index !== workload.steps.length - 1) return;
     for (const [stepIndex, anchor] of anchors.entries()) {
       const expected = model.visibleAfterStep[stepIndex];
-      if (anchor === undefined || expected === undefined) continue;
+      if (
+        model.firstRecordedStep === undefined ||
+        stepIndex < model.firstRecordedStep
+      ) {
+        expect(anchor).toBeUndefined();
+        continue;
+      }
+      if (anchor === undefined || expected === undefined)
+        throw new Error(
+          `Missing recorded checkpoint ${stepIndex}: ${JSON.stringify(workload)}`,
+        );
       const view = store.asOfRecorded(anchor);
       const userPage = await view.nodes.User.scan();
       const articlePage = await view.nodes.Article.scan();
@@ -90,7 +117,6 @@ async function checkWorkload(workload: Workload): Promise<void> {
     }
   });
   await referenceOracle(workload, current, model.observation);
-  if (!workload.history) expect(model.historyRows).toEqual([]);
 }
 
 describe.each(["sqlite", "pglite"] as const)(
@@ -119,6 +145,14 @@ describe.each(["sqlite", "pglite"] as const)(
           dialect,
           history,
           steps: [
+            {
+              kind: "createEdge",
+              edge: "authored",
+              id: "edge-0",
+              from: "user-0",
+              to: "article-0",
+              label: "alpha",
+            },
             {
               kind: "createNode",
               node: "User",
@@ -166,10 +200,33 @@ describe.each(["sqlite", "pglite"] as const)(
             {
               kind: "createNode",
               node: "User",
+              id: "user-3",
+              key: "new",
+              label: "alpha",
+            },
+            {
+              kind: "updateNode",
+              node: "User",
+              id: "user-3",
+              key: "other",
+              label: "beta",
+            },
+            {
+              kind: "createNode",
+              node: "User",
               id: "user-0",
               key: "shared",
               label: "gamma",
             },
+            {
+              kind: "createEdge",
+              edge: "authored",
+              id: "edge-1",
+              from: "user-0",
+              to: "article-0",
+              label: "alpha",
+            },
+            { kind: "deleteNode", node: "User", id: "user-0" },
             {
               kind: "transaction",
               outcome: "rollback",
@@ -217,6 +274,7 @@ it(
       { numRuns: 1 },
     );
     expect(result.failed).toBe(true);
+    expect(String(result.errorInstance)).toMatch(/version/u);
     const sample = result.counterexample?.[0];
     expect(sample).toBeDefined();
     if (sample === undefined) return;

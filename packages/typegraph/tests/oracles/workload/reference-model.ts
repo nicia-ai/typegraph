@@ -58,7 +58,7 @@ function failure(error: unknown): Verdict {
         ...(error.code === undefined ? {} : { code: error.code }),
       },
     };
-  return { error: { name: "Error" } };
+  throw error;
 }
 
 function nodeKey(kind: string, id: string): string {
@@ -293,7 +293,7 @@ function assertSingleOpenRow(state: State): void {
 export type ReferenceResult = Readonly<{
   observation: Observation;
   visibleAfterStep: readonly Observation["state"][];
-  historyRows: readonly HistoryRow[];
+  firstRecordedStep: number | undefined;
 }>;
 
 /** Apply the same serialized public-API program without using TypeGraph. */
@@ -309,7 +309,8 @@ export function runReferenceModel(
   };
   const results: Verdict[] = [];
   const visibleAfterStep: Observation["state"][] = [];
-  for (const step of workload.steps) {
+  let firstRecordedStep: number | undefined;
+  for (const [index, step] of workload.steps.entries()) {
     const nested: Verdict[] = [];
     if (step.kind === "transaction") {
       const pending = structuredClone(state);
@@ -333,7 +334,7 @@ export function runReferenceModel(
             throw error;
           }
         }
-        if (step.outcome === "rollback") throw new Error("oracle rollback");
+        if (step.outcome === "rollback") throw new Refusal("Error");
         state = pending;
         results.push({ value: values, nested });
       } catch (error) {
@@ -354,6 +355,7 @@ export function runReferenceModel(
       }
     }
     assertSingleOpenRow(state);
+    if (state.history.length > 0) firstRecordedStep ??= index;
     visibleAfterStep.push(visibleValue(state));
   }
   return {
@@ -363,7 +365,7 @@ export function runReferenceModel(
       statements: [],
     },
     visibleAfterStep,
-    historyRows: state.history,
+    firstRecordedStep,
   };
 }
 
