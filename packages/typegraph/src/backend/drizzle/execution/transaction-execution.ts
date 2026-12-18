@@ -400,7 +400,7 @@ export function noteCompiledCleanupGrant(
 ): void {
   const record = transactionRecord(execution);
   if (record === undefined) return;
-  resolveCleanupGrant(record, query, compiled);
+  resolveCleanupGrant(record, query, compiled.sql, compiled);
 }
 
 /** Records a driver rejection of a statement `execution` admitted (D3). */
@@ -424,8 +424,10 @@ export function rejectExecutionDispatch(
 function resolveCleanupGrant(
   record: ExecutionRecord,
   query: object,
+  sqlText: string,
   compiled?: object,
 ): "rollback" | "release" | undefined {
+  if (classifyDispatchSql(sqlText) !== "control") return undefined;
   const grant = grantedDispatchCleanup(query, recordNative(record));
   const cleanup =
     grant === "rollback" || grant === "release" ? grant : undefined;
@@ -597,7 +599,8 @@ export function admitThenDispatch<T>(
     : classifyDispatchSql(statement.sql);
   const cleanup =
     kind !== "control" || typeof statement === "string" ? undefined
-    : "query" in statement ? resolveCleanupGrant(record, statement.query)
+    : "query" in statement ?
+        resolveCleanupGrant(record, statement.query, statement.sqlText)
     : takeCleanupGrant(record, statement);
   admitDispatch(recordNative(record), kind, false, record.engineOpen, cleanup);
   let result: T;
