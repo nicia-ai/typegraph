@@ -34,15 +34,17 @@ export const SPEC_SOURCES = {
   ],
   // The lock order is spread over files that mostly do other things
   // (`write-transaction.ts`, `operation-backend-core.ts`, `postgres.ts`).
-  // These five own the modeled lock decisions directly: the shared `(kind, id)`
+  // These six own the modeled lock decisions directly: the shared `(kind, id)`
   // node-row lock order, the batched and single-edge endpoint locking SQL, the
   // table-lock modes and NOWAIT, the schema row taken before the graph-write
-  // lock, and when the schema row rides inside a write's first INSERT.
+  // lock, the provenance claim's table-drain site, and when the schema row
+  // rides inside a write's first INSERT.
   LockOrder: [
     "src/backend/capabilities/node-row-lock-plan.ts",
     "src/backend/drizzle/operations/edges.ts",
     "src/backend/drizzle/postgres-fence-sql.ts",
     "src/backend/drizzle/postgres-schema-write-fence.ts",
+    "src/graph-merge/provenance-store.ts",
     "src/store/operations/autocommit-single-statement.ts",
   ],
   SurfaceLifetime: [
