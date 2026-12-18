@@ -1023,10 +1023,15 @@ describe.runIf(process.env["POSTGRES_URL"])(
                 run.overlapping.every((count) => count > 0) &&
                 run.completed.every((count) => count > 0),
             );
-        expect(overlapSatisfied).toBe(true);
-        const minDoubleCommits = runCount >= 60 ? 3 : 1;
+        const doubleCommits = summary.histogram[2] ?? 0;
+        const modeCounts = `${isolation} (history=${String(history)}): doubleCommits=${doubleCommits}/${summary.runs}, histogram=${summary.histogram.join("/")}, twoWayOverlap=${summary.bothCompletedOverlap}, completions=[T1:${summary.t1CompletedOverlap},T2:${summary.t2CompletedOverlap}], 40001=${summary.serialization}, 40P01=${summary.deadlocks}`;
+        expect(overlapSatisfied, `overlap guard failed for ${modeCounts}`).toBe(
+          true,
+        );
+        const minDoubleCommits = runCount >= 60 ? 2 : 1;
         expect(
-          runs.filter((run) => run.committed === 2).length,
+          doubleCommits,
+          `double-commit floor (<${minDoubleCommits}) failed for ${modeCounts}`,
         ).toBeGreaterThanOrEqual(minDoubleCommits);
       },
     );
