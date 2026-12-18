@@ -14,7 +14,14 @@ export type AtomicStep =
       key: string;
       label: string;
     }>
-  | Readonly<{ kind: "updateNode"; node: NodeKind; id: string; label: string }>
+  | Readonly<{
+      kind: "updateNode";
+      node: NodeKind;
+      id: string;
+      label: string;
+      key?: string | undefined;
+      expectedLabel?: string | undefined;
+    }>
   | Readonly<{ kind: "deleteNode"; node: NodeKind; id: string }>
   | Readonly<{
       kind: "createEdge";
@@ -140,7 +147,13 @@ const atomic: fc.Arbitrary<AtomicStep> = fc.oneof(
     })
     .map(({ ref, ...step }) => ({ ...step, ...ref })),
   fc
-    .record({ kind: fc.constant("updateNode"), ref: nodeRef, label })
+    .record({
+      kind: fc.constant("updateNode"),
+      ref: nodeRef,
+      label,
+      key: fc.option(label, { nil: undefined, freq: 5 }),
+      expectedLabel: fc.option(label, { nil: undefined, freq: 5 }),
+    })
     .map(({ ref, ...step }) => ({ ...step, ...ref })),
   nodeRef.map((ref) => ({ kind: "deleteNode" as const, ...ref })),
   createEdge,
