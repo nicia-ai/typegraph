@@ -184,7 +184,7 @@ it(
       { numRuns: 1 },
     );
     expect(result.failed).toBe(true);
-    expect(String(result.errorInstance)).toMatch(/label/u);
+    expect(String(result.errorInstance)).toMatch(/label: 'corrupted history'/u);
     const sample = result.counterexample?.[0];
     expect(sample).toBeDefined();
     if (sample === undefined) return;
@@ -192,7 +192,7 @@ it(
     process.stdout.write(
       `history mutant shrunk workload: ${JSON.stringify(steps)}\n`,
     );
-    expect(steps.length).toBeLessThan(15);
+    expect(steps).toHaveLength(1);
   },
   propertyTestTimeout(240_000),
 );

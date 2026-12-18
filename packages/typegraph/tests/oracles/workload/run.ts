@@ -159,6 +159,13 @@ async function openStore(runtime: Runtime, workload: Workload) {
 
 type WorkloadStore = Awaited<ReturnType<typeof openStore>>["store"];
 
+function workloadKinds(store: WorkloadStore) {
+  return {
+    nodes: Object.keys(store.graph.nodes) as (keyof WorkloadStore["nodes"])[],
+    edges: Object.keys(store.graph.edges) as (keyof WorkloadStore["edges"])[],
+  };
+}
+
 /** Public rows at a live cut. The history oracle keeps clock fields exact: both
  * sides read the same store, so a changed timestamp is a real difference.
  */
@@ -170,14 +177,13 @@ export async function readLiveWorkloadState(
     asOf === undefined ?
       { temporalMode: "includeTombstones" as const }
     : { temporalMode: "asOf" as const, asOf };
-  const nodes = [
-    ...(await store.nodes.User.find(undefined, options)),
-    ...(await store.nodes.Article.find(undefined, options)),
-  ];
-  const edges = [
-    ...(await store.edges.authored.find(undefined, options)),
-    ...(await store.edges.related.find(undefined, options)),
-  ];
+  const kinds = workloadKinds(store);
+  const nodes: unknown[] = [];
+  const edges: unknown[] = [];
+  for (const kind of kinds.nodes)
+    nodes.push(...(await store.nodes[kind].find(undefined, options)));
+  for (const kind of kinds.edges)
+    edges.push(...(await store.edges[kind].find(undefined, options)));
   return { nodes: sorted(nodes), edges: sorted(edges) };
 }
 
@@ -191,21 +197,22 @@ export async function readRecordedWorkloadState(
     asOf === undefined ?
       store.view({ mode: "includeTombstones" }).asOfRecorded(instant)
     : store.asOf(asOf).asOfRecorded(instant);
-  const userPage = await view.nodes.User.scan();
-  const articlePage = await view.nodes.Article.scan();
-  const authoredPage = await view.edges.authored.scan();
-  const relatedPage = await view.edges.related.scan();
-  if (
-    userPage.nextCursor !== undefined ||
-    articlePage.nextCursor !== undefined ||
-    authoredPage.nextCursor !== undefined ||
-    relatedPage.nextCursor !== undefined
-  )
+  const kinds = workloadKinds(store);
+  const nodes: unknown[] = [];
+  const edges: unknown[] = [];
+  for (const kind of kinds.nodes)
+    nodes.push(...completePage(await view.nodes[kind].scan()));
+  for (const kind of kinds.edges)
+    edges.push(...completePage(await view.edges[kind].scan()));
+  return { nodes: sorted(nodes), edges: sorted(edges) };
+}
+
+function completePage(
+  page: Readonly<{ data: readonly unknown[]; nextCursor?: unknown }>,
+): readonly unknown[] {
+  if (page.nextCursor !== undefined)
     throw new Error("Workload snapshot exceeded one recorded scan page");
-  return {
-    nodes: sorted([...userPage.data, ...articlePage.data]),
-    edges: sorted([...authoredPage.data, ...relatedPage.data]),
-  };
+  return page.data;
 }
 
 /** Observe each completed top-level step, including refusals, before closing. */
