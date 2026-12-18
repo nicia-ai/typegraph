@@ -7,6 +7,7 @@ import type BetterSqlite3 from "better-sqlite3";
 import type * as Core from "../../../src";
 import type { createLocalPgliteBackend } from "../../../src/backend/postgres/pglite";
 import type { createLocalSqliteBackend } from "../../../src/backend/sqlite/local";
+import type { RecordedInstant } from "../../../src/core/temporal";
 import { pgliteTap, sqliteTap } from "../../formal/session-taps";
 import type { AtomicStep, Observation, Step, Workload } from "./commands";
 
@@ -157,6 +158,55 @@ async function openStore(runtime: Runtime, workload: Workload) {
 }
 
 type WorkloadStore = Awaited<ReturnType<typeof openStore>>["store"];
+
+/** Public rows at a live cut. The history oracle keeps clock fields exact: both
+ * sides read the same store, so a changed timestamp is a real difference.
+ */
+export async function readLiveWorkloadState(
+  store: WorkloadStore,
+  asOf?: string,
+): Promise<Observation["state"]> {
+  const options =
+    asOf === undefined ?
+      { temporalMode: "includeTombstones" as const }
+    : { temporalMode: "asOf" as const, asOf };
+  const nodes = [
+    ...(await store.nodes.User.find(undefined, options)),
+    ...(await store.nodes.Article.find(undefined, options)),
+  ];
+  const edges = [
+    ...(await store.edges.authored.find(undefined, options)),
+    ...(await store.edges.related.find(undefined, options)),
+  ];
+  return { nodes: sorted(nodes), edges: sorted(edges) };
+}
+
+/** Reconstruct every declared kind from public recorded collection scans. */
+export async function readRecordedWorkloadState(
+  store: WorkloadStore,
+  instant: RecordedInstant,
+  asOf?: string,
+): Promise<Observation["state"]> {
+  const view =
+    asOf === undefined ?
+      store.view({ mode: "includeTombstones" }).asOfRecorded(instant)
+    : store.asOf(asOf).asOfRecorded(instant);
+  const userPage = await view.nodes.User.scan();
+  const articlePage = await view.nodes.Article.scan();
+  const authoredPage = await view.edges.authored.scan();
+  const relatedPage = await view.edges.related.scan();
+  if (
+    userPage.nextCursor !== undefined ||
+    articlePage.nextCursor !== undefined ||
+    authoredPage.nextCursor !== undefined ||
+    relatedPage.nextCursor !== undefined
+  )
+    throw new Error("Workload snapshot exceeded one recorded scan page");
+  return {
+    nodes: sorted([...userPage.data, ...articlePage.data]),
+    edges: sorted([...authoredPage.data, ...relatedPage.data]),
+  };
+}
 
 /** Observe each completed top-level step, including refusals, before closing. */
 export async function runWorkload(

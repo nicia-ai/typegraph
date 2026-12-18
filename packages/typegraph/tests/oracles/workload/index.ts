@@ -11,4 +11,8 @@ export {
   type ReferenceResult,
   runReferenceModel,
 } from "./reference-model";
-export { runWorkload } from "./run";
+export {
+  readLiveWorkloadState,
+  readRecordedWorkloadState,
+  runWorkload,
+} from "./run";
