@@ -25,6 +25,9 @@ const graph = defineGraph({
 const ROLLBACK = new Error("roll back the second transaction");
 
 describe("stale adopted SQLite transaction", () => {
+  // Public Store adoption is already refused by its context guard on main.
+  // These cases retain that protection; the backend and type-asserted Store
+  // cases below exercise the new stale-binding refusal.
   for (const action of [
     "read",
     "backend-write",

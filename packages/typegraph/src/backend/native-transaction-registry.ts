@@ -21,7 +21,7 @@ const REGISTRY_KEY = typeGraphGlobalSymbol("native-transaction-registry");
 // Bump when the shared record or any of its payloads changes incompatibly.
 // That includes NativeTransactionState as later slices add or reinterpret
 // fields, as well as the kind and meaning of the identity evidence in each map.
-const REGISTRY_LAYOUT = 16;
+const REGISTRY_LAYOUT = 17;
 
 type BundledMemberFunction = (...args: readonly unknown[]) => unknown;
 
@@ -117,6 +117,8 @@ type NativeTransactionRegistry = Readonly<{
   /** Driver-client observation wrappers must preserve native identity. */
   observedClientTargets: WeakMap<object, object>;
   endedIdentities: WeakSet<object>;
+  /** Tokens whose owning transaction callback has settled. */
+  settledConnectionTokens: WeakSet<object>;
   publishedTokens: WeakMap<object, object>;
   observedConnectionIntervals: WeakMap<object, object>;
   /** The Store owns the payload for its session and savepoint state. */
@@ -306,6 +308,7 @@ function createNativeTransactionRegistry(): NativeTransactionRegistry {
     pinnedProbes: new WeakMap<object, () => boolean>(),
     observedClientTargets: new WeakMap<object, object>(),
     endedIdentities: new WeakSet<object>(),
+    settledConnectionTokens: new WeakSet<object>(),
     publishedTokens: new WeakMap<object, object>(),
     observedConnectionIntervals: new WeakMap<object, object>(),
     transactionStates: new WeakMap<object, object>(),
@@ -407,6 +410,8 @@ function isCompatibleRegistry(
     value.observedClientTargets instanceof WeakMap &&
     "endedIdentities" in value &&
     value.endedIdentities instanceof WeakSet &&
+    "settledConnectionTokens" in value &&
+    value.settledConnectionTokens instanceof WeakSet &&
     "publishedTokens" in value &&
     value.publishedTokens instanceof WeakMap &&
     "observedConnectionIntervals" in value &&

@@ -69,8 +69,7 @@ backend/native-transaction-handle.ts#identifyNativeTransaction:pinnedProbes
 backend/native-transaction-handle.ts#identifyNativeTransaction:publishedTokens
 backend/native-transaction-handle.ts#identifyNativeTransaction:witnessedTransactions
 backend/native-transaction-handle.ts#identifyUnprovenConnectionHandle:observedConnectionIntervals
-backend/native-transaction-handle.ts#isAdoptedTransactionClosed:endedIdentities
-backend/native-transaction-handle.ts#isAdoptedTransactionClosed:publishedTokens
+backend/native-transaction-handle.ts#isAdoptedTransactionClosed:settledConnectionTokens
 backend/native-transaction-handle.ts#isAdoptedTransactionClosed:tokenProbes
 backend/native-transaction-handle.ts#isEngineSavepointBinding:engineSavepoints
 backend/native-transaction-handle.ts#isNativeTransactionEndedByEngine:pinnedProbes
@@ -88,6 +87,7 @@ backend/native-transaction-handle.ts#liveIdentity:tokenProbes
 backend/native-transaction-handle.ts#publishConnectionNativeTransaction:endedIdentities
 backend/native-transaction-handle.ts#publishConnectionNativeTransaction:observedConnectionIntervals
 backend/native-transaction-handle.ts#publishConnectionNativeTransaction:publishedTokens
+backend/native-transaction-handle.ts#publishConnectionNativeTransaction:settledConnectionTokens
 backend/native-transaction-handle.ts#publishConnectionNativeTransaction:publishedTokens
 backend/native-transaction-handle.ts#publishConnectionNativeTransaction:publishedTokens
 backend/native-transaction-handle.ts#publishConnectionNativeTransaction:tokenProbes

@@ -433,9 +433,7 @@ export function isAdoptedTransactionClosed(
     hasWitnessedTransactionEnded(handle) ||
     (nativeTransaction !== undefined &&
       tokenProbe !== undefined &&
-      nativeTransactionRegistry.endedIdentities.has(nativeTransaction) &&
-      nativeTransactionRegistry.publishedTokens.get(tokenProbe.connection) !==
-        nativeTransaction)
+      nativeTransactionRegistry.settledConnectionTokens.has(nativeTransaction))
   );
 }
 
@@ -453,8 +451,6 @@ export function isBoundAdoptedTransactionClosed(backend: object): boolean {
  * A connection-level flag alone cannot identify which transaction ended.
  */
 export function assertNativeAdoptionLive(handle: NativeHandle): void {
-  if (isAdoptedTransactionClosed(handle.handle))
-    throw new TransactionClosedError();
   if (
     handle.kind === "connection" ||
     identifyNativeTransaction(handle) !== undefined
@@ -652,6 +648,7 @@ export async function publishConnectionNativeTransaction<T>(
     return await run();
   } finally {
     nativeTransactionRegistry.endedIdentities.add(token);
+    nativeTransactionRegistry.settledConnectionTokens.add(token);
     if (
       probe !== undefined &&
       nativeTransactionRegistry.publishedTokens.get(probe.connection) === token
