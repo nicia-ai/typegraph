@@ -21,8 +21,6 @@ export function engineSerializedWriterSlotStatement(
   return asCompiledControlStatementSql(statement);
 }
 
-// Assign the pre-declared field; deleting a non-last property would put the
-// shared state in dictionary mode, making later transaction reads slower.
 function writerGenerationState(
   target: object,
 ): NativeTransactionState | undefined {
@@ -41,6 +39,8 @@ export async function withOwnedSqliteWriterSlot<T>(
   const native = writerGenerationState(target);
   if (native === undefined || native[SQLITE_OWNED_WRITER_SLOT] === true)
     return run();
+  // Assign the pre-declared field; deleting a non-last property would put the
+  // shared state in dictionary mode, making later transaction reads slower.
   native[SQLITE_OWNED_WRITER_SLOT] = true;
   try {
     return await run();

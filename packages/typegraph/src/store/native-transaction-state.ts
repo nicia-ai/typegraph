@@ -84,7 +84,7 @@ const NATIVE_TRANSACTION_STATE: unique symbol = typeGraphGlobalSymbol(
   "native-transaction-state",
 );
 export const SQLITE_OWNED_WRITER_SLOT: unique symbol = typeGraphGlobalSymbol(
-  "sqlite-owned-writer-slot-v1",
+  "sqlite-owned-writer-slot-v2",
 );
 
 /**
@@ -351,7 +351,8 @@ function createNativeTransactionState(): NativeTransactionState {
     engine: { status: "live", failure: undefined, commitOutcomeManaged: false },
     savepointFrames: [],
     // Keep the shared state's hidden class stable across writer-slot release.
-    // Deleting this non-last property would put it in dictionary mode for the transaction.
+    // Deleting this non-last property would put it in dictionary mode for the
+    // transaction.
     [SQLITE_OWNED_WRITER_SLOT]: undefined,
     [NATIVE_TRANSACTION_STATE]: true,
   };

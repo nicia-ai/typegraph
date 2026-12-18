@@ -24,6 +24,10 @@ import {
 } from "../src";
 import { backendKeys, deriveBackend } from "../src/backend/derive-backend";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
+import {
+  hasOwnedSqliteWriterSlot,
+  withOwnedSqliteWriterSlot,
+} from "../src/backend/sqlite-writer-slot";
 import type { AdapterBackend } from "../src/backend/types";
 import { TransactionDoomedError } from "../src/errors";
 import { requireDefined } from "../src/utils/presence";
@@ -146,6 +150,46 @@ async function runScenario(fault: Fault) {
 }
 
 describe("decorated writer-slot guard restore (F6 L2)", () => {
+  it("releases the writer slot after the callback resolves", async () => {
+    const { backend } = createLocalSqliteBackend();
+    try {
+      await backend.transactionWithNative(
+        async (target) => {
+          expect(hasOwnedSqliteWriterSlot(target)).toBe(false);
+          await withOwnedSqliteWriterSlot(target, () => {
+            expect(hasOwnedSqliteWriterSlot(target)).toBe(true);
+            return Promise.resolve();
+          });
+          expect(hasOwnedSqliteWriterSlot(target)).toBe(false);
+        },
+        { accessMode: "read_only" },
+      );
+    } finally {
+      await backend.close();
+    }
+  });
+
+  it("releases the writer slot after the callback rejects", async () => {
+    const { backend } = createLocalSqliteBackend();
+    try {
+      await backend.transactionWithNative(
+        async (target) => {
+          const failure = new Error("writer-slot callback failed");
+          await expect(
+            withOwnedSqliteWriterSlot(target, () => {
+              expect(hasOwnedSqliteWriterSlot(target)).toBe(true);
+              return Promise.reject(failure);
+            }),
+          ).rejects.toBe(failure);
+          expect(hasOwnedSqliteWriterSlot(target)).toBe(false);
+        },
+        { accessMode: "read_only" },
+      );
+    } finally {
+      await backend.close();
+    }
+  });
+
   it("continues after a successful restore and commits a later write", async () => {
     const result = await runScenario("restore");
     // The failed operation still rejects with its original error.
