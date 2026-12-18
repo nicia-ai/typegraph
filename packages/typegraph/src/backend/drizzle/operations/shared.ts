@@ -150,7 +150,7 @@ export function castBoundValueForColumn(
  */
 export function expectedValidFromPredicate(
   column: SQLWrapper,
-  expected: string | null | undefined,
+  expected: string | SQLWrapper | null | undefined,
 ): SQL {
   if (expected === undefined) return sql.empty();
   if (expected === null) return sql` AND ${column} IS NULL`;

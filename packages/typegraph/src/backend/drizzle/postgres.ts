@@ -362,6 +362,7 @@ import {
   type AnyPgDatabase,
   type AnyPgTransaction,
   bindTransactionSession,
+  compileQueryWithDialect,
   createPostgresExecutionAdapter,
   createPostgresTransactionSession,
   createSerialExecutionAdapter,
@@ -1832,6 +1833,7 @@ function buildPostgresEngineProfileInternal(
     tables,
     fulltextStrategy,
     vectorStrategy,
+    (query) => compileQueryWithDialect(db, query, "PostgreSQL"),
   );
 
   // Whether `tableName` currently exists, via the same catalog probe `clear()`

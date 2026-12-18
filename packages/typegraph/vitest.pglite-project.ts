@@ -55,6 +55,7 @@ export const PGLITE_TEST_FILES = [
   "tests/engine-savepoint-fast-path-admission-pglite.test.ts",
   "tests/fence-row-scope.test.ts",
   "tests/formal/connection-ownership-conformance-pglite.test.ts",
+  "tests/formal/surface-reuse-slow-path-oracle.test.ts",
   "tests/formal/transaction-session-conformance-pglite.test.ts",
   "tests/fused-edge-endpoints.test.ts",
   "tests/graph-templates.test.ts",
