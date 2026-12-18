@@ -88,6 +88,10 @@ const links = defineEdge("links", {
   schema: z.object({}),
 });
 
+const durableLinks = defineEdge("durableLinks", {
+  schema: z.object({ tag: z.string() }),
+});
+
 const graph = defineGraph({
   id: "lock-order-deadlock-repro",
   nodes: {
@@ -98,6 +102,12 @@ const graph = defineGraph({
       type: links,
       from: [Item],
       to: [Item],
+    },
+    durableLinks: {
+      type: durableLinks,
+      from: [Item],
+      to: [Item],
+      matchIdentity: { name: "tag", fields: ["tag"] },
     },
   },
 });
@@ -425,7 +435,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
   "modeled lock-order deadlock reproductions (PostgreSQL)",
   () => {
     it(
-      "reproduces cycle (a): descending edge batch endpoints against sorted node hard delete (edge batch aborted with 40P01)",
+      "prevents cycle (a): descending edge batch endpoints against sorted node hard delete completes without 40P01",
       { timeout: CASE_TIMEOUT_MS },
       async () => {
         const live = requirePools();
@@ -570,8 +580,8 @@ describe.runIf(process.env["POSTGRES_URL"])(
           expect(creatorWait.kind).toBe("matched");
 
           // Step 4: Release barrier.
-          // Today: deleter wakes up and requests FOR UPDATE on n2 (held by edge batch) -> 40P01 deadlock.
-          // Fixed: deleter acquires n2 cleanly and commits; edge batch fails with EndpointNotFoundError.
+          // With sorted endpoints, edge batch blocked on n1 without locking n2,
+          // so deleter acquires n2 cleanly and commits; edge batch then fails with EndpointNotFoundError.
           await barrierClient.query("ROLLBACK");
 
           const [deleteOutcome, edgeBatchOutcome] = await Promise.all([
@@ -614,20 +624,6 @@ describe.runIf(process.env["POSTGRES_URL"])(
               edgeBatchStatus: "error",
               edgeBatchError: "EndpointNotFoundError",
             },
-            defects: [
-              {
-                label:
-                  "lock-order-model#1060: edge batch endpoints in input order",
-                on: { server: ["postgresql"] },
-                today: {
-                  abortedSide: "edgeBatch",
-                  sqlState: DEADLOCK_DETECTED_SQLSTATE,
-                  deleteStatus: "ok",
-                  edgeBatchStatus: "error",
-                  edgeBatchError: "DatabaseError",
-                },
-              },
-            ],
           });
         } finally {
           await rollbackQuietly(barrierClient);
@@ -637,7 +633,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
     );
 
     it(
-      "reproduces cycle (a) with default store.transaction aborted: surfaces TransactionConflictError (attempts: 1) wrapping 40P01",
+      "prevents cycle (a) with multi-edge batch against default store.transaction: both commit cleanly without 40P01",
       { timeout: CASE_TIMEOUT_MS },
       async () => {
         const live = requirePools();
@@ -822,25 +818,200 @@ describe.runIf(process.env["POSTGRES_URL"])(
               deleteAttempts: undefined,
               edgeBatchStatus: "ok",
             },
-            defects: [
-              {
-                label:
-                  "lock-order-model#1060: edge batch endpoints in input order (store.transaction victim)",
-                on: { server: ["postgresql"] },
-                today: {
-                  deleteStatus: "error",
-                  deleteSqlState: DEADLOCK_DETECTED_SQLSTATE,
-                  deleteErrorChain: [
-                    "TransactionConflictError",
-                    "DrizzleQueryError",
-                    "DatabaseError",
-                  ],
-                  deleteErrorCode: "TRANSACTION_CONFLICT",
-                  deleteAttempts: 1,
-                  edgeBatchStatus: "ok",
+          });
+        } finally {
+          await rollbackQuietly(barrierClient);
+          barrierClient.release();
+        }
+      },
+    );
+
+    it(
+      "prevents cycle (a) on atomic durable converge path: descending endpoints against sorted node hard delete completes without 40P01",
+      { timeout: CASE_TIMEOUT_MS },
+      async () => {
+        const live = requirePools();
+        expect(await showDeadlockTimeout(live.victim)).toBe(
+          EXPECTED_VICTIM_DEADLOCK_TIMEOUT,
+        );
+        expect(await showDeadlockTimeout(live.survivor)).toBe(
+          EXPECTED_SURVIVOR_DEADLOCK_TIMEOUT,
+        );
+        const [setupStore] = await createStoreWithSchema(
+          graph,
+          createPostgresBackend(drizzle(live.observer)),
+        );
+        const n1 = await setupStore.nodes.Item.create(
+          { label: "first" },
+          { id: "n1" },
+        );
+        const n2 = await setupStore.nodes.Item.create(
+          { label: "second" },
+          { id: "n2" },
+        );
+
+        const creatorBackend = createPostgresBackend(drizzle(live.victim));
+        expect(creatorBackend.capabilities.execution.atomicBatch).toBe("root");
+        const [creatorStore] = await createStoreWithSchema(
+          graph,
+          creatorBackend,
+        );
+        const [deleterStore] = await createStoreWithSchema(
+          graph,
+          createPostgresBackend(drizzle(live.survivor)),
+        );
+
+        const barrierClient = await live.barrier.connect();
+        try {
+          const barrierPidResult = await barrierClient.query<{ pid: number }>(
+            "SELECT pg_backend_pid() AS pid",
+          );
+          const barrierPid = requireDefined(barrierPidResult.rows[0]?.pid);
+
+          await barrierClient.query("BEGIN");
+          const locked = await barrierClient.query(
+            `SELECT id FROM typegraph_nodes
+              WHERE graph_id = $1 AND kind = 'Item' AND id = 'n2'
+              FOR KEY SHARE`,
+            [graph.id],
+          );
+          expect(locked.rowCount).toBe(1);
+
+          const deletePromise = deleterStore.transaction(async (tx) => {
+            await tx.nodes.Item.bulkHardDelete([n2.id, n1.id]);
+          });
+          const deleteOutcomePromise = captureOutcome(deletePromise);
+
+          const deleterWait = await waitUntilObservedOrSettled(
+            "deleter blocked on barrier for n2",
+            live.observer,
+            [VICTIM_APP, SURVIVOR_APP, BARRIER_APP],
+            [{ label: "nodeDelete", promise: deletePromise }],
+            async () => {
+              const deleterPids = await pidsForApplication(
+                live.observer,
+                SURVIVOR_APP,
+              );
+              const activity = await snapshotActivity(
+                live.observer,
+                deleterPids,
+              );
+              const blockedRow = activity.find(
+                (row) =>
+                  row.waitEventType === "Lock" &&
+                  row.blockingPids.includes(barrierPid),
+              );
+              if (blockedRow === undefined) return;
+              const locks = await snapshotLocks(live.observer, [
+                blockedRow.pid,
+              ]);
+              return hasUngrantedRowTransactionWait(locks) ?
+                  blockedRow.pid
+                : undefined;
+            },
+          );
+          expect(deleterWait.kind).toBe("matched");
+          const deleterPid =
+            deleterWait.kind === "matched" ? deleterWait.value : -1;
+
+          // Root bulkGetOrCreateByEndpoints on a durable-identity edge executes
+          // `buildAtomicConvergeEdges`. With sorted endpoints it blocks on n1
+          // before touching n2.
+          const convergePromise =
+            creatorStore.edges.durableLinks.bulkGetOrCreateByEndpoints(
+              [
+                {
+                  from: n2,
+                  to: n1,
+                  props: { tag: "t1" },
                 },
-              },
+              ],
+              { matchOn: ["tag"] },
+            );
+          const convergeOutcomePromise = captureOutcome(convergePromise);
+
+          const creatorWait = await waitUntilObservedOrSettled(
+            "atomic converge blocked on deleter for n1",
+            live.observer,
+            [VICTIM_APP, SURVIVOR_APP, BARRIER_APP],
+            [
+              { label: "nodeDelete", promise: deletePromise },
+              { label: "atomicConverge", promise: convergePromise },
             ],
+            async () => {
+              const creatorPids = await pidsForApplication(
+                live.observer,
+                VICTIM_APP,
+              );
+              const activity = await snapshotActivity(
+                live.observer,
+                creatorPids,
+              );
+              const blockedRow = activity.find(
+                (row) =>
+                  row.waitEventType === "Lock" &&
+                  row.blockingPids.includes(deleterPid),
+              );
+              if (blockedRow === undefined) return;
+              const locks = await snapshotLocks(live.observer, [
+                blockedRow.pid,
+              ]);
+              const holdsEdgesRe = locks.some(
+                (lock) =>
+                  lock.locktype === "relation" &&
+                  lock.relation === "typegraph_edges" &&
+                  lock.mode === "RowExclusiveLock" &&
+                  lock.granted,
+              );
+              return holdsEdgesRe && hasUngrantedRowTransactionWait(locks) ?
+                  blockedRow.pid
+                : undefined;
+            },
+          );
+          expect(creatorWait.kind).toBe("matched");
+
+          await barrierClient.query("ROLLBACK");
+
+          const [deleteOutcome, convergeOutcome] = await Promise.all([
+            deleteOutcomePromise,
+            convergeOutcomePromise,
+          ]);
+
+          const abortedSide =
+            (
+              deleteOutcome.status === "error" &&
+              deleteOutcome.sqlState === DEADLOCK_DETECTED_SQLSTATE
+            ) ?
+              "nodeDelete"
+            : (
+              convergeOutcome.status === "error" &&
+              convergeOutcome.sqlState === DEADLOCK_DETECTED_SQLSTATE
+            ) ?
+              "atomicConverge"
+            : "none";
+
+          expectObservation({
+            lane: { server: "postgresql" },
+            observed: {
+              abortedSide,
+              sqlState:
+                convergeOutcome.status === "error" ? convergeOutcome.sqlState
+                : deleteOutcome.status === "error" ? deleteOutcome.sqlState
+                : undefined,
+              deleteStatus: deleteOutcome.status,
+              convergeStatus: convergeOutcome.status,
+              convergeError:
+                convergeOutcome.status === "error" ?
+                  convergeOutcome.chain[0]?.constructorName
+                : undefined,
+            },
+            correct: {
+              abortedSide: "none",
+              sqlState: undefined,
+              deleteStatus: "ok",
+              convergeStatus: "error",
+              convergeError: "EndpointNotFoundError",
+            },
           });
         } finally {
           await rollbackQuietly(barrierClient);
