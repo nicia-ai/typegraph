@@ -7,12 +7,14 @@ import { expect, it } from "vitest";
 
 const SOURCE_ROOT = path.resolve(import.meta.dirname, "../src");
 const GRANTS: ReadonlySet<string> = new Set([
+  "createTransactionSurfaceView",
   "markFastBundledCommandPort",
   "recordTrustedBundledCommandPort",
   "recordBundledMemberFunction",
   "recordBundledMemberValue",
   "registerBundledFrozenStrategyObject",
   "registerBundledSavepointControl",
+  "registerBundledSurface",
   "registerLazyBundledSavepointResolver",
 ]);
 const LAZY_WRITE_STORES: ReadonlySet<string> = new Set([
@@ -28,9 +30,11 @@ backend/bundled-member-trust.ts#<module>:bundledCommandPorts
 backend/bundled-member-trust.ts#<module>:bundledFrozenStrategyObjects
 backend/bundled-member-trust.ts#<module>:bundledMemberKeys
 backend/bundled-member-trust.ts#<module>:bundledSavepointControls
+backend/bundled-member-trust.ts#<module>:bundledSurfaceBrand
 backend/bundled-member-trust.ts#<module>:commandPortDelegates
 backend/bundled-member-trust.ts#<module>:fastBundledCommandPortBrand
 backend/bundled-member-trust.ts#<module>:lazySavepointResolvers
+backend/bundled-member-trust.ts#<module>:transactionSurfaceViews
 backend/capabilities/atomic-mutation-program.ts#<module>:atomicMutationProgramExecutors
 backend/capabilities/atomic-sql-program.ts#<module>:atomicSqlProgramExecutors
 backend/capabilities/autocommit-single-statement.ts#<module>:bundledRootAutocommitBackends
@@ -116,12 +120,14 @@ store/native-transaction-state.ts#stateKeyedBy:transactionStates
   .split("\n");
 
 const EXPECTED_REGISTRY_WRITES = `
+backend/bundled-member-trust.ts#createTransactionSurfaceView:transactionSurfaceViews.create
 backend/bundled-member-trust.ts#markFastBundledCommandPort:fastBundledCommandPortBrand.new
 backend/bundled-member-trust.ts#recordBundledMemberFunction:bundledMemberKeys.set
 backend/bundled-member-trust.ts#recordBundledMemberFunction:bundledMemberKeys.set
 backend/bundled-member-trust.ts#recordTrustedBundledCommandPort:bundledCommandPorts.add
 backend/bundled-member-trust.ts#registerBundledFrozenStrategyObject:bundledFrozenStrategyObjects.add
 backend/bundled-member-trust.ts#registerBundledSavepointControl:bundledSavepointControls.set
+backend/bundled-member-trust.ts#registerBundledSurface:bundledSurfaceBrand.new
 backend/bundled-member-trust.ts#registerCommandPortDelegate:commandPortDelegates.set
 backend/capabilities/atomic-mutation-program.ts#markBundledRootAtomicMutationPrograms:atomicMutationProgramExecutors.set
 backend/capabilities/atomic-mutation-program.ts#registerAtomicMutationPrograms:atomicMutationProgramExecutors.set
@@ -298,6 +304,8 @@ query/dialect/vector/libsql-strategy.ts#<module>:registerBundledFrozenStrategyOb
 query/dialect/vector/pgvector-strategy.ts#createPgvectorStrategyWithPrefixes:registerBundledFrozenStrategyObject
 query/dialect/vector/sqlite-vec-strategy.ts#<module>:registerBundledFrozenStrategyObject
 store/recorded-capture/write-touch.ts#buildRecordedCommandsPort:markFastBundledCommandPort
+store/recorded-capture/write-touch.ts#buildRecordedWriteView:createTransactionSurfaceView
+store/recorded-capture/write-touch.ts#resolveRecordedWriteSurface:registerBundledSurface
 `
   .trim()
   .split("\n");
@@ -603,13 +611,29 @@ it("pins every registry access and store write", () => {
             `${relative}#${enclosingMember(node, source)}:${field}.${node.expression.name.text}`,
           );
       }
+      // Building a transaction surface view confers its brand, as
+      // constructing the command-port brand does.
       if (
-        ts.isNewExpression(node) &&
-        ts.isIdentifier(node.expression) &&
-        aliases.get(node.expression.text) === "fastBundledCommandPortBrand"
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        ts.isIdentifier(node.expression.expression) &&
+        aliases.get(node.expression.expression.text) ===
+          "transactionSurfaceViews" &&
+        node.expression.name.text === "create"
       )
         writes.push(
-          `${relative}#${enclosingMember(node, source)}:fastBundledCommandPortBrand.new`,
+          `${relative}#${enclosingMember(node, source)}:transactionSurfaceViews.create`,
+        );
+      const brand =
+        ts.isNewExpression(node) && ts.isIdentifier(node.expression) ?
+          aliases.get(node.expression.text)
+        : undefined;
+      if (
+        brand === "fastBundledCommandPortBrand" ||
+        brand === "bundledSurfaceBrand"
+      )
+        writes.push(
+          `${relative}#${enclosingMember(node, source)}:${brand}.new`,
         );
       ts.forEachChild(node, visitWrites);
     }

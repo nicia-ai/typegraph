@@ -13,7 +13,10 @@
  */
 import type { CompiledStatementSql } from "../query/sql-intent";
 import { backendDerivationChain } from "./derive-backend";
-import { nativeTransactionRegistry } from "./native-transaction-registry";
+import {
+  nativeTransactionRegistry,
+  type TransactionSurfaceFunctions,
+} from "./native-transaction-registry";
 
 type AnyFunction = (...args: readonly unknown[]) => unknown;
 export type BundledExecuteStatementFunction = (
@@ -107,6 +110,69 @@ const BUNDLED_COMMAND_PORTS = nativeTransactionRegistry.bundledCommandPorts;
 // outside the trust boundary for ordinary user-created backend wrappers.
 const FastBundledCommandPortBrand =
   nativeTransactionRegistry.fastBundledCommandPortBrand;
+
+/**
+ * Long-lived transaction surfaces and their per-transaction views. A surface
+ * is minted once, by {@link registerBundledSurface}, when it is built over an
+ * unmutated bundled base; a view pairs it with one transaction's state.
+ */
+const BundledSurfaceBrand = nativeTransactionRegistry.bundledSurfaceBrand;
+const TRANSACTION_SURFACE_VIEWS =
+  nativeTransactionRegistry.transactionSurfaceViews;
+
+/**
+ * Mints a transaction surface's evidence, once, at its construction: the
+ * caller has just built `surface`, a fresh object it has not shared, over an
+ * unmutated bundled base and holds it for that base's lifetime. The brand is
+ * stamped onto it and it is frozen; it holds no transaction, and only a
+ * minted surface gets views.
+ */
+export function registerBundledSurface<T extends TransactionSurfaceFunctions>(
+  surface: T,
+): T {
+  return new BundledSurfaceBrand(surface) as T;
+}
+
+/** Whether `value` is a surface {@link registerBundledSurface} minted. */
+export function isBundledSurface(value: object): boolean {
+  return BundledSurfaceBrand.has(value);
+}
+
+/**
+ * A surface whose functions all take one transaction state type. The view
+ * factory is typed by it so a surface's functions keep demanding exactly the
+ * state they were written for: a state that carries a brand (an operation
+ * target) cannot be satisfied by an unbranded one through the view.
+ */
+export type TransactionSurfaceFor<State extends object> = Readonly<{
+  session: (state: State) => string;
+  execute: (state: State, command: never, context: never) => Promise<unknown>;
+  members: Readonly<
+    Record<
+      string,
+      (state: State, first: never, second: never) => Promise<unknown>
+    >
+  >;
+}>;
+
+/** One frozen view of a registered surface for one transaction's `state`. */
+export function createTransactionSurfaceView<State extends object>(
+  surface: TransactionSurfaceFor<State>,
+  state: State,
+): object {
+  return TRANSACTION_SURFACE_VIEWS.create(surface, state);
+}
+
+/**
+ * Adds to `into` every member of `view`'s surface, each a receiver-free
+ * function acting through `view` with its transaction's state.
+ */
+export function bindTransactionSurfaceViewMembers(
+  view: object,
+  into: Record<string, unknown>,
+): void {
+  TRANSACTION_SURFACE_VIEWS.bindMembers(view, into);
+}
 
 /** Records an exact TypeGraph-owned port whose captured execute is bundled. */
 export function recordTrustedBundledCommandPort(port: object): void {
@@ -261,6 +327,9 @@ export function isTrustedBundledCommandPort(port: unknown): boolean {
   let current: unknown = port;
   let hops = 0;
   while (typeof current === "object" && current !== null && hops < 8) {
+    // A view acts only through a surface minted over a bundled base, with
+    // the state of the transaction that built it.
+    if (TRANSACTION_SURFACE_VIEWS.has(current)) return true;
     if (
       (FastBundledCommandPortBrand.has(current) ||
         BUNDLED_COMMAND_PORTS.has(current)) &&

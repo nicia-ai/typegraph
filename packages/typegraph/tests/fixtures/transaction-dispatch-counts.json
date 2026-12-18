@@ -726,7 +726,7 @@
           "instrumentationAllocations": 128
         },
         "h1.txCreate1": {
-          "allocationTotal": 13451,
+          "allocationTotal": 14831,
           "counts": {
             "adapters": 5,
             "admissions": 0,

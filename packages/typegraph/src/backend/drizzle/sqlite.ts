@@ -201,6 +201,7 @@ import {
 } from "../types";
 import {
   type AnySqliteDatabase,
+  compileQueryWithDialect,
   createSqliteExecutionAdapter,
   type ExecutableSql,
   getDurableObjectStorageClient,
@@ -1870,6 +1871,7 @@ export function buildSqliteEngineProfile(
     tables,
     fulltextStrategy,
     vectorStrategy,
+    (query) => compileQueryWithDialect(db, query, "SQLite"),
   );
   // Serialize top-level operations per backend on every transaction-capable
   // mode ("sql", "drizzle", "do-sqlite"). SQLite is single-writer, and two
