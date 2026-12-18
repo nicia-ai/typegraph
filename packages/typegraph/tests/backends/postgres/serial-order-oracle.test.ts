@@ -960,6 +960,12 @@ describe.runIf(process.env["POSTGRES_URL"])(
     );
 
     // PostgreSQL recorded capture requires READ COMMITTED (limitations.md:1113).
+    const generatedModeSummaries = new Map<
+      string,
+      ReturnType<typeof summarizeReports>
+    >();
+    const generatedModeRuns: Report[] = [];
+
     it.for([
       { isolation: "serializable", history: false },
       { isolation: "read_committed", history: false },
@@ -997,6 +1003,9 @@ describe.runIf(process.env["POSTGRES_URL"])(
           { numRuns: runCount },
         );
         const summary = summarizeReports(runs);
+        const modeKey = `${isolation}:history=${String(history)}`;
+        generatedModeSummaries.set(modeKey, summary);
+        generatedModeRuns.push(...runs);
         (task.meta as Record<string, unknown>)["serialOracle"] = summary;
         await annotate(
           `serial summary (${isolation}, history=${String(history)}): ${JSON.stringify(summary)}`,
@@ -1028,13 +1037,48 @@ describe.runIf(process.env["POSTGRES_URL"])(
         expect(overlapSatisfied, `overlap guard failed for ${modeCounts}`).toBe(
           true,
         );
-        const minDoubleCommits = runCount >= 60 ? 2 : 1;
+        const minDoubleCommits = 1;
         expect(
           doubleCommits,
           `double-commit floor (<${minDoubleCommits}) failed for ${modeCounts}`,
         ).toBeGreaterThanOrEqual(minDoubleCommits);
       },
     );
+
+    it("checks generated transactions pooled double-commit floor across all modes", async ({
+      annotate,
+      task,
+    }) => {
+      const pooledSummary = summarizeReports(generatedModeRuns);
+      const pooledDoubleCommits = pooledSummary.histogram[2] ?? 0;
+      const modeKeys = [
+        "serializable:history=false",
+        "read_committed:history=false",
+        "read_committed:history=true",
+      ] as const;
+      const perModeCounts = modeKeys.map((key) => {
+        const modeSummary = generatedModeSummaries.get(key);
+        const doubleCommits = modeSummary?.histogram[2] ?? 0;
+        const runs = modeSummary?.runs ?? 0;
+        return `${key}=${doubleCommits}/${runs}`;
+      });
+      const minPooledDoubleCommits = pooledSummary.runs >= 180 ? 10 : 1;
+      const pooledDiagnostics = `pooled=${pooledDoubleCommits}/${pooledSummary.runs}, histogram=${pooledSummary.histogram.join("/")}, perMode=[${perModeCounts.join(", ")}]`;
+      (task.meta as Record<string, unknown>)["serialOracle"] = {
+        ...pooledSummary,
+        perMode: Object.fromEntries(
+          modeKeys.map((key) => [
+            key,
+            generatedModeSummaries.get(key)?.histogram[2] ?? 0,
+          ]),
+        ),
+      };
+      await annotate(`pooled serial summary: ${pooledDiagnostics}`);
+      expect(
+        pooledDoubleCommits,
+        `pooled double-commit floor (<${minPooledDoubleCommits}) failed: ${pooledDiagnostics}`,
+      ).toBeGreaterThanOrEqual(minPooledDoubleCommits);
+    });
   },
 );
 
