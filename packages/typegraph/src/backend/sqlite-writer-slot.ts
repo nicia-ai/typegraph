@@ -5,8 +5,11 @@ import {
   asCompiledWriteStatementSql,
   type CompiledStatementSql,
 } from "../query/sql-intent";
-import { resolveNativeTransactionState } from "../store/native-transaction-state";
-import { typeGraphGlobalSymbol } from "../utils/global-symbol";
+import {
+  type NativeTransactionState,
+  resolveNativeTransactionState,
+  SQLITE_OWNED_WRITER_SLOT,
+} from "../store/native-transaction-state";
 import { resolveNativeTransactionHandle } from "./native-transaction-handle";
 
 /** No graph row changes; its UPDATE still reserves the connection's slot. */
@@ -18,10 +21,9 @@ export function engineSerializedWriterSlotStatement(
   return asCompiledControlStatementSql(statement);
 }
 
-// Attach private evidence to the state the native owner already shares.
-const OWNED_WRITER_SLOT = typeGraphGlobalSymbol("sqlite-owned-writer-slot-v1");
-
-function writerGenerationState(target: object): object | undefined {
+function writerGenerationState(
+  target: object,
+): NativeTransactionState | undefined {
   if (resolveNativeTransactionHandle(target) === undefined) return;
   return resolveNativeTransactionState(target);
 }
@@ -35,21 +37,20 @@ export async function withOwnedSqliteWriterSlot<T>(
   run: () => Promise<T>,
 ): Promise<T> {
   const native = writerGenerationState(target);
-  if (native === undefined || Object.hasOwn(native, OWNED_WRITER_SLOT))
+  if (native === undefined || native[SQLITE_OWNED_WRITER_SLOT] === true)
     return run();
-  Object.defineProperty(native, OWNED_WRITER_SLOT, {
-    value: true,
-    configurable: true,
-  });
+  // Assign the pre-declared field; deleting a non-last property would put the
+  // shared state in dictionary mode, making later transaction reads slower.
+  native[SQLITE_OWNED_WRITER_SLOT] = true;
   try {
     return await run();
   } finally {
-    Reflect.deleteProperty(native, OWNED_WRITER_SLOT);
+    native[SQLITE_OWNED_WRITER_SLOT] = undefined;
   }
 }
 
 /** Whether the held target reaches the writer generation an opener proved. */
 export function hasOwnedSqliteWriterSlot(target: object): boolean {
   const native = writerGenerationState(target);
-  return native !== undefined && Object.hasOwn(native, OWNED_WRITER_SLOT);
+  return native?.[SQLITE_OWNED_WRITER_SLOT] === true;
 }

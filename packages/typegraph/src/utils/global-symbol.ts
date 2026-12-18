@@ -1,6 +1,6 @@
 type TypeGraphGlobalSymbolName =
   | "provenance-sections-v1"
-  | "sqlite-owned-writer-slot-v1"
+  | "sqlite-owned-writer-slot-v2"
   | "sql-fragment"
   | "sql-placeholder"
   | "sql-intent-registry"

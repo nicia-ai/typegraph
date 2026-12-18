@@ -83,6 +83,9 @@ import {
 const NATIVE_TRANSACTION_STATE: unique symbol = typeGraphGlobalSymbol(
   "native-transaction-state",
 );
+export const SQLITE_OWNED_WRITER_SLOT: unique symbol = typeGraphGlobalSymbol(
+  "sqlite-owned-writer-slot-v2",
+);
 
 /**
  * Which root calls are running on one native transaction, across all of its
@@ -320,7 +323,10 @@ export type NativeTransactionState = Readonly<{
   };
   /** Stack of currently open TypeGraph-owned savepoint frames. */
   savepointFrames: SavepointFrame[];
-}> & { untrustedRan: boolean };
+}> & {
+  untrustedRan: boolean;
+  [SQLITE_OWNED_WRITER_SLOT]: boolean | undefined;
+};
 
 function createNativeTransactionState(): NativeTransactionState {
   // The computed brand comes last: the literal's static fields are then laid
@@ -344,6 +350,10 @@ function createNativeTransactionState(): NativeTransactionState {
     doom: { failure: undefined },
     engine: { status: "live", failure: undefined, commitOutcomeManaged: false },
     savepointFrames: [],
+    // Keep the shared state's hidden class stable across writer-slot release.
+    // Deleting this non-last property would put it in dictionary mode for the
+    // transaction.
+    [SQLITE_OWNED_WRITER_SLOT]: undefined,
     [NATIVE_TRANSACTION_STATE]: true,
   };
 }
