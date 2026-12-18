@@ -35,7 +35,9 @@ type LedgerEntry = Difference &
       | Readonly<{ defect: string }>;
   }>;
 
-/** Exact observations, each justified by a changeset or described as a defect. */
+/** Exact observations, each justified by a changeset or described as a defect.
+ * Only the top-level step index is wildcarded. Nested positions stay exact.
+ */
 const KNOWN_DIVERGENCES: readonly LedgerEntry[] = [];
 
 function compare(

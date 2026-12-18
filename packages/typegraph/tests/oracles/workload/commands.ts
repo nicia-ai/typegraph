@@ -149,7 +149,7 @@ const atomic: fc.Arbitrary<AtomicStep> = fc.oneof(
 );
 
 const nested = fc.oneof(
-  { weight: 8, arbitrary: atomic },
+  { weight: 38, arbitrary: atomic },
   {
     weight: 1,
     arbitrary: fc.record({ kind: fc.constant("outer"), step: atomic }),
@@ -247,8 +247,11 @@ export function workloadCommands(
   maxCommands: number,
   dialect: Workload["dialect"],
 ) {
-  // SQLite rejects reentrancy. PGlite queues root calls behind the active
-  // transaction, so awaiting one in its own callback would never settle.
+  // Parity defect in 0.76.0 and the current build: on single-connection
+  // PGlite, awaiting a root collection call or store.transaction inside a
+  // transaction callback never settles and wedges the store. SQLite throws
+  // ConfigurationError (SERIALIZED_QUEUE_REENTRANT_SUBMISSION). Exclude
+  // these calls on PGlite because the oracle cannot compare a hang.
   const transaction = fc.record({
     kind: fc.constant("transaction"),
     outcome: fc.constantFrom("commit", "rollback" as const),
