@@ -240,7 +240,10 @@ export function isNativeTransactionEndedByEngine(backend: object): boolean {
 export type ConnectionTransactionProbe = Readonly<{
   connection: object;
   isTransactionOpen: () => boolean;
-}>;
+}> & {
+  /** Set only when a backend adopts this token; true after its owner settles. */
+  adoptedSettlement?: boolean;
+};
 
 /** A bound backend's native handle, as its dialect classifies its proof. */
 export type NativeHandle =
@@ -413,10 +416,34 @@ export async function withWitnessedTransaction<T>(
 }
 
 /** A released savepoint handle closes even while its enclosing transaction lives. */
-export function hasWitnessedTransactionEnded(handle: object): boolean {
+function hasWitnessedTransactionEnded(handle: object): boolean {
   return (
     nativeTransactionRegistry.endedIdentities.has(handle) &&
     nativeTransactionRegistry.witnessedTransactions.has(handle)
+  );
+}
+
+/** Whether the witnessed handle or connection-token owner has settled. */
+export function isAdoptedTransactionClosed(
+  handle: object,
+  nativeTransaction?: object,
+): boolean {
+  const tokenProbe =
+    nativeTransaction === undefined ? undefined : (
+      nativeTransactionRegistry.tokenProbes.get(nativeTransaction)
+    );
+  return (
+    hasWitnessedTransactionEnded(handle) ||
+    tokenProbe?.adoptedSettlement === true
+  );
+}
+
+/** The same lifetime decision for a backend bound over an adopted handle. */
+export function isBoundAdoptedTransactionClosed(backend: object): boolean {
+  const bound = readBoundTransactionRecord(backend);
+  return (
+    bound?.handle !== undefined &&
+    isAdoptedTransactionClosed(bound.handle, bound.nativeTransaction)
   );
 }
 
@@ -518,6 +545,16 @@ export function recordNativeTransactionHandle(
       activeAdoptionCapture.record = record;
     }
   }
+}
+
+/** Marks only the recorded SQLite token of an adopted binding. */
+export function markAdoptedTransactionSettlement(adopted: object): void {
+  const nativeTransaction =
+    readBoundTransactionRecord(adopted)?.nativeTransaction;
+  if (nativeTransaction === undefined) return;
+  const tokenProbe =
+    nativeTransactionRegistry.tokenProbes.get(nativeTransaction);
+  if (tokenProbe !== undefined) tokenProbe.adoptedSettlement = false;
 }
 
 /**
@@ -622,6 +659,7 @@ export async function publishConnectionNativeTransaction<T>(
     return await run();
   } finally {
     nativeTransactionRegistry.endedIdentities.add(token);
+    if (probe?.adoptedSettlement === false) probe.adoptedSettlement = true;
     if (
       probe !== undefined &&
       nativeTransactionRegistry.publishedTokens.get(probe.connection) === token
@@ -641,10 +679,7 @@ export function resolveNativeTransactionHandle(
 ): object | undefined {
   const bound = readBoundTransactionRecord(backend);
   if (bound === undefined) return undefined;
-  if (
-    bound.handle !== undefined &&
-    hasWitnessedTransactionEnded(bound.handle)
-  ) {
+  if (bound.handle !== undefined && isAdoptedTransactionClosed(bound.handle)) {
     return undefined;
   }
   return liveIdentity(bound.nativeTransaction);
@@ -674,10 +709,7 @@ export function resolveBoundTransactionHandle(
 ): object | undefined {
   const bound = readBoundTransactionRecord(backend);
   if (bound === undefined) return undefined;
-  if (
-    bound.handle !== undefined &&
-    hasWitnessedTransactionEnded(bound.handle)
-  ) {
+  if (bound.handle !== undefined && isAdoptedTransactionClosed(bound.handle)) {
     return bound.handle;
   }
   return liveIdentity(bound.nativeTransaction) === undefined ? undefined : (
