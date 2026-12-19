@@ -831,12 +831,10 @@ export type CommonOperationBackend = Pick<
  * statements read; every family shares one prelude of helpers per backend.
  */
 type CommonOperationFamilyKeys = Readonly<{
+  tableProbe: "tableExists";
+  commands: "commands";
   statements:
-    | "tableExists"
-    | "commands"
-    | "executeSchemaDdl"
-    | "executeStatement"
-    | "executeTemporaryStatement";
+    "executeSchemaDdl" | "executeStatement" | "executeTemporaryStatement";
   atomic:
     | "executeAtomicNodeBatch"
     | "executeAtomicNodeReplacementBatch"
@@ -2132,13 +2130,16 @@ export function createCommonOperationFamilies(
   // recorded DDL is stable; Postgres disables that cache because visibility is
   // search_path-sensitive. Missing tables stay re-probable unless a caller opts
   // into negative caching.
-  const tableExists = createCachedTableExistence(
-    (tableName) =>
-      execution.execGet<Record<string, unknown>>(
-        operationStrategy.buildTableExists(tableName),
-      ),
-    options.tableExistenceCache,
-  );
+  let tableProbe: CommonOperationBackend["tableExists"] | undefined;
+  function getTableProbe() {
+    return (tableProbe ??= createCachedTableExistence(
+      (tableName) =>
+        execution.execGet<Record<string, unknown>>(
+          operationStrategy.buildTableExists(tableName),
+        ),
+      options.tableExistenceCache,
+    ));
+  }
 
   async function runIgnorableClearStatement(
     statement: Readonly<{
@@ -2154,7 +2155,7 @@ export function createCommonOperationFamilies(
     if (
       statement.ignoreMissingTable === true &&
       statement.requiredTableName !== undefined &&
-      !(await tableExists(statement.requiredTableName))
+      !(await getTableProbe()(statement.requiredTableName))
     ) {
       return;
     }
@@ -5581,10 +5582,13 @@ export function createCommonOperationFamilies(
   }
 
   return {
-    statements: (): CommonOperationFamily<"statements"> => ({
-      tableExists,
+    tableProbe: (): CommonOperationFamily<"tableProbe"> => ({
+      tableExists: getTableProbe(),
+    }),
+    commands: (): CommonOperationFamily<"commands"> => ({
       commands: getCommandsPort(),
-
+    }),
+    statements: (): CommonOperationFamily<"statements"> => ({
       async executeSchemaDdl(ddl: string): Promise<void> {
         await execution.execRun(asCompiledStatementSql(sql.raw(ddl)));
       },

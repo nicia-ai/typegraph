@@ -337,6 +337,52 @@ it.each([false, true])(
   },
 );
 
+it("keeps SQL members pending until the owning binding needs them", async () => {
+  const { backend, db } = createLocalSqliteBackend();
+  const client = (db as unknown as { $client: Database.Database }).$client;
+  try {
+    client.exec("BEGIN");
+    // The first instance learns the shape of all member groups.
+    backend.adoptTransaction(db);
+    const binding = backend.adoptTransaction(db);
+    const source = requireDefined(bundledHeldBindingSource(binding));
+    const orderedKeys = [
+      "tableExists",
+      "commands",
+      "executeSchemaDdl",
+      "executeStatement",
+      "executeTemporaryStatement",
+    ];
+    const keys = () =>
+      backendKeys(source).filter((key) => orderedKeys.includes(key));
+    expect(keys()).toEqual(orderedKeys);
+    expect(Object.getOwnPropertyDescriptor(source, "commands")?.value).toBe(
+      source.commands,
+    );
+    for (const key of orderedKeys) {
+      if (key === "commands") continue;
+      expect(Object.getOwnPropertyDescriptor(source, key)).toHaveProperty(
+        "get",
+      );
+    }
+    // Savepoint control resolves privately before the ordinary statement read.
+    const control =
+      trustRegistry.resolveBundledExecuteStatementForOwner(binding);
+    expect(control).toBeTypeOf("function");
+    expect(control).toBe(source.executeStatement);
+    expect(control).not.toBe(binding.executeStatement);
+    expect(
+      trustRegistry.resolveBundledExecuteStatementForOwner(
+        new Proxy(binding, {}),
+      ),
+    ).toBeUndefined();
+    expect(keys()).toEqual(orderedKeys);
+  } finally {
+    if (client.inTransaction) client.exec("ROLLBACK");
+    await backend.close();
+  }
+});
+
 it.each([false, true])(
   "bounds warm SQLite adoption member registrations with history=%s",
   async (history) => {
@@ -379,7 +425,14 @@ it.each([false, true])(
         // Prime the factory's group keys and the recorded write surface.
         await adopt("warm-up");
         const empty = await adopt();
-        expect(empty.total).toBeLessThanOrEqual(10);
+        // Holding the command port must not publish SQL methods. Savepoint
+        // control can resolve its original statement on first use.
+        expect(trust.mock.calls.map(([, key]) => key)).not.toContainEqual(
+          expect.stringMatching(
+            /^(?:tableExists|executeSchemaDdl|executeStatement|executeTemporaryStatement)$/,
+          ),
+        );
+        expect(empty.total).toBeLessThanOrEqual(2);
 
         // Lazy in-place wrappers need no fresh trust registration to
         // insert or flush. Both paths retain the eager port snapshots.
@@ -387,7 +440,7 @@ it.each([false, true])(
         expect(trust.mock.calls.map(([, key]) => key)).not.toContainEqual(
           expect.stringMatching(/^insertEdge/),
         );
-        expect(first.setup).toBeLessThanOrEqual(10);
+        expect(first.setup).toBeLessThanOrEqual(2);
         expect(first.insert).toBe(0);
         expect(first.total).toBe(first.setup);
       } finally {

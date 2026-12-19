@@ -323,6 +323,10 @@ export function createEngineInlineMembers(
 type CoreFamilyGroupName = Exclude<CommonOperationFamilyName, "hardDelete">;
 
 const CORE_FAMILY_GROUP_NAMES = [
+  // Keep the public key order. Adoption snapshots commands before installing
+  // the gate, so it must not materialize table probes or statement methods.
+  "tableProbe",
+  "commands",
   "statements",
   "atomic",
   "nodeInsert",
