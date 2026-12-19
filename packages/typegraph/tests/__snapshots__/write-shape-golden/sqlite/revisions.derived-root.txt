@@ -608,6 +608,8 @@ sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions".
     ["<graph1>"]
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."deleted_at" IS NULL AND "typegraph_edges"."from_kind" = ? AND "typegraph_edges"."from_id" = ? UNION ALL SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."deleted_at" IS NULL AND "typegraph_edges"."to_kind" = ? AND "typegraph_edges"."to_id" = ? AND NOT ( "typegraph_edges"."from_kind" = ? AND "typegraph_edges"."from_id" = ? )
     ["<graph1>","Item","item-c","<graph1>","Item","item-c","Item","item-c"]
+sql SELECT graph_id AS "graphId", logical_name AS "logicalName", owner, table_name AS "tableName", signature, materialized_at AS "materializedAt", last_attempted_at AS "lastAttemptedAt", last_error AS "lastError" FROM "typegraph_contribution_materializations" WHERE graph_id IN (?, ?)
+    ["<graph1>","__typegraph_deployment__"]
 sql DELETE FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = ? AND "typegraph_node_uniques"."concrete_kind" = ? AND "typegraph_node_uniques"."node_id" IN (?)
     ["<graph1>","Item","item-c"]
 sql DELETE FROM "typegraph_node_fulltext" WHERE "graph_id" = ? AND "node_kind" = ? AND "node_id" = ?
@@ -637,6 +639,8 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "
     ["<graph1>","Item","item-c","item-missing"]
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND ( ("typegraph_edges"."from_kind" = ? AND "typegraph_edges"."from_id" IN (?)) OR ("typegraph_edges"."to_kind" = ? AND "typegraph_edges"."to_id" IN (?)) ) AND "typegraph_edges"."deleted_at" IS NULL
     ["<graph1>","Item","item-c","Item","item-c"]
+sql SELECT graph_id AS "graphId", logical_name AS "logicalName", owner, table_name AS "tableName", signature, materialized_at AS "materializedAt", last_attempted_at AS "lastAttemptedAt", last_error AS "lastError" FROM "typegraph_contribution_materializations" WHERE graph_id IN (?, ?)
+    ["<graph1>","__typegraph_deployment__"]
 sql DELETE FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = ? AND "typegraph_node_uniques"."concrete_kind" = ? AND "typegraph_node_uniques"."node_id" IN (?)
     ["<graph1>","Item","item-c"]
 sql DELETE FROM "typegraph_node_fulltext" WHERE "graph_id" = ? AND "node_kind" = ? AND "node_id" IN (?)

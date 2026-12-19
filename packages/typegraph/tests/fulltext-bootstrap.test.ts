@@ -232,6 +232,31 @@ describe("#135 durable fulltext materialization (SQLite)", () => {
     sqlite.close();
   });
 
+  it("a warmed root or earlier transaction cannot authorize a later marker assertion", async () => {
+    const backend = createSqliteBackend(db, {
+      executionProfile: { isSync: true },
+      tables: defaultTables,
+    });
+    try {
+      const [store] = await createStoreWithSchema(FtGraph, backend);
+      await store.transaction(async (tx) => {
+        await tx.nodes.Doc.create({ title: "first" });
+      });
+      sqlite.exec(`DELETE FROM ${CONTRIB_MAT_TABLE}`);
+      await expect(
+        store.transaction(async (tx) => {
+          await tx.nodes.Doc.create({ title: "unattested" });
+        }),
+      ).rejects.toMatchObject({
+        name: "StoreNotInitializedError",
+        details: { reason: "missing" },
+      });
+      expect(await store.nodes.Doc.count()).toBe(1);
+    } finally {
+      sqlite.close();
+    }
+  });
+
   it("createStore against an already-initialized database works without re-running boot", async () => {
     // First process boots the database via the canonical writer.
     const bootBackend = createSqliteBackend(db, {

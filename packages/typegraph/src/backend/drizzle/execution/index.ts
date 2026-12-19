@@ -13,6 +13,7 @@ export {
   type SqliteHandleDispatch,
   transactionBackendHandleDispatch,
 } from "./handle-dispatch";
+export { queueHandleDispatch } from "./handle-dispatch";
 export {
   detectLibsqlOrderedAggregates,
   detectLibsqlTransactionMode,

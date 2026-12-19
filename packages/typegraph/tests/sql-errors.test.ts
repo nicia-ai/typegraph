@@ -24,9 +24,11 @@ import {
 import { tables as sqliteTables } from "../src/backend/drizzle/sqlite";
 import {
   databaseRetryDisposition,
+  ENDPOINT_LOCK_REFUSAL,
   isDuplicatePrimaryKeyError,
   isDuplicateUniqueIndexError,
   isEdgeMatchIdentityStorageUnavailableError,
+  isEndpointLockRefusal,
   isMissingTableError,
   isNotNullColumnViolation,
   isPostgresConcurrentDdlRaceError,
@@ -334,6 +336,25 @@ describe("isNotNullColumnViolation", () => {
           },
         ),
         edgeId,
+      ),
+    ).toBe(false);
+  });
+});
+
+describe("isEndpointLockRefusal", () => {
+  it("requires the invalid input and SQLSTATE on the same cause", () => {
+    const rejected = pgError(ENDPOINT_LOCK_REFUSAL, "22P02");
+    expect(isEndpointLockRefusal(new Error("query", { cause: rejected }))).toBe(
+      true,
+    );
+    expect(isEndpointLockRefusal(pgError(ENDPOINT_LOCK_REFUSAL, "40P01"))).toBe(
+      false,
+    );
+    expect(
+      isEndpointLockRefusal(
+        new Error(ENDPOINT_LOCK_REFUSAL, {
+          cause: pgError("invalid integer", "22P02"),
+        }),
       ),
     ).toBe(false);
   });

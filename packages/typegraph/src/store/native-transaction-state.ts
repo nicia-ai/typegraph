@@ -57,7 +57,8 @@ import {
   backendDerivationRoot,
 } from "../backend/derive-backend";
 import {
-  isEngineSavepointBinding,
+  boundTransactionProbe,
+  canCloseNativeTransactionCalls,
   type NativeHandle,
   resolveNativeTransactionHandle,
   resolveNativeTransactionOfHandle,
@@ -213,13 +214,19 @@ export function nativeBackendReadOnlyGraph(target: object): string | undefined {
   const binding = resolveNativeTransactionHandle(target);
   if (binding !== undefined)
     return nativeReadOnlyGraphId(stateKeyedBy(binding, false));
+  const handle = callerTransactionHandle(target);
+  return handle === undefined ? undefined : (
+      nativeReadOnlyGraphId(resolveNativeTransactionStateOfHandle(handle))
+    );
+}
+
+/** Only the adapter that actually opened over this handle can register it. */
+export function callerTransactionHandle(
+  target: object,
+): NativeHandle | undefined {
   for (const backend of backendDerivationChain(target)) {
     const handle = nativeTransactionRegistry.readOnlyEngineHandles.get(backend);
-    if (handle !== undefined) {
-      return nativeReadOnlyGraphId(
-        resolveNativeTransactionStateOfHandle(handle),
-      );
-    }
+    if (handle !== undefined) return handle;
   }
   return undefined;
 }
@@ -673,20 +680,23 @@ export function isNativeTransactionEnding(
   return native.calls.ending !== undefined;
 }
 
-function hasRunningStoreWork(calls: NativeTransactionCalls): boolean {
+function hasRunningWork(native: NativeTransactionState): boolean {
+  const { calls } = native;
   return (
     calls.inFlight > 0 ||
     calls.unitDepth > 0 ||
-    (calls.adoptionsInFlight ?? 0) > 0
+    (calls.adoptionsInFlight ?? 0) > 0 ||
+    native.engineCallsInFlight.length > 0 ||
+    native.engineReadsInFlight.length > 0
   );
 }
 
-/** Wakes the owning callback once its Store calls and adoptions have finished. */
+/** Wakes the owning callback once its Store calls, engine members and adoptions have finished. */
 export function releaseNativeTransactionWork(
   native: NativeTransactionState,
 ): void {
   const ending = native.calls.ending;
-  if (ending?.drain === undefined || hasRunningStoreWork(native.calls)) return;
+  if (ending?.drain === undefined || hasRunningWork(native)) return;
   ending.resolve?.();
   delete ending.resolve;
   delete ending.drain;
@@ -717,14 +727,9 @@ export function closeNativeTransactionCalls(
   transaction: object,
   native: NativeTransactionState,
 ): Promise<void> | undefined {
-  if (
-    resolveNativeTransactionHandle(transaction) === undefined ||
-    isEngineSavepointBinding(transaction)
-  ) {
-    return undefined;
-  }
+  if (!canCloseNativeTransactionCalls(transaction)) return undefined;
   const ending = (native.calls.ending ??= {});
-  if (!hasRunningStoreWork(native.calls)) return undefined;
+  if (!hasRunningWork(native)) return undefined;
   return (ending.drain ??= new Promise<void>((resolve) => {
     ending.resolve = resolve;
   }));
@@ -777,7 +782,7 @@ export function transactionBodyOf(body: object): TransactionBody {
 
 /**
  * Commit gate of a bundled driver. An owned native transaction stops
- * admitting new Store calls once its callback settles. Earlier calls and
+ * admitting new Store and engine calls once its callback settles. Earlier calls and
  * adoptions may finish before its statement queue closes and it commits or
  * rolls back. A nested driver savepoint leaves admission to the enclosing
  * owner and must not wait on that owner's pending work.
@@ -956,9 +961,24 @@ export function resolveNativeTransactionState(
 export function resolveNativeTransactionStateOfHandle(
   handle: NativeHandle,
 ): NativeTransactionState {
-  const nativeTransaction = resolveNativeTransactionOfHandle(handle);
-  return stateKeyedBy(
-    nativeTransaction ?? handle.handle,
-    nativeTransaction === undefined,
-  );
+  return stateForHandle(handle, resolveNativeTransactionOfHandle(handle));
+}
+
+function stateForHandle(
+  handle: NativeHandle,
+  identity: object | undefined,
+): NativeTransactionState {
+  return stateKeyedBy(identity ?? handle.handle, identity === undefined);
+}
+
+/** Resolve both dispatch facts from a single observation of the driver. */
+export function bindCallerTransactionState(handle: NativeHandle): Readonly<{
+  native: NativeTransactionState;
+  engineOpen: (() => boolean) | undefined;
+}> {
+  const identity = resolveNativeTransactionOfHandle(handle);
+  return {
+    native: stateForHandle(handle, identity),
+    engineOpen: boundTransactionProbe(handle, identity),
+  };
 }

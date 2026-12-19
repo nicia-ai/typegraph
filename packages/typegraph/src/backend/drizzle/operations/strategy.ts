@@ -151,6 +151,7 @@ import {
   buildInsertEdgesBatchReturningWithSchemaFence,
   buildInsertEdgesBatchWithSchemaFence,
   buildInsertEdgesDurableBatchReturning,
+  buildLockEdgeBatchEndpointsWithSchemaFence,
   buildReadAtomicEdgeMutationPostimages,
   buildUpdateEdge,
 } from "./edges";
@@ -801,15 +802,28 @@ export type CommonOperationStrategy = Readonly<{
   ) => readonly ClearGraphStatement[];
 }>;
 
+/** Internal SQL builders used by the bundled atomic programs. Custom engine
+ * profiles implement CommonOperationStrategy and do not acquire this contract. */
+export type BundledOperationStrategy = CommonOperationStrategy &
+  Readonly<{
+    buildLockEdgeBatchEndpointsWithSchemaFence: (
+      params: readonly InsertEdgeParams[],
+      timestamp: string,
+      schemaFence: SchemaWriteFenceParams,
+      schemaLockClause: SQL,
+      endpointLock: RowLockClause,
+    ) => SQL | undefined;
+  }>;
+
 /**
  * Vector embedding operations are no longer part of the dialect operation
  * strategy: the active {@link VectorStrategy} owns all embedding storage
  * and SQL (upsert / delete / search / index lifecycle) per-`(kind, field)`,
  * so both dialects share the same operation strategy shape.
  */
-export type SqliteOperationStrategy = CommonOperationStrategy;
+export type SqliteOperationStrategy = BundledOperationStrategy;
 
-export type PostgresOperationStrategy = CommonOperationStrategy;
+export type PostgresOperationStrategy = BundledOperationStrategy;
 
 type TableOperationBuilder = (tables: Tables, ...args: never[]) => SQL;
 
@@ -1026,15 +1040,17 @@ function createCommonOperationStrategy(
   fulltextStrategy: FulltextStrategy | undefined,
   vectorStrategy: VectorStrategy | undefined,
   compileNodeWriteSql?: NodeWriteSqlCompiler,
-): CommonOperationStrategy {
+): BundledOperationStrategy {
   const tableOperations = bindTableOperationBuilders(
     tables,
     COMMON_TABLE_OPERATION_BUILDERS,
   );
   const precompiledNodeWrite = createPrecompiledNodeWriteStatements(
     tables,
-    compileNodeWriteSql ?? ((query) => NODE_WRITE_DIALECT_COMPILERS[dialect].sqlToQuery(query)),
-    (graphId, placeholder) => buildGetActiveSchema(tables, graphId, dialect, placeholder),
+    compileNodeWriteSql ??
+      ((query) => NODE_WRITE_DIALECT_COMPILERS[dialect].sqlToQuery(query)),
+    (graphId, placeholder) =>
+      buildGetActiveSchema(tables, graphId, dialect, placeholder),
   );
   const fulltextTable = tables.fulltextTableName;
   const contributionMaterializations = tables.contributionMaterializations;
@@ -1262,6 +1278,22 @@ function createCommonOperationStrategy(
     ) =>
       buildInsertEdgeIfEndpointsLiveWithSchemaFence(
         tables,
+        params,
+        timestamp,
+        schemaFence,
+        schemaLockClause,
+        endpointLock,
+      ),
+    buildLockEdgeBatchEndpointsWithSchemaFence: (
+      params,
+      timestamp,
+      schemaFence,
+      schemaLockClause,
+      endpointLock,
+    ) =>
+      buildLockEdgeBatchEndpointsWithSchemaFence(
+        tables,
+        dialect,
         params,
         timestamp,
         schemaFence,

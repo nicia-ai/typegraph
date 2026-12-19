@@ -63,6 +63,7 @@ import {
   isTrustedBundledMember,
   recordBundledMemberFunction,
   recordTrustedBundledCommandPort,
+  registerBundledHeldBindingSource,
   registerBundledSavepointControl,
   resolveBundledExecuteStatementForOwner,
 } from "../../bundled-member-trust";
@@ -71,6 +72,7 @@ import {
   deriveTransactionSessionBackend,
   type ExactBackendOverlay,
 } from "../../derive-backend";
+import { isUnmutatedBundledLazyBackend } from "../../lazy-backend";
 import { backendMemberAccess } from "../../member-access";
 import { GRAPH_BACKEND_MEMBER_CLASSES } from "../../member-classes";
 import {
@@ -304,6 +306,11 @@ const BINDING_MEMBER_PORTS: ReadonlySet<PropertyKey> = new Set([
   "recordedTime",
 ]);
 
+// Preserve the adoption-time snapshot of user-supplied probe bags. The
+// bundled transaction factories build their own catalog on the bound
+// session. Commands are needed to carry the port's session evidence.
+const EAGER_BINDING_PORTS = ["commands", "lineage", "recordedTime"] as const;
+
 /** `port`, a nested operation port of `backend`, with its members held. */
 function holdBindingPort(
   backend: object,
@@ -337,6 +344,40 @@ function holdBindingPort(
   return members;
 }
 
+function holdBindingMember(
+  backend: object,
+  key: PropertyKey,
+  value: unknown,
+  trustedMembers?: (readonly [PropertyKey, unknown])[],
+): unknown {
+  const writeOperation = backendWriteOperation(key);
+  if (typeof value === "function") {
+    const admitted = (...args: readonly unknown[]) =>
+      holdBindingCall(
+        backend,
+        () => Reflect.apply(value, backend, args),
+        admittedWriteOperation(key, writeOperation, args),
+      );
+    if (isTrustedBundledMember(key, value)) {
+      if (trustedMembers === undefined) {
+        recordBundledMemberFunction(key, admitted);
+      } else {
+        trustedMembers.push([key, admitted]);
+      }
+    }
+    registerAdmittedNodeInsertMember(key, admitted, value);
+    return admitted;
+  }
+  if (
+    BINDING_MEMBER_PORTS.has(key) &&
+    typeof value === "object" &&
+    value !== null
+  ) {
+    return holdBindingPort(backend, key, value, writeOperation);
+  }
+  return value;
+}
+
 /**
  * `backend`, the transaction backend a backend's `adoptTransaction` returned
  * over a caller's transaction handle, derived so each of its members, and
@@ -355,48 +396,39 @@ export function holdBindingMembers<Backend extends TransactionBackend>(
   backend: Backend,
 ): Backend {
   const overlay = createDataKeyedBag<unknown>() as Record<PropertyKey, unknown>;
-  const trustedMembers: (readonly [PropertyKey, unknown])[] = [];
-  for (const key of backendKeys(backend)) {
-    const value: unknown = Reflect.get(backend, key, backend);
-    const writeOperation = backendWriteOperation(key);
-    if (typeof value === "function") {
-      const admitted = (...args: readonly unknown[]) =>
-        holdBindingCall(
-          backend,
-          () => Reflect.apply(value, backend, args),
-          admittedWriteOperation(key, writeOperation, args),
-        );
-      if (isTrustedBundledMember(key, value)) {
-        trustedMembers.push([key, admitted]);
-      }
-      registerAdmittedNodeInsertMember(key, admitted, value);
-      overlay[key] = admitted;
-    } else if (
-      BINDING_MEMBER_PORTS.has(key) &&
-      typeof value === "object" &&
-      value !== null
-    ) {
-      overlay[key] = holdBindingPort(backend, key, value, writeOperation);
-    }
-  }
   const bundled = isBundledTransactionBackend(backend);
+  const lazy = bundled && isUnmutatedBundledLazyBackend(backend);
+  const trustedMembers: (readonly [PropertyKey, unknown])[] = [];
+  for (const key of lazy ? EAGER_BINDING_PORTS : backendKeys(backend)) {
+    const value: unknown = Reflect.get(backend, key, backend);
+    const held = holdBindingMember(backend, key, value, trustedMembers);
+    if (held !== value) overlay[key] = held;
+  }
   const wrapped = deriveTransactionSessionBackend(
     backend,
     overlay as Backend,
-    { immutable: bundled },
+    lazy ?
+      {
+        immutable: true,
+        mapOwnMember: (key, value) => holdBindingMember(backend, key, value),
+      }
+    : { immutable: bundled },
   );
   if (bundled) {
     registerBundledTransactionBackend(wrapped, { skipSnapshot: true });
-    for (const [memberKey, memberFunction] of trustedMembers) {
-      recordBundledMemberFunction(memberKey, memberFunction);
-    }
     registerBundledSavepointControl(wrapped, () =>
       resolveBundledExecuteStatementForOwner(backend),
     );
-  } else {
-    for (const [memberKey, memberFunction] of trustedMembers) {
-      recordBundledMemberFunction(memberKey, memberFunction);
-    }
+  }
+  for (const [memberKey, memberFunction] of trustedMembers) {
+    recordBundledMemberFunction(memberKey, memberFunction);
+  }
+  if (
+    lazy &&
+    Object.isFrozen(wrapped.commands) &&
+    isTrustedBundledCommandPort(wrapped.commands)
+  ) {
+    registerBundledHeldBindingSource(wrapped, backend);
   }
   return wrapped;
 }

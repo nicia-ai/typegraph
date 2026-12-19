@@ -325,7 +325,8 @@ type CoreFamilyGroupName = Exclude<CommonOperationFamilyName, "hardDelete">;
 const CORE_FAMILY_GROUP_NAMES = [
   "statements",
   "atomic",
-  "insert",
+  "nodeInsert",
+  "edgeInsert",
   "nodeMutation",
   "edgeMutation",
   "read",

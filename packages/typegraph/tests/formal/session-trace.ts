@@ -339,7 +339,9 @@ export class SessionTrace {
       state.overlapped ||
       (this.#tap.hashIsAsync && this.#settled)
     ) {
-      end("unknown");
+      // Overlap hides the global delta, but a tapped call with zero
+      // statements cannot have changed database state.
+      end(state?.statements === 0 ? "no" : "unknown");
       return undefined;
     }
     const after = this.#hash();

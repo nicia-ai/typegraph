@@ -13,10 +13,15 @@ import { TransactionConflictError } from "../errors";
 import type { CompiledStatementSql } from "../query/sql-intent";
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 import { markRetryableConflictError } from "../utils/sql-errors";
+import {
+  isTrustedBundledMember,
+  recordBundledMemberFunction,
+} from "./bundled-member-trust";
+import { reportOwnedTransactionFailure } from "./capabilities/retried-unit";
 import type { WriteFencePlan } from "./capabilities/write-fence";
 import { backendDerivationChain } from "./derive-backend";
 import { nativeTransactionRegistry } from "./native-transaction-registry";
-import type { GraphWriteFenceAcquisition } from "./types";
+import type { GraphBackend, GraphWriteFenceAcquisition } from "./types";
 
 /**
  * Maximum root retry attempts when a bundled wait-mode PostgreSQL `NOWAIT`
@@ -182,6 +187,18 @@ function isClearTableDrainConflictError(error: unknown): boolean {
   );
 }
 
+type SchemaWriteOpener = NonNullable<GraphBackend["schemaWriteTransaction"]>;
+
+// An evidence slot distinct from the ordinary schemaWriteTransaction member key.
+const ROOT_SCHEMA_WRITE_OPENER: unique symbol = Symbol("rootSchemaWriteOpener");
+
+/** Records the exact PostgreSQL opener that owns the enclosing transaction. */
+export function registerOwnedSchemaWriteOpener(
+  opener: SchemaWriteOpener,
+): void {
+  recordBundledMemberFunction(ROOT_SCHEMA_WRITE_OPENER, opener);
+}
+
 /**
  * Retries a root transaction unit whose bundled wait-mode PostgreSQL `NOWAIT`
  * table drain hit contention (`55P03`): after the failed transaction has
@@ -193,13 +210,22 @@ function isClearTableDrainConflictError(error: unknown): boolean {
  * {@link TransactionConflictError} preserving the underlying driver cause.
  * When no zero-lock waiter was supplied (e.g. a backend over a caller-owned
  * transaction), the first attempt's conflict error propagates immediately.
+ * An exact root schema-write opener can report an ordinary terminal conflict
+ * even before the waiter is registered. Registering the waiter also provides
+ * root ownership evidence. A waiter failure spends no extra claim attempt.
  */
 export async function runWithTableDrainRetry<T>(
   operation: string,
   runAttempt: (
     onDrainWaiter: (waiter: () => Promise<void>) => void,
   ) => Promise<T>,
+  target: object,
+  opener?: unknown,
 ): Promise<T> {
+  const ownsSchemaWrite = isTrustedBundledMember(
+    ROOT_SCHEMA_WRITE_OPENER,
+    opener,
+  );
   for (let attempt = 1; ; attempt += 1) {
     let waitForContendedDrain: (() => Promise<void>) | undefined;
     try {
@@ -207,11 +233,16 @@ export async function runWithTableDrainRetry<T>(
         waitForContendedDrain = waiter;
       });
     } catch (error) {
+      if (waitForContendedDrain === undefined && !ownsSchemaWrite) throw error;
       if (
-        !isClearTableDrainConflictError(error) ||
-        waitForContendedDrain === undefined
+        waitForContendedDrain === undefined ||
+        !isClearTableDrainConflictError(error)
       ) {
-        throw error;
+        throw reportOwnedTransactionFailure(error, {
+          operation,
+          attempts: attempt,
+          target,
+        });
       }
       if (attempt >= MAX_TABLE_DRAIN_ATTEMPTS) {
         throw markRetryableConflictError(
@@ -224,7 +255,15 @@ export async function runWithTableDrainRetry<T>(
           ),
         );
       }
-      await waitForContendedDrain();
+      try {
+        await waitForContendedDrain();
+      } catch (waitError) {
+        throw reportOwnedTransactionFailure(waitError, {
+          operation,
+          attempts: attempt,
+          target,
+        });
+      }
     }
   }
 }

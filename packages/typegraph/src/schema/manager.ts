@@ -7,7 +7,12 @@
  * - Auto-migration for safe changes
  * - Error reporting for breaking changes
  */
+import { statementExecutionVerdict } from "../backend/capabilities/resolve";
 import { assertEdgeMatchIdentityBackendSupport } from "../backend/edge-match-identity";
+import {
+  runWithTableDrainRetry,
+  type TableDrainParams,
+} from "../backend/schema-clear-fence";
 import {
   countSchemaKindRows,
   populatedSchemaKinds,
@@ -46,6 +51,7 @@ import {
   resolveSchemaCommitCapture,
   withIdentityDdlRaceRetry,
 } from "../identity/schema-transition";
+import { IDENTITY_ENABLEMENT_OPERATION } from "../identity/service-read";
 import {
   createSqlSchema,
   requireSqlSchema,
@@ -982,6 +988,20 @@ type SchemaCommitPreflightStep =
   | ((target: OperationScoped<SchemaCommitPreflightBackend>) => Promise<void>)
   | undefined;
 
+// Only TypeGraph's precomputed schema CAS and its own preflight are
+// replayable here. A refused drain has to release the whole transaction
+// before waiting. Caller-owned handles never supply a root waiter.
+function runIdentityCommitAttempt(
+  backend: GraphBackend,
+  run: (
+    onDrainWaiter: NonNullable<TableDrainParams["onDrainWaiter"]>,
+  ) => Promise<SchemaVersionRow>,
+): Promise<SchemaVersionRow> {
+  return withIdentityDdlRaceRetry(() =>
+    runWithTableDrainRetry(IDENTITY_ENABLEMENT_OPERATION, run, backend),
+  );
+}
+
 /**
  * A composed schema-commit preflight, and its identity step: run under the
  * operation the preflight's transaction entered. The other steps receive that
@@ -990,6 +1010,7 @@ type SchemaCommitPreflightStep =
  */
 type SchemaCommitPreflightFunction = (
   operation: Operation<SchemaCommitPreflightBackend>,
+  onDrainWaiter?: TableDrainParams["onDrainWaiter"],
 ) => Promise<void>;
 
 /**
@@ -1100,9 +1121,10 @@ export function composeSchemaCommitPreflight(
   const identity = steps.identity;
   return async (
     operation: Operation<SchemaCommitPreflightBackend>,
+    onDrainWaiter,
   ): Promise<void> => {
     for (const step of defined) await step(operation.backend);
-    await identity?.(operation);
+    await identity?.(operation, onDrainWaiter);
   };
 }
 
@@ -1283,7 +1305,7 @@ async function initializeSchemaImpl<G extends GraphDef>(
   // precomputed and immutable, and the CAS still decides correctness — if a
   // writer really did commit in between, the retry surfaces `StaleVersionError`
   // instead of silently succeeding.
-  return withIdentityDdlRaceRetry(() =>
+  return runIdentityCommitAttempt(backend, (onDrainWaiter) =>
     commitWithPreflight(
       commit,
       async (
@@ -1291,7 +1313,7 @@ async function initializeSchemaImpl<G extends GraphDef>(
       ) => {
         const operation = enterOperation(openTransactionSession(transaction));
         await edgeMatchIdentityPreflight?.run(operation.backend);
-        await preflight(operation);
+        await preflight(operation, onDrainWaiter);
       },
     ),
   );
@@ -1747,6 +1769,7 @@ async function prepareIdentitySchemaCommit<G extends GraphDef>(
     },
     {
       enablement: options.enablement,
+      statements: statementExecutionVerdict(backend),
       droppedNodeKinds: options.droppedNodeKinds ?? [],
       provisionDerivedRelations: provisioning.provisionInCommit,
       // Resolved against the ROOT `GraphBackend` — available here, not inside
@@ -1755,7 +1778,7 @@ async function prepareIdentitySchemaCommit<G extends GraphDef>(
       capture: resolveSchemaCommitCapture(backend, options.historyEnabled),
     },
   );
-  return (operation) => preflight(operation);
+  return preflight;
 }
 
 /**
@@ -1989,11 +2012,14 @@ export async function commitNewSchemaVersionWithPreflight<G extends GraphDef>(
     currentVersion,
     previous,
   );
-  return withIdentityDdlRaceRetry(() =>
+  return runIdentityCommitAttempt(backend, (onDrainWaiter) =>
     commitWithPreflight(
       commit,
       (transaction: StoreTransactionBackend<SchemaCommitPreflightBackend>) =>
-        plan.run(enterOperation(openTransactionSession(transaction))),
+        plan.run(
+          enterOperation(openTransactionSession(transaction)),
+          onDrainWaiter,
+        ),
     ),
   );
 }

@@ -79,15 +79,10 @@
  *   (gating the import's claim on `capabilities.execution.interactiveTransactions` too) would stop a
  *   real snapshot export from being refused mid-import on a mixed-profile
  *   connection, which is the far likelier pairing.
- * - RESIDUAL GAP: the lease's population is INTERCHANGE STREAMS. Ordinary
- *   long-lived frames on the same serialized connection — a `store.transaction`
- *   held across awaits by application code, `schemaWriteTransaction` (the
- *   provenance claim, the identity DDL fence), `store.evolve()` — neither hold
- *   nor consult it, so one of those opening while an export snapshot is live
- *   on the same connection blocks or wedges without a typed error, exactly as
- *   any two of them always have. Representing every long-lived frame here is a
- *   different, larger contract (a connection-wide frame lease); the streams
- *   are covered because they are the pairing users actually compose.
+ * - The connection queue owns ordinary frames. It checks the lease when a
+ *   frame starts because an export may suspend while the consumer issues
+ *   another operation outside the producer's async context. Waiting there
+ *   could block the only caller able to advance or close the iterator.
  *
  * ## Inventory of serialized resources
  *
@@ -776,6 +771,11 @@ function streamLeaseResource(backend: GraphBackend): object | undefined {
     return audit.identityLeaseResource;
   }
   return undefined;
+}
+
+/** A suspended export can only advance when its consumer resumes it. */
+export function hasSnapshotLease(resource: object): boolean {
+  return ACTIVE_SERIALIZED_STREAMS.get(resource) === "export-snapshot";
 }
 
 export function acquireSerializedStreamLease(

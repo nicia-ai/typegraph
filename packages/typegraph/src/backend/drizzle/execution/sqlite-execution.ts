@@ -11,6 +11,7 @@ import {
 
 import { CompilerInvariantError, ConfigurationError } from "../../../errors";
 import { isSqlFragment } from "../../../query/sql-fragment";
+import type { ConnectionQueue } from "../../serialized-execution-queue";
 import { rejectSyncError, RESOLVED_VOID_PROMISE } from "../../sync-promise";
 import { classifyDispatchSql } from "../../transaction-gate";
 import {
@@ -22,6 +23,7 @@ import {
 import { type AdapterScope, executionForScope } from "./execution-scope";
 import {
   createSqliteHandleDispatch,
+  queueHandleDispatch,
   returnsLazySqliteRaw,
   type SqliteHandleDispatch,
 } from "./handle-dispatch";
@@ -154,6 +156,8 @@ export type SqliteExecutionProfileHints = Readonly<{
 }>;
 
 type SqliteExecutionAdapterOptions = Readonly<{
+  rootQueue?: ConnectionQueue;
+  skipProbes?: boolean;
   profileHints?: SqliteExecutionProfileHints;
   statementCacheMax?: number;
   /**
@@ -290,6 +294,7 @@ export type SqliteExecutionAdapter = SqliteDispatchAdapter &
      * transaction, so it is the execution the adapter rests on that sends
      * it, even while a transaction backend has the adapter on loan.
      */
+    openFrameTransaction: SqliteHandleDispatch["openTransaction"];
     runFrame: (statement: SqliteFrameStatement) => Promise<void>;
   }>;
 
@@ -832,9 +837,12 @@ export function createSqliteExecutionAdapter(
   // closed) none is sent: each detection keeps the fallback it takes when
   // its probe cannot be answered.
   const probeExecution =
-    isExecutionTransactionRefused(restingExecution) ? undefined : (
-      ROOT_EXECUTION
-    );
+    (
+      options.skipProbes === true ||
+      isExecutionTransactionRefused(restingExecution)
+    ) ?
+      undefined
+    : ROOT_EXECUTION;
   const hostedPlatform = detectHostedPlatform(db);
   const isSync = detectSyncProfile(
     db,
@@ -1057,9 +1065,15 @@ export function createSqliteExecutionAdapter(
       }
     : compiledSurfaceMembers(sqliteClient)),
   };
-  defineSurfaceMember(surfacePrototype, "handle", (source) =>
-    createSqliteHandleDispatch(source, db),
-  );
+  defineSurfaceMember(surfacePrototype, "handle", (source) => {
+    const handle = createSqliteHandleDispatch(source, db);
+    const queue = options.rootQueue;
+    // A loan gets its own fixed source. The general handle must not acquire
+    // the loan's authority merely because both use the same adapter.
+    return source === execution && queue !== undefined ?
+        queueHandleDispatch(handle, queue)
+      : handle;
+  });
   if (atomicBatchClient !== undefined) {
     const batchClient = atomicBatchClient;
     defineSurfaceMember(
@@ -1184,6 +1198,10 @@ export function createSqliteExecutionAdapter(
   // The adapter's own surface, on its cell, with the frame entry only it has.
   const adapter = Object.create(surfacePrototype) as SqliteExecutionAdapter;
   registerAdapterExecution(adapter, execution);
+  Object.defineProperty(adapter, "openFrameTransaction", {
+    value: <Tx, T>(run: (tx: Tx) => Promise<T>, config?: object) =>
+      frameDispatch().openTransaction(run, config),
+  });
   Object.defineProperty(adapter, "runFrame", {
     value: runFrame,
     enumerable: true,

@@ -66,6 +66,7 @@ import { createDataKeyedBag } from "../utils/object";
 import { carriesEngineSqlState } from "../utils/sql-errors";
 import {
   type BundledExecuteStatementFunction,
+  bundledHeldBindingSource,
   isBundledFrozenStrategyObject,
   isFastBundledCommandPort,
   isTrustedBundledCommandPort,
@@ -2168,7 +2169,11 @@ function bindBundledMemberMethod(
 }
 
 function buildBundledGatePrototype(raw: TransactionBackend): object {
-  const shapeToken = getLazyBackendShapeToken(raw);
+  // A held binding replaces members in place without adding or omitting
+  // keys. Share only the prototype. Each getter reads its own carrier.
+  const shapeToken = getLazyBackendShapeToken(
+    bundledHeldBindingSource(raw) ?? raw,
+  );
   if (shapeToken !== undefined) {
     const cachedByToken = BUNDLED_GATE_PROTOTYPES_BY_TOKEN.get(shapeToken);
     if (cachedByToken !== undefined) return cachedByToken;

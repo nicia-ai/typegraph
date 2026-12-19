@@ -105,7 +105,6 @@ import { getSearchableFields } from "../fulltext-sync";
 import {
   edgeInsertDispatch,
   nodeInsertDispatch,
-  observeNodeInsert,
   runInsertBatch,
   runInsertBatchReturning,
   runInsertIfAbsent,
@@ -457,14 +456,8 @@ export type NodeWriteSession = Readonly<{
     schemaFence: SchemaWriteFenceParams,
   ) => Promise<NodeRow | undefined>;
   createNodeNoReturn: (work: NodeCreateWork) => Promise<void>;
-  createNodes: (
-    work: readonly NodeCreateWork[],
-    hasFrameObligations?: boolean,
-  ) => Promise<readonly NodeRow[]>;
-  createNodesNoReturn: (
-    work: readonly NodeCreateWork[],
-    hasFrameObligations?: boolean,
-  ) => Promise<void>;
+  createNodes: (work: readonly NodeCreateWork[]) => Promise<readonly NodeRow[]>;
+  createNodesNoReturn: (work: readonly NodeCreateWork[]) => Promise<void>;
   reviseNode: (
     work: NodeUpdateWork,
     fences: NodeUpdateFences,
@@ -593,26 +586,16 @@ export function createWriteSession(
   const writeContext = createNodeWriteContext(ctx, lock, frame);
   let cachedNodeDispatch: ReturnType<typeof nodeInsertDispatch> | undefined;
   const getNodeDispatch = (): ReturnType<typeof nodeInsertDispatch> =>
-    (cachedNodeDispatch ??= nodeInsertDispatch(target, frame));
-  function batchInsertDispatch(
-    work: readonly NodeCreateWork[],
-    hasFrameObligations: boolean,
-  ) {
-    return nodeInsertDispatch(
-      target,
-      frame,
-      hasFrameObligations ||
-        work.some(
-          (item) =>
-            item.claimPlan.entries.length > 0 || hasPortableProjection(item),
-        ),
-    );
-  }
+    (cachedNodeDispatch ??= nodeInsertDispatch(target, "single"));
 
-  function assertPortableCreate(work: readonly NodeCreateWork[]): void {
-    if (transactionMode !== "none") return;
+  // Only the no-transaction branch proves that the portable insert has
+  // no projection work. A declined command alone establishes nothing.
+  function assertPortableCreate(
+    work: readonly NodeCreateWork[],
+  ): "check-projections" | "no-projections" {
+    if (transactionMode !== "none") return "check-projections";
     const first = work[0];
-    if (first === undefined) return;
+    if (first === undefined) return "no-projections";
     if (work.some((item) => hasPortableProjection(item))) {
       refusePortableNodeProjections(target, first.params);
     }
@@ -621,7 +604,7 @@ export function createWriteSession(
     const postInsertClaims =
       claims.length > 0 &&
       claims.every((claim) => claim.placement === "post-insert");
-    if (work.length <= 1 && !postInsertClaims) return;
+    if (work.length <= 1 && !postInsertClaims) return "no-projections";
     if (target.capabilities.execution.interactiveTransactions)
       throw new AutocommitWriteRequiresTransaction();
     throw new UnsupportedBackendCapabilityError(
@@ -748,13 +731,7 @@ export function createWriteSession(
       const insert = target.insertNodeIfAbsentWithSchemaFence;
       if (insert === undefined) return;
       assertPortableCreate([work]);
-      const row = await observeNodeInsert(
-        frame,
-        [work.params],
-        insert,
-        () => insert(work.params, schemaFence),
-        { didWrite: (row) => row !== undefined },
-      );
+      const row = await insert(work.params, schemaFence);
       if (row === undefined) return;
       await applyNodeInsertSyncFans(writeContext, work.sideEffects, target);
       return row;
@@ -766,19 +743,18 @@ export function createWriteSession(
         work.projections,
       );
       const inserted = await (async (): Promise<
-        Readonly<{ row: NodeRow | undefined; projectionsFused: boolean }>
+        Readonly<{ row: NodeRow | undefined; checkProjections: boolean }>
       > => {
-        const insertPortableNode = async (): Promise<NodeRow | undefined> => {
+        const insertPortableNode = async () => {
           const insert = target.insertNodeWithSchemaFence;
-          if (insert === undefined) return;
-          assertPortableCreate([work]);
-          return observeNodeInsert(
-            frame,
-            [work.params],
-            insert,
-            () => insert(work.params, schemaFence),
-            { didWrite: (row) => row !== undefined },
-          );
+          if (insert === undefined)
+            return { row: undefined, checkProjections: false };
+          const projectionWork = assertPortableCreate([work]);
+          const row = await insert(work.params, schemaFence);
+          return {
+            row,
+            checkProjections: projectionWork === "check-projections",
+          };
         };
         if (projectionFusionEligible) {
           const command: NodeCreateCommand = {
@@ -802,30 +778,20 @@ export function createWriteSession(
                 command,
               );
               if (result.outcome === "rejected") {
-                return { row: undefined, projectionsFused: false };
+                return { row: undefined, checkProjections: false };
               }
               if (result.outcome === "unsupported") {
-                return {
-                  row: await insertPortableNode(),
-                  projectionsFused: false,
-                };
+                return insertPortableNode();
               }
-              return { row: result.row, projectionsFused: true };
+              return { row: result.row, checkProjections: false };
             },
           );
         }
-        return { row: await insertPortableNode(), projectionsFused: false };
+        return insertPortableNode();
       })();
-      const { row, projectionsFused } = inserted;
-      if (row === undefined) return;
-      await applyNodeInsertSyncFans(
-        writeContext,
-        {
-          ...work.sideEffects,
-          ...(projectionsFused ? { projectionsFused: true } : {}),
-        },
-        target,
-      );
+      const { row, checkProjections } = inserted;
+      if (row !== undefined && checkProjections)
+        await applyNodeInsertSyncFans(writeContext, work.sideEffects, target);
       return row;
     },
 
@@ -837,7 +803,7 @@ export function createWriteSession(
       await applyNodeInsertSyncFans(writeContext, work.sideEffects, target);
     },
 
-    createNodes: async (work, hasFrameObligations = false) => {
+    createNodes: async (work) => {
       assertPortableCreate(work);
       const rows = await withNodeCreateClaimsBatch(
         writeContext,
@@ -845,7 +811,7 @@ export function createWriteSession(
         target,
         () =>
           runInsertBatchReturning(
-            batchInsertDispatch(work, hasFrameObligations),
+            nodeInsertDispatch(target),
             work.map((item) => item.params),
           ),
       );
@@ -857,7 +823,7 @@ export function createWriteSession(
       return rows;
     },
 
-    createNodesNoReturn: async (work, hasFrameObligations = false) => {
+    createNodesNoReturn: async (work) => {
       assertPortableCreate(work);
       await withNodeCreateClaimsBatch(
         writeContext,
@@ -865,7 +831,7 @@ export function createWriteSession(
         target,
         () =>
           runInsertBatch(
-            batchInsertDispatch(work, hasFrameObligations),
+            nodeInsertDispatch(target),
             work.map((item) => item.params),
           ),
       );

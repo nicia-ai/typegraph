@@ -235,6 +235,23 @@ function carryDerivedCommandPortMetadata(
   }
 }
 
+type MapBackendOwnMember = (key: PropertyKey, value: unknown) => unknown;
+
+function mappedOwnMemberReader(
+  base: object,
+  mapMember: MapBackendOwnMember,
+): (property: PropertyKey) => unknown {
+  const mapped = new Map<PropertyKey, unknown>();
+  return (property) => {
+    if (mapped.has(property)) return mapped.get(property);
+    const value: unknown = Reflect.get(base, property, base);
+    if (!Object.hasOwn(base, property)) return value;
+    const member = mapMember(property, value);
+    mapped.set(property, member);
+    return member;
+  };
+}
+
 /**
  * Decorates a backend with overlay members without copying it.
  *
@@ -262,6 +279,7 @@ function deriveBackendInternal<
   overrides: ExactBackendOverlay<T, O>,
   preserveAtomicSession: boolean,
   immutable = false,
+  mapOwnMember?: MapBackendOwnMember,
 ): T {
   const derivedCapabilities = deriveExecutionCapabilities(
     base,
@@ -280,6 +298,11 @@ function deriveBackendInternal<
     return Object.hasOwn(overrides, property);
   }
 
+  const readMappedMember =
+    mapOwnMember === undefined ? undefined : (
+      mappedOwnMemberReader(base, mapOwnMember)
+    );
+
   const decoratedBackend = new Proxy(decorationShell, {
     get(_targetObject, property) {
       if (property === "capabilities" && derivedCapabilities !== undefined) {
@@ -288,7 +311,9 @@ function deriveBackendInternal<
       if (hasOverlayProperty(property)) {
         return Reflect.get(overrides, property, overrides);
       }
-      return Reflect.get(base, property, base);
+      return readMappedMember === undefined ?
+          Reflect.get(base, property, base)
+        : readMappedMember(property);
     },
 
     has(_targetObject, property) {
@@ -323,9 +348,19 @@ function deriveBackendInternal<
         return { ...descriptor, configurable: true };
       }
       const descriptor = Reflect.getOwnPropertyDescriptor(base, property);
-      return descriptor === undefined ? undefined : (
-          { ...descriptor, configurable: true }
-        );
+      if (descriptor === undefined) return;
+      if (readMappedMember === undefined) {
+        return { ...descriptor, configurable: true };
+      }
+      // A descriptor exposes the same held value as a property read. The
+      // lazy source can describe an unbuilt property with an accessor, even
+      // though the fully materialized binding exposes a data property.
+      return {
+        configurable: true,
+        enumerable: descriptor.enumerable ?? false,
+        writable: descriptor.writable ?? true,
+        value: readMappedMember(property),
+      };
     },
 
     set(_targetObject, property, value) {
@@ -399,6 +434,8 @@ export function carryBackendEvidenceForGate<T extends object>(
  * evidence from the base session; it never accepts replacement evidence.
  * Member wrappers must forward the underlying predicate and lock arguments
  * unchanged so the base node-update precondition remains valid.
+ * A mapper requires an immutable factory-owned source. It maps own members
+ * when their values are read and keeps the mapped values for this binding.
  *
  * @internal
  */
@@ -408,13 +445,17 @@ export function deriveTransactionSessionBackend<
 >(
   base: T,
   overrides: ExactBackendOverlay<T, O>,
-  options?: Readonly<{ immutable?: boolean }>,
+  options?: Readonly<
+    | { immutable?: boolean; mapOwnMember?: undefined }
+    | { immutable: true; mapOwnMember: MapBackendOwnMember }
+  >,
 ): T {
   return deriveBackendInternal(
     base,
     overrides,
     true,
     options?.immutable === true,
+    options?.mapOwnMember,
   );
 }
 

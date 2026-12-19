@@ -29,9 +29,9 @@ import {
 } from "../../../errors";
 import type { SqlFragment } from "../../../query/sql-fragment";
 import {
+  bindCallerTransactionState,
   type NativeTransactionState,
   resolveNativeTransactionState,
-  resolveNativeTransactionStateOfHandle,
 } from "../../../store/native-transaction-state";
 import {
   attachLazyBackendExecution,
@@ -39,6 +39,7 @@ import {
 } from "../../lazy-backend";
 import type { NativeHandle } from "../../native-transaction-handle";
 import { nativeTransactionRegistry } from "../../native-transaction-registry";
+import type { SerializedExecutionQueue } from "../../serialized-execution-queue";
 import { transactionRefusal } from "../../transaction-decision";
 import {
   admitDispatch,
@@ -222,13 +223,10 @@ export function mintBoundTransactionExecution(
 export function adoptCallerTransaction(
   handle: NativeHandle,
 ): TransactionExecution {
-  const engineOpen =
-    handle.kind === "pinned" ? handle.isOpen
-    : handle.kind === "connection" ? handle.isTransactionOpen
-    : undefined;
+  const { native, engineOpen } = bindCallerTransactionState(handle);
   return createRecord(
     "transaction",
-    resolveNativeTransactionStateOfHandle(handle),
+    native,
     undefined,
     engineOpen,
   ) as unknown as TransactionExecution;
@@ -637,7 +635,31 @@ export function admitThenDispatch<T>(
   statement: DispatchStatement,
   send: () => T,
   passesThrough?: (error: unknown) => boolean,
-): T {
+): T;
+// Only asynchronous root sends may wait for connection ownership. A
+// transaction send must start in the same turn as its admission.
+export function admitThenDispatch<T>(
+  execution: Execution,
+  statement: DispatchStatement,
+  send: () => Promise<T>,
+  queue: SerializedExecutionQueue | undefined,
+): Promise<T>;
+export function admitThenDispatch<T>(
+  execution: Execution,
+  statement: DispatchStatement,
+  send: () => T,
+  options?: SerializedExecutionQueue | ((error: unknown) => boolean),
+): T | Promise<unknown> {
+  if (typeof options === "object") {
+    if (isTransactionExecution(execution)) {
+      throw new CompilerInvariantError(
+        "A transaction dispatch cannot acquire the root connection queue.",
+      );
+    }
+    // The queue overload accepts only Promise-returning sends.
+    return options.runExclusive(send as () => Promise<unknown>);
+  }
+  const passesThrough = options;
   const kind = admitStatement(execution, statement);
   if (kind === undefined) return send();
   let result: T;
@@ -650,7 +672,7 @@ export function admitThenDispatch<T>(
     throw error;
   }
   return isThenable(result) ?
-      (classifyRejection(execution, kind, result, passesThrough) as T)
+      classifyRejection(execution, kind, result, passesThrough)
     : result;
 }
 

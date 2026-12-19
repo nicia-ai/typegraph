@@ -1,0 +1,68 @@
+# Transaction execution and ownership
+
+## Decision
+
+Graph definitions describe valid entities. A Store resolves policies and reusable write behavior. A native
+transaction owns its pinned connection, isolation observations, locks and pending effects. An operation
+supplies inputs and receives a result. Reusing behavior across transactions must preserve that separation.
+
+A serialized driver resource has one queue across wrappers. A root statement takes a slot until its dispatch
+settles. A transaction takes the slot before opening and releases it after commit or rollback settles. A
+pinned statement uses the transaction's existing gate. Making it queue behind a root statement that needs the
+same slot would deadlock. Independent pool checkouts can proceed concurrently.
+
+Async context detects a submission that would wait for itself. Only the current live acquisition counts.
+Without context, contention on an active connection is refused. An export can suspend outside its producer's
+context, so the holder also records whether the frame serves a snapshot. Finish the iterator or call its
+return method before reusing the connection.
+
+Use transaction-bound collections inside callbacks. Use the adapter's witnessed native handle for adoption. A
+root operation refuses to enter a caller's active SQLite or PostgreSQL transaction when the driver reports
+that state. Drivers without a transaction status signal require the caller to keep raw transactions separate.
+Supply a shared resource declaration for serialized drivers the adapter cannot identify. A declaration does
+not attest to a live transaction.
+
+When SQLite uses manual BEGIN and exposes a transaction status probe, TypeGraph gives the callback a
+distinct Drizzle view for that transaction. Building a backend over this view binds it to the same session.
+A new root over the original database still uses the connection queue. Once the callback returns, new
+Store and bound backend calls are refused while admitted calls finish. A new manual BEGIN through the
+view is refused. Use the existing transaction for the rest of the operation.
+
+Keep raw SQL, prepared statements and driver references within the callback. A separately extracted driver
+is under application control. For a caller-owned SQLite transaction, bind after BEGIN and discard
+the binding before COMMIT or ROLLBACK. An idle observation or a new TypeGraph BEGIN permanently retires
+earlier bindings on that connection. SQLite's open flag cannot detect a raw COMMIT or ROLLBACK followed
+by another raw BEGIN between observations. Leave transaction control to the opener.
+
+An immutable bundled backend can bind methods as they are requested. Each extracted method retains its
+original session and holds admission until its whole operation settles, including gaps between statements.
+Custom ports keep their binding-time snapshot. Reusable recorded methods look up the live capture through
+their own view.
+
+PostgreSQL batches lock the distinct endpoints in canonical order before changing cardinality claims or
+sending split inserts. A single claim-free insert can lock its own complete set. Input order still governs
+returned rows. Applications that compose several writes in an explicit transaction must order those writes
+consistently.
+
+A PostgreSQL batch creating nodes with caller-supplied IDs and unique claims can still deadlock with a
+concurrent single create. Locking existing rows cannot reserve absent IDs. The batch may hold a claim while
+waiting to insert an ID that the other operation inserted before requesting that claim. The same crossing
+occurs on 0.76. A root batch reports a transaction conflict with the original database error and one attempt.
+Retry the complete operation after rollback. An application transaction must be retried by its owner.
+
+## Adding an adapter
+
+1. Identify a physical serialized resource or prove that each checkout is independent. Describe how a native
+   handle is witnessed, pinned and invalidated. Refuse an unprovable guarantee before dispatch.
+2. Route direct, schema, metadata, prepared and transaction paths through the appropriate admission owner.
+   Verify closure, rollback, cancellation and wrapper sharing with driver traces.
+3. Observe isolation and lock acquisition on the executing session. Cover the entire operation, including
+   chunk boundaries. Keep SQL dialect differences in the shared compiler's adapter.
+4. Report authoritative mutation outcomes. Refusing a fused operation must leave storage unchanged so the
+   portable path can run completely. Compare result rows, history, sidecars and failure paths.
+5. Preserve the original cause when classifying conflicts. Retry only a complete eligible transaction whose
+   failure is known. A caller-owned transaction remains the caller's responsibility. An uncertain commit
+   requires reconciliation before replay.
+6. Exercise the shared integration suite and the ownership, session, surface lifetime and lock order
+   contracts in [the testing guide](TESTING.md#formal-specs). Include a failing control for every newly
+   claimed guarantee.

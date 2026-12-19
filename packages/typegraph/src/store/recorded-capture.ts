@@ -1476,6 +1476,7 @@ function createRecordedTransactionBackend(
   schema: SqlSchema,
   owner: TransactionSession,
   surfaceSlot: RecordedWriteSurfaceSlot | undefined,
+  heldBinding: object | undefined,
 ): Readonly<{ overlay: OperationBackend; binding: RecordedSessionBinding }> {
   // One advisory-lock round trip per graph per transaction: the memo is
   // the binding's, so a lock path taken through any operation of the bound
@@ -1533,7 +1534,7 @@ function createRecordedTransactionBackend(
   // transaction, as before; both run the same member functions.
   const surface =
     surfaceSlot === undefined ? undefined : (
-      resolveRecordedWriteSurface(surfaceSlot, target)
+      resolveRecordedWriteSurface(surfaceSlot, target, heldBinding)
     );
   const overlayMembers =
     surface === undefined ?
@@ -1607,6 +1608,7 @@ export function createRecordedTransactionScope<
   // The Store's long-lived recorded write surfaces. Absent, every
   // transaction builds its own write members.
   surfaceSlot?: RecordedWriteSurfaceSlot,
+  heldBinding?: object,
 ): RecordedTransactionScope {
   const flushTarget: OperationBackend = operation.backend;
   if (flushTarget !== target && !isBackendDerivedFrom(flushTarget, target)) {
@@ -1632,6 +1634,7 @@ export function createRecordedTransactionScope<
     resolvedSchema,
     owner,
     surfaceSlot,
+    heldBinding,
   );
   bindRecordedSession(owner, binding);
   const graphLocks = requireDefined(binding.capture).graphLocks;
@@ -1790,15 +1793,14 @@ export function createRecordedBackend(
   backend: GraphBackend,
   schema?: SqlSchema,
   graphId?: string,
+  // One slot covers both ways the Store opens capture, including adoption.
+  surfaceSlot = createRecordedWriteSurfaceSlot(),
 ): GraphBackend {
   assertCapturableBackend(backend);
   // Resolved ONCE, here, into a closure local threaded to every capture path
   // this overlay opens (ruling B8 spec item 2): the autocommit-wrapped single
   // write below and the multi-statement `transaction` override further down.
   const batchPointRead = batchPointReadVerdict(backend);
-  // This Store's long-lived recorded write surfaces, one per bundled base
-  // shape, shared by every transaction this overlay opens.
-  const surfaceSlot = createRecordedWriteSurfaceSlot();
   const capture = <T>(
     fn: (target: OperationBackend) => Promise<T>,
   ): Promise<T> =>

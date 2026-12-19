@@ -9,7 +9,9 @@ import { createLocalSqliteBackend } from "@nicia-ai/typegraph/adapters/drizzle/s
 import type BetterSqlite3 from "better-sqlite3";
 import { describe, expect, it } from "vitest";
 
-import { createStoreWithSchema } from "../../src";
+import { createAdapterStoreWithSchema, type GraphBackend } from "../../src";
+import { createSqliteBackend } from "../../src/backend/drizzle/sqlite";
+import { createGate } from "../concurrency-utils";
 import {
   FAULT_SWEEP,
   graph,
@@ -28,10 +30,10 @@ import { SessionTrace } from "./session-trace";
 
 async function openSession() {
   const { backend, db } = createLocalSqliteBackend();
-  const [store] = await createStoreWithSchema(graph, backend);
+  const [store] = await createAdapterStoreWithSchema(graph, backend);
   const database = (db as unknown as { $client: BetterSqlite3.Database })
     .$client;
-  return { store, database };
+  return { store, backend, database };
 }
 
 async function runScenario(scenario: Scenario) {
@@ -51,6 +53,58 @@ async function runScenario(scenario: Scenario) {
 }
 
 describe("TransactionSession conformance (SQLite)", () => {
+  it("refuses a new built-backend call after callback return while a prior adoption drains", async () => {
+    const { store, backend, database } = await openSession();
+    await seed(store);
+    const trace = new SessionTrace(sqliteTap(database), {});
+    const release = createGate();
+    const admitted = createGate();
+    const returned = createGate();
+    let held: Promise<unknown> | undefined;
+    let late: (() => Promise<unknown>) | undefined;
+    type Calls = Readonly<{
+      built: GraphBackend;
+      hold: () => Promise<unknown>;
+    }>;
+    const result = trace.run<Calls>(
+      (body) =>
+        backend.transactionWithNative((_target, native) =>
+          body({
+            built: createSqliteBackend(native),
+            hold: () =>
+              store.withRecordedTransaction(native, async () => {
+                admitted.open();
+                await release.opened;
+              }),
+          }),
+        ),
+      async (calls) => {
+        await calls.built.getNode(graph.id, "Person", "p1");
+        held = calls.hold();
+        await Promise.race([held, admitted.opened]);
+        late = () => calls.built.getNode(graph.id, "Person", "p2");
+        returned.open();
+      },
+    );
+    try {
+      await Promise.race([returned.opened, result]);
+      await new Promise<void>((resolve) => {
+        setImmediate(resolve);
+      });
+      if (late === undefined)
+        throw new Error("The callback did not open the adoption");
+      expect(database.inTransaction).toBe(true);
+      await expect(late()).rejects.toMatchObject({
+        code: "TRANSACTION_CLOSED",
+      });
+    } finally {
+      release.open();
+      await held;
+    }
+    expect(await result).toMatchObject({ committed: true });
+    expect(trace.check()).toMatchObject({ status: "conforms" });
+  });
+
   it.each(SCENARIOS)("$name", async (scenario) => {
     const { trace, result } = await runScenario(scenario);
     const { expected, actual } = verdicts(

@@ -605,14 +605,21 @@ it.skipIf(inject("coverageEnabled"))(
             measured.counts.adapters,
             `${label}.adapters`,
           ).toBeLessThanOrEqual(base.counts.adapters);
-          // Admissions and driver probe reads are exactly this tree's: one
-          // admission per physical dispatch on a bound slot, and no D2′
-          // reads on a trusted-only transaction beyond those dff93bcc made.
+          // Each bound physical dispatch still pays exactly one admission.
           expect(measured.counts.admissions, `${label}.admissions`).toBe(
             head.counts.admissions,
           );
+          // The historical fixtures resolved a live owner twice per close
+          // (identity, then savepoint). canCloseNativeTransactionCalls reads
+          // both facts from one observation. The driver closes each opened
+          // transaction, and an explicit Store callback also seals its calls.
+          // Keep both original fixtures and charge exactly that difference.
+          const duplicateProbes =
+            dialect === "sqlite" ?
+              (head.counts.executions ?? 0) * (cell.includes(".tx") ? 2 : 1)
+            : 0;
           expect(measured.counts.probeReads, `${label}.probeReads`).toBe(
-            head.counts.probeReads,
+            head.counts.probeReads - duplicateProbes,
           );
           // One transaction execution record per transaction the write
           // opens, none for a write that opens none (design §C: +1 record).
@@ -622,7 +629,7 @@ it.skipIf(inject("coverageEnabled"))(
           expect(
             measured.counts.probeReads,
             `${label}.probeReads over base`,
-          ).toBeGreaterThanOrEqual(base.counts.probeReads);
+          ).toBeGreaterThanOrEqual(base.counts.probeReads - duplicateProbes);
           // Sampled allocations are reported, and guarded only against a
           // gross regression: sampling moves a cell by more than the control
           // spread between runs of one tree (a dozen gate-and-adapter samples

@@ -28,6 +28,7 @@ import type {
 } from "drizzle-orm/sqlite-core";
 
 import { isSqlFragment } from "../../../query/sql-fragment";
+import type { SerializedExecutionQueue } from "../../serialized-execution-queue";
 import { rejectSyncError } from "../../sync-promise";
 import type { AnyPgDatabase, AnyPgTransaction } from "./postgres-execution";
 import type { AnySqliteDatabase } from "./sqlite-execution";
@@ -432,4 +433,28 @@ export function transactionBackendHandleDispatch(
   db: AnySqliteDatabase,
 ): SqliteHandleDispatch {
   return createSqliteHandleDispatch(requireTransactionExecution(backend), db);
+}
+
+/**
+ * These dispatchers are plain bags of promise-returning methods, including
+ * overloaded selects. Preserve each method's argument/result pairing and
+ * start the original dispatch only after admission.
+ */
+export function queueHandleDispatch<
+  Handle extends PostgresHandleDispatch | SqliteHandleDispatch,
+>(handle: Handle, queue: SerializedExecutionQueue): Handle {
+  return Object.fromEntries(
+    Object.entries<(...args: readonly unknown[]) => Promise<unknown>>(
+      handle as Record<
+        string,
+        (...args: readonly unknown[]) => Promise<unknown>
+      >,
+    ).map(([key, member]) => [
+      key,
+      (...args: readonly unknown[]) => {
+        const send = () => Reflect.apply(member, handle, args);
+        return queue.runExclusive(send);
+      },
+    ]),
+  ) as Handle;
 }

@@ -183,18 +183,21 @@ describe.each(["sqlite", "pglite"] as const)(
       "matches history=%s",
       async (history) => {
         await fc.assert(
-          fc.asyncProperty(workloadCommands(8, dialect), async (commands) => {
-            const workload: Workload = {
-              dialect,
-              history,
-              steps: await materializeCommands(commands),
-            };
-            const [previous, current] = await Promise.all([
-              runPrevious(workload),
-              runWorkload(runtime, workload),
-            ]);
-            await previousReleaseOracle(workload, current, previous);
-          }),
+          fc.asyncProperty(
+            workloadCommands(8, dialect, "previous"),
+            async (commands) => {
+              const workload: Workload = {
+                dialect,
+                history,
+                steps: await materializeCommands(commands),
+              };
+              const [previous, current] = await Promise.all([
+                runPrevious(workload),
+                runWorkload(runtime, workload),
+              ]);
+              await previousReleaseOracle(workload, current, previous);
+            },
+          ),
           { numRuns: propertyRuns({ ci: 3, local: 3 }) },
         );
       },

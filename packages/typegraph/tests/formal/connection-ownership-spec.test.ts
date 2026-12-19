@@ -10,6 +10,11 @@ import path from "node:path";
 import { check } from "everystate";
 import { describe, expect, it } from "vitest";
 
+import {
+  OWNERSHIP_INVARIANTS,
+  selectInvariants,
+} from "./connection-ownership-trace";
+
 const SPEC_DIR = path.resolve(import.meta.dirname, "../../specs");
 const SPEC_MODULES = {
   ConnectionOwnership: readFileSync(
@@ -30,16 +35,6 @@ function readConfig(design: Design): string {
 
 function withMutant(config: string, mutant: string): string {
   return config.replace(/Mutant = "none"/, `Mutant = "${mutant}"`);
-}
-
-function onlyInvariant(config: string, invariant: string): string {
-  return config
-    .split("\n")
-    .filter(
-      (line) =>
-        !line.startsWith("INVARIANT ") || line === `INVARIANT ${invariant}`,
-    )
-    .join("\n");
 }
 
 function checkSpec(config: string) {
@@ -82,6 +77,11 @@ const MUTANTS: readonly MutantExpectation[] = [
 ];
 
 describe("ConnectionOwnership spec", () => {
+  it("targets every ownership invariant with a violating mutant", () => {
+    const covered = new Set(MUTANTS.flatMap((mutant) => mutant.violates));
+    expect(covered).toEqual(new Set(OWNERSHIP_INVARIANTS));
+  });
+
   for (const design of DESIGNS) {
     it(`holds every invariant under the ${design} design`, () => {
       const result = checkSpec(readConfig(design));
@@ -95,7 +95,9 @@ describe("ConnectionOwnership spec", () => {
       for (const invariant of violates) {
         it(`catches mutant ${mutant} under ${design} with ${invariant}`, () => {
           const result = checkSpec(
-            onlyInvariant(withMutant(readConfig(design), mutant), invariant),
+            selectInvariants(withMutant(readConfig(design), mutant), [
+              invariant,
+            ]),
           );
           expect({ status: result.status, name: result.name }).toEqual({
             status: "invariant",

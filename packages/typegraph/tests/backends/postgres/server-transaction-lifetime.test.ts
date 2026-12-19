@@ -8,6 +8,7 @@ import { z } from "zod";
 
 import {
   createAdapterStoreWithSchema,
+  createStore,
   defineGraph,
   defineNode,
 } from "../../../src";
@@ -112,6 +113,25 @@ describe.skipIf(!process.env["POSTGRES_URL"])(
           async (_target, native) => {
             const binding = store.withTransaction(native);
             const engine = createPostgresBackend(native);
+            // A nested savepoint cannot restart the outer snapshot. Refuse
+            // replay before opening it or invoking an application callback.
+            const nested = createStore(graph, engine);
+            const nestedCallback = vi.fn(() => Promise.resolve("ok"));
+            const sends = logQuery.mock.calls.length;
+            await expect(
+              nested.transaction(nestedCallback, {
+                retry: { attempts: 2 },
+              }),
+            ).rejects.toMatchObject({
+              details: { code: "TRANSACTION_RETRY_REQUIRES_ROOT" },
+            });
+            expect(nestedCallback).not.toHaveBeenCalled();
+            expect(logQuery.mock.calls.length).toBe(sends);
+            expect(
+              await nested.transaction(nestedCallback, {
+                retry: { attempts: 1 },
+              }),
+            ).toBe("ok");
             const adopted = backend.adoptTransaction(native);
             const count = binding.nodes.Marker.count;
             await binding.nodes.Marker.create({ value: "sentinel" });

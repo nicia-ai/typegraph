@@ -9,9 +9,10 @@
  *
  * The engine records which native transaction each binding runs on, so the
  * Store sessions of one native transaction share one state
- * (`session.native`) on every driver, including better-sqlite3, whose
- * handle is the long-lived database: the cases below pin that the state is
- * shared within one transaction and never carried into the next.
+ * (`session.native`). On better-sqlite3, TypeGraph exposes a distinct view
+ * for each manual BEGIN using the connection's transaction status probe.
+ * The cases below pin that state is shared within one transaction and never
+ * carried into the next.
  *
  * A savepoint is not a transaction of its own: one the engine opens resolves
  * the enclosing transaction's state on every driver that has one. A caller's
@@ -259,12 +260,9 @@ export function registerNativeTransactionHandleProbeTests(
       );
       const afterwards = [observeRetained(), observeRetained()];
       const perBegin = PER_BEGIN_NATIVE_DRIVERS.has(context.driver);
-      // With TypeGraph as owner, native callback settlement also proves the
-      // end on server PostgreSQL. The SQLite connection itself is reusable.
-      const refusesEnded = perBegin;
       expect(second.current).not.toBe(first.state);
-      // On better-sqlite3 the retained handle is the database, which inside
-      // the next transaction is that transaction's handle.
+      // A per-BEGIN handle stays tied to its original transaction. A shared
+      // connection handle can resolve the transaction currently open on it.
       expect({
         driver: context.driver,
         refusedEnded: second.retained === "closed",
@@ -272,13 +270,12 @@ export function registerNativeTransactionHandleProbeTests(
         retainedIsCurrent: second.retained === second.current,
       }).toEqual({
         driver: context.driver,
-        refusedEnded: refusesEnded,
+        refusedEnded: perBegin,
         retainedIsFirst: false,
         retainedIsCurrent: !perBegin,
       });
-      // After both ended: the database object, outside any transaction the
-      // engine opened, identifies none. Pinned drivers still refuse the
-      // ended native generation before creating a binding.
+      // An idle shared connection identifies no transaction. Per-BEGIN
+      // handles still refuse to bind after their own transaction ends.
       expect({
         driver: context.driver,
         firstTransaction: afterwards.map((state) => state === first.state),
@@ -289,7 +286,7 @@ export function registerNativeTransactionHandleProbeTests(
         driver: context.driver,
         firstTransaction: [false, false],
         secondTransaction: [false, false],
-        refusedEnded: [refusesEnded, refusesEnded],
+        refusedEnded: [perBegin, perBegin],
         shared: false,
       });
     });

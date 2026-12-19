@@ -423,6 +423,11 @@ function hasWitnessedTransactionEnded(handle: object): boolean {
   );
 }
 
+/** Only the exact view minted for a probed manual BEGIN carries its token. */
+export function isConnectionTransactionView(handle: object): boolean {
+  return nativeTransactionRegistry.tokenProbes.get(handle) !== undefined;
+}
+
 /** Whether the witnessed handle or connection-token owner has settled. */
 export function isAdoptedTransactionClosed(
   handle: object,
@@ -434,7 +439,10 @@ export function isAdoptedTransactionClosed(
     );
   return (
     hasWitnessedTransactionEnded(handle) ||
-    tokenProbe?.adoptedSettlement === true
+    tokenProbe?.adoptedSettlement === true ||
+    (nativeTransaction !== undefined &&
+      nativeTransactionRegistry.endedIdentities.has(nativeTransaction) &&
+      INTERVAL_PROBES.has(nativeTransaction))
   );
 }
 
@@ -452,6 +460,8 @@ export function isBoundAdoptedTransactionClosed(backend: object): boolean {
  * A connection-level flag alone cannot identify which transaction ended.
  */
 export function assertNativeAdoptionLive(handle: NativeHandle): void {
+  if (isConnectionTransactionView(handle.handle) && !isTokenLive(handle.handle))
+    throw new TransactionClosedError();
   if (
     handle.kind === "connection" ||
     identifyNativeTransaction(handle) !== undefined
@@ -533,7 +543,7 @@ export function usesObservedAdoptionInterval(
 export function recordNativeTransactionHandle(
   backend: object,
   handle: NativeHandle,
-): void {
+): (() => boolean) | undefined {
   const nativeTransaction = resolveNativeTransactionOfHandle(handle);
   if (nativeTransaction !== undefined) {
     const record: BoundTransactionRecord = {
@@ -545,6 +555,25 @@ export function recordNativeTransactionHandle(
       activeAdoptionCapture.record = record;
     }
   }
+  return boundTransactionProbe(handle, nativeTransaction);
+}
+
+/**
+ * Select liveness at bind time, for both an adoption and a backend built
+ * over a caller's handle. A connection observed idle while binding cannot
+ * acquire a future transaction just because its flag later reads true.
+ */
+export function boundTransactionProbe(
+  handle: NativeHandle,
+  identity: object | undefined,
+): (() => boolean) | undefined {
+  if (handle.kind === "pinned") return handle.isOpen;
+  if (handle.kind !== "connection") return undefined;
+  if (identity !== undefined)
+    return INTERVAL_PROBES.get(identity) ?? handle.isTransactionOpen;
+  if (handle.detected && handle.isTransactionOpen !== undefined)
+    return () => false;
+  return handle.isTransactionOpen;
 }
 
 /** Marks only the recorded SQLite token of an adopted binding. */
@@ -555,6 +584,19 @@ export function markAdoptedTransactionSettlement(adopted: object): void {
   const tokenProbe =
     nativeTransactionRegistry.tokenProbes.get(nativeTransaction);
   if (tokenProbe !== undefined) tokenProbe.adoptedSettlement = false;
+}
+
+/**
+ * Both idle and a successful new BEGIN prove that an observed interval has
+ * ended. Removing its lookup alone would leave previously issued bindings
+ * able to use the next transaction's open flag as their own.
+ */
+export function retireObservedInterval(connection: object): void {
+  const intervals = nativeTransactionRegistry.observedConnectionIntervals;
+  const interval = intervals.get(connection);
+  if (interval === undefined) return;
+  nativeTransactionRegistry.endedIdentities.add(interval);
+  intervals.delete(connection);
 }
 
 /**
@@ -576,14 +618,20 @@ function identifyUnprovenConnectionHandle(
   const intervals = nativeTransactionRegistry.observedConnectionIntervals;
   const open = observeConnectionTransaction(handle.isTransactionOpen);
   if (open === false) {
-    intervals.delete(handle.connection);
+    retireObservedInterval(handle.connection);
     return undefined;
   }
   const existing = intervals.get(handle.connection);
   if (existing !== undefined || open !== true) return existing;
   const identity = Object.freeze({});
   intervals.set(handle.connection, identity);
-  INTERVAL_PROBES.set(identity, handle.isTransactionOpen);
+  const { connection, isTransactionOpen } = handle;
+  INTERVAL_PROBES.set(identity, () => {
+    if (intervals.get(connection) !== identity) return false;
+    if (isTransactionOpen()) return true;
+    retireObservedInterval(connection);
+    return false;
+  });
   return identity;
 }
 
@@ -622,6 +670,28 @@ export function recordEngineSavepoint(
 }
 
 /**
+ * A single prototype per manual SQLite opener. Drizzle methods read their
+ * session through the receiver, so even a retained method called on an old
+ * view must check that view before it can reach the driver. A separately
+ * extracted driver or prepared statement stays under the caller's control.
+ */
+export function connectionTransactionPrototype<T extends object>(
+  database: T,
+): T {
+  return new Proxy(database, {
+    get(target, key, receiver: object) {
+      if (
+        (key === "session" || key === "$client" || key === "query") &&
+        isConnectionTransactionView(receiver) &&
+        !isTokenLive(receiver)
+      )
+        throw new TransactionClosedError();
+      return Reflect.get(target, key, receiver) as unknown;
+    },
+  });
+}
+
+/**
  * A new identity for one transaction the engine is about to open on a
  * connection-level handle. `probe` is how the driver confirms the transaction
  * is still open; `undefined` when it cannot, and the token is then never
@@ -629,8 +699,21 @@ export function recordEngineSavepoint(
  */
 export function createNativeTransactionToken(
   probe: ConnectionTransactionProbe | undefined,
+): object;
+export function createNativeTransactionToken<T extends object>(
+  probe: ConnectionTransactionProbe,
+  database: T,
+): T;
+export function createNativeTransactionToken(
+  probe: ConnectionTransactionProbe | undefined,
+  database?: object,
 ): object {
-  const token = Object.freeze({});
+  // A manual BEGIN has no Drizzle transaction object. Use the token itself
+  // as a read-through view of the database when the driver can verify the
+  // session. A peer retaining the original database never earns this proof.
+  const token: object = Object.freeze(
+    database === undefined ? {} : (Object.create(database) as object),
+  );
   nativeTransactionRegistry.tokenProbes.set(token, probe);
   return token;
 }
@@ -650,9 +733,7 @@ export async function publishConnectionNativeTransaction<T>(
 ): Promise<T> {
   const probe = nativeTransactionRegistry.tokenProbes.get(token);
   if (probe !== undefined) {
-    nativeTransactionRegistry.observedConnectionIntervals.delete(
-      probe.connection,
-    );
+    retireObservedInterval(probe.connection);
     nativeTransactionRegistry.publishedTokens.set(probe.connection, token);
   }
   try {
@@ -669,28 +750,31 @@ export async function publishConnectionNativeTransaction<T>(
   }
 }
 
-/**
- * The native transaction `backend` runs on: the record of the nearest link of
- * its derivation chain that has one, or `undefined` when no link does or the
- * nearest record is a token that is no longer live.
- */
+/** Resolve one live record for all facts a decision needs from the same generation. */
+function liveBinding(backend: object): BoundTransactionRecord | undefined {
+  const bound = readBoundTransactionRecord(backend);
+  if (bound === undefined) return undefined;
+  if (bound.handle !== undefined && isAdoptedTransactionClosed(bound.handle))
+    return undefined;
+  return liveIdentity(bound.nativeTransaction) === undefined ? undefined : (
+      bound
+    );
+}
+
+/** The native transaction of the nearest live binding in the derivation chain. */
 export function resolveNativeTransactionHandle(
   backend: object,
 ): object | undefined {
-  const bound = readBoundTransactionRecord(backend);
-  if (bound === undefined) return undefined;
-  if (bound.handle !== undefined && isAdoptedTransactionClosed(bound.handle)) {
-    return undefined;
-  }
-  return liveIdentity(bound.nativeTransaction);
+  return liveBinding(backend)?.nativeTransaction;
 }
 
-/** Whether the backend is bound over a driver's savepoint, rather than its transaction. */
-export function isEngineSavepointBinding(backend: object): boolean {
-  const handle = resolveBoundTransactionHandle(backend);
+/** Only the live owner can seal a transaction. A nested savepoint shares its owner's state. */
+export function canCloseNativeTransactionCalls(backend: object): boolean {
+  const bound = liveBinding(backend);
   return (
-    handle !== undefined &&
-    nativeTransactionRegistry.engineSavepoints.has(handle)
+    bound !== undefined &&
+    (bound.handle === undefined ||
+      !nativeTransactionRegistry.engineSavepoints.has(bound.handle))
   );
 }
 

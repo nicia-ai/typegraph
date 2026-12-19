@@ -35,6 +35,7 @@ import type { EvolutionPlan } from "../../../src/schema";
 import type { EvolvedTransactionOptions } from "../../../src/store/evolution";
 import type { AdapterStore } from "../../../src/store-entry";
 import { requireDefined } from "../../../src/utils/presence";
+import { PER_BEGIN_NATIVE_DRIVERS } from "../../helpers/native-transaction-handles";
 import type { IntegrationTestContext } from "./test-context";
 
 const Person = defineNode("AdoptedPerson", {
@@ -496,7 +497,7 @@ export function registerAdoptedEvolutionIntegrationTests(
       await expect(
         adopt(endedTransaction, graph.id, { waitBudgetMs: 1000 }),
       ).rejects.toBeInstanceOf(
-        backend.dialect === "postgres" ?
+        PER_BEGIN_NATIVE_DRIVERS.has(context.driver) ?
           TransactionClosedError
         : ConfigurationError,
       );

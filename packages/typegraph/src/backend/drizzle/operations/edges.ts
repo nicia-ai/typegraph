@@ -7,6 +7,7 @@ import {
   resolveStatedValidityLowerBound,
 } from "../../../utils/date";
 import { requireDefined } from "../../../utils/presence";
+import { ENDPOINT_LOCK_REFUSAL } from "../../../utils/sql-errors";
 import type {
   AtomicEdgeConvergenceEntry,
   AtomicEdgeDeleteBatchInput,
@@ -138,13 +139,13 @@ export function liveEndpointLockOrder(
   params: Pick<InsertEdgeParams, "fromKind" | "fromId" | "toKind" | "toId">,
 ): readonly string[] {
   return (
-    compareNodeRowLockTargets(
-      { kind: params.fromKind, id: params.fromId },
-      { kind: params.toKind, id: params.toId },
-    ) <= 0 ?
+      compareNodeRowLockTargets(
+        { kind: params.fromKind, id: params.fromId },
+        { kind: params.toKind, id: params.toId },
+      ) <= 0
+    ) ?
       LIVE_ENDPOINT_ALIASES
-    : ["to_node", "from_node"]
-  );
+    : ["to_node", "from_node"];
 }
 
 /**
@@ -182,7 +183,8 @@ type OrderedBatchEndpoints =
 function formatPgTextArray(values: readonly string[]): string {
   return `{${values
     .map(
-      (value) => `"${value.replaceAll("\\", "\\\\").replaceAll('"', String.raw`\"`)}"`,
+      (value) =>
+        `"${value.replaceAll("\\", "\\\\").replaceAll('"', String.raw`\"`)}"`,
     )
     .join(",")}}`;
 }
@@ -201,9 +203,7 @@ function resolveOrderedBatchEndpoints(
   >[],
   schemaFenceGraphId: string,
 ): OrderedBatchEndpoints {
-  const singleGraphId = rows.every(
-    (row) => row.graphId === schemaFenceGraphId,
-  );
+  const singleGraphId = rows.every((row) => row.graphId === schemaFenceGraphId);
   if (singleGraphId) {
     const rawTargets: NodeRowLockTarget[] = [];
     for (const row of rows) {
@@ -911,9 +911,10 @@ export function buildAtomicConvergeEdges(
     }),
     sql`, `,
   );
-  const graphIdRef = orderedEndpoints.singleGraphId ?
-    sql.raw('"schema_fence"."graph_id"')
-  : qualifiedColumn("input_rows", edges.graphId);
+  const graphIdRef =
+    orderedEndpoints.singleGraphId ?
+      sql.raw('"schema_fence"."graph_id"')
+    : qualifiedColumn("input_rows", edges.graphId);
   const pgFence = sql`
     SELECT
       ${schemaVersions.graphId} AS "graph_id",
@@ -1278,6 +1279,59 @@ function buildSqliteInsertEdgesBatchWithSchemaFenceStatement(
   `;
 }
 
+function buildBatchEdgeSchemaFencePrefix(
+  tables: Tables,
+  timestamp: string,
+  schemaFence: SchemaWriteFenceParams,
+  schemaLockClause: SQL,
+): SQL {
+  const { edges, schemaVersions } = tables;
+  return sql`
+    WITH "schema_fence" AS MATERIALIZED (
+      SELECT
+        ${schemaVersions.graphId} AS "graph_id",
+        ${schemaVersions.version},
+        ${castBoundValueForColumn(edges.createdAt, timestamp)} AS "ts"
+      FROM ${schemaVersions}
+      WHERE ${schemaVersions.graphId} = ${schemaFence.graphId}
+        AND ${schemaVersions.version} = ${schemaFence.expectedVersion}
+        AND ${schemaVersions.isActive} = TRUE
+      ${schemaLockClause}
+    ),
+  `;
+}
+
+/**
+ * Holds the entire operation's live endpoints in canonical order before its
+ * separate INSERT or claim statements. Even an empty INSERT fires statement
+ * triggers. Keep this a SELECT, with a server-side assertion that aborts the
+ * closed program before a later snapshot can introduce an absent endpoint.
+ * Cast the result of the CASE so the invalid value is evaluated only on
+ * refusal. A stale schema leaves the existing version check in charge.
+ */
+export function buildLockEdgeBatchEndpointsWithSchemaFence(
+  tables: Tables,
+  dialect: SqlDialect,
+  params: readonly InsertEdgeParams[],
+  timestamp: string,
+  schemaFence: SchemaWriteFenceParams,
+  schemaLockClause: SQL,
+  endpointLock: RowLockClause,
+): SQL | undefined {
+  if (!DIALECT_LOCKS_BATCH_ENDPOINTS[dialect]) return;
+  const ordered = resolveOrderedBatchEndpoints(params, schemaFence.graphId);
+  return sql`
+    ${buildBatchEdgeSchemaFencePrefix(tables, timestamp, schemaFence, schemaLockClause)}
+    ${buildLockedBatchEndpointsCte(tables, ordered, endpointLock)}
+    SELECT CAST(CASE
+      WHEN EXISTS (SELECT 1 FROM "schema_fence")
+        AND (SELECT COUNT(*) FROM "locked_endpoints") < ${sql.raw(String(ordered.count))}
+      THEN ${sql.raw("'" + ENDPOINT_LOCK_REFUSAL + "'")}
+      ELSE '1'
+    END AS integer) AS "locked"
+  `;
+}
+
 function buildInsertEdgesBatchWithSchemaFenceStatement(
   tables: Tables,
   dialect: SqlDialect,
@@ -1288,7 +1342,7 @@ function buildInsertEdgesBatchWithSchemaFenceStatement(
   endpointLock: RowLockClause,
   returning: boolean,
 ): SQL {
-  const { edges, schemaVersions } = tables;
+  const { edges } = tables;
   const inputColumns = edgeInputColumns(edges);
   const postimages = params.map((edgeParams) =>
     atomicEdgeCreatePostimage(edgeParams, timestamp),
@@ -1343,9 +1397,10 @@ function buildInsertEdgesBatchWithSchemaFenceStatement(
   const allNullValidTo = postimages.every(
     (postimage) => postimage.storedUpperBound === undefined,
   );
-  const graphIdRef = orderedEndpoints.singleGraphId ?
-    sql.raw('"schema_fence"."graph_id"')
-  : qualifiedColumn("input_rows", edges.graphId);
+  const graphIdRef =
+    orderedEndpoints.singleGraphId ?
+      sql.raw('"schema_fence"."graph_id"')
+    : qualifiedColumn("input_rows", edges.graphId);
   const hoistedColumnExprs = new Map<object, SQL>([
     [edges.createdAt, sql.raw('"schema_fence"."ts"')],
     [edges.updatedAt, sql.raw('"schema_fence"."ts"')],
@@ -1441,17 +1496,8 @@ function buildInsertEdgesBatchWithSchemaFenceStatement(
     sql`, `,
   );
   return sql`
-    WITH "schema_fence" AS MATERIALIZED (
-      SELECT
-        ${schemaVersions.graphId} AS "graph_id",
-        ${schemaVersions.version},
-        ${castBoundValueForColumn(edges.createdAt, timestamp)} AS "ts"
-      FROM ${schemaVersions}
-      WHERE ${schemaVersions.graphId} = ${schemaFence.graphId}
-        AND ${schemaVersions.version} = ${schemaFence.expectedVersion}
-        AND ${schemaVersions.isActive} = TRUE
-      ${schemaLockClause}
-    ), ${buildLockedBatchEndpointsCte(tables, orderedEndpoints, endpointLock)},
+    ${buildBatchEdgeSchemaFencePrefix(tables, timestamp, schemaFence, schemaLockClause)}
+    ${buildLockedBatchEndpointsCte(tables, orderedEndpoints, endpointLock)},
     "input_rows" (${pgInputColumnList}) AS (
       VALUES ${sql.join(pgValues, sql`, `)}
     )

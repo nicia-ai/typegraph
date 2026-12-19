@@ -1,4 +1,7 @@
-import { type BATCH_POINT_READ } from "../backend/capabilities/bundle-registry";
+import {
+  type BATCH_POINT_READ,
+  type STATEMENT_EXECUTION,
+} from "../backend/capabilities/bundle-registry";
 import { resolveRecordedTimeOwnership } from "../backend/capabilities/recorded-time-ownership";
 import {
   batchPointReadVerdict,
@@ -9,6 +12,7 @@ import {
   resolveWriteFencePlan,
 } from "../backend/capabilities/write-fence";
 import { ownSchemaDdl } from "../backend/native-transaction-release";
+import type { TableDrainParams } from "../backend/schema-clear-fence";
 import {
   type GraphBackend,
   type IdentityTableNames,
@@ -36,6 +40,7 @@ import {
   graphCapturesRecordedHistory,
   lockRecordedGraphWrite,
   type RecordedTransactionScope,
+  runRecordedTransactionSavepoint,
   transactionOwnsSqliteWriteLock,
   withRecordedIdentityMutationTarget,
 } from "../store/recorded-capture";
@@ -702,13 +707,17 @@ export function identitySchemaCommitPreflight<G extends GraphDef>(
   ctx: Omit<IdentityRebuildContext<G>, "backend">,
   options: Readonly<{
     enablement: boolean;
+    statements?: BundleVerdictOf<typeof STATEMENT_EXECUTION>;
     droppedNodeKinds?: readonly string[];
     provisionDerivedRelations?: readonly string[];
     /** See {@link SchemaCommitCapture}; absent means the commit captures nothing. */
     capture?: SchemaCommitCapture | undefined;
   }>,
-): (operation: Operation<SchemaCommitPreflightBackend>) => Promise<void> {
-  return async (operation: Operation<SchemaCommitPreflightBackend>) => {
+): (
+  operation: Operation<SchemaCommitPreflightBackend>,
+  onDrainWaiter?: TableDrainParams["onDrainWaiter"],
+) => Promise<void> {
+  return async (operation, onDrainWaiter) => {
     const target = operation.backend;
     await provisionDerivedRelationsInCommit(
       target,
@@ -741,7 +750,26 @@ export function identitySchemaCommitPreflight<G extends GraphDef>(
         ctx.graphId,
       );
       if (options.enablement) {
-        await lockIdentityEnablementNodes(target, ctx.schema);
+        const statements = options.statements;
+        await lockIdentityEnablementNodes(
+          target,
+          ctx.schema,
+          statements?.supported ?
+            {
+              graphId: ctx.graphId,
+              onDrainWaiter,
+              statements,
+              runSavepoint: (name, scope) =>
+                runRecordedTransactionSavepoint(
+                  operation,
+                  target,
+                  statements,
+                  name,
+                  async () => ({ action: "release", value: await scope() }),
+                ),
+            }
+          : undefined,
+        );
         // Enablement must not ADOPT rows the rebuild below cannot see. A database
         // that was identity-enabled before, disabled, and then evolved can hold
         // assertions for kinds this schema never registers; they would stay

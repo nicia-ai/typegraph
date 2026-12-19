@@ -17,6 +17,7 @@ import {
   nativeTransactionRegistry,
   type TransactionSurfaceFunctions,
 } from "./native-transaction-registry";
+import type { TransactionBackend } from "./types";
 
 type AnyFunction = (...args: readonly unknown[]) => unknown;
 export type BundledExecuteStatementFunction = (
@@ -39,6 +40,43 @@ const BUNDLED_SUB_OBJECT_KEYS: ReadonlySet<PropertyKey> = new Set([
  * created for. Weakly held so transactions are freely garbage-collected.
  */
 const BUNDLED_MEMBER_KEYS = nativeTransactionRegistry.bundledMemberKeys;
+
+/**
+ * The exact immutable admission wrapper retains the member shape of its
+ * bundled source. Copies and caller-derived wrappers have no entry.
+ */
+const BUNDLED_HELD_SOURCES = new WeakMap<object, TransactionBackend>();
+
+/** Records the adapter's freshly built immutable admission wrapper. */
+export function registerBundledHeldBindingSource(
+  binding: object,
+  source: TransactionBackend,
+): void {
+  BUNDLED_HELD_SOURCES.set(binding, source);
+}
+
+/**
+ * Returns the shape source of an exact held binding. When a caller has
+ * unwrapped an engine gate, require that exact gate to derive directly from
+ * the binding before allowing its shape through.
+ */
+export function bundledHeldBindingSource(
+  binding: object,
+  gate?: object,
+): TransactionBackend | undefined {
+  if (
+    gate !== undefined &&
+    nativeTransactionRegistry.derivationSources.get(gate) !== binding
+  ) {
+    return;
+  }
+  return BUNDLED_HELD_SOURCES.get(binding);
+}
+
+/** Whether this exact binding retains its bundled lazy source's shape. */
+export function hasBundledHeldBindingSource(binding: object): boolean {
+  return BUNDLED_HELD_SOURCES.has(binding);
+}
 
 /**
  * Private savepoint control providers captured at bundled backend construction,

@@ -19,6 +19,7 @@ import {
 } from "../../core/temporal";
 import { CompilerInvariantError, ConfigurationError } from "../../errors";
 import { typeGraphGlobalSymbol } from "../../utils/global-symbol";
+import { sha256Hex } from "../../utils/hash";
 import { isSqlFragment, sql, type SqlFragment } from "../sql-fragment";
 
 const SQL_SCHEMA_BRAND: unique symbol = typeGraphGlobalSymbol("sql-schema-v1");
@@ -190,6 +191,27 @@ export abstract class SqlSchema implements SqlSchemaFields {
 }
 
 class SqlSchemaDescriptor extends SqlSchema {
+  // This deterministic digest belongs to the immutable physical table set.
+  // Never cache the database's origin, which may rotate on the same schema.
+  #recordedNamespace?: string;
+
+  static async recordedAnchorOwner(
+    schema: SqlSchema,
+    origin: string,
+  ): Promise<GraphAllocationOwner> {
+    // Another package copy may own the descriptor. Its table names still
+    // have the same canonical encoding, but its private slot is inaccessible.
+    const local = #recordedNamespace in schema ? schema : undefined;
+    if (local !== undefined && local.#recordedNamespace !== undefined)
+      return { origin, namespace: local.#recordedNamespace };
+    const namespace = await sha256Hex(
+      JSON.stringify([schema.tables.nodes, schema.tables.recordedClock]),
+      16,
+    );
+    if (local !== undefined) local.#recordedNamespace = namespace;
+    return { origin, namespace };
+  }
+
   declare readonly [SQL_SCHEMA_BRAND]: true;
   readonly tables: ResolvedSqlTableNames;
   readonly nodesTable: SqlFragment;
@@ -233,6 +255,10 @@ class SqlSchemaDescriptor extends SqlSchema {
     Object.freeze(this);
   }
 }
+
+/** Internal allocation owner for the current schema and live database origin. */
+export const recordedAnchorOwner =
+  SqlSchemaDescriptor.recordedAnchorOwner.bind(SqlSchemaDescriptor);
 
 /**
  * Default table names matching the standard TypeGraph schema.

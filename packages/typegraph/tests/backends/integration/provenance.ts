@@ -410,12 +410,9 @@ async function runCallerStatement(
 }
 
 /**
- * Runs `body` on a transaction the caller begins, as an application that
- * adopts its own transaction does. On better-sqlite3 that is a `BEGIN` on the
- * connection, whose handle identifies the connection and not the
- * transaction, so no adoption of it is proven to share another's state. On
- * every other driver the caller's transaction runs on a handle of its own
- * (`src/backend/native-transaction-handle.ts`), which proves it.
+ * Exercise a caller-owned transaction through the original Drizzle
+ * database on better-sqlite3. A managed callback view expires when that
+ * callback settles. Other drivers lend the active transaction directly.
  */
 async function inCallerTransaction<T>(
   context: IntegrationTestContext,
@@ -425,11 +422,7 @@ async function inCallerTransaction<T>(
   if (context.driver !== "better-sqlite3") {
     return backend.transactionWithNative((_target, native) => body(native));
   }
-  // The drizzle handle over the connection, kept past the transaction that
-  // handed it out: a statement on it runs on whatever the connection has.
-  const connection = await backend.transactionWithNative((_target, native) =>
-    Promise.resolve(native),
-  );
+  const connection = context.getSqliteDatabase();
   await runCallerStatement(connection, "BEGIN");
   try {
     const result = await body(connection);

@@ -1,3 +1,5 @@
+import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
+
 import type { GraphBackend, GraphDef } from "../../../src";
 import type { PostgresTableNames } from "../../../src/backend/drizzle/schema/postgres";
 import type {
@@ -158,6 +160,8 @@ export type IntegrationTestContext = Readonly<{
    * backend rather than through the pre-built store.
    */
   getBackend: () => AdapterBackend<unknown>;
+  /** The better-sqlite3 lane's root Drizzle database for caller-owned SQL. */
+  getSqliteDatabase: () => BetterSQLite3Database;
   /** Creates an independently-owned backend for branch working copies. */
   createIsolatedBackend: () => Promise<AdapterBackend<unknown>>;
   createStore: <G extends GraphDef>(

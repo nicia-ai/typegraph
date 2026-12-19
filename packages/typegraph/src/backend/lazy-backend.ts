@@ -21,6 +21,7 @@
 import { CompilerInvariantError } from "../errors";
 import {
   type BundledExecuteStatementFunction,
+  bundledHeldBindingSource,
   recordBundledMemberFunction,
   recordBundledMemberValue,
   registerLazyBundledSavepointResolver,
@@ -380,6 +381,26 @@ export function unmutatedBundledLazyBackendShape(
     return undefined;
   }
   return target[LAZY_STATE]?.meta?.resolveShapeToken(target);
+}
+
+/** Verifies the gate's derivation and returns its immutable source's shape token. */
+export function bundledHeldBindingShape(
+  binding: object,
+  gate: object,
+): object | undefined {
+  const source = bundledHeldBindingSource(binding, gate);
+  return source === undefined ? undefined : (
+      unmutatedBundledLazyBackendShape(source)
+    );
+}
+
+/** Checks defined members of the exact held source without exposing its functions. */
+export function bundledHeldBindingMemberChecker(
+  binding: object,
+  gate: object,
+): ((key: string) => boolean) | undefined {
+  const source = bundledHeldBindingSource(binding, gate);
+  return source === undefined ? undefined : createDefinedMemberChecker(source);
 }
 
 /**

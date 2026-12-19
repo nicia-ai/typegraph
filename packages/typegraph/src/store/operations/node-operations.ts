@@ -282,6 +282,7 @@ import {
 import {
   assertAtomicDeleteSchemaFenceMatched,
   nodeProjectionFamilies,
+  reportAtomicProgramFailure,
   resolveAtomicNodeBatchExecutor,
   resolveAtomicNodeDeleteBatchExecutor,
   resolveAtomicNodeReplacementBatchProgram,
@@ -3258,6 +3259,8 @@ export async function executeNodeReplacementBatch<G extends GraphDef>(
     return unsupportedResolvedMutationSet();
   }
   const returnedRows = await withAtomicNodeClaimTranslation(
+    backend,
+    "node.bulkReplaceById",
     preparedCreates,
     () =>
       executor({
@@ -3296,21 +3299,28 @@ export async function executeNodeReplacementBatch<G extends GraphDef>(
 }
 
 async function withAtomicNodeClaimTranslation<TResult>(
+  backend: StatementBackend,
+  operation: string,
   preparedCreates: readonly NodeCreatePrepared[],
   execute: () => Promise<TResult>,
 ): Promise<TResult> {
   try {
     return await execute();
   } catch (error) {
-    refuseNodeCreateClaimError(error, {
-      entries: preparedCreates.flatMap(
-        (prepared) => prepared.claimPlan.entries,
-      ),
-      claims: preparedCreates.flatMap((prepared) => prepared.claimPlan.claims),
-      verdicts: preparedCreates.flatMap(
-        (prepared) => prepared.claimPlan.verdicts,
-      ),
-    });
+    refuseNodeCreateClaimError(
+      reportAtomicProgramFailure(backend, operation, error),
+      {
+        entries: preparedCreates.flatMap(
+          (prepared) => prepared.claimPlan.entries,
+        ),
+        claims: preparedCreates.flatMap(
+          (prepared) => prepared.claimPlan.claims,
+        ),
+        verdicts: preparedCreates.flatMap(
+          (prepared) => prepared.claimPlan.verdicts,
+        ),
+      },
+    );
   }
 }
 
@@ -6503,6 +6513,8 @@ export async function executeNodeCreateNoReturnBatch<G extends GraphDef>(
         expectedVersion: requireDefined(ctx.schemaVersion),
       };
       const insertedCount = await withAtomicNodeClaimTranslation(
+        backend,
+        "node.bulkInsert",
         preparedCreates,
         () =>
           withAlreadyExistsTranslation("node", () =>
@@ -6604,10 +6616,6 @@ export async function executeNodeCreateNoReturnBatch<G extends GraphDef>(
       await withAlreadyExistsTranslation("node", () =>
         session.createNodesNoReturn(
           partition.inserts.map((prepared) => nodeCreateWork(prepared)),
-          ctx.identity !== undefined ||
-            ctx.revisionTrackingEnabled ||
-            partition.resurrections.length > 0 ||
-            preparedCompositionEdges.length > 0,
         ),
       );
       for (const prepared of partition.resurrections) {
@@ -6681,6 +6689,8 @@ export async function executeNodeCreateBatch<G extends GraphDef>(
         expectedVersion: requireDefined(ctx.schemaVersion),
       };
       const returnedRows = await withAtomicNodeClaimTranslation(
+        backend,
+        "node.bulkCreate",
         preparedCreates,
         () =>
           withAlreadyExistsTranslation("node", () =>
@@ -6809,11 +6819,6 @@ export async function executeNodeCreateBatch<G extends GraphDef>(
       const inserted = await withAlreadyExistsTranslation("node", () =>
         session.createNodes(
           partition.inserts.map((prepared) => nodeCreateWork(prepared)),
-          ctx.identity !== undefined ||
-            ctx.revisionTrackingEnabled ||
-            partition.resurrections.length > 0 ||
-            preparedCompositionEdges.length > 0 ||
-            pairedUpdates.length > 0,
         ),
       );
       const resurrected: BackendNodeRow[] = [];

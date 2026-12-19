@@ -38,6 +38,7 @@ import {
   isDuplicatePrimaryKeyError,
   isDuplicateUniqueIndexError,
   isEdgeMatchIdentityStorageUnavailableError,
+  isEndpointLockRefusal,
   isMissingTableError,
   isNotNullColumnViolation,
   type PrimaryKeyRelation,
@@ -102,9 +103,7 @@ import {
   resolveEdgeEndpointIds,
   resolveHeterogeneousEdgeRead,
 } from "../edge-endpoint-sets";
-import {
-  markProvenZeroRowRejection,
-} from "../native-transaction-handle";
+import { markProvenZeroRowRejection } from "../native-transaction-handle";
 import {
   type NativeNodeInsertAttempt,
   recordNodeInsertStatementRefusal,
@@ -208,6 +207,7 @@ import {
   claimPredicateShapeKey,
 } from "./operations/edge-claims";
 import {
+  type BundledOperationStrategy,
   type CommonOperationStrategy,
   createCachedTableExistence,
   NO_NODE_ROW_LOCK_CLAUSES,
@@ -849,12 +849,13 @@ type CommonOperationFamilyKeys = Readonly<{
     | "insertNodeIfAbsentWithSchemaFence"
     | "insertNodeWithSchemaFence"
     | "lockSchemaVersionAndGraphWrite";
-  insert:
+  nodeInsert:
     | "insertNode"
     | "insertNodeIfAbsent"
     | "insertNodeNoReturn"
     | "insertNodesBatch"
-    | "insertNodesBatchReturning"
+    | "insertNodesBatchReturning";
+  edgeInsert:
     | "insertEdge"
     | "insertEdgeNoReturn"
     | "insertEdgesBatch"
@@ -1014,7 +1015,13 @@ type CreateCommonOperationBackendOptions = Readonly<{
   execution: OperationBackendExecution;
   maxBindParameters: number;
   nowIso?: (() => string) | undefined;
-  operationStrategy: CommonOperationStrategy;
+  operationStrategy: CommonOperationStrategy &
+    Partial<
+      Pick<
+        BundledOperationStrategy,
+        "buildLockEdgeBatchEndpointsWithSchemaFence"
+      >
+    >;
   rowMappers: OperationBackendRowMappers;
   /** Present only on bundled dialect backends that own the fused SQL contract. */
   schemaFenceLockClause?: SQL | undefined;
@@ -1203,7 +1210,10 @@ async function withAtomicEdgeEndpointRefusalClassification<T>(
   try {
     return await run();
   } catch (error) {
-    if (isNotNullColumnViolation(error, constraint)) {
+    if (
+      isNotNullColumnViolation(error, constraint) ||
+      isEndpointLockRefusal(error)
+    ) {
       throw new AtomicEdgeBatchEndpointRefusalError(error);
     }
     throw error;
@@ -2418,9 +2428,34 @@ export function createCommonOperationFamilies(
     );
   }
 
+  // A custom strategy from before operation-wide coordination still supports
+  // independent programs. Withhold the closed edge paths that would otherwise
+  // acquire row locks in chunk order. Their callers can use the portable path.
+  const missingEdgeBatchLock =
+    nodeRowLocks.kind === "row-lock" &&
+    operationStrategy.buildLockEdgeBatchEndpointsWithSchemaFence === undefined;
+
+  /** Leads a multi-statement edge program with locks for its entire endpoint set. */
+  function atomicEdgeEndpointLocks(
+    params: readonly InsertEdgeParams[],
+    timestamp: string,
+    schemaFence: SchemaWriteFenceParams,
+    schemaLockClause: SQL,
+    needsRowLockPrefix: boolean,
+  ): readonly (SQL | SqlFragment)[] {
+    if (nodeRowLocks.kind !== "row-lock") {
+      return edgeEndpointFences(schemaFence.graphId, params);
+    }
+    if (!needsRowLockPrefix) return [];
+    const prefix = requireDefined(
+      operationStrategy.buildLockEdgeBatchEndpointsWithSchemaFence,
+    )(params, timestamp, schemaFence, schemaLockClause, endpointLock);
+    return prefix === undefined ? [] : [prefix];
+  }
+
   /** Atomic program slots that acquire `fences`, each decoding to `result`. */
   function fenceSlots<TResult>(
-    fences: readonly SqlFragment[],
+    fences: readonly (SQL | SqlFragment)[],
     result: TResult,
   ): readonly AtomicSqlProgram<TResult, unknown>["slots"][number][] {
     return fences.map((fence) => ({
@@ -3601,6 +3636,7 @@ export function createCommonOperationFamilies(
 
   const atomicEdgeBatchMembers =
     (
+      missingEdgeBatchLock ||
       atomicSqlProgramExecutor === undefined ||
       schemaFenceLockClause === undefined
     ) ?
@@ -3702,9 +3738,12 @@ export function createCommonOperationFamilies(
               }
             }
           }
-          const endpointFences = edgeEndpointFences(
-            input.schemaFence.graphId,
+          const endpointFences = atomicEdgeEndpointLocks(
             input.params,
+            timestamp,
+            input.schemaFence,
+            atomicSchemaFenceLockClause,
+            chunks.length > 1 || input.claims.length > 0,
           );
           if (input.resultMode === "count") {
             const edgeSlotIndexes: number[] = [];
@@ -4603,6 +4642,7 @@ export function createCommonOperationFamilies(
     executeAtomicEdgeResolvedMutationSet?: AtomicEdgeResolvedMutationSetLowerer;
   }> =
     (
+      missingEdgeBatchLock ||
       atomicSqlProgramExecutor === undefined ||
       schemaFenceLockClause === undefined
     ) ?
@@ -4640,21 +4680,25 @@ export function createCommonOperationFamilies(
             ) {
               timestamp = new Date(Date.parse(timestamp) + 1).toISOString();
             }
+            const createChunks = chunkArray(
+              input.creates,
+              Math.min(
+                batchConfig.edgeSchemaFencedInsertBatchSize,
+                statementChunkSize,
+              ),
+            );
             const program = buildAtomicResolvedMutationSetProgram({
               entity: "edge",
-              createChunks: chunkArray(
-                input.creates,
-                Math.min(
-                  batchConfig.edgeSchemaFencedInsertBatchSize,
-                  statementChunkSize,
-                ),
-              ),
+              createChunks,
               updateChunks: chunkArray(input.updates, statementChunkSize),
               createIds: input.creates.map((entry) => entry.id),
               updateIds: input.updates.map((entry) => entry.existing.id),
-              compiledLocks: edgeEndpointFences(
-                input.schemaFence.graphId,
+              compiledLocks: atomicEdgeEndpointLocks(
                 input.creates,
+                timestamp,
+                input.schemaFence,
+                atomicSchemaFenceLockClause,
+                createChunks.length > 1,
               ).map((fence) => execution.compile(fence)),
               compileCreate: (chunk) =>
                 execution.compile(
@@ -5504,7 +5548,9 @@ export function createCommonOperationFamilies(
     }) as Promise<NodeRow>;
   }
 
-  async function getNodeAsync(query: ExecutableSql): Promise<NodeRow | undefined> {
+  async function getNodeAsync(
+    query: ExecutableSql,
+  ): Promise<NodeRow | undefined> {
     const row = await execution.execGet<Record<string, unknown>>(query);
     return row ? rowMappers.toNodeRow(row) : undefined;
   }
@@ -5560,7 +5606,7 @@ export function createCommonOperationFamilies(
       ...atomicEdgeMutationProgramMembers,
       ...schemaGraphWriteFenceMembers,
     }),
-    insert: (): CommonOperationFamily<"insert"> => ({
+    nodeInsert: (): CommonOperationFamily<"nodeInsert"> => ({
       insertNode: function insertNode(
         params: InsertNodeParams,
       ): Promise<NodeRow> {
@@ -5679,7 +5725,9 @@ export function createCommonOperationFamilies(
         }
         return allRows;
       },
+    }),
 
+    edgeInsert: (): CommonOperationFamily<"edgeInsert"> => ({
       async insertEdge(params: InsertEdgeParams): Promise<EdgeRow> {
         const timestamp = nowIso();
         const query = operationStrategy.buildInsertEdge(params, timestamp);
@@ -6768,9 +6816,7 @@ export function createCommonOperationFamilies(
       },
     }),
     schema: (): CommonOperationFamily<"schema"> => ({
-      getActiveSchema(
-        graphId: string,
-      ): Promise<SchemaVersionRow | undefined> {
+      getActiveSchema(graphId: string): Promise<SchemaVersionRow | undefined> {
         const query = operationStrategy.buildGetActiveSchema(graphId);
         const execGetSync = execution.execGetSync;
         if (execGetSync !== undefined) {
