@@ -168,20 +168,23 @@ describe("constrained writes in adopted SQLite transactions", () => {
     owner.exec("COMMIT");
   });
 
-  it("proves the writer slot again for a later transaction on the same adopted store", async () => {
-    const { other, owner, ownerDb, store } = await openStore();
-    const transactionStore = store.withTransaction(ownerDb);
-
+  it("rechecks the writer slot across an unobserved raw SQLite transaction boundary", async () => {
+    const { other, owner, ownerDb, ownerStatements, store } = await openStore();
     owner.exec("BEGIN IMMEDIATE");
+    const transactionStore = store.withTransaction(ownerDb);
     await transactionStore.nodes.Company.create(
       { name: "First company" },
       { id: "first-company" },
     );
+    // Deliberately retain the adoption across two raw commands without
+    // an intervening observation. SQLite still reports an open transaction,
+    // so the earlier writer proof must never stand in for a fresh probe.
     owner.exec("COMMIT");
 
     owner.exec("BEGIN");
     await transactionStore.nodes.Person.find();
     commitUnrelatedRow(other);
+    ownerStatements.length = 0;
 
     await expect(
       transactionStore.nodes.Company.create(
@@ -194,6 +197,7 @@ describe("constrained writes in adopted SQLite transactions", () => {
         graphId: graph.id,
       },
     });
+    expect(ownerStatements).toEqual([WRITER_SLOT_PROBE]);
   });
 
   it("does not probe the writer slot inside a transaction TypeGraph opened", async () => {

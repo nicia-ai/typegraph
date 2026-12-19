@@ -35,7 +35,10 @@ import { inspect, isDeepStrictEqual } from "node:util";
 
 import type { Database as BetterSqlite3 } from "better-sqlite3";
 import { sql as drizzleSql } from "drizzle-orm";
-import { drizzle as drizzleBetterSqlite3 } from "drizzle-orm/better-sqlite3";
+import {
+  type BetterSQLite3Database,
+  drizzle as drizzleBetterSqlite3,
+} from "drizzle-orm/better-sqlite3";
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
@@ -324,22 +327,6 @@ export const ADOPTED_UNDER_SAVEPOINT_REFUSAL: TypedError = {
   error: "TransactionCallRefusedError",
   code: "TRANSACTION_CALL_REFUSED",
   details: { reason: "adopted-under-savepoint" },
-};
-
-/**
- * What an adapter's `adoptTransaction` sends while it binds a transaction
- * backend over a caller's native transaction, before any Store session over
- * that backend exists to refuse anything: better-sqlite3 reads the
- * connection's compile options to size its statement batches.
- */
-const ADAPTER_BIND_PROBES: Readonly<
-  Record<IntegrationLaneDriver, readonly string[]>
-> = {
-  "better-sqlite3": ["PRAGMA compile_options"],
-  libsql: [],
-  pglite: [],
-  "node-postgres": [],
-  "postgres-js": [],
 };
 
 /** How a transaction settled, with its receipt's write total when it committed. */
@@ -674,7 +661,6 @@ async function runCallerStatement(
   }
 }
 
-/** Whether the better-sqlite3 connection under `native` reports a transaction open. */
 /**
  * A backend built over the caller's transaction handle `native` on a lane of
  * `driver`: `createPostgresBackend(tx)` on PostgreSQL, and on libSQL
@@ -692,8 +678,13 @@ export function callerTransactionBackendOn(
     : (createPostgresBackend(native as never) as AdapterBackend<unknown>);
 }
 
+/** Only the better-sqlite3 lane supplies this native Drizzle handle. */
+function callerSqliteClient(native: unknown): BetterSqlite3 {
+  return (native as Readonly<{ $client: BetterSqlite3 }>).$client;
+}
+
 function callerInTransaction(native: unknown): boolean {
-  return (native as Readonly<{ $client: BetterSqlite3 }>).$client.inTransaction;
+  return callerSqliteClient(native).inTransaction;
 }
 
 /** What a native transaction's state holds: its counted calls, unit and checkpoints. */
@@ -725,35 +716,25 @@ const BALANCED_NATIVE_STATE: NativeStateBalance = {
 };
 
 /**
- * Runs `body` on a transaction of `backend`: one the engine opens
- * (`transactionWithNative`), or, with `callerBegun` on better-sqlite3, one
- * the caller begins with `BEGIN` on the connection, whose Drizzle handle
- * identifies the connection and not the transaction.
+ * Uses the literal native handle from `transactionWithNative` for a managed
+ * transaction. A caller-begun transaction uses the fixture's root Drizzle
+ * database to issue its own BEGIN and settle the transaction.
  */
 async function inCallerTransaction<T>(
-  context: IntegrationTestContext,
   backend: AdapterBackend<unknown>,
-  callerBegun: boolean,
+  callerDatabase: BetterSQLite3Database | undefined,
   body: (native: unknown) => Promise<T>,
 ): Promise<T> {
-  if (!callerBegun) {
+  if (callerDatabase === undefined) {
     return backend.transactionWithNative((_target, native) => body(native));
   }
-  if (context.driver !== "better-sqlite3") {
-    throw new Error("Only better-sqlite3 begins a caller transaction here.");
-  }
-  // The Drizzle handle over the connection, kept past the transaction that
-  // handed it out: a statement on it runs on whatever the connection has.
-  const connection = await backend.transactionWithNative((_target, native) =>
-    Promise.resolve(native),
-  );
-  await runCallerStatement(connection, "BEGIN");
+  await runCallerStatement(callerDatabase, "BEGIN");
   try {
-    const result = await body(connection);
-    await runCallerStatement(connection, "COMMIT");
+    const result = await body(callerDatabase);
+    await runCallerStatement(callerDatabase, "COMMIT");
     return result;
   } catch (error) {
-    await runCallerStatement(connection, "ROLLBACK");
+    await runCallerStatement(callerDatabase, "ROLLBACK");
     throw error;
   }
 }
@@ -3734,7 +3715,7 @@ export function registerTransactionSessionHazardTests(
     });
 
     describe("an adopted callback inside another binding's savepoint", () => {
-      it("refuses withRecordedTransaction before its callback and before any statement but the adapter's bind probe, leaving no row, recorded version or receipt", async () => {
+      it("refuses withRecordedTransaction before its callback and before any statement, leaving no row, recorded version or receipt", async () => {
         await withTracedRoot(context, async (connection, backend) => {
           const graph = buildGraph();
           const [plain] = await createAdapterStoreWithSchema(graph, backend);
@@ -3780,7 +3761,7 @@ export function registerTransactionSessionHazardTests(
           }).toEqual({
             adopted: ADOPTED_UNDER_SAVEPOINT_REFUSAL,
             callbackRan: false,
-            adoptionStatements: ADAPTER_BIND_PROBES[context.driver],
+            adoptionStatements: [],
             live: 0,
             recorded: 0,
           });
@@ -3820,7 +3801,7 @@ export function registerTransactionSessionHazardTests(
       // schema fence: nothing of the new version is written, and
       // `refreshSchema` still refuses it. libSQL has no adopted schema write
       // transaction and refuses the call for that first.
-      it("refuses withEvolvedTransaction before any statement but the adapter's bind probe, leaving the schema version unchanged", async () => {
+      it("refuses withEvolvedTransaction before any statement, leaving the schema version unchanged", async () => {
         await withTracedRoot(context, async (connection, backend) => {
           const graph = buildGraph();
           const [plain] = await createAdapterStoreWithSchema(graph, backend);
@@ -3876,10 +3857,7 @@ export function registerTransactionSessionHazardTests(
                 }
               : ADOPTED_UNDER_SAVEPOINT_REFUSAL,
             callbackRan: false,
-            adoptionStatements:
-              context.driver === "libsql" ?
-                []
-              : ADAPTER_BIND_PROBES[context.driver],
+            adoptionStatements: [],
             version: plan.result.version - 1,
             refresh: {
               error: "ConfigurationError",
@@ -3938,9 +3916,10 @@ export function registerTransactionSessionHazardTests(
             );
 
             await inCallerTransaction(
-              context,
               backend,
-              callerBegun,
+              callerBegun ?
+                requireDefined(connection.sqliteDatabase)
+              : undefined,
               async (native) => {
                 const first = firstStore.withRecordedTransaction(
                   native,
@@ -3969,10 +3948,7 @@ export function registerTransactionSessionHazardTests(
                   ]);
                   const alias =
                     callerBegun ?
-                      drizzleBetterSqlite3(
-                        (native as Readonly<{ $client: BetterSqlite3 }>)
-                          .$client,
-                      )
+                      drizzleBetterSqlite3(callerSqliteClient(native))
                     : native;
                   const mark = connection.statements().length;
                   const refused = await refusalOf(
@@ -3993,7 +3969,7 @@ export function registerTransactionSessionHazardTests(
                       .statements()
                       .slice(mark)
                       .map((statement) => statement.text),
-                  ).toEqual(ADAPTER_BIND_PROBES[context.driver]);
+                  ).toEqual([]);
 
                   // A different graph on this generation can record its own
                   // write while the first graph's callback is paused.
@@ -4106,7 +4082,7 @@ export function registerTransactionSessionHazardTests(
                   .statements()
                   .slice(before)
                   .map((statement) => statement.text),
-              ).toEqual(ADAPTER_BIND_PROBES[context.driver]);
+              ).toEqual([]);
             }
           });
           expect(await activeSchemaVersion(backend, graph.id)).toBe(version);
@@ -4743,7 +4719,7 @@ export function registerTransactionSessionHazardTests(
         });
       });
 
-      it("refuses withEvolvedTransaction on a no-op plan inside another binding's unit as an adoption, before any statement but the adapter's bind probe", async () => {
+      it("refuses withEvolvedTransaction on a no-op plan inside another binding's unit as an adoption, before any statement", async () => {
         await withTracedRoot(context, async (connection, backend) => {
           const graph = buildGraph();
           const extension = defineGraphExtension({
@@ -4784,7 +4760,7 @@ export function registerTransactionSessionHazardTests(
           expect({ evolved, callbackRan, adoptionStatements }).toEqual({
             evolved: ADOPTED_UNDER_SAVEPOINT_REFUSAL,
             callbackRan: false,
-            adoptionStatements: ADAPTER_BIND_PROBES[context.driver],
+            adoptionStatements: [],
           });
         });
       });
@@ -4984,15 +4960,14 @@ export function registerTransactionSessionHazardTests(
     // its delete; the second adoption creates a row; the first then fails, so
     // its unit rolls back everything since it opened. Where the adoptions are
     // proven one transaction (every driver through `transactionWithNative`),
-    // the second is refused before its callback and any statement but the
-    // adapter's bind probe. A caller-begun better-sqlite3 transaction is
+    // the second is refused before its callback and any statement. A caller-begun better-sqlite3 transaction is
     // identified by its detected connection, so it is refused the same way
     // (through two Drizzle wrappers of that connection too: below).
     describe("a second adoption of one caller transaction while the first holds a unit open", () => {
       for (const callerBegun of [false, true]) {
         const begun = callerBegun ? "a caller-begun" : "an engine-opened";
         it.runIf(!callerBegun || context.driver === "better-sqlite3")(
-          `on ${begun} transaction: the second adoption is refused before any statement but the adapter's bind probe, or keeps its row, recorded version and receipt`,
+          `on ${begun} transaction: the second adoption is refused before any statement, or keeps its row, recorded version and receipt`,
           async () => {
             const graph = buildGraph();
             const root = context.getBackend();
@@ -5028,9 +5003,8 @@ export function registerTransactionSessionHazardTests(
                 }>
               | undefined;
             const outerOutcome = await inCallerTransaction(
-              context,
               root,
-              callerBegun,
+              callerBegun ? context.getSqliteDatabase() : undefined,
               async (native) => {
                 let firstStatus: Status | undefined;
                 const first = store.withRecordedTransaction(
@@ -5115,7 +5089,7 @@ export function registerTransactionSessionHazardTests(
     // connection. A SQLite connection runs one transaction at a time, so both
     // wrappers run on the caller's one transaction: the record identifies the
     // detected connection, not the wrapper, and the second adoption is
-    // refused before any statement but the adapter's bind probe. That
+    // refused before any statement. That
     // identity outlives the caller's transaction, so once it ends, committed
     // or rolled back, after a refused overlap and a call that threw inside
     // its unit, a later transaction on the connection finds nothing counted,
@@ -5125,7 +5099,7 @@ export function registerTransactionSessionHazardTests(
       () => {
         for (const wrapper of ["the same", "another"] as const) {
           for (const ending of ["COMMIT", "ROLLBACK"] as const) {
-            it(`second adoption through ${wrapper} Drizzle wrapper is refused before any statement but the bind probe; after ${ending} a later transaction runs normally`, async () => {
+            it(`second adoption through ${wrapper} Drizzle wrapper is refused before any statement; after ${ending} a later transaction runs normally`, async () => {
               const graph = buildGraph();
               const root = context.getBackend();
               let release: (() => void) | undefined;
@@ -5151,15 +5125,10 @@ export function registerTransactionSessionHazardTests(
                 { history: true },
               );
               await store.nodes.HzItem.create({ label: "s1" }, { id: "s1" });
-              const connectionDb = await root.transactionWithNative(
-                (_target, native) => Promise.resolve(native),
-              );
+              const connectionDb = context.getSqliteDatabase();
               const secondDb =
                 wrapper === "the same" ? connectionDb : (
-                  drizzleBetterSqlite3(
-                    (connectionDb as Readonly<{ $client: BetterSqlite3 }>)
-                      .$client,
-                  )
+                  drizzleBetterSqlite3(callerSqliteClient(connectionDb))
                 );
               expect(secondDb === connectionDb).toBe(wrapper === "the same");
 
@@ -5272,9 +5241,7 @@ export function registerTransactionSessionHazardTests(
           const [history] = await createAdapterStoreWithSchema(graph, root, {
             history: true,
           });
-          const connectionDb = await root.transactionWithNative(
-            (_target, native) => Promise.resolve(native),
-          );
+          const connectionDb = context.getSqliteDatabase();
           const statements = savepointStatements(root);
           const adoptionSettled = createGate();
           const freshChecked = createGate();
@@ -5355,9 +5322,7 @@ export function registerTransactionSessionHazardTests(
             { history: true },
           );
           await store.nodes.HzItem.create({ label: "s1" }, { id: "s1" });
-          const connectionDb = await root.transactionWithNative(
-            (_target, native) => Promise.resolve(native),
-          );
+          const connectionDb = context.getSqliteDatabase();
           const statements = savepointStatements(root);
 
           await runCallerStatement(connectionDb, "BEGIN");

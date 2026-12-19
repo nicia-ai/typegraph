@@ -4,7 +4,7 @@
  *
  * Ground truth is taken outside TypeGraph, never from its own bookkeeping:
  *  - every statement the connection ran, from a statement tap
- *    (`session-taps.ts`), in the order the connection ran them;
+ *    (`session-taps.ts`), and any physical shutdown tapped at the driver;
  *  - how each operation's promise settled, and with which error class;
  *  - which rows exist at the end, from a read on the engine itself.
  * The spec's `holder` is TypeGraph-internal and is left out of every
@@ -21,8 +21,8 @@
  * The engine's transaction is the tap's own word where it has one
  * (`inTransaction`), and otherwise replayed by the engine's rule: one
  * transaction per connection, a BEGIN inside it opens nothing, the next
- * COMMIT or ROLLBACK ends it. Writes, BEGIN, COMMIT and ROLLBACK are the
- * spec's steps; reads and savepoint statements have none and are left out.
+ * COMMIT or ROLLBACK ends it. Writes, BEGIN, COMMIT, ROLLBACK and physical
+ * shutdown have steps; reads and savepoint statements are left out.
  *
  * The spec's `Issue` is the issue and the operation's meeting with the
  * connection in one step, and when an operation was issued is not a fact of
@@ -108,7 +108,7 @@ export type OpSlot = (typeof OWNERSHIP_OP_SLOTS)[number];
 export const OUTSIDE = "Outside";
 const NONE = "None";
 
-type Kind = "frame" | "direct";
+type Kind = "frame" | "direct" | "shutdown";
 type Issuer = OpSlot | typeof OUTSIDE;
 
 type Phase =
@@ -127,6 +127,7 @@ type Reported = "ok" | "error" | "refused" | "unknown";
 
 /** The statements the spec has a step for. */
 type SpecStatement = "begin" | "commit" | "rollback" | "write";
+type DriverAction = SpecStatement | "shutdown";
 
 function specStatement(sql: string): SpecStatement | undefined {
   const statement = classifyStatement(sql);
@@ -152,8 +153,8 @@ interface Operation {
   readonly slot: OpSlot;
   readonly parent: Issuer;
   readonly awaited: boolean;
-  /** Statements of any class the driver was asked to run for it. */
-  statements: number;
+  /** Calls of any class the driver was asked to run for it. */
+  driverCalls: number;
   bodyOpen: boolean;
   settlement: Settlement | undefined;
 }
@@ -172,15 +173,15 @@ type RecordedEvent =
   | Readonly<{ type: "close"; operation: Operation }>
   | Readonly<{ type: "report"; operation: Operation }>
   | Readonly<{
-      type: "statement";
+      type: "driver-call";
       operation: Operation;
-      statement: SpecStatement;
+      statement: DriverAction;
       sql: string;
-      /** The tap's word on the engine's transaction before the statement ran. */
+      /** The tap's word on the engine's transaction before the driver call. */
       engineOpen: boolean | undefined;
     }>;
 
-type StatementEvent = Extract<RecordedEvent, { type: "statement" }>;
+type DriverEvent = Extract<RecordedEvent, { type: "driver-call" }>;
 
 interface SpecState {
   phase: Record<OpSlot, Phase>;
@@ -219,8 +220,8 @@ function initialState(): SpecState {
   };
 }
 
-/** Whether the engine had a transaction open before `event`'s statement ran. */
-function engineOpenBefore(event: StatementEvent, tracked: boolean): boolean {
+/** Whether the engine had a transaction open before the driver call. */
+function engineOpenBefore(event: DriverEvent, tracked: boolean): boolean {
   return event.engineOpen ?? tracked;
 }
 
@@ -291,8 +292,13 @@ export class OwnershipTrace {
 
   attach(): void {
     this.#detach = this.#tap.attach((sql, execute) =>
-      this.#observeStatement(sql, execute),
+      this.#observeDriverCall(sql, execute, specStatement(sql)),
     );
+  }
+
+  /** Runs the tapped driver close and records its successful completion. */
+  observeShutdown(close: () => void): void {
+    this.#observeDriverCall("driver.close()", close, "shutdown");
   }
 
   detach(): void {
@@ -326,7 +332,7 @@ export class OwnershipTrace {
       slot,
       parent: spec.parent,
       awaited: spec.awaited,
-      statements: 0,
+      driverCalls: 0,
       bodyOpen: false,
       settlement: undefined,
     };
@@ -351,7 +357,7 @@ export class OwnershipTrace {
     const settled = running.then(
       () => settle("ok", "ok"),
       (error: unknown) => {
-        const reported = classifyRejection(error, operation.statements === 0);
+        const reported = classifyRejection(error, operation.driverCalls === 0);
         return settle(reported, `${reported}: ${describeError(error)}`);
       },
     );
@@ -410,19 +416,19 @@ export class OwnershipTrace {
     return conformOwnership(this.observations, design, options);
   }
 
-  #observeStatement(
+  #observeDriverCall(
     sql: string,
-    execute: (replacementSql?: string) => unknown,
+    execute: () => unknown,
+    statement: DriverAction | undefined,
   ): unknown {
     const slot = operationContext.getStore();
     const operation =
       slot === undefined ? undefined : this.#operations.get(slot);
     if (operation === undefined) {
-      this.#recordingFaults.push(`statement outside every operation: ${sql}`);
+      this.#recordingFaults.push(`driver call outside every operation: ${sql}`);
       return execute();
     }
-    operation.statements += 1;
-    const statement = specStatement(sql);
+    operation.driverCalls += 1;
     if (statement === undefined) return execute();
     if (statement === "commit" || statement === "rollback") {
       const hook = this.#beforeEnd.get(operation.slot);
@@ -434,9 +440,11 @@ export class OwnershipTrace {
     const engineOpen = this.#tap.inTransaction?.();
     const ran = (): void => {
       if (statement === "begin") operation.bodyOpen = true;
-      else if (statement !== "write") this.#close(operation);
+      else if (statement === "commit" || statement === "rollback") {
+        this.#close(operation);
+      }
       this.#events.push({
-        type: "statement",
+        type: "driver-call",
         operation,
         statement,
         sql,
@@ -445,7 +453,7 @@ export class OwnershipTrace {
     };
     const failed = (error: unknown): void => {
       this.#recordingFaults.push(
-        `${operation.slot}: statement failed at the driver (${error instanceof Error ? error.message : String(error)}): ${sql}`,
+        `${operation.slot}: driver call failed (${error instanceof Error ? error.message : String(error)}): ${sql}`,
       );
     };
     let result: unknown;
@@ -492,7 +500,7 @@ export class OwnershipTrace {
         if (open) endedWhenIssuedHeld.set(event.operation.slot, ended);
         continue;
       }
-      if (event.type !== "statement") continue;
+      if (event.type !== "driver-call") continue;
       const { slot } = event.operation;
       const wasOpen = engineOpenBefore(event, open);
       if (!sent.has(slot)) {
@@ -501,7 +509,7 @@ export class OwnershipTrace {
         if (held !== undefined && held !== ended) waited.add(slot);
       }
       if (event.statement === "begin") open = true;
-      else if (event.statement !== "write") {
+      else if (event.statement === "commit" || event.statement === "rollback") {
         if (wasOpen) ended += 1;
         open = false;
       }
@@ -516,7 +524,7 @@ export class OwnershipTrace {
     const waited = this.#waitedOperations();
     const sends = new Set(
       this.#events.flatMap((event) =>
-        event.type === "statement" ? [event.operation.slot] : [],
+        event.type === "driver-call" ? [event.operation.slot] : [],
       ),
     );
     const log = (
@@ -563,7 +571,7 @@ export class OwnershipTrace {
           log("Report", { o: slot, r: reported });
           break;
         }
-        case "statement": {
+        case "driver-call": {
           const { statement, sql } = event;
           const tracked = state.engine !== NONE;
           const open = engineOpenBefore(event, tracked);
@@ -585,6 +593,9 @@ export class OwnershipTrace {
               state.nested ||= open;
               if (!open) state.engine = slot;
               state.phase[slot] = "open";
+            } else if (statement === "shutdown") {
+              state.kind[slot] = "shutdown";
+              state.phase[slot] = "sent";
             } else {
               state.kind[slot] = "direct";
               state.foreign ||= open;
@@ -602,8 +613,10 @@ export class OwnershipTrace {
             }
             break;
           }
-          if (statement === "begin") {
-            faults.push(`${slot} sent a second BEGIN`);
+          if (statement === "begin" || statement === "shutdown") {
+            faults.push(
+              `${slot} sent ${statement} after its first driver call`,
+            );
             break;
           }
           if (statement === "write") {

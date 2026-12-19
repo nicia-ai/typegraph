@@ -14,7 +14,6 @@
 import { ConfigurationError } from "../../../errors";
 import { recordReadOnlyEngineHandle } from "../../../store/native-transaction-state";
 import { WRITE_MEMBER_KEYS } from "../../../store/operations/write-members";
-import { markOneCallAtATimeRoot } from "../../../store/root-savepoint-units";
 import { requireDefined } from "../../../utils/presence";
 import { registerSerializationFailureClassifier } from "../../../utils/sql-errors";
 import {
@@ -784,7 +783,6 @@ export function createSqlBackend<TTx>(
       )
     );
   if (transactionRoot !== undefined) {
-    markOneCallAtATimeRoot(queuedBackend);
     recordReadOnlyEngineHandle(queuedBackend, transactionRoot.handle);
   }
 

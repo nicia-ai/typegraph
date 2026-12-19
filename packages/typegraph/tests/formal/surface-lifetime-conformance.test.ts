@@ -629,11 +629,13 @@ function captureSurface(
     ),
   );
   if (
-    receiverOf === itself &&
     Reflect.get(tx, "sqlAvailability") === "available" &&
     engine.nativeSqlSurface !== undefined
   ) {
-    surfaces.push(engine.nativeSqlSurface(Reflect.get(tx, "sql") as object));
+    // A shallow copy of the context retains the very same callback handle.
+    surfaces.push(
+      engine.nativeSqlSurface(Reflect.get(receiverOf(tx), "sql") as object),
+    );
   }
   return mergeSurfaces(surfaces);
 }
@@ -978,9 +980,8 @@ const POSTGRES: Engine = {
   upsertProgram: true,
   // The adapter handle here is drizzle's node-postgres transaction, whose
   // statement surface is `execute` and the query builders, not the SQLite
-  // handle's run/all/get/values. It is not walked: the native handle is
-  // unsealed on every engine (see KNOWN_NONCONFORMANCE), and sealing it,
-  // with the cases that pin it, is separate work.
+  // handle's run/all/get/values. These recipes cover the manual SQLite
+  // view only. Raw PostgreSQL driver statements are outside this trace.
   nativeSqlSurface: undefined,
   recordsTraces: false,
   open: async () => {
@@ -1218,25 +1219,9 @@ type RecordedGap = Readonly<{
   persists: boolean;
 }>;
 
-const NATIVE_HANDLE_OUTLIVES_TRANSACTION =
-  "tx.sql hands out the driver's own connection-level handle, which TypeGraph does not seal: after its transaction ended it still sends, in autocommit while the connection is idle and inside transaction 2 while that is open";
-
-/**
- * Entry points that do not meet the contract today, by name, with exactly
- * what each does instead.
- */
-const KNOWN_NONCONFORMANCE: Readonly<Record<string, RecordedGap>> =
-  Object.fromEntries(
-    [NATIVE_SQL_WRITE, ...NATIVE_SQL_READS].map((name) => [
-      `${NATIVE_SQL}.${name}`,
-      {
-        gap: NATIVE_HANDLE_OUTLIVES_TRANSACTION,
-        outcome: RETURNED,
-        sent: 1,
-        persists: name === NATIVE_SQL_WRITE,
-      },
-    ]),
-  );
+// Keep the ledger even when empty. Probed manual SQLite handles now
+// refuse every captured entry point after commit or rollback.
+const KNOWN_NONCONFORMANCE: Readonly<Record<string, RecordedGap>> = {};
 
 function expectedAfterEnd(name: string): Verdict {
   const gap = KNOWN_NONCONFORMANCE[name];

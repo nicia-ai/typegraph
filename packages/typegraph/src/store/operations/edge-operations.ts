@@ -260,6 +260,7 @@ import {
 import {
   assertAtomicDeleteSchemaFenceMatched,
   type AtomicEdgeBatchExecutor,
+  reportAtomicProgramFailure,
   resolveAtomicEdgeBatchExecutor,
   resolveAtomicEdgeConvergenceExecutor,
   resolveAtomicEdgeDeleteBatchExecutor,
@@ -713,6 +714,9 @@ export async function validateAndPrepareEdgeCreate<G extends GraphDef>(
  *   row claimed before the program that reads the endpoints runs
  *   ({@link prepareAtomicEdgeBatchCreates}); it passes every row, and the
  *   first dead endpoint in input order wins;
+ * - a bulk create or insert can refuse a taken axis before deciding the
+ *   endpoints of another input, in portable preparation or native claim
+ *   refusal diagnosis. Both paths pass the entire batch;
  * - a window reopen re-probes the active-only axes it re-enters
  *   ({@link prepareEdgeUpdate}) and reads no endpoints otherwise.
  *
@@ -1802,25 +1806,27 @@ async function prepareEdgeBatchCreates<G extends GraphDef>(
   await primeEdgeBatchValidationCache(ctx, inputs, backend, seedEndpointRow);
 
   const preparedCreates: EdgeCreatePrepared[] = [];
-  for (const input of inputs) {
-    const id = input.id ?? generateId();
-    const prepared = await validateAndPrepareEdgeCreate(
-      ctx,
-      input,
-      id,
-      validationBackend,
-      // A per-row probe here would see only stored state and miss a cycle
-      // two rows of this batch close through each other. The batch create
-      // callers below probe the whole prepared set once, as an overlay on
-      // the stored relation, before their insert.
-      { validateRelations: false },
-    );
-    preparedCreates.push(prepared);
-    registerPendingEdgeForCardinality(
-      prepared.insertParams,
-      prepared.declarations,
-    );
-  }
+  await refuseCardinalityAfterEndpoints(ctx, inputs, backend, async () => {
+    for (const input of inputs) {
+      const id = input.id ?? generateId();
+      const prepared = await validateAndPrepareEdgeCreate(
+        ctx,
+        input,
+        id,
+        validationBackend,
+        // A per-row probe here would see only stored state and miss a cycle
+        // two rows of this batch close through each other. The batch create
+        // callers below probe the whole prepared set once, as an overlay on
+        // the stored relation, before their insert.
+        { validateRelations: false },
+      );
+      preparedCreates.push(prepared);
+      registerPendingEdgeForCardinality(
+        prepared.insertParams,
+        prepared.declarations,
+      );
+    }
+  });
 
   await assertSuppliedEdgeIdsAvailable(ctx, inputs, backend);
 
@@ -2153,10 +2159,12 @@ async function runAtomicEdgeBatchProgram<G extends GraphDef>(
         );
       }
       if (error instanceof AtomicEdgeBatchCardinalityRefusalError) {
-        await assertAtomicEdgeBatchCardinality(
-          ctx,
-          preparation.preparedCreates,
-          backend,
+        await refuseCardinalityAfterEndpoints(ctx, inputs, backend, () =>
+          assertAtomicEdgeBatchCardinality(
+            ctx,
+            preparation.preparedCreates,
+            backend,
+          ),
         );
         throw new DatabaseOperationError(
           "Atomic edge batch refused a cardinality claim, but no current " +
@@ -2168,7 +2176,11 @@ async function runAtomicEdgeBatchProgram<G extends GraphDef>(
           { cause: error.cause },
         );
       }
-      throw error;
+      throw reportAtomicProgramFailure(
+        backend,
+        resultMode === "count" ? "edge.bulkInsert" : "edge.bulkCreate",
+        error,
+      );
     }
   });
   const insertedCount = typeof result === "number" ? result : result.length;
@@ -4275,7 +4287,7 @@ export async function executeEdgeResolvedMutationSet<G extends GraphDef>(
           error.cause,
         );
       }
-      throw error;
+      throw reportAtomicProgramFailure(backend, "edge.bulkUpsertById", error);
     }
   });
   if (result.created.length === 0 && result.updated.length === 0) {
@@ -5762,7 +5774,11 @@ export async function executeEdgeBulkGetOrCreateByEndpoints<G extends GraphDef>(
       if (error instanceof AtomicEdgeConvergenceTombstoneRefusalError) {
         nativeResults = undefined;
       } else {
-        throw error;
+        throw reportAtomicProgramFailure(
+          backend,
+          "edge.bulkGetOrCreateByEndpoints",
+          error,
+        );
       }
     }
     if (nativeResults !== undefined) {

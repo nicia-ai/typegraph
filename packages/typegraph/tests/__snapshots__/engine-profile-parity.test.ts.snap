@@ -4826,6 +4826,19 @@ exports[`engine-profile parity: ordered compiled-SQL capture > better-sqlite3: e
   },
   {
     "params": [
+      "engine_profile_parity_script",
+    ],
+    "sql": "
+          SELECT graph_id AS "graphId", logical_name AS "logicalName",
+            owner, table_name AS "tableName", signature,
+            materialized_at AS "materializedAt",
+            last_attempted_at AS "lastAttemptedAt",
+            last_error AS "lastError"
+          FROM "typegraph_contribution_materializations" WHERE graph_id IN (?)
+        ",
+  },
+  {
+    "params": [
       "doc-1",
       "engine_profile_parity_script",
     ],
@@ -4846,6 +4859,20 @@ exports[`engine-profile parity: ordered compiled-SQL capture > better-sqlite3: e
         INSERT INTO "tg_vec_engine_profile_parity_script_document_embedding_74fd603b" ("node_id", "graph_id", "created_at", "updated_at", "embedding")
         VALUES (?, ?, ?, ?, vec_f32(?))
       ",
+  },
+  {
+    "params": [
+      "engine_profile_parity_script",
+      "__typegraph_deployment__",
+    ],
+    "sql": "
+          SELECT graph_id AS "graphId", logical_name AS "logicalName",
+            owner, table_name AS "tableName", signature,
+            materialized_at AS "materializedAt",
+            last_attempted_at AS "lastAttemptedAt",
+            last_error AS "lastError"
+          FROM "typegraph_contribution_materializations" WHERE graph_id IN (?, ?)
+        ",
   },
   {
     "params": [

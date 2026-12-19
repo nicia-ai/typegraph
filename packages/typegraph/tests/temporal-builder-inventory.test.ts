@@ -47,14 +47,14 @@ const COLUMN_MENTION = /validFrom|valid_from/;
 /**
  * The writer files, with the exact number of call sites of each owner.
  *
- * `operations/nodes.ts` has ten stamping sites: `buildUpdateNode`'s
+ * `operations/nodes.ts` has nine stamping sites: `buildUpdateNode`'s
  * `clearDeleted` leg RESETS the window rather than retaining it, so it chooses a
  * bound exactly as an insert does — and it is reachable unguarded from a `create`
  * whose id names an existing tombstone. The insert-if-absent fast path is a
  * separate INSERT builder and therefore owns its stamped lower bound too. The
- * three schema-fenced INSERT builders and the atomic batch builder retain that
- * same ownership because their admission predicates do not choose the write
- * instant.
+ * ordinary INSERT and its schema-fenced counterpart now share one call in
+ * nodeInsertValues, including when the statement is precompiled. Other fenced
+ * builders and the atomic batch still choose their own write instants.
  *
  * `operations/edges.ts` has eight and ONE pass-through: the multi-row durable
  * convergence builder is a separate writer and owns one stamped lower-bound
@@ -64,7 +64,7 @@ const COLUMN_MENTION = /validFrom|valid_from/;
  */
 const WRITER_INVENTORY = {
   "drizzle/postgres.ts": { stamping: 1, stated: 0 },
-  "drizzle/operations/nodes.ts": { stamping: 10, stated: 0 },
+  "drizzle/operations/nodes.ts": { stamping: 9, stated: 0 },
   "drizzle/operations/node-projections.ts": { stamping: 1, stated: 0 },
   "drizzle/operations/edges.ts": { stamping: 8, stated: 1 },
   "drizzle/operations/edge-claims.ts": { stamping: 1, stated: 0 },

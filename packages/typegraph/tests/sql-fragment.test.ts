@@ -1,3 +1,4 @@
+import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -9,6 +10,7 @@ import {
   renderSqlInline,
   renderSqlite,
   sql,
+  sqlValueTuple,
 } from "../src/query/sql-fragment";
 import {
   annIndexScanTypes,
@@ -162,6 +164,30 @@ describe("SQL fragments", () => {
     });
   });
 
+  it("renders a row like joining individually interpolated cells", () => {
+    const cell = fc.oneof(
+      fc.string(),
+      fc.integer(),
+      fc.boolean(),
+      fc.constant(undefined),
+      fc.constant(sql.raw("NULL")),
+      fc.constant(sql.placeholder("revision")),
+      fc.string().map((name) => sql.identifier(name)),
+      fc.integer().map((value) => sql`abs(${value})`),
+    );
+    fc.assert(
+      fc.property(fc.array(cell, { maxLength: 40 }), (values) => {
+        const individual = values.map((value) => sql`${value}`);
+        const joined = sql`(${sql.join(individual, sql`, `)})`;
+        const tuple = sqlValueTuple(values);
+        expect(tuple.chunks).toEqual(joined.chunks);
+        expect(renderSqlite(tuple)).toEqual(renderSqlite(joined));
+        expect(renderPostgres(tuple)).toEqual(renderPostgres(joined));
+      }),
+      { seed: 77_016 },
+    );
+  });
+
   it("preserves execution intent through immutable composition", () => {
     const customPlan = sql`SELECT 1`;
     const ann = sql`SELECT 2`;
@@ -172,7 +198,12 @@ describe("SQL fragments", () => {
     const nested = sql`(${customPlan}) UNION (${ann})`;
     const joined = sql.join([customPlan, ann], sql` UNION `);
 
-    for (const fragment of [appended, nested, joined]) {
+    for (const fragment of [
+      appended,
+      nested,
+      joined,
+      sqlValueTuple([customPlan, ann]),
+    ]) {
       expect(shouldForceCustomPlan(fragment)).toBe(true);
       expect(annIndexScanTypes(fragment)).toEqual(["hnsw"]);
     }

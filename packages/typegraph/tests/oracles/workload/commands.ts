@@ -14,7 +14,14 @@ export type AtomicStep =
       key: string;
       label: string;
     }>
-  | Readonly<{ kind: "updateNode"; node: NodeKind; id: string; label: string }>
+  | Readonly<{
+      kind: "updateNode";
+      node: NodeKind;
+      id: string;
+      label: string;
+      key?: string | undefined;
+      expectedLabel?: string | undefined;
+    }>
   | Readonly<{ kind: "deleteNode"; node: NodeKind; id: string }>
   | Readonly<{
       kind: "createEdge";
@@ -99,6 +106,10 @@ const edgeId = fc.constantFrom(
   "edge-5",
 );
 const label = fc.constantFrom("alpha", "beta", "gamma");
+const optionalLabel = fc.oneof(
+  { weight: 4, arbitrary: fc.constant(undefined) },
+  { weight: 1, arbitrary: label },
+);
 const edge = fc.constantFrom("authored", "related" as const);
 const nodeRef = fc.oneof(
   fc.record({ node: fc.constant("User"), id: user }),
@@ -140,7 +151,13 @@ const atomic: fc.Arbitrary<AtomicStep> = fc.oneof(
     })
     .map(({ ref, ...step }) => ({ ...step, ...ref })),
   fc
-    .record({ kind: fc.constant("updateNode"), ref: nodeRef, label })
+    .record({
+      kind: fc.constant("updateNode"),
+      ref: nodeRef,
+      label,
+      key: optionalLabel,
+      expectedLabel: optionalLabel,
+    })
     .map(({ ref, ...step }) => ({ ...step, ...ref })),
   nodeRef.map((ref) => ({ kind: "deleteNode" as const, ...ref })),
   createEdge,
@@ -246,8 +263,9 @@ class SeedSteps extends fc.Arbitrary<Step[]> {
 export function workloadCommands(
   maxCommands: number,
   dialect: Workload["dialect"],
+  target: "previous" | "current" = "current",
 ) {
-  // Parity defect in 0.76.0 and the current build: on single-connection
+  // Parity defect in 0.76.0: on single-connection
   // PGlite, awaiting a root collection call or store.transaction inside a
   // transaction callback never settles and wedges the store. SQLite throws
   // ConfigurationError (SERIALIZED_QUEUE_REENTRANT_SUBMISSION). Exclude
@@ -255,10 +273,13 @@ export function workloadCommands(
   const transaction = fc.record({
     kind: fc.constant("transaction"),
     outcome: fc.constantFrom("commit", "rollback" as const),
-    steps: fc.array(dialect === "sqlite" ? nested : atomic, {
-      minLength: 1,
-      maxLength: 3,
-    }),
+    steps: fc.array(
+      dialect === "pglite" && target === "previous" ? atomic : nested,
+      {
+        minLength: 1,
+        maxLength: 3,
+      },
+    ),
   });
 
   return fc.tuple(

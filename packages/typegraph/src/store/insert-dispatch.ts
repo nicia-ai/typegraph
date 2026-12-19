@@ -5,7 +5,7 @@ import {
   type NodeRow,
 } from "../backend/types";
 import { requireDefined } from "../utils/presence";
-import { type OperationEntry, type StatementBackend } from "./operation-scope";
+import type { StatementBackend } from "./operation-scope";
 
 export type InsertDispatch<Params, Row> = Readonly<{
   one: (params: Params) => Promise<Row>;
@@ -18,77 +18,35 @@ export type InsertDispatch<Params, Row> = Readonly<{
 
 type InsertBackend = StatementBackend;
 
-export function observeNodeInsert<T>(
-  _operation: OperationEntry | undefined,
-  _submitted: readonly InsertNodeParams[],
-  _member: object,
-  insert: () => Promise<T>,
-  _options?: Readonly<{
-    didWrite?: (result: T) => boolean;
-    completeEarlierRows?: boolean;
-    trackSuccessfulWrite?: boolean;
-  }>,
-): Promise<T> {
-  return insert();
-}
-
+// The transaction gate owns statement outcomes. Capture the backend's
+// members once and call them detached, including on custom backends.
 export function nodeInsertDispatch(
   backend: InsertBackend,
-  operation?: OperationEntry,
-  trackSuccessfulWrite = true,
+  scope: "single" | "batch" = "batch",
 ): InsertDispatch<InsertNodeParams, NodeRow> {
-  const {
-    insertNode,
-    insertNodeNoReturn,
-    insertNodeIfAbsent,
-    insertNodesBatch,
-    insertNodesBatchReturning,
-  } = backend;
-  function observeOne<T>(
-    params: InsertNodeParams,
-    member: (params: InsertNodeParams) => Promise<T>,
-  ): Promise<T> {
-    return observeNodeInsert(
-      operation,
-      [params],
-      member,
-      () => member(params),
-      { trackSuccessfulWrite },
-    );
-  }
-  function observeBatch<T>(
-    params: readonly InsertNodeParams[],
-    member: (params: readonly InsertNodeParams[]) => Promise<T>,
-  ): Promise<T> {
-    return observeNodeInsert(operation, params, member, () => member(params), {
-      completeEarlierRows: !trackSuccessfulWrite,
-      trackSuccessfulWrite,
-    });
-  }
-  return {
-    one: (params) => observeOne(params, insertNode),
+  const { insertNode, insertNodeNoReturn, insertNodeIfAbsent } = backend;
+  const single: InsertDispatch<InsertNodeParams, NodeRow> = {
+    one: (params) => insertNode(params),
     ifAbsent:
       insertNodeIfAbsent === undefined ? undefined : (
-        (params) =>
-          observeNodeInsert(
-            operation,
-            [params],
-            insertNodeIfAbsent,
-            () => insertNodeIfAbsent(params),
-            { didWrite: (row) => row !== undefined, trackSuccessfulWrite },
-          )
+        (params) => insertNodeIfAbsent(params)
       ),
     oneNoReturn:
       insertNodeNoReturn === undefined ? undefined : (
-        (params) => observeOne(params, insertNodeNoReturn)
+        (params) => insertNodeNoReturn(params)
       ),
+  };
+  if (scope === "single") return single;
+  const { insertNodesBatch, insertNodesBatchReturning } = backend;
+  return {
+    ...single,
     batch:
       insertNodesBatch === undefined ? undefined : (
-        (params) => observeBatch(params, insertNodesBatch)
+        (params) => insertNodesBatch(params)
       ),
     batchReturning:
       insertNodesBatchReturning === undefined ? undefined : (
-        (params) => observeBatch(params, insertNodesBatchReturning)
+        (params) => insertNodesBatchReturning(params)
       ),
   };
 }

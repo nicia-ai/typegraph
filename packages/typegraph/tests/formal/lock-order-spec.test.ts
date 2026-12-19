@@ -3,8 +3,7 @@
  * transactions take their locks in, and whether it can leave them waiting on
  * each other.
  *
- * Every `specs/LockOrder*.cfg` must be deadlock-free. Two of them carry a
- * proposed change the code does not make yet; {@link KNOWN_DEADLOCKS} is the
+ * Every `specs/LockOrder*.cfg` must be deadlock-free.  {@link KNOWN_DEADLOCKS} is the
  * ledger of what the code does today instead, each entry with the wait cycle
  * the checker returns for it. An entry that stops deadlocking fails this
  * suite: the fix deletes it in the same diff. Each mutant weakens one rule
@@ -42,7 +41,13 @@ const SAFE_CONFIGS = [
   "LockOrderBatchEndpointsFirst.cfg",
   "LockOrderProposed.cfg",
 ] as const;
-type ConfigName = (typeof SAFE_CONFIGS)[number];
+const NODE_CLAIM_CONFIG = "LockOrderClaimedNodeCreates.cfg";
+const NO_CROSS_FAMILY_WAITS = "NoCrossFamilyWaits";
+const CLAIMS_BEFORE_IDS = {
+  constant: "NodeBatchClaims",
+  value: '"before-ids"',
+} as const;
+type ConfigName = (typeof SAFE_CONFIGS)[number] | typeof NODE_CLAIM_CONFIG;
 
 function readConfig(configName: ConfigName): string {
   return readFileSync(path.join(SPEC_DIR, configName), "utf8");
@@ -112,10 +117,10 @@ function finalWaits(outcome: ReturnType<typeof checkSpec>): readonly string[] {
 type KnownDeadlock = Readonly<{
   /** What the code does today, and where. */
   gap: string;
-  /** The configuration that carries the proposed change. */
-  fixedBy: ConfigName;
-  /** The design constant, and the value that is today's code. */
-  today: Readonly<{ constant: string; value: string }>;
+  /** The configuration that supplies the rest of the scenario. */
+  config: ConfigName;
+  /** The design constant for today's code, when it differs from the configuration. */
+  today?: Readonly<{ constant: string; value: string }>;
   /** The two families of the cycle. */
   families: readonly [string, string];
   /** The wait cycle the checker returns: the shortest one. */
@@ -123,24 +128,29 @@ type KnownDeadlock = Readonly<{
 }>;
 
 const KNOWN_DEADLOCKS: Readonly<Record<string, KnownDeadlock>> = {
-  "identity enablement against a fused write": {
-    gap: "lockIdentityEnablementNodes (identity/service-read.ts) takes a blocking LOCK TABLE nodes IN SHARE MODE inside the schema commit, which holds the schema row FOR UPDATE; a fused INSERT (buildInsertNodeWithSchemaFence) holds ROW EXCLUSIVE on nodes before it waits for that row.",
-    fixedBy: "LockOrderEnablementDrainNowait.cfg",
-    today: { constant: "EnablementDrain", value: '"blocking"' },
-    families: ["IdentityEnablement", "FusedNodeCreate"],
+  "root node batch beside a post-insert uniqueness claim": {
+    gap:
+      "The atomic create program in operation-backend-core.ts acquires claims before inserting absent node IDs. " +
+      "The singleton in operations/node-projections.ts inserts its node before attempting its post-insert claim. " +
+      "A live PostgreSQL run observed both transaction-ID waits and aborted the batch with SQLSTATE 40P01.",
+    config: NODE_CLAIM_CONFIG,
+    today: CLAIMS_BEFORE_IDS,
+    families: ["ClaimedNodeBatch", "ClaimedNodeSingleton"],
     cycle: [
-      "FusedNodeCreate waits for FOR SHARE on row schema_versions g1, held by IdentityEnablement",
-      "IdentityEnablement waits for SHARE on table nodes, held by FusedNodeCreate",
+      "ClaimedNodeBatch waits for UNIQUE INSERT on unique nodes user-2, held by ClaimedNodeSingleton",
+      "ClaimedNodeSingleton waits for UNIQUE INSERT on unique node_uniques beta, held by ClaimedNodeBatch",
     ],
   },
-  "edge batch claims before endpoints against a node delete": {
-    gap: "executeAtomicEdgeBatch (backend/drizzle/operation-backend-core.ts) runs its claim statements before the INSERT that locks the endpoints; hardDeleteNode locks the node row, then purges the claims of its edges.",
-    fixedBy: "LockOrderBatchEndpointsFirst.cfg",
-    today: { constant: "BatchClaims", value: '"before-endpoints"' },
-    families: ["EdgeBatchAscending", "NodeHardDeleteBatch"],
+  "two application-sequenced creates beside a post-insert uniqueness claim": {
+    gap:
+      "An application can keep the first create's claim and await another ID in the same callback. " +
+      "A live PostgreSQL run observed the reciprocal transaction-ID waits and the Store reported a typed conflict. " +
+      "Ordering a single root batch does not remove this application-controlled cycle.",
+    config: NODE_CLAIM_CONFIG,
+    families: ["ClaimedNodeCallback", "ClaimedNodeSingleton"],
     cycle: [
-      "EdgeBatchAscending waits for FOR KEY SHARE on row nodes n1, held by NodeHardDeleteBatch",
-      "NodeHardDeleteBatch waits for FOR UPDATE on row claims c1, held by EdgeBatchAscending",
+      "ClaimedNodeCallback waits for UNIQUE INSERT on unique nodes user-2, held by ClaimedNodeSingleton",
+      "ClaimedNodeSingleton waits for UNIQUE INSERT on unique node_uniques beta, held by ClaimedNodeCallback",
     ],
   },
 };
@@ -153,6 +163,16 @@ type MutantExpectation = Readonly<{
 }>;
 
 const MUTANTS: readonly MutantExpectation[] = [
+  {
+    mutant: "node-batch-claims-before-ids",
+    rule: "the proposed root node batch reserves absent IDs before taking post-insert uniqueness claims",
+    config: NODE_CLAIM_CONFIG,
+  },
+  {
+    mutant: "enablement-drain-blocks",
+    rule: "identity enablement releases the schema row before waiting for writers",
+    config: "LockOrderEnablementDrainNowait.cfg",
+  },
   {
     mutant: "delete-in-input-order",
     rule: "a node delete locks its rows in (kind, id) order",
@@ -174,6 +194,16 @@ const MUTANTS: readonly MutantExpectation[] = [
     config: "LockOrderClaimDrainNowait.cfg",
   },
   {
+    mutant: "batch-chunks-in-input-order",
+    rule: "an edge batch locks its endpoints across statement chunks before inserting",
+    config: "LockOrderBatchEndpointsSorted.cfg",
+  },
+  {
+    mutant: "batch-claims-before-endpoints",
+    rule: "a claimed edge batch holds its endpoints before locking a claim",
+    config: "LockOrderBatchEndpointsFirst.cfg",
+  },
+  {
     mutant: "batch-endpoints-in-input-order",
     rule: "an edge batch locks its endpoints in (kind, id) order",
     config: "LockOrderBatchEndpointsSorted.cfg",
@@ -193,17 +223,60 @@ describe("LockOrder spec", () => {
     );
   }
 
+  it("is deadlock-free when root node batches reserve absent IDs before post-insert claims", () => {
+    const { result } = checkSpec(readConfig(NODE_CLAIM_CONFIG));
+    expect(result).toMatchObject({ status: "ok", queue: 0 });
+    expect(result.distinct).toBeGreaterThan(100);
+  });
+
+  it("allows contention between two claim-first root node batches without a cycle", () => {
+    const bothBatches = withConstant(
+      withFamilies(readConfig(NODE_CLAIM_CONFIG), [
+        "ClaimedNodeBatch",
+        "ClaimedNodeBatchContender",
+      ]),
+      CLAIMS_BEFORE_IDS.constant,
+      CLAIMS_BEFORE_IDS.value,
+    );
+    expect(checkSpec(bothBatches).result).toMatchObject({
+      status: "ok",
+      queue: 0,
+    });
+
+    const witness = checkSpec(
+      `${bothBatches}INVARIANT ${NO_CROSS_FAMILY_WAITS}\n`,
+    );
+    expect(witness.result).toMatchObject({
+      status: "invariant",
+      name: NO_CROSS_FAMILY_WAITS,
+    });
+    expect(finalWaits(witness)).toEqual([
+      expect.stringContaining("on unique node_uniques beta"),
+    ]);
+  });
+
+  it("lets a disjoint singleton proceed under the application callback's held keys", () => {
+    const disjoint = withFamilies(readConfig(NODE_CLAIM_CONFIG), [
+      "ClaimedNodeCallback",
+      "ClaimedNodeDisjoint",
+    ]);
+    const { result } = checkSpec(
+      `${disjoint}INVARIANT ${NO_CROSS_FAMILY_WAITS}\n`,
+    );
+    expect(result).toMatchObject({ status: "ok", queue: 0 });
+  });
+
   for (const [name, known] of Object.entries(KNOWN_DEADLOCKS)) {
     it(`still deadlocks today: ${name}`, () => {
-      const today = withConstant(
-        withConstant(
-          withFamilies(readConfig(known.fixedBy), known.families),
-          "Txs",
-          `{${TWO_TRANSACTIONS}}`,
-        ),
-        known.today.constant,
-        known.today.value,
+      const isolated = withConstant(
+        withFamilies(readConfig(known.config), known.families),
+        "Txs",
+        `{${TWO_TRANSACTIONS}}`,
       );
+      const today =
+        known.today === undefined ?
+          isolated
+        : withConstant(isolated, known.today.constant, known.today.value);
       const outcome = checkSpec(today);
       expect(
         { status: outcome.result.status, name: outcome.result.name },

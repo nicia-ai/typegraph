@@ -13,12 +13,10 @@ revision B: none -> 1
 rows tables-0 graph-0: live [r1a1, r1a2, r1b1, r1b2] recorded 2
 trace:
   sql BEGIN IMMEDIATE
-  sql PRAGMA compile_options
   sql SELECT * FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = ? AND "tss_one_schema_versions"."is_active" = 1
     ["tss_pair_graph_0"]
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( ?, ?, ?, ?, 1, ?, NULL, ?, ? ) ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
     ["tss_pair_graph_0","ScopeItem","r1a1","{\"label\":\"r1a1\"}","<timestamp>","<timestamp>","<timestamp>"]
-  sql PRAGMA compile_options
   sql SELECT * FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = ? AND "tss_one_schema_versions"."is_active" = 1
     ["tss_pair_graph_0"]
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( ?, ?, ?, ?, 1, ?, NULL, ?, ? ) ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
@@ -58,12 +56,10 @@ revision B: 1 -> 2
 rows tables-0 graph-0: live [r1a1, r1a2, r1b1, r1b2, r2a1, r2a2, r2b2] recorded 4
 trace:
   sql BEGIN IMMEDIATE
-  sql PRAGMA compile_options
   sql SELECT * FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = ? AND "tss_one_schema_versions"."is_active" = 1
     ["tss_pair_graph_0"]
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( ?, ?, ?, ?, 1, ?, NULL, ?, ? ) ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
     ["tss_pair_graph_0","ScopeItem","r2a1","{\"label\":\"r2a1\"}","<timestamp>","<timestamp>","<timestamp>"]
-  sql PRAGMA compile_options
   sql SELECT * FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = ? AND "tss_one_schema_versions"."is_active" = 1
     ["tss_pair_graph_0"]
   sql SAVEPOINT tss_pair
@@ -103,7 +99,6 @@ trace:
   sql BEGIN IMMEDIATE
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") SELECT ?, ?, ?, ?, 1, ?, NULL, ?, ? FROM ( SELECT "tss_one_schema_versions"."version" FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = ? AND "tss_one_schema_versions"."version" = ? AND "tss_one_schema_versions"."is_active" = TRUE ) AS "schema_fence" WHERE TRUE ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
     ["tss_pair_graph_0","ScopeItem","r3a1","{\"label\":\"r3a1\"}","<timestamp>","<timestamp>","<timestamp>","tss_pair_graph_0",1]
-  sql PRAGMA compile_options
   sql SELECT * FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = ? AND "tss_one_schema_versions"."is_active" = 1
     ["tss_pair_graph_0"]
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( ?, ?, ?, ?, 1, ?, NULL, ?, ? ) ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
@@ -139,7 +134,6 @@ trace:
   sql BEGIN IMMEDIATE
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") SELECT ?, ?, ?, ?, 1, ?, NULL, ?, ? FROM ( SELECT "tss_one_schema_versions"."version" FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = ? AND "tss_one_schema_versions"."version" = ? AND "tss_one_schema_versions"."is_active" = TRUE ) AS "schema_fence" WHERE TRUE ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
     ["tss_pair_graph_0","ScopeItem","r4a1","{\"label\":\"r4a1\"}","<timestamp>","<timestamp>","<timestamp>","tss_pair_graph_0",1]
-  sql PRAGMA compile_options
   sql SELECT * FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = ? AND "tss_one_schema_versions"."is_active" = 1
     ["tss_pair_graph_0"]
   sql SAVEPOINT tss_pair

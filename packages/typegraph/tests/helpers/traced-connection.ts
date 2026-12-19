@@ -24,7 +24,10 @@ import path from "node:path";
 import { PGlite } from "@electric-sql/pglite";
 import { createClient } from "@libsql/client";
 import Database from "better-sqlite3";
-import { drizzle as drizzleBetterSqlite } from "drizzle-orm/better-sqlite3";
+import {
+  type BetterSQLite3Database,
+  drizzle as drizzleBetterSqlite,
+} from "drizzle-orm/better-sqlite3";
 import { drizzle as drizzleNodePostgres } from "drizzle-orm/node-postgres";
 import { drizzle as drizzlePglite } from "drizzle-orm/pglite";
 import { drizzle as drizzlePostgresJs } from "drizzle-orm/postgres-js";
@@ -55,6 +58,8 @@ export type TracedTableNames = PostgresTableNames;
 export type TracedConnection = Readonly<{
   /** One backend per table-name set, in the order they were asked for. */
   backends: readonly AdapterBackend<unknown>[];
+  /** The root Drizzle handle when the traced connection is better-sqlite3. */
+  sqliteDatabase?: BetterSQLite3Database;
   /** Every statement the connection ran since the last {@link reset}. */
   statements: () => readonly TracedStatement[];
   reset: () => void;
@@ -176,6 +181,7 @@ export async function openTracedSqliteConnection(
   log.reset();
   return {
     backends,
+    sqliteDatabase: db,
     statements: log.statements,
     reset: log.reset,
     interleave: log.interleave,

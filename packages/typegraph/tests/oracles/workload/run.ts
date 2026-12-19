@@ -7,6 +7,7 @@ import type BetterSqlite3 from "better-sqlite3";
 import type * as Core from "../../../src";
 import type { createLocalPgliteBackend } from "../../../src/backend/postgres/pglite";
 import type { createLocalSqliteBackend } from "../../../src/backend/sqlite/local";
+import type { RecordedInstant } from "../../../src/core/temporal";
 import { pgliteTap, sqliteTap } from "../../formal/session-taps";
 import type { AtomicStep, Observation, Step, Workload } from "./commands";
 
@@ -158,6 +159,62 @@ async function openStore(runtime: Runtime, workload: Workload) {
 
 type WorkloadStore = Awaited<ReturnType<typeof openStore>>["store"];
 
+function workloadKinds(store: WorkloadStore) {
+  return {
+    nodes: Object.keys(store.graph.nodes) as (keyof WorkloadStore["nodes"])[],
+    edges: Object.keys(store.graph.edges) as (keyof WorkloadStore["edges"])[],
+  };
+}
+
+/** Public rows at a live cut. The history oracle keeps clock fields exact: both
+ * sides read the same store, so a changed timestamp is a real difference.
+ */
+export async function readLiveWorkloadState(
+  store: WorkloadStore,
+  asOf?: string,
+): Promise<Observation["state"]> {
+  const options =
+    asOf === undefined ?
+      { temporalMode: "includeTombstones" as const }
+    : { temporalMode: "asOf" as const, asOf };
+  const kinds = workloadKinds(store);
+  const nodes: unknown[] = [];
+  const edges: unknown[] = [];
+  for (const kind of kinds.nodes)
+    nodes.push(...(await store.nodes[kind].find(undefined, options)));
+  for (const kind of kinds.edges)
+    edges.push(...(await store.edges[kind].find(undefined, options)));
+  return { nodes: sorted(nodes), edges: sorted(edges) };
+}
+
+/** Reconstruct every declared kind from public recorded collection scans. */
+export async function readRecordedWorkloadState(
+  store: WorkloadStore,
+  instant: RecordedInstant,
+  asOf?: string,
+): Promise<Observation["state"]> {
+  const view =
+    asOf === undefined ?
+      store.view({ mode: "includeTombstones" }).asOfRecorded(instant)
+    : store.asOf(asOf).asOfRecorded(instant);
+  const kinds = workloadKinds(store);
+  const nodes: unknown[] = [];
+  const edges: unknown[] = [];
+  for (const kind of kinds.nodes)
+    nodes.push(...completePage(await view.nodes[kind].scan()));
+  for (const kind of kinds.edges)
+    edges.push(...completePage(await view.edges[kind].scan()));
+  return { nodes: sorted(nodes), edges: sorted(edges) };
+}
+
+function completePage(
+  page: Readonly<{ data: readonly unknown[]; nextCursor?: unknown }>,
+): readonly unknown[] {
+  if (page.nextCursor !== undefined)
+    throw new Error("Workload snapshot exceeded one recorded scan page");
+  return page.data;
+}
+
 /** Observe each completed top-level step, including refusals, before closing. */
 export async function runWorkload(
   runtime: Runtime,
@@ -193,9 +250,16 @@ export async function runWorkload(
             );
           }
           case "updateNode": {
-            return surface.nodes[step.node].update(step.id as never, {
+            const patch = {
               label: step.label,
-            });
+              ...(step.key === undefined ? {} : { key: step.key }),
+            };
+            return step.expectedLabel === undefined ?
+                surface.nodes[step.node].update(step.id as never, patch)
+              : surface.nodes[step.node].compareAndSet(step.id as never, {
+                  expected: { label: step.expectedLabel },
+                  patch,
+                });
           }
           case "deleteNode": {
             return surface.nodes[step.node].delete(step.id as never);

@@ -244,6 +244,10 @@ type RecordedCaptureSession = Readonly<{
   clearGraph: (graphId: string) => void;
   /** Whether identity transition notes for `graphId` are buffered for the flush. */
   hasIdentityTransitionNotes: (graphId: string) => boolean;
+  /** Whether this graph has touches or a requested revision awaiting flush. */
+  hasPendingGraphWrites: (graphId: string) => boolean;
+  /** Whether the scope must record a live effect before relinquishing capture. */
+  hasPendingLiveEffects: () => boolean;
   checkpoint: () => RecordedCaptureCheckpoint;
   restore: (checkpoint: RecordedCaptureCheckpoint) => void;
   flush: (
@@ -260,14 +264,16 @@ type RecordedCaptureCheckpoint = Readonly<{
   identityTransitionNotes: readonly IdentityTransitionNote[];
 }>;
 
-/** Whether a capture checkpoint holds nothing a flush would write. */
-function isEmptyCaptureCheckpoint(
-  checkpoint: RecordedCaptureCheckpoint,
-): boolean {
+/** Whether the live capture or its checkpoint holds nothing a flush would write. */
+function isEmptyCapture({
+  touched,
+  forcedGraphRevisions,
+  identityTransitionNotes,
+}: RecordedCaptureCheckpoint): boolean {
   return (
-    checkpoint.touched.size === 0 &&
-    checkpoint.forcedGraphRevisions.size === 0 &&
-    checkpoint.identityTransitionNotes.length === 0
+    touched.size === 0 &&
+    forcedGraphRevisions.size === 0 &&
+    identityTransitionNotes.length === 0
   );
 }
 
@@ -622,6 +628,21 @@ function createRecordedCaptureSession(): RecordedCaptureSession {
       return identityTransitionNotes.some((note) => note.graphId === graphId);
     },
 
+    hasPendingGraphWrites(graphId: string): boolean {
+      if (sealed) throw recordedCaptureSealedError({});
+      if (forcedGraphRevisions.has(graphId)) return true;
+      for (const entity of touched.values()) {
+        if (entity.graphId === graphId) return true;
+      }
+      return false;
+    },
+
+    hasPendingLiveEffects(): boolean {
+      if (sealed) throw recordedCaptureSealedError({});
+      // A revision request alone has no live effect to leave unrecorded.
+      return touched.size > 0 || identityTransitionNotes.length > 0;
+    },
+
     checkpoint(): RecordedCaptureCheckpoint {
       if (sealed) throw recordedCaptureSealedError({});
       return {
@@ -636,7 +657,7 @@ function createRecordedCaptureSession(): RecordedCaptureSession {
         // Nothing was pending when the checkpoint was taken, so everything
         // the flush wrote history for lies inside the rolled-back savepoint
         // and the engine discarded it with the live writes: no state is lost.
-        if (isEmptyCaptureCheckpoint(checkpoint)) return;
+        if (isEmptyCapture(checkpoint)) return;
         throw recordedCaptureSealedError({});
       }
       touched.clear();
@@ -671,9 +692,11 @@ function createRecordedCaptureSession(): RecordedCaptureSession {
       // does not block its own work.
       sealed = true;
       if (
-        touched.size === 0 &&
-        forcedGraphRevisions.size === 0 &&
-        identityTransitionNotes.length === 0
+        isEmptyCapture({
+          touched,
+          forcedGraphRevisions,
+          identityTransitionNotes,
+        })
       )
         return new Map();
       const recordedByGraph = new Map<string, RecordedGraphFlushResult>();
@@ -1246,15 +1269,7 @@ export function hasPendingRecordedGraphWrites(
   entry: OperationEntry,
   graphId: string,
 ): boolean {
-  const session = liveCaptureSession(entry);
-  if (session === undefined) return false;
-  const checkpoint = session.checkpoint();
-  return (
-    checkpoint.forcedGraphRevisions.has(graphId) ||
-    [...checkpoint.touched.values()].some(
-      (entity) => entity.graphId === graphId,
-    )
-  );
+  return liveCaptureSession(entry)?.hasPendingGraphWrites(graphId) ?? false;
 }
 
 /**
@@ -1476,6 +1491,7 @@ function createRecordedTransactionBackend(
   schema: SqlSchema,
   owner: TransactionSession,
   surfaceSlot: RecordedWriteSurfaceSlot | undefined,
+  heldBinding: object | undefined,
 ): Readonly<{ overlay: OperationBackend; binding: RecordedSessionBinding }> {
   // One advisory-lock round trip per graph per transaction: the memo is
   // the binding's, so a lock path taken through any operation of the bound
@@ -1533,7 +1549,7 @@ function createRecordedTransactionBackend(
   // transaction, as before; both run the same member functions.
   const surface =
     surfaceSlot === undefined ? undefined : (
-      resolveRecordedWriteSurface(surfaceSlot, target)
+      resolveRecordedWriteSurface(surfaceSlot, target, heldBinding)
     );
   const overlayMembers =
     surface === undefined ?
@@ -1607,6 +1623,7 @@ export function createRecordedTransactionScope<
   // The Store's long-lived recorded write surfaces. Absent, every
   // transaction builds its own write members.
   surfaceSlot?: RecordedWriteSurfaceSlot,
+  heldBinding?: object,
 ): RecordedTransactionScope {
   const flushTarget: OperationBackend = operation.backend;
   if (flushTarget !== target && !isBackendDerivedFrom(flushTarget, target)) {
@@ -1632,6 +1649,7 @@ export function createRecordedTransactionScope<
     resolvedSchema,
     owner,
     surfaceSlot,
+    heldBinding,
   );
   bindRecordedSession(owner, binding);
   const graphLocks = requireDefined(binding.capture).graphLocks;
@@ -1677,16 +1695,8 @@ export function createRecordedTransactionScope<
     captureCheckpoint,
   );
   joining = false;
-  // Whether the scope holds captured writes a flush has not recorded yet: a
-  // touched row or an identity transition. A revision request alone wrote
-  // nothing, so a flush that never records it leaves no live row unrecorded.
-  const holdsUnflushedCapture = (): boolean => {
-    if (flushed) return false;
-    const pending = session.checkpoint();
-    return (
-      pending.touched.size > 0 || pending.identityTransitionNotes.length > 0
-    );
-  };
+  const holdsUnflushedCapture = (): boolean =>
+    !flushed && session.hasPendingLiveEffects();
   return {
     backend: overlay,
     async flush(): Promise<RecordedFlushInstants> {
@@ -1790,15 +1800,14 @@ export function createRecordedBackend(
   backend: GraphBackend,
   schema?: SqlSchema,
   graphId?: string,
+  // One slot covers both ways the Store opens capture, including adoption.
+  surfaceSlot = createRecordedWriteSurfaceSlot(),
 ): GraphBackend {
   assertCapturableBackend(backend);
   // Resolved ONCE, here, into a closure local threaded to every capture path
   // this overlay opens (ruling B8 spec item 2): the autocommit-wrapped single
   // write below and the multi-statement `transaction` override further down.
   const batchPointRead = batchPointReadVerdict(backend);
-  // This Store's long-lived recorded write surfaces, one per bundled base
-  // shape, shared by every transaction this overlay opens.
-  const surfaceSlot = createRecordedWriteSurfaceSlot();
   const capture = <T>(
     fn: (target: OperationBackend) => Promise<T>,
   ): Promise<T> =>

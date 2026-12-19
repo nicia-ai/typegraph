@@ -363,10 +363,11 @@ export function createNodeCollectionsProxy<G extends GraphDef>(
   backend: StatementBackend,
   writes: EntryScope,
   batchPointRead: BundleVerdictOf<typeof BATCH_POINT_READ>,
-  operations: NodeOperations,
+  operations: NodeOperations | (() => NodeOperations),
   parent?: Operation,
   receiptRecorders: readonly TransactionReceiptRecorder[] = [],
 ): GraphNodeCollections<G> {
+  let resolvedOperations: NodeOperations | undefined;
   const collectionCache = new Map<string, unknown>();
 
   // The proxy dynamically returns typed collections for each key.
@@ -391,7 +392,8 @@ export function createNodeCollectionsProxy<G extends GraphDef>(
         ...(parent === undefined ? {} : { parent }),
         receiptRecorders,
         batchPointRead,
-        ...operations,
+        ...(resolvedOperations ??=
+          typeof operations === "function" ? operations() : operations),
       });
       collectionCache.set(kind, collection);
       return collection;
@@ -413,10 +415,11 @@ export function createEdgeCollectionsProxy<G extends GraphDef>(
   writes: EntryScope,
   batchPointRead: BundleVerdictOf<typeof BATCH_POINT_READ>,
   endpointSetRead: BundleVerdictOf<typeof ENDPOINT_SET_READ>,
-  operations: EdgeOperations,
+  operations: EdgeOperations | (() => EdgeOperations),
   parent?: Operation,
   receiptRecorders: readonly TransactionReceiptRecorder[] = [],
 ): GraphEdgeCollections<G> {
+  let resolvedOperations: EdgeOperations | undefined;
   const collectionCache = new Map<string, unknown>();
 
   // The proxy dynamically returns typed collections for each key.
@@ -442,7 +445,8 @@ export function createEdgeCollectionsProxy<G extends GraphDef>(
         receiptRecorders,
         batchPointRead,
         endpointSetRead,
-        ...operations,
+        ...(resolvedOperations ??=
+          typeof operations === "function" ? operations() : operations),
       });
       collectionCache.set(kind, collection);
       return collection;

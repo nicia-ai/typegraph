@@ -29,9 +29,9 @@ import {
 } from "../../../errors";
 import type { SqlFragment } from "../../../query/sql-fragment";
 import {
+  bindCallerTransactionState,
   type NativeTransactionState,
   resolveNativeTransactionState,
-  resolveNativeTransactionStateOfHandle,
 } from "../../../store/native-transaction-state";
 import {
   attachLazyBackendExecution,
@@ -39,6 +39,7 @@ import {
 } from "../../lazy-backend";
 import type { NativeHandle } from "../../native-transaction-handle";
 import { nativeTransactionRegistry } from "../../native-transaction-registry";
+import type { SerializedExecutionQueue } from "../../serialized-execution-queue";
 import { transactionRefusal } from "../../transaction-decision";
 import {
   admitDispatch,
@@ -222,13 +223,10 @@ export function mintBoundTransactionExecution(
 export function adoptCallerTransaction(
   handle: NativeHandle,
 ): TransactionExecution {
-  const engineOpen =
-    handle.kind === "pinned" ? handle.isOpen
-    : handle.kind === "connection" ? handle.isTransactionOpen
-    : undefined;
+  const { native, engineOpen } = bindCallerTransactionState(handle);
   return createRecord(
     "transaction",
-    resolveNativeTransactionStateOfHandle(handle),
+    native,
     undefined,
     engineOpen,
   ) as unknown as TransactionExecution;
@@ -357,11 +355,32 @@ export function admitExecutionDispatch(
   execution: Execution,
   kind: DispatchKind,
   cleanup?: "rollback" | "release",
+  preparation?: Preparation,
 ): DispatchKind | undefined {
   const record = transactionRecord(execution);
   if (record === undefined) return undefined;
   if (record.closed) throw new TransactionClosedError();
   admitDispatch(recordNative(record), kind, false, record.engineOpen, cleanup);
+  if (preparation !== undefined) {
+    // The grant was consumed once, for this statement only. Preparation
+    // may reenter the driver. Never look up a replacement execution or
+    // consume the next statement's grant on resumption.
+    preparation.recheck = () => {
+      try {
+        admitDispatch(
+          recordNative(record),
+          kind,
+          record.closed,
+          record.engineOpen,
+          cleanup,
+          { status: "prepared" },
+        );
+      } catch (error) {
+        preparation.refusal = error;
+        throw error;
+      }
+    };
+  }
   return kind;
 }
 
@@ -375,19 +394,24 @@ export function admitNativeBatchDispatch(
   return admitExecutionDispatch(execution, "effect");
 }
 
+type DispatchRecheck = (() => void) | undefined;
+interface Preparation {
+  recheck: DispatchRecheck;
+  refusal?: unknown;
+}
+
 /** Admits one compiled statement and returns its dispatch kind. */
 export function admitCompiledDispatch(
   execution: Execution,
   compiled: Readonly<{ sql: string }>,
+  preparation?: Preparation,
 ): DispatchKind | undefined {
   const record = transactionRecord(execution);
   if (record === undefined) return undefined;
   const kind = classifyDispatchSql(compiled.sql);
-  return admitExecutionDispatch(
-    execution,
-    kind,
-    kind === "control" ? takeCleanupGrant(record, compiled) : undefined,
-  );
+  const cleanup =
+    kind === "control" ? takeCleanupGrant(record, compiled) : undefined;
+  return admitExecutionDispatch(execution, kind, cleanup, preparation);
 }
 
 /**
@@ -398,6 +422,7 @@ export function admitQueryDispatch(
   execution: Execution,
   query: object,
   sqlText: string,
+  preparation?: Preparation,
 ): DispatchKind | undefined {
   const record = transactionRecord(execution);
   if (record === undefined) return undefined;
@@ -408,6 +433,7 @@ export function admitQueryDispatch(
     kind === "control" ?
       resolveCleanupGrant(record, query, sqlText)
     : undefined,
+    preparation,
   );
 }
 
@@ -588,13 +614,19 @@ export type DispatchStatement =
 function admitStatement(
   execution: Execution,
   statement: DispatchStatement,
+  preparation?: Preparation,
 ): DispatchKind | undefined {
   if (typeof statement === "string") {
-    return admitExecutionDispatch(execution, statement);
+    return admitExecutionDispatch(execution, statement, undefined, preparation);
   }
   return "query" in statement ?
-      admitQueryDispatch(execution, statement.query, statement.sqlText)
-    : admitCompiledDispatch(execution, statement);
+      admitQueryDispatch(
+        execution,
+        statement.query,
+        statement.sqlText,
+        preparation,
+      )
+    : admitCompiledDispatch(execution, statement, preparation);
 }
 
 function isThenable(value: unknown): value is PromiseLike<unknown> {
@@ -630,28 +662,70 @@ async function classifyRejection<T>(
  * `passesThrough` names it an error the driver only relays (a scope body's
  * own failure). On the root execution nothing is admitted or recorded.
  *
+ * In the preparable form, a cache miss must call the supplied check after
+ * the driver returns from prepare and before caching or running the result.
  * A promise-like result is returned as a promise of its value.
  */
 export function admitThenDispatch<T>(
   execution: Execution,
   statement: DispatchStatement,
+  send: (afterPrepare: DispatchRecheck) => T,
+  options: "preparable" | "cached",
+): T;
+export function admitThenDispatch<T>(
+  execution: Execution,
+  statement: DispatchStatement,
   send: () => T,
   passesThrough?: (error: unknown) => boolean,
-): T {
-  const kind = admitStatement(execution, statement);
-  if (kind === undefined) return send();
-  let result: T;
+): T;
+// Only asynchronous root sends may wait for connection ownership. A
+// transaction send must start in the same turn as its admission.
+export function admitThenDispatch<T>(
+  execution: Execution,
+  statement: DispatchStatement,
+  send: () => Promise<T>,
+  queue: SerializedExecutionQueue | undefined,
+): Promise<T>;
+export function admitThenDispatch<T>(
+  execution: Execution,
+  statement: DispatchStatement,
+  send: ((afterPrepare: DispatchRecheck) => T) | (() => T),
+  options?:
+    | SerializedExecutionQueue
+    | ((error: unknown) => boolean)
+    | "preparable"
+    | "cached",
+): T | Promise<unknown> {
+  if (typeof options === "object") {
+    if (isTransactionExecution(execution)) {
+      throw new CompilerInvariantError(
+        "A transaction dispatch cannot acquire the root connection queue.",
+      );
+    }
+    // The queue overload accepts only Promise-returning sends.
+    return options.runExclusive(send as () => Promise<unknown>);
+  }
+  const passesThrough = typeof options === "function" ? options : undefined;
+  const prepared: Preparation | undefined =
+    options === "preparable" && isTransactionExecution(execution) ?
+      { recheck: undefined }
+    : undefined;
+  const kind = admitStatement(execution, statement, prepared);
   try {
-    result = send();
+    const result =
+      prepared === undefined ? (send as () => T)() : send(prepared.recheck);
+    return kind !== undefined && isThenable(result) ?
+        classifyRejection(execution, kind, result, passesThrough)
+      : result;
   } catch (error) {
-    if (passesThrough?.(error) !== true) {
+    // Drizzle wraps a synchronous refusal in a driver error. It did not
+    // dispatch, so preserve the native refusal and skip rejection accounting.
+    if (prepared?.refusal !== undefined) throw prepared.refusal;
+    if (kind !== undefined && passesThrough?.(error) !== true) {
       rejectExecutionDispatch(execution, kind, error);
     }
     throw error;
   }
-  return isThenable(result) ?
-      (classifyRejection(execution, kind, result, passesThrough) as T)
-    : result;
 }
 
 /** A Durable Object storage client's async transaction runner. */

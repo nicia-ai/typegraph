@@ -37,10 +37,13 @@ import {
 import { assertCommandResultMatchesCommand } from "../../backend/command-contract";
 import { backendKeys, deriveBackend } from "../../backend/derive-backend";
 import {
+  bundledHeldBindingMemberChecker,
+  bundledHeldBindingShape,
   createDefinedMemberChecker,
   isUnmutatedBundledLazyBackend,
   unmutatedBundledLazyBackendShape,
 } from "../../backend/lazy-backend";
+import { unwrapTransactionGate } from "../../backend/transaction-gate";
 import {
   type EdgeRow,
   type GraphCommand,
@@ -568,11 +571,15 @@ type _writeMemberKeysAreTheOverlay = Assert<
  */
 function recordedWriteMemberKeys(
   target: OperationBackend,
+  heldSourceHasMember?: (key: string) => boolean,
 ): readonly RecordedWriteMemberKey[] {
-  const hasMember = createDefinedMemberChecker(target);
+  const hasMember = heldSourceHasMember ?? createDefinedMemberChecker(target);
   const keys: RecordedWriteMemberKey[] = [...REQUIRED_WRITE_MEMBER_KEYS];
   for (const [key, presence] of OPTIONAL_WRITE_MEMBER_PRESENCE) {
-    const present = presence === "defined" ? hasMember(key) : presence(target);
+    const present =
+      heldSourceHasMember !== undefined || presence === "defined" ?
+        hasMember(key)
+      : presence(target);
     if (present) keys.push(key);
   }
   return keys;
@@ -704,20 +711,29 @@ export function createRecordedWriteSurfaceSlot(): RecordedWriteSurfaceSlot {
 
 /**
  * The surface for `target`'s base, built and minted on first use. Only an
- * unmutated bundled lazy base qualifies (the grant
- * {@link buildRecordedCommandsPort} makes per write); any other target
- * returns `undefined` and keeps the per-write overlay. Surfaces are keyed by
- * the base's member shape, so a surface's keys are always its target's.
+ * unmutated bundled lazy base qualifies. The Store can pass the exact held
+ * binding it opened the session with so the gate uses that base's shape.
+ * Other targets keep their per-write overlay.
  */
 export function resolveRecordedWriteSurface(
   slot: RecordedWriteSurfaceSlot,
   target: OperationBackend,
+  heldBinding?: object,
 ): RecordedWriteSurface | undefined {
-  const shape = unmutatedBundledLazyBackendShape(target);
+  const shape =
+    heldBinding === undefined ? unmutatedBundledLazyBackendShape(target)
+    : unwrapTransactionGate(target) === heldBinding ?
+      bundledHeldBindingShape(heldBinding, target)
+    : undefined;
   if (shape === undefined) return undefined;
   const existing = slot.surfaces.get(shape);
   if (existing !== undefined) return existing;
-  const keys = recordedWriteMemberKeys(target);
+  const keys = recordedWriteMemberKeys(
+    target,
+    heldBinding === undefined ? undefined : (
+      requireDefined(bundledHeldBindingMemberChecker(heldBinding, target))
+    ),
+  );
   // Built from entries, not by keyed stores: an object filled one keyed store
   // at a time past a handful of members drops to V8's dictionary mode, and
   // every transaction would then clone and read a slow object.

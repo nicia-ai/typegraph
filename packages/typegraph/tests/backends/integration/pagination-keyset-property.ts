@@ -114,7 +114,8 @@ const populationArb: fc.Arbitrary<Population> = fc
     })),
   }));
 
-type Shape = "start-only" | "fan-out" | "optional";
+const SHAPES = ["start-only", "fan-out", "optional"] as const;
+type Shape = (typeof SHAPES)[number];
 type Direction = "asc" | "desc";
 type OrderKey = Readonly<{ alias: "s" | "t"; direction: Direction }>;
 
@@ -126,31 +127,29 @@ const directionArb = fc.constantFrom<Direction>("asc", "desc");
  * The caller's order names only `rank` fields, never an identity column, so
  * the keyset always has to append its own tiebreaker.
  */
-const queryPlanArb: fc.Arbitrary<QueryPlan> = fc
-  .constantFrom<Shape>("start-only", "fan-out", "optional")
-  .chain((shape) =>
-    fc.record({
-      shape: fc.constant(shape),
-      order:
-        shape === "start-only" ?
+function queryPlanArb(shape: Shape): fc.Arbitrary<QueryPlan> {
+  return fc.record({
+    shape: fc.constant(shape),
+    order:
+      shape === "start-only" ?
+        fc
+          .tuple(directionArb)
+          .map(([direction]) => [{ alias: "s" as const, direction }])
+      : fc.subarray(["s", "t"] as const, { minLength: 1 }).chain((aliases) =>
           fc
-            .tuple(directionArb)
-            .map(([direction]) => [{ alias: "s" as const, direction }])
-        : fc.subarray(["s", "t"] as const, { minLength: 1 }).chain((aliases) =>
-            fc
-              .array(directionArb, {
-                minLength: aliases.length,
-                maxLength: aliases.length,
-              })
-              .map((directions) =>
-                aliases.map((alias, index) => ({
-                  alias,
-                  direction: requireDefined(directions[index], "direction"),
-                })),
-              ),
-          ),
-    }),
-  );
+            .array(directionArb, {
+              minLength: aliases.length,
+              maxLength: aliases.length,
+            })
+            .map((directions) =>
+              aliases.map((alias, index) => ({
+                alias,
+                direction: requireDefined(directions[index], "direction"),
+              })),
+            ),
+        ),
+  });
+}
 
 const walkArb = fc.array(fc.integer({ min: 1, max: 4 }), {
   minLength: 1,
@@ -314,37 +313,43 @@ export function registerKeysetPaginationPropertyTests(
   context: IntegrationTestContext,
 ): void {
   describe("Keyset pagination property", () => {
-    it("pages walked forward and backward at random sizes concatenate to the fully ordered execute()", async () => {
-      await fc.assert(
-        fc.asyncProperty(
-          populationArb,
-          queryPlanArb,
-          walkArb,
-          walkArb,
-          async (population, plan, forwardSizes, backwardSizes) => {
-            const store = freshStore(context.getBackend());
-            await seed(store, population);
-            const query = buildQuery(store, plan, false);
+    it.each(SHAPES)(
+      "pages walked forward and backward at random sizes concatenate to the fully ordered execute() (%s)",
+      async (shape) => {
+        const runsPerShape = Math.ceil(
+          propertyRuns({ ci: 60, local: 150 }) / SHAPES.length,
+        );
+        await fc.assert(
+          fc.asyncProperty(
+            populationArb,
+            queryPlanArb(shape),
+            walkArb,
+            walkArb,
+            async (population, plan, forwardSizes, backwardSizes) => {
+              const store = freshStore(context.getBackend());
+              await seed(store, population);
+              const query = buildQuery(store, plan, false);
 
-            const reference = await buildQuery(store, plan, true).execute();
-            const plain = await query.execute();
-            const forward = await walkForward(query, forwardSizes);
-            const backward = await walkBackward(query, backwardSizes);
+              const reference = await buildQuery(store, plan, true).execute();
+              const plain = await query.execute();
+              const forward = await walkForward(query, forwardSizes);
+              const backward = await walkBackward(query, backwardSizes);
 
-            const rowSet = identities(plain).toSorted();
-            // A skip or a repeat across a page boundary shows up here first.
-            expect(identities(forward).toSorted()).toEqual(rowSet);
-            expect(identities(backward).toSorted()).toEqual(rowSet);
-            expect(identities(reference).toSorted()).toEqual(rowSet);
-            expect(plain.map((row) => row.sortKey)).toEqual(
-              reference.map((row) => row.sortKey),
-            );
-            expect(identities(forward)).toEqual(identities(reference));
-            expect(identities(backward)).toEqual(identities(reference));
-          },
-        ),
-        { numRuns: propertyRuns({ ci: 60, local: 150 }) },
-      );
-    });
+              const rowSet = identities(plain).toSorted();
+              // A skip or a repeat across a page boundary shows up here first.
+              expect(identities(forward).toSorted()).toEqual(rowSet);
+              expect(identities(backward).toSorted()).toEqual(rowSet);
+              expect(identities(reference).toSorted()).toEqual(rowSet);
+              expect(plain.map((row) => row.sortKey)).toEqual(
+                reference.map((row) => row.sortKey),
+              );
+              expect(identities(forward)).toEqual(identities(reference));
+              expect(identities(backward)).toEqual(identities(reference));
+            },
+          ),
+          { numRuns: runsPerShape },
+        );
+      },
+    );
   });
 }

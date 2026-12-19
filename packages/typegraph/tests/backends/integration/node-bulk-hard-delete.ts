@@ -734,13 +734,13 @@ export function registerNodeBulkHardDeleteIntegrationTests(
       // (every identity participant classified as plain) — the detach is
       // skipped, and the assertion, closure and transition rows diverge.
 
-      it(`matches the per-id loop for composition wholes with and without parts and identity participants, in several orders (${mode} store)`, async () => {
-        for (const ids of [
-          ["f2", "f1", "f4", "f5"],
-          ["f1", "f2", "f4", "f3"],
-          ["f4", "f3", "f1", "f2", "f5"],
-          ["f3", "f2", "f1"],
-        ]) {
+      for (const ids of [
+        ["f2", "f1", "f4", "f5"],
+        ["f1", "f2", "f4", "f3"],
+        ["f4", "f3", "f1", "f2", "f5"],
+        ["f3", "f2", "f1"],
+      ]) {
+        it(`matches the per-id loop for composition wholes with and without parts and identity participants, ${ids.join(", ")} (${mode} store)`, async () => {
           const outcome = await expectLoopEquivalence(
             context,
             mode,
@@ -748,8 +748,8 @@ export function registerNodeBulkHardDeleteIntegrationTests(
             ids,
           );
           expect(outcome.error).toBeUndefined();
-        }
-      });
+        });
+      }
       // MUTATION CHECK: make `wholeCascadesToParts` answer `false` — f1 is
       // removed as a plain node and its pages survive.
     }

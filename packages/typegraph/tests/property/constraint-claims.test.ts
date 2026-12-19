@@ -52,6 +52,7 @@ import {
   type TransactionContext,
   UniquenessError,
 } from "../../src";
+import { createLocalSqliteBackend } from "../../src/backend/sqlite/local";
 import {
   type ClaimEdgeCardinalityParams,
   type GraphBackend,
@@ -77,7 +78,6 @@ import { compareStrings } from "../../src/utils/compare";
 import { requireDefined } from "../../src/utils/presence";
 import { encodeTupleKey } from "../../src/utils/tuple-key";
 import { readEdgeClaimRows } from "../edge-claim-rows";
-import { createTestBackend } from "../test-utils";
 import { propertyRuns } from "./run-budget";
 
 // ============================================================
@@ -1674,48 +1674,64 @@ function canonicalViolations(
     .toSorted((left, right) => compareStrings(left, right));
 }
 
+async function withSeededClaimSystem(
+  run: (system: ClaimSystem, model: ClaimModel) => Promise<void>,
+): Promise<void> {
+  const { backend } = createLocalSqliteBackend();
+  try {
+    const [store] = await createStoreWithSchema(claimGraph, backend);
+    const model = new ClaimModel();
+    await seed(store, model);
+    await run({ store, backend }, model);
+  } finally {
+    await backend.close();
+  }
+}
+
 // ============================================================
 // Properties
 // ============================================================
 
+// The command model reads the complete claim set after each step. Local
+// qualification runs twice the CI workload. Keep CI's 15 s per 60 runs,
+// including the deep lane's run multiplier, and the default 15 s floor.
+const COMMAND_RUNS = propertyRuns({ ci: 60, local: 120 });
+const COMMAND_TIMEOUT = Math.max(15_000, COMMAND_RUNS * 250);
+
 describe("constraint claims over random write sequences", () => {
-  it("accept exactly the writes the model admits and hold exactly the claims it owes", async () => {
-    await fc.assert(
-      fc.asyncProperty(commandsArb, async (commands) => {
-        const backend = createTestBackend();
-        const [store] = await createStoreWithSchema(claimGraph, backend);
-        const model = new ClaimModel();
-        await seed(store, model);
-        await assertAgreesWithModel(store, backend, model);
-        await fc.asyncModelRun(
-          () => ({ model, real: { store, backend } }),
-          commands,
-        );
-      }),
-      { numRuns: propertyRuns({ ci: 60, local: 120 }) },
-    );
-  });
+  it(
+    "accept exactly the writes the model admits and hold exactly the claims it owes",
+    async () => {
+      await fc.assert(
+        fc.asyncProperty(commandsArb, (commands) =>
+          withSeededClaimSystem(async (system, model) => {
+            await assertAgreesWithModel(system.store, system.backend, model);
+            await fc.asyncModelRun(() => ({ model, real: system }), commands);
+          }),
+        ),
+        { numRuns: COMMAND_RUNS },
+      );
+    },
+    COMMAND_TIMEOUT,
+  );
 
   it("report exactly the violations planted past the store", async () => {
     await fc.assert(
       fc.asyncProperty(
         fc.array(stepArb, { maxLength: 8 }),
         fc.array(plantArb, { minLength: 1, maxLength: 4 }),
-        async (steps, plants) => {
-          const backend = createTestBackend();
-          const [store] = await createStoreWithSchema(claimGraph, backend);
-          const model = new ClaimModel();
-          await seed(store, model);
-          for (const step of steps) {
-            if (step.type === "transaction") continue;
-            await runStep(store, model, step);
-          }
-          for (const plant of plants) await plantRow(backend, model, plant);
+        (steps, plants) =>
+          withSeededClaimSystem(async ({ store, backend }, model) => {
+            for (const step of steps) {
+              if (step.type === "transaction") continue;
+              await runStep(store, model, step);
+            }
+            for (const plant of plants) await plantRow(backend, model, plant);
 
-          expect(
-            canonicalViolations(await store.verifyConstraintFences()),
-          ).toEqual(canonicalViolations(expectedViolations(model)));
-        },
+            expect(
+              canonicalViolations(await store.verifyConstraintFences()),
+            ).toEqual(canonicalViolations(expectedViolations(model)));
+          }),
       ),
       { numRuns: propertyRuns({ ci: 60, local: 120 }) },
     );

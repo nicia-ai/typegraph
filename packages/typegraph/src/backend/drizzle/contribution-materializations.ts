@@ -33,7 +33,7 @@ import {
   type VectorSlot,
   type VectorStrategy,
 } from "../../query/dialect/vector-strategy";
-import { sql as portableSql } from "../../query/sql-fragment";
+import { sql as portableSql, type SqlFragment } from "../../query/sql-fragment";
 import {
   asCompiledReadRowsSql,
   asCompiledRowsSql,
@@ -619,6 +619,8 @@ export function applyFulltextGate<Members extends GatableFulltextBackend>(
  * each backend.
  */
 export type ContributionMaterializerDeps = Readonly<{
+  /** Propagate invalidation, never positive evidence, out of a pinned session. */
+  evictParentVectorSlot?: (slot: VectorSlot) => void;
   dialect: SqlDialect;
   /** A caller-owned PostgreSQL transaction cannot write diagnostics after a failed DDL statement aborts its session. */
   recordFailedAttempts?: boolean;
@@ -692,6 +694,33 @@ export type ContributionMaterializerDeps = Readonly<{
     fn: (tx: SchemaWriteTransactionBackend) => Promise<T>,
   ) => Promise<T>;
 }>;
+
+/** Bind read-only projection checks and their positive cache to one session. */
+export function bindContributionReadSession(
+  materializer: ContributionMaterializer,
+  tableName: string,
+  execute: (
+    query: SqlFragment,
+  ) => Promise<readonly RawContributionMaterializationRow[]>,
+  decode: (value: unknown) => string | undefined,
+): ContributionMaterializer {
+  const markerTable = portableSql.identifier(tableName);
+  return materializer.bindReadSession(async (graphIds) => {
+    if (graphIds.length === 0) return [];
+    const rows = await execute(portableSql`
+          SELECT graph_id AS "graphId", logical_name AS "logicalName",
+            owner, table_name AS "tableName", signature,
+            materialized_at AS "materializedAt",
+            last_attempted_at AS "lastAttemptedAt",
+            last_error AS "lastError"
+          FROM ${markerTable} WHERE graph_id IN (${portableSql.join(
+            graphIds.map((graphId) => portableSql`${graphId}`),
+            portableSql`, `,
+          )})
+        `);
+    return rows.map((row) => mapContributionMaterializationRow(row, decode));
+  });
+}
 
 export type ContributionMaterializer = Readonly<{
   /**
@@ -2402,6 +2431,7 @@ export function createContributionMaterializer(
   }
 
   function evictVectorSlot(slot: VectorSlot): void {
+    deps.evictParentVectorSlot?.(slot);
     if (deps.vectorStrategy === undefined) return;
     for (const contribution of deps.vectorStrategy.ownedTables(slot)) {
       const key = contributionKey(slot.graphId, contribution);
@@ -2435,6 +2465,7 @@ export function createContributionMaterializer(
         execDdl: () => Promise.reject(transactionGateAdministrationError()),
         ensureMarkerTable: () =>
           Promise.reject(transactionGateAdministrationError()),
+        evictParentVectorSlot: evictVectorSlot,
         getMarkerBatch,
         getMarkers: (graphId) => getMarkerBatch([graphId]),
         recordMarker: () =>

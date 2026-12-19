@@ -27,6 +27,7 @@ export function registerSqliteIntegrationLane(
       // SQLite uses in-memory databases, no cleanup needed
       return {
         backend: createSqliteBackend(db),
+        sqliteDatabase: db,
         // better-sqlite3 is one synchronous handle, so the batteries-included
         // factory already yields a serialized backend. It gets its own database
         // so nothing a provenance test does reaches the suite's own fixture.

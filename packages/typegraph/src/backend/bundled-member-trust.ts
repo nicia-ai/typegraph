@@ -17,6 +17,11 @@ import {
   nativeTransactionRegistry,
   type TransactionSurfaceFunctions,
 } from "./native-transaction-registry";
+import type {
+  AdapterBackend,
+  GraphCommandPort,
+  TransactionBackend,
+} from "./types";
 
 type AnyFunction = (...args: readonly unknown[]) => unknown;
 export type BundledExecuteStatementFunction = (
@@ -39,6 +44,84 @@ const BUNDLED_SUB_OBJECT_KEYS: ReadonlySet<PropertyKey> = new Set([
  * created for. Weakly held so transactions are freely garbage-collected.
  */
 const BUNDLED_MEMBER_KEYS = nativeTransactionRegistry.bundledMemberKeys;
+
+// Only the original constructor in this copy can opt in. Store callers can
+// attach a gate before the binding escapes. Direct adapter callers retain
+// the independently usable held binding.
+type Adopter = AdapterBackend<never>["adoptTransaction"];
+const STORE_ADOPTERS = new WeakMap<Adopter, Adopter>();
+export function registerStoreAdopter<T extends Adopter>(
+  adopt: T,
+  internal: NoInfer<T>,
+): T {
+  STORE_ADOPTERS.set(adopt, internal);
+  return adopt;
+}
+
+/** Only exact function identity selects an alternative. A decorator must run. */
+export function resolveStoreAdopter<T extends Adopter>(adopt: T): T {
+  // Registration pairs the two functions with the same native handle type.
+  return (STORE_ADOPTERS.get(adopt) as T | undefined) ?? adopt;
+}
+
+/** Whole-call admission for an exact, freshly constructed Store binding. */
+export type AdoptionHolds = Readonly<{
+  commands: GraphCommandPort;
+  member: (key: string, value: unknown) => unknown;
+}>;
+const STORE_ADOPTION_HOLDS = new WeakMap<object, AdoptionHolds>();
+
+export function registerStoreAdoptionHolds(
+  target: TransactionBackend,
+  holds: AdoptionHolds,
+): void {
+  STORE_ADOPTION_HOLDS.set(target, holds);
+}
+
+export function storeAdoptionHolds(target: object): AdoptionHolds | undefined {
+  return STORE_ADOPTION_HOLDS.get(target);
+}
+
+/**
+ * The exact immutable admission wrapper retains the member shape of its
+ * bundled source. Copies and caller-derived wrappers have no entry.
+ */
+const BUNDLED_HELD_SOURCES = new WeakMap<object, TransactionBackend>();
+
+/** Records the adapter's freshly built immutable admission wrapper. */
+export function registerBundledHeldBindingSource(
+  binding: object,
+  source: TransactionBackend,
+): void {
+  BUNDLED_HELD_SOURCES.set(binding, source);
+}
+
+/**
+ * Returns the shape source of an exact held binding. When a caller has
+ * unwrapped an engine gate, require that exact gate to derive directly from
+ * the binding before allowing its shape through.
+ */
+export function bundledHeldBindingSource(
+  binding: object,
+  gate?: object,
+): TransactionBackend | undefined {
+  if (
+    gate !== undefined &&
+    nativeTransactionRegistry.derivationSources.get(gate) !== binding
+  ) {
+    return;
+  }
+  return BUNDLED_HELD_SOURCES.get(binding);
+}
+
+/** Only the derived binding needs a separate shape source for recorded writes. */
+export function bundledAdoptionKind(
+  binding: object,
+): "derived" | "in-place" | undefined {
+  if (BUNDLED_HELD_SOURCES.has(binding)) return "derived";
+  if (STORE_ADOPTION_HOLDS.has(binding)) return "in-place";
+  return undefined;
+}
 
 /**
  * Private savepoint control providers captured at bundled backend construction,

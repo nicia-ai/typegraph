@@ -35,6 +35,7 @@ import {
   TransactionClosedError,
   TransactionDoomedError,
   TypeGraphError,
+  UnsupportedBackendCapabilityError,
 } from "../errors";
 import { sql } from "../query/sql-fragment";
 import {
@@ -65,7 +66,9 @@ import {
 import { createDataKeyedBag } from "../utils/object";
 import { carriesEngineSqlState } from "../utils/sql-errors";
 import {
+  type AdoptionHolds,
   type BundledExecuteStatementFunction,
+  bundledHeldBindingSource,
   isBundledFrozenStrategyObject,
   isFastBundledCommandPort,
   isTrustedBundledCommandPort,
@@ -75,6 +78,7 @@ import {
   recordTrustedBundledCommandPort,
   resolveBundledBaseForSession,
   resolveBundledExecuteStatementForOwner,
+  storeAdoptionHolds,
 } from "./bundled-member-trust";
 import {
   AtomicEdgeBatchCardinalityRefusalError,
@@ -199,7 +203,8 @@ type DispatchOutcome =
       /** The uncertainty the probe was started for. */
       pending: NativeTransactionState["engine"]["failure"];
     }>
-  | Readonly<{ status: "probe-rejected"; error: unknown }>;
+  | Readonly<{ status: "probe-rejected"; error: unknown }>
+  | Readonly<{ status: "prepared" }>;
 
 const CHAR_SPACE = 32;
 const CHAR_LOWER_OFFSET = 32;
@@ -285,8 +290,9 @@ function hasRecoveredSavepointCause(error: unknown): boolean {
  * driver's turn (D3). Admission is {@link admission}'s verdict; then, once an
  * untrusted path has run on the transaction (D2′), the driver's synchronous
  * engine-open reading must confirm the transaction before ANY ordinary
- * dispatch, savepoint opening included: only an untrusted path can end a
- * SQLite transaction silently, and a statement sent after that runs in
+ * dispatch, savepoint opening included. A fresh prepare can also call back
+ * into application code on an otherwise trusted route. Check again when
+ * it returns. A statement sent after a silent SQLite rollback runs in
  * autocommit (or `SAVEPOINT` opens a new transaction). The owning unit's
  * `ROLLBACK TO` / `RELEASE` are exempt only from the doom and abort checks:
  * an ended engine refuses them too, so no restore proof can be minted.
@@ -299,7 +305,7 @@ export function admitDispatch(
   cleanup?: "rollback" | "release" | "open-guarded",
   outcome?: DispatchOutcome,
 ): void {
-  if (outcome !== undefined) {
+  if (outcome !== undefined && outcome.status !== "prepared") {
     // D3, THE termination classifier: the only writer of `engine.status` for
     // a driver-reported failure, run in the turn the driver reports it.
     if (outcome.status === "probe-live") {
@@ -334,7 +340,10 @@ export function admitDispatch(
   if (isClosed) throw new TransactionClosedError();
   const decision = admission(native, cleanup);
   if (isAdmissionRefusal(decision)) throw decision;
-  if (native.untrustedRan && isEngineOpen?.() === false) {
+  if (
+    (native.untrustedRan || outcome?.status === "prepared") &&
+    isEngineOpen?.() === false
+  ) {
     const failure = new Error("The SQLite engine ended this transaction.");
     markNativeTransactionEngineEnded(native, failure);
     throw new TransactionDoomedError({ cause: failure });
@@ -509,6 +518,7 @@ export function registerGateUnitCallbacks(callbacks: GateUnitCallbacks): void {
 }
 
 interface GateState {
+  readonly holds?: AdoptionHolds | undefined;
   readonly raw: TransactionBackend;
   readonly native: NativeTransactionState;
   /**
@@ -2168,7 +2178,11 @@ function bindBundledMemberMethod(
 }
 
 function buildBundledGatePrototype(raw: TransactionBackend): object {
-  const shapeToken = getLazyBackendShapeToken(raw);
+  // A held binding replaces members in place without adding or omitting
+  // keys. Share only the prototype. Each getter reads its own carrier.
+  const shapeToken = getLazyBackendShapeToken(
+    bundledHeldBindingSource(raw) ?? raw,
+  );
   if (shapeToken !== undefined) {
     const cachedByToken = BUNDLED_GATE_PROTOTYPES_BY_TOKEN.get(shapeToken);
     if (cachedByToken !== undefined) return cachedByToken;
@@ -2544,6 +2558,90 @@ function runSlowInPlace(
 }
 
 /**
+ * A detached member may start on the shared handle before a sibling enters.
+ * Capture its owner once at dispatch. At settlement the sole active call
+ * could be absent or a different call entirely.
+ */
+function invokeBundledEffect(
+  state: GateState,
+  receiver: unknown,
+  key: string,
+  fn: (...fnArguments: readonly unknown[]) => unknown,
+  target: object,
+  argc: number,
+  a0: unknown,
+  a1: unknown,
+  a2: unknown,
+  rest: readonly unknown[] | undefined,
+  canResolveNoChange: boolean,
+  isInsertReceiptMember: boolean,
+): unknown {
+  const targetOwner =
+    (
+      receiver !== state.raw &&
+      typeof receiver === "object" &&
+      receiver !== null &&
+      Object.hasOwn(receiver, GATE_OWNER_OP)
+    ) ?
+      (receiver as GatedCarrier)[GATE_OWNER_OP]
+    : resolveOnlyActiveOwner(state.native);
+  try {
+    beginSyncFulfilledCapture();
+    const result = invokeDirect(fn, target, argc, a0, a1, a2, rest);
+    const syncFulfilled = endSyncFulfilledCapture(result);
+    if (
+      result === RESOLVED_VOID_PROMISE ||
+      (syncFulfilled && !canResolveNoChange)
+    ) {
+      recordResolvedOutcome(state, key, "effect", undefined, targetOwner, true);
+      return result;
+    }
+    if (result instanceof Promise) {
+      return result.then(
+        (resolved: unknown) => {
+          recordResolvedOutcome(
+            state,
+            key,
+            "effect",
+            resolved,
+            targetOwner,
+            true,
+          );
+          return resolved;
+        },
+        (error: unknown) =>
+          handleStatementRejection(
+            state,
+            key,
+            "effect",
+            false,
+            error,
+            true,
+            targetOwner,
+            isInsertReceiptMember ?
+              { member: fn, firstArgument: a0 }
+            : undefined,
+          ),
+      );
+    }
+    recordResolvedOutcome(state, key, "effect", result, targetOwner, true);
+    return result;
+  } catch (syncError) {
+    clearSyncFulfilledCapture();
+    handleStatementRejection(
+      state,
+      key,
+      "effect",
+      false,
+      syncError,
+      true,
+      targetOwner,
+      isInsertReceiptMember ? { member: fn, firstArgument: a0 } : undefined,
+    );
+  }
+}
+
+/**
  * In-place gate handler attached ONLY by `tryAttachBundledLazyGate` to an
  * unmutated, immutable bundled lazy backend.
  *
@@ -2565,15 +2663,17 @@ function runSlowInPlace(
  *   profile/user-supplied provisioning bags are never trusted.
  */
 const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
-  wrapFunction(state, key, fn, target) {
+  wrapFunction(state, key, member, target) {
+    const fn =
+      state.holds === undefined ?
+        member
+      : (state.holds.member(key, member) as typeof member);
     const memberClass = classifyMember(key);
     const native = state.native;
     if (memberClass === "identity") return fn;
     if (memberClass === "raw") {
       let onRejectRead: ((error: unknown) => never) | undefined;
       let onRejectControl: ((error: unknown) => never) | undefined;
-      let onRejectEffect: ((error: unknown) => never) | undefined;
-      let onFulfillEffect: ((resolved: unknown) => unknown) | undefined;
       const boundRaw = function gatedRaw(
         this: unknown,
         a0?: unknown,
@@ -2650,99 +2750,20 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
             );
           }
         }
-        const receiverHasOwner =
-          this !== state.raw &&
-          typeof this === "object" &&
-          this !== null &&
-          Object.hasOwn(this, GATE_OWNER_OP);
-        const ownerOp =
-          receiverHasOwner ? (this as GatedCarrier)[GATE_OWNER_OP] : undefined;
-        const targetOwner =
-          receiverHasOwner ? ownerOp : resolveOnlyActiveOwner(native);
-        try {
-          beginSyncFulfilledCapture();
-          const result = invokeDirect(fn, target, argc, a0, a1, a2, rest);
-          const syncFulfilled = endSyncFulfilledCapture(result);
-          if (result === RESOLVED_VOID_PROMISE || syncFulfilled) {
-            recordResolvedOutcome(
-              state,
-              key,
-              "effect",
-              undefined,
-              targetOwner,
-              true,
-            );
-            return result;
-          }
-          if (result instanceof Promise) {
-            return result.then(
-              receiverHasOwner ?
-                (resolved: unknown) => {
-                  recordResolvedOutcome(
-                    state,
-                    key,
-                    "effect",
-                    resolved,
-                    ownerOp,
-                    true,
-                  );
-                  return resolved;
-                }
-              : (onFulfillEffect ??= (resolved: unknown): unknown => {
-                  recordResolvedOutcome(
-                    state,
-                    key,
-                    "effect",
-                    resolved,
-                    resolveOnlyActiveOwner(native),
-                    true,
-                  );
-                  return resolved;
-                }),
-              receiverHasOwner ?
-                (error: unknown) =>
-                  handleStatementRejection(
-                    state,
-                    key,
-                    "effect",
-                    false,
-                    error,
-                    true,
-                    ownerOp,
-                  )
-              : (onRejectEffect ??= (error: unknown): never =>
-                  handleStatementRejection(
-                    state,
-                    key,
-                    "effect",
-                    false,
-                    error,
-                    true,
-                    resolveOnlyActiveOwner(native),
-                  )),
-            );
-          }
-          recordResolvedOutcome(
-            state,
-            key,
-            "effect",
-            result,
-            targetOwner,
-            true,
-          );
-          return result;
-        } catch (syncError) {
-          clearSyncFulfilledCapture();
-          handleStatementRejection(
-            state,
-            key,
-            "effect",
-            false,
-            syncError,
-            true,
-            targetOwner,
-          );
-        }
+        return invokeBundledEffect(
+          state,
+          this,
+          key,
+          fn,
+          target,
+          argc,
+          a0,
+          a1,
+          a2,
+          rest,
+          false,
+          false,
+        );
       };
       return boundRaw;
     }
@@ -2814,8 +2835,6 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
     }
     const canResolveNoChange = NO_CHANGE_RESOLUTION_MEMBERS.has(key);
     const isInsertReceiptMember = NODE_INSERT_RECEIPT_MEMBERS.has(key);
-    let onReject: ((error: unknown) => never) | undefined;
-    let onFulfill: ((resolved: unknown) => unknown) | undefined;
     const bound = function gatedEffect(
       this: unknown,
       a0?: unknown,
@@ -2846,99 +2865,20 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
           true,
         );
       }
-      const receiverHasOwner =
-        this !== state.raw &&
-        typeof this === "object" &&
-        this !== null &&
-        Object.hasOwn(this, GATE_OWNER_OP);
-      const ownerOp =
-        receiverHasOwner ? (this as GatedCarrier)[GATE_OWNER_OP] : undefined;
-      const targetOwner =
-        receiverHasOwner ? ownerOp : resolveOnlyActiveOwner(native);
-      try {
-        beginSyncFulfilledCapture();
-        const result = invokeDirect(fn, target, argc, a0, a1, a2, rest);
-        const syncFulfilled = endSyncFulfilledCapture(result);
-        if (
-          result === RESOLVED_VOID_PROMISE ||
-          (syncFulfilled && !canResolveNoChange)
-        ) {
-          recordResolvedOutcome(
-            state,
-            key,
-            "effect",
-            undefined,
-            targetOwner,
-            true,
-          );
-          return result;
-        }
-        if (result instanceof Promise) {
-          return result.then(
-            receiverHasOwner ?
-              (resolved: unknown) => {
-                recordResolvedOutcome(
-                  state,
-                  key,
-                  "effect",
-                  resolved,
-                  ownerOp,
-                  true,
-                );
-                return resolved;
-              }
-            : (onFulfill ??= (resolved: unknown): unknown => {
-                recordResolvedOutcome(
-                  state,
-                  key,
-                  "effect",
-                  resolved,
-                  resolveOnlyActiveOwner(native),
-                  true,
-                );
-                return resolved;
-              }),
-            receiverHasOwner || isInsertReceiptMember ?
-              (error: unknown) =>
-                handleStatementRejection(
-                  state,
-                  key,
-                  "effect",
-                  false,
-                  error,
-                  true,
-                  targetOwner,
-                  isInsertReceiptMember ?
-                    { member: fn, firstArgument: a0 }
-                  : undefined,
-                )
-            : (onReject ??= (error: unknown): never =>
-                handleStatementRejection(
-                  state,
-                  key,
-                  "effect",
-                  false,
-                  error,
-                  true,
-                  resolveOnlyActiveOwner(native),
-                )),
-          );
-        }
-        recordResolvedOutcome(state, key, "effect", result, targetOwner, true);
-        return result;
-      } catch (syncError) {
-        clearSyncFulfilledCapture();
-        handleStatementRejection(
-          state,
-          key,
-          "effect",
-          false,
-          syncError,
-          true,
-          targetOwner,
-          isInsertReceiptMember ? { member: fn, firstArgument: a0 } : undefined,
-        );
-      }
+      return invokeBundledEffect(
+        state,
+        this,
+        key,
+        fn,
+        target,
+        argc,
+        a0,
+        a1,
+        a2,
+        rest,
+        canResolveNoChange,
+        isInsertReceiptMember,
+      );
     };
     if (key === "claimEdgeCardinalityGuarded") {
       recordBundledMemberFunction(key, bound);
@@ -2954,7 +2894,11 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
     }
     return bound;
   },
-  wrapObject(state, key, value) {
+  wrapObject(state, key, original) {
+    const value =
+      state.holds === undefined ?
+        original
+      : (state.holds.member(key, original) as object);
     if (key === "commands") {
       return createFastBundledCommandPort(state, value as GraphCommandPort);
     }
@@ -2995,6 +2939,7 @@ export function wrapTransactionWithGate<Engine extends TransactionBackend>(
     () => {
       lazyState = {
         raw,
+        holds: storeAdoptionHolds(raw),
         native,
         bundledSavepointOwner: raw,
         session: undefined,
@@ -3044,6 +2989,16 @@ export function wrapTransactionWithGate<Engine extends TransactionBackend>(
     return raw;
   }
 
+  // A private binding relies on this gate for whole-member admission. The
+  // public adapter path already carries those holds on a derived binding.
+  if (storeAdoptionHolds(raw) !== undefined) {
+    throw new UnsupportedBackendCapabilityError(
+      "Store transaction adoption",
+      "whole-operation admission",
+      {},
+      "Adopt a fresh transaction binding with its original adapter.",
+    );
+  }
   const existingCarrier = raw as unknown as Partial<GatedCarrier>;
   if (existingCarrier[GATE_STATE]?.native === native) {
     if (trustTarget !== undefined) trustTarget.untrustedReadMembers = true;
@@ -3149,7 +3104,8 @@ export function bindOperationGateTarget<Engine extends TransactionBackend>(
           const fastPort = isFastBundledCommandPort(gatedPort);
           const rawPort = (
             fastPort ?
-              readRawLazyMember(attachedLazyState.raw, "commands")
+              (attachedLazyState.holds?.commands ??
+              readRawLazyMember(attachedLazyState.raw, "commands"))
             : (GATED_PORT_RAW.get(gatedPort) ?? gatedPort)) as GraphCommandPort;
           let cachedPort = ownerCaches.commands;
           if (

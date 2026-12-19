@@ -399,7 +399,8 @@ describe("native transaction record of an open detected connection (proof 5)", (
     const next = bindOnOpenHandle(handle, connection, state);
     expect(resolveNativeTransactionHandle(next)).toBeDefined();
     expect(resolveNativeTransactionHandle(next)).not.toBe(firstGeneration);
-    expect(resolveNativeTransactionHandle(first)).toBe(firstGeneration);
+    expect(resolveNativeTransactionHandle(first)).toBeUndefined();
+    expect(resolveNativeTransactionHandle(second)).toBeUndefined();
   });
 
   it("shares an observed generation between wrappers and isolates distinct connections", () => {

@@ -635,6 +635,51 @@ export function registerEdgeEndpointRefusalOrderIntegrationTests(
     );
 
     describe.each(CASE_RECEIVERS)(
+      "%s, a batch with a taken axis and a non-live endpoint on separate rows",
+      (receiver) => {
+        describe.each(["bulkCreate", "bulkInsert"] as const)("%s", (path) => {
+          const occupied = { from: item("a"), to: item("c") };
+          const nonLive = { from: item("c"), to: DEAD };
+          it.for([
+            ["non-live row last", [occupied, nonLive], "last", ENDPOINT],
+            ["non-live row first", [nonLive, occupied], "first", ENDPOINT],
+            ["non-live row alone", [nonLive], "first", ENDPOINT],
+            ["taken axis alone", [occupied], "last", "CardinalityError source"],
+          ] as const)("%s", async ([, rows, dead, error]) => {
+            const { store, graphId } = await openBatchScenario(context);
+            const edges = store.getEdgeCollectionOrThrow("eoSource");
+            await edges.create(
+              item("a"),
+              item("b"),
+              { label: "inc" },
+              { id: INCUMBENT_ID },
+            );
+            const lane = context.getBackend();
+            const before = await readEdgeCreatePathState(lane, graphId);
+            const scenario = {
+              kind: "eoSource",
+              axis: "source",
+              dead,
+              rows,
+            } as const;
+            const outcome = await settleWrite(store, receiver, (surface) =>
+              BATCH_PATHS[path](surface, scenario),
+            );
+            expect(outcome).toEqual({
+              error,
+              ...(receiver === "transaction" ?
+                { commit: "ok", sentinel: true }
+              : {}),
+            });
+            expect(await readEdgeCreatePathState(lane, graphId)).toEqual(
+              before,
+            );
+          });
+        });
+      },
+    );
+
+    describe.each(CASE_RECEIVERS)(
       "%s, reopening an ended window",
       (receiver) => {
         describe.each(REOPEN_PATH_NAMES)("%s", (path) => {

@@ -15,6 +15,10 @@ import {
   type RawBackend,
 } from "../backend/branded";
 import {
+  bundledAdoptionKind,
+  resolveStoreAdopter,
+} from "../backend/bundled-member-trust";
+import {
   bindExtra,
   bindExtraIfReachable,
   statementExecutionMembers,
@@ -393,6 +397,7 @@ import {
 import { ensureFocusedStatusTable } from "./materialize-shared";
 import {
   assertNativeTransactionLive,
+  callerTransactionHandle,
   holdNativeTransactionEnd,
   holdReadOnlyTransaction,
   holdRecordedGraphCapture,
@@ -562,6 +567,10 @@ import {
   memoizeAcquiredRecordedGraphWriteLock,
 } from "./recorded-capture/clock";
 import { requireCaptureStatements } from "./recorded-capture/guards";
+import {
+  createRecordedWriteSurfaceSlot,
+  type RecordedWriteSurfaceSlot,
+} from "./recorded-capture/write-touch";
 import { assertNoRecordedCoordinate } from "./recorded-coordinate-guard";
 import {
   createRecordedReadService,
@@ -951,14 +960,18 @@ function transactionOutcome<T>(
   };
 }
 
-/** Clones an internal context without evaluating accessor properties. */
+/** Applies an overlay without evaluating accessor properties. */
 function overlayPropertyDescriptors<
   TBase extends object,
   TOverlay extends object,
->(base: TBase, overlay: TOverlay): TBase & TOverlay {
+>(base: TBase, overlay: TOverlay, pristineBase = false): TBase & TOverlay {
+  const descriptors = Object.getOwnPropertyDescriptors(overlay);
+  if (pristineBase) {
+    return Object.defineProperties(base, descriptors) as TBase & TOverlay;
+  }
   return Object.defineProperties(Object.create(Reflect.getPrototypeOf(base)), {
     ...Object.getOwnPropertyDescriptors(base),
-    ...Object.getOwnPropertyDescriptors(overlay),
+    ...descriptors,
   }) as TBase & TOverlay;
 }
 
@@ -1247,7 +1260,8 @@ export type StoreCore<
 export type StoreTransactionOptions = TransactionOptions &
   Readonly<{
     /**
-     * Opts the callback into replay on a transaction conflict. The total
+     * Opts the callback into replay on a transaction conflict. More than one
+     * attempt requires a backend that opens a fresh root transaction. The total
      * number of tries, including the first. Exhausting it throws
      * `TransactionConflictError`.
      */
@@ -1792,6 +1806,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   readonly #recordedTimeOwnership: RecordedTimeOwnership;
   readonly #requestedHistory: boolean;
   readonly #captureEnabled: boolean;
+  readonly #recordedSurfaceSlot: RecordedWriteSurfaceSlot | undefined;
   readonly #engineNativeHistory: boolean;
   readonly #revisionTrackingEnabled: boolean;
   readonly #recordedReadBinding: RecordedReadBinding | undefined;
@@ -1967,10 +1982,17 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           readSchema,
         )
       : externalRecordedRead;
+    this.#recordedSurfaceSlot =
+      this.#captureEnabled ? createRecordedWriteSurfaceSlot() : undefined;
     this.#backend =
       this.#captureEnabled ?
         asGraphWriteBackend(
-          createRecordedBackend(backend, resolvedSchema, graph.id),
+          createRecordedBackend(
+            backend,
+            resolvedSchema,
+            graph.id,
+            this.#recordedSurfaceSlot,
+          ),
         )
       : asGraphWriteBackend(backend);
     this.#claimsVerdict = createClaimsVerdictThunk(this.#backend);
@@ -5156,6 +5178,16 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         { readOnly: true, graphId: this.graphId }
       : { readOnly: false };
     const attempts = retry?.attempts ?? 1;
+    if (attempts > 1 && callerTransactionHandle(this.#backend) !== undefined) {
+      throw new ConfigurationError(
+        "Transaction retries require a root backend. A savepoint cannot restart the caller's transaction.",
+        { code: "TRANSACTION_RETRY_REQUIRES_ROOT", attempts, operation },
+        {
+          suggestion:
+            "Retry the whole transaction where its connection was opened.",
+        },
+      );
+    }
 
     // #134/#135: no gate here. The backend's transaction() wraps the
     // tx-scoped fulltext methods so the durable-marker assert fires at
@@ -5569,9 +5601,13 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // graph-owned `transaction()` path.
     // The Store joins the caller's transaction here: its session opens here,
     // refused while another call holds a savepoint unit open on it.
+    const transaction = adoptTransactionWithCapture(
+      resolveStoreAdopter(adopt),
+      externalTx,
+    );
     return this.#buildTransactionContext(
       admitAdoptedSession(
-        openTransactionSession(adoptTransactionWithCapture(adopt, externalTx)),
+        openTransactionSession(transaction),
         this.#baseBackend,
         externalTx,
       ),
@@ -5585,6 +5621,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       undefined,
       false,
       false,
+      bundledAdoptionKind(transaction) !== undefined,
     );
   }
 
@@ -5705,7 +5742,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     }
     return withAdoptedTransactionScope(this.#baseBackend, externalTx, () =>
       this.#runAdoptedRecordedTransaction(
-        adoptTransactionWithCapture(adopt, externalTx),
+        adoptTransactionWithCapture(resolveStoreAdopter(adopt), externalTx),
         externalTx,
         fn,
       ),
@@ -5767,6 +5804,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     originalStore?: StoreImplementation<G, TNativeTransaction>,
     admission?: Operation,
   ): Promise<TransactionOutcome<T>> {
+    const bindingKind = bundledAdoptionKind(transaction);
     // The Store joins the caller's transaction here, so its session opens
     // here, once. The statements this method issues itself (the isolation
     // check and schema lock before capture, the flush or engine instant
@@ -5840,6 +5878,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               this.#batchPointRead,
               this.#sqlSchema(),
               false,
+              bindingKind === undefined ? undefined : this.#recordedSurfaceSlot,
+              bindingKind === "derived" ? transaction : undefined,
             )
           : {
               backend: held,
@@ -5923,6 +5963,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         undefined,
         false,
         originalStore !== undefined,
+        bindingKind !== undefined,
       );
       if (originalStore !== undefined) {
         bindEvolvedTransactionStore(context, originalStore, this);
@@ -6097,6 +6138,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       recorders: readonly TransactionReceiptRecorder[],
     ) => TransactionWriteSurface<G>,
     recorders: readonly TransactionReceiptRecorder[],
+    pristineContext = false,
   ): MeasurableAdapterTransactionContext<G, TNativeTransaction> {
     const measure: ScopedMeasure<
       MeasurableAdapterTransactionContext<G, TNativeTransaction>
@@ -6164,7 +6206,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         unregister();
       }
     };
-    return overlayPropertyDescriptors(context, { measure });
+    // A scope inherits descriptors from a user-visible context. Replace its
+    // inherited measure descriptor even if the caller has frozen that context.
+    return overlayPropertyDescriptors(context, { measure }, pristineContext);
   }
 
   /** What `tx.assertUnchangedSince()` needs to know about this store. */
@@ -6512,6 +6556,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     clearState?: TransactionClearState,
     ownsWriteLock = false,
     evolvedTransaction = false,
+    lazyBundledContext = false,
   ): AdapterTransactionContext<G, TNativeTransaction> {
     // The session's statement handle, as an operation of the session holds
     // it: what the context's surfaces compile against and what an admitted
@@ -6597,30 +6642,30 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       receiptRecorders: readonly TransactionReceiptRecorder[],
       parent?: Operation,
     ): TransactionWriteSurface<G> => {
-      const nodeOperationContext = this.#createNodeOperationContext(
-        runHooks,
-        runBulkHooks,
-        attempt,
-        receiptRecorders,
-        readOnly,
-        currentSchemaVersion,
-      );
-      const nodeOperations: NodeOperations = {
-        ...this.#buildNodeOperations(
-          nodeOperationContext,
-          transactionWriteHook,
-        ),
-        createQuery: () =>
-          this.#createQueryForBackend(
-            txBackend,
-            undefined,
-            attempt,
-            undefined,
-            session,
-          ),
+      let nodeOperationContext: NodeOperationContext<G> | undefined;
+      const nodeContext = () =>
+        (nodeOperationContext ??= this.#createNodeOperationContext(
+          runHooks,
+          runBulkHooks,
+          attempt,
+          receiptRecorders,
+          readOnly,
+          currentSchemaVersion,
+        ));
+      const createQuery = () =>
+        this.#createQueryForBackend(
+          txBackend,
+          undefined,
+          attempt,
+          undefined,
+          session,
+        );
+      const buildNodeOperations = (): NodeOperations => ({
+        ...this.#buildNodeOperations(nodeContext(), transactionWriteHook),
+        createQuery,
         maybeRefreshStatisticsAfterBulk: undefined,
-      };
-      const edgeOperations: EdgeOperations = {
+      });
+      const buildEdgeOperations = (): EdgeOperations => ({
         ...this.#buildEdgeOperations(
           this.#createEdgeOperationContext(
             runHooks,
@@ -6629,16 +6674,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           ),
           transactionWriteHook,
         ),
-        createQuery: () =>
-          this.#createQueryForBackend(
-            txBackend,
-            undefined,
-            attempt,
-            undefined,
-            session,
-          ),
+        createQuery,
         maybeRefreshStatisticsAfterBulk: undefined,
-      };
+      });
       const assertWritable = (operation: string): void => {
         for (const recorder of receiptRecorders) {
           recorder.assertWritable(operation);
@@ -6652,7 +6690,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         assertWritable("tx.deleteNodeWithPolicy()");
         await runCall(session, parent, async (call) => {
           await runBeforeWrite(transactionWriteHook, call, () =>
-            executeNodeDelete(nodeOperationContext, work.kind, work.id, call, {
+            executeNodeDelete(nodeContext(), work.kind, work.id, call, {
               policy,
             }),
           );
@@ -6667,7 +6705,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           assertWritable("tx.reviveNode()");
           await runCall(session, parent, async (call) => {
             await runBeforeWrite(transactionWriteHook, call, () =>
-              executeNodeRevive(nodeOperationContext, work.kind, work.id, call),
+              executeNodeRevive(nodeContext(), work.kind, work.id, call),
             );
             recordPortNodeWrite(receiptRecorders, work.kind);
           });
@@ -6678,7 +6716,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           await runCall(session, parent, (call) =>
             runBeforeWrite(transactionWriteHook, call, () =>
               this.#acquireFreshSnapshotWriteFences(
-                nodeOperationContext,
+                nodeContext(),
                 call,
                 refusal.operation,
               ),
@@ -6709,7 +6747,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           await runCall(session, parent, (call) =>
             runBeforeWrite(transactionWriteHook, call, () =>
               this.#acquireFreshSnapshotWriteFences(
-                nodeOperationContext,
+                nodeContext(),
                 call,
                 operation,
               ),
@@ -6740,7 +6778,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           txBackend,
           session,
           this.#batchPointRead,
-          nodeOperations,
+          lazyBundledContext ? buildNodeOperations : buildNodeOperations(),
           parent,
           receiptRecorders,
         ),
@@ -6752,7 +6790,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           session,
           this.#batchPointRead,
           this.#endpointSetRead,
-          edgeOperations,
+          lazyBundledContext ? buildEdgeOperations : buildEdgeOperations(),
           parent,
           receiptRecorders,
         ),
@@ -6801,6 +6839,15 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // though the transaction itself is real; only a genuinely absent handle is
     // "unavailable" (this method runs on transactional backends — the
     // non-transactional fallback context is built in #runTransaction).
+    // A bundled hold's shape cannot change. Build its read-only backend
+    // when exposed, so optional edge reads do not materialize edge members
+    // for an adopted transaction that only writes nodes.
+    const createReadProjection = () =>
+      createTransactionReadBackend(txBackend, {
+        enter: () => holdReadMemberCall(session),
+      });
+    let readProjection =
+      lazyBundledContext ? undefined : createReadProjection();
     const base = {
       nodes,
       edges,
@@ -6877,9 +6924,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       ...(receiptIdentity === undefined ? {} : { identity: receiptIdentity }),
       // Each read member is a read call of its own: one operation of the
       // session, counted as running until the member's promise settles.
-      backend: createTransactionReadBackend(txBackend, {
-        enter: () => holdReadMemberCall(session),
-      }),
+      get backend() {
+        return (readProjection ??= createReadProjection());
+      },
       [TRANSACTION_RUNTIME]: outerSurface.runtime,
       ...this.#nodeCollectionAccess(nodes),
       ...this.#edgeCollectionAccess(edges),
@@ -6919,18 +6966,25 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       : {}),
     };
 
+    if (!lazyBundledContext) {
+      Object.defineProperty(base, "backend", {
+        value: readProjection,
+        writable: true,
+      });
+    }
+    // Extend the private context in place so its backend accessor stays lazy
+    // and the SQL guard is never evaluated while building the context.
+    function extendContext<const Extension extends object>(
+      extension: Extension,
+    ) {
+      return overlayPropertyDescriptors(base, extension, true);
+    }
     let withSql: AdapterTransactionContext<G, TNativeTransaction>;
     if (this.#captureEnabled) {
-      withSql = {
-        ...base,
-        sqlAvailability: "history",
-      };
+      withSql = extendContext({ sqlAvailability: "history" });
       defineUnavailableSqlGuard(withSql, () => throwHistoryUnsafeSqlAccess());
     } else if (this.#revisionTrackingEnabled) {
-      withSql = {
-        ...base,
-        sqlAvailability: "revisionTracking",
-      };
+      withSql = extendContext({ sqlAvailability: "revisionTracking" });
       defineUnavailableSqlGuard(withSql, () =>
         throwRevisionTrackingUnsafeSqlAccess(),
       );
@@ -6938,14 +6992,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       const exposedSql = this.#exposedTransactionSql(sql);
       withSql =
         exposedSql === undefined ?
-          { ...base, sqlAvailability: "unavailable" }
-        : {
-            ...base,
-            // A getter, not a value: reading `tx.sql` is the moment the
-            // native handle leaves TypeGraph's hands, and the backend that
-            // opened the transaction is told so before the caller can send
-            // anything through it.
-            get sql(): TNativeTransaction {
+          extendContext({ sqlAvailability: "unavailable" })
+        : extendContext({
+            get sql() {
               if (clearState !== undefined) {
                 clearState.externalSqlExposed = true;
               }
@@ -6954,7 +7003,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               return releaseNativeTransaction(exposedSql);
             },
             sqlAvailability: "available",
-          };
+          });
     }
     Object.defineProperty(withSql, TRANSACTION_RUNTIME, {
       configurable: false,
@@ -6973,6 +7022,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           withSql,
           (recorders) => buildSurface(recorders),
           [receiptRecorder],
+          true,
         )
       : withSql;
   }
@@ -7190,6 +7240,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               ),
             { isolationLevel: "read_committed" },
           ),
+        this.#baseBackend,
       ));
     } else {
       ({ clearedVectorsInTransaction } = await this.#executeClearGraph(

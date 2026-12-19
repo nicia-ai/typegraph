@@ -1,3 +1,5 @@
+import { setTimeout as delay } from "node:timers/promises";
+
 import { drizzle } from "drizzle-orm/node-postgres";
 import { Pool, type PoolClient } from "pg";
 import {
@@ -107,8 +109,40 @@ describe.runIf(process.env["POSTGRES_URL"])(
       );
 
       const pendingEnablement = createStoreWithSchema(enabledGraph, backend);
-      expect(await raceTimeout(pendingEnablement, 500)).toBe(TIMEOUT_SENTINEL);
-
+      // The writer already holds ROW EXCLUSIVE, just as a schema-fenced
+      // INSERT does before its schema read. Observe the actual waiter and
+      // prove the schema row has been released before finishing the write.
+      const observer = requirePool();
+      const {
+        rows: [session],
+      } = await writer.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+      const deadline = Date.now() + 10_000;
+      try {
+        for (;;) {
+          const { rows } = await observer.query(
+            "SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)) AND query ILIKE '%LOCK TABLE%IN SHARE MODE%'",
+            [requireDefined(session).pid],
+          );
+          if (rows.length > 0) break;
+          if (Date.now() >= deadline)
+            throw new Error("No node writer drain observed");
+          await Promise.race([
+            delay(10),
+            pendingEnablement.then(() => {
+              throw new Error("Enablement missed the writer");
+            }),
+          ]);
+        }
+        const schema = await writer.query(
+          "SELECT graph_id FROM typegraph_schema_versions WHERE graph_id = $1 FOR SHARE NOWAIT",
+          [disabledGraph.id],
+        );
+        expect(schema.rowCount).toBe(1);
+      } catch (error) {
+        await writer.query("ROLLBACK");
+        await pendingEnablement;
+        throw error;
+      }
       await writer.query("COMMIT");
       writer.release();
       writer = undefined;

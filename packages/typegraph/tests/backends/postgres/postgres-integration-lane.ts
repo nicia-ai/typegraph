@@ -17,8 +17,8 @@ import { afterAll, beforeAll, beforeEach, describe } from "vitest";
 
 import { createPostgresTables } from "../../../src/backend/drizzle/schema/postgres";
 import { createPostgresBackend } from "../../../src/backend/postgres";
-import { createLocalPgliteBackend } from "../../../src/backend/postgres/pglite";
 import { requireDefined } from "../../../src/utils/presence";
+import { createPgliteFixturePool } from "../../graph-merge/pglite-fixture-pool";
 import { openReopenableNodePostgresStorage } from "../../helpers/reopenable-storage";
 import { openTracedNodePostgresConnection } from "../../helpers/traced-connection";
 import type { IntegrationSuiteSlice } from "../integration-registrations";
@@ -37,6 +37,7 @@ export function registerPostgresIntegrationLane(
   describe.runIf(process.env["POSTGRES_URL"])(
     "PostgreSQL Integration Test Suite",
     () => {
+      const isolatedPool = createPgliteFixturePool();
       let sharedPool: Pool | undefined;
 
       beforeAll(async () => {
@@ -48,7 +49,7 @@ export function registerPostgresIntegrationLane(
       });
 
       afterAll(async () => {
-        await sharedPool?.end();
+        await Promise.all([sharedPool?.end(), isolatedPool.dispose()]);
       });
 
       beforeEach(async () => {
@@ -121,10 +122,9 @@ export function registerPostgresIntegrationLane(
             openTracedNodePostgresConnection(databaseUrl, tableNameSets),
           openReopenableStorage: () =>
             openReopenableNodePostgresStorage(databaseUrl),
-          createIsolatedBackend: async () => {
-            const { backend } = await createLocalPgliteBackend();
-            return { backend, cleanup: () => backend.close() };
-          },
+          // Only isolated scratch databases use PGlite. As in the PGlite lane,
+          // each live fixture has its own engine and a fresh schema.
+          createIsolatedBackend: () => isolatedPool.makeFixture(),
           // A default-sized pool against a real, provisioned PostgreSQL
           // server: two `createSerializedBackend()` handles are genuinely
           // independent physical connections.

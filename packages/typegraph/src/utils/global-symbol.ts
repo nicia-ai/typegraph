@@ -14,6 +14,7 @@ type TypeGraphGlobalSymbolName =
   | "native-transaction-state"
   | "native-transaction-release-v1"
   | "node-insert-statement-refusal-v3"
+  | "connection-queues-v1"
   | "serialized-stream-leases-v1"
   | "backend-resource-audits-v1"
   | "external-recorded-read-source-v1"

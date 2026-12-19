@@ -21,9 +21,11 @@ const REGISTRY_KEY = typeGraphGlobalSymbol("native-transaction-registry");
 // Bump when the shared record or any of its payloads changes incompatibly.
 // That includes NativeTransactionState as later slices add or reinterpret
 // fields, as well as the kind and meaning of the identity evidence in each map.
-const REGISTRY_LAYOUT = 16;
+const REGISTRY_LAYOUT = 17;
 
 type BundledMemberFunction = (...args: readonly unknown[]) => unknown;
+
+type MemberKeys = PropertyKey | Set<PropertyKey>;
 
 type LazySavepointResolver = Readonly<{
   isBundledLazy: (candidate: object) => boolean;
@@ -131,10 +133,10 @@ type NativeTransactionRegistry = Readonly<{
    * exactly that body runs TypeGraph's code, any other body is the caller's.
    */
   typeGraphTransactionBody: { current: object | undefined };
-  bundledMemberKeys: WeakMap<
-    BundledMemberFunction,
-    PropertyKey | Set<PropertyKey>
-  >;
+  bundledMemberKeys: Readonly<{
+    get: (fn: BundledMemberFunction) => MemberKeys | undefined;
+    set: (fn: BundledMemberFunction, keys: MemberKeys) => void;
+  }>;
   bundledSavepointControls: WeakMap<
     object,
     () => BundledExecuteStatementFunction | undefined
@@ -196,6 +198,27 @@ function createNativeTransactionRegistry(): NativeTransactionRegistry {
   class BrandTarget {
     constructor(target: object) {
       return target;
+    }
+  }
+
+  // Both module formats use this same private field. Each short-lived
+  // function carries only the names it implements. Its callers still have
+  // to earn admission on the transaction that owns the call.
+  class BundledMemberKeys extends BrandTarget {
+    #keys: MemberKeys;
+
+    private constructor(fn: BundledMemberFunction, keys: MemberKeys) {
+      super(fn);
+      this.#keys = keys;
+    }
+
+    static get(fn: BundledMemberFunction): MemberKeys | undefined {
+      return #keys in fn ? fn.#keys : undefined;
+    }
+
+    static set(fn: BundledMemberFunction, keys: MemberKeys): void {
+      if (#keys in fn) fn.#keys = keys;
+      else new BundledMemberKeys(fn, keys);
     }
   }
 
@@ -317,10 +340,7 @@ function createNativeTransactionRegistry(): NativeTransactionRegistry {
     readOnlyEngineHandles: new WeakMap<object, NativeHandle>(),
     activeReadOnlyScopes: { count: 0 },
     typeGraphTransactionBody: { current: undefined },
-    bundledMemberKeys: new WeakMap<
-      BundledMemberFunction,
-      PropertyKey | Set<PropertyKey>
-    >(),
+    bundledMemberKeys: BundledMemberKeys,
     bundledSavepointControls: new WeakMap<
       object,
       () => BundledExecuteStatementFunction | undefined
@@ -418,7 +438,11 @@ function isCompatibleRegistry(
     "activeAdoptions" in value &&
     value.activeAdoptions instanceof WeakMap &&
     "bundledMemberKeys" in value &&
-    value.bundledMemberKeys instanceof WeakMap &&
+    typeof value.bundledMemberKeys === "function" &&
+    "get" in value.bundledMemberKeys &&
+    typeof value.bundledMemberKeys.get === "function" &&
+    "set" in value.bundledMemberKeys &&
+    typeof value.bundledMemberKeys.set === "function" &&
     "bundledSavepointControls" in value &&
     value.bundledSavepointControls instanceof WeakMap &&
     "commandPortDelegates" in value &&

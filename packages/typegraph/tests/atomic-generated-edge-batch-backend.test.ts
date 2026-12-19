@@ -63,6 +63,10 @@ type NeonQuery = (
   params: readonly unknown[],
 ) => Promise<readonly Record<string, unknown>[]>;
 
+function returnsEndpointLockResult(sqlText: string): boolean {
+  return sqlText.trimEnd().endsWith('AS "locked"');
+}
+
 function makeNeonDatabase(rows: NeonRows): Readonly<{
   db: AnyPgDatabase;
   query: Mock<NeonQuery>;
@@ -233,7 +237,9 @@ describe("bundled root atomic edge batch", () => {
   it("dispatches edge rows and cardinality sidecars in one Neon exchange", async () => {
     const params = edgeParams("claimed", 1);
     const { db, query, transaction } = makeNeonDatabase((sqlText) =>
-      sqlText.includes('RETURNING 1 AS "inserted"') ? [{ inserted: 1 }] : [],
+      returnsEndpointLockResult(sqlText) ? [{ locked: 1 }]
+      : sqlText.includes('RETURNING 1 AS "inserted"') ? [{ inserted: 1 }]
+      : [],
     );
     const backend = createPostgresBackend(db, { vector: false });
     const executeAtomicEdgeBatch = resolveBundledRootAtomicEdgeBatch(backend);
@@ -251,8 +257,9 @@ describe("bundled root atomic edge batch", () => {
     ).resolves.toBe(1);
 
     expect(transaction).toHaveBeenCalledOnce();
-    expect(query).toHaveBeenCalledTimes(4);
+    expect(query).toHaveBeenCalledTimes(5);
     expect(query.mock.calls.map(([sqlText]) => sqlText)).toEqual([
+      expect.stringContaining('FOR KEY SHARE OF "endpoint"'),
       expect.stringContaining("DELETE FROM"),
       expect.stringContaining("ON CONFLICT"),
       expect.stringContaining("AS axis"),
@@ -261,16 +268,18 @@ describe("bundled root atomic edge batch", () => {
   });
 
   it("keeps every PostgreSQL fenced chunk inside its bind limit", async () => {
-    const { db, query, transaction } = makeNeonDatabase((_sqlText, params) =>
-      Array.from(
-        {
-          length: params.filter(
-            (parameter) =>
-              typeof parameter === "string" && parameter.includes("-edge-"),
-          ).length,
-        },
-        () => ({ inserted: 1 }),
-      ),
+    const { db, query, transaction } = makeNeonDatabase((sqlText, params) =>
+      returnsEndpointLockResult(sqlText) ?
+        [{ locked: 1 }]
+      : Array.from(
+          {
+            length: params.filter(
+              (parameter) =>
+                typeof parameter === "string" && parameter.includes("-edge-"),
+            ).length,
+          },
+          () => ({ inserted: 1 }),
+        ),
     );
     const backend = createPostgresBackend(db, {
       capabilities: { maxBindParameters: 100 },
@@ -284,14 +293,28 @@ describe("bundled root atomic edge batch", () => {
     await expect(
       executeAtomicEdgeBatch({
         claims: [],
-        params: edgeParams("chunk", 9),
+        params: edgeParams("chunk", 9).toReversed(),
         schemaFence,
         resultMode: "count",
       }),
     ).resolves.toBe(9);
 
     expect(transaction).toHaveBeenCalledOnce();
-    expect(query.mock.calls.length).toBeGreaterThan(1);
+    expect(query).toHaveBeenCalledTimes(3);
+    const [lockSql, lockParams] = requireDefined(query.mock.calls[0]);
+    expect(lockSql).toContain('FOR KEY SHARE OF "endpoint"');
+    expect(lockSql).toContain("SELECT CAST(CASE");
+    expect(lockSql).not.toMatch(/\b(?:INSERT INTO|UPDATE|DELETE FROM)\b/u);
+    expect(lockParams).toEqual([
+      expect.any(String),
+      schemaFence.graphId,
+      schemaFence.expectedVersion,
+      '{"Company","Company","Company","Company","Company","Company","Company","Company","Company","Person","Person","Person","Person","Person","Person","Person","Person","Person"}',
+      '{"chunk-company-0","chunk-company-1","chunk-company-2","chunk-company-3","chunk-company-4","chunk-company-5","chunk-company-6","chunk-company-7","chunk-company-8","chunk-person-0","chunk-person-1","chunk-person-2","chunk-person-3","chunk-person-4","chunk-person-5","chunk-person-6","chunk-person-7","chunk-person-8"}',
+    ]);
+    for (const [sqlText] of query.mock.calls.slice(1)) {
+      expect(sqlText).toContain('INSERT INTO "typegraph_edges"');
+    }
     for (const call of query.mock.calls) {
       expect(call[1].length).toBeLessThanOrEqual(100);
     }

@@ -68,6 +68,25 @@ const POSTGRES_UNDEFINED_RELATION_PATTERN =
 const POSTGRES_UNDEFINED_TABLE_CODE = "42P01";
 const POSTGRES_UNIQUE_VIOLATION_CODE = "23505";
 const POSTGRES_NOT_NULL_VIOLATION_CODE = "23502";
+
+/** Private input to the PostgreSQL edge prelock assertion. */
+export const ENDPOINT_LOCK_REFUSAL = "typegraph_missing_batch_endpoint_v1";
+
+/** Match the rejected input on the same driver error as invalid_text_representation.
+ * A query wrapper may quote the entire SQL, including the sentinel, even on
+ * unrelated failures. Do not match translated prose or the SQL alone. */
+export function isEndpointLockRefusal(error: unknown): boolean {
+  for (const link of errorChain(error)) {
+    if (
+      canReadProperty(link) &&
+      Reflect.get(link, "code") === "22P02" &&
+      messageProperty(link)?.includes(ENDPOINT_LOCK_REFUSAL) === true
+    )
+      return true;
+  }
+  return false;
+}
+
 const POSTGRES_FAILED_TRANSACTION_CODE = "25P02";
 
 /** A later statement was refused because an earlier PostgreSQL statement failed. */

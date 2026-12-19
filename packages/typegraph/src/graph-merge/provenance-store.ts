@@ -397,46 +397,50 @@ async function claimSidecarOwnership(
     throw provenanceClaimUnfenced(graph.id, targetGraphId);
   }
   const statements = statementExecutionVerdict(backend);
-  return runWithTableDrainRetry(PROVENANCE_CLAIM_OPERATION, (onDrainWaiter) =>
-    fence(
-      graph.id,
-      async (
-        transaction: StoreTransactionBackend<SchemaWriteTransactionBackend>,
-      ) => {
-        // The claim opened this transaction: its session opens here, and the
-        // claim is its one operation.
-        const operation = enterOperation(
-          openTransactionSession<SchemaWriteTransactionBackend>(transaction),
-        );
-        const tx = operation.backend;
-        // Before the re-inspection, not after it: the drain is only worth anything
-        // if no row can land between the read it authorizes and this transaction's
-        // commit.
-        await drainUnfencedRowWriters(
-          operation,
-          tx,
-          graph.id,
-          statements,
-          onDrainWaiter,
-        );
-        const verdict = await inspectSidecarGraphId(tx, graph, targetGraphId);
-        // `owned`: a concurrent opener claimed the id first. Nothing to write, and
-        // its marker is the same durable claim this one would have made.
-        if (verdict.state === "refuse" || verdict.state === "owned")
+  return runWithTableDrainRetry(
+    PROVENANCE_CLAIM_OPERATION,
+    (onDrainWaiter) =>
+      fence(
+        graph.id,
+        async (
+          transaction: StoreTransactionBackend<SchemaWriteTransactionBackend>,
+        ) => {
+          // The claim opened this transaction: its session opens here, and the
+          // claim is its one operation.
+          const operation = enterOperation(
+            openTransactionSession<SchemaWriteTransactionBackend>(transaction),
+          );
+          const tx = operation.backend;
+          // Before the re-inspection, not after it: the drain is only worth anything
+          // if no row can land between the read it authorizes and this transaction's
+          // commit.
+          await drainUnfencedRowWriters(
+            operation,
+            tx,
+            graph.id,
+            statements,
+            onDrainWaiter,
+          );
+          const verdict = await inspectSidecarGraphId(tx, graph, targetGraphId);
+          // `owned`: a concurrent opener claimed the id first. Nothing to write, and
+          // its marker is the same durable claim this one would have made.
+          if (verdict.state === "refuse" || verdict.state === "owned")
+            return verdict;
+          await tx.insertNode({
+            graphId: graph.id,
+            kind: PROVENANCE_OWNER_KIND,
+            id: PROVENANCE_OWNER_ID,
+            props: {
+              owner: PROVENANCE_OWNER,
+              version: PROVENANCE_OWNER_VERSION,
+              targetGraphId,
+            },
+          });
           return verdict;
-        await tx.insertNode({
-          graphId: graph.id,
-          kind: PROVENANCE_OWNER_KIND,
-          id: PROVENANCE_OWNER_ID,
-          props: {
-            owner: PROVENANCE_OWNER,
-            version: PROVENANCE_OWNER_VERSION,
-            targetGraphId,
-          },
-        });
-        return verdict;
-      },
-    ),
+        },
+      ),
+    backend,
+    fence,
   );
 }
 

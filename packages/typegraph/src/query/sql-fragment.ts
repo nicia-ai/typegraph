@@ -171,6 +171,37 @@ export function countSqlParameters(fragment: SqlFragment): number {
   return count;
 }
 
+function interpolate(
+  chunks: SqlChunk[],
+  intentSources: SqlFragment[],
+  value: unknown,
+): void {
+  if (isSqlFragment(value)) {
+    appendChunks(chunks, value);
+    intentSources.push(value);
+  } else if (isSqlPlaceholder(value)) {
+    chunks.push(placeholderNode(value));
+  } else {
+    chunks.push(parameterNode(value));
+  }
+}
+
+const TUPLE_START = textNode("(");
+const TUPLE_SEPARATOR = textNode(", ");
+const TUPLE_END = textNode(")");
+
+/** A VALUES tuple with the tag's interpolation rules and one fragment per row. */
+export function sqlValueTuple(values: readonly unknown[]): SqlFragment {
+  const chunks: SqlChunk[] = [TUPLE_START];
+  const intentSources: SqlFragment[] = [];
+  for (const [index, value] of values.entries()) {
+    if (index > 0) chunks.push(TUPLE_SEPARATOR);
+    interpolate(chunks, intentSources, value);
+  }
+  chunks.push(TUPLE_END);
+  return createFragment(chunks, intentSources);
+}
+
 function templateSql(
   strings: TemplateStringsArray,
   ...values: readonly unknown[]
@@ -182,15 +213,7 @@ function templateSql(
     if (text.length > 0) chunks.push(textNode(text));
 
     if (index >= values.length) continue;
-    const value = values[index];
-    if (isSqlFragment(value)) {
-      appendChunks(chunks, value);
-      intentSources.push(value);
-    } else if (isSqlPlaceholder(value)) {
-      chunks.push(placeholderNode(value));
-    } else {
-      chunks.push(parameterNode(value));
-    }
+    interpolate(chunks, intentSources, values[index]);
   }
 
   return createFragment(chunks, intentSources);

@@ -3,34 +3,32 @@
  * shape of a single bare driver client behind Drizzle, stood in for by one
  * PGlite session) and checks each run against specs/ConnectionOwnership.tla.
  *
- * Every run is checked against the contract (`Mutant = "none"`) and for
- * being a behaviour of the weakened rule `per-statement-queue` (statements
- * are serialized, but nothing holds the connection from BEGIN to COMMIT). A
- * scenario listed in KNOWN_NONCONFORMANCE is a recorded defect: it must break
- * the contract, be a behaviour of that weakened rule, and violate exactly the
- * invariants its entry names, so fixing the defect fails this test until the
- * entry is removed.
+ * The wait design refuses reentry and admits independent work after the
+ * holder settles. Keep counterexamples in the suite after fixing them.
  *
  * PGlite is one serial session, which is exactly the shape under test: this
  * certifies nothing about a pool, where every frame has its own connection.
  */
 import { setTimeout as delay } from "node:timers/promises";
-import { isDeepStrictEqual } from "node:util";
 
 import { PGlite } from "@electric-sql/pglite";
 import { drizzle } from "drizzle-orm/node-postgres";
+import { drizzle as drizzlePglite } from "drizzle-orm/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { z } from "zod";
 
-import { createStore, defineGraph, defineNode } from "../../src";
+import {
+  ConfigurationError,
+  createStore,
+  defineGraph,
+  defineNode,
+} from "../../src";
 import { createPostgresBackend } from "../../src/backend/drizzle/postgres";
 import { requireDefined } from "../../src/utils/presence";
 import {
-  type CheckOptions,
   type OpSlot,
   OUTSIDE,
-  OWNERSHIP_INVARIANTS,
   OwnershipTrace,
 } from "./connection-ownership-trace";
 import type { StatementObserver, StatementTap } from "./session-taps";
@@ -180,6 +178,10 @@ const SHORT_INTERLEAVINGS = "short interleavings";
 
 const SCENARIOS: readonly Scenario[] = [
   {
+    name: "an awaited reentrant write is refused before dispatch",
+    steps: [issue(transaction(true, [WRITE, issue(ROOT_WRITE, true), WRITE]))],
+  },
+  {
     name: COUNTEREXAMPLE_ROLLBACK,
     steps: [issue(transaction(false, [WRITE, issue(ROOT_WRITE), WRITE]))],
   },
@@ -225,54 +227,7 @@ const SCENARIOS: readonly Scenario[] = [
   },
 ];
 
-type RecordedDefect = Readonly<{
-  defect: string;
-  /**
-   * Of a named scenario: the contract's invariants its behaviour violates,
-   * each checked alone, in the order the model configuration lists them.
-   */
-  violates?: readonly string[];
-}>;
-
-const UNHELD_FRAME =
-  "A frame does not hold the shared connection from BEGIN to COMMIT: another operation's BEGIN and statements run inside the open transaction, are committed or rolled back with it, and that operation's own COMMIT then finds no transaction.";
-
-/**
- * What every recorded scenario shows: a statement in another frame's
- * transaction, a BEGIN inside an open one, and an operation reporting the
- * outcome it asked for though its COMMIT or ROLLBACK found no transaction.
- * Where one side commits and the other rolls back, an operation's report also
- * contradicts what happened to its writes (`Atomic`).
- */
-const UNHELD_FRAME_VIOLATES = [
-  "NoForeignStatement",
-  "NoNestedBegin",
-  "OwnOutcome",
-] as const;
-
-/**
- * Recorded defects. Each must break the contract and be a behaviour of
- * `per-statement-queue`; remove the entry when the defect is fixed.
- */
-const KNOWN_NONCONFORMANCE: Readonly<Record<string, RecordedDefect>> = {
-  [COUNTEREXAMPLE_ROLLBACK]: {
-    defect: UNHELD_FRAME,
-    violates: [...UNHELD_FRAME_VIOLATES, "Atomic"],
-  },
-  [COUNTEREXAMPLE_COMMIT]: {
-    defect: UNHELD_FRAME,
-    violates: UNHELD_FRAME_VIOLATES,
-  },
-  [OUTSIDE_ROOT_WRITE]: {
-    defect: UNHELD_FRAME,
-    violates: UNHELD_FRAME_VIOLATES,
-  },
-  [CONCURRENT_TRANSACTIONS]: {
-    defect: UNHELD_FRAME,
-    violates: [...UNHELD_FRAME_VIOLATES, "Atomic"],
-  },
-  [SHORT_INTERLEAVINGS]: { defect: UNHELD_FRAME },
-};
+const KNOWN_NONCONFORMANCE: Readonly<Record<string, string>> = {};
 
 class BodyRollback extends Error {}
 
@@ -429,62 +384,13 @@ async function record(steps: readonly Step[]): Promise<OwnershipTrace> {
   return trace;
 }
 
-type Verdict = Readonly<{
-  contract: boolean;
-  perStatementQueue: boolean;
-  faults: readonly string[];
-  /** Only of a named scenario: the invariants its behaviour violates. */
-  violates?: readonly string[];
-  report?: string;
-}>;
-
-/** Is the trace a behaviour of the weakened rule at all. */
-const WEAKENED_BEHAVIOUR = {
-  mutant: "per-statement-queue",
-  invariants: "none",
-} as const satisfies CheckOptions;
-
-function behaviourVerdict(trace: OwnershipTrace): Verdict {
-  return {
-    contract: trace.check("wait").status === "conforms",
-    perStatementQueue:
-      trace.check("wait", WEAKENED_BEHAVIOUR).status === "conforms",
-    faults: trace.faults,
-  };
-}
-
-/** The contract's invariants the trace violates as a behaviour of the weakened rule. */
-function violatedInvariants(trace: OwnershipTrace): readonly string[] {
-  return OWNERSHIP_INVARIANTS.filter((invariant) => {
-    const result = trace.check("wait", {
-      mutant: "per-statement-queue",
-      invariants: [invariant],
-    });
-    return result.status === "invariant" && result.name === invariant;
-  });
-}
-
-function describeTrace(trace: OwnershipTrace): string {
-  return [
-    `reported: ${JSON.stringify(trace.reports)}`,
-    `contract (refuse): ${trace.check("refuse").status}`,
-    `contract (wait): ${trace.check("wait").status}`,
-    `per-statement-queue: ${describeConformance(trace.check("wait", WEAKENED_BEHAVIOUR), trace.observations)}`,
-  ].join("\n");
-}
-
-const CONFORMS: Verdict = {
-  contract: true,
-  perStatementQueue: true,
-  faults: [],
-  violates: [],
-};
-
-function expectedVerdict(name: string): Verdict {
-  const defect = KNOWN_NONCONFORMANCE[name];
-  return defect === undefined ? CONFORMS : (
-      { ...CONFORMS, contract: false, violates: defect.violates ?? [] }
-    );
+function checkTrace(name: string, trace: OwnershipTrace): void {
+  const result = trace.check("wait");
+  expect(trace.faults).toEqual([]);
+  expect({
+    conforms: result.status === "conforms",
+    trace: describeConformance(result, trace.observations),
+  }).toMatchObject({ conforms: KNOWN_NONCONFORMANCE[name] === undefined });
 }
 
 const outerBodyStep: fc.Arbitrary<Step> = fc.oneof(
@@ -522,33 +428,46 @@ const shortInterleaving: fc.Arbitrary<readonly Step[]> = fc
 describe("ConnectionOwnership conformance (PostgreSQL, one shared connection)", () => {
   it.each(SCENARIOS)("$name", async ({ name, steps }) => {
     const trace = await record(steps);
-    const expected = expectedVerdict(name);
-    const actual: Verdict = {
-      ...behaviourVerdict(trace),
-      violates: violatedInvariants(trace),
-    };
-    expect(
-      isDeepStrictEqual(actual, expected) ? actual : (
-        { ...actual, report: describeTrace(trace) }
-      ),
-    ).toEqual(expected);
+    checkTrace(name, trace);
   });
 
-  it(`${SHORT_INTERLEAVINGS} are behaviours of the recorded rule`, async () => {
-    let brokeContract = 0;
+  it(`${SHORT_INTERLEAVINGS} obey the ownership contract`, async () => {
     await fc.assert(
       fc.asyncProperty(shortInterleaving, async (steps) => {
-        const trace = await record(steps);
-        const actual = behaviourVerdict(trace);
-        if (!actual.contract) brokeContract += 1;
-        expect(
-          actual.perStatementQueue && actual.faults.length === 0 ?
-            { perStatementQueue: true, faults: [] }
-          : { ...actual, report: describeTrace(trace) },
-        ).toEqual({ perStatementQueue: true, faults: [] });
+        checkTrace(SHORT_INTERLEAVINGS, await record(steps));
       }),
       { numRuns: PROPERTY_RUNS, seed: PROPERTY_SEED },
     );
-    expect(brokeContract > 0).toBe(SHORT_INTERLEAVINGS in KNOWN_NONCONFORMANCE);
+  });
+});
+
+describe("native PGlite ownership across Drizzle wrappers", () => {
+  it("refuses a reentrant read, write and frame while retaining the holder", async () => {
+    await resetSession();
+    const first = createStore(
+      graph,
+      createPostgresBackend(drizzlePglite(session)),
+    );
+    const second = createStore(
+      graph,
+      createPostgresBackend(drizzlePglite(session)),
+    );
+    await first.transaction(async (tx) => {
+      const item = await tx.nodes.Item.create({ name: "holder" });
+      for (const operation of [
+        () => second.nodes.Item.count(),
+        () => second.nodes.Item.create({ name: "foreign" }),
+        () => second.transaction(async (inner) => inner.nodes.Item.count()),
+      ]) {
+        await expect(operation()).rejects.toMatchObject({
+          name: ConfigurationError.name,
+          details: { code: "SERIALIZED_QUEUE_REENTRANT_SUBMISSION" },
+        });
+      }
+      expect(await tx.nodes.Item.getById(item.id)).toMatchObject({
+        name: "holder",
+      });
+    });
+    expect(await second.nodes.Item.count()).toBe(1);
   });
 });

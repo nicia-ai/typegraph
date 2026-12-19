@@ -209,7 +209,7 @@ before the change it governs.
 | `TransactionSession.tla` (`TransactionSession.cfg` SQLite, `TransactionSessionPg.cfg` PostgreSQL) | The calls inside one TypeGraph-owned transaction: which are admitted, what dooms the transaction, when a savepoint unit may open, what must drain before it settles. | `NoPartialCommit`, `NoCommitAfterLateFailure`, `NoCommitOnLostGeneration`, `NoCommitAfterFailedRecovery`, `NoStrayCommit`, `NoMisadmission`, `NoNeedlessDoom`, `NoStatementOnDeadGeneration`, `NoUnitBesideSibling`, `DrainBeforeSettle` | `transaction-session-spec.test.ts`, `transaction-session-conformance.test.ts`, `transaction-session-conformance-pglite.test.ts` |
 | `ConnectionOwnership.tla` (`ConnectionOwnership.cfg` wait design, `ConnectionOwnershipRefuse.cfg` refuse design) | Who may send on one physical connection while a TypeGraph-opened transaction frame is open on it. | `NoForeignStatement`, `NoNestedBegin`, `KnownOutcome`, `OwnOutcome`, `Atomic`, `NoSelfWait` | `connection-ownership-spec.test.ts`, `connection-ownership-conformance.test.ts`, `connection-ownership-conformance-pglite.test.ts` |
 | `SurfaceLifetime.tla` (`SurfaceLifetime.cfg` reuse design, `SurfaceLifetimePerWrite.cfg` per-write design) | Which transaction an object handed to user code may act for, and how often TypeGraph may build and mark the functions behind it. | `NoForeignDispatch`, `NoStrayDispatch`, `CustomCodeIsKnown`, `TrustOnlyByConstruction`, `SurfaceOnlyForBundled`, `MintsOncePerBase` (reuse only) | `surface-lifetime-spec.test.ts`, `surface-lifetime-conformance.test.ts` |
-| `LockOrder.tla` (`LockOrderWriters.cfg` ordinary writers, `LockOrderClear.cfg` with `clear()`, `LockOrderClaimDrainNowait.cfg`, `LockOrderEnablementDrainNowait.cfg`, `LockOrderBatchEndpointsSorted.cfg` and `LockOrderBatchEndpointsFirst.cfg` one proposed change each, `LockOrderProposed.cfg` every family with every change) | The order concurrent PostgreSQL transactions take schema-row, advisory, table and row locks in, under PostgreSQL's lock conflict tables, with `NOWAIT` distinct from a blocking request. It models order only, and names what it assumes of PostgreSQL. | `DeadlockFree` (no cycle in the wait-for graph) | `lock-order-spec.test.ts`, whose `KNOWN_DEADLOCKS` ledger lists the orders the code takes today that the checker deadlocks |
+| `LockOrder.tla` (`LockOrderWriters.cfg` ordinary writers, `LockOrderClear.cfg` with `clear()`, `LockOrderClaimDrainNowait.cfg`, `LockOrderEnablementDrainNowait.cfg`, `LockOrderBatchEndpointsSorted.cfg` and `LockOrderBatchEndpointsFirst.cfg` for individual coordination rules, `LockOrderProposed.cfg` for their combined design, and `LockOrderClaimedNodeCreates.cfg` for the absent-ID crossing) | The order concurrent PostgreSQL transactions take schema-row, advisory, table and row locks in, and the effective exclusion between concurrent inserts of the same absent node ID or uniqueness claim. The spec distinguishes `NOWAIT` from blocking requests and names its assumptions. | `DeadlockFree` (no cycle in the wait-for graph) | `lock-order-spec.test.ts`, whose `KNOWN_DEADLOCKS` ledger tracks remaining cycles and whose mutants reintroduce unsafe orders |
 
 Every configuration also checks `TypeOK`. `tests/formal/spec-lock.test.ts`
 guards every spec.
@@ -224,6 +224,20 @@ every entry point of a transaction, and a copy of each, used inside the
 transaction and after it committed or rolled back. A ledgered gap is recorded
 as a trace of its own, which the contract must reject and the weakened rule it
 stands for must allow.
+
+The session recorder compares synchronous database snapshots when a call
+starts alone and no other call issues SQL before it settles. A sibling
+that merely starts cannot explain a changed row. When attribution is
+ambiguous the trace records an unknown effect. Check durable rows separately
+to catch a partial commit in that case.
+
+The recorded-surface oracle compares each generated sequence on two
+independent PGlite clients. Each observation creates a fresh backend and
+Store. The fixture waits for all operations and checks that the client is
+idle before resetting its tables and comparing them with the initial
+snapshot. Keep detached work out of this fixture. The oracle checks that
+fresh and reset clients produce the same statements, parameters, outcomes
+and final state.
 
 #### Running them
 
