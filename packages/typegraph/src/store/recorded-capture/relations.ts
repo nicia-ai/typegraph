@@ -8,7 +8,7 @@ import { ConfigurationError } from "../../errors";
 import { type IdentityAssertionStorageRow } from "../../identity/storage-types";
 import { IDENTITY_TRANSITION_COLUMN_NAMES } from "../../identity/transition-log";
 import { type SqlSchema } from "../../query/compiler/schema";
-import { sql, type SqlFragment } from "../../query/sql-fragment";
+import { sql, type SqlFragment, sqlValueTuple } from "../../query/sql-fragment";
 import { asCompiledReadRowsSql } from "../../query/sql-intent";
 import { generateId } from "../../utils/id";
 import type { OperationBackend } from "../operation-scope";
@@ -183,7 +183,7 @@ type RecordedCellBuilder<Row> = (
   row: Row,
   recordedRevision: number,
   operation: RecordedOperation,
-) => SqlFragment;
+) => string | number | SqlFragment;
 
 type RecordedCommonColumn =
   | "history_id"
@@ -203,8 +203,11 @@ type RecordedCommonColumn =
   | "tx_id"
   | "meta";
 
-function sqlNull(value: string | undefined): SqlFragment {
-  return value === undefined ? sql.raw("NULL") : sql`${value}`;
+const SQL_NULL = sql.raw("NULL");
+
+function sqlNull(value: string | undefined): SqlFragment | string {
+  if (value === undefined) return SQL_NULL;
+  return value;
 }
 
 function recordedCommonCells<Row extends NodeRow | EdgeRow>(): Record<
@@ -212,22 +215,22 @@ function recordedCommonCells<Row extends NodeRow | EdgeRow>(): Record<
   RecordedCellBuilder<Row>
 > {
   return {
-    history_id: () => sql`${generateId()}`,
-    graph_id: (row) => sql`${row.graph_id}`,
-    id: (row) => sql`${row.id}`,
-    kind: (row) => sql`${row.kind}`,
-    props: (row) => sql`${rowPropsToJsonText(row.props)}`,
-    valid_from: (row) => sql`${sqlNull(row.valid_from)}`,
-    valid_to: (row) => sql`${sqlNull(row.valid_to)}`,
-    created_at: (row) => sql`${row.created_at}`,
-    updated_at: (row) => sql`${row.updated_at}`,
-    deleted_at: (row) => sql`${sqlNull(row.deleted_at)}`,
-    recorded_from: (_row, recordedRevision) => sql`${recordedRevision}`,
-    recorded_to: () => sql`${RECORDED_MAX_REVISION}`,
-    op: (_row, _recordedCommit, operation) => sql`${operation}`,
-    schema_version: () => sql`NULL`,
-    tx_id: () => sql`NULL`,
-    meta: () => sql`${RECORDED_HISTORY_META}`,
+    history_id: () => generateId(),
+    graph_id: (row) => row.graph_id,
+    id: (row) => row.id,
+    kind: (row) => row.kind,
+    props: (row) => rowPropsToJsonText(row.props),
+    valid_from: (row) => sqlNull(row.valid_from),
+    valid_to: (row) => sqlNull(row.valid_to),
+    created_at: (row) => row.created_at,
+    updated_at: (row) => row.updated_at,
+    deleted_at: (row) => sqlNull(row.deleted_at),
+    recorded_from: (_row, recordedRevision) => recordedRevision,
+    recorded_to: () => RECORDED_MAX_REVISION,
+    op: (_row, _recordedCommit, operation) => operation,
+    schema_version: () => SQL_NULL,
+    tx_id: () => SQL_NULL,
+    meta: () => RECORDED_HISTORY_META,
   };
 }
 
@@ -236,7 +239,7 @@ const recordedNodeCells: Record<
   RecordedCellBuilder<NodeRow>
 > = {
   ...recordedCommonCells<NodeRow>(),
-  version: (row) => sql`${row.version}`,
+  version: (row) => row.version,
 };
 
 const recordedEdgeCells: Record<
@@ -244,10 +247,10 @@ const recordedEdgeCells: Record<
   RecordedCellBuilder<EdgeRow>
 > = {
   ...recordedCommonCells<EdgeRow>(),
-  from_kind: (row) => sql`${row.from_kind}`,
-  from_id: (row) => sql`${row.from_id}`,
-  to_kind: (row) => sql`${row.to_kind}`,
-  to_id: (row) => sql`${row.to_id}`,
+  from_kind: (row) => row.from_kind,
+  from_id: (row) => row.from_id,
+  to_kind: (row) => row.to_kind,
+  to_id: (row) => row.to_id,
 };
 
 /**
@@ -263,24 +266,24 @@ const recordedIdentityAssertionCells: Record<
   (typeof RECORDED_IDENTITY_ASSERTION_COLUMNS)[number],
   RecordedCellBuilder<IdentityAssertionStorageRow>
 > = {
-  history_id: () => sql`${generateId()}`,
-  graph_id: (row) => sql`${row.graph_id}`,
-  id: (row) => sql`${row.id}`,
-  rel: (row) => sql`${row.rel}`,
-  a_kind: (row) => sql`${row.a_kind}`,
-  a_id: (row) => sql`${row.a_id}`,
-  b_kind: (row) => sql`${row.b_kind}`,
-  b_id: (row) => sql`${row.b_id}`,
-  valid_from: (row) => sql`${row.valid_from}`,
-  valid_to: (row) => sql`${row.valid_to ?? sql.raw("NULL")}`,
-  created_at: (row) => sql`${row.created_at}`,
-  updated_at: (row) => sql`${row.updated_at}`,
-  deleted_at: (row) => sql`${row.deleted_at ?? sql.raw("NULL")}`,
-  ended_by_kind: (row) => sql`${row.ended_by_kind ?? sql.raw("NULL")}`,
-  ended_by_id: (row) => sql`${row.ended_by_id ?? sql.raw("NULL")}`,
-  recorded_from: (_row, recordedRevision) => sql`${recordedRevision}`,
-  recorded_to: () => sql`${RECORDED_MAX_REVISION}`,
-  op: (_row, _recordedRevision, operation) => sql`${operation}`,
+  history_id: () => generateId(),
+  graph_id: (row) => row.graph_id,
+  id: (row) => row.id,
+  rel: (row) => row.rel,
+  a_kind: (row) => row.a_kind,
+  a_id: (row) => row.a_id,
+  b_kind: (row) => row.b_kind,
+  b_id: (row) => row.b_id,
+  valid_from: (row) => row.valid_from,
+  valid_to: (row) => row.valid_to ?? SQL_NULL,
+  created_at: (row) => row.created_at,
+  updated_at: (row) => row.updated_at,
+  deleted_at: (row) => row.deleted_at ?? SQL_NULL,
+  ended_by_kind: (row) => row.ended_by_kind ?? SQL_NULL,
+  ended_by_id: (row) => row.ended_by_id ?? SQL_NULL,
+  recorded_from: (_row, recordedRevision) => recordedRevision,
+  recorded_to: () => RECORDED_MAX_REVISION,
+  op: (_row, _recordedRevision, operation) => operation,
 };
 
 function recordedValuesTuple<Row, Column extends string>(
@@ -293,7 +296,7 @@ function recordedValuesTuple<Row, Column extends string>(
   const tuple = columns.map((column) =>
     cells[column](row, recordedRevision, operation),
   );
-  return sql`(${sql.join(tuple, sql`, `)})`;
+  return sqlValueTuple(tuple);
 }
 
 async function insertRecordedRows<Row, Column extends string>(

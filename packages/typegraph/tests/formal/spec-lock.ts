@@ -70,6 +70,10 @@ export const SPEC_SOURCES = {
     "src/store/recorded-capture/write-touch.ts",
   ],
   TransactionSession: [
+    "src/backend/drizzle/execution/handle-dispatch.ts",
+    "src/backend/drizzle/execution/sqlite-execution.ts",
+    "src/backend/drizzle/execution/transaction-execution.ts",
+    "src/backend/transaction-gate.ts",
     "src/backend/native-transaction-handle.ts",
     "src/store/root-savepoint-units.ts",
     "src/backend/transaction-decision.ts",

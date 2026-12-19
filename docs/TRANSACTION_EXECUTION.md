@@ -42,8 +42,22 @@ by another raw BEGIN between observations. Leave transaction control to the open
 
 An immutable bundled backend can bind methods as they are requested. Each extracted method retains its
 original session and holds admission until its whole operation settles, including gaps between statements.
+For a private synchronous SQLite binding the Store installs those holds through the transaction gate,
+before any member escapes. Only the original adopter can select this path. Direct adapter calls and
+decorated adopters retain an independent binding with its own holds, even outside the Store.
 Custom ports keep their binding-time snapshot. Reusable recorded methods look up the live capture through
 their own view.
+
+A statement belongs to the operation that issued it. The gate captures that operation before calling the
+driver and carries it through success and failure. A sibling may start or finish while the result is
+pending. Looking up the active operation again at settlement could lose the write or charge it to a
+different call. If the issuing call fails after a write, the transaction must roll back unless a savepoint
+already restored the affected state.
+
+For synchronous SQLite, preparation and logging can run caller code. Verify the transaction is still
+open after those callbacks, before sending a prepared statement. Use the original Drizzle methods when
+the adapter needs to inspect the session. A SQL template can outlive the binding. Its prepared driver
+statement and the permission to send it belong to the current binding.
 
 PostgreSQL batches lock the distinct endpoints in canonical order before changing cardinality claims or
 sending split inserts. A single claim-free insert can lock its own complete set. Input order still governs

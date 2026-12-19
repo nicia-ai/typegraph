@@ -14,7 +14,10 @@ import {
   type GraphWriteBackend,
   type RawBackend,
 } from "../backend/branded";
-import { hasBundledHeldBindingSource } from "../backend/bundled-member-trust";
+import {
+  bundledAdoptionKind,
+  resolveStoreAdopter,
+} from "../backend/bundled-member-trust";
 import {
   bindExtra,
   bindExtraIfReachable,
@@ -5598,7 +5601,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // graph-owned `transaction()` path.
     // The Store joins the caller's transaction here: its session opens here,
     // refused while another call holds a savepoint unit open on it.
-    const transaction = adoptTransactionWithCapture(adopt, externalTx);
+    const transaction = adoptTransactionWithCapture(
+      resolveStoreAdopter(adopt),
+      externalTx,
+    );
     return this.#buildTransactionContext(
       admitAdoptedSession(
         openTransactionSession(transaction),
@@ -5615,7 +5621,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       undefined,
       false,
       false,
-      hasBundledHeldBindingSource(transaction),
+      bundledAdoptionKind(transaction) !== undefined,
     );
   }
 
@@ -5736,7 +5742,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     }
     return withAdoptedTransactionScope(this.#baseBackend, externalTx, () =>
       this.#runAdoptedRecordedTransaction(
-        adoptTransactionWithCapture(adopt, externalTx),
+        adoptTransactionWithCapture(resolveStoreAdopter(adopt), externalTx),
         externalTx,
         fn,
       ),
@@ -5798,8 +5804,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     originalStore?: StoreImplementation<G, TNativeTransaction>,
     admission?: Operation,
   ): Promise<TransactionOutcome<T>> {
-    const bundledBinding =
-      hasBundledHeldBindingSource(transaction) ? transaction : undefined;
+    const bindingKind = bundledAdoptionKind(transaction);
     // The Store joins the caller's transaction here, so its session opens
     // here, once. The statements this method issues itself (the isolation
     // check and schema lock before capture, the flush or engine instant
@@ -5873,10 +5878,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               this.#batchPointRead,
               this.#sqlSchema(),
               false,
-              bundledBinding === undefined ? undefined : (
-                this.#recordedSurfaceSlot
-              ),
-              bundledBinding,
+              bindingKind === undefined ? undefined : this.#recordedSurfaceSlot,
+              bindingKind === "derived" ? transaction : undefined,
             )
           : {
               backend: held,
@@ -5960,7 +5963,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         undefined,
         false,
         originalStore !== undefined,
-        bundledBinding !== undefined,
+        bindingKind !== undefined,
       );
       if (originalStore !== undefined) {
         bindEvolvedTransactionStore(context, originalStore, this);

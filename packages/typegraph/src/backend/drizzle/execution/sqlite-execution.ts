@@ -26,13 +26,14 @@ import {
   queueHandleDispatch,
   returnsLazySqliteRaw,
   type SqliteHandleDispatch,
+  sqliteStatementHandle,
 } from "./handle-dispatch";
 import {
   isLibsqlClient,
   type LibsqlClient,
   ORDERED_AGGREGATE_PROBE_SQL,
 } from "./libsql-client";
-import { getOrCreateLru } from "./lru";
+import { getLru,getOrCreateLru } from "./lru";
 import {
   adapterExecutionSource,
   admitThenDispatch,
@@ -700,11 +701,21 @@ function createPreparedStatementExecutor(
   const statement = { sql: sqlText };
   return {
     execute<TRow>(params: readonly unknown[]): Promise<readonly TRow[]> {
+      const cached = getLru(cache, sqlText);
       return Promise.resolve(
-        admitThenDispatch(execution.current, statement, () =>
-          getOrCreateLru(cache, sqlText, cacheMax, () =>
-            sqliteClient.prepare(sqlText),
-          ).all(...params),
+        admitThenDispatch(
+          execution.current,
+          statement,
+          (afterPrepare) =>
+            (
+              cached ??
+              getOrCreateLru(cache, sqlText, cacheMax, () => {
+                const prepared = sqliteClient.prepare(sqlText);
+                afterPrepare?.();
+                return prepared;
+              })
+            ).all(...params),
+          cached === undefined ? "preparable" : "cached",
         ) as readonly TRow[],
       );
     },
@@ -902,26 +913,34 @@ export function createSqliteExecutionAdapter(
     compiledQuery: CompiledSqlQuery,
   ): Promise<void> {
     const { sql: sqlText } = compiledQuery;
-    admitThenDispatch(dispatchExecution, compiledQuery, () => {
-      const preparedStatement = getOrCreateLru(
-        statementCache,
-        sqlText,
-        statementCacheMax,
-        () => client.prepare(sqlText),
-      );
-      // better-sqlite3 rejects run() on reader statements and all() on
-      // non-reader statements, so pick by the statement's own flag; a
-      // client without run() (or without the reader flag but returning
-      // rows) drains through all() and discards.
-      if (
-        preparedStatement.run === undefined ||
-        preparedStatement.reader === true
-      ) {
-        preparedStatement.all(...compiledQuery.params);
-      } else {
-        preparedStatement.run(...compiledQuery.params);
-      }
-    });
+    const cached = getLru(statementCache, sqlText);
+
+    admitThenDispatch(
+      dispatchExecution,
+      compiledQuery,
+      (afterPrepare) => {
+        const preparedStatement =
+          cached ??
+          getOrCreateLru(statementCache, sqlText, statementCacheMax, () => {
+            const prepared = client.prepare(sqlText);
+            afterPrepare?.();
+            return prepared;
+          });
+        // better-sqlite3 rejects run() on reader statements and all() on
+        // non-reader statements, so pick by the statement's own flag; a
+        // client without run() (or without the reader flag but returning
+        // rows) drains through all() and discards.
+        if (
+          preparedStatement.run === undefined ||
+          preparedStatement.reader === true
+        ) {
+          preparedStatement.all(...compiledQuery.params);
+        } else {
+          preparedStatement.run(...compiledQuery.params);
+        }
+      },
+      cached === undefined ? "preparable" : "cached",
+    );
     return RESOLVED_VOID_PROMISE;
   }
 
@@ -951,10 +970,14 @@ export function createSqliteExecutionAdapter(
       isSqlFragment(query) ? toDrizzleSql(query, "sqlite") : query;
     // Drizzle returns SQLiteRaw thenables that fail `instanceof Promise`
     // checks (drizzle-team/drizzle-orm#2275), so this awaits unconditionally.
-    await admitThenDispatch(dispatchExecution, queryStatement(query), () =>
-      returnsLazySqliteRaw(db) ?
-        (db.run(drizzleQuery) as QueryPromise<unknown>).execute()
-      : db.run(drizzleQuery),
+    await admitThenDispatch(
+      dispatchExecution,
+      queryStatement(query),
+      (recheck) =>
+        returnsLazySqliteRaw(db) ?
+          (db.run(drizzleQuery) as QueryPromise<unknown>).execute()
+        : sqliteStatementHandle(db, recheck, "run").run(drizzleQuery),
+      "preparable",
     );
   }
 
@@ -1005,10 +1028,21 @@ export function createSqliteExecutionAdapter(
     compiledQuery: CompiledSqlQuery,
   ): readonly unknown[] {
     const { sql: sqlText, params } = compiledQuery;
-    return admitThenDispatch(dispatchExecution, compiledQuery, () =>
-      getOrCreateLru(statementCache, sqlText, statementCacheMax, () =>
-        client.prepare(sqlText),
-      ).all(...params),
+    const cached = getLru(statementCache, sqlText);
+
+    return admitThenDispatch(
+      dispatchExecution,
+      compiledQuery,
+      (afterPrepare) =>
+        (
+          cached ??
+          getOrCreateLru(statementCache, sqlText, statementCacheMax, () => {
+            const prepared = client.prepare(sqlText);
+            afterPrepare?.();
+            return prepared;
+          })
+        ).all(...params),
+      cached === undefined ? "preparable" : "cached",
     );
   }
 
@@ -1022,10 +1056,14 @@ export function createSqliteExecutionAdapter(
     // checks (drizzle-team/drizzle-orm#2275), so the result is resolved as a
     // thenable.
     return Promise.resolve(
-      admitThenDispatch(dispatchExecution, queryStatement(query), () =>
-        returnsLazySqliteRaw(db) ?
-          (db.all<TRow>(drizzleQuery) as QueryPromise<TRow[]>).execute()
-        : db.all<TRow>(drizzleQuery),
+      admitThenDispatch(
+        dispatchExecution,
+        queryStatement(query),
+        (recheck) =>
+          returnsLazySqliteRaw(db) ?
+            (db.all<TRow>(drizzleQuery) as QueryPromise<TRow[]>).execute()
+          : sqliteStatementHandle(db, recheck, "all").all<TRow>(drizzleQuery),
+        "preparable",
       ),
     );
   }
@@ -1175,11 +1213,23 @@ export function createSqliteExecutionAdapter(
     parameterRows: readonly (readonly unknown[])[],
   ): Promise<void> {
     const binding = requireTransactionExecution(transactionBackend);
-    // Compiles the statement; sends nothing.
-    const preparedStatement = admitThenDispatch(ROOT_EXECUTION, "read", () =>
-      getOrCreateLru(statementCache, sqlText, statementCacheMax, () =>
-        client.prepare(sqlText),
-      ),
+    // Even this trusted import can enter caller code on a cache miss.
+    // Retain the per-row admission below for every actual send.
+    const preparedStatement = getOrCreateLru(
+      statementCache,
+      sqlText,
+      statementCacheMax,
+      () =>
+        admitThenDispatch(
+          binding,
+          { sql: sqlText },
+          (afterPrepare) => {
+            const prepared = client.prepare(sqlText);
+            afterPrepare?.();
+            return prepared;
+          },
+          "preparable",
+        ),
     );
     if (preparedStatement.run === undefined) {
       throw new Error(

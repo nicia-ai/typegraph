@@ -87,6 +87,53 @@ function isAtomicNodeBatchEntry(
   return "idSource" in entry;
 }
 
+export type NodeInsertValues = Readonly<{
+  graphId: string;
+  kind: string;
+  id: string;
+  props: string | undefined;
+  lowerBound: string | undefined;
+  validTo: string | undefined;
+  timestamp: string;
+}>;
+
+export type NodeInsertPlaceholders = Readonly<
+  Record<keyof NodeInsertValues, Placeholder>
+>;
+
+/** Resolve each value before choosing a fresh or precompiled insert. */
+export function nodeInsertValues(
+  params: InsertNodeParams,
+  timestamp: string,
+): NodeInsertValues {
+  const props = JSON.stringify(params.props);
+  return {
+    graphId: params.graphId,
+    kind: params.kind,
+    id: params.id,
+    props,
+    // prettier-ignore
+    lowerBound: resolveStampedValidityLowerBound(params.validFrom, params.validTo, timestamp),
+    validTo: params.validTo ?? undefined,
+    timestamp,
+  };
+}
+
+function nodeInsertValuesSql(
+  values: NodeInsertValues,
+  placeholders: NodeInsertPlaceholders | undefined,
+): SQL {
+  const bound = placeholders ?? values;
+  const lower =
+    values.lowerBound === undefined ? sqlNull(undefined) : bound.lowerBound;
+  const upper =
+    values.validTo === undefined ? sqlNull(undefined) : bound.validTo;
+  // eslint-disable-next-line unicorn/template-indent -- Match the enclosing INSERT indentation.
+  return sql`${bound.graphId}, ${bound.kind}, ${bound.id}, ${bound.props},
+      1, ${lower}, ${upper},
+      ${bound.timestamp}, ${bound.timestamp}`;
+}
+
 /**
  * Builds an INSERT query for a node.
  * Uses raw column names in the column list (required by SQL syntax).
@@ -104,16 +151,21 @@ export function buildInsertNode(
   params: InsertNodeParams,
   timestamp: string,
 ): SQL {
+  return buildInsertNodeFromValues(tables, nodeInsertValues(params, timestamp));
+}
+
+export function buildInsertNodeFromValues(
+  tables: Tables,
+  values: NodeInsertValues,
+  placeholders?: NodeInsertPlaceholders,
+): SQL {
   const { nodes } = tables;
-  const propsJson = JSON.stringify(params.props);
   const columns = nodeColumnList(nodes);
 
   return sql`
     INSERT INTO ${nodes} (${columns})
     VALUES (
-      ${params.graphId}, ${params.kind}, ${params.id}, ${propsJson},
-      1, ${sqlNull(resolveStampedValidityLowerBound(params.validFrom, params.validTo, timestamp))}, ${sqlNull(params.validTo)},
-      ${timestamp}, ${timestamp}
+      ${nodeInsertValuesSql(values, placeholders)}
     )
     RETURNING *
   `;
@@ -203,16 +255,31 @@ export function buildInsertNodeWithSchemaFence(
   schemaFence: SchemaWriteFenceParams,
   schemaLockClause: SQL,
 ): SQL {
+  return buildInsertNodeWithSchemaFenceFromValues(
+    tables,
+    nodeInsertValues(params, timestamp),
+    schemaFence,
+    schemaLockClause,
+  );
+}
+
+export function buildInsertNodeWithSchemaFenceFromValues(
+  tables: Tables,
+  values: NodeInsertValues,
+  schemaFence: Readonly<{
+    graphId: string | Placeholder;
+    expectedVersion: number | Placeholder;
+  }>,
+  schemaLockClause: SQL,
+  placeholders?: NodeInsertPlaceholders,
+): SQL {
   const { nodes, schemaVersions } = tables;
-  const propsJson = JSON.stringify(params.props);
   const columns = nodeColumnList(nodes);
 
   return sql`
     INSERT INTO ${nodes} (${columns})
     SELECT
-      ${params.graphId}, ${params.kind}, ${params.id}, ${propsJson},
-      1, ${sqlNull(resolveStampedValidityLowerBound(params.validFrom, params.validTo, timestamp))}, ${sqlNull(params.validTo)},
-      ${timestamp}, ${timestamp}
+      ${nodeInsertValuesSql(values, placeholders)}
     FROM (
       SELECT ${schemaVersions.version}
       FROM ${schemaVersions}

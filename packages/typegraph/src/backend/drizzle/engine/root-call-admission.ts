@@ -65,8 +65,10 @@ import {
   recordTrustedBundledCommandPort,
   registerBundledHeldBindingSource,
   registerBundledSavepointControl,
+  registerStoreAdoptionHolds,
   resolveBundledExecuteStatementForOwner,
 } from "../../bundled-member-trust";
+import { carryGraphCommandPortSessionMetadata } from "../../command-contract";
 import {
   backendKeys,
   deriveTransactionSessionBackend,
@@ -394,6 +396,7 @@ function holdBindingMember(
  */
 export function holdBindingMembers<Backend extends TransactionBackend>(
   backend: Backend,
+  forStore = false,
 ): Backend {
   const overlay = createDataKeyedBag<unknown>() as Record<PropertyKey, unknown>;
   const bundled = isBundledTransactionBackend(backend);
@@ -403,6 +406,27 @@ export function holdBindingMembers<Backend extends TransactionBackend>(
     const value: unknown = Reflect.get(backend, key, backend);
     const held = holdBindingMember(backend, key, value, trustedMembers);
     if (held !== value) overlay[key] = held;
+  }
+  // A Store can attach these holds while installing its gate, before any
+  // member escapes. Keep the binding-time snapshot for caller-provided bags.
+  // Direct adapter callers need a complete independent binding immediately.
+  if (
+    forStore &&
+    lazy &&
+    Object.isExtensible(backend) &&
+    isTrustedBundledCommandPort(overlay["commands"]) &&
+    Object.isFrozen(overlay["commands"])
+  ) {
+    const commands = overlay["commands"] as GraphCommandPort;
+    carryGraphCommandPortSessionMetadata(backend.commands, commands);
+    registerStoreAdoptionHolds(backend, {
+      commands,
+      member: (key, value) =>
+        Object.hasOwn(overlay, key) ?
+          overlay[key]
+        : holdBindingMember(backend, key, value),
+    });
+    return backend;
   }
   const wrapped = deriveTransactionSessionBackend(
     backend,

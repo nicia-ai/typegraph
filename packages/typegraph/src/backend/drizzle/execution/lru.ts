@@ -13,17 +13,23 @@ export function getOrCreateLru<K, V>(
   cacheMax: number,
   create: () => V,
 ): V {
-  const cached = cache.get(key);
-  if (cached !== undefined) {
-    cache.delete(key);
-    cache.set(key, cached);
-    return cached;
-  }
+  const cached = getLru(cache, key);
+  if (cached !== undefined) return cached;
   const value = create();
   cache.set(key, value);
   if (cache.size > cacheMax) {
     const oldest = cache.keys().next().value;
     if (oldest !== undefined) cache.delete(oldest);
+  }
+  return value;
+}
+
+/** Pin and promote a cache hit without entering a caller-provided factory. */
+export function getLru<K, V>(cache: Map<K, V>, key: K): V | undefined {
+  const value = cache.get(key);
+  if (value !== undefined) {
+    cache.delete(key);
+    cache.set(key, value);
   }
   return value;
 }

@@ -1034,13 +1034,74 @@ type NodeWriteSqlCompiler = (query: SQL) => Readonly<{
   params: readonly unknown[];
 }>;
 
+type NodeInsertBuilders = Pick<
+  CommonOperationStrategy,
+  "buildInsertNode" | "buildInsertNodeWithSchemaFence"
+>;
+
+// The compiler and templates belong to the exact factory strategy. Its
+// methods can still be replaced after an operation family has been bound.
+const bundledNodeInsertBuilders = new WeakMap<
+  CommonOperationStrategy,
+  NodeInsertBuilders
+>();
+
+function registerNodeInsertBuilders(
+  strategy: CommonOperationStrategy,
+  precompiled: ReturnType<typeof createPrecompiledNodeWriteStatements>,
+): void {
+  const { buildInsertNode, buildInsertNodeWithSchemaFence } = strategy;
+  bundledNodeInsertBuilders.set(
+    strategy,
+    Object.freeze({
+      buildInsertNode(params, timestamp) {
+        const build = strategy.buildInsertNode;
+        return build === buildInsertNode ?
+            precompiled.insertNode(params, timestamp)
+          : build.call(strategy, params, timestamp);
+      },
+      buildInsertNodeWithSchemaFence(
+        params,
+        timestamp,
+        schemaFence,
+        schemaLockClause,
+      ) {
+        const build = strategy.buildInsertNodeWithSchemaFence;
+        return build === buildInsertNodeWithSchemaFence ?
+            precompiled.insertNodeWithSchemaFence(
+              params,
+              timestamp,
+              schemaFence,
+              schemaLockClause,
+            )
+          : build.call(
+              strategy,
+              params,
+              timestamp,
+              schemaFence,
+              schemaLockClause,
+            );
+      },
+    } satisfies NodeInsertBuilders),
+  );
+}
+
+export function resolveNodeInsertBuilders(
+  strategy: CommonOperationStrategy,
+): NodeInsertBuilders {
+  return bundledNodeInsertBuilders.get(strategy) ?? strategy;
+}
+
 function createCommonOperationStrategy(
   tables: Tables,
   dialect: SqlDialect,
   fulltextStrategy: FulltextStrategy | undefined,
   vectorStrategy: VectorStrategy | undefined,
   compileNodeWriteSql?: NodeWriteSqlCompiler,
-): BundledOperationStrategy {
+): Readonly<{
+  strategy: BundledOperationStrategy;
+  precompiledNodeWrite: ReturnType<typeof createPrecompiledNodeWriteStatements>;
+}> {
   const tableOperations = bindTableOperationBuilders(
     tables,
     COMMON_TABLE_OPERATION_BUILDERS,
@@ -1253,7 +1314,7 @@ function createCommonOperationStrategy(
     table: getTableName(tables.nodes),
     column: tables.nodes.props.name,
   } as const;
-  return {
+  const strategy: BundledOperationStrategy = {
     ...tableOperations,
     buildGetNode: precompiledNodeWrite.getNode,
     buildUpdateNode: precompiledNodeWrite.updateNode,
@@ -1755,6 +1816,7 @@ function createCommonOperationStrategy(
       return buildClearGraph(tables, graphId, fulltextStrategy, options);
     },
   };
+  return { strategy, precompiledNodeWrite };
 }
 
 /**
@@ -1818,13 +1880,15 @@ export function createSqliteOperationStrategy(
   vectorStrategy?: VectorStrategy,
   compileNodeWriteSql?: NodeWriteSqlCompiler,
 ): SqliteOperationStrategy {
-  return createCommonOperationStrategy(
+  const { strategy, precompiledNodeWrite } = createCommonOperationStrategy(
     tables,
     "sqlite",
     fulltextStrategy,
     vectorStrategy,
     compileNodeWriteSql,
   );
+  registerNodeInsertBuilders(strategy, precompiledNodeWrite);
+  return strategy;
 }
 
 function createPostgresNodeProjectionBuilders(
@@ -1857,14 +1921,15 @@ export function createPostgresOperationStrategy(
   vectorStrategy?: VectorStrategy,
   compileNodeWriteSql?: NodeWriteSqlCompiler,
 ): PostgresOperationStrategy {
-  return {
-    ...createCommonOperationStrategy(
-      tables,
-      "postgres",
-      fulltextStrategy,
-      vectorStrategy,
-      compileNodeWriteSql,
-    ),
+  const { strategy, precompiledNodeWrite } = createCommonOperationStrategy(
+    tables,
+    "postgres",
+    fulltextStrategy,
+    vectorStrategy,
+    compileNodeWriteSql,
+  );
+  const postgresStrategy: PostgresOperationStrategy = {
+    ...strategy,
     ...createPostgresNodeProjectionBuilders(
       tables,
       "postgres",
@@ -1896,4 +1961,6 @@ export function createPostgresOperationStrategy(
         fenceSql,
       ),
   };
+  registerNodeInsertBuilders(postgresStrategy, precompiledNodeWrite);
+  return postgresStrategy;
 }

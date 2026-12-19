@@ -211,6 +211,7 @@ import {
   type CommonOperationStrategy,
   createCachedTableExistence,
   NO_NODE_ROW_LOCK_CLAUSES,
+  resolveNodeInsertBuilders,
   type TableExistenceCacheOptions,
 } from "./operations/strategy";
 
@@ -2058,6 +2059,10 @@ export function createCommonOperationFamilies(
     rowMappers,
   } = options;
   const nowIso = options.nowIso ?? defaultNowIso;
+  let insertBuilders: ReturnType<typeof resolveNodeInsertBuilders> | undefined;
+  function nodeInserts() {
+    return (insertBuilders ??= resolveNodeInsertBuilders(operationStrategy));
+  }
 
   async function runAtomicNodeSidecarProgram<TResult>(
     input: Readonly<{
@@ -2370,7 +2375,7 @@ export function createCommonOperationFamilies(
           schemaFence: SchemaWriteFenceParams,
         ): Promise<NodeRow | undefined> {
           assertMatchingNodeSchemaFence(params, schemaFence);
-          const query = operationStrategy.buildInsertNodeWithSchemaFence(
+          const query = nodeInserts().buildInsertNodeWithSchemaFence(
             params,
             nowIso(),
             schemaFence,
@@ -4989,13 +4994,13 @@ export function createCommonOperationFamilies(
     if (plannedClaims.length === 0 && executablePlan.projections.length === 0) {
       const query =
         executablePlan.mode.kind === "schema-fenced" ?
-          operationStrategy.buildInsertNodeWithSchemaFence(
+          nodeInserts().buildInsertNodeWithSchemaFence(
             params,
             nowIso(),
             executablePlan.mode.schemaFence,
             options.schemaFenceLockClause ?? drizzleSql.raw(""),
           )
-        : operationStrategy.buildInsertNode(params, nowIso());
+        : nodeInserts().buildInsertNode(params, nowIso());
       const row = await withDuplicateKeyClassification(
         () => execution.execGet<Record<string, unknown>>(query),
         {
@@ -5611,7 +5616,7 @@ export function createCommonOperationFamilies(
         params: InsertNodeParams,
       ): Promise<NodeRow> {
         const timestamp = nowIso();
-        const query = operationStrategy.buildInsertNode(params, timestamp);
+        const query = nodeInserts().buildInsertNode(params, timestamp);
         const execGetSync = execution.execGetSync;
         if (execGetSync !== undefined) {
           try {

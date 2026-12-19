@@ -72,6 +72,33 @@ it("shares bundled member evidence across module copies", async () => {
   expect(second.isTrustedBundledMember("deleteNode", member)).toBe(false);
 });
 
+it("keeps the exact keys of a frozen member private across copies", async () => {
+  const { first, second } = await loadTrustCopies();
+  const original = Object.freeze(function readRow() {
+    return true;
+  });
+  const ownKeys = Reflect.ownKeys(original);
+  const symbol = Symbol("read");
+  first.recordBundledMemberFunction("getNode", original);
+  second.recordBundledMemberFunction(symbol, original);
+  first.recordBundledMemberFunction("getNode", original);
+  expect(Reflect.ownKeys(original)).toEqual(ownKeys);
+
+  for (const copy of [first, second]) {
+    expect(copy.isTrustedBundledMember("getNode", original)).toBe(true);
+    expect(copy.isTrustedBundledMember(symbol, original)).toBe(true);
+    expect(copy.isTrustedBundledMember(Symbol("read"), original)).toBe(false);
+    for (const wrapped of [
+      original.bind(undefined),
+      new Proxy(original, {}),
+      () => original(),
+    ]) {
+      expect(copy.isTrustedBundledMember("getNode", wrapped)).toBe(false);
+      expect(copy.isTrustedBundledMember(symbol, wrapped)).toBe(false);
+    }
+  }
+});
+
 it("shares bundled savepoint control across module copies", async () => {
   const { first, second } = await loadTrustCopies();
   const owner = {};

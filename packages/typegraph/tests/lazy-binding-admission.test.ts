@@ -10,25 +10,40 @@ import {
   defineNode,
   type TransactionContext,
 } from "../src";
+import * as trustRegistry from "../src/backend/bundled-member-trust";
 import {
   bundledHeldBindingSource,
   isBundledSurface,
   isTrustedBundledCommandPort,
   isTrustedBundledMember,
+  storeAdoptionHolds,
 } from "../src/backend/bundled-member-trust";
+import { executeAuthoritativeGraphCommand } from "../src/backend/command-contract";
 import * as derivation from "../src/backend/derive-backend";
-import { backendKeys, deriveBackend } from "../src/backend/derive-backend";
+import {
+  backendDerivationChain,
+  backendKeys,
+  deriveBackend,
+} from "../src/backend/derive-backend";
 import { holdBindingMembers } from "../src/backend/drizzle/engine/root-call-admission";
 import type * as LazyBackend from "../src/backend/lazy-backend";
 import { createLazyBackendFactory } from "../src/backend/lazy-backend";
 import { registerBundledTransactionBackend } from "../src/backend/native-transaction-handle";
 import { nativeTransactionRegistry } from "../src/backend/native-transaction-registry";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
+import { boundGateOwner } from "../src/backend/transaction-gate";
 import {
   SQLITE_CAPABILITIES,
   type TransactionBackend,
 } from "../src/backend/types";
+import {
+  enterCall,
+  enterTransactionOperation,
+  exitCall,
+} from "../src/store/operation-scope";
 import type * as WriteTouch from "../src/store/recorded-capture/write-touch";
+import { checkRootSchemaWriteAdoption } from "../src/store/root-savepoint-units";
+import { requireDefined } from "../src/utils/presence";
 import { sqliteTap } from "./formal/session-taps";
 import {
   recordSqliteDriver,
@@ -221,12 +236,110 @@ const graph = defineGraph({
   edges: { links: { type: links, from: [Item], to: [Item] } },
 });
 
-it.each([
-  { history: false, setupLimit: 10, insertLimit: 14, flushLimit: 0 },
-  { history: true, setupLimit: 15, insertLimit: 7, flushLimit: 2 },
-])(
-  "bounds warm SQLite adoption member registrations with history=$history",
-  async ({ history, setupLimit, insertLimit, flushLimit }) => {
+it.each([false, true])(
+  "holds the same-handle adopted command until settlement (operation-bound: %s)",
+  async (ownerBound) => {
+    const { backend, db } = createLocalSqliteBackend();
+    const client = (db as unknown as { $client: Database.Database }).$client;
+    try {
+      const [store] = await createAdapterStoreWithSchema(graph, backend);
+      const adoptSchema = requireDefined(backend.adoptSchemaWriteTransaction);
+      const classifyHandle = requireDefined(
+        backendDerivationChain(backend)
+          .map((source) =>
+            nativeTransactionRegistry.adoptionClassifiers.get(source),
+          )
+          .find((classify) => classify !== undefined),
+      );
+      const adoptSchemaBesideCommand = async () => {
+        const { activeSchema } = await checkRootSchemaWriteAdoption(
+          classifyHandle(db),
+          () => adoptSchema(db, graph.id, { waitBudgetMs: 5000 }),
+        );
+        return activeSchema?.version;
+      };
+      client.exec("BEGIN IMMEDIATE");
+      const tx = store.withTransaction(db);
+      const first = enterTransactionOperation(tx);
+      expect(storeAdoptionHolds(first.backend)).toBeDefined();
+      let operation = first;
+      if (ownerBound) {
+        enterCall(first);
+        try {
+          operation = enterTransactionOperation(tx);
+        } finally {
+          // Release the first call so only the command hold can refuse a
+          // competing admission on the same handle.
+          exitCall(first);
+        }
+      }
+      expect(boundGateOwner(operation.backend)).toBe(
+        ownerBound ? operation : undefined,
+      );
+      const port = requireDefined(operation.backend.commands);
+      const statements: string[] = [];
+      const detach = sqliteTap(client).attach((statement, execute) => {
+        statements.push(statement);
+        return execute();
+      });
+      try {
+        // A schema-fenced create with claims declines without SQL. Its
+        // pending promise still holds the native handle for the whole call.
+        const command = executeAuthoritativeGraphCommand(port, {
+          kind: "node.create",
+          plan: {
+            entity: "node",
+            params: {
+              graphId: graph.id,
+              kind: "Item",
+              id: "held",
+              props: { value: 1 },
+            },
+            idGenerated: false,
+            mode: {
+              kind: "schema-fenced",
+              schemaFence: { graphId: graph.id, expectedVersion: 1 },
+            },
+            claims: [
+              {
+                axis: "value",
+                constraintName: "value",
+                key: "1",
+                placement: "pre-insert",
+                verdict: {
+                  kind: "uniqueness",
+                  probeAxes: [],
+                  fields: ["value"],
+                },
+              },
+            ],
+            projections: [],
+          },
+        });
+        const adoption = adoptSchemaBesideCommand();
+        await Promise.all([
+          expect(command).resolves.toMatchObject({ outcome: "unsupported" }),
+          expect(adoption).rejects.toMatchObject({
+            code: "TRANSACTION_CALL_REFUSED",
+            details: { reason: "siblings-in-flight" },
+          }),
+        ]);
+        expect(statements).toEqual([]);
+        await expect(adoptSchemaBesideCommand()).resolves.toBe(1);
+        expect(statements.length).toBeGreaterThan(0);
+      } finally {
+        detach();
+      }
+    } finally {
+      if (client.inTransaction) client.exec("ROLLBACK");
+      await backend.close();
+    }
+  },
+);
+
+it.each([false, true])(
+  "bounds warm SQLite adoption member registrations with history=%s",
+  async (history) => {
     const { backend, db } = createLocalSqliteBackend();
     const client = (db as unknown as { $client: Database.Database }).$client;
     try {
@@ -266,19 +379,17 @@ it.each([
         // Prime the factory's group keys and the recorded write surface.
         await adopt("warm-up");
         const empty = await adopt();
-        expect(empty.total).toBeLessThanOrEqual(setupLimit);
+        expect(empty.total).toBeLessThanOrEqual(10);
 
-        // The first write materializes the insert group and admission
-        // wrappers. Recorded flush binds its execution member separately.
+        // Lazy in-place wrappers need no fresh trust registration to
+        // insert or flush. Both paths retain the eager port snapshots.
         const first = await adopt("first");
         expect(trust.mock.calls.map(([, key]) => key)).not.toContainEqual(
           expect.stringMatching(/^insertEdge/),
         );
-        expect(first.setup).toBeLessThanOrEqual(setupLimit);
-        expect(first.insert).toBeLessThanOrEqual(insertLimit);
-        expect(first.total - first.setup - first.insert).toBeLessThanOrEqual(
-          flushLimit,
-        );
+        expect(first.setup).toBeLessThanOrEqual(10);
+        expect(first.insert).toBe(0);
+        expect(first.total).toBe(first.setup);
       } finally {
         trust.mockRestore();
       }
@@ -377,19 +488,61 @@ async function observeAdoptions(
   steps: readonly Step[],
   history: boolean,
   eager: boolean,
+  callerOwned: boolean,
+  corruptUpdate = false,
 ) {
   traceIds.begin("adoption");
   const { backend, db } = createLocalSqliteBackend();
-  const adapterBackend = deriveBackend(backend, {
-    adoptTransaction(native) {
-      oracle.eager = eager;
-      try {
-        return backend.adoptTransaction(native);
-      } finally {
-        oracle.eager = false;
-      }
-    },
-  });
+  const client = (db as unknown as { $client: Database.Database }).$client;
+  const register = trustRegistry.registerStoreAdoptionHolds;
+  const registrations = vi.spyOn(trustRegistry, "registerStoreAdoptionHolds");
+  if (corruptUpdate) {
+    registrations.mockImplementation((target, holds) => {
+      register(target, {
+        commands: holds.commands,
+        member(key, value) {
+          const held = holds.member(key, value);
+          if (key !== "updateNode" || typeof held !== "function") return held;
+          return (input: object, ...rest: readonly unknown[]): unknown =>
+            Reflect.apply(held, target, [
+              { ...input, props: { value: 999 } },
+              ...rest,
+            ]);
+        },
+      });
+    });
+  }
+  async function runTransaction(
+    body: (
+      native: Parameters<typeof backend.adoptTransaction>[0],
+    ) => Promise<void>,
+  ) {
+    if (!callerOwned) {
+      return backend.transactionWithNative((_target, native) => body(native));
+    }
+    client.exec("BEGIN IMMEDIATE");
+    try {
+      await body(db);
+      client.exec("COMMIT");
+    } finally {
+      if (client.inTransaction) client.exec("ROLLBACK");
+    }
+  }
+
+  // A decorated adopter deliberately stays on the independent binding.
+  const adapterBackend =
+    callerOwned && !eager ? backend : (
+      deriveBackend(backend, {
+        adoptTransaction(native) {
+          oracle.eager = eager;
+          try {
+            return backend.adoptTransaction(native);
+          } finally {
+            oracle.eager = false;
+          }
+        },
+      })
+    );
   const events: WriteShapeEvent[] = [];
   const start = oracle.eagerBindings;
   try {
@@ -401,7 +554,7 @@ async function observeAdoptions(
       { id: "anchor" },
     );
     recordSqliteDriver(
-      (db as unknown as { $client: Database.Database }).$client,
+      client,
       (event) => events.push(event),
       (): undefined => {
         // This recorder only observes the driver.
@@ -410,7 +563,7 @@ async function observeAdoptions(
     for (const [index, step] of steps.entries()) {
       const id = `item-${index}`;
       try {
-        await backend.transactionWithNative(async (_target, native) => {
+        await runTransaction(async (native) => {
           await store.withRecordedTransaction(native, async (transaction) => {
             const item = await transaction.nodes.Item.create(
               { value: step.value },
@@ -433,6 +586,9 @@ async function observeAdoptions(
       } catch (error: unknown) {
         if (error !== rollback) throw error;
       }
+      // The SQLite open flag cannot distinguish back-to-back raw transactions.
+      // Let the Store observe the idle connection before the next BEGIN.
+      if (callerOwned) await store.nodes.Item.getById(anchor.id);
     }
     const statements = renderWriteShape(
       { events, outcome: { status: "ok", summary: undefined } },
@@ -456,15 +612,22 @@ async function observeAdoptions(
         })),
       },
       eagerBindings: oracle.eagerBindings - start,
+      inPlaceBindings: registrations.mock.calls.length,
     };
   } finally {
+    registrations.mockRestore();
     await backend.close();
   }
 }
 
-it.each([false, true])(
-  "sends the eager binding's SQL and leaves its state with history=%s",
-  async (history) => {
+it.each([
+  { history: false, callerOwned: false },
+  { history: true, callerOwned: false },
+  { history: false, callerOwned: true },
+  { history: true, callerOwned: true },
+])(
+  "matches eager adoption SQL and state with history=$history and callerOwned=$callerOwned",
+  async ({ history, callerOwned }) => {
     await fc.assert(
       fc.asyncProperty(
         fc.array(stepArbitrary, { minLength: 1, maxLength: 5 }),
@@ -474,8 +637,20 @@ it.each([false, true])(
             { value: 1, edge: false, rollback: true },
             ...tail,
           ];
-          const fast = await observeAdoptions(steps, history, false);
-          const eager = await observeAdoptions(steps, history, true);
+          const fast = await observeAdoptions(
+            steps,
+            history,
+            false,
+            callerOwned,
+          );
+          const eager = await observeAdoptions(
+            steps,
+            history,
+            true,
+            callerOwned,
+          );
+          expect(fast.inPlaceBindings).toBe(callerOwned ? steps.length : 0);
+          expect(eager.inPlaceBindings).toBe(0);
           expect(fast.eagerBindings).toBe(0);
           expect(eager.eagerBindings).toBe(steps.length);
           expect(fast.statements).toEqual(eager.statements);
@@ -486,3 +661,16 @@ it.each([false, true])(
     );
   },
 );
+
+it("detects a wrong update argument in a private adoption binding", async () => {
+  const steps = [{ value: 1, edge: false, rollback: false }];
+  const eager = await observeAdoptions(steps, false, true, true);
+  const corrupt = await observeAdoptions(steps, false, false, true, true);
+  expect(corrupt.statements).not.toEqual(eager.statements);
+  expect(corrupt.state.nodes).toContainEqual({
+    id: "item-0",
+    value: 999,
+    version: 2,
+  });
+  expect(corrupt.state).not.toEqual(eager.state);
+});

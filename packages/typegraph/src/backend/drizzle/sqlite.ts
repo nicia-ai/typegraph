@@ -102,6 +102,7 @@ import {
   recordBundledMemberFunction,
   recordBundledMemberValue,
   registerBundledSavepointControl,
+  registerStoreAdopter,
   resolveBundledExecuteStatementForOwner,
 } from "../bundled-member-trust";
 import {
@@ -2773,6 +2774,49 @@ export function buildSqliteEngineProfile(
       }).backend;
     }
 
+    function adoptTransaction(
+      externalTx: AnySqliteDatabase,
+      forStore: boolean,
+    ): TransactionBackend {
+      // #134: parity with Postgres. Cross-store atomicity needs real
+      // rollback; on a "none" driver the caller's relational write
+      // would commit with no way to undo the graph write. Refuse
+      // loudly rather than silently degrade.
+      if (transactionMode === "none") {
+        throwSqliteTransactionsDisabled(
+          "Cross-store atomicity is unavailable on this SQLite backend: " +
+            "transactions are disabled (transactionMode: 'none'). Adopting " +
+            "an external transaction here would let the caller's relational " +
+            "write commit with no way to roll back the graph write. " +
+            "Configure a driver that supports transactions (better-sqlite3, " +
+            "libsql, bun:sqlite).",
+        );
+      }
+      assertAdoptedDialect(externalTx, isSqliteDrizzleHandle, "sqlite");
+      const nativeHandle = sqliteNativeHandle(externalTx, serializedResource);
+      assertNativeAdoptionLive(nativeHandle);
+      // serializedQueue is deliberately NOT applied to an adopted tx: a
+      // sync better-sqlite3 driver runs the adopted statements on the
+      // caller's stack, so wrapping a caller-driven tx in our queue
+      // could deadlock against the caller's outer `db.transaction(...)`.
+      // `false` regardless of this profile's own first-party standing:
+      // the caller opened this transaction, its lifetime is not one
+      // TypeGraph has audited, and it must not qualify for the
+      // dialect-derivation fallback or the lazy schema-fence lease.
+      // Each member holds its admission from its first statement to its
+      // last (`holdBindingMembers`).
+      const adopted = bindTransactionBackend(
+        externalTx,
+        false,
+        undefined,
+        true,
+      ).backend;
+      markAdoptedTransactionSettlement(adopted);
+      // The caller keeps `externalTx` and can end the transaction on it.
+      markCallerHeldTransaction(resolveNativeTransactionState(adopted));
+      return holdBindingMembers(adopted, forStore);
+    }
+
     return {
       transactions: {
         async transaction<T>(
@@ -2976,48 +3020,12 @@ export function buildSqliteEngineProfile(
           );
         },
 
-        adoptTransaction(externalTx: AnySqliteDatabase): TransactionBackend {
-          // #134: parity with Postgres. Cross-store atomicity needs real
-          // rollback; on a "none" driver the caller's relational write
-          // would commit with no way to undo the graph write. Refuse
-          // loudly rather than silently degrade.
-          if (transactionMode === "none") {
-            throwSqliteTransactionsDisabled(
-              "Cross-store atomicity is unavailable on this SQLite backend: " +
-                "transactions are disabled (transactionMode: 'none'). Adopting " +
-                "an external transaction here would let the caller's relational " +
-                "write commit with no way to roll back the graph write. " +
-                "Configure a driver that supports transactions (better-sqlite3, " +
-                "libsql, bun:sqlite).",
-            );
-          }
-          assertAdoptedDialect(externalTx, isSqliteDrizzleHandle, "sqlite");
-          const nativeHandle = sqliteNativeHandle(
-            externalTx,
-            serializedResource,
-          );
-          assertNativeAdoptionLive(nativeHandle);
-          // serializedQueue is deliberately NOT applied to an adopted tx: a
-          // sync better-sqlite3 driver runs the adopted statements on the
-          // caller's stack, so wrapping a caller-driven tx in our queue
-          // could deadlock against the caller's outer `db.transaction(...)`.
-          // `false` regardless of this profile's own first-party standing:
-          // the caller opened this transaction, its lifetime is not one
-          // TypeGraph has audited, and it must not qualify for the
-          // dialect-derivation fallback or the lazy schema-fence lease.
-          // Each member holds its admission from its first statement to its
-          // last (`holdBindingMembers`).
-          const adopted = bindTransactionBackend(
-            externalTx,
-            false,
-            undefined,
-            true,
-          ).backend;
-          markAdoptedTransactionSettlement(adopted);
-          // The caller keeps `externalTx` and can end the transaction on it.
-          markCallerHeldTransaction(resolveNativeTransactionState(adopted));
-          return holdBindingMembers(adopted);
-        },
+        adoptTransaction: registerStoreAdopter(
+          (externalTx: AnySqliteDatabase) =>
+            adoptTransaction(externalTx, false),
+          (externalTx: AnySqliteDatabase) =>
+            adoptTransaction(externalTx, isSync && externalTx === db),
+        ),
 
         ...(supportsSchemaWriteAdoption ?
           {

@@ -225,6 +225,20 @@ transaction and after it committed or rolled back. A ledgered gap is recorded
 as a trace of its own, which the contract must reject and the weakened rule it
 stands for must allow.
 
+The session recorder compares synchronous database snapshots when a call
+starts alone and no other call issues SQL before it settles. A sibling
+that merely starts cannot explain a changed row. When attribution is
+ambiguous the trace records an unknown effect. Check durable rows separately
+to catch a partial commit in that case.
+
+The recorded-surface oracle compares each generated sequence on two
+independent PGlite clients. Each observation creates a fresh backend and
+Store. The fixture waits for all operations and checks that the client is
+idle before resetting its tables and comparing them with the initial
+snapshot. Keep detached work out of this fixture. The oracle checks that
+fresh and reset clients produce the same statements, parameters, outcomes
+and final state.
+
 #### Running them
 
 ```bash

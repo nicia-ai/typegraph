@@ -1,6 +1,6 @@
 import type BetterSqlite3 from "better-sqlite3";
 import { sql } from "drizzle-orm";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import {
@@ -44,27 +44,45 @@ const graph = defineGraph({
   nodes: { SilentItem: { type: SilentItem } },
   edges: {},
 });
-async function trustedTransactionProbeReads(): Promise<number> {
+
+/** Observe real preparation, engine reads and statement execution in order. */
+async function trustedWriteEvents(): Promise<readonly string[][]> {
   const { backend, db } = createLocalSqliteBackend();
   const client = (db as unknown as { $client: BetterSqlite3.Database }).$client;
-  let reads = 0;
+  const events: string[] = [];
+  const prepare = client.prepare.bind(client);
+  const hook = vi.spyOn(client, "prepare").mockImplementation((text) => {
+    const statement = prepare(text);
+    events.push("prepared");
+    return new Proxy(statement, {
+      get(target, property) {
+        const method: unknown = Reflect.get(target, property, target);
+        if (typeof method !== "function") return method;
+        return (...args: unknown[]) => {
+          events.push(String(property));
+          return Reflect.apply(method, target, args) as unknown;
+        };
+      },
+    });
+  });
   const countingClient = new Proxy(client, {
     get(target, property) {
-      if (property === "inTransaction") reads += 1;
+      if (property === "inTransaction") events.push("probe");
       return Reflect.get(target, property, target) as unknown;
     },
   });
   Object.defineProperty(db, "$client", { value: countingClient });
   try {
     const store = createStore(graph, backend);
-    let callbackReads = -1;
-    await store.transaction(async (tx) => {
-      reads = 0;
-      await tx.nodes.SilentItem.create({ name: "trusted" });
-      callbackReads = reads;
+    return await store.transaction(async (tx) => {
+      events.length = 0;
+      await tx.nodes.SilentItem.create({ name: "cold" });
+      const cold = events.splice(0);
+      await tx.nodes.SilentItem.create({ name: "warm" });
+      return [cold, [...events]];
     });
-    return callbackReads;
   } finally {
+    hook.mockRestore();
     await backend.close();
   }
 }
@@ -325,9 +343,11 @@ describe("SQLite silent transaction rollback", () => {
     }
   });
 
-  it("D2′ leaves trusted effect dispatches unprobed (O11c)", async () => {
-    const reads = await trustedTransactionProbeReads();
-    expect(reads).toBe(0);
+  it("D2′ probes after preparation and leaves cached trusted dispatches unprobed (O11c)", async () => {
+    expect(await trustedWriteEvents()).toEqual([
+      ["prepared", "probe", "all"],
+      ["all"],
+    ]);
   });
 
   for (const route of ["decorated read", "caller SQL"] as const) {
