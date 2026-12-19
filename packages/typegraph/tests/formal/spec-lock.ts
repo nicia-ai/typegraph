@@ -28,6 +28,9 @@ import { compareCodePoints } from "../../src/utils/compare";
  */
 export const SPEC_SOURCES = {
   ConnectionOwnership: [
+    "src/backend/derive-backend.ts",
+    "src/backend/sqlite/local.ts",
+    "src/backend/postgres/pglite.ts",
     "src/backend/native-transaction-handle.ts",
     "src/backend/serialized-execution-queue.ts",
     "src/backend/drizzle/execution/handle-dispatch.ts",

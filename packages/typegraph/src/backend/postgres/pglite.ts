@@ -230,9 +230,13 @@ export async function createLocalPgliteBackend(
       ...(vectorEnabled ? {} : { vector: false }),
       ...(options.fulltext === undefined ? {} : { fulltext: options.fulltext }),
     });
-    const managedBackend = wrapWithManagedClose(backend, async () => {
-      await client.close();
-    });
+    const managedBackend = wrapWithManagedClose(
+      backend,
+      async () => {
+        await client.close();
+      },
+      client,
+    );
 
     return {
       backend: markBundledRootAutocommitEligible(managedBackend),

@@ -296,6 +296,9 @@ interface ConnectionState {
   queue: SerializedExecutionQueue;
   frame: boolean;
   snapshot: boolean;
+  closed: boolean;
+  readonly beforeShutdown:
+    ((frame: boolean) => void | Promise<void>) | undefined;
 }
 const host = globalThis as typeof globalThis & {
   [CONNECTION_QUEUES]?: WeakMap<object, ConnectionState>;
@@ -309,6 +312,44 @@ function sharedConnections(): WeakMap<object, ConnectionState> {
 }
 
 const connections = sharedConnections();
+
+function refuseDuringSnapshot(subject: string): Promise<never> {
+  return Promise.reject(
+    new ConfigurationError(
+      "Close or finish the export snapshot before using the same connection.",
+      { code: "SERIALIZED_SNAPSHOT_ACTIVE", subject },
+    ),
+  );
+}
+
+/**
+ * Queue physical teardown behind accepted work, including frame settlement.
+ * Every closer meets the FIFO before it can join another close. Otherwise a
+ * transaction body could await a close already waiting for that very body.
+ * Borrowed wrappers only dispose their own submissions.
+ */
+export function closeManagedConnection(
+  resource: object,
+  close: () => Promise<void>,
+): Promise<void> {
+  const state = connections.get(resource);
+  if (state?.beforeShutdown === undefined) {
+    return Promise.reject(
+      new ConfigurationError(
+        "The managed connection has no registered ownership probe.",
+        { code: "MANAGED_CONNECTION_UNIDENTIFIED" },
+      ),
+    );
+  }
+  if (state.snapshot) return refuseDuringSnapshot("managed connection");
+  const probe = state.beforeShutdown;
+  return state.queue.runExclusive(async () => {
+    if (state.closed) return;
+    await probe(false);
+    await close();
+    state.closed = true;
+  });
+}
 
 export type ConnectionQueue = SerializedExecutionQueue &
   Readonly<{
@@ -326,25 +367,23 @@ export function connectionQueue(
     queue: createSerializedExecutionQueue({ subject, reentrancy: "detect" }),
     frame: false,
     snapshot: false,
+    closed: false,
+    // A managed factory creates the first root on a fresh connection. Keep
+    // its driver probe independent of any later borrowing wrapper.
+    beforeShutdown: beforeDispatch,
   };
   connections.set(resource, state);
   let disposed = false;
   function submit<T>(task: () => Promise<T>, frame: boolean): Promise<T> {
-    if (disposed) return Promise.reject(new BackendDisposedError());
-    if (state.snapshot) {
-      return Promise.reject(
-        new ConfigurationError(
-          "Close or finish the export snapshot before using the same connection.",
-          { code: "SERIALIZED_SNAPSHOT_ACTIVE", subject },
-        ),
-      );
-    }
+    if (disposed || state.closed)
+      return Promise.reject(new BackendDisposedError());
+    if (state.snapshot) return refuseDuringSnapshot(subject);
     // The consumer may submit its next operation immediately after the
     // first pull, before the FIFO starts BEGIN. Reserve the snapshot now.
     const snapshot = frame && hasSnapshotLease(leaseResource);
     if (snapshot) state.snapshot = true;
     const result = state.queue.runExclusive(async () => {
-      if (disposed) throw new BackendDisposedError();
+      if (disposed || state.closed) throw new BackendDisposedError();
       const preparing = beforeDispatch?.(frame);
       if (preparing !== undefined) await preparing;
       state.frame = frame;

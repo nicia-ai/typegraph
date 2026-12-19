@@ -514,9 +514,13 @@ export function createLocalSqliteBackend(
         },
       },
     });
-    const managedBackend = wrapWithManagedClose(backend, () => {
-      sqlite.close();
-    });
+    const managedBackend = wrapWithManagedClose(
+      backend,
+      () => {
+        sqlite.close();
+      },
+      sqlite,
+    );
 
     return { backend: markBundledRootAutocommitEligible(managedBackend), db };
   } catch (error) {

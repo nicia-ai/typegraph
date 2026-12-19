@@ -25,11 +25,7 @@ export function nodeInsertDispatch(
   scope: "single" | "batch" = "batch",
 ): InsertDispatch<InsertNodeParams, NodeRow> {
   const { insertNode, insertNodeNoReturn, insertNodeIfAbsent } = backend;
-  const insertNodesBatch =
-    scope === "batch" ? backend.insertNodesBatch : undefined;
-  const insertNodesBatchReturning =
-    scope === "batch" ? backend.insertNodesBatchReturning : undefined;
-  return {
+  const single: InsertDispatch<InsertNodeParams, NodeRow> = {
     one: (params) => insertNode(params),
     ifAbsent:
       insertNodeIfAbsent === undefined ? undefined : (
@@ -39,6 +35,11 @@ export function nodeInsertDispatch(
       insertNodeNoReturn === undefined ? undefined : (
         (params) => insertNodeNoReturn(params)
       ),
+  };
+  if (scope === "single") return single;
+  const { insertNodesBatch, insertNodesBatchReturning } = backend;
+  return {
+    ...single,
     batch:
       insertNodesBatch === undefined ? undefined : (
         (params) => insertNodesBatch(params)

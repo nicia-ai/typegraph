@@ -16,6 +16,12 @@ Without context, contention on an active connection is refused. An export can su
 context, so the holder also records whether the frame serves a snapshot. Finish the iterator or call its
 return method before reusing the connection.
 
+Close a managed SQLite or PGlite backend after awaiting outstanding Store calls. Physical shutdown queues
+behind work already admitted to the connection. A transaction cannot wait for its own connection to close.
+End caller-owned transactions and finish or cancel active exports before closing. A successful close
+prevents every wrapper from sending more work on that resource. A borrowed wrapper cannot close its peer's
+connection.
+
 Use transaction-bound collections inside callbacks. Use the adapter's witnessed native handle for adoption. A
 root operation refuses to enter a caller's active SQLite or PostgreSQL transaction when the driver reports
 that state. Drivers without a transaction status signal require the caller to keep raw transactions separate.

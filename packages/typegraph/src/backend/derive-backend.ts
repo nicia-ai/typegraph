@@ -33,6 +33,7 @@ import {
   type ProjectedGraphBackendKey,
 } from "./graph-backend-keys";
 import { nativeTransactionRegistry } from "./native-transaction-registry";
+import { closeManagedConnection } from "./serialized-execution-queue";
 import { carryBackendResourceAudit } from "./transaction-resource";
 import {
   type AdapterBackend,
@@ -583,14 +584,17 @@ export function projectGraphBackend(base: GraphBackend): GraphBackend {
 export function wrapWithManagedClose<TNativeTransaction>(
   backend: AdapterBackend<TNativeTransaction>,
   teardown: () => void | Promise<void>,
+  ownedConnection?: object,
 ): AdapterBackend<TNativeTransaction>;
 export function wrapWithManagedClose(
   backend: GraphBackend,
   teardown: () => void | Promise<void>,
+  ownedConnection?: object,
 ): GraphBackend;
 export function wrapWithManagedClose(
   backend: GraphBackend,
   teardown: () => void | Promise<void>,
+  ownedConnection?: object,
 ): GraphBackend {
   let backendClosed = false;
   let teardownComplete = false;
@@ -627,6 +631,9 @@ export function wrapWithManagedClose(
   const closeOverlay: Pick<GraphBackend, "close"> = {
     async close(): Promise<void> {
       if (backendClosed && teardownComplete) return;
+      if (ownedConnection !== undefined) {
+        return closeManagedConnection(ownedConnection, closeManagedResources);
+      }
       closeInFlight ??= closeManagedResources().finally(() => {
         closeInFlight = undefined;
       });

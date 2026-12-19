@@ -182,13 +182,13 @@ const INVENTORY: readonly InventoryEntry[] = [
   },
   {
     file: "backend/postgres/pglite.ts",
-    line: "const managedBackend = wrapWithManagedClose(backend, async () => {",
+    line: "const managedBackend = wrapWithManagedClose(",
     reason:
       "The batteries-included PGlite factory owns the instance it created, so closing the backend must also close it — once, however many times close is called.",
   },
   {
     file: "backend/sqlite/local.ts",
-    line: "const managedBackend = wrapWithManagedClose(backend, () => {",
+    line: "const managedBackend = wrapWithManagedClose(",
     reason:
       "The batteries-included better-sqlite3 factory owns the handle it opened, so closing the backend must also close it.",
   },

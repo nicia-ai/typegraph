@@ -73,6 +73,16 @@ const MUTANTS: readonly MutantExpectation[] = [
     designs: DESIGNS,
     violates: ["NoForeignStatement", "Atomic"],
   },
+  {
+    mutant: "shutdown-bypasses-queue",
+    designs: DESIGNS,
+    violates: ["ShutdownOutsideFrame"],
+  },
+  {
+    mutant: "dispatch-after-shutdown",
+    designs: DESIGNS,
+    violates: ["NoForeignStatement", "ShutdownOutsideFrame"],
+  },
   { mutant: "reentry-waits", designs: ["wait"], violates: ["NoSelfWait"] },
 ];
 

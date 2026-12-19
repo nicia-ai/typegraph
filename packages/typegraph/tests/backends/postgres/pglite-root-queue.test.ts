@@ -5,6 +5,8 @@ import { drizzle } from "drizzle-orm/pglite";
 import { expect, it, vi } from "vitest";
 
 import { createPostgresBackend } from "../../../src/backend/drizzle/postgres";
+import { createLocalPgliteBackend } from "../../../src/backend/postgres/pglite";
+import { BackendDisposedError } from "../../../src/errors";
 import { sql } from "../../../src/query/sql-fragment";
 import { asCompiledSelectSql } from "../../../src/query/sql-intent";
 import { createGate } from "../../concurrency-utils";
@@ -60,4 +62,33 @@ it("waits for PGlite startup once and probes live transaction state on every roo
     startup.open();
     await client.close();
   }
+});
+
+it("orders managed PGlite shutdown after an active transaction even when its body also asks to close", async () => {
+  const { backend, db, client } = await createLocalPgliteBackend({
+    vector: false,
+  });
+  const peer = createPostgresBackend(db, { vector: false });
+  const select = asCompiledSelectSql(sql`SELECT 1 AS value`);
+  const entered = createGate();
+  const release = createGate();
+  const teardown = vi.spyOn(client, "close");
+  const running = backend.transaction(async (transaction) => {
+    entered.open();
+    await release.opened;
+    await expect(backend.close()).rejects.toMatchObject({
+      details: { code: "SERIALIZED_QUEUE_REENTRANT_SUBMISSION" },
+    });
+    expect(teardown).not.toHaveBeenCalled();
+    return transaction.execute(select);
+  });
+  await entered.opened;
+  const closing = backend.close();
+  release.open();
+  const [rows] = await Promise.all([running, closing]);
+  expect(rows).toEqual([{ value: 1 }]);
+  expect(teardown).toHaveBeenCalledTimes(1);
+  await expect(peer.execute(select)).rejects.toThrow(BackendDisposedError);
+  await backend.close();
+  expect(teardown).toHaveBeenCalledTimes(1);
 });
