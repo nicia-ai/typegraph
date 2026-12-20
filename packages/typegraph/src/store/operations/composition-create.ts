@@ -40,7 +40,6 @@
 import { bindExtraIfReachable } from "../../backend/capabilities/bind";
 import { BATCH_POINT_READ } from "../../backend/capabilities/bundle-registry";
 import { type BundleVerdictOf } from "../../backend/capabilities/resolve";
-import { backendDerivationChain } from "../../backend/derive-backend";
 import {
   type EdgeRow,
   type GraphBackend,
@@ -80,7 +79,10 @@ import {
 import { isObjectRecord } from "../../utils/object";
 import { requireDefined } from "../../utils/presence";
 import { nodeRefKey } from "../../utils/tuple-key";
-import type { OperationBackend } from "../operation-scope";
+import {
+  type OperationBackend,
+  operationSurfaceChain,
+} from "../operation-scope";
 import {
   fenceLockOnlyDecision,
   type GraphWriteLock,
@@ -691,7 +693,7 @@ function compositionExistenceDeferred(
   part: CompositionNodeRef,
 ): boolean {
   const key = nodeRefKey(part);
-  return backendDerivationChain(target).some(
+  return operationSurfaceChain(target).some(
     (link) => deferredExistenceFrames.get(link)?.has(key) === true,
   );
 }

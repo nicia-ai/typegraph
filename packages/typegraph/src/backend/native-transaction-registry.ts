@@ -7,6 +7,7 @@
  */
 import { ConfigurationError } from "../errors";
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
+import { BrandTarget, createIdentitySlot } from "../utils/identity-slot";
 import type { BundledExecuteStatementFunction } from "./bundled-member-trust";
 import type { RegisteredAtomicMutationPrograms } from "./capabilities/atomic-mutation-program";
 import type { RegisteredAtomicSqlProgram } from "./capabilities/atomic-sql-program";
@@ -21,7 +22,7 @@ const REGISTRY_KEY = typeGraphGlobalSymbol("native-transaction-registry");
 // Bump when the shared record or any of its payloads changes incompatibly.
 // That includes NativeTransactionState as later slices add or reinterpret
 // fields, as well as the kind and meaning of the identity evidence in each map.
-const REGISTRY_LAYOUT = 17;
+const REGISTRY_LAYOUT = 18;
 
 type BundledMemberFunction = (...args: readonly unknown[]) => unknown;
 
@@ -104,6 +105,48 @@ interface ActiveAdoption {
   exclusive: boolean;
 }
 
+// A fresh view of an immutable, gated session has that session's factory
+// evidence. Its executable registrations are bound to this one call, so
+// they live on the view itself. Ordinary derivations never inherit them.
+interface GateView {
+  readonly source: object;
+  sql?: RegisteredAtomicSqlProgram;
+  mutations?: RegisteredAtomicMutationPrograms;
+}
+
+type ProgramRegistry<Value> = Readonly<{
+  get: (target: object) => Value | undefined;
+  has: (target: object) => boolean;
+  set: (target: object, value: Value) => void;
+}>;
+
+function createProgramRegistry<Key extends "sql" | "mutations">(
+  views: ReturnType<typeof createIdentitySlot<GateView>>,
+  key: Key,
+): ProgramRegistry<NonNullable<GateView[Key]>> {
+  type Registration = NonNullable<GateView[Key]>;
+  const bindings = new WeakMap<object, Registration>();
+  return {
+    get(target) {
+      const view = views.get(target);
+      return view === undefined ?
+          bindings.get(target)
+        : (view[key] as Registration | undefined);
+    },
+    has(target) {
+      const view = views.get(target);
+      return view === undefined ?
+          bindings.has(target)
+        : view[key] !== undefined;
+    },
+    set(target, value) {
+      const view = views.get(target);
+      if (view === undefined) bindings.set(target, value);
+      else view[key] = value;
+    },
+  };
+}
+
 // Deliberate same-process code can obtain the global symbol and forge registry
 // evidence (or import internals). This registry protects against ordinary
 // decoration and cross-format copies, not a hostile process peer.
@@ -166,12 +209,11 @@ type NativeTransactionRegistry = Readonly<{
   firstPartyFactoryBackends: WeakSet<object>;
   bundledRootAutocommitBackends: WeakSet<object>;
   eligibleSchemaFencedInsertBackends: WeakSet<object>;
-  atomicSqlProgramExecutors: WeakMap<object, RegisteredAtomicSqlProgram>;
-  atomicMutationProgramExecutors: WeakMap<
-    object,
-    RegisteredAtomicMutationPrograms
-  >;
+  gateViews: ReturnType<typeof createIdentitySlot<GateView>>;
+  atomicSqlProgramExecutors: ProgramRegistry<RegisteredAtomicSqlProgram>;
+  atomicMutationProgramExecutors: ProgramRegistry<RegisteredAtomicMutationPrograms>;
   schemaClearFences: WeakMap<object, SchemaClearFence>;
+  gateOwnerKey: symbol;
   lazyStateKey: symbol;
   /**
    * The brand of a transaction execution record and the key a materialized
@@ -190,17 +232,6 @@ type NativeTransactionRegistry = Readonly<{
 }>;
 
 function createNativeTransactionRegistry(): NativeTransactionRegistry {
-  /**
-   * Returns the object it is constructed over, so a subclass's private field
-   * is installed on that object itself rather than on a fresh instance.
-   */
-  // eslint-disable-next-line @typescript-eslint/no-extraneous-class -- a base whose constructor returns its argument is the only way to install a private field on an existing object.
-  class BrandTarget {
-    constructor(target: object) {
-      return target;
-    }
-  }
-
   // Both module formats use this same private field. Each short-lived
   // function carries only the names it implements. Its callers still have
   // to earn admission on the transaction that owns the call.
@@ -318,6 +349,7 @@ function createNativeTransactionRegistry(): NativeTransactionRegistry {
     },
   });
 
+  const gateViews = createIdentitySlot<GateView>();
   const registry: NativeTransactionRegistry = {
     layout: REGISTRY_LAYOUT,
     derivationSources: new WeakMap<object, object>(),
@@ -362,15 +394,14 @@ function createNativeTransactionRegistry(): NativeTransactionRegistry {
     firstPartyFactoryBackends: new WeakSet<object>(),
     bundledRootAutocommitBackends: new WeakSet<object>(),
     eligibleSchemaFencedInsertBackends: new WeakSet<object>(),
-    atomicSqlProgramExecutors: new WeakMap<
-      object,
-      RegisteredAtomicSqlProgram
-    >(),
-    atomicMutationProgramExecutors: new WeakMap<
-      object,
-      RegisteredAtomicMutationPrograms
-    >(),
+    gateViews,
+    atomicSqlProgramExecutors: createProgramRegistry(gateViews, "sql"),
+    atomicMutationProgramExecutors: createProgramRegistry(
+      gateViews,
+      "mutations",
+    ),
     schemaClearFences: new WeakMap<object, SchemaClearFence>(),
+    gateOwnerKey: Symbol("typegraph.gateOwnerOp"),
     lazyStateKey: Symbol("lazyBackendState"),
     transactionExecutionKey: Symbol("transactionExecution"),
     lazyTargets: new WeakMap<object, object>(),
@@ -485,12 +516,35 @@ function isCompatibleRegistry(
     value.bundledRootAutocommitBackends instanceof WeakSet &&
     "eligibleSchemaFencedInsertBackends" in value &&
     value.eligibleSchemaFencedInsertBackends instanceof WeakSet &&
+    "gateViews" in value &&
+    typeof value.gateViews === "object" &&
+    value.gateViews !== null &&
+    "get" in value.gateViews &&
+    typeof value.gateViews.get === "function" &&
+    "set" in value.gateViews &&
+    typeof value.gateViews.set === "function" &&
     "atomicSqlProgramExecutors" in value &&
-    value.atomicSqlProgramExecutors instanceof WeakMap &&
+    typeof value.atomicSqlProgramExecutors === "object" &&
+    value.atomicSqlProgramExecutors !== null &&
+    "get" in value.atomicSqlProgramExecutors &&
+    typeof value.atomicSqlProgramExecutors.get === "function" &&
+    "set" in value.atomicSqlProgramExecutors &&
+    typeof value.atomicSqlProgramExecutors.set === "function" &&
+    "has" in value.atomicSqlProgramExecutors &&
+    typeof value.atomicSqlProgramExecutors.has === "function" &&
     "atomicMutationProgramExecutors" in value &&
-    value.atomicMutationProgramExecutors instanceof WeakMap &&
+    typeof value.atomicMutationProgramExecutors === "object" &&
+    value.atomicMutationProgramExecutors !== null &&
+    "get" in value.atomicMutationProgramExecutors &&
+    typeof value.atomicMutationProgramExecutors.get === "function" &&
+    "set" in value.atomicMutationProgramExecutors &&
+    typeof value.atomicMutationProgramExecutors.set === "function" &&
+    "has" in value.atomicMutationProgramExecutors &&
+    typeof value.atomicMutationProgramExecutors.has === "function" &&
     "schemaClearFences" in value &&
     value.schemaClearFences instanceof WeakMap &&
+    "gateOwnerKey" in value &&
+    typeof value.gateOwnerKey === "symbol" &&
     "lazyStateKey" in value &&
     typeof value.lazyStateKey === "symbol" &&
     "transactionExecutionKey" in value &&
@@ -533,3 +587,8 @@ function resolveNativeTransactionRegistry(): NativeTransactionRegistry {
 
 export const nativeTransactionRegistry: NativeTransactionRegistry =
   resolveNativeTransactionRegistry();
+
+/** Authority inherited only by the exact call view minted over a bundled gate. */
+export function gateEvidenceSource(target: object): object {
+  return nativeTransactionRegistry.gateViews.get(target)?.source ?? target;
+}

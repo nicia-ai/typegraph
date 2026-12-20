@@ -1,6 +1,104 @@
 import { expect, it, vi } from "vitest";
+import { z } from "zod";
 
+import { defineGraph, defineNode } from "../src/core";
 import { createTestBackend } from "./test-utils";
+
+const OwnedNode = defineNode("OwnedNode", {
+  schema: z.object({ text: z.string() }),
+});
+const ownershipGraph = defineGraph({
+  id: "mixed_gate_ownership",
+  nodes: { OwnedNode: { type: OwnedNode } },
+  edges: {},
+});
+
+it.each([
+  {
+    differentCopies: false,
+    overlap: true,
+    condition: "same copy with overlap",
+  },
+  {
+    differentCopies: true,
+    overlap: false,
+    condition: "mixed copies without overlap",
+  },
+  {
+    differentCopies: true,
+    overlap: true,
+    condition: "mixed copies with overlap",
+  },
+])(
+  "attributes a detached bundled effect to its call owner ($condition)",
+  async ({ differentCopies, overlap }) => {
+    const backend = createTestBackend();
+    const { createStoreWithSchema } = await import("../src/store");
+    await createStoreWithSchema(ownershipGraph, backend);
+    const first = await import("../src/store/operation-scope");
+    if (differentCopies) vi.resetModules();
+    const second = await import("../src/store/operation-scope");
+    const { assertCommitNotDoomed } =
+      await import("../src/store/native-transaction-state");
+    expect(first.openTransactionSession === second.openTransactionSession).toBe(
+      !differentCopies,
+    );
+
+    const id = "owner-check";
+    const bodyFailure = new Error("failure after a detached write");
+    let observedEffect: boolean | undefined;
+    let siblingEffect: boolean | undefined;
+    const outcome = await backend
+      .transaction(async (raw) => {
+        const initial = first.openTransactionSession(raw);
+        const session = second.openTransactionSession(raw);
+        expect(session.native).toBe(initial.native);
+        const sibling =
+          overlap ? first.enterCall(first.enterOperation(initial)) : undefined;
+        const operation = second.enterCall(second.enterOperation(session));
+        try {
+          expect(session.native.calls.inFlight).toBe(overlap ? 2 : 1);
+          const insert = operation.backend.insertNode;
+          await insert({
+            graphId: ownershipGraph.id,
+            kind: "OwnedNode",
+            id,
+            props: { text: "belongs to this call" },
+          });
+          observedEffect = operation.hasEffect;
+          siblingEffect = sibling?.hasEffect;
+          second.failWriteCall(operation, bodyFailure);
+        } finally {
+          second.exitCall(operation);
+          if (sibling !== undefined) first.exitCall(sibling);
+        }
+        assertCommitNotDoomed(session.native);
+      })
+      .then(
+        () => "committed",
+        (error: unknown) => {
+          expect(error).toMatchObject({
+            code: "TRANSACTION_DOOMED",
+            cause: bodyFailure,
+          });
+          return "rolled back";
+        },
+      );
+    const persisted = await backend.getNode(ownershipGraph.id, "OwnedNode", id);
+    await backend.close();
+    expect({
+      observedEffect,
+      siblingEffect,
+      outcome,
+      rowPresent: persisted !== undefined,
+    }).toEqual({
+      observedEffect: true,
+      siblingEffect: overlap ? false : undefined,
+      outcome: "rolled back",
+      rowPresent: false,
+    });
+  },
+);
 
 function member(): boolean {
   return true;
@@ -341,6 +439,8 @@ it("keeps shared granting stores off enumerable registry properties", async () =
     )?.enumerable,
   ).toBe(false);
   for (const key of [
+    "gateViews",
+    "gateOwnerKey",
     "lazyStateKey",
     "lazyTargets",
     "lazyFrozenBundled",
@@ -798,4 +898,37 @@ it("records a bound lazy gate wrapper only over its trusted source", async () =>
     }
     vi.resetModules();
   }
+});
+
+it("shares factory evidence only with exact call views across copies", async () => {
+  const first = await import("../src/store/operation-scope");
+  const root = createTestBackend();
+  await root.transaction(async (raw) => {
+    const session = first.openTransactionSession(raw);
+    const operation = first.enterCall(first.enterOperation(session));
+    try {
+      vi.resetModules();
+      const { isFirstPartyFactory } =
+        await import("../src/backend/capabilities/write-fence");
+      const { isSchemaFencedInsertEligible } =
+        await import("../src/backend/capabilities/schema-fenced-insert");
+      const { gateEvidenceSource } =
+        await import("../src/backend/native-transaction-registry");
+      const target = operation.backend;
+      expect(gateEvidenceSource(target)).toBe(raw);
+      expect(isFirstPartyFactory(target)).toBe(true);
+      expect(isSchemaFencedInsertEligible(target)).toBe(true);
+      for (const copy of [
+        new Proxy(target, {}),
+        Object.create(target) as object,
+      ]) {
+        expect(gateEvidenceSource(copy)).toBe(copy);
+        expect(isFirstPartyFactory(copy)).toBe(false);
+        expect(isSchemaFencedInsertEligible(copy)).toBe(false);
+      }
+    } finally {
+      first.exitCall(operation);
+    }
+  });
+  await root.close();
 });

@@ -570,7 +570,7 @@ async function runGridCell(
             enterCall(enterOperation(session))
           : undefined;
         const tx = enterCall(enterOperation(session));
-        boundOwner = boundGateOwner(tx.backend) !== undefined;
+        boundOwner = boundGateOwner(tx.backend) === tx;
         try {
           if (outcome === "unit unavailable") unitOpened = openAttemptUnit(tx);
           if (outcome === "failure inside restored unit") {
@@ -719,7 +719,7 @@ describe.each(["sqlite", "pglite"] as const)(
             expect(observation.unitOpened).toBe(
               outcome === "unit unavailable" ? false : undefined,
             );
-            expect(observation.boundOwner).toBe(outcome === "unit unavailable");
+            expect(observation.boundOwner).toBe(true);
             // G3: after a trusted statement's SQLSTATE abort, nothing else
             // reaches the driver but the transaction's own ROLLBACK.
             expect(

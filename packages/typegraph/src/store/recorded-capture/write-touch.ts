@@ -66,6 +66,7 @@ import {
   runInsertNoReturn,
 } from "../insert-dispatch";
 import {
+  createOperationLayer,
   type OperationBackend,
   sessionSurfaceMembers,
   type TransactionSession,
@@ -569,7 +570,7 @@ type _writeMemberKeysAreTheOverlay = Assert<
  * lacks stays absent from the overlay, so a caller reads the same absence
  * through it.
  */
-function recordedWriteMemberKeys(
+export function recordedWriteMemberKeys(
   target: OperationBackend,
   heldSourceHasMember?: (key: string) => boolean,
 ): readonly RecordedWriteMemberKey[] {
@@ -593,13 +594,14 @@ function recordedWriteMemberKeys(
  * responsibility between this function, `sink`, and `hooks`.
  */
 export function buildRecordedWriteMembers(
+  keys: readonly RecordedWriteMemberKey[],
   target: OperationBackend,
   sink: WriteTouchSink,
   hooks: WriteMemberHooks = {},
 ): RecordedWriteMembersOverlay {
   const state: RecordedWriteState = { target, sink, hooks };
   return Object.fromEntries(
-    recordedWriteMemberKeys(target).map((key) => {
+    keys.map((key) => {
       const member = RECORDED_WRITE_MEMBER_FUNCTIONS[key] as (
         state: RecordedWriteState,
         first: never,
@@ -863,14 +865,17 @@ export function createMutationWitness(): Readonly<{
       target: OperationBackend,
       owner: TransactionSession,
     ): OperationBackend {
+      const keys = recordedWriteMemberKeys(target);
       registerSavepointState(owner.native, checkpoint);
-      return deriveBackend(
-        target,
-        sessionSurfaceMembers(owner, {
-          capabilities: target.capabilities,
-          ...buildRecordedWriteMembers(target, sink),
-          commands: buildRecordedCommandsPort(target, sink),
-        }),
+      return createOperationLayer(target, (delegate) =>
+        deriveBackend(
+          delegate,
+          sessionSurfaceMembers(owner, {
+            capabilities: delegate.capabilities,
+            ...buildRecordedWriteMembers(keys, delegate, sink),
+            commands: buildRecordedCommandsPort(delegate, sink),
+          }),
+        ),
       );
     },
     release(owner: TransactionSession): void {

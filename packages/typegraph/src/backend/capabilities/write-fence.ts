@@ -16,7 +16,10 @@ import {
 } from "../../query/sql-intent";
 import { requireDefined } from "../../utils/presence";
 import { FENCE_ISOLATION_COLUMN } from "../command-contract";
-import { nativeTransactionRegistry } from "../native-transaction-registry";
+import {
+  gateEvidenceSource,
+  nativeTransactionRegistry,
+} from "../native-transaction-registry";
 import { type BackendCapabilities } from "../types";
 
 /**
@@ -656,7 +659,7 @@ export function markFirstPartyFactory<T extends object>(target: T): T {
  * @internal
  */
 export function isFirstPartyFactory(target: object): boolean {
-  return FIRST_PARTY_FACTORY_BACKENDS.has(target);
+  return FIRST_PARTY_FACTORY_BACKENDS.has(gateEvidenceSource(target));
 }
 
 /**
@@ -675,7 +678,7 @@ export function carryFirstPartyFactoryMark(
   derived: object,
   base: object,
 ): void {
-  if (FIRST_PARTY_FACTORY_BACKENDS.has(base)) {
+  if (FIRST_PARTY_FACTORY_BACKENDS.has(gateEvidenceSource(base))) {
     FIRST_PARTY_FACTORY_BACKENDS.add(derived);
   }
 }
@@ -1278,7 +1281,7 @@ export function resolveWriteFencePlan(
   if (writeFence !== undefined) {
     return planFromWriteFenceDeclaration(target, writeFence, "writeFence");
   }
-  if (FIRST_PARTY_FACTORY_BACKENDS.has(target)) {
+  if (FIRST_PARTY_FACTORY_BACKENDS.has(gateEvidenceSource(target))) {
     return planFromWriteFenceDeclaration(
       target,
       deriveFromDialect(target.dialect),

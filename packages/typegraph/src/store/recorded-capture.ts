@@ -84,6 +84,7 @@ import {
 import {
   assertTransactionSessionOpen,
   closeOperationUnit,
+  createOperationLayer,
   enterOperation,
   markOperationEffectApplied,
   openAttemptUnit,
@@ -135,6 +136,7 @@ import {
   buildRecordedWriteMembers,
   buildRecordedWriteView,
   createRecordedWriteSurfaceSlot,
+  recordedWriteMemberKeys,
   type RecordedWriteSurfaceSlot,
   resolveRecordedWriteSurface,
   type WriteMemberHooks,
@@ -1499,26 +1501,6 @@ function createRecordedTransactionBackend(
   // concurrent same-transaction writers.
   const graphLocks = createRecordedGraphLockMemo(owner);
 
-  async function lockGraph(graphId: string): Promise<void> {
-    await lockRecordedGraphWrite(target, graphId, graphLocks);
-  }
-
-  async function lockGraphs(
-    params: readonly Readonly<{ graphId: string }>[],
-  ): Promise<void> {
-    // Codepoint sort, NOT localeCompare: every process must acquire
-    // multi-graph locks in the same order, and locale-sensitive collation
-    // varies with the host's ICU configuration — two processes sorting the
-    // same ids differently would take the same lock pair in opposite
-    // orders and deadlock.
-    const graphIds = [
-      ...new Set(params.map((parameter) => parameter.graphId)),
-    ].toSorted();
-    for (const graphId of graphIds) {
-      await lockRecordedGraphWrite(target, graphId, graphLocks);
-    }
-  }
-
   // The per-member "did this write actually change a row" decision, and the
   // member enumeration it covers, live in `write-touch.ts` — shared with the
   // engine-native mutation witness rather than re-implemented here. Capture's
@@ -1530,19 +1512,6 @@ function createRecordedTransactionBackend(
     touchEdge: session.touchEdge,
     touchIdentity: session.touchIdentityAssertion,
   };
-  const hooks: WriteMemberHooks = {
-    beforeOne: async (graphId) => {
-      session.assertOpen();
-      await lockGraph(graphId);
-    },
-    beforeMany: async (params) => {
-      session.assertOpen();
-      await lockGraphs(params);
-    },
-    connectedEdgeIdsForHardDelete: (params) =>
-      queryConnectedEdgeIds(target, schema, params),
-  };
-
   // A Store's unmutated bundled base has a long-lived write surface: this
   // transaction gets a view of it carrying this transaction's state, and the
   // members the view hands out. Any other base builds its members for this
@@ -1551,22 +1520,75 @@ function createRecordedTransactionBackend(
     surfaceSlot === undefined ? undefined : (
       resolveRecordedWriteSurface(surfaceSlot, target, heldBinding)
     );
-  const overlayMembers =
+  // Discover a custom surface once when the binding opens, just as the
+  // reusable surface does for a factory. Only the delegate changes per call.
+  const bindingSurface =
     surface === undefined ?
       {
-        capabilities: target.capabilities,
-        ...rawWriteGuards(target, "tx.backend"),
-        ...buildRecordedWriteMembers(target, sink, hooks),
-        commands: buildRecordedCommandsPort(target, sink, hooks),
+        guards: rawWriteGuards(target, "tx.backend"),
+        keys: recordedWriteMemberKeys(target),
       }
-    : buildRecordedWriteView(surface, { target, sink, hooks });
-  // The surface is `owner`'s alone: an operation another copy of TypeGraph
-  // opens over it re-enters `owner` at the runtime port
-  // (`portOperationEntry`), so its recorded writes reach this binding.
-  const overlay = deriveBackend(
-    target,
-    sessionSurfaceMembers(owner, overlayMembers),
-  );
+    : undefined;
+  const overlay = createOperationLayer(target, (delegate) => {
+    async function lockGraph(graphId: string): Promise<void> {
+      await lockRecordedGraphWrite(delegate, graphId, graphLocks);
+    }
+
+    async function lockGraphs(
+      params: readonly Readonly<{ graphId: string }>[],
+    ): Promise<void> {
+      // Codepoint sort, NOT localeCompare: every process must acquire
+      // multi-graph locks in the same order, and locale-sensitive collation
+      // varies with the host's ICU configuration — two processes sorting the
+      // same ids differently would take the same lock pair in opposite
+      // orders and deadlock.
+      const graphIds = [
+        ...new Set(params.map((parameter) => parameter.graphId)),
+      ].toSorted();
+      for (const graphId of graphIds) {
+        await lockRecordedGraphWrite(delegate, graphId, graphLocks);
+      }
+    }
+
+    const hooks: WriteMemberHooks = {
+      beforeOne: async (graphId) => {
+        session.assertOpen();
+        await lockGraph(graphId);
+      },
+      beforeMany: async (params) => {
+        session.assertOpen();
+        await lockGraphs(params);
+      },
+      connectedEdgeIdsForHardDelete: (params) =>
+        queryConnectedEdgeIds(delegate, schema, params),
+    };
+
+    const overlayMembers =
+      bindingSurface === undefined ?
+        buildRecordedWriteView(requireDefined(surface), {
+          target: delegate,
+          sink,
+          hooks,
+        })
+      : {
+          capabilities: delegate.capabilities,
+          ...bindingSurface.guards,
+          ...buildRecordedWriteMembers(
+            bindingSurface.keys,
+            delegate,
+            sink,
+            hooks,
+          ),
+          commands: buildRecordedCommandsPort(delegate, sink, hooks),
+        };
+    // The surface is `owner`'s alone: an operation another copy of TypeGraph
+    // opens over it re-enters `owner` at the runtime port
+    // (`portOperationEntry`), so its recorded writes reach this binding.
+    return deriveBackend(
+      delegate,
+      sessionSurfaceMembers(owner, overlayMembers),
+    );
+  });
   return {
     overlay,
     binding: {

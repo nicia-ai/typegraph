@@ -92,7 +92,7 @@ const INVENTORY: readonly InventoryEntry[] = [
   },
   {
     file: "store/execution-lifetime.ts",
-    line: "const backend = deriveBackend(sourceBackend, guardedMembers as T);",
+    line: "return deriveBackend(",
     reason:
       "The evolved callback guards every execution member while preserving its transaction/resource provenance, and its session's recorded binding takes the same lifetime.",
   },
@@ -236,7 +236,7 @@ const INVENTORY: readonly InventoryEntry[] = [
   },
   {
     file: "store/recorded-capture.ts",
-    line: "const overlay = deriveBackend(",
+    line: "return deriveBackend(",
     reason:
       "Recorded capture intercepts the write members of a transaction target to append recorded rows in the same frame as the write they record.",
   },
@@ -254,7 +254,7 @@ const INVENTORY: readonly InventoryEntry[] = [
   },
   {
     file: "store/recorded-capture/write-touch.ts",
-    line: "return deriveBackend(",
+    line: "deriveBackend(",
     reason:
       "The engine-native mutation witness: the same write-member overlay recorded-time capture installs, wrapping a transaction target so every write member is observed at the point it changed a row (or did not), reported through a boolean sink instead of capture's after-image one.",
   },
@@ -266,7 +266,7 @@ const INVENTORY: readonly InventoryEntry[] = [
   },
   {
     file: "store/recorded-read-service.ts",
-    line: "const guarded = deriveBackend(",
+    line: "deriveBackend(",
     reason:
       "Recorded algorithms inherit the actual transaction resource while checking allocation ownership around every session read.",
   },
@@ -302,7 +302,7 @@ const INVENTORY: readonly InventoryEntry[] = [
   },
   {
     file: "backend/transaction-gate.ts",
-    line: "carryBackendEvidenceForGate(bound, gated);",
+    line: "carryBackendEvidenceForGate(bound, gated, attachedLazyState !== undefined);",
     reason:
       "A concurrent sibling call's operation-bound gate view preserves derivation and serialized-resource evidence from the session's gated transaction.",
   },

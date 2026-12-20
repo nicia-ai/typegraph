@@ -2,8 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import {
+  hasAtomicMutationProgramRegistration,
   isBundledAtomicMutationPrograms,
   reachableAtomicMutationProgramVariants,
+  registerAtomicMutationPrograms,
   replaceRegisteredAtomicMutationPrograms,
   resolveAtomicMutationPrograms,
   withAtomicMutationProgramDispatchObserver,
@@ -27,7 +29,9 @@ import { EndpointNotFoundError, TransactionDoomedError } from "../src/errors";
 import { createStoreWithSchema, createVerifiedStore } from "../src/store";
 import { resolveNativeTransactionState } from "../src/store/native-transaction-state";
 import {
+  enterCall,
   enterOperation,
+  exitCall,
   openTransactionSession,
 } from "../src/store/operation-scope";
 import { requireDefined } from "../src/utils/presence";
@@ -124,6 +128,76 @@ describe("interactive PostgreSQL atomic mutation routing", () => {
       await local.backend.close();
     }
   });
+  it("reserves each owner immediately and snapshots its limits before deferred resolution", async () => {
+    const local = await createLocalPgliteBackend({ vector: false });
+    const backend = createPostgresBackend(local.db, { vector: false });
+    try {
+      await backend.transaction((raw) => {
+        const original = requireDefined(resolveAtomicMutationPrograms(raw));
+        const mutate = requireDefined(original.mutateNodes);
+        const limit = mutate.maxEntries;
+        const session = openTransactionSession(raw);
+        const definitions = vi.spyOn(Object, "defineProperty");
+        const groups = vi.spyOn(Object, "defineProperties");
+        const copies = () =>
+          definitions.mock.calls.filter(([, key]) => key === "maxEntries")
+            .length +
+          groups.mock.calls.filter(([, descriptors]) =>
+            Object.hasOwn(descriptors, "maxEntries"),
+          ).length;
+        const first = enterCall(enterOperation(session));
+        try {
+          expect(hasAtomicMutationProgramRegistration(first.backend)).toBe(
+            true,
+          );
+          expect(isBundledAtomicMutationPrograms(first.backend)).toBe(true);
+          expect(() =>
+            registerAtomicMutationPrograms(first.backend, original),
+          ).toThrow(/already registered/u);
+          expect(
+            resolveAtomicMutationPrograms(deriveBackend(first.backend, {})),
+          ).toBeUndefined();
+          expect(copies()).toBe(0);
+          // A write to the raw executor must not change a previously bound
+          // view. A later binding must validate the value it sees now.
+          expect(Reflect.set(mutate, "maxEntries", -1)).toBe(true);
+          expect(() => enterCall(enterOperation(session))).toThrow(
+            /maxEntries/u,
+          );
+          const profile = requireDefined(
+            resolveAtomicMutationPrograms(first.backend),
+          );
+          expect(profile.mutateNodes?.maxEntries).toBe(limit);
+          expect(Object.isFrozen(profile)).toBe(true);
+          const after = copies();
+          expect(after).toBeGreaterThan(0);
+          expect(resolveAtomicMutationPrograms(first.backend)).toBe(profile);
+          expect(copies()).toBe(after);
+          Reflect.set(mutate, "maxEntries", limit + 1);
+          const second = enterCall(enterOperation(session));
+          try {
+            const other = requireDefined(
+              resolveAtomicMutationPrograms(second.backend),
+            );
+            expect(other.mutateNodes?.maxEntries).toBe(limit + 1);
+            expect(other.mutateNodes).not.toBe(profile.mutateNodes);
+            expect(profile.mutateNodes?.maxEntries).toBe(limit);
+          } finally {
+            exitCall(second);
+          }
+        } finally {
+          groups.mockRestore();
+          definitions.mockRestore();
+          Reflect.set(mutate, "maxEntries", limit);
+          exitCall(first);
+        }
+        return Promise.resolve();
+      });
+    } finally {
+      await local.backend.close();
+    }
+  });
+
   it("reuses program metadata layout while preserving each session's values", async () => {
     const local = await createLocalPgliteBackend({ vector: false });
     const backend = createPostgresBackend(local.db, { vector: false });

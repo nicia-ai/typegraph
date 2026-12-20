@@ -28,6 +28,7 @@ import { compareCodePoints } from "../../src/utils/compare";
  */
 export const SPEC_SOURCES = {
   ConnectionOwnership: [
+    "src/backend/transaction-resource.ts",
     "src/backend/derive-backend.ts",
     "src/backend/sqlite/local.ts",
     "src/backend/postgres/pglite.ts",
@@ -61,6 +62,12 @@ export const SPEC_SOURCES = {
     "src/store/operations/autocommit-single-statement.ts",
   ],
   SurfaceLifetime: [
+    "src/utils/identity-slot.ts",
+    "src/store/operation-scope.ts",
+    "src/backend/capabilities/atomic-mutation-program.ts",
+    "src/backend/lazy-backend.ts",
+    "src/store/execution-lifetime.ts",
+    "src/store/recorded-capture.ts",
     "src/backend/native-transaction-handle.ts",
     "src/backend/derive-backend.ts",
     "src/backend/drizzle/engine/root-call-admission.ts",
@@ -70,6 +77,10 @@ export const SPEC_SOURCES = {
     "src/store/recorded-capture/write-touch.ts",
   ],
   TransactionSession: [
+    "src/backend/node-insert-refusal.ts",
+    "src/store/recorded-read-service.ts",
+    "src/store/operation-scope.ts",
+    "src/store/call-runner.ts",
     "src/backend/drizzle/execution/handle-dispatch.ts",
     "src/backend/drizzle/execution/sqlite-execution.ts",
     "src/backend/drizzle/execution/transaction-execution.ts",

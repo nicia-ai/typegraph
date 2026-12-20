@@ -418,11 +418,16 @@ export function deriveBackend<
 export function carryBackendEvidenceForGate<T extends object>(
   gated: T,
   base: object,
+  ownedLazyView = false,
 ): T {
-  carryBackendResourceAudit(gated, base);
-  carryFirstPartyFactoryMark(gated, base);
-  carrySchemaFencedInsertEligibility(gated, base);
-  carrySerializationFailureClassifier(gated, base);
+  if (ownedLazyView) {
+    nativeTransactionRegistry.gateViews.set(gated, { source: base });
+  } else {
+    carryBackendResourceAudit(gated, base);
+    carrySerializationFailureClassifier(gated, base);
+    carryFirstPartyFactoryMark(gated, base);
+    carrySchemaFencedInsertEligibility(gated, base);
+  }
   recordBackendDerivation(gated, base);
   return gated;
 }

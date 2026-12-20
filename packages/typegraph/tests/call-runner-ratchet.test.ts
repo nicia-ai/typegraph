@@ -186,7 +186,6 @@ it("defines the runners in their owning modules", () => {
     "runEnteredCall",
     "runReadCall",
     "runTargetRead",
-    "runOperationReadCall",
     "handOverCall",
     "releaseHeldCall",
     "holdReadMemberCall",

@@ -19,6 +19,7 @@
  * `.message`, which on Postgres is just the SQL string.
  */
 
+import { gateEvidenceSource } from "../backend/native-transaction-registry";
 import { ConfigurationError } from "../errors";
 import { typeGraphGlobalSymbol } from "./global-symbol";
 
@@ -967,7 +968,9 @@ export function carrySerializationFailureClassifier(
   derived: object,
   base: object,
 ): void {
-  const classifier = SERIALIZATION_FAILURE_CLASSIFIERS.get(base);
+  const classifier = SERIALIZATION_FAILURE_CLASSIFIERS.get(
+    gateEvidenceSource(base),
+  );
   if (classifier !== undefined) {
     SERIALIZATION_FAILURE_CLASSIFIERS.set(derived, classifier);
   }
@@ -1091,7 +1094,9 @@ export function isSerializationFailure(
     if (isRetryableConflictError(link)) return true;
   }
   if (target !== undefined) {
-    const classifier = SERIALIZATION_FAILURE_CLASSIFIERS.get(target);
+    const classifier = SERIALIZATION_FAILURE_CLASSIFIERS.get(
+      gateEvidenceSource(target),
+    );
     if (classifier?.(error)) return true;
   }
   const uncodedLinks: unknown[] = [];

@@ -12,8 +12,7 @@
  * go through the first operation of that session, and every write of its
  * context enters an operation of the same session.
  *
- * An operation's handle is, today, the very transaction object its session
- * holds, so these cases make each operation distinguishable: `enterOperation`
+ * A counted operation rebinds its layers to its own gate. `enterOperation`
  * is wrapped so every operation it mints carries a recording derivation of
  * what the session hands out, and each statement is attributed to the
  * session of the operation whose handle carried it.
@@ -98,26 +97,27 @@ function routeOperations(): Routing {
     if (session === undefined) return entry;
     entered.push(session);
     if (!sessions.includes(session)) sessions.push(session);
-    const transaction = operationScope.operationEntryBackend(
-      entry,
-    ) as GraphBackend;
-    const overrides: Record<string, unknown> = {};
-    for (const member of RECORDED_MEMBERS) {
-      const call: unknown = transaction[member];
-      if (typeof call !== "function") continue;
-      overrides[member] = (...args: unknown[]): unknown => {
-        calls.push({
-          session,
-          member,
-          phase,
-          text: statementText(transaction, args),
-        });
-        return Reflect.apply(call, transaction, args) as unknown;
-      };
-    }
-    const handle = deriveBackend(
-      transaction,
-      overrides as Partial<GraphBackend>,
+    if ("transaction" in entry) throw new Error("Expected an operation");
+    const handle = operationScope.createOperationLayer(
+      entry.backend,
+      (delegate) => {
+        const transaction = delegate;
+        const overrides: Record<string, unknown> = {};
+        for (const member of RECORDED_MEMBERS) {
+          const call: unknown = transaction[member];
+          if (typeof call !== "function") continue;
+          overrides[member] = (...args: unknown[]): unknown => {
+            calls.push({
+              session,
+              member,
+              phase,
+              text: statementText(transaction, args),
+            });
+            return Reflect.apply(call, transaction, args) as unknown;
+          };
+        }
+        return deriveBackend(delegate, overrides as Partial<typeof delegate>);
+      },
     );
     handles.push(handle);
     const routed: object = { ...entry, backend: handle };
@@ -145,7 +145,7 @@ function routeOperations(): Routing {
  * query as the transaction compiles it, and nothing for a typed member.
  */
 function statementText(
-  transaction: GraphBackend,
+  transaction: Pick<GraphBackend, "compileSql">,
   args: readonly unknown[],
 ): string {
   const [statement, params] = args;

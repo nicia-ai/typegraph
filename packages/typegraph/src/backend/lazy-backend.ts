@@ -664,6 +664,21 @@ function createLazyHandler<Context>(
     }
   }
 
+  function matchesRecordedGroup(
+    index: number,
+    keys: readonly string[],
+  ): boolean {
+    if (keys.length !== keyMap.keysOfGroup[index]?.length) return false;
+    // Avoid allocating a callback or iterator for every materialized group.
+    let position = 0;
+    while (position < keys.length) {
+      const key = keys[position++];
+      if (key === undefined || keyMap.groupOfKey.get(key) !== index)
+        return false;
+    }
+    return true;
+  }
+
   function buildGroupMembers(
     target: LazyTarget<Context>,
     state: LazyTargetState<Context>,
@@ -691,8 +706,7 @@ function createLazyHandler<Context>(
     if (
       group.eager === true ?
         !keys.includes(key) || !Object.hasOwn(members, key)
-      : keys.length !== keyMap.keysOfGroup[index]?.length ||
-        keys.some((member) => keyMap.groupOfKey.get(member) !== index)
+      : !matchesRecordedGroup(index, keys)
     ) {
       throw new CompilerInvariantError(
         `lazy backend group ${group.name} returned a key set that differs from the one recorded`,

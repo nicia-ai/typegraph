@@ -64,6 +64,7 @@ import {
   type SavepointFrame,
 } from "../store/native-transaction-state";
 import { createDataKeyedBag } from "../utils/object";
+import { requireDefined } from "../utils/presence";
 import { carriesEngineSqlState } from "../utils/sql-errors";
 import {
   type AdoptionHolds,
@@ -81,15 +82,18 @@ import {
   storeAdoptionHolds,
 } from "./bundled-member-trust";
 import {
+  assertAtomicMutationProgramLimits,
   AtomicEdgeBatchCardinalityRefusalError,
   AtomicEdgeBatchEndpointRefusalError,
   AtomicEdgeConvergenceTombstoneRefusalError,
   AtomicEdgeDeleteIdentityRefusalError,
+  type AtomicMutationProgramExecutor,
   type AtomicMutationProgramRegistration,
   AtomicNodeDeleteRestrictedRefusalError,
   isBundledAtomicMutationPrograms,
   registerAtomicMutationPrograms,
   registerBundledAtomicMutationPrograms,
+  registerDeferredGatedMutationPrograms,
   replaceRegisteredAtomicMutationPrograms,
   resolveAtomicMutationPrograms,
 } from "./capabilities/atomic-mutation-program";
@@ -126,6 +130,7 @@ import {
   isProvenZeroRowRejectionError,
   isSavepointRecoveredError,
 } from "./native-transaction-handle";
+import { nativeTransactionRegistry } from "./native-transaction-registry";
 import {
   registerAdmittedNodeInsertMember,
   takeNodeInsertStatementRefusal,
@@ -173,7 +178,10 @@ export function boundGateOwner(
 
 const GATE_RAW: unique symbol = Symbol("typegraph.gateRaw");
 const GATE_STATE: unique symbol = Symbol("typegraph.gateState");
-const GATE_OWNER_OP: unique symbol = Symbol("typegraph.gateOwnerOp");
+// An in-place gate installed by another module copy must recognize the
+// receiver of a detached call made through this copy's view.
+const GATE_OWNER_OP: unique symbol =
+  nativeTransactionRegistry.gateOwnerKey as never;
 const GATE_CACHES: unique symbol = Symbol("typegraph.gateCaches");
 /** The liveness probe's statement where no synchronous engine reading exists. */
 const LIVENESS_PROBE_QUERY = asCompiledControlRowsSql(sql`SELECT 1`);
@@ -528,6 +536,8 @@ interface GateState {
    * example, a user `new Proxy(...)` wrapper).
    */
   readonly bundledSavepointOwner: object | undefined;
+  commandExecuteCaptures?:
+    WeakMap<GraphCommandPort, CommandExecuteCapture> | undefined;
   session: object | undefined;
   callerSession: boolean;
   probePromise: Promise<void> | undefined;
@@ -535,6 +545,7 @@ interface GateState {
   rawAtomicSqlBatchBundled: boolean;
   rawAtomicMutationPrograms: AtomicMutationProgramRegistration | undefined;
   rawAtomicMutationProgramsBundled: boolean;
+  cachedProgramShape?: CachedAtomicProfile;
 }
 
 type CachedBoundMember = Readonly<{
@@ -1511,19 +1522,46 @@ function createFastBundledCommandPort(
   return gatedPort;
 }
 
+const CAPTURING_COMMAND_EXECUTE = Symbol("typegraph.capturingCommandExecute");
+type CommandExecuteCapture =
+  | Readonly<{ execute: GraphCommandPort["execute"] | undefined }>
+  | typeof CAPTURING_COMMAND_EXECUTE;
+
+function captureCommandExecute(
+  state: GateState,
+  rawPort: GraphCommandPort,
+): GraphCommandPort["execute"] | undefined {
+  // The gate captures each exact port's function once. Each call still gets
+  // its own dispatch wrapper, bound to its own effect and savepoint owner.
+  const captures = (state.commandExecuteCaptures ??= new WeakMap());
+  const captured = captures.get(rawPort);
+  if (captured === CAPTURING_COMMAND_EXECUTE) {
+    throw new TypeError(
+      "The commands.execute getter re-entered its own capture.",
+    );
+  }
+  if (captured !== undefined) return captured.execute;
+  captures.set(rawPort, CAPTURING_COMMAND_EXECUTE);
+  try {
+    const value: unknown = Reflect.get(rawPort, "execute", rawPort);
+    const execute =
+      typeof value === "function" ?
+        (value as GraphCommandPort["execute"])
+      : undefined;
+    captures.set(rawPort, { execute });
+    return execute;
+  } catch (error) {
+    captures.delete(rawPort);
+    throw error;
+  }
+}
+
 function createGatedCommandPort(
   carrier: GatedCarrier,
   rawPort: GraphCommandPort,
 ): GraphCommandPort {
   const state = carrier[GATE_STATE];
-  // Capture `execute` once when the gated port is built, then classify and
-  // invoke that captured function on every call rather than re-reading the
-  // property per command.
-  const capturedExecute: unknown = Reflect.get(rawPort, "execute", rawPort);
-  const executeFunction =
-    typeof capturedExecute === "function" ?
-      (capturedExecute as GraphCommandPort["execute"])
-    : undefined;
+  const executeFunction = captureCommandExecute(state, rawPort);
   // The gate and Store use the same exact-port trust decision.
   const trustedPort = isTrustedBundledCommandPort(rawPort);
   const trustedCall = trustedPort && executeFunction !== undefined;
@@ -1825,6 +1863,13 @@ function cachedAtomicProfile(
 ): CachedAtomicProfile | undefined {
   // An operation-bound custom Proxy may hide this otherwise required symbol.
   const state = (carrier as Partial<GatedCarrier>)[GATE_STATE];
+  if (
+    state?.cachedProgramShape !== undefined &&
+    state.raw === raw &&
+    state.rawAtomicMutationPrograms === profile &&
+    state.rawAtomicSqlBatch === sqlBatchExecutor
+  )
+    return state.cachedProgramShape;
   const base = state?.bundledSavepointOwner;
   // A derived session can replace a program while retaining the factory base
   // in its provenance chain. Only the factory's exact session gets this cache.
@@ -1869,23 +1914,30 @@ function cachedAtomicProfile(
   return result;
 }
 
-function copyCachedProgramProperties(
-  wrapped: (...args: readonly unknown[]) => unknown,
-  fn: (...args: readonly unknown[]) => unknown,
-  properties: CachedAtomicProgram["properties"],
-): void {
-  if (properties.length === 0) return;
-  const descriptors: PropertyDescriptorMap = createDataKeyedBag();
-  for (const property of properties) {
-    // Metadata objects such as maxEntries are minted per session. Preserve
-    // their current values and descriptor flags without enumerating the fn.
-    const value: unknown = Reflect.get(fn, property.key);
-    descriptors[property.key] =
-      "value" in property.descriptor ?
-        { ...property.descriptor, value }
-      : property.descriptor;
+// A program's metadata slots are mutable even on an immutable lazy backend.
+// Snapshot the same shallow values the eager wrapper would have copied and
+// reject invalid limits at admission. Only the descriptor construction and
+// executable wrappers can wait until a semantic program is requested.
+function captureProgramMetadata(
+  cached: CachedAtomicProfile,
+  profile: AtomicMutationProgramRegistration,
+): Readonly<Record<string, Record<PropertyKey, unknown>>> {
+  const byFamily = createDataKeyedBag<Record<PropertyKey, unknown>>();
+  // The layout is fixed. Visit its slots without per-family iterators.
+  let familyIndex = 0;
+  while (familyIndex < cached.programs.length) {
+    const program = requireDefined(cached.programs[familyIndex++]);
+    const fn = requireDefined(profile[program.key]);
+    const values: Record<PropertyKey, unknown> = createDataKeyedBag();
+    let slot = 0;
+    while (slot < program.properties.length) {
+      const property = requireDefined(program.properties[slot++]);
+      values[property.key] = Reflect.get(fn, property.key) as unknown;
+    }
+    assertAtomicMutationProgramLimits(program.key, values);
+    byFamily[program.key] = values;
   }
-  Object.defineProperties(wrapped, descriptors);
+  return byFamily;
 }
 
 function registerGatedAtomicPrograms(
@@ -1919,6 +1971,8 @@ function registerGatedAtomicPrograms(
     options?.rawMutationProgramsBundled,
     options?.rawSqlBatchBundled,
   );
+  if (inPlace && cached !== undefined)
+    carrier[GATE_STATE].cachedProgramShape = cached;
   if (sqlBatchExecutor !== undefined) {
     const sqlBatchTrusted =
       (options?.rawSqlBatchBundled ?? isBundledAtomicSqlProgram(raw)) ||
@@ -1961,52 +2015,70 @@ function registerGatedAtomicPrograms(
     const programsBundled =
       options?.rawMutationProgramsBundled ??
       isBundledAtomicMutationPrograms(raw);
-    const wrappedProfile = Object.create(Object.prototype) as Record<
-      string,
-      unknown
-    >;
+    const metadata =
+      cached === undefined ? undefined : (
+        captureProgramMetadata(cached, profile)
+      );
     let allTrusted = programsBundled;
-    const entries =
-      cached?.programs ??
-      Object.entries(profile).map(([key]) => ({
-        key: key as keyof AtomicMutationProgramRegistration,
-        qualified: `atomicMutationProgram.${key}`,
-        properties: [],
-      }));
-    for (const program of entries) {
-      const { key } = program;
-      const value = profile[key];
-      if (typeof value === "function") {
-        const fn = value as (...args: readonly unknown[]) => unknown;
-        const qualified = program.qualified;
-        const fnTrusted =
-          programsBundled || isTrustedBundledMember(qualified, fn);
-        if (!fnTrusted) allTrusted = false;
-        const wrapped = (...args: readonly unknown[]) => {
-          /* @testGateCall carrier[GATE_STATE], qualified, args[0], "atomic-program" */
-          return executeGatedCall(
-            carrier,
-            qualified,
-            "effect",
-            () => Reflect.apply(fn, profile, args),
-            undefined,
-            true,
-            fnTrusted,
-          );
-        };
-        if (cached === undefined) {
-          for (const property of atomicProgramProperties(fn)) {
-            Object.defineProperty(wrapped, property.key, property.descriptor);
+    const materialize = (): AtomicMutationProgramExecutor => {
+      const wrappedProfile = Object.create(Object.prototype) as Record<
+        string,
+        unknown
+      >;
+
+      const entries =
+        cached?.programs ??
+        Object.entries(profile).map(([key]) => ({
+          key: key as keyof AtomicMutationProgramRegistration,
+          qualified: `atomicMutationProgram.${key}`,
+          properties: [],
+        }));
+      for (const program of entries) {
+        const { key } = program;
+        const value = profile[key];
+        if (typeof value === "function") {
+          const fn = value as (...args: readonly unknown[]) => unknown;
+          const qualified = program.qualified;
+          const fnTrusted =
+            programsBundled || isTrustedBundledMember(qualified, fn);
+          if (!fnTrusted) allTrusted = false;
+          const wrapped = (...args: readonly unknown[]) => {
+            /* @testGateCall carrier[GATE_STATE], qualified, args[0], "atomic-program" */
+            return executeGatedCall(
+              carrier,
+              qualified,
+              "effect",
+              () => Reflect.apply(fn, profile, args),
+              undefined,
+              true,
+              fnTrusted,
+            );
+          };
+          if (cached === undefined) {
+            for (const property of atomicProgramProperties(fn)) {
+              Object.defineProperty(wrapped, property.key, property.descriptor);
+            }
+          } else {
+            const values = requireDefined(metadata?.[key]);
+            for (const property of program.properties) {
+              Object.defineProperty(wrapped, property.key, {
+                ...property.descriptor,
+                value: values[property.key],
+              });
+            }
           }
+          wrappedProfile[key] = wrapped;
         } else {
-          copyCachedProgramProperties(wrapped, fn, program.properties);
+          wrappedProfile[key] = value;
         }
-        wrappedProfile[key] = wrapped;
-      } else {
-        wrappedProfile[key] = value;
       }
+      return Object.freeze(wrappedProfile);
+    };
+    if (cached !== undefined && options?.rawMutationProgramsBundled === true) {
+      registerDeferredGatedMutationPrograms(gated, inPlace, materialize);
+      return;
     }
-    const registration = wrappedProfile as AtomicMutationProgramRegistration;
+    const registration = materialize();
     if (inPlace) {
       replaceRegisteredAtomicMutationPrograms(gated, registration, allTrusted);
     } else if (allTrusted) {
@@ -2136,6 +2208,27 @@ function bindBundledRawMethod(carrier: GatedCarrier, key: string): unknown {
   return bound;
 }
 
+// The generic trust registry is independent of the exact delegate evidence
+// used for SQL parameter budgets and statement-only insert refusals. Only
+// wrappers that forward one invocation unchanged can carry that evidence.
+function carryStatementEvidence(
+  key: PropertyKey,
+  wrapper: object,
+  delegate: object,
+  trusted: boolean,
+): void {
+  // A custom callable Proxy can reflect a bundled function's own symbol
+  // while executing a completely different statement.
+  if (
+    trusted &&
+    (key === "compareAndSetNode" || key === "updateNodeSet") &&
+    isBundledNodeSetUpdateMember(delegate)
+  ) {
+    markBundledNodeSetUpdateMember(wrapper);
+  }
+  registerAdmittedNodeInsertMember(key, wrapper, delegate);
+}
+
 function bindBundledMemberMethod(
   carrier: GatedCarrier,
   key: string,
@@ -2163,16 +2256,8 @@ function bindBundledMemberMethod(
       undefined,
       trusted,
     );
-  if (trusted) {
-    recordBundledMemberFunction(key, bound);
-    if (
-      (key === "compareAndSetNode" || key === "updateNodeSet") &&
-      isBundledNodeSetUpdateMember(fn)
-    ) {
-      markBundledNodeSetUpdateMember(bound);
-    }
-  }
-  registerAdmittedNodeInsertMember(key, bound, fn);
+  if (trusted) recordBundledMemberFunction(key, bound);
+  carryStatementEvidence(key, bound, fn, trusted);
   cache[key] = { source: rawValue, wrapped: bound };
   return bound;
 }
@@ -2436,11 +2521,8 @@ function wrapCustomTransactionWithProxy<Engine extends TransactionBackend>(
     };
     if (memberTrustedBundled) {
       recordBundledMemberFunction(property, wrappedFunction);
-      if (isBundledNodeSetUpdateMember(fn)) {
-        markBundledNodeSetUpdateMember(wrappedFunction);
-      }
     }
-    registerAdmittedNodeInsertMember(property, wrappedFunction, fn);
+    carryStatementEvidence(property, wrappedFunction, fn, memberTrustedBundled);
     return wrappedFunction;
   }
 
@@ -2880,18 +2962,14 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
         isInsertReceiptMember,
       );
     };
-    if (key === "claimEdgeCardinalityGuarded") {
+    if (
+      key === "claimEdgeCardinalityGuarded" ||
+      key === "compareAndSetNode" ||
+      key === "updateNodeSet"
+    ) {
       recordBundledMemberFunction(key, bound);
     }
-    if (
-      (key === "compareAndSetNode" || key === "updateNodeSet") &&
-      isBundledNodeSetUpdateMember(fn)
-    ) {
-      markBundledNodeSetUpdateMember(bound);
-    }
-    if (isInsertReceiptMember) {
-      registerAdmittedNodeInsertMember(key, bound, fn);
-    }
+    carryStatementEvidence(key, bound, fn, true);
     return bound;
   },
   wrapObject(state, key, original) {
@@ -3040,10 +3118,92 @@ export function wrapTransactionWithGate<Engine extends TransactionBackend>(
   return gated;
 }
 
+// Only the in-place gate has immutable factory members. Its private carrier
+// can memoize each exact member once, while every owner shares these traps.
+// A borrowed function must retain this carrier even when called detached.
+function ownedLazyMember(carrier: GatedCarrier, key: PropertyKey): unknown {
+  if (key === GATE_OWNER_OP) return carrier[GATE_OWNER_OP];
+  const gated = carrier[GATE_RAW];
+  if (typeof key !== "string") return Reflect.get(gated, key, gated);
+  if (Object.hasOwn(carrier, key)) return Reflect.get(carrier, key);
+  const value: unknown = Reflect.get(gated, key, gated);
+  const memberClass = classifyMember(key);
+  if (memberClass === "identity") return value;
+  let bound: unknown;
+  if (typeof value === "function") {
+    const fn = value as (...args: readonly unknown[]) => unknown;
+    const wrapped = fn.bind(carrier);
+    if (isTrustedBundledMember(key, fn))
+      recordBundledMemberFunction(key, wrapped);
+    carryStatementEvidence(key, wrapped, fn, true);
+    bound = wrapped;
+  } else if (typeof value === "object" && value !== null) {
+    if (memberClass === "commands") {
+      const state = carrier[GATE_STATE];
+      bound =
+        isFastBundledCommandPort(value) ?
+          createFastBundledCommandPort(
+            state,
+            (state.holds?.commands ??
+              readRawLazyMember(gated, key)) as GraphCommandPort,
+            carrier[GATE_OWNER_OP],
+          )
+        : createGatedCommandPort(
+            carrier,
+            (GATED_PORT_RAW.get(value) ?? value) as GraphCommandPort,
+          );
+    } else if (memberClass === "sub-object") {
+      bound = createGatedSubObject(
+        carrier,
+        GATED_PORT_RAW.get(value) ?? value,
+        key,
+      );
+    } else return value;
+  } else return value;
+  Reflect.set(carrier, key, bound);
+  return bound;
+}
+
+const OWNED_LAZY_GATE: ProxyHandler<GatedCarrier> = {
+  get: ownedLazyMember,
+  has(carrier, key) {
+    return Reflect.has(carrier[GATE_RAW], key);
+  },
+  ownKeys(carrier) {
+    return [...backendKeys(carrier[GATE_RAW])] as (string | symbol)[];
+  },
+  getOwnPropertyDescriptor(carrier, key) {
+    const descriptor = Reflect.getOwnPropertyDescriptor(carrier[GATE_RAW], key);
+    if (descriptor === undefined) return;
+    return {
+      configurable: true,
+      enumerable: descriptor.enumerable === true,
+      get: () => ownedLazyMember(carrier, key),
+    };
+  },
+  getPrototypeOf(carrier) {
+    return Reflect.getPrototypeOf(carrier[GATE_RAW]);
+  },
+  set() {
+    return false;
+  },
+  defineProperty() {
+    return false;
+  },
+  deleteProperty() {
+    return false;
+  },
+  setPrototypeOf() {
+    return false;
+  },
+  preventExtensions() {
+    return false;
+  },
+};
+
 /**
- * Creates a lightweight per-operation view over `gated` that attributes
- * effects to `ownerOp` when concurrent sibling calls overlap on the same
- * transaction (`Promise.all`). Never called for sequential single-call work.
+ * Gives a counted call its own gate view before any member can escape.
+ * A sibling can start after extraction and before dispatch or settlement.
  */
 export function bindOperationGateTarget<Engine extends TransactionBackend>(
   gated: Engine,
@@ -3081,101 +3241,14 @@ export function bindOperationGateTarget<Engine extends TransactionBackend>(
     ) as Engine & GatedCarrier;
     bound = derived;
   } else {
-    const ownerCaches = createCarrierCaches();
-    const ownerCarrier: GatedCarrier = {
-      [GATE_RAW]: attachedLazyState.raw,
+    const carrier: GatedCarrier = {
+      [GATE_RAW]: gated,
       [GATE_STATE]: attachedLazyState,
       [GATE_OWNER_OP]: ownerOp,
-      [GATE_CACHES]: ownerCaches,
     };
-    const boundMethodCache = new Map<PropertyKey, CachedBoundMember>();
-    const shell = Object.create(Reflect.getPrototypeOf(gated)) as Engine;
-    bound = new Proxy(shell, {
-      get(_target, property) {
-        if (property === GATE_OWNER_OP) return ownerOp;
-        if (property === "commands") {
-          const gatedPort: unknown = Reflect.get(gated, property, gated);
-          if (typeof gatedPort !== "object" || gatedPort === null) {
-            return gatedPort;
-          }
-          // Only createFastBundledCommandPort marks this form. That factory
-          // never enters GATED_PORT_RAW, so a second WeakMap probe adds no
-          // evidence here.
-          const fastPort = isFastBundledCommandPort(gatedPort);
-          const rawPort = (
-            fastPort ?
-              (attachedLazyState.holds?.commands ??
-              readRawLazyMember(attachedLazyState.raw, "commands"))
-            : (GATED_PORT_RAW.get(gatedPort) ?? gatedPort)) as GraphCommandPort;
-          let cachedPort = ownerCaches.commands;
-          if (
-            cachedPort === undefined ||
-            (!fastPort && GATED_PORT_RAW.get(cachedPort) !== rawPort)
-          ) {
-            cachedPort =
-              fastPort ?
-                createFastBundledCommandPort(
-                  attachedLazyState,
-                  rawPort,
-                  ownerOp,
-                )
-              : createGatedCommandPort(ownerCarrier, rawPort);
-            ownerCaches.commands = cachedPort;
-          }
-          return cachedPort;
-        }
-        if (
-          property === "catalog" ||
-          property === "lineage" ||
-          property === "recordedTime" ||
-          property === "fulltextStrategy" ||
-          property === "vectorStrategy" ||
-          property === "fenceSql"
-        ) {
-          const gatedSub: unknown = Reflect.get(gated, property, gated);
-          if (typeof gatedSub !== "object" || gatedSub === null) {
-            return gatedSub;
-          }
-          const rawSub = GATED_PORT_RAW.get(gatedSub) ?? gatedSub;
-          let map = ownerCaches.subObjects;
-          if (map === undefined) {
-            map = new Map();
-            ownerCaches.subObjects = map;
-          }
-          let wrapped = map.get(property);
-          if (wrapped === undefined || GATED_PORT_RAW.get(wrapped) !== rawSub) {
-            wrapped = createGatedSubObject(ownerCarrier, rawSub, property);
-            map.set(property, wrapped);
-          }
-          return wrapped;
-        }
-        const value: unknown = Reflect.get(gated, property, gated);
-        if (typeof value !== "function") return value;
-        const hit = boundMethodCache.get(property);
-        if (hit?.source === value) return hit.wrapped;
-        const fn = value as (...fnArguments: readonly unknown[]) => unknown;
-        const wrapped = (...args: readonly unknown[]) =>
-          Reflect.apply(fn, ownerCarrier, args);
-        if (isTrustedBundledMember(property, value)) {
-          recordBundledMemberFunction(property, wrapped);
-        }
-        boundMethodCache.set(property, { source: value, wrapped });
-        return wrapped;
-      },
-      has(_target, property) {
-        return Reflect.has(gated, property);
-      },
-      ownKeys() {
-        return [...backendKeys(gated)] as (string | symbol)[];
-      },
-      getOwnPropertyDescriptor(_target, property) {
-        const descriptor = Reflect.getOwnPropertyDescriptor(gated, property);
-        if (descriptor === undefined) return;
-        return { ...descriptor, configurable: true };
-      },
-    });
+    bound = new Proxy(carrier, OWNED_LAZY_GATE) as unknown as Engine;
   }
-  carryBackendEvidenceForGate(bound, gated);
+  carryBackendEvidenceForGate(bound, gated, attachedLazyState !== undefined);
   if (attachedLazyState === undefined) {
     const source = gated as unknown as GatedCarrier;
     registerGatedAtomicPrograms(

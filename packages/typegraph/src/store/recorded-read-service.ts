@@ -41,6 +41,7 @@ import { settleAll } from "../utils/settle-all";
 import { withRecordedRelationsPrecondition } from "../utils/sql-errors";
 import { type GraphAllocationOwnerRead } from "./allocation-owner";
 import {
+  createOperationLayer,
   enterOperation,
   narrowSessionSurface,
   openRootTransaction,
@@ -176,10 +177,17 @@ function withRelationsPrecondition<T>(
   );
 }
 
+// Snapshot the optional member once per binding. A projected call keeps that
+// shape but must dispatch through its own delegate.
+function supportsRawExecution(backend: StatementBackend): boolean {
+  return backend.executeRaw !== undefined;
+}
+
 function recordedReadExecutionMembers(
   backend: StatementBackend,
   surface: string,
   assertOrigin?: (target: StatementBackend) => Promise<void>,
+  hasRaw = supportsRawExecution(backend),
 ): Pick<StatementBackend, "execute" | "executeRaw"> {
   return {
     execute: async <T>(query: CompiledRowsSql): Promise<readonly T[]> => {
@@ -192,9 +200,8 @@ function recordedReadExecutionMembers(
       await assertOrigin?.(backend);
       return rows;
     },
-    ...(backend.executeRaw === undefined ?
-      {}
-    : {
+    ...(hasRaw ?
+      {
         executeRaw: async <T>(
           text: string,
           params: readonly unknown[],
@@ -208,7 +215,8 @@ function recordedReadExecutionMembers(
           await assertOrigin?.(backend);
           return rows;
         },
-      }),
+      }
+    : {}),
   };
 }
 
@@ -239,12 +247,16 @@ function createRecordedReadBackend(
         // snapshot covers every subsequent read until this callback ends;
         // the root check below still rejects retirement outside that snapshot.
         const pinned = await assertSnapshotOrigin(target);
-        const guarded = deriveBackend(
-          target,
-          recordedReadExecutionMembers(
-            target,
-            surface,
-            pinned ? undefined : assertOrigin,
+        const hasRaw = supportsRawExecution(target);
+        const guarded = createOperationLayer(target, (delegate) =>
+          deriveBackend(
+            delegate,
+            recordedReadExecutionMembers(
+              delegate,
+              surface,
+              pinned ? undefined : assertOrigin,
+              hasRaw,
+            ),
           ),
         );
         return fn(narrowSessionSurface(session, guarded), guarded);

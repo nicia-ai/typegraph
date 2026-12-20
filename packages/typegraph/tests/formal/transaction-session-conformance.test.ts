@@ -62,12 +62,18 @@ async function runScenario(scenario: Scenario) {
 }
 
 describe("TransactionSession conformance (SQLite)", () => {
-  it.each(["member", "raw"] as const)(
-    "rolls back a failed %s insert when a sibling enters before settlement",
-    async (route) => {
+  it.each([
+    ["member", "dispatch"],
+    ["member", "settlement"],
+    ["raw", "dispatch"],
+    ["raw", "settlement"],
+  ] as const)(
+    "rolls back a failed %s insert when a sibling enters before %s",
+    async (route, overlap) => {
       const { store, backend, database } = await openSession();
       const trace = new SessionTrace(sqliteTap(database));
       const failure = new Error("operation failed after insert");
+      const dispatch = createGate();
       const release = createGate();
       type Calls = Readonly<{
         write: () => Promise<void>;
@@ -85,6 +91,7 @@ describe("TransactionSession conformance (SQLite)", () => {
                     async (entry) => {
                       if (route === "raw") {
                         const { execute } = entry.backend;
+                        if (overlap === "dispatch") await dispatch.opened;
                         await execute(
                           asCompiledWriteRowsSql(
                             sql.raw(
@@ -96,6 +103,7 @@ describe("TransactionSession conformance (SQLite)", () => {
                         const insert = requireDefined(
                           entry.backend.insertNodeIfAbsent,
                         );
+                        if (overlap === "dispatch") await dispatch.opened;
                         await insert({
                           graphId: graph.id,
                           kind: "Company",
@@ -116,6 +124,7 @@ describe("TransactionSession conformance (SQLite)", () => {
           async (calls) => {
             const pending = calls.write();
             const sibling = calls.sibling();
+            dispatch.open();
             try {
               await expect(pending).rejects.toBe(failure);
             } finally {

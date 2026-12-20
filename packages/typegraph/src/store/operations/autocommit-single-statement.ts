@@ -74,8 +74,8 @@ function canUseSchemaFenceAtExecutionBoundary(
   backend: StatementBackend,
   rootAutocommitAllowed: boolean,
 ): boolean {
-  if (backend.commands.session === "transaction") return true;
   if (backend.capabilities.execution.interactiveTransactions) return true;
+  if (backend.commands.session === "transaction") return true;
   return rootAutocommitAllowed && isBundledRootAutocommitEligible(backend);
 }
 

@@ -33,12 +33,14 @@ import {
   markSavepointRecoveredError,
   registerBundledTransactionBackend,
 } from "../src/backend/native-transaction-handle";
+import { isBundledNodeSetUpdateMember } from "../src/backend/node-set-update-bindings";
 import { registerSavepointlessSession } from "../src/backend/session-savepoint";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
 import { engineSerializedWriterSlotStatement } from "../src/backend/sqlite-writer-slot";
 import { admission } from "../src/backend/transaction-decision";
 import {
   admitDispatch,
+  boundGateOwner,
   classifyRawCall,
   classifySubObjectMember,
   doesStatementOutcomeCountAsEffect,
@@ -838,6 +840,44 @@ describe("liveness probe serialization for overlapping sibling calls", () => {
 });
 
 describe("lazy-gate port owner attribution across overlapping sibling calls", () => {
+  it("preserves the bundled bind budget only on the adapter's set updates", async () => {
+    const root = createTestBackend();
+    await root.transaction((raw) => {
+      const custom = deriveBackend(raw, {
+        updateNodeSet: (params) => requireDefined(raw.updateNodeSet)(params),
+      });
+      // A callable Proxy reflects the original function's own properties,
+      // even though its implementation can execute entirely different SQL.
+      const proxied = deriveBackend(raw, {
+        updateNodeSet: new Proxy(requireDefined(raw.updateNodeSet), {
+          apply() {
+            throw new Error("custom set update");
+          },
+        }),
+      });
+      for (const target of [raw, custom, proxied]) {
+        const session = openTransactionSession(target);
+        const operation = enterCall(enterOperation(session));
+        try {
+          expect(
+            isBundledNodeSetUpdateMember(
+              requireDefined(operation.backend.updateNodeSet),
+            ),
+          ).toBe(target === raw);
+          expect(
+            isBundledNodeSetUpdateMember(
+              requireDefined(operation.backend.compareAndSetNode),
+            ),
+          ).toBe(true);
+        } finally {
+          exitCall(operation);
+        }
+      }
+      return Promise.resolve();
+    });
+    await root.close();
+  });
+
   it("does not assign an unbound member failure to an overlapping call", async () => {
     const root = createTestBackend();
     await createStoreWithSchema(gateGraph, root);
@@ -862,8 +902,10 @@ describe("lazy-gate port owner attribution across overlapping sibling calls", ()
           },
         });
         const session = openTransactionSession(decorated);
+        const shared = enterOperation(session).backend;
         const first = enterCall(enterOperation(session));
-        const shared = first.backend;
+        expect(boundGateOwner(shared)).toBeUndefined();
+        expect(boundGateOwner(first.backend)).toBe(first);
         const second = enterCall(enterOperation(session));
         try {
           expect(session.native.calls.inFlight).toBe(2);

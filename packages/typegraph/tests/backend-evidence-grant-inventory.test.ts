@@ -45,6 +45,7 @@ backend/capabilities/write-fence.ts#<module>:firstPartyFactoryBackends
 backend/bundled-member-trust.ts#bundledHeldBindingSource:derivationSources
 backend/derive-backend.ts#backendDerivationChain:derivationSources
 backend/derive-backend.ts#backendDerivationChain:derivationSources
+backend/derive-backend.ts#carryBackendEvidenceForGate:gateViews
 backend/derive-backend.ts#recordBackendDerivation:derivationSources
 backend/drizzle/execution/postgres-execution.ts#getPinnedPostgresTransactionConnection:observedClientTargets
 backend/drizzle/execution/postgres-execution.ts#replacePinnedPostgresTransactionClient:observedClientTargets
@@ -96,6 +97,8 @@ backend/native-transaction-handle.ts#publishConnectionNativeTransaction:publishe
 backend/native-transaction-handle.ts#publishConnectionNativeTransaction:tokenProbes
 backend/native-transaction-handle.ts#readBoundTransactionRecord:boundTransactions
 backend/native-transaction-handle.ts#readBoundTransactionRecord:derivationSources
+backend/native-transaction-registry.ts#gateEvidenceSource:gateViews
+backend/transaction-gate.ts#<module>:gateOwnerKey
 backend/native-transaction-handle.ts#recordEngineSavepoint:engineSavepoints
 backend/native-transaction-handle.ts#recordNativeTransactionHandle:boundTransactions
 backend/native-transaction-handle.ts#recordOpenedNativeTransaction:boundTransactions
@@ -137,6 +140,7 @@ backend/bundled-member-trust.ts#registerCommandPortDelegate:commandPortDelegates
 backend/capabilities/atomic-mutation-program.ts#markBundledRootAtomicMutationPrograms:atomicMutationProgramExecutors.set
 backend/capabilities/atomic-mutation-program.ts#registerAtomicMutationPrograms:atomicMutationProgramExecutors.set
 backend/capabilities/atomic-mutation-program.ts#registerBundledAtomicMutationPrograms:atomicMutationProgramExecutors.set
+backend/capabilities/atomic-mutation-program.ts#registerDeferredGatedMutationPrograms:atomicMutationProgramExecutors.set
 backend/capabilities/atomic-mutation-program.ts#replaceRegisteredAtomicMutationPrograms:atomicMutationProgramExecutors.set
 backend/capabilities/atomic-sql-program.ts#registerAtomicSqlProgram:atomicSqlProgramExecutors.set
 backend/capabilities/atomic-sql-program.ts#registerBundledAtomicSqlProgram:atomicSqlProgramExecutors.set
@@ -305,7 +309,7 @@ backend/transaction-gate.ts#bindBundledMemberMethod:recordBundledMemberFunction
 backend/transaction-gate.ts#resolveProperty:recordBundledMemberFunction
 backend/transaction-gate.ts#resolveProperty:recordBundledMemberFunction
 backend/transaction-gate.ts#wrapFunction:recordBundledMemberFunction
-backend/transaction-gate.ts#get:recordBundledMemberFunction
+backend/transaction-gate.ts#ownedLazyMember:recordBundledMemberFunction
 query/dialect/fulltext-strategy.ts#<module>:registerBundledFrozenStrategyObject
 query/dialect/fulltext-strategy.ts#<module>:registerBundledFrozenStrategyObject
 query/dialect/vector/libsql-strategy.ts#<module>:registerBundledFrozenStrategyObject

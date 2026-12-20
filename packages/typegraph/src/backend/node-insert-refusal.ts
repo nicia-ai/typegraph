@@ -1,4 +1,5 @@
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
+import { createIdentitySlot } from "../utils/identity-slot";
 import type { GraphBackend, InsertNodeParams } from "./types";
 
 const NODE_INSERT_STATEMENT_REFUSAL = typeGraphGlobalSymbol(
@@ -15,7 +16,7 @@ const INSERT_MEMBERS: ReadonlySet<PropertyKey> = new Set([
 
 // The adapter which mints the statement receipt also owns its admission wrappers.
 // A custom replacement has no entry, even when it forwards to a bundled member.
-const admittedInsertMembers = new WeakMap<object, object>();
+const admittedInsertMembers = createIdentitySlot<object>();
 
 /** Records the single native call made by an adapter's own admission wrapper. */
 export function registerAdmittedNodeInsertMember(

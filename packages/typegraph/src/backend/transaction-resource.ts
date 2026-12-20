@@ -200,6 +200,7 @@
  */
 import { ConfigurationError } from "../errors";
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
+import { gateEvidenceSource } from "./native-transaction-registry";
 import { type GraphBackend } from "./types";
 
 /**
@@ -610,7 +611,7 @@ export function auditBackendResource(
   backend: GraphBackend,
   audit: BackendResourceAudit,
 ): void {
-  const recorded = BACKEND_RESOURCE_AUDITS.get(backend);
+  const recorded = resolveBackendAudit(backend);
   if (recorded !== undefined) {
     if (auditsAgree(recorded, audit)) return;
     throw new TypeError(
@@ -625,6 +626,11 @@ export function auditBackendResource(
         `that really does share a connection.`,
     );
   }
+  if (gateEvidenceSource(backend) !== backend) {
+    throw new TypeError(
+      "A transaction call view cannot declare its own resource audit.",
+    );
+  }
   BACKEND_RESOURCE_AUDITS.set(backend, audit);
 }
 
@@ -636,7 +642,7 @@ export function auditBackendResource(
  * the only module allowed to import it.
  */
 export function carryBackendResourceAudit(derived: object, base: object): void {
-  const audit = BACKEND_RESOURCE_AUDITS.get(base);
+  const audit = resolveBackendAudit(base);
   if (audit !== undefined) BACKEND_RESOURCE_AUDITS.set(derived, audit);
 }
 
@@ -651,7 +657,7 @@ export function carryBackendResourceAudit(derived: object, base: object): void {
 export function resolveBackendAudit(
   backend: object,
 ): BackendResourceAudit | undefined {
-  return BACKEND_RESOURCE_AUDITS.get(backend);
+  return BACKEND_RESOURCE_AUDITS.get(gateEvidenceSource(backend));
 }
 
 /**

@@ -90,10 +90,7 @@ import {
   type SchemaClearFenceSession,
 } from "../backend/schema-clear-fence";
 import { schemaKindHasRows } from "../backend/schema-kind-emptiness";
-import {
-  bindOperationGateTarget,
-  settleMember,
-} from "../backend/transaction-gate";
+import { settleMember } from "../backend/transaction-gate";
 import {
   type AdapterBackend,
   type BackendCapabilities,
@@ -339,7 +336,7 @@ import {
   holdReadMemberCall,
   releaseHeldCall,
   runCall,
-  runOperationReadCall,
+  runTargetRead,
 } from "./call-runner";
 import {
   applyResolvedNodeClaims,
@@ -10261,7 +10258,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   /**
    * The operation source a read built inside a transaction carries: each
    * execution enters one operation of `session`, counted as a running read
-   * call (`runOperationReadCall`) until it settles, and is handed what that
+   * call (`runTargetRead`) until it settles, and is handed what that
    * operation's statements go through, `decorate`d as the read decorates
    * `backend`.
    *
@@ -10278,20 +10275,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     decorate: (handle: StatementBackend) => Backend,
   ): QueryOperationSource<Backend> {
     return {
-      run: (body) => {
-        const operation = enterOperation(session);
-        const handle = operationEntryBackend(operation);
-        const target =
-          session.untrustedReadMembers ?
-            bindOperationGateTarget(operation.backend, operation)
-          : handle;
-        return runOperationReadCall(
-          session,
-          operation,
-          target === backend ? decorated : decorate(target),
-          body,
-        );
-      },
+      run: (body) =>
+        runTargetRead(enterOperation(session), (target) =>
+          body(target === backend ? decorated : decorate(target)),
+        ),
     };
   }
 

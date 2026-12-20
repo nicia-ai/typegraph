@@ -102,14 +102,14 @@ const RAW_STATEMENT_TARGET_BASELINE = {
   "search-sync": 0,
   collections: 0,
   // Iterative algorithms hold a root or operation-scoped statement target.
-  store: 16,
+  store: 15,
 } as const satisfies Record<StoreFamily, number>;
 
 /** The forge sites `src` may contain: one assertion per mint. */
 const MINT_SITES = [
   { file: MINT_MODULE, function: "openTransactionSession", route: "assertion" },
-  // enterOperation builds the session's root or child operation at admission.
-  { file: MINT_MODULE, function: "enterOperation", route: "assertion" },
+  // enterOperation receives branded handles from the session. It no longer
+  // casts a previously counted root back into an operation to rewrite it.
   // readCallOwner recovers the already minted owner bound to a read's gate
   // handle, for both its release (exitReadCall) and its rejection
   // (failReadCall).
