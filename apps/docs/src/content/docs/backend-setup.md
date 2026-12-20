@@ -18,9 +18,12 @@ SQLite is ideal for development, testing, single-server deployments, and embedde
 ### Quick Setup
 
 For local Node.js applications that do not need the underlying connection, use
-the managed SQLite Store. Install both of its runtime peers in your application:
+the managed SQLite Store. The npm override keeps Drizzle's optional postgres-js
+peer on the supported 3.x line without installing the driver. For existing
+projects, see [npm peer resolution](/troubleshooting#npm-reports-eresolve-for-postgres).
 
 ```bash
+npm pkg set 'overrides.drizzle-orm.postgres=^3.4.0'
 npm install @nicia-ai/typegraph zod drizzle-orm better-sqlite3
 ```
 
@@ -389,7 +392,7 @@ default for Node serverless platforms and Bun. Fully tested against TypeGraph's 
 and integration suites.
 
 ```bash
-npm install postgres drizzle-orm
+npm install postgres@^3.4.0 drizzle-orm
 ```
 
 ```typescript

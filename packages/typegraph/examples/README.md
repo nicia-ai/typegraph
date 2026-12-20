@@ -126,6 +126,7 @@ the only diff from example 10 is the import line and connection setup.
 ### All Examples (except PostgreSQL)
 
 ```bash
+npm pkg set 'overrides.drizzle-orm.postgres=^3.4.0'
 npm install @nicia-ai/typegraph zod drizzle-orm better-sqlite3
 ```
 
