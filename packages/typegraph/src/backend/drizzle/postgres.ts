@@ -772,11 +772,14 @@ function computePostgresBatchChunkSizes(
  * decision must be the same one whether the unit of work is one statement or a
  * locked pair.
  */
-async function withConcurrentCreateRetry<T>(run: () => Promise<T>): Promise<T> {
+async function withConcurrentCreateRetry<T>(
+  run: () => Promise<T>,
+  generatedDdl?: string,
+): Promise<T> {
   try {
     return await run();
   } catch (error) {
-    if (!isPostgresConcurrentDdlRaceError(error)) throw error;
+    if (!isPostgresConcurrentDdlRaceError(error, generatedDdl)) throw error;
     return await run();
   }
 }
@@ -1968,7 +1971,10 @@ function buildPostgresEngineProfileInternal(
    */
   async function executeConcurrentCreateDdl(ddl: string): Promise<void> {
     const statement = sql.raw(ddl);
-    await withConcurrentCreateRetry(() => runDdlStatement(statement));
+    // An in-place retry on an aborted caller transaction can only mask the
+    // original failure. Only the owner can roll back and start a fresh attempt.
+    if (isPostgresTransactionHandle(db)) return runDdlStatement(statement);
+    await withConcurrentCreateRetry(() => runDdlStatement(statement), ddl);
   }
 
   /**

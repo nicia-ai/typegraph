@@ -361,6 +361,30 @@ describe("isEndpointLockRefusal", () => {
 });
 
 describe("isPostgresConcurrentDdlRaceError", () => {
+  it("limits duplicate-relation recovery to guarded relation creation", () => {
+    const duplicate = pgError("relation already exists", "42P07");
+    for (const kind of ["TABLE", "INDEX", "UNIQUE INDEX"]) {
+      const guarded = `CREATE ${kind} IF NOT EXISTS "entry"`;
+      expect(isPostgresConcurrentDdlRaceError(duplicate, guarded)).toBe(true);
+      expect(
+        isPostgresConcurrentDdlRaceError(duplicate, `CREATE ${kind} "entry"`),
+      ).toBe(false);
+      expect(
+        isPostgresConcurrentDdlRaceError(
+          pgError("not permitted", "42501"),
+          guarded,
+        ),
+      ).toBe(false);
+    }
+    expect(isPostgresConcurrentDdlRaceError(duplicate)).toBe(false);
+    expect(
+      isPostgresConcurrentDdlRaceError(
+        duplicate,
+        "ALTER TABLE entries ADD COLUMN IF NOT EXISTS name text",
+      ),
+    ).toBe(false);
+  });
+
   it("detects direct and Drizzle-wrapped SQLSTATE 23505 errors", () => {
     const direct = pgError("duplicate catalog row", "23505");
     expect(isPostgresConcurrentDdlRaceError(direct)).toBe(true);

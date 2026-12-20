@@ -4,7 +4,7 @@
  * `CREATE TABLE ... IF NOT EXISTS` is not a concurrency primitive on Postgres:
  * the existence check cannot see another session's uncommitted pg_class /
  * pg_type row, so the loser of a race waits for the winner and then receives
- * SQLSTATE 23505 instead of the harmless "already exists" notice. Every create
+ * SQLSTATE 23505 or 42P07 instead of the harmless "already exists" notice. Every create
  * site in the Postgres backend therefore goes through one retry helper.
  *
  * `bootstrapTables` is the site two replicas booting simultaneously hit first,
@@ -37,6 +37,20 @@ function duplicateKeyError(): Error {
       severity: "ERROR",
     },
   );
+}
+
+// PostgreSQL 18 also reports a duplicate relation from heap_create_with_catalog
+// if the winner becomes visible after the initial IF NOT EXISTS check.
+function duplicateRelationError(): Error {
+  return new Error("Failed query: CREATE TABLE IF NOT EXISTS", {
+    cause: Object.assign(
+      new Error('relation "typegraph_kind_removals" already exists'),
+      {
+        code: "42P07",
+        routine: "heap_create_with_catalog",
+      },
+    ),
+  });
 }
 
 /** The raw text of a `sql.raw()` statement, without a dialect to compile it. */
@@ -97,6 +111,7 @@ function stubPostgresDatabase(
   options: Readonly<{
     failFirstAttempt: boolean;
     error?: () => Error;
+    retryError?: Error;
   }>,
 ): Readonly<{ db: AnyPgDatabase; attempts: readonly string[] }> {
   const attempts: string[] = [];
@@ -147,6 +162,9 @@ function stubPostgresDatabase(
       return lazyQuery(() => {
         const text = statementText(statement);
         attempts.push(text);
+        if (failed.has(text) && options.retryError !== undefined) {
+          return Promise.reject(options.retryError);
+        }
         if (!options.failFirstAttempt || failed.has(text)) {
           return Promise.resolve({ rows: [] as readonly unknown[] });
         }
@@ -169,6 +187,54 @@ function attemptCounts(
 }
 
 describe("Postgres concurrent CREATE DDL", () => {
+  it("retries the focused kind-removal bootstrap once after a wrapped duplicate relation", async () => {
+    const { db, attempts } = stubPostgresDatabase({
+      failFirstAttempt: true,
+      error: duplicateRelationError,
+    });
+    const backend = createPostgresBackend(db, { vector: false });
+
+    await requireDefined(backend.ensureKindRemovalsTable)();
+
+    expect(attempts).toHaveLength(2);
+    expect(attempts[0]).toContain(
+      'CREATE TABLE IF NOT EXISTS "typegraph_kind_removals"',
+    );
+    expect(attempts[1]).toBe(attempts[0]);
+  });
+
+  it("propagates the exact second failure when the duplicate relation persists", async () => {
+    const retryError = duplicateRelationError();
+    const { db, attempts } = stubPostgresDatabase({
+      failFirstAttempt: true,
+      error: duplicateRelationError,
+      retryError,
+    });
+    const backend = createPostgresBackend(db, { vector: false });
+
+    await expect(
+      requireDefined(backend.ensureKindRemovalsTable)(),
+    ).rejects.toBe(retryError);
+    expect(attempts).toHaveLength(2);
+  });
+
+  it("does not replay an extension script on an internal duplicate relation", async () => {
+    const error = duplicateRelationError();
+    const { db, attempts } = stubPostgresDatabase({
+      failFirstAttempt: true,
+      error: () => error,
+    });
+    const backend = createPostgresBackend(db, {
+      capabilities: { execution: { interactiveTransactions: false } },
+      vector: false,
+    });
+
+    await expect(
+      requireDefined(backend.ensureExtension)("pg_trgm"),
+    ).rejects.toBe(error);
+    expect(attempts).toHaveLength(1);
+  });
+
   it("completes bootstrapTables when a concurrent creator wins the catalog race", async () => {
     const { db, attempts } = stubPostgresDatabase({ failFirstAttempt: true });
     const backend = createPostgresBackend(db, { vector: false });

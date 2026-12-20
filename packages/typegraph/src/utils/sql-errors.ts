@@ -370,18 +370,29 @@ function isPostgresConcurrentTupleUpdate(link: unknown): boolean {
  * moment one site learned about a new race SQLSTATE — as `ALTER TABLE ... ADD
  * COLUMN IF NOT EXISTS` (42701) did (#445).
  *
+ * Pass the generated statement when retrying a relation creation. PostgreSQL
+ * can report duplicate_table (42P07) if the winner commits between the initial
+ * existence check and heap_create_with_catalog. The same code inside an
+ * extension script can denote a conflicting object that the outer statement's
+ * IF NOT EXISTS does not guard.
+ *
  * Callers MUST use it only around DDL that is a no-op when the object already
  * exists. On any other statement 23505/42701 are real defects, and retrying
  * them would hide a duplicate write.
  */
-export function isPostgresConcurrentDdlRaceError(error: unknown): boolean {
+export function isPostgresConcurrentDdlRaceError(
+  error: unknown,
+  generatedDdl?: string,
+): boolean {
   for (const link of errorChain(error)) {
     if (!canReadProperty(link)) continue;
+    const code: unknown = Reflect.get(link, "code");
+    if (isSqlStateIn(code, POSTGRES_CONCURRENT_DDL_RACE_SQL_STATES))
+      return true;
     if (
-      isSqlStateIn(
-        Reflect.get(link, "code"),
-        POSTGRES_CONCURRENT_DDL_RACE_SQL_STATES,
-      )
+      code === "42P07" &&
+      generatedDdl !== undefined &&
+      /^CREATE (?:TABLE|(?:UNIQUE )?INDEX) IF NOT EXISTS /u.test(generatedDdl)
     ) {
       return true;
     }

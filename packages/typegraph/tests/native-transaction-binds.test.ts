@@ -33,7 +33,7 @@ import { PgTransaction } from "drizzle-orm/pg-core";
 import type { BaseSQLiteDatabase } from "drizzle-orm/sqlite-core";
 import { SQLiteTransaction } from "drizzle-orm/sqlite-core";
 import { createClient as createLegacyLibsqlClient } from "libsql-client-017";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import { createStoreWithSchema, defineGraph, defineNode } from "../src";
@@ -435,6 +435,36 @@ describe("engine binds on better-sqlite3", () => {
 });
 
 describe("engine binds on PGlite", () => {
+  it.each(["23505", "42P07"])(
+    "does not retry failed catalog DDL on the caller's aborted transaction (%s)",
+    async (code) => {
+      const local = await createLocalPgliteBackend({ vector: false });
+      cleanups.push(() => local.backend.close());
+      const error = Object.assign(new Error("catalog race"), { code });
+      let attempts = 0;
+      await expect(
+        local.db.transaction(async (transaction) => {
+          const backend = createPostgresBackend(transaction, { vector: false });
+          const execute = vi
+            .spyOn(transaction, "execute")
+            .mockImplementation(() => {
+              attempts++;
+              if (attempts === 1) throw error;
+              throw Object.assign(new Error("current transaction is aborted"), {
+                code: "25P02",
+              });
+            });
+          try {
+            await requireDefined(backend.ensureKindRemovalsTable)();
+          } finally {
+            execute.mockRestore();
+          }
+        }),
+      ).rejects.toBe(error);
+      expect(attempts).toBe(1);
+    },
+  );
+
   it("records a transaction object of another loaded copy of Drizzle as the transaction it runs on, as adoption accepts it", async () => {
     const local = await createLocalPgliteBackend({ vector: false });
     cleanups.push(() => local.backend.close());
