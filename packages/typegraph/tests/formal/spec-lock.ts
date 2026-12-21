@@ -27,6 +27,12 @@ import { compareCodePoints } from "../../src/utils/compare";
  * protocol is a small part of, turns the lock into noise.
  */
 export const SPEC_SOURCES = {
+  AdoptionLifetime: [
+    "src/backend/native-transaction-handle.ts",
+    "src/backend/transaction-gate.ts",
+    "src/store/operation-scope.ts",
+    "src/store/store.ts",
+  ],
   ConnectionOwnership: [
     "src/backend/transaction-resource.ts",
     "src/backend/derive-backend.ts",

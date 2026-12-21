@@ -36,7 +36,10 @@ view is refused. Use the existing transaction for the rest of the operation.
 
 Keep raw SQL, prepared statements and driver references within the callback. A separately extracted driver
 is under application control. For a caller-owned SQLite transaction, bind after BEGIN and discard
-the binding before COMMIT or ROLLBACK. An idle observation or a new TypeGraph BEGIN permanently retires
+the binding before COMMIT or ROLLBACK. If the driver reports transaction state, the Store checks
+the original binding before handing out a context, invoking the callback and reporting success.
+Wait for the entire adoption promise before ending the transaction, even for an empty callback.
+An idle observation or a new TypeGraph BEGIN permanently retires
 earlier bindings on that connection. SQLite's open flag cannot detect a raw COMMIT or ROLLBACK followed
 by another raw BEGIN between observations. Leave transaction control to the opener.
 

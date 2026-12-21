@@ -984,6 +984,20 @@ function probeCapability(
 }
 
 /**
+ * An empty Store adoption can hand out a context or a receipt without ever
+ * dispatching a statement. Use the original binding's synchronous probe at
+ * those boundaries. Never send a probe query or resolve a fresh binding on
+ * the caller's connection. The owner may still be draining admitted work.
+ */
+export function assertAdoptedGateLive(control: object): void {
+  const state = resolveGateStateInChain(control);
+  if (state === undefined) return;
+  const binding = probeCapability(state);
+  if (binding === undefined) return;
+  admitDispatch(state.native, "control", binding.closed, binding.engineOpen);
+}
+
+/**
  * Starts, or joins, the liveness probe for the uncertainty pending now (F6 L4).
  *
  * The probe is a control dispatch of the transaction's own capability

@@ -77,6 +77,7 @@ import {
 import { SavepointRecoveryFailure } from "../backend/session-savepoint";
 import { mayContinueOn } from "../backend/transaction-decision";
 import {
+  assertAdoptedGateLive,
   bindOperationGateTarget,
   boundGateOwner,
   markGateSessionCallerOwned,
@@ -1311,7 +1312,13 @@ export function admitAdoptedSession<Engine extends TransactionBackend>(
   // The caller retains the adopted SQL handle and may execute outside the
   // Store gate. Treat the adopted session as untrusted from admission.
   session.native.untrustedRan = true;
+  assertAdoptionLive(session);
   return session;
+}
+
+/** Recheck the same adopted session after yielding to the caller or driver. */
+export function assertAdoptionLive(session: TransactionSession): void {
+  assertAdoptedGateLive(session[SESSION_CONTROL]);
 }
 
 /**

@@ -416,6 +416,7 @@ import { readNodeByReference } from "./node-reference-read";
 import {
   admitAdoptedSession,
   adoptTransactionWithCapture,
+  assertAdoptionLive,
   assertTransactionSessionAdmitting,
   assertTransactionSessionOpen,
   createTransactionRuntimeHandle,
@@ -5975,7 +5976,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             try {
               return await settleStoreTransactionCallback(
                 session,
-                () => invoke(activeContext),
+                () => {
+                  assertAdoptionLive(session);
+                  return invoke(activeContext);
+                },
                 {
                   refusal:
                     this.#captureEnabled ?
@@ -6039,6 +6043,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         // (`abandon`), as it does when the flush itself fails.
         let flushCall: Operation;
         try {
+          assertAdoptionLive(session);
           flushCall = resumeAdoptionForFlush(txOperation);
         } catch (error) {
           scope.abandon(error);
@@ -6053,6 +6058,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         } finally {
           releaseHeldCall(flushCall);
         }
+        assertAdoptionLive(session);
         return transactionOutcome(
           result,
           receiptRecorder,

@@ -1,6 +1,14 @@
 {
   "algorithm": "ts-tokens-sha256",
   "specs": {
+    "AdoptionLifetime": {
+      "files": {
+        "src/backend/native-transaction-handle.ts": "890511985709f69918d908eb7c40776d220274241084b79ccc1c252159c34b93",
+        "src/backend/transaction-gate.ts": "04d84fc4b19ec88d30f4e517097231b1b7a8c11c293ffed807d82d97d05fe470",
+        "src/store/operation-scope.ts": "38f7d8ddbe90ae47d00b26594864199b5bd3e97d04329f4604662880caf4920d",
+        "src/store/store.ts": "53b10074df8fcd36865c29f2562c58b24c77cba9bd1b2dde24f2e3a930094e23"
+      }
+    },
     "ConnectionOwnership": {
       "files": {
         "src/backend/derive-backend.ts": "4497fefd41deae89895946394453790cbe871d69badb00c0970edde037de902a",
@@ -40,9 +48,9 @@
         "src/backend/lazy-backend.ts": "b8a2bf55bafba330881ec90d8bb4530c7ae2cf9958ed40aefecea3f584e9cd8b",
         "src/backend/native-transaction-handle.ts": "890511985709f69918d908eb7c40776d220274241084b79ccc1c252159c34b93",
         "src/backend/native-transaction-registry.ts": "a47a165120b8674c61f550198340b84fa702b6600e7365f0c70e1272c7a7c0ee",
-        "src/backend/transaction-gate.ts": "0987e5acb6399ab0f8d657faeaddf677cab70b09d4195c1ff210e84cb2a8f42f",
+        "src/backend/transaction-gate.ts": "04d84fc4b19ec88d30f4e517097231b1b7a8c11c293ffed807d82d97d05fe470",
         "src/store/execution-lifetime.ts": "dc1ebbb0cbb8c10e8753ad83ed9e064613459584117ccfcf02b45cd6d9937e28",
-        "src/store/operation-scope.ts": "561b6a0ab6020bc319b6f0349a639a188f0a9b9d402dd5fb47a6308d32b5c6dc",
+        "src/store/operation-scope.ts": "38f7d8ddbe90ae47d00b26594864199b5bd3e97d04329f4604662880caf4920d",
         "src/store/recorded-capture.ts": "1a3d38de253d8a5f4f2967f23696668257aff812f4830e01d9f3da05859d3b77",
         "src/store/recorded-capture/write-touch.ts": "2902f6ee6604c73846e4560accd9fcc932f762bbdf55132fb8e27e771fc93873",
         "src/utils/identity-slot.ts": "e4aa1a230ac9a4f73a709f1f03bf03aecfe3676e7fae5a85bb450d6d315fc355"
@@ -56,10 +64,10 @@
         "src/backend/native-transaction-handle.ts": "890511985709f69918d908eb7c40776d220274241084b79ccc1c252159c34b93",
         "src/backend/node-insert-refusal.ts": "1fd1860abdd459c1aa2db8476550d439ad6a6957610debd230b7c25f101fd49c",
         "src/backend/transaction-decision.ts": "eaa0950819cfdac6e117cb6e788933a68ab299bf5845a8e4d0a9360398f265ad",
-        "src/backend/transaction-gate.ts": "0987e5acb6399ab0f8d657faeaddf677cab70b09d4195c1ff210e84cb2a8f42f",
+        "src/backend/transaction-gate.ts": "04d84fc4b19ec88d30f4e517097231b1b7a8c11c293ffed807d82d97d05fe470",
         "src/store/call-runner.ts": "7c72c7cc8f0edf6f5d09f3eb9c1b7f25c95091260a84b71a516bccc3f930de1c",
         "src/store/native-transaction-state.ts": "8b59398e632d9f69df7e15d13014be35a1a2e2f07539b429f67a9170da8840bc",
-        "src/store/operation-scope.ts": "561b6a0ab6020bc319b6f0349a639a188f0a9b9d402dd5fb47a6308d32b5c6dc",
+        "src/store/operation-scope.ts": "38f7d8ddbe90ae47d00b26594864199b5bd3e97d04329f4604662880caf4920d",
         "src/store/recorded-read-service.ts": "c7da729d1f1dff7045a3143ff06a4cbe30768843326dd94099282bbb3c5849e8",
         "src/store/root-savepoint-units.ts": "192df35ca070916d9a84dcab1bad1aa328f4a1accb739b23f42023c4af0e56e3"
       }

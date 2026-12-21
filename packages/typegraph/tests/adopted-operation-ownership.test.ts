@@ -11,6 +11,7 @@ import {
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
 import { TransactionDoomedError, ValidationError } from "../src/errors";
 import { requireDefined } from "../src/utils/presence";
+import { sqliteTap } from "./formal/session-taps";
 
 describe.each(
   [false, true].flatMap((history) =>
@@ -185,5 +186,78 @@ describe.each(
         }
       },
     );
+  },
+);
+
+// A successful driver return is insufficient to attribute effects. A SQLite
+// trigger can reject the INSERT while retaining the row in the caller's frame.
+it.each([false, true])(
+  "refuses to continue after a caught physical write failure, history=%s",
+  async (history) => {
+    const Item = defineNode("Item", {
+      schema: z.object({ label: z.string().min(1) }),
+    });
+    const graph = defineGraph({
+      id: "adopted_rejection",
+      nodes: { Item: { type: Item } },
+      edges: {},
+    });
+    const { backend, db } = createLocalSqliteBackend();
+    const client = (db as unknown as { $client: Database.Database }).$client;
+    try {
+      const [store] = await createAdapterStoreWithSchema(graph, backend, {
+        history,
+      });
+      client.exec(
+        "CREATE TRIGGER fail_after AFTER INSERT ON typegraph_nodes BEGIN SELECT RAISE(FAIL, 'failed after insert'); END",
+      );
+      client.exec("BEGIN");
+      async function exercise(
+        tx: TransactionContext<typeof graph>,
+      ): Promise<void> {
+        await expect(
+          tx.nodes.Item.create({ label: "" }),
+        ).rejects.toBeInstanceOf(ValidationError);
+        expect(await tx.nodes.Item.count()).toBe(0);
+        await expect(
+          tx.nodes.Item.create({ label: "pending" }),
+        ).rejects.toThrow("failed after insert");
+        expect(
+          client.prepare("SELECT count(*) AS n FROM typegraph_nodes").get(),
+        ).toEqual({ n: 1 });
+        const sent: string[] = [];
+        const detach = sqliteTap(client).attach((statement, execute) => {
+          sent.push(statement);
+          return execute();
+        });
+        try {
+          await expect(tx.nodes.Item.count()).rejects.toBeInstanceOf(
+            TransactionDoomedError,
+          );
+          expect(sent).toEqual([]);
+        } finally {
+          detach();
+        }
+      }
+      let failure: unknown;
+      if (history) {
+        failure = await store
+          .withRecordedTransaction(db, exercise)
+          .catch((error: unknown) => error);
+      } else if ("withTransaction" in store) {
+        await exercise(store.withTransaction(db));
+      } else throw new Error("Expected a plain Store");
+      const doom: unknown = expect.any(TransactionDoomedError);
+      expect(failure).toEqual(history ? doom : undefined);
+      expect(client.inTransaction).toBe(true);
+      client.exec("ROLLBACK");
+      expect(await store.nodes.Item.count()).toBe(0);
+      expect(
+        client.prepare("SELECT id FROM typegraph_recorded_nodes").all(),
+      ).toEqual([]);
+    } finally {
+      if (client.inTransaction) client.exec("ROLLBACK");
+      await backend.close();
+    }
   },
 );
