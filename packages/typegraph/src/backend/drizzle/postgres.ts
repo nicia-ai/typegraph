@@ -5417,7 +5417,7 @@ function createPostgresOperationGroups(constants: PostgresOperationConstants) {
           },
           schemaFenceLockClause: schemaFenceInsertLockClause,
           nodeRowLocks: resolveNodeRowLockPlan(schemaFenceFusionPlan),
-          contributionMaterializer,
+          getContributionMaterializer: () => contributionMaterializer,
           fusion: {
             atomicProgramsAtTransactionScope: true,
             nodeProjectionInsertFusion: true,

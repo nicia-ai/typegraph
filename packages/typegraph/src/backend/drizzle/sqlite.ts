@@ -1156,9 +1156,7 @@ function createSqliteOperationGroups(constants: SqliteOperationConstants) {
           nodeRowLocks: resolveNodeRowLockPlan(
             resolveWriteFencePlan(fenceTarget),
           ),
-          get contributionMaterializer() {
-            return materializerOf(context);
-          },
+          getContributionMaterializer: () => materializerOf(context),
           fusion: { atomicProgramsAtTransactionScope: false },
         }),
       );

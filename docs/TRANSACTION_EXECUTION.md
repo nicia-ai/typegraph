@@ -48,6 +48,16 @@ decorated adopters retain an independent binding with its own holds, even outsid
 Custom ports keep their binding-time snapshot. Reusable recorded methods look up the live capture through
 their own view.
 
+A lazy backend keeps its target in a private field on the exact proxy. Each family of operations keeps
+its shared initialization result on the binding's own context. Long-lived weak maps can keep both sides
+of these cycles alive across minor collections. All module copies use the same private slot for proxy
+identity. A wrapper or prototype child cannot inherit it. Keep development builds at the same registry
+layout within a process. Incompatible layouts refuse to share transaction evidence.
+
+SQLite projection callbacks call a resolver after checking their requirements. A method avoids keeping
+the binding alive through an accessor descriptor. Other consumers, such as vector operations, can still
+request the same contribution service independently.
+
 A statement belongs to the operation that issued it. The gate captures that operation before calling the
 driver and carries it through success and failure. A sibling may start or finish while the result is
 pending. Looking up the active operation again at settlement could lose the write or charge it to a

@@ -22,7 +22,7 @@ const REGISTRY_KEY = typeGraphGlobalSymbol("native-transaction-registry");
 // Bump when the shared record or any of its payloads changes incompatibly.
 // That includes NativeTransactionState as later slices add or reinterpret
 // fields, as well as the kind and meaning of the identity evidence in each map.
-const REGISTRY_LAYOUT = 18;
+const REGISTRY_LAYOUT = 19;
 
 type BundledMemberFunction = (...args: readonly unknown[]) => unknown;
 
@@ -221,7 +221,7 @@ type NativeTransactionRegistry = Readonly<{
    * (`drizzle/execution/transaction-execution.ts`).
    */
   transactionExecutionKey: symbol;
-  lazyTargets: WeakMap<object, object>;
+  lazyTargets: ReturnType<typeof createIdentitySlot<object>>;
   lazyFrozenBundled: WeakSet<object>;
   lazyFrozenMutated: WeakSet<object>;
   lazyFrozenEagerKeys: WeakMap<object, object>;
@@ -404,7 +404,7 @@ function createNativeTransactionRegistry(): NativeTransactionRegistry {
     gateOwnerKey: Symbol("typegraph.gateOwnerOp"),
     lazyStateKey: Symbol("lazyBackendState"),
     transactionExecutionKey: Symbol("transactionExecution"),
-    lazyTargets: new WeakMap<object, object>(),
+    lazyTargets: createIdentitySlot<object>(),
     lazyFrozenBundled: new WeakSet<object>(),
     lazyFrozenMutated: new WeakSet<object>(),
     lazyFrozenEagerKeys: new WeakMap<object, object>(),
@@ -420,6 +420,17 @@ function createNativeTransactionRegistry(): NativeTransactionRegistry {
     Object.defineProperty(registry, key, { enumerable: false });
   }
   return Object.freeze(registry);
+}
+
+function isIdentitySlot(value: unknown): boolean {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "get" in value &&
+    typeof value.get === "function" &&
+    "set" in value &&
+    typeof value.set === "function"
+  );
 }
 
 function isCompatibleRegistry(
@@ -517,12 +528,7 @@ function isCompatibleRegistry(
     "eligibleSchemaFencedInsertBackends" in value &&
     value.eligibleSchemaFencedInsertBackends instanceof WeakSet &&
     "gateViews" in value &&
-    typeof value.gateViews === "object" &&
-    value.gateViews !== null &&
-    "get" in value.gateViews &&
-    typeof value.gateViews.get === "function" &&
-    "set" in value.gateViews &&
-    typeof value.gateViews.set === "function" &&
+    isIdentitySlot(value.gateViews) &&
     "atomicSqlProgramExecutors" in value &&
     typeof value.atomicSqlProgramExecutors === "object" &&
     value.atomicSqlProgramExecutors !== null &&
@@ -550,7 +556,7 @@ function isCompatibleRegistry(
     "transactionExecutionKey" in value &&
     typeof value.transactionExecutionKey === "symbol" &&
     "lazyTargets" in value &&
-    value.lazyTargets instanceof WeakMap &&
+    isIdentitySlot(value.lazyTargets) &&
     "lazyFrozenBundled" in value &&
     value.lazyFrozenBundled instanceof WeakSet &&
     "lazyFrozenMutated" in value &&

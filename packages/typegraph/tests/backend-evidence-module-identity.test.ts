@@ -494,6 +494,14 @@ it("shares lazy identity and dispatches through the target's attached gate acros
       },
     ),
   ).toBe("attached");
+  const wrapped = Proxy.revocable(backend, {});
+  const child = Object.create(backend) as object;
+  for (const other of [wrapped.proxy, child]) {
+    expect(second.isUnmutatedBundledLazyBackend(other)).toBe(false);
+    expect(second.getAttachedLazyBackendGateState(other)).toBeUndefined();
+  }
+  wrapped.revoke();
+  expect(second.getAttachedLazyBackendGateState(wrapped.proxy)).toBeUndefined();
   expect(first.getAttachedLazyBackendGateState(backend)).toBe(gateState);
   expect((backend as { work: () => string }).work()).toBe("wrapped");
 });
