@@ -6241,6 +6241,23 @@ async function executeNodeCreateInternal<G extends GraphDef>(
       );
     };
 
+    // The admission decision predates hooks, validation and any queued
+    // work they start. A fenced insert carries no claims. If the graph
+    // changed, this frame may also lack the required pre-insert lock.
+    // Refuse before either a fresh insert or a tombstone resurrection.
+    if (
+      fuseSchemaFenceInFirstWrite &&
+      (prepared.claimPlan.entries.length > 0 ||
+        prepared.uniqueConstraints.length > 0 ||
+        (getNodeRegistration(ctx.graph, kind).unique?.length ?? 0) > 0)
+    ) {
+      throw new ConfigurationError(
+        "Node constraints changed during schema-fenced creation.",
+        { graphId: ctx.graphId, kind },
+        { suggestion: "Keep graph constraints stable throughout a write." },
+      );
+    }
+
     const existing = prepared.tombstone;
     if (transactionMode === "none")
       assertCreateBoundary(ctx, [prepared], false);

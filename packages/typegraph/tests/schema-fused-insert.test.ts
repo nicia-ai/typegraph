@@ -596,6 +596,120 @@ describe("schema-fenced insert budget", () => {
     }
   });
 
+  it.each([
+    ["root", "synchronous"],
+    ["root", "queued"],
+    ["transaction", "synchronous"],
+    ["transaction", "queued"],
+    ["transaction", "replacement"],
+    ["restore", "synchronous"],
+  ] as const)(
+    "refuses a %s insert if %s validation introduces uniqueness after fence selection",
+    async (route, timing) => {
+      const { backend, db } = createLocalSqliteBackend();
+      const byName = {
+        name: "by_name",
+        fields: ["name"],
+        scope: "kind",
+        collation: "binary",
+      } as const;
+      const unique: (typeof byName)[] = [];
+      let changeConstraints: (() => void) | undefined;
+      const Item = defineNode("Item", {
+        schema: z.object({
+          name: z.string().refine(() => {
+            const change = changeConstraints;
+            changeConstraints = undefined;
+            if (change !== undefined) {
+              if (timing === "synchronous") change();
+              else queueMicrotask(change);
+            }
+            return true;
+          }),
+        }),
+      });
+      const nodes = { Item: { type: Item, unique } };
+      try {
+        const [store] = await createAdapterStoreWithSchema(
+          defineGraph({ id: "late_claim", nodes, edges: {} }),
+          backend,
+        );
+        const seed =
+          route === "restore" ?
+            await store.nodes.Item.create({ name: "seed" })
+          : undefined;
+        if (seed !== undefined) await store.nodes.Item.delete(seed.id);
+        changeConstraints = () => {
+          if (timing === "replacement")
+            nodes.Item = { type: Item, unique: [byName] };
+          else unique.push(byName);
+        };
+        const create =
+          route === "root" ?
+            store.nodes.Item.create({ name: "Alice" })
+          : store.transaction((tx) =>
+              tx.nodes.Item.create(
+                { name: "Alice" },
+                seed === undefined ? undefined : { id: seed.id },
+              ),
+            );
+        await expect(create).rejects.toMatchObject({
+          code: "CONFIGURATION_ERROR",
+          details: { kind: "Item", graphId: "late_claim" },
+        });
+        expect(
+          db.all(sql`SELECT id FROM typegraph_nodes WHERE deleted_at IS NULL`),
+        ).toEqual([]);
+        expect(db.all(sql`SELECT node_id FROM typegraph_node_uniques`)).toEqual(
+          [],
+        );
+
+        // A new call sees the constraint at admission and must own its claim.
+        const item = await store.nodes.Item.create({ name: "Alice" });
+        expect(db.all(sql`SELECT node_id FROM typegraph_node_uniques`)).toEqual(
+          [{ node_id: item.id }],
+        );
+      } finally {
+        await backend.close();
+      }
+    },
+  );
+
+  it("checks the caller's active schema before running validation on an adopted insert", async () => {
+    const { backend, db } = createLocalSqliteBackend();
+    const validate = vi.fn(() => false);
+    const Item = defineNode("Item", {
+      schema: z.object({ name: z.string().refine(validate) }),
+    });
+    try {
+      const [store] = await createAdapterStoreWithSchema(
+        defineGraph({
+          id: "stale_adopted",
+          nodes: { Item: { type: Item } },
+          edges: {},
+        }),
+        backend,
+      );
+      db.run(sql`BEGIN`);
+      try {
+        db.run(sql`UPDATE typegraph_schema_versions SET version = 2`);
+        const tx = store.withTransaction(db);
+        await expect(
+          tx.nodes.Item.create({ name: "Alice" }),
+        ).rejects.toMatchObject({
+          code: "STALE_SCHEMA_VERSION",
+          details: { expected: 1, actual: 2 },
+        });
+        expect(validate).not.toHaveBeenCalled();
+        expect(db.all(sql`SELECT id FROM typegraph_nodes`)).toEqual([]);
+      } finally {
+        db.run(sql`ROLLBACK`);
+      }
+    } finally {
+      await backend.close();
+    }
+  });
+
   it("falls back to the ordinary fence inside a caller-adopted SQLite transaction", async () => {
     const { backend, db } = createLocalSqliteBackend();
     const observed = countAdoptedFallbackStatements(backend);
