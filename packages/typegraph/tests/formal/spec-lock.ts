@@ -28,6 +28,7 @@ import { compareCodePoints } from "../../src/utils/compare";
  */
 export const SPEC_SOURCES = {
   AdoptionLifetime: [
+    "src/backend/drizzle/sqlite.ts",
     "src/backend/drizzle/execution/transaction-execution.ts",
     "src/backend/drizzle/execution/postgres-transaction-session.ts",
     "src/backend/native-transaction-handle.ts",

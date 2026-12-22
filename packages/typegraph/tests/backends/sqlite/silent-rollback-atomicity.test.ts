@@ -1,5 +1,6 @@
 import type BetterSqlite3 from "better-sqlite3";
 import { sql } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/better-sqlite3";
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
@@ -22,6 +23,7 @@ import {
   deriveBackend,
   projectGraphBackend,
 } from "../../../src/backend/derive-backend";
+import { createSqliteBackend } from "../../../src/backend/drizzle/sqlite";
 import { registerSavepointlessSession } from "../../../src/backend/session-savepoint";
 import { createLocalSqliteBackend } from "../../../src/backend/sqlite/local";
 import type { TransactionBackend } from "../../../src/backend/types";
@@ -35,6 +37,7 @@ import {
   openTransactionSession,
 } from "../../../src/store/operation-scope";
 import { requireDefined } from "../../../src/utils/presence";
+import { sqliteTap } from "../../formal/session-taps";
 
 const SilentItem = defineNode("SilentItem", {
   schema: z.object({ name: z.string() }),
@@ -47,7 +50,7 @@ const graph = defineGraph({
 
 /** Observe real preparation, engine reads and statement execution in order. */
 async function trustedWriteEvents(): Promise<readonly string[][]> {
-  const { backend, db } = createLocalSqliteBackend();
+  const { backend: owner, db } = createLocalSqliteBackend();
   const client = (db as unknown as { $client: BetterSqlite3.Database }).$client;
   const events: string[] = [];
   const prepare = client.prepare.bind(client);
@@ -71,7 +74,8 @@ async function trustedWriteEvents(): Promise<readonly string[][]> {
       return Reflect.get(target, property, target) as unknown;
     },
   });
-  Object.defineProperty(db, "$client", { value: countingClient });
+  // The probe and compiled adapter must both observe this client from setup.
+  const backend = createSqliteBackend(drizzle(countingClient));
   try {
     const store = createStore(graph, backend);
     return await store.transaction(async (tx) => {
@@ -84,6 +88,7 @@ async function trustedWriteEvents(): Promise<readonly string[][]> {
   } finally {
     hook.mockRestore();
     await backend.close();
+    await owner.close();
   }
 }
 
@@ -307,25 +312,18 @@ describe("SQLite silent transaction rollback", () => {
     const sqlite = (db as unknown as { $client: BetterSqlite3.Database })
       .$client;
     const [store] = await createAdapterStoreWithSchema(graph, backend);
-    const originalPrepare = sqlite.prepare.bind(sqlite);
-    let dispatchesAfterRollback = 0;
-    Object.defineProperty(sqlite, "prepare", {
-      configurable: true,
-      value: (sqlText: string) => {
-        if (
-          !sqlite.inTransaction &&
-          /^\s*(?:INSERT|UPDATE|DELETE)/i.test(sqlText)
-        ) {
-          dispatchesAfterRollback += 1;
-        }
-        return originalPrepare(sqlText);
-      },
+    // Observe execution itself, including warm statements that skip prepare.
+    const sent: string[] = [];
+    const detach = sqliteTap(sqlite).attach((statement, execute) => {
+      sent.push(statement);
+      return execute();
     });
     try {
       sqlite.exec("BEGIN");
       const adopted = store.withTransaction(db);
       sqlite.exec("ROLLBACK");
-      dispatchesAfterRollback = 0;
+      expect(sent.at(-1)).toBe("ROLLBACK");
+      sent.length = 0;
       const refusal = await adopted.nodes.SilentItem.create(
         { name: "later" },
         { id: "adopted-later" },
@@ -334,11 +332,13 @@ describe("SQLite silent transaction rollback", () => {
         (error: unknown) => error,
       );
       expect(refusal).toBeInstanceOf(TransactionDoomedError);
-      expect(dispatchesAfterRollback).toBe(0);
+      expect(sent).toEqual([]);
       expect(
         await store.nodes.SilentItem.getById(asNodeId("adopted-later")),
       ).toBeUndefined();
     } finally {
+      detach();
+      if (sqlite.inTransaction) sqlite.exec("ROLLBACK");
       await backend.close();
     }
   });

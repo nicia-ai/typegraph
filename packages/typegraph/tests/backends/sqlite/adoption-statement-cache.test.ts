@@ -63,14 +63,14 @@ describe("SQLite adopted statement cache", () => {
   });
 
   it.each([false, true])(
-    "reuses warmed statements across manual adoptions with history %s",
+    "reuses warmed statements by default across manual adoptions with history %s",
     async (history) => {
       const sqlite = new Database(":memory:");
       try {
-        // Observe preparation without changing the opted-in callable after binding.
+        // Observe preparation without changing the captured callable after binding.
         const prepare = vi.spyOn(sqlite, "prepare");
         const db = drizzle(sqlite);
-        const backend = createSqliteBackend(db, stableOptions);
+        const backend = createSqliteBackend(db);
         const [plainStore] =
           history ? [] : await createAdapterStoreWithSchema(graph, backend);
         const [historyStore] =
@@ -135,8 +135,11 @@ describe("SQLite adopted statement cache", () => {
     },
   );
 
-  it("retains fresh preparations when the option is omitted", async () => {
-    const { backend, db } = createLocalSqliteBackend({ fulltext: false });
+  it("retains fresh preparations with the per-adoption option", async () => {
+    const { backend, db } = createLocalSqliteBackend({
+      fulltext: false,
+      adoptionStatementCache: "per-adoption",
+    });
     const sqlite = rawClient(db);
     const prepare = vi.spyOn(sqlite, "prepare");
     try {
@@ -154,9 +157,173 @@ describe("SQLite adopted statement cache", () => {
     }
   });
 
+  it("honors a per-adoption hook that rolls back a subsequent call with identical SQL", async () => {
+    const sqlite = new Database(":memory:");
+    try {
+      const db = drizzle(sqlite);
+      const prepare = sqlite.prepare.bind(sqlite);
+      let attempts = 0;
+      vi.spyOn(sqlite, "prepare").mockImplementation((text) => {
+        const statement = prepare(text);
+        if (
+          text.includes('INSERT INTO "typegraph_nodes"') &&
+          ++attempts === 2
+        ) {
+          sqlite.exec("ROLLBACK");
+        }
+        return statement;
+      });
+      const backend = createSqliteBackend(db, {
+        adoptionStatementCache: "per-adoption",
+      });
+      await createAdapterStoreWithSchema(graph, backend);
+      function write(id: string) {
+        return manualTransaction(sqlite, () =>
+          backend.adoptTransaction(db).insertNode(nodeInput(id)),
+        );
+      }
+      await write("keep");
+      await expect(write("refuse")).rejects.toBeInstanceOf(
+        TransactionDoomedError,
+      );
+      expect(attempts).toBe(2);
+      expect(sqlite.inTransaction).toBe(false);
+      expect(sqlite.prepare("SELECT id FROM typegraph_nodes").all()).toEqual([
+        { id: "keep" },
+      ]);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it("keeps preparations local when a forwarding client does not own its statements", async () => {
+    const sqlite = new Database(":memory:");
+    try {
+      const prepare = vi.spyOn(sqlite, "prepare");
+      const forward = sqlite.prepare.bind(sqlite);
+      const client = new Proxy(sqlite, {
+        get(target, property): unknown {
+          return property === "prepare" ? forward : (
+              Reflect.get(target, property, target)
+            );
+        },
+      });
+      const db = drizzle(client);
+      expect(() => createSqliteBackend(db, stableOptions)).toThrow(
+        ConfigurationError,
+      );
+      const backend = createSqliteBackend(db);
+      await createAdapterStoreWithSchema(graph, backend);
+      prepare.mockClear();
+      for (const id of ["one", "two"]) {
+        await manualTransaction(sqlite, () =>
+          backend.adoptTransaction(db).insertNode(nodeInput(id)),
+        );
+      }
+      expect(
+        prepare.mock.calls.filter(([sql]) =>
+          sql.includes('INSERT INTO "typegraph_nodes"'),
+        ),
+      ).toHaveLength(2);
+      expect(
+        sqlite.prepare("SELECT id FROM typegraph_nodes ORDER BY id").all(),
+      ).toEqual([{ id: "one" }, { id: "two" }]);
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it("keeps a private cache when a caller transaction precludes the setup probe", async () => {
+    const sqlite = new Database(":memory:");
+    try {
+      const db = drizzle(sqlite);
+      await createAdapterStoreWithSchema(graph, createSqliteBackend(db));
+      const prepare = vi.spyOn(sqlite, "prepare");
+      sqlite.exec("BEGIN");
+      expect(() => createSqliteBackend(db, stableOptions)).toThrow(
+        ConfigurationError,
+      );
+      const backend = createSqliteBackend(db);
+      expect(prepare).not.toHaveBeenCalled();
+      sqlite.exec("ROLLBACK");
+      for (const id of ["one", "two"]) {
+        prepare.mockClear();
+        await manualTransaction(sqlite, () =>
+          backend.adoptTransaction(db).insertNode(nodeInput(id)),
+        );
+        expect(
+          prepare.mock.calls.some(([sql]) =>
+            sql.includes('INSERT INTO "typegraph_nodes"'),
+          ),
+        ).toBe(true);
+      }
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it("keeps preparation local if a wrapper cannot expose its client descriptor", async () => {
+    const sqlite = new Database(":memory:");
+    try {
+      const prepare = vi.spyOn(sqlite, "prepare");
+      const db = new Proxy(drizzle(sqlite), {
+        getOwnPropertyDescriptor(target, property) {
+          if (property === "$client") throw new Error("opaque client");
+          return Reflect.getOwnPropertyDescriptor(target, property);
+        },
+      });
+      const backend = createSqliteBackend(db);
+      expect(() => createSqliteBackend(db, stableOptions)).toThrow(
+        ConfigurationError,
+      );
+      await createAdapterStoreWithSchema(graph, backend);
+      for (const id of ["one", "two"]) {
+        prepare.mockClear();
+        await manualTransaction(sqlite, () =>
+          backend.adoptTransaction(db).insertNode(nodeInput(id)),
+        );
+        expect(
+          prepare.mock.calls.some(([sql]) =>
+            sql.includes('INSERT INTO "typegraph_nodes"'),
+          ),
+        ).toBe(true);
+      }
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  it("keeps another Drizzle wrapper over the same connection out of the default cache", async () => {
+    const sqlite = new Database(":memory:");
+    try {
+      const prepare = vi.spyOn(sqlite, "prepare");
+      const db = drizzle(sqlite);
+      const other = drizzle(sqlite);
+      const backend = createSqliteBackend(db);
+      await createAdapterStoreWithSchema(graph, backend);
+      const counts: number[] = [];
+      for (const handle of [db, db, other, other, db]) {
+        prepare.mockClear();
+        await manualTransaction(sqlite, () =>
+          backend
+            .adoptTransaction(handle)
+            .insertNode(nodeInput(String(counts.length))),
+        );
+        counts.push(
+          prepare.mock.calls.filter(([text]) =>
+            text.includes('INSERT INTO "typegraph_nodes"'),
+          ).length,
+        );
+      }
+      expect(counts).toEqual([1, 0, 1, 1, 0]);
+    } finally {
+      sqlite.close();
+    }
+  });
+
   it("retains fresh preparations for adoption of a separate callback handle", async () => {
     const prepare = vi.spyOn(Database.prototype, "prepare");
-    const { backend, db } = createLocalSqliteBackend(stableOptions);
+    const { backend, db } = createLocalSqliteBackend({ fulltext: false });
     try {
       for (const id of ["first", "second"]) {
         await backend.transactionWithNative(async (_target, native) => {
@@ -173,7 +340,7 @@ describe("SQLite adopted statement cache", () => {
 
   it("keeps the cached statement separate from a detached member's lifetime", async () => {
     const prepare = vi.spyOn(Database.prototype, "prepare");
-    const { backend, db } = createLocalSqliteBackend(stableOptions);
+    const { backend, db } = createLocalSqliteBackend({ fulltext: false });
     const sqlite = rawClient(db);
     try {
       const staleInsert = await manualTransaction(sqlite, async () => {
@@ -295,35 +462,38 @@ describe("SQLite adopted statement cache", () => {
     }
   });
 
-  it("refuses a changed prepare on the original Drizzle database before the next adoption", async () => {
-    const sqlite = new Database(":memory:");
-    try {
-      const db = drizzle(sqlite);
-      const backend = createSqliteBackend(db, stableOptions);
-      const [store] = await createAdapterStoreWithSchema(graph, backend);
-      await manualTransaction(sqlite, () =>
-        store.withTransaction(db).nodes.Item.create({ label: "warm" }),
-      );
-
-      sqlite.exec("BEGIN");
-      const replacedPrepare = vi.spyOn(sqlite, "prepare");
-      const sent: string[] = [];
-      const detach = sqliteTap(sqlite).attach((statement, execute) => {
-        sent.push(statement);
-        return execute();
-      });
+  it.each([{}, stableOptions])(
+    "refuses a changed prepare on the original Drizzle database before the next adoption (%o)",
+    async (options) => {
+      const sqlite = new Database(":memory:");
       try {
-        expect(() => store.withTransaction(db)).toThrow(ConfigurationError);
-        expect(sent).toEqual([]);
-        expect(replacedPrepare).not.toHaveBeenCalled();
+        const db = drizzle(sqlite);
+        const backend = createSqliteBackend(db, options);
+        const [store] = await createAdapterStoreWithSchema(graph, backend);
+        await manualTransaction(sqlite, () =>
+          store.withTransaction(db).nodes.Item.create({ label: "warm" }),
+        );
+
+        sqlite.exec("BEGIN");
+        const replacedPrepare = vi.spyOn(sqlite, "prepare");
+        const sent: string[] = [];
+        const detach = sqliteTap(sqlite).attach((statement, execute) => {
+          sent.push(statement);
+          return execute();
+        });
+        try {
+          expect(() => store.withTransaction(db)).toThrow(ConfigurationError);
+          expect(sent).toEqual([]);
+          expect(replacedPrepare).not.toHaveBeenCalled();
+        } finally {
+          detach();
+          sqlite.exec("ROLLBACK");
+        }
       } finally {
-        detach();
-        sqlite.exec("ROLLBACK");
+        sqlite.close();
       }
-    } finally {
-      sqlite.close();
-    }
-  });
+    },
+  );
 
   it("refuses a changed native client on the original Drizzle database", async () => {
     const sqlite = new Database(":memory:");
@@ -349,13 +519,31 @@ describe("SQLite adopted statement cache", () => {
     }
   });
 
-  it("refuses disabled interactive transactions", () => {
+  it.each(["stable-connection", "per-adoption"] as const)(
+    "refuses explicit %s with disabled interactive transactions",
+    (adoptionStatementCache) => {
+      const sqlite = new Database(":memory:");
+      try {
+        expect(() =>
+          createSqliteBackend(drizzle(sqlite), {
+            adoptionStatementCache,
+            capabilities: { execution: { interactiveTransactions: false } },
+          }),
+        ).toThrow(ConfigurationError);
+      } finally {
+        sqlite.close();
+      }
+    },
+  );
+
+  it("refuses per-adoption when a capability override contradicts the transaction mode", () => {
     const sqlite = new Database(":memory:");
     try {
       expect(() =>
         createSqliteBackend(drizzle(sqlite), {
-          ...stableOptions,
-          capabilities: { execution: { interactiveTransactions: false } },
+          adoptionStatementCache: "per-adoption",
+          executionProfile: { transactionMode: "none" },
+          capabilities: { execution: { interactiveTransactions: true } },
         }),
       ).toThrow(ConfigurationError);
     } finally {
@@ -408,11 +596,16 @@ describe("SQLite adopted statement cache", () => {
     }
   });
 
-  it("refuses the opt-in on libSQL at construction", () => {
+  it("keeps the default and per-adoption available on libSQL and refuses explicit reuse", () => {
     const libsql = createClient({ url: "file::memory:" });
     try {
+      const db = drizzleLibsql(libsql);
+      expect(() => createSqliteBackend(db)).not.toThrow();
+      expect(() =>
+        createSqliteBackend(db, { adoptionStatementCache: "per-adoption" }),
+      ).not.toThrow();
       expect(() => {
-        createSqliteBackend(drizzleLibsql(libsql), stableOptions);
+        createSqliteBackend(db, stableOptions);
       }).toThrow(ConfigurationError);
     } finally {
       libsql.close();

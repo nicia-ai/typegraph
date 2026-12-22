@@ -5549,7 +5549,7 @@ type LineageSession = Pick<TransactionBackend, "execute" | "executeRaw">;
 
 // @public
 export type LocalSqliteBackendOptions = Readonly<{
-    adoptionStatementCache?: "stable-connection";
+    adoptionStatementCache?: "stable-connection" | "per-adoption";
     schemaProvisioning?: SchemaProvisioning;
     path?: string;
     openMode?: LocalSqliteOpenMode;

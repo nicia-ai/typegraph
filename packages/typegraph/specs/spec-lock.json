@@ -5,6 +5,7 @@
       "files": {
         "src/backend/drizzle/execution/postgres-transaction-session.ts": "5a723c0f335e8ec3049bef5ff1a74296352b7c8978f088ea988d059c4955c199",
         "src/backend/drizzle/execution/transaction-execution.ts": "9105832bf977548f722544554de4a69abb265c2ccbb03bd4de0dca0038fc2d52",
+        "src/backend/drizzle/sqlite.ts": "5baffa0b814cc384761c9cb84e093d30922b8974a1f1b66a03e054438daf0103",
         "src/backend/native-transaction-handle.ts": "1cfbea6d438c98991fb357bc1cf129fb9ee5f5cffee496be3f7a9576ab72a840",
         "src/backend/transaction-gate.ts": "9fc35c31d08e716cdc68293f9c88c00c7ac193aa903e8c416bf4fa6069a87f35",
         "src/store/operation-scope.ts": "38f7d8ddbe90ae47d00b26594864199b5bd3e97d04329f4604662880caf4920d",
@@ -17,13 +18,13 @@
         "src/backend/drizzle/execution/handle-dispatch.ts": "40899c1198d674440c9339a8d25f04637433117eaac2dcc70e9e6638d601809c",
         "src/backend/drizzle/execution/postgres-execution.ts": "d4ecde6dd3c77298e0813c6214a1125429e83a747ad2eaeff0dffdc5aa76da75",
         "src/backend/drizzle/execution/postgres-transaction-session.ts": "5a723c0f335e8ec3049bef5ff1a74296352b7c8978f088ea988d059c4955c199",
-        "src/backend/drizzle/execution/sqlite-execution.ts": "5db66b27f5bd6a38e5e9326e44bef59ddfb8152d70e218f9206ade1dfe19bc2f",
+        "src/backend/drizzle/execution/sqlite-execution.ts": "c0fea825a57093ac7fa917050b4a469a7f54c91b82931db5aa7c4ba3f5130ed6",
         "src/backend/drizzle/execution/statement-queue.ts": "ebebe2c917aef852999b006aeba6029aab83378a21cf6b0d925c6298614c38fc",
         "src/backend/drizzle/execution/transaction-execution.ts": "9105832bf977548f722544554de4a69abb265c2ccbb03bd4de0dca0038fc2d52",
         "src/backend/native-transaction-handle.ts": "1cfbea6d438c98991fb357bc1cf129fb9ee5f5cffee496be3f7a9576ab72a840",
         "src/backend/postgres/pglite.ts": "0f3529c85599930ce9897c6f735fede04bf4b65971ef011a10dd3b2300032498",
         "src/backend/serialized-execution-queue.ts": "d543f7ebdca322e00a06844835a4741ca77b2b1160ae86b5c203932fc2e0991b",
-        "src/backend/sqlite/local.ts": "5aece8f9c226b5503ae8ba334910635a9ed8a52939ed3586304d92d49f865666",
+        "src/backend/sqlite/local.ts": "49d907564141a2de52400815e6d526bbabb3eca04e643440eac437467505fe78",
         "src/backend/transaction-resource.ts": "b28aad935e199f4b963d59af7bb11e928a208c09fca5f789e2b9e042aecf4d7d"
       }
     },
@@ -61,7 +62,7 @@
     "TransactionSession": {
       "files": {
         "src/backend/drizzle/execution/handle-dispatch.ts": "40899c1198d674440c9339a8d25f04637433117eaac2dcc70e9e6638d601809c",
-        "src/backend/drizzle/execution/sqlite-execution.ts": "5db66b27f5bd6a38e5e9326e44bef59ddfb8152d70e218f9206ade1dfe19bc2f",
+        "src/backend/drizzle/execution/sqlite-execution.ts": "c0fea825a57093ac7fa917050b4a469a7f54c91b82931db5aa7c4ba3f5130ed6",
         "src/backend/drizzle/execution/transaction-execution.ts": "9105832bf977548f722544554de4a69abb265c2ccbb03bd4de0dca0038fc2d52",
         "src/backend/native-transaction-handle.ts": "1cfbea6d438c98991fb357bc1cf129fb9ee5f5cffee496be3f7a9576ab72a840",
         "src/backend/node-insert-refusal.ts": "1fd1860abdd459c1aa2db8476550d439ad6a6957610debd230b7c25f101fd49c",

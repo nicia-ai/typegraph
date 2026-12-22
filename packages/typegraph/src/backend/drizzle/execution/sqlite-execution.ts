@@ -115,6 +115,7 @@ export type DurableObjectStorageClient = Readonly<{
 type SqliteHostedPlatform = "d1" | "durable-object";
 
 type SessionLike = Readonly<{
+  client?: unknown;
   constructor?: Readonly<{
     name?: string;
   }>;
@@ -158,6 +159,10 @@ export type SqliteExecutionProfileHints = Readonly<{
 
 type SqliteExecutionAdapterOptions = Readonly<{
   rootQueue?: ConnectionQueue;
+  /** The connection whose live flag authorizes this compiled adapter. */
+  expectedConnection?: object | undefined;
+  /** Receives the client verified by the existing root preparation probe. */
+  preparationProbe?: { client?: object } | undefined;
   skipProbes?: boolean;
   profileHints?: SqliteExecutionProfileHints;
   statementCacheMax?: number;
@@ -546,6 +551,7 @@ function detectMaxBindParameters(
   sqliteClient: SqliteClientWithPrepare | undefined,
   hardMaxBindParameters: number | undefined,
   probeExecution: Execution | undefined,
+  preparationProbe: SqliteExecutionAdapterOptions["preparationProbe"],
 ): number {
   if (hardMaxBindParameters !== undefined) return hardMaxBindParameters;
   if (sqliteClient === undefined || probeExecution === undefined) {
@@ -554,9 +560,20 @@ function detectMaxBindParameters(
   try {
     // Adapter construction: read-only probes on the client itself.
     const compiled = parseCompiledMaxVariableNumber(
-      admitThenDispatch(probeExecution, "read", () =>
-        sqliteClient.prepare("PRAGMA compile_options").all(),
-      ),
+      admitThenDispatch(probeExecution, "read", () => {
+        const sqlText = "PRAGMA compile_options";
+        const statement = sqliteClient.prepare(sqlText);
+        const rows = statement.all();
+        // A forwarding client may expose every better-sqlite3 method while
+        // returning statements that name a different physical connection.
+        if (
+          preparationProbe !== undefined &&
+          isStatementFor(statement, sqliteClient, sqlText)
+        ) {
+          preparationProbe.client = sqliteClient;
+        }
+        return rows;
+      }),
     );
     if (compiled !== undefined) return compiled;
     const isModern = hasModernBindLimitByVersion(
@@ -705,12 +722,40 @@ export function assertSqliteAdoptionCachePolicy(
   interactiveTransactions: boolean | undefined,
 ): void {
   if (policy === undefined) return;
-  if (policy !== "stable-connection" || interactiveTransactions === false) {
+  if (
+    (policy !== "stable-connection" && policy !== "per-adoption") ||
+    interactiveTransactions === false
+  ) {
     throw new ConfigurationError(
-      'adoptionStatementCache requires "stable-connection" and enabled interactive transactions.',
+      'adoptionStatementCache requires "stable-connection" or "per-adoption" and enabled interactive transactions.',
       { option: "adoptionStatementCache" },
     );
   }
+}
+
+// Neither an accessor nor an opaque driver object can establish ownership.
+// Discovering a reuse opportunity must not invoke a caller's getter.
+function hasOwnDataValue(
+  target: object,
+  key: string,
+  expected: object | string,
+): boolean {
+  try {
+    return Object.getOwnPropertyDescriptor(target, key)?.value === expected;
+  } catch {
+    return false;
+  }
+}
+
+function isStatementFor(
+  prepared: PreparedAllStatement,
+  client: SqliteClientWithPrepare,
+  sqlText: string,
+): boolean {
+  return (
+    hasOwnDataValue(prepared, "database", client) &&
+    hasOwnDataValue(prepared, "source", sqlText)
+  );
 }
 
 export function createSqliteAdoptionCache(
@@ -720,37 +765,54 @@ export function createSqliteAdoptionCache(
   profile: SqliteExecutionProfile,
   interactiveTransactions: boolean,
 ): SqliteAdoptionCache | undefined {
-  assertSqliteAdoptionCachePolicy(policy, interactiveTransactions);
-  if (policy === undefined) return;
-  const client = resolveSqliteClient(db);
+  assertSqliteAdoptionCachePolicy(
+    policy,
+    interactiveTransactions && profile.transactionMode !== "none",
+  );
+  if (policy === "per-adoption") return;
+
+  // A root with a detected transaction probe is the only candidate for
+  // cross-adoption reuse. In particular, do not probe an arbitrary wrapper's
+  // $client again just to discover that its connection cannot be pinned.
+  const client =
+    (
+      connection !== undefined &&
+      interactiveTransactions &&
+      profile.isSync &&
+      profile.supportsCompiledExecution &&
+      profile.transactionMode === "sql" &&
+      hasOwnDataValue(db, "$client", connection)
+    ) ?
+      resolveSqliteClient(db)
+    : undefined;
   if (
-    !profile.isSync ||
-    !profile.supportsCompiledExecution ||
-    profile.transactionMode !== "sql" ||
     client === undefined ||
     client !== connection ||
-    Object.getOwnPropertyDescriptor(db, "$client")?.value !== client ||
     !isBetterSqlite3Client(client)
   ) {
+    if (policy === undefined) return;
     throw new ConfigurationError(
-      'adoptionStatementCache requires "stable-connection" on a synchronous better-sqlite3 database with SQL transactions.',
+      'adoptionStatementCache requires "stable-connection" on a synchronous better-sqlite3 database with SQL transactions and verified statement ownership.',
       { option: "adoptionStatementCache" },
     );
   }
 
-  // Hidden client settings and state inside prepare cannot be inspected.
-  // The explicit opt-in covers those. Reject observable identity changes.
-  const entries = new Map<string, PreparedAllStatement>();
+  // The stable-connection contract covers hidden settings and the behavior
+  // of prepare. Pin observable identities now, but allocate the LRU only if
+  // this backend actually adopts its original database.
+  let entries: Map<string, PreparedAllStatement> | undefined;
   const cache = {
     clear() {
-      entries.clear();
+      entries?.clear();
     },
   };
   adoptionStatements.set(cache, {
     db,
     client,
     prepare: client.prepare,
-    entries,
+    get entries() {
+      return (entries ??= new Map<string, PreparedAllStatement>());
+    },
   });
   return cache;
 }
@@ -764,10 +826,10 @@ function openAdoptionStatements(
   if (
     owner?.db !== db ||
     owner.client !== client ||
-    Object.getOwnPropertyDescriptor(db, "$client")?.value !== client ||
+    !hasOwnDataValue(db, "$client", client) ||
     client.prepare !== owner.prepare
   ) {
-    owner?.entries.clear();
+    if (owner !== undefined) cache.clear();
     throw new ConfigurationError(
       "adoptionStatementCache requires the original connection and prepare method.",
       { option: "adoptionStatementCache" },
@@ -787,13 +849,7 @@ function checkedStatement(
   owner: AdoptionStatements | undefined,
   afterPrepare: (() => void) | undefined,
 ): PreparedAllStatement {
-  if (
-    owner !== undefined &&
-    (!("database" in prepared) ||
-      prepared.database !== owner.client ||
-      !("source" in prepared) ||
-      prepared.source !== sqlText)
-  ) {
+  if (owner !== undefined && !isStatementFor(prepared, owner.client, sqlText)) {
     throw new ConfigurationError(
       "adoptionStatementCache requires a native statement for the requested SQL on the original connection.",
       { option: "adoptionStatementCache" },
@@ -916,17 +972,19 @@ export function lendSqliteAdapter(
         handle: AnySqliteDatabase,
         profileHints: SqliteExecutionProfileHints,
         adoptionCache: SqliteAdoptionCache | undefined,
+        expectedConnection?: object | undefined,
       ]
 ): SqliteAdapterLoan {
   // An opening over a private handle has no root adapter to suspend.
   // Select by the caller's explicit arguments, never by driver properties.
-  if (source.length === 3) {
-    const [handle, profileHints, adoptionCache] = source;
+  if (source.length !== 1) {
+    const [handle, profileHints, adoptionCache, expectedConnection] = source;
     return buildAdapter(
       handle,
       {
         profileHints,
         adoptionCache,
+        expectedConnection,
         scope: { kind: "opening-transaction" },
         // A caller-owned opening has not earned admission to issue probes.
         skipProbes: true,
@@ -1316,6 +1374,20 @@ function buildAdapter(
     probeExecution,
   );
   const sqliteClient = isSync ? resolveSqliteClient(db) : undefined;
+  if (options.expectedConnection !== undefined) {
+    // A Drizzle transaction handle can lack $client. Its uncompiled route
+    // uses session.client, which must agree with the live connection too.
+    const sessionClient = (db as DatabaseWithSession).session?.client;
+    if (
+      (sqliteClient ?? sessionClient) !== options.expectedConnection ||
+      (sessionClient !== undefined &&
+        sessionClient !== options.expectedConnection)
+    ) {
+      throw new ConfigurationError(
+        "SQLite execution and the transaction probe require the same connection.",
+      );
+    }
+  }
   const transactionMode = detectTransactionMode(
     profileHints,
     isSync,
@@ -1329,6 +1401,7 @@ function buildAdapter(
     sqliteClient,
     hardMaxBindParameters,
     probeExecution,
+    options.preparationProbe,
   );
   const orderedAggregates = detectOrderedAggregates(
     sqliteClient,

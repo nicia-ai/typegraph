@@ -104,29 +104,45 @@ throws `StoreNotInitializedError`.
 
 ### Reusing statements across caller transactions
 
-By default each adoption gets a fresh statement cache. If you frequently open transactions yourself
-on a single synchronous better-sqlite3 connection, you can reuse up to 256 prepared statements per
-backend across adoptions.
+TypeGraph reuses up to 256 prepared statements per backend by default when you adopt the original
+Drizzle database on an eligible synchronous `better-sqlite3` connection with interactive transactions
+enabled. Construct the backend while the connection is idle so the setup probe can verify that the
+client owns its statements. If the probe cannot establish ownership, the default keeps a fresh cache
+per adoption and explicit stable mode refuses construction. Use the original `db` with `store.withTransaction(db)` or
+`store.withRecordedTransaction(db, callback)` inside your open transaction. Separate transaction
+handles, additional Drizzle wrappers and other drivers get a fresh cache per adoption by default.
+
+If you wrap a native client, pass the wrapper to Drizzle when you create the database. Replacing
+only `db.$client` can leave the Drizzle session on a different client. TypeGraph refuses a detected
+mismatch before dispatch, including in `"per-adoption"` mode.
+
+Set `adoptionStatementCache: "per-adoption"` to get a fresh cache per adoption on any supported
+interactive driver. Use it if your application changes statement settings or preparation hooks during
+the backend's lifetime, including between transactions, or needs a hook to run on the first
+preparation of each SQL statement in each adoption.
 
 ```typescript
 const { backend, db } = createLocalSqliteBackend({
   path: "./app.db",
-  adoptionStatementCache: "stable-connection",
+  adoptionStatementCache: "per-adoption",
 });
 ```
 
-For an existing connection, use `createSqliteBackend(db, { adoptionStatementCache: "stable-connection" })`.
-Use the original Drizzle `db` with `store.withTransaction(db)` or
-`store.withRecordedTransaction(db, callback)` inside your open transaction. Await all work before
-committing or rolling back. You retain responsibility for settlement. Each adoption still checks
-transaction liveness. Separate transaction handles and wrappers get their own fresh caches.
+Both factories accept `adoptionStatementCache: "stable-connection"` to explicitly require an
+eligible connection. Reuse requires a synchronous `better-sqlite3` database with the original native
+client, observable open-transaction state and SQL transaction support. The factories raise
+`ConfigurationError` when explicit stable mode is unsupported or either explicit mode is selected
+with interactive transactions disabled. A stable-cache adoption
+raises `ConfigurationError` if the client or its `prepare` method has changed. Keep the same client,
+preparation behavior and statement settings, including `defaultSafeIntegers` and row modes, for the
+backend's lifetime. TypeGraph checks the identity of `prepare`. The caller controls changes inside a
+hook and to driver settings. On a cache miss, `prepare` must return an unbound native statement for
+the requested SQL on the original connection.
 
-Interactive transactions must be enabled. Opt in only if `prepare` returns an unbound native
-statement for the requested SQL on the original connection and no hook depends on how often it runs.
-Keep the same client, preparation behavior and statement settings, including `defaultSafeIntegers`
-and row modes, for the backend's lifetime. Recreate the backend if any of these change.
-TypeGraph rejects an unsupported driver or a changed client or `prepare` method on adoption with
-`ConfigurationError`. It cannot detect changes inside a hook or to driver settings.
+Each execution still uses the adopted transaction's own admission and liveness checks. SQLite can
+report whether a transaction is open. A raw commit or rollback followed by a new `BEGIN` between
+checks can escape that observation. Await all adopted work before committing or rolling back the
+caller-owned transaction.
 
 ### Manual Setup
 
@@ -261,7 +277,7 @@ Creates a SQLite backend with automatic database and schema setup.
 ```typescript
 function createLocalSqliteBackend(options?: {
   path?: string; // Database path, defaults to ":memory:"
-  adoptionStatementCache?: "stable-connection";
+  adoptionStatementCache?: "stable-connection" | "per-adoption";
   openMode?: "create" | "existing";
   tables?: SqliteTables;
   /**
@@ -285,7 +301,7 @@ Creates a SQLite backend from an existing Drizzle database instance. Pass `vecto
 function createSqliteBackend(
   db: BetterSQLite3Database,
   options?: {
-    adoptionStatementCache?: "stable-connection";
+    adoptionStatementCache?: "stable-connection" | "per-adoption";
     tables?: SqliteTables;
     /**
      * Override the fulltext strategy. Defaults to `fts5Strategy` (SQLite's

@@ -680,13 +680,14 @@ async function observeAdoptions(
   eager: boolean,
   callerOwned: boolean,
   corruptUpdate = false,
-  preparation?: "fresh" | "stable-connection",
+  preparation?: "per-adoption",
 ) {
   traceIds.begin("adoption");
   const owner = createLocalSqliteBackend();
   const { db } = owner;
   const client = (db as unknown as { $client: Database.Database }).$client;
   const events: WriteShapeEvent[] = [];
+  const prepare = vi.spyOn(client, "prepare");
   function observeStatements() {
     recordSqliteDriver(
       client,
@@ -696,16 +697,19 @@ async function observeAdoptions(
       },
     );
   }
-  // The opt-in snapshots the receiving driver's prepare method. Install
-  // the same recorder before creating either comparison backend.
-  if (preparation !== undefined) observeStatements();
+  // The default snapshots prepare for direct adoption. Install the recorder
+  // before creating that backend so every execution on a reused statement
+  // is recorded, including runs after the first transaction ends.
+  if (callerOwned) observeStatements();
   const backend =
-    preparation === undefined ?
-      owner.backend
-    : createSqliteBackend(
+    callerOwned ?
+      createSqliteBackend(
         db,
-        preparation === "fresh" ? {} : { adoptionStatementCache: preparation },
-      );
+        preparation === undefined ?
+          {}
+        : { adoptionStatementCache: preparation },
+      )
+    : owner.backend;
   const register = trustRegistry.registerStoreAdoptionHolds;
   const registrations = vi.spyOn(trustRegistry, "registerStoreAdoptionHolds");
   if (corruptUpdate) {
@@ -763,8 +767,9 @@ async function observeAdoptions(
       { value: 0 },
       { id: "anchor" },
     );
-    if (preparation === undefined) observeStatements();
+    if (!callerOwned) observeStatements();
     events.length = 0;
+    prepare.mockClear();
     for (const [index, step] of steps.entries()) {
       const id = `item-${index}`;
       try {
@@ -799,6 +804,9 @@ async function observeAdoptions(
       { events, outcome: { status: "ok", summary: undefined } },
       [],
     );
+    const updatePreparations = prepare.mock.calls.filter(([source]) =>
+      /^\s*UPDATE "typegraph_nodes"\s/i.test(source),
+    ).length;
     const nodes = await store.nodes.Item.find();
     const edges = await store.edges.links.find();
     return {
@@ -818,6 +826,7 @@ async function observeAdoptions(
       },
       eagerBindings: oracle.eagerBindings - start,
       inPlaceBindings: registrations.mock.calls.length,
+      updatePreparations,
     };
   } finally {
     registrations.mockRestore();
@@ -882,7 +891,7 @@ it("detects a wrong update argument in a private adoption binding", async () => 
 });
 
 it.each([false, true])(
-  "matches fresh preparations across caller rollbacks and repeated bindings with history=%s",
+  "matches per-adoption preparation across caller rollbacks and repeated bindings with history=%s",
   async (history) => {
     await fc.assert(
       fc.asyncProperty(
@@ -900,15 +909,12 @@ it.each([false, true])(
             false,
             true,
             false,
-            "fresh",
+            "per-adoption",
           );
-          const retained = await observeAdoptions(
-            steps,
-            history,
-            false,
-            true,
-            false,
-            "stable-connection",
+          const retained = await observeAdoptions(steps, history, false, true);
+          expect(retained.updatePreparations).toBeGreaterThan(0);
+          expect(retained.updatePreparations).toBeLessThan(
+            fresh.updatePreparations,
           );
           expect(retained.statements).toEqual(fresh.statements);
           expect(retained.state).toEqual(fresh.state);
@@ -930,16 +936,11 @@ it("detects a corrupted update on a reused prepared statement", async () => {
     false,
     true,
     false,
-    "fresh",
+    "per-adoption",
   );
-  const corrupt = await observeAdoptions(
-    steps,
-    true,
-    false,
-    true,
-    true,
-    "stable-connection",
-  );
+  const corrupt = await observeAdoptions(steps, true, false, true, true);
+  expect(corrupt.updatePreparations).toBeGreaterThan(0);
+  expect(corrupt.updatePreparations).toBeLessThan(fresh.updatePreparations);
   expect(corrupt.statements).not.toEqual(fresh.statements);
   expect(corrupt.state.nodes).toContainEqual({
     id: "item-1",

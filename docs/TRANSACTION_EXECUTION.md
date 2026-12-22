@@ -141,16 +141,29 @@ fused command before dispatch to check the whole portable fallback.
 
 ### Prepared statements and transaction authority
 
-A native statement can outlive a binding only if the adapter can establish both connection identity
-and stable preparation semantics. SQLite offers this explicitly for the original better-sqlite3
-database through `adoptionStatementCache: "stable-connection"`. Each opting backend owns its own
-bounded cache of unbound native statements keyed by SQL. A new adoption checks the original database,
-client and preparation method. The caller guarantees stable settings and preparation behavior.
-The default and other handles keep preparation local to the binding.
+A native statement can outlive a binding only when the adapter can establish connection identity and
+the caller keeps preparation semantics stable. With interactive transactions enabled, SQLite defaults
+to reuse across direct adoptions of the original eligible synchronous better-sqlite3 Drizzle database.
+The execution adapter and transaction probe use one connection identity. A Drizzle session client
+that contradicts the observed connection causes a configuration error before dispatch. The existing
+compile-options probe must return a statement for its exact SQL on that client. If the probe is
+skipped, fails or shows a forwarding client, the default keeps preparation local to the binding.
+Each backend owns a bounded cache of unbound native statements keyed by SQL. Separate transaction
+handles, additional Drizzle wrappers and other drivers keep preparation local to the binding by default.
+
+`adoptionStatementCache: "stable-connection"` explicitly requires an eligible database.
+`adoptionStatementCache: "per-adoption"` gives each adoption its own cache on any supported interactive
+driver. Both explicit modes require interactive transactions. A stable-cache adoption checks the
+original database, client and `prepare` method. The caller keeps the client's statement settings and
+preparation behavior stable between transactions as well as within them. Use `"per-adoption"` when
+changing preparation hooks or statement settings during the backend's lifetime, or when a hook must
+run on each adoption's first preparation of a given SQL statement.
 
 Each execution still supplies parameters and the current transaction's admission and cleanup state.
 A cache hit requires live admission. On a miss, preparation can run caller code, so recheck before
 publishing the statement or sending it. Never cache a bound executor across transactions.
+SQLite's open-transaction flag can miss a raw transaction end followed by another `BEGIN` between
+observations. The caller owns the transaction boundary and must await admitted work before settlement.
 An adapter that cannot establish these properties must keep separate caches.
 
 ### Future adapters

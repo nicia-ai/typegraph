@@ -377,13 +377,14 @@ function applyConnectionPragmas(
  */
 export type LocalSqliteBackendOptions = Readonly<{
   /**
-   * Reuse up to 256 native statements across caller transactions adopted
-   * through this backend's original better-sqlite3 database. Opt in only
-   * when preparation is reusable, settings (including defaultSafeIntegers)
-   * are fixed and no callback depends on a new prepare per transaction.
-   * The default is a separate statement cache per adoption.
+   * Direct adoptions on the original synchronous better-sqlite3 database
+   * reuse up to 256 native statements per backend by default. Keep prepare
+   * and statement settings (including defaultSafeIntegers) stable for the
+   * backend lifetime. Select "per-adoption" for fresh preparation on each
+   * adoption. Other handles always use a separate cache. Explicit
+   * "stable-connection" requires a supported database at construction.
    */
-  adoptionStatementCache?: "stable-connection";
+  adoptionStatementCache?: "stable-connection" | "per-adoption";
   schemaProvisioning?: SchemaProvisioning;
   /**
    * Path to the SQLite database file.

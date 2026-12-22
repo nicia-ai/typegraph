@@ -10632,7 +10632,7 @@ const SqlIntentBrand: unique symbol;
 
 // @public
 type SqliteBackendOptions = Readonly<{
-    adoptionStatementCache?: "stable-connection";
+    adoptionStatementCache?: "stable-connection" | "per-adoption";
     schemaProvisioning?: SchemaProvisioning;
     tables?: SqliteTables;
     executionProfile?: SqliteExecutionProfileHints;

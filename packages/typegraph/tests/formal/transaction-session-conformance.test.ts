@@ -159,9 +159,7 @@ describe("TransactionSession conformance (SQLite)", () => {
     const database = (db as unknown as { $client: BetterSqlite3.Database })
       .$client;
     const prepare = vi.spyOn(database, "prepare");
-    const backend = createSqliteBackend(db, {
-      adoptionStatementCache: "stable-connection",
-    });
+    const backend = createSqliteBackend(db);
     const text = "INSERT INTO dispatch_probe VALUES ('warm')";
     function bindWrite() {
       const send = requireDefined(
@@ -218,12 +216,13 @@ describe("TransactionSession conformance (SQLite)", () => {
   });
 
   it("does not send a prepared write after the caller rolls back during preparation", async () => {
-    const { backend, db } = createLocalSqliteBackend();
+    const { backend: owner, db } = createLocalSqliteBackend();
     const database = (db as unknown as { $client: BetterSqlite3.Database })
       .$client;
     const trace = new SessionTrace(sqliteTap(database));
     const prepare = database.prepare.bind(database);
     const hook = vi.spyOn(database, "prepare");
+    const backend = createSqliteBackend(db);
     let interrupted = false;
     try {
       database.exec("CREATE TABLE dispatch_probe (marker TEXT)");
@@ -270,6 +269,7 @@ describe("TransactionSession conformance (SQLite)", () => {
       hook.mockRestore();
       if (database.inTransaction) database.exec("ROLLBACK");
       await backend.close();
+      await owner.close();
     }
   });
 

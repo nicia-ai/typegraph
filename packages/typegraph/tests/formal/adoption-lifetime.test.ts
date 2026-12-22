@@ -1,10 +1,11 @@
-import type Database from "better-sqlite3";
+import Database from "better-sqlite3";
 import { drizzle } from "drizzle-orm/better-sqlite3";
 import { check, conform, type Observation } from "everystate";
 import fc from "fast-check";
 import { expect, it } from "vitest";
 
 import { createAdapterStoreWithSchema } from "../../src";
+import { createSqliteBackend } from "../../src/backend/drizzle/sqlite";
 import { createLocalSqliteBackend } from "../../src/backend/sqlite/local";
 import { propertyRuns } from "../property/run-budget";
 import { adoptionLifetimeModel } from "./adoption-lifetime-model";
@@ -21,6 +22,7 @@ it("exhausts adoption entry and settlement on one observed interval", () => {
 });
 
 it.each([
+  ["foreign-probe", "NoIdleUse"],
   ["skip-entry", "NoIdleUse"],
   ["skip-return", "NoFalseSuccess"],
   ["accept-replacement", "NoFalseSuccess"],
@@ -140,6 +142,85 @@ async function exercise(schedule: Schedule): Promise<void> {
     await backend.close();
   }
 }
+
+it.each([
+  { flip: 2, options: {}, code: "TRANSACTION_DOOMED" },
+  { flip: 1, options: {}, code: "CONFIGURATION_ERROR" },
+  {
+    flip: 1,
+    options: { executionProfile: { isSync: false, transactionMode: "sql" } },
+    code: "CONFIGURATION_ERROR",
+  },
+  {
+    flip: "hide",
+    options: { adoptionStatementCache: "per-adoption" },
+    code: "CONFIGURATION_ERROR",
+  },
+  {
+    flip: 1,
+    options: { adoptionStatementCache: "per-adoption" },
+    code: "CONFIGURATION_ERROR",
+  },
+] as const)(
+  "cannot use an idle connection with a different client's open flag ($flip, $options)",
+  async ({ flip, options, code }) => {
+    const idle = new Database(":memory:");
+    const other = new Database(":memory:");
+    try {
+      let armed = false;
+      let reads = 0;
+      const db = new Proxy(drizzle(idle), {
+        get(target, property, receiver): unknown {
+          // A second lookup used to supply the flag for the first client's identity.
+          if (armed && property === "$client") {
+            reads += 1;
+            if (flip === "hide") return reads === 1 ? other : undefined;
+            if (reads === flip) return other;
+          }
+          return Reflect.get(target, property, receiver);
+        },
+      });
+      const backend = createSqliteBackend(db, options);
+      const [store] = await createAdapterStoreWithSchema(graph, backend);
+      const trace: Observation[] = [];
+      const sent: string[] = [];
+      const detach = sqliteTap(idle).attach((statement, execute) => {
+        sent.push(statement);
+        return execute();
+      });
+      try {
+        other.exec("BEGIN");
+        expect(other.inTransaction).toBe(true);
+        trace.push({ action: "ForeignBegin" });
+        armed = true;
+        let failure: unknown;
+        try {
+          const adopted = store.withTransaction(db);
+          trace.push({ action: "Use" });
+          await adopted.nodes.Person.create({ email: "foreign@example.org" });
+        } catch (error) {
+          failure = error;
+        }
+        trace.push({ action: "Report", params: [failure === undefined] });
+        expect(conform({ root, modules, config, trace })).toMatchObject({
+          status: "conforms",
+          matched: trace.length,
+          ignored: 0,
+        });
+        expect(failure).toMatchObject({ code });
+        expect(sent).toEqual([]);
+        expect(idle.inTransaction).toBe(false);
+        expect(other.inTransaction).toBe(true);
+      } finally {
+        detach();
+      }
+    } finally {
+      if (other.inTransaction) other.exec("ROLLBACK");
+      other.close();
+      idle.close();
+    }
+  },
+);
 
 it.each(["direct", "callback", "history"] as const)(
   "%s requires a live caller and leaves a valid transaction open",

@@ -351,13 +351,14 @@ import {
  */
 export type SqliteBackendOptions = Readonly<{
   /**
-   * Reuse up to 256 native statements across caller transactions adopted
-   * through this backend's original better-sqlite3 database. Opt in only
-   * when preparation is reusable, settings (including defaultSafeIntegers)
-   * are fixed and no callback depends on a new prepare per transaction.
-   * The default is a separate statement cache per adoption.
+   * Direct adoptions on the original synchronous better-sqlite3 database
+   * reuse up to 256 native statements per backend by default. Keep prepare
+   * and statement settings (including defaultSafeIntegers) stable for the
+   * backend lifetime. Select "per-adoption" for fresh preparation on each
+   * adoption. Other handles always use a separate cache. Explicit
+   * "stable-connection" requires a supported database at construction.
    */
-  adoptionStatementCache?: "stable-connection";
+  adoptionStatementCache?: "stable-connection" | "per-adoption";
   /** Opt in to transactional DDL in a caller-owned schema transaction. */
   schemaProvisioning?: SchemaProvisioning;
   /**
@@ -1771,8 +1772,9 @@ export function buildSqliteEngineProfile(
   const serializedResource = captureSerializedResourceDeclaration(
     options.serializedResource,
   );
+  const detectedConnection = getSerializedSqliteConnection(db);
   const resourceAudit = resolveDeclaredBackendResource(
-    getSerializedSqliteConnection(db),
+    detectedConnection,
     serializedResource,
   );
   const tables = options.tables ?? defaultTables;
@@ -1793,14 +1795,12 @@ export function buildSqliteEngineProfile(
     : undefined;
   if (transactionView && callerHandle !== undefined)
     assertNativeAdoptionLive(callerHandle);
-  const rootConnection =
+  const rootIdentity =
     callerHandle === undefined ?
-      sqliteConnectionIdentity(db, serializedResource)?.connection
+      resolveConnectionIdentity(detectedConnection, serializedResource)
     : undefined;
-  const probe =
-    callerHandle === undefined ?
-      sqliteConnectionProbe(db, serializedResource)
-    : undefined;
+  const rootConnection = rootIdentity?.connection;
+  const probe = sqliteConnectionProbe(rootIdentity);
   const rootQueue = connectionQueue(
     rootConnection ?? db,
     "sqlite",
@@ -1831,8 +1831,19 @@ export function buildSqliteEngineProfile(
       resourceAudit.identityLeaseResource
     : undefined,
   );
+  const preparationProbe: { client?: object } | undefined =
+    (
+      probe !== undefined &&
+      isBetterSqlite3Client(probe.connection) &&
+      options.adoptionStatementCache !== "per-adoption" &&
+      options.capabilities?.execution?.interactiveTransactions !== false
+    ) ?
+      {}
+    : undefined;
   const executionAdapter = createSqliteExecutionAdapter(db, {
     rootQueue,
+    expectedConnection: probe?.connection,
+    preparationProbe,
     // Construction is synchronous. The conservative profile needs no
     // driver probes when another operation already owns the connection.
     skipProbes:
@@ -1897,7 +1908,7 @@ export function buildSqliteEngineProfile(
   const adoptionCache = createSqliteAdoptionCache(
     options.adoptionStatementCache,
     db,
-    probe?.connection === rootConnection ? rootConnection : undefined,
+    preparationProbe?.client,
     executionAdapter.profile,
     declaredCapabilities.execution.interactiveTransactions,
   );
@@ -2515,9 +2526,7 @@ export function buildSqliteEngineProfile(
       // through the connection: only the opener's own binds record it.
       return runConnectionFrame(serializedQueue, () =>
         openStorageTransaction(storage, () => {
-          const nativeTransaction = createNativeTransactionToken(
-            sqliteConnectionProbe(db, serializedResource),
-          );
+          const nativeTransaction = createNativeTransactionToken(probe);
           return publishConnectionNativeTransaction(nativeTransaction, () =>
             run(nativeTransaction),
           );
@@ -2634,10 +2643,7 @@ export function buildSqliteEngineProfile(
         return runConnectionFrame(serializedQueue, async () => {
           // Write-lock is held here, so the schema-write-capable
           // InternalOperationBackend is used intentionally (see its type).
-          const transactionProbe = sqliteConnectionProbe(
-            db,
-            serializedResource,
-          );
+          const transactionProbe = probe;
           const nativeTransaction =
             createNativeTransactionToken(transactionProbe);
           const {
@@ -2907,10 +2913,7 @@ export function buildSqliteEngineProfile(
               // composes and Drizzle's `db.transaction()` (which for those
               // libsql clients abandons the client's connection — fatal for
               // `:memory:`) must be avoided.
-              const transactionProbe = sqliteConnectionProbe(
-                db,
-                serializedResource,
-              );
+              const transactionProbe = probe;
               const nativeView =
                 transactionProbe === undefined ? undefined : (
                   createNativeTransactionToken(
@@ -3465,7 +3468,17 @@ function createTransactionBackend(
 ): SqliteTransactionBinding<InternalOperationBackend> {
   return buildTransactionBackend(
     options,
-    lendSqliteAdapter(options.db, options.profileHints, options.adoptionCache),
+    lendSqliteAdapter(
+      options.db,
+      options.profileHints,
+      options.adoptionCache,
+      (
+        options.adoptedHandle?.kind === "connection" &&
+          options.adoptedHandle.isTransactionOpen !== undefined
+      ) ?
+        options.adoptedHandle.connection
+      : undefined,
+    ),
   );
 }
 
@@ -3664,7 +3677,7 @@ function sqliteNativeHandle(
   const pinned = pinnedLibsqlTransaction(db);
   if (pinned === undefined) {
     const identity = sqliteConnectionIdentity(db, serializedResource);
-    const probe = sqliteConnectionProbe(db, serializedResource);
+    const probe = sqliteConnectionProbe(identity);
     return {
       kind: "connection",
       handle: db,
@@ -3705,22 +3718,18 @@ function readSqliteInTransaction(client: object): boolean {
  * honoured through the connection.
  */
 function sqliteConnectionProbe(
-  db: AnySqliteDatabase,
-  serializedResource: SerializedResourceDeclaration | undefined,
+  identity: ConnectionIdentity | undefined,
 ): ConnectionTransactionProbe | undefined {
-  const client = sqliteHandleClient(db);
+  // Never read the wrapper a second time for liveness. The connection that
+  // supplies the flag must be the one named by the resource audit.
+  if (identity?.source !== "detected") return undefined;
+  const client = identity.connection;
   if (
     (!isBetterSqlite3Client(client) && !isBunSqliteClient(client)) ||
-    typeof client !== "object" ||
-    client === null ||
     !("inTransaction" in client)
   ) {
     return undefined;
   }
-  // The connection the record publishes the token on: the one the audit
-  // names, detected on this very client.
-  const identity = sqliteConnectionIdentity(db, serializedResource);
-  if (identity?.source !== "detected") return undefined;
   return {
     connection: identity.connection,
     isTransactionOpen: () => {
@@ -3790,12 +3799,11 @@ function recordSqliteNativeTransaction(
   options: CreateSqliteTransactionBackendOptions,
 ): (() => boolean) | undefined {
   if (options.nativeTransaction === undefined) {
-    // Register the exact handle checked at adoption when reusing statements.
-    // Rereading the wrapper here could pair a different connection with them.
+    // Record the exact handle admitted before binding. Rereading a wrapper
+    // here could register a different connection from the execution target.
     const handle =
-      options.adoptionCache !== undefined && options.adoptedHandle !== undefined ?
-        options.adoptedHandle
-      : sqliteNativeHandle(options.db, options.serializedResource);
+      options.adoptedHandle ??
+      sqliteNativeHandle(options.db, options.serializedResource);
     return recordNativeTransactionHandle(txBackend, handle);
   }
   recordOpenedNativeTransaction(txBackend, options.nativeTransaction);
