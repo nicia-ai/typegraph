@@ -33,6 +33,7 @@ import {
   markFastBundledCommandPort,
   registerBundledSurface,
   registerCommandPortDelegate,
+  storeAdoptionHolds,
 } from "../../backend/bundled-member-trust";
 import { assertCommandResultMatchesCommand } from "../../backend/command-contract";
 import {
@@ -780,6 +781,7 @@ export type RecordedOverlayMembers = Pick<
 export function buildRecordedWriteView(
   surface: RecordedWriteSurface,
   state: RecordedWriteState,
+  source: OperationBackend = state.target,
 ): RecordedOverlayMembers {
   const view = createTransactionSurfaceView(surface, state);
   const overlayMembers: Record<string, unknown> = {
@@ -788,7 +790,13 @@ export function buildRecordedWriteView(
     ["commands"]: view,
   };
   const bind = bindTransactionSurfaceViewMembers(view, overlayMembers);
-  if (bind !== undefined) deferBackendMembers(overlayMembers, bind);
+  if (bind !== undefined) {
+    // Only a private Store adoption has an immutable factory command port
+    // behind both the session gate and its per-operation projections.
+    const commandView =
+      storeAdoptionHolds(source) === undefined ? undefined : view;
+    deferBackendMembers(overlayMembers, bind, commandView);
+  }
   return overlayMembers as RecordedOverlayMembers;
 }
 

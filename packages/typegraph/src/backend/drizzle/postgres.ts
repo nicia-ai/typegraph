@@ -143,6 +143,7 @@ import {
   recordBundledMemberFunction,
   recordBundledMemberValue,
   registerBundledSavepointControl,
+  registerStoreAdopter,
   resolveBundledExecuteStatementForOwner,
 } from "../bundled-member-trust";
 import {
@@ -1321,6 +1322,7 @@ function postgresNativeHandle(
       { kind: "transaction", handle: db }
     : {
         kind: "pinned",
+        probe: "client",
         handle: db,
         pinned,
         // PGlite marks its transaction client closed once the transaction
@@ -3119,6 +3121,61 @@ function buildPostgresEngineProfileInternal(
         .backend;
     }
 
+    function adoptTransaction(
+      externalTx: AnyPgTransaction,
+      forStore: boolean,
+    ): TransactionBackend {
+      // #134: cross-store atomicity is unsafe without real rollback —
+      // the caller's relational write on `externalTx` *would* still
+      // commit even though the graph write could not be undone. Refuse
+      // loudly rather than silently degrade.
+      if (!capabilities.execution.interactiveTransactions) {
+        throw new ConfigurationError(
+          "Cross-store atomicity is unavailable on this Postgres backend: " +
+            "its driver does not support transactions (drizzle-orm/neon-http, " +
+            "Cloudflare D1). Adopting an external transaction here would let " +
+            "the caller's relational write commit with no way to roll back " +
+            "the graph write. Use a node-postgres or neon-serverless " +
+            "(Pool/WebSocket) connection for cross-store transactions.",
+          {
+            backend: "postgres",
+            capability: "execution.interactiveTransactions",
+            supportsInteractiveTransactions: false,
+          },
+        );
+      }
+      assertAdoptedDialect(
+        externalTx,
+        isPostgresTransactionHandle,
+        "postgres",
+      );
+      assertNativeAdoptionLive(
+        postgresNativeHandle(externalTx, serializedResource),
+      );
+      // The caller owns BEGIN/COMMIT/ROLLBACK via its own
+      // `db.transaction(...)`. We adopt the literal `tx` client and run
+      // pure DML on it — no transaction is opened or closed here, and no
+      // DDL is emitted inside the caller's business transaction.
+      //
+      // Statements still serialize onto the pinned connection, but the queue
+      // is never closed: only the caller knows when their transaction ends,
+      // so it is on them to await every graph write before committing.
+      // `false` regardless of this profile's own first-party standing:
+      // the caller opened this transaction, its lifetime is not one
+      // TypeGraph has audited, and it must not qualify for the
+      // dialect-derivation fallback or the lazy schema-fence lease.
+      // Each member holds its admission from its first statement to its
+      // last (`holdBindingMembers`).
+      const adopted = bindTransactionBackend(externalTx, false).backend;
+      const held = holdBindingMembers(adopted, forStore);
+      return held === adopted ?
+          adopted
+        : carryAtomicMutationSessionRegistration(adopted, held);
+    }
+
+    const publicAdoptTransaction = (externalTx: AnyPgTransaction) =>
+      adoptTransaction(externalTx, false);
+
     async function schemaWriteTransaction<T>(
       graphId: string,
       fn: (tx: SchemaWriteTransactionBackend) => Promise<T>,
@@ -3246,54 +3303,12 @@ function buildPostgresEngineProfileInternal(
           });
         },
 
-        adoptTransaction(externalTx: AnyPgTransaction): TransactionBackend {
-          // #134: cross-store atomicity is unsafe without real rollback —
-          // the caller's relational write on `externalTx` *would* still
-          // commit even though the graph write could not be undone. Refuse
-          // loudly rather than silently degrade.
-          if (!capabilities.execution.interactiveTransactions) {
-            throw new ConfigurationError(
-              "Cross-store atomicity is unavailable on this Postgres backend: " +
-                "its driver does not support transactions (drizzle-orm/neon-http, " +
-                "Cloudflare D1). Adopting an external transaction here would let " +
-                "the caller's relational write commit with no way to roll back " +
-                "the graph write. Use a node-postgres or neon-serverless " +
-                "(Pool/WebSocket) connection for cross-store transactions.",
-              {
-                backend: "postgres",
-                capability: "execution.interactiveTransactions",
-                supportsInteractiveTransactions: false,
-              },
-            );
-          }
-          assertAdoptedDialect(
-            externalTx,
-            isPostgresTransactionHandle,
-            "postgres",
-          );
-          assertNativeAdoptionLive(
-            postgresNativeHandle(externalTx, serializedResource),
-          );
-          // The caller owns BEGIN/COMMIT/ROLLBACK via its own
-          // `db.transaction(...)`. We adopt the literal `tx` client and run
-          // pure DML on it — no transaction is opened or closed here, and no
-          // DDL is emitted inside the caller's business transaction.
-          //
-          // Statements still serialize onto the pinned connection, but the queue
-          // is never closed: only the caller knows when their transaction ends,
-          // so it is on them to await every graph write before committing.
-          // `false` regardless of this profile's own first-party standing:
-          // the caller opened this transaction, its lifetime is not one
-          // TypeGraph has audited, and it must not qualify for the
-          // dialect-derivation fallback or the lazy schema-fence lease.
-          // Each member holds its admission from its first statement to its
-          // last (`holdBindingMembers`).
-          const adopted = bindTransactionBackend(externalTx, false).backend;
-          return carryAtomicMutationSessionRegistration(
-            adopted,
-            holdBindingMembers(adopted),
-          );
-        },
+        adoptTransaction:
+          transactionScoped ?
+            publicAdoptTransaction
+          : registerStoreAdopter(publicAdoptTransaction, (externalTx) =>
+              adoptTransaction(externalTx, true),
+            ),
 
         ...(capabilities.execution.interactiveTransactions ?
           {
@@ -6166,10 +6181,6 @@ function createTransactionBackend(
       : undefined,
     self: () => txOperationBackend,
   });
-  // The session's driver adapters admit every physical statement through the
-  // transaction's own execution (`transaction-execution.ts`), minted pending
-  // with the session and bound here to this backend's lazy state for the gate.
-  bindTransactionSession(session, txOperationBackend);
   const backend =
     options.isFirstParty ?
       markFirstPartyFactory(txOperationBackend)
@@ -6178,10 +6189,14 @@ function createTransactionBackend(
     registerDriverSavepointScope(backend, enterDriverScope);
   }
   registerSavepointGuard(backend, guardSavepoint);
-  recordNativeTransactionHandle(
+  // The session's driver adapters admit every physical statement through the
+  // transaction's own execution (`transaction-execution.ts`), minted pending
+  // with the session and bound here to this backend's lazy state for the gate.
+  const pinnedOpen = recordNativeTransactionHandle(
     backend,
     postgresNativeHandle(options.db, options.serializedResource),
   );
+  bindTransactionSession(session, txOperationBackend, pinnedOpen);
   registerBundledTransactionBackend(backend);
 
   if (sessionAtomicBatchAdapter !== undefined) {

@@ -68,13 +68,12 @@ import {
   registerStoreAdoptionHolds,
   resolveBundledExecuteStatementForOwner,
 } from "../../bundled-member-trust";
-import { carryGraphCommandPortSessionMetadata } from "../../command-contract";
 import {
   backendKeys,
   deriveTransactionSessionBackend,
   type ExactBackendOverlay,
 } from "../../derive-backend";
-import { isUnmutatedBundledLazyBackend } from "../../lazy-backend";
+import { hasFactoryCommandGroup, isUnmutatedBundledLazyBackend } from "../../lazy-backend";
 import { backendMemberAccess } from "../../member-access";
 import { GRAPH_BACKEND_MEMBER_CLASSES } from "../../member-classes";
 import {
@@ -311,7 +310,8 @@ const BINDING_MEMBER_PORTS: ReadonlySet<PropertyKey> = new Set([
 // Preserve the adoption-time snapshot of user-supplied probe bags. The
 // bundled transaction factories build their own catalog on the bound
 // session. Commands are needed to carry the port's session evidence.
-const EAGER_BINDING_PORTS = ["commands", "lineage", "recordedTime"] as const;
+const PROBE_PORTS = ["lineage", "recordedTime"] as const;
+const EAGER_BINDING_PORTS = ["commands", ...PROBE_PORTS] as const;
 
 /** `port`, a nested operation port of `backend`, with its members held. */
 function holdBindingPort(
@@ -401,32 +401,33 @@ export function holdBindingMembers<Backend extends TransactionBackend>(
   const overlay = createDataKeyedBag<unknown>() as Record<PropertyKey, unknown>;
   const bundled = isBundledTransactionBackend(backend);
   const lazy = bundled && isUnmutatedBundledLazyBackend(backend);
-  const trustedMembers: (readonly [PropertyKey, unknown])[] = [];
-  for (const key of lazy ? EAGER_BINDING_PORTS : backendKeys(backend)) {
-    const value: unknown = Reflect.get(backend, key, backend);
-    const held = holdBindingMember(backend, key, value, trustedMembers);
-    if (held !== value) overlay[key] = held;
-  }
-  // A Store can attach these holds while installing its gate, before any
-  // member escapes. Keep the binding-time snapshot for caller-provided bags.
-  // Direct adapter callers need a complete independent binding immediately.
+  // An original Store adopter attaches the gate before the binding escapes.
+  // Its immutable factory command port can be held at the first read. Preserve
+  // the binding-time snapshot of the caller's mutable probe bags.
   if (
     forStore &&
     lazy &&
     Object.isExtensible(backend) &&
-    isTrustedBundledCommandPort(overlay["commands"]) &&
-    Object.isFrozen(overlay["commands"])
+    hasFactoryCommandGroup(backend)
   ) {
-    const commands = overlay["commands"] as GraphCommandPort;
-    carryGraphCommandPortSessionMetadata(backend.commands, commands);
+    for (const key of PROBE_PORTS) {
+      const value: unknown = Reflect.get(backend, key, backend);
+      if (value !== undefined)
+        overlay[key] = holdBindingMember(backend, key, value);
+    }
     registerStoreAdoptionHolds(backend, {
-      commands,
       member: (key, value) =>
         Object.hasOwn(overlay, key) ?
           overlay[key]
         : holdBindingMember(backend, key, value),
     });
     return backend;
+  }
+  const trustedMembers: (readonly [PropertyKey, unknown])[] = [];
+  for (const key of lazy ? EAGER_BINDING_PORTS : backendKeys(backend)) {
+    const value: unknown = Reflect.get(backend, key, backend);
+    const held = holdBindingMember(backend, key, value, trustedMembers);
+    if (held !== value) overlay[key] = held;
   }
   const wrapped = deriveTransactionSessionBackend(
     backend,

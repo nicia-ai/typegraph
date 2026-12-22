@@ -1,7 +1,9 @@
 --------------------------- MODULE AdoptionLifetime ---------------------------
-(* One Store adoption of a caller's SQLite transaction, with a synchronous
-   driver probe. Use observes a direct handoff or entry to the callback.
-   Report is the synchronous decision to return the context or receipt
+(* One adoption boundary with a synchronous lifetime probe. Use observes
+   a direct handoff, callback entry, or dispatch through a retained binding.
+   For the last case the decision is synchronous with the driver send,
+   and a pinned transaction client (PGlite) witnesses its own closure.
+   Report is the synchronous decision to return the context, receipt or dispatch
    after all required work. The caller must keep the transaction open
    until it receives the result. Neither observation commits.
    The callback succeeds and no other errors occur. The caller can end

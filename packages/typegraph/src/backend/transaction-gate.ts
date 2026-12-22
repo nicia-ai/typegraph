@@ -527,6 +527,7 @@ export function registerGateUnitCallbacks(callbacks: GateUnitCallbacks): void {
 
 interface GateState {
   readonly holds?: AdoptionHolds | undefined;
+  heldCommands?: GraphCommandPort;
   readonly raw: TransactionBackend;
   readonly native: NativeTransactionState;
   /**
@@ -2992,7 +2993,17 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
         original
       : (state.holds.member(key, original) as object);
     if (key === "commands") {
-      return createFastBundledCommandPort(state, value as GraphCommandPort);
+      const port = value as GraphCommandPort;
+      if (state.holds !== undefined) {
+        // Operation views must carry the same whole-call hold and session
+        // identity as this gate, including when the port is read detached.
+        carryGraphCommandPortSessionMetadata(
+          original as GraphCommandPort,
+          port,
+        );
+        state.heldCommands = port;
+      }
+      return createFastBundledCommandPort(state, port);
     }
     if (
       key === "fulltextStrategy" ||
@@ -3158,7 +3169,7 @@ function ownedLazyMember(carrier: GatedCarrier, key: PropertyKey): unknown {
         isFastBundledCommandPort(value) ?
           createFastBundledCommandPort(
             state,
-            (state.holds?.commands ??
+            (state.heldCommands ??
               readRawLazyMember(gated, key)) as GraphCommandPort,
             carrier[GATE_OWNER_OP],
           )

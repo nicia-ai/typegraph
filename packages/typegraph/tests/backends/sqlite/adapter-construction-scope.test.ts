@@ -87,6 +87,7 @@ describe("SQLite execution adapter construction over a transaction handle", () =
         // it is the doom every adoption of it reads.
         const native: NativeHandle = {
           kind: "pinned",
+          probe: "engine",
           handle,
           pinned: tx,
           isOpen: () => sqlite.inTransaction,

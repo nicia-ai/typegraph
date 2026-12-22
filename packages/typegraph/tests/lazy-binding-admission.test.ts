@@ -18,7 +18,11 @@ import {
   isTrustedBundledMember,
   storeAdoptionHolds,
 } from "../src/backend/bundled-member-trust";
-import { executeAuthoritativeGraphCommand } from "../src/backend/command-contract";
+import {
+  executeAuthoritativeGraphCommand,
+  graphCommandCoordinationAcquisition,
+  mintGraphCommandCoordination,
+} from "../src/backend/command-contract";
 import * as derivation from "../src/backend/derive-backend";
 import {
   backendDerivationChain,
@@ -219,6 +223,19 @@ describe("lazy transaction binding admission", () => {
     }
   });
 
+  it("snapshots custom command ports even for a private Store binding", () => {
+    const builds: string[] = [];
+    const factory = countedFactory(builds, { label: "" }, false);
+    factory(undefined);
+    builds.length = 0;
+    const base = registerBundledTransactionBackend(factory(undefined));
+    const held = holdBindingMembers(base, true);
+    expect(held === base).toBe(false);
+    expect(builds).toEqual(["commands"]);
+    expect(storeAdoptionHolds(held)).toBeUndefined();
+    expect(isTrustedBundledCommandPort(held.commands)).toBe(false);
+  });
+
   it("withholds the reusable shape from a mutable command port", () => {
     const factory = countedFactory([], { label: "" }, false);
     const binding = holdBindingMembers(
@@ -278,6 +295,20 @@ it.each([false, true])(
         ownerBound ? operation : undefined,
       );
       const port = requireDefined(operation.backend.commands);
+      expect(operation.backend.commands).toBe(port);
+      const coordination = mintGraphCommandCoordination(
+        requireDefined(first.backend.commands),
+        graph.id,
+        { isolation: "serializable", fenceRow: "none" },
+      );
+      const sibling = enterTransactionOperation(store.withTransaction(db));
+      expect(
+        graphCommandCoordinationAcquisition(
+          requireDefined(sibling.backend.commands),
+          coordination,
+          graph.id,
+        ).isolation,
+      ).toBe("unknown");
       const statements: string[] = [];
       const detach = sqliteTap(client).attach((statement, execute) => {
         statements.push(statement);
@@ -286,37 +317,41 @@ it.each([false, true])(
       try {
         // A schema-fenced create with claims declines without SQL. Its
         // pending promise still holds the native handle for the whole call.
-        const command = executeAuthoritativeGraphCommand(port, {
-          kind: "node.create",
-          plan: {
-            entity: "node",
-            params: {
-              graphId: graph.id,
-              kind: "Item",
-              id: "held",
-              props: { value: 1 },
-            },
-            idGenerated: false,
-            mode: {
-              kind: "schema-fenced",
-              schemaFence: { graphId: graph.id, expectedVersion: 1 },
-            },
-            claims: [
-              {
-                axis: "value",
-                constraintName: "value",
-                key: "1",
-                placement: "pre-insert",
-                verdict: {
-                  kind: "uniqueness",
-                  probeAxes: [],
-                  fields: ["value"],
-                },
+        const command = executeAuthoritativeGraphCommand(
+          port,
+          {
+            kind: "node.create",
+            plan: {
+              entity: "node",
+              params: {
+                graphId: graph.id,
+                kind: "Item",
+                id: "held",
+                props: { value: 1 },
               },
-            ],
-            projections: [],
+              idGenerated: false,
+              mode: {
+                kind: "schema-fenced",
+                schemaFence: { graphId: graph.id, expectedVersion: 1 },
+              },
+              claims: [
+                {
+                  axis: "value",
+                  constraintName: "value",
+                  key: "1",
+                  placement: "pre-insert",
+                  verdict: {
+                    kind: "uniqueness",
+                    probeAxes: [],
+                    fields: ["value"],
+                  },
+                },
+              ],
+              projections: [],
+            },
           },
-        });
+          coordination,
+        );
         const adoption = adoptSchemaBesideCommand();
         await Promise.all([
           expect(command).resolves.toMatchObject({ outcome: "unsupported" }),
@@ -337,6 +372,30 @@ it.each([false, true])(
     }
   },
 );
+
+it("waits for the first command read on a warm private binding", async () => {
+  const { backend, db } = createLocalSqliteBackend();
+  const client = (db as unknown as { $client: Database.Database }).$client;
+  try {
+    const [store] = await createAdapterStoreWithSchema(graph, backend);
+    await store.nodes.Item.create({ value: 1 });
+    client.exec("BEGIN");
+    const tx = store.withTransaction(db);
+    const { backend: binding } = enterTransactionOperation(tx);
+    const descriptor = () =>
+      Object.getOwnPropertyDescriptor(binding, "commands");
+    expect(descriptor()).toHaveProperty("get");
+    await tx.nodes.Item.create({ value: 2 });
+    expect(descriptor()).toHaveProperty("get");
+    const port = requireDefined(binding.commands);
+    expect(descriptor()?.value).toBe(port);
+    expect(isTrustedBundledCommandPort(port)).toBe(true);
+    expect(isTrustedBundledCommandPort({ ...port })).toBe(false);
+  } finally {
+    if (client.inTransaction) client.exec("ROLLBACK");
+    await backend.close();
+  }
+});
 
 it("keeps SQL members pending until the owning binding needs them", async () => {
   const { backend, db } = createLocalSqliteBackend();
@@ -426,22 +485,22 @@ it.each([false, true])(
         // Prime the factory's group keys and the recorded write surface.
         await adopt("warm-up");
         const empty = await adopt();
-        // Holding the command port must not publish SQL methods. Savepoint
+        // An unused command port must not produce trust records. Savepoint
         // control can resolve its original statement on first use.
         expect(trust.mock.calls.map(([, key]) => key)).not.toContainEqual(
           expect.stringMatching(
             /^(?:tableExists|executeSchemaDdl|executeStatement|executeTemporaryStatement)$/,
           ),
         );
-        expect(empty.total).toBeLessThanOrEqual(2);
+        expect(empty.total).toBe(0);
 
         // Lazy in-place wrappers need no fresh trust registration to
-        // insert or flush. Both paths retain the eager port snapshots.
+        // insert or flush. Both paths retain caller-supplied probe snapshots.
         const first = await adopt("first");
         expect(trust.mock.calls.map(([, key]) => key)).not.toContainEqual(
           expect.stringMatching(/^insertEdge/),
         );
-        expect(first.setup).toBeLessThanOrEqual(2);
+        expect(first.setup).toBe(0);
         expect(first.insert).toBe(0);
         expect(first.total).toBe(first.setup);
       } finally {
@@ -652,7 +711,6 @@ async function observeAdoptions(
   if (corruptUpdate) {
     registrations.mockImplementation((target, holds) => {
       register(target, {
-        commands: holds.commands,
         member(key, value) {
           const held = holds.member(key, value);
           if (key !== "updateNode" || typeof held !== "function") return held;
@@ -889,4 +947,65 @@ it("detects a corrupted update on a reused prepared statement", async () => {
     version: 2,
   });
   expect(corrupt.state).not.toEqual(fresh.state);
+});
+
+it("defers a private recorded command until descriptor access and transfers the issuing session", async () => {
+  const { backend, db } = createLocalSqliteBackend();
+  const client = (db as unknown as { $client: Database.Database }).$client;
+  try {
+    const [store] = await createAdapterStoreWithSchema(graph, backend, {
+      history: true,
+    });
+    await store.nodes.Item.create({ value: 1 });
+    client.exec("BEGIN");
+    const { result: prior } = await store.withRecordedTransaction(
+      db,
+      async (transaction) => {
+        const entry = enterTransactionOperation(transaction);
+        const target = entry.backend;
+        const source = requireDefined(
+          backendDerivationChain(target).find(
+            (link) => storeAdoptionHolds(link) !== undefined,
+          ),
+        );
+        const descriptor = () =>
+          Object.getOwnPropertyDescriptor(source, "commands");
+        expect(descriptor()).toHaveProperty("get");
+        await transaction.nodes.Item.create({ value: 2 });
+        expect(descriptor()).toHaveProperty("get");
+        const port = requireDefined(
+          Object.getOwnPropertyDescriptor(target, "commands")
+            ?.value as typeof target.commands,
+        );
+        expect(target.commands).toBe(port);
+        const raw = requireDefined(
+          descriptor()?.value as typeof target.commands,
+        );
+        const proof = mintGraphCommandCoordination(raw, graph.id, {
+          isolation: "serializable",
+          fenceRow: "none",
+        });
+        expect(
+          graphCommandCoordinationAcquisition(port, proof, graph.id).isolation,
+        ).toBe("serializable");
+        return proof;
+      },
+    );
+    client.exec("ROLLBACK");
+    client.exec("BEGIN");
+    await store.withRecordedTransaction(db, (transaction) => {
+      const target = enterTransactionOperation(transaction).backend;
+      const port = requireDefined(target.commands);
+      expect(Object.getOwnPropertyDescriptor(target, "commands")?.value).toBe(
+        port,
+      );
+      expect(
+        graphCommandCoordinationAcquisition(port, prior, graph.id).isolation,
+      ).toBe("unknown");
+      return Promise.resolve();
+    });
+  } finally {
+    if (client.inTransaction) client.exec("ROLLBACK");
+    await backend.close();
+  }
 });

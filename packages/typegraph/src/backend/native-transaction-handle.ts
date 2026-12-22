@@ -258,6 +258,9 @@ export type NativeHandle =
        * `pinned`, whose transaction is open while `isOpen()` says so.
        */
       kind: "pinned";
+      /** An open client alone cannot rule out a database abort. An engine
+       * reading also detects rollback within an outstanding callback. */
+      probe: "client" | "engine";
       handle: object;
       pinned: object;
       isOpen: () => boolean;

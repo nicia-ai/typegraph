@@ -78,6 +78,9 @@ interface ExecutionRecord {
   /** The backend a transaction execution resolves its native state from. */
   nativeSource: object | undefined;
   closed: boolean;
+  /** A pinned client can prove closure, but cannot establish that an open
+   * PostgreSQL transaction has not aborted. Keep the SQL liveness probe. */
+  pinnedOpen: (() => boolean) | undefined;
   /** The driver's synchronous engine-open reading (D2′), when it has one. */
   engineOpen: (() => boolean) | undefined;
   /** The one compiled statement `compile` resolved a cleanup grant for. */
@@ -92,12 +95,14 @@ function createRecord(
   native: NativeTransactionState | undefined,
   nativeSource: object | undefined,
   engineOpen: (() => boolean) | undefined,
+  pinnedOpen?: () => boolean,
 ): ExecutionRecord {
   // Every field is present, so every record shares one layout.
   return {
     native,
     nativeSource,
     closed: false,
+    pinnedOpen,
     engineOpen,
     grantedQuery: undefined,
     grantedCleanup: undefined,
@@ -122,6 +127,10 @@ function transactionRecord(execution: Execution): ExecutionRecord | undefined {
   throw new CompilerInvariantError(
     "A statement was dispatched through an object that is not a transaction execution.",
   );
+}
+
+function executionClosed(record: ExecutionRecord): boolean {
+  return record.closed || record.pinnedOpen?.() === false;
 }
 
 /** The native transaction `record` admits on, resolved when not bound. */
@@ -181,6 +190,7 @@ export function bindPendingTransactionExecution(
   backend: object,
   executor: ProbeExecutor,
   engineOpen: (() => boolean) | undefined,
+  pinnedOpen?: () => boolean,
 ): void {
   const record = execution as unknown as ExecutionRecord;
   if (record.nativeSource !== undefined || record.native !== undefined) {
@@ -191,6 +201,7 @@ export function bindPendingTransactionExecution(
   record.nativeSource = backend;
   record.executor = executor;
   record.engineOpen = engineOpen;
+  record.pinnedOpen = pinnedOpen;
   attachToBackend(backend, record);
 }
 
@@ -224,11 +235,13 @@ export function adoptCallerTransaction(
   handle: NativeHandle,
 ): TransactionExecution {
   const { native, engineOpen } = bindCallerTransactionState(handle);
+  const clientOnly = handle.kind === "pinned" && handle.probe === "client";
   return createRecord(
     "transaction",
     native,
     undefined,
-    engineOpen,
+    clientOnly ? undefined : engineOpen,
+    clientOnly ? engineOpen : undefined,
   ) as unknown as TransactionExecution;
 }
 
@@ -303,7 +316,7 @@ export function executionProbe(
     return undefined;
   }
   return {
-    closed: record.closed,
+    closed: executionClosed(record),
     engineOpen: record.engineOpen,
     executor: record.executor,
   };
@@ -335,7 +348,8 @@ export function isExecutionTransactionRefused(execution: Execution): boolean {
     return false;
   }
   return (
-    record.closed || transactionRefusal(recordNative(record)) !== undefined
+    executionClosed(record) ||
+    transactionRefusal(recordNative(record)) !== undefined
   );
 }
 
@@ -359,7 +373,7 @@ export function admitExecutionDispatch(
 ): DispatchKind | undefined {
   const record = transactionRecord(execution);
   if (record === undefined) return undefined;
-  if (record.closed) throw new TransactionClosedError();
+  if (executionClosed(record)) throw new TransactionClosedError();
   admitDispatch(recordNative(record), kind, false, record.engineOpen, cleanup);
   if (preparation !== undefined) {
     // The grant was consumed once, for this statement only. Preparation
@@ -370,7 +384,7 @@ export function admitExecutionDispatch(
         admitDispatch(
           recordNative(record),
           kind,
-          record.closed,
+          executionClosed(record),
           record.engineOpen,
           cleanup,
           { status: "prepared" },

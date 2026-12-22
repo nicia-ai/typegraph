@@ -3677,6 +3677,7 @@ function sqliteNativeHandle(
   }
   return {
     kind: "pinned",
+    probe: "engine",
     handle: db,
     pinned,
     // A libSQL transaction handle reports `closed` once its transaction

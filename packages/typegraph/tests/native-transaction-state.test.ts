@@ -109,12 +109,14 @@ describe("native transaction record", () => {
     const onSavepoint = boundBackend();
     recordNativeTransactionHandle(onTransaction, {
       kind: "pinned",
+      probe: "engine",
       handle: transaction,
       pinned,
       isOpen: () => true,
     });
     recordNativeTransactionHandle(onSavepoint, {
       kind: "pinned",
+      probe: "engine",
       handle: callerSavepoint,
       pinned,
       isOpen: () => true,
@@ -130,6 +132,7 @@ describe("native transaction record", () => {
       const bound = boundBackend();
       recordNativeTransactionHandle(bound, {
         kind: "pinned",
+        probe: "engine",
         handle: { begin: 1 },
         pinned,
         isOpen: () => state.open,

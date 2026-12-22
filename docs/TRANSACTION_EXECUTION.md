@@ -39,17 +39,23 @@ is under application control. For a caller-owned SQLite transaction, bind after 
 the binding before COMMIT or ROLLBACK. If the driver reports transaction state, the Store checks
 the original binding before handing out a context, invoking the callback and reporting success.
 Wait for the entire adoption promise before ending the transaction, even for an empty callback.
+A PGlite binding checks its original transaction client before dispatch, even after another transaction
+starts. A closed client refuses dispatch. An open client still needs a SQL probe after an ambiguous
+failure because an open PostgreSQL transaction can be aborted.
+
 An idle observation or a new TypeGraph BEGIN permanently retires
 earlier bindings on that connection. SQLite's open flag cannot detect a raw COMMIT or ROLLBACK followed
 by another raw BEGIN between observations. Leave transaction control to the opener.
 
 An immutable bundled backend can bind methods as they are requested. Each extracted method retains its
 original session and holds admission until its whole operation settles, including gaps between statements.
-For a private synchronous SQLite binding the Store installs those holds through the transaction gate,
+For private SQLite and PostgreSQL bindings the Store installs those holds through the transaction gate,
 before any member escapes. Only the original adopter can select this path. Direct adapter calls and
 decorated adopters retain an independent binding with its own holds, even outside the Store.
-Custom ports keep their binding-time snapshot. Reusable recorded methods look up the live capture through
-their own view.
+The gate builds the immutable factory command port on first use. Custom ports keep their binding-time snapshot.
+A recorded overlay keeps the command slot private until a read or descriptor lookup requests it.
+Before returning the view it carries the issuing session’s identity from the underlying gate.
+Reusable recorded methods look up the live capture through their own view.
 
 A lazy backend keeps its target in a private field on the exact proxy. Each family of operations keeps
 its shared initialization result on the binding's own context. Long-lived weak maps can keep both sides

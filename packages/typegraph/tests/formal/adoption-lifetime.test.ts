@@ -1,6 +1,3 @@
-import { readFileSync } from "node:fs";
-import path from "node:path";
-
 import type Database from "better-sqlite3";
 import { drizzle } from "drizzle-orm/better-sqlite3";
 import { check, conform, type Observation } from "everystate";
@@ -10,18 +7,11 @@ import { expect, it } from "vitest";
 import { createAdapterStoreWithSchema } from "../../src";
 import { createLocalSqliteBackend } from "../../src/backend/sqlite/local";
 import { propertyRuns } from "../property/run-budget";
+import { adoptionLifetimeModel } from "./adoption-lifetime-model";
 import { graph } from "./session-scenarios";
 import { sqliteTap } from "./session-taps";
 
-const root = "AdoptionLifetime";
-const specs = path.resolve(import.meta.dirname, "../../specs");
-const modules = {
-  AdoptionLifetime: readFileSync(
-    path.join(specs, "AdoptionLifetime.tla"),
-    "utf8",
-  ),
-};
-const config = readFileSync(path.join(specs, "AdoptionLifetime.cfg"), "utf8");
+const { root, modules, config } = adoptionLifetimeModel;
 
 it("exhausts adoption entry and settlement on one observed interval", () => {
   expect(check({ root, modules, config }).result).toMatchObject({

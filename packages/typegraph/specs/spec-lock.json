@@ -3,22 +3,24 @@
   "specs": {
     "AdoptionLifetime": {
       "files": {
-        "src/backend/native-transaction-handle.ts": "890511985709f69918d908eb7c40776d220274241084b79ccc1c252159c34b93",
-        "src/backend/transaction-gate.ts": "04d84fc4b19ec88d30f4e517097231b1b7a8c11c293ffed807d82d97d05fe470",
+        "src/backend/drizzle/execution/postgres-transaction-session.ts": "5a723c0f335e8ec3049bef5ff1a74296352b7c8978f088ea988d059c4955c199",
+        "src/backend/drizzle/execution/transaction-execution.ts": "9105832bf977548f722544554de4a69abb265c2ccbb03bd4de0dca0038fc2d52",
+        "src/backend/native-transaction-handle.ts": "1cfbea6d438c98991fb357bc1cf129fb9ee5f5cffee496be3f7a9576ab72a840",
+        "src/backend/transaction-gate.ts": "9fc35c31d08e716cdc68293f9c88c00c7ac193aa903e8c416bf4fa6069a87f35",
         "src/store/operation-scope.ts": "38f7d8ddbe90ae47d00b26594864199b5bd3e97d04329f4604662880caf4920d",
         "src/store/store.ts": "fe661b549eafc8daa7819cb81e7f9ac4249cab2537283df042576d6bb5c37e75"
       }
     },
     "ConnectionOwnership": {
       "files": {
-        "src/backend/derive-backend.ts": "1727f290bd38fae39ba8883e62aaafd1bd78f7b532d8a6267da101c6c69e9259",
+        "src/backend/derive-backend.ts": "ac3e1da2447d3f2e1f7e89ceecc53445deb08e99c511b6ec9dccf6548d0cd8d8",
         "src/backend/drizzle/execution/handle-dispatch.ts": "40899c1198d674440c9339a8d25f04637433117eaac2dcc70e9e6638d601809c",
         "src/backend/drizzle/execution/postgres-execution.ts": "d4ecde6dd3c77298e0813c6214a1125429e83a747ad2eaeff0dffdc5aa76da75",
-        "src/backend/drizzle/execution/postgres-transaction-session.ts": "09d346d5120fcc726bfb3f474eac5ba1aa422657b3f25e9548ac693969b54e22",
+        "src/backend/drizzle/execution/postgres-transaction-session.ts": "5a723c0f335e8ec3049bef5ff1a74296352b7c8978f088ea988d059c4955c199",
         "src/backend/drizzle/execution/sqlite-execution.ts": "5db66b27f5bd6a38e5e9326e44bef59ddfb8152d70e218f9206ade1dfe19bc2f",
         "src/backend/drizzle/execution/statement-queue.ts": "ebebe2c917aef852999b006aeba6029aab83378a21cf6b0d925c6298614c38fc",
-        "src/backend/drizzle/execution/transaction-execution.ts": "cad8436a20db31b223aa2720383987cda1862f25da3db1d2a31ac7258bf5337f",
-        "src/backend/native-transaction-handle.ts": "890511985709f69918d908eb7c40776d220274241084b79ccc1c252159c34b93",
+        "src/backend/drizzle/execution/transaction-execution.ts": "9105832bf977548f722544554de4a69abb265c2ccbb03bd4de0dca0038fc2d52",
+        "src/backend/native-transaction-handle.ts": "1cfbea6d438c98991fb357bc1cf129fb9ee5f5cffee496be3f7a9576ab72a840",
         "src/backend/postgres/pglite.ts": "0f3529c85599930ce9897c6f735fede04bf4b65971ef011a10dd3b2300032498",
         "src/backend/serialized-execution-queue.ts": "d543f7ebdca322e00a06844835a4741ca77b2b1160ae86b5c203932fc2e0991b",
         "src/backend/sqlite/local.ts": "5aece8f9c226b5503ae8ba334910635a9ed8a52939ed3586304d92d49f865666",
@@ -41,18 +43,18 @@
     },
     "SurfaceLifetime": {
       "files": {
-        "src/backend/bundled-member-trust.ts": "81f8cf3a6bd2f1e4d547ea0283dff014da8775d132af3add3ce2ed96c77a8915",
+        "src/backend/bundled-member-trust.ts": "efcb92e4e0f4d61492cc30521a53f49d2062f2e001bf7988018d63ee66c3ed61",
         "src/backend/capabilities/atomic-mutation-program.ts": "c322d9360a3f3dfab2b1b0695d357241d6d8a1384083ed04df6bc8fcc37a7ce6",
-        "src/backend/derive-backend.ts": "1727f290bd38fae39ba8883e62aaafd1bd78f7b532d8a6267da101c6c69e9259",
-        "src/backend/drizzle/engine/root-call-admission.ts": "59b992193f3276939e2f7e3f3e62232e31caf8d3db691118e90a7c5ce09ef209",
-        "src/backend/lazy-backend.ts": "b8a2bf55bafba330881ec90d8bb4530c7ae2cf9958ed40aefecea3f584e9cd8b",
-        "src/backend/native-transaction-handle.ts": "890511985709f69918d908eb7c40776d220274241084b79ccc1c252159c34b93",
+        "src/backend/derive-backend.ts": "ac3e1da2447d3f2e1f7e89ceecc53445deb08e99c511b6ec9dccf6548d0cd8d8",
+        "src/backend/drizzle/engine/root-call-admission.ts": "70f5d1b715bccd11e87a75c6b604d2f0310e82ff976a482364859518fa5d19c9",
+        "src/backend/lazy-backend.ts": "b1cadee3d4c2141f890a04a8eeea6932a5ede08c7dc6b039d7acfa11f5ab861e",
+        "src/backend/native-transaction-handle.ts": "1cfbea6d438c98991fb357bc1cf129fb9ee5f5cffee496be3f7a9576ab72a840",
         "src/backend/native-transaction-registry.ts": "631bf62434cf9d571c25eb198d105f011de55a321879fd8e5a5386752754e620",
-        "src/backend/transaction-gate.ts": "04d84fc4b19ec88d30f4e517097231b1b7a8c11c293ffed807d82d97d05fe470",
+        "src/backend/transaction-gate.ts": "9fc35c31d08e716cdc68293f9c88c00c7ac193aa903e8c416bf4fa6069a87f35",
         "src/store/execution-lifetime.ts": "dc1ebbb0cbb8c10e8753ad83ed9e064613459584117ccfcf02b45cd6d9937e28",
         "src/store/operation-scope.ts": "38f7d8ddbe90ae47d00b26594864199b5bd3e97d04329f4604662880caf4920d",
-        "src/store/recorded-capture.ts": "1a3d38de253d8a5f4f2967f23696668257aff812f4830e01d9f3da05859d3b77",
-        "src/store/recorded-capture/write-touch.ts": "52e9204dd3cb215037782e0065694d604f90d745b2c640b126152879b3bba5c7",
+        "src/store/recorded-capture.ts": "1bb30fa4069c7de18cee328223fa37e8d2b69766ba3c10f8c0696817f9dc5e51",
+        "src/store/recorded-capture/write-touch.ts": "f984895bef286f9669d38444c76a4cc0e70a8c93b0c45dec01b3f556c71374fa",
         "src/utils/identity-slot.ts": "e4aa1a230ac9a4f73a709f1f03bf03aecfe3676e7fae5a85bb450d6d315fc355"
       }
     },
@@ -60,11 +62,11 @@
       "files": {
         "src/backend/drizzle/execution/handle-dispatch.ts": "40899c1198d674440c9339a8d25f04637433117eaac2dcc70e9e6638d601809c",
         "src/backend/drizzle/execution/sqlite-execution.ts": "5db66b27f5bd6a38e5e9326e44bef59ddfb8152d70e218f9206ade1dfe19bc2f",
-        "src/backend/drizzle/execution/transaction-execution.ts": "cad8436a20db31b223aa2720383987cda1862f25da3db1d2a31ac7258bf5337f",
-        "src/backend/native-transaction-handle.ts": "890511985709f69918d908eb7c40776d220274241084b79ccc1c252159c34b93",
+        "src/backend/drizzle/execution/transaction-execution.ts": "9105832bf977548f722544554de4a69abb265c2ccbb03bd4de0dca0038fc2d52",
+        "src/backend/native-transaction-handle.ts": "1cfbea6d438c98991fb357bc1cf129fb9ee5f5cffee496be3f7a9576ab72a840",
         "src/backend/node-insert-refusal.ts": "1fd1860abdd459c1aa2db8476550d439ad6a6957610debd230b7c25f101fd49c",
         "src/backend/transaction-decision.ts": "eaa0950819cfdac6e117cb6e788933a68ab299bf5845a8e4d0a9360398f265ad",
-        "src/backend/transaction-gate.ts": "04d84fc4b19ec88d30f4e517097231b1b7a8c11c293ffed807d82d97d05fe470",
+        "src/backend/transaction-gate.ts": "9fc35c31d08e716cdc68293f9c88c00c7ac193aa903e8c416bf4fa6069a87f35",
         "src/store/call-runner.ts": "7c72c7cc8f0edf6f5d09f3eb9c1b7f25c95091260a84b71a516bccc3f930de1c",
         "src/store/native-transaction-state.ts": "8b59398e632d9f69df7e15d13014be35a1a2e2f07539b429f67a9170da8840bc",
         "src/store/operation-scope.ts": "38f7d8ddbe90ae47d00b26594864199b5bd3e97d04329f4604662880caf4920d",

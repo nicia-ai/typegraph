@@ -1565,11 +1565,15 @@ function createRecordedTransactionBackend(
 
     const overlayMembers =
       bindingSurface === undefined ?
-        buildRecordedWriteView(requireDefined(surface), {
-          target: delegate,
-          sink,
-          hooks,
-        })
+        buildRecordedWriteView(
+          requireDefined(surface),
+          {
+            target: delegate,
+            sink,
+            hooks,
+          },
+          target,
+        )
       : {
           capabilities: delegate.capabilities,
           ...bindingSurface.guards,

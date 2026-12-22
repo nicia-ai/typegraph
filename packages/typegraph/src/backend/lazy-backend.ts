@@ -375,6 +375,15 @@ export function isUnmutatedBundledLazyBackend(backend: object): boolean {
   );
 }
 
+/** Only the factory's own command group can wait until the gate's first read.
+ * A configurable port supplied by an adapter needs its binding-time snapshot.
+ */
+export function hasFactoryCommandGroup(backend: object): boolean {
+  const target = lazyTargetOf(backend);
+  if (target === undefined) return false;
+  return target[LAZY_STATE]?.meta?.factoryOwnedKeys.has("commands") === true;
+}
+
 /**
  * The member-shape token of `backend` when it is an unmutated, immutable
  * bundled lazy backend ({@link isUnmutatedBundledLazyBackend}), and

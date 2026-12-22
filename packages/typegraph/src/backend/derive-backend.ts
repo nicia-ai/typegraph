@@ -226,8 +226,22 @@ function carryDerivedCommandPortMetadata(
   overrides: object,
 ): void {
   if (!Object.hasOwn(overrides, "commands")) return;
+  // Only the exact private overlay can postpone the transfer. Its binder
+  // carries the original session before publishing the reserved data slot.
+  if (
+    deferredMembers.get(overrides) !== undefined &&
+    Reflect.getOwnPropertyDescriptor(overrides, "commands")?.value ===
+      DEFERRED_BACKEND_MEMBER
+  )
+    return;
   const baseCommands: unknown = Reflect.get(base, "commands");
-  const overrideCommands: unknown = Reflect.get(overrides, "commands");
+  carryCommandSession(baseCommands, Reflect.get(overrides, "commands"));
+}
+
+function carryCommandSession(
+  baseCommands: unknown,
+  overrideCommands: unknown,
+): void {
   if (
     isGraphCommandPort(baseCommands) &&
     isGraphCommandPort(overrideCommands) &&
@@ -241,16 +255,34 @@ function carryDerivedCommandPortMetadata(
 // member on every operation. Only a fresh private overrides object can
 // carry a binder. Copies, prototypes and unrelated derivations cannot.
 export const DEFERRED_BACKEND_MEMBER = Symbol("deferred backend member");
-const deferredMembers = createIdentitySlot<(key: string) => void>();
+const deferredMembers =
+  createIdentitySlot<(key: string, base: object) => void>();
 
 export function deferBackendMembers(
-  overrides: object,
+  overrides: Record<string, unknown>,
   bind: (key: string) => void,
+  commandView?: object,
 ): void {
-  deferredMembers.set(overrides, bind);
+  if (commandView === undefined) {
+    deferredMembers.set(overrides, bind);
+    return;
+  }
+  // The same immutable session port serves every read on this projection.
+  // Resolve it on the actual base of the derivation, before a property or
+  // descriptor read can expose the view. The binder survives detachment.
+  overrides["commands"] = DEFERRED_BACKEND_MEMBER;
+  deferredMembers.set(overrides, (key, base) => {
+    if (key !== "commands") {
+      bind(key);
+      return;
+    }
+    carryCommandSession(Reflect.get(base, key), commandView);
+    overrides[key] = commandView;
+  });
 }
 
 function resolveOverride(
+  base: object,
   overrides: object,
   property: PropertyKey,
   value: unknown,
@@ -259,7 +291,7 @@ function resolveOverride(
     return value;
   const bind = deferredMembers.get(overrides);
   if (bind === undefined) return value;
-  bind(property);
+  bind(property, base);
   return Reflect.get(overrides, property, overrides);
 }
 
@@ -338,6 +370,7 @@ function deriveBackendInternal<
       }
       if (hasOverlayProperty(property)) {
         return resolveOverride(
+          base,
           overrides,
           property,
           Reflect.get(overrides, property, overrides),
@@ -378,7 +411,12 @@ function deriveBackendInternal<
         );
         if (descriptor === undefined) return;
         if ("value" in descriptor) {
-          const value = resolveOverride(overrides, property, descriptor.value);
+          const value = resolveOverride(
+            base,
+            overrides,
+            property,
+            descriptor.value,
+          );
           return { ...descriptor, value, configurable: true };
         }
         return { ...descriptor, configurable: true };
@@ -415,7 +453,7 @@ function deriveBackendInternal<
         if (deferredMembers.get(overrides) !== undefined) {
           for (const key of Object.keys(overrides)) {
             const descriptor = Reflect.getOwnPropertyDescriptor(overrides, key);
-            resolveOverride(overrides, key, descriptor?.value);
+            resolveOverride(base, overrides, key, descriptor?.value);
           }
         }
         return Reflect.defineProperty(overrides, property, attributes);

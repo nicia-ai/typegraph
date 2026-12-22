@@ -17,11 +17,7 @@ import {
   nativeTransactionRegistry,
   type TransactionSurfaceFunctions,
 } from "./native-transaction-registry";
-import type {
-  AdapterBackend,
-  GraphCommandPort,
-  TransactionBackend,
-} from "./types";
+import type { AdapterBackend, TransactionBackend } from "./types";
 
 type AnyFunction = (...args: readonly unknown[]) => unknown;
 export type BundledExecuteStatementFunction = (
@@ -66,7 +62,6 @@ export function resolveStoreAdopter<T extends Adopter>(adopt: T): T {
 
 /** Whole-call admission for an exact, freshly constructed Store binding. */
 export type AdoptionHolds = Readonly<{
-  commands: GraphCommandPort;
   member: (key: string, value: unknown) => unknown;
 }>;
 const STORE_ADOPTION_HOLDS = new WeakMap<object, AdoptionHolds>();

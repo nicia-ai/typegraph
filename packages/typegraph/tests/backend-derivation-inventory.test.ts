@@ -255,9 +255,9 @@ const INVENTORY: readonly InventoryEntry[] = [
   },
   {
     file: "store/recorded-capture/write-touch.ts",
-    line: "if (bind !== undefined) deferBackendMembers(overlayMembers, bind);",
+    line: "deferBackendMembers(overlayMembers, bind, commandView);",
     reason:
-      "Reserve only the registered recorded surface's write keys. Each operation uses its own binder and the ordinary derivation keeps the receiver's resource audit.",
+      "Reserve the registered surface’s write keys and the immutable private adopter’s command view. Each operation uses its own binder and the ordinary derivation keeps the receiver's resource audit.",
   },
   {
     file: "store/recorded-capture/write-touch.ts",
