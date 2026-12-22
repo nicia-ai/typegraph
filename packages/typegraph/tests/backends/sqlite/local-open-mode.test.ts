@@ -46,6 +46,18 @@ afterEach(async () => {
   await rm(directory, { recursive: true, force: true });
 });
 
+it("rejects invalid adoption cache options before creating a file", () => {
+  const databasePath = path.join(directory, "invalid.db");
+  expect(() =>
+    createLocalSqliteBackend({
+      path: databasePath,
+      // @ts-expect-error -- exercise JavaScript callers.
+      adoptionStatementCache: "invalid",
+    }),
+  ).toThrow(ConfigurationError);
+  expect(existsSync(databasePath)).toBe(false);
+});
+
 describe.each([
   { entrypoint: "backend", open: openBackend },
   { entrypoint: "store", open: openStore },

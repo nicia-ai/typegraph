@@ -154,6 +154,69 @@ describe("TransactionSession conformance (SQLite)", () => {
     },
   );
 
+  it("checks transaction liveness on a warm caller-owned statement", async () => {
+    const { backend: owner, db } = createLocalSqliteBackend();
+    const database = (db as unknown as { $client: BetterSqlite3.Database })
+      .$client;
+    const prepare = vi.spyOn(database, "prepare");
+    const backend = createSqliteBackend(db, {
+      adoptionStatementCache: "stable-connection",
+    });
+    const text = "INSERT INTO dispatch_probe VALUES ('warm')";
+    function bindWrite() {
+      const send = requireDefined(
+        backend.adoptTransaction(db).executeStatement,
+      );
+      return () => send(asCompiledWriteStatementSql(sql.raw(text)));
+    }
+    try {
+      database.exec("CREATE TABLE dispatch_probe (marker TEXT)");
+      database.exec("BEGIN");
+      await bindWrite()();
+      database.exec("ROLLBACK");
+      const trace = new SessionTrace(sqliteTap(database));
+      const outcome = await trace.run<{ write: () => Promise<void> }>(
+        async (body) => {
+          database.exec("BEGIN");
+          const send = bindWrite();
+          return body({
+            write: () => {
+              database.exec("ROLLBACK");
+              return send();
+            },
+          });
+        },
+        async (tx) => tx.write(),
+      );
+      expect(outcome.committed).toBe(false);
+      expect(trace.observations.map((step) => step.action)).toEqual([
+        "CallStart",
+        "EngineEnded",
+        "CallEnd",
+        "Settle",
+        "Reject",
+      ]);
+      expect(trace.check()).toMatchObject({ status: "conforms" });
+      expect(database.prepare("SELECT * FROM dispatch_probe").all()).toEqual(
+        [],
+      );
+      database.exec("BEGIN");
+      await bindWrite()();
+      database.exec("COMMIT");
+      expect(
+        prepare.mock.calls.filter(([source]) => source === text),
+      ).toHaveLength(1);
+      expect(database.prepare("SELECT * FROM dispatch_probe").all()).toEqual([
+        { marker: "warm" },
+      ]);
+    } finally {
+      prepare.mockRestore();
+      if (database.inTransaction) database.exec("ROLLBACK");
+      await backend.close();
+      await owner.close();
+    }
+  });
+
   it("does not send a prepared write after the caller rolls back during preparation", async () => {
     const { backend, db } = createLocalSqliteBackend();
     const database = (db as unknown as { $client: BetterSqlite3.Database })

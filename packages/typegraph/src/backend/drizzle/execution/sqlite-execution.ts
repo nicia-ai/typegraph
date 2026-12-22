@@ -161,6 +161,7 @@ type SqliteExecutionAdapterOptions = Readonly<{
   skipProbes?: boolean;
   profileHints?: SqliteExecutionProfileHints;
   statementCacheMax?: number;
+  adoptionCache?: SqliteAdoptionCache | undefined;
   /**
    * The transaction an adapter over a transaction handle dispatches for
    * (`execution-scope.ts`); absent for an adapter over a database.
@@ -675,6 +676,133 @@ function resolveSqliteClient(
   return sqliteClient as SqliteClientWithPrepare;
 }
 
+/**
+ * Only native statements can outlive an adoption. The public prepared
+ * executor closes over an execution cell and always belongs to one binding.
+ * The root adapter and other backends over the same client have their own LRUs.
+ */
+export type SqliteAdoptionCache = Readonly<{
+  clear: () => void;
+}>;
+
+type AdoptionStatements = Readonly<{
+  db: AnySqliteDatabase;
+  client: SqliteClientWithPrepare;
+  prepare: SqliteClientWithPrepare["prepare"];
+  entries: Map<string, PreparedAllStatement>;
+}>;
+
+// The engine may invalidate the cache, but only the execution module may
+// access a statement. Neither a raw driver method nor the Map can escape.
+const adoptionStatements = new WeakMap<
+  SqliteAdoptionCache,
+  AdoptionStatements
+>();
+
+/** The local factory must validate these options before it opens a file. */
+export function assertSqliteAdoptionCachePolicy(
+  policy: unknown,
+  interactiveTransactions: boolean | undefined,
+): void {
+  if (policy === undefined) return;
+  if (policy !== "stable-connection" || interactiveTransactions === false) {
+    throw new ConfigurationError(
+      'adoptionStatementCache requires "stable-connection" and enabled interactive transactions.',
+      { option: "adoptionStatementCache" },
+    );
+  }
+}
+
+export function createSqliteAdoptionCache(
+  policy: unknown,
+  db: AnySqliteDatabase,
+  connection: object | undefined,
+  profile: SqliteExecutionProfile,
+  interactiveTransactions: boolean,
+): SqliteAdoptionCache | undefined {
+  assertSqliteAdoptionCachePolicy(policy, interactiveTransactions);
+  if (policy === undefined) return;
+  const client = resolveSqliteClient(db);
+  if (
+    !profile.isSync ||
+    !profile.supportsCompiledExecution ||
+    profile.transactionMode !== "sql" ||
+    client === undefined ||
+    client !== connection ||
+    Object.getOwnPropertyDescriptor(db, "$client")?.value !== client ||
+    !isBetterSqlite3Client(client)
+  ) {
+    throw new ConfigurationError(
+      'adoptionStatementCache requires "stable-connection" on a synchronous better-sqlite3 database with SQL transactions.',
+      { option: "adoptionStatementCache" },
+    );
+  }
+
+  // Hidden client settings and state inside prepare cannot be inspected.
+  // The explicit opt-in covers those. Reject observable identity changes.
+  const entries = new Map<string, PreparedAllStatement>();
+  const cache = {
+    clear() {
+      entries.clear();
+    },
+  };
+  adoptionStatements.set(cache, {
+    db,
+    client,
+    prepare: client.prepare,
+    entries,
+  });
+  return cache;
+}
+
+function openAdoptionStatements(
+  cache: SqliteAdoptionCache,
+  db: AnySqliteDatabase,
+  client: SqliteClientWithPrepare | undefined,
+): AdoptionStatements {
+  const owner = adoptionStatements.get(cache);
+  if (
+    owner?.db !== db ||
+    owner.client !== client ||
+    Object.getOwnPropertyDescriptor(db, "$client")?.value !== client ||
+    client.prepare !== owner.prepare
+  ) {
+    owner?.entries.clear();
+    throw new ConfigurationError(
+      "adoptionStatementCache requires the original connection and prepare method.",
+      { option: "adoptionStatementCache" },
+      {
+        suggestion:
+          "Recreate the backend after changing the SQLite client or its preparation behavior.",
+      },
+    );
+  }
+  return owner;
+}
+
+/** On a miss, check the statement and live admission before publishing it. */
+function checkedStatement(
+  prepared: PreparedAllStatement,
+  sqlText: string,
+  owner: AdoptionStatements | undefined,
+  afterPrepare: (() => void) | undefined,
+): PreparedAllStatement {
+  if (
+    owner !== undefined &&
+    (!("database" in prepared) ||
+      prepared.database !== owner.client ||
+      !("source" in prepared) ||
+      prepared.source !== sqlText)
+  ) {
+    throw new ConfigurationError(
+      "adoptionStatementCache requires a native statement for the requested SQL on the original connection.",
+      { option: "adoptionStatementCache" },
+    );
+  }
+  afterPrepare?.();
+  return prepared;
+}
+
 function detectOrderedAggregates(
   sqliteClient: SqliteClientWithPrepare | undefined,
   probeExecution: Execution | undefined,
@@ -696,6 +824,7 @@ function createPreparedStatementExecutor(
   cache: Map<string, PreparedAllStatement>,
   sqlText: string,
   cacheMax: number,
+  owner: AdoptionStatements | undefined,
   execution: Readonly<ExecutionCell>,
 ): PreparedSqlStatement {
   const statement = { sql: sqlText };
@@ -711,8 +840,7 @@ function createPreparedStatementExecutor(
               cached ??
               getOrCreateLru(cache, sqlText, cacheMax, () => {
                 const prepared = sqliteClient.prepare(sqlText);
-                afterPrepare?.();
-                return prepared;
+                return checkedStatement(prepared, sqlText, owner, afterPrepare);
               })
             ).all(...params),
           cached === undefined ? "preparable" : "cached",
@@ -905,7 +1033,12 @@ export function createSqliteExecutionAdapter(
     transactionMode,
   };
 
-  const statementCache = new Map<string, PreparedAllStatement>();
+  const owner =
+    options.adoptionCache === undefined ?
+      undefined
+    : openAdoptionStatements(options.adoptionCache, db, sqliteClient);
+  const statementCache =
+    owner?.entries ?? new Map<string, PreparedAllStatement>();
 
   function runCompiledOn(
     client: SqliteClientWithPrepare,
@@ -923,8 +1056,7 @@ export function createSqliteExecutionAdapter(
           cached ??
           getOrCreateLru(statementCache, sqlText, statementCacheMax, () => {
             const prepared = client.prepare(sqlText);
-            afterPrepare?.();
-            return prepared;
+            return checkedStatement(prepared, sqlText, owner, afterPrepare);
           });
         // better-sqlite3 rejects run() on reader statements and all() on
         // non-reader statements, so pick by the statement's own flag; a
@@ -1038,8 +1170,7 @@ export function createSqliteExecutionAdapter(
           cached ??
           getOrCreateLru(statementCache, sqlText, statementCacheMax, () => {
             const prepared = client.prepare(sqlText);
-            afterPrepare?.();
-            return prepared;
+            return checkedStatement(prepared, sqlText, owner, afterPrepare);
           })
         ).all(...params),
       cached === undefined ? "preparable" : "cached",
@@ -1200,6 +1331,7 @@ export function createSqliteExecutionAdapter(
           statementCache,
           sqlText,
           statementCacheMax,
+          owner,
           adapterExecutionSource(this),
         );
       },
@@ -1225,8 +1357,7 @@ export function createSqliteExecutionAdapter(
           { sql: sqlText },
           (afterPrepare) => {
             const prepared = client.prepare(sqlText);
-            afterPrepare?.();
-            return prepared;
+            return checkedStatement(prepared, sqlText, owner, afterPrepare);
           },
           "preparable",
         ),

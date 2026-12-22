@@ -208,6 +208,7 @@ import {
 import {
   type AnySqliteDatabase,
   compileQueryWithDialect,
+  createSqliteAdoptionCache,
   createSqliteExecutionAdapter,
   type ExecutableSql,
   getDurableObjectStorageClient,
@@ -219,6 +220,7 @@ import {
   lendSqliteAdapter,
   openStorageTransaction,
   type SqliteAdapterLoan,
+  type SqliteAdoptionCache,
   type SqliteDispatchAdapter,
   type SqliteExecutionAdapter,
   type SqliteExecutionProfile,
@@ -348,6 +350,14 @@ import {
  * Options for creating a SQLite backend.
  */
 export type SqliteBackendOptions = Readonly<{
+  /**
+   * Reuse up to 256 native statements across caller transactions adopted
+   * through this backend's original better-sqlite3 database. Opt in only
+   * when preparation is reusable, settings (including defaultSafeIntegers)
+   * are fixed and no callback depends on a new prepare per transaction.
+   * The default is a separate statement cache per adoption.
+   */
+  adoptionStatementCache?: "stable-connection";
   /** Opt in to transactional DDL in a caller-owned schema transaction. */
   schemaProvisioning?: SchemaProvisioning;
   /**
@@ -910,7 +920,8 @@ type CreateSqliteTransactionBackendOptions = Readonly<{
    */
   nativeTransaction?: object | undefined;
   /** Only a binding created by adoptTransaction checks adopted settlement. */
-  adopted?: boolean | undefined;
+  adoptedHandle?: NativeHandle | undefined;
+  adoptionCache?: SqliteAdoptionCache | undefined;
   /** Reuses the opener's one detected driver probe, without a second registry lookup. */
   transactionProbe?: ConnectionTransactionProbe | undefined;
   /**
@@ -1883,6 +1894,13 @@ export function buildSqliteEngineProfile(
       ),
     }),
   );
+  const adoptionCache = createSqliteAdoptionCache(
+    options.adoptionStatementCache,
+    db,
+    probe?.connection === rootConnection ? rootConnection : undefined,
+    executionAdapter.profile,
+    declaredCapabilities.execution.interactiveTransactions,
+  );
   // `declaredCapabilities` above is this profile's contribution; the
   // capability tail (`finalizeEngineCapabilities`, `./engine/capabilities`)
   // that derives `execution.atomicBatch`, `vector` (from `vectorStrategy`
@@ -2742,7 +2760,7 @@ export function buildSqliteEngineProfile(
       tx: AnySqliteDatabase,
       txIsFirstParty: boolean,
       nativeTransaction?: object,
-      adopted = false,
+      adoptedHandle?: NativeHandle,
     ): SqliteTransactionBinding {
       const binding = createTransactionBackend({
         serializedResource,
@@ -2752,7 +2770,9 @@ export function buildSqliteEngineProfile(
         gateFulltext: true,
         isFirstParty: txIsFirstParty,
         nativeTransaction,
-        adopted,
+        adoptedHandle,
+        adoptionCache:
+          adoptedHandle !== undefined && tx === db ? adoptionCache : undefined,
       });
       if (transactionMode === "do-sqlite")
         registerSavepointlessSession(binding.backend);
@@ -2792,6 +2812,19 @@ export function buildSqliteEngineProfile(
       }
       assertAdoptedDialect(externalTx, isSqliteDrizzleHandle, "sqlite");
       const nativeHandle = sqliteNativeHandle(externalTx, serializedResource);
+      if (
+        adoptionCache !== undefined &&
+        externalTx === db &&
+        (nativeHandle.kind !== "connection" ||
+          !nativeHandle.detected ||
+          nativeHandle.connection !== rootConnection ||
+          nativeHandle.isTransactionOpen === undefined)
+      ) {
+        throw new ConfigurationError(
+          "adoptionStatementCache requires the original live SQLite connection.",
+          { option: "adoptionStatementCache" },
+        );
+      }
       assertNativeAdoptionLive(nativeHandle);
       // serializedQueue is deliberately NOT applied to an adopted tx: a
       // sync better-sqlite3 driver runs the adopted statements on the
@@ -2807,7 +2840,7 @@ export function buildSqliteEngineProfile(
         externalTx,
         false,
         undefined,
-        true,
+        nativeHandle,
       ).backend;
       markAdoptedTransactionSettlement(adopted);
       // The caller keeps `externalTx` and can end the transaction on it.
@@ -3362,6 +3395,7 @@ export function buildSqliteEngineProfile(
     indexMaterializationRuntime,
     kindRemovalRuntime,
     close(): Promise<void> {
+      adoptionCache?.clear();
       serializedQueue?.dispose();
       return Promise.resolve();
     },
@@ -3434,6 +3468,7 @@ function createTransactionBackend(
     lendSqliteAdapter(
       createSqliteExecutionAdapter(options.db, {
         profileHints: options.profileHints,
+        adoptionCache: options.adoptionCache,
         // Only the root profile sets the factory's capabilities. This
         // adapter lends dispatch methods to a binding and never configures
         // a backend. In particular, adoption must issue no probes before
@@ -3493,7 +3528,7 @@ function bindLoanedTransactionBackend(
   // running until it settles (`admitBindingStatement`,
   // `root-savepoint-units.ts`). It serializes nothing.
   let closed = false;
-  const adopted = options.adopted === true;
+  const adopted = options.adoptedHandle !== undefined;
   function isClosed(): boolean {
     return closed;
   }
@@ -3765,7 +3800,12 @@ function recordSqliteNativeTransaction(
   options: CreateSqliteTransactionBackendOptions,
 ): (() => boolean) | undefined {
   if (options.nativeTransaction === undefined) {
-    const handle = sqliteNativeHandle(options.db, options.serializedResource);
+    // Register the exact handle checked at adoption when reusing statements.
+    // Rereading the wrapper here could pair a different connection with them.
+    const handle =
+      options.adoptionCache !== undefined && options.adoptedHandle !== undefined ?
+        options.adoptedHandle
+      : sqliteNativeHandle(options.db, options.serializedResource);
     return recordNativeTransactionHandle(txBackend, handle);
   }
   recordOpenedNativeTransaction(txBackend, options.nativeTransaction);

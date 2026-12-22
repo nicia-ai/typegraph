@@ -102,6 +102,32 @@ bare `createStore()` — otherwise the first fulltext or embedding operation
 throws `StoreNotInitializedError`.
 :::
 
+### Reusing statements across caller transactions
+
+By default each adoption gets a fresh statement cache. If you frequently open transactions yourself
+on a single synchronous better-sqlite3 connection, you can reuse up to 256 prepared statements per
+backend across adoptions.
+
+```typescript
+const { backend, db } = createLocalSqliteBackend({
+  path: "./app.db",
+  adoptionStatementCache: "stable-connection",
+});
+```
+
+For an existing connection, use `createSqliteBackend(db, { adoptionStatementCache: "stable-connection" })`.
+Use the original Drizzle `db` with `store.withTransaction(db)` or
+`store.withRecordedTransaction(db, callback)` inside your open transaction. Await all work before
+committing or rolling back. You retain responsibility for settlement. Each adoption still checks
+transaction liveness. Separate transaction handles and wrappers get their own fresh caches.
+
+Interactive transactions must be enabled. Opt in only if `prepare` returns an unbound native
+statement for the requested SQL on the original connection and no hook depends on how often it runs.
+Keep the same client, preparation behavior and statement settings, including `defaultSafeIntegers`
+and row modes, for the backend's lifetime. Recreate the backend if any of these change.
+TypeGraph rejects an unsupported driver or a changed client or `prepare` method on adoption with
+`ConfigurationError`. It cannot detect changes inside a hook or to driver settings.
+
 ### Manual Setup
 
 For full control over the database connection:
@@ -235,6 +261,7 @@ Creates a SQLite backend with automatic database and schema setup.
 ```typescript
 function createLocalSqliteBackend(options?: {
   path?: string; // Database path, defaults to ":memory:"
+  adoptionStatementCache?: "stable-connection";
   openMode?: "create" | "existing";
   tables?: SqliteTables;
   /**
@@ -258,6 +285,7 @@ Creates a SQLite backend from an existing Drizzle database instance. Pass `vecto
 function createSqliteBackend(
   db: BetterSQLite3Database,
   options?: {
+    adoptionStatementCache?: "stable-connection";
     tables?: SqliteTables;
     /**
      * Override the fulltext strategy. Defaults to `fts5Strategy` (SQLite's

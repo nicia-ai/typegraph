@@ -50,6 +50,8 @@ export {
 export { createSessionAtomicBatchAdapter } from "./session-atomic-batch";
 export {
   type AnySqliteDatabase,
+  assertSqliteAdoptionCachePolicy,
+  createSqliteAdoptionCache,
   createSqliteExecutionAdapter,
   getDurableObjectStorageClient,
   isBetterSqlite3Client,
@@ -58,6 +60,7 @@ export {
   lendSqliteAdapter,
   ORDERED_AGGREGATE_PROBE_SQL,
   type SqliteAdapterLoan,
+  type SqliteAdoptionCache,
   type SqliteDispatchAdapter,
   type SqliteExecutionAdapter,
   type SqliteExecutionProfile,

@@ -50,7 +50,10 @@ import {
   quoteDdlIdentifier,
   recordedAnchorRetentionColumnAdoption,
 } from "../drizzle/ddl";
-import { type AnySqliteDatabase } from "../drizzle/execution";
+import {
+  type AnySqliteDatabase,
+  assertSqliteAdoptionCachePolicy,
+} from "../drizzle/execution";
 import {
   adoptSqliteColumnsSync,
   type SqliteColumnRow,
@@ -373,6 +376,14 @@ function applyConnectionPragmas(
  * Options for creating a local SQLite backend.
  */
 export type LocalSqliteBackendOptions = Readonly<{
+  /**
+   * Reuse up to 256 native statements across caller transactions adopted
+   * through this backend's original better-sqlite3 database. Opt in only
+   * when preparation is reusable, settings (including defaultSafeIntegers)
+   * are fixed and no callback depends on a new prepare per transaction.
+   * The default is a separate statement cache per adoption.
+   */
+  adoptionStatementCache?: "stable-connection";
   schemaProvisioning?: SchemaProvisioning;
   /**
    * Path to the SQLite database file.
@@ -471,7 +482,11 @@ export function createLocalSqliteBackend(
   options: LocalSqliteBackendOptions = {},
 ): LocalSqliteBackendResult {
   assertNoLegacyTransactionCapability(options.capabilities);
-  const { openMode = "create" } = options;
+  const { adoptionStatementCache, openMode = "create" } = options;
+  assertSqliteAdoptionCachePolicy(
+    adoptionStatementCache,
+    options.capabilities?.execution?.interactiveTransactions,
+  );
   const path = options.path ?? ":memory:";
   const tables = options.tables ?? defaultTables;
 
@@ -494,6 +509,9 @@ export function createLocalSqliteBackend(
     installLocalSqliteBaseSchema(sqlite, tables, options.fulltext);
 
     const backend = createSqliteBackend(db, {
+      ...(adoptionStatementCache === undefined ?
+        {}
+      : { adoptionStatementCache }),
       ...(options.schemaProvisioning === undefined ?
         {}
       : { schemaProvisioning: options.schemaProvisioning }),

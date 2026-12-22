@@ -26,6 +26,7 @@ import {
   deriveBackend,
 } from "../src/backend/derive-backend";
 import { holdBindingMembers } from "../src/backend/drizzle/engine/root-call-admission";
+import { createSqliteBackend } from "../src/backend/drizzle/sqlite";
 import type * as LazyBackend from "../src/backend/lazy-backend";
 import { createLazyBackendFactory } from "../src/backend/lazy-backend";
 import { registerBundledTransactionBackend } from "../src/backend/native-transaction-handle";
@@ -620,10 +621,32 @@ async function observeAdoptions(
   eager: boolean,
   callerOwned: boolean,
   corruptUpdate = false,
+  preparation?: "fresh" | "stable-connection",
 ) {
   traceIds.begin("adoption");
-  const { backend, db } = createLocalSqliteBackend();
+  const owner = createLocalSqliteBackend();
+  const { db } = owner;
   const client = (db as unknown as { $client: Database.Database }).$client;
+  const events: WriteShapeEvent[] = [];
+  function observeStatements() {
+    recordSqliteDriver(
+      client,
+      (event) => events.push(event),
+      (): undefined => {
+        // This recorder only observes the driver.
+      },
+    );
+  }
+  // The opt-in snapshots the receiving driver's prepare method. Install
+  // the same recorder before creating either comparison backend.
+  if (preparation !== undefined) observeStatements();
+  const backend =
+    preparation === undefined ?
+      owner.backend
+    : createSqliteBackend(
+        db,
+        preparation === "fresh" ? {} : { adoptionStatementCache: preparation },
+      );
   const register = trustRegistry.registerStoreAdoptionHolds;
   const registrations = vi.spyOn(trustRegistry, "registerStoreAdoptionHolds");
   if (corruptUpdate) {
@@ -673,7 +696,6 @@ async function observeAdoptions(
         },
       })
     );
-  const events: WriteShapeEvent[] = [];
   const start = oracle.eagerBindings;
   try {
     const [store] = await createAdapterStoreWithSchema(graph, adapterBackend, {
@@ -683,13 +705,8 @@ async function observeAdoptions(
       { value: 0 },
       { id: "anchor" },
     );
-    recordSqliteDriver(
-      client,
-      (event) => events.push(event),
-      (): undefined => {
-        // This recorder only observes the driver.
-      },
-    );
+    if (preparation === undefined) observeStatements();
+    events.length = 0;
     for (const [index, step] of steps.entries()) {
       const id = `item-${index}`;
       try {
@@ -747,6 +764,7 @@ async function observeAdoptions(
   } finally {
     registrations.mockRestore();
     await backend.close();
+    if (backend !== owner.backend) await owner.backend.close();
   }
 }
 
@@ -803,4 +821,72 @@ it("detects a wrong update argument in a private adoption binding", async () => 
     version: 2,
   });
   expect(corrupt.state).not.toEqual(eager.state);
+});
+
+it.each([false, true])(
+  "matches fresh preparations across caller rollbacks and repeated bindings with history=%s",
+  async (history) => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(stepArbitrary, { minLength: 1, maxLength: 4 }),
+        async (tail) => {
+          const steps = [
+            { value: 5, edge: true, rollback: false },
+            { value: 6, edge: true, rollback: true },
+            { value: 7, edge: true, rollback: false },
+            ...tail,
+          ];
+          const fresh = await observeAdoptions(
+            steps,
+            history,
+            false,
+            true,
+            false,
+            "fresh",
+          );
+          const retained = await observeAdoptions(
+            steps,
+            history,
+            false,
+            true,
+            false,
+            "stable-connection",
+          );
+          expect(retained.statements).toEqual(fresh.statements);
+          expect(retained.state).toEqual(fresh.state);
+        },
+      ),
+      { seed: 777_237, numRuns: 8 },
+    );
+  },
+);
+
+it("detects a corrupted update on a reused prepared statement", async () => {
+  const steps = [
+    { value: 3, edge: false, rollback: false },
+    { value: 6, edge: false, rollback: false },
+  ];
+  const fresh = await observeAdoptions(
+    steps,
+    true,
+    false,
+    true,
+    false,
+    "fresh",
+  );
+  const corrupt = await observeAdoptions(
+    steps,
+    true,
+    false,
+    true,
+    true,
+    "stable-connection",
+  );
+  expect(corrupt.statements).not.toEqual(fresh.statements);
+  expect(corrupt.state.nodes).toContainEqual({
+    id: "item-1",
+    value: 999,
+    version: 2,
+  });
+  expect(corrupt.state).not.toEqual(fresh.state);
 });

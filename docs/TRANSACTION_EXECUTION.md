@@ -131,6 +131,20 @@ Exercise contention against every claimed lock. Force an intermediate failure an
 history. Drop the sole commit evidence and require an unknown outcome. Use a custom port that declines a
 fused command before dispatch to check the whole portable fallback.
 
+### Prepared statements and transaction authority
+
+A native statement can outlive a binding only if the adapter can establish both connection identity
+and stable preparation semantics. SQLite offers this explicitly for the original better-sqlite3
+database through `adoptionStatementCache: "stable-connection"`. Each opting backend owns its own
+bounded cache of unbound native statements keyed by SQL. A new adoption checks the original database,
+client and preparation method. The caller guarantees stable settings and preparation behavior.
+The default and other handles keep preparation local to the binding.
+
+Each execution still supplies parameters and the current transaction's admission and cleanup state.
+A cache hit requires live admission. On a miss, preparation can run caller code, so recheck before
+publishing the statement or sending it. Never cache a bound executor across transactions.
+An adapter that cannot establish these properties must keep separate caches.
+
 ### Future adapters
 
 Dolt and DoltLite need independent checks of branch identity, checkpoints, isolation and lock behavior even
