@@ -40,7 +40,9 @@ the binding before COMMIT or ROLLBACK. If the driver reports transaction state, 
 the original binding before handing out a context, invoking the callback and reporting success.
 Wait for the entire adoption promise before ending the transaction, even for an empty callback.
 A PGlite binding checks its original transaction client before dispatch, even after another transaction
-starts. A closed client refuses dispatch. An open client still needs a SQL probe after an ambiguous
+starts. A closed client refuses dispatch with `TransactionClosedError`. A Store call can refuse earlier
+with `TransactionDoomedError` if it already observed a transaction abort. In that case the cause remains
+available after rollback. An open client still needs a SQL probe after an ambiguous
 failure because an open PostgreSQL transaction can be aborted.
 
 An idle observation or a new TypeGraph BEGIN permanently retires

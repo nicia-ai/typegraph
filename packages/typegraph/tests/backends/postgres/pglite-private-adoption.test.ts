@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import { conform, type Observation } from "everystate";
 import { expect, it, vi } from "vitest";
 import { z } from "zod";
@@ -16,7 +17,10 @@ import { createPostgresTransactionBackend } from "../../../src/backend/postgres"
 import { createLocalPgliteBackend } from "../../../src/backend/postgres/pglite";
 import { unwrapTransactionGate } from "../../../src/backend/transaction-gate";
 import type { NodeCreateCommand } from "../../../src/backend/types";
-import { TransactionClosedError } from "../../../src/errors";
+import {
+  TransactionClosedError,
+  TransactionDoomedError,
+} from "../../../src/errors";
 import {
   enterCall,
   enterTransactionOperation,
@@ -262,3 +266,54 @@ it.each(["commit", "rollback"])(
     }
   },
 );
+
+it("preserves a known PGlite abort without sending SQL after rollback", async () => {
+  const { backend, client, db } = await createLocalPgliteBackend({
+    vector: false,
+  });
+  try {
+    const [store] = await createAdapterStoreWithSchema(graph, backend);
+    const events: WriteShapeEvent[] = [];
+    recordPgliteDriver(
+      client,
+      (event) => events.push(event),
+      (): undefined => {
+        // Observe every attempt on the pinned client.
+      },
+    );
+    const rollback = new Error("rollback after abort");
+    const reads: (() => Promise<unknown>)[] = [];
+    let failure: unknown;
+    const frame = db.transaction(async (native) => {
+      const tx = store.withTransaction(native);
+      const detached = tx.backend.getNode;
+      reads.push(
+        () => detached(graph.id, "Item", "absent"),
+        () => tx.nodes.Item.find(),
+      );
+      // The caller aborts the engine. The Store first observes the abort
+      // through its own read and must preserve that failure for later calls.
+      await expect(native.execute(sql`SELECT 1 / 0`)).rejects.toMatchObject({
+        cause: { code: "22012" },
+      });
+      failure = await detached(graph.id, "Item", "absent").catch(
+        (error: unknown) => error,
+      );
+      expect(failure).toMatchObject({ cause: { code: "25P02" } });
+      throw rollback;
+    });
+    await expect(frame).rejects.toBe(rollback);
+    expect(events.length).toBeGreaterThanOrEqual(2);
+    const before = events.length;
+    for (const read of reads) {
+      const error = await Promise.resolve()
+        .then(read)
+        .catch((error_: unknown) => error_);
+      expect(error).toBeInstanceOf(TransactionDoomedError);
+      expect(error).toHaveProperty("cause", failure);
+    }
+    expect(events.slice(before)).toEqual([]);
+  } finally {
+    await backend.close();
+  }
+});
