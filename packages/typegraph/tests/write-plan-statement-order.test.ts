@@ -732,7 +732,7 @@ describe("the executor's own frame keeps that order", () => {
       // BOTH decisions, so both are visible in one frame.
       nodeWritePlan("nodeUniquenessScope", true),
       backend,
-      (session) =>
+      ({ session }) =>
         session.createNode({
           params: {
             graphId: graph.id,
@@ -820,7 +820,7 @@ describe("the executor's own frame keeps that order", () => {
       },
       nodeWritePlan("nodeUniquenessScope", false),
       fallbackBackend,
-      (session) =>
+      ({ session }) =>
         session.createNode({
           params: {
             graphId: graph.id,

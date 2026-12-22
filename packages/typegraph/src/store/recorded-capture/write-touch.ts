@@ -35,7 +35,12 @@ import {
   registerCommandPortDelegate,
 } from "../../backend/bundled-member-trust";
 import { assertCommandResultMatchesCommand } from "../../backend/command-contract";
-import { backendKeys, deriveBackend } from "../../backend/derive-backend";
+import {
+  backendKeys,
+  deferBackendMembers,
+  DEFERRED_BACKEND_MEMBER,
+  deriveBackend,
+} from "../../backend/derive-backend";
 import {
   bundledHeldBindingMemberChecker,
   bundledHeldBindingShape,
@@ -743,10 +748,10 @@ export function resolveRecordedWriteSurface(
     keys.map((key) => [key, RECORDED_WRITE_MEMBER_FUNCTIONS[key]] as const),
   ) as Partial<RecordedWriteMemberFunctions>;
   const guards = rawWriteGuards(target, "tx.backend");
-  const overlay = Object.fromEntries([
+  const overlay = Object.fromEntries<unknown>([
     ["capabilities", undefined],
     ...backendKeys(guards).map((key) => [key, guards[key]] as const),
-    ...keys.map((key) => [key, undefined] as const),
+    ...keys.map((key) => [key, DEFERRED_BACKEND_MEMBER] as const),
     ["commands", undefined],
   ]);
   const surface = registerBundledSurface({
@@ -780,9 +785,10 @@ export function buildRecordedWriteView(
   const overlayMembers: Record<string, unknown> = {
     ...surface.overlay,
     ["capabilities"]: state.target.capabilities,
+    ["commands"]: view,
   };
-  bindTransactionSurfaceViewMembers(view, overlayMembers);
-  overlayMembers["commands"] = view;
+  const bind = bindTransactionSurfaceViewMembers(view, overlayMembers);
+  if (bind !== undefined) deferBackendMembers(overlayMembers, bind);
   return overlayMembers as RecordedOverlayMembers;
 }
 

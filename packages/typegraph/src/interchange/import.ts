@@ -187,14 +187,12 @@ import {
   assertNodeUpdatePreconditionSupported,
   nodeUpdateClaimReads,
 } from "../store/operations/node-row-precondition";
-import {
-  type OverlaidSessionMint,
-  runWritePlan,
-} from "../store/operations/write-executor";
+import { runWritePlan } from "../store/operations/write-executor";
 import { mixedWritePlan } from "../store/operations/write-plan";
 import {
   type EdgeInsertWork,
   type NodeCreateWork,
+  type OverlaidSessionMint,
   type WriteSession,
   type WriteTarget,
 } from "../store/operations/write-session";
@@ -446,7 +444,7 @@ type ImportWriteFrame = Readonly<{
   target: WriteTarget;
   allocateEdgeSavepoint: () => string;
   transactionMode: WriteTransactionMode;
-  overlaidSession: OverlaidSessionMint<"mixed">;
+  overlaidSession: OverlaidSessionMint;
   /** Threaded `batchPointRead` verdict — resolved once, from `backend`. */
   batchPointRead: BundleVerdictOf<typeof BATCH_POINT_READ>;
   /** Threaded `uniqueSidecarBatch` verdict — resolved once, from `backend`. */
@@ -618,7 +616,7 @@ export async function runImportWritePlanAttempt<G extends GraphDef>(
   // statements and identity writes go through it.
   operation: OperationEntry,
   target: WriteTarget,
-  overlaidSession: OverlaidSessionMint<"mixed">,
+  overlaidSession: OverlaidSessionMint,
   transactionMode: WriteTransactionMode,
   lock: GraphWriteLock,
 ): Promise<ImportAttemptState> {
@@ -888,7 +886,14 @@ async function importGraphData<G extends GraphDef>(
     // behavior byte-for-byte.
     mixedWritePlan(owedLockOnlyReason, true),
     backend,
-    (session, target, overlaidSession, lock, transactionMode, operation) =>
+    ({
+      session,
+      target,
+      overlaidSession,
+      lock,
+      transactionMode,
+      frame: operation,
+    }) =>
       runImportWritePlanAttempt(
         attemptInputs,
         session,

@@ -452,6 +452,65 @@ it.each([false, true])(
   },
 );
 
+it("issues recorded members only on demand, including descriptor reads", async () => {
+  const { backend } = createLocalSqliteBackend();
+  const bindings = vi.spyOn(trustRegistry, "bindTransactionSurfaceViewMembers");
+  try {
+    const [store] = await createAdapterStoreWithSchema(graph, backend, {
+      history: true,
+    });
+    bindings.mockClear();
+    await backend.transactionWithNative(async (_target, native) => {
+      await store.withRecordedTransaction(native, (transaction) => {
+        const entry = enterTransactionOperation(transaction);
+        enterCall(entry);
+        try {
+          const target = entry.backend;
+          const pending = derivation.DEFERRED_BACKEND_MEMBER;
+          const slots = requireDefined(bindings.mock.calls.at(-1))[1];
+          expect(slots["insertEdge"]).toBe(pending);
+          expect(slots["insertNode"]).toBe(pending);
+          const node = Reflect.getOwnPropertyDescriptor(target, "insertNode");
+          expect(typeof node?.value).toBe("function");
+          expect(slots["insertNode"]).toBe(target.insertNode);
+          expect(node?.value).toBe(target.insertNode);
+          expect(slots["insertEdge"]).toBe(pending);
+          const detached = target.insertEdge;
+          expect(slots["insertEdge"]).toBe(detached);
+          expect(
+            Reflect.getOwnPropertyDescriptor(target, "insertEdge")?.value,
+          ).toBe(detached);
+          // A getter receives the private overrides object. It can see other
+          // members without going through the outer proxy's read trap.
+          expect(slots["updateEdge"]).toBe(pending);
+          expect(
+            Reflect.defineProperty(target, "deleteEdge", {
+              get(this: object): unknown {
+                return Reflect.get(this, "updateEdge");
+              },
+            }),
+          ).toBe(true);
+          expect(typeof target.deleteEdge).toBe("function");
+          expect(target.deleteEdge).toBe(target.updateEdge);
+          expect(
+            Reflect.defineProperty(target, "updateNode", { writable: false }),
+          ).toBe(true);
+          expect(typeof target.updateNode).toBe("function");
+          expect(Reflect.set(target, "updateNode", undefined)).toBe(false);
+          expect(Reflect.set(target, "insertEdge", undefined)).toBe(true);
+          expect(target.insertEdge).toBeUndefined();
+        } finally {
+          exitCall(entry);
+        }
+        return Promise.resolve();
+      });
+    });
+  } finally {
+    bindings.mockRestore();
+    await backend.close();
+  }
+});
+
 it("keeps edge members lazy and shares a recorded surface across exact adoptions", async () => {
   const { backend, db } = createLocalSqliteBackend();
   try {
@@ -461,68 +520,86 @@ it("keeps edge members lazy and shares a recorded surface across exact adoptions
     // Prime the factory's key map before recording materialization.
     await store.nodes.Item.create({ value: 0 }, { id: "seed" });
     oracle.adoptedSurfaces.length = 0;
-    const trust = vi.spyOn(nativeTransactionRegistry.bundledMemberKeys, "set");
-    function expectNoEdgeMembers(): void {
-      const members = trust.mock.calls.map(([, key]) => key);
-      expect(members).not.toContain("getEdge");
-      expect(members).not.toContain("getEdges");
-    }
-    const readAfterCallback = await backend
-      .transactionWithNative(async (_target, native) => {
-        const first = await store.withRecordedTransaction(
-          native,
-          async (transaction) => {
-            const node = await transaction.nodes.Item.create(
-              { value: 1 },
-              { id: "one" },
-            );
-            expectNoEdgeMembers();
-            return () => transaction.backend.getNode(graph.id, "Item", node.id);
-          },
-        );
-        return first.result;
-      })
-      .catch((error: unknown) => {
-        trust.mockRestore();
-        throw error;
-      });
-    trust.mockClear();
-    const enumerations = vi.spyOn(derivation, "backendKeys");
-    await backend
-      .transactionWithNative(async (_target, native) => {
-        await store.withRecordedTransaction(native, async (transaction) => {
-          await transaction.nodes.Item.create({ value: 2 }, { id: "two" });
-          expectNoEdgeMembers();
-          expect(
-            enumerations.mock.calls.filter(
-              ([target]) => bundledHeldBindingSource(target) !== undefined,
-            ),
-          ).toHaveLength(0);
-          const readSurface = transaction.backend;
-          expect(transaction.backend).toBe(readSurface);
-          expect(typeof readSurface.getEdges).toBe("function");
-          expect(trust.mock.calls.map(([, key]) => key)).toContain("getEdges");
-        });
-      })
-      .finally(() => {
-        enumerations.mockRestore();
-        trust.mockRestore();
-      });
-    const [first, second] = oracle.adoptedSurfaces;
-    expect(isBundledSurface(first ?? {})).toBe(true);
-    expect(second).toBe(first);
-    const statements: string[] = [];
-    const detach = sqliteTap(
-      (db as unknown as { $client: Database.Database }).$client,
-    ).attach((statement, execute) => {
-      statements.push(statement);
-      return execute();
-    });
+    const bindings = vi.spyOn(
+      trustRegistry,
+      "bindTransactionSurfaceViewMembers",
+    );
     try {
-      await expect(readAfterCallback()).rejects.toBeInstanceOf(Error);
-      expect(statements).toEqual([]);
+      const trust = vi.spyOn(
+        nativeTransactionRegistry.bundledMemberKeys,
+        "set",
+      );
+      function expectNoEdgeMembers(): void {
+        expect(bindings.mock.calls.length).toBeGreaterThan(0);
+        for (const [, slots] of bindings.mock.calls) {
+          expect(slots["insertEdge"]).toBe(derivation.DEFERRED_BACKEND_MEMBER);
+        }
+        const members = trust.mock.calls.map(([, key]) => key);
+        expect(members).not.toContain("getEdge");
+        expect(members).not.toContain("getEdges");
+      }
+      const readAfterCallback = await backend
+        .transactionWithNative(async (_target, native) => {
+          const first = await store.withRecordedTransaction(
+            native,
+            async (transaction) => {
+              const node = await transaction.nodes.Item.create(
+                { value: 1 },
+                { id: "one" },
+              );
+              expectNoEdgeMembers();
+              return () =>
+                transaction.backend.getNode(graph.id, "Item", node.id);
+            },
+          );
+          return first.result;
+        })
+        .catch((error: unknown) => {
+          trust.mockRestore();
+          throw error;
+        });
+      trust.mockClear();
+      const enumerations = vi.spyOn(derivation, "backendKeys");
+      await backend
+        .transactionWithNative(async (_target, native) => {
+          await store.withRecordedTransaction(native, async (transaction) => {
+            await transaction.nodes.Item.create({ value: 2 }, { id: "two" });
+            expectNoEdgeMembers();
+            expect(
+              enumerations.mock.calls.filter(
+                ([target]) => bundledHeldBindingSource(target) !== undefined,
+              ),
+            ).toHaveLength(0);
+            const readSurface = transaction.backend;
+            expect(transaction.backend).toBe(readSurface);
+            expect(typeof readSurface.getEdges).toBe("function");
+            expect(trust.mock.calls.map(([, key]) => key)).toContain(
+              "getEdges",
+            );
+          });
+        })
+        .finally(() => {
+          enumerations.mockRestore();
+          trust.mockRestore();
+        });
+      const [first, second] = oracle.adoptedSurfaces;
+      expect(isBundledSurface(first ?? {})).toBe(true);
+      expect(second).toBe(first);
+      const statements: string[] = [];
+      const detach = sqliteTap(
+        (db as unknown as { $client: Database.Database }).$client,
+      ).attach((statement, execute) => {
+        statements.push(statement);
+        return execute();
+      });
+      try {
+        await expect(readAfterCallback()).rejects.toBeInstanceOf(Error);
+        expect(statements).toEqual([]);
+      } finally {
+        detach();
+      }
     } finally {
-      detach();
+      bindings.mockRestore();
     }
   } finally {
     await backend.close();

@@ -225,7 +225,6 @@ import {
   type OperationEntry,
   operationEntryBackend,
   operationMayReachUntrustedMember,
-  type OperationScoped,
   runOperationUnit,
   type StatementBackend,
 } from "../operation-scope";
@@ -370,10 +369,9 @@ import {
 } from "./node-write-pipeline";
 import {
   atomicResolvedUpdateAttemptBudget,
+  executeWriteProgram,
   type HookedWritePlanContext,
-  type OverlaidSessionMint,
   runAtomicProgramWithHooks,
-  runAutocommitSingleStatementWritePlan,
   runHookedWritePlan,
   runWritePlan,
   writeResultAlwaysChanges,
@@ -390,6 +388,7 @@ import {
   type NodeCreateWork,
   type NodeWriteSession,
   unfencedTarget,
+  type WriteAttempt,
   type WriteSession,
   type WriteTarget,
 } from "./write-session";
@@ -404,7 +403,6 @@ import {
   runBulkHardDeleteWrites,
   runFrameWriteCall,
   runOwnedMutationSetTransaction,
-  type WriteTransactionMode,
 } from "./write-transaction";
 
 // ============================================================
@@ -3183,8 +3181,7 @@ export function runNodeReplacementPartitionFrame<G extends GraphDef, T>(
       nodeRequiresIdentityLock(ctx),
     ),
     entry,
-    (_session, _target, _overlaidSession, _lock, _mode, frame) =>
-      rowWork(frame),
+    ({ frame }) => rowWork(frame),
     // The frame itself writes nothing: each batch its row work runs is a
     // frame of its own and reports its own write, so this one must not
     // advance the revision clock a second time.
@@ -5482,14 +5479,7 @@ async function assertGetOrCreateBatchApplicable<G extends GraphDef>(
         nodeRequiresIdentityLock(ctx),
     ),
     entry,
-    async (
-      _session,
-      target,
-      _overlaidSession,
-      lock,
-      _transactionMode,
-      frame,
-    ) => {
+    async ({ target, lock, frame }) => {
       // Hold every existing row before the first revising leg can claim a key.
       await holdNodeRowsByKind(
         frame,
@@ -5938,12 +5928,11 @@ async function reparentParts<G extends GraphDef>(
     }
   }
   const plan = mixedWritePlan(COMPOSITION_EDGE_FENCE, false);
-  const rowWork: WriteRowWork<"mixed", readonly NodeReparentResult[]> = async (
+  const rowWork: WriteRowWork<"mixed", readonly NodeReparentResult[]> = async ({
     session,
     target,
-    _overlaidSession,
     lock,
-  ) => {
+  }) => {
     const applied = await applyCompositionAttachmentsUnderFence(
       ctx,
       session,
@@ -6016,7 +6005,7 @@ async function runCompositionAttachmentWritePlan<G extends GraphDef>(
     // attachment it cannot replace.
     mixedWritePlan(COMPOSITION_EDGE_FENCE, false),
     entry,
-    async (session, target, _overlaidSession, lock) => {
+    async ({ session, target, lock }) => {
       const [applied] = await applyCompositionAttachmentsUnderFence(
         ctx,
         session,
@@ -6126,337 +6115,353 @@ async function executeNodeCreateInternal<G extends GraphDef>(
     nodeCreateRequiresIdentityLock(ctx, input),
   );
 
-  const rowWork = async (
-    session: WriteSession,
-    target: OperationScoped<WriteTarget>,
-    _overlaidSession: OverlaidSessionMint<"mixed">,
-    lock: GraphWriteLock,
-    transactionMode: WriteTransactionMode,
-    frame: OperationEntry,
-  ): Promise<Node | undefined> => {
-    // The outer backend's mark chooses the optimistic plan, but a custom
-    // transaction wrapper can replace its callback target. Re-check the
-    // factory-owned origin at the actual write receiver before letting that
-    // receiver carry the schema fence; otherwise a wrapper that dropped the
-    // ordinary diagnostic fence could silently write a verified store.
-    const targetBackend = unfencedTarget(target);
-    // A composition create declines EVERY fused single-statement
-    // shape (schema-fence fusion, projection fusion) — none has a slot for
-    // the second row this write also owes, and a fused command is an
-    // optimization attempt, not evidence its dimensions ran (the same
-    // principle the BATCH fused programs follow, generalized here to this
-    // function's own single-create fusions). It still takes the
-    // ordinary portable schema-version lock below when the kind is
-    // schema-fenced.
-    const fuseSchemaFenceInFirstWrite =
-      compositionWork === undefined &&
-      schemaFenceInFirstWrite &&
-      isSchemaFencedInsertEligible(targetBackend) &&
-      !hasLeasedSchemaFence(ctx, frame);
-    if (schemaFenceInFirstWrite && !fuseSchemaFenceInFirstWrite) {
-      await lockSchemaVersionForStoreWrite(ctx, frame);
-    }
-    const draft = draftNodeCreate(ctx, input, id, options);
-    const claimPlan = planNodeCreateClaims(ctx, {
-      kind: draft.kind,
-      id: draft.id,
-      props: draft.validatedProps,
-      constraints: draft.uniqueConstraints,
-    });
-    const projections = resolveNodeInsertProjections(
-      draft.nodeKind.schema,
-      draft.validatedProps,
-    );
-    const preparationMode: NodeCreatePreparationMode =
-      (
-        shouldReturnRow &&
-        !fuseSchemaFenceInFirstWrite &&
-        supportsNodeCreatePlan(target, {
-          params: buildInsertNodeParams(
-            ctx.graphId,
-            draft.kind,
-            draft.id,
-            draft.validatedProps,
-            draft.validFrom,
-            draft.validTo,
-          ),
-          idGenerated: !draft.idProvided,
-          mode: { kind: "ordinary" },
-          claims: claimPlan.claims,
-          projections,
-          allowNonTransactionalClaims:
-            ctx.identity === undefined &&
-            !ctx.historyEnabled &&
-            !ctx.revisionTrackingEnabled,
-        })
-      ) ?
-        "authoritative-plan"
-      : "probe";
-    // A create that owes a composition edge learns whether its id is taken
-    // from the read, not from the insert: the edge is prepared before the
-    // node row is written, and against a live incumbent of the same id that
-    // preparation would find the incumbent's own attachment and report a
-    // composition refusal for what is an id collision.
-    const prepared = await finishNodeCreatePreparation(
-      ctx,
-      draft,
-      target,
-      compositionWork === undefined,
-      preparationMode,
-      claimPlan,
-    );
-    const foldCreated = await prepareNodeCreatesFold(ctx, frame, target, [
-      prepared,
-    ]);
-    const projectionFusionEligible =
-      compositionWork === undefined &&
-      shouldReturnRow &&
-      !prepared.idProvided &&
-      projections.length > 0;
-    const fuseProjections =
-      projectionFusionEligible &&
-      supportsNodeInsertProjections(target, projections);
-    const fuseSchemaFenceProjections =
-      fuseSchemaFenceInFirstWrite &&
-      projectionFusionEligible &&
-      supportsNodeInsertProjections(target, projections);
-
-    // Every refusal the composition edge can reach, before this frame's
-    // first statement — see `prepareCompositionEdgeForCreate`. The realizing
-    // edge's window is the attachment's own (`compositionWork.edgeWindow`),
-    // never the part node's insert params.
-    const preparedCompositionEdge = await prepareCompositionEdgeForCreate(
-      ctx,
-      target,
-      lock,
-      compositionWork,
-      { kind: prepared.kind, id },
-    );
-    const attachCompositionEdge = async (): Promise<void> => {
-      if (preparedCompositionEdge === undefined) return;
-      await insertPreparedCompositionEdge(
-        ctx,
-        session,
-        preparedCompositionEdge,
-      );
-    };
-
-    // The admission decision predates hooks, validation and any queued
-    // work they start. A fenced insert carries no claims. If the graph
-    // changed, this frame may also lack the required pre-insert lock.
-    // Refuse before either a fresh insert or a tombstone resurrection.
-    if (
-      fuseSchemaFenceInFirstWrite &&
-      (prepared.claimPlan.entries.length > 0 ||
-        prepared.uniqueConstraints.length > 0 ||
-        (getNodeRegistration(ctx.graph, kind).unique?.length ?? 0) > 0)
-    ) {
-      throw new ConfigurationError(
-        "Node constraints changed during schema-fenced creation.",
-        { graphId: ctx.graphId, kind },
-        { suggestion: "Keep graph constraints stable throughout a write." },
-      );
-    }
-
-    const existing = prepared.tombstone;
-    if (transactionMode === "none")
-      assertCreateBoundary(ctx, [prepared], false);
-    if (existing !== undefined) {
-      const resurrected = await resurrectPreparedNode(
-        ctx,
-        session,
-        target,
-        prepared,
-      );
-      await foldCreated("restore");
-      await attachCompositionEdge();
-      return shouldReturnRow ? rowToNode(resurrected) : undefined;
-    }
-
-    if (fuseSchemaFenceInFirstWrite) {
-      const schemaFence = {
-        graphId: ctx.graphId,
-        expectedVersion: requireDefined(ctx.schemaVersion),
-      };
-      const work =
-        fuseSchemaFenceProjections ?
-          nodeCreateWork(prepared, projections, false)
-        : nodeCreateWork(prepared, [], false);
-      const inserted =
-        prepared.insertIfAbsent ?
-          await session.createNodeIfAbsentWithSchemaFence(work, schemaFence)
-        : await session.createNodeWithSchemaFence(work, schemaFence);
-      if (inserted !== undefined) {
-        memoizeLeasedSchemaFence(ctx, frame);
-        return shouldReturnRow ? rowToNode(inserted) : undefined;
-      }
-
-      // The fused statement's empty result is intentionally ambiguous. Its
-      // ordinary active-schema diagnostic preserves the settled version in
-      // StaleVersionError.details.actual without a second PostgreSQL lock.
-      await diagnoseFusedSchemaFenceNoRow(ctx, targetBackend);
-      // An empty INSERT result does not prove PostgreSQL evaluated the nested
-      // locking subquery: an ON CONFLICT or other zero-row branch can make the
-      // executor skip it. Acquire the portable fence before any fallback read
-      // or later write relies on this transaction's lease.
-      const directInteractiveAutocommit =
-        autocommitSingleStatement &&
-        transactionMode === "none" &&
-        targetBackend.capabilities.execution.interactiveTransactions;
-      if (directInteractiveAutocommit) {
-        throw new AutocommitWriteRequiresTransaction();
-      }
-      if (!prepared.insertIfAbsent) {
-        if (transactionMode !== "none") {
-          await lockSchemaVersionForStoreWrite(ctx, frame);
-        }
-        throw new DatabaseOperationError(
-          `Fresh node insert returned no row: ${prepared.kind} ${prepared.id}`,
-          { operation: "insert", entity: "node" },
-        );
-      }
-      // A supplied id's fused statement returned no row because the id is
-      // already occupied (the stale-version case already threw above) — the
-      // occupancy check below re-reads to report the duplicate. On a
-      // transaction this re-fences before that read, matching the
-      // fresh-id branch above; a `"none"`-mode target (a batch engine's
-      // fused statement already carried its own fence) has no ordinary
-      // lock to take here.
-      if (transactionMode !== "none") {
-        await lockSchemaVersionForStoreWrite(ctx, frame);
-      }
-    }
-
-    if (fuseProjections && !fuseSchemaFenceProjections) {
-      const row = await withAlreadyExistsTranslation("node", () =>
-        session.createNode(
-          nodeCreateWork(
-            prepared,
-            projections,
-            ctx.identity === undefined &&
-              !ctx.historyEnabled &&
-              !ctx.revisionTrackingEnabled,
-          ),
-        ),
-      );
-      return rowToNode(row);
-    }
-
-    if (prepared.insertIfAbsent) {
-      const inserted =
-        fuseSchemaFenceInFirstWrite ? undefined : (
-          await session.createNodeIfAbsent(nodeCreateWork(prepared))
-        );
-      if (inserted !== undefined) {
-        await foldCreated("fold");
-        await attachCompositionEdge();
-        return shouldReturnRow ? rowToNode(inserted) : undefined;
-      }
-
-      // `ON CONFLICT DO NOTHING` leaves PostgreSQL's transaction usable. A
-      // single read now classifies the occupied slot, rather than paying it
-      // on every successful caller-supplied-id create.
-      const occupied = await target.getNode(
-        ctx.graphId,
-        prepared.kind,
-        prepared.id,
-      );
-      if (occupied === undefined) {
-        throw new DatabaseOperationError(
-          `Node disappeared after insert-if-absent conflict: ${prepared.kind} ${prepared.id}`,
-          { operation: "insert", entity: "node" },
-        );
-      }
-      if (occupied.deleted_at === undefined) {
-        throw createAlreadyExistsError("node", prepared.kind, prepared.id);
-      }
-      // The tombstone-slot classification above is a read; resurrecting it is
-      // a genuine write (`session.reviseNode`) outside the fused INSERT's
-      // atomicity. When that INSERT's own no-row diagnosis left the schema
-      // fence untaken for a `"none"`-mode target (see above), fail closed
-      // here before the write, matching edge create's identical point.
-      // `lockSchemaVersionForStoreWrite` throws the plain
-      // `SCHEMA_WRITE_FENCE_UNSUPPORTED` limitation here, not
-      // `BATCH_WRITE_UNSUPPORTED`: a tombstone resurrection needs a second
-      // write outside the fused INSERT regardless of `unitOfWork`, which is
-      // not one of `BatchWriteRefusalReason`'s five proven needs (an
-      // interactive callback, a constraint probe, identity, history, or a
-      // schema commit) — it is simply a write shape that cannot fuse, the
-      // same plain limitation an ineligible write kind or a derived backend
-      // reaches through this same call.
-      if (transactionMode === "none") {
-        if (fuseSchemaFenceInFirstWrite) {
-          await lockSchemaVersionForStoreWrite(ctx, frame);
-        }
-        assertAtomicNodeMutation(ctx, "reopen", prepared.kind, false);
-      }
-      const resurrected = await resurrectPreparedNode(
-        ctx,
-        session,
-        target,
-        prepared,
-      );
-      await foldCreated("restore");
-      await attachCompositionEdge();
-      return shouldReturnRow ? rowToNode(resurrected) : undefined;
-    }
-
-    // The existence probe above is not the last word: on an engine that does
-    // not serialize the two writers, a concurrent create of the same new id
-    // can commit between the probe and this INSERT, and only the engine's
-    // refusal reports it. Both routes to that conclusion raise the same error.
-    //
-    // The claims are the session's, at their declared placements: the
-    // pre-insert group gates the row and is compensated away if it does not
-    // land, the post-insert group follows it. The translation spans the fused
-    // unit — claims, row AND sidecars — because the session applies them
-    // together. That widening is inert: `isDuplicateKeyInsertError` fires only
-    // on a classified node-INSERT duplicate, which no claim, fulltext or
-    // embedding write raises. The alternative — the session owning the
-    // translation — would change import's create-leg error type on a lost
-    // race, which it must not.
-    const row = await withAlreadyExistsTranslation("node", async () => {
-      const work = nodeCreateWork(
-        prepared,
-        [],
-        ctx.identity === undefined &&
-          !ctx.historyEnabled &&
-          !ctx.revisionTrackingEnabled,
-      );
-      if (shouldReturnRow) return session.createNode(work);
-      await session.createNodeNoReturn(work);
-      return;
-    });
-
-    await foldCreated("fold");
-
-    await attachCompositionEdge();
-
-    if (row === undefined) return;
-    return rowToNode(row);
-  };
-
-  if (autocommitSingleStatement) {
-    return runAutocommitSingleStatementWritePlan(
-      nodeWritePlanContext(ctx),
-      opContext,
-      plan,
-      autocommitBackend,
-      rowWork,
-      { didWrite: writeResultAlwaysChanges },
-    );
-  }
-  return runHookedWritePlan(
+  return executeWriteProgram(
     nodeWritePlanContext(ctx),
-    opContext,
+    autocommitSingleStatement ?
+      { kind: "autocommit", entry: autocommitBackend, opContext }
+    : { kind: "managed", entry, opContext },
     plan,
-    entry,
-    rowWork,
+    executeNodeCreateRows<G>,
     {
+      ctx,
+      input,
+      id,
+      kind,
+      shouldReturnRow,
       schemaFenceInFirstWrite,
+      autocommitSingleStatement,
+      options,
+      compositionWork,
+    },
+    // A transactional retry after a declined node insert fences before
+    // re-entering validation. Preserve that boundary even for a fused plan.
+    {
+      schemaFenceInFirstWrite:
+        !autocommitSingleStatement && schemaFenceInFirstWrite,
       didWrite: writeResultAlwaysChanges,
     },
   );
+}
+
+async function executeNodeCreateRows<G extends GraphDef>(
+  { session, target, lock, transactionMode, frame }: WriteAttempt<"mixed">,
+  {
+    ctx,
+    input,
+    id,
+    kind,
+    shouldReturnRow,
+    schemaFenceInFirstWrite,
+    autocommitSingleStatement,
+    options,
+    compositionWork,
+  }: Readonly<{
+    ctx: NodeOperationContext<G>;
+    input: CreateNodeInput;
+    id: string;
+    kind: string;
+    shouldReturnRow: boolean;
+    schemaFenceInFirstWrite: boolean;
+    autocommitSingleStatement: boolean;
+    options: NodeCreateInternalOptions | undefined;
+    compositionWork: CompositionCreateWork | undefined;
+  }>,
+): Promise<Node | undefined> {
+  // The outer backend's mark chooses the optimistic plan, but a custom
+  // transaction wrapper can replace its callback target. Re-check the
+  // factory-owned origin at the actual write receiver before letting that
+  // receiver carry the schema fence; otherwise a wrapper that dropped the
+  // ordinary diagnostic fence could silently write a verified store.
+  const targetBackend = unfencedTarget(target);
+  // A composition create declines EVERY fused single-statement
+  // shape (schema-fence fusion, projection fusion) — none has a slot for
+  // the second row this write also owes, and a fused command is an
+  // optimization attempt, not evidence its dimensions ran (the same
+  // principle the BATCH fused programs follow, generalized here to this
+  // function's own single-create fusions). It still takes the
+  // ordinary portable schema-version lock below when the kind is
+  // schema-fenced.
+  const fuseSchemaFenceInFirstWrite =
+    compositionWork === undefined &&
+    schemaFenceInFirstWrite &&
+    isSchemaFencedInsertEligible(targetBackend) &&
+    !hasLeasedSchemaFence(ctx, frame);
+  if (schemaFenceInFirstWrite && !fuseSchemaFenceInFirstWrite) {
+    await lockSchemaVersionForStoreWrite(ctx, frame);
+  }
+  const draft = draftNodeCreate(ctx, input, id, options);
+  const claimPlan = planNodeCreateClaims(ctx, {
+    kind: draft.kind,
+    id: draft.id,
+    props: draft.validatedProps,
+    constraints: draft.uniqueConstraints,
+  });
+  const projections = resolveNodeInsertProjections(
+    draft.nodeKind.schema,
+    draft.validatedProps,
+  );
+  const preparationMode: NodeCreatePreparationMode =
+    (
+      shouldReturnRow &&
+      !fuseSchemaFenceInFirstWrite &&
+      supportsNodeCreatePlan(target, {
+        params: buildInsertNodeParams(
+          ctx.graphId,
+          draft.kind,
+          draft.id,
+          draft.validatedProps,
+          draft.validFrom,
+          draft.validTo,
+        ),
+        idGenerated: !draft.idProvided,
+        mode: { kind: "ordinary" },
+        claims: claimPlan.claims,
+        projections,
+        allowNonTransactionalClaims:
+          ctx.identity === undefined &&
+          !ctx.historyEnabled &&
+          !ctx.revisionTrackingEnabled,
+      })
+    ) ?
+      "authoritative-plan"
+    : "probe";
+  // A create that owes a composition edge learns whether its id is taken
+  // from the read, not from the insert: the edge is prepared before the
+  // node row is written, and against a live incumbent of the same id that
+  // preparation would find the incumbent's own attachment and report a
+  // composition refusal for what is an id collision.
+  const prepared = await finishNodeCreatePreparation(
+    ctx,
+    draft,
+    target,
+    compositionWork === undefined,
+    preparationMode,
+    claimPlan,
+  );
+  const foldCreated = await prepareNodeCreatesFold(ctx, frame, target, [
+    prepared,
+  ]);
+  const projectionFusionEligible =
+    compositionWork === undefined &&
+    shouldReturnRow &&
+    !prepared.idProvided &&
+    projections.length > 0;
+  const fuseProjections =
+    projectionFusionEligible &&
+    supportsNodeInsertProjections(target, projections);
+  const fuseSchemaFenceProjections =
+    fuseSchemaFenceInFirstWrite &&
+    projectionFusionEligible &&
+    supportsNodeInsertProjections(target, projections);
+
+  // Every refusal the composition edge can reach, before this frame's
+  // first statement — see `prepareCompositionEdgeForCreate`. The realizing
+  // edge's window is the attachment's own (`compositionWork.edgeWindow`),
+  // never the part node's insert params.
+  const preparedCompositionEdge = await prepareCompositionEdgeForCreate(
+    ctx,
+    target,
+    lock,
+    compositionWork,
+    { kind: prepared.kind, id },
+  );
+  const attachCompositionEdge = async (): Promise<void> => {
+    if (preparedCompositionEdge === undefined) return;
+    await insertPreparedCompositionEdge(ctx, session, preparedCompositionEdge);
+  };
+
+  // The admission decision predates hooks, validation and any queued
+  // work they start. A fenced insert carries no claims. If the graph
+  // changed, this frame may also lack the required pre-insert lock.
+  // Refuse before either a fresh insert or a tombstone resurrection.
+  if (
+    fuseSchemaFenceInFirstWrite &&
+    (prepared.claimPlan.entries.length > 0 ||
+      prepared.uniqueConstraints.length > 0 ||
+      (getNodeRegistration(ctx.graph, kind).unique?.length ?? 0) > 0)
+  ) {
+    throw new ConfigurationError(
+      "Node constraints changed during schema-fenced creation.",
+      { graphId: ctx.graphId, kind },
+      { suggestion: "Keep graph constraints stable throughout a write." },
+    );
+  }
+
+  const existing = prepared.tombstone;
+  if (transactionMode === "none") assertCreateBoundary(ctx, [prepared], false);
+  if (existing !== undefined) {
+    const resurrected = await resurrectPreparedNode(
+      ctx,
+      session,
+      target,
+      prepared,
+    );
+    await foldCreated("restore");
+    await attachCompositionEdge();
+    return shouldReturnRow ? rowToNode(resurrected) : undefined;
+  }
+
+  if (fuseSchemaFenceInFirstWrite) {
+    const schemaFence = {
+      graphId: ctx.graphId,
+      expectedVersion: requireDefined(ctx.schemaVersion),
+    };
+    const work =
+      fuseSchemaFenceProjections ?
+        nodeCreateWork(prepared, projections, false)
+      : nodeCreateWork(prepared, [], false);
+    const inserted =
+      prepared.insertIfAbsent ?
+        await session.createNodeIfAbsentWithSchemaFence(work, schemaFence)
+      : await session.createNodeWithSchemaFence(work, schemaFence);
+    if (inserted !== undefined) {
+      memoizeLeasedSchemaFence(ctx, frame);
+      return shouldReturnRow ? rowToNode(inserted) : undefined;
+    }
+
+    // The fused statement's empty result is intentionally ambiguous. Its
+    // ordinary active-schema diagnostic preserves the settled version in
+    // StaleVersionError.details.actual without a second PostgreSQL lock.
+    await diagnoseFusedSchemaFenceNoRow(ctx, targetBackend);
+    // An empty INSERT result does not prove PostgreSQL evaluated the nested
+    // locking subquery: an ON CONFLICT or other zero-row branch can make the
+    // executor skip it. Acquire the portable fence before any fallback read
+    // or later write relies on this transaction's lease.
+    const directInteractiveAutocommit =
+      autocommitSingleStatement &&
+      transactionMode === "none" &&
+      targetBackend.capabilities.execution.interactiveTransactions;
+    if (directInteractiveAutocommit) {
+      throw new AutocommitWriteRequiresTransaction();
+    }
+    if (!prepared.insertIfAbsent) {
+      if (transactionMode !== "none") {
+        await lockSchemaVersionForStoreWrite(ctx, frame);
+      }
+      throw new DatabaseOperationError(
+        `Fresh node insert returned no row: ${prepared.kind} ${prepared.id}`,
+        { operation: "insert", entity: "node" },
+      );
+    }
+    // A supplied id's fused statement returned no row because the id is
+    // already occupied (the stale-version case already threw above) — the
+    // occupancy check below re-reads to report the duplicate. On a
+    // transaction this re-fences before that read, matching the
+    // fresh-id branch above; a `"none"`-mode target (a batch engine's
+    // fused statement already carried its own fence) has no ordinary
+    // lock to take here.
+    if (transactionMode !== "none") {
+      await lockSchemaVersionForStoreWrite(ctx, frame);
+    }
+  }
+
+  if (fuseProjections && !fuseSchemaFenceProjections) {
+    const row = await withAlreadyExistsTranslation("node", () =>
+      session.createNode(
+        nodeCreateWork(
+          prepared,
+          projections,
+          ctx.identity === undefined &&
+            !ctx.historyEnabled &&
+            !ctx.revisionTrackingEnabled,
+        ),
+      ),
+    );
+    return rowToNode(row);
+  }
+
+  if (prepared.insertIfAbsent) {
+    const inserted =
+      fuseSchemaFenceInFirstWrite ? undefined : (
+        await session.createNodeIfAbsent(nodeCreateWork(prepared))
+      );
+    if (inserted !== undefined) {
+      await foldCreated("fold");
+      await attachCompositionEdge();
+      return shouldReturnRow ? rowToNode(inserted) : undefined;
+    }
+
+    // `ON CONFLICT DO NOTHING` leaves PostgreSQL's transaction usable. A
+    // single read now classifies the occupied slot, rather than paying it
+    // on every successful caller-supplied-id create.
+    const occupied = await target.getNode(
+      ctx.graphId,
+      prepared.kind,
+      prepared.id,
+    );
+    if (occupied === undefined) {
+      throw new DatabaseOperationError(
+        `Node disappeared after insert-if-absent conflict: ${prepared.kind} ${prepared.id}`,
+        { operation: "insert", entity: "node" },
+      );
+    }
+    if (occupied.deleted_at === undefined) {
+      throw createAlreadyExistsError("node", prepared.kind, prepared.id);
+    }
+    // The tombstone-slot classification above is a read; resurrecting it is
+    // a genuine write (`session.reviseNode`) outside the fused INSERT's
+    // atomicity. When that INSERT's own no-row diagnosis left the schema
+    // fence untaken for a `"none"`-mode target (see above), fail closed
+    // here before the write, matching edge create's identical point.
+    // `lockSchemaVersionForStoreWrite` throws the plain
+    // `SCHEMA_WRITE_FENCE_UNSUPPORTED` limitation here, not
+    // `BATCH_WRITE_UNSUPPORTED`: a tombstone resurrection needs a second
+    // write outside the fused INSERT regardless of `unitOfWork`, which is
+    // not one of `BatchWriteRefusalReason`'s five proven needs (an
+    // interactive callback, a constraint probe, identity, history, or a
+    // schema commit) — it is simply a write shape that cannot fuse, the
+    // same plain limitation an ineligible write kind or a derived backend
+    // reaches through this same call.
+    if (transactionMode === "none") {
+      if (fuseSchemaFenceInFirstWrite) {
+        await lockSchemaVersionForStoreWrite(ctx, frame);
+      }
+      assertAtomicNodeMutation(ctx, "reopen", prepared.kind, false);
+    }
+    const resurrected = await resurrectPreparedNode(
+      ctx,
+      session,
+      target,
+      prepared,
+    );
+    await foldCreated("restore");
+    await attachCompositionEdge();
+    return shouldReturnRow ? rowToNode(resurrected) : undefined;
+  }
+
+  // The existence probe above is not the last word: on an engine that does
+  // not serialize the two writers, a concurrent create of the same new id
+  // can commit between the probe and this INSERT, and only the engine's
+  // refusal reports it. Both routes to that conclusion raise the same error.
+  //
+  // The claims are the session's, at their declared placements: the
+  // pre-insert group gates the row and is compensated away if it does not
+  // land, the post-insert group follows it. The translation spans the fused
+  // unit — claims, row AND sidecars — because the session applies them
+  // together. That widening is inert: `isDuplicateKeyInsertError` fires only
+  // on a classified node-INSERT duplicate, which no claim, fulltext or
+  // embedding write raises. The alternative — the session owning the
+  // translation — would change import's create-leg error type on a lost
+  // race, which it must not.
+  const row = await withAlreadyExistsTranslation("node", async () => {
+    const work = nodeCreateWork(
+      prepared,
+      [],
+      ctx.identity === undefined &&
+        !ctx.historyEnabled &&
+        !ctx.revisionTrackingEnabled,
+    );
+    if (shouldReturnRow) return session.createNode(work);
+    await session.createNodeNoReturn(work);
+    return;
+  });
+
+  await foldCreated("fold");
+
+  await attachCompositionEdge();
+
+  if (row === undefined) return;
+  return rowToNode(row);
 }
 
 export async function executeNodeCreate<G extends GraphDef>(
@@ -6574,7 +6579,7 @@ export async function executeNodeCreateNoReturnBatch<G extends GraphDef>(
       nodeBatchCreateRequiresIdentityLock(ctx, inputs),
     ),
     entry,
-    async (session, target, _overlaidSession, lock, transactionMode, frame) => {
+    async ({ session, target, lock, transactionMode, frame }) => {
       const preparedCreates = await prepareBatchCreates(ctx, inputs, target);
       const partition = partitionCreates(preparedCreates);
       if (transactionMode === "none") {
@@ -6756,7 +6761,7 @@ export async function executeNodeCreateBatch<G extends GraphDef>(
       nodeRequiresIdentityLock(ctx),
     ),
     entry,
-    async (session, target, _overlaidSession, lock, transactionMode, frame) => {
+    async ({ session, target, lock, transactionMode, frame }) => {
       const preparedCreates = await prepareBatchCreates(
         ctx,
         inputs,
@@ -7049,57 +7054,63 @@ export async function executeNodeUpdate<G extends GraphDef>(
       writeResultAlwaysChanges,
     );
   }
-  return runHookedWritePlan(
+  return executeWriteProgram(
     nodeWritePlanContext(ctx),
-    opContext,
+    { kind: "managed", entry, opContext },
     nodeBatchWritePlan(
       nodeUpdateConstraintProbes(ctx, [atomicEntry]),
       nodeUpdateTouchesIdentity(input, options?.clearDeleted === true) &&
         nodeRequiresIdentityLock(ctx),
     ),
-    entry,
-    async (
-      session,
-      target,
-      _overlaidSession,
-      lock,
-      _transactionMode,
-      frame,
-    ) => {
-      const restoring = options?.clearDeleted === true;
-      if (restoring) {
-        await assertRestoredRequiredPartsAttached(
-          { graphId: ctx.graphId, registry: ctx.registry, lock },
-          target,
-          [{ kind: input.kind, id: input.id }],
-        );
-      }
-      const foldRestored =
-        restoring ?
-          await prepareNodeFold(ctx, frame, target, [
-            { kind: input.kind, id: input.id },
-          ])
-        : undefined;
-      const node = await writeNodeRowMovingWindowEnd(
-        ctx,
-        frame,
-        target,
-        input,
-        () =>
-          performNodeUpdateWithResurrectionRecovery(
-            ctx,
-            input,
-            session,
-            target,
-            frame,
-            options,
-          ),
-      );
-      await foldRestored?.("restore");
-      return node;
-    },
+    executeNodeUpdateRows<G>,
+    { ctx, input, options },
     { didWrite: writeResultAlwaysChanges },
   );
+}
+
+async function executeNodeUpdateRows<G extends GraphDef>(
+  { session, target, lock, frame }: WriteAttempt<"node">,
+  {
+    ctx,
+    input,
+    options,
+  }: Readonly<{
+    ctx: NodeOperationContext<G>;
+    input: UpsertUpdateNodeInput;
+    options: Readonly<{ clearDeleted?: boolean }> | undefined;
+  }>,
+): Promise<Node> {
+  const restoring = options?.clearDeleted === true;
+  if (restoring) {
+    await assertRestoredRequiredPartsAttached(
+      { graphId: ctx.graphId, registry: ctx.registry, lock },
+      target,
+      [{ kind: input.kind, id: input.id }],
+    );
+  }
+  const foldRestored =
+    restoring ?
+      await prepareNodeFold(ctx, frame, target, [
+        { kind: input.kind, id: input.id },
+      ])
+    : undefined;
+  const node = await writeNodeRowMovingWindowEnd(
+    ctx,
+    frame,
+    target,
+    input,
+    () =>
+      performNodeUpdateWithResurrectionRecovery(
+        ctx,
+        input,
+        session,
+        target,
+        frame,
+        options,
+      ),
+  );
+  await foldRestored?.("restore");
+  return node;
 }
 
 function validateNodePropertySubset(
@@ -7444,7 +7455,7 @@ export async function executeNodeSetUpdate<G extends GraphDef>(
         nodeWritePlanContext(ctx),
         nodeWritePlan(nodeFencesConstraintProbe(ctx, kind, "update"), false),
         entry,
-        (session) =>
+        ({ session }) =>
           session.reviseNodeSet(
             work,
             { validityLowerBound: {} },
@@ -7517,14 +7528,7 @@ export async function executeNodeUpsertUpdate<G extends GraphDef>(
         nodeRequiresIdentityLock(ctx),
     ),
     entry,
-    async (
-      session,
-      target,
-      _overlaidSession,
-      lock,
-      _transactionMode,
-      frame,
-    ) => {
+    async ({ session, target, lock, frame }) => {
       // A resurrection that states an attachment is decided below; one that
       // states none may only restore a part that still holds a live whole.
       if (
@@ -7772,14 +7776,7 @@ export async function executeNodeUpsertUpdateBatch<G extends GraphDef>(
       ) && nodeRequiresIdentityLock(ctx),
     ),
     entry,
-    async (
-      session,
-      target,
-      _overlaidSession,
-      lock,
-      _transactionMode,
-      frame,
-    ) => {
+    async ({ session, target, lock, frame }) => {
       // A restoring entry never takes the resolved batch statement below; the
       // row-by-row writer judges it, with every other entry, before its
       // first write (`prepareNodeUpdateSet`).
@@ -8156,14 +8153,13 @@ export async function executeNodeDelete<G extends GraphDef>(
       nodeRequiresIdentityLock(ctx),
     ),
     entry,
-    async (
+    async ({
       session,
       target,
-      _overlaidSession,
       lock,
       transactionMode,
       frame,
-    ): Promise<NodeDeleteOutcome> => {
+    }): Promise<NodeDeleteOutcome> => {
       // This preflight is NOT removable round-trip fat: the soft-delete
       // pipeline consumes the pre-image (uniqueness entries are keyed by
       // props-derived constraint keys), and this in-transaction read is
@@ -8290,8 +8286,7 @@ export async function executeNodeDeletePlan<G extends GraphDef>(
     nodeWritePlanContext(ctx),
     nodeWritePlan(nodeDeleteConstraintProbe(ctx, kind), false),
     entry,
-    (_session, target, _overlaidSession, lock) =>
-      planLiveNodeDelete(ctx, kind, id, target, lock),
+    ({ target, lock }) => planLiveNodeDelete(ctx, kind, id, target, lock),
     { didWrite: () => false, readOnlyPreview: true },
   );
 }
@@ -8371,14 +8366,7 @@ export async function executeNodeRevive<G extends GraphDef>(
       nodeRequiresIdentityLock(ctx),
     ),
     entry,
-    async (
-      session,
-      target,
-      _overlaidSession,
-      _lock,
-      transactionMode,
-      frame,
-    ): Promise<boolean> => {
+    async ({ session, target, transactionMode, frame }): Promise<boolean> => {
       // The revival writes the tombstone's stored props back, bound to the
       // version and props it read (`nodeRowPrecondition`). A peer that wrote the row in between makes
       // that write match nothing; the revival then converges on the row that
@@ -8516,14 +8504,13 @@ export async function executeNodeDeleteBatch<G extends GraphDef>(
       nodeRequiresIdentityLock(ctx),
     ),
     entry,
-    async (
+    async ({
       session,
       target,
-      _overlaidSession,
       lock,
       transactionMode,
       frame,
-    ): Promise<NodeDeleteBatchOutcome> => {
+    }): Promise<NodeDeleteBatchOutcome> => {
       // Reads first, for the WHOLE batch: every item's live pre-image, its
       // cascade plan and every delete-behavior verdict, so a refusal on a
       // later item is reached before an earlier one is deleted — see
@@ -8704,14 +8691,13 @@ export async function executeNodeHardDelete<G extends GraphDef>(
       nodeRequiresIdentityLock(ctx),
     ),
     entry,
-    async (
+    async ({
       session,
       target,
-      _overlaidSession,
       lock,
       transactionMode,
       frame,
-    ): Promise<NodeDeleteOutcome> => {
+    }): Promise<NodeDeleteOutcome> => {
       // The portable hard-delete member itself removes dependents in
       // separate statements. It needs a transaction even without a cascade.
       if (transactionMode === "none") {
@@ -8843,15 +8829,14 @@ async function hardDeleteNodeBatch<G extends GraphDef>(
       nodeRequiresIdentityLock(ctx),
     ),
     entry,
-    async (
+    async ({
       session,
       target,
-      _overlaidSession,
       lock,
       transactionMode,
       frame,
       revisionAdvance,
-    ): Promise<NodeDeleteBatchOutcome> => {
+    }): Promise<NodeDeleteBatchOutcome> => {
       // One delete-lock statement for the whole batch, in id order, before
       // any connected-edge read — as the soft batch takes it.
       const lockedRows = await lockNodeRowsById(

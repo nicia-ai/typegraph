@@ -85,10 +85,14 @@ type TransactionSurfaceViews = Readonly<{
   /** Whether `value` is a view: its private brand, read without a weak lookup. */
   has: (value: object) => boolean;
   /**
-   * Adds to `into`, for every member of `view`'s surface, a receiver-free
-   * function acting through `view`: with its state, and no other.
+   * Bind receiver-free functions to this view. Lazy overlays reserve the
+   * exact keys and request each binding on its first observation.
    */
-  bindMembers: (view: object, into: Record<string, unknown>) => void;
+  bindMembers: (
+    view: object,
+    into: Record<string, unknown>,
+    lazy?: boolean,
+  ) => ((key: string) => void) | undefined;
 }>;
 
 /**
@@ -314,13 +318,19 @@ function createNativeTransactionRegistry(): NativeTransactionRegistry {
     static bindMembers(
       view: TransactionSurfaceView,
       into: Record<string, unknown>,
-    ): void {
+      lazy?: boolean,
+    ): ((key: string) => void) | undefined {
       const state = view.#state;
       const members = view.#surface.members;
-      for (const key of Object.keys(members)) {
+      function bind(key: string): void {
         const call = members[key] as SurfaceStateCall<[never, never]>;
         into[key] = (first: never, second: never) => call(state, first, second);
       }
+
+      // A caller sharing layout 19 may still request an eager fill.
+      if (lazy === true) return bind;
+      for (const key of Object.keys(members)) bind(key);
+      return undefined;
     }
   }
   // An instance must not hand out its constructor: a view is built only
@@ -341,11 +351,15 @@ function createNativeTransactionRegistry(): NativeTransactionRegistry {
     has(value: object): boolean {
       return TransactionSurfaceView.has(value);
     },
-    bindMembers(view: object, into: Record<string, unknown>): void {
+    bindMembers(view: object, into: Record<string, unknown>, lazy?: boolean) {
       if (!TransactionSurfaceView.has(view)) {
         throw new ConfigurationError("Not a transaction surface view.");
       }
-      TransactionSurfaceView.bindMembers(view as TransactionSurfaceView, into);
+      return TransactionSurfaceView.bindMembers(
+        view as TransactionSurfaceView,
+        into,
+        lazy,
+      );
     },
   });
 

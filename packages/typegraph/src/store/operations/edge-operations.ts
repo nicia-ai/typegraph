@@ -223,7 +223,6 @@ import {
   type OperationEntry,
   operationEntryBackend,
   operationMayReachUntrustedMember,
-  type OperationScoped,
   type StatementBackend,
 } from "../operation-scope";
 import { runRecordedTransactionSavepoint } from "../recorded-capture";
@@ -300,9 +299,8 @@ import {
 import { lockNodeRows, lockNodeRowsById } from "./node-row-locks";
 import {
   atomicResolvedUpdateAttemptBudget,
-  type OverlaidSessionMint,
+  executeWriteProgram,
   runAtomicProgramWithHooks,
-  runAutocommitSingleStatementWritePlan,
   runHookedWritePlan,
   runWritePlan,
   writeResultAlwaysChanges,
@@ -317,6 +315,7 @@ import {
   type EdgeWriteSession,
   nestedManagedWriteTarget,
   unfencedTarget,
+  type WriteAttempt,
   type WriteTarget,
 } from "./write-session";
 import {
@@ -1132,6 +1131,19 @@ function durableIdentityIdConflict(
   return undefined;
 }
 
+type EdgeCreateInternalOptions = Readonly<{
+  returnRow?: boolean;
+  convergeOn?: EdgeConvergenceGuard;
+  /** Batch callers deliberately skip per-item operation hooks. */
+  skipHooks?: boolean;
+  /**
+   * The batch's composition window verdict, which this row-by-row create
+   * consumes instead of judging its window against the batch's
+   * intermediate state; see `CompositionWindowVerdict`.
+   */
+  decidedCompositionWindows?: CompositionWindowVerdict;
+}>;
+
 /**
  * Executes an edge create operation.
  */
@@ -1139,18 +1151,7 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
   ctx: EdgeOperationContext<G>,
   input: CreateEdgeInput,
   entry: OperationEntry,
-  options?: Readonly<{
-    returnRow?: boolean;
-    convergeOn?: EdgeConvergenceGuard;
-    /** Batch callers deliberately skip per-item operation hooks. */
-    skipHooks?: boolean;
-    /**
-     * The batch's composition window verdict, which this row-by-row create
-     * consumes instead of judging its window against the batch's
-     * intermediate state; see `CompositionWindowVerdict`.
-     */
-    decidedCompositionWindows?: CompositionWindowVerdict;
-  }>,
+  options?: EdgeCreateInternalOptions,
 ): Promise<EdgeCreateInternalResult> {
   const backend = operationEntryBackend(entry);
   const kind = input.kind;
@@ -1199,410 +1200,277 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
     : "edgeMatchKeyConvergence",
   );
 
-  const rowWork = async (
-    session: EdgeWriteSession,
-    target: OperationScoped<WriteTarget>,
-    _overlaidSession: OverlaidSessionMint<"edge">,
-    lock: GraphWriteLock,
-    transactionMode: WriteTransactionMode,
-    frame: OperationEntry,
-  ): Promise<EdgeCreateInternalResult> => {
-    // See node create's matching receiver check: a custom transaction
-    // wrapper may replace the marked outer backend with an unmarked target.
-    // Fall back to the ordinary fence before any row work in that case.
-    const targetBackend = unfencedTarget(target);
-    const fuseSchemaFenceInFirstWrite =
-      schemaFenceInFirstWrite &&
-      isSchemaFencedInsertEligible(targetBackend) &&
-      !hasLeasedSchemaFence(ctx, frame);
-    if (schemaFenceInFirstWrite && !fuseSchemaFenceInFirstWrite) {
-      await lockSchemaVersionForStoreWrite(ctx, frame);
-    }
-    const diagnoseFusedCreateNoRow = async (
-      validateCardinality: boolean,
-    ): Promise<EdgeCreatePrepared> => {
-      if (fuseSchemaFenceInFirstWrite) {
-        await diagnoseFusedSchemaFenceNoRow(ctx, targetBackend);
-        const directInteractiveAutocommit =
-          autocommitSingleStatement &&
-          transactionMode === "none" &&
-          targetBackend.capabilities.execution.interactiveTransactions;
-        if (directInteractiveAutocommit) {
-          throw new AutocommitWriteRequiresTransaction();
-        }
-        if (transactionMode !== "none") {
-          // Transaction-backed fallback probes need the portable schema fence;
-          // the transaction already supplies atomicity.
-          await lockSchemaVersionForStoreWrite(ctx, frame);
-        }
-        const prepared = await validateAndPrepareEdgeCreate(
-          ctx,
-          input,
-          id,
-          target,
-          {
-            endpoints: "read",
-            validateCardinality,
-            // Already probed by the always-run first call below, under the
-            // same lock this diagnostic reruns after; a second probe here
-            // would just repeat the same read.
-            validateRelations: false,
-          },
-        );
-        if (transactionMode === "none") {
-          // A noninteractive root has no safe plain-write fallback. Probe
-          // endpoints first for the typed missing-endpoint error, then fail
-          // closed at the schema fence before any unfenced INSERT.
-          await lockSchemaVersionForStoreWrite(ctx, frame);
-        }
-        return prepared;
+  return executeWriteProgram(
+    ctx,
+    autocommitSingleStatement ?
+      { kind: "autocommit", entry: autocommitBackend, opContext }
+    : {
+        kind: "managed",
+        entry,
+        opContext: options?.skipHooks === true ? undefined : opContext,
+      },
+    plan,
+    executeEdgeCreateRows<G>,
+    {
+      ctx,
+      input,
+      id,
+      kind,
+      shouldReturnRow,
+      schemaFenceInFirstWrite,
+      autocommitSingleStatement,
+      options,
+      registration,
+      convergeOn,
+      declarations,
+    },
+    { schemaFenceInFirstWrite, didWrite: edgeCreateDidWrite },
+  );
+}
+
+async function executeEdgeCreateRows<G extends GraphDef>(
+  { session, target, lock, transactionMode, frame }: WriteAttempt<"edge">,
+  {
+    ctx,
+    input,
+    id,
+    kind,
+    shouldReturnRow,
+    schemaFenceInFirstWrite,
+    autocommitSingleStatement,
+    options,
+    registration,
+    convergeOn,
+    declarations,
+  }: Readonly<{
+    ctx: EdgeOperationContext<G>;
+    input: CreateEdgeInput;
+    id: string;
+    kind: string;
+    shouldReturnRow: boolean;
+    schemaFenceInFirstWrite: boolean;
+    autocommitSingleStatement: boolean;
+    options: EdgeCreateInternalOptions | undefined;
+    registration: ReturnType<typeof getEdgeRegistration<G>>;
+    convergeOn: EdgeConvergenceGuard | undefined;
+    declarations: EdgeCardinalityDeclarations;
+  }>,
+): Promise<EdgeCreateInternalResult> {
+  // See node create's matching receiver check: a custom transaction
+  // wrapper may replace the marked outer backend with an unmarked target.
+  // Fall back to the ordinary fence before any row work in that case.
+  const targetBackend = unfencedTarget(target);
+  const fuseSchemaFenceInFirstWrite =
+    schemaFenceInFirstWrite &&
+    isSchemaFencedInsertEligible(targetBackend) &&
+    !hasLeasedSchemaFence(ctx, frame);
+  if (schemaFenceInFirstWrite && !fuseSchemaFenceInFirstWrite) {
+    await lockSchemaVersionForStoreWrite(ctx, frame);
+  }
+  const diagnoseFusedCreateNoRow = async (
+    validateCardinality: boolean,
+  ): Promise<EdgeCreatePrepared> => {
+    if (fuseSchemaFenceInFirstWrite) {
+      await diagnoseFusedSchemaFenceNoRow(ctx, targetBackend);
+      const directInteractiveAutocommit =
+        autocommitSingleStatement &&
+        transactionMode === "none" &&
+        targetBackend.capabilities.execution.interactiveTransactions;
+      if (directInteractiveAutocommit) {
+        throw new AutocommitWriteRequiresTransaction();
       }
-      return validateAndPrepareEdgeCreate(ctx, input, id, target, {
+      if (transactionMode !== "none") {
+        // Transaction-backed fallback probes need the portable schema fence;
+        // the transaction already supplies atomicity.
+        await lockSchemaVersionForStoreWrite(ctx, frame);
+      }
+      const prepared = await validateAndPrepareEdgeCreate(
+        ctx,
+        input,
+        id,
+        target,
+        {
+          endpoints: "read",
+          validateCardinality,
+          // Already probed by the always-run first call below, under the
+          // same lock this diagnostic reruns after; a second probe here
+          // would just repeat the same read.
+          validateRelations: false,
+        },
+      );
+      if (transactionMode === "none") {
+        // A noninteractive root has no safe plain-write fallback. Probe
+        // endpoints first for the typed missing-endpoint error, then fail
+        // closed at the schema fence before any unfenced INSERT.
+        await lockSchemaVersionForStoreWrite(ctx, frame);
+      }
+      return prepared;
+    }
+    return validateAndPrepareEdgeCreate(ctx, input, id, target, {
+      endpoints: "read",
+      validateCardinality,
+      validateRelations: false,
+    });
+  };
+
+  const constrainedAxisCount =
+    edgeCardinalityAxisReferences(declarations).length;
+  // The guarded single-statement fast path carries exactly one claim
+  // (`buildInsertEdgeIfEndpointsLiveWithCardinalityClaim` reserves exactly
+  // one axis row) — a kind declaring BOTH axes always takes the portable
+  // claim-then-insert path, on every engine, per the fused command port's
+  // arity contract (`ManagedEdgeCreatePlan.cardinalityClaims`).
+  const claimMode = edgeCardinalityClaimMode(target, ctx.claimsVerdict());
+  const usesGuardedCardinalityClaim =
+    constrainedAxisCount === 1 &&
+    claimMode.kind === "guarded" &&
+    isTrustedBundledMember("claimEdgeCardinalityGuarded", claimMode.claim);
+  const usesFusedCardinalityInsert = usesGuardedCardinalityClaim;
+  // A constrained convergence has to see an incumbent match before it
+  // derives a cardinality refusal. Otherwise a stale root dispatcher turns a
+  // matching winner into an avoidable failed create attempt, rather than the
+  // promised `found` result. Guarded claims own their own refusal at the row
+  // write; every other constrained create validates after the convergence
+  // lookup has ruled out an incumbent match.
+  const delaysCardinalityProbe =
+    convergeOn !== undefined && !usesGuardedCardinalityClaim;
+  // The convergence command (or its fallback) runs under this transaction's
+  // graph fence. Once it reports no match, endpoint existence is the only
+  // remaining pre-insert read, so let the existing endpoint-predicate INSERT
+  // remove those two RTTs even though this create leg carries a convergence
+  // guard.
+  const canFuseEndpointCheck =
+    constrainedAxisCount === 0 || usesGuardedCardinalityClaim;
+  const durableIdentityArbitratedCreate =
+    registration.matchIdentity !== undefined;
+  // A durable-identity create takes its cardinality claim after the
+  // converge command has written the row, so nothing downstream can refuse
+  // it before the write: the probe has to run here. (A converging one
+  // probes after its incumbent lookup below instead, because a found match
+  // is not a create.)
+  const probesCardinalityBeforeWrite =
+    durableIdentityArbitratedCreate ?
+      convergeOn === undefined
+    : !usesGuardedCardinalityClaim && !delaysCardinalityProbe;
+  let prepared = await validateAndPrepareEdgeCreate(ctx, input, id, target, {
+    endpoints:
+      convergeOn === undefined && !canFuseEndpointCheck ? "read" : "inWrite",
+    validateCardinality: probesCardinalityBeforeWrite,
+    // Always run here, unlike cardinality: this is the one call every
+    // create path reaches before any insert branch (fused, durable, or
+    // plain), and acyclicity has no database key that could enforce it
+    // the way a guarded cardinality claim or a durable-identity command
+    // does. Every later re-validate call in this frame passes `false`.
+    validateRelations: true,
+    lock,
+    decidedCompositionWindows: options?.decidedCompositionWindows,
+  });
+
+  // The occupied-id read includes tombstones, which can still own a durable
+  // match identity. Keep its row for the conflict check below.
+  const occupiedIdRow =
+    (
+      input.id !== undefined &&
+      convergeOn === undefined &&
+      !(autocommitSingleStatement && transactionMode === "none")
+    ) ?
+      await target.getEdge(ctx.graphId, input.id)
+    : undefined;
+  if (occupiedIdRow !== undefined && input.id !== undefined) {
+    if (canFuseEndpointCheck || !probesCardinalityBeforeWrite) {
+      await validateAndPrepareEdgeCreate(ctx, input, id, target, {
         endpoints: "read",
-        validateCardinality,
+        validateCardinality: constrainedAxisCount > 0,
         validateRelations: false,
       });
-    };
-
-    const constrainedAxisCount =
-      edgeCardinalityAxisReferences(declarations).length;
-    // The guarded single-statement fast path carries exactly one claim
-    // (`buildInsertEdgeIfEndpointsLiveWithCardinalityClaim` reserves exactly
-    // one axis row) — a kind declaring BOTH axes always takes the portable
-    // claim-then-insert path, on every engine, per the fused command port's
-    // arity contract (`ManagedEdgeCreatePlan.cardinalityClaims`).
-    const claimMode = edgeCardinalityClaimMode(target, ctx.claimsVerdict());
-    const usesGuardedCardinalityClaim =
-      constrainedAxisCount === 1 &&
-      claimMode.kind === "guarded" &&
-      isTrustedBundledMember("claimEdgeCardinalityGuarded", claimMode.claim);
-    const usesFusedCardinalityInsert = usesGuardedCardinalityClaim;
-    // A constrained convergence has to see an incumbent match before it
-    // derives a cardinality refusal. Otherwise a stale root dispatcher turns a
-    // matching winner into an avoidable failed create attempt, rather than the
-    // promised `found` result. Guarded claims own their own refusal at the row
-    // write; every other constrained create validates after the convergence
-    // lookup has ruled out an incumbent match.
-    const delaysCardinalityProbe =
-      convergeOn !== undefined && !usesGuardedCardinalityClaim;
-    // The convergence command (or its fallback) runs under this transaction's
-    // graph fence. Once it reports no match, endpoint existence is the only
-    // remaining pre-insert read, so let the existing endpoint-predicate INSERT
-    // remove those two RTTs even though this create leg carries a convergence
-    // guard.
-    const canFuseEndpointCheck =
-      constrainedAxisCount === 0 || usesGuardedCardinalityClaim;
-    const durableIdentityArbitratedCreate =
-      registration.matchIdentity !== undefined;
-    // A durable-identity create takes its cardinality claim after the
-    // converge command has written the row, so nothing downstream can refuse
-    // it before the write: the probe has to run here. (A converging one
-    // probes after its incumbent lookup below instead, because a found match
-    // is not a create.)
-    const probesCardinalityBeforeWrite =
-      durableIdentityArbitratedCreate ?
-        convergeOn === undefined
-      : !usesGuardedCardinalityClaim && !delaysCardinalityProbe;
-    let prepared = await validateAndPrepareEdgeCreate(ctx, input, id, target, {
-      endpoints:
-        convergeOn === undefined && !canFuseEndpointCheck ? "read" : "inWrite",
-      validateCardinality: probesCardinalityBeforeWrite,
-      // Always run here, unlike cardinality: this is the one call every
-      // create path reaches before any insert branch (fused, durable, or
-      // plain), and acyclicity has no database key that could enforce it
-      // the way a guarded cardinality claim or a durable-identity command
-      // does. Every later re-validate call in this frame passes `false`.
-      validateRelations: true,
-      lock,
-      decidedCompositionWindows: options?.decidedCompositionWindows,
-    });
-
-    // The occupied-id read includes tombstones, which can still own a durable
-    // match identity. Keep its row for the conflict check below.
-    const occupiedIdRow =
-      (
-        input.id !== undefined &&
-        convergeOn === undefined &&
-        !(autocommitSingleStatement && transactionMode === "none")
-      ) ?
-        await target.getEdge(ctx.graphId, input.id)
-      : undefined;
-    if (occupiedIdRow !== undefined && input.id !== undefined) {
-      if (canFuseEndpointCheck || !probesCardinalityBeforeWrite) {
-        await validateAndPrepareEdgeCreate(ctx, input, id, target, {
-          endpoints: "read",
-          validateCardinality: constrainedAxisCount > 0,
-          validateRelations: false,
-        });
-      }
-      const matchIdentity = prepared.insertParams.matchIdentity;
-      if (durableIdentityArbitratedCreate && matchIdentity !== undefined) {
-        const idConflict = durableIdentityIdConflict(
-          occupiedIdRow,
-          input.id,
-          matchIdentity,
-          kind,
-        );
-        if (idConflict !== undefined) {
-          throw idConflict;
-        }
-        const candidates = await target.findEdgesByKind({
-          graphId: ctx.graphId,
-          kind,
-          fromKind: prepared.insertParams.fromKind,
-          fromId: prepared.insertParams.fromId,
-          toKind: prepared.insertParams.toKind,
-          toId: prepared.insertParams.toId,
-        });
-        if (
-          candidates.some((row) =>
-            hasDurableEdgeIdentity(row, matchIdentity, kind),
-          )
-        ) {
-          throw new EdgeMatchIdentityConflictError({
-            attempted: [{ id, identityName: matchIdentity.name, kind }],
-          });
-        }
-      }
-      throw createAlreadyExistsError("edge", input.kind, input.id);
     }
-
-    // A converging create owns both the match-key read and the endpoint
-    // predicate in one semantic backend command. A matched row becomes the
-    // explicit `found` result consumed by the hook/revision decision and the
-    // outer convergence loop. No caller re-derives that decision, and no
-    // expected found result travels through error hooks or a cache-backed root
-    // re-read.
-    //
-    // Keep the old fenced lookup as an explicit fallback for dynamic matching
-    // on a backend that does not implement this command yet. Durable identity
-    // cannot take that fallback: its write plan delegates arbitration to the
-    // database key and therefore owns no graph lock. A port that declares the
-    // durable capability but refuses its command must fail closed instead of
-    // racing a lookup with an uncoordinated insert.
-    // A durable identity is the database's arbiter for every create shape,
-    // including constrained kinds. Cardinality claims are a separate
-    // application-owned axis; the graph fence already held by this plan
-    // makes the probe and the durable command one serialized decision. Do not
-    // skip the identity command merely because this row also owes a claim:
-    // doing so lets a missing identity index turn a constrained create into a
-    // successful duplicate.
-    if (convergeOn !== undefined || durableIdentityArbitratedCreate) {
+    const matchIdentity = prepared.insertParams.matchIdentity;
+    if (durableIdentityArbitratedCreate && matchIdentity !== undefined) {
+      const idConflict = durableIdentityIdConflict(
+        occupiedIdRow,
+        input.id,
+        matchIdentity,
+        kind,
+      );
+      if (idConflict !== undefined) {
+        throw idConflict;
+      }
+      const candidates = await target.findEdgesByKind({
+        graphId: ctx.graphId,
+        kind,
+        fromKind: prepared.insertParams.fromKind,
+        fromId: prepared.insertParams.fromId,
+        toKind: prepared.insertParams.toKind,
+        toId: prepared.insertParams.toId,
+      });
       if (
-        durableIdentityArbitratedCreate &&
-        convergeOn !== undefined &&
-        constrainedAxisCount > 0
+        candidates.some((row) =>
+          hasDurableEdgeIdentity(row, matchIdentity, kind),
+        )
       ) {
-        // A get-or-create that already has its endpoint/match winner must
-        // resolve that winner before the cardinality probe: cardinality is a
-        // create-only decision, and rejecting the found leg would regress
-        // resurrection/found semantics. The graph fence makes this lookup and
-        // the following durable command one serialized decision.
-        const matchedRow = await findConvergenceMatch(
-          target,
-          ctx.graphId,
-          kind,
-          input,
-          convergeOn,
-        );
-        if (matchedRow !== undefined) {
-          return foundEdgeResult(matchedRow);
-        }
-        prepared = await validateAndPrepareEdgeCreate(ctx, input, id, target, {
-          endpoints: canFuseEndpointCheck ? "inWrite" : "read",
-          validateCardinality: true,
-          validateRelations: false,
-        });
-      }
-      const work = edgeInsertWork(ctx, prepared);
-      const durableMatchIdentity = work.params.matchIdentity;
-      if (work.claims.length === 0 || durableMatchIdentity !== undefined) {
-        const command: EdgeConvergeCreateCommand = {
-          kind: "edge.converge-create",
-          plan: {
-            entity: "edge",
-            params: work.params,
-            ...(fuseSchemaFenceInFirstWrite ?
-              {
-                schemaFence: {
-                  graphId: ctx.graphId,
-                  expectedVersion: requireDefined(ctx.schemaVersion),
-                },
-              }
-            : {}),
-          },
-          match:
-            durableMatchIdentity === undefined ?
-              { kind: "dynamic", ...requireDefined(convergeOn) }
-            : { kind: "durable", identity: durableMatchIdentity },
-        };
-        const result =
-          lock.coordination === undefined && command.match.kind === "dynamic" ?
-            {
-              outcome: "unsupported" as const,
-              entity: "edge" as const,
-              dimensions: ["convergence"] as const,
-            }
-          : await withAlreadyExistsTranslation("edge", () => {
-              const commands = target.commands;
-              const coordination = graphWriteLockCoordinationFor(
-                target,
-                ctx.graphId,
-                lock,
-                commands,
-              );
-              return executeAuthoritativeGraphCommand(
-                commands,
-                command,
-                coordination ?? "none",
-              );
-            });
-        if (result.outcome === "created") {
-          // Durable identity and cardinality are separate authorities. The
-          // converge command owns the former; retain the latter's claim row
-          // in the same transaction after the edge exists. The cardinality
-          // probe already ran before the command under this frame's graph
-          // fence, so a refusal here means a writer that bypassed the fence —
-          // the only case left to the surrounding frame's rollback.
-          if (durableMatchIdentity !== undefined && work.claims.length > 0) {
-            await claimEdgeCardinalities(
-              target,
-              ctx.claimsVerdict(),
-              work.claims,
-            );
-          }
-          return createdEdgeResult(rowToEdge(result.row));
-        }
-        if (result.outcome === "found") {
-          if (command.match.kind === "dynamic") {
-            assertEdgeMatchKey(
-              result.row,
-              command.match.matchOn,
-              command.match.props,
-            );
-          }
-          if (convergeOn === undefined) {
-            if (command.match.kind !== "durable") {
-              throw new CompilerInvariantError(
-                "A direct durable edge create constructed a dynamic convergence command.",
-                { kind, id },
-              );
-            }
-            throw new EdgeMatchIdentityConflictError({
-              attempted: [
-                {
-                  id,
-                  identityName: command.match.identity.name,
-                  kind,
-                },
-              ],
-            });
-          }
-          return foundEdgeResult(result.row);
-        }
-        if (result.outcome === "unsupported") {
-          if (command.match.kind === "durable") {
-            throw new ConfigurationError(
-              "Backend declares durable edge match identity support but refuses the convergence command.",
-              {
-                code: "DURABLE_EDGE_MATCH_IDENTITY_COMMAND_UNSUPPORTED",
-                capability: "durableEdgeMatchIdentity",
-                graphId: ctx.graphId,
-                edgeKind: kind,
-              },
-              {
-                suggestion:
-                  "Implement edge.converge-create atomically or declare durableEdgeMatchIdentity as unsupported.",
-              },
-            );
-          }
-          const matchedRow = await findConvergenceMatch(
-            target,
-            ctx.graphId,
-            kind,
-            input,
-            requireDefined(convergeOn),
-          );
-          if (matchedRow !== undefined) {
-            return foundEdgeResult(matchedRow);
-          }
-        }
-        if (
-          result.outcome === "rejected" &&
-          command.match.kind === "durable" &&
-          convergeOn === undefined
-        ) {
-          const identityConflict = durableIdentityIdConflict(
-            await target.getEdge(ctx.graphId, id),
-            id,
-            command.match.identity,
-            kind,
-          );
-          if (identityConflict !== undefined) {
-            // The same-id incumbent probe has already established the
-            // durable-arbiter refusal. Preserve the established endpoint
-            // validation ordering, but do not enter the fallback path: once
-            // endpoints pass, the typed conflict is already authoritative.
-            await diagnoseFusedSchemaFenceNoRow(ctx, targetBackend);
-            await validateAndPrepareEdgeCreate(ctx, input, id, target, {
-              endpoints: "read",
-              validateCardinality: false,
-              // This call exists only to raise the typed endpoint error
-              // before the already-decided identity conflict is thrown; no
-              // insert follows, so an acyclicity probe would be pure waste
-              // and could even mask the identity conflict with a cycle
-              // refusal.
-              validateRelations: false,
-            });
-            throw identityConflict;
-          }
-        }
-        // A rejected fused statement returned no row because an endpoint
-        // predicate or schema fence did not hold. This is deliberately not a
-        // create refusal by itself: the ordinary fused write/diagnostic path
-        // below owns the typed errors and permits a concurrently revived
-        // endpoint.
-      } else if (convergeOn !== undefined) {
-        // The current one-statement convergence builder does not own a
-        // cardinality claim. Do the portable lookup before its cardinality
-        // verdict instead of issuing a command known to return unsupported.
-        const matchedRow = await findConvergenceMatch(
-          target,
-          ctx.graphId,
-          kind,
-          input,
-          convergeOn,
-        );
-        if (matchedRow !== undefined) {
-          return foundEdgeResult(matchedRow);
-        }
-      }
-
-      if (delaysCardinalityProbe) {
-        // Re-establish endpoint liveness on the portable path. When the next
-        // row write can fuse that predicate, it remains in the INSERT instead.
-        prepared = await validateAndPrepareEdgeCreate(ctx, input, id, target, {
-          endpoints: canFuseEndpointCheck ? "inWrite" : "read",
-          validateCardinality: true,
-          validateRelations: false,
+        throw new EdgeMatchIdentityConflictError({
+          attempted: [{ id, identityName: matchIdentity.name, kind }],
         });
       }
     }
+    throw createAlreadyExistsError("edge", input.kind, input.id);
+  }
 
-    // A plain, generated-id `many` edge owes no cardinality claim and no
-    // sidecar. Its only pre-insert database reads were endpoint existence
-    // probes, so first-party backends can make their live-node predicates
-    // part of the INSERT ... SELECT itself. Do not infer an endpoint error
-    // from an empty RETURNING result: retry the ordinary ordered validation
-    // below, which preserves source-before-target typed refusals and handles
-    // a concurrent endpoint revival before we report anything.
-    if (canFuseEndpointCheck) {
-      const fusedWork = edgeInsertWork(ctx, prepared);
-      const fusedCommand: EdgeCreateCommand = {
-        kind: "edge.create",
+  // A converging create owns both the match-key read and the endpoint
+  // predicate in one semantic backend command. A matched row becomes the
+  // explicit `found` result consumed by the hook/revision decision and the
+  // outer convergence loop. No caller re-derives that decision, and no
+  // expected found result travels through error hooks or a cache-backed root
+  // re-read.
+  //
+  // Keep the old fenced lookup as an explicit fallback for dynamic matching
+  // on a backend that does not implement this command yet. Durable identity
+  // cannot take that fallback: its write plan delegates arbitration to the
+  // database key and therefore owns no graph lock. A port that declares the
+  // durable capability but refuses its command must fail closed instead of
+  // racing a lookup with an uncoordinated insert.
+  // A durable identity is the database's arbiter for every create shape,
+  // including constrained kinds. Cardinality claims are a separate
+  // application-owned axis; the graph fence already held by this plan
+  // makes the probe and the durable command one serialized decision. Do not
+  // skip the identity command merely because this row also owes a claim:
+  // doing so lets a missing identity index turn a constrained create into a
+  // successful duplicate.
+  if (convergeOn !== undefined || durableIdentityArbitratedCreate) {
+    if (
+      durableIdentityArbitratedCreate &&
+      convergeOn !== undefined &&
+      constrainedAxisCount > 0
+    ) {
+      // A get-or-create that already has its endpoint/match winner must
+      // resolve that winner before the cardinality probe: cardinality is a
+      // create-only decision, and rejecting the found leg would regress
+      // resurrection/found semantics. The graph fence makes this lookup and
+      // the following durable command one serialized decision.
+      const matchedRow = await findConvergenceMatch(
+        target,
+        ctx.graphId,
+        kind,
+        input,
+        convergeOn,
+      );
+      if (matchedRow !== undefined) {
+        return foundEdgeResult(matchedRow);
+      }
+      prepared = await validateAndPrepareEdgeCreate(ctx, input, id, target, {
+        endpoints: canFuseEndpointCheck ? "inWrite" : "read",
+        validateCardinality: true,
+        validateRelations: false,
+      });
+    }
+    const work = edgeInsertWork(ctx, prepared);
+    const durableMatchIdentity = work.params.matchIdentity;
+    if (work.claims.length === 0 || durableMatchIdentity !== undefined) {
+      const command: EdgeConvergeCreateCommand = {
+        kind: "edge.converge-create",
         plan: {
           entity: "edge",
-          params: fusedWork.params,
+          params: work.params,
           ...(fuseSchemaFenceInFirstWrite ?
             {
               schemaFence: {
@@ -1611,81 +1479,237 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
               },
             }
           : {}),
-          ...(usesFusedCardinalityInsert && fusedWork.claims.length > 0 ?
-            { cardinalityClaims: fusedWork.claims }
-          : {}),
         },
+        match:
+          durableMatchIdentity === undefined ?
+            { kind: "dynamic", ...requireDefined(convergeOn) }
+          : { kind: "durable", identity: durableMatchIdentity },
       };
-      // A port without the fused claim insert claims before its
-      // endpoint-guarded INSERT has run, so a claim refusal from it has not
-      // seen the endpoints; the order owner checks them first.
-      const fusedResult = await refuseCardinalityAfterEndpoints(
-        ctx,
-        [input],
-        target,
-        () =>
-          withAlreadyExistsTranslation("edge", () =>
-            session.createEdgeWithPlan(fusedCommand),
-          ),
-      );
-      if (fusedResult.outcome === "created") {
-        if (fuseSchemaFenceInFirstWrite) {
-          memoizeLeasedSchemaFence(ctx, frame);
+      const result =
+        lock.coordination === undefined && command.match.kind === "dynamic" ?
+          {
+            outcome: "unsupported" as const,
+            entity: "edge" as const,
+            dimensions: ["convergence"] as const,
+          }
+        : await withAlreadyExistsTranslation("edge", () => {
+            const commands = target.commands;
+            const coordination = graphWriteLockCoordinationFor(
+              target,
+              ctx.graphId,
+              lock,
+              commands,
+            );
+            return executeAuthoritativeGraphCommand(
+              commands,
+              command,
+              coordination ?? "none",
+            );
+          });
+      if (result.outcome === "created") {
+        // Durable identity and cardinality are separate authorities. The
+        // converge command owns the former; retain the latter's claim row
+        // in the same transaction after the edge exists. The cardinality
+        // probe already ran before the command under this frame's graph
+        // fence, so a refusal here means a writer that bypassed the fence —
+        // the only case left to the surrounding frame's rollback.
+        if (durableMatchIdentity !== undefined && work.claims.length > 0) {
+          await claimEdgeCardinalities(
+            target,
+            ctx.claimsVerdict(),
+            work.claims,
+          );
         }
-        return createdEdgeResult(rowToEdge(fusedResult.row));
+        return createdEdgeResult(rowToEdge(result.row));
       }
-
-      // A fused refusal has no row, so the ordered fallback owns the full
-      // portable cardinality diagnostic regardless of claim mode.
-      prepared = await diagnoseFusedCreateNoRow(true);
+      if (result.outcome === "found") {
+        if (command.match.kind === "dynamic") {
+          assertEdgeMatchKey(
+            result.row,
+            command.match.matchOn,
+            command.match.props,
+          );
+        }
+        if (convergeOn === undefined) {
+          if (command.match.kind !== "durable") {
+            throw new CompilerInvariantError(
+              "A direct durable edge create constructed a dynamic convergence command.",
+              { kind, id },
+            );
+          }
+          throw new EdgeMatchIdentityConflictError({
+            attempted: [
+              {
+                id,
+                identityName: command.match.identity.name,
+                kind,
+              },
+            ],
+          });
+        }
+        return foundEdgeResult(result.row);
+      }
+      if (result.outcome === "unsupported") {
+        if (command.match.kind === "durable") {
+          throw new ConfigurationError(
+            "Backend declares durable edge match identity support but refuses the convergence command.",
+            {
+              code: "DURABLE_EDGE_MATCH_IDENTITY_COMMAND_UNSUPPORTED",
+              capability: "durableEdgeMatchIdentity",
+              graphId: ctx.graphId,
+              edgeKind: kind,
+            },
+            {
+              suggestion:
+                "Implement edge.converge-create atomically or declare durableEdgeMatchIdentity as unsupported.",
+            },
+          );
+        }
+        const matchedRow = await findConvergenceMatch(
+          target,
+          ctx.graphId,
+          kind,
+          input,
+          requireDefined(convergeOn),
+        );
+        if (matchedRow !== undefined) {
+          return foundEdgeResult(matchedRow);
+        }
+      }
+      if (
+        result.outcome === "rejected" &&
+        command.match.kind === "durable" &&
+        convergeOn === undefined
+      ) {
+        const identityConflict = durableIdentityIdConflict(
+          await target.getEdge(ctx.graphId, id),
+          id,
+          command.match.identity,
+          kind,
+        );
+        if (identityConflict !== undefined) {
+          // The same-id incumbent probe has already established the
+          // durable-arbiter refusal. Preserve the established endpoint
+          // validation ordering, but do not enter the fallback path: once
+          // endpoints pass, the typed conflict is already authoritative.
+          await diagnoseFusedSchemaFenceNoRow(ctx, targetBackend);
+          await validateAndPrepareEdgeCreate(ctx, input, id, target, {
+            endpoints: "read",
+            validateCardinality: false,
+            // This call exists only to raise the typed endpoint error
+            // before the already-decided identity conflict is thrown; no
+            // insert follows, so an acyclicity probe would be pure waste
+            // and could even mask the identity conflict with a cycle
+            // refusal.
+            validateRelations: false,
+          });
+          throw identityConflict;
+        }
+      }
+      // A rejected fused statement returned no row because an endpoint
+      // predicate or schema fence did not hold. This is deliberately not a
+      // create refusal by itself: the ordinary fused write/diagnostic path
+      // below owns the typed errors and permits a concurrently revived
+      // endpoint.
+    } else if (convergeOn !== undefined) {
+      // The current one-statement convergence builder does not own a
+      // cardinality claim. Do the portable lookup before its cardinality
+      // verdict instead of issuing a command known to return unsupported.
+      const matchedRow = await findConvergenceMatch(
+        target,
+        ctx.graphId,
+        kind,
+        input,
+        convergeOn,
+      );
+      if (matchedRow !== undefined) {
+        return foundEdgeResult(matchedRow);
+      }
     }
 
-    // An edge create has no existence probe at all — its id is either
-    // caller-supplied or freshly generated — so the engine's refusal is the ONLY
-    // report that the id is taken. Translated here, that report is the same
-    // already-exists error a node create raises. The translation spans the fused
-    // unit — the claim and the row — which is inert for the claim half: a
-    // contended claim raises a `CardinalityError`, never a duplicate-key insert
-    // report.
-    //
-    // The claim is DECIDED here (a pure function of the cardinality this
-    // preparation resolved) and ISSUED by the session, before the row it gates:
-    // the probe above read a population no key fences, so the claim row is what
-    // stops a concurrent writer that read the same population from also
-    // committing, and a refusal there has written no edge row.
-    const work = edgeInsertWork(ctx, prepared);
-    const row = await withAlreadyExistsTranslation("edge", async () => {
-      if (shouldReturnRow) return session.createEdge(work);
-      await session.createEdgeNoReturn(work);
-      return;
-    });
+    if (delaysCardinalityProbe) {
+      // Re-establish endpoint liveness on the portable path. When the next
+      // row write can fuse that predicate, it remains in the INSERT instead.
+      prepared = await validateAndPrepareEdgeCreate(ctx, input, id, target, {
+        endpoints: canFuseEndpointCheck ? "inWrite" : "read",
+        validateCardinality: true,
+        validateRelations: false,
+      });
+    }
+  }
 
-    return createdEdgeResult(row === undefined ? undefined : rowToEdge(row));
-  };
-
-  if (autocommitSingleStatement) {
-    return runAutocommitSingleStatementWritePlan(
-      ctx,
-      opContext,
-      plan,
-      autocommitBackend,
-      rowWork,
-      {
-        schemaFenceInFirstWrite,
-        didWrite: edgeCreateDidWrite,
+  // A plain, generated-id `many` edge owes no cardinality claim and no
+  // sidecar. Its only pre-insert database reads were endpoint existence
+  // probes, so first-party backends can make their live-node predicates
+  // part of the INSERT ... SELECT itself. Do not infer an endpoint error
+  // from an empty RETURNING result: retry the ordinary ordered validation
+  // below, which preserves source-before-target typed refusals and handles
+  // a concurrent endpoint revival before we report anything.
+  if (canFuseEndpointCheck) {
+    const fusedWork = edgeInsertWork(ctx, prepared);
+    const fusedCommand: EdgeCreateCommand = {
+      kind: "edge.create",
+      plan: {
+        entity: "edge",
+        params: fusedWork.params,
+        ...(fuseSchemaFenceInFirstWrite ?
+          {
+            schemaFence: {
+              graphId: ctx.graphId,
+              expectedVersion: requireDefined(ctx.schemaVersion),
+            },
+          }
+        : {}),
+        ...(usesFusedCardinalityInsert && fusedWork.claims.length > 0 ?
+          { cardinalityClaims: fusedWork.claims }
+        : {}),
       },
+    };
+    // A port without the fused claim insert claims before its
+    // endpoint-guarded INSERT has run, so a claim refusal from it has not
+    // seen the endpoints; the order owner checks them first.
+    const fusedResult = await refuseCardinalityAfterEndpoints(
+      ctx,
+      [input],
+      target,
+      () =>
+        withAlreadyExistsTranslation("edge", () =>
+          session.createEdgeWithPlan(fusedCommand),
+        ),
     );
+    if (fusedResult.outcome === "created") {
+      if (fuseSchemaFenceInFirstWrite) {
+        memoizeLeasedSchemaFence(ctx, frame);
+      }
+      return createdEdgeResult(rowToEdge(fusedResult.row));
+    }
+
+    // A fused refusal has no row, so the ordered fallback owns the full
+    // portable cardinality diagnostic regardless of claim mode.
+    prepared = await diagnoseFusedCreateNoRow(true);
   }
-  if (options?.skipHooks === true) {
-    return runWritePlan(ctx, plan, entry, rowWork, {
-      schemaFenceInFirstWrite,
-      didWrite: edgeCreateDidWrite,
-    });
-  }
-  return runHookedWritePlan(ctx, opContext, plan, entry, rowWork, {
-    schemaFenceInFirstWrite,
-    didWrite: edgeCreateDidWrite,
+
+  // An edge create has no existence probe at all — its id is either
+  // caller-supplied or freshly generated — so the engine's refusal is the ONLY
+  // report that the id is taken. Translated here, that report is the same
+  // already-exists error a node create raises. The translation spans the fused
+  // unit — the claim and the row — which is inert for the claim half: a
+  // contended claim raises a `CardinalityError`, never a duplicate-key insert
+  // report.
+  //
+  // The claim is DECIDED here (a pure function of the cardinality this
+  // preparation resolved) and ISSUED by the session, before the row it gates:
+  // the probe above read a population no key fences, so the claim row is what
+  // stops a concurrent writer that read the same population from also
+  // committing, and a refusal there has written no edge row.
+  const work = edgeInsertWork(ctx, prepared);
+  const row = await withAlreadyExistsTranslation("edge", async () => {
+    if (shouldReturnRow) return session.createEdge(work);
+    await session.createEdgeNoReturn(work);
+    return;
   });
+
+  return createdEdgeResult(row === undefined ? undefined : rowToEdge(row));
 }
 
 /**
@@ -2346,14 +2370,7 @@ export async function executeEdgeCreateNoReturnBatch<G extends GraphDef>(
       ),
     ),
     entry,
-    async (
-      session,
-      target,
-      _overlaidSession,
-      lock,
-      _transactionMode,
-      frame,
-    ) => {
+    async ({ session, target, lock, frame }) => {
       const { batchInsertWork } = await prepareEdgeBatchCreates(
         ctx,
         inputs,
@@ -2525,14 +2542,7 @@ async function executeDecidedEdgeCreateBatch<G extends GraphDef>(
       ]),
     ),
     entry,
-    async (
-      session,
-      target,
-      _overlaidSession,
-      lock,
-      _transactionMode,
-      frame,
-    ) => {
+    async ({ session, target, lock, frame }) => {
       const { batchInsertWork } = await prepareEdgeBatchCreates(
         ctx,
         inputs,
@@ -4013,7 +4023,7 @@ export async function executeEdgeUpdate<G extends GraphDef>(
       edgeWindowEndFenceReason(ctx, gate.kind, input.validTo),
     ]),
     entry,
-    (session, target, _overlaidSession, lock, _transactionMode, frame) =>
+    ({ session, target, lock, frame }) =>
       performEdgeUpdateConverging(
         ctx,
         input,
@@ -4083,14 +4093,7 @@ async function executeEdgeUpsertUpdateWithOutcome<G extends GraphDef>(
       edgeWindowEndFenceReason(ctx, input.identity.kind, input.validTo),
     ]),
     entry,
-    async (
-      session,
-      target,
-      _overlaidSession,
-      lock,
-      _transactionMode,
-      frame,
-    ) => {
+    async ({ session, target, lock, frame }) => {
       if (options?.coalesceUnchanged === true && !options.clearDeleted) {
         const existing =
           options.matchOn !== undefined && options.matchProps !== undefined ?
@@ -4368,14 +4371,7 @@ export async function executeEdgeUpsertUpdateBatch<G extends GraphDef>(
       ),
     ]),
     entry,
-    async (
-      session,
-      target,
-      _overlaidSession,
-      lock,
-      _transactionMode,
-      frame,
-    ) => {
+    async ({ session, target, lock, frame }) => {
       const resolvedRows =
         (
           target.capabilities.execution.interactiveTransactions &&
@@ -4587,7 +4583,7 @@ export async function executeEdgeDelete<G extends GraphDef>(
     // except whether it separates a live required part from its whole.
     edgeWritePlan(edgeDetachNeedsConstraintFence(ctx.registry, expectedKind)),
     entry,
-    async (session, target, _overlaidSession, lock) => {
+    async ({ session, target, lock }) => {
       // The DELETE itself carries no in-transaction re-read: a concurrent
       // writer that tombstones this edge, or hard-deletes it and recreates
       // the id under another kind, leaves it matching zero rows. Only the
@@ -4649,7 +4645,7 @@ export async function executeEdgeDeleteBatch<G extends GraphDef>(
     ctx,
     edgeWritePlan(edgeDetachNeedsConstraintFence(ctx.registry, expectedKind)),
     entry,
-    async (session, target, _overlaidSession, lock) => {
+    async ({ session, target, lock }) => {
       const rowsById = await getEdgeRowsByIds(
         target,
         ctx.batchPointRead,
@@ -4771,7 +4767,7 @@ export async function executeEdgeHardDelete<G extends GraphDef>(
     opContext,
     edgeWritePlan(edgeDetachNeedsConstraintFence(ctx.registry, expectedKind)),
     entry,
-    async (session, target, _overlaidSession, lock, transactionMode) => {
+    async ({ session, target, lock, transactionMode }) => {
       const holdsCardinalityClaim = edgeHardDeleteReleasesClaim(
         ctx,
         expectedKind,
@@ -4871,15 +4867,14 @@ async function hardDeleteEdgeBatch<G extends GraphDef>(
     ctx,
     edgeWritePlan(edgeDetachNeedsConstraintFence(ctx.registry, expectedKind)),
     entry,
-    async (
+    async ({
       session,
       target,
-      _overlaidSession,
       lock,
       transactionMode,
       frame,
       revisionAdvance,
-    ) => {
+    }) => {
       const rowsById = await getEdgeRowsByIds(
         target,
         ctx.batchPointRead,
@@ -6110,14 +6105,7 @@ export async function executeEdgeBulkGetOrCreateByEndpoints<G extends GraphDef>(
       // fences unconditionally.
       edgeWritePlan("edgeMatchKeyConvergence"),
       entry,
-      async (
-        session,
-        target,
-        _overlaidSession,
-        lock,
-        transactionMode,
-        frame,
-      ) => {
+      async ({ target, lock, transactionMode, frame }) => {
         progress.transactionMode = transactionMode;
         // ## The one widening the migration cannot remove
         //

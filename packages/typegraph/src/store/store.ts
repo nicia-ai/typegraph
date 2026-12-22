@@ -351,10 +351,9 @@ import { resolveClearGraphCommand } from "./clear-graph-command";
 import {
   createEdgeCollectionsProxy,
   createNodeCollectionsProxy,
-  type EdgeOperations,
-  type NodeOperations,
 } from "./collection-factory";
 import { resolveTemporalReadParams } from "./collections/temporal-read-params";
+import { EdgeOperationPort } from "./edge-operation-port";
 import { schemaHasEmbeddingFields } from "./embedding-sync";
 import {
   assertEvolutionOptions,
@@ -412,6 +411,7 @@ import {
   type NeighborResult,
   readNeighbors,
 } from "./neighbors";
+import { NodeOperationPort } from "./node-operation-port";
 import { readNodeByReference } from "./node-reference-read";
 import {
   admitAdoptedSession,
@@ -446,52 +446,19 @@ import {
 } from "./operation-scope";
 import {
   applyIdentityWindowEnd,
-  assertNodeKindUpdateSupported,
   type EdgeOperationContext,
-  edgeUpsertDirtyCheck,
-  executeEdgeBulkGetOrCreateByEndpoints,
-  executeEdgeCreate,
-  executeEdgeCreateBatch,
-  executeEdgeCreateNoReturnBatch,
-  executeEdgeDelete,
-  executeEdgeDeleteBatch,
-  executeEdgeFindByEndpoints,
-  executeEdgeGetOrCreateByEndpoints,
-  executeEdgeHardDelete,
-  executeEdgeHardDeleteBatch,
-  executeEdgeResolvedMutationSet,
-  executeEdgeUpdate,
-  executeEdgeUpsertUpdateBatch,
-  executeNodeBulkFindByConstraint,
-  executeNodeBulkFindByIndex,
-  executeNodeBulkGetOrCreateByConstraint,
-  executeNodeCreate,
-  executeNodeCreateBatch,
-  executeNodeCreateNoReturnBatch,
   executeNodeDelete,
-  executeNodeDeleteBatch,
-  executeNodeDeletePlan,
-  executeNodeFindByConstraint,
-  executeNodeGetOrCreateByConstraint,
-  executeNodeHardDelete,
-  executeNodeHardDeleteBatch,
-  executeNodeReparent,
-  executeNodeReparentBatch,
-  executeNodeReplacementBatch,
-  executeNodeResolvedMutationSet,
   executeNodeRevive,
-  executeNodeSetUpdate,
-  executeNodeUpdate,
-  executeNodeUpsertUpdateBatch,
   type IdentityWindowEndContext,
   lockSchemaVersionForStoreWrite,
   type NodeOperationContext,
-  nodeUpsertDirtyCheck,
-  prepareNodeReplacement,
-  runNodeReplacementPartitionFrame,
 } from "./operations";
 import { nodeKindOwesCompositionEdge } from "./operations/atomic-mutation-program";
 import { readIdentityParticipants } from "./operations/identity-participation";
+import {
+  runBeforeWrite,
+  type TransactionWriteHook,
+} from "./operations/write-executor";
 import {
   freshSnapshotUnprovableError,
   refuseWriterBetweenSnapshotAndGraphLock,
@@ -1713,25 +1680,6 @@ async function reconcileTransactionClearState(
     return false;
   }
   return true;
-}
-
-type TransactionWriteHook = Readonly<{
-  before: (entry: OperationEntry) => Promise<void>;
-  after: (entry: OperationEntry) => void;
-}>;
-
-async function runBeforeWrite<T>(
-  writeHook: TransactionWriteHook | undefined,
-  entry: OperationEntry,
-  run: () => Promise<T>,
-): Promise<T> {
-  if (writeHook === undefined) return run();
-  await writeHook.before(entry);
-  try {
-    return await run();
-  } finally {
-    writeHook.after(entry);
-  }
 }
 
 /**
@@ -3457,8 +3405,14 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   /**
    * Node operations bound to this store instance.
    */
-  get #nodeOperations(): NodeOperations {
-    return this.#buildNodeOperations(this.#createNodeOperationContext());
+  get #nodeOperations(): NodeOperationPort<G> {
+    return new NodeOperationPort(this.#createNodeOperationContext(), {
+      defaultTemporalMode: this.#graph.defaults.temporalMode,
+      temporalRowMatcher: (options) => this.#temporalRowMatcher(options),
+      createQuery: () => this.query(),
+      maybeRefreshStatisticsAfterBulk: (rowCount) =>
+        this.#maybeRefreshStatisticsAfterBulk(rowCount),
+    });
   }
 
   /**
@@ -3482,281 +3436,16 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     }
   }
 
-  #buildNodeOperations(
-    ctx: NodeOperationContext<G>,
-    beforeWrite?: TransactionWriteHook,
-  ): NodeOperations {
-    return {
-      defaultTemporalMode: this.#graph.defaults.temporalMode,
-      rowToNode: (row) => rowToNode(row),
-      maybeRefreshStatisticsAfterBulk: (rowCount) =>
-        this.#maybeRefreshStatisticsAfterBulk(rowCount),
-      executeCreate: (input, entry) =>
-        runBeforeWrite(beforeWrite, entry, () =>
-          executeNodeCreate(ctx, input, entry),
-        ),
-      executeCreateBatch: (inputs, entry, options) =>
-        runBeforeWrite(beforeWrite, entry, () =>
-          executeNodeCreateBatch(ctx, inputs, entry, options),
-        ),
-      executeCreateNoReturnBatch: (inputs, entry) =>
-        runBeforeWrite(beforeWrite, entry, () =>
-          executeNodeCreateNoReturnBatch(ctx, inputs, entry),
-        ),
-      executeUpdate: (input, entry, options) =>
-        runBeforeWrite(beforeWrite, entry, () =>
-          executeNodeUpdate(ctx, { ...input, id: input.id }, entry, options),
-        ),
-      executeNodeSetUpdate: (
-        kind,
-        patch,
-        candidateIds,
-        candidateIdColumn,
-        entry,
-        options,
-      ) =>
-        runBeforeWrite(beforeWrite, entry, () =>
-          executeNodeSetUpdate(
-            ctx,
-            kind,
-            patch,
-            candidateIds,
-            candidateIdColumn,
-            entry,
-            options,
-          ),
-        ),
-      executeUpsertUpdateBatch: (entries, entry) =>
-        runBeforeWrite(beforeWrite, entry, () =>
-          executeNodeUpsertUpdateBatch(ctx, entries, entry),
-        ),
-      executeResolvedMutationSet: (creates, updates, entry) =>
-        runBeforeWrite(beforeWrite, entry, () =>
-          executeNodeResolvedMutationSet(ctx, creates, updates, entry),
-        ),
-      assertUpdateSupported: (kind, backend) => {
-        assertNodeKindUpdateSupported(ctx, kind, backend);
-      },
-      prepareReplacement: (kind, props) =>
-        prepareNodeReplacement(ctx, kind, props),
-      executeReplacementBatch: (kind, items, entry) =>
-        runBeforeWrite(beforeWrite, entry, () =>
-          executeNodeReplacementBatch(ctx, kind, items, entry),
-        ),
-      runReplacementPartition: (kind, entry, rowWork) =>
-        runNodeReplacementPartitionFrame(ctx, kind, entry, rowWork),
-      // Present only when opted in; its absence is the coalesce off switch.
-      ...(ctx.coalesceUnchangedUpsertsEnabled && {
-        upsertDirtyCheck: (kind, id, existingProps, inputProps) =>
-          nodeUpsertDirtyCheck(ctx, kind, id, existingProps, inputProps),
-      }),
-      // `nodes.<Kind>.reparent(...)` is THE surface that moves a part, so it
-      // is the one that states `onIncumbent: "replace"`; every get-or-create
-      // path reaches the same write plan with `"refuse"`.
-      executeReparent: (kind, id, options, entry) =>
-        runBeforeWrite(beforeWrite, entry, () =>
-          executeNodeReparent(ctx, kind, id, options, entry, {
-            onIncumbent: "replace",
-          }),
-        ),
-      executeReparentBatch: (kind, items, entry) =>
-        runBeforeWrite(beforeWrite, entry, () =>
-          executeNodeReparentBatch(ctx, kind, items, entry, {
-            onIncumbent: "replace",
-          }),
-        ),
-      executeDelete: (kind, id, entry, expect) =>
-        runBeforeWrite(beforeWrite, entry, () =>
-          executeNodeDelete(ctx, kind, id, entry, { expect }),
-        ),
-      executeDeleteBatch: (kind, ids, entry) =>
-        runBeforeWrite(beforeWrite, entry, () =>
-          executeNodeDeleteBatch(ctx, kind, ids, entry),
-        ),
-      executeHardDelete: (kind, id, entry) =>
-        runBeforeWrite(beforeWrite, entry, () =>
-          executeNodeHardDelete(ctx, kind, id, entry),
-        ),
-      executeHardDeleteBatch: (kind, ids, entry) =>
-        runBeforeWrite(beforeWrite, entry, () =>
-          executeNodeHardDeleteBatch(ctx, kind, ids, entry),
-        ),
-      executeDeletePlan: (kind, id, entry) =>
-        executeNodeDeletePlan(ctx, kind, id, entry),
-      temporalRowMatcher: (options) => this.#temporalRowMatcher(options),
-      createQuery: () => this.query(),
-      executeGetOrCreateByConstraint: (
-        kind,
-        constraintName,
-        props,
-        entry,
-        options,
-      ) =>
-        runBeforeWrite(beforeWrite, entry, () =>
-          executeNodeGetOrCreateByConstraint(
-            ctx,
-            kind,
-            constraintName,
-            props,
-            entry,
-            options,
-          ),
-        ),
-      executeBulkGetOrCreateByConstraint: (
-        kind,
-        constraintName,
-        items,
-        entry,
-        options,
-      ) =>
-        runBeforeWrite(beforeWrite, entry, () =>
-          executeNodeBulkGetOrCreateByConstraint(
-            ctx,
-            kind,
-            constraintName,
-            items,
-            entry,
-            options,
-          ),
-        ),
-      executeFindByConstraint: (kind, constraintName, props, backend) =>
-        executeNodeFindByConstraint(ctx, kind, constraintName, props, backend),
-      executeBulkFindByConstraint: (kind, constraintName, items, backend) =>
-        executeNodeBulkFindByConstraint(
-          ctx,
-          kind,
-          constraintName,
-          items,
-          backend,
-        ),
-      executeBulkFindByIndex: (kind, indexName, items, backend, options) =>
-        executeNodeBulkFindByIndex(
-          ctx,
-          kind,
-          indexName,
-          items,
-          backend,
-          options,
-        ),
-    };
-  }
-
   /**
    * Edge operations bound to this store instance.
    */
-  get #edgeOperations(): EdgeOperations {
-    return this.#buildEdgeOperations(this.#createEdgeOperationContext());
-  }
-
-  #buildEdgeOperations(
-    ctx: EdgeOperationContext<G>,
-    beforeWrite?: TransactionWriteHook,
-  ): EdgeOperations {
-    return {
+  get #edgeOperations(): EdgeOperationPort<G> {
+    return new EdgeOperationPort(this.#createEdgeOperationContext(), {
       defaultTemporalMode: this.#graph.defaults.temporalMode,
-      rowToEdge: (row) => rowToEdge(row),
+      temporalRowMatcher: (options) => this.#temporalRowMatcher(options),
       maybeRefreshStatisticsAfterBulk: (rowCount) =>
         this.#maybeRefreshStatisticsAfterBulk(rowCount),
-      executeCreate: (input, entry) =>
-        runBeforeWrite(beforeWrite, entry, () =>
-          executeEdgeCreate(ctx, input, entry),
-        ),
-      executeCreateBatch: (inputs, entry, options) =>
-        runBeforeWrite(beforeWrite, entry, () =>
-          executeEdgeCreateBatch(ctx, inputs, entry, options),
-        ),
-      executeCreateNoReturnBatch: (inputs, entry) =>
-        runBeforeWrite(beforeWrite, entry, () =>
-          executeEdgeCreateNoReturnBatch(ctx, inputs, entry),
-        ),
-      executeUpdate: (input, entry) =>
-        runBeforeWrite(beforeWrite, entry, () =>
-          executeEdgeUpdate(ctx, input, entry),
-        ),
-      executeUpsertUpdateBatch: (entries, entry) =>
-        runBeforeWrite(beforeWrite, entry, () =>
-          executeEdgeUpsertUpdateBatch(ctx, entries, entry),
-        ),
-      executeResolvedMutationSet: (creates, updates, entry) =>
-        runBeforeWrite(beforeWrite, entry, () =>
-          executeEdgeResolvedMutationSet(ctx, creates, updates, entry),
-        ),
-      // Present only when opted in; its absence is the coalesce off switch.
-      ...(ctx.coalesceUnchangedUpsertsEnabled && {
-        upsertDirtyCheck: (kind, id, existingProps, inputProps) =>
-          edgeUpsertDirtyCheck(ctx, kind, id, existingProps, inputProps),
-      }),
-      executeDelete: (kind, id, entry) =>
-        runBeforeWrite(beforeWrite, entry, () =>
-          executeEdgeDelete(ctx, kind, id, entry),
-        ),
-      executeDeleteBatch: (kind, ids, entry) =>
-        runBeforeWrite(beforeWrite, entry, () =>
-          executeEdgeDeleteBatch(ctx, kind, ids, entry),
-        ),
-      executeHardDelete: (kind, id, entry) =>
-        runBeforeWrite(beforeWrite, entry, () =>
-          executeEdgeHardDelete(ctx, kind, id, entry),
-        ),
-      executeHardDeleteBatch: (kind, ids, entry) =>
-        runBeforeWrite(beforeWrite, entry, () =>
-          executeEdgeHardDeleteBatch(ctx, kind, ids, entry),
-        ),
-      temporalRowMatcher: (options) => this.#temporalRowMatcher(options),
-      createQuery: () => this.query(),
-      executeGetOrCreateByEndpoints: (
-        kind,
-        fromKind,
-        fromId,
-        toKind,
-        toId,
-        props,
-        entry,
-        options,
-      ) =>
-        runBeforeWrite(beforeWrite, entry, () =>
-          executeEdgeGetOrCreateByEndpoints(
-            ctx,
-            kind,
-            fromKind,
-            fromId,
-            toKind,
-            toId,
-            props,
-            entry,
-            options,
-          ),
-        ),
-      executeBulkGetOrCreateByEndpoints: (kind, items, entry, options) =>
-        runBeforeWrite(beforeWrite, entry, () =>
-          executeEdgeBulkGetOrCreateByEndpoints(
-            ctx,
-            kind,
-            items,
-            entry,
-            options,
-          ),
-        ),
-      executeFindByEndpoints: (
-        kind,
-        fromKind,
-        fromId,
-        toKind,
-        toId,
-        backend,
-        options,
-      ) =>
-        executeEdgeFindByEndpoints(
-          ctx,
-          kind,
-          fromKind,
-          fromId,
-          toKind,
-          toId,
-          backend,
-          options,
-        ),
-    };
+    });
   }
 
   // === Query Builder ===
@@ -6663,23 +6352,26 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           undefined,
           session,
         );
-      const buildNodeOperations = (): NodeOperations => ({
-        ...this.#buildNodeOperations(nodeContext(), transactionWriteHook),
-        createQuery,
-        maybeRefreshStatisticsAfterBulk: undefined,
-      });
-      const buildEdgeOperations = (): EdgeOperations => ({
-        ...this.#buildEdgeOperations(
+      const buildNodeOperationPort = (): NodeOperationPort<G> =>
+        new NodeOperationPort(nodeContext(), {
+          defaultTemporalMode: this.#graph.defaults.temporalMode,
+          temporalRowMatcher: (options) => this.#temporalRowMatcher(options),
+          beforeWrite: transactionWriteHook,
+          createQuery,
+        });
+      const buildEdgeOperationPort = (): EdgeOperationPort<G> =>
+        new EdgeOperationPort(
           this.#createEdgeOperationContext(
             runHooks,
             attempt,
             currentSchemaVersion,
           ),
-          transactionWriteHook,
-        ),
-        createQuery,
-        maybeRefreshStatisticsAfterBulk: undefined,
-      });
+          {
+            defaultTemporalMode: this.#graph.defaults.temporalMode,
+            temporalRowMatcher: (options) => this.#temporalRowMatcher(options),
+            beforeWrite: transactionWriteHook,
+          },
+        );
       const assertWritable = (operation: string): void => {
         for (const recorder of receiptRecorders) {
           recorder.assertWritable(operation);
@@ -6781,7 +6473,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           txBackend,
           session,
           this.#batchPointRead,
-          lazyBundledContext ? buildNodeOperations : buildNodeOperations(),
+          lazyBundledContext ?
+            buildNodeOperationPort
+          : buildNodeOperationPort(),
           parent,
           receiptRecorders,
         ),
@@ -6793,7 +6487,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           session,
           this.#batchPointRead,
           this.#endpointSetRead,
-          lazyBundledContext ? buildEdgeOperations : buildEdgeOperations(),
+          lazyBundledContext ?
+            buildEdgeOperationPort
+          : buildEdgeOperationPort(),
           parent,
           receiptRecorders,
         ),

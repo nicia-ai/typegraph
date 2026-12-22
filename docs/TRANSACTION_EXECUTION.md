@@ -83,6 +83,30 @@ waiting to insert an ID that the other operation inserted before requesting that
 occurs on 0.76. A root batch reports a transaction conflict with the original database error and one attempt.
 Retry the complete operation after rollback. An application transaction must be retried by its owner.
 
+## Mutation execution
+
+Collections call shared node and edge methods. Each private port retains the context and hooks of its own
+Store or transaction surface.
+
+A write plan states the constraints and identity coordination an operation requires. Reusable row programs
+receive their inputs separately from a `WriteAttempt`. Node creates, managed node updates and edge creates
+use this interface directly. Batch, import and composition callbacks consume the same attempt. The plan
+does not capture an open transaction. A graph registration, custom receiver or capability affected by a
+validator must still be checked at the point where it can change the decision.
+
+The transaction boundary owns retries and settlement. It acquires the schema and graph fences. The executor
+acquires any required identity lock, then mints one attempt with the read projection, write session, issuing
+operation, transaction mode, graph lock and revision advance. The session shares row implementations across
+attempts. Its dispatch caches and any pending-read overlay stay with that attempt. A retry goes through the
+same program with a new attempt. A proven single-statement create can start directly on a durable root.
+A request for a transactional fallback stays inside the original operation hooks.
+
+A recorded write binds only those members an operation observes. Its private slots belong to one view and
+the command port still captures that view’s issuer. Descriptor reads and detached calls see the same bound
+function. Custom backends keep their own member discovery and receiver rules. The recorded sink observes
+actual changes and supplies after-images to the flush. A rejected call can have written before it failed,
+so it needs rollback or independent evidence of no change before execution may continue.
+
 ## Adding an adapter
 
 1. Identify a physical serialized resource or prove that each checkout is independent. Describe how a native
@@ -99,3 +123,19 @@ Retry the complete operation after rollback. An application transaction must be 
 6. Exercise the shared integration suite and the ownership, session, surface lifetime and lock order
    contracts in [the testing guide](TESTING.md#formal-specs). Include a failing control for every newly
    claimed guarantee.
+
+An adapter can execute a durable statement, a closed atomic program or an interactive transaction when
+it can meet the operation’s requirements. A closed program fixes statements and inputs before dispatch.
+Interactive execution permits decisions based on intermediate rows, including application validation.
+Exercise contention against every claimed lock. Force an intermediate failure and check rows, sidecars and
+history. Drop the sole commit evidence and require an unknown outcome. Use a custom port that declines a
+fused command before dispatch to check the whole portable fallback.
+
+### Future adapters
+
+Dolt and DoltLite need independent checks of branch identity, checkpoints, isolation and lock behavior even
+when they accept an existing adapter’s SQL. A native checkpoint and a recorded-time receipt need distinct
+evidence. A DuckDB adapter would use the shared SQL compiler and verify any DuckPGQ traversal against
+portable filtering, ordering and graph semantics. For SomaDB, establish the transaction and query contracts
+first. A native execution interface could consume the same mutation decisions if it can demonstrate
+equivalent admission, result, failure and commit behavior. These are design requirements for future adapters.

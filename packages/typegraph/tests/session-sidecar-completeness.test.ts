@@ -963,13 +963,17 @@ describe("write session sidecar completeness", () => {
         const { backend, counts } = withCallCounts(raw);
 
         await expect(
-          runWritePlan(writeContext(backend), NODE_PLAN, backend, (session) =>
-            mode === "ordinary" ?
-              session.createNodeIfAbsent(createWork(`claimed-${mode}`))
-            : session.createNodeIfAbsentWithSchemaFence(
-                createWork(`claimed-${mode}`),
-                { expectedVersion: 1, graphId: GRAPH_ID },
-              ),
+          runWritePlan(
+            writeContext(backend),
+            NODE_PLAN,
+            backend,
+            ({ session }) =>
+              mode === "ordinary" ?
+                session.createNodeIfAbsent(createWork(`claimed-${mode}`))
+              : session.createNodeIfAbsentWithSchemaFence(
+                  createWork(`claimed-${mode}`),
+                  { expectedVersion: 1, graphId: GRAPH_ID },
+                ),
           ),
         ).rejects.toBeInstanceOf(CompilerInvariantError);
         expect(counts.insertNodeIfAbsent).toBe(0);
@@ -995,7 +999,7 @@ describe("write session sidecar completeness", () => {
           writeContext(backend),
           testCase.plan,
           backend,
-          (session) =>
+          ({ session }) =>
             // `CASES` is heterogeneous by plan family. `Object.entries` erases
             // the correlation between each plan and its row-work session, while
             // the exhaustive table above establishes that correlation per entry.

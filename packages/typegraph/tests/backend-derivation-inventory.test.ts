@@ -56,6 +56,7 @@ const SOURCE_ROOT = path.resolve(
 const SEAM_CONSTRUCTORS = [
   "carryBackendEvidenceForGate",
   "decorateBackend",
+  "deferBackendMembers",
   "deriveBackend",
   "deriveTransactionSessionBackend",
   "projectBackend",
@@ -229,8 +230,8 @@ const INVENTORY: readonly InventoryEntry[] = [
       "Node constraint validation reads through the caller's write target, so the reads it issues must see that target's uncommitted rows. The same read spec is ALSO handed to the write executor, which decorates its own frame target with it; both applications are the one overlay this seam publishes.",
   },
   {
-    file: "store/operations/write-executor.ts",
-    line: "mintSessionOver(deriveBackend(target, reads)) as WriteSessionFor<K>;",
+    file: "store/operations/write-session.ts",
+    line: "deriveBackend(this.#target, reads),",
     reason:
       "The write frame owns the ONE decoration row work may ask for: a second session over a read overlay of THIS frame's target, so a fused step's uniqueness pre-check sees the pending state its own slice created while the write still lands on the real backend.",
   },
@@ -251,6 +252,12 @@ const INVENTORY: readonly InventoryEntry[] = [
     line: "return deriveBackend(projectedBackend, {",
     reason:
       "The capture backend itself: write members forward through the recorded-write path, every other member through the projection.",
+  },
+  {
+    file: "store/recorded-capture/write-touch.ts",
+    line: "if (bind !== undefined) deferBackendMembers(overlayMembers, bind);",
+    reason:
+      "Reserve only the registered recorded surface's write keys. Each operation uses its own binder and the ordinary derivation keeps the receiver's resource audit.",
   },
   {
     file: "store/recorded-capture/write-touch.ts",

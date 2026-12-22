@@ -23,6 +23,7 @@
  * `Backend` denotes a whole backend object; a members fragment is named
  * `*Members`.
  */
+import { createIdentitySlot } from "../utils/identity-slot";
 import { carrySerializationFailureClassifier } from "../utils/sql-errors";
 import { downgradeAtomicBatch } from "./capabilities/execution";
 import { carrySchemaFencedInsertEligibility } from "./capabilities/schema-fenced-insert";
@@ -236,6 +237,32 @@ function carryDerivedCommandPortMetadata(
   }
 }
 
+// A template can reserve data slots without allocating one function per
+// member on every operation. Only a fresh private overrides object can
+// carry a binder. Copies, prototypes and unrelated derivations cannot.
+export const DEFERRED_BACKEND_MEMBER = Symbol("deferred backend member");
+const deferredMembers = createIdentitySlot<(key: string) => void>();
+
+export function deferBackendMembers(
+  overrides: object,
+  bind: (key: string) => void,
+): void {
+  deferredMembers.set(overrides, bind);
+}
+
+function resolveOverride(
+  overrides: object,
+  property: PropertyKey,
+  value: unknown,
+): unknown {
+  if (value !== DEFERRED_BACKEND_MEMBER || typeof property !== "string")
+    return value;
+  const bind = deferredMembers.get(overrides);
+  if (bind === undefined) return value;
+  bind(property);
+  return Reflect.get(overrides, property, overrides);
+}
+
 type MapBackendOwnMember = (key: PropertyKey, value: unknown) => unknown;
 
 function mappedOwnMemberReader(
@@ -310,7 +337,11 @@ function deriveBackendInternal<
         return derivedCapabilities;
       }
       if (hasOverlayProperty(property)) {
-        return Reflect.get(overrides, property, overrides);
+        return resolveOverride(
+          overrides,
+          property,
+          Reflect.get(overrides, property, overrides),
+        );
       }
       return readMappedMember === undefined ?
           Reflect.get(base, property, base)
@@ -346,6 +377,10 @@ function deriveBackendInternal<
           property,
         );
         if (descriptor === undefined) return;
+        if ("value" in descriptor) {
+          const value = resolveOverride(overrides, property, descriptor.value);
+          return { ...descriptor, value, configurable: true };
+        }
         return { ...descriptor, configurable: true };
       }
       const descriptor = Reflect.getOwnPropertyDescriptor(base, property);
@@ -375,6 +410,14 @@ function deriveBackendInternal<
     defineProperty(_targetObject, property, attributes) {
       if (immutable) return false;
       if (hasOverlayProperty(property)) {
+        // An accessor can observe its receiver. Finish all reserved slots
+        // before exposing that object or making any slot non-writable.
+        if (deferredMembers.get(overrides) !== undefined) {
+          for (const key of Object.keys(overrides)) {
+            const descriptor = Reflect.getOwnPropertyDescriptor(overrides, key);
+            resolveOverride(overrides, key, descriptor?.value);
+          }
+        }
         return Reflect.defineProperty(overrides, property, attributes);
       }
       return Reflect.defineProperty(base, property, attributes);

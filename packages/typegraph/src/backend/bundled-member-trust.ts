@@ -247,14 +247,15 @@ export function createTransactionSurfaceView<State extends object>(
 }
 
 /**
- * Adds to `into` every member of `view`'s surface, each a receiver-free
- * function acting through `view` with its transaction's state.
+ * Returns a binder for reserved data slots on this view's private overlay.
+ * Each detached member keeps the state of the view that issued it.
  */
 export function bindTransactionSurfaceViewMembers(
   view: object,
   into: Record<string, unknown>,
-): void {
-  TRANSACTION_SURFACE_VIEWS.bindMembers(view, into);
+): ((key: string) => void) | undefined {
+  // Older copies with the same registry layout fill every slot eagerly.
+  return TRANSACTION_SURFACE_VIEWS.bindMembers(view, into, true);
 }
 
 /** Records an exact TypeGraph-owned port whose captured execute is bundled. */
