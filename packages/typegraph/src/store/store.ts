@@ -72,6 +72,7 @@ import {
   heterogeneousNodeUpsertBatchBindParameterCount,
   heterogeneousNodeUpsertBatchFitsBindBudget,
 } from "../backend/heterogeneous-node-upsert-batch";
+import { isUnmutatedBundledLazyBackend } from "../backend/lazy-backend";
 import {
   deferNativeHandle,
   releaseNativeTransaction,
@@ -6262,7 +6263,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     const readOnly = (): boolean =>
       openedReadOnly || nativeReadOnlyGraphId(session.native) !== undefined;
     markTransactionSessionCallerOwned(session);
-    const sessionHandle = enterOperation(session).backend;
+    const contextOperation = enterOperation(session);
+    const sessionHandle = contextOperation.backend;
     const txBackend = sessionHandle;
     const runHooks = bufferedHooks ?? this.#immediateHookRunner(session);
     const runBulkHooks =
@@ -6545,8 +6547,15 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       createTransactionReadBackend(txBackend, {
         enter: () => holdReadMemberCall(session),
       });
-    let readProjection =
-      lazyBundledContext ? undefined : createReadProjection();
+    // The Store can defer the read view over its own immutable transaction.
+    // Inspect the control because a recorded write overlay can hide its
+    // shape. A custom backend must still snapshot optional members before
+    // the callback. Adoptions retain their separately verified eligibility.
+    const lazyProjection =
+      lazyBundledContext ||
+      (clearState !== undefined &&
+        isUnmutatedBundledLazyBackend(contextOperation.control));
+    let readProjection = lazyProjection ? undefined : createReadProjection();
     const base = {
       nodes,
       edges,
@@ -6665,7 +6674,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       : {}),
     };
 
-    if (!lazyBundledContext) {
+    if (!lazyProjection) {
       Object.defineProperty(base, "backend", {
         value: readProjection,
         writable: true,

@@ -6,7 +6,7 @@
         "src/backend/native-transaction-handle.ts": "890511985709f69918d908eb7c40776d220274241084b79ccc1c252159c34b93",
         "src/backend/transaction-gate.ts": "04d84fc4b19ec88d30f4e517097231b1b7a8c11c293ffed807d82d97d05fe470",
         "src/store/operation-scope.ts": "38f7d8ddbe90ae47d00b26594864199b5bd3e97d04329f4604662880caf4920d",
-        "src/store/store.ts": "a00cdb723149abe55079ff8a02ef74d97ccb811cb7f7353581ca1c3a4b0a9d6d"
+        "src/store/store.ts": "fe661b549eafc8daa7819cb81e7f9ac4249cab2537283df042576d6bb5c37e75"
       }
     },
     "ConnectionOwnership": {
@@ -15,7 +15,7 @@
         "src/backend/drizzle/execution/handle-dispatch.ts": "40899c1198d674440c9339a8d25f04637433117eaac2dcc70e9e6638d601809c",
         "src/backend/drizzle/execution/postgres-execution.ts": "d4ecde6dd3c77298e0813c6214a1125429e83a747ad2eaeff0dffdc5aa76da75",
         "src/backend/drizzle/execution/postgres-transaction-session.ts": "09d346d5120fcc726bfb3f474eac5ba1aa422657b3f25e9548ac693969b54e22",
-        "src/backend/drizzle/execution/sqlite-execution.ts": "47dada90777cb91512ed12415ae82f2ec5d6e89563179f78ba33309ac4246794",
+        "src/backend/drizzle/execution/sqlite-execution.ts": "5db66b27f5bd6a38e5e9326e44bef59ddfb8152d70e218f9206ade1dfe19bc2f",
         "src/backend/drizzle/execution/statement-queue.ts": "ebebe2c917aef852999b006aeba6029aab83378a21cf6b0d925c6298614c38fc",
         "src/backend/drizzle/execution/transaction-execution.ts": "cad8436a20db31b223aa2720383987cda1862f25da3db1d2a31ac7258bf5337f",
         "src/backend/native-transaction-handle.ts": "890511985709f69918d908eb7c40776d220274241084b79ccc1c252159c34b93",
@@ -59,7 +59,7 @@
     "TransactionSession": {
       "files": {
         "src/backend/drizzle/execution/handle-dispatch.ts": "40899c1198d674440c9339a8d25f04637433117eaac2dcc70e9e6638d601809c",
-        "src/backend/drizzle/execution/sqlite-execution.ts": "47dada90777cb91512ed12415ae82f2ec5d6e89563179f78ba33309ac4246794",
+        "src/backend/drizzle/execution/sqlite-execution.ts": "5db66b27f5bd6a38e5e9326e44bef59ddfb8152d70e218f9206ade1dfe19bc2f",
         "src/backend/drizzle/execution/transaction-execution.ts": "cad8436a20db31b223aa2720383987cda1862f25da3db1d2a31ac7258bf5337f",
         "src/backend/native-transaction-handle.ts": "890511985709f69918d908eb7c40776d220274241084b79ccc1c252159c34b93",
         "src/backend/node-insert-refusal.ts": "1fd1860abdd459c1aa2db8476550d439ad6a6957610debd230b7c25f101fd49c",

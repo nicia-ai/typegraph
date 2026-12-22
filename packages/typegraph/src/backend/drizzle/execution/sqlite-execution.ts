@@ -33,7 +33,7 @@ import {
   type LibsqlClient,
   ORDERED_AGGREGATE_PROBE_SQL,
 } from "./libsql-client";
-import { getLru,getOrCreateLru } from "./lru";
+import { getLru, getOrCreateLru } from "./lru";
 import {
   adapterExecutionSource,
   admitThenDispatch,
@@ -900,7 +900,8 @@ const ADAPTER_LENDER: unique symbol = Symbol("typegraph.sqliteAdapterLender");
 type SqliteAdapterLender = () => SqliteAdapterLoan;
 
 /**
- * Lends `adapter` to the transaction that is opening. An adapter built for
+ * Lends a shared adapter or opens a private loan on a transaction handle.
+ * An adapter built for
  * the opening transaction is the transaction's own and is bound to it; a
  * database's adapter shared with the transaction (one connection) dispatches
  * on the transaction's execution for the length of the loan, so a statement
@@ -909,8 +910,31 @@ type SqliteAdapterLender = () => SqliteAdapterLoan;
  * refused: a loan never stacks on another or restores another's execution.
  */
 export function lendSqliteAdapter(
-  adapter: SqliteDispatchAdapter,
+  ...source:
+    | [shared: SqliteDispatchAdapter]
+    | [
+        handle: AnySqliteDatabase,
+        profileHints: SqliteExecutionProfileHints,
+        adoptionCache: SqliteAdoptionCache | undefined,
+      ]
 ): SqliteAdapterLoan {
+  // An opening over a private handle has no root adapter to suspend.
+  // Select by the caller's explicit arguments, never by driver properties.
+  if (source.length === 3) {
+    const [handle, profileHints, adoptionCache] = source;
+    return buildAdapter(
+      handle,
+      {
+        profileHints,
+        adoptionCache,
+        scope: { kind: "opening-transaction" },
+        // A caller-owned opening has not earned admission to issue probes.
+        skipProbes: true,
+      },
+      true,
+    );
+  }
+  const [adapter] = source;
   const lender = (adapter as { [ADAPTER_LENDER]?: SqliteAdapterLender })[
     ADAPTER_LENDER
   ];
@@ -951,10 +975,314 @@ function defineSurfaceMember(
   });
 }
 
+/** The statement cache and the exact client that prepares its entries.
+ * Held on the same cell the execution module already resolves for dispatch.
+ * Shared loans use the root's cache. A private opening resolves its own
+ * client and cache policy, even when its methods are shared.
+ */
+type CompiledState = Readonly<{
+  db: AnySqliteDatabase;
+  client: SqliteClientWithPrepare;
+  statementCache: Map<string, PreparedAllStatement>;
+  statementCacheMax: number;
+  owner: AdoptionStatements | undefined;
+}>;
+
+type CompiledCell = ExecutionCell & Readonly<{ state: CompiledState }>;
+
+function requireCompiledState(cell: Readonly<ExecutionCell>): CompiledState {
+  const state = (cell as Partial<CompiledCell>).state;
+  if (state === undefined)
+    throw new CompilerInvariantError(
+      "SQLite execution lacks a compiled statement client.",
+    );
+  return state;
+}
+
+function compiledCell(receiver: object): Readonly<CompiledCell> {
+  const cell = adapterExecutionSource(receiver);
+  requireCompiledState(cell);
+  return cell as Readonly<CompiledCell>;
+}
+
+function runBatch(
+  state: CompiledState,
+): NonNullable<SqliteDispatchAdapter["executePreparedRunBatch"]> {
+  return (backend, sqlText, params) =>
+    executePreparedRunBatchOn(state, backend, sqlText, params);
+}
+
+function runCompiledOn(
+  state: CompiledState,
+  dispatchExecution: Execution,
+  compiledQuery: CompiledSqlQuery,
+): Promise<void> {
+  const { client, statementCache, statementCacheMax, owner } = state;
+  const { sql: sqlText } = compiledQuery;
+  const cached = getLru(statementCache, sqlText);
+
+  admitThenDispatch(
+    dispatchExecution,
+    compiledQuery,
+    (afterPrepare) => {
+      const preparedStatement =
+        cached ??
+        getOrCreateLru(statementCache, sqlText, statementCacheMax, () => {
+          const prepared = client.prepare(sqlText);
+          return checkedStatement(prepared, sqlText, owner, afterPrepare);
+        });
+      // better-sqlite3 rejects run() on reader statements and all() on
+      // non-reader statements, so pick by the statement's own flag; a
+      // client without run() (or without the reader flag but returning
+      // rows) drains through all() and discards.
+      if (
+        preparedStatement.run === undefined ||
+        preparedStatement.reader === true
+      ) {
+        preparedStatement.all(...compiledQuery.params);
+      } else {
+        preparedStatement.run(...compiledQuery.params);
+      }
+    },
+    cached === undefined ? "preparable" : "cached",
+  );
+  return RESOLVED_VOID_PROMISE;
+}
+
+function readCompiledOn(
+  state: CompiledState,
+  dispatchExecution: Execution,
+  compiledQuery: CompiledSqlQuery,
+): readonly unknown[] {
+  const { client, statementCache, statementCacheMax, owner } = state;
+  const { sql: sqlText, params } = compiledQuery;
+  const cached = getLru(statementCache, sqlText);
+
+  return admitThenDispatch(
+    dispatchExecution,
+    compiledQuery,
+    (afterPrepare) =>
+      (
+        cached ??
+        getOrCreateLru(statementCache, sqlText, statementCacheMax, () => {
+          const prepared = client.prepare(sqlText);
+          return checkedStatement(prepared, sqlText, owner, afterPrepare);
+        })
+      ).all(...params),
+    cached === undefined ? "preparable" : "cached",
+  );
+}
+
+function executePreparedRunBatchOn(
+  state: CompiledState,
+  transactionBackend: object,
+  sqlText: string,
+  parameterRows: readonly (readonly unknown[])[],
+): Promise<void> {
+  const { client, statementCache, statementCacheMax, owner } = state;
+  const binding = requireTransactionExecution(transactionBackend);
+  // Even this trusted import can enter caller code on a cache miss.
+  // Retain the per-row admission below for every actual send.
+  const preparedStatement = getOrCreateLru(
+    statementCache,
+    sqlText,
+    statementCacheMax,
+    () =>
+      admitThenDispatch(
+        binding,
+        { sql: sqlText },
+        (afterPrepare) => {
+          const prepared = client.prepare(sqlText);
+          return checkedStatement(prepared, sqlText, owner, afterPrepare);
+        },
+        "preparable",
+      ),
+  );
+  if (preparedStatement.run === undefined) {
+    throw new Error(
+      "Trusted SQLite import requires a prepared statement run() method.",
+    );
+  }
+  const kind = classifyDispatchSql(sqlText);
+  for (const params of parameterRows) {
+    admitThenDispatch(binding, kind, () => preparedStatement.run?.(...params));
+  }
+  return Promise.resolve();
+}
+
+async function runDrizzleOn(
+  db: AnySqliteDatabase,
+  dispatchExecution: Execution,
+  query: ExecutableSql,
+): Promise<void> {
+  const drizzleQuery =
+    isSqlFragment(query) ? toDrizzleSql(query, "sqlite") : query;
+  // Drizzle returns SQLiteRaw thenables that fail `instanceof Promise`
+  // checks (drizzle-team/drizzle-orm#2275), so this awaits unconditionally.
+  await admitThenDispatch(
+    dispatchExecution,
+    queryStatement(query),
+    (recheck) =>
+      returnsLazySqliteRaw(db) ?
+        (db.run(drizzleQuery) as QueryPromise<unknown>).execute()
+      : sqliteStatementHandle(db, recheck, "run").run(drizzleQuery),
+    "preparable",
+  );
+}
+
+function compileOn(
+  db: AnySqliteDatabase,
+  dispatchExecution: Execution,
+  query: ExecutableSql,
+): CompiledSqlQuery {
+  const compiled = compileQueryWithDialect(db, query, "SQLite");
+  noteCompiledCleanupGrant(dispatchExecution, query, compiled);
+  return compiled;
+}
+
+/** A method selects its client and live execution together at invocation.
+ * Detached compile, cache clearing and import callbacks stay on each adapter.
+ */
+const compiledMethods = {
+  execute<TRow>(this: object, query: ExecutableSql): Promise<readonly TRow[]> {
+    const source = compiledCell(this);
+    const dispatchExecution = source.current;
+    return Promise.resolve(
+      readCompiledOn(
+        source.state,
+        dispatchExecution,
+        compileOn(source.state.db, dispatchExecution, query),
+      ) as readonly TRow[],
+    );
+  },
+  executeCompiled<TRow>(
+    this: object,
+    compiledQuery: CompiledSqlQuery,
+  ): Promise<readonly TRow[]> {
+    const source = compiledCell(this);
+    return Promise.resolve(
+      readCompiledOn(
+        source.state,
+        source.current,
+        compiledQuery,
+      ) as readonly TRow[],
+    );
+  },
+  executeCompiledGetSync<TRow>(
+    this: object,
+    compiledQuery: CompiledSqlQuery,
+  ): TRow | undefined {
+    const source = compiledCell(this);
+    return readCompiledOn(source.state, source.current, compiledQuery)[0] as
+      TRow | undefined;
+  },
+  executeCompiledGet<TRow>(
+    this: object,
+    compiledQuery: CompiledSqlQuery,
+  ): Promise<TRow | undefined> {
+    const source = compiledCell(this);
+    return Promise.resolve(
+      readCompiledOn(source.state, source.current, compiledQuery)[0] as
+        TRow | undefined,
+    );
+  },
+  executeCompiledRun(
+    this: object,
+    compiledQuery: CompiledSqlQuery,
+  ): Promise<void> {
+    const source = compiledCell(this);
+    return runCompiledOn(source.state, source.current, compiledQuery);
+  },
+  prepare(this: object, sqlText: string): PreparedSqlStatement {
+    const source = compiledCell(this);
+    return createPreparedStatementExecutor(
+      source.state.client,
+      source.state.statementCache,
+      sqlText,
+      source.state.statementCacheMax,
+      source.state.owner,
+      source,
+    );
+  },
+};
+
+/** Opening a private transaction needs no methods for framing a second one. */
+const privateMethods = {
+  ...compiledMethods,
+  runDrizzle(this: object, query: ExecutableSql): Promise<void> {
+    const source = compiledCell(this);
+    return runDrizzleOn(source.state.db, source.current, query);
+  },
+} satisfies SqliteSurfaceMethods;
+defineSurfaceMember(privateMethods, "handle", (source) =>
+  createSqliteHandleDispatch(source, requireCompiledState(source).db),
+);
+
+const loanMethods = {
+  bind(
+    this: LentState,
+    backend: object,
+    engineOpen: (() => boolean) | undefined,
+  ): void {
+    bindPendingTransactionExecution(
+      this[LENT_EXECUTION],
+      backend,
+      this.adapter,
+      engineOpen,
+    );
+  },
+  close(this: LentState): void {
+    closeTransactionExecution(this[LENT_EXECUTION]);
+  },
+  release(this: LentState): void {
+    closeTransactionExecution(this[LENT_EXECUTION]);
+  },
+};
+
+function openCompiledLoan(
+  execution: TransactionExecution,
+  state: CompiledState,
+  profile: SqliteExecutionProfile,
+): SqliteAdapterLoan {
+  const cell = { current: execution, state };
+  const adapter = Object.create(privateMethods) as {
+    -readonly [Key in keyof SqliteDispatchAdapter]: SqliteDispatchAdapter[Key];
+  };
+  adapter.profile = profile;
+  adapter.compile = (query) => compileOn(state.db, cell.current, query);
+  adapter.clearStatementCache = () => {
+    state.statementCache.clear();
+  };
+  adapter.executePreparedRunBatch = runBatch(state);
+  registerAdapterExecution(adapter, cell);
+  const loan = Object.create(loanMethods) as LentState;
+  loan.adapter = adapter;
+  loan[LENT_EXECUTION] = execution;
+  return loan;
+}
+
 export function createSqliteExecutionAdapter(
   db: AnySqliteDatabase,
   statementCacheMaxOrOptions: number | SqliteExecutionAdapterOptions = {},
 ): SqliteExecutionAdapter {
+  return buildAdapter(db, statementCacheMaxOrOptions, false);
+}
+
+function buildAdapter(
+  db: AnySqliteDatabase,
+  options: number | SqliteExecutionAdapterOptions,
+  loan: false,
+): SqliteExecutionAdapter;
+function buildAdapter(
+  db: AnySqliteDatabase,
+  options: SqliteExecutionAdapterOptions,
+  loan: true,
+): SqliteAdapterLoan;
+function buildAdapter(
+  db: AnySqliteDatabase,
+  statementCacheMaxOrOptions: number | SqliteExecutionAdapterOptions,
+  immediateLoan: boolean,
+): SqliteAdapterLoan | SqliteExecutionAdapter {
   const options: SqliteExecutionAdapterOptions =
     typeof statementCacheMaxOrOptions === "number" ?
       { statementCacheMax: statementCacheMaxOrOptions }
@@ -963,9 +1291,7 @@ export function createSqliteExecutionAdapter(
     options.statementCacheMax ?? DEFAULT_PREPARED_STATEMENT_CACHE_MAX;
   const profileHints = options.profileHints ?? {};
 
-  // Decided before any probe: an adapter over a transaction handle without
-  // the transaction it dispatches for is refused before it sends anything.
-  /** The execution the adapter is built on, and returns to after a loan. */
+  // Resolve the resting execution before deciding whether a probe is legal.
   const restingExecution: Execution = executionForScope(
     options.scope,
     is(db, SQLiteTransaction),
@@ -1009,20 +1335,6 @@ export function createSqliteExecutionAdapter(
     probeExecution,
   );
   const atomicBatchClient = resolveAtomicBatchClient(db, hostedPlatform);
-  /**
-   * The execution the adapter dispatches on now: `restingExecution`, or the
-   * transaction's while it is on loan. Held by the execution module, never a
-   * member of the adapter.
-   */
-  const execution: ExecutionCell = { current: restingExecution };
-
-  /** The frame's statements, on the execution the adapter rests on. */
-  let frameHandle: SqliteHandleDispatch | undefined;
-  function frameDispatch(): SqliteHandleDispatch {
-    frameHandle ??= createSqliteHandleDispatch(restingExecution, db);
-    return frameHandle;
-  }
-
   const profile: SqliteExecutionProfile = {
     ...(hostedPlatform === undefined ? {} : { hostedPlatform }),
     ...(hardMaxBindParameters === undefined ? {} : { hardMaxBindParameters }),
@@ -1040,86 +1352,47 @@ export function createSqliteExecutionAdapter(
   const statementCache =
     owner?.entries ?? new Map<string, PreparedAllStatement>();
 
-  function runCompiledOn(
-    client: SqliteClientWithPrepare,
-    dispatchExecution: Execution,
-    compiledQuery: CompiledSqlQuery,
-  ): Promise<void> {
-    const { sql: sqlText } = compiledQuery;
-    const cached = getLru(statementCache, sqlText);
-
-    admitThenDispatch(
-      dispatchExecution,
-      compiledQuery,
-      (afterPrepare) => {
-        const preparedStatement =
-          cached ??
-          getOrCreateLru(statementCache, sqlText, statementCacheMax, () => {
-            const prepared = client.prepare(sqlText);
-            return checkedStatement(prepared, sqlText, owner, afterPrepare);
-          });
-        // better-sqlite3 rejects run() on reader statements and all() on
-        // non-reader statements, so pick by the statement's own flag; a
-        // client without run() (or without the reader flag but returning
-        // rows) drains through all() and discards.
-        if (
-          preparedStatement.run === undefined ||
-          preparedStatement.reader === true
-        ) {
-          preparedStatement.all(...compiledQuery.params);
-        } else {
-          preparedStatement.run(...compiledQuery.params);
-        }
-      },
-      cached === undefined ? "preparable" : "cached",
+  const state =
+    sqliteClient === undefined ? undefined : (
+      { client: sqliteClient, db, statementCache, statementCacheMax, owner }
     );
-    return RESOLVED_VOID_PROMISE;
+  if (
+    immediateLoan &&
+    state !== undefined &&
+    atomicBatchClient === undefined &&
+    isPendingTransactionExecution(restingExecution)
+  ) {
+    return openCompiledLoan(
+      restingExecution as TransactionExecution,
+      state,
+      profile,
+    );
+  }
+  // A shared adapter can move between its resting execution and a loan.
+  const execution = { current: restingExecution, state };
+
+  /** The frame's statements, on the execution the adapter rests on. */
+  let frameHandle: SqliteHandleDispatch | undefined;
+  function frameDispatch(): SqliteHandleDispatch {
+    frameHandle ??= createSqliteHandleDispatch(restingExecution, db);
+    return frameHandle;
   }
 
   function runFrame(statement: SqliteFrameStatement): Promise<void> {
     try {
-      if (sqliteClient === undefined) {
+      if (state === undefined) {
         return frameDispatch().run(frameStatementSql(statement));
       }
       // Compiled without a cleanup grant: a frame statement is never a
       // dispatch of the transaction the adapter may be on loan to.
       return runCompiledOn(
-        sqliteClient,
+        state,
         restingExecution,
         compileQueryWithDialect(db, frameStatementSql(statement), "SQLite"),
       );
     } catch (error) {
       return rejectSyncError(error);
     }
-  }
-
-  // Each statement route, implemented once, on the execution it is handed.
-  async function runDrizzleOn(
-    dispatchExecution: Execution,
-    query: ExecutableSql,
-  ): Promise<void> {
-    const drizzleQuery =
-      isSqlFragment(query) ? toDrizzleSql(query, "sqlite") : query;
-    // Drizzle returns SQLiteRaw thenables that fail `instanceof Promise`
-    // checks (drizzle-team/drizzle-orm#2275), so this awaits unconditionally.
-    await admitThenDispatch(
-      dispatchExecution,
-      queryStatement(query),
-      (recheck) =>
-        returnsLazySqliteRaw(db) ?
-          (db.run(drizzleQuery) as QueryPromise<unknown>).execute()
-        : sqliteStatementHandle(db, recheck, "run").run(drizzleQuery),
-      "preparable",
-    );
-  }
-
-  function compileOn(
-    dispatchExecution: Execution,
-    query: ExecutableSql,
-  ): CompiledSqlQuery {
-    const compiled = compileQueryWithDialect(db, query, "SQLite");
-    noteCompiledCleanupGrant(dispatchExecution, query, compiled);
-    return compiled;
   }
 
   async function executeAtomicBatchOn<TRow>(
@@ -1151,29 +1424,6 @@ export function createSqliteExecutionAdapter(
       ));
     return results.map(
       (result) => rowsFromBatchResult(result) as readonly TRow[],
-    );
-  }
-
-  function readCompiledOn(
-    client: SqliteClientWithPrepare,
-    dispatchExecution: Execution,
-    compiledQuery: CompiledSqlQuery,
-  ): readonly unknown[] {
-    const { sql: sqlText, params } = compiledQuery;
-    const cached = getLru(statementCache, sqlText);
-
-    return admitThenDispatch(
-      dispatchExecution,
-      compiledQuery,
-      (afterPrepare) =>
-        (
-          cached ??
-          getOrCreateLru(statementCache, sqlText, statementCacheMax, () => {
-            const prepared = client.prepare(sqlText);
-            return checkedStatement(prepared, sqlText, owner, afterPrepare);
-          })
-        ).all(...params),
-      cached === undefined ? "preparable" : "cached",
     );
   }
 
@@ -1215,12 +1465,12 @@ export function createSqliteExecutionAdapter(
     },
     profile,
     compile(query: ExecutableSql): CompiledSqlQuery {
-      return compileOn(execution.current, query);
+      return compileOn(db, execution.current, query);
     },
     runDrizzle(this: object, query: ExecutableSql): Promise<void> {
-      return runDrizzleOn(adapterExecutionSource(this).current, query);
+      return runDrizzleOn(db, adapterExecutionSource(this).current, query);
     },
-    ...(sqliteClient === undefined ?
+    ...(state === undefined ?
       {
         execute<TRow>(
           this: object,
@@ -1232,7 +1482,7 @@ export function createSqliteExecutionAdapter(
           );
         },
       }
-    : compiledSurfaceMembers(sqliteClient)),
+    : { ...compiledMethods, executePreparedRunBatch: runBatch(state) }),
   };
   defineSurfaceMember(surfacePrototype, "handle", (source) => {
     const handle = createSqliteHandleDispatch(source, db);
@@ -1252,128 +1502,6 @@ export function createSqliteExecutionAdapter(
         <TRow>(statements: readonly CompiledSqlQuery[]) =>
           executeAtomicBatchOn<TRow>(batchClient, source.current, statements),
     );
-  }
-
-  function compiledSurfaceMembers(client: SqliteClientWithPrepare): object {
-    return {
-      execute<TRow>(
-        this: object,
-        query: ExecutableSql,
-      ): Promise<readonly TRow[]> {
-        const dispatchExecution = adapterExecutionSource(this).current;
-        return Promise.resolve(
-          readCompiledOn(
-            client,
-            dispatchExecution,
-            compileOn(dispatchExecution, query),
-          ) as readonly TRow[],
-        );
-      },
-      executeCompiled<TRow>(
-        this: object,
-        compiledQuery: CompiledSqlQuery,
-      ): Promise<readonly TRow[]> {
-        return Promise.resolve(
-          readCompiledOn(
-            client,
-            adapterExecutionSource(this).current,
-            compiledQuery,
-          ) as readonly TRow[],
-        );
-      },
-      executeCompiledGetSync<TRow>(
-        this: object,
-        compiledQuery: CompiledSqlQuery,
-      ): TRow | undefined {
-        return readCompiledOn(
-          client,
-          adapterExecutionSource(this).current,
-          compiledQuery,
-        )[0] as TRow | undefined;
-      },
-      executeCompiledGet<TRow>(
-        this: object,
-        compiledQuery: CompiledSqlQuery,
-      ): Promise<TRow | undefined> {
-        return Promise.resolve(
-          readCompiledOn(
-            client,
-            adapterExecutionSource(this).current,
-            compiledQuery,
-          )[0] as TRow | undefined,
-        );
-      },
-      executeCompiledRun(
-        this: object,
-        compiledQuery: CompiledSqlQuery,
-      ): Promise<void> {
-        return runCompiledOn(
-          client,
-          adapterExecutionSource(this).current,
-          compiledQuery,
-        );
-      },
-      executePreparedRunBatch(
-        transactionBackend: object,
-        sqlText: string,
-        parameterRows: readonly (readonly unknown[])[],
-      ): Promise<void> {
-        return executePreparedRunBatchOn(
-          client,
-          transactionBackend,
-          sqlText,
-          parameterRows,
-        );
-      },
-      prepare(this: object, sqlText: string): PreparedSqlStatement {
-        return createPreparedStatementExecutor(
-          client,
-          statementCache,
-          sqlText,
-          statementCacheMax,
-          owner,
-          adapterExecutionSource(this),
-        );
-      },
-    };
-  }
-
-  function executePreparedRunBatchOn(
-    client: SqliteClientWithPrepare,
-    transactionBackend: object,
-    sqlText: string,
-    parameterRows: readonly (readonly unknown[])[],
-  ): Promise<void> {
-    const binding = requireTransactionExecution(transactionBackend);
-    // Even this trusted import can enter caller code on a cache miss.
-    // Retain the per-row admission below for every actual send.
-    const preparedStatement = getOrCreateLru(
-      statementCache,
-      sqlText,
-      statementCacheMax,
-      () =>
-        admitThenDispatch(
-          binding,
-          { sql: sqlText },
-          (afterPrepare) => {
-            const prepared = client.prepare(sqlText);
-            return checkedStatement(prepared, sqlText, owner, afterPrepare);
-          },
-          "preparable",
-        ),
-    );
-    if (preparedStatement.run === undefined) {
-      throw new Error(
-        "Trusted SQLite import requires a prepared statement run() method.",
-      );
-    }
-    const kind = classifyDispatchSql(sqlText);
-    for (const params of parameterRows) {
-      admitThenDispatch(binding, kind, () =>
-        preparedStatement.run?.(...params),
-      );
-    }
-    return Promise.resolve();
   }
 
   // The adapter's own surface, on its cell, with the frame entry only it has.
@@ -1398,21 +1526,7 @@ export function createSqliteExecutionAdapter(
    * effect.
    */
   const loanPrototype: object = {
-    bind(
-      this: LentState,
-      backend: object,
-      engineOpen: (() => boolean) | undefined,
-    ): void {
-      bindPendingTransactionExecution(
-        this[LENT_EXECUTION],
-        backend,
-        this.adapter,
-        engineOpen,
-      );
-    },
-    close(this: LentState): void {
-      closeTransactionExecution(this[LENT_EXECUTION]);
-    },
+    ...loanMethods,
     release(this: LentState): void {
       const lent = this[LENT_EXECUTION];
       closeTransactionExecution(lent);
@@ -1445,7 +1559,8 @@ export function createSqliteExecutionAdapter(
     }
     const lent = mintTransactionExecution(undefined, undefined, undefined);
     const surface = Object.create(surfacePrototype) as SqliteDispatchAdapter;
-    registerAdapterExecution(surface, { current: lent });
+    const source = { current: lent, state };
+    registerAdapterExecution(surface, source);
     execution.current = lent;
     loan.adapter = surface;
     loan[LENT_EXECUTION] = lent;
@@ -1457,5 +1572,5 @@ export function createSqliteExecutionAdapter(
     writable: false,
     configurable: false,
   });
-  return adapter;
+  return immediateLoan ? lend() : adapter;
 }

@@ -153,3 +153,17 @@ evidence. A DuckDB adapter would use the shared SQL compiler and verify any Duck
 portable filtering, ordering and graph semantics. For SomaDB, establish the transaction and query contracts
 first. A native execution interface could consume the same mutation decisions if it can demonstrate
 equivalent admission, result, failure and commit behavior. These are design requirements for future adapters.
+
+## Private transaction bindings
+
+A SQLite adapter on a connection that TypeGraph lends to a transaction suspends its ordinary execution until
+the entire frame settles. A private compiled transaction can instead start with its own pending dispatch
+cell. The shared methods read the client, statement cache and current execution from the same cell. Binding
+connects that cell to the transaction backend exactly once. The handle and any prepared callbacks retain
+that binding. The private surface has no transaction opener. An asynchronous driver or native atomic batch
+keeps the full adapter path.
+
+A Store can defer its read-only `tx.backend` view when its transaction has an immutable bundled control.
+The enumerable getter returns the same frozen view on repeated reads and through `tx.measure`. Each
+method still enters a fresh read call of the original session. First access after settlement gives no
+permission to run a query. Custom backends continue to supply the optional read members at binding time.

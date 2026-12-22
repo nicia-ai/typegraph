@@ -3465,18 +3465,7 @@ function createTransactionBackend(
 ): SqliteTransactionBinding<InternalOperationBackend> {
   return buildTransactionBackend(
     options,
-    lendSqliteAdapter(
-      createSqliteExecutionAdapter(options.db, {
-        profileHints: options.profileHints,
-        adoptionCache: options.adoptionCache,
-        // Only the root profile sets the factory's capabilities. This
-        // adapter lends dispatch methods to a binding and never configures
-        // a backend. In particular, adoption must issue no probes before
-        // the new session has earned admission on the caller's transaction.
-        skipProbes: true,
-        scope: { kind: "opening-transaction" },
-      }),
-    ),
+    lendSqliteAdapter(options.db, options.profileHints, options.adoptionCache),
   );
 }
 
