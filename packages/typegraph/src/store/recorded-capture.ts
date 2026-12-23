@@ -108,7 +108,10 @@ import {
 import {
   allocateRecordedCommit,
   createRecordedGraphLockMemo,
+  ensureCaptureIsolationEvidence,
+  graphLockReportsIsolation,
   lockRecordedGraphWrite,
+  owesCaptureIsolationEvidence,
   type RecordedGraphLockMemo,
 } from "./recorded-capture/clock";
 import {
@@ -155,6 +158,7 @@ export {
   ensureRevisionOriginsRelation,
   lockRecordedGraphDecision,
   lockRecordedGraphWrite,
+  lockRecordedGraphWriteOfAdoption,
   readNextRecordedRevision,
   readRecordedClock,
   readRevisionOrigin,
@@ -466,6 +470,16 @@ export function withTransactionPreCommitHook<G extends GraphDef>(
     [TRANSACTION_PRE_COMMIT_HOOK]: { hook, state: "pending" },
   } as RecordedFlushOptions;
 }
+
+/**
+ * Whether the opener of a capture scope has already established that the
+ * session runs at an isolation capture admits (`"established"`: by a statement
+ * of its own, by the fence of the schema write it runs under, or because the
+ * transaction is read-only), or leaves the scope to take that evidence from
+ * its first graph lock (`"owed"`). A scope that owes it takes it before its
+ * first write and, for work no graph lock precedes, before its flush.
+ */
+type CaptureIsolation = "established" | "owed";
 
 export type RecordedTransactionScope = Readonly<{
   backend: OperationBackend;
@@ -1496,12 +1510,16 @@ function createRecordedTransactionBackend(
   owner: TransactionSession,
   surfaceSlot: RecordedWriteSurfaceSlot | undefined,
   heldBinding: object | undefined,
+  isolation: CaptureIsolation,
 ): Readonly<{ overlay: OperationBackend; binding: RecordedSessionBinding }> {
   // One advisory-lock round trip per graph per transaction: the memo is
   // the binding's, so a lock path taken through any operation of the bound
   // session dedupes against the same single-flight promises — including
   // concurrent same-transaction writers.
-  const graphLocks = createRecordedGraphLockMemo(owner);
+  const graphLocks = createRecordedGraphLockMemo(
+    owner,
+    isolation === "established",
+  );
 
   // The per-member "did this write actually change a row" decision, and the
   // member enumeration it covers, live in `write-touch.ts` — shared with the
@@ -1658,6 +1676,7 @@ export function createRecordedTransactionScope<
   // transaction builds its own write members.
   surfaceSlot?: RecordedWriteSurfaceSlot,
   heldBinding?: object,
+  isolation: CaptureIsolation = "established",
 ): RecordedTransactionScope {
   const flushTarget: OperationBackend = operation.backend;
   if (flushTarget !== target && !isBackendDerivedFrom(flushTarget, target)) {
@@ -1684,6 +1703,7 @@ export function createRecordedTransactionScope<
     owner,
     surfaceSlot,
     heldBinding,
+    isolation,
   );
   bindRecordedSession(owner, binding);
   const graphLocks = requireDefined(binding.capture).graphLocks;
@@ -1735,12 +1755,21 @@ export function createRecordedTransactionScope<
     backend: overlay,
     async flush(): Promise<RecordedFlushInstants> {
       const unflushed = holdsUnflushedCapture();
+      // Work a graph lock did not precede (a revision request, an identity
+      // note) still allocates the clock: it needs the evidence too.
+      const owesIsolation =
+        !flushed &&
+        owesCaptureIsolationEvidence(flushTarget, graphLocks) &&
+        !isEmptyCapture(session.checkpoint());
       flushed = true;
       unregisterCheckpoint();
       // By flush time the live write has committed within this transaction, so a
       // missing-table error can only be a recorded relation — surface it as the
       // typed precondition the constructor gate could not check.
       try {
+        if (owesIsolation) {
+          await ensureCaptureIsolationEvidence(flushTarget, graphLocks);
+        }
         return await withRecordedRelationsPrecondition(
           session.flush(
             flushTarget,
@@ -1786,6 +1815,42 @@ function doomUnflushedCapture(
   }
 }
 
+/**
+ * How a capture unit that opened its transaction learns the session's
+ * isolation. The requested isolation is no evidence: the server's default can
+ * differ from it. When the unit's writes all take the graph lock through the
+ * scope (`locksThroughScope`) and that lock reports the isolation, the lock is
+ * the evidence and nothing is sent here: a transaction that writes nothing
+ * pays nothing, and one that writes is refused at its first write, which
+ * leaves nothing behind because the unit rolls back. Any other unit is judged
+ * here, before its first statement.
+ */
+async function openingCaptureIsolation(
+  target: OperationBackend,
+  locksThroughScope: boolean,
+): Promise<CaptureIsolation> {
+  if (locksThroughScope && graphLockReportsIsolation(target)) return "owed";
+  await assertRecordedCaptureTransactionIsolation(target);
+  return "established";
+}
+
+/**
+ * Establishes, before a call that writes without taking the graph lock through
+ * its capture scope first (`tx.clear()`), that the scope's session runs at an
+ * isolation capture admits. No statement when a lock already reported it, and
+ * none for an operation no capture scope is bound to.
+ */
+export async function ensureRecordedCaptureIsolation(
+  entry: OperationEntry,
+): Promise<void> {
+  const graphLocks = recordedGraphLockMemoOf(entry);
+  if (graphLocks === undefined) return;
+  await ensureCaptureIsolationEvidence(
+    operationEntryControl(entry),
+    graphLocks,
+  );
+}
+
 async function runCapturedAutocommit<T>(
   backend: GraphBackend,
   schema: SqlSchema | undefined,
@@ -1806,7 +1871,8 @@ async function runCapturedAutocommit<T>(
         holdRecordedGraphCapture(operationSession(operation).native, graphId)
       );
     try {
-      await assertRecordedCaptureTransactionIsolation(target);
+      // Every member an autocommitted write calls takes the graph lock first.
+      const isolation = await openingCaptureIsolation(target, true);
       // The bundled transaction opened BEGIN IMMEDIATE, so it owns the writer slot.
       const scope = createRecordedTransactionScope(
         operation,
@@ -1815,6 +1881,8 @@ async function runCapturedAutocommit<T>(
         schema,
         true,
         surfaceSlot,
+        undefined,
+        isolation,
       );
       try {
         const result = await fn(scope.backend);
@@ -1890,10 +1958,13 @@ export function createRecordedBackend(
                 graphId,
               );
             }
-            await assertRecordedCaptureTransactionIsolation(
-              operation.backend,
-              backendOptions,
-            );
+            const isolation =
+              readOnly ? "established" : (
+                await openingCaptureIsolation(
+                  operation.backend,
+                  body === "typegraph",
+                )
+              );
             const scope = createRecordedTransactionScope(
               operation,
               held,
@@ -1901,6 +1972,8 @@ export function createRecordedBackend(
               schema,
               !readOnly,
               surfaceSlot,
+              undefined,
+              isolation,
             );
             return { statements: scope.backend, binding: { operation, scope } };
           },

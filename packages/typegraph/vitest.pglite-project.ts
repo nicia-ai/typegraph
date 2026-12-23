@@ -23,6 +23,7 @@ export const PGLITE_TEST_FILES = [
   "tests/caller-transaction-route-admission-pglite.test.ts",
   "tests/capability-bundle-dialect-honesty.test.ts",
   "tests/capability-declaration-validation.test.ts",
+  "tests/capture-isolation-evidence.test.ts",
   "tests/command-port-mark-not-copyable.test.ts",
   "tests/command-port-weak-operations.test.ts",
   "tests/composition-cascade-pglite.test.ts",

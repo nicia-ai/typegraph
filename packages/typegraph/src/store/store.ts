@@ -468,6 +468,7 @@ import {
   supportReadWriterSlotRefusals,
 } from "./operations/write-fence-prelude";
 import {
+  acquireAdoptedRecordedFences,
   acquireManagedWriteFences,
   batchRefusalDetails,
   batchRefusalSuffix,
@@ -505,6 +506,7 @@ import {
   createMutationWitness,
   createRecordedBackend,
   createRecordedTransactionScope,
+  ensureRecordedCaptureIsolation,
   ensureRevisionOrigin,
   ensureRevisionOriginsRelation,
   forceRecordedGraphRevision,
@@ -5577,14 +5579,6 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           if (admission === undefined) {
             releaseGraphCapture = this.#holdRecordedGraphCapture(opened);
           }
-          await assertRecordedCaptureTransactionIsolation(txBackend);
-          await lockSchemaVersionForStoreWrite(
-            {
-              graphId: this.graphId,
-              schemaVersion: this.#schemaMetadata.schemaVersion,
-            },
-            txOperation,
-          );
         }
         // A uniform `flush → RecordedFlushInstants` shape on both branches
         // keeps the outcome-building path identical; the non-history branch has
@@ -5601,6 +5595,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
               false,
               bindingKind === undefined ? undefined : this.#recordedSurfaceSlot,
               bindingKind === "derived" ? transaction : undefined,
+              "owed",
             )
           : {
               backend: held,
@@ -5613,11 +5608,12 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         if (this.#captureEnabled) {
           // Through this operation, into the capture scope's lock memo, so
           // the surface's writes find the graph lock already held.
-          markNativeTransactionLowerOrderLock(opened.native, this.graphId);
-          await lockRecordedGraphWrite(
-            txBackend,
-            this.graphId,
-            recordedGraphLockMemoOf(txOperation),
+          await acquireAdoptedRecordedFences(
+            {
+              graphId: this.graphId,
+              schemaVersion: this.#schemaMetadata.schemaVersion,
+            },
+            txOperation,
           );
         }
         // See the matching comment at the other engine-native receipt site
@@ -7164,6 +7160,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     }
 
     const schema = this.#sqlSchema();
+    // A clear takes its fences beside the capture scope's graph lock, so no
+    // write of the scope may have reported the isolation yet.
+    await ensureRecordedCaptureIsolation(entry);
     if (mintsAnchorOrigin && execution.mode === "existing") {
       // Inside an already-open transaction we cannot emit DDL to lazily
       // provision `revision_origins`. Verify presence before acquiring locks
@@ -7305,7 +7304,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       } else {
         const acquisition = await clearFenceSession.acquireGraphWriteLock();
         if (this.#revisionTrackingEnabled && acquisition !== undefined) {
-          memoizeAcquiredRecordedGraphWriteLock(
+          await memoizeAcquiredRecordedGraphWriteLock(
             controlTarget,
             graphLockMemo,
             this.graphId,

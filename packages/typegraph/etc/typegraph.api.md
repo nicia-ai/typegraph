@@ -7616,6 +7616,7 @@ type SchemaDiff = Readonly<{
 // @public
 type SchemaGraphWriteFenceParams = SchemaWriteFenceParams & Readonly<{
     fenceRow: "advance" | "leave";
+    acquireOnlyAt?: "read_committed";
 }>;
 
 // @public

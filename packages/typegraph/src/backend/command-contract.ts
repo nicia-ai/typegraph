@@ -88,17 +88,32 @@ function isGraphCommandCoordination(
   return graphCommandCoordinationBindings.has(value);
 }
 
+/**
+ * The `transaction_isolation` settings that take a fresh snapshot per
+ * statement, as the database spells them (PostgreSQL runs `read uncommitted`
+ * as `read committed`). THE one list behind both readers of that decision:
+ * {@link normalizeGraphCommandIsolation} classifies an observed setting with
+ * it, and a fence that must not acquire at any other isolation renders it into
+ * its own predicate (`write-fence.ts`).
+ */
+export const READ_COMMITTED_ISOLATION_SETTINGS = [
+  "read committed",
+  "read uncommitted",
+] as const;
+
+const READ_COMMITTED_ISOLATIONS: ReadonlySet<string> = new Set(
+  READ_COMMITTED_ISOLATION_SETTINGS,
+);
+
 /** Normalize a database isolation setting into command-contract vocabulary. */
 export function normalizeGraphCommandIsolation(
   value: unknown,
 ): GraphCommandIsolation {
   if (typeof value !== "string") return "unknown";
-  switch (value.replaceAll(" ", "_").toLowerCase()) {
-    case "read_committed":
-    case "read_uncommitted": {
-      return "read_committed";
-    }
-    case "repeatable_read": {
+  const setting = value.replaceAll("_", " ").toLowerCase();
+  if (READ_COMMITTED_ISOLATIONS.has(setting)) return "read_committed";
+  switch (setting) {
+    case "repeatable read": {
       return "repeatable_read";
     }
     case "serializable": {
@@ -112,6 +127,8 @@ export function normalizeGraphCommandIsolation(
 
 /** The column a fence acquisition reports its session isolation under. */
 export const FENCE_ISOLATION_COLUMN = "transaction_isolation";
+/** The column a conditional fence acquisition reports whether it acquired under. */
+export const FENCE_ACQUIRED_COLUMN = "fence_acquired";
 /** The column a fence acquisition reports its advanced fence row under. */
 export const FENCE_ROW_GENERATION_COLUMN = "generation";
 
@@ -132,6 +149,30 @@ export function readGraphWriteFenceAcquisition(
     fenceRow:
       generation === undefined || generation === null ? "none" : "advanced",
   };
+}
+
+/**
+ * {@link readGraphWriteFenceAcquisition} for an acquisition that declines, and
+ * takes no lock, unless the session is at read committed
+ * (`fenceAtReadCommitted`). A declined acquisition carries the isolation it was
+ * declined for, which the caller refuses. One declined at read committed, or
+ * that does not say whether it acquired, is evidence of no lock and is refused
+ * here: its statement and {@link normalizeGraphCommandIsolation} disagree.
+ */
+export function readConditionalGraphWriteFenceAcquisition(
+  row: Readonly<Record<string, unknown>> | undefined,
+): GraphWriteFenceAcquisition {
+  const acquisition = readGraphWriteFenceAcquisition(row);
+  if (
+    acquisition.isolation === "read_committed" &&
+    row?.[FENCE_ACQUIRED_COLUMN] !== true
+  ) {
+    throw new CompilerInvariantError(
+      "A read-committed graph write fence reported no acquisition.",
+      { isolation: row?.[FENCE_ISOLATION_COLUMN] },
+    );
+  }
+  return acquisition;
 }
 
 const UNOBSERVED_FENCE_ACQUISITION: GraphWriteFenceAcquisition = {

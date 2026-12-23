@@ -1116,6 +1116,11 @@ adopt a caller-owned transaction:
   because snapshot isolation cannot safely allocate that per-graph recorded
   clock inside the captured transaction. Omit the transaction isolation option,
   or set it to `read_committed`.
+  A requested level is refused before the transaction opens. When the level
+  comes from a server, database or role default instead, TypeGraph learns it
+  from the statement that takes the graph's write lock: `store.transaction()`
+  refuses at its first write and rolls back, a callback that writes nothing
+  succeeds, and `withRecordedTransaction()` refuses before its callback runs.
 - **Recorded anchors are per graph.** Each captured transaction advances a
   fixed-width logical revision and pairs it with a non-decreasing physical
   wall-time high-water mark. TypeGraph does not provide a cross-graph recorded

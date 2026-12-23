@@ -2516,6 +2516,7 @@ export type FenceSql = Readonly<{
 type FenceStatements = FenceSql & Readonly<{
     acquireKeyed: (namespace: string, key: string | number) => SqlFragment;
     acquireKeyedWithIsolation: (namespace: string, key: string | number) => SqlFragment;
+    acquireKeyedAtReadCommitted?: ((namespace: string, key: string | number) => SqlFragment) | undefined;
     acquireKeyedSnapshotFence?: ((namespace: string, key: string | number) => SqlFragment) | undefined;
     isolationFact: () => SqlFragment;
 }>;
@@ -4020,6 +4021,7 @@ export type SchemaCommitPreflightBackend = TransactionBackend & Readonly<{
 // @public
 type SchemaGraphWriteFenceParams = SchemaWriteFenceParams & Readonly<{
     fenceRow: "advance" | "leave";
+    acquireOnlyAt?: "read_committed";
 }>;
 
 // @public (undocumented)

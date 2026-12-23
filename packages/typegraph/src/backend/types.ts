@@ -5278,9 +5278,18 @@ export type SchemaWriteFenceParams = LockSchemaVersionForWriteParams;
  * convergence): the statement advances the graph's row in the fences
  * relation, behind the lock. `"leave"` is every other holder: the statement
  * takes the lock alone and writes no row.
+ *
+ * `acquireOnlyAt: "read_committed"` is stated for a transaction the caller
+ * owns: on a session at any other isolation the statement takes neither lock
+ * and resolves with that isolation, which the acquirer refuses, so the refused
+ * caller is left holding nothing. Omitted, the statement acquires at any
+ * isolation and reports it.
  */
 export type SchemaGraphWriteFenceParams = SchemaWriteFenceParams &
-  Readonly<{ fenceRow: "advance" | "leave" }>;
+  Readonly<{
+    fenceRow: "advance" | "leave";
+    acquireOnlyAt?: "read_committed";
+  }>;
 
 /**
  * Optional schema-managed write identity for a trusted import. Supplying it

@@ -97,6 +97,7 @@ import {
   assertGraphCommandCoordination,
   assertGraphCommandExecutionContext,
   type GraphCommandExecutionContext,
+  readConditionalGraphWriteFenceAcquisition,
   readGraphWriteFenceAcquisition,
 } from "../command-contract";
 import {
@@ -4862,7 +4863,11 @@ export function createCommonOperationFamilies(
               schemaGraphWriteFenceSql,
             ),
           );
-          if (row !== undefined) return readGraphWriteFenceAcquisition(row);
+          if (row !== undefined) {
+            return params.acquireOnlyAt === undefined ?
+                readGraphWriteFenceAcquisition(row)
+              : readConditionalGraphWriteFenceAcquisition(row);
+          }
 
           // A blocked `FOR SHARE` can recheck the old active row out of its
           // statement snapshot without substituting the winner's new row. As

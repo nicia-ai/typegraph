@@ -15,7 +15,11 @@ import {
   asCompiledControlStatementSql,
 } from "../../query/sql-intent";
 import { requireDefined } from "../../utils/presence";
-import { FENCE_ISOLATION_COLUMN } from "../command-contract";
+import {
+  FENCE_ACQUIRED_COLUMN,
+  FENCE_ISOLATION_COLUMN,
+  READ_COMMITTED_ISOLATION_SETTINGS,
+} from "../command-contract";
 import {
   gateEvidenceSource,
   nativeTransactionRegistry,
@@ -112,6 +116,18 @@ export type FenceStatements = FenceSql &
       key: string | number,
     ) => SqlFragment;
     /**
+     * {@link FenceStatements.acquireKeyedWithIsolation} for a transaction
+     * that outlives a refusal: it takes the exclusion only when the session is
+     * at read committed, and always returns one row naming the isolation and
+     * whether it acquired. A caller-owned transaction refused for its
+     * isolation is thereby left holding nothing, without a statement of its
+     * own to read the isolation first. ABSENT under `row`, whose acquisition
+     * is a write that returns nothing when it does not happen; such a target
+     * reads {@link FenceStatements.isolationFact} before it acquires.
+     */
+    acquireKeyedAtReadCommitted?:
+      ((namespace: string, key: string | number) => SqlFragment) | undefined;
+    /**
      * The acquisition of a fence holder that goes on to make a decision
      * nothing but the fence protects — on the per-graph write fence, an
      * edge-acyclicity probe, a composition whole's parts closure, a match-key
@@ -163,6 +179,40 @@ function advisoryAcquireKeyedWithIsolationStatement(
   return sql`
     SELECT
       ${advisoryLockExpression(namespace, key)},
+      ${isolationFactExpression()} AS ${sql.raw(FENCE_ISOLATION_COLUMN)}
+  `;
+}
+
+/**
+ * Whether the session takes a fresh snapshot per statement, as SQL: the same
+ * setting list the reader of an observed isolation classifies with. THE one
+ * spelling, embedded by the standalone conditional acquisition below and the
+ * fused schema + graph fence (`postgres-schema-write-fence.ts`).
+ */
+export function readCommittedPredicate(
+  isolationFactExpression: NonNullable<FenceSql["isolationFactExpression"]>,
+): SqlFragment {
+  return sql`${isolationFactExpression()} IN (${sql.join(
+    READ_COMMITTED_ISOLATION_SETTINGS.map((setting) => sql.raw(`'${setting}'`)),
+    sql`, `,
+  )})`;
+}
+
+/**
+ * `CASE` evaluates only the branch it selects, so a volatile lock function in
+ * it runs exactly when its condition holds.
+ */
+function advisoryAcquireKeyedAtReadCommittedStatement(
+  advisoryLockExpression: NonNullable<FenceSql["advisoryLockExpression"]>,
+  isolationFactExpression: NonNullable<FenceSql["isolationFactExpression"]>,
+  namespace: string,
+  key: string | number,
+): SqlFragment {
+  const readCommitted = readCommittedPredicate(isolationFactExpression);
+  return sql`
+    SELECT
+      CASE WHEN ${readCommitted} THEN ${advisoryLockExpression(namespace, key)} END,
+      ${readCommitted} AS ${sql.raw(FENCE_ACQUIRED_COLUMN)},
       ${isolationFactExpression()} AS ${sql.raw(FENCE_ISOLATION_COLUMN)}
   `;
 }
@@ -388,6 +438,15 @@ export function resolveFenceStatements(
       acquireKeyedWithIsolation: (namespace: string, key: string | number) =>
         asCompiledControlRowsSql(
           advisoryAcquireKeyedWithIsolationStatement(
+            requiredAdvisoryLockExpression(),
+            requiredIsolationFactExpression(),
+            namespace,
+            key,
+          ),
+        ),
+      acquireKeyedAtReadCommitted: (namespace: string, key: string | number) =>
+        asCompiledControlRowsSql(
+          advisoryAcquireKeyedAtReadCommittedStatement(
             requiredAdvisoryLockExpression(),
             requiredIsolationFactExpression(),
             namespace,

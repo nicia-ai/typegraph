@@ -7264,6 +7264,7 @@ type SchemaCommitPreflightBackend = TransactionBackend & Readonly<{
 // @public
 type SchemaGraphWriteFenceParams = SchemaWriteFenceParams & Readonly<{
     fenceRow: "advance" | "leave";
+    acquireOnlyAt?: "read_committed";
 }>;
 
 // @public (undocumented)
