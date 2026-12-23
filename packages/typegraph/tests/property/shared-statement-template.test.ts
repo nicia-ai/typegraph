@@ -252,28 +252,29 @@ const TERMINALS = [
   "aggregate",
 ] as const;
 
-const PREDICATE_OPS = [
-  "between",
-  "contains",
-  "containsAll",
-  "containsAny",
-  "endsWith",
-  "eq",
-  "gt",
-  "gte",
-  "ilike",
-  "in",
-  "isNotNull",
-  "isNull",
-  "lengthEq",
-  "lengthGt",
-  "like",
-  "lt",
-  "lte",
-  "neq",
-  "notIn",
-  "startsWith",
-] as const;
+/** One predicate per operator, each matching at least one seeded person. */
+const PREDICATE_CASES = [
+  { on: "age", op: "between", value: 0, upper: 10 },
+  { on: "name", op: "contains", value: "a" },
+  { on: "tags", op: "containsAll", value: ["a"] },
+  { on: "tags", op: "containsAny", value: ["a", "1"] },
+  { on: "name", op: "endsWith", value: "b" },
+  { on: "name", op: "eq", value: "a" },
+  { on: "age", op: "gt", value: 0 },
+  { on: "age", op: "gte", value: 0 },
+  { on: "name", op: "ilike", value: "A" },
+  { on: "name", op: "in", value: ["a", "b"] },
+  { on: "nick", op: "isNotNull" },
+  { on: "nick", op: "isNull" },
+  { on: "tags", op: "lengthEq", value: "a", size: 1 },
+  { on: "tags", op: "lengthGt", value: "a", size: 0 },
+  { on: "name", op: "like", value: "a%" },
+  { on: "age", op: "lt", value: 2 },
+  { on: "age", op: "lte", value: 0 },
+  { on: "name", op: "neq", value: "a" },
+  { on: "name", op: "notIn", value: ["a"] },
+  { on: "name", op: "startsWith", value: "a" },
+] as const satisfies readonly NodePredicate[];
 const HOPS = ["none", "knows", "optional", "recursive", "two"] as const;
 const EXPRESSION_FORMS = ["text", "number", "boolean", "exists"] as const;
 
@@ -744,6 +745,28 @@ const BASE: Spec = {
   pageSize: 1,
 };
 
+/** A case for every feature the property must have compared on stored rows. */
+const COVERING_CASES: readonly Spec[] = [
+  ...TERMINALS.map((terminal) => ({ ...BASE, terminal })),
+  ...HOPS.map((hop) => ({ ...BASE, hop })),
+  ...PREDICATE_CASES.map((predicate) => ({
+    ...BASE,
+    where: [predicate] as unknown as Spec["where"],
+  })),
+  ...EXPRESSION_FORMS.map((form) => ({
+    ...BASE,
+    expression: { form, text: "a", number: 2, flag: true } as const,
+  })),
+  {
+    ...BASE,
+    hop: "knows",
+    limit: 2,
+    offset: 1,
+    edgeSince: 0,
+    hopWhere: { on: "age", op: "gte", value: 0 },
+  },
+];
+
 describe.each(BACKENDS)("shared statement templates on $name", ({ open }) => {
   let real: GraphBackend;
   const templated: Statement[] = [];
@@ -819,7 +842,11 @@ describe.each(BACKENDS)("shared statement templates on $name", ({ open }) => {
             expect(divergence).toBeUndefined();
           },
         ),
-        { numRuns: propertyRuns({ ci: 150, local: 150 }) },
+        {
+          examples: COVERING_CASES.map((testCase) => [[testCase]]),
+          numRuns:
+            COVERING_CASES.length + propertyRuns({ ci: 100, local: 100 }),
+        },
       );
       // Two paths that refuse alike agree without comparing anything, so each
       // terminal, hop and expression must have sent a statement and answered from stored rows.
@@ -830,7 +857,7 @@ describe.each(BACKENDS)("shared statement templates on $name", ({ open }) => {
           "offset",
           "hopWhere",
           "edgeSince",
-          ...PREDICATE_OPS.map((op) => `op:${op}`),
+          ...PREDICATE_CASES.map(({ op }) => `op:${op}`),
           ...HOPS.map((hop) => `hop:${hop}`),
           ...EXPRESSION_FORMS.map((form) => `expression:${form}`),
         ].toSorted(),
