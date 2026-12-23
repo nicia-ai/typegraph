@@ -108,6 +108,7 @@ async function observe(
   mode: "reuse" | "fresh" | "wrong-id",
   nodeTable: string,
   steps: readonly Step[],
+  history = false,
 ) {
   vi.setSystemTime(CLOCK_ORIGIN);
   const { backend, db } = createLocalSqliteBackend({
@@ -117,11 +118,22 @@ async function observe(
   try {
     if (!(database instanceof Database))
       throw new Error("Expected better-sqlite3");
-    const store = createAdapterStore(
-      graph,
-      backend,
-      mode === "fresh" ? { schema: createSqlSchema(backend.tableNames) } : {},
-    );
+    const options =
+      mode === "fresh" ? { schema: createSqlSchema(backend.tableNames) } : {};
+    const fixture =
+      history ?
+        ({
+          history: true,
+          store: createAdapterStore(graph, backend, {
+            ...options,
+            history: true,
+          }),
+        } as const)
+      : ({
+          history: false,
+          store: createAdapterStore(graph, backend, options),
+        } as const);
+    const { store } = fixture;
     await store.nodes.Item.create(
       { value: 0 },
       {
@@ -164,8 +176,18 @@ async function observe(
         } else {
           database.exec("BEGIN");
           try {
-            outcomes.push(await compare(store.withTransaction(db)));
-            database.exec("COMMIT");
+            if (fixture.history) {
+              const recorded = await fixture.store.withRecordedTransaction(
+                db,
+                compare,
+              );
+              outcomes.push(recorded.result);
+            } else {
+              outcomes.push(await compare(fixture.store.withTransaction(db)));
+            }
+            database.exec(
+              history && offset === WINDOW_END - 1 ? "ROLLBACK" : "COMMIT",
+            );
           } catch (error) {
             if (database.inTransaction) database.exec("ROLLBACK");
             throw error;
@@ -178,7 +200,16 @@ async function observe(
     const state = database
       .prepare(`SELECT * FROM "${nodeTable}" ORDER BY graph_id, id`)
       .all();
-    return { outcomes, statements, state };
+    return {
+      outcomes,
+      statements:
+        history ?
+          statements.filter(({ sql }) =>
+            sql.includes("compare_and_set_candidate"),
+          )
+        : statements,
+      state,
+    };
   } finally {
     await backend.close();
   }
@@ -384,5 +415,43 @@ it("revalidates an explicit schema on every candidate lookup", async () => {
     expect(stored?.value).toBe(1);
   } finally {
     await backend.close();
+  }
+});
+
+it("uses the same selector across recorded adoptions, including a rolled back write", async () => {
+  const compile = vi.spyOn(compiler, "compileNameCheckedQuery");
+  const count = () =>
+    compile.mock.calls.filter(
+      ([ast]) => ast.start.alias === "compare_and_set_candidate",
+    ).length;
+  try {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(step, { minLength: 2, maxLength: 6 }),
+        async (generated) => {
+          const steps = [
+            ...boundaries,
+            boundary("window", WINDOW_END - 1, 1, 2),
+            ...generated,
+          ].map((entry) => ({
+            ...entry,
+            scope: "adopted" as const,
+          }));
+          compile.mockClear();
+          const fresh = await observe("fresh", "typegraph_nodes", steps, true);
+          expect(count()).toBe(steps.length);
+          compile.mockClear();
+          const reused = await observe("reuse", "typegraph_nodes", steps, true);
+          expect(reused).toEqual(fresh);
+          expect(reused.statements).toHaveLength(steps.length);
+          expect(reused.outcomes[4]).toBe(true);
+          expect(reused.outcomes[boundaries.length]).toBe(true);
+          expect(count()).toBe(2);
+        },
+      ),
+      { numRuns: propertyRuns({ ci: 8, local: 4 }) },
+    );
+  } finally {
+    compile.mockRestore();
   }
 });

@@ -125,6 +125,8 @@ export type {
 /** Compiler inputs requested only by the Store's private candidate builder. */
 export interface CandidateQueryInputs {
   config?: QueryBuilderConfig;
+  /** Underlying control of this Store's recorded adoption, scoped to this call. */
+  recordedControl?: object;
 }
 
 /**

@@ -68,7 +68,7 @@ const ALLOWLIST: readonly AllowedSite[] = [
     file: "store/collections/compare-and-set-candidates.ts",
     line: "const inputs: CandidateQueryInputs = {};",
     reason:
-      "The private Store query factory writes only the fixed config field on this per-call object.",
+      "The private Store query factory writes only the fixed config and recordedControl fields on this per-call object.",
   },
   {
     file: "backend/drizzle/contribution-materializations.ts",

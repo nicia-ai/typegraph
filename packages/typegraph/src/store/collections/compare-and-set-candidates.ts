@@ -55,7 +55,7 @@ export function compareAndSetCandidates(
     config?.backend === undefined ||
     config.dialect === undefined ||
     (!isFirstPartyFactory(config.backend) &&
-      !isUnmutatedBundledLazyBackend(config.backend))
+      !isUnmutatedBundledLazyBackend(inputs.recordedControl ?? config.backend))
   ) {
     return select(id).compile();
   }

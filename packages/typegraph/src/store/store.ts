@@ -73,6 +73,7 @@ import {
   heterogeneousNodeUpsertBatchFitsBindBudget,
 } from "../backend/heterogeneous-node-upsert-batch";
 import { isUnmutatedBundledLazyBackend } from "../backend/lazy-backend";
+import { gateEvidenceSource } from "../backend/native-transaction-registry";
 import {
   deferNativeHandle,
   releaseNativeTransaction,
@@ -6364,8 +6365,21 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           readOnly,
           currentSchemaVersion,
         ));
-      const createQuery = (candidate?: CandidateQueryInputs) =>
-        this.#createQueryForBackend(
+      const createQuery = (candidate?: CandidateQueryInputs) => {
+        // The capture overlay hides the bundled transaction. Identify its
+        // control only for template selection. The overlay still supplies
+        // the live compiler options and receives every statement.
+        if (
+          candidate !== undefined &&
+          lazyBundledContext &&
+          this.#captureEnabled &&
+          !evolvedTransaction
+        ) {
+          candidate.recordedControl = gateEvidenceSource(
+            contextOperation.control,
+          );
+        }
+        return this.#createQueryForBackend(
           txBackend,
           undefined,
           attempt,
@@ -6373,6 +6387,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           session,
           candidate,
         );
+      };
       const buildNodeOperationPort = (): NodeOperationPort<G> =>
         new NodeOperationPort(nodeContext(), {
           defaultTemporalMode: this.#graph.defaults.temporalMode,
