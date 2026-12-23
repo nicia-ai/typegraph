@@ -330,9 +330,7 @@ function refuseMetadataOperand(
 }
 
 /** The metadata fields a node or edge alias stores, in table order. */
-export function systemMetadataFields(
-  isEdge: boolean,
-): readonly SystemMetadataField[] {
+function systemMetadataFields(isEdge: boolean): readonly SystemMetadataField[] {
   return [...(isEdge ? EDGE_METADATA_FIELDS : NODE_METADATA_FIELDS).values()];
 }
 

@@ -10,8 +10,8 @@ import {
 import {
   assertMetadataOperand,
   refuseUnknownMetadataField,
+  resolveSystemMetadataField,
   type SystemMetadataField,
-  systemMetadataFields,
 } from "./order-by-field";
 import type { EdgeMetadataAccessor, NodeMetadataAccessor } from "./types";
 
@@ -86,18 +86,20 @@ export function createMetadataAccessor(
   alias: string,
   isEdge: boolean,
 ): EdgeMetadataAccessor | NodeMetadataAccessor {
-  const accessors = new Map(
-    systemMetadataFields(isEdge).map((field) => [
-      field.name,
-      metadataFieldAccessor(alias, field),
-    ]),
-  );
+  // Most predicates never read `$meta`, so a field's accessor is built when it
+  // is first asked for.
+  const accessors = new Map<string, unknown>();
   return new Proxy({} as NodeMetadataAccessor, {
     get(_target, property) {
       if (typeof property === "symbol" || isInteropProbeKey(property)) return;
-      if (!accessors.has(property))
+      const known = accessors.get(property);
+      if (known !== undefined) return known;
+      const field = resolveSystemMetadataField(property, isEdge);
+      if (field === undefined)
         refuseUnknownMetadataField(alias, property, isEdge);
-      return accessors.get(property);
+      const accessor = metadataFieldAccessor(alias, field);
+      accessors.set(property, accessor);
+      return accessor;
     },
   });
 }

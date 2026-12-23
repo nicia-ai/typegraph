@@ -1,5 +1,6 @@
 import type { FieldRef, QueryAst } from "../ast";
 import type { DatabaseExpression } from "../expressions";
+import { isSqlPlaceholder } from "../sql-fragment";
 
 const ALIAS_KEYS = new Set([
   "alias",
@@ -39,7 +40,12 @@ export function namespaceExpressionSubquery(
     if (typeof value === "string" && key !== undefined && ALIAS_KEYS.has(key))
       return rewrittenAliases.get(value) ?? value;
     if (Array.isArray(value)) return value.map((entry) => rewrite(entry));
-    if (typeof value !== "object" || value === null || value instanceof Date)
+    if (
+      typeof value !== "object" ||
+      value === null ||
+      value instanceof Date ||
+      isSqlPlaceholder(value)
+    )
       return value;
     const record = value as Readonly<Record<string, unknown>>;
     if (

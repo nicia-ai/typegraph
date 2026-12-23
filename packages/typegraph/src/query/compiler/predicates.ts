@@ -47,7 +47,7 @@ import {
   jsonPointer,
 } from "../json-pointer";
 import { isParameterRef } from "../predicates";
-import { sql, type SqlFragment } from "../sql-fragment";
+import { isSqlPlaceholder, sql, type SqlFragment } from "../sql-fragment";
 import {
   getSingleSubqueryColumnValueType,
   getSubqueryColumnCount,
@@ -323,7 +323,7 @@ function resolveLiteralValueTypes(
 /**
  * Resolves the value type for a comparison predicate.
  */
-function resolveComparisonValueType(
+export function resolveComparisonValueType(
   field: FieldRef,
   right: FieldRef | LiteralValue | readonly LiteralValue[] | ParameterRef,
 ): ValueType | undefined {
@@ -399,9 +399,10 @@ function convertValueForSql(value: unknown, dialect: DialectAdapter): unknown {
 // ============================================================
 
 /**
- * Compiles a string pattern for LIKE operations.
+ * Compiles a string pattern for LIKE operations: the value the statement
+ * binds for `pattern`.
  */
-function compileStringPattern(op: string, pattern: string): string {
+export function compileStringPattern(op: string, pattern: string): string {
   // Escape the escape character first so the wildcards we prefix below aren't
   // double-escaped, then neutralize the LIKE wildcards. Mirrors
   // escapeLikePatternParameter for the parameterized path. The emitted
@@ -696,7 +697,13 @@ export function compilePredicateExpression(
         return dialect.like(field, pattern);
       }
 
-      const pattern = sql`${compileStringPattern(expr.op, expr.pattern)}`;
+      // A template's lifted pattern is a placeholder for a value
+      // `compileStringPattern` has already produced (see `query-shape.ts`).
+      const pattern = sql`${
+        isSqlPlaceholder(expr.pattern) ?
+          expr.pattern
+        : compileStringPattern(expr.op, expr.pattern)
+      }`;
       // contains, startsWith, endsWith and ilike are case-insensitive; like is
       // case-sensitive. Both go through the dialect, because SQLite's own LIKE
       // ignores ASCII case and PostgreSQL's does not.

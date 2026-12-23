@@ -118,10 +118,12 @@ import {
   withQueryOperationSource,
 } from "./query-operation";
 import {
-  buildQueryTemplate,
-  type CompiledTemplate,
-  fillTemplateParams,
-} from "./read-instant-template";
+  fillStatementTemplate,
+  resolveSharedTemplate,
+  resolveStatementTemplate,
+  rowsStatement,
+  type StatementTemplate,
+} from "./statement-template";
 import { executeQueryTerminal } from "./terminal-query";
 import {
   type AliasMap,
@@ -221,9 +223,9 @@ export class ExecutableQuery<
   // selective-field ASTs (NOT_COMPUTED = not yet built; undefined = no fast
   // path). Reused across execute()/executeOn() calls so a repeated query
   // compiles once; the read instant is filled fresh per call, never cached.
-  #fullTemplate: CompiledTemplate | typeof NOT_COMPUTED | undefined =
+  #fullTemplate: StatementTemplate | typeof NOT_COMPUTED | undefined =
     NOT_COMPUTED;
-  #selectiveTemplate: CompiledTemplate | typeof NOT_COMPUTED | undefined =
+  #selectiveTemplate: StatementTemplate | typeof NOT_COMPUTED | undefined =
     NOT_COMPUTED;
 
   constructor(
@@ -631,17 +633,18 @@ export class ExecutableQuery<
   }
 
   /**
-   * The cached placeholder template for one AST variant (`"full"` or
-   * `"selective"`), or `undefined` when no fast path applies. Built once per
-   * instance from the store backend's compiler; reusable across executions and
-   * across store/transaction backends of the same dialect, since SQL text and
-   * parameters depend only on the AST and dialect. The read instant is filled
-   * fresh per call by {@link fillTemplateParams}, never frozen into the cache.
+   * The template for one AST variant (`"full"` or `"selective"`), or
+   * `undefined` when no fast path applies. Resolved once per instance, from
+   * the templates every query of this shape shares where it can be; reusable
+   * across executions and across store/transaction backends of the same
+   * dialect, since SQL text and parameters depend only on the AST and dialect.
+   * The read instant is filled fresh per call by {@link fillStatementTemplate},
+   * never frozen into the cache.
    */
   #templateFor(
     ast: QueryAst,
     slot: "full" | "selective",
-  ): CompiledTemplate | undefined {
+  ): StatementTemplate | undefined {
     const cached =
       slot === "full" ? this.#fullTemplate : this.#selectiveTemplate;
     if (cached !== NOT_COMPUTED) return cached;
@@ -651,13 +654,8 @@ export class ExecutableQuery<
     return built;
   }
 
-  #buildTemplate(ast: QueryAst): CompiledTemplate | undefined {
-    return buildQueryTemplate(
-      ast,
-      this.#config.graphId,
-      this.#compileOptions(),
-      this.#config.backend,
-    );
+  #buildTemplate(ast: QueryAst): StatementTemplate | undefined {
+    return resolveStatementTemplate(rowsStatement(this.#config, ast));
   }
 
   /**
@@ -681,7 +679,7 @@ export class ExecutableQuery<
       template !== undefined && executeRaw !== undefined ?
         executeRaw<Record<string, unknown>>(
           template.sql,
-          fillTemplateParams(template.params, {}, this.#dialect()),
+          fillStatementTemplate(template, this.#dialect()),
         )
       : backend.execute<Record<string, unknown>>(
           compileNameCheckedQuery(
@@ -854,8 +852,16 @@ export class ExecutableQuery<
       return;
     }
     const selectiveFields = this.#getSelectiveFieldsForExecute();
+    const statementAst =
+      selectiveFields === undefined ? ast : { ...ast, selectiveFields };
+    // A shared template exists only for a statement that passed this check.
+    if (
+      resolveSharedTemplate(rowsStatement(this.#config, statementAst)) !==
+      undefined
+    )
+      return;
     compileNameCheckedQuery(
-      selectiveFields === undefined ? ast : { ...ast, selectiveFields },
+      statementAst,
       this.#config.graphId,
       this.#compileOptions(),
       "decoded",
@@ -2276,7 +2282,22 @@ export class ExecutableQuery<
       }),
     };
 
-    // Compile and execute
+    // A page is a new AST per cursor, so only a template its shape shares can
+    // save the compile. The shapes that share one hold no search, and paging
+    // and result-column shape concern nothing else.
+    const { executeRaw } = backend;
+    const template =
+      executeRaw === undefined ? undefined : (
+        resolveSharedTemplate(rowsStatement(this.#config, modifiedAst))
+      );
+    if (template !== undefined && executeRaw !== undefined) {
+      const rows = await executeRaw<Record<string, unknown>>(
+        template.sql,
+        fillStatementTemplate(template, this.#dialect()),
+      );
+      return transformPathColumns(rows, this.#state, this.#dialect());
+    }
+
     const compiled = compileNameCheckedQuery(
       modifiedAst,
       this.#config.graphId,
