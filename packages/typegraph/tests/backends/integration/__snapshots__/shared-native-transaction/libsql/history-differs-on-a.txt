@@ -13,15 +13,15 @@ revision B: none -> none
 rows tables-0 graph-0: live [r1a1, r1a2, r1b1, r1b2] recorded 2
 trace:
   sql -- libsql transaction default
-  sql SELECT * FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = ? AND "tss_one_schema_versions"."is_active" = 1
+  sql SELECT "tss_one_schema_versions"."version" AS version FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = ? AND "tss_one_schema_versions"."is_active" = 1
     ["tss_pair_graph_0"]
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( ?, ?, ?, ?, 1, ?, NULL, ?, ? ) ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
     ["tss_pair_graph_0","ScopeItem","r1a1","{\"label\":\"r1a1\"}","<timestamp>","<timestamp>","<timestamp>"]
-  sql SELECT * FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = ? AND "tss_one_schema_versions"."is_active" = 1
+  sql SELECT "tss_one_schema_versions"."version" AS version FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = ? AND "tss_one_schema_versions"."is_active" = 1
     ["tss_pair_graph_0"]
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( ?, ?, ?, ?, 1, ?, NULL, ?, ? ) ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
     ["tss_pair_graph_0","ScopeItem","r1b1","{\"label\":\"r1b1\"}","<timestamp>","<timestamp>","<timestamp>"]
-  sql SELECT * FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = ? AND "tss_one_schema_versions"."is_active" = 1
+  sql SELECT "tss_one_schema_versions"."version" AS version FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = ? AND "tss_one_schema_versions"."is_active" = 1
     ["tss_pair_graph_0"]
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( ?, ?, ?, ?, 1, ?, NULL, ?, ? ) ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
     ["tss_pair_graph_0","ScopeItem","r1b2","{\"label\":\"r1b2\"}","<timestamp>","<timestamp>","<timestamp>"]
@@ -56,17 +56,17 @@ revision B: none -> none
 rows tables-0 graph-0: live [r1a1, r1a2, r1b1, r1b2, r2a1, r2a2, r2b2] recorded 4
 trace:
   sql -- libsql transaction default
-  sql SELECT * FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = ? AND "tss_one_schema_versions"."is_active" = 1
+  sql SELECT "tss_one_schema_versions"."version" AS version FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = ? AND "tss_one_schema_versions"."is_active" = 1
     ["tss_pair_graph_0"]
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( ?, ?, ?, ?, 1, ?, NULL, ?, ? ) ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
     ["tss_pair_graph_0","ScopeItem","r2a1","{\"label\":\"r2a1\"}","<timestamp>","<timestamp>","<timestamp>"]
   sql SAVEPOINT tss_pair
-  sql SELECT * FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = ? AND "tss_one_schema_versions"."is_active" = 1
+  sql SELECT "tss_one_schema_versions"."version" AS version FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = ? AND "tss_one_schema_versions"."is_active" = 1
     ["tss_pair_graph_0"]
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( ?, ?, ?, ?, 1, ?, NULL, ?, ? ) ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
     ["tss_pair_graph_0","ScopeItem","r2b1","{\"label\":\"r2b1\"}","<timestamp>","<timestamp>","<timestamp>"]
   sql ROLLBACK TO SAVEPOINT tss_pair
-  sql SELECT * FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = ? AND "tss_one_schema_versions"."is_active" = 1
+  sql SELECT "tss_one_schema_versions"."version" AS version FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = ? AND "tss_one_schema_versions"."is_active" = 1
     ["tss_pair_graph_0"]
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( ?, ?, ?, ?, 1, ?, NULL, ?, ? ) ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
     ["tss_pair_graph_0","ScopeItem","r2b2","{\"label\":\"r2b2\"}","<timestamp>","<timestamp>","<timestamp>"]

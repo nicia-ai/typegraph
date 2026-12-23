@@ -1,7 +1,7 @@
 ### edge.create on free axes, generated id
 hook start create edge:link <id1>
 libsql transaction default
-sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
+sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
 sql WITH RECURSIVE seed(origin_key, from_kind, from_id, to_kind, to_id) AS (VALUES (CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT))), ancestry(origin_key, node_kind, node_id) AS (SELECT s.origin_key, s.to_kind, s.to_id FROM seed s UNION SELECT a.origin_key, e.to_kind, e.to_id FROM ancestry a CROSS JOIN "typegraph_edges" e WHERE e.graph_id = ? AND e.deleted_at IS NULL AND e.kind = ? AND e.from_kind = a.node_kind AND e.from_id = a.node_id) SELECT DISTINCT a.origin_key FROM ancestry a JOIN seed s ON s.origin_key = a.origin_key AND s.from_kind = a.node_kind AND s.from_id = a.node_id LIMIT 1
     ["<id1>","Item","item-b","Item","item-c","<graph1>","link"]
@@ -17,7 +17,7 @@ hook end create edge:link <id1> written
 ### edge.create on free axes, supplied id
 hook start create edge:link link-new
 libsql transaction default
-sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
+sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
 sql WITH RECURSIVE seed(origin_key, from_kind, from_id, to_kind, to_id) AS (VALUES (CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT))), ancestry(origin_key, node_kind, node_id) AS (SELECT s.origin_key, s.to_kind, s.to_id FROM seed s UNION SELECT a.origin_key, e.to_kind, e.to_id FROM ancestry a CROSS JOIN "typegraph_edges" e WHERE e.graph_id = ? AND e.deleted_at IS NULL AND e.kind = ? AND e.from_kind = a.node_kind AND e.from_id = a.node_id) SELECT DISTINCT a.origin_key FROM ancestry a JOIN seed s ON s.origin_key = a.origin_key AND s.from_kind = a.node_kind AND s.from_id = a.node_id LIMIT 1
     ["link-new","Item","item-b","Item","item-c","<graph1>","link"]
@@ -35,7 +35,7 @@ hook end create edge:link link-new written
 ### edge.create born ended on free axes
 hook start create edge:link link-ended
 libsql transaction default
-sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
+sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
 sql WITH RECURSIVE seed(origin_key, from_kind, from_id, to_kind, to_id) AS (VALUES (CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT))), ancestry(origin_key, node_kind, node_id) AS (SELECT s.origin_key, s.to_kind, s.to_id FROM seed s UNION SELECT a.origin_key, e.to_kind, e.to_id FROM ancestry a CROSS JOIN "typegraph_edges" e WHERE e.graph_id = ? AND e.deleted_at IS NULL AND e.kind = ? AND e.from_kind = a.node_kind AND e.from_id = a.node_id) SELECT DISTINCT a.origin_key FROM ancestry a JOIN seed s ON s.origin_key = a.origin_key AND s.from_kind = a.node_kind AND s.from_id = a.node_id LIMIT 1
     ["link-ended","Item","item-b","Item","item-c","<graph1>","link"]
@@ -53,7 +53,7 @@ hook end create edge:link link-ended written
 ### edge.create to a missing target
 hook start create edge:link <id1>
 libsql transaction default
-sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
+sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
 sql WITH RECURSIVE seed(origin_key, from_kind, from_id, to_kind, to_id) AS (VALUES (CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT))), ancestry(origin_key, node_kind, node_id) AS (SELECT s.origin_key, s.to_kind, s.to_id FROM seed s UNION SELECT a.origin_key, e.to_kind, e.to_id FROM ancestry a CROSS JOIN "typegraph_edges" e WHERE e.graph_id = ? AND e.deleted_at IS NULL AND e.kind = ? AND e.from_kind = a.node_kind AND e.from_id = a.node_id) SELECT DISTINCT a.origin_key FROM ancestry a JOIN seed s ON s.origin_key = a.origin_key AND s.from_kind = a.node_kind AND s.from_id = a.node_id LIMIT 1
     ["<id1>","Item","item-b","Item","item-missing","<graph1>","link"]
@@ -67,7 +67,7 @@ hook error create edge EndpointNotFoundError[ENDPOINT_NOT_FOUND]
 ### edge.create to a tombstoned target
 hook start create edge:link <id1>
 libsql transaction default
-sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
+sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
 sql WITH RECURSIVE seed(origin_key, from_kind, from_id, to_kind, to_id) AS (VALUES (CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT))), ancestry(origin_key, node_kind, node_id) AS (SELECT s.origin_key, s.to_kind, s.to_id FROM seed s UNION SELECT a.origin_key, e.to_kind, e.to_id FROM ancestry a CROSS JOIN "typegraph_edges" e WHERE e.graph_id = ? AND e.deleted_at IS NULL AND e.kind = ? AND e.from_kind = a.node_kind AND e.from_id = a.node_id) SELECT DISTINCT a.origin_key FROM ancestry a JOIN seed s ON s.origin_key = a.origin_key AND s.from_kind = a.node_kind AND s.from_id = a.node_id LIMIT 1
     ["<id1>","Item","item-b","Item","item-dead","<graph1>","link"]
@@ -81,7 +81,7 @@ hook error create edge EndpointNotFoundError[ENDPOINT_NOT_FOUND]
 ### edge.create from a tombstoned source
 hook start create edge:link <id1>
 libsql transaction default
-sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
+sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
 sql WITH RECURSIVE seed(origin_key, from_kind, from_id, to_kind, to_id) AS (VALUES (CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT))), ancestry(origin_key, node_kind, node_id) AS (SELECT s.origin_key, s.to_kind, s.to_id FROM seed s UNION SELECT a.origin_key, e.to_kind, e.to_id FROM ancestry a CROSS JOIN "typegraph_edges" e WHERE e.graph_id = ? AND e.deleted_at IS NULL AND e.kind = ? AND e.from_kind = a.node_kind AND e.from_id = a.node_id) SELECT DISTINCT a.origin_key FROM ancestry a JOIN seed s ON s.origin_key = a.origin_key AND s.from_kind = a.node_kind AND s.from_id = a.node_id LIMIT 1
     ["<id1>","Item","item-dead","Item","item-c","<graph1>","link"]
@@ -95,7 +95,7 @@ hook error create edge EndpointNotFoundError[ENDPOINT_NOT_FOUND]
 ### edge.create on a taken source axis
 hook start create edge:link <id1>
 libsql transaction default
-sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
+sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
 sql WITH RECURSIVE seed(origin_key, from_kind, from_id, to_kind, to_id) AS (VALUES (CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT))), ancestry(origin_key, node_kind, node_id) AS (SELECT s.origin_key, s.to_kind, s.to_id FROM seed s UNION SELECT a.origin_key, e.to_kind, e.to_id FROM ancestry a CROSS JOIN "typegraph_edges" e WHERE e.graph_id = ? AND e.deleted_at IS NULL AND e.kind = ? AND e.from_kind = a.node_kind AND e.from_id = a.node_id) SELECT DISTINCT a.origin_key FROM ancestry a JOIN seed s ON s.origin_key = a.origin_key AND s.from_kind = a.node_kind AND s.from_id = a.node_id LIMIT 1
     ["<id1>","Item","item-a","Item","item-c","<graph1>","link"]
@@ -111,7 +111,7 @@ hook end create edge:link <id1> written
 ### edge.create on a taken target axis
 hook start create edge:link <id1>
 libsql transaction default
-sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
+sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
 sql WITH RECURSIVE seed(origin_key, from_kind, from_id, to_kind, to_id) AS (VALUES (CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT))), ancestry(origin_key, node_kind, node_id) AS (SELECT s.origin_key, s.to_kind, s.to_id FROM seed s UNION SELECT a.origin_key, e.to_kind, e.to_id FROM ancestry a CROSS JOIN "typegraph_edges" e WHERE e.graph_id = ? AND e.deleted_at IS NULL AND e.kind = ? AND e.from_kind = a.node_kind AND e.from_id = a.node_id) SELECT DISTINCT a.origin_key FROM ancestry a JOIN seed s ON s.origin_key = a.origin_key AND s.from_kind = a.node_kind AND s.from_id = a.node_id LIMIT 1
     ["<id1>","Item","item-c","Item","item-b","<graph1>","link"]
@@ -127,7 +127,7 @@ hook end create edge:link <id1> written
 ### edge.create on both taken axes
 hook start create edge:link <id1>
 libsql transaction default
-sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
+sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
 sql WITH RECURSIVE seed(origin_key, from_kind, from_id, to_kind, to_id) AS (VALUES (CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT))), ancestry(origin_key, node_kind, node_id) AS (SELECT s.origin_key, s.to_kind, s.to_id FROM seed s UNION SELECT a.origin_key, e.to_kind, e.to_id FROM ancestry a CROSS JOIN "typegraph_edges" e WHERE e.graph_id = ? AND e.deleted_at IS NULL AND e.kind = ? AND e.from_kind = a.node_kind AND e.from_id = a.node_id) SELECT DISTINCT a.origin_key FROM ancestry a JOIN seed s ON s.origin_key = a.origin_key AND s.from_kind = a.node_kind AND s.from_id = a.node_id LIMIT 1
     ["<id1>","Item","item-a","Item","item-b","<graph1>","link"]
@@ -143,7 +143,7 @@ hook end create edge:link <id1> written
 ### edge.create on a taken source axis to a tombstoned target
 hook start create edge:link <id1>
 libsql transaction default
-sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
+sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
 sql WITH RECURSIVE seed(origin_key, from_kind, from_id, to_kind, to_id) AS (VALUES (CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT))), ancestry(origin_key, node_kind, node_id) AS (SELECT s.origin_key, s.to_kind, s.to_id FROM seed s UNION SELECT a.origin_key, e.to_kind, e.to_id FROM ancestry a CROSS JOIN "typegraph_edges" e WHERE e.graph_id = ? AND e.deleted_at IS NULL AND e.kind = ? AND e.from_kind = a.node_kind AND e.from_id = a.node_id) SELECT DISTINCT a.origin_key FROM ancestry a JOIN seed s ON s.origin_key = a.origin_key AND s.from_kind = a.node_kind AND s.from_id = a.node_id LIMIT 1
     ["<id1>","Item","item-a","Item","item-dead","<graph1>","link"]
@@ -157,7 +157,7 @@ hook error create edge EndpointNotFoundError[ENDPOINT_NOT_FOUND]
 ### edge.create on a taken target axis from a tombstoned source
 hook start create edge:link <id1>
 libsql transaction default
-sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
+sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
 sql WITH RECURSIVE seed(origin_key, from_kind, from_id, to_kind, to_id) AS (VALUES (CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT))), ancestry(origin_key, node_kind, node_id) AS (SELECT s.origin_key, s.to_kind, s.to_id FROM seed s UNION SELECT a.origin_key, e.to_kind, e.to_id FROM ancestry a CROSS JOIN "typegraph_edges" e WHERE e.graph_id = ? AND e.deleted_at IS NULL AND e.kind = ? AND e.from_kind = a.node_kind AND e.from_id = a.node_id) SELECT DISTINCT a.origin_key FROM ancestry a JOIN seed s ON s.origin_key = a.origin_key AND s.from_kind = a.node_kind AND s.from_id = a.node_id LIMIT 1
     ["<id1>","Item","item-dead","Item","item-b","<graph1>","link"]
@@ -171,7 +171,7 @@ hook error create edge EndpointNotFoundError[ENDPOINT_NOT_FOUND]
 ### edge.create with an occupied id
 hook start create edge:link link-live
 libsql transaction default
-sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
+sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
 sql WITH RECURSIVE seed(origin_key, from_kind, from_id, to_kind, to_id) AS (VALUES (CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT))), ancestry(origin_key, node_kind, node_id) AS (SELECT s.origin_key, s.to_kind, s.to_id FROM seed s UNION SELECT a.origin_key, e.to_kind, e.to_id FROM ancestry a CROSS JOIN "typegraph_edges" e WHERE e.graph_id = ? AND e.deleted_at IS NULL AND e.kind = ? AND e.from_kind = a.node_kind AND e.from_id = a.node_id) SELECT DISTINCT a.origin_key FROM ancestry a JOIN seed s ON s.origin_key = a.origin_key AND s.from_kind = a.node_kind AND s.from_id = a.node_id LIMIT 1
     ["link-live","Item","item-b","Item","item-c","<graph1>","link"]
@@ -186,7 +186,7 @@ hook error create edge ValidationError[VALIDATION_ERROR]
 ### edge.create closing a cycle
 hook start create edge:link <id1>
 libsql transaction default
-sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
+sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
 sql WITH RECURSIVE seed(origin_key, from_kind, from_id, to_kind, to_id) AS (VALUES (CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT))), ancestry(origin_key, node_kind, node_id) AS (SELECT s.origin_key, s.to_kind, s.to_id FROM seed s UNION SELECT a.origin_key, e.to_kind, e.to_id FROM ancestry a CROSS JOIN "typegraph_edges" e WHERE e.graph_id = ? AND e.deleted_at IS NULL AND e.kind = ? AND e.from_kind = a.node_kind AND e.from_id = a.node_id) SELECT DISTINCT a.origin_key FROM ancestry a JOIN seed s ON s.origin_key = a.origin_key AND s.from_kind = a.node_kind AND s.from_id = a.node_id LIMIT 1
     ["<id1>","Item","item-b","Item","item-a","<graph1>","link"]
@@ -201,7 +201,7 @@ sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "
     ["<graph1>","link","Item","item-b","Item","item-c"]
 hook start create edge:link <id1>
 libsql transaction default
-sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
+sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
 sql WITH RECURSIVE seed(origin_key, from_kind, from_id, to_kind, to_id) AS (VALUES (CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT))), ancestry(origin_key, node_kind, node_id) AS (SELECT s.origin_key, s.to_kind, s.to_id FROM seed s UNION SELECT a.origin_key, e.to_kind, e.to_id FROM ancestry a CROSS JOIN "typegraph_edges" e WHERE e.graph_id = ? AND e.deleted_at IS NULL AND e.kind = ? AND e.from_kind = a.node_kind AND e.from_id = a.node_id) SELECT DISTINCT a.origin_key FROM ancestry a JOIN seed s ON s.origin_key = a.origin_key AND s.from_kind = a.node_kind AND s.from_id = a.node_id LIMIT 1
     ["<id1>","Item","item-b","Item","item-c","<graph1>","link"]
@@ -230,7 +230,7 @@ sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "
     ["<graph1>","link","Item","item-b","Item","item-c"]
 hook start create edge:link <id1>
 libsql transaction default
-sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
+sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
 sql WITH RECURSIVE seed(origin_key, from_kind, from_id, to_kind, to_id) AS (VALUES (CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT))), ancestry(origin_key, node_kind, node_id) AS (SELECT s.origin_key, s.to_kind, s.to_id FROM seed s UNION SELECT a.origin_key, e.to_kind, e.to_id FROM ancestry a CROSS JOIN "typegraph_edges" e WHERE e.graph_id = ? AND e.deleted_at IS NULL AND e.kind = ? AND e.from_kind = a.node_kind AND e.from_id = a.node_id) SELECT DISTINCT a.origin_key FROM ancestry a JOIN seed s ON s.origin_key = a.origin_key AND s.from_kind = a.node_kind AND s.from_id = a.node_id LIMIT 1
     ["<id1>","Item","item-b","Item","item-c","<graph1>","link"]
@@ -250,7 +250,7 @@ sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "
     ["<graph1>","link","Item","item-a","Item","item-dead"]
 hook start create edge:link <id1>
 libsql transaction default
-sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
+sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
 sql WITH RECURSIVE seed(origin_key, from_kind, from_id, to_kind, to_id) AS (VALUES (CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT))), ancestry(origin_key, node_kind, node_id) AS (SELECT s.origin_key, s.to_kind, s.to_id FROM seed s UNION SELECT a.origin_key, e.to_kind, e.to_id FROM ancestry a CROSS JOIN "typegraph_edges" e WHERE e.graph_id = ? AND e.deleted_at IS NULL AND e.kind = ? AND e.from_kind = a.node_kind AND e.from_id = a.node_id) SELECT DISTINCT a.origin_key FROM ancestry a JOIN seed s ON s.origin_key = a.origin_key AND s.from_kind = a.node_kind AND s.from_id = a.node_id LIMIT 1
     ["<id1>","Item","item-a","Item","item-dead","<graph1>","link"]

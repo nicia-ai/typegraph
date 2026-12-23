@@ -55,7 +55,7 @@ select "graph_id", "logical_name", "owner", "table_name", "signature", "material
 select "graph_id", "logical_name", "owner", "table_name", "signature", "materialized_at", "last_attempted_at", "last_error" from "tra_contribution_materializations" where "tra_contribution_materializations"."graph_id" = ?
 SELECT "node_id" AS node_id, -bm25("tra_fulltext") AS score, NULL AS snippet FROM "tra_fulltext" WHERE "tra_fulltext" MATCH ? AND "graph_id" = ? AND "node_kind" = ? AND "node_id" IN (SELECT "tra_nodes"."id" AS node_id FROM "tra_nodes" WHERE "tra_nodes"."graph_id" = ? AND "tra_nodes"."kind" = ? AND "tra_nodes"."deleted_at" IS NULL AND ("tra_nodes"."valid_from" IS NULL OR "tra_nodes"."valid_from" <= ?) AND ("tra_nodes"."valid_to" IS NULL OR "tra_nodes"."valid_to" > ?)) ORDER BY -bm25("tra_fulltext") DESC, "node_id" ASC LIMIT ?
 ### getActiveSchema: fulfilled
-SELECT * FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."is_active" = 1
+SELECT "tra_schema_versions"."version" AS version FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."is_active" = 1
 ### getSchemaVersion: fulfilled
 SELECT * FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."version" = ?
 ### getIndexMaterialization: fulfilled
@@ -237,7 +237,7 @@ ANALYZE "tra_identity_separation"
 select "version" from "tra_base_schema_versions" where "tra_base_schema_versions"."installation" = ?
 savepoint sp0
 SELECT * FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."version" = ?
-SELECT * FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."is_active" = 1
+SELECT "tra_schema_versions"."version" AS version FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."is_active" = 1
 UPDATE "tra_schema_versions" SET "is_active" = 0 WHERE "tra_schema_versions"."graph_id" = ?
 INSERT INTO "tra_schema_versions" ("graph_id", "version", "schema_hash", "schema_doc", "created_at", "is_active") VALUES ( ?, ?, ?, ?, ?, 1 ) RETURNING *
 release savepoint sp0
@@ -245,14 +245,14 @@ release savepoint sp0
 select "version" from "tra_base_schema_versions" where "tra_base_schema_versions"."installation" = ?
 savepoint sp0
 SELECT * FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."version" = ?
-SELECT * FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."is_active" = 1
+SELECT "tra_schema_versions"."version" AS version FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."is_active" = 1
 SELECT COUNT(*) as count FROM "tra_nodes" WHERE "tra_nodes"."graph_id" = ? AND "tra_nodes"."kind" = ?
 release savepoint sp0
 ### commitSchemaVersionWithPreflight: fulfilled
 select "version" from "tra_base_schema_versions" where "tra_base_schema_versions"."installation" = ?
 savepoint sp0
 SELECT * FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."version" = ?
-SELECT * FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."is_active" = 1
+SELECT "tra_schema_versions"."version" AS version FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."is_active" = 1
 UPDATE "tra_schema_versions" SET "is_active" = 0 WHERE "tra_schema_versions"."graph_id" = ?
 INSERT INTO "tra_schema_versions" ("graph_id", "version", "schema_hash", "schema_doc", "created_at", "is_active") VALUES ( ?, ?, ?, ?, ?, 1 ) RETURNING *
 release savepoint sp0
@@ -263,14 +263,14 @@ insert into "tra_graph_templates" ("template_id", "schema_hash", "schema_doc", "
 select "template_id", "schema_hash", "schema_doc", "created_at" from "tra_graph_templates" where "tra_graph_templates"."template_id" = ?
 ### setActiveVersion: fulfilled
 savepoint sp0
-SELECT * FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."is_active" = 1
+SELECT "tra_schema_versions"."version" AS version FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."is_active" = 1
 SELECT * FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."version" = ?
 UPDATE "tra_schema_versions" SET "is_active" = 0 WHERE "tra_schema_versions"."graph_id" = ?
 UPDATE "tra_schema_versions" SET "is_active" = 1 WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."version" = ?
 release savepoint sp0
 ### setActiveVersionWithPreflight: fulfilled
 savepoint sp0
-SELECT * FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."is_active" = 1
+SELECT "tra_schema_versions"."version" AS version FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."is_active" = 1
 SELECT * FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."version" = ?
 UPDATE "tra_schema_versions" SET "is_active" = 0 WHERE "tra_schema_versions"."graph_id" = ?
 UPDATE "tra_schema_versions" SET "is_active" = 1 WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."version" = ?

@@ -1,7 +1,7 @@
 ### node.create attached to a whole
 hook start create node:Item item-part
 libsql transaction default
-sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
+sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ?
     ["<graph1>","Item","item-part"]
@@ -28,7 +28,7 @@ hook end create node:Item item-part written
 ### node.create attached to a missing whole
 hook start create node:Item item-part
 libsql transaction default
-sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
+sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ?
     ["<graph1>","Item","item-part"]
@@ -41,7 +41,7 @@ hook error create node EndpointNotFoundError[ENDPOINT_NOT_FOUND]
 ### edge.create attaching an unattached part
 hook start create edge:memberOf <id1>
 libsql transaction default
-sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
+sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
 sql WITH RECURSIVE seed(origin_key, from_kind, from_id, to_kind, to_id) AS (VALUES (CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT))), ancestry(origin_key, node_kind, node_id) AS (SELECT s.origin_key, s.to_kind, s.to_id FROM seed s UNION SELECT a.origin_key, e.to_kind, e.to_id FROM ancestry a CROSS JOIN "typegraph_edges" e WHERE e.graph_id = ? AND e.deleted_at IS NULL AND (NOT (e.kind = ?) OR e.valid_to IS NULL) AND e.kind = ? AND e.from_kind = a.node_kind AND e.from_id = a.node_id) SELECT DISTINCT a.origin_key FROM ancestry a JOIN seed s ON s.origin_key = a.origin_key AND s.from_kind = a.node_kind AND s.from_id = a.node_id LIMIT 1
     ["<id1>","Item","item-b","Other","other-b","<graph1>","memberOf","memberOf"]
@@ -67,7 +67,7 @@ hook end create edge:memberOf <id1> written
 ### edge.create attaching an attached part
 hook start create edge:memberOf <id1>
 libsql transaction default
-sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
+sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
 sql WITH RECURSIVE seed(origin_key, from_kind, from_id, to_kind, to_id) AS (VALUES (CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT))), ancestry(origin_key, node_kind, node_id) AS (SELECT s.origin_key, s.to_kind, s.to_id FROM seed s UNION SELECT a.origin_key, e.to_kind, e.to_id FROM ancestry a CROSS JOIN "typegraph_edges" e WHERE e.graph_id = ? AND e.deleted_at IS NULL AND (NOT (e.kind = ?) OR e.valid_to IS NULL) AND e.kind = ? AND e.from_kind = a.node_kind AND e.from_id = a.node_id) SELECT DISTINCT a.origin_key FROM ancestry a JOIN seed s ON s.origin_key = a.origin_key AND s.from_kind = a.node_kind AND s.from_id = a.node_id LIMIT 1
     ["<id1>","Item","item-c","Other","other-b","<graph1>","memberOf","memberOf"]
@@ -80,7 +80,7 @@ hook error create edge CompositionError[COMPOSITION_WINDOW_OVERLAP]
 ### edge.create attaching a part to a missing whole
 hook start create edge:memberOf <id1>
 libsql transaction default
-sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
+sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
 sql WITH RECURSIVE seed(origin_key, from_kind, from_id, to_kind, to_id) AS (VALUES (CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT))), ancestry(origin_key, node_kind, node_id) AS (SELECT s.origin_key, s.to_kind, s.to_id FROM seed s UNION SELECT a.origin_key, e.to_kind, e.to_id FROM ancestry a CROSS JOIN "typegraph_edges" e WHERE e.graph_id = ? AND e.deleted_at IS NULL AND (NOT (e.kind = ?) OR e.valid_to IS NULL) AND e.kind = ? AND e.from_kind = a.node_kind AND e.from_id = a.node_id) SELECT DISTINCT a.origin_key FROM ancestry a JOIN seed s ON s.origin_key = a.origin_key AND s.from_kind = a.node_kind AND s.from_id = a.node_id LIMIT 1
     ["<id1>","Item","item-b","Other","other-missing","<graph1>","memberOf","memberOf"]
@@ -98,7 +98,7 @@ hook error create edge EndpointNotFoundError[ENDPOINT_NOT_FOUND]
 ### edge.create attaching an attached part to a missing whole
 hook start create edge:memberOf <id1>
 libsql transaction default
-sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
+sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
 sql WITH RECURSIVE seed(origin_key, from_kind, from_id, to_kind, to_id) AS (VALUES (CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT))), ancestry(origin_key, node_kind, node_id) AS (SELECT s.origin_key, s.to_kind, s.to_id FROM seed s UNION SELECT a.origin_key, e.to_kind, e.to_id FROM ancestry a CROSS JOIN "typegraph_edges" e WHERE e.graph_id = ? AND e.deleted_at IS NULL AND (NOT (e.kind = ?) OR e.valid_to IS NULL) AND e.kind = ? AND e.from_kind = a.node_kind AND e.from_id = a.node_id) SELECT DISTINCT a.origin_key FROM ancestry a JOIN seed s ON s.origin_key = a.origin_key AND s.from_kind = a.node_kind AND s.from_id = a.node_id LIMIT 1
     ["<id1>","Item","item-c","Other","other-missing","<graph1>","memberOf","memberOf"]
