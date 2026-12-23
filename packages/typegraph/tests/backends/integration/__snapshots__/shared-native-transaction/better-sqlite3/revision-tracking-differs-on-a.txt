@@ -17,6 +17,8 @@ trace:
     ["tss_pair_graph_0"]
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( ?, ?, ?, ?, 1, ?, NULL, ?, ? ) ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
     ["tss_pair_graph_0","ScopeItem","r1a1","{\"label\":\"r1a1\"}","<timestamp>","<timestamp>","<timestamp>"]
+  sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "tss_one_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "tss_one_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "tss_one_recorded_clock".revision >= 0 AND "tss_one_recorded_clock".revision < 9007199254740990 AND "tss_one_recorded_clock".recorded_at >= '<timestamp>' AND "tss_one_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "tss_one_recorded_clock".recorded_at) = "tss_one_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "tss_one_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","tss_pair_graph_0","tss_pair_graph_0"]
   sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = revision
     ["tss_pair_graph_0",0,"<timestamp>"]
   sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "tss_one_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "tss_one_revision_origins" origins ON origins.graph_id = ?
@@ -39,12 +41,8 @@ trace:
     ["tss_pair_graph_0"]
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( ?, ?, ?, ?, 1, ?, NULL, ?, ? ) ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
     ["tss_pair_graph_0","ScopeItem","r1a2","{\"label\":\"r1a2\"}","<timestamp>","<timestamp>","<timestamp>"]
-  sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = revision
-    ["tss_pair_graph_0",0,"<timestamp>"]
-  sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "tss_one_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "tss_one_revision_origins" origins ON origins.graph_id = ?
-    ["tss_pair_graph_0","tss_pair_graph_0"]
-  sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "tss_one_recorded_clock".revision < excluded.revision
-    ["tss_pair_graph_0",2,"<timestamp>"]
+  sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "tss_one_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "tss_one_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "tss_one_recorded_clock".revision >= 0 AND "tss_one_recorded_clock".revision < 9007199254740990 AND "tss_one_recorded_clock".recorded_at >= '<timestamp>' AND "tss_one_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "tss_one_recorded_clock".recorded_at) = "tss_one_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "tss_one_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","tss_pair_graph_0","tss_pair_graph_0"]
   sql COMMIT
 
 ## caller-native with a caller savepoint rolled back
@@ -62,12 +60,8 @@ trace:
     ["tss_pair_graph_0"]
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( ?, ?, ?, ?, 1, ?, NULL, ?, ? ) ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
     ["tss_pair_graph_0","ScopeItem","r2a1","{\"label\":\"r2a1\"}","<timestamp>","<timestamp>","<timestamp>"]
-  sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = revision
-    ["tss_pair_graph_0",0,"<timestamp>"]
-  sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "tss_one_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "tss_one_revision_origins" origins ON origins.graph_id = ?
-    ["tss_pair_graph_0","tss_pair_graph_0"]
-  sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "tss_one_recorded_clock".revision < excluded.revision
-    ["tss_pair_graph_0",3,"<timestamp>"]
+  sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "tss_one_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "tss_one_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "tss_one_recorded_clock".revision >= 0 AND "tss_one_recorded_clock".revision < 9007199254740990 AND "tss_one_recorded_clock".recorded_at >= '<timestamp>' AND "tss_one_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "tss_one_recorded_clock".recorded_at) = "tss_one_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "tss_one_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","tss_pair_graph_0","tss_pair_graph_0"]
   sql SAVEPOINT tss_pair
   sql SELECT "tss_one_schema_versions"."version" AS version FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = ? AND "tss_one_schema_versions"."is_active" = 1
     ["tss_pair_graph_0"]
@@ -82,12 +76,8 @@ trace:
     ["tss_pair_graph_0"]
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( ?, ?, ?, ?, 1, ?, NULL, ?, ? ) ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
     ["tss_pair_graph_0","ScopeItem","r2a2","{\"label\":\"r2a2\"}","<timestamp>","<timestamp>","<timestamp>"]
-  sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = revision
-    ["tss_pair_graph_0",0,"<timestamp>"]
-  sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "tss_one_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "tss_one_revision_origins" origins ON origins.graph_id = ?
-    ["tss_pair_graph_0","tss_pair_graph_0"]
-  sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "tss_one_recorded_clock".revision < excluded.revision
-    ["tss_pair_graph_0",4,"<timestamp>"]
+  sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "tss_one_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "tss_one_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "tss_one_recorded_clock".revision >= 0 AND "tss_one_recorded_clock".revision < 9007199254740990 AND "tss_one_recorded_clock".recorded_at >= '<timestamp>' AND "tss_one_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "tss_one_recorded_clock".recorded_at) = "tss_one_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "tss_one_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","tss_pair_graph_0","tss_pair_graph_0"]
   sql COMMIT
 
 ## store-transaction (refusal: A withholds tx.sql, so B has no handle and nothing is written)

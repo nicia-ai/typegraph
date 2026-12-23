@@ -166,6 +166,10 @@ export const sqliteDialect: BuiltinDialectAdapter = {
     return value;
   },
 
+  isOrderedWallTime(column) {
+    return sql`strftime('%Y-%m-%dT%H:%M:%fZ', ${column}) = ${column}`;
+  },
+
   safeNumericConversion(expression) {
     const trimmed = sql`trim(${expression})`;
     const wrapped = sql`'[' || ${trimmed} || ']'`;

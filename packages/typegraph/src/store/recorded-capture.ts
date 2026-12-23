@@ -106,25 +106,19 @@ import {
   withSessionOpener,
 } from "./operation-scope";
 import {
-  allocateRecordedCommit,
   createRecordedGraphLockMemo,
   ensureCaptureIsolationEvidence,
   graphLockReportsIsolation,
+  holdsRecordedGraphWriteLock,
   lockRecordedGraphWrite,
   owesCaptureIsolationEvidence,
   type RecordedGraphLockMemo,
 } from "./recorded-capture/clock";
 import {
   entityKey,
-  flushEdges,
-  flushIdentityAssertions,
-  flushIdentityTransitions,
-  flushNodes,
+  flushRecordedGraph,
   queryConnectedEdgeIds,
-  type TouchedEdge,
   type TouchedEntity,
-  type TouchedIdentityAssertion,
-  type TouchedNode,
 } from "./recorded-capture/flush";
 import {
   assertCapturableBackend,
@@ -263,6 +257,7 @@ type RecordedCaptureSession = Readonly<{
     batchPointRead: BundleVerdictOf<typeof BATCH_POINT_READ>,
     schema: SqlSchema,
     ownsWriteLock: boolean,
+    holdsGraphWriteLock: (graphId: string) => Promise<boolean>,
   ) => Promise<RecordedFlushInstants>;
 }>;
 
@@ -693,6 +688,7 @@ function createRecordedCaptureSession(): RecordedCaptureSession {
       batchPointRead: BundleVerdictOf<typeof BATCH_POINT_READ>,
       schema: SqlSchema,
       ownsWriteLock: boolean,
+      holdsGraphWriteLock: (graphId: string) => Promise<boolean>,
     ): Promise<RecordedFlushInstants> {
       if (sealed) {
         throw new ConfigurationError(
@@ -730,60 +726,23 @@ function createRecordedCaptureSession(): RecordedCaptureSession {
         if (!byGraph.has(graphId)) byGraph.set(graphId, []);
       }
       for (const [graphId, entities] of byGraph) {
-        const recordedCommit = await allocateRecordedCommit(
-          target,
-          schema,
-          graphId,
-          ownsWriteLock,
-          undefined,
-          true,
-        );
         const graphNotes = notesByGraph.get(graphId) ?? [];
+        const recordedCommit = await flushRecordedGraph(
+          target,
+          batchPointRead,
+          schema,
+          {
+            graphId,
+            entities,
+            identityTransitions: graphNotes,
+            holdsGraphWriteLock: await holdsGraphWriteLock(graphId),
+            ownsWriteLock,
+          },
+        );
         recordedByGraph.set(graphId, {
           recordedAt: recordedCommit.instant,
           identityTransitions: graphNotes.length,
         });
-        const nodes = entities.filter(
-          (entity): entity is TouchedNode => entity.entity === "node",
-        );
-        const edges = entities.filter(
-          (entity): entity is TouchedEdge => entity.entity === "edge",
-        );
-        const identityAssertions = entities.filter(
-          (entity): entity is TouchedIdentityAssertion =>
-            entity.entity === "identity",
-        );
-        await flushNodes(
-          target,
-          batchPointRead,
-          schema,
-          graphId,
-          nodes,
-          recordedCommit.revision,
-        );
-        await flushEdges(
-          target,
-          batchPointRead,
-          schema,
-          graphId,
-          edges,
-          recordedCommit.revision,
-        );
-        await flushIdentityAssertions(
-          target,
-          schema,
-          graphId,
-          identityAssertions,
-          recordedCommit.revision,
-        );
-        await flushIdentityTransitions(
-          target,
-          schema,
-          graphId,
-          graphNotes,
-          recordedCommit.revision,
-          recordedCommit.recordedAt,
-        );
       }
       touched.clear();
       forcedGraphRevisions.clear();
@@ -1776,6 +1735,8 @@ export function createRecordedTransactionScope<
             batchPointRead,
             resolvedSchema,
             ownsWriteLock,
+            (graphId) =>
+              holdsRecordedGraphWriteLock(owner, graphId, graphLocks),
           ),
           { dialect: flushTarget.dialect, surface: "capture-flush" },
         );

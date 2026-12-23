@@ -19,7 +19,8 @@
 (* code-point order) and one stale edge-claim row c1. g2 records history   *)
 (* and identity: its writers take the per-graph advisory locks, which      *)
 (* serialize them, so their row locks are left out. The `nodes` and        *)
-(* `edges` tables are shared by every graph.                               *)
+(* `edges` tables are shared by every graph, and so is `recorded_nodes`,  *)
+(* which stands for the history tables.                                    *)
 (*                                                                         *)
 (* Conflicts are PostgreSQL's (Explicit Locking, section 13.3: table 13.2  *)
 (* "Conflicting Lock Modes" for tables, table 13.3 "Conflicting Row-Level  *)
@@ -256,13 +257,27 @@ RecordedPositions ==
   IF Mutant = "identity-before-graph-write"
     THEN << Identity("g2"), GraphWrite("g2") >>
     ELSE << GraphWrite("g2"), Identity("g2") >>
+(* One statement takes the clock lock and writes the history rows, so its  *)
+(* history table lock is held while it waits for the clock.                *)
 RecordedNodeCreate ==
   << SchemaShare("g2") >> \o RecordedPositions
-    \o << TableLock("nodes", RowExclusive), RecordedClock("g2") >>
+    \o << TableLock("nodes", RowExclusive),
+          TableLock("recorded_nodes", RowExclusive), RecordedClock("g2") >>
+(* The clock lock in its own statement, before the history rows: a commit  *)
+(* too large for one statement, and every writer of an earlier release.    *)
 RecordedNodeDelete ==
   << SchemaShare("g2"), GraphWrite("g2"), Identity("g2"),
      TableLock("nodes", RowShare), TableLock("edges", RowExclusive),
-     TableLock("nodes", RowExclusive), RecordedClock("g2") >>
+     TableLock("nodes", RowExclusive), RecordedClock("g2"),
+     TableLock("recorded_nodes", RowExclusive) >>
+(* A store of the same graph that tracks revisions without history takes   *)
+(* the clock without the graph-write lock. Holding the clock, it must not  *)
+(* lock a history table against the writers waiting for it.                *)
+LiveRevisionWrite ==
+  << SchemaShare("g2"), TableLock("nodes", RowExclusive), RecordedClock("g2") >>
+    \o IF Mutant = "clock-holder-drains-history"
+         THEN << TableLock("recorded_nodes", ShareRowExclusive) >>
+         ELSE << >>
 
 (* The schema commit that first enables identity: it drains node writers   *)
 (* with a SHARE lock while it holds the schema row.                        *)
@@ -293,7 +308,7 @@ FamilyNames ==
   { "FusedNodeCreate", "FusedNodeCreateOther", "FusedEdgeCreate",
     "NodeUpdateBatch", "NodeHardDeleteBatch", "NodeHardDeleteBatchReversed",
     "EdgeBatchDescending", "EdgeBatchAscending", "EdgeBatchSplit", "RecordedNodeCreate",
-    "RecordedNodeDelete", "IdentityEnablement", "ProvenanceClaim",
+    "RecordedNodeDelete", "LiveRevisionWrite", "IdentityEnablement", "ProvenanceClaim",
     "ProvenanceClaimOther", "Clear", "ClaimedNodeBatch", "ClaimedNodeBatchContender",
     "ClaimedNodeSingleton", "ClaimedNodeCallback", "ClaimedNodeDisjoint" }
 
@@ -311,6 +326,7 @@ Program(family) ==
     [] family = "EdgeBatchSplit" -> EdgeBatchSplit
     [] family = "RecordedNodeCreate" -> RecordedNodeCreate
     [] family = "RecordedNodeDelete" -> RecordedNodeDelete
+    [] family = "LiveRevisionWrite" -> LiveRevisionWrite
     [] family = "IdentityEnablement" -> IdentityEnablement
     [] family = "ProvenanceClaim" -> ProvenanceClaim("g2")
     [] family = "ProvenanceClaimOther" -> ProvenanceClaim("g1")

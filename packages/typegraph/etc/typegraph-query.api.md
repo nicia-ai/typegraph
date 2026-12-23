@@ -198,6 +198,7 @@ export type AssignableNodeKinds<G extends GraphDef, K extends string> = true ext
 type BackendCapabilities = Readonly<{
     recordedAnchorLookup?: boolean;
     recordedAnchorPruning?: boolean;
+    recordedCommit?: RecordedCommitExecution;
     durableStoreOperations?: boolean;
     execution: Readonly<{
         interactiveTransactions: boolean;
@@ -3948,6 +3949,9 @@ type RecordContributionMaterializationParams = Readonly<{
 
 // @public (undocumented)
 const RECORDED_INSTANT_BRAND: unique symbol;
+
+// @public
+type RecordedCommitExecution = "per-step" | "atomic-clock" | "single-statement";
 
 // @public
 type RecordedInstant = string & {

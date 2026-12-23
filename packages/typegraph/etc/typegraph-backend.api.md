@@ -496,6 +496,7 @@ export type AtomicTransportRollbackCase<TSnapshot> = Readonly<{
 export type BackendCapabilities = Readonly<{
     recordedAnchorLookup?: boolean;
     recordedAnchorPruning?: boolean;
+    recordedCommit?: RecordedCommitExecution;
     durableStoreOperations?: boolean;
     execution: Readonly<{
         interactiveTransactions: boolean;
@@ -1941,6 +1942,7 @@ export interface DialectAdapter {
     readonly initializePath: (this: void, nodeId: SqlFragment) => SqlFragment;
     readonly inList: (this: void, left: SqlFragment, values: readonly unknown[], negated: boolean) => SqlFragment;
     readonly inListParameter: (this: void, left: SqlFragment, packedValues: SqlFragment, options: InListParameterOptions) => SqlFragment;
+    readonly isOrderedWallTime: (this: void, column: SqlFragment) => SqlFragment;
     readonly jsonArrayContains: (this: void, column: SqlFragment, value: unknown) => SqlFragment;
     readonly jsonArrayContainsAll: (this: void, column: SqlFragment, values: readonly unknown[]) => SqlFragment;
     readonly jsonArrayContainsAny: (this: void, column: SqlFragment, values: readonly unknown[]) => SqlFragment;
@@ -3732,6 +3734,9 @@ export const RECORDED_REVISION_ORIGINS: {
         }];
     }];
 };
+
+// @public
+export type RecordedCommitExecution = "per-step" | "atomic-clock" | "single-statement";
 
 // @public
 export type RecordedInstant = string & {

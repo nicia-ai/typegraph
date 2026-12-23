@@ -27,21 +27,34 @@ import { isPresent } from "../../utils/presence";
 import { getEdgeRowsByIds } from "../edge-fetch";
 import { getNodeRowsByIds } from "../node-fetch";
 import type { OperationBackend } from "../operation-scope";
-import { allocateRecordedCommit } from "./clock";
+import {
+  type AllocatedRecordedCommit,
+  allocateRecordedCommit,
+  commitRecordedGraph,
+  commitsRecordedRowsWithClock,
+} from "./clock";
+import {
+  closeIntervalsStatement,
+  type CommitEntry,
+  NO_COMMIT_ENTRIES,
+  openIntervalsStatement,
+} from "./commit-statements";
 import { executeStatement } from "./guards";
 import {
-  insertRecordedEdgeRows,
-  insertRecordedIdentityAssertionRows,
-  insertRecordedNodeRows,
+  RECORDED_EDGES,
+  RECORDED_IDENTITY_ASSERTIONS,
+  RECORDED_NODES,
   recordedEdgeChunkSize,
   recordedIdentityAssertionChunkSize,
   recordedIdentityTransitionChunkSize,
+  recordedImage,
   type RecordedInsert,
   recordedNodeChunkSize,
   type RecordedOperation,
+  type RecordedRelation,
 } from "./relations";
 
-export type TouchedNode = Readonly<{
+type TouchedNode = Readonly<{
   entity: "node";
   graphId: string;
   kind: string;
@@ -52,14 +65,14 @@ export type TouchedNode = Readonly<{
   afterImage?: NodeRow | undefined;
 }>;
 
-export type TouchedEdge = Readonly<{
+type TouchedEdge = Readonly<{
   entity: "edge";
   graphId: string;
   id: string;
   afterImage?: EdgeRow | undefined;
 }>;
 
-export type TouchedIdentityAssertion = Readonly<{
+type TouchedIdentityAssertion = Readonly<{
   entity: "identity";
   graphId: string;
   id: string;
@@ -92,23 +105,22 @@ export function entityKey(entity: TouchedEntity): string {
  */
 async function closeOpenReturning(
   target: OperationBackend,
-  table: SqlFragment,
+  schema: SqlSchema,
+  relation: Pick<RecordedRelation<never>, "name" | "table">,
   graphId: string,
   ids: readonly string[],
   recordedRevision: number,
   kind?: string,
 ): Promise<ReadonlyMap<string, boolean>> {
-  const kindFilter = kind === undefined ? sql`` : sql`AND kind = ${kind}`;
   const rows = await target.execute<ClosedRow>(
-    asCompiledWriteRowsSql(sql`
-      UPDATE ${table}
-      SET recorded_to = ${recordedRevision}
-      WHERE graph_id = ${graphId}
-        ${kindFilter}
-        AND recorded_to = ${RECORDED_MAX_REVISION}
-        AND id IN (${sqlValueList(ids)})
-      RETURNING id, deleted_at
-    `),
+    asCompiledWriteRowsSql(
+      closeIntervalsStatement(schema, relation, {
+        graphId,
+        kind,
+        ids,
+        revision: recordedRevision,
+      }),
+    ),
   );
   return new Map(rows.map((row) => [row.id, isPresent(row.deleted_at)]));
 }
@@ -161,12 +173,26 @@ function recordedInsertsFor<
   closed: ReadonlyMap<string, boolean>,
 ): readonly RecordedInsert<Row>[] {
   return [...afterById.values()].map((row) => ({
-    row,
+    ...recordedImage(row),
     operation: recordedOp(closed.has(row.id), closed.get(row.id) ?? false, row),
   }));
 }
 
-export async function flushNodes(
+async function openIntervals<Row>(
+  target: OperationBackend,
+  schema: SqlSchema,
+  relation: RecordedRelation<Row>,
+  opened: readonly RecordedInsert<Row>[],
+  recordedRevision: number,
+): Promise<void> {
+  if (opened.length === 0) return;
+  await executeStatement(
+    target,
+    openIntervalsStatement(schema, relation, opened, recordedRevision),
+  );
+}
+
+async function flushNodes(
   target: OperationBackend,
   batchPointRead: BundleVerdictOf<typeof BATCH_POINT_READ>,
   schema: SqlSchema,
@@ -180,7 +206,8 @@ export async function flushNodes(
       const ids = entityChunk.map((entity) => entity.id);
       const closed = await closeOpenReturning(
         target,
-        schema.recordedNodesTable,
+        schema,
+        RECORDED_NODES,
         graphId,
         ids,
         recordedRevision,
@@ -189,9 +216,10 @@ export async function flushNodes(
       const afterById = await resolveAfterImages(entityChunk, (missing) =>
         getNodeRowsByIds(target, batchPointRead, graphId, kind, missing),
       );
-      await insertRecordedNodeRows(
+      await openIntervals(
         target,
-        schema.recordedNodesTable,
+        schema,
+        RECORDED_NODES,
         recordedInsertsFor(afterById, closed),
         recordedRevision,
       );
@@ -199,7 +227,7 @@ export async function flushNodes(
   }
 }
 
-export async function flushEdges(
+async function flushEdges(
   target: OperationBackend,
   batchPointRead: BundleVerdictOf<typeof BATCH_POINT_READ>,
   schema: SqlSchema,
@@ -212,7 +240,8 @@ export async function flushEdges(
     const ids = entityChunk.map((entity) => entity.id);
     const closed = await closeOpenReturning(
       target,
-      schema.recordedEdgesTable,
+      schema,
+      RECORDED_EDGES,
       graphId,
       ids,
       recordedRevision,
@@ -220,9 +249,10 @@ export async function flushEdges(
     const afterById = await resolveAfterImages(entityChunk, (missing) =>
       getEdgeRowsByIds(target, batchPointRead, graphId, missing),
     );
-    await insertRecordedEdgeRows(
+    await openIntervals(
       target,
-      schema.recordedEdgesTable,
+      schema,
+      RECORDED_EDGES,
       recordedInsertsFor(afterById, closed),
       recordedRevision,
     );
@@ -247,7 +277,7 @@ async function getIdentityAssertionRowsByIds(
   return new Map(rows.map((row) => [row.id, row] as const));
 }
 
-export async function flushIdentityAssertions(
+async function flushIdentityAssertions(
   target: OperationBackend,
   schema: SqlSchema,
   graphId: string,
@@ -260,7 +290,8 @@ export async function flushIdentityAssertions(
     const ids = entityChunk.map((entity) => entity.id);
     const closed = await closeOpenReturning(
       target,
-      schema.recordedIdentityAssertionsTable,
+      schema,
+      RECORDED_IDENTITY_ASSERTIONS,
       graphId,
       ids,
       recordedRevision,
@@ -271,9 +302,10 @@ export async function flushIdentityAssertions(
     // A hard deletion closes the prior recorded row without leaving a current
     // after-image; the insert below is then empty and the UPDATE above is the
     // complete capture.
-    await insertRecordedIdentityAssertionRows(
+    await openIntervals(
       target,
-      schema.recordedIdentityAssertionsTable,
+      schema,
+      RECORDED_IDENTITY_ASSERTIONS,
       recordedInsertsFor(afterById, closed),
       recordedRevision,
     );
@@ -286,7 +318,7 @@ export async function flushIdentityAssertions(
  * no prior open row to close and no `op` classification — a transition is
  * pure history from the moment it exists, so this is a plain chunked INSERT.
  */
-export async function flushIdentityTransitions(
+async function flushIdentityTransitions(
   target: OperationBackend,
   schema: SqlSchema,
   graphId: string,
@@ -321,6 +353,176 @@ export async function flushIdentityTransitions(
       ),
     );
   }
+}
+
+/**
+ * The most entities one commit statement carries. The engine's cost to plan
+ * the statement grows faster than its rows, while the chunked statements it
+ * replaces cost the same round trips whatever the count. Measured on PostgreSQL
+ * 18 over loopback, where a round trip is cheapest, committing updates of one
+ * node kind: the single statement wins at 4 entities, ties at 8, and takes
+ * 1.2 times as long at 16 and 1.5 times at 32.
+ */
+const FUSED_COMMIT_ENTITIES_MAX = 8;
+
+/** One graph's captured writes, as a capture scope hands them to the flush. */
+export type RecordedGraphFlush = Readonly<{
+  graphId: string;
+  entities: readonly TouchedEntity[];
+  identityTransitions: readonly IdentityTransitionNote[];
+  /** See {@link holdsRecordedGraphWriteLock}. */
+  holdsGraphWriteLock: boolean;
+  /** Whether the transaction already owns SQLite's writer slot. */
+  ownsWriteLock: boolean;
+}>;
+
+type TouchedByRelation = Readonly<{
+  nodes: readonly TouchedNode[];
+  edges: readonly TouchedEdge[];
+  identity: readonly TouchedIdentityAssertion[];
+}>;
+
+function commitEntry<Row>(
+  entity: Readonly<{ id: string; kind?: string; afterImage?: Row | undefined }>,
+): CommitEntry<Row> {
+  const { id, kind, afterImage } = entity;
+  if (afterImage !== undefined) return { image: recordedImage(afterImage) };
+  return {
+    image: undefined,
+    key: { id, ...(kind === undefined ? {} : { kind }) },
+  };
+}
+
+/** Attaches the after-image to every entity whose live write returned none. */
+async function withAfterImages<
+  Entity extends Readonly<{ id: string; afterImage?: unknown }>,
+>(
+  entities: readonly Entity[],
+  readMissing: (
+    ids: readonly string[],
+  ) => Promise<ReadonlyMap<string, NonNullable<Entity["afterImage"]>>>,
+): Promise<readonly Entity[]> {
+  const missing = entities.filter((entity) => entity.afterImage === undefined);
+  if (missing.length === 0) return entities;
+  const rows = await readMissing(missing.map((entity) => entity.id));
+  return entities.map((entity) => {
+    const afterImage = entity.afterImage ?? rows.get(entity.id);
+    return afterImage === undefined ? entity : { ...entity, afterImage };
+  });
+}
+
+async function resolveTouched(
+  target: OperationBackend,
+  batchPointRead: BundleVerdictOf<typeof BATCH_POINT_READ>,
+  schema: SqlSchema,
+  graphId: string,
+  touched: TouchedByRelation,
+): Promise<TouchedByRelation> {
+  const nodes: TouchedNode[] = [];
+  for (const [kind, group] of groupNodesByKind(touched.nodes)) {
+    nodes.push(
+      ...(await withAfterImages(group, (missing) =>
+        getNodeRowsByIds(target, batchPointRead, graphId, kind, missing),
+      )),
+    );
+  }
+  return {
+    nodes,
+    edges: await withAfterImages(touched.edges, (missing) =>
+      getEdgeRowsByIds(target, batchPointRead, graphId, missing),
+    ),
+    identity: await withAfterImages(touched.identity, (missing) =>
+      getIdentityAssertionRowsByIds(target, schema, graphId, missing),
+    ),
+  };
+}
+
+/**
+ * Writes one graph's recorded commit: one revision for everything the
+ * transaction changed in it, and the history rows stamped with it.
+ *
+ * On an engine that can fuse the steps a small commit is one statement. When
+ * that statement does not apply it has written nothing, and the whole
+ * portable sequence runs in its place.
+ */
+export async function flushRecordedGraph(
+  target: OperationBackend,
+  batchPointRead: BundleVerdictOf<typeof BATCH_POINT_READ>,
+  schema: SqlSchema,
+  flush: RecordedGraphFlush,
+): Promise<AllocatedRecordedCommit> {
+  const { graphId, entities, holdsGraphWriteLock } = flush;
+  let touched: TouchedByRelation = {
+    nodes: entities.filter((entity) => entity.entity === "node"),
+    edges: entities.filter((entity) => entity.entity === "edge"),
+    identity: entities.filter((entity) => entity.entity === "identity"),
+  };
+  const fusesRows =
+    commitsRecordedRowsWithClock(target) &&
+    entities.length <= FUSED_COMMIT_ENTITIES_MAX;
+  if (fusesRows) {
+    touched = await resolveTouched(
+      target,
+      batchPointRead,
+      schema,
+      graphId,
+      touched,
+    );
+  }
+  const { commit, wroteEntries } = await commitRecordedGraph(
+    target,
+    schema,
+    graphId,
+    {
+      entries:
+        fusesRows ?
+          {
+            nodes: touched.nodes.map((node) => commitEntry(node)),
+            edges: touched.edges.map((edge) => commitEntry(edge)),
+            identity: touched.identity.map((assertion) =>
+              commitEntry(assertion),
+            ),
+          }
+        : NO_COMMIT_ENTRIES,
+      holdsGraphWriteLock,
+      ownsWriteLock: flush.ownsWriteLock,
+    },
+  );
+  if (!wroteEntries) {
+    const { revision } = commit;
+    await flushNodes(
+      target,
+      batchPointRead,
+      schema,
+      graphId,
+      touched.nodes,
+      revision,
+    );
+    await flushEdges(
+      target,
+      batchPointRead,
+      schema,
+      graphId,
+      touched.edges,
+      revision,
+    );
+    await flushIdentityAssertions(
+      target,
+      schema,
+      graphId,
+      touched.identity,
+      revision,
+    );
+  }
+  await flushIdentityTransitions(
+    target,
+    schema,
+    graphId,
+    flush.identityTransitions,
+    commit.revision,
+    commit.recordedAt,
+  );
+  return commit;
 }
 
 async function closeOpenByKind(

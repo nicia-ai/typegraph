@@ -199,6 +199,14 @@ export interface DialectAdapter {
    * value unchanged.
    */
   readonly dateValue: (this: void, value: SqlFragment) => SqlFragment;
+  /**
+   * Whether a stored wall-time column holds an instant the engine orders by
+   * time against the canonical text TypeGraph binds. PostgreSQL stores a
+   * `timestamptz`, which is one unless it is infinite. SQLite stores text,
+   * which orders by time only when it is the canonical form. A false answer
+   * means the statement must not decide on the value, not that it is invalid.
+   */
+  readonly isOrderedWallTime: (this: void, column: SqlFragment) => SqlFragment;
   /** Converts strict finite decimal text to a number, returning SQL NULL otherwise. */
   readonly safeNumericConversion: (
     this: void,

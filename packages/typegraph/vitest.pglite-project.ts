@@ -89,6 +89,7 @@ export const PGLITE_TEST_FILES = [
   "tests/provenance-lock-order.test.ts",
   "tests/provenance-write-fence-profiles.test.ts",
   "tests/recorded-capture-write-parity.test.ts",
+  "tests/recorded-commit-oracle-pglite.test.ts",
   "tests/recorded-time-transaction-threading.test.ts",
   "tests/release-uniques-by-owner-chunking.test.ts",
   "tests/root-command-port-captures-execute.test.ts",

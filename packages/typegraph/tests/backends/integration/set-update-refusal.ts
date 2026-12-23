@@ -31,10 +31,12 @@ import {
 import { rowPropsToObject } from "../../../src/backend/types";
 import { computeUniqueKey } from "../../../src/constraints";
 import { TransactionDoomedError } from "../../../src/errors";
+import type { CompiledRowsSql } from "../../../src/query/sql-intent";
 import { buildKindRegistry } from "../../../src/registry";
 import { uniquenessClaimAxis } from "../../../src/store/claims/axis";
 import { requireDefined } from "../../../src/utils/presence";
 import { createGate } from "../../concurrency-utils";
+import { advancesRevisionClock } from "./revision-clock-statement";
 import { type IntegrationTestContext } from "./test-context";
 import {
   callerTransactionBackendOn,
@@ -419,13 +421,12 @@ export function registerSetUpdateRefusalIntegrationTests(
             const target = root.adoptTransaction(native);
             const executeStatement = requireDefined(target.executeStatement);
             return deriveBackend(target, {
+              execute: <T>(statement: CompiledRowsSql) =>
+                fail && advancesRevisionClock(statement) ?
+                  Promise.reject<readonly T[]>(failure)
+                : target.execute<T>(statement),
               executeStatement: (statement) =>
-                (
-                  fail &&
-                  JSON.stringify(statement).includes(
-                    "revision = excluded.revision",
-                  )
-                ) ?
+                fail && advancesRevisionClock(statement) ?
                   Promise.reject(failure)
                 : executeStatement(statement),
             });

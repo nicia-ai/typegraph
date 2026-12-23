@@ -184,6 +184,11 @@ const MUTANTS: readonly MutantExpectation[] = [
     config: "LockOrderWriters.cfg",
   },
   {
+    mutant: "clock-holder-drains-history",
+    rule: "a clock holder takes no history table lock that conflicts with a commit waiting for the clock",
+    config: "LockOrderWriters.cfg",
+  },
+  {
     mutant: "clear-drain-blocks",
     rule: "clear() takes its table locks NOWAIT",
     config: "LockOrderClear.cfg",

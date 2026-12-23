@@ -40,6 +40,7 @@ export type AnySqliteDatabase = BaseSQLiteDatabase<"sync" | "async", unknown>;
 type BackendCapabilities = Readonly<{
     recordedAnchorLookup?: boolean;
     recordedAnchorPruning?: boolean;
+    recordedCommit?: RecordedCommitExecution;
     durableStoreOperations?: boolean;
     execution: Readonly<{
         interactiveTransactions: boolean;
@@ -5762,6 +5763,9 @@ type RecordContributionMaterializationParams = Readonly<{
     materializedAt: string | undefined;
     error: string | undefined;
 }>;
+
+// @public
+type RecordedCommitExecution = "per-step" | "atomic-clock" | "single-statement";
 
 // @public
 type RecordedRelationDdl = Readonly<{

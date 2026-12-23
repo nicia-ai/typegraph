@@ -283,6 +283,16 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
     keyedBy: "other",
     reason: "KindRegistry.",
   },
+  "store/recorded-capture/commit-statements.ts#STATEMENTS": {
+    keyedBy: "other",
+    reason:
+      "SqlSchema: the recorded-commit statement templates spelled over one Store's tables. A template holds text and value readers, no transaction state.",
+  },
+  "store/recorded-capture/commit-statements.ts#LOCK_EXPRESSION_IDS": {
+    keyedBy: "other",
+    reason:
+      "A fence dialect's lock-expression function, numbered so a statement cache key can name it.",
+  },
   "store/recorded-capture/write-touch.ts#surfaces": {
     keyedBy: "other",
     reason:
