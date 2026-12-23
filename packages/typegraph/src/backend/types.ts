@@ -4107,7 +4107,11 @@ export type GraphBackend = Readonly<{
     params: readonly unknown[],
   ) => Promise<readonly T[]>;
 
-  /** Compile a TypeGraph `SqlFragment` to `{ sql, params }` without executing. */
+  /**
+   * Compile a TypeGraph `SqlFragment` to `{ sql, params }` without executing.
+   * Must depend on the fragment alone: the text it returns is reused for later
+   * queries of the same shape with other values.
+   */
   compileSql?: (
     this: void,
     query: SqlFragment,

@@ -152,6 +152,7 @@ function resultKey(name: string): string {
 }
 
 function foldAsciiCase(name: string): string {
+  if (!/[A-Z]/u.test(name)) return name;
   return name.replaceAll(/[A-Z]/gu, (letter) => letter.toLowerCase());
 }
 

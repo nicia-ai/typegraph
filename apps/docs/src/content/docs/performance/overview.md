@@ -986,6 +986,17 @@ Compilation is pure, in-memory string-building with no I/O, so both fallbacks ar
 database round-trip dominates either way. Worth knowing if you are profiling a vector query and
 expecting the compile-once behavior described above — that is the one shape where it does not apply.
 
+### Ad-hoc Queries
+
+A query built with `store.query()` on every call does not compile on every call. TypeGraph lifts the
+values out of the query and keeps the compiled remainder with the Store, so the first query of a
+shape compiles and later ones with other values reuse its SQL. Aliases, kinds, fields, operators,
+`limit()` and whether a list is empty all belong to the shape. On PostgreSQL the length of a literal
+`in()` list does too. A Store keeps the most recently used shapes.
+
+Queries that use vector or full-text predicates, `param()` references, recorded-time reads,
+checked reads and relations compile per query instance. Use `.prepare()` to reuse those that support it.
+
 ### Prepared Queries
 
 For hot paths that execute the same query shape with different values, `.prepare()` builds and
@@ -1009,8 +1020,9 @@ await byIds.execute({ ids: ["a", "b", "c"] });
 await byIds.execute({ ids: ["d"] }); // same compiled statement
 ```
 
-Best for: validating a query shape once, then reusing it with different parameter values. The saved
-compilation is real but small — the database round-trip still dominates.
+Best for: validating a query shape once, then reusing it with different parameter values. An ad-hoc
+query of a repeated shape already skips compilation, so what `.prepare()` saves over it is building
+and analyzing the query.
 
 See [Prepared Queries](/queries/execute#prepared-queries) for usage details.
 
