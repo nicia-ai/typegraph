@@ -219,7 +219,7 @@ export const postgresDialect: BuiltinDialectAdapter = {
   },
 
   isOrderedWallTime(column) {
-    return sql`isfinite(${column})`;
+    return sql`isfinite(CAST(${column} AS timestamptz))`;
   },
 
   safeNumericConversion(expression) {

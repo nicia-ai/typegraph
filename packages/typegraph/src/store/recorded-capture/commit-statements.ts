@@ -7,7 +7,6 @@
  * runs on every commit are the same few texts, which is also what lets a
  * driver keep them prepared.
  */
-import { getOrCreateLru } from "../../backend/drizzle/execution/lru";
 import { type EdgeRow, type NodeRow } from "../../backend/types";
 import {
   RECORDED_FIRST_REVISION,
@@ -27,6 +26,7 @@ import {
   type SqlTemplate,
   type SqlTemplateSlot,
 } from "../../query/sql-fragment";
+import { getOrCreateLru } from "../../utils/lru";
 import {
   OPEN_REVISION_SQL,
   RECORDED_EDGES,

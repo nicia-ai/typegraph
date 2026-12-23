@@ -7,10 +7,8 @@ sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version",
     ["<graph1>","Item","<id1>","{\"name\":\"new\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end create node:Item <id1> written
 => ok
@@ -25,10 +23,8 @@ sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version",
     ["<graph1>","Item","item-new","{\"name\":\"new\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end create node:Item item-new written
 => ok
@@ -43,10 +39,8 @@ sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version",
     ["<graph1>","Item","item-new","{\"name\":\"new\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end create node:Item item-new written
 => ok
@@ -67,10 +61,8 @@ sql UPDATE "typegraph_nodes" SET "props" = $1, "updated_at" = $2, "version" = "v
     ["{\"name\":\"item-dead\"}","<timestamp>","<timestamp>","<graph1>","Item","item-dead",1,"{\"name\":\"item-dead\"}"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end create node:Item item-dead written
 => ok
@@ -99,10 +91,8 @@ sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version",
     ["<graph1>","Item","other-a","{\"name\":\"cross\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end create node:Item other-a written
 => ok
@@ -141,10 +131,8 @@ sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version",
     ["<graph1>","Item","<id1>","{\"name\":\"fence-miss\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end create node:Item <id1> written
 fault not reached: the next statement misses its schema fence
@@ -163,10 +151,8 @@ sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version",
     ["<graph1>","Item","<id1>","{\"name\":\"bulk-1\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","Item","<id2>","{\"name\":\"bulk-2\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok
 revision +1
@@ -191,10 +177,8 @@ sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version",
     ["<graph1>","Item","bulk-1","{\"name\":\"bulk-1\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","Item","bulk-2","{\"name\":\"bulk-2\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok
 revision +1
@@ -207,10 +191,8 @@ sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version",
     ["<graph1>","Item","<id1>","{\"name\":\"bulk-1\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","Item","<id2>","{\"name\":\"bulk-2\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok
 revision +1
@@ -235,10 +217,8 @@ sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version",
     ["<graph1>","Item","bulk-1","{\"name\":\"bulk-1\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","Item","bulk-2","{\"name\":\"bulk-2\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok
 revision +1
@@ -254,10 +234,8 @@ sql UPDATE "typegraph_nodes" SET "props" = $1, "updated_at" = $2, "version" = "v
     ["{\"name\":\"renamed\"}","<timestamp>","<graph1>","Item","item-a",1,"{\"name\":\"item-a\"}"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end update node:Item item-a written
 => ok
@@ -288,10 +266,8 @@ sql UPDATE "typegraph_nodes" SET "props" = $1, "updated_at" = $2, "version" = "v
     ["{\"name\":\"renamed\"}","<timestamp>","<graph1>","Item","item-a",1,"{\"name\":\"item-a\"}"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end update node:Item item-a written
 => ok
@@ -322,10 +298,8 @@ sql UPDATE "typegraph_nodes" SET "props" = $1, "updated_at" = $2, "version" = "v
     ["{\"name\":\"upserted\"}","<timestamp>","<graph1>","Item","item-a",1,"{\"name\":\"item-a\"}"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end update node:Item item-a written
 => ok
@@ -342,10 +316,8 @@ sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version",
     ["<graph1>","Item","item-new","{\"name\":\"upserted\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end create node:Item item-new written
 => ok
@@ -364,10 +336,8 @@ sql UPDATE "typegraph_nodes" SET "props" = $1, "updated_at" = $2, "version" = "v
     ["{\"name\":\"item-dead\"}","<timestamp>","<timestamp>","<graph1>","Item","item-dead",1,"{\"name\":\"item-dead\"}"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end update node:Item item-dead written
 => ok
@@ -396,10 +366,8 @@ sql UPDATE "typegraph_nodes" SET "props" = $1, "updated_at" = $2, "version" = "v
     ["{\"name\":\"upserted\"}","<timestamp>","<graph1>","Item","item-a",1,"{\"name\":\"item-a\"}"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end update node:Item item-a written
 => ok
@@ -419,10 +387,8 @@ sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version",
     ["<graph1>","Item","item-new","{\"name\":\"item-new\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql WITH "schema_fence" AS MATERIALIZED ( SELECT "typegraph_schema_versions"."version" FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."version" = $2 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE ), "graph_write_lock" AS MATERIALIZED ( SELECT pg_advisory_xact_lock(hashtext($3), hashtext($4)) AS "lock_token" FROM "schema_fence" ) SELECT TRUE AS "fence_acquired", current_setting('transaction_isolation') AS "transaction_isolation" FROM "graph_write_lock"
     ["<graph1>",1,"typegraph:recorded-graph-write","<graph1>"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
@@ -435,10 +401,8 @@ sql UPDATE "typegraph_nodes" SET "props" = $1, "updated_at" = $2, "version" = "v
     ["{\"name\":\"second\"}","<timestamp>","<graph1>","Item","item-a",2,"{\"name\":\"first\"}"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",3,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok
 revision +2
@@ -457,10 +421,8 @@ sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version",
     ["<graph1>","Item","item-new","{\"name\":\"item-new\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql WITH "schema_fence" AS MATERIALIZED ( SELECT "typegraph_schema_versions"."version" FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."version" = $2 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE ), "graph_write_lock" AS MATERIALIZED ( SELECT pg_advisory_xact_lock(hashtext($3), hashtext($4)) AS "lock_token" FROM "schema_fence" ) SELECT TRUE AS "fence_acquired", current_setting('transaction_isolation') AS "transaction_isolation" FROM "graph_write_lock"
     ["<graph1>",1,"typegraph:recorded-graph-write","<graph1>"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
@@ -469,10 +431,8 @@ sql WITH "expected_updates" ("id", "props", "expected_version", "expected_props"
     ["item-a","{\"name\":\"upserted\"}",1,"{\"name\":\"item-a\"}","<graph1>","Item","<timestamp>","<graph1>","Item",1]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",3,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok
 revision +2
@@ -493,10 +453,8 @@ sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version",
     ["<graph1>","Item","item-new","{\"name\":\"item-new\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
@@ -505,10 +463,8 @@ sql WITH "expected_updates" ("id", "props", "expected_version", "expected_props"
     ["item-a","{\"name\":\"replaced\"}",1,"{\"name\":\"item-a\"}","<graph1>","Item","<timestamp>","<graph1>","Item",1]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",3,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok
 revision +2
@@ -522,10 +478,8 @@ sql WITH "tg_set_keys" AS NOT MATERIALIZED ( SELECT DISTINCT CAST($1 AS TEXT) AS
     ["<graph1>","Item","<graph1>","Item","<timestamp>","<timestamp>","item-a","{\"name\":\"swapped\"}","<timestamp>","\"item-a\""]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook bulk-end compareAndSet node:Item affected=1
 => ok applied
@@ -552,10 +506,8 @@ sql WITH "tg_set_keys" AS NOT MATERIALIZED ( SELECT DISTINCT CAST($1 AS TEXT) AS
     ["<graph1>","Item","<graph1>","Item","<timestamp>","<timestamp>","item-a","{\"name\":\"set-updated\"}","<timestamp>"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook bulk-end updateWhere node:Item affected=1
 => ok affected=1
@@ -588,10 +540,8 @@ sql UPDATE "typegraph_nodes" SET "deleted_at" = $1 WHERE "typegraph_nodes"."grap
     ["<timestamp>","<graph1>","Item","item-c"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end delete node:Item item-c written
 => ok
@@ -633,10 +583,8 @@ sql UPDATE "typegraph_nodes" SET "deleted_at" = $1 WHERE "typegraph_nodes"."grap
     ["<timestamp>","<graph1>","Item","item-c"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok
 revision +1
@@ -676,10 +624,8 @@ sql DELETE FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "t
     ["<graph1>","Item","item-c"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end delete node:Item item-c unknown
 => ok
@@ -709,10 +655,8 @@ sql DELETE FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "t
     ["<graph1>","Item","item-c"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok
 revision +1
@@ -740,10 +684,8 @@ sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_
     ["<graph1>","<id1>","link","Item","item-c","Item","item-b","{\"label\":\"fresh\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","Item","item-c","<graph1>","Item","item-b"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end create edge:link <id1> written
 => ok
@@ -760,10 +702,8 @@ sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_
     ["<graph1>","link-new","link","Item","item-c","Item","item-b","{\"label\":\"fresh\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","Item","item-c","<graph1>","Item","item-b"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end create edge:link link-new written
 => ok
@@ -832,10 +772,8 @@ sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_
     ["<graph1>","<id1>","link","Item","item-a","Item","item-b","{\"label\":\"live\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","Item","item-a","<graph1>","Item","item-b"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end create edge:link <id1> written
 => ok
@@ -850,10 +788,8 @@ sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_
     ["<graph1>","<id1>","link","Item","item-a","Item","item-c","{\"label\":\"second\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","Item","item-a","<graph1>","Item","item-c"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end create edge:link <id1> written
 => ok
@@ -909,10 +845,8 @@ sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_
     ["<graph1>","<id1>","link","Item","item-c","Item","item-b","{\"label\":\"bulk-1\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","<id2>","link","Item","item-b","Item","item-c","{\"label\":\"bulk-2\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok
 revision +1
@@ -939,10 +873,8 @@ sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_
     ["<graph1>","<id1>","link","Item","item-c","Item","item-b","{\"label\":\"bulk-1\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","<id2>","link","Item","item-b","Item","item-c","{\"label\":\"bulk-2\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok
 revision +1
@@ -960,10 +892,8 @@ sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2 WHERE "typegrap
     ["{\"label\":\"renamed\"}","<timestamp>","<graph1>","link-live","link"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end update edge:link link-live written
 => ok
@@ -988,10 +918,8 @@ sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2, "valid_to" = N
     ["{\"label\":\"renamed\"}","<timestamp>","<graph1>","link-live","link"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end update edge:link link-live written
 => ok
@@ -1025,10 +953,8 @@ sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_
     ["<graph1>","link-new","link","Item","item-c","Item","item-b","{\"label\":\"new\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql WITH "schema_fence" AS MATERIALIZED ( SELECT "typegraph_schema_versions"."version" FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."version" = $2 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE ), "graph_write_lock" AS MATERIALIZED ( SELECT pg_advisory_xact_lock(hashtext($3), hashtext($4)) AS "lock_token" FROM "schema_fence" ) SELECT TRUE AS "fence_acquired", current_setting('transaction_isolation') AS "transaction_isolation" FROM "graph_write_lock"
     ["<graph1>",1,"typegraph:recorded-graph-write","<graph1>"]
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = $2
@@ -1041,10 +967,8 @@ sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2 WHERE "typegrap
     ["{\"label\":\"second\"}","<timestamp>","<graph1>","link-live","link","Item","item-a","Item","item-b"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",3,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok
 revision +2
@@ -1063,10 +987,8 @@ sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_
     ["<graph1>","link-new","link","Item","item-c","Item","item-b","{\"label\":\"new\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql WITH "schema_fence" AS MATERIALIZED ( SELECT "typegraph_schema_versions"."version" FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."version" = $2 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE ), "graph_write_lock" AS MATERIALIZED ( SELECT pg_advisory_xact_lock(hashtext($3), hashtext($4)) AS "lock_token" FROM "schema_fence" ) SELECT TRUE AS "fence_acquired", current_setting('transaction_isolation') AS "transaction_isolation" FROM "graph_write_lock"
     ["<graph1>",1,"typegraph:recorded-graph-write","<graph1>"]
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" IN ($2)
@@ -1075,10 +997,8 @@ sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2 WHERE "typegrap
     ["{\"label\":\"upserted\"}","<timestamp>","<graph1>","link-live","link","Item","item-a","Item","item-b"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",3,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok
 revision +2
@@ -1094,10 +1014,8 @@ sql UPDATE "typegraph_edges" SET "deleted_at" = $1 WHERE "typegraph_edges"."grap
     ["<timestamp>","<graph1>","link-live","link"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end delete edge:link link-live unknown
 => ok
@@ -1113,10 +1031,8 @@ sql UPDATE "typegraph_edges" SET "deleted_at" = $1 WHERE "typegraph_edges"."grap
     ["<timestamp>","<graph1>","link-live","link"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok
 revision +1
@@ -1142,10 +1058,8 @@ sql DELETE FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "t
     ["<graph1>","link-live","link"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end delete edge:link link-live unknown
 => ok
@@ -1161,10 +1075,8 @@ sql DELETE FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "t
     ["<graph1>","link-live","link-dead","link"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok
 revision +1
@@ -1191,10 +1103,8 @@ sql WITH existing AS MATERIALIZED ( SELECT "candidate".*, 0::integer AS write_di
     ["<graph1>","link","Item","item-c","Item","item-b","<graph1>","<id1>","link","Item","item-c","Item","item-b","{\"label\":\"fresh\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","Item","item-c","<graph1>","Item","item-b"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end create edge:link <id1> written
 => ok created
@@ -1211,10 +1121,8 @@ sql WITH existing AS MATERIALIZED ( SELECT "candidate".*, 0::integer AS write_di
     ["<graph1>","link","Item","item-a","Item","item-b","label","\"other\"","<graph1>","<id1>","link","Item","item-a","Item","item-b","{\"label\":\"other\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","Item","item-a","<graph1>","Item","item-b"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end create edge:link <id1> written
 => ok created
@@ -1236,16 +1144,12 @@ sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_
     ["<graph1>","<id1>","link","Item","item-c","Item","item-b","{\"label\":\"fresh\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",3,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok found,created
 revision +2
@@ -1285,10 +1189,8 @@ sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2 WHERE "typegrap
     ["{\"label\":\"renamed\"}","<timestamp>","<graph1>","link-live","link","Item","item-a","Item","item-b"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok updated
 revision +1
@@ -1310,10 +1212,8 @@ sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2 WHERE "typegrap
     ["{\"label\":\"renamed\"}","<timestamp>","<graph1>","link-live","link","Item","item-a","Item","item-b"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok updated
 revision +1
@@ -1335,10 +1235,8 @@ sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2 WHERE "typegrap
     ["{\"label\":\"live\"}","<timestamp>","<graph1>","link-live","link","Item","item-a","Item","item-b"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok updated
 revision +1
@@ -1379,10 +1277,8 @@ sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2, "deleted_at" =
     ["{\"label\":\"dead\"}","<timestamp>","<graph1>","link-dead","link","Item","item-c","Item","item-a"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok resurrected
 revision +1
@@ -1406,10 +1302,8 @@ sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2, "deleted_at" =
     ["{\"label\":\"dead\"}","<timestamp>","<graph1>","link-dead","link","Item","item-c","Item","item-a"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok resurrected
 revision +1
@@ -1430,10 +1324,8 @@ sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_
     ["<graph1>","<id1>","link","Item","item-c","Item","item-b","{\"label\":\"fresh\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" IN ($2, $3)
@@ -1446,16 +1338,12 @@ sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2, "deleted_at" =
     ["{\"label\":\"dead\"}","<timestamp>","<graph1>","link-dead","link","Item","item-c","Item","item-a"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",3,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",4,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok updated,resurrected,created
 revision +3
@@ -1476,10 +1364,8 @@ sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_
     ["<graph1>","<id1>","link","Item","item-c","Item","item-b","{\"label\":\"fresh\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
@@ -1492,16 +1378,12 @@ sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2, "deleted_at" =
     ["{\"label\":\"dead\"}","<timestamp>","<graph1>","link-dead","link","Item","item-c","Item","item-a"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",3,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",4,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok found,resurrected,created
 revision +3
@@ -1552,10 +1434,8 @@ sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_
     ["<graph1>","link-imported","link","Item","item-imported","Item","item-b","{\"label\":\"imported\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 sql ANALYZE (SKIP_LOCKED) "typegraph_nodes"
 sql ANALYZE (SKIP_LOCKED) "typegraph_edges"
@@ -1627,10 +1507,8 @@ sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_
     ["<graph1>","<id1>","link","Item","item-c","Item","item-branched","{\"label\":\"branched\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
     ["typegraph:recorded-clock","<graph1>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = $1 LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = $2
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES ($1, $2, $3) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql WITH recorded_commit AS ( INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, $1 FROM "typegraph_revision_origins" owner WHERE owner.graph_id = $2 AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND isfinite(CAST("typegraph_recorded_clock".recorded_at AS timestamptz)) RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = $3 ) AS origin ) SELECT revision, origin FROM recorded_commit
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end create node:Item item-branched written
 => ok merged nodes=1 edges=1

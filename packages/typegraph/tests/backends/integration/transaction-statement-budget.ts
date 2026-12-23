@@ -272,15 +272,17 @@ const BUDGETS = {
       updateNode: 3,
     },
   },
+  // Both capture budgets are a graph's first commit: the one-statement clock
+  // advance finds no origin and declines, and the portable sequence follows.
   "adopted capture ten-write loop": {
     sqlite: {
-      execute: 3,
+      execute: 4,
       executeStatement: 5,
       insertNode: 10,
       lockSchemaVersionForWrite: 1,
     },
     postgres: {
-      execute: 5,
+      execute: 6,
       "execute:graph-write-lock": 1,
       executeStatement: 4,
       insertNode: 10,
@@ -289,13 +291,13 @@ const BUDGETS = {
   },
   "owned capture on an adapter store": {
     sqlite: {
-      execute: 3,
+      execute: 4,
       executeStatement: 4,
       insertNode: 10,
       lockSchemaVersionForWrite: 1,
     },
     postgres: {
-      execute: 5,
+      execute: 6,
       executeStatement: 4,
       insertNode: 10,
       lockSchemaVersionAndGraphWrite: 1,

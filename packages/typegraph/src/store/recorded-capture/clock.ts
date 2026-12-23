@@ -390,12 +390,16 @@ function ownGraphLockMemo(
   if (memo === undefined) return undefined;
   const owner = memo[GRAPH_LOCK_MEMO_OWNER];
   if (owner === undefined || !isSessionStatementSurface(owner, target)) {
-    throw new CompilerInvariantError(
-      "A graph-lock memo filled on one transaction cannot serve another.",
-      { graphId },
-    );
+    throw graphLockMemoRefusal(graphId);
   }
   return memo;
+}
+
+function graphLockMemoRefusal(graphId: string): CompilerInvariantError {
+  return new CompilerInvariantError(
+    "A graph-lock memo filled on one transaction cannot serve another.",
+    { graphId },
+  );
 }
 
 /**
@@ -1319,18 +1323,23 @@ async function lockForAtomicCommit(
 }
 
 /**
- * Whether the capture scope that owns `graphLocks` holds the graph's write
- * lock on `target`'s transaction. A savepoint rollback that releases the lock
- * restores the memo with it.
+ * Whether `session`, the transaction session a capture flushes on, holds the
+ * graph's write lock according to its own memo. A savepoint rollback that
+ * releases the lock restores the memo with it.
+ *
+ * It takes the session itself where {@link ownGraphLockMemo} takes a statement
+ * surface: a flush runs after the callback settled, when the surfaces handed
+ * to the callback are sealed and may no longer be read.
  */
 export async function holdsRecordedGraphWriteLock(
-  target: Pick<GraphBackend, "dialect">,
+  session: TransactionSession,
   graphId: string,
-  graphLocks: RecordedGraphLockMemo,
+  graphLocks: OwnedGraphLockMemo,
 ): Promise<boolean> {
-  const acquisition = ownGraphLockMemo(target, graphId, graphLocks)?.get(
-    graphId,
-  );
+  if (graphLocks[GRAPH_LOCK_MEMO_OWNER] !== session) {
+    throw graphLockMemoRefusal(graphId);
+  }
+  const acquisition = graphLocks.get(graphId);
   if (acquisition === undefined) return false;
   await acquisition;
   return true;

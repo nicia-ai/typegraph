@@ -373,6 +373,10 @@ function renderedTemplate(
   return rendered;
 }
 
+/** What Node's `util.inspect` calls, named without importing `node:util`. */
+// eslint-disable-next-line no-restricted-syntax -- Node's symbol, not one TypeGraph registers.
+const NODE_INSPECT = Symbol.for("nodejs.util.inspect.custom");
+
 /**
  * A template with its values. An adapter renders it from the template's kept
  * text. Any other consumer reads `chunks`, which spell the same statement.
@@ -398,6 +402,15 @@ class BoundTemplateFragment implements SqlFragment {
       }),
     );
     return this.#chunks;
+  }
+
+  /** Logged or serialized, it shows its statement as any other fragment does. */
+  toJSON(): Readonly<{ chunks: readonly SqlChunk[] }> {
+    return { chunks: this.chunks };
+  }
+
+  [NODE_INSPECT](): Readonly<{ chunks: readonly SqlChunk[] }> {
+    return this.toJSON();
   }
 
   append(fragment: SqlFragment): SqlFragment {

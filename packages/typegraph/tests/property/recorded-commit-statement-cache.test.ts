@@ -10,7 +10,6 @@
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type * as LruModule from "../../src/backend/drizzle/execution/lru";
 import { type NodeRow } from "../../src/backend/types";
 import {
   createSqlSchema,
@@ -29,10 +28,11 @@ import {
   RECORDED_NODES,
   recordedImage,
 } from "../../src/store/recorded-capture/relations";
+import type * as LruModule from "../../src/utils/lru";
 
 const mutation = vi.hoisted(() => ({ dropsRowCounts: false }));
 
-vi.mock("../../src/backend/drizzle/execution/lru", async (importOriginal) => {
+vi.mock("../../src/utils/lru", async (importOriginal) => {
   const actual = await importOriginal<typeof LruModule>();
   return {
     ...actual,

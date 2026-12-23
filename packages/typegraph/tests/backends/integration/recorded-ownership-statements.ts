@@ -156,9 +156,7 @@ export function registerRecordedOwnershipStatementIntegrationTests(
           read.sql.includes("revision_origins"),
       );
       expect(allocationReads).toHaveLength(1);
-      expect(
-        reads.some((read) => /SELECT\s+origin\s+FROM/u.test(read.sql)),
-      ).toBe(false);
+      expect(ownerReads(reads)).toEqual(allocationReads);
     });
 
     it.each(["fresh", "cleared"] as const)(
@@ -188,11 +186,13 @@ export function registerRecordedOwnershipStatementIntegrationTests(
             (read) => !read.sql.includes("recorded_clock"),
           ),
         ).toHaveLength(1);
+        // The one-statement advance declines without an origin, and the
+        // portable read of the clock and the origin together follows it.
         expect(
           ownerReads(reads).filter((read) =>
             read.sql.includes("recorded_clock"),
           ),
-        ).toHaveLength(1);
+        ).toHaveLength(2);
       },
     );
 

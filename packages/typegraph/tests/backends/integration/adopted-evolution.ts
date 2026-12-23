@@ -29,8 +29,12 @@ import {
   type GraphExtension,
 } from "../../../src/graph-extension";
 import { mergeGraphExtension } from "../../../src/graph-extension/merge";
+import type { SqlFragment } from "../../../src/query/sql-fragment";
 import { sql } from "../../../src/query/sql-fragment";
-import { asCompiledStatementSql } from "../../../src/query/sql-intent";
+import {
+  asCompiledStatementSql,
+  type CompiledRowsSql,
+} from "../../../src/query/sql-intent";
 import type { EvolutionPlan } from "../../../src/schema";
 import type { EvolvedTransactionOptions } from "../../../src/store/evolution";
 import type { AdapterStore } from "../../../src/store-entry";
@@ -763,6 +767,19 @@ export function registerAdoptedEvolutionIntegrationTests(
       const recordedNodesTable =
         backend.tableNames?.recordedNodes ?? "typegraph_recorded_nodes";
       const capture = { callbackWriteCompleted: false, insertObserved: false };
+      const refuseRecordedInsert = (statement: SqlFragment): void => {
+        const text = statement.chunks
+          .filter((chunk) => chunk.kind === "text")
+          .map((chunk) => chunk.value)
+          .join(" ");
+        const recordedTable = statement.chunks.some(
+          (chunk) =>
+            chunk.kind === "identifier" && chunk.value === recordedNodesTable,
+        );
+        if (!text.includes("INSERT INTO") || !recordedTable) return;
+        capture.insertObserved = true;
+        throw new Error("forced recorded capture failure");
+      };
       const captureFailureBackend = deriveBackend(backend, {
         adoptSchemaWriteTransaction: async (nativeTx, graphId, options) => {
           const adopted = await originalAdopt(nativeTx, graphId, options);
@@ -770,20 +787,13 @@ export function registerAdoptedEvolutionIntegrationTests(
           return {
             ...adopted,
             backend: deriveBackend(adopted.backend, {
+              // An engine that fuses the commit inserts through `execute`.
+              execute: async <T>(statement: CompiledRowsSql) => {
+                refuseRecordedInsert(statement);
+                return adopted.backend.execute<T>(statement);
+              },
               executeStatement: async (statement) => {
-                const text = statement.chunks
-                  .filter((chunk) => chunk.kind === "text")
-                  .map((chunk) => chunk.value)
-                  .join(" ");
-                const recordedTable = statement.chunks.some(
-                  (chunk) =>
-                    chunk.kind === "identifier" &&
-                    chunk.value === recordedNodesTable,
-                );
-                if (text.includes("INSERT INTO") && recordedTable) {
-                  capture.insertObserved = true;
-                  throw new Error("forced recorded capture failure");
-                }
+                refuseRecordedInsert(statement);
                 return executeStatement(statement);
               },
             }),

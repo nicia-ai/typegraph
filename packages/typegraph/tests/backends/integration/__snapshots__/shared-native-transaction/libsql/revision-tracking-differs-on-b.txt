@@ -21,6 +21,8 @@ trace:
     ["tss_pair_graph_0"]
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( ?, ?, ?, ?, 1, ?, NULL, ?, ? ) ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
     ["tss_pair_graph_0","ScopeItem","r1b1","{\"label\":\"r1b1\"}","<timestamp>","<timestamp>","<timestamp>"]
+  sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "tss_one_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "tss_one_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "tss_one_recorded_clock".revision >= 0 AND "tss_one_recorded_clock".revision < 9007199254740990 AND "tss_one_recorded_clock".recorded_at >= '<timestamp>' AND "tss_one_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "tss_one_recorded_clock".recorded_at) = "tss_one_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "tss_one_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","tss_pair_graph_0","tss_pair_graph_0"]
   sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = revision
     ["tss_pair_graph_0",0,"<timestamp>"]
   sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "tss_one_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "tss_one_revision_origins" origins ON origins.graph_id = ?
@@ -35,12 +37,8 @@ trace:
     ["tss_pair_graph_0"]
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( ?, ?, ?, ?, 1, ?, NULL, ?, ? ) ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
     ["tss_pair_graph_0","ScopeItem","r1b2","{\"label\":\"r1b2\"}","<timestamp>","<timestamp>","<timestamp>"]
-  sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = revision
-    ["tss_pair_graph_0",0,"<timestamp>"]
-  sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "tss_one_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "tss_one_revision_origins" origins ON origins.graph_id = ?
-    ["tss_pair_graph_0","tss_pair_graph_0"]
-  sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "tss_one_recorded_clock".revision < excluded.revision
-    ["tss_pair_graph_0",2,"<timestamp>"]
+  sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "tss_one_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "tss_one_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "tss_one_recorded_clock".revision >= 0 AND "tss_one_recorded_clock".revision < 9007199254740990 AND "tss_one_recorded_clock".recorded_at >= '<timestamp>' AND "tss_one_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "tss_one_recorded_clock".recorded_at) = "tss_one_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "tss_one_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","tss_pair_graph_0","tss_pair_graph_0"]
   sql SELECT * FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = ? AND "tss_one_schema_versions"."is_active" = 1
     ["tss_pair_graph_0"]
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( ?, ?, ?, ?, 1, ?, NULL, ?, ? ) ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
@@ -67,23 +65,15 @@ trace:
     ["tss_pair_graph_0"]
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( ?, ?, ?, ?, 1, ?, NULL, ?, ? ) ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
     ["tss_pair_graph_0","ScopeItem","r2b1","{\"label\":\"r2b1\"}","<timestamp>","<timestamp>","<timestamp>"]
-  sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = revision
-    ["tss_pair_graph_0",0,"<timestamp>"]
-  sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "tss_one_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "tss_one_revision_origins" origins ON origins.graph_id = ?
-    ["tss_pair_graph_0","tss_pair_graph_0"]
-  sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "tss_one_recorded_clock".revision < excluded.revision
-    ["tss_pair_graph_0",3,"<timestamp>"]
+  sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "tss_one_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "tss_one_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "tss_one_recorded_clock".revision >= 0 AND "tss_one_recorded_clock".revision < 9007199254740990 AND "tss_one_recorded_clock".recorded_at >= '<timestamp>' AND "tss_one_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "tss_one_recorded_clock".recorded_at) = "tss_one_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "tss_one_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","tss_pair_graph_0","tss_pair_graph_0"]
   sql ROLLBACK TO SAVEPOINT tss_pair
   sql SELECT * FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = ? AND "tss_one_schema_versions"."is_active" = 1
     ["tss_pair_graph_0"]
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( ?, ?, ?, ?, 1, ?, NULL, ?, ? ) ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
     ["tss_pair_graph_0","ScopeItem","r2b2","{\"label\":\"r2b2\"}","<timestamp>","<timestamp>","<timestamp>"]
-  sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = revision
-    ["tss_pair_graph_0",0,"<timestamp>"]
-  sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "tss_one_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "tss_one_revision_origins" origins ON origins.graph_id = ?
-    ["tss_pair_graph_0","tss_pair_graph_0"]
-  sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "tss_one_recorded_clock".revision < excluded.revision
-    ["tss_pair_graph_0",3,"<timestamp>"]
+  sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "tss_one_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "tss_one_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "tss_one_recorded_clock".revision >= 0 AND "tss_one_recorded_clock".revision < 9007199254740990 AND "tss_one_recorded_clock".recorded_at >= '<timestamp>' AND "tss_one_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "tss_one_recorded_clock".recorded_at) = "tss_one_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "tss_one_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","tss_pair_graph_0","tss_pair_graph_0"]
   sql SELECT * FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = ? AND "tss_one_schema_versions"."is_active" = 1
     ["tss_pair_graph_0"]
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( ?, ?, ?, ?, 1, ?, NULL, ?, ? ) ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
@@ -107,22 +97,14 @@ trace:
     ["tss_pair_graph_0"]
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( ?, ?, ?, ?, 1, ?, NULL, ?, ? ) ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
     ["tss_pair_graph_0","ScopeItem","r3b1","{\"label\":\"r3b1\"}","<timestamp>","<timestamp>","<timestamp>"]
-  sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = revision
-    ["tss_pair_graph_0",0,"<timestamp>"]
-  sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "tss_one_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "tss_one_revision_origins" origins ON origins.graph_id = ?
-    ["tss_pair_graph_0","tss_pair_graph_0"]
-  sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "tss_one_recorded_clock".revision < excluded.revision
-    ["tss_pair_graph_0",4,"<timestamp>"]
+  sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "tss_one_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "tss_one_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "tss_one_recorded_clock".revision >= 0 AND "tss_one_recorded_clock".revision < 9007199254740990 AND "tss_one_recorded_clock".recorded_at >= '<timestamp>' AND "tss_one_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "tss_one_recorded_clock".recorded_at) = "tss_one_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "tss_one_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","tss_pair_graph_0","tss_pair_graph_0"]
   sql SELECT * FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = ? AND "tss_one_schema_versions"."is_active" = 1
     ["tss_pair_graph_0"]
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( ?, ?, ?, ?, 1, ?, NULL, ?, ? ) ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
     ["tss_pair_graph_0","ScopeItem","r3b2","{\"label\":\"r3b2\"}","<timestamp>","<timestamp>","<timestamp>"]
-  sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = revision
-    ["tss_pair_graph_0",0,"<timestamp>"]
-  sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "tss_one_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "tss_one_revision_origins" origins ON origins.graph_id = ?
-    ["tss_pair_graph_0","tss_pair_graph_0"]
-  sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "tss_one_recorded_clock".revision < excluded.revision
-    ["tss_pair_graph_0",5,"<timestamp>"]
+  sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "tss_one_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "tss_one_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "tss_one_recorded_clock".revision >= 0 AND "tss_one_recorded_clock".revision < 9007199254740990 AND "tss_one_recorded_clock".recorded_at >= '<timestamp>' AND "tss_one_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "tss_one_recorded_clock".recorded_at) = "tss_one_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "tss_one_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","tss_pair_graph_0","tss_pair_graph_0"]
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") SELECT ?, ?, ?, ?, 1, ?, NULL, ?, ? FROM ( SELECT "tss_one_schema_versions"."version" FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = ? AND "tss_one_schema_versions"."version" = ? AND "tss_one_schema_versions"."is_active" = TRUE ) AS "schema_fence" WHERE TRUE ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
     ["tss_pair_graph_0","ScopeItem","r3a2","{\"label\":\"r3a2\"}","<timestamp>","<timestamp>","<timestamp>","tss_pair_graph_0",1]
   sql -- libsql commit
@@ -145,23 +127,15 @@ trace:
     ["tss_pair_graph_0"]
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( ?, ?, ?, ?, 1, ?, NULL, ?, ? ) ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
     ["tss_pair_graph_0","ScopeItem","r4b1","{\"label\":\"r4b1\"}","<timestamp>","<timestamp>","<timestamp>"]
-  sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = revision
-    ["tss_pair_graph_0",0,"<timestamp>"]
-  sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "tss_one_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "tss_one_revision_origins" origins ON origins.graph_id = ?
-    ["tss_pair_graph_0","tss_pair_graph_0"]
-  sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "tss_one_recorded_clock".revision < excluded.revision
-    ["tss_pair_graph_0",6,"<timestamp>"]
+  sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "tss_one_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "tss_one_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "tss_one_recorded_clock".revision >= 0 AND "tss_one_recorded_clock".revision < 9007199254740990 AND "tss_one_recorded_clock".recorded_at >= '<timestamp>' AND "tss_one_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "tss_one_recorded_clock".recorded_at) = "tss_one_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "tss_one_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","tss_pair_graph_0","tss_pair_graph_0"]
   sql ROLLBACK TO SAVEPOINT tss_pair
   sql SELECT * FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = ? AND "tss_one_schema_versions"."is_active" = 1
     ["tss_pair_graph_0"]
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( ?, ?, ?, ?, 1, ?, NULL, ?, ? ) ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
     ["tss_pair_graph_0","ScopeItem","r4b2","{\"label\":\"r4b2\"}","<timestamp>","<timestamp>","<timestamp>"]
-  sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = revision
-    ["tss_pair_graph_0",0,"<timestamp>"]
-  sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "tss_one_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "tss_one_revision_origins" origins ON origins.graph_id = ?
-    ["tss_pair_graph_0","tss_pair_graph_0"]
-  sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "tss_one_recorded_clock".revision < excluded.revision
-    ["tss_pair_graph_0",6,"<timestamp>"]
+  sql INSERT INTO "tss_one_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "tss_one_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "tss_one_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "tss_one_recorded_clock".revision >= 0 AND "tss_one_recorded_clock".revision < 9007199254740990 AND "tss_one_recorded_clock".recorded_at >= '<timestamp>' AND "tss_one_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "tss_one_recorded_clock".recorded_at) = "tss_one_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "tss_one_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","tss_pair_graph_0","tss_pair_graph_0"]
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") SELECT ?, ?, ?, ?, 1, ?, NULL, ?, ? FROM ( SELECT "tss_one_schema_versions"."version" FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = ? AND "tss_one_schema_versions"."version" = ? AND "tss_one_schema_versions"."is_active" = TRUE ) AS "schema_fence" WHERE TRUE ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
     ["tss_pair_graph_0","ScopeItem","r4a2","{\"label\":\"r4a2\"}","<timestamp>","<timestamp>","<timestamp>","tss_pair_graph_0",1]
   sql -- libsql commit

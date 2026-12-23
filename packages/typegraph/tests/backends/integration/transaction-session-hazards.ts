@@ -86,6 +86,7 @@ import { sql } from "../../../src/query/sql-fragment";
 import {
   asCompiledRowsSql,
   asCompiledStatementSql,
+  type CompiledRowsSql,
 } from "../../../src/query/sql-intent";
 import type { NativeTransactionState } from "../../../src/store/native-transaction-state";
 import * as operationScope from "../../../src/store/operation-scope";
@@ -117,6 +118,7 @@ import {
   type TracedConnection,
   type TracedStatement,
 } from "../../helpers/traced-connection";
+import { advancesRevisionClock } from "./revision-clock-statement";
 import type {
   IntegrationLaneDriver,
   IntegrationTestContext,
@@ -1560,22 +1562,24 @@ export function registerTransactionSessionHazardTests(
         const failure = new Error("injected after revision statement");
         let armed = false;
         let applied = false;
+        const failAfterAdvance = (statement: unknown): void => {
+          if (!armed || !advancesRevisionClock(statement)) return;
+          applied = true;
+          throw failure;
+        };
         const adapter = deriveBackend(root, {
           adoptTransaction: (native: unknown) => {
             const target = root.adoptTransaction(native);
             const execute = requireDefined(target.executeStatement);
             return deriveBackend(target, {
+              execute: async <T>(statement: CompiledRowsSql) => {
+                const rows = await target.execute<T>(statement);
+                failAfterAdvance(statement);
+                return rows;
+              },
               executeStatement: async (statement) => {
                 await execute(statement);
-                if (
-                  armed &&
-                  JSON.stringify(statement).includes(
-                    "revision = excluded.revision",
-                  )
-                ) {
-                  applied = true;
-                  throw failure;
-                }
+                failAfterAdvance(statement);
               },
             });
           },
@@ -1621,22 +1625,25 @@ export function registerTransactionSessionHazardTests(
       const failure = new Error("injected revision reply failure");
       let armed = false;
       let tombstoned = false;
+      const failAfterClockStatement = (
+        _args: readonly unknown[],
+        index: number,
+      ): void => {
+        if (
+          armed &&
+          tombstoned &&
+          requireDefined(gated.trace[index]).rendered.includes("recorded_clock")
+        )
+          throw failure;
+      };
       const gated = gatedBackend(root, {
         adoptions: true,
         after: {
           deleteNode() {
             if (armed) tombstoned = true;
           },
-          executeStatement(_args, index) {
-            if (
-              armed &&
-              tombstoned &&
-              requireDefined(gated.trace[index]).rendered.includes(
-                "recorded_clock",
-              )
-            )
-              throw failure;
-          },
+          execute: failAfterClockStatement,
+          executeStatement: failAfterClockStatement,
         },
       });
       const [store] = await createAdapterStoreWithSchema(

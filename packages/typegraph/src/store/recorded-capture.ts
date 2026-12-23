@@ -253,7 +253,7 @@ type RecordedCaptureSession = Readonly<{
     batchPointRead: BundleVerdictOf<typeof BATCH_POINT_READ>,
     schema: SqlSchema,
     ownsWriteLock: boolean,
-    graphLocks: RecordedGraphLockMemo,
+    holdsGraphWriteLock: (graphId: string) => Promise<boolean>,
   ) => Promise<RecordedFlushInstants>;
 }>;
 
@@ -674,7 +674,7 @@ function createRecordedCaptureSession(): RecordedCaptureSession {
       batchPointRead: BundleVerdictOf<typeof BATCH_POINT_READ>,
       schema: SqlSchema,
       ownsWriteLock: boolean,
-      graphLocks: RecordedGraphLockMemo,
+      holdsGraphWriteLock: (graphId: string) => Promise<boolean>,
     ): Promise<RecordedFlushInstants> {
       if (sealed) {
         throw new ConfigurationError(
@@ -721,11 +721,7 @@ function createRecordedCaptureSession(): RecordedCaptureSession {
             graphId,
             entities,
             identityTransitions: graphNotes,
-            holdsGraphWriteLock: await holdsRecordedGraphWriteLock(
-              target,
-              graphId,
-              graphLocks,
-            ),
+            holdsGraphWriteLock: await holdsGraphWriteLock(graphId),
             ownsWriteLock,
           },
         );
@@ -1710,7 +1706,8 @@ export function createRecordedTransactionScope<
             batchPointRead,
             resolvedSchema,
             ownsWriteLock,
-            graphLocks,
+            (graphId) =>
+              holdsRecordedGraphWriteLock(owner, graphId, graphLocks),
           ),
           { dialect: flushTarget.dialect, surface: "capture-flush" },
         );
