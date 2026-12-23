@@ -56,22 +56,25 @@ export function runCall<Engine extends TransactionBackend, T>(
   parent: Operation | undefined,
   body: (entry: Operation<Engine>) => Promise<T>,
   onComplete?: () => void,
+  dispatch?: "collection",
 ): Promise<T>;
 export function runCall<T>(
   scope: EntryScope,
   parent: Operation | undefined,
   body: (entry: OperationEntry) => Promise<T>,
   onComplete?: () => void,
+  dispatch?: "collection",
 ): Promise<T>;
 export async function runCall<Entry extends OperationEntry, T>(
   scope: EntryScope,
   parent: Operation | undefined,
   body: (entry: Entry) => Promise<T>,
   onComplete?: () => void,
+  dispatch?: "collection",
 ): Promise<T> {
   // `enterOperation`'s own overloads: an operation of a session is an
   // `Operation<Engine>` of that session's engine, the root scope is itself.
-  const entry = enterCall(enterOperation(scope, parent)) as Entry;
+  const entry = enterCall(enterOperation(scope, parent), dispatch) as Entry;
   try {
     const result = await body(entry);
     onComplete?.();

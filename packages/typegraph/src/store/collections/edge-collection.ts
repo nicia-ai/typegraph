@@ -376,7 +376,7 @@ export function createEdgeCollection<
     // Every caller is an async member, so a synchronous throw here still
     // rejects that member's promise.
     const record = pinEdgeWriteIntent(receiptRecorders, kind, method, args);
-    return runCall(writes, parent, run, record);
+    return runCall(writes, parent, run, record, "collection");
   }
 
   const mapRows = (rows: readonly EdgeRow[]): Edge<E>[] =>

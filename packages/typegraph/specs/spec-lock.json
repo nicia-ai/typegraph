@@ -8,13 +8,13 @@
         "src/backend/drizzle/sqlite.ts": "5baffa0b814cc384761c9cb84e093d30922b8974a1f1b66a03e054438daf0103",
         "src/backend/native-transaction-handle.ts": "1cfbea6d438c98991fb357bc1cf129fb9ee5f5cffee496be3f7a9576ab72a840",
         "src/backend/transaction-gate.ts": "9fc35c31d08e716cdc68293f9c88c00c7ac193aa903e8c416bf4fa6069a87f35",
-        "src/store/operation-scope.ts": "38f7d8ddbe90ae47d00b26594864199b5bd3e97d04329f4604662880caf4920d",
-        "src/store/store.ts": "caa71f1a67cb532835d600547714114b1dffa3c3c6b39b333df9b82d3555f281"
+        "src/store/operation-scope.ts": "14e5c9099777736129b9fe459de9f31b15c2a51831364eff58766b23a881e86c",
+        "src/store/store.ts": "8938403b446810156ebfc7cd824d48c0832442ccf8f790b18a5cef533481c47e"
       }
     },
     "ConnectionOwnership": {
       "files": {
-        "src/backend/derive-backend.ts": "ac3e1da2447d3f2e1f7e89ceecc53445deb08e99c511b6ec9dccf6548d0cd8d8",
+        "src/backend/derive-backend.ts": "27a0fed8ece73a209bf05fc7dd064c8993bcb67f8d80d1b05ac8d797ebea3080",
         "src/backend/drizzle/execution/handle-dispatch.ts": "40899c1198d674440c9339a8d25f04637433117eaac2dcc70e9e6638d601809c",
         "src/backend/drizzle/execution/postgres-execution.ts": "d4ecde6dd3c77298e0813c6214a1125429e83a747ad2eaeff0dffdc5aa76da75",
         "src/backend/drizzle/execution/postgres-transaction-session.ts": "5a723c0f335e8ec3049bef5ff1a74296352b7c8978f088ea988d059c4955c199",
@@ -46,16 +46,16 @@
       "files": {
         "src/backend/bundled-member-trust.ts": "efcb92e4e0f4d61492cc30521a53f49d2062f2e001bf7988018d63ee66c3ed61",
         "src/backend/capabilities/atomic-mutation-program.ts": "c322d9360a3f3dfab2b1b0695d357241d6d8a1384083ed04df6bc8fcc37a7ce6",
-        "src/backend/derive-backend.ts": "ac3e1da2447d3f2e1f7e89ceecc53445deb08e99c511b6ec9dccf6548d0cd8d8",
+        "src/backend/derive-backend.ts": "27a0fed8ece73a209bf05fc7dd064c8993bcb67f8d80d1b05ac8d797ebea3080",
         "src/backend/drizzle/engine/root-call-admission.ts": "70f5d1b715bccd11e87a75c6b604d2f0310e82ff976a482364859518fa5d19c9",
         "src/backend/lazy-backend.ts": "b1cadee3d4c2141f890a04a8eeea6932a5ede08c7dc6b039d7acfa11f5ab861e",
         "src/backend/native-transaction-handle.ts": "1cfbea6d438c98991fb357bc1cf129fb9ee5f5cffee496be3f7a9576ab72a840",
         "src/backend/native-transaction-registry.ts": "631bf62434cf9d571c25eb198d105f011de55a321879fd8e5a5386752754e620",
         "src/backend/transaction-gate.ts": "9fc35c31d08e716cdc68293f9c88c00c7ac193aa903e8c416bf4fa6069a87f35",
         "src/store/execution-lifetime.ts": "dc1ebbb0cbb8c10e8753ad83ed9e064613459584117ccfcf02b45cd6d9937e28",
-        "src/store/operation-scope.ts": "38f7d8ddbe90ae47d00b26594864199b5bd3e97d04329f4604662880caf4920d",
-        "src/store/recorded-capture.ts": "1bb30fa4069c7de18cee328223fa37e8d2b69766ba3c10f8c0696817f9dc5e51",
-        "src/store/recorded-capture/write-touch.ts": "f984895bef286f9669d38444c76a4cc0e70a8c93b0c45dec01b3f556c71374fa",
+        "src/store/operation-scope.ts": "14e5c9099777736129b9fe459de9f31b15c2a51831364eff58766b23a881e86c",
+        "src/store/recorded-capture.ts": "6a6b4a4432078f565235f7b8776b6a1972b87ac4123d5d99f57b349ee341a3ff",
+        "src/store/recorded-capture/write-touch.ts": "c3e35388895bc0a05f7d672bd68c248300f61f42b65e8922d205d9c200646587",
         "src/utils/identity-slot.ts": "e4aa1a230ac9a4f73a709f1f03bf03aecfe3676e7fae5a85bb450d6d315fc355"
       }
     },
@@ -68,9 +68,9 @@
         "src/backend/node-insert-refusal.ts": "1fd1860abdd459c1aa2db8476550d439ad6a6957610debd230b7c25f101fd49c",
         "src/backend/transaction-decision.ts": "eaa0950819cfdac6e117cb6e788933a68ab299bf5845a8e4d0a9360398f265ad",
         "src/backend/transaction-gate.ts": "9fc35c31d08e716cdc68293f9c88c00c7ac193aa903e8c416bf4fa6069a87f35",
-        "src/store/call-runner.ts": "7c72c7cc8f0edf6f5d09f3eb9c1b7f25c95091260a84b71a516bccc3f930de1c",
+        "src/store/call-runner.ts": "086e4b59d14e1aa93bba4de31bc1e6744514de3b3bc60aba59ef6cde7f5b8479",
         "src/store/native-transaction-state.ts": "8b59398e632d9f69df7e15d13014be35a1a2e2f07539b429f67a9170da8840bc",
-        "src/store/operation-scope.ts": "38f7d8ddbe90ae47d00b26594864199b5bd3e97d04329f4604662880caf4920d",
+        "src/store/operation-scope.ts": "14e5c9099777736129b9fe459de9f31b15c2a51831364eff58766b23a881e86c",
         "src/store/recorded-read-service.ts": "c7da729d1f1dff7045a3143ff06a4cbe30768843326dd94099282bbb3c5849e8",
         "src/store/root-savepoint-units.ts": "192df35ca070916d9a84dcab1bad1aa328f4a1accb739b23f42023c4af0e56e3"
       }

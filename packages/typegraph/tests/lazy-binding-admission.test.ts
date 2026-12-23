@@ -32,7 +32,10 @@ import {
 import { holdBindingMembers } from "../src/backend/drizzle/engine/root-call-admission";
 import { createSqliteBackend } from "../src/backend/drizzle/sqlite";
 import type * as LazyBackend from "../src/backend/lazy-backend";
-import { createLazyBackendFactory } from "../src/backend/lazy-backend";
+import {
+  createLazyBackendFactory,
+  hasFactoryCommandGroup,
+} from "../src/backend/lazy-backend";
 import { registerBundledTransactionBackend } from "../src/backend/native-transaction-handle";
 import { nativeTransactionRegistry } from "../src/backend/native-transaction-registry";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
@@ -950,23 +953,34 @@ it("detects a corrupted update on a reused prepared statement", async () => {
   expect(corrupt.state).not.toEqual(fresh.state);
 });
 
-it("defers a private recorded command until descriptor access and transfers the issuing session", async () => {
-  const { backend, db } = createLocalSqliteBackend();
-  const client = (db as unknown as { $client: Database.Database }).$client;
-  try {
-    const [store] = await createAdapterStoreWithSchema(graph, backend, {
-      history: true,
-    });
-    await store.nodes.Item.create({ value: 1 });
-    client.exec("BEGIN");
-    const { result: prior } = await store.withRecordedTransaction(
-      db,
-      async (transaction) => {
+it.each(["owned", "adopted"] as const)(
+  "defers the %s recorded command until descriptor access and transfers only the issuing session",
+  async (mode) => {
+    const { backend, db } = createLocalSqliteBackend();
+    const client = (db as unknown as { $client: Database.Database }).$client;
+    try {
+      const [store] = await createAdapterStoreWithSchema(graph, backend, {
+        history: true,
+      });
+      await store.nodes.Item.create({ value: 1 });
+      async function run<T>(
+        callback: (transaction: TransactionContext<typeof graph>) => Promise<T>,
+      ): Promise<T> {
+        if (mode === "owned") return store.transaction(callback);
+        client.exec("BEGIN");
+        try {
+          const receipt = await store.withRecordedTransaction(db, callback);
+          return receipt.result;
+        } finally {
+          client.exec("ROLLBACK");
+        }
+      }
+      const prior = await run(async (transaction) => {
         const entry = enterTransactionOperation(transaction);
         const target = entry.backend;
         const source = requireDefined(
-          backendDerivationChain(target).find(
-            (link) => storeAdoptionHolds(link) !== undefined,
+          backendDerivationChain(target).find((link) =>
+            hasFactoryCommandGroup(link),
           ),
         );
         const descriptor = () =>
@@ -990,23 +1004,21 @@ it("defers a private recorded command until descriptor access and transfers the 
           graphCommandCoordinationAcquisition(port, proof, graph.id).isolation,
         ).toBe("serializable");
         return proof;
-      },
-    );
-    client.exec("ROLLBACK");
-    client.exec("BEGIN");
-    await store.withRecordedTransaction(db, (transaction) => {
-      const target = enterTransactionOperation(transaction).backend;
-      const port = requireDefined(target.commands);
-      expect(Object.getOwnPropertyDescriptor(target, "commands")?.value).toBe(
-        port,
-      );
-      expect(
-        graphCommandCoordinationAcquisition(port, prior, graph.id).isolation,
-      ).toBe("unknown");
-      return Promise.resolve();
-    });
-  } finally {
-    if (client.inTransaction) client.exec("ROLLBACK");
-    await backend.close();
-  }
-});
+      });
+      await run((transaction) => {
+        const target = enterTransactionOperation(transaction).backend;
+        const port = requireDefined(target.commands);
+        expect(Object.getOwnPropertyDescriptor(target, "commands")?.value).toBe(
+          port,
+        );
+        expect(
+          graphCommandCoordinationAcquisition(port, prior, graph.id).isolation,
+        ).toBe("unknown");
+        return Promise.resolve();
+      });
+    } finally {
+      if (client.inTransaction) client.exec("ROLLBACK");
+      await backend.close();
+    }
+  },
+);

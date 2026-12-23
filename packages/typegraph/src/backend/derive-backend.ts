@@ -261,7 +261,7 @@ const deferredMembers =
 export function deferBackendMembers(
   overrides: Record<string, unknown>,
   bind: (key: string) => void,
-  commandView?: object,
+  commandView?: () => object,
 ): void {
   if (commandView === undefined) {
     deferredMembers.set(overrides, bind);
@@ -276,8 +276,9 @@ export function deferBackendMembers(
       bind(key);
       return;
     }
-    carryCommandSession(Reflect.get(base, key), commandView);
-    overrides[key] = commandView;
+    const port = commandView();
+    carryCommandSession(Reflect.get(base, key), port);
+    overrides[key] = port;
   });
 }
 

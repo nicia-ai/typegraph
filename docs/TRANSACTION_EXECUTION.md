@@ -57,7 +57,10 @@ decorated adopters retain an independent binding with its own holds, even outsid
 The gate builds the immutable factory command port on first use. Custom ports keep their binding-time snapshot.
 A recorded overlay keeps the command slot private until a read or descriptor lookup requests it.
 Before returning the view it carries the issuing session’s identity from the underlying gate.
-Reusable recorded methods look up the live capture through their own view.
+A typed collection write over the session’s original bundled gate supplies its issuer, capture sink and
+lock hooks directly to the requested mutation. Only a command needs a command view. Each detached
+method keeps the operation that issued it. A nested decorator, custom backend or borrowed operation
+that already has a projection keeps that projection’s binding rules.
 
 A lazy backend keeps its target in a private field on the exact proxy. Each family of operations keeps
 its shared initialization result on the binding's own context. Long-lived weak maps can keep both sides
@@ -114,6 +117,16 @@ the command port still captures that view’s issuer. Descriptor reads and detac
 function. Custom backends keep their own member discovery and receiver rules. The recorded sink observes
 actual changes and supplies after-images to the flush. A rejected call can have written before it failed,
 so it needs rollback or independent evidence of no change before execution may continue.
+
+For a single returned node, the portable insert resolves just the returning member. The claim owner
+checks live claims again at dispatch. An empty set needs no compensation or placement groups. After
+the row lands, the projection owner checks the declared fields because an absent property can still
+require removing a search or embedding entry. Only a successful command covering the requested
+projections can discharge those effects. The same write program handles root, owned and adopted calls.
+
+A Store-owned bundled callback snapshots the collection settings on entry and constructs each family
+of ports on first use. A plain callback keeps the same write lifetime and read-only checks as a measured
+callback. Only requested measurements need counters and a savepoint checkpoint for those counters.
 
 ## Adding an adapter
 

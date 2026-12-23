@@ -33,7 +33,6 @@ import {
   markFastBundledCommandPort,
   registerBundledSurface,
   registerCommandPortDelegate,
-  storeAdoptionHolds,
 } from "../../backend/bundled-member-trust";
 import { assertCommandResultMatchesCommand } from "../../backend/command-contract";
 import {
@@ -765,6 +764,41 @@ export function resolveRecordedWriteSurface(
   return surface;
 }
 
+function createRecordedCommandView(
+  surface: RecordedWriteSurface,
+  state: RecordedWriteState,
+): object {
+  return createTransactionSurfaceView(surface, state);
+}
+
+/**
+ * A collection write carries its issuer and pending effects explicitly. Issue
+ * just the requested mutation, with the same outcome logic as the public view.
+ * Only commands need a trusted command port. Its session comes from the
+ * issuing gate when the port is first requested.
+ */
+export function issueRecordedMembers(
+  surface: RecordedWriteSurface,
+  state: RecordedWriteState,
+): RecordedOverlayMembers {
+  const slots: Record<string, unknown> = {
+    ...surface.overlay,
+    ["capabilities"]: state.target.capabilities,
+  };
+  deferBackendMembers(
+    slots,
+    (key) => {
+      const execute = requireDefined(
+        surface.members[key as RecordedWriteMemberKey],
+      );
+      slots[key] = (first: never, second: never) =>
+        execute(state, first, second);
+    },
+    () => createRecordedCommandView(surface, state),
+  );
+  return slots as RecordedOverlayMembers;
+}
+
 /** The overlay members a recorded transaction backend installs. */
 export type RecordedOverlayMembers = Pick<
   OperationBackend,
@@ -781,9 +815,9 @@ export type RecordedOverlayMembers = Pick<
 export function buildRecordedWriteView(
   surface: RecordedWriteSurface,
   state: RecordedWriteState,
-  source: OperationBackend = state.target,
+  commandBinding: "deferred" | "snapshot" = "snapshot",
 ): RecordedOverlayMembers {
-  const view = createTransactionSurfaceView(surface, state);
+  const view = createRecordedCommandView(surface, state);
   const overlayMembers: Record<string, unknown> = {
     ...surface.overlay,
     ["capabilities"]: state.target.capabilities,
@@ -791,10 +825,7 @@ export function buildRecordedWriteView(
   };
   const bind = bindTransactionSurfaceViewMembers(view, overlayMembers);
   if (bind !== undefined) {
-    // Only a private Store adoption has an immutable factory command port
-    // behind both the session gate and its per-operation projections.
-    const commandView =
-      storeAdoptionHolds(source) === undefined ? undefined : view;
+    const commandView = commandBinding === "deferred" ? () => view : undefined;
     deferBackendMembers(overlayMembers, bind, commandView);
   }
   return overlayMembers as RecordedOverlayMembers;

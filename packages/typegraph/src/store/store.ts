@@ -597,9 +597,11 @@ import {
 } from "./subgraph";
 import {
   createTransactionReceiptRecorder,
+  createTransactionWriteGate,
   identityWriteRecorder,
   type TransactionReceiptRecorder,
   type TransactionWriteAccess,
+  type TransactionWriteGate,
   wrapTransactionCollections,
   wrapTransactionIdentity,
 } from "./transaction-receipt";
@@ -4941,13 +4943,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     ) => {
       const pending: PendingOperationOutcome[] = [];
       const clearState = createTransactionClearState();
-      // Every attempt owns a recorder so the handle's write lifetime ends
-      // when the callback settles, receipt requested or not; only a requested
-      // receipt is reported, counted by the mutation witness, and measurable.
       const receiptRequested = createReceiptRecorder !== undefined;
-      const receiptRecorder = (
-        createReceiptRecorder ?? createTransactionReceiptRecorder
-      )(writeAccess);
+      let receiptRecorder = createReceiptRecorder?.(writeAccess);
       let releaseReadOnly: (() => void) | undefined;
       let recordedByGraph: RecordedFlushInstants | undefined;
       const transactionOptions = beginPreCommitHookAttempt(
@@ -5022,6 +5019,19 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           }: AttemptSession,
           nativeTransaction: TNativeTransaction | undefined,
         ): Promise<T> => {
+          // The capture surface can conceal the immutable bundled transaction.
+          // Check the control and build the ports over the same live session.
+          const lazyOwnedCollectionPorts = isUnmutatedBundledLazyBackend(
+            txOperation.control,
+          );
+          if (!lazyOwnedCollectionPorts) {
+            receiptRecorder ??= createTransactionReceiptRecorder(writeAccess);
+          }
+          // A plain bundled callback needs a write gate but has no receipt
+          // to count or restore through a savepoint.
+          const attemptRecorder = receiptRecorder;
+          const writeGate =
+            attemptRecorder ?? createTransactionWriteGate(writeAccess);
           releaseReadOnly =
             writeAccess.readOnly ?
               holdReadOnlyTransaction(session.native, this.graphId)
@@ -5037,13 +5047,15 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
                 session,
                 nativeTransaction,
                 runHooks,
-                receiptRecorder,
+                writeGate,
                 runBulkHooks,
                 frame.attempt,
                 writeAccess.readOnly,
                 receiptRequested,
                 clearState,
                 true,
+                false,
+                lazyOwnedCollectionPorts ? "owned" : undefined,
               ),
               async (activeContext) => {
                 try {
@@ -5053,7 +5065,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
                     { closesNativeTransaction: true },
                   );
                 } finally {
-                  receiptRecorder.seal();
+                  writeGate.seal();
                 }
               },
             );
@@ -5115,7 +5127,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             );
             return output;
           } finally {
-            releaseSavepointState(session.native, receiptRecorder.checkpoint);
+            if (attemptRecorder !== undefined) {
+              releaseSavepointState(session.native, attemptRecorder.checkpoint);
+            }
             releaseSavepointState(session.native, clearState.checkpoint);
             mutationWitness?.release(session);
           }
@@ -5328,7 +5342,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       undefined,
       false,
       false,
-      bundledAdoptionKind(transaction) !== undefined,
+      bundledAdoptionKind(transaction) === undefined ? undefined : "adopted",
     );
   }
 
@@ -5670,7 +5684,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         undefined,
         false,
         originalStore !== undefined,
-        bindingKind !== undefined,
+        bindingKind === undefined ? undefined : "adopted",
       );
       if (originalStore !== undefined) {
         bindEvolvedTransactionStore(context, originalStore, this);
@@ -6255,20 +6269,20 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     session: TransactionSession,
     sql?: TNativeTransaction,
     bufferedHooks?: OperationHookRunner,
-    receiptRecorder?: TransactionReceiptRecorder,
+    writeGate?: TransactionWriteGate | TransactionReceiptRecorder,
     bufferedBulkHooks?: BulkOperationHookRunner,
     // 1 outside a retried `store.transaction`; the retry owner's attempt
     // factory is the only caller that supplies anything else.
     attempt = 1,
     // The transaction was opened with `accessMode: "read_only"`.
     openedReadOnly = false,
-    measurable = receiptRecorder !== undefined,
+    measurable = writeGate !== undefined,
     // `undefined` for an adopted transaction, whose commit TypeGraph never
     // observes (see `TransactionClearState`).
     clearState?: TransactionClearState,
     ownsWriteLock = false,
     evolvedTransaction = false,
-    lazyBundledContext = false,
+    bundledBinding?: "adopted" | "owned",
   ): AdapterTransactionContext<G, TNativeTransaction> {
     // The session's statement handle, as an operation of the session holds
     // it: what the context's surfaces compile against and what an admitted
@@ -6281,6 +6295,8 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     // issue any statement, as a call that enters an operation is.
     const readOnly = (): boolean =>
       openedReadOnly || nativeReadOnlyGraphId(session.native) !== undefined;
+    const lazyTransactionViews = bundledBinding !== undefined;
+    const lazyOwnedCollectionPorts = bundledBinding === "owned";
     markTransactionSessionCallerOwned(session);
     const contextOperation = enterOperation(session);
     const sessionHandle = contextOperation.backend;
@@ -6288,6 +6304,12 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     const runHooks = bufferedHooks ?? this.#immediateHookRunner(session);
     const runBulkHooks =
       bufferedBulkHooks ?? this.#immediateBulkHookRunner(session);
+    const receiptRecorder =
+      writeGate !== undefined && "checkpoint" in writeGate ?
+        writeGate
+      : undefined;
+    const untrackedWriteGate =
+      receiptRecorder === undefined ? writeGate : undefined;
     if (receiptRecorder !== undefined) {
       registerSavepointState(session.native, receiptRecorder.checkpoint);
     }
@@ -6355,6 +6377,17 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       receiptRecorders: readonly TransactionReceiptRecorder[],
       parent?: Operation,
     ): TransactionWriteSurface<G> => {
+      // Owned callbacks have always bound each port's configuration before
+      // invoking user code. Preserve both reads in order even when only one
+      // collection family is used. Adoptions keep their existing lazy inputs.
+      const nodePortInputs =
+        lazyOwnedCollectionPorts ?
+          this.#captureCollectionPortInputs()
+        : undefined;
+      const edgePortInputs =
+        lazyOwnedCollectionPorts ?
+          this.#captureCollectionPortInputs()
+        : undefined;
       let nodeOperationContext: NodeOperationContext<G> | undefined;
       const nodeContext = () =>
         (nodeOperationContext ??= this.#createNodeOperationContext(
@@ -6364,6 +6397,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           receiptRecorders,
           readOnly,
           currentSchemaVersion,
+          nodePortInputs,
         ));
       const createQuery = (candidate?: CandidateQueryInputs) => {
         // The capture overlay hides the bundled transaction. Identify its
@@ -6371,7 +6405,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
         // the live compiler options and receives every statement.
         if (
           candidate !== undefined &&
-          lazyBundledContext &&
+          bundledBinding === "adopted" &&
           this.#captureEnabled &&
           !evolvedTransaction
         ) {
@@ -6390,7 +6424,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       };
       const buildNodeOperationPort = (): NodeOperationPort<G> =>
         new NodeOperationPort(nodeContext(), {
-          defaultTemporalMode: this.#graph.defaults.temporalMode,
+          defaultTemporalMode:
+            nodePortInputs === undefined ?
+              this.#graph.defaults.temporalMode
+            : nodePortInputs.defaultTemporalMode,
           temporalRowMatcher: (options) => this.#temporalRowMatcher(options),
           beforeWrite: transactionWriteHook,
           createQuery,
@@ -6401,14 +6438,19 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             runHooks,
             attempt,
             currentSchemaVersion,
+            edgePortInputs,
           ),
           {
-            defaultTemporalMode: this.#graph.defaults.temporalMode,
+            defaultTemporalMode:
+              edgePortInputs === undefined ?
+                this.#graph.defaults.temporalMode
+              : edgePortInputs.defaultTemporalMode,
             temporalRowMatcher: (options) => this.#temporalRowMatcher(options),
             beforeWrite: transactionWriteHook,
           },
         );
       const assertWritable = (operation: string): void => {
+        untrackedWriteGate?.assertWritable(operation);
         for (const recorder of receiptRecorders) {
           recorder.assertWritable(operation);
         }
@@ -6509,7 +6551,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           txBackend,
           session,
           this.#batchPointRead,
-          lazyBundledContext ?
+          lazyTransactionViews ?
             buildNodeOperationPort
           : buildNodeOperationPort(),
           parent,
@@ -6523,7 +6565,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           session,
           this.#batchPointRead,
           this.#endpointSetRead,
-          lazyBundledContext ?
+          lazyTransactionViews ?
             buildEdgeOperationPort
           : buildEdgeOperationPort(),
           parent,
@@ -6581,15 +6623,9 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       createTransactionReadBackend(txBackend, {
         enter: () => holdReadMemberCall(session),
       });
-    // The Store can defer the read view over its own immutable transaction.
-    // Inspect the control because a recorded write overlay can hide its
-    // shape. A custom backend must still snapshot optional members before
-    // the callback. Adoptions retain their separately verified eligibility.
-    const lazyProjection =
-      lazyBundledContext ||
-      (clearState !== undefined &&
-        isUnmutatedBundledLazyBackend(contextOperation.control));
-    let readProjection = lazyProjection ? undefined : createReadProjection();
+    // A custom backend still snapshots optional members before the callback.
+    let readProjection =
+      lazyTransactionViews ? undefined : createReadProjection();
     const base = {
       nodes,
       edges,
@@ -6620,7 +6656,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           preserveContributionMaterializations?: boolean;
         }> = {},
       ): Promise<void> => {
-        receiptRecorder?.assertWritable("tx.clear()");
+        writeGate?.assertWritable("tx.clear()");
         refuseNativeReadOnlyWrite(session, "tx.clear()");
         if (evolvedTransaction) {
           throw new ConfigurationError(
@@ -6708,7 +6744,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       : {}),
     };
 
-    if (!lazyProjection) {
+    if (!lazyTransactionViews) {
       Object.defineProperty(base, "backend", {
         value: readProjection,
         writable: true,
@@ -9531,6 +9567,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     isReadOnlyTransaction?: () => boolean,
     getSchemaVersion: () => number | undefined = () =>
       this.#schemaMetadata.schemaVersion,
+    portInputs?: CollectionPortInputs,
   ): NodeOperationContext<G> {
     const identityConfig = this.#graph.identity;
     return {
@@ -9542,8 +9579,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       },
       historyEnabled: this.#captureEnabled,
       revisionTrackingEnabled: this.#revisionTrackingEnabled,
-      coalesceUnchangedUpsertsEnabled: this.#coalescesUnchangedUpserts(),
-      revisionSchema: this.#sqlSchema(),
+      coalesceUnchangedUpsertsEnabled:
+        portInputs?.coalesceUnchangedUpsertsEnabled ??
+        this.#coalescesUnchangedUpserts(),
+      revisionSchema: portInputs?.revisionSchema ?? this.#sqlSchema(),
       statementExecution: this.#statementExecution,
       registry: this.#registry,
       claimsVerdict: this.#claimsVerdict,
@@ -9655,6 +9694,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     attempt = 1,
     getSchemaVersion: () => number | undefined = () =>
       this.#schemaMetadata.schemaVersion,
+    portInputs?: CollectionPortInputs,
   ): EdgeOperationContext<G> {
     return {
       graph: this.#graph,
@@ -9664,8 +9704,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       },
       historyEnabled: this.#captureEnabled,
       revisionTrackingEnabled: this.#revisionTrackingEnabled,
-      coalesceUnchangedUpsertsEnabled: this.#coalescesUnchangedUpserts(),
-      revisionSchema: this.#sqlSchema(),
+      coalesceUnchangedUpsertsEnabled:
+        portInputs?.coalesceUnchangedUpsertsEnabled ??
+        this.#coalescesUnchangedUpserts(),
+      revisionSchema: portInputs?.revisionSchema ?? this.#sqlSchema(),
       registry: this.#registry,
       claimsVerdict: this.#claimsVerdict,
       batchPointRead: this.#batchPointRead,
@@ -9680,6 +9722,14 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   /** The single owner of the store-wide unchanged-upsert enablement decision. */
   #coalescesUnchangedUpserts(): boolean {
     return this.#options?.coalesceUnchangedUpserts === true;
+  }
+
+  #captureCollectionPortInputs(): CollectionPortInputs {
+    return {
+      coalesceUnchangedUpsertsEnabled: this.#coalescesUnchangedUpserts(),
+      revisionSchema: this.#sqlSchema(),
+      defaultTemporalMode: this.#graph.defaults.temporalMode,
+    };
   }
 
   // === Internal: Hook Helpers ===
@@ -10344,6 +10394,12 @@ type TransactionWriteSurface<G extends GraphDef> = Readonly<{
   identity?: IdentityFacade<G>;
   /** The heterogeneous upsert envelope, recording into this surface's receipt chain. */
   writeNodeUpsertBatch: RecordedHeterogeneousNodeWriteBatch<G>["writeNodeUpsertBatch"];
+}>;
+
+type CollectionPortInputs = Readonly<{
+  coalesceUnchangedUpsertsEnabled: boolean;
+  revisionSchema: SqlSchema;
+  defaultTemporalMode: GraphDef["defaults"]["temporalMode"];
 }>;
 
 /**

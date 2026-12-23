@@ -1841,13 +1841,15 @@ async function finishNodeCreatePreparation<G extends GraphDef>(
       await checkDisjointnessConstraint(constraintContext, kind, id);
     }
 
-    await checkUniquenessConstraints(
-      createUniquenessContext(ctx, backend),
-      kind,
-      id,
-      validatedProps,
-      uniqueConstraints,
-    );
+    if (uniqueConstraints.length > 0) {
+      await checkUniquenessConstraints(
+        createUniquenessContext(ctx, backend),
+        kind,
+        id,
+        validatedProps,
+        uniqueConstraints,
+      );
+    }
   }
 
   return {
@@ -4345,10 +4347,9 @@ async function prepareCompositionEdgeForCreate<G extends GraphDef>(
   ctx: NodeOperationContext<G>,
   target: WriteTarget,
   lock: GraphWriteLock,
-  work: CompositionCreateWork | undefined,
+  work: CompositionCreateWork,
   part: Readonly<{ kind: string; id: string }>,
 ): Promise<EdgeCreatePrepared | undefined> {
-  if (work === undefined) return undefined;
   const wholeIsPart = nodeRefKey(work.whole) === nodeRefKey(part);
   return prepareCompositionCreateEdge(
     ctx,
@@ -6204,6 +6205,7 @@ async function executeNodeCreateRows<G extends GraphDef>(
     (
       shouldReturnRow &&
       !fuseSchemaFenceInFirstWrite &&
+      (claimPlan.claims.length > 0 || projections.length > 0) &&
       supportsNodeCreatePlan(target, {
         params: buildInsertNodeParams(
           ctx.graphId,
@@ -6238,9 +6240,12 @@ async function executeNodeCreateRows<G extends GraphDef>(
     preparationMode,
     claimPlan,
   );
-  const foldCreated = await prepareNodeCreatesFold(ctx, frame, target, [
-    prepared,
-  ]);
+  // Validation may have started a sibling write. Preserve both preparation
+  // boundaries before dispatch even when the graph needs neither feature.
+  // The sibling must be able to enter its start hook before this insert.
+  const foldCreated = await (ctx.identity === undefined ?
+    undefined
+  : prepareNodeCreatesFold(ctx, frame, target, [prepared]));
   const projectionFusionEligible =
     compositionWork === undefined &&
     shouldReturnRow &&
@@ -6258,17 +6263,24 @@ async function executeNodeCreateRows<G extends GraphDef>(
   // first statement — see `prepareCompositionEdgeForCreate`. The realizing
   // edge's window is the attachment's own (`compositionWork.edgeWindow`),
   // never the part node's insert params.
-  const preparedCompositionEdge = await prepareCompositionEdgeForCreate(
-    ctx,
-    target,
-    lock,
-    compositionWork,
-    { kind: prepared.kind, id },
-  );
-  const attachCompositionEdge = async (): Promise<void> => {
-    if (preparedCompositionEdge === undefined) return;
-    await insertPreparedCompositionEdge(ctx, session, preparedCompositionEdge);
-  };
+  const preparedCompositionEdge = await (compositionWork === undefined ?
+    undefined
+  : prepareCompositionEdgeForCreate(ctx, target, lock, compositionWork, {
+      kind: prepared.kind,
+      id,
+    }));
+  const completeCreate: PreparedNodeFold | undefined =
+    foldCreated === undefined && preparedCompositionEdge === undefined ?
+      undefined
+    : async (cause) => {
+        if (foldCreated !== undefined) await foldCreated(cause);
+        if (preparedCompositionEdge !== undefined)
+          await insertPreparedCompositionEdge(
+            ctx,
+            session,
+            preparedCompositionEdge,
+          );
+      };
 
   // The admission decision predates hooks, validation and any queued
   // work they start. A fenced insert carries no claims. If the graph
@@ -6296,8 +6308,7 @@ async function executeNodeCreateRows<G extends GraphDef>(
       target,
       prepared,
     );
-    await foldCreated("restore");
-    await attachCompositionEdge();
+    if (completeCreate !== undefined) await completeCreate("restore");
     return shouldReturnRow ? rowToNode(resurrected) : undefined;
   }
 
@@ -6376,8 +6387,7 @@ async function executeNodeCreateRows<G extends GraphDef>(
         await session.createNodeIfAbsent(nodeCreateWork(prepared))
       );
     if (inserted !== undefined) {
-      await foldCreated("fold");
-      await attachCompositionEdge();
+      if (completeCreate !== undefined) await completeCreate("fold");
       return shouldReturnRow ? rowToNode(inserted) : undefined;
     }
 
@@ -6424,8 +6434,7 @@ async function executeNodeCreateRows<G extends GraphDef>(
       target,
       prepared,
     );
-    await foldCreated("restore");
-    await attachCompositionEdge();
+    if (completeCreate !== undefined) await completeCreate("restore");
     return shouldReturnRow ? rowToNode(resurrected) : undefined;
   }
 
@@ -6456,9 +6465,7 @@ async function executeNodeCreateRows<G extends GraphDef>(
     return;
   });
 
-  await foldCreated("fold");
-
-  await attachCompositionEdge();
+  if (completeCreate !== undefined) await completeCreate("fold");
 
   if (row === undefined) return;
   return rowToNode(row);

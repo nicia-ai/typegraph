@@ -395,7 +395,7 @@ export function createNodeCollection<
     // Every caller is an async member, so a synchronous throw here still
     // rejects that member's promise.
     const record = pinNodeWriteIntent(receiptRecorders, kind, method, args);
-    return runCall(writes, parent, run, record);
+    return runCall(writes, parent, run, record, "collection");
   }
 
   return {

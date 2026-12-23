@@ -255,9 +255,15 @@ const INVENTORY: readonly InventoryEntry[] = [
   },
   {
     file: "store/recorded-capture/write-touch.ts",
+    line: "deferBackendMembers(",
+    reason:
+      "A typed collection call binds each requested mutation to its issuing gate and capture sink. The ordinary derivation retains that gate’s connection and carries its session evidence before exposing a command port.",
+  },
+  {
+    file: "store/recorded-capture/write-touch.ts",
     line: "deferBackendMembers(overlayMembers, bind, commandView);",
     reason:
-      "Reserve the registered surface’s write keys and the immutable private adopter’s command view. Each operation uses its own binder and the ordinary derivation keeps the receiver's resource audit.",
+      "Reserve the registered surface’s write keys. Only verified immutable command ports can defer the command view. Each operation uses its own binder and the ordinary derivation keeps the receiver's resource audit.",
   },
   {
     file: "store/recorded-capture/write-touch.ts",

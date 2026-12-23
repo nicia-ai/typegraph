@@ -42,7 +42,7 @@ import type * as WriteTouch from "../../src/store/recorded-capture/write-touch";
 import { requireDefined } from "../../src/utils/presence";
 
 type Mode = "reuse" | "per-write";
-type Mutant = "none" | "leak-sink";
+type Mutant = "none" | "leak-sink" | "leak-issuer-sink";
 
 const seam = vi.hoisted(
   (): {
@@ -73,10 +73,22 @@ vi.mock(
         if (surface !== undefined) seam.surfacesHandedOut += 1;
         return surface;
       },
+      issueRecordedMembers(
+        ...[surface, state]: Parameters<typeof original.issueRecordedMembers>
+      ) {
+        if (seam.mutant !== "leak-issuer-sink")
+          return original.issueRecordedMembers(surface, state);
+        const previous = seam.previousState;
+        seam.previousState = state;
+        return original.issueRecordedMembers(
+          surface,
+          previous === undefined ? state : { ...state, sink: previous.sink },
+        );
+      },
       buildRecordedWriteView(
         ...[surface, state]: Parameters<typeof original.buildRecordedWriteView>
       ) {
-        if (seam.mutant === "none") {
+        if (seam.mutant !== "leak-sink") {
           return original.buildRecordedWriteView(surface, state);
         }
         const leaked =
@@ -816,6 +828,25 @@ describe.each(ENGINES)(
       },
       300_000,
     );
+
+    it("detects a collection instruction reporting to the previous transaction", async () => {
+      seam.mutant = "leak-issuer-sink";
+      const { found } = await compare(engine, true, [
+        {
+          step: "transaction",
+          ops: [{ op: "createNode", id: "n0", rank: 1 }],
+          outcome: "commit",
+        },
+        {
+          step: "transaction",
+          ops: [{ op: "createNode", id: "n1", rank: 2 }],
+          outcome: "commit",
+        },
+      ]);
+      expect(found).toContainEqual(
+        expect.stringMatching(/^table typegraph_recorded_nodes: /u),
+      );
+    }, 60_000);
 
     it("reports a divergence when a reused view leaks the previous transaction's sink", async () => {
       seam.mutant = "leak-sink";

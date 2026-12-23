@@ -184,6 +184,10 @@ export function canonicalizeDatabaseTimestamp(
     return value.toISOString();
   }
   if (typeof value !== "string") return undefined;
+  // Both SQLite storage and our own write outcomes usually already carry
+  // canonical UTC text. Keep the full parser for driver-specific formats
+  // and dates that the engine normalizes into a different instant.
+  if (isCanonicalIsoDate(value)) return value;
   const milliseconds = databaseTimestampMilliseconds(value);
   if (Number.isNaN(milliseconds)) return undefined;
   return new Date(milliseconds).toISOString();

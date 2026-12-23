@@ -696,7 +696,10 @@ export function enterOperation(
 type OperationLayer = Readonly<{
   base: OperationBackend;
   surface: object;
-  project: (target: OperationBackend) => OperationBackend;
+  project: (
+    target: OperationBackend,
+    dispatch?: "collection",
+  ) => OperationBackend;
 }>;
 
 // Frame readers may ask about the origin of any derivation. Only code
@@ -743,7 +746,10 @@ export function operationSurfaceChain(target: object): readonly object[] {
   return chain;
 }
 
-function bindRootOperation(operation: MintedOperation): void {
+function bindRootOperation(
+  operation: MintedOperation,
+  dispatch?: "collection",
+): void {
   const { backend, control } = operation;
   if (boundGateOwner(control) === operation) return;
   const layer = BoundLayer.get(backend);
@@ -773,7 +779,11 @@ function bindRootOperation(operation: MintedOperation): void {
   if (controlIndex === path.length) operation.control = target;
   for (let index = path.length - 1; index >= 0; index--) {
     const current = requireDefined(path[index]);
-    target = current.project(target);
+    // A private collection body can bind just the members it invokes. A
+    // decorator or intermediate control can observe the complete projection.
+    const direct =
+      path.length === 1 && controlIndex === 1 && current.surface === backend;
+    target = current.project(target, direct ? dispatch : undefined);
     new BoundLayer(target, current);
     if (index === controlIndex) operation.control = target;
   }
@@ -803,7 +813,10 @@ type MintedOperation = { -readonly [Key in keyof Operation]: Operation[Key] };
  * has settled. A child (entered with a `parent`) is not counted: it runs
  * within its root call's extent. The pooled root has no session to count on.
  */
-export function enterCall<Entry extends OperationEntry>(entry: Entry): Entry {
+export function enterCall<Entry extends OperationEntry>(
+  entry: Entry,
+  dispatch?: "collection",
+): Entry {
   if (!(OPERATION_SESSION in entry) || entry[OPERATION_PARENT] !== undefined) {
     return entry;
   }
@@ -817,7 +830,7 @@ export function enterCall<Entry extends OperationEntry>(entry: Entry): Entry {
     // Reserve admission before touching a custom accessor. A reentrant call
     // must see this call even while its statement target is being built.
     try {
-      bindRootOperation(root);
+      bindRootOperation(root, dispatch);
     } catch (error) {
       exitCall(entry);
       throw error;

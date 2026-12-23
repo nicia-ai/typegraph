@@ -101,8 +101,6 @@ import {
   withNodeCreateClaims,
   withNodeCreateClaimsBatch,
 } from "../claims/node-claims";
-import { schemaHasEmbeddingFields } from "../embedding-sync";
-import { getSearchableFields } from "../fulltext-sync";
 import {
   edgeInsertDispatch,
   nodeInsertDispatch,
@@ -142,6 +140,7 @@ import {
   applyResolvedNodeUpdateBatch,
   createNodeWriteContext,
   deleteEdgesById,
+  hasPortableProjection,
   NODE_SET_UPDATE_SAVEPOINT,
   type NodeDeleteMode,
   type NodeDeletePolicy,
@@ -328,13 +327,6 @@ export type NodeCreateWork = Readonly<{
   sideEffects: NodeInsertSideEffects;
   projections: readonly NodeInsertProjection[];
 }>;
-
-function hasPortableProjection({ sideEffects }: NodeCreateWork): boolean {
-  return (
-    getSearchableFields(sideEffects.schema).length > 0 ||
-    schemaHasEmbeddingFields(sideEffects.schema)
-  );
-}
 
 /** Refuses an insert-if-absent unit that would silently drop a node claim. */
 function assertClaimFreeInsertIfAbsentWork(
@@ -707,7 +699,7 @@ class WriteFrameSession implements WriteSession, WriteAttempt<"mixed"> {
     const target = this.#target;
     const first = work[0];
     if (first === undefined) return "no-projections";
-    if (work.some((item) => hasPortableProjection(item))) {
+    if (work.some((item) => hasPortableProjection(item.sideEffects))) {
       refusePortableNodeProjections(target, first.params);
     }
     // Existing claim-fence admission owns pre-insert claim refusals.
@@ -740,84 +732,86 @@ class WriteFrameSession implements WriteSession, WriteAttempt<"mixed"> {
       projections: work.projections,
       allowNonTransactionalClaims: work.allowNonTransactionalClaims,
     });
-    const insertPortableNode = (): Promise<NodeRow> => {
-      this.#assertPortableCreate([work]);
-      return withNodeCreateClaims(this.#writeContext, work.claim, target, () =>
-        this.#getNodeDispatch().one(work.params),
+    // Only an affirmative outcome can discharge the portable obligations.
+    // Ordinary writes acquire no command port and create no result wrapper.
+    if (!insertPlanFused) {
+      const row = await this.#insertPortableNode(work);
+      await applyNodeInsertSyncFans(
+        this.#writeContext,
+        work.sideEffects,
+        target,
       );
-    };
-    const insertPlannedNode = async (): Promise<
-      Readonly<{ row: NodeRow; projectionsFused: boolean }>
-    > => {
-      if (!insertPlanFused) {
-        return { row: await insertPortableNode(), projectionsFused: false };
-      }
-      if (
-        work.claim.constraints.length > 0 &&
-        !isTrustedBundledCommandPort(target.commands)
-      ) {
-        await checkUniquenessConstraints(
+      return row;
+    }
+    if (
+      work.claim.constraints.length > 0 &&
+      !isTrustedBundledCommandPort(target.commands)
+    ) {
+      await checkUniquenessConstraints(
+        {
+          graph: this.#ctx.graph,
+          graphId: this.#ctx.graphId,
+          registry: this.#ctx.registry,
+          backend: target,
+        },
+        work.claim.kind,
+        work.claim.id,
+        work.claim.props,
+        work.claim.constraints,
+      );
+    }
+    let row: NodeRow;
+    try {
+      const command: NodeCreateCommand = {
+        kind: "node.create",
+        plan: {
+          entity: "node",
+          params: work.params,
+          idGenerated: work.idGenerated ?? false,
+          mode: { kind: "ordinary" },
+          claims: claimPlan.claims,
+          projections: work.projections,
+        },
+      };
+      const result = await executeAuthoritativeGraphCommand(
+        target.commands,
+        command,
+      );
+      if (result.outcome === "unsupported") {
+        row = await this.#insertPortableNode(work);
+      } else if (result.outcome === "created") {
+        if (work.projections.length > 0) return result.row;
+        row = result.row;
+      } else {
+        throw new CompilerInvariantError(
+          "An ordinary planned node insert did not return a node row.",
           {
-            graph: this.#ctx.graph,
-            graphId: this.#ctx.graphId,
-            registry: this.#ctx.registry,
-            backend: target,
+            graphId: work.params.graphId,
+            kind: work.params.kind,
+            id: work.params.id,
           },
-          work.claim.kind,
-          work.claim.id,
-          work.claim.props,
-          work.claim.constraints,
         );
       }
-      try {
-        const command: NodeCreateCommand = {
-          kind: "node.create",
-          plan: {
-            entity: "node",
-            params: work.params,
-            idGenerated: work.idGenerated ?? false,
-            mode: { kind: "ordinary" },
-            claims: claimPlan.claims,
-            projections: work.projections,
-          },
-        };
-        const result = await executeAuthoritativeGraphCommand(
-          target.commands,
-          command,
-        );
-        if (result.outcome === "unsupported") {
-          return {
-            row: await insertPortableNode(),
-            projectionsFused: false,
-          };
-        }
-        if (result.outcome !== "created") {
-          throw new CompilerInvariantError(
-            "An ordinary planned node insert did not return a node row.",
-            {
-              graphId: work.params.graphId,
-              kind: work.params.kind,
-              id: work.params.id,
-            },
-          );
-        }
-        return { row: result.row, projectionsFused: true };
-      } catch (error) {
-        refuseNodeCreateClaimError(error, claimPlan);
-      }
-    };
-    const { row, projectionsFused } = await insertPlannedNode();
-    await applyNodeInsertSyncFans(
-      this.#writeContext,
-      {
-        ...work.sideEffects,
-        ...(projectionsFused && work.projections.length > 0 ?
-          { projectionsFused: true }
-        : {}),
-      },
-      target,
-    );
+    } catch (error) {
+      refuseNodeCreateClaimError(error, claimPlan);
+    }
+    await applyNodeInsertSyncFans(this.#writeContext, work.sideEffects, target);
     return row;
+  }
+
+  #insertPortableNode(work: NodeCreateWork): Promise<NodeRow> {
+    this.#assertPortableCreate([work]);
+    return withNodeCreateClaims(
+      this.#writeContext,
+      work.claim,
+      this.#target,
+      () => {
+        // A returned row needs only this detached member. Resolving the optional
+        // no-return and if-absent members would construct unused transaction ports.
+        const { insertNode } = this.#target;
+        return insertNode(work.params);
+      },
+    );
   }
 
   async createNodeIfAbsent(work: NodeCreateWork): Promise<NodeRow | undefined> {

@@ -316,7 +316,7 @@ query/dialect/vector/libsql-strategy.ts#<module>:registerBundledFrozenStrategyOb
 query/dialect/vector/pgvector-strategy.ts#createPgvectorStrategyWithPrefixes:registerBundledFrozenStrategyObject
 query/dialect/vector/sqlite-vec-strategy.ts#<module>:registerBundledFrozenStrategyObject
 store/recorded-capture/write-touch.ts#buildRecordedCommandsPort:markFastBundledCommandPort
-store/recorded-capture/write-touch.ts#buildRecordedWriteView:createTransactionSurfaceView
+store/recorded-capture/write-touch.ts#createRecordedCommandView:createTransactionSurfaceView
 store/recorded-capture/write-touch.ts#resolveRecordedWriteSurface:registerBundledSurface
 `
   .trim()

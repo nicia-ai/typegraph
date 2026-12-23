@@ -17,6 +17,7 @@ import {
   isBackendDerivedFrom,
   projectGraphBackend,
 } from "../backend/derive-backend";
+import { hasFactoryCommandGroup } from "../backend/lazy-backend";
 import {
   executeOwnedSavepointCleanup,
   resolveDriverSavepointScope,
@@ -136,6 +137,7 @@ import {
   buildRecordedWriteMembers,
   buildRecordedWriteView,
   createRecordedWriteSurfaceSlot,
+  issueRecordedMembers,
   recordedWriteMemberKeys,
   type RecordedWriteSurfaceSlot,
   resolveRecordedWriteSurface,
@@ -1520,6 +1522,16 @@ function createRecordedTransactionBackend(
     surfaceSlot === undefined ? undefined : (
       resolveRecordedWriteSurface(surfaceSlot, target, heldBinding)
     );
+  // A reusable held binding proved its exact gate and frozen command port
+  // in resolveRecordedWriteSurface. A direct gate needs a factory-owned
+  // port. Snapshot configurable ports before any call can run.
+  const commandBinding =
+    (
+      surface !== undefined &&
+      (heldBinding !== undefined || hasFactoryCommandGroup(target))
+    ) ?
+      "deferred"
+    : "snapshot";
   // Discover a custom surface once when the binding opens, just as the
   // reusable surface does for a factory. Only the delegate changes per call.
   const bindingSurface =
@@ -1529,7 +1541,7 @@ function createRecordedTransactionBackend(
         keys: recordedWriteMemberKeys(target),
       }
     : undefined;
-  const overlay = createOperationLayer(target, (delegate) => {
+  function bindHooks(delegate: OperationBackend): WriteMemberHooks {
     async function lockGraph(graphId: string): Promise<void> {
       await lockRecordedGraphWrite(delegate, graphId, graphLocks);
     }
@@ -1550,7 +1562,7 @@ function createRecordedTransactionBackend(
       }
     }
 
-    const hooks: WriteMemberHooks = {
+    return {
       beforeOne: async (graphId) => {
         session.assertOpen();
         await lockGraph(graphId);
@@ -1562,32 +1574,28 @@ function createRecordedTransactionBackend(
       connectedEdgeIdsForHardDelete: (params) =>
         queryConnectedEdgeIds(delegate, schema, params),
     };
+  }
 
+  const overlay = createOperationLayer(target, (delegate, dispatch) => {
+    const hooks = bindHooks(delegate);
+    const state = { target: delegate, sink, hooks };
     const overlayMembers =
-      bindingSurface === undefined ?
-        buildRecordedWriteView(
-          requireDefined(surface),
-          {
-            target: delegate,
-            sink,
-            hooks,
-          },
-          target,
-        )
-      : {
+      surface === undefined ?
+        {
           capabilities: delegate.capabilities,
-          ...bindingSurface.guards,
+          ...requireDefined(bindingSurface).guards,
           ...buildRecordedWriteMembers(
-            bindingSurface.keys,
+            requireDefined(bindingSurface).keys,
             delegate,
             sink,
             hooks,
           ),
           commands: buildRecordedCommandsPort(delegate, sink, hooks),
-        };
-    // The surface is `owner`'s alone: an operation another copy of TypeGraph
-    // opens over it re-enters `owner` at the runtime port
-    // (`portOperationEntry`), so its recorded writes reach this binding.
+        }
+      : dispatch === "collection" && commandBinding === "deferred" ?
+        issueRecordedMembers(surface, state)
+      : buildRecordedWriteView(surface, state, commandBinding);
+    // The surface is owner's alone, including when another copy re-enters it.
     return deriveBackend(
       delegate,
       sessionSurfaceMembers(owner, overlayMembers),
