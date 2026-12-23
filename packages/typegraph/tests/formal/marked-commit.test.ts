@@ -1,0 +1,533 @@
+/**
+ * Pins specs/MarkedCommit.tla: TypeGraph's `COMMIT` never commits a
+ * transaction the caller opened in place of the one TypeGraph opened, and an
+ * outcome is reported only when it is known.
+ *
+ * The conformance runs drive real transactions on server PostgreSQL (when
+ * `POSTGRES_URL` names one). The trace is recorded where statements are handed
+ * to the `pg` client, below TypeGraph and Drizzle; which transaction became
+ * durable is read afterwards on another connection.
+ *
+ * Every generated schedule runs twice, on a client whose `COMMIT` carries the
+ * marker's check and on one that hides its protocol connection, which takes
+ * the separate read: the outcome and the durable rows must be equal. The
+ * failing control removes the check from the text on its way to the server and
+ * must be rejected by the spec.
+ */
+import { readFileSync } from "node:fs";
+import path from "node:path";
+
+import { sql as nativeSql } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { check, conform, type Observation } from "everystate";
+import fc from "fast-check";
+import { Client, Pool } from "pg";
+import { beforeAll, describe, expect, it } from "vitest";
+
+import {
+  TransactionOutcomeUnknownError,
+  TransactionRolledBackError,
+} from "../../src";
+import { createPostgresBackend } from "../../src/backend/drizzle/postgres";
+import { sql } from "../../src/query/sql-fragment";
+import { asCompiledRowsSql } from "../../src/query/sql-intent";
+import { requireDefined } from "../../src/utils/presence";
+import { provisionPostgresTestDatabase } from "../postgres-test-database";
+import { propertyRuns } from "../property/run-budget";
+
+const root = "MarkedCommit";
+const specs = path.resolve(import.meta.dirname, "../../specs");
+const modules = {
+  MarkedCommit: readFileSync(path.join(specs, "MarkedCommit.tla"), "utf8"),
+};
+const CONFIGS = {
+  begin: readFileSync(path.join(specs, "MarkedCommit.cfg"), "utf8"),
+  release: readFileSync(path.join(specs, "MarkedCommitOnRelease.cfg"), "utf8"),
+} as const;
+
+const DESIGNS = ["begin", "release"] as const;
+const MUTANTS = [
+  "no-guard",
+  "check-after-commit",
+  "session-marker",
+  "late-plant",
+  "apart",
+] as const;
+
+describe.each(DESIGNS)("MarkedCommit, planted at %s", (design) => {
+  const config = CONFIGS[design];
+
+  it("holds in every reachable state", () => {
+    expect(check({ root, modules, config }).result).toMatchObject({
+      status: "ok",
+      queue: 0,
+    });
+  });
+
+  it.each(MUTANTS)("commits the caller's transaction under %s", (mutant) => {
+    // KnownOutcome also catches these; alone, NoForeignCommit must.
+    const changed = config
+      .replace('"none"', JSON.stringify(mutant))
+      .replace("INVARIANT KnownOutcome", "");
+    expect(check({ root, modules, config: changed }).result).toMatchObject({
+      status: "invariant",
+      name: "NoForeignCommit",
+    });
+  });
+
+  it("reports a commit that did not happen without the guard", () => {
+    const changed = config
+      .replace('"none"', '"no-guard"')
+      .replace("INVARIANT NoForeignCommit", "");
+    expect(check({ root, modules, config: changed }).result).toMatchObject({
+      status: "invariant",
+      name: "KnownOutcome",
+    });
+  });
+});
+
+const TEST_DATABASE_URL = await provisionPostgresTestDatabase(import.meta.url);
+
+const PLANT = "set local typegraph.transaction_marker";
+const MARKER_READ = "select current_setting('typegraph.transaction_marker'";
+const GUARDED_COMMIT = /^select case .*; commit$/i;
+const CALLER = "/* caller */";
+const TABLE = "marked_commit_rows";
+
+type Move = "commit" | "rollback" | "replace" | "fail";
+
+type Schedule = Readonly<{
+  /** Who hands the raw handle out; `none` never does. */
+  route: "native" | "none";
+  moves: readonly Move[];
+  /** Whether the callback awaits its last moves or leaves them running. */
+  floating: boolean;
+  /**
+   * Turns after the callback resolved in which the caller ends the transaction
+   * and opens another, aimed at the window before the `COMMIT`.
+   */
+  lateTurns: number | undefined;
+  rejects: boolean;
+}>;
+
+type Clients =
+  /** `pg` as it is. */
+  | "fusing"
+  /** A client that gives no evidence of its protocol. */
+  | "opaque"
+  /** `pg`, with the marker's check cut from the text on the wire. */
+  | "guard-cut";
+
+type Run = Readonly<{
+  design: (typeof DESIGNS)[number];
+  trace: readonly Observation[];
+  outcome: string;
+  durable: readonly string[];
+  guarded: boolean;
+}>;
+
+const CALLER_REJECTION = new Error("the callback's own rejection");
+
+function ignored(): void {
+  // The trace and the final outcome carry what these settlements say.
+}
+
+function textOf(statement: unknown): string {
+  const text: unknown =
+    typeof statement === "string" ? statement : (
+      Reflect.get(statement as object, "text")
+    );
+  return (text as string).trim();
+}
+
+function outcomeOf(failure: unknown): string {
+  if (failure === undefined) return "success";
+  if (failure instanceof TransactionOutcomeUnknownError) return "unknown";
+  if (
+    failure instanceof TransactionRolledBackError ||
+    failure === CALLER_REJECTION
+  ) {
+    return "rolled-back";
+  }
+  throw failure;
+}
+
+/** A pool of one connection whose statements `observe` sees in wire order. */
+function openPool(clients: Clients, observe: (text: string) => void): Pool {
+  const pool = new Pool({ connectionString: TEST_DATABASE_URL, max: 1 });
+  pool.on("error", ignored);
+  const connect = pool.connect.bind(pool) as () => Promise<Client>;
+  Object.defineProperty(pool, "connect", {
+    value: async (): Promise<unknown> => {
+      const client = await connect();
+      const query = client.query.bind(client) as (
+        ...args: unknown[]
+      ) => unknown;
+      Object.defineProperty(client, "query", {
+        configurable: true,
+        writable: true,
+        value: (statement: unknown, ...rest: unknown[]): unknown => {
+          const text = textOf(statement);
+          observe(text);
+          return clients === "guard-cut" && GUARDED_COMMIT.test(text) ?
+              query("commit")
+            : query(statement, ...rest);
+        },
+      });
+      if (clients !== "opaque") return client;
+      return new Proxy(client, {
+        get(target, property) {
+          if (property === "connection") return;
+          const value: unknown = Reflect.get(target, property, target);
+          return typeof value === "function" ?
+              (value.bind(target) as unknown)
+            : value;
+        },
+      });
+    },
+  });
+  return pool;
+}
+
+async function exercise(schedule: Schedule, clients: Clients): Promise<Run> {
+  const admin = new Client({ connectionString: TEST_DATABASE_URL });
+  await admin.connect();
+  await admin.query(`TRUNCATE ${TABLE}`);
+
+  const trace: Observation[] = [];
+  function settle(action: "Settle" | "Reject"): void {
+    settled = true;
+    trace.push({ action });
+  }
+  let session = "idle";
+  let aborted = false;
+  let settled = false;
+  let opened = 0;
+  let openRow: string | undefined;
+  let design: (typeof DESIGNS)[number] = "release";
+  let guarded = false;
+  let markerRead = false;
+
+  /** One statement, in the order the connection is handed them. */
+  function observe(text: string): void {
+    if (settled) return;
+    const lower = text.toLowerCase();
+    if (lower.startsWith(CALLER)) {
+      const move = lower.slice(CALLER.length).trim();
+      if (/^(commit|rollback)$/.test(move)) {
+        if (session === "idle") return;
+        session = "idle";
+        aborted = false;
+        openRow = undefined;
+        trace.push({ action: "End" });
+      } else if (move === "begin") {
+        if (session !== "idle") return;
+        session = "replacement";
+        trace.push({ action: "Replace" });
+      } else if (move.startsWith("insert")) {
+        // A BEGIN inside an open transaction is only a warning, so its insert
+        // belongs to the transaction already labeled.
+        openRow ??= /'(.+)'/.exec(move)?.[1];
+      } else if (session !== "idle" && !aborted) {
+        aborted = true;
+        trace.push({ action: "Fail" });
+      }
+      return;
+    }
+    if (lower.startsWith("begin")) {
+      session = "original";
+      if (lower.includes(PLANT)) design = "begin";
+      trace.push({ action: "Begin", state: { marked: design === "begin" } });
+    } else if (/(^|; )commit$/.test(lower)) {
+      guarded = lower !== "commit";
+      settle("Settle");
+    } else if (lower.startsWith(MARKER_READ)) {
+      markerRead = true;
+    } else if (lower === "rollback") {
+      // After the separate read, the rollback is that read's refusal.
+      settle(markerRead ? "Settle" : "Reject");
+    }
+  }
+
+  const pool = openPool(clients, observe);
+  const backend = createPostgresBackend(drizzle(pool));
+
+  function send(handle: Readonly<{ execute: (query: never) => unknown }>) {
+    return (text: string): Promise<unknown> =>
+      Promise.resolve(
+        handle.execute(nativeSql.raw(`${CALLER} ${text}`) as never),
+      ).catch(ignored);
+  }
+  function statementsOf(move: Move): readonly string[] {
+    if (move === "replace") {
+      opened += 1;
+      return ["begin", `insert into ${TABLE} values ('replacement ${opened}')`];
+    }
+    return [move === "fail" ? "select 1/0" : move];
+  }
+
+  let failure: unknown;
+  const late: Promise<unknown>[] = [];
+  try {
+    if (schedule.route === "none") {
+      await backend.transaction(async (target) => {
+        const run = (text: string): Promise<unknown> =>
+          target
+            .execute(asCompiledRowsSql(sql.raw(`${CALLER} ${text}`)))
+            .catch(ignored);
+        await run(`insert into ${TABLE} values ('original')`);
+        if (schedule.moves.includes("fail")) await run("select 1/0");
+        if (schedule.rejects) throw CALLER_REJECTION;
+      });
+    } else {
+      await backend.transactionWithNative(async (_target, native) => {
+        trace.push({ action: "Release" });
+        const run = send(native);
+        await run(`insert into ${TABLE} values ('original')`);
+        for (const move of schedule.moves) {
+          for (const statement of statementsOf(move)) {
+            const pending = run(statement);
+            if (schedule.floating) late.push(pending);
+            else await pending;
+          }
+        }
+        const { lateTurns } = schedule;
+        if (lateTurns !== undefined) {
+          late.push(
+            (async () => {
+              for (let turn = 0; turn < lateTurns; turn++)
+                await Promise.resolve();
+              await Promise.all(
+                ["rollback", ...statementsOf("replace")].map((statement) =>
+                  run(statement),
+                ),
+              );
+            })(),
+          );
+        }
+        if (schedule.rejects) throw CALLER_REJECTION;
+      });
+    }
+  } catch (error) {
+    failure = error;
+  }
+  const settledRow = openRow;
+  // The connection is ended first, so an open transaction is rolled back and
+  // nothing the caller left behind can become durable later.
+  await Promise.all(late);
+  await pool.end();
+  const { rows } = await admin.query<{ row: string }>(
+    `SELECT row FROM ${TABLE} ORDER BY row`,
+  );
+  await admin.end();
+  const durable = rows.map(({ row }) => row);
+  const outcome = outcomeOf(failure);
+  const kind = settledRow?.startsWith("original") ? "original" : "replacement";
+  const committed =
+    settledRow !== undefined && durable.includes(settledRow) ? kind : "none";
+  const settlement = requireDefined(trace.pop());
+  trace.push({ ...settlement, state: { outcome, committed } });
+  return { design, trace, outcome, durable, guarded };
+}
+
+function verdictOf(run: Run): ReturnType<typeof conform> {
+  return conform({
+    root,
+    modules,
+    config: CONFIGS[run.design],
+    trace: [...run.trace],
+  });
+}
+
+function expectConforms(schedule: Schedule, clients: Clients, run: Run): void {
+  const verdict = verdictOf(run);
+  if (verdict.status !== "conforms") {
+    throw new Error(JSON.stringify({ schedule, clients, run, verdict }));
+  }
+}
+
+const COMPLIANT: Schedule = {
+  route: "native",
+  moves: [],
+  floating: false,
+  lateTurns: undefined,
+  rejects: false,
+};
+
+const REPLACED: Schedule = { ...COMPLIANT, moves: ["rollback", "replace"] };
+
+const NAMED: readonly Readonly<{
+  name: string;
+  schedule: Schedule;
+  outcome: string;
+  durable: readonly string[];
+}>[] = [
+  {
+    name: "commits a transaction the caller left open",
+    schedule: COMPLIANT,
+    outcome: "success",
+    durable: ["original"],
+  },
+  {
+    name: "commits when no raw handle was handed out",
+    schedule: { ...COMPLIANT, route: "none" },
+    outcome: "success",
+    durable: ["original"],
+  },
+  {
+    name: "reports the rollback of an aborted transaction with no raw handle",
+    schedule: { ...COMPLIANT, route: "none", moves: ["fail"] },
+    outcome: "rolled-back",
+    durable: [],
+  },
+  {
+    name: "does not commit an aborted transaction",
+    schedule: { ...COMPLIANT, moves: ["fail"] },
+    outcome: "unknown",
+    durable: [],
+  },
+  {
+    name: "reports a transaction the caller ended",
+    schedule: { ...COMPLIANT, moves: ["commit"] },
+    outcome: "unknown",
+    durable: ["original"],
+  },
+  {
+    name: "never commits a replacement transaction",
+    schedule: REPLACED,
+    outcome: "unknown",
+    durable: [],
+  },
+];
+
+/**
+ * A schedule the code is known to get wrong, with the defect. Remove an entry
+ * together with its fix.
+ */
+const KNOWN_NONCONFORMANCE: Readonly<
+  Record<string, Readonly<{ schedule: Schedule; clients: Clients }>>
+> = {
+  // The separate check returns to the process before the COMMIT is sent. A
+  // statement the caller sends on that turn runs between the two, so the
+  // COMMIT can commit its replacement. Closed where the COMMIT carries the
+  // check; postgres-js and PGlite send their COMMIT out of reach.
+  "separate-check-late-replacement": {
+    schedule: { ...COMPLIANT, lateTurns: 60 },
+    clients: "opaque",
+  },
+};
+
+describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
+  "MarkedCommit conformance on server PostgreSQL",
+  () => {
+    beforeAll(async () => {
+      const admin = new Client({ connectionString: TEST_DATABASE_URL });
+      await admin.connect();
+      await admin.query(`CREATE TABLE IF NOT EXISTS ${TABLE} (row text)`);
+      await admin.end();
+    });
+
+    it.each(NAMED)("$name", async ({ schedule, outcome, durable }) => {
+      for (const clients of ["fusing", "opaque"] as const) {
+        const run = await exercise(schedule, clients);
+        expect(run).toMatchObject({ outcome, durable });
+        expect(run.guarded).toBe(
+          clients === "fusing" && schedule.route === "native",
+        );
+        expectConforms(schedule, clients, run);
+      }
+    });
+
+    it("rejects the recording of a client whose guard was cut", async () => {
+      const run = await exercise(REPLACED, "guard-cut");
+      expect(run.durable).toEqual(["replacement 1"]);
+      expect(verdictOf(run).status).toBe("mismatch");
+    });
+
+    it("conforms, and equals the separate check, for generated callers", async () => {
+      await fc.assert(
+        fc.asyncProperty(
+          fc.record<Schedule>({
+            route: fc.constantFrom("native", "native", "native", "none"),
+            moves: fc.array(
+              fc.constantFrom<Move>("commit", "rollback", "replace", "fail"),
+              { maxLength: 4 },
+            ),
+            floating: fc.boolean(),
+            lateTurns: fc.constant(undefined),
+            rejects: fc.boolean(),
+          }),
+          async (schedule) => {
+            const fused = await exercise(schedule, "fusing");
+            const separate = await exercise(schedule, "opaque");
+            expectConforms(schedule, "fusing", fused);
+            expectConforms(schedule, "opaque", separate);
+            expect({
+              outcome: fused.outcome,
+              durable: fused.durable,
+            }).toEqual({
+              outcome: separate.outcome,
+              durable: separate.durable,
+            });
+          },
+        ),
+        { numRuns: propertyRuns({ ci: 40, local: 25 }) },
+      );
+    }, 120_000);
+
+    // The separate read leaves this window open: its reply returns to the
+    // process before the COMMIT is sent, and the caller can act on that turn.
+    it("leaves a late caller no turn between the check and the commit", async () => {
+      for (let lateTurns = 0; lateTurns < 60; lateTurns += 1) {
+        const schedule = { ...COMPLIANT, lateTurns };
+        const run = await exercise(schedule, "fusing");
+        expect(run.durable).not.toContain("replacement 1");
+        expectConforms(schedule, "fusing", run);
+      }
+    }, 120_000);
+
+    it("rejects as the separate check does when the connection closed before the commit", async () => {
+      const admin = new Client({ connectionString: TEST_DATABASE_URL });
+      await admin.connect();
+      const failures: string[] = [];
+      try {
+        await admin.query(`TRUNCATE ${TABLE}`);
+        for (const clients of ["fusing", "opaque"] as const) {
+          const pool = openPool(clients, ignored);
+          pool.on("connect", (client) => client.on("error", ignored));
+          const backend = createPostgresBackend(drizzle(pool));
+          await backend
+            .transactionWithNative(async (_target, native) => {
+              const { rows } = (await native.execute(
+                nativeSql.raw(
+                  `INSERT INTO ${TABLE} VALUES ('original') RETURNING pg_backend_pid() AS pid`,
+                ),
+              )) as { rows: { pid: number }[] };
+              await admin.query("SELECT pg_terminate_backend($1, 5000)", [
+                requireDefined(rows[0]).pid,
+              ]);
+            })
+            .then(
+              () => failures.push("committed"),
+              (error: unknown) => failures.push((error as Error).message),
+            );
+          await pool.end();
+        }
+        expect(failures).toHaveLength(2);
+        expect(failures[0]).not.toBe("committed");
+        expect(failures[0]).toBe(failures[1]);
+        const { rowCount } = await admin.query(`SELECT 1 FROM ${TABLE}`);
+        expect(rowCount).toBe(0);
+      } finally {
+        await admin.end();
+      }
+    });
+
+    it("records every known gap as one", async () => {
+      for (const { schedule, clients } of Object.values(KNOWN_NONCONFORMANCE)) {
+        const run = await exercise(schedule, clients);
+        expect(verdictOf(run).status).toBe("mismatch");
+      }
+    });
+  },
+);

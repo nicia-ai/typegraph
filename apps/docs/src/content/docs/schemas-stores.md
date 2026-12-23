@@ -2471,10 +2471,14 @@ out a schema write's `executeSchemaDdl`) changes how TypeGraph reports the trans
 
 - **It commits only with proof.** Reading `tx.sql` first hands the driver a marker that lives
   exactly as long as the transaction (a transaction-local setting whose value TypeGraph generates
-  for this attempt), ahead of anything sent through the handle, and TypeGraph reads it back before
-  its `COMMIT`. This costs one statement when `tx.sql` is first read and one before `COMMIT`. On
-  node-postgres and PGlite the marker waits for a statement still executing on the connection, and
-  statements sent through the handle wait for the marker. When TypeGraph rolls back one of its own
+  for this attempt), ahead of anything sent through the handle, and TypeGraph checks it before its
+  `COMMIT`. This costs one statement when `tx.sql` is first read. On node-postgres and Neon's
+  serverless driver the check travels in the `COMMIT`'s own message: the server runs the `COMMIT`
+  only if the check passed, and nothing sent through the handle can run between the two. On
+  postgres-js and PGlite the check is a statement of its own before `COMMIT`, and a statement your
+  code sends without awaiting it can still run between them. On node-postgres and PGlite the marker
+  waits for a statement still executing on the connection, and statements sent through the handle
+  wait for the marker. When TypeGraph rolls back one of its own
   savepoints that the marker landed in, it sets the marker again.
 - **Anything else is an unknown outcome, never retried.** When the marker is gone (a native
   `COMMIT`, `ROLLBACK` or `BEGIN` ended the transaction), TypeGraph does not send its `COMMIT`,

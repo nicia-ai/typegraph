@@ -2751,6 +2751,7 @@ function buildPostgresEngineProfileInternal(
         (markedBody) => openPostgresEngineTransaction(db, markedBody, config),
         (error) => isSerializationFailure(error, ctx.self()),
         body,
+        isFirstParty,
       );
     }
 
@@ -3144,11 +3145,7 @@ function buildPostgresEngineProfileInternal(
           },
         );
       }
-      assertAdoptedDialect(
-        externalTx,
-        isPostgresTransactionHandle,
-        "postgres",
-      );
+      assertAdoptedDialect(externalTx, isPostgresTransactionHandle, "postgres");
       assertNativeAdoptionLive(
         postgresNativeHandle(externalTx, serializedResource),
       );
@@ -3168,9 +3165,9 @@ function buildPostgresEngineProfileInternal(
       // last (`holdBindingMembers`).
       const adopted = bindTransactionBackend(externalTx, false).backend;
       const held = holdBindingMembers(adopted, forStore);
-      return held === adopted ?
-          adopted
-        : carryAtomicMutationSessionRegistration(adopted, held);
+      return held === adopted ? adopted : (
+          carryAtomicMutationSessionRegistration(adopted, held)
+        );
     }
 
     const publicAdoptTransaction = (externalTx: AnyPgTransaction) =>

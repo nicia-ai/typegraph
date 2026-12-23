@@ -13,7 +13,8 @@
  * - a transaction in which nothing failed and whose native handle was never
  *   read sends exactly what it sent before the evidence existed;
  * - reading the handle plants the marker ahead of anything the caller then
- *   sends through it, in the same tick, and costs one plant and one read;
+ *   sends through it, in the same tick, and costs one plant and one check,
+ *   which node-postgres carries in the `COMMIT`'s own submission;
  * - a failure with the handle never read costs nothing: the reply to the
  *   `COMMIT` decides, and the driver's own refusal on postgres-js;
  * - an abort the client never saw (a statement a node-postgres
@@ -83,7 +84,12 @@ const wiringGraph = defineGraph({
 });
 
 const PLANT_PREFIX = "set local typegraph.transaction_marker";
-const READ_PREFIX = "select current_setting('typegraph.transaction_marker'";
+/** The marker's check, as a statement of its own or as the `COMMIT`'s guard. */
+const CHECK_PATTERN =
+  /^select (?:case when )?current_setting\('typegraph\.transaction_marker'/;
+/** The check that shares the `COMMIT`'s submission. */
+const GUARDED_COMMIT_PATTERN =
+  /^select case when current_setting\('typegraph\.transaction_marker'[^;]*; commit$/;
 const MISSING_RELATION_SQL = "SELECT * FROM commit_outcome_missing_table";
 /** A marker value: generated per attempt, from a fixed alphabet. */
 const MARKER_VALUE_SHAPE = /^[\da-f]{32}$/;
@@ -269,7 +275,10 @@ type StatementLog = Readonly<{
   record: (statement: string) => void;
   sent: () => readonly SentStatement[];
   statements: () => readonly string[];
-  count: (prefix: string) => number;
+  /** Statements that plant the marker, on their own or with the `BEGIN`. */
+  plants: () => number;
+  /** Statements that check the marker, on their own or with the `COMMIT`. */
+  checks: () => number;
   /**
    * Statements handed to a node-postgres client while another was still
    * executing on it: the overlap `pg@9` removes.
@@ -321,8 +330,12 @@ function createStatementLog(): StatementLog {
     },
     sent: () => [...statements],
     statements: () => statements.map(({ statement }) => statement),
-    count: (prefix) =>
-      statements.filter(({ statement }) => statement.startsWith(prefix)).length,
+    plants: () =>
+      statements.filter(({ statement }) => statement.includes(PLANT_PREFIX))
+        .length,
+    checks: () =>
+      statements.filter(({ statement }) => CHECK_PATTERN.test(statement))
+        .length,
     reset: () => {
       statements.length = 0;
       overlaps = 0;
@@ -372,6 +385,11 @@ export type DriverFixture = Readonly<{
    * (node-postgres, PGlite); postgres-js refuses to commit instead.
    */
   commitReplyReadable: boolean;
+  /**
+   * Whether the driver's client carries the marker's statements in its `BEGIN`
+   * and `COMMIT` (node-postgres).
+   */
+  fusesControl: boolean;
   /** Whether the engine cancels a statement at its `statement_timeout`. */
   enforcesStatementTimeout: boolean;
   /**
@@ -454,6 +472,7 @@ function recordPgliteStatements(client: PGlite, log: StatementLog): void {
 export const pgliteFixture: DriverFixture = {
   name: "PGlite",
   commitReplyReadable: true,
+  fusesControl: false,
   // Single-threaded WASM: nothing interrupts a running statement.
   enforcesStatementTimeout: false,
   driverTracksScopeFailures: false,
@@ -476,6 +495,7 @@ export function nodePostgresFixture(databaseUrl: string): DriverFixture {
   return {
     name: "node-postgres",
     commitReplyReadable: true,
+    fusesControl: true,
     enforcesStatementTimeout: true,
     openWithQueryTimeout(milliseconds) {
       const pool = new Pool({
@@ -555,6 +575,7 @@ export function postgresJsFixture(databaseUrl: string): DriverFixture {
   return {
     name: "postgres-js",
     commitReplyReadable: false,
+    fusesControl: false,
     enforcesStatementTimeout: true,
     driverTracksScopeFailures: true,
     independentConnections: true,
@@ -663,10 +684,12 @@ export function registerCommitOutcomeWiringTests(fixture: DriverFixture): void {
         "set",
         "select",
         "select",
-        "commit",
+        ...(fixture.fusesControl ? [] : ["commit"]),
       ]);
       expect(statements[1]).toMatch(new RegExp(`^${PLANT_PREFIX}`));
-      expect(statements[3]).toMatch(/^select current_setting\('typegraph/);
+      expect(statements[3]).toMatch(
+        fixture.fusesControl ? GUARDED_COMMIT_PATTERN : CHECK_PATTERN,
+      );
     });
 
     it("plants the marker without overlapping a statement still executing on the connection", async () => {
@@ -693,10 +716,10 @@ export function registerCommitOutcomeWiringTests(fixture: DriverFixture): void {
 
       expect(seen).toMatch(MARKER_VALUE_SHAPE);
       expect(statementLog.overlaps()).toBe(0);
-      expect(statementLog.count(PLANT_PREFIX)).toBe(1);
+      expect(statementLog.plants()).toBe(1);
     });
 
-    it("costs one plant and one read when the handle is read and never used", async () => {
+    it("costs one plant and one check when the handle is read and never used", async () => {
       const store = await requireDefined(storePromise);
 
       statementLog.reset();
@@ -710,10 +733,7 @@ export function registerCommitOutcomeWiringTests(fixture: DriverFixture): void {
         expect(nativeHandleOf(tx)).toBe(nativeHandleOf(tx));
       });
 
-      expect([
-        statementLog.count(PLANT_PREFIX),
-        statementLog.count(READ_PREFIX),
-      ]).toEqual([1, 1]);
+      expect([statementLog.plants(), statementLog.checks()]).toEqual([1, 1]);
       expect(await noteBody(store, `${fixture.name}-handle-read`)).toBe(
         "handle read",
       );
@@ -1001,8 +1021,8 @@ export function registerCommitOutcomeWiringTests(fixture: DriverFixture): void {
       });
 
       expect(enclosing).toBe("savepoint-open");
-      expect(statementLog.count(PLANT_PREFIX)).toBe(1);
-      expect(statementLog.count(READ_PREFIX)).toBe(1);
+      expect(statementLog.plants()).toBe(1);
+      expect(statementLog.checks()).toBe(1);
       expect(sentDuringSlowRead(statementLog.sent())).toEqual([]);
     });
 
@@ -1046,8 +1066,8 @@ export function registerCommitOutcomeWiringTests(fixture: DriverFixture): void {
         });
       });
 
-      expect(statementLog.count(PLANT_PREFIX)).toBe(1);
-      expect(statementLog.count(READ_PREFIX)).toBe(1);
+      expect(statementLog.plants()).toBe(1);
+      expect(statementLog.checks()).toBe(1);
       expect(await noteBody(store, id)).toBe("nested write");
     });
 
@@ -1119,7 +1139,7 @@ export function registerCommitOutcomeWiringTests(fixture: DriverFixture): void {
       expect(
         statements.findIndex((statement) => statement.startsWith(PLANT_PREFIX)),
       ).toBeLessThan(savepointRolledBack);
-      expect(statementLog.count(PLANT_PREFIX)).toBe(2);
+      expect(statementLog.plants()).toBe(2);
       expect(await noteBody(store, id)).toBe("kept");
     });
 
@@ -1146,7 +1166,7 @@ export function registerCommitOutcomeWiringTests(fixture: DriverFixture): void {
         .catch((error: unknown) => error);
 
       expect(outcome).toBeInstanceOf(TransactionOutcomeUnknownError);
-      expect(statementLog.count(PLANT_PREFIX)).toBe(1);
+      expect(statementLog.plants()).toBe(1);
     });
 
     for (const options of [
@@ -1177,10 +1197,9 @@ export function registerCommitOutcomeWiringTests(fixture: DriverFixture): void {
           expect(seen).toBe("committed elsewhere");
           // The plant ran (and was read back before COMMIT): without it this
           // case would pass whatever the plant does to the snapshot.
-          expect([
-            statementLog.count(PLANT_PREFIX),
-            statementLog.count(READ_PREFIX),
-          ]).toEqual([1, 1]);
+          expect([statementLog.plants(), statementLog.checks()]).toEqual([
+            1, 1,
+          ]);
         },
       );
     }

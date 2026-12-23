@@ -44,8 +44,7 @@ trace:
     [1,"tss_pair_graph_0","ScopeItem",9007199254740991,"r1a1","r1a2"]
   sql INSERT INTO "tss_one_recorded_nodes" (history_id, graph_id, kind, id, props, version, valid_from, valid_to, created_at, updated_at, deleted_at, recorded_from, recorded_to, op, schema_version, tx_id, meta) VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, $9, NULL, $10, $11, $12, NULL, NULL, $13), ($14, $15, $16, $17, $18, $19, $20, NULL, $21, $22, NULL, $23, $24, $25, NULL, NULL, $26)
     ["<random:4>","tss_pair_graph_0","ScopeItem","r1a1","{\"label\":\"r1a1\"}",1,"<timestamp>","<timestamp>","<timestamp>",1,9007199254740991,"create","{}","<random:5>","tss_pair_graph_0","ScopeItem","r1a2","{\"label\":\"r1a2\"}",1,"<timestamp>","<timestamp>","<timestamp>",1,9007199254740991,"create","{}"]
-  sql SELECT current_setting('typegraph.transaction_marker', true) AS marker
-  sql commit
+  sql SELECT CASE WHEN current_setting('typegraph.transaction_marker', true) = '<marker:1>' THEN 0 ELSE CAST('typegraph-transaction-marker-missing' || left(coalesce(current_setting('typegraph.transaction_marker', true), ''), 0) AS integer) END; commit
 
 ## caller-native with a caller savepoint rolled back
 steps: a1=ok savepoint=ok b1=ok rollback-to=ok b2=ok a2=ok
@@ -87,8 +86,7 @@ trace:
     [2,"tss_pair_graph_0","ScopeItem",9007199254740991,"r2a1","r2a2"]
   sql INSERT INTO "tss_one_recorded_nodes" (history_id, graph_id, kind, id, props, version, valid_from, valid_to, created_at, updated_at, deleted_at, recorded_from, recorded_to, op, schema_version, tx_id, meta) VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, $9, NULL, $10, $11, $12, NULL, NULL, $13), ($14, $15, $16, $17, $18, $19, $20, NULL, $21, $22, NULL, $23, $24, $25, NULL, NULL, $26)
     ["<random:7>","tss_pair_graph_0","ScopeItem","r2a1","{\"label\":\"r2a1\"}",1,"<timestamp>","<timestamp>","<timestamp>",2,9007199254740991,"create","{}","<random:8>","tss_pair_graph_0","ScopeItem","r2a2","{\"label\":\"r2a2\"}",1,"<timestamp>","<timestamp>","<timestamp>",2,9007199254740991,"create","{}"]
-  sql SELECT current_setting('typegraph.transaction_marker', true) AS marker
-  sql commit
+  sql SELECT CASE WHEN current_setting('typegraph.transaction_marker', true) = '<marker:6>' THEN 0 ELSE CAST('typegraph-transaction-marker-missing' || left(coalesce(current_setting('typegraph.transaction_marker', true), ''), 0) AS integer) END; commit
 
 ## store-transaction (refusal: A withholds tx.sql, so B has no handle and nothing is written)
 steps: 

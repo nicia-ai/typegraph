@@ -80,6 +80,16 @@
  * snapshot, so a `REPEATABLE READ` or `SERIALIZABLE` transaction still takes
  * its snapshot at the callback's first statement. `SET` binds no parameters,
  * so the value is inlined, and its shape is asserted before it is.
+ *
+ * **The read shares the `COMMIT`'s submission where the client allows it**
+ * (`./postgres-control-fusion`): the pinned client is handed
+ * `<guard>; commit`, whose guard raises unless the session still carries this
+ * attempt's marker. The server abandons the rest of the text at that error, so
+ * a transaction that is not the one TypeGraph opened never reaches the
+ * `commit`; the check still precedes the commit, and nothing the caller sends
+ * can land between the two. The guard's own error becomes the same
+ * {@link TransactionOutcomeUnknownError} the separate read reports, and an
+ * aborted session refuses the guard with `25P02` as it refuses the read.
  */
 import {
   CompilerInvariantError,
@@ -99,6 +109,10 @@ import {
   registerNativeTransactionRelease,
 } from "../../native-transaction-release";
 import { isEngineAbortRefusal } from "../../transaction-decision";
+import {
+  rewriteSimpleQuery,
+  sendsSimpleQueries,
+} from "./postgres-control-fusion";
 import {
   type AnyPgDatabase,
   type AnyPgTransaction,
@@ -146,6 +160,19 @@ function plantStatement(value: string): string {
 const READ_MARKER_STATEMENT = sql.raw(
   `SELECT current_setting('${TRANSACTION_MARKER_SETTING}', true) AS marker`,
 );
+
+/** Names the guard's refusal in the engine error it raises. */
+const MARKER_MISSING_TOKEN = "typegraph-transaction-marker-missing";
+
+/**
+ * The statement that raises unless the session carries `value`. The failing
+ * branch casts text the engine cannot parse as an integer, and that text reads
+ * the setting, so no planner can evaluate it ahead of the comparison.
+ */
+function guardStatement(value: string): string {
+  const setting = `current_setting('${TRANSACTION_MARKER_SETTING}', true)`;
+  return `SELECT CASE WHEN ${setting} = '${value}' THEN 0 ELSE CAST('${MARKER_MISSING_TOKEN}' || left(coalesce(${setting}, ''), 0) AS integer) END`;
+}
 
 /**
  * Driver-client members that send a statement and return its pending result:
@@ -246,6 +273,13 @@ interface AttemptEvidence {
    * is unknown and it is never retried.
    */
   released: boolean;
+  /**
+   * The marker value the `COMMIT` must be guarded with, once the attempt left
+   * its verification to the `COMMIT`'s own submission.
+   */
+  guardedBy: string | undefined;
+  /** Whether that guard refused the transaction it was sent to. */
+  markerRefused: boolean;
   readonly commitReply: CommitReplyWatch;
 }
 
@@ -254,10 +288,16 @@ type StatementObserver = Readonly<{
   failed: (error: unknown) => void;
   /** A statement was handed to the driver client and returned `result`. */
   handed: (statement: unknown, result: unknown) => void;
+  /** The arguments a statement member is called with, in place of `args`. */
+  outgoing: (args: readonly unknown[]) => readonly unknown[];
 }>;
 
-/** The command tag a node-postgres-style result carries. */
-function commandTagOf(result: unknown): string | undefined {
+/**
+ * The command tag a node-postgres-style result carries: of a text holding
+ * several statements, the last one's.
+ */
+function commandTagOf(results: unknown): string | undefined {
+  const result: unknown = Array.isArray(results) ? results.at(-1) : results;
   if (typeof result !== "object" || result === null) return undefined;
   const command: unknown = Reflect.get(result, "command");
   return typeof command === "string" ? command : undefined;
@@ -277,6 +317,11 @@ function createStatementObserver(
         evidence.failures.add(error);
       }
       if (!carriesEngineSqlState(error)) return;
+      if (isMarkerRefusal(evidence, error)) {
+        // TypeGraph's own check, never the failure that led to it.
+        evidence.markerRefused = true;
+        return;
+      }
       if (
         evidence.firstEngineError === undefined &&
         !isPostgresFailedTransactionError(error)
@@ -284,6 +329,27 @@ function createStatementObserver(
         evidence.firstEngineError = error;
       }
       if (!evidence.conflict && isConflict(error)) evidence.conflict = true;
+    },
+    outgoing(args) {
+      const marker = evidence.guardedBy;
+      if (
+        marker === undefined ||
+        !evidence.commitReply.armed ||
+        normalizedStatementText(args[0]) !== COMMIT_STATEMENT
+      ) {
+        return args;
+      }
+      const guarded = rewriteSimpleQuery(
+        args,
+        (text) => `${guardStatement(marker)}; ${text}`,
+      );
+      if (guarded === undefined) {
+        // Unguarded, this would commit a transaction nothing has verified.
+        throw new CompilerInvariantError(
+          "The driver's COMMIT cannot carry the transaction marker's check.",
+        );
+      }
+      return guarded;
     },
     handed(statement, result) {
       const watch = evidence.commitReply;
@@ -306,6 +372,15 @@ function createStatementObserver(
       );
     },
   };
+}
+
+/** Whether `error` is the refusal of the guard this attempt's `COMMIT` carried. */
+function isMarkerRefusal(evidence: AttemptEvidence, error: unknown): boolean {
+  if (evidence.guardedBy === undefined) return false;
+  return [...errorChain(error)].some(
+    (link) =>
+      link instanceof Error && link.message.includes(MARKER_MISSING_TOKEN),
+  );
 }
 
 /** A statement's text, normalized for comparison; `undefined` when it has none. */
@@ -509,7 +584,10 @@ function observeClient(
           Reflect.apply(value, target, args);
       }
       return (...args: unknown[]): unknown =>
-        send(() => Reflect.apply(value, target, args), args[0]);
+        send(
+          () => Reflect.apply(value, target, observer.outgoing(args)),
+          args[0],
+        );
     },
     apply(target, thisArgument, args: unknown[]) {
       return send(
@@ -671,6 +749,16 @@ function releasedAttemptFailed(cause: unknown): TransactionOutcomeUnknownError {
   );
 }
 
+/** The outcome of an attempt whose session no longer carries its marker. */
+function transactionEnded(
+  evidence: AttemptEvidence,
+): TransactionOutcomeUnknownError {
+  return new TransactionOutcomeUnknownError(
+    { reason: "transaction-ended" },
+    { cause: evidence.firstEngineError },
+  );
+}
+
 function ignoreSettlement(): void {
   // The observer records the plant's failure; nothing awaits the plant.
 }
@@ -768,13 +856,15 @@ type TransactionEvidenceSession = Readonly<{
  * The marker evidence of one transaction. `observed` is its observed pinned
  * client. With `plantUpFront` (no observed client, or a `COMMIT` reply that
  * cannot be read) the marker is planted at once, through the queue, before
- * the callback runs, and always read.
+ * the callback runs, and always read. With `guardsCommit` a planted marker is
+ * checked by the `COMMIT`'s own submission instead of a read before it.
  */
 async function createTransactionEvidence(
   transaction: AnyPgTransaction,
   evidence: AttemptEvidence,
   observed: ObservedClient | undefined,
   plantUpFront: boolean,
+  guardsCommit: boolean,
 ): Promise<TransactionEvidenceSession> {
   // The evidence statements are the opener's own, never dispatches of the
   // transaction they witness (bootstrap; pinned by
@@ -876,10 +966,7 @@ async function createTransactionEvidence(
       throw releasedAttemptFailed(evidence.firstEngineError ?? error);
     }
     if (markerValue === undefined || rows[0]?.marker !== markerValue) {
-      throw new TransactionOutcomeUnknownError(
-        { reason: "transaction-ended" },
-        { cause: evidence.firstEngineError },
-      );
+      throw transactionEnded(evidence);
     }
     verifiedAtStatement = evidence.statements;
   }
@@ -905,6 +992,19 @@ async function createTransactionEvidence(
       // Every statement queued on the connection settles first, so its
       // failure, if any, has been observed before anything is decided.
       await session.runExclusive(() => Promise.resolve());
+      if (
+        guardsCommit &&
+        observed !== undefined &&
+        sendsSimpleQueries(observed.raw)
+      ) {
+        // Until a raw-SQL port is handed out nothing can have ended or
+        // replaced the transaction, and its own `COMMIT` decides.
+        if (!evidence.released) return;
+        if (markerValue !== undefined) {
+          evidence.guardedBy = markerValue;
+          return;
+        }
+      }
       if (evidence.released || markerValue !== undefined) {
         return readMarker();
       }
@@ -950,6 +1050,7 @@ function attemptFailure(
   }
   const rollback = rollbackFromCommitReply(evidence);
   if (rollback !== undefined) return rollback;
+  if (evidence.markerRefused) return transactionEnded(evidence);
   const substitutedByDriver =
     evidence.handedToDriver &&
     typeof error === "object" &&
@@ -1032,12 +1133,17 @@ function assertCommitReplied(
  * the reply is reported through {@link attemptFailure}.
  *
  * `isConflict` is the backend's own serialization-failure classifier.
+ *
+ * `fusesControl` states that the engine is one TypeGraph has audited to
+ * abandon a simple query's remaining statements at the first error. Without
+ * it the marker is always checked by a statement of its own.
  */
 export async function runMarkedPostgresTransaction<T>(
   driver: AnyPgDatabase,
   open: (body: (transaction: AnyPgTransaction) => Promise<T>) => Promise<T>,
   isConflict: (error: unknown) => boolean,
   body: (transaction: AnyPgTransaction) => Promise<T>,
+  fusesControl = false,
 ): Promise<T> {
   const evidence: AttemptEvidence = {
     statements: undefined,
@@ -1046,6 +1152,8 @@ export async function runMarkedPostgresTransaction<T>(
     failures: new WeakSet(),
     handedToDriver: false,
     released: false,
+    guardedBy: undefined,
+    markerRefused: false,
     commitReply: { armed: false, claimed: false, reply: undefined },
   };
   const pglite = getPgliteClient(driver);
@@ -1087,6 +1195,7 @@ export async function runMarkedPostgresTransaction<T>(
           evidence,
           observed,
           plantsUpFront(source),
+          fusesControl && source === "client-result",
         );
         if (
           !registerNativeTransactionRelease(transaction, attempt.releasePort)

@@ -46,8 +46,7 @@ trace:
     ["tss_pair_graph_0"]
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( $1, $2, $3, $4, 1, $5, NULL, $6, $7 ) ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
     ["tss_pair_graph_0","ScopeItem","r1a2","{\"label\":\"r1a2\"}","<timestamp>","<timestamp>","<timestamp>"]
-  sql SELECT current_setting('typegraph.transaction_marker', true) AS marker
-  sql commit
+  sql SELECT CASE WHEN current_setting('typegraph.transaction_marker', true) = '<marker:1>' THEN 0 ELSE CAST('typegraph-transaction-marker-missing' || left(coalesce(current_setting('typegraph.transaction_marker', true), ''), 0) AS integer) END; commit
 
 ## caller-native with a caller savepoint rolled back
 steps: a1=ok savepoint=ok b1=ok rollback-to=ok b2=ok a2=ok
@@ -91,8 +90,7 @@ trace:
     ["tss_pair_graph_0"]
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( $1, $2, $3, $4, 1, $5, NULL, $6, $7 ) ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
     ["tss_pair_graph_0","ScopeItem","r2a2","{\"label\":\"r2a2\"}","<timestamp>","<timestamp>","<timestamp>"]
-  sql SELECT current_setting('typegraph.transaction_marker', true) AS marker
-  sql commit
+  sql SELECT CASE WHEN current_setting('typegraph.transaction_marker', true) = '<marker:4>' THEN 0 ELSE CAST('typegraph-transaction-marker-missing' || left(coalesce(current_setting('typegraph.transaction_marker', true), ''), 0) AS integer) END; commit
 
 ## store-transaction
 steps: a1=ok b1=ok b2=ok a2=ok
@@ -130,8 +128,7 @@ trace:
     ["tss_pair_graph_0",5,"<timestamp>"]
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") SELECT $1, $2, $3, $4, 1, $5, NULL, $6, $7 FROM ( SELECT "tss_one_schema_versions"."version" FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = $8 AND "tss_one_schema_versions"."version" = $9 AND "tss_one_schema_versions"."is_active" = TRUE FOR SHARE ) AS "schema_fence" WHERE TRUE ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
     ["tss_pair_graph_0","ScopeItem","r3a2","{\"label\":\"r3a2\"}","<timestamp>","<timestamp>","<timestamp>","tss_pair_graph_0",1]
-  sql SELECT current_setting('typegraph.transaction_marker', true) AS marker
-  sql commit
+  sql SELECT CASE WHEN current_setting('typegraph.transaction_marker', true) = '<marker:5>' THEN 0 ELSE CAST('typegraph-transaction-marker-missing' || left(coalesce(current_setting('typegraph.transaction_marker', true), ''), 0) AS integer) END; commit
 
 ## store-transaction with a caller savepoint rolled back
 steps: a1=ok savepoint=ok b1=ok rollback-to=ok b2=ok a2=ok
@@ -171,5 +168,4 @@ trace:
     ["tss_pair_graph_0",6,"<timestamp>"]
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") SELECT $1, $2, $3, $4, 1, $5, NULL, $6, $7 FROM ( SELECT "tss_one_schema_versions"."version" FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = $8 AND "tss_one_schema_versions"."version" = $9 AND "tss_one_schema_versions"."is_active" = TRUE FOR SHARE ) AS "schema_fence" WHERE TRUE ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
     ["tss_pair_graph_0","ScopeItem","r4a2","{\"label\":\"r4a2\"}","<timestamp>","<timestamp>","<timestamp>","tss_pair_graph_0",1]
-  sql SELECT current_setting('typegraph.transaction_marker', true) AS marker
-  sql commit
+  sql SELECT CASE WHEN current_setting('typegraph.transaction_marker', true) = '<marker:6>' THEN 0 ELSE CAST('typegraph-transaction-marker-missing' || left(coalesce(current_setting('typegraph.transaction_marker', true), ''), 0) AS integer) END; commit
