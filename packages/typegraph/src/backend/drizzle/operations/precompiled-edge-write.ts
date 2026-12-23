@@ -1,5 +1,10 @@
 import type { StatementCompiler } from "./bound-statement";
 import {
+  buildLockEdgeClaimGuarded,
+  claimPredicateShapeKey,
+  edgeClaimValues,
+} from "./edge-claims";
+import {
   buildDeleteEdge,
   buildHardDeleteEdge,
   buildInsertEdge,
@@ -29,6 +34,7 @@ type PrecompiledEdgeWriteBuilders = Pick<
   | "buildUpdateEdge"
   | "buildDeleteEdge"
   | "buildHardDeleteEdge"
+  | "buildLockEdgeClaimGuarded"
 >;
 
 /**
@@ -131,6 +137,18 @@ export function createPrecompiledEdgeWrites(
     buildHardDeleteEdge({ graphId, id, kind }) {
       return bindFields("hardDelete", { graphId, id, kind }, (params) =>
         buildHardDeleteEdge(tables, params),
+      );
+    },
+
+    buildLockEdgeClaimGuarded(params, timestamp) {
+      const stored = edgeClaimValues(params, timestamp);
+      // A composition claim also binds its holders' edge kinds.
+      if (params.scope !== undefined)
+        return buildLockEdgeClaimGuarded(tables, params, stored);
+      return bindFields(
+        `claim:${claimPredicateShapeKey(params)}`,
+        stored,
+        (values) => buildLockEdgeClaimGuarded(tables, params, values),
       );
     },
   };

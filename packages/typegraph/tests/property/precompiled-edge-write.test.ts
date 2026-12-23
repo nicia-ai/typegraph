@@ -14,6 +14,10 @@ import { describe, expect, it } from "vitest";
 
 import type { StatementCompiler } from "../../src/backend/drizzle/operations/bound-statement";
 import {
+  buildLockEdgeClaimGuarded,
+  edgeClaimValues,
+} from "../../src/backend/drizzle/operations/edge-claims";
+import {
   buildDeleteEdge,
   buildHardDeleteEdge,
   buildInsertEdge,
@@ -31,9 +35,12 @@ import { NODE_ROW_LOCK_CLAUSES } from "../../src/backend/drizzle/operations/stra
 import { createPostgresTables } from "../../src/backend/drizzle/schema/postgres";
 import { createSqliteTables } from "../../src/backend/drizzle/schema/sqlite";
 import type {
+  ClaimEdgeCardinalityParams,
+  CompositionClaimScope,
   InsertEdgeParams,
   UpdateEdgeParams,
 } from "../../src/backend/types";
+import type { EdgeCardinalityAxisRef } from "../../src/store/claims/edge-claims";
 import { propertyRuns } from "./run-budget";
 
 const NAMES = { nodes: 'nodes_"?β', edges: "edges_$1_雪" };
@@ -108,8 +115,34 @@ const updateArb = fc
     ([required, optional]) =>
       ({ ...required, ...optional }) as UpdateEdgeParams,
   );
+const axisArb: fc.Arbitrary<EdgeCardinalityAxisRef> = fc.constantFrom(
+  { direction: "source", cardinality: "one" },
+  { direction: "source", cardinality: "unique" },
+  { direction: "source", cardinality: "oneActive" },
+  { direction: "target", cardinality: "one" },
+  { direction: "target", cardinality: "oneActive" },
+);
+// A composition scope belongs to an endpoint axis: it names the part's side.
+const scopeArb: fc.Arbitrary<CompositionClaimScope> = fc.record({
+  kind: fc.constant("composition" as const),
+  holders: fc.array(
+    fc.record({
+      edgeKind: textArb,
+      partSide: fc.constantFrom("from" as const, "to" as const),
+    }),
+    { minLength: 1, maxLength: 3 },
+  ),
+});
+const claimAxisArb = fc
+  .tuple(axisArb, fc.option(scopeArb, { nil: undefined }))
+  .map(([axis, scope]) =>
+    scope === undefined || axis.cardinality === "unique" ?
+      axis
+    : { ...axis, scope },
+  );
 const callArb = fc.record({
   insert: insertArb,
+  claimAxis: claimAxisArb,
   update: updateArb,
   timestamp: instantArb,
   fence: fc.record({ graphId: textArb, expectedVersion: fc.nat() }),
@@ -120,12 +153,22 @@ type Call = typeof callArb extends fc.Arbitrary<infer Value> ? Value : never;
 function statementPairs(
   setup: Setup,
   cached: ReturnType<typeof createPrecompiledEdgeWrites>,
-  { insert, update, timestamp, fence }: Call,
+  { insert, claimAxis, update, timestamp, fence }: Call,
 ): Readonly<Record<string, readonly [SQL, SQL]>> {
   const { tables, dialect } = setup;
   const lock = NODE_ROW_LOCK_CLAUSES[dialect].edgeEndpoint;
   const values = edgeInsertStoredValues(insert, timestamp);
   const order = liveEndpointLockOrder(insert);
+  const claim: ClaimEdgeCardinalityParams = {
+    ...claimAxis,
+    graphId: insert.graphId,
+    edgeId: insert.id,
+    edgeKind: insert.kind,
+    fromKind: insert.fromKind,
+    fromId: insert.fromId,
+    toKind: insert.toKind,
+    toId: insert.toId,
+  };
   const target = { graphId: update.graphId, id: update.id, kind: update.kind };
   return {
     insert: [
@@ -150,6 +193,14 @@ function statementPairs(
         fence,
         setup.schemaLock(),
         lock(order),
+      ),
+    ],
+    claim: [
+      cached.buildLockEdgeClaimGuarded(claim, timestamp),
+      buildLockEdgeClaimGuarded(
+        tables,
+        claim,
+        edgeClaimValues(claim, timestamp),
       ),
     ],
     update: [
@@ -262,6 +313,7 @@ describe("precompiled edge writes", () => {
         toId: "b",
         props: {},
       },
+      claimAxis: { direction: "source", cardinality: "one" },
       update: { graphId: "g", id: "e", props: {} },
       timestamp: "2026-12-16T12:34:56.789Z",
       fence: { graphId: "g", expectedVersion: 1 },

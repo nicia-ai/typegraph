@@ -26,6 +26,7 @@ import {
   buildReadEdgeClaimIncumbents,
   buildTakeOverEdgeClaim,
   buildTakeOverEdgeClaimGuarded,
+  edgeClaimValues,
 } from "../src/backend/drizzle/operations/edge-claims";
 import type { Tables } from "../src/backend/drizzle/operations/shared";
 import { NODE_ROW_LOCK_CLAUSES } from "../src/backend/drizzle/operations/strategy";
@@ -174,7 +175,11 @@ const SINGLE_ROW_BUILDERS: readonly (readonly [
   [
     "buildLockEdgeClaimGuarded",
     (tables, params) =>
-      buildLockEdgeClaimGuarded(tables, dialectOf(tables), params, TIMESTAMP),
+      buildLockEdgeClaimGuarded(
+        tables,
+        params,
+        edgeClaimValues(params, TIMESTAMP),
+      ),
   ],
   [
     "buildTakeOverEdgeClaim",
@@ -475,11 +480,11 @@ describe.each(DIALECTS)(
     });
 
     it("buildLockEdgeClaimGuarded guards the insert with WHERE NOT EXISTS", () => {
+      const params = requireClaim([claim(0, "one")]);
       const statement = buildLockEdgeClaimGuarded(
         tables,
-        dialectOf(tables),
-        requireClaim([claim(0, "one")]),
-        TIMESTAMP,
+        params,
+        edgeClaimValues(params, TIMESTAMP),
       );
       const rendered = render(dialect, statement).sql;
 

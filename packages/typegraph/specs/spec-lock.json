@@ -35,7 +35,7 @@
         "src/backend/drizzle/operations/atomic-node-claims.ts": "b67ee6080f4cf9f3bfa3890e66f3c509f63ae742109b576cba3397218de074aa",
         "src/backend/drizzle/operations/edges.ts": "634f105d9910bf8ce5165e88d12a2cca8c83031e2b02288ed8927d0e4c4dc0aa",
         "src/backend/drizzle/operations/node-projections.ts": "5c59f6ea39954978dd9921ad27984c00ff7e4c53bc7a1cb1c2912878e65633e8",
-        "src/backend/drizzle/operations/precompiled-edge-write.ts": "bf27b1c411a18fe386ebbf8cb4bcaacdfa2025d81652b045b8314e788dee5b2b",
+        "src/backend/drizzle/operations/precompiled-edge-write.ts": "be569ce46d1aba1eb75d5dea6cd1c56ed6f2e282ed68b3b83231c4230a6ddfda",
         "src/backend/drizzle/postgres-fence-sql.ts": "8d95e05a00d7934df4f83053bcc1a571c71cef14c1aaecc10c8c59340b910a15",
         "src/backend/drizzle/postgres-schema-write-fence.ts": "5c6c79162b88e99f7a9c603a65d95ee0e7651267a4a117f2b6be13e891a14aa7",
         "src/graph-merge/provenance-store.ts": "47ef1fe5a56a56d18f3bf759d400aed689c4211d7c7aef1b4d381c67afdef932",

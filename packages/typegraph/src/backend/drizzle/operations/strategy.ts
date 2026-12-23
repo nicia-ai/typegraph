@@ -111,7 +111,6 @@ import {
   buildAssertAtomicEdgeClaimsOwned,
   buildDeleteStaleAtomicEdgeClaims,
   buildInsertEdgeIfEndpointsLiveWithCardinalityClaim,
-  buildLockEdgeClaimGuarded,
   buildLockEdgeClaims,
   buildLockEdgeClaimTargets,
   buildPurgeEdgeClaims,
@@ -1689,12 +1688,6 @@ function createCommonOperationStrategy(
       entries: readonly ClaimEdgeCardinalityParams[],
     ): readonly SQL[] {
       return buildReadEdgeClaimIncumbents(tables, dialect, entries);
-    },
-    buildLockEdgeClaimGuarded(
-      params: ClaimEdgeCardinalityParams,
-      timestamp: string,
-    ): SQL {
-      return buildLockEdgeClaimGuarded(tables, dialect, params, timestamp);
     },
     buildTakeOverEdgeClaim(
       params: ClaimEdgeCardinalityParams,

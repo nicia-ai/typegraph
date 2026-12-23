@@ -31,6 +31,7 @@ import {
   sqlNull,
   type Tables,
 } from "./shared";
+import { type Bindable } from "./statement-templates";
 
 /**
  * WHERE a claim statement reads the per-edge values its predicates compare
@@ -52,8 +53,34 @@ type ClaimValueSource = Readonly<{
   toId: SQL;
 }>;
 
-function boundClaimValues(
+/** The values a claim on one edge's axis binds. */
+export type EdgeClaimValues = Pick<
+  ClaimEdgeCardinalityParams,
+  "graphId" | "edgeId" | "edgeKind" | "fromKind" | "fromId" | "toKind" | "toId"
+> &
+  Readonly<{ axis: string; key: string; timestamp: string }>;
+
+export function edgeClaimValues(
   params: ClaimEdgeCardinalityParams,
+  timestamp: string,
+): EdgeClaimValues {
+  const { axis, key } = edgeCardinalityClaimTarget(params);
+  return {
+    graphId: params.graphId,
+    axis,
+    key,
+    edgeId: params.edgeId,
+    edgeKind: params.edgeKind,
+    fromKind: params.fromKind,
+    fromId: params.fromId,
+    toKind: params.toKind,
+    toId: params.toId,
+    timestamp,
+  };
+}
+
+function boundClaimValues(
+  params: Bindable<Omit<EdgeClaimValues, "axis" | "key" | "timestamp">>,
 ): ClaimValueSource {
   return {
     graphId: sql`${params.graphId}`,
@@ -757,7 +784,10 @@ function incumbentOrder(tables: Tables, dialect: SqlDialect): SQL {
   const { edges } = tables;
   const relation = getTableName(edges).replaceAll('"', '""');
   const column = edges.id.name.replaceAll('"', '""');
-  return codePointOrderKey(fragmentSql.raw(`"${relation}"."${column}"`), dialect);
+  return codePointOrderKey(
+    fragmentSql.raw(`"${relation}"."${column}"`),
+    dialect,
+  );
 }
 
 /**
@@ -821,13 +851,11 @@ export function buildReadEdgeClaimIncumbents(
  */
 export function buildLockEdgeClaimGuarded(
   tables: Tables,
-  _dialect: SqlDialect,
-  params: ClaimEdgeCardinalityParams,
-  timestamp: string,
+  axis: ClaimHolderAxis,
+  values: Bindable<EdgeClaimValues>,
 ): SQL {
   const { edgeClaims, edges } = tables;
   const claimsName = getTableName(edgeClaims);
-  const target = edgeCardinalityClaimTarget(params);
 
   return sql`
     INSERT INTO ${edgeClaims} (
@@ -838,10 +866,10 @@ export function buildLockEdgeClaimGuarded(
       ${sql.identifier(edgeClaims.updatedAt.name)}
     )
     SELECT
-      ${params.graphId}, ${target.axis}, ${target.key}, ${params.edgeId}, ${timestamp}
+      ${values.graphId}, ${values.axis}, ${values.key}, ${values.edgeId}, ${values.timestamp}
     WHERE NOT EXISTS (
       SELECT 1 FROM ${edges}
-      WHERE ${competingLiveEdgePredicate(tables, boundClaimValues(params), params)}
+      WHERE ${competingLiveEdgePredicate(tables, boundClaimValues(values), axis)}
     )
     ON CONFLICT (
       ${sql.identifier(edgeClaims.graphId.name)},
