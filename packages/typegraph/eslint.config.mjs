@@ -604,6 +604,10 @@ export const DRIZZLE_ZONE = [
       "The PostgreSQL working-copy adapter reads Drizzle table names from its schema factory to bind generated DDL and copy inventory.",
   },
   {
+    file: "src/backend/drizzle/operations/bound-statement.ts",
+    reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
+  },
+  {
     file: "src/backend/drizzle/operations/clear.ts",
     reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
   },
@@ -645,6 +649,10 @@ export const DRIZZLE_ZONE = [
   },
   {
     file: "src/backend/drizzle/operations/precompiled-node-write.ts",
+    reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
+  },
+  {
+    file: "src/backend/drizzle/operations/precompiled-read.ts",
     reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
   },
   {

@@ -84,6 +84,7 @@ import {
   buildAtomicNodeClaimUpsertWithSchemaFence,
   buildAtomicNodeReplacementClaimReleaseWithSchemaFence,
 } from "./atomic-node-claims";
+import type { StatementCompiler } from "./bound-statement";
 import { buildClearGraph, type ClearGraphStatement } from "./clear";
 import {
   buildCountEdgesByKind,
@@ -190,6 +191,7 @@ import {
   buildUpdateNodeSet,
 } from "./nodes";
 import { createPrecompiledNodeWriteStatements } from "./precompiled-node-write";
+import { createPrecompiledReads } from "./precompiled-read";
 import {
   buildGetActiveSchema,
   buildGetActiveSchemaVersion,
@@ -1108,10 +1110,12 @@ function createCommonOperationStrategy(
     tables,
     COMMON_TABLE_OPERATION_BUILDERS,
   );
+  const compileStatement: StatementCompiler =
+    compileNodeWriteSql ??
+    ((query) => NODE_WRITE_DIALECT_COMPILERS[dialect].sqlToQuery(query));
   const precompiledNodeWrite = createPrecompiledNodeWriteStatements(
     tables,
-    compileNodeWriteSql ??
-      ((query) => NODE_WRITE_DIALECT_COMPILERS[dialect].sqlToQuery(query)),
+    compileStatement,
     (graphId, placeholder) =>
       buildGetActiveSchema(tables, graphId, dialect, placeholder),
     (graphId, placeholder) =>
@@ -1322,6 +1326,7 @@ function createCommonOperationStrategy(
     ...tableOperations,
     buildGetNode: precompiledNodeWrite.getNode,
     buildUpdateNode: precompiledNodeWrite.updateNode,
+    ...createPrecompiledReads(tables, compileStatement),
     ...fulltextBuilders,
     atomicNodeProjectionFamilies: [
       ...(vectorStrategy === undefined ? [] : (["embedding"] as const)),

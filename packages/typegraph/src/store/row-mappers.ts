@@ -8,11 +8,8 @@ import {
   type NodeRow as BackendNodeRow,
   rowPropsToObject,
 } from "../backend/types";
-import {
-  filterReservedKeys,
-  RESERVED_EDGE_KEYS,
-  RESERVED_NODE_KEYS,
-} from "./reserved-keys";
+import { omitReservedEntries } from "../utils/object";
+import { RESERVED_EDGE_KEYS, RESERVED_NODE_KEYS } from "./reserved-keys";
 import { type Edge, type EdgeMeta, type Node, type NodeMeta } from "./types";
 
 /**
@@ -46,7 +43,7 @@ export function rowToNode(
   row: NodeRow,
   rawProps = rowPropsToObject(row.props),
 ): Node {
-  const props = filterReservedKeys(rawProps, RESERVED_NODE_KEYS);
+  const props = omitReservedEntries(rawProps, RESERVED_NODE_KEYS);
   return {
     kind: row.kind,
     id: row.id as Node["id"],
@@ -87,7 +84,7 @@ export function rowToEdge(
   row: EdgeRow,
   rawProps = rowPropsToObject(row.props),
 ): Edge {
-  const props = filterReservedKeys(rawProps, RESERVED_EDGE_KEYS);
+  const props = omitReservedEntries(rawProps, RESERVED_EDGE_KEYS);
   return {
     id: row.id,
     kind: row.kind,

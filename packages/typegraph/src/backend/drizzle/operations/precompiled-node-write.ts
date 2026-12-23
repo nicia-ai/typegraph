@@ -2,9 +2,8 @@ import {
   fillPlaceholders,
   is,
   type Placeholder,
-  SQL,
+  type SQL,
   sql,
-  type SQLWrapper,
   StringChunk,
 } from "drizzle-orm";
 
@@ -13,7 +12,11 @@ import type {
   SchemaWriteFenceParams,
   UpdateNodeParams,
 } from "../../types";
-import { CACHED_DISPATCH_SQL_TEXT, leadingSqlText } from "../execution/types";
+import {
+  BoundStatementSql,
+  type StatementCompiler,
+  type StatementText,
+} from "./bound-statement";
 import {
   buildGetNode,
   buildInsertNodeFromValues,
@@ -32,11 +35,8 @@ type StatementFamily =
   | "insertNode"
   | "insertNodeWithFence"
   | "updateNode";
-type StatementTemplate = Readonly<{
-  sql: string;
-  placeholders: readonly unknown[];
-  typings?: ReturnType<SQL["toQuery"]>["typings"];
-}>;
+type StatementTemplate = StatementText &
+  Readonly<{ placeholders: readonly unknown[] }>;
 
 const NODE_READ_PLACEHOLDERS = {
   graphId: sql.placeholder("graphId"),
@@ -61,77 +61,20 @@ const SCHEMA_FENCE_PLACEHOLDERS = {
   expectedVersion: sql.placeholder("schemaVersion"),
 } as const;
 
-/** Direct compilation uses the cached text; composition asks the builder for SQL. */
-class BoundNodeWriteSql extends SQL {
-  constructor(
-    template: StatementTemplate,
-    values: Readonly<Record<string, unknown>>,
-    buildBound: () => SQL,
-    isTemplateCurrent?: () => boolean,
-  ) {
-    super([lazyBoundQuery(buildBound)]);
-    this.template = template;
-    this.values = values;
-    this.buildBound = buildBound;
-    this.isTemplateCurrent = isTemplateCurrent;
-  }
-
-  private readonly template: StatementTemplate;
-  private readonly values: Readonly<Record<string, unknown>>;
-  private readonly buildBound: () => SQL;
-  private readonly isTemplateCurrent: (() => boolean) | undefined;
-  private fallbackToDrizzle = false;
-
-  get [CACHED_DISPATCH_SQL_TEXT](): string {
-    return this.canReuseTemplate() ?
-        this.template.sql
-      : leadingSqlText(this.buildBound());
-  }
-
-  override append(query: SQL): this {
-    this.fallbackToDrizzle = true;
-    return super.append(query);
-  }
-
-  override inlineParams(): this {
-    this.fallbackToDrizzle = true;
-    return super.inlineParams();
-  }
-
-  override toQuery(
-    config: Parameters<SQL["toQuery"]>[0],
-  ): ReturnType<SQL["toQuery"]> {
-    if (
-      config.inlineParams === true ||
-      config.paramStartIndex !== undefined ||
-      !this.canReuseTemplate()
-    )
-      return super.toQuery(config);
-    // Each strategy's cache is tied to the one compiler and dialect that built it.
+/** Binds `template` to `values`, falling back to `buildBound` when composed. */
+function bindTemplate(
+  template: StatementTemplate,
+  values: Readonly<Record<string, unknown>>,
+  buildBound: () => SQL,
+  isTemplateCurrent?: () => boolean,
+): SQL {
+  return new BoundStatementSql(
+    template,
     // Drizzle maps this list without mutating it, despite its mutable type.
-    const params = fillPlaceholders(
-      this.template.placeholders as unknown[],
-      this.values,
-    );
-    if (this.template.typings === undefined)
-      return { sql: this.template.sql, params };
-    return { sql: this.template.sql, params, typings: this.template.typings };
-  }
-
-  private canReuseTemplate(): boolean {
-    return !this.fallbackToDrizzle && (this.isTemplateCurrent?.() ?? true);
-  }
-}
-
-function lazyBoundQuery(buildBound: () => SQL): SQLWrapper {
-  return {
-    getSQL() {
-      return buildBound();
-    },
-    shouldOmitSQLParens() {
-      return true;
-    },
-  };
+    () => fillPlaceholders(template.placeholders as unknown[], values),
+    buildBound,
+    isTemplateCurrent,
+  );
 }
 
 function insertValidityShape(values: NodeInsertValues): string {
@@ -150,11 +93,7 @@ function cachedSchemaLockText(clause: SQL): "" | "FOR SHARE" | undefined {
 /** Each operation strategy owns a bounded cache for its tables and dialect. */
 export function createPrecompiledNodeWriteStatements(
   tables: Tables,
-  compile: (query: SQL) => Readonly<{
-    sql: string;
-    params: readonly unknown[];
-    typings?: ReturnType<SQL["toQuery"]>["typings"];
-  }>,
+  compile: StatementCompiler,
   buildActiveSchema: (graphId: string, placeholder?: Placeholder) => SQL,
   buildActiveSchemaVersion: (graphId: string, placeholder?: Placeholder) => SQL,
 ): Readonly<{
@@ -192,7 +131,7 @@ export function createPrecompiledNodeWriteStatements(
   }
 
   function getNode(graphId: string, kind: string, id: string): SQL {
-    return new BoundNodeWriteSql(
+    return bindTemplate(
       template("getNode", "", () =>
         buildGetNode(tables, graphId, kind, id, NODE_READ_PLACEHOLDERS),
       ),
@@ -202,7 +141,7 @@ export function createPrecompiledNodeWriteStatements(
   }
 
   function getActiveSchema(graphId: string): SQL {
-    return new BoundNodeWriteSql(
+    return bindTemplate(
       template("getActiveSchema", "", () =>
         buildActiveSchema(graphId, SCHEMA_READ_PLACEHOLDER),
       ),
@@ -212,7 +151,7 @@ export function createPrecompiledNodeWriteStatements(
   }
 
   function getActiveSchemaVersion(graphId: string): SQL {
-    return new BoundNodeWriteSql(
+    return bindTemplate(
       template("getActiveSchemaVersion", "", () =>
         buildActiveSchemaVersion(graphId, SCHEMA_READ_PLACEHOLDER),
       ),
@@ -226,7 +165,7 @@ export function createPrecompiledNodeWriteStatements(
     const buildBound = () => buildInsertNodeFromValues(tables, values);
     // A custom toJSON may omit the value entirely, which is not a parameter.
     if (values.props === undefined) return buildBound();
-    return new BoundNodeWriteSql(
+    return bindTemplate(
       template("insertNode", insertValidityShape(values), () =>
         buildInsertNodeFromValues(tables, values, NODE_WRITE_PLACEHOLDERS),
       ),
@@ -254,7 +193,7 @@ export function createPrecompiledNodeWriteStatements(
     const lockText = cachedSchemaLockText(schemaLockClause);
     if (lockText === undefined || values.props === undefined)
       return buildBound();
-    return new BoundNodeWriteSql(
+    return bindTemplate(
       template(
         "insertNodeWithFence",
         `${lockText}:${insertValidityShape(values)}`,
@@ -279,7 +218,7 @@ export function createPrecompiledNodeWriteStatements(
 
   function updateNode(params: UpdateNodeParams, timestamp: string): SQL {
     const shape = nodeUpdateShape(params, timestamp);
-    return new BoundNodeWriteSql(
+    return bindTemplate(
       template("updateNode", shape.key, () =>
         buildUpdateNode(
           tables,

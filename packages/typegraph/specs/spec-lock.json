@@ -33,7 +33,7 @@
         "src/backend/capabilities/node-row-lock-plan.ts": "2d456f4c54df8e4434fe0bdafec675feb5bb5308a00ea39dea30a89dd373d3bd",
         "src/backend/drizzle/operation-backend-core.ts": "a15245452721222414027aa4d8f6654c593679f1bdb9dc8f2f4c2fcf1fbcd237",
         "src/backend/drizzle/operations/atomic-node-claims.ts": "b67ee6080f4cf9f3bfa3890e66f3c509f63ae742109b576cba3397218de074aa",
-        "src/backend/drizzle/operations/edges.ts": "37951793c90452e48d6328b6de35eddffd0a75ca230fd2bd6bfa9857055e2962",
+        "src/backend/drizzle/operations/edges.ts": "2dce03ba8a99e60227d11150547d4038b48cac45f20f926e0d0359e625f621c8",
         "src/backend/drizzle/operations/node-projections.ts": "5c59f6ea39954978dd9921ad27984c00ff7e4c53bc7a1cb1c2912878e65633e8",
         "src/backend/drizzle/postgres-fence-sql.ts": "8d95e05a00d7934df4f83053bcc1a571c71cef14c1aaecc10c8c59340b910a15",
         "src/backend/drizzle/postgres-schema-write-fence.ts": "f900d90c71855045e606ac33b20af57a109d6ccea0041ed3f389ba6bbb76f58c",
