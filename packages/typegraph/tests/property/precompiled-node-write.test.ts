@@ -20,7 +20,10 @@ import {
   nodeUpdateShape,
 } from "../../src/backend/drizzle/operations/nodes";
 import { createPrecompiledNodeWriteStatements } from "../../src/backend/drizzle/operations/precompiled-node-write";
-import { buildGetActiveSchema } from "../../src/backend/drizzle/operations/schema";
+import {
+  buildGetActiveSchema,
+  buildGetActiveSchemaVersion,
+} from "../../src/backend/drizzle/operations/schema";
 import type { Tables } from "../../src/backend/drizzle/operations/shared";
 import {
   createPostgresOperationStrategy,
@@ -180,6 +183,8 @@ function createCache(
     compile,
     (graphId, placeholder) =>
       buildGetActiveSchema(tables, graphId, dialect, placeholder),
+    (graphId, placeholder) =>
+      buildGetActiveSchemaVersion(tables, graphId, dialect, placeholder),
   );
 }
 
@@ -573,7 +578,17 @@ function matchesFreshBuilder(
     buildGetActiveSchema(tables, source.graphId, dialect),
     dialect,
   );
+  const versionRead = compileOracle(
+    cache.getActiveSchemaVersion(source.graphId),
+    dialect,
+  );
+  const expectedVersionRead = compileOracle(
+    buildGetActiveSchemaVersion(tables, source.graphId, dialect),
+    dialect,
+  );
   return (
+    versionRead.sql === expectedVersionRead.sql &&
+    isDeepStrictEqual(versionRead.params, expectedVersionRead.params) &&
     compared.sql === expected.sql &&
     isDeepStrictEqual(compared.params, expected.params) &&
     nodeRead.sql === expectedNodeRead.sql &&
@@ -623,6 +638,14 @@ describe("precompiled node-write SQL", () => {
               leadingSqlText(cache.getActiveSchema(params.graphId)),
             ),
             `${dialect} custom=${customNames} getActiveSchema`,
+          )
+          .toBe("read");
+        expect
+          .soft(
+            classifyDispatchSql(
+              leadingSqlText(cache.getActiveSchemaVersion(params.graphId)),
+            ),
+            `${dialect} custom=${customNames} getActiveSchemaVersion`,
           )
           .toBe("read");
         expect(

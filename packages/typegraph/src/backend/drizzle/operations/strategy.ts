@@ -192,6 +192,7 @@ import {
 import { createPrecompiledNodeWriteStatements } from "./precompiled-node-write";
 import {
   buildGetActiveSchema,
+  buildGetActiveSchemaVersion,
   buildGetSchemaVersion,
   buildInsertSchema,
   buildSchemaFenceProbe,
@@ -766,6 +767,7 @@ export type CommonOperationStrategy = Readonly<{
     allowedPairs: readonly (readonly [string, string])[],
   ) => SQL;
   buildGetActiveSchema: (graphId: string) => SQL;
+  buildGetActiveSchemaVersion: (graphId: string) => SQL;
   /**
    * PostgreSQL-only dependent schema-row + graph-advisory fence. `fenceSql`
    * is the resolved fence target's own spelling — never spelled by this
@@ -1112,6 +1114,8 @@ function createCommonOperationStrategy(
       ((query) => NODE_WRITE_DIALECT_COMPILERS[dialect].sqlToQuery(query)),
     (graphId, placeholder) =>
       buildGetActiveSchema(tables, graphId, dialect, placeholder),
+    (graphId, placeholder) =>
+      buildGetActiveSchemaVersion(tables, graphId, dialect, placeholder),
   );
   const fulltextTable = tables.fulltextTableName;
   const contributionMaterializations = tables.contributionMaterializations;
@@ -1796,6 +1800,9 @@ function createCommonOperationStrategy(
     },
     buildGetActiveSchema(graphId: string): SQL {
       return precompiledNodeWrite.getActiveSchema(graphId);
+    },
+    buildGetActiveSchemaVersion(graphId: string): SQL {
+      return precompiledNodeWrite.getActiveSchemaVersion(graphId);
     },
     buildInsertSchema(params: InsertSchemaParams, timestamp: string): SQL {
       return buildInsertSchema(tables, params, timestamp, dialect);

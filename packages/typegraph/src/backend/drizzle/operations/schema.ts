@@ -86,6 +86,26 @@ export function buildGetActiveSchema(
   `;
 }
 
+/**
+ * The active version alone, for a write fence. A fence runs in every managed
+ * write, and the schema document it does not consult grows with the graph.
+ */
+export function buildGetActiveSchemaVersion(
+  tables: Tables,
+  graphId: string,
+  dialect: SqlDialect = "sqlite",
+  graphIdPlaceholder?: Placeholder,
+): SQL {
+  const { schemaVersions } = tables;
+  const strategy = SCHEMA_DIALECT_STRATEGIES[dialect];
+
+  return sql`
+    SELECT ${schemaVersions.version} AS version FROM ${schemaVersions}
+    WHERE ${schemaVersions.graphId} = ${graphIdPlaceholder ?? graphId}
+      AND ${schemaVersions.isActive} = ${strategy.booleanLiteral(true)}
+  `;
+}
+
 /** Returns one row only while the expected schema version remains active. */
 export function buildSchemaFenceProbe(
   tables: Tables,

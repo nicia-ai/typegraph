@@ -211,11 +211,10 @@ const FRAME_STATEMENTS: Readonly<Record<SqliteFrameStatement, DrizzleSql>> = {
 };
 
 /**
- * The SQL of the frame statement `statement` names. Anything else, caller
- * SQL included, is refused: the frame entry sends no statement it does not
- * name.
+ * Refuses any statement that is not a frame's, caller SQL included: the
+ * frame entry sends no statement it does not name.
  */
-function frameStatementSql(statement: SqliteFrameStatement): DrizzleSql {
+function assertFrameStatement(statement: SqliteFrameStatement): void {
   if (
     typeof statement !== "string" ||
     !Object.hasOwn(FRAME_STATEMENTS, statement)
@@ -224,8 +223,17 @@ function frameStatementSql(statement: SqliteFrameStatement): DrizzleSql {
       "A SQLite transaction frame was asked to send a statement that is not BEGIN, BEGIN IMMEDIATE, COMMIT or ROLLBACK.",
     );
   }
-  return FRAME_STATEMENTS[statement];
 }
+
+/** A frame statement on the compiled path: the keywords are the whole text. */
+const COMPILED_FRAME_STATEMENTS: Readonly<
+  Record<SqliteFrameStatement, CompiledSqlQuery>
+> = {
+  BEGIN: { sql: "BEGIN", params: [] },
+  "BEGIN IMMEDIATE": { sql: "BEGIN IMMEDIATE", params: [] },
+  COMMIT: { sql: "COMMIT", params: [] },
+  ROLLBACK: { sql: "ROLLBACK", params: [] },
+};
 
 /**
  * The statement members of a SQLite surface that read the surface they are
@@ -1453,15 +1461,16 @@ function buildAdapter(
 
   function runFrame(statement: SqliteFrameStatement): Promise<void> {
     try {
+      assertFrameStatement(statement);
       if (state === undefined) {
-        return frameDispatch().run(frameStatementSql(statement));
+        return frameDispatch().run(FRAME_STATEMENTS[statement]);
       }
       // Compiled without a cleanup grant: a frame statement is never a
       // dispatch of the transaction the adapter may be on loan to.
       return runCompiledOn(
         state,
         restingExecution,
-        compileQueryWithDialect(db, frameStatementSql(statement), "SQLite"),
+        COMPILED_FRAME_STATEMENTS[statement],
       );
     } catch (error) {
       return rejectSyncError(error);

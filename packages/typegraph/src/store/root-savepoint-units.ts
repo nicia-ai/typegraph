@@ -50,6 +50,7 @@ import {
   resolveBoundTransactionHandle,
 } from "../backend/native-transaction-handle";
 import { takeOwnedSavepointCleanup } from "../backend/session-savepoint";
+import { isCapturedSyncFulfilledPromise } from "../backend/sync-promise";
 import {
   engineEndedRefusal,
   savepointUnitRefusal,
@@ -455,16 +456,56 @@ export function admitBindingStatement<T>(
   statement: () => Promise<T>,
   query?: object,
 ): Promise<T> {
+  const start = bindingStatementStart(backend, query);
+  if (start === undefined) return statement();
+  if (start.refusal !== undefined) return Promise.reject(start.refusal);
+  return inFlightAt(start.inFlight, start.at, statement);
+}
+
+/**
+ * {@link admitBindingStatement} for a statement the driver finishes before
+ * `dispatch` returns: the same decision, thrown instead of rejected, and in
+ * flight for exactly the call. Preparation and logging may run caller code
+ * inside it, which is refused what it would be beside any running statement.
+ */
+export function dispatchBindingStatement<T>(
+  backend: object,
+  dispatch: () => T,
+  query?: object,
+): T {
+  const start = bindingStatementStart(backend, query);
+  if (start === undefined) return dispatch();
+  if (start.refusal !== undefined) throw start.refusal;
+  start.inFlight.push(start.at);
+  try {
+    return dispatch();
+  } finally {
+    start.inFlight.splice(start.inFlight.lastIndexOf(start.at), 1);
+  }
+}
+
+/**
+ * THE start decision of one statement of the transaction backend `backend`;
+ * `undefined` when it is bound over no caller's handle.
+ */
+function bindingStatementStart(
+  backend: object,
+  query: object | undefined,
+):
+  | Readonly<{ at: object; inFlight: object[]; refusal: Error | undefined }>
+  | undefined {
   const at = resolveBoundTransactionHandle(backend);
-  if (at === undefined) return statement();
+  if (at === undefined) return undefined;
   const state = resolveNativeTransactionState(backend);
-  const refusal = nativeTransactionStartRefusal(state, {
-    layer: "binding",
+  return {
     at,
-    cleanup: takeOwnedSavepointCleanup(query, backend, state),
-  });
-  if (refusal !== undefined) return Promise.reject(refusal);
-  return inFlightAt(state.bindingStatementsInFlight, at, statement);
+    inFlight: state.bindingStatementsInFlight,
+    refusal: nativeTransactionStartRefusal(state, {
+      layer: "binding",
+      at,
+      cleanup: takeOwnedSavepointCleanup(query, backend, state),
+    }),
+  };
 }
 
 /**
@@ -501,7 +542,12 @@ export function holdBindingCall(
     release();
     throw error;
   }
-  if (!(returned instanceof Promise)) {
+  // A synchronous member that has finished holds nothing: handing back its
+  // own promise keeps the evidence of that for the gate that called it.
+  if (
+    !(returned instanceof Promise) ||
+    isCapturedSyncFulfilledPromise(returned)
+  ) {
     release();
     return returned;
   }

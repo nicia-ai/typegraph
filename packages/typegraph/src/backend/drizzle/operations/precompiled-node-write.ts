@@ -28,6 +28,7 @@ import type { Tables } from "./shared";
 type StatementFamily =
   | "getNode"
   | "getActiveSchema"
+  | "getActiveSchemaVersion"
   | "insertNode"
   | "insertNodeWithFence"
   | "updateNode";
@@ -155,9 +156,11 @@ export function createPrecompiledNodeWriteStatements(
     typings?: ReturnType<SQL["toQuery"]>["typings"];
   }>,
   buildActiveSchema: (graphId: string, placeholder?: Placeholder) => SQL,
+  buildActiveSchemaVersion: (graphId: string, placeholder?: Placeholder) => SQL,
 ): Readonly<{
   getNode: (graphId: string, kind: string, id: string) => SQL;
   getActiveSchema: (graphId: string) => SQL;
+  getActiveSchemaVersion: (graphId: string) => SQL;
   insertNode: (params: InsertNodeParams, timestamp: string) => SQL;
   insertNodeWithSchemaFence: (
     params: InsertNodeParams,
@@ -205,6 +208,16 @@ export function createPrecompiledNodeWriteStatements(
       ),
       { graphId },
       () => buildActiveSchema(graphId),
+    );
+  }
+
+  function getActiveSchemaVersion(graphId: string): SQL {
+    return new BoundNodeWriteSql(
+      template("getActiveSchemaVersion", "", () =>
+        buildActiveSchemaVersion(graphId, SCHEMA_READ_PLACEHOLDER),
+      ),
+      { graphId },
+      () => buildActiveSchemaVersion(graphId),
     );
   }
 
@@ -295,6 +308,7 @@ export function createPrecompiledNodeWriteStatements(
   return {
     getNode,
     getActiveSchema,
+    getActiveSchemaVersion,
     insertNode,
     insertNodeWithSchemaFence,
     updateNode,
