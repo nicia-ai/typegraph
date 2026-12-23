@@ -33,6 +33,7 @@ import { BaseSchemaMigrationError } from "../../errors";
 import { libsqlVectorStrategy } from "../../query/dialect/vector/libsql-strategy";
 import { requireDefined } from "../../utils/presence";
 import { isSqliteMissingEdgeMatchIdentityColumnError } from "../../utils/sql-errors";
+import { resolveCatalog } from "../capabilities/catalog";
 import {
   generateSqliteMigrationSQL,
   quoteDdlIdentifier,
@@ -113,7 +114,7 @@ async function installLibsqlBaseSchema(
     // when a later release can observe a missing or stale older marker.
     await requireDefined(backend.bootstrapTables)();
   }
-  await backend.catalog?.ensureIndexStatistics?.();
+  await resolveCatalog(backend)?.ensureIndexStatistics?.();
 }
 
 // ============================================================

@@ -55,7 +55,7 @@ select "graph_id", "logical_name", "owner", "table_name", "signature", "material
 select "graph_id", "logical_name", "owner", "table_name", "signature", "materialized_at", "last_attempted_at", "last_error" from "tra_contribution_materializations" where "tra_contribution_materializations"."graph_id" = ?
 SELECT "node_id" AS node_id, -bm25("tra_fulltext") AS score, NULL AS snippet FROM "tra_fulltext" WHERE "tra_fulltext" MATCH ? AND "graph_id" = ? AND "node_kind" = ? AND "node_id" IN (SELECT "tra_nodes"."id" AS node_id FROM "tra_nodes" WHERE "tra_nodes"."graph_id" = ? AND "tra_nodes"."kind" = ? AND "tra_nodes"."deleted_at" IS NULL AND ("tra_nodes"."valid_from" IS NULL OR "tra_nodes"."valid_from" <= ?) AND ("tra_nodes"."valid_to" IS NULL OR "tra_nodes"."valid_to" > ?)) ORDER BY -bm25("tra_fulltext") DESC, "node_id" ASC LIMIT ?
 ### getActiveSchema: fulfilled
-SELECT "tra_schema_versions"."version" AS version FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."is_active" = 1
+SELECT * FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."is_active" = 1
 ### getSchemaVersion: fulfilled
 SELECT * FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."version" = ?
 ### getIndexMaterialization: fulfilled
@@ -233,11 +233,14 @@ ANALYZE "tra_recorded_identity_assertions"
 ANALYZE "tra_identity_assertions"
 ANALYZE "tra_identity_closure"
 ANALYZE "tra_identity_separation"
+ANALYZE sqlite_schema;
+INSERT INTO sqlite_stat1 (tbl, idx, stat) WITH selectivity(name, matches) AS (VALUES ('history_id', 1), ('id', 4), ('from_id', 20), ('to_id', 20), ('created_at', 10), ('recorded_from', 10), ('from_kind', 200000), ('to_kind', 200000), ('kind', 100000)), key_column AS ( SELECT relation.name AS tbl, list.name AS idx, info.seqno, list."unique" AND NOT list.partial AND info.seqno = max(info.seqno) OVER ( PARTITION BY relation.name, list.name ) AS completes_unique_key, min(CASE info.cid WHEN -2 THEN 100 ELSE coalesce(selectivity.matches, 1000000) END ) OVER ( PARTITION BY relation.name, list.name ORDER BY info.seqno ) AS matches FROM sqlite_schema AS relation JOIN pragma_index_list(relation.name) AS list JOIN pragma_index_info(list.name) AS info LEFT JOIN selectivity ON selectivity.name = info.name WHERE relation.type = 'table' AND relation.name IN ('tra_nodes', 'tra_edges', 'tra_recorded_nodes', 'tra_recorded_edges') AND relation.name NOT IN (SELECT tbl FROM sqlite_stat1) ) SELECT tbl, idx, '1000000 ' || group_concat( CASE WHEN completes_unique_key THEN 1 ELSE matches END, ' ' ) FROM (SELECT * FROM key_column ORDER BY tbl, idx, seqno) GROUP BY tbl, idx;
+ANALYZE sqlite_schema;
 ### commitSchemaVersion: fulfilled
 select "version" from "tra_base_schema_versions" where "tra_base_schema_versions"."installation" = ?
 savepoint sp0
 SELECT * FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."version" = ?
-SELECT "tra_schema_versions"."version" AS version FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."is_active" = 1
+SELECT * FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."is_active" = 1
 UPDATE "tra_schema_versions" SET "is_active" = 0 WHERE "tra_schema_versions"."graph_id" = ?
 INSERT INTO "tra_schema_versions" ("graph_id", "version", "schema_hash", "schema_doc", "created_at", "is_active") VALUES ( ?, ?, ?, ?, ?, 1 ) RETURNING *
 release savepoint sp0
@@ -245,14 +248,14 @@ release savepoint sp0
 select "version" from "tra_base_schema_versions" where "tra_base_schema_versions"."installation" = ?
 savepoint sp0
 SELECT * FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."version" = ?
-SELECT "tra_schema_versions"."version" AS version FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."is_active" = 1
+SELECT * FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."is_active" = 1
 SELECT COUNT(*) as count FROM "tra_nodes" WHERE "tra_nodes"."graph_id" = ? AND "tra_nodes"."kind" = ?
 release savepoint sp0
 ### commitSchemaVersionWithPreflight: fulfilled
 select "version" from "tra_base_schema_versions" where "tra_base_schema_versions"."installation" = ?
 savepoint sp0
 SELECT * FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."version" = ?
-SELECT "tra_schema_versions"."version" AS version FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."is_active" = 1
+SELECT * FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."is_active" = 1
 UPDATE "tra_schema_versions" SET "is_active" = 0 WHERE "tra_schema_versions"."graph_id" = ?
 INSERT INTO "tra_schema_versions" ("graph_id", "version", "schema_hash", "schema_doc", "created_at", "is_active") VALUES ( ?, ?, ?, ?, ?, 1 ) RETURNING *
 release savepoint sp0
@@ -263,14 +266,14 @@ insert into "tra_graph_templates" ("template_id", "schema_hash", "schema_doc", "
 select "template_id", "schema_hash", "schema_doc", "created_at" from "tra_graph_templates" where "tra_graph_templates"."template_id" = ?
 ### setActiveVersion: fulfilled
 savepoint sp0
-SELECT "tra_schema_versions"."version" AS version FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."is_active" = 1
+SELECT * FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."is_active" = 1
 SELECT * FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."version" = ?
 UPDATE "tra_schema_versions" SET "is_active" = 0 WHERE "tra_schema_versions"."graph_id" = ?
 UPDATE "tra_schema_versions" SET "is_active" = 1 WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."version" = ?
 release savepoint sp0
 ### setActiveVersionWithPreflight: fulfilled
 savepoint sp0
-SELECT "tra_schema_versions"."version" AS version FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."is_active" = 1
+SELECT * FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."is_active" = 1
 SELECT * FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."version" = ?
 UPDATE "tra_schema_versions" SET "is_active" = 0 WHERE "tra_schema_versions"."graph_id" = ?
 UPDATE "tra_schema_versions" SET "is_active" = 1 WHERE "tra_schema_versions"."graph_id" = ? AND "tra_schema_versions"."version" = ?
@@ -284,7 +287,6 @@ select "version" from "tra_base_schema_versions" where "tra_base_schema_versions
 select "version" from "tra_base_schema_versions" where "tra_base_schema_versions"."installation" = ?
 CREATE TABLE IF NOT EXISTS "tra_nodes" ( "graph_id" TEXT NOT NULL, "kind" TEXT NOT NULL, "id" TEXT NOT NULL, "props" TEXT NOT NULL, "version" INTEGER NOT NULL DEFAULT 1, "valid_from" TEXT, "valid_to" TEXT, "created_at" TEXT NOT NULL, "updated_at" TEXT NOT NULL, "deleted_at" TEXT, PRIMARY KEY ("graph_id", "kind", "id") );
 CREATE INDEX IF NOT EXISTS "tra_nodes_kind_created_idx" ON "tra_nodes" ("graph_id", "kind", "deleted_at", "created_at");
-CREATE INDEX IF NOT EXISTS "tra_nodes_deleted_idx" ON "tra_nodes" ("graph_id", "deleted_at");
 CREATE INDEX IF NOT EXISTS "tra_nodes_valid_idx" ON "tra_nodes" ("graph_id", "valid_from", "valid_to");
 CREATE INDEX IF NOT EXISTS "tra_nodes_id_idx" ON "tra_nodes" ("graph_id", "id");
 CREATE TABLE IF NOT EXISTS "tra_edges" ( "graph_id" TEXT NOT NULL, "id" TEXT NOT NULL, "kind" TEXT NOT NULL, "from_kind" TEXT NOT NULL, "from_id" TEXT NOT NULL, "to_kind" TEXT NOT NULL, "to_id" TEXT NOT NULL, "props" TEXT NOT NULL, "match_identity_name" TEXT, "match_identity_key" TEXT, "valid_from" TEXT, "valid_to" TEXT, "created_at" TEXT NOT NULL, "updated_at" TEXT NOT NULL, "deleted_at" TEXT, PRIMARY KEY ("graph_id", "id"), CONSTRAINT "tra_edges_match_identity_pair_check" CHECK (("match_identity_name" IS NULL) = ("match_identity_key" IS NULL)) );
@@ -292,7 +294,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS "tra_edges_match_identity_uq" ON "tra_edges" (
 CREATE INDEX IF NOT EXISTS "tra_edges_from_idx" ON "tra_edges" ("graph_id", "from_kind", "from_id", "kind", "to_kind", "deleted_at", "valid_from", "valid_to", "to_id");
 CREATE INDEX IF NOT EXISTS "tra_edges_to_idx" ON "tra_edges" ("graph_id", "to_kind", "to_id", "kind", "from_kind", "deleted_at", "valid_from", "valid_to", "from_id");
 CREATE INDEX IF NOT EXISTS "tra_edges_kind_created_idx" ON "tra_edges" ("graph_id", "kind", "deleted_at", "created_at");
-CREATE INDEX IF NOT EXISTS "tra_edges_deleted_idx" ON "tra_edges" ("graph_id", "deleted_at");
 CREATE INDEX IF NOT EXISTS "tra_edges_valid_idx" ON "tra_edges" ("graph_id", "valid_from", "valid_to");
 CREATE INDEX IF NOT EXISTS "tra_edges_cardinality_idx" ON "tra_edges" ("graph_id", "kind", "from_kind", "from_id", "valid_to");
 CREATE TABLE IF NOT EXISTS "tra_recorded_nodes" ( "history_id" TEXT NOT NULL, "graph_id" TEXT NOT NULL, "kind" TEXT NOT NULL, "id" TEXT NOT NULL, "props" TEXT NOT NULL, "version" INTEGER NOT NULL, "valid_from" TEXT, "valid_to" TEXT, "created_at" TEXT NOT NULL, "updated_at" TEXT NOT NULL, "deleted_at" TEXT, "recorded_from" INTEGER NOT NULL, "recorded_to" INTEGER NOT NULL, "op" TEXT NOT NULL, "schema_version" INTEGER, "tx_id" TEXT, "meta" TEXT, PRIMARY KEY ("history_id") );

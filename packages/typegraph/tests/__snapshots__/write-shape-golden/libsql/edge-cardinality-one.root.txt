@@ -709,6 +709,9 @@ sql ANALYZE "typegraph_recorded_identity_assertions"
 sql ANALYZE "typegraph_identity_assertions"
 sql ANALYZE "typegraph_identity_closure"
 sql ANALYZE "typegraph_identity_separation"
+sql ANALYZE sqlite_schema;
+sql INSERT INTO sqlite_stat1 (tbl, idx, stat) WITH selectivity(name, matches) AS (VALUES ('history_id', 1), ('id', 4), ('from_id', 20), ('to_id', 20), ('created_at', 10), ('recorded_from', 10), ('from_kind', 200000), ('to_kind', 200000), ('kind', 100000)), key_column AS ( SELECT relation.name AS tbl, list.name AS idx, info.seqno, list."unique" AND NOT list.partial AND info.seqno = max(info.seqno) OVER ( PARTITION BY relation.name, list.name ) AS completes_unique_key, min(CASE info.cid WHEN -2 THEN 100 ELSE coalesce(selectivity.matches, 1000000) END ) OVER ( PARTITION BY relation.name, list.name ORDER BY info.seqno ) AS matches FROM sqlite_schema AS relation JOIN pragma_index_list(relation.name) AS list JOIN pragma_index_info(list.name) AS info LEFT JOIN selectivity ON selectivity.name = info.name WHERE relation.type = 'table' AND relation.name IN ('typegraph_nodes', 'typegraph_edges', 'typegraph_recorded_nodes', 'typegraph_recorded_edges') AND relation.name NOT IN (SELECT tbl FROM sqlite_stat1) ) SELECT tbl, idx, '1000000 ' || group_concat( CASE WHEN completes_unique_key THEN 1 ELSE matches END, ' ' ) FROM (SELECT * FROM key_column ORDER BY tbl, idx, seqno) GROUP BY tbl, idx;
+sql ANALYZE sqlite_schema;
 => ok nodes created=1 skipped=1 edges created=1 skipped=0
 
 ### store graph-merge apply

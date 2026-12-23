@@ -96,15 +96,17 @@ function extractIndexes(statements: readonly string[]): ExtractedIndex[] {
 const BOOLEAN_TRUE_LITERAL = /= TRUE$/u;
 
 const POSTGRES_ONLY_INDEXES = [
+  'typegraph_edges.typegraph_edges_deleted_idx("graph_id", "deleted_at")',
   'typegraph_edges.typegraph_edges_graph_id_bytes_idx("graph_id" COLLATE "C")',
   'typegraph_edges.typegraph_edges_live_created_idx("graph_id", "kind", "created_at", "id") WHERE "deleted_at" IS NULL',
+  'typegraph_nodes.typegraph_nodes_deleted_idx("graph_id", "deleted_at")',
   'typegraph_nodes.typegraph_nodes_graph_id_bytes_idx("graph_id" COLLATE "C")',
   'typegraph_nodes.typegraph_nodes_live_created_idx("graph_id", "kind", "created_at", "id") WHERE "deleted_at" IS NULL',
   'typegraph_schema_versions.typegraph_schema_versions_graph_id_bytes_idx("graph_id" COLLATE "C")',
 ] as const;
 
 describe("system-index dialect parity", () => {
-  it("emits the same index set (names, columns, uniqueness, predicates) on both dialects, bar PostgreSQL's byte-ordered graph_id and live listing indexes", () => {
+  it("emits the same index set (names, columns, uniqueness, predicates) on both dialects, bar PostgreSQL's byte-ordered graph_id, live listing and soft-delete indexes", () => {
     const sqliteIndexes = extractIndexes(
       generateSqliteDDL(createSqliteTables()),
     );
@@ -127,14 +129,16 @@ describe("system-index dialect parity", () => {
     const postgresOnly = postgresSet.filter(
       (entry) =>
         entry.includes("_graph_id_bytes_idx") ||
-        entry.includes("_live_created_idx"),
+        entry.includes("_live_created_idx") ||
+        entry.includes("_deleted_idx"),
     );
     expect(postgresOnly).toEqual([...POSTGRES_ONLY_INDEXES]);
     expect(
       sqliteSet.some(
         (entry) =>
           entry.includes("_graph_id_bytes_idx") ||
-          entry.includes("_live_created_idx"),
+          entry.includes("_live_created_idx") ||
+          entry.includes("_deleted_idx"),
       ),
     ).toBe(false);
     expect(

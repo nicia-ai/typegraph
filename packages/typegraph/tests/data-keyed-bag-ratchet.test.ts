@@ -101,6 +101,30 @@ const ALLOWLIST: readonly AllowedSite[] = [
       "A `{ error?: unknown }` discriminator marking the channel closed; its one key is written by name in this file.",
   },
   {
+    file: "query/execution/result-mapper.ts",
+    line: "const context: Record<string, unknown> = {};",
+    reason:
+      "Written only through `setOwnEntry`, which defines a prototype-named key instead of assigning it.",
+  },
+  {
+    file: "query/execution/selective-result-mapper.ts",
+    line: "const context: Record<string, unknown> = {};",
+    reason:
+      "Written only through `setOwnEntry`, which defines a prototype-named key instead of assigning it.",
+  },
+  {
+    file: "query/execution/selective-result-mapper.ts",
+    line: "const base: Record<string, unknown> = {};",
+    reason:
+      "Its data keys are written only through `setOwnEntry`, which defines a prototype-named key instead of assigning it.",
+  },
+  {
+    file: "query/execution/selective-result-mapper.ts",
+    line: "const meta: Record<string, unknown> = {};",
+    reason:
+      "Written only through `setOwnEntry`, which defines a prototype-named key instead of assigning it.",
+  },
+  {
     file: "utils/object.ts",
     line: "const result: Record<string, unknown> = {};",
     reason:

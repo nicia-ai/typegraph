@@ -12,7 +12,6 @@ import {
   defineGraph,
   defineNode,
 } from "../src";
-import { estimateIndexStatistics } from "../src/backend/drizzle/sqlite-index-statistics";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
 
 const Person = defineNode("Person", { schema: z.object({ name: z.string() }) });
@@ -201,15 +200,45 @@ describe("SQLite index statistics", () => {
     );
   });
 
-  it("never treats a column that is mostly NULL as selective", () => {
-    expect(estimateIndexStatistics(["graph_id", "deleted_at"], false)).toBe(
-      "1000000 1000000 1000000",
-    );
-    expect(
-      estimateIndexStatistics(["graph_id", "valid_from", "valid_to"], false),
-    ).toBe("1000000 1000000 1000000 1000000");
-    expect(estimateIndexStatistics(["graph_id", "kind", "id"], true)).toBe(
+  it("estimates a key from the columns fixed so far", () => {
+    const { client } = open();
+    const statOf = (index: string) =>
+      statisticsOf(client).find(({ idx }) => idx === index)?.stat;
+
+    expect(statOf("sqlite_autoindex_typegraph_nodes_1")).toBe(
       "1000000 1000000 100000 1",
     );
+    expect(statOf("typegraph_edges_cardinality_idx")).toBe(
+      "1000000 1000000 100000 100000 20 20",
+    );
+    // Mostly NULL, so a search for NULL narrows nothing.
+    expect(statOf("typegraph_nodes_valid_idx")).toBe(
+      "1000000 1000000 1000000 1000000",
+    );
+  });
+
+  it("describes indexes an earlier release or the graph created", async () => {
+    const { client, boot } = open();
+    client.exec(
+      `CREATE INDEX typegraph_edges_kind_idx ON typegraph_edges (graph_id, kind);
+       CREATE INDEX typegraph_edges_deleted_idx
+         ON typegraph_edges (graph_id, deleted_at);
+       CREATE INDEX edge_weight ON typegraph_edges
+         (graph_id, kind, json_extract(props, '$.weight'));`,
+    );
+    clearStatistics(client);
+
+    await boot();
+
+    const stats = new Map(
+      statisticsOf(client).map(({ idx, stat }) => [idx, stat]),
+    );
+    expect(stats.get("typegraph_edges_kind_idx")).toBe(
+      "1000000 1000000 100000",
+    );
+    expect(stats.get("typegraph_edges_deleted_idx")).toBe(
+      "1000000 1000000 1000000",
+    );
+    expect(stats.get("edge_weight")).toBe("1000000 1000000 100000 100");
   });
 });
