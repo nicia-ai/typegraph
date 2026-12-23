@@ -13,8 +13,7 @@ revision B: none -> none
 rows tables-0 graph-0: live [r1b1, r1b2] recorded 0
 rows tables-0 graph-1: live [r1a1, r1a2] recorded 0
 trace:
-  sql begin
-  sql SET LOCAL typegraph.transaction_marker = '<marker:1>'
+  sql begin; SET LOCAL typegraph.transaction_marker = '<marker:1>'
   sql SELECT "tss_one_schema_versions"."version" AS version FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = $1 AND "tss_one_schema_versions"."is_active" = TRUE FOR SHARE
     ["tss_pair_graph_1"]
   sql SELECT * FROM "tss_one_nodes" WHERE "tss_one_nodes"."graph_id" = $1 AND "tss_one_nodes"."kind" = $2 AND "tss_one_nodes"."id" = $3
@@ -48,8 +47,7 @@ revision B: none -> none
 rows tables-0 graph-0: live [r1b1, r1b2, r2b2] recorded 0
 rows tables-0 graph-1: live [r1a1, r1a2, r2a1, r2a2] recorded 0
 trace:
-  sql begin
-  sql SET LOCAL typegraph.transaction_marker = '<marker:3>'
+  sql begin; SET LOCAL typegraph.transaction_marker = '<marker:3>'
   sql SELECT "tss_one_schema_versions"."version" AS version FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = $1 AND "tss_one_schema_versions"."is_active" = TRUE FOR SHARE
     ["tss_pair_graph_1"]
   sql SELECT * FROM "tss_one_nodes" WHERE "tss_one_nodes"."graph_id" = $1 AND "tss_one_nodes"."kind" = $2 AND "tss_one_nodes"."id" = $3

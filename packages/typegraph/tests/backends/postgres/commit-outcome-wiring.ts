@@ -692,6 +692,35 @@ export function registerCommitOutcomeWiringTests(fixture: DriverFixture): void {
       );
     });
 
+    it("plants the marker with the BEGIN when the handle is always handed out", async () => {
+      await requireDefined(storePromise);
+      const { backend } = requireDefined(opened);
+
+      statementLog.reset();
+      const seen = await backend.transactionWithNative(
+        async (_target, native) =>
+          rowsOf(await native.execute(drizzleSql.raw(CALLER_MARKER_READ)))[0]?.[
+            "seen_by_caller"
+          ],
+        { isolationLevel: "repeatable_read" },
+      );
+
+      expect(seen).toMatch(MARKER_VALUE_SHAPE);
+      expect([statementLog.plants(), statementLog.checks()]).toEqual([1, 2]);
+      const statements = statementLog.statements();
+      const plant = `${PLANT_PREFIX} = '${String(seen)}'`;
+      expect(
+        statements.filter((statement) => statement.includes(PLANT_PREFIX)),
+      ).toEqual([
+        fixture.fusesControl ?
+          `begin isolation level repeatable read; ${plant}`
+        : plant,
+      ]);
+      expect(statements.at(-1)).toMatch(
+        fixture.fusesControl ? GUARDED_COMMIT_PATTERN : /^commit$/,
+      );
+    });
+
     it("plants the marker without overlapping a statement still executing on the connection", async () => {
       await requireDefined(storePromise);
       const slowReadStore = createAdapterStore(

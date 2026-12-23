@@ -2472,7 +2472,8 @@ out a schema write's `executeSchemaDdl`) changes how TypeGraph reports the trans
 - **It commits only with proof.** Reading `tx.sql` first hands the driver a marker that lives
   exactly as long as the transaction (a transaction-local setting whose value TypeGraph generates
   for this attempt), ahead of anything sent through the handle, and TypeGraph checks it before its
-  `COMMIT`. This costs one statement when `tx.sql` is first read. On node-postgres and Neon's
+  `COMMIT`. This costs one statement when `tx.sql` is first read, and none in `transactionWithNative()`
+  on a node-postgres or Neon pool, where the `BEGIN`'s message sets the marker. On node-postgres and Neon's
   serverless driver the check travels in the `COMMIT`'s own message: the server runs the `COMMIT`
   only if the check passed, and nothing sent through the handle can run between the two. On
   postgres-js and PGlite the check is a statement of its own before `COMMIT`, and a statement your

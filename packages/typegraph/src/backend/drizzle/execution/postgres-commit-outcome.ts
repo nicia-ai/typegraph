@@ -90,6 +90,12 @@
  * can land between the two. The guard's own error becomes the same
  * {@link TransactionOutcomeUnknownError} the separate read reports, and an
  * aborted session refuses the guard with `25P02` as it refuses the read.
+ *
+ * **The plant shares the `BEGIN`'s submission** on a pool of those clients
+ * when the caller is handed the raw handle unconditionally
+ * (`transactionWithNative`). There it is known at the `BEGIN` that the marker
+ * is needed. `tx.sql` of a `store.transaction()` is only read by some
+ * callbacks, so its plant waits for that read and the others pay nothing.
  */
 import {
   CompilerInvariantError,
@@ -112,6 +118,7 @@ import { isEngineAbortRefusal } from "../../transaction-decision";
 import {
   rewriteSimpleQuery,
   sendsSimpleQueries,
+  withStatementInBegin,
 } from "./postgres-control-fusion";
 import {
   type AnyPgDatabase,
@@ -858,6 +865,7 @@ type TransactionEvidenceSession = Readonly<{
  * cannot be read) the marker is planted at once, through the queue, before
  * the callback runs, and always read. With `guardsCommit` a planted marker is
  * checked by the `COMMIT`'s own submission instead of a read before it.
+ * `begunWithMarker` is the marker the transaction's `BEGIN` planted, if any.
  */
 async function createTransactionEvidence(
   transaction: AnyPgTransaction,
@@ -865,6 +873,7 @@ async function createTransactionEvidence(
   observed: ObservedClient | undefined,
   plantUpFront: boolean,
   guardsCommit: boolean,
+  begunWithMarker: string | undefined,
 ): Promise<TransactionEvidenceSession> {
   // The evidence statements are the opener's own, never dispatches of the
   // transaction they witness (bootstrap; pinned by
@@ -873,11 +882,14 @@ async function createTransactionEvidence(
     createPostgresExecutionAdapterOn(ROOT_EXECUTION, transaction),
     getPinnedPostgresTransactionConnection(transaction) ?? transaction,
   );
-  // This attempt's marker value, once something planted it.
-  let markerValue: string | undefined;
+  // This attempt's marker value, once something planted it: at the latest when
+  // the first raw-SQL port is handed out.
+  let markerValue = begunWithMarker;
   let closed = false;
   // Where the latest plant was handed to the driver; `undefined` until it is.
-  let plantHandedAt: number | undefined;
+  // One the `BEGIN` carried precedes every statement, so no savepoint's
+  // rollback undoes it and it is never sent again.
+  let plantHandedAt = begunWithMarker === undefined ? undefined : 0;
   // The statement count at the last read that found the marker; a check
   // with nothing sent since has nothing new to learn from the session.
   let verifiedAtStatement: number | undefined;
@@ -1118,6 +1130,22 @@ function assertCommitReplied(
   );
 }
 
+type MarkedTransactionOptions = Readonly<{
+  /** The backend's own serialization-failure classifier. */
+  isConflict: (error: unknown) => boolean;
+  /**
+   * Whether the engine is one TypeGraph has audited to abandon a simple
+   * query's remaining statements at the first error. Without it the marker is
+   * always planted and checked by statements of its own.
+   */
+  fusesControl: boolean;
+  /**
+   * Whether the body hands a raw-SQL port out in every run, so the marker is
+   * needed from the start and its plant can share the `BEGIN`'s submission.
+   */
+  releasesHandle: boolean;
+}>;
+
 /**
  * Runs one transaction TypeGraph opens on `driver` and will commit, with its
  * outcome decided by the reply to its `COMMIT` (see the module comment).
@@ -1132,19 +1160,19 @@ function assertCommitReplied(
  * still has running and then lets the driver roll back. Every failure before
  * the reply is reported through {@link attemptFailure}.
  *
- * `isConflict` is the backend's own serialization-failure classifier.
- *
- * `fusesControl` states that the engine is one TypeGraph has audited to
- * abandon a simple query's remaining statements at the first error. Without
- * it the marker is always checked by a statement of its own.
+ * `open` is handed the database to open the transaction on: `driver`, or a
+ * view of it whose `BEGIN` also plants the marker.
  */
 export async function runMarkedPostgresTransaction<T>(
   driver: AnyPgDatabase,
-  open: (body: (transaction: AnyPgTransaction) => Promise<T>) => Promise<T>,
-  isConflict: (error: unknown) => boolean,
+  open: (
+    database: AnyPgDatabase,
+    body: (transaction: AnyPgTransaction) => Promise<T>,
+  ) => Promise<T>,
   body: (transaction: AnyPgTransaction) => Promise<T>,
-  fusesControl = false,
+  options: MarkedTransactionOptions,
 ): Promise<T> {
+  const { isConflict, fusesControl, releasesHandle } = options;
   const evidence: AttemptEvidence = {
     statements: undefined,
     firstEngineError: undefined,
@@ -1165,9 +1193,17 @@ export async function runMarkedPostgresTransaction<T>(
   );
   let restoreClient: (() => void) | undefined;
   let stopPgliteWatch: (() => void) | undefined;
+  let begunWithMarker: string | undefined;
+  let database = driver;
+  if (fusesControl && releasesHandle) {
+    const value = newMarkerValue();
+    database = withStatementInBegin(driver, plantStatement(value), () => {
+      begunWithMarker = value;
+    });
+  }
   let result: T;
   try {
-    result = await open(async (transaction) => {
+    result = await open(database, async (transaction) => {
       const gate: SendGate = {
         inFlight: new Set(),
         blocker: undefined,
@@ -1196,6 +1232,7 @@ export async function runMarkedPostgresTransaction<T>(
           observed,
           plantsUpFront(source),
           fusesControl && source === "client-result",
+          begunWithMarker,
         );
         if (
           !registerNativeTransactionRelease(transaction, attempt.releasePort)

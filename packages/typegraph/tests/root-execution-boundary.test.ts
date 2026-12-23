@@ -255,7 +255,8 @@ it("runs only the marker plant and the marker read on the commit-outcome evidenc
     "settle",
   ]);
   // Every plant inlines a marker value generated and shape-checked here.
-  expect(plants).toEqual(["markerValue", "value"]);
+  // The second `value` is the one the transaction's own BEGIN carries.
+  expect(plants).toEqual(["markerValue", "value", "value"]);
   const text = source.getFullText();
   expect(text).toMatch(
     /function plantStatement\(value: string\): string \{\n\s+if \(!MARKER_VALUE_SHAPE\.test\(value\)\) \{/,

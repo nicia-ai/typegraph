@@ -12,8 +12,7 @@ revision A: none -> 1
 revision B: none -> none
 rows tables-0 graph-0: live [r1a1, r1a2, r1b1, r1b2] recorded 2
 trace:
-  sql begin
-  sql SET LOCAL typegraph.transaction_marker = '<marker:1>'
+  sql begin; SET LOCAL typegraph.transaction_marker = '<marker:1>'
   sql WITH "schema_fence" AS MATERIALIZED ( SELECT "tss_one_schema_versions"."version" FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = $1 AND "tss_one_schema_versions"."version" = $2 AND "tss_one_schema_versions"."is_active" = TRUE AND current_setting('transaction_isolation') IN ('read committed', 'read uncommitted') FOR SHARE ), "graph_write_lock" AS MATERIALIZED ( SELECT pg_advisory_xact_lock(hashtext($3), hashtext($4)) AS "lock_token" FROM "schema_fence" ) SELECT TRUE AS "fence_acquired", current_setting('transaction_isolation') AS "<random:2>" FROM "graph_write_lock" UNION ALL SELECT FALSE, current_setting('transaction_isolation') WHERE NOT (current_setting('transaction_isolation') IN ('read committed', 'read uncommitted'))
     ["tss_pair_graph_0",1,"typegraph:recorded-graph-write","tss_pair_graph_0"]
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( $1, $2, $3, $4, 1, $5, NULL, $6, $7 ) ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
@@ -56,8 +55,7 @@ revision A: 1 -> 2
 revision B: none -> none
 rows tables-0 graph-0: live [r1a1, r1a2, r1b1, r1b2, r2a1, r2a2, r2b2] recorded 4
 trace:
-  sql begin
-  sql SET LOCAL typegraph.transaction_marker = '<marker:6>'
+  sql begin; SET LOCAL typegraph.transaction_marker = '<marker:6>'
   sql WITH "schema_fence" AS MATERIALIZED ( SELECT "tss_one_schema_versions"."version" FROM "tss_one_schema_versions" WHERE "tss_one_schema_versions"."graph_id" = $1 AND "tss_one_schema_versions"."version" = $2 AND "tss_one_schema_versions"."is_active" = TRUE AND current_setting('transaction_isolation') IN ('read committed', 'read uncommitted') FOR SHARE ), "graph_write_lock" AS MATERIALIZED ( SELECT pg_advisory_xact_lock(hashtext($3), hashtext($4)) AS "lock_token" FROM "schema_fence" ) SELECT TRUE AS "fence_acquired", current_setting('transaction_isolation') AS "<random:2>" FROM "graph_write_lock" UNION ALL SELECT FALSE, current_setting('transaction_isolation') WHERE NOT (current_setting('transaction_isolation') IN ('read committed', 'read uncommitted'))
     ["tss_pair_graph_0",1,"typegraph:recorded-graph-write","tss_pair_graph_0"]
   sql INSERT INTO "tss_one_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( $1, $2, $3, $4, 1, $5, NULL, $6, $7 ) ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *

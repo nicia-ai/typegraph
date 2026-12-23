@@ -431,6 +431,11 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
       for (const clients of ["fusing", "opaque"] as const) {
         const run = await exercise(schedule, clients);
         expect(run).toMatchObject({ outcome, durable });
+        expect(run.design).toBe(
+          clients === "fusing" && schedule.route === "native" ?
+            "begin"
+          : "release",
+        );
         expect(run.guarded).toBe(
           clients === "fusing" && schedule.route === "native",
         );
