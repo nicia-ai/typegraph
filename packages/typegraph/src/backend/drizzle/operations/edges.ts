@@ -1,4 +1,4 @@
-import { getTableName, type SQL, sql } from "drizzle-orm";
+import { getTableName, type Placeholder, type SQL, sql } from "drizzle-orm";
 
 import { CompilerInvariantError } from "../../../errors";
 import { compareCodePoints } from "../../../utils/compare";
@@ -1599,7 +1599,11 @@ export function buildInsertEdgesDurableBatchReturning(
  * Builds a SELECT query to get an edge by id.
  * Returns the edge regardless of deletion status (store layer handles filtering).
  */
-export function buildGetEdge(tables: Tables, graphId: string, id: string): SQL {
+export function buildGetEdge(
+  tables: Tables,
+  graphId: string | Placeholder,
+  id: string | Placeholder,
+): SQL {
   const { edges } = tables;
 
   return sql`
@@ -1615,8 +1619,8 @@ export function buildGetEdge(tables: Tables, graphId: string, id: string): SQL {
  */
 export function buildGetEdges(
   tables: Tables,
-  graphId: string,
-  ids: readonly string[],
+  graphId: string | Placeholder,
+  ids: readonly (string | Placeholder)[],
 ): SQL {
   const { edges } = tables;
 

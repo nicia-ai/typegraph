@@ -11,7 +11,7 @@ import {
 } from "../../backend/row-mappers";
 import type { KindEntity } from "../../core/types";
 import { compareStrings, hasOwnKey } from "../../utils";
-import { createDataKeyedBag, isInteropProbeKey } from "../../utils/object";
+import { isInteropProbeKey, setOwnEntry } from "../../utils/object";
 import { mergeEdgeKinds, type SelectiveField, type Traversal } from "../ast";
 import type {
   AliasMap,
@@ -75,9 +75,9 @@ type AliasPlan = Readonly<{
   metaFields: readonly MetaFieldPlan[];
   propsFields: readonly PropsFieldPlan[];
   idOutputName: string | undefined;
-  metaOutputNames: ReadonlySet<string>;
-  propsOutputNames: ReadonlySet<string>;
-  systemOutputNames: ReadonlySet<string>;
+  marker: SelectableAliasMarker;
+  guard: ProxyHandler<Record<string, unknown>>;
+  metaGuard: ProxyHandler<Record<string, unknown>>;
 }>;
 
 function normalizeMetaValue(
@@ -237,9 +237,9 @@ function buildAliasPlans(
       metaFields,
       propsFields,
       idOutputName,
-      metaOutputNames: new Set(metaFields.map((f) => f.outputName)),
-      propsOutputNames: new Set(propsFields.map((f) => f.outputName)),
-      systemOutputNames: new Set(systemFields.map((f) => f.outputName)),
+      marker: { alias, kind: info.kind },
+      guard: createMissingFieldGuard(alias),
+      metaGuard: createMissingFieldGuard(`${alias}.meta`),
     });
   }
 
@@ -259,15 +259,16 @@ function buildSelectiveContext<
   plans: readonly AliasPlan[],
   traversals: readonly Traversal[],
 ): SelectContext<Aliases, EdgeAliases> {
-  // Data-keyed: alias names chosen by the caller's query.
-  const context = createDataKeyedBag<unknown>();
+  // Data-keyed: alias names chosen by the caller's query. An ordinary object,
+  // because this context reaches the caller's `select` callback.
+  const context: Record<string, unknown> = {};
 
   for (const plan of plans) {
     const value =
       plan.optional && plan.idOutputName !== undefined ?
         buildOptionalAliasValue(row, plan)
       : buildRequiredAliasValue(row, plan);
-    context[plan.alias] = value;
+    setOwnEntry(context, plan.alias, value);
   }
 
   // Extract recursive depth/path values from the row
@@ -275,20 +276,20 @@ function buildSelectiveContext<
     const vl = traversal.variableLength;
     if (vl !== undefined) {
       if (vl.depthAlias !== undefined) {
-        context[vl.depthAlias] =
-          traversal.optional && row[vl.depthAlias] === null ?
-            undefined
-          : row[vl.depthAlias];
+        const depth = row[vl.depthAlias];
+        setOwnEntry(
+          context,
+          vl.depthAlias,
+          traversal.optional && depth === null ? undefined : depth,
+        );
       }
       if (vl.pathAlias !== undefined) {
-        context[vl.pathAlias] = row[vl.pathAlias];
+        setOwnEntry(context, vl.pathAlias, row[vl.pathAlias]);
       }
     }
   }
 
-  // Spread at the boundary, for the same reason as the non-selective mapper:
-  // this context reaches the caller's `select` callback.
-  return { ...context } as SelectContext<Aliases, EdgeAliases>;
+  return context as SelectContext<Aliases, EdgeAliases>;
 }
 
 function buildOptionalAliasValue(
@@ -310,111 +311,87 @@ function buildRequiredAliasValue(
   row: Record<string, unknown>,
   plan: AliasPlan,
 ): unknown {
-  // Data-keyed: the projected field names are schema property names, and the
-  // values behind them arrive as a `JSON.parse`d props bag — which yields
-  // `__proto__` as an ordinary own key. The null prototype stays INTERNAL:
-  // `createGuardedProxy` below spreads the finished bag onto an ordinary object
-  // before proxying it, so nothing a caller can observe carries it.
-  const base = createDataKeyedBag<unknown>();
+  // Data-keyed: the projected field names are schema property names. The target
+  // is an ordinary object because a proxy's target is caller-observable: the
+  // guard re-supplies `Object.prototype`'s members, but `instanceof` and
+  // `Object.getPrototypeOf` fall through to the target, and the full mapper
+  // hands back ordinary objects (see `buildSelectableNode`).
+  const base: Record<string, unknown> = {};
   // The marker is keyed by SYMBOL, not by data; the cast only reaches the
   // symbol slot of a string-keyed record.
-  (base as Record<symbol, unknown>)[SELECTABLE_ALIAS_MARKER] = {
-    alias: plan.alias,
-    kind: plan.kind,
-  } satisfies SelectableAliasMarker;
+  (base as Record<symbol, unknown>)[SELECTABLE_ALIAS_MARKER] = plan.marker;
 
   for (const field of plan.systemFields) {
-    base[field.field] = nullToUndefined(row[field.outputName]);
+    setOwnEntry(base, field.field, nullToUndefined(row[field.outputName]));
   }
 
   if (plan.metaFields.length > 0) {
-    const meta = createDataKeyedBag<unknown>();
+    const meta: Record<string, unknown> = {};
     for (const field of plan.metaFields) {
-      meta[field.metaKey] = normalizeMetaValue(
+      const value = normalizeMetaValue(
         row[field.outputName],
         field.metaKey,
         plan.alias,
       );
+      setOwnEntry(meta, field.metaKey, value);
     }
-    base["meta"] = createGuardedProxy(meta, `${plan.alias}.meta`);
+    base["meta"] = new Proxy(meta, plan.metaGuard);
   }
 
   for (const field of plan.propsFields) {
     const decoded = decodeSelectedValue(row[field.outputName], field.typeInfo);
-    base[field.field] = decoded;
+    setOwnEntry(base, field.field, decoded);
   }
 
-  return createGuardedProxy(base, plan.alias);
+  return new Proxy(base, plan.guard);
 }
 
 /**
- * Wraps a projected alias (or its `meta`) in the missing-field guard, ON AN
- * ORDINARY OBJECT.
- *
- * The spread is the boundary spread `createDataKeyedBag` documents, applied
- * HERE rather than at each call site because a proxy's target is itself
- * caller-observable: the `get` trap below re-supplies `Object.prototype`'s
- * members explicitly, but `instanceof`, `Object.getPrototypeOf`, and every
- * other internal method fall through to the TARGET, which no `get` trap can
- * disguise. Proxying a null-prototype bag therefore made `ctx.p instanceof
- * Object` answer `false` under smart selection while the full mapper — which
- * builds ordinary object literals (see `buildSelectableNode`) — answered
- * `true`: a public behavior that depended on whether the optimizer engaged.
- *
- * Spreading is safe precisely where a key-by-key rebuild would not be: it
- * copies own properties (including the alias marker symbol) with
- * CreateDataProperty rather than Set, so a projected field named `__proto__`
- * survives as an own key while `Object.prototype` is restored.
- *
- * Callers must therefore hand over a COMPLETE bag — the copy is taken here and
- * later writes to the original are invisible.
+ * The missing-field guard of a projected alias (or its `meta`), named
+ * `debugPath`. It holds nothing of a row, so one guard serves every row of
+ * the statement.
  */
-function createGuardedProxy(
-  target: Record<string, unknown>,
+function createMissingFieldGuard(
   debugPath: string,
-): unknown {
-  return new Proxy(
-    { ...target },
-    {
-      get: (object, property: string | symbol, receiver) => {
-        if (typeof property === "symbol") {
-          return Reflect.get(object, property, receiver) as unknown;
-        }
+): ProxyHandler<Record<string, unknown>> {
+  return {
+    get: (object, property: string | symbol, receiver) => {
+      if (typeof property === "symbol") {
+        return Reflect.get(object, property, receiver) as unknown;
+      }
 
-        // Own keys FIRST — before any protocol-name exemption. The projected
-        // row's keys are data, so `in` here would answer for `Object.prototype`
-        // members the row does not carry, and a name-identity short-circuit
-        // ahead of this branch would answer for a field the row DOES carry.
-        // Smart selection must be indistinguishable from the full mapper, whose
-        // plain objects hand back an own `then` / `toJSON` like any other
-        // property; a schema may declare either name, and such a field survives
-        // validation and the JSON round-trip as ordinary data. The boundary
-        // spread above preserves that: it copies own properties with
-        // CreateDataProperty, so every projected field — `__proto__` included —
-        // is still an own key of the target this branch reads.
-        if (hasOwnKey(object, property)) {
-          return Reflect.get(object, property, receiver);
-        }
+      // Own keys FIRST — before any protocol-name exemption. The projected
+      // row's keys are data, so `in` here would answer for `Object.prototype`
+      // members the row does not carry, and a name-identity short-circuit
+      // ahead of this branch would answer for a field the row DOES carry.
+      // Smart selection must be indistinguishable from the full mapper, whose
+      // plain objects hand back an own `then` / `toJSON` like any other
+      // property; a schema may declare either name, and such a field survives
+      // validation and the JSON round-trip as ordinary data. `setOwnEntry`
+      // makes every projected field, `__proto__` included, an own key of the
+      // target this branch reads.
+      if (hasOwnKey(object, property)) {
+        return Reflect.get(object, property, receiver);
+      }
 
-        // Reached only once the row is known NOT to carry the key: resolve the
-        // language's own probes to `undefined` so a partially projected row is
-        // not mistaken for a thenable by `await` and `JSON.stringify` still
-        // works on it. Returning stored data above is safe for `then` because
-        // props decode from JSON and can never be callable — the thenable check
-        // ignores a non-callable `then`, exactly as it does on the full path.
-        if (isInteropProbeKey(property)) {
-          return;
-        }
+      // Reached only once the row is known NOT to carry the key: resolve the
+      // language's own probes to `undefined` so a partially projected row is
+      // not mistaken for a thenable by `await` and `JSON.stringify` still
+      // works on it. Returning stored data above is safe for `then` because
+      // props decode from JSON and can never be callable — the thenable check
+      // ignores a non-callable `then`, exactly as it does on the full path.
+      if (isInteropProbeKey(property)) {
+        return;
+      }
 
-        // Deliberately `in`, NOT hasOwnKey: this branch's whole purpose is to
-        // reach inherited `Object.prototype` members (`toString`, `valueOf`, …) so
-        // a projected row still behaves like an object. Leave it alone.
-        if (property in Object.prototype) {
-          return Reflect.get(Object.prototype, property, receiver) as unknown;
-        }
+      // Deliberately `in`, NOT hasOwnKey: this branch's whole purpose is to
+      // reach inherited `Object.prototype` members (`toString`, `valueOf`, …) so
+      // a projected row still behaves like an object. Leave it alone.
+      if (property in Object.prototype) {
+        return Reflect.get(Object.prototype, property, receiver) as unknown;
+      }
 
-        throw new MissingSelectiveFieldError(debugPath, property);
-      },
+      throw new MissingSelectiveFieldError(debugPath, property);
     },
-  );
+  };
 }

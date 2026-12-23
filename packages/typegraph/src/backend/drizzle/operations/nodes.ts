@@ -675,9 +675,9 @@ export function buildGetNode(
  */
 export function buildGetNodes(
   tables: Tables,
-  graphId: string,
-  kind: string,
-  ids: readonly string[],
+  graphId: string | Placeholder,
+  kind: string | Placeholder,
+  ids: readonly (string | Placeholder)[],
 ): SQL {
   const { nodes } = tables;
 
