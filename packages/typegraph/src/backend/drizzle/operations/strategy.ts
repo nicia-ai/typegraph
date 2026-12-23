@@ -761,7 +761,6 @@ export type CommonOperationStrategy = Readonly<{
     allowedPairs: readonly (readonly [string, string])[],
   ) => SQL;
   buildGetActiveSchema: (graphId: string) => SQL;
-  buildGetActiveSchemaVersion: (graphId: string) => SQL;
   /**
    * PostgreSQL-only dependent schema-row + graph-advisory fence. `fenceSql`
    * is the resolved fence target's own spelling — never spelled by this
@@ -802,6 +801,8 @@ export type CommonOperationStrategy = Readonly<{
  * profiles implement CommonOperationStrategy and do not acquire this contract. */
 export type BundledOperationStrategy = CommonOperationStrategy &
   Readonly<{
+    /** The active schema version alone, without its stored document. */
+    buildGetActiveSchemaVersion: (graphId: string) => SQL;
     buildLockEdgeBatchEndpointsWithSchemaFence: (
       params: readonly InsertEdgeParams[],
       timestamp: string,

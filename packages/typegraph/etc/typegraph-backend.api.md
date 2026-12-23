@@ -528,6 +528,7 @@ export type BackendCatalogProbes = Readonly<{
     tablesExist: (this: void, names: readonly string[]) => Promise<readonly TableState[]>;
     indexStates: (this: void, names: readonly string[]) => Promise<readonly IndexState[]>;
     dropInvalidIndex: (this: void, name: string) => Promise<void>;
+    ensureIndexStatistics?: (this: void) => Promise<void>;
     columnTypes: (this: void, table: string) => Promise<readonly CatalogColumn[]>;
     indexBehavior: CatalogIndexBehavior;
 }>;
@@ -4610,8 +4611,8 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
     };
     readonly lockSchemaVersionAndGraphWrite: {
         readonly kind: "reasoned";
-        readonly reason: "PostgreSQL/PGlite transaction-only latency seam which preserves the existing schema-then-graph lock order in one dependent-CTE statement; SQLite and custom backends retain the two portable lock operations.";
-        readonly accesses: 1;
+        readonly reason: "PostgreSQL/PGlite transaction-only latency seam which preserves the existing schema-then-graph lock order in one dependent-CTE statement; SQLite and custom backends retain the two portable lock operations. Read by the owned write frame and by the fences of a recorded adoption.";
+        readonly accesses: 2;
     };
     readonly schemaWriteTransaction: {
         readonly kind: "reasoned";
@@ -4751,7 +4752,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "rawStatementReuse";
-        readonly ceiling: 9;
+        readonly ceiling: 11;
     };
     readonly createVectorIndex: {
         readonly kind: "deferred";
@@ -4853,7 +4854,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS: {
         readonly kind: "deferred";
         readonly workstream: "WS5b";
         readonly bundle: "rawStatementReuse";
-        readonly ceiling: 11;
+        readonly ceiling: 13;
     };
     readonly executeTemporaryStatement: {
         readonly kind: "deferred";

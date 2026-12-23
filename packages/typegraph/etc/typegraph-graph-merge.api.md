@@ -294,6 +294,7 @@ type BackendCatalogProbes = Readonly<{
     tablesExist: (this: void, names: readonly string[]) => Promise<readonly TableState[]>;
     indexStates: (this: void, names: readonly string[]) => Promise<readonly IndexState[]>;
     dropInvalidIndex: (this: void, name: string) => Promise<void>;
+    ensureIndexStatistics?: (this: void) => Promise<void>;
     columnTypes: (this: void, table: string) => Promise<readonly CatalogColumn[]>;
     indexBehavior: CatalogIndexBehavior;
 }>;
