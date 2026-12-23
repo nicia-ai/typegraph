@@ -181,8 +181,17 @@ function text(walk: ShapeWalk, value: string | undefined): void {
   walk.key += value === undefined ? "~" : `${value.length}:${value}`;
 }
 
+/**
+ * Opens a list. The terminator keeps the count apart from a length prefix that
+ * follows it: without one, `[1` before `93:` reads the same as `[19` before
+ * `3:`.
+ */
+function count(walk: ShapeWalk, length: number): void {
+  walk.key += `[${length};`;
+}
+
 function texts(walk: ShapeWalk, values: readonly string[]): void {
-  walk.key += `[${values.length}`;
+  count(walk, values.length);
   for (const value of values) text(walk, value);
 }
 
@@ -250,7 +259,7 @@ function walkLiterals<Literals extends readonly LiteralValue[]>(
   walk: ShapeWalk,
   literals: Literals,
 ): Literals {
-  walk.key += `[${literals.length}`;
+  count(walk, literals.length);
   const lifted = literals.map((literal) => walkLiteral(walk, literal));
   return walk.lifting ? (lifted as unknown as Literals) : literals;
 }
@@ -470,7 +479,7 @@ function walkExpressions<Expression extends DatabaseExpression>(
   walk: ShapeWalk,
   expressions: readonly Expression[],
 ): readonly Expression[] {
-  walk.key += `[${expressions.length}`;
+  count(walk, expressions.length);
   return expressions.map((expression) => walkExpression(walk, expression));
 }
 
@@ -481,7 +490,8 @@ function walkCollect(
   let operand = node.operand;
   if (isCollectRecordOperand(operand)) {
     const entries = Object.entries(operand.fields);
-    walk.key += `r${entries.length}`;
+    walk.key += "r";
+    count(walk, entries.length);
     const fields = entries.map(([name, expression]) => {
       text(walk, name);
       return [name, walkExpression(walk, expression)] as const;
@@ -494,7 +504,7 @@ function walkCollect(
   walk.key += node.filter === undefined ? "~" : "w";
   const filter =
     node.filter === undefined ? undefined : walkExpression(walk, node.filter);
-  walk.key += `[${node.orderBy.length}`;
+  count(walk, node.orderBy.length);
   const orderBy = node.orderBy.map((order): CollectOrder => {
     text(walk, order.direction);
     text(walk, order.nulls);
@@ -535,7 +545,7 @@ function walkPredicate(
     }
     case "tuple_comparison": {
       text(walk, predicate.op);
-      walk.key += `[${predicate.fields.length}`;
+      count(walk, predicate.fields.length);
       for (const field of predicate.fields) walkField(walk, field);
       const values = walkLiterals(walk, predicate.values);
       return walk.lifting ? { ...predicate, values } : predicate;
@@ -559,7 +569,7 @@ function walkPredicate(
     }
     case "and":
     case "or": {
-      walk.key += `[${predicate.predicates.length}`;
+      count(walk, predicate.predicates.length);
       const predicates = predicate.predicates.map((operand) =>
         walkPredicate(walk, operand),
       );
@@ -764,7 +774,7 @@ function walkQuery(walk: ShapeWalk, ast: QueryAst): QueryAst {
   text(walk, ast.start.alias);
   texts(walk, ast.start.kinds);
   text(walk, ast.start.expansion);
-  walk.key += `[${ast.predicates.length}`;
+  count(walk, ast.predicates.length);
   const predicates = ast.predicates.map((entry): NodePredicate => {
     text(walk, entry.targetAlias);
     text(walk, entry.targetType);
@@ -774,12 +784,12 @@ function walkQuery(walk: ShapeWalk, ast: QueryAst): QueryAst {
   // A refused query needs no key: stop before the projection.
   if (isRefused(walk)) return ast;
 
-  walk.key += `[${ast.traversals.length}`;
+  count(walk, ast.traversals.length);
   const traversals = ast.traversals.map((traversal) =>
     walkTraversal(walk, traversal),
   );
   const resultPredicate = walkOptionalPredicate(walk, ast.resultPredicate);
-  walk.key += `[${ast.projection.fields.length}`;
+  count(walk, ast.projection.fields.length);
   const fields = ast.projection.fields.map((field) =>
     walkProjectedField(walk, field),
   );
@@ -911,7 +921,7 @@ function walkOrderBy(
     walk.key += "~";
     return undefined;
   }
-  walk.key += `[${orderBy.length}`;
+  count(walk, orderBy.length);
   const orders = orderBy.map((order) => {
     text(walk, order.direction);
     text(walk, order.nulls);
@@ -929,7 +939,7 @@ function walkGroupBy(
     walk.key += "~";
     return undefined;
   }
-  walk.key += `[${groupBy.fields.length}`;
+  count(walk, groupBy.fields.length);
   const fields = groupBy.fields.map((field) =>
     walkFieldOrExpression(walk, field),
   );
@@ -944,7 +954,7 @@ function walkAggregateOrderBy(
     walk.key += "~";
     return;
   }
-  walk.key += `[${orderBy.length}`;
+  count(walk, orderBy.length);
   for (const order of orderBy) {
     text(walk, order.outputName);
     text(walk, order.direction);
@@ -960,7 +970,7 @@ function walkSelectiveFields(
     walk.key += "~";
     return;
   }
-  walk.key += `[${fields.length}`;
+  count(walk, fields.length);
   for (const field of fields) {
     text(walk, field.alias);
     text(walk, field.field);

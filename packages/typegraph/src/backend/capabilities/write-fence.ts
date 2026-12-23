@@ -185,14 +185,15 @@ function advisoryAcquireKeyedWithIsolationStatement(
 
 /**
  * Whether the session takes a fresh snapshot per statement, as SQL: the same
- * setting list the reader of an observed isolation classifies with. THE one
- * spelling, embedded by the standalone conditional acquisition below and the
+ * setting list, letter case and separators the reader of an observed isolation
+ * (`normalizeGraphCommandIsolation`) classifies with, so a fence that spells the
+ * fact its own way is judged alike by both. THE one spelling, embedded by the standalone conditional acquisition below and the
  * fused schema + graph fence (`postgres-schema-write-fence.ts`).
  */
 export function readCommittedPredicate(
   isolationFactExpression: NonNullable<FenceSql["isolationFactExpression"]>,
 ): SqlFragment {
-  return sql`${isolationFactExpression()} IN (${sql.join(
+  return sql`lower(replace(${isolationFactExpression()}, '_', ' ')) IN (${sql.join(
     READ_COMMITTED_ISOLATION_SETTINGS.map((setting) => sql.raw(`'${setting}'`)),
     sql`, `,
   )})`;

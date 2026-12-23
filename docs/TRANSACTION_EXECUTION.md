@@ -179,6 +179,31 @@ SQLite's open-transaction flag can miss a raw transaction end followed by anothe
 observations. The caller owns the transaction boundary and must await admitted work before settlement.
 An adapter that cannot establish these properties must keep separate caches.
 
+### Fusing control work into the statement that needs it
+
+On a networked engine an operation costs its sequential round trips; on SQLite it costs main-thread CPU.
+Both fall when a fact is produced by the statement that already runs, never by skipping the fact:
+
+- **Isolation** is reported by the statement that takes the graph lock. The capture scope's lock memo holds
+  the evidence and refuses an unsupported level before it records the lock.
+- **The transaction marker** is planted in the `BEGIN` message and checked in the `COMMIT` message where the
+  driver lets TypeGraph own that message. The server skips the `COMMIT` when the check fails.
+- **A recorded commit** takes the clock lock, advances the clock, retains the anchor, and closes and opens
+  history rows in one statement when the engine declares `capabilities.recordedCommit: "single-statement"`.
+  Under read committed, a statement's snapshot predates a lock it waits for, so everything decided after the
+  wait must come from the conflicting row itself (`ON CONFLICT DO UPDATE`), not from a read in that statement.
+
+Each fused form has a portable sequence behind it, for engines, sizes and first commits the fused form
+declines, and a test that compares the two.
+
+### Statements rendered once per shape
+
+`createStatementTemplates` renders a statement for a shape key and then binds values to it. The key must name
+everything that changes the text: the kind of write, which optional fields are present, list lengths, the
+table names and any embedded lock. Values never enter the key. When a statement cannot name its shape, for
+example because a foreign fence supplies SQL, build it per call. Every template has a property test that
+compares it with a fresh render and a mutation check that shows the comparison can fail.
+
 ### Future adapters
 
 Dolt and DoltLite need independent checks of branch identity, checkpoints, isolation and lock behavior even

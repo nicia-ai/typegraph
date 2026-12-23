@@ -55,6 +55,7 @@ import {
   ConfigurationError,
   SchemaFenceTimeoutError,
   TransactionClosedError,
+  TypeGraphError,
 } from "../../errors";
 import {
   adjacencyIndexAdoptionDdl,
@@ -97,6 +98,7 @@ import { requireDefined } from "../../utils/presence";
 import {
   isMissingTableError,
   isSqliteNotAuthorizedError,
+  isSqliteStatisticsRefusal,
   isSqliteWriterSlotBusy,
 } from "../../utils/sql-errors";
 import {
@@ -2309,21 +2311,36 @@ export function buildSqliteEngineProfile(
 
   /**
    * Declares starting statistics for the entity relations that have none.
-   * They only improve plans, so an engine whose authorizer keeps
-   * `sqlite_stat1` to itself (Cloudflare D1, Durable Objects) goes without.
+   * They only improve plans, so a connection that can never write them goes
+   * without ({@link isSqliteStatisticsRefusal}).
    */
   async function declareIndexStatistics(): Promise<void> {
     try {
       for (const statement of generateSqliteIndexStatisticsSql(tables))
         await runDdlStatement(statement);
     } catch (error) {
-      if (!isSqliteNotAuthorizedError(error)) throw error;
+      if (!isSqliteStatisticsRefusal(error)) throw error;
     }
   }
 
-  /** As {@link declareIndexStatistics}, but looks first and only then writes. */
+  /**
+   * As {@link declareIndexStatistics}, but looks first and only then writes,
+   * and a database error while writing is a warning: the caller has finished
+   * the work it was asked for, the plans stay correct, and the next call fills
+   * the gap. A refusal of TypeGraph's own stays an error.
+   */
   async function ensureIndexStatistics(): Promise<void> {
-    if (await lacksIndexStatistics()) await declareIndexStatistics();
+    if (!(await lacksIndexStatistics())) return;
+    try {
+      await declareIndexStatistics();
+    } catch (error) {
+      if (error instanceof TypeGraphError) throw error;
+      console.warn(
+        "[typegraph] Could not declare starting planner statistics; reads may " +
+          "scan more rows until store.refreshStatistics() runs.",
+        error,
+      );
+    }
   }
 
   async function lacksIndexStatistics(): Promise<boolean> {

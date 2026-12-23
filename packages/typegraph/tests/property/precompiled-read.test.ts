@@ -161,6 +161,35 @@ describe.each(SETUPS)("precompiled $dialect reads", (setup) => {
     expect(compilations).toBe(1);
   });
 
+  it("keeps no statement for a long id list, and long lists agree", () => {
+    const rendered: string[] = [];
+    const reads = createPrecompiledReads(tables, (query) => {
+      const statement = compile(query);
+      rendered.push(statement.sql);
+      return statement;
+    });
+    const params = { graphId: "graph", kind: "Person" } as const;
+    reads.buildCountNodesByKind({
+      ...params,
+      temporalMode: "includeEnded",
+    });
+    expect(rendered).toHaveLength(1);
+    for (let length = 1; length <= 300; length += 1) {
+      const ids = Array.from({ length }, (_, index) => `id-${index}`);
+      expect(compile(reads.buildGetNodes("graph", "Person", ids))).toEqual(
+        compile(buildGetNodes(tables, "graph", "Person", ids)),
+      );
+      expect(compile(reads.buildGetEdges("graph", ids))).toEqual(
+        compile(buildGetEdges(tables, "graph", ids)),
+      );
+    }
+    // Only the short lists became templates, and the by-kind read outlived them.
+    const templates = rendered.length;
+    expect(templates).toBeLessThan(256);
+    reads.buildCountNodesByKind({ ...params, temporalMode: "includeEnded" });
+    expect(rendered).toHaveLength(templates);
+  });
+
   it("keeps the values a call was made with when its inputs change later", () => {
     const reads = createPrecompiledReads(tables, compile);
     const ids = ["a", "b"];

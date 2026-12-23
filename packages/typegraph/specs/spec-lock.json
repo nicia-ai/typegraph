@@ -5,7 +5,7 @@
       "files": {
         "src/backend/drizzle/execution/postgres-transaction-session.ts": "5a723c0f335e8ec3049bef5ff1a74296352b7c8978f088ea988d059c4955c199",
         "src/backend/drizzle/execution/transaction-execution.ts": "9105832bf977548f722544554de4a69abb265c2ccbb03bd4de0dca0038fc2d52",
-        "src/backend/drizzle/sqlite.ts": "f5f7ab775d2e0b3cdd71b55c08ba17b0db2ddfcb9aa425aff0730e9650fb0304",
+        "src/backend/drizzle/sqlite.ts": "8dddd6a8bc61678c981e1b4246bb46cb86ab8de02776f2d7bf20a942bcc96768",
         "src/backend/native-transaction-handle.ts": "1cfbea6d438c98991fb357bc1cf129fb9ee5f5cffee496be3f7a9576ab72a840",
         "src/backend/transaction-gate.ts": "9fc35c31d08e716cdc68293f9c88c00c7ac193aa903e8c416bf4fa6069a87f35",
         "src/store/operation-scope.ts": "14e5c9099777736129b9fe459de9f31b15c2a51831364eff58766b23a881e86c",

@@ -20,6 +20,7 @@
  */
 import { PGlite } from "@electric-sql/pglite";
 import { sql as nativeSql } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -31,13 +32,17 @@ import {
   defineGraph,
   defineNode,
 } from "../src";
+import { readCommittedPredicate } from "../src/backend/capabilities/write-fence";
+import { normalizeGraphCommandIsolation } from "../src/backend/command-contract";
 import {
   deriveBackend,
   projectBackendWithout,
 } from "../src/backend/derive-backend";
 import { generatePostgresDDL } from "../src/backend/drizzle/ddl";
+import { toDrizzleSql } from "../src/backend/drizzle/execution/types";
 import { createPostgresBackend } from "../src/backend/drizzle/postgres";
 import type { TransactionBackend } from "../src/backend/types";
+import { sql } from "../src/query/sql-fragment";
 import { requireDefined } from "../src/utils/presence";
 import { propertyRuns } from "./property/run-budget";
 
@@ -346,5 +351,45 @@ describe("adopted transactions", () => {
     const portable = await adopt(adoption, "portable");
     expect(await adopt(adoption, "fused")).toEqual(portable);
     expect(await adopt(adoption, "predicate-dropped")).not.toEqual(portable);
+  });
+});
+
+describe("the isolation a fence reports", () => {
+  // A custom fence spells its own fact expression. The statement decides
+  // whether to lock, the reader whether to refuse: they must agree on any text.
+  const spelling = fc
+    .tuple(
+      fc.constantFrom(...ISOLATIONS, "snapshot", "", "read  committed"),
+      fc.constantFrom(" ", "_"),
+      fc.boolean(),
+    )
+    .map(([setting, separator, upper]) => {
+      const spelled = setting.replaceAll(" ", separator);
+      return upper ? spelled.toUpperCase() : spelled;
+    });
+
+  it("is judged alike by the statement and its reader, however it is spelled", async () => {
+    const dialect = new PgDialect();
+    await fc.assert(
+      fc.asyncProperty(spelling, async (spelled) => {
+        const query = dialect.sqlToQuery(
+          toDrizzleSql(
+            readCommittedPredicate(() => sql`CAST(${spelled} AS text)`),
+            "postgres",
+          ),
+        );
+        const { rows } = await client.query<{ admitted: boolean }>(
+          `SELECT ${query.sql} AS admitted`,
+          query.params,
+        );
+        expect(rows).toEqual([
+          {
+            admitted:
+              normalizeGraphCommandIsolation(spelled) === "read_committed",
+          },
+        ]);
+      }),
+      { numRuns: propertyRuns({ ci: 60, local: 40 }) },
+    );
   });
 });

@@ -15,6 +15,7 @@ import {
   defineGraph,
   defineNode,
   param as parameter,
+  subClassOf,
 } from "../src";
 import { deriveBackend } from "../src/backend/derive-backend";
 import { type GraphBackend } from "../src/backend/types";
@@ -210,6 +211,41 @@ describe("shared statement template ownership", () => {
           .toAst(),
       ),
     ).toBeDefined();
+  });
+});
+
+describe("shared statement template keys", () => {
+  it("tells one long kind name from a list of short ones", async () => {
+    // `[19` + `3:Far…` and `[1` + `93:…` are the same text unless the list's
+    // count is terminated: the odd kind's name spells out the other list.
+    const schema = z.object({ name: z.string() });
+    const define = (name: string) => defineNode(name, { schema });
+    const parts = Array.from(
+      { length: 18 },
+      (_, index) => `K${String.fromCodePoint(97 + index)}z`,
+    );
+    const oddName = `Far${parts.map((part) => `3:${part}`).join("")}`;
+    expect(oddName).toHaveLength(93);
+    const Far = define("Far");
+    const children = parts.map((part) => define(part));
+    const kinds = [Far, ...children, define(oddName)];
+    const wide = defineGraph({
+      id: "template_keys",
+      nodes: Object.fromEntries(kinds.map((type) => [type.kind, { type }])),
+      edges: {},
+      ontology: children.map((child) => subClassOf(child, Far)),
+    });
+    const store = createAdapterStore(wide, createTestBackend());
+    await requireDefined(store.nodes["Far"]).create({ name: "far" });
+    await requireDefined(store.nodes[oddName]).create({ name: "odd" });
+    const namesOf = (kind: string) =>
+      store
+        .query()
+        .from(kind, "p", { expansion: "subclasses" })
+        .select((ctx) => (ctx.p as unknown as { name: string }).name)
+        .execute();
+    expect(await namesOf("Far")).toEqual(["far"]);
+    expect(await namesOf(oddName)).toEqual(["odd"]);
   });
 });
 

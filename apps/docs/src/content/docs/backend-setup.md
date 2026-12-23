@@ -2017,7 +2017,14 @@ can inspect the same object as `backend.capabilities`. The shape is:
 | `fulltext?.{supported,languages,phraseQueries,prefixQueries,highlighting}` | Fulltext strategy capabilities                                                                      |
 | `recursiveTraversal?.{supported,reason}`                                   | Whether the engine can compute a bounded transitive closure of a relation in one round trip — a recursive CTE, or a graph-native expansion operator. **Absent means supported** |
 | `dateIndexExpressions?`                                                    | Whether a declared index may read a date-typed property in a key, covering column or partial-index predicate. The bundled PostgreSQL backends declare `false` (see the parity table below). **Absent means supported** |
+| `recordedCommit?` | How much of a history commit one statement may carry: `"per-step"`, `"atomic-clock"` (SQLite) or `"single-statement"` (PostgreSQL). Absent means `"per-step"` (see below) |
 | `writeFence?.{mechanism,drain}`                                            | How this engine excludes concurrent writers, and how far a caller can drain a table lock — see [Write fence declaration](#write-fence-declaration-writefence) |
+
+`recordedCommit` is a promise about your engine, and TypeGraph does not probe for it. `"single-statement"` needs
+`INSERT` and `UPDATE` inside `WITH`, all reading the snapshot the statement started with. A backend built from
+`createPostgresBackend()`, `buildPostgresEngineProfile()` or `POSTGRES_CAPABILITIES` inherits `"single-statement"`.
+If your PostgreSQL-compatible engine lacks those statements, declare `capabilities: { recordedCommit: "per-step" }`;
+otherwise history-enabled writes fail when they commit.
 
 `expr.collect()` requires `orderedAggregates: true`. Bundled PostgreSQL supports it. Supported preparable synchronous
 SQLite clients and the dedicated async `createLibsqlBackend()` factory are probed when the backend

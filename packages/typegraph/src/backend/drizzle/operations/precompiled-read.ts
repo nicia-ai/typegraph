@@ -21,11 +21,17 @@ import {
   createStatementTemplates,
 } from "./statement-templates";
 
-/**
- * Bounds each strategy's templates. An id-list read has one shape per list
- * length, so its shapes are as many as the backend's chunk size.
- */
+/** Bounds each strategy's templates. */
 const MAX_READ_TEMPLATES = 256;
+
+/**
+ * The longest id list whose statement is kept. An id-list read has one shape
+ * per list length and its template grows with that length, so lists up to the
+ * backend's bind limit would retain hundreds of megabytes. Below this bound the
+ * two list reads cannot fill the cache between them, so they never evict the
+ * by-kind and endpoint reads. A longer list is rendered for its one call.
+ */
+const MAX_TEMPLATED_IDS = 64;
 
 type ReadFamily =
   | "getNodes"
@@ -136,6 +142,8 @@ export function createPrecompiledReads(
 
   return {
     buildGetNodes(graphId, kind, ids) {
+      if (ids.length > MAX_TEMPLATED_IDS)
+        return buildGetNodes(tables, graphId, kind, ids);
       return bindValues(
         `${"getNodes" satisfies ReadFamily}:${ids.length}`,
         [graphId, kind, ...ids],
@@ -152,6 +160,8 @@ export function createPrecompiledReads(
       );
     },
     buildGetEdges(graphId, ids) {
+      if (ids.length > MAX_TEMPLATED_IDS)
+        return buildGetEdges(tables, graphId, ids);
       return bindValues(
         `${"getEdges" satisfies ReadFamily}:${ids.length}`,
         [graphId, ...ids],

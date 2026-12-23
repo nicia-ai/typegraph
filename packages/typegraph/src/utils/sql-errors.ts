@@ -787,6 +787,29 @@ export function isSqliteNotAuthorizedError(error: unknown): boolean {
 }
 
 /**
+ * Whether this connection can never write planner statistics: its authorizer
+ * keeps `sqlite_stat1` to itself (Cloudflare D1, Durable Objects), the
+ * database is open read-only, or the server parses no `ANALYZE` at all, which
+ * a remote libSQL server reports as an unsupported statement. A lock held by
+ * another connection is not such a refusal, since a later attempt can succeed.
+ */
+export function isSqliteStatisticsRefusal(error: unknown): boolean {
+  if (isSqliteNotAuthorizedError(error)) return true;
+  for (const link of errorChain(error)) {
+    const code = sqliteErrorCode(link);
+    if (typeof code === "string" && code.startsWith("SQLITE_READONLY"))
+      return true;
+    const message = messageProperty(link)?.toLowerCase();
+    if (
+      message?.includes("unsupported statement") === true ||
+      message?.includes("attempt to write a readonly database") === true
+    )
+      return true;
+  }
+  return false;
+}
+
+/**
  * Whether SQLite refused a write because the enclosing DEFERRED transaction's
  * read snapshot went stale before it could take the writer slot
  * ({@link SQLITE_STALE_SNAPSHOT_CODE}).

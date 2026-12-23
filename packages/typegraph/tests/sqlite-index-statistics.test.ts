@@ -2,8 +2,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import type Database from "better-sqlite3";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createClient } from "@libsql/client";
+import Database from "better-sqlite3";
+import { drizzle } from "drizzle-orm/better-sqlite3";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import {
@@ -12,6 +14,8 @@ import {
   defineGraph,
   defineNode,
 } from "../src";
+import { createSqliteBackend } from "../src/backend/drizzle/sqlite";
+import { createLibsqlBackend } from "../src/backend/sqlite/libsql";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
 
 const Person = defineNode("Person", { schema: z.object({ name: z.string() }) });
@@ -60,6 +64,18 @@ function openStore(file: string) {
     backend,
     boot: () => createAdapterStoreWithSchema(graph, backend),
   };
+}
+
+/** Answers `ANALYZE` as a remote libSQL server does: with a parse error. */
+function refuseAnalyze(statement: unknown): void {
+  const text =
+    typeof statement === "string" ? statement : (
+      (statement as Readonly<{ sql: string }>).sql
+    );
+  if (/^\s*analyze/i.test(text))
+    throw new Error(
+      "SQL_PARSE_ERROR: SQL string could not be parsed: unsupported statement",
+    );
 }
 
 describe("SQLite index statistics", () => {
@@ -157,6 +173,72 @@ describe("SQLite index statistics", () => {
       second.client.exec("ROLLBACK");
     }
     expect(statisticsOf(third.client)).toEqual(declared);
+  });
+
+  it("materializes system indexes on a database that cannot store statistics", async () => {
+    await open().boot();
+    const file = path.join(directory, "graph.db");
+    const writer = new Database(file);
+    writer.exec("DROP TABLE sqlite_stat1");
+    writer.close();
+    const warn = vi.spyOn(console, "warn").mockReturnValue();
+    const client = new Database(file, { readonly: true });
+    try {
+      const backend = createSqliteBackend(drizzle(client));
+      const [store] = await createAdapterStoreWithSchema(graph, backend);
+      const { results } = await store.materializeSystemIndexes();
+      expect(new Set(results.map(({ status }) => status))).toEqual(
+        new Set(["alreadyMaterialized"]),
+      );
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+      client.close();
+    }
+  });
+
+  it("warns and leaves the gap when another connection holds the write lock", async () => {
+    const first = open();
+    await first.boot();
+    const second = open();
+    second.client.pragma("busy_timeout = 0");
+    clearStatistics(first.client);
+    first.client.exec("BEGIN IMMEDIATE");
+    const warn = vi.spyOn(console, "warn").mockReturnValue();
+    try {
+      await second.backend.catalog?.ensureIndexStatistics?.();
+      expect(warn).toHaveBeenCalledOnce();
+    } finally {
+      warn.mockRestore();
+      first.client.exec("ROLLBACK");
+    }
+    await second.backend.catalog?.ensureIndexStatistics?.();
+    expect(statisticsOf(second.client)).not.toEqual([]);
+  });
+
+  it("creates a libsql backend on a server that parses no ANALYZE", async () => {
+    const local = createClient({
+      url: `file:${path.join(directory, "remote.db")}`,
+    });
+    const execute = local.execute.bind(local) as (
+      ...args: readonly unknown[]
+    ) => Promise<never>;
+    vi.spyOn(local, "execute").mockImplementation(
+      async (...args: readonly unknown[]) => {
+        refuseAnalyze(args[0]);
+        return execute(...args);
+      },
+    );
+    try {
+      const { backend } = await createLibsqlBackend(local);
+      const [store] = await createAdapterStoreWithSchema(graph, backend);
+      const alice = await store.nodes.Person.create({ name: "Alice" });
+      expect(await store.nodes.Person.getById(alice.id)).toMatchObject({
+        name: "Alice",
+      });
+    } finally {
+      local.close();
+    }
   });
 
   it("fills one relation's gap without touching another's measurements", async () => {
