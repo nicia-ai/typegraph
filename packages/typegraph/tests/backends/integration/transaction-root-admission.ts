@@ -658,8 +658,8 @@ export function registerTransactionRootAdmissionTests(
             withoutArguments: [],
           });
           // SQLite offers no PostgreSQL extension, vector, schema-write adoption,
-          // index-claim or heterogeneous-upsert member; PostgreSQL every member
-          // the table names.
+          // index-claim or heterogeneous-upsert member. PostgreSQL gathers its
+          // own statistics, and offers every other member the table names.
           expect(absent.toSorted()).toEqual(
             context.driver === "libsql" ?
               [
@@ -684,7 +684,7 @@ export function registerTransactionRootAdmissionTests(
                 "vectorSearch",
                 "vectorStrategy",
               ]
-            : [],
+            : ["catalog.ensureIndexStatistics"],
           );
         } finally {
           await lane.connection.close();

@@ -132,20 +132,15 @@ import {
   buildAtomicEdgeResolvedUpdateBatch,
   buildConvergeEdgeCreate,
   buildCountEdgesAtEndpoint,
-  buildDeleteEdge,
   buildDeleteEdgesBatch,
   buildEdgeExistsBetween,
   buildFindEdgesConnectedTo,
   buildFindEdgesConnectedToNodes,
   buildGetEdge,
   buildGetEdges,
-  buildHardDeleteEdge,
   buildHardDeleteEdgesBatch,
   buildHardDeleteEdgesByNode,
   buildHardDeleteEdgesByNodes,
-  buildInsertEdge,
-  buildInsertEdgeIfEndpointsLive,
-  buildInsertEdgeIfEndpointsLiveWithSchemaFence,
   buildInsertEdgeNoReturn,
   buildInsertEdgesBatch,
   buildInsertEdgesBatchReturning,
@@ -154,7 +149,6 @@ import {
   buildInsertEdgesDurableBatchReturning,
   buildLockEdgeBatchEndpointsWithSchemaFence,
   buildReadAtomicEdgeMutationPostimages,
-  buildUpdateEdge,
 } from "./edges";
 import { buildFulltextSearch } from "./fulltext";
 import { buildHybridSearchStatement, hybridCandidatesRef } from "./hybrid";
@@ -169,10 +163,8 @@ import {
   buildAtomicNodeDeleteBatchWithSchemaFence,
   buildAtomicNodeReplacementBatchWithSchemaFence,
   buildAtomicNodeResolvedUpdateBatch,
-  buildDeleteNode,
   buildGetNode,
   buildGetNodes,
-  buildHardDeleteNode,
   buildHardDeleteNodesBatch,
   buildInsertNode,
   buildInsertNodeIfAbsent,
@@ -190,6 +182,7 @@ import {
   buildUpdateNode,
   buildUpdateNodeSet,
 } from "./nodes";
+import { createPrecompiledEdgeWrites } from "./precompiled-edge-write";
 import { createPrecompiledNodeWriteStatements } from "./precompiled-node-write";
 import { createPrecompiledReads } from "./precompiled-read";
 import {
@@ -878,22 +871,16 @@ const COMMON_TABLE_OPERATION_BUILDERS = {
   buildAssertAtomicNodeMutationPostimages,
   buildAssertAtomicNodeProjectionEvidence,
   buildReadAtomicNodeMutationPostimages,
-  buildDeleteNode,
-  buildHardDeleteNode,
   buildHardDeleteNodesBatch,
-  buildInsertEdge,
   buildInsertEdgeNoReturn,
   buildInsertEdgesBatch,
   buildInsertEdgesBatchReturning,
   buildGetEdge,
   buildGetEdges,
-  buildUpdateEdge,
   buildAtomicEdgeResolvedUpdateBatch,
   buildAssertAtomicEdgeMutationPostimages,
   buildReadAtomicEdgeMutationPostimages,
-  buildDeleteEdge,
   buildDeleteEdgesBatch,
-  buildHardDeleteEdge,
   buildHardDeleteEdgesBatch,
   buildHardDeleteEdgesByNode,
   buildHardDeleteEdgesByNodes,
@@ -1326,7 +1313,14 @@ function createCommonOperationStrategy(
     ...tableOperations,
     buildGetNode: precompiledNodeWrite.getNode,
     buildUpdateNode: precompiledNodeWrite.updateNode,
+    buildDeleteNode: precompiledNodeWrite.deleteNode,
+    buildHardDeleteNode: precompiledNodeWrite.hardDeleteNode,
     ...createPrecompiledReads(tables, compileStatement),
+    ...createPrecompiledEdgeWrites(
+      tables,
+      compileStatement,
+      NODE_ROW_LOCK_CLAUSES[dialect].edgeEndpoint,
+    ),
     ...fulltextBuilders,
     atomicNodeProjectionFamilies: [
       ...(vectorStrategy === undefined ? [] : (["embedding"] as const)),
@@ -1337,23 +1331,6 @@ function createCommonOperationStrategy(
       buildConvergeEdgeCreate(tables, params, endpointLock),
     buildAtomicConvergeEdges: (params, endpointLock) =>
       buildAtomicConvergeEdges(tables, dialect, params, endpointLock),
-    buildInsertEdgeIfEndpointsLive: (params, timestamp, endpointLock) =>
-      buildInsertEdgeIfEndpointsLive(tables, params, timestamp, endpointLock),
-    buildInsertEdgeIfEndpointsLiveWithSchemaFence: (
-      params,
-      timestamp,
-      schemaFence,
-      schemaLockClause,
-      endpointLock,
-    ) =>
-      buildInsertEdgeIfEndpointsLiveWithSchemaFence(
-        tables,
-        params,
-        timestamp,
-        schemaFence,
-        schemaLockClause,
-        endpointLock,
-      ),
     buildLockEdgeBatchEndpointsWithSchemaFence: (
       params,
       timestamp,

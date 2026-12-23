@@ -43,6 +43,7 @@ import {
   type Tables,
 } from "./shared";
 import { statementRelationNames } from "./statement-relation-names";
+import { type Bindable } from "./statement-templates";
 
 const INITIAL_NODE_VERSION = 1;
 const NODE_VERSION_INCREMENT = 1;
@@ -1542,8 +1543,8 @@ export function buildUpdateNodeSet(
  */
 export function buildDeleteNode(
   tables: Tables,
-  params: DeleteNodeParams,
-  timestamp: string,
+  params: Bindable<DeleteNodeParams>,
+  timestamp: string | Placeholder,
 ): SQL {
   const { nodes } = tables;
 
@@ -1650,7 +1651,7 @@ export function buildAtomicNodeDeleteBatchWithSchemaFence(
  */
 export function buildHardDeleteNode(
   tables: Tables,
-  params: HardDeleteNodeParams,
+  params: Bindable<HardDeleteNodeParams>,
 ): SQL {
   const { nodes } = tables;
 

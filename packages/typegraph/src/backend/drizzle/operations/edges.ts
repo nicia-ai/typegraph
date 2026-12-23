@@ -20,13 +20,11 @@ import {
 } from "../../capabilities/node-row-lock-plan";
 import type {
   CountEdgesAtEndpointParams,
-  DeleteEdgeParams,
   DeleteEdgesBatchParams,
   EdgeConvergenceMatch,
   EdgeExistsBetweenParams,
   FindEdgesConnectedToNodesParams,
   FindEdgesConnectedToParams,
-  HardDeleteEdgeParams,
   InsertEdgeParams,
   SchemaWriteFenceParams,
   SqlDialect,
@@ -45,6 +43,7 @@ import {
   sqlNull,
   type Tables,
 } from "./shared";
+import { type Bindable } from "./statement-templates";
 
 // EdgeRow follows the public no-null convention, while the SQL predicate's
 // three-state input uses null to mean "assert the stored column is SQL NULL."
@@ -392,9 +391,14 @@ const IDENTITY_OWNER_ALIAS = "identity_owner";
  * delete that read no edge for it fails the predicate instead of passing on
  * the stale live version.
  */
+type EdgeEndpoints = Pick<
+  InsertEdgeParams,
+  "graphId" | "fromKind" | "fromId" | "toKind" | "toId"
+>;
+
 export function buildLiveEndpointPredicate(
   nodes: Tables["nodes"],
-  params: InsertEdgeParams,
+  params: Bindable<EdgeEndpoints>,
 ): SQL {
   const from = (column: Readonly<{ name: string }>): SQL =>
     qualifiedColumn("from_node", column);
@@ -435,32 +439,76 @@ function buildMatchKeyPredicate(
   );
 }
 
+/** What a single-edge insert stores, decided before any SQL is written. */
+export type EdgeInsertValues = Readonly<{
+  graphId: string;
+  id: string;
+  kind: string;
+  fromKind: string;
+  fromId: string;
+  toKind: string;
+  toId: string;
+  props: string;
+  matchIdentityName: string | undefined;
+  matchIdentityKey: string | undefined;
+  lowerBound: string | undefined;
+  validTo: string | undefined;
+  timestamp: string;
+}>;
+
+/**
+ * As for nodes, the stored lower bound is decided by
+ * {@link resolveStampedValidityLowerBound} against the very `timestamp` the
+ * statement binds into `created_at` / `updated_at` — see `buildInsertNode` for
+ * why the decision lives beside the builder rather than above it.
+ */
+export function edgeInsertStoredValues(
+  params: InsertEdgeParams,
+  timestamp: string,
+): EdgeInsertValues {
+  return {
+    graphId: params.graphId,
+    id: params.id,
+    kind: params.kind,
+    fromKind: params.fromKind,
+    fromId: params.fromId,
+    toKind: params.toKind,
+    toId: params.toId,
+    props: JSON.stringify(params.props),
+    matchIdentityName: params.matchIdentity?.name,
+    matchIdentityKey: params.matchIdentity?.key,
+    // prettier-ignore
+    lowerBound: resolveStampedValidityLowerBound(params.validFrom, params.validTo, timestamp),
+    validTo: params.validTo,
+    timestamp,
+  };
+}
+
+/** The stored values in {@link edgeColumnList} order. */
+function edgeInsertValuesSql(values: Bindable<EdgeInsertValues>): SQL {
+  // eslint-disable-next-line unicorn/template-indent -- Match the enclosing INSERT indentation.
+  return sql`${values.graphId}, ${values.id}, ${values.kind},
+      ${values.fromKind}, ${values.fromId}, ${values.toKind}, ${values.toId},
+      ${values.props}, ${sqlNull(values.matchIdentityName)}, ${sqlNull(values.matchIdentityKey)},
+      ${sqlNull(values.lowerBound)}, ${sqlNull(values.validTo)},
+      ${values.timestamp}, ${values.timestamp}`;
+}
+
 /**
  * Builds an INSERT query for an edge.
  * Uses raw column names in the column list (required by SQL syntax).
- *
- * As for nodes, the stored lower bound is decided by
- * {@link resolveStampedValidityLowerBound} against the very `timestamp` this
- * statement binds into `created_at` / `updated_at` — see `buildInsertNode` for
- * why the decision lives in the builder rather than above it.
  */
 export function buildInsertEdge(
   tables: Tables,
-  params: InsertEdgeParams,
-  timestamp: string,
+  values: Bindable<EdgeInsertValues>,
 ): SQL {
   const { edges } = tables;
-  const propsJson = JSON.stringify(params.props);
   const columns = edgeColumnList(edges);
 
   return sql`
     INSERT INTO ${edges} (${columns})
     VALUES (
-      ${params.graphId}, ${params.id}, ${params.kind},
-      ${params.fromKind}, ${params.fromId}, ${params.toKind}, ${params.toId},
-      ${propsJson}, ${sqlNull(params.matchIdentity?.name)}, ${sqlNull(params.matchIdentity?.key)},
-      ${sqlNull(resolveStampedValidityLowerBound(params.validFrom, params.validTo, timestamp))}, ${sqlNull(params.validTo)},
-      ${timestamp}, ${timestamp}
+      ${edgeInsertValuesSql(values)}
     )
     RETURNING *
   `;
@@ -479,27 +527,21 @@ export function buildInsertEdge(
  */
 export function buildInsertEdgeIfEndpointsLive(
   tables: Tables,
-  params: InsertEdgeParams,
-  timestamp: string,
-  endpointLock: RowLockClause,
+  values: Bindable<EdgeInsertValues>,
+  endpointLockClause: SQL,
 ): SQL {
   const { edges, nodes } = tables;
-  const propsJson = JSON.stringify(params.props);
   const columns = edgeColumnList(edges);
   const nodeTable = quotedTableName(getTableName(nodes));
 
   return sql`
     INSERT INTO ${edges} (${columns})
     SELECT
-      ${params.graphId}, ${params.id}, ${params.kind},
-      ${params.fromKind}, ${params.fromId}, ${params.toKind}, ${params.toId},
-      ${propsJson}, ${sqlNull(params.matchIdentity?.name)}, ${sqlNull(params.matchIdentity?.key)},
-      ${sqlNull(resolveStampedValidityLowerBound(params.validFrom, params.validTo, timestamp))}, ${sqlNull(params.validTo)},
-      ${timestamp}, ${timestamp}
+      ${edgeInsertValuesSql(values)}
     FROM ${nodeTable} AS "from_node"
     CROSS JOIN ${nodeTable} AS "to_node"
-    WHERE ${buildLiveEndpointPredicate(nodes, params)}
-    ${endpointLock(liveEndpointLockOrder(params))}
+    WHERE ${buildLiveEndpointPredicate(nodes, values)}
+    ${endpointLockClause}
     RETURNING *
   `;
 }
@@ -1071,25 +1113,19 @@ export function buildAtomicConvergeEdgesTombstoneRefusal(
  */
 export function buildInsertEdgeIfEndpointsLiveWithSchemaFence(
   tables: Tables,
-  params: InsertEdgeParams,
-  timestamp: string,
-  schemaFence: SchemaWriteFenceParams,
+  values: Bindable<EdgeInsertValues>,
+  schemaFence: Bindable<SchemaWriteFenceParams>,
   schemaLockClause: SQL,
-  endpointLock: RowLockClause,
+  endpointLockClause: SQL,
 ): SQL {
   const { edges, nodes, schemaVersions } = tables;
-  const propsJson = JSON.stringify(params.props);
   const columns = edgeColumnList(edges);
   const nodeTable = quotedTableName(getTableName(nodes));
 
   return sql`
     INSERT INTO ${edges} (${columns})
     SELECT
-      ${params.graphId}, ${params.id}, ${params.kind},
-      ${params.fromKind}, ${params.fromId}, ${params.toKind}, ${params.toId},
-      ${propsJson}, ${sqlNull(params.matchIdentity?.name)}, ${sqlNull(params.matchIdentity?.key)},
-      ${sqlNull(resolveStampedValidityLowerBound(params.validFrom, params.validTo, timestamp))}, ${sqlNull(params.validTo)},
-      ${timestamp}, ${timestamp}
+      ${edgeInsertValuesSql(values)}
     FROM ${nodeTable} AS "from_node"
     CROSS JOIN ${nodeTable} AS "to_node"
     CROSS JOIN (
@@ -1100,8 +1136,8 @@ export function buildInsertEdgeIfEndpointsLiveWithSchemaFence(
         AND ${schemaVersions.isActive} = TRUE
       ${schemaLockClause}
     ) AS "schema_fence"
-    WHERE ${buildLiveEndpointPredicate(nodes, params)}
-    ${endpointLock(liveEndpointLockOrder(params))}
+    WHERE ${buildLiveEndpointPredicate(nodes, values)}
+    ${endpointLockClause}
     RETURNING *
   `;
 }
@@ -1634,6 +1670,18 @@ export function buildGetEdges(
   `;
 }
 
+type ExpectedEdgeIdentity = Readonly<{
+  [Component in "kind" | "fromKind" | "fromId" | "toKind" | "toId"]?:
+    UpdateEdgeParams[Component] | Placeholder | undefined;
+}>;
+
+/** One edge by id, with the kind its caller asserted, if any. */
+type EdgeTarget = Readonly<{
+  graphId: string;
+  id: string;
+  kind: string | undefined;
+}>;
+
 /**
  * The `AND <column> = ?` conjunction an edge write carries for every immutable
  * identity component its caller ASSERTED (see {@link UpdateEdgeParams}'s
@@ -1661,13 +1709,7 @@ export function buildGetEdges(
  */
 function expectedIdentityPredicate(
   tables: Tables,
-  expected: Readonly<{
-    kind?: string;
-    fromKind?: string;
-    fromId?: string;
-    toKind?: string;
-    toId?: string;
-  }>,
+  expected: ExpectedEdgeIdentity,
 ): SQL {
   const { edges } = tables;
   const parts = [
@@ -1690,21 +1732,81 @@ function expectedIdentityPredicate(
   return parts.length === 0 ? sql.empty() : sql.join(parts, sql``);
 }
 
+/** The values an edge update binds. An absent one leaves its clause out. */
+export type EdgeUpdateValues = Readonly<{
+  props: string;
+  timestamp: string;
+  graphId: string;
+  id: string;
+  kind: string | undefined;
+  fromKind: string | undefined;
+  fromId: string | undefined;
+  toKind: string | undefined;
+  toId: string | undefined;
+  statedLowerBound: string | undefined;
+  validTo: string | undefined;
+  expectedValidFrom: string | undefined;
+  expectedValidTo: string | undefined;
+}>;
+
+/** What decides an edge update's clauses beside which values are present. */
+export type EdgeUpdateShape = Readonly<{
+  clearsDeleted: boolean;
+  /** Both window columns are rewritten together. */
+  restatesWindow: boolean;
+  clearsValidTo: boolean;
+  /** The caller read SQL NULL in the column, which is not "read nothing". */
+  expectsNullValidFrom: boolean;
+  expectsNullValidTo: boolean;
+}>;
+
+export function edgeUpdateValues(
+  params: UpdateEdgeParams,
+  timestamp: string,
+): EdgeUpdateValues {
+  return {
+    props: JSON.stringify(params.props),
+    timestamp,
+    graphId: params.graphId,
+    id: params.id,
+    kind: params.kind,
+    fromKind: params.fromKind,
+    fromId: params.fromId,
+    toKind: params.toKind,
+    toId: params.toId,
+    // prettier-ignore
+    statedLowerBound: params.validFrom === undefined ? undefined : resolveStatedValidityLowerBound(params.validFrom),
+    validTo: params.validTo,
+    expectedValidFrom: params.expectedValidFrom ?? undefined,
+    expectedValidTo: params.expectedValidTo ?? undefined,
+  };
+}
+
+export function edgeUpdateShape(params: UpdateEdgeParams): EdgeUpdateShape {
+  return {
+    clearsDeleted: params.clearDeleted === true,
+    restatesWindow:
+      params.clearDeleted === true && params.validFrom !== undefined,
+    clearsValidTo: params.clearValidTo === true,
+    expectsNullValidFrom: params.expectedValidFrom === EXPECTED_SQL_NULL,
+    expectsNullValidTo: params.expectedValidTo === EXPECTED_SQL_NULL,
+  };
+}
+
 /**
  * Builds an UPDATE query for an edge.
  * Uses raw column names in SET clause.
  */
 export function buildUpdateEdge(
   tables: Tables,
-  params: UpdateEdgeParams,
-  timestamp: string,
+  values: Bindable<EdgeUpdateValues>,
+  shape: EdgeUpdateShape,
 ): SQL {
   const { edges } = tables;
-  const propsJson = JSON.stringify(params.props);
 
   const setParts: SQL[] = [
-    sql`${quotedColumn(edges.props)} = ${propsJson}`,
-    sql`${quotedColumn(edges.updatedAt)} = ${timestamp}`,
+    sql`${quotedColumn(edges.props)} = ${values.props}`,
+    sql`${quotedColumn(edges.updatedAt)} = ${values.timestamp}`,
   ];
 
   // A resurrection that names `valid_from` is asserting a COMPLETE window, so
@@ -1716,47 +1818,47 @@ export function buildUpdateEdge(
   // tombstone's own `valid_to`.
   //
   // So this is the one window-writing site in the backend that does NOT stamp:
-  // the gate above guarantees the caller named a bound, and there is no instant
-  // to judge. It therefore passes the stated value through
+  // its shape guarantees the caller named a bound, and there is no instant to
+  // judge. `edgeUpdateValues` therefore passes the stated value through
   // (`resolveStatedValidityLowerBound`) rather than routing through the stamping
   // owner, which would silently turn "the caller said this" into "the write
   // chose this" on a path where nothing was chosen.
-  if (params.clearDeleted && params.validFrom !== undefined) {
+  if (shape.restatesWindow) {
     setParts.push(
-      sql`${quotedColumn(edges.validFrom)} = ${sqlNull(resolveStatedValidityLowerBound(params.validFrom))}`,
-      sql`${quotedColumn(edges.validTo)} = ${sqlNull(params.validTo)}`,
+      sql`${quotedColumn(edges.validFrom)} = ${sqlNull(values.statedLowerBound)}`,
+      sql`${quotedColumn(edges.validTo)} = ${sqlNull(values.validTo)}`,
     );
-  } else if (params.clearValidTo === true) {
+  } else if (shape.clearsValidTo) {
     setParts.push(sql`${quotedColumn(edges.validTo)} = NULL`);
-  } else if (params.validTo !== undefined) {
-    setParts.push(sql`${quotedColumn(edges.validTo)} = ${params.validTo}`);
+  } else if (values.validTo !== undefined) {
+    setParts.push(sql`${quotedColumn(edges.validTo)} = ${values.validTo}`);
   }
 
-  if (params.clearDeleted) {
+  if (shape.clearsDeleted) {
     setParts.push(sql`${quotedColumn(edges.deletedAt)} = NULL`);
   }
 
   const setClause = sql.join(setParts, sql`, `);
-  const expectedIdentity = expectedIdentityPredicate(tables, params);
+  const expectedIdentity = expectedIdentityPredicate(tables, values);
   // The bound the CALLER read, when it read one. Not part of the immutable
   // identity above — `valid_from` is mutable — so it is built by the shared
   // NULL-safe helper both entities use; see
   // `UpdateEdgeParams.expectedValidFrom`.
   const expectedValidFrom = expectedValidFromPredicate(
     edges.validFrom,
-    params.expectedValidFrom,
+    shape.expectsNullValidFrom ? EXPECTED_SQL_NULL : values.expectedValidFrom,
   );
   const expectedValidTo = expectedValidFromPredicate(
     edges.validTo,
-    params.expectedValidTo,
+    shape.expectsNullValidTo ? EXPECTED_SQL_NULL : values.expectedValidTo,
   );
 
-  if (params.clearDeleted) {
+  if (shape.clearsDeleted) {
     return sql`
       UPDATE ${edges}
       SET ${setClause}
-      WHERE ${edges.graphId} = ${params.graphId}
-        AND ${edges.id} = ${params.id}${expectedIdentity}${expectedValidFrom}${expectedValidTo}
+      WHERE ${edges.graphId} = ${values.graphId}
+        AND ${edges.id} = ${values.id}${expectedIdentity}${expectedValidFrom}${expectedValidTo}
       RETURNING *
     `;
   }
@@ -1764,8 +1866,8 @@ export function buildUpdateEdge(
   return sql`
     UPDATE ${edges}
     SET ${setClause}
-    WHERE ${edges.graphId} = ${params.graphId}
-      AND ${edges.id} = ${params.id}${expectedIdentity}${expectedValidFrom}${expectedValidTo}
+    WHERE ${edges.graphId} = ${values.graphId}
+      AND ${edges.id} = ${values.id}${expectedIdentity}${expectedValidFrom}${expectedValidTo}
       AND ${edges.deletedAt} IS NULL
     RETURNING *
   `;
@@ -1950,8 +2052,8 @@ export function buildReadAtomicEdgeMutationPostimages(
  */
 export function buildDeleteEdge(
   tables: Tables,
-  params: DeleteEdgeParams,
-  timestamp: string,
+  params: Bindable<EdgeTarget>,
+  timestamp: string | Placeholder,
 ): SQL {
   const { edges } = tables;
 
@@ -1959,7 +2061,7 @@ export function buildDeleteEdge(
     UPDATE ${edges}
     SET ${quotedColumn(edges.deletedAt)} = ${timestamp}
     WHERE ${edges.graphId} = ${params.graphId}
-      AND ${edges.id} = ${params.id}${expectedIdentityPredicate(tables, params.kind === undefined ? {} : { kind: params.kind })}
+      AND ${edges.id} = ${params.id}${expectedIdentityPredicate(tables, { kind: params.kind })}
       AND ${edges.deletedAt} IS NULL
   `;
 }
@@ -1983,7 +2085,7 @@ export function buildDeleteEdgesBatch(
       AND ${edges.id} IN (${sql.join(
         params.ids.map((id) => sql`${id}`),
         sql`, `,
-      )})${expectedIdentityPredicate(tables, params.kind === undefined ? {} : { kind: params.kind })}
+      )})${expectedIdentityPredicate(tables, { kind: params.kind })}
       AND ${edges.deletedAt} IS NULL
   `;
 }
@@ -2049,7 +2151,7 @@ export function buildHardDeleteEdgesBatch(
       AND ${edges.id} IN (${sql.join(
         params.ids.map((id) => sql`${id}`),
         sql`, `,
-      )})${expectedIdentityPredicate(tables, params.kind === undefined ? {} : { kind: params.kind })}
+      )})${expectedIdentityPredicate(tables, { kind: params.kind })}
     RETURNING ${edges.id}
   `;
 }
@@ -2060,14 +2162,14 @@ export function buildHardDeleteEdgesBatch(
  */
 export function buildHardDeleteEdge(
   tables: Tables,
-  params: HardDeleteEdgeParams,
+  params: Bindable<EdgeTarget>,
 ): SQL {
   const { edges } = tables;
 
   return sql`
     DELETE FROM ${edges}
     WHERE ${edges.graphId} = ${params.graphId}
-      AND ${edges.id} = ${params.id}${expectedIdentityPredicate(tables, params.kind === undefined ? {} : { kind: params.kind })}
+      AND ${edges.id} = ${params.id}${expectedIdentityPredicate(tables, { kind: params.kind })}
     RETURNING ${edges.id}
   `;
 }

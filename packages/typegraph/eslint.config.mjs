@@ -656,6 +656,11 @@ export const DRIZZLE_ZONE = [
     reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
   },
   {
+    file: "src/backend/drizzle/operations/statement-templates.ts",
+    reason:
+      "the statement templates every precompiled builder binds through — renders a Drizzle SQL once per shape",
+  },
+  {
     file: "src/backend/drizzle/operations/schema.ts",
     reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
   },

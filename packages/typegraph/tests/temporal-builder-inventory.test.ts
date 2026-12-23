@@ -56,7 +56,8 @@ const COLUMN_MENTION = /validFrom|valid_from/;
  * nodeInsertValues, including when the statement is precompiled. Other fenced
  * builders and the atomic batch still choose their own write instants.
  *
- * `operations/edges.ts` has eight and ONE pass-through: the multi-row durable
+ * `operations/edges.ts` has six and ONE pass-through: the single-edge inserts
+ * share one call in edgeInsertStoredValues, and the multi-row durable
  * convergence builder is a separate writer and owns one stamped lower-bound
  * site for all of its input rows. An edge resurrection that names no
  * `validFrom` retains the stored window instead of stamping, so its
@@ -66,7 +67,7 @@ const WRITER_INVENTORY = {
   "drizzle/postgres.ts": { stamping: 1, stated: 0 },
   "drizzle/operations/nodes.ts": { stamping: 9, stated: 0 },
   "drizzle/operations/node-projections.ts": { stamping: 1, stated: 0 },
-  "drizzle/operations/edges.ts": { stamping: 8, stated: 1 },
+  "drizzle/operations/edges.ts": { stamping: 6, stated: 1 },
   "drizzle/operations/edge-claims.ts": { stamping: 1, stated: 0 },
   "drizzle/trusted-import.ts": { stamping: 4, stated: 0 },
 } as const satisfies Readonly<
@@ -117,9 +118,11 @@ const LEAK_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
     "ELSE ${excluded(nodes.validFrom)}",
   ],
   "drizzle/operations/edges.ts": [
-    // The gate that makes the site below a pass-through: it runs only when the
-    // caller named a bound.
-    "if (params.clearDeleted && params.validFrom !== undefined) {",
+    // The gate that makes the stated bound a pass-through: the window is
+    // restated only when the caller named a bound.
+    "params.clearDeleted === true && params.validFrom !== undefined,",
+    // The update builder forwards the bound edgeUpdateValues passed through.
+    "sql`${quotedColumn(edges.validFrom)} = ${sqlNull(values.statedLowerBound)}`,",
     // The fence's column argument, as for nodes.
     "edges.validFrom,",
     // The atomic create postimage owns the stamped value; the VALUES tuple only
@@ -168,7 +171,7 @@ const BACKEND_COLUMN_FILES: Readonly<Record<string, string>> = {
   "drizzle/operations/node-projections.ts":
     "writer — one planned node insert after unified admission gating",
   "drizzle/operations/edges.ts":
-    "writer — eight stamping sites, one pass-through",
+    "writer — six stamping sites, one pass-through",
   "drizzle/trusted-import.ts":
     "writer — four stamping sites (native per-dialect INSERT)",
   "drizzle/operations/shared.ts":

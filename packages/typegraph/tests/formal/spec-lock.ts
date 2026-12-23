@@ -68,6 +68,7 @@ export const SPEC_SOURCES = {
     "src/backend/drizzle/operations/atomic-node-claims.ts",
     "src/backend/drizzle/operations/edges.ts",
     "src/backend/drizzle/operations/node-projections.ts",
+    "src/backend/drizzle/operations/precompiled-edge-write.ts",
     "src/backend/drizzle/postgres-fence-sql.ts",
     "src/backend/drizzle/postgres-schema-write-fence.ts",
     "src/graph-merge/provenance-store.ts",

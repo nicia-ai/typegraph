@@ -13,7 +13,9 @@ import {
   leadingSqlText,
 } from "../../src/backend/drizzle/execution/types";
 import {
+  buildDeleteNode,
   buildGetNode,
+  buildHardDeleteNode,
   buildInsertNode,
   buildInsertNodeWithSchemaFence,
   buildUpdateNode,
@@ -197,7 +199,7 @@ const insertWindows = [
   { validFrom: null, validTo: "2026-12-25T00:00:00.000Z" },
 ] as const satisfies readonly Pick<InsertNodeParams, "validFrom" | "validTo">[];
 
-function checkCachedInsert(cached: SQL, fresh: SQL, dialect: SqlDialect) {
+function checkCachedWrite(cached: SQL, fresh: SQL, dialect: SqlDialect) {
   const expected = compileOracle(fresh, dialect);
   expect(CACHED_DISPATCH_SQL_TEXT in cached).toBe(true);
   expect(classifyDispatchSql(leadingSqlText(cached))).toBe("effect");
@@ -229,7 +231,7 @@ describe.each(["sqlite", "postgres"] as const)(
               props: source.props,
               ...window,
             };
-            checkCachedInsert(
+            checkCachedWrite(
               cache.insertNode(params, source.writeTimestamp),
               buildInsertNode(tables, params, source.writeTimestamp),
               dialect,
@@ -265,7 +267,7 @@ describe.each(["sqlite", "postgres"] as const)(
                 graphId: `schema:${source.graphId}`,
                 expectedVersion: source.expectedVersion,
               };
-              checkCachedInsert(
+              checkCachedWrite(
                 cache.insertNodeWithSchemaFence(
                   params,
                   source.writeTimestamp,
@@ -287,6 +289,31 @@ describe.each(["sqlite", "postgres"] as const)(
         { numRuns: 10 },
       );
       expect(compilations).toBe(4 * lockVariants.length);
+    });
+
+    it("reuses delete templates with fresh bindings", () => {
+      let compilations = 0;
+      const cache = createCache(tables, dialect, (query) => {
+        compilations++;
+        return compileOracle(query, dialect);
+      });
+      fc.assert(
+        fc.property(sourceValues, ({ graphId, kind, id, writeTimestamp }) => {
+          const params = { graphId, kind, id };
+          checkCachedWrite(
+            cache.deleteNode(params, writeTimestamp),
+            buildDeleteNode(tables, params, writeTimestamp),
+            dialect,
+          );
+          checkCachedWrite(
+            cache.hardDeleteNode(params),
+            buildHardDeleteNode(tables, params),
+            dialect,
+          );
+        }),
+        { numRuns: 10 },
+      );
+      expect(compilations).toBe(2);
     });
 
     it.each([
@@ -317,7 +344,7 @@ describe.each(["sqlite", "postgres"] as const)(
           fence,
           clause,
         );
-        checkCachedInsert(cached, fresh, dialect);
+        checkCachedWrite(cached, fresh, dialect);
 
         clause.append(limit);
 
@@ -372,12 +399,12 @@ describe.each(["sqlite", "postgres"] as const)(
         expect(inline.sql).toContain("'graph'");
         expect(CACHED_DISPATCH_SQL_TEXT in query).toBe(false);
       }
-      checkCachedInsert(
+      checkCachedWrite(
         builders.buildInsertNode(params, timestamp),
         ordinary,
         dialect,
       );
-      checkCachedInsert(
+      checkCachedWrite(
         builders.buildInsertNodeWithSchemaFence(
           params,
           timestamp,

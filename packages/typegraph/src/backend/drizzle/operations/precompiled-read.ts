@@ -1,18 +1,12 @@
-import { is, Placeholder, type SQL, sql } from "drizzle-orm";
+import { type SQL } from "drizzle-orm";
 
-import { CompilerInvariantError } from "../../../errors";
-import { getOrCreateLru } from "../../../utils/lru";
 import type {
   CountEdgesByKindParams,
   CountNodesByKindParams,
   FindEdgesByKindParams,
   FindNodesByKindParams,
 } from "../../types";
-import {
-  BoundStatementSql,
-  type StatementCompiler,
-  type StatementText,
-} from "./bound-statement";
+import { type StatementCompiler } from "./bound-statement";
 import {
   buildCountEdgesByKind,
   buildCountNodesByKind,
@@ -22,6 +16,10 @@ import {
 import { buildGetEdge, buildGetEdges } from "./edges";
 import { buildGetNodes } from "./nodes";
 import type { Tables } from "./shared";
+import {
+  type BoundValue,
+  createStatementTemplates,
+} from "./statement-templates";
 
 /**
  * Bounds each strategy's templates. An id-list read has one shape per list
@@ -37,16 +35,6 @@ type ReadFamily =
   | "findEdges"
   | "countNodes"
   | "countEdges";
-
-/** A value every driver binds as itself, so its slot cannot change the SQL text. */
-type BoundValue = string | number;
-/** What a builder receives: the values, or the placeholders standing in for them. */
-type Bindable<Values extends readonly BoundValue[]> = Readonly<{
-  [Index in keyof Values]: Values[Index] | Placeholder;
-}>;
-
-/** `slots[i]` is the index of the value the statement's parameter `i` binds. */
-type ReadTemplate = StatementText & Readonly<{ slots: readonly number[] }>;
 
 /** The fields that select a statement's text instead of being bound into it. */
 type TextField = "temporalMode" | "excludeDeleted" | "orderBy";
@@ -108,62 +96,19 @@ const COUNT_EDGES_BOUND_FIELDS = Object.keys({
   limit: true,
 } satisfies BoundFieldsOf<CountEdgesByKindParams>);
 
-function isBoundValue(value: unknown): value is BoundValue {
-  return typeof value === "string" || typeof value === "number";
-}
-
-function placeholderSlot(parameter: unknown): number {
-  if (!is(parameter, Placeholder)) {
-    throw new CompilerInvariantError(
-      "A precompiled read binds a value that is not one of its inputs.",
-    );
-  }
-  return Number(parameter.name);
-}
-
 /**
  * The bundled point, id-set and by-kind reads, each rendered once per
- * statement shape instead of once per call. The portable builders stay the
- * only place their SQL is written: a template is what they return for
- * placeholders. Each operation strategy owns one cache for its tables and
- * dialect. A value outside {@link BoundValue}, which only an untyped caller
- * can pass, could change the text, so that call uses the portable builder.
+ * statement shape instead of once per call (see
+ * {@link createStatementTemplates}).
  */
 export function createPrecompiledReads(
   tables: Tables,
   compile: StatementCompiler,
 ): PrecompiledReadBuilders {
-  const templates = new Map<string, ReadTemplate>();
-
-  function bindValues<const Values extends readonly BoundValue[]>(
-    shape: string,
-    values: Values,
-    build: (values: Bindable<Values>) => SQL,
-  ): SQL {
-    if (!values.every((value) => isBoundValue(value))) return build(values);
-    const template = getOrCreateLru(
-      templates,
-      shape,
-      MAX_READ_TEMPLATES,
-      () => {
-        const placeholders = values.map((_, index) =>
-          sql.placeholder(String(index)),
-        );
-        const { params, ...text } = compile(
-          build(placeholders as unknown as Bindable<Values>),
-        );
-        return {
-          ...text,
-          slots: params.map((parameter) => placeholderSlot(parameter)),
-        };
-      },
-    );
-    return new BoundStatementSql(
-      template,
-      () => template.slots.map((slot) => values[slot]),
-      () => build(values),
-    );
-  }
+  const { bindValues, bindFields } = createStatementTemplates(
+    compile,
+    MAX_READ_TEMPLATES,
+  );
 
   function bindParams<Params extends TextParams>(
     family: ReadFamily,
@@ -171,28 +116,20 @@ export function createPrecompiledReads(
     params: Params,
     build: (params: Params) => SQL,
   ): SQL {
-    const source = params as Readonly<Record<string, unknown>>;
-    const fields: string[] = [];
-    const values: BoundValue[] = [];
-    for (const field of boundFields) {
-      const value = source[field];
-      if (value === undefined) continue;
-      fields.push(field);
-      values.push(value as BoundValue);
-    }
+    const source = params as unknown as Readonly<
+      Record<string, BoundValue | undefined>
+    >;
     const { temporalMode, excludeDeleted, orderBy } = params;
-    return bindValues(
-      `${family}:${temporalMode}:${excludeDeleted}:${orderBy}:${fields.join(",")}`,
-      values,
+    return bindFields(
+      `${family}:${temporalMode}:${excludeDeleted}:${orderBy}:`,
+      Object.fromEntries(boundFields.map((field) => [field, source[field]])),
       (bound) =>
         // The caller's params with each present bound field replaced.
         build({
           temporalMode,
           excludeDeleted,
           orderBy,
-          ...Object.fromEntries(
-            fields.map((field, index) => [field, bound[index]]),
-          ),
+          ...bound,
         } as unknown as Params),
     );
   }

@@ -152,7 +152,7 @@ describe("drizzle zone inventory (I1)", () => {
   );
 
   it("every zone entry names an existing file and carries a non-empty reason", () => {
-    expect(DRIZZLE_ZONE.length).toBe(40);
+    expect(DRIZZLE_ZONE.length).toBe(41);
 
     const seen = new Set<string>();
     const duplicates: string[] = [];

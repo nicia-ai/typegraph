@@ -1,5 +1,6 @@
 import {
   getTableName,
+  type Placeholder,
   type SQL,
   sql,
   type SQLWrapper,
@@ -110,7 +111,9 @@ export function edgePrimaryKeyConstraint(
  * Converts undefined to SQL NULL for use in template literals.
  * Drizzle doesn't handle undefined in sql`` templates correctly.
  */
-export function sqlNull(value: string | undefined): SQL | string {
+export function sqlNull<Value extends string | Placeholder>(
+  value: Value | undefined,
+): SQL | Value {
   return value ?? sql.raw("NULL");
 }
 

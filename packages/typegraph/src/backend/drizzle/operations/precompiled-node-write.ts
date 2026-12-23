@@ -1,13 +1,8 @@
-import {
-  fillPlaceholders,
-  is,
-  type Placeholder,
-  type SQL,
-  sql,
-  StringChunk,
-} from "drizzle-orm";
+import { fillPlaceholders, type Placeholder, type SQL, sql } from "drizzle-orm";
 
 import type {
+  DeleteNodeParams,
+  HardDeleteNodeParams,
   InsertNodeParams,
   SchemaWriteFenceParams,
   UpdateNodeParams,
@@ -18,7 +13,9 @@ import {
   type StatementText,
 } from "./bound-statement";
 import {
+  buildDeleteNode,
   buildGetNode,
+  buildHardDeleteNode,
   buildInsertNodeFromValues,
   buildInsertNodeWithSchemaFenceFromValues,
   buildUpdateNode,
@@ -27,8 +24,11 @@ import {
   nodeUpdateShape,
 } from "./nodes";
 import type { Tables } from "./shared";
+import { staticSchemaLockText } from "./statement-templates";
 
 type StatementFamily =
+  | "deleteNode"
+  | "hardDeleteNode"
   | "getNode"
   | "getActiveSchema"
   | "getActiveSchemaVersion"
@@ -81,15 +81,6 @@ function insertValidityShape(values: NodeInsertValues): string {
   return `${values.lowerBound === undefined}:${values.validTo === undefined}`;
 }
 
-/** Only the two static clauses selected by the bundled adapters are cached. */
-function cachedSchemaLockText(clause: SQL): "" | "FOR SHARE" | undefined {
-  if (clause.queryChunks.length !== 1) return undefined;
-  const chunk = clause.queryChunks[0];
-  if (!is(chunk, StringChunk) || chunk.value.length !== 1) return undefined;
-  const text = chunk.value[0];
-  return text === "" || text === "FOR SHARE" ? text : undefined;
-}
-
 /** Each operation strategy owns a bounded cache for its tables and dialect. */
 export function createPrecompiledNodeWriteStatements(
   tables: Tables,
@@ -108,6 +99,8 @@ export function createPrecompiledNodeWriteStatements(
     schemaLockClause: SQL,
   ) => SQL;
   updateNode: (params: UpdateNodeParams, timestamp: string) => SQL;
+  deleteNode: (params: DeleteNodeParams, timestamp: string) => SQL;
+  hardDeleteNode: (params: HardDeleteNodeParams) => SQL;
 }> {
   const templates = new Map<string, StatementTemplate>();
 
@@ -190,7 +183,7 @@ export function createPrecompiledNodeWriteStatements(
         { graphId: schemaGraphId, expectedVersion: schemaVersion },
         schemaLockClause,
       );
-    const lockText = cachedSchemaLockText(schemaLockClause);
+    const lockText = staticSchemaLockText(schemaLockClause);
     if (lockText === undefined || values.props === undefined)
       return buildBound();
     return bindTemplate(
@@ -212,7 +205,7 @@ export function createPrecompiledNodeWriteStatements(
         schemaVersion,
       },
       buildBound,
-      () => cachedSchemaLockText(schemaLockClause) === lockText,
+      () => staticSchemaLockText(schemaLockClause) === lockText,
     );
   }
 
@@ -244,6 +237,32 @@ export function createPrecompiledNodeWriteStatements(
     );
   }
 
+  function deleteNode(params: DeleteNodeParams, timestamp: string): SQL {
+    const { graphId, kind, id } = params;
+    return bindTemplate(
+      template("deleteNode", "", () =>
+        buildDeleteNode(
+          tables,
+          NODE_WRITE_PLACEHOLDERS,
+          NODE_WRITE_PLACEHOLDERS.timestamp,
+        ),
+      ),
+      { graphId, kind, id, timestamp },
+      () => buildDeleteNode(tables, params, timestamp),
+    );
+  }
+
+  function hardDeleteNode(params: HardDeleteNodeParams): SQL {
+    const { graphId, kind, id } = params;
+    return bindTemplate(
+      template("hardDeleteNode", "", () =>
+        buildHardDeleteNode(tables, NODE_WRITE_PLACEHOLDERS),
+      ),
+      { graphId, kind, id },
+      () => buildHardDeleteNode(tables, params),
+    );
+  }
+
   return {
     getNode,
     getActiveSchema,
@@ -251,5 +270,7 @@ export function createPrecompiledNodeWriteStatements(
     insertNode,
     insertNodeWithSchemaFence,
     updateNode,
+    deleteNode,
+    hardDeleteNode,
   };
 }
