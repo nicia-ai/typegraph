@@ -91,6 +91,8 @@ SELECT name FROM sqlite_master WHERE type = 'index' AND name IN (?)
 ### catalog.columnTypes: fulfilled
 PRAGMA table_info("ra_probe")
 ### catalog.dropInvalidIndex: fulfilled
+### catalog.ensureIndexStatistics: fulfilled
+SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('tra_nodes', 'tra_edges', 'tra_recorded_nodes', 'tra_recorded_edges') AND name NOT IN (SELECT tbl FROM sqlite_stat1)
 ### execute: fulfilled
 SELECT 1 AS one
 ### executeStatement: fulfilled

@@ -104,8 +104,9 @@ function installLocalSqliteBaseSchema(
   // Versioned installations use privileged asynchronous adoption. Marker-less
   // bootstrap must finish current storage before installation SQL stamps it:
   // v9's clock column below; its transition-log relations are covered by the
-  // installation SQL's CREATE TABLE IF NOT EXISTS.
-  if (CURRENT_BASE_SCHEMA_VERSION !== 9) {
+  // installation SQL's CREATE TABLE IF NOT EXISTS. v10 only stops creating two
+  // indexes, so it leaves nothing to finish.
+  if (CURRENT_BASE_SCHEMA_VERSION !== 10) {
     throw new CompilerInvariantError(
       "The synchronous managed SQLite bootstrap plan must be reviewed when the current base-schema version changes.",
       { currentVersion: CURRENT_BASE_SCHEMA_VERSION },

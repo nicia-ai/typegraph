@@ -252,6 +252,7 @@ const ROOT_MEMBERS: Readonly<Record<string, Disposition>> = {
   "catalog.indexStates": READ,
   "catalog.columnTypes": READ,
   "catalog.dropInvalidIndex": READ,
+  "catalog.ensureIndexStatistics": READ,
   execute: READ,
   executeStatement: CALL,
   executeTemporaryStatement: CALL,

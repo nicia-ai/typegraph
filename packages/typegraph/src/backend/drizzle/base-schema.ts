@@ -102,6 +102,18 @@ export const BASE_SCHEMA_RELEASES = [
         "41593e08cc5e3b8f15077f705ece8def6b24e8f344d4dad95b879227cb3c81da",
     },
   },
+  {
+    version: 10,
+    // PostgreSQL's shape is unchanged, so its digest is the previous
+    // release's. SQLite stops creating the nodes and edges `deleted_idx`.
+    id: "sqlite-soft-delete-index-retirement",
+    orderedShapeDigests: {
+      postgres:
+        "5dadec3edb40abcd5baa306e4c7992bfba8f037d456afeb3bc53265ba5bbda02",
+      sqlite:
+        "186d55bc2b157a2b8349a5ceb25ce745afa9b6fd6b47490d1e6b8abb6e245ae9",
+    },
+  },
 ] as const;
 
 function currentBaseSchemaVersion(): number {

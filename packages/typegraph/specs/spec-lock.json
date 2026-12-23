@@ -24,7 +24,7 @@
         "src/backend/native-transaction-handle.ts": "1cfbea6d438c98991fb357bc1cf129fb9ee5f5cffee496be3f7a9576ab72a840",
         "src/backend/postgres/pglite.ts": "0f3529c85599930ce9897c6f735fede04bf4b65971ef011a10dd3b2300032498",
         "src/backend/serialized-execution-queue.ts": "d543f7ebdca322e00a06844835a4741ca77b2b1160ae86b5c203932fc2e0991b",
-        "src/backend/sqlite/local.ts": "51b903cc771e5f84378220fd16ba6cbb6ed6fd9dafb4671a139cb33ba360ae1c",
+        "src/backend/sqlite/local.ts": "99fac7bd6046c57758da09489a62ec39253208679f908f6ec0d8fbe7568347c9",
         "src/backend/transaction-resource.ts": "b28aad935e199f4b963d59af7bb11e928a208c09fca5f789e2b9e042aecf4d7d"
       }
     },

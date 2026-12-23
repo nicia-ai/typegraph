@@ -107,10 +107,11 @@ export async function executeQueryTerminal(
   return runQueryExecution(
     config,
     async (target) => {
+      const { executeRaw } = target;
       const rowsPromise =
         checked === undefined ?
-          template !== undefined && target.executeRaw !== undefined ?
-            target.executeRaw<Record<string, unknown>>(
+          template !== undefined && executeRaw !== undefined ?
+            executeRaw<Record<string, unknown>>(
               template.sql,
               fillStatementTemplate(template, config.dialect ?? "sqlite"),
             )
