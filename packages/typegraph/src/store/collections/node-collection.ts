@@ -92,6 +92,10 @@ import {
   windowAfterUpsertUpdate,
 } from "./coalesce";
 import {
+  COMPARE_AND_SET_ID,
+  compareAndSetCandidates,
+} from "./compare-and-set-candidates";
+import {
   resolveTemporalReadParams,
   type TemporalReadParams,
 } from "./temporal-read-params";
@@ -475,22 +479,13 @@ export function createNodeCollection<
           { kind, operation: "compareAndSet" },
         );
       }
-      const rootAlias = "compare_and_set_candidate";
-      const candidateIdColumn = `${rootAlias}_id`;
-      // Root pins to exact kind (here and in updateWhere) are redundant with
-      // `executeNodeSetUpdate`'s `WHERE nodes.kind = <kind>` filter, which
-      // re-filters whatever these candidate subqueries widen to.
-      const candidateIds = createQuery()
-        .fromDynamic(kind, rootAlias, { expansion: "exact" })
-        .whereNode(rootAlias, (accessor) => accessor.id.eq(id))
-        .select((ctx: Record<string, { id: unknown }>) => ctx[rootAlias]?.id)
-        .compile();
+      const candidateIds = compareAndSetCandidates(createQuery, kind, id);
       return runWrite("compareAndSet", [], async (call) => {
         const result = await operations.executeNodeSetUpdate(
           kind,
           params.patch,
           candidateIds,
-          candidateIdColumn,
+          COMPARE_AND_SET_ID,
           call,
           { operation: "compareAndSet", expected: params.expected },
         );

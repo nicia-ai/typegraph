@@ -244,6 +244,7 @@ import type { TraversalExpansion } from "../query/ast";
 import {
   type BatchableQuery,
   type BatchResults,
+  type CandidateQueryInputs,
   type CompiledOneStatementRead,
   createInternalQueryBuilder,
   executeOneStatementBatch,
@@ -1760,6 +1761,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   readonly #registry: KindRegistry;
   readonly #hooks: StoreHooks;
   readonly #schema: StoreOptions["schema"];
+  readonly #hasExplicitSchema: boolean;
   readonly #recordedReads: RecordedReadService;
   #schemaMetadata: StoreSchemaMetadata;
   readonly #runtimeKindOwner = Object.freeze({});
@@ -1952,6 +1954,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       this.#baseBackend,
     );
     this.#schema = resolvedSchema;
+    this.#hasExplicitSchema = explicitSchema !== undefined;
     const rowMapperConfig = rowMapperConfigFor(this.#backend);
     this.#recordedReads = createRecordedReadService({
       graphId: graph.id,
@@ -3410,7 +3413,22 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     return new NodeOperationPort(this.#createNodeOperationContext(), {
       defaultTemporalMode: this.#graph.defaults.temporalMode,
       temporalRowMatcher: (options) => this.#temporalRowMatcher(options),
-      createQuery: () => this.query(),
+      createQuery: (candidate) => {
+        // A user-supplied query can change the candidate shape even if it
+        // returns a fresh initial builder. Only our own factory earns reuse.
+        // eslint-disable-next-line @typescript-eslint/unbound-method -- compare once, then call with the original receiver
+        const query = this.query;
+        return candidate !== undefined && query === originalStoreQuery ?
+            this.#createQueryForBackend(
+              this.#backend,
+              undefined,
+              1,
+              undefined,
+              undefined,
+              candidate,
+            )
+          : query.call(this);
+      },
       maybeRefreshStatisticsAfterBulk: (rowCount) =>
         this.#maybeRefreshStatisticsAfterBulk(rowCount),
     });
@@ -6346,13 +6364,14 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           readOnly,
           currentSchemaVersion,
         ));
-      const createQuery = () =>
+      const createQuery = (candidate?: CandidateQueryInputs) =>
         this.#createQueryForBackend(
           txBackend,
           undefined,
           attempt,
           undefined,
           session,
+          candidate,
         );
       const buildNodeOperationPort = (): NodeOperationPort<G> =>
         new NodeOperationPort(nodeContext(), {
@@ -10020,6 +10039,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     attempt: number,
     expectedSchemaVersion: Readonly<{ value: number | undefined }> | undefined,
     session: TransactionSession | undefined,
+    candidate?: CandidateQueryInputs,
   ): InitialQueryBuilder<G, CoordinateState> {
     const queryBackend = this.#createHookedQueryBackend(backend, attempt);
     return createInternalQueryBuilder<G, CoordinateState>(
@@ -10049,9 +10069,14 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
           ),
         }),
       },
+      // An explicit schema may resolve or refuse a table on each compilation.
+      this.#hasExplicitSchema ? undefined : candidate,
     );
   }
 }
+
+// eslint-disable-next-line @typescript-eslint/unbound-method -- identity only, never invoked
+const originalStoreQuery = StoreImplementation.prototype.query;
 
 /** Runtime implementation for the explicit adapter-interoperability surface. */
 class AdapterStoreImplementation<

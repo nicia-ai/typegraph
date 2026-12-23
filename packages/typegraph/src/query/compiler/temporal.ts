@@ -61,7 +61,12 @@ export function withPinnedReadInstant<T>(emit: () => T): T {
  * open, in which case every call in that scope binds the same instant.
  */
 export function currentReadInstant(): SqlFragment {
-  return sql`${pinnedReadInstant ?? nowIso()}`;
+  return sql`${currentReadInstantValue()}`;
+}
+
+/** The same application clock for a freshly compiled or rebound SELECT. */
+export function currentReadInstantValue(): string {
+  return pinnedReadInstant ?? nowIso();
 }
 
 /**

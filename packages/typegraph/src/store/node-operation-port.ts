@@ -1,6 +1,6 @@
 import { type GraphDef } from "../core/define-graph";
 import { type TemporalMode } from "../core/types";
-import { type QueryBuilder } from "../query/builder";
+import { type CandidateQueryInputs, type QueryBuilder } from "../query/builder";
 import { type CompiledSelectSql } from "../query/sql-intent";
 import { type UpsertDirtyCheck } from "./collections/coalesce";
 import {
@@ -60,7 +60,7 @@ import {
 type NodeOperationPortOptions = Readonly<{
   defaultTemporalMode: TemporalMode;
   temporalRowMatcher: (options?: QueryOptions) => (row: NodeRow) => boolean;
-  createQuery?: () => QueryBuilder<GraphDef>;
+  createQuery?: (candidate?: CandidateQueryInputs) => QueryBuilder<GraphDef>;
   maybeRefreshStatisticsAfterBulk?: (rowCount: number) => Promise<void>;
   beforeWrite?: TransactionWriteHook;
 }>;

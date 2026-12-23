@@ -302,6 +302,22 @@ function resolvedPlaceholder(
   return bindSqlValue(bindings[placeholder.name], dialect);
 }
 
+/** Fill scalar slots while keeping the fragment composable until execution. */
+export function bindSqlFragment(
+  template: SqlFragment,
+  bindings: Readonly<Record<string, unknown>>,
+  dialect: SqlDialect,
+): SqlFragment {
+  return createFragment(
+    template.chunks.map((chunk) =>
+      chunk.kind === "placeholder" ?
+        parameterNode(resolvedPlaceholder(chunk.value, bindings, dialect))
+      : chunk,
+    ),
+    [template],
+  );
+}
+
 /**
  * Renders a fragment for a database adapter.
  *

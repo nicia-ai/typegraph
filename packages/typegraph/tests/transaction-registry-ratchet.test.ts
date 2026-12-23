@@ -69,6 +69,11 @@ type Allowance = Readonly<{
  */
 const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
   // --- keyed by a transaction binding -----------------------------------
+  "store/collections/compare-and-set-candidates.ts#candidates": {
+    keyedBy: "other",
+    reason:
+      "The Store’s kind registry scopes compiled SELECT templates. Each call supplies its own id and read instant. No transaction state is cached.",
+  },
   "store/claims/uniqueness-scope-conflict.ts#conflictsByGraph": {
     keyedBy: "other",
     reason:
