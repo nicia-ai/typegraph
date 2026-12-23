@@ -1,0 +1,215 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import type Database from "better-sqlite3";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { z } from "zod";
+
+import {
+  createAdapterStoreWithSchema,
+  defineEdge,
+  defineGraph,
+  defineNode,
+} from "../src";
+import { estimateIndexStatistics } from "../src/backend/drizzle/sqlite-index-statistics";
+import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
+
+const Person = defineNode("Person", { schema: z.object({ name: z.string() }) });
+const knows = defineEdge("knows", { schema: z.object({}) });
+const graph = defineGraph({
+  id: "index_statistics",
+  nodes: { Person: { type: Person } },
+  edges: { knows: { type: knows, from: [Person], to: [Person] } },
+});
+
+const RELATIONS = [
+  "typegraph_edges",
+  "typegraph_nodes",
+  "typegraph_recorded_edges",
+  "typegraph_recorded_nodes",
+] as const;
+
+type StatisticsRow = Readonly<{ tbl: string; idx: string; stat: string }>;
+
+function statisticsOf(client: Database.Database): readonly StatisticsRow[] {
+  return client
+    .prepare(
+      `SELECT tbl, idx, stat FROM sqlite_stat1
+       WHERE tbl IN (${RELATIONS.map((name) => `'${name}'`).join(", ")})
+       ORDER BY tbl, idx`,
+    )
+    .all() as readonly StatisticsRow[];
+}
+
+function rowsOf(
+  rows: readonly StatisticsRow[],
+  relation: (typeof RELATIONS)[number],
+): readonly StatisticsRow[] {
+  return rows.filter(({ tbl }) => tbl === relation);
+}
+
+/** Forgets every statistic, in the database and in this connection's planner. */
+function clearStatistics(client: Database.Database): void {
+  client.exec("DELETE FROM sqlite_stat1; ANALYZE sqlite_schema;");
+}
+
+function openStore(file: string) {
+  const { backend, db } = createLocalSqliteBackend({ path: file });
+  return {
+    client: (db as unknown as { $client: Database.Database }).$client,
+    backend,
+    boot: () => createAdapterStoreWithSchema(graph, backend),
+  };
+}
+
+describe("SQLite index statistics", () => {
+  let directory: string;
+  let opened: ReturnType<typeof openStore>[];
+
+  function open(): ReturnType<typeof openStore> {
+    const store = openStore(path.join(directory, "graph.db"));
+    opened.push(store);
+    return store;
+  }
+
+  beforeEach(() => {
+    directory = mkdtempSync(path.join(tmpdir(), "tg-index-statistics-"));
+    opened = [];
+  });
+
+  afterEach(async () => {
+    for (const store of opened) await store.backend.close();
+    rmSync(directory, { recursive: true });
+  });
+
+  it("declares statistics for every index of a new database", () => {
+    const { client } = open();
+
+    const indexes = RELATIONS.flatMap((table) =>
+      (
+        client.prepare(`PRAGMA index_list('${table}')`).all() as readonly {
+          name: string;
+        }[]
+      ).map(({ name }) => `${table}.${name}`),
+    );
+
+    expect(
+      statisticsOf(client)
+        .map(({ tbl, idx }) => `${tbl}.${idx}`)
+        .toSorted(),
+    ).toEqual(indexes.toSorted());
+  });
+
+  it("seeks a node's edges by endpoint instead of walking the kind", async () => {
+    const { client, boot } = open();
+    const [store] = await boot();
+    const statements: string[] = [];
+    const prototype = Object.getPrototypeOf(client.prepare("SELECT 1")) as {
+      all: (...parameters: unknown[]) => unknown;
+    };
+    const originalAll = prototype.all;
+    prototype.all = function (this: { source: string }, ...parameters) {
+      statements.push(this.source);
+      return originalAll.apply(this, parameters);
+    };
+    try {
+      await store.edges.knows.findFrom({ kind: "Person", id: "a" });
+    } finally {
+      prototype.all = originalAll;
+    }
+    const read = statements.find((text) => text.includes(`"from_id" =`));
+    if (read === undefined) throw new Error("findFrom sent no endpoint read");
+    const planOf = () =>
+      (
+        client
+          .prepare(`EXPLAIN QUERY PLAN ${read}`)
+          .all(...Array.from(read.matchAll(/\?/g), () => "x")) as readonly {
+          detail: string;
+        }[]
+      )
+        .map(({ detail }) => detail)
+        .join("\n");
+
+    expect(planOf()).toContain("from_id=?");
+    // What the declaration is for: SQLite's own guess walks the kind.
+    clearStatistics(client);
+    expect(planOf()).not.toContain("from_id=?");
+  });
+
+  it("gives an existing database its missing statistics at boot, once", async () => {
+    const first = open();
+    await first.boot();
+    const declared = statisticsOf(first.client);
+    clearStatistics(first.client);
+
+    const second = open();
+    expect(statisticsOf(second.client)).toEqual([]);
+    await second.boot();
+    expect(statisticsOf(second.client)).toEqual(declared);
+
+    // A later boot only looks: it succeeds while another connection writes.
+    const third = open();
+    third.client.pragma("busy_timeout = 0");
+    second.client.exec("BEGIN IMMEDIATE");
+    try {
+      await third.backend.catalog?.ensureIndexStatistics?.();
+    } finally {
+      second.client.exec("ROLLBACK");
+    }
+    expect(statisticsOf(third.client)).toEqual(declared);
+  });
+
+  it("fills one relation's gap without touching another's measurements", async () => {
+    const { client, boot } = open();
+    const declared = statisticsOf(client);
+    const measured = {
+      tbl: "typegraph_edges",
+      idx: "typegraph_edges_from_idx",
+      stat: "7 7 7 7",
+    };
+    client.exec(
+      `DELETE FROM sqlite_stat1
+       WHERE tbl IN ('typegraph_edges', 'typegraph_nodes');
+       INSERT INTO sqlite_stat1 (tbl, idx, stat)
+       VALUES ('${measured.tbl}', '${measured.idx}', '${measured.stat}');`,
+    );
+
+    await boot();
+
+    const filled = statisticsOf(client);
+    expect(rowsOf(filled, "typegraph_edges")).toEqual([measured]);
+    expect(rowsOf(filled, "typegraph_nodes")).toEqual(
+      rowsOf(declared, "typegraph_nodes"),
+    );
+  });
+
+  it("restores what ANALYZE clears for an empty relation", async () => {
+    const { client, boot } = open();
+    const [store] = await boot();
+    await store.nodes.Person.create({ name: "Ada" });
+    const declared = statisticsOf(client);
+
+    await store.refreshStatistics();
+
+    const refreshed = statisticsOf(client);
+    expect(rowsOf(refreshed, "typegraph_edges")).toEqual(
+      rowsOf(declared, "typegraph_edges"),
+    );
+    expect(rowsOf(refreshed, "typegraph_nodes")).not.toEqual(
+      rowsOf(declared, "typegraph_nodes"),
+    );
+  });
+
+  it("never treats a column that is mostly NULL as selective", () => {
+    expect(estimateIndexStatistics(["graph_id", "deleted_at"], false)).toBe(
+      "1000000 1000000 1000000",
+    );
+    expect(
+      estimateIndexStatistics(["graph_id", "valid_from", "valid_to"], false),
+    ).toBe("1000000 1000000 1000000 1000000");
+    expect(estimateIndexStatistics(["graph_id", "kind", "id"], true)).toBe(
+      "1000000 1000000 100000 1",
+    );
+  });
+});

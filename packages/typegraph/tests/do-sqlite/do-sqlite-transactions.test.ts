@@ -512,6 +512,21 @@ describe("#140 do-sqlite transactions (Durable Objects, real workerd)", () => {
     );
   });
 
+  it("declares starting index statistics through workerd's authorizer", async () => {
+    await inObject("statistics-declaration", async ({ db, backend }) => {
+      await backend.catalog?.ensureIndexStatistics?.();
+
+      const declared = await db.all(
+        sql.raw("SELECT DISTINCT tbl FROM sqlite_stat1"),
+      );
+      expect(declared).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ tbl: "typegraph_edges" }),
+        ]),
+      );
+    });
+  });
+
   it("auto-detects do-sqlite and advertises interactive transactions", async () => {
     await inObject("detect", async ({ db, backend }, storage) => {
       expect(db.$client).toBe(storage);

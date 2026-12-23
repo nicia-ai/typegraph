@@ -58,6 +58,7 @@ import {
   adoptSqliteColumnsSync,
   type SqliteColumnRow,
 } from "../drizzle/sqlite-column-adoption";
+import { generateSqliteIndexStatisticsSql } from "../drizzle/sqlite-index-statistics";
 export type { AnySqliteDatabase } from "../drizzle/execution";
 import { assertNoLegacyTransactionCapability } from "../capabilities/declarations";
 import {
@@ -156,6 +157,10 @@ function installLocalSqliteBaseSchema(
     );
     sqlite.exec(installationSql);
   }
+  // An existing database gets its statistics when a store boots on it, which
+  // looks before it writes; a new one is being written here already.
+  if (installedVersion === undefined)
+    sqlite.exec(generateSqliteIndexStatisticsSql(tables).join("\n"));
 }
 
 // ============================================================

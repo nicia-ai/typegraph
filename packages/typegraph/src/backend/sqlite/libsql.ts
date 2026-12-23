@@ -113,6 +113,7 @@ async function installLibsqlBaseSchema(
     // when a later release can observe a missing or stale older marker.
     await requireDefined(backend.bootstrapTables)();
   }
+  await backend.catalog?.ensureIndexStatistics?.();
 }
 
 // ============================================================

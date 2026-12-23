@@ -5,7 +5,7 @@
       "files": {
         "src/backend/drizzle/execution/postgres-transaction-session.ts": "5a723c0f335e8ec3049bef5ff1a74296352b7c8978f088ea988d059c4955c199",
         "src/backend/drizzle/execution/transaction-execution.ts": "9105832bf977548f722544554de4a69abb265c2ccbb03bd4de0dca0038fc2d52",
-        "src/backend/drizzle/sqlite.ts": "a4efbdc3072beb5cf381247a43a527036c4a03d9fabde2e13eb050aed790aa6a",
+        "src/backend/drizzle/sqlite.ts": "f5f7ab775d2e0b3cdd71b55c08ba17b0db2ddfcb9aa425aff0730e9650fb0304",
         "src/backend/native-transaction-handle.ts": "1cfbea6d438c98991fb357bc1cf129fb9ee5f5cffee496be3f7a9576ab72a840",
         "src/backend/transaction-gate.ts": "9fc35c31d08e716cdc68293f9c88c00c7ac193aa903e8c416bf4fa6069a87f35",
         "src/store/operation-scope.ts": "14e5c9099777736129b9fe459de9f31b15c2a51831364eff58766b23a881e86c",
@@ -24,7 +24,7 @@
         "src/backend/native-transaction-handle.ts": "1cfbea6d438c98991fb357bc1cf129fb9ee5f5cffee496be3f7a9576ab72a840",
         "src/backend/postgres/pglite.ts": "0f3529c85599930ce9897c6f735fede04bf4b65971ef011a10dd3b2300032498",
         "src/backend/serialized-execution-queue.ts": "d543f7ebdca322e00a06844835a4741ca77b2b1160ae86b5c203932fc2e0991b",
-        "src/backend/sqlite/local.ts": "49d907564141a2de52400815e6d526bbabb3eca04e643440eac437467505fe78",
+        "src/backend/sqlite/local.ts": "51b903cc771e5f84378220fd16ba6cbb6ed6fd9dafb4671a139cb33ba360ae1c",
         "src/backend/transaction-resource.ts": "b28aad935e199f4b963d59af7bb11e928a208c09fca5f789e2b9e042aecf4d7d"
       }
     },

@@ -237,6 +237,10 @@ import {
 } from "./graph-template-sql";
 import { adoptSqliteColumns } from "./sqlite-column-adoption";
 import {
+  generateSqliteIndexStatisticsSql,
+  sqliteRelationsWithoutStatisticsSql,
+} from "./sqlite-index-statistics";
+import {
   EMBEDDING_UPSERT_PARAM_COUNT,
   mapVectorWriteError,
   vectorSlotFromParams,
@@ -739,6 +743,7 @@ function createSqliteCatalogProbes(
   executionAdapter: SqliteDispatchAdapter,
   operationStrategy: ReturnType<typeof createSqliteOperationStrategy>,
   statements: SqliteStatementAdmission,
+  ensureIndexStatistics?: () => Promise<void>,
 ): BackendCatalogProbes {
   const probes: BackendCatalogProbes = Object.freeze({
     tableExists(tableName: string): Promise<boolean> {
@@ -784,6 +789,8 @@ function createSqliteCatalogProbes(
       });
     },
     dropInvalidIndex: dropSqliteInvalidIndex,
+    // The connection's maintenance, so a transaction's own bag omits it.
+    ...(ensureIndexStatistics === undefined ? {} : { ensureIndexStatistics }),
     columnTypes(table: string): Promise<readonly CatalogColumn[]> {
       return statements.submit(async () => {
         const rows = await executionAdapter.execute<{
@@ -2300,6 +2307,40 @@ export function buildSqliteEngineProfile(
     return readBaseSchemaVersion();
   }
 
+  /**
+   * Declares starting statistics for the entity relations that have none.
+   * They only improve plans, so an engine whose authorizer keeps
+   * `sqlite_stat1` to itself (Cloudflare D1, Durable Objects) goes without.
+   */
+  async function declareIndexStatistics(): Promise<void> {
+    try {
+      for (const statement of generateSqliteIndexStatisticsSql(tables))
+        await runDdlStatement(statement);
+    } catch (error) {
+      if (!isSqliteNotAuthorizedError(error)) throw error;
+    }
+  }
+
+  /** As {@link declareIndexStatistics}, but looks first and only then writes. */
+  async function ensureIndexStatistics(): Promise<void> {
+    if (await lacksIndexStatistics()) await declareIndexStatistics();
+  }
+
+  async function lacksIndexStatistics(): Promise<boolean> {
+    try {
+      const relations = await rootQueue.runExclusive(() =>
+        executionAdapter.execute(
+          sql.raw(sqliteRelationsWithoutStatisticsSql(tables)),
+        ),
+      );
+      return relations.length > 0;
+    } catch (error) {
+      // No statistics table yet: nothing has ever been measured or declared.
+      if (!isMissingTableError(error)) throw error;
+      return true;
+    }
+  }
+
   const provisioning: EngineProvisioning = {
     executeDdl: runDdlStatement,
     ensureTable: runDdlStatement,
@@ -2308,6 +2349,7 @@ export function buildSqliteEngineProfile(
       executionAdapter,
       operationStrategy,
       rootStatementAdmission(operationQueue),
+      ensureIndexStatistics,
     ),
   };
 
@@ -3355,6 +3397,8 @@ export function buildSqliteEngineProfile(
               if (!isMissingTableError(error)) throw error;
             }
           }
+          // ANALYZE clears the statistics of a relation it finds empty.
+          await declareIndexStatistics();
         },
       },
 

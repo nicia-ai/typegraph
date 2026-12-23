@@ -692,6 +692,10 @@ export const DRIZZLE_ZONE = [
     reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
   },
   {
+    file: "src/backend/drizzle/sqlite-index-statistics.ts",
+    reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
+  },
+  {
     file: "src/backend/postgres/pglite.ts",
     reason:
       "a published, pass-a-handle adapter entrypoint that constructs a PGlite connection directly",
