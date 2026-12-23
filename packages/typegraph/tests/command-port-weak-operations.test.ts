@@ -36,19 +36,21 @@ const BASELINE_COUNTS: Readonly<
     five: { mapGets: 71, mapHas: 10, mapSets: 15, setAdds: 5, setHas: 27 },
     siblings: { mapGets: 89, mapHas: 13, mapSets: 20, setAdds: 17, setHas: 36 },
     autocommit: { mapGets: 8, mapHas: 0, mapSets: 0, setAdds: 0, setHas: 5 },
+    // Not dff93bcc's counts (180 and 156 lookups, measured cold): the first
+    // build whose recorded commit reuses its rendered statements, measured warm.
     historyCreate: {
-      mapGets: 180,
-      mapHas: 8,
-      mapSets: 11,
-      setAdds: 13,
-      setHas: 64,
+      mapGets: 51,
+      mapHas: 7,
+      mapSets: 6,
+      setAdds: 10,
+      setHas: 17,
     },
     historyUpdate: {
-      mapGets: 156,
-      mapHas: 8,
-      mapSets: 11,
-      setAdds: 11,
-      setHas: 55,
+      mapGets: 39,
+      mapHas: 7,
+      mapSets: 6,
+      setAdds: 10,
+      setHas: 15,
     },
   },
   pgliteCounts: {
@@ -194,6 +196,10 @@ async function countCells(
   const [historyStore] = await createStoreWithSchema(graph, root, {
     history: true,
   });
+  // The first write of a shape renders its statements once for the Store's
+  // lifetime; what every later write pays is the cost being bounded.
+  const warm = await historyStore.nodes.Person.create({ name: "warm" });
+  await historyStore.nodes.Person.update(warm.id, { name: "warmed" });
   let historyId: NodeId<typeof Person> | undefined;
   const historyCreate = await countWeakOperations(async () => {
     const created = await historyStore.nodes.Person.create(

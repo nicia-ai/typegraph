@@ -5,10 +5,8 @@ sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_sche
     ["<graph1>"]
 sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( ?, ?, ?, ?, 1, ?, NULL, ?, ? ) RETURNING *
     ["<graph1>","Item","<id1>","{\"name\":\"new\"}","<timestamp>","<timestamp>","<timestamp>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end create node:Item <id1> written
 => ok
@@ -21,10 +19,8 @@ sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_sche
     ["<graph1>"]
 sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( ?, ?, ?, ?, 1, ?, NULL, ?, ? ) ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
     ["<graph1>","Item","item-new","{\"name\":\"new\"}","<timestamp>","<timestamp>","<timestamp>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end create node:Item item-new written
 => ok
@@ -37,10 +33,8 @@ sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_sche
     ["<graph1>"]
 sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( ?, ?, ?, ?, 1, ?, NULL, ?, ? ) ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
     ["<graph1>","Item","item-new","{\"name\":\"new\"}","<timestamp>","<timestamp>","<timestamp>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end create node:Item item-new written
 => ok
@@ -59,10 +53,8 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "
     ["<graph1>","Item","item-dead"]
 sql UPDATE "typegraph_nodes" SET "props" = ?, "updated_at" = ?, "version" = "version" + 1, "valid_from" = ?, "valid_to" = NULL, "deleted_at" = NULL WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ? AND "typegraph_nodes"."version" = ? AND "typegraph_nodes"."props" = CAST(? AS text) AND "typegraph_nodes"."deleted_at" IS NOT NULL RETURNING *
     ["{\"name\":\"item-dead\"}","<timestamp>","<timestamp>","<graph1>","Item","item-dead",1,"{\"name\":\"item-dead\"}"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end create node:Item item-dead written
 => ok
@@ -89,10 +81,8 @@ sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_sche
     ["<graph1>"]
 sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( ?, ?, ?, ?, 1, ?, NULL, ?, ? ) ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
     ["<graph1>","Item","other-a","{\"name\":\"cross\"}","<timestamp>","<timestamp>","<timestamp>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end create node:Item other-a written
 => ok
@@ -127,10 +117,8 @@ sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_sche
     ["<graph1>"]
 sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( ?, ?, ?, ?, 1, ?, NULL, ?, ? ) RETURNING *
     ["<graph1>","Item","<id1>","{\"name\":\"fence-miss\"}","<timestamp>","<timestamp>","<timestamp>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end create node:Item <id1> written
 fault not reached: the next statement misses its schema fence
@@ -147,10 +135,8 @@ sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_sche
     ["<graph1>"]
 sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES (?, ?, ?, ?, 1, ?, NULL, ?, ?), (?, ?, ?, ?, 1, ?, NULL, ?, ?) RETURNING *
     ["<graph1>","Item","<id1>","{\"name\":\"bulk-1\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","Item","<id2>","{\"name\":\"bulk-2\"}","<timestamp>","<timestamp>","<timestamp>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok
 revision +1
@@ -173,10 +159,8 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "
     ["<graph1>","Item","bulk-1","bulk-2"]
 sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES (?, ?, ?, ?, 1, ?, NULL, ?, ?), (?, ?, ?, ?, 1, ?, NULL, ?, ?) RETURNING *
     ["<graph1>","Item","bulk-1","{\"name\":\"bulk-1\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","Item","bulk-2","{\"name\":\"bulk-2\"}","<timestamp>","<timestamp>","<timestamp>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok
 revision +1
@@ -187,10 +171,8 @@ sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_sche
     ["<graph1>"]
 sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES (?, ?, ?, ?, 1, ?, NULL, ?, ?), (?, ?, ?, ?, 1, ?, NULL, ?, ?)
     ["<graph1>","Item","<id1>","{\"name\":\"bulk-1\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","Item","<id2>","{\"name\":\"bulk-2\"}","<timestamp>","<timestamp>","<timestamp>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok
 revision +1
@@ -213,10 +195,8 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "
     ["<graph1>","Item","bulk-1","bulk-2"]
 sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES (?, ?, ?, ?, 1, ?, NULL, ?, ?), (?, ?, ?, ?, 1, ?, NULL, ?, ?)
     ["<graph1>","Item","bulk-1","{\"name\":\"bulk-1\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","Item","bulk-2","{\"name\":\"bulk-2\"}","<timestamp>","<timestamp>","<timestamp>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok
 revision +1
@@ -230,10 +210,8 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "
     ["<graph1>","Item","item-a"]
 sql UPDATE "typegraph_nodes" SET "props" = ?, "updated_at" = ?, "version" = "version" + 1 WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ? AND "typegraph_nodes"."version" = ? AND "typegraph_nodes"."props" = CAST(? AS text) AND "typegraph_nodes"."deleted_at" IS NULL RETURNING *
     ["{\"name\":\"renamed\"}","<timestamp>","<graph1>","Item","item-a",1,"{\"name\":\"item-a\"}"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end update node:Item item-a written
 => ok
@@ -260,10 +238,8 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "
     ["<graph1>","Item","item-a"]
 sql UPDATE "typegraph_nodes" SET "props" = ?, "updated_at" = ?, "version" = "version" + 1, "valid_to" = NULL WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ? AND "typegraph_nodes"."version" = ? AND "typegraph_nodes"."props" = CAST(? AS text) AND "typegraph_nodes"."deleted_at" IS NULL RETURNING *
     ["{\"name\":\"renamed\"}","<timestamp>","<graph1>","Item","item-a",1,"{\"name\":\"item-a\"}"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end update node:Item item-a written
 => ok
@@ -290,10 +266,8 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "
     ["<graph1>","Item","item-a"]
 sql UPDATE "typegraph_nodes" SET "props" = ?, "updated_at" = ?, "version" = "version" + 1 WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ? AND "typegraph_nodes"."version" = ? AND "typegraph_nodes"."props" = CAST(? AS text) AND "typegraph_nodes"."deleted_at" IS NULL RETURNING *
     ["{\"name\":\"upserted\"}","<timestamp>","<graph1>","Item","item-a",1,"{\"name\":\"item-a\"}"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end update node:Item item-a written
 => ok
@@ -308,10 +282,8 @@ sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_sche
     ["<graph1>"]
 sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES ( ?, ?, ?, ?, 1, ?, NULL, ?, ? ) ON CONFLICT ("graph_id", "kind", "id") DO NOTHING RETURNING *
     ["<graph1>","Item","item-new","{\"name\":\"upserted\"}","<timestamp>","<timestamp>","<timestamp>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end create node:Item item-new written
 => ok
@@ -328,10 +300,8 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "
     ["<graph1>","Item","item-dead"]
 sql UPDATE "typegraph_nodes" SET "props" = ?, "updated_at" = ?, "version" = "version" + 1, "valid_from" = ?, "valid_to" = NULL, "deleted_at" = NULL WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ? AND "typegraph_nodes"."version" = ? AND "typegraph_nodes"."props" = CAST(? AS text) AND "typegraph_nodes"."deleted_at" IS NOT NULL RETURNING *
     ["{\"name\":\"item-dead\"}","<timestamp>","<timestamp>","<graph1>","Item","item-dead",1,"{\"name\":\"item-dead\"}"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end update node:Item item-dead written
 => ok
@@ -358,10 +328,8 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "
     ["<graph1>","Item","item-a"]
 sql UPDATE "typegraph_nodes" SET "props" = ?, "updated_at" = ?, "version" = "version" + 1 WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ? AND "typegraph_nodes"."version" = ? AND "typegraph_nodes"."props" = CAST(? AS text) AND "typegraph_nodes"."deleted_at" IS NULL RETURNING *
     ["{\"name\":\"upserted\"}","<timestamp>","<graph1>","Item","item-a",1,"{\"name\":\"item-a\"}"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end update node:Item item-a written
 => ok
@@ -377,12 +345,8 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "
     ["<graph1>","Item","item-new"]
 sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES (?, ?, ?, ?, 1, ?, NULL, ?, ?) RETURNING *
     ["<graph1>","Item","item-new","{\"name\":\"item-new\"}","<timestamp>","<timestamp>","<timestamp>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = revision
-    ["<graph1>",0,"<timestamp>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ?
@@ -393,12 +357,8 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "
     ["<graph1>","Item","item-a"]
 sql UPDATE "typegraph_nodes" SET "props" = ?, "updated_at" = ?, "version" = "version" + 1 WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ? AND "typegraph_nodes"."version" = ? AND "typegraph_nodes"."props" = CAST(? AS text) AND "typegraph_nodes"."deleted_at" IS NULL RETURNING *
     ["{\"name\":\"second\"}","<timestamp>","<graph1>","Item","item-a",2,"{\"name\":\"first\"}"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = revision
-    ["<graph1>",0,"<timestamp>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",3,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok
 revision +2
@@ -413,24 +373,16 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "
     ["<graph1>","Item","item-new"]
 sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES (?, ?, ?, ?, 1, ?, NULL, ?, ?) RETURNING *
     ["<graph1>","Item","item-new","{\"name\":\"item-new\"}","<timestamp>","<timestamp>","<timestamp>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = revision
-    ["<graph1>",0,"<timestamp>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" IN (?)
     ["<graph1>","Item","item-a"]
 sql WITH "expected_updates" ("id", "props", "expected_version", "expected_props") AS ( VALUES (CAST(? AS text), CAST(? AS text), CAST(? AS integer), CAST(? AS text)) ), "eligible_updates" ("id") AS ( SELECT "expected_updates"."id" FROM "typegraph_nodes" JOIN "expected_updates" ON "typegraph_nodes"."id" = "expected_updates"."id" AND "typegraph_nodes"."version" = "expected_updates"."expected_version" AND "typegraph_nodes"."props" = "expected_updates"."expected_props" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."deleted_at" IS NULL ORDER BY "typegraph_nodes"."id" ) UPDATE "typegraph_nodes" SET "props" = ( SELECT "expected_updates"."props" FROM "expected_updates" WHERE "expected_updates"."id" = "typegraph_nodes"."id" ), "updated_at" = ?, "version" = "typegraph_nodes"."version" + 1 WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."deleted_at" IS NULL AND "typegraph_nodes"."id" IN (SELECT "id" FROM "eligible_updates") AND EXISTS ( SELECT 1 FROM "expected_updates" WHERE "expected_updates"."id" = "typegraph_nodes"."id" AND "expected_updates"."expected_version" = "typegraph_nodes"."version" AND "expected_updates"."expected_props" = "typegraph_nodes"."props" ) AND (SELECT COUNT(*) FROM "eligible_updates") = ? RETURNING *
     ["item-a","{\"name\":\"upserted\"}",1,"{\"name\":\"item-a\"}","<graph1>","Item","<timestamp>","<graph1>","Item",1]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = revision
-    ["<graph1>",0,"<timestamp>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",3,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok
 revision +2
@@ -447,24 +399,16 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "
     ["<graph1>","Item","item-new"]
 sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version", "valid_from", "valid_to", "created_at", "updated_at") VALUES (?, ?, ?, ?, 1, ?, NULL, ?, ?) RETURNING *
     ["<graph1>","Item","item-new","{\"name\":\"item-new\"}","<timestamp>","<timestamp>","<timestamp>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = revision
-    ["<graph1>",0,"<timestamp>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" IN (?)
     ["<graph1>","Item","item-a"]
 sql WITH "expected_updates" ("id", "props", "expected_version", "expected_props") AS ( VALUES (CAST(? AS text), CAST(? AS text), CAST(? AS integer), CAST(? AS text)) ), "eligible_updates" ("id") AS ( SELECT "expected_updates"."id" FROM "typegraph_nodes" JOIN "expected_updates" ON "typegraph_nodes"."id" = "expected_updates"."id" AND "typegraph_nodes"."version" = "expected_updates"."expected_version" AND "typegraph_nodes"."props" = "expected_updates"."expected_props" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."deleted_at" IS NULL ORDER BY "typegraph_nodes"."id" ) UPDATE "typegraph_nodes" SET "props" = ( SELECT "expected_updates"."props" FROM "expected_updates" WHERE "expected_updates"."id" = "typegraph_nodes"."id" ), "updated_at" = ?, "version" = "typegraph_nodes"."version" + 1 WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."deleted_at" IS NULL AND "typegraph_nodes"."id" IN (SELECT "id" FROM "eligible_updates") AND EXISTS ( SELECT 1 FROM "expected_updates" WHERE "expected_updates"."id" = "typegraph_nodes"."id" AND "expected_updates"."expected_version" = "typegraph_nodes"."version" AND "expected_updates"."expected_props" = "typegraph_nodes"."props" ) AND (SELECT COUNT(*) FROM "eligible_updates") = ? RETURNING *
     ["item-a","{\"name\":\"replaced\"}",1,"{\"name\":\"item-a\"}","<graph1>","Item","<timestamp>","<graph1>","Item",1]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = revision
-    ["<graph1>",0,"<timestamp>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",3,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok
 revision +2
@@ -476,10 +420,8 @@ sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_sche
     ["<graph1>"]
 sql WITH "tg_set_keys" AS MATERIALIZED ( SELECT DISTINCT CAST(? AS TEXT) AS "tg_set_key_graph_id", CAST(? AS TEXT) AS "tg_set_key_kind", tg_set_candidates."compare_and_set_candidate_id" COLLATE BINARY AS "tg_set_key_id" FROM (WITH cte_compare_and_set_candidate AS ( SELECT id AS compare_and_set_candidate_id, kind AS compare_and_set_candidate_kind, props AS compare_and_set_candidate_props, version AS compare_and_set_candidate_version, valid_from AS compare_and_set_candidate_valid_from, valid_to AS compare_and_set_candidate_valid_to, created_at AS compare_and_set_candidate_created_at, updated_at AS compare_and_set_candidate_updated_at, deleted_at AS compare_and_set_candidate_deleted_at FROM "typegraph_nodes" WHERE graph_id = ? AND kind = ? AND deleted_at IS NULL AND (valid_from IS NULL OR valid_from <= ?) AND (valid_to IS NULL OR valid_to > ?) AND id = ? ) SELECT cte_compare_and_set_candidate.compare_and_set_candidate_id AS "compare_and_set_candidate_id", cte_compare_and_set_candidate.compare_and_set_candidate_kind AS "compare_and_set_candidate_kind", cte_compare_and_set_candidate.compare_and_set_candidate_props AS "compare_and_set_candidate_props", cte_compare_and_set_candidate.compare_and_set_candidate_version AS "compare_and_set_candidate_version", cte_compare_and_set_candidate.compare_and_set_candidate_valid_from AS "compare_and_set_candidate_valid_from", cte_compare_and_set_candidate.compare_and_set_candidate_valid_to AS "compare_and_set_candidate_valid_to", cte_compare_and_set_candidate.compare_and_set_candidate_created_at AS "compare_and_set_candidate_created_at", cte_compare_and_set_candidate.compare_and_set_candidate_updated_at AS "compare_and_set_candidate_updated_at", cte_compare_and_set_candidate.compare_and_set_candidate_deleted_at AS "compare_and_set_candidate_deleted_at" FROM cte_compare_and_set_candidate) AS tg_set_candidates ) UPDATE "typegraph_nodes" SET "props" = json_set("props", '$."name"', json(?)), "updated_at" = ?, "version" = "version" + 1 WHERE "typegraph_nodes"."deleted_at" IS NULL AND json_type("props", '$."name"') = 'text' AND json_extract("props", '$."name"') = ? AND ("typegraph_nodes"."graph_id", "typegraph_nodes"."kind", "typegraph_nodes"."id") IN ( SELECT "tg_set_keys"."tg_set_key_graph_id", "tg_set_keys"."tg_set_key_kind", "tg_set_keys"."tg_set_key_id" FROM "tg_set_keys" ) RETURNING *
     ["<graph1>","Item","<graph1>","Item","<timestamp>","<timestamp>","item-a","\"swapped\"","<timestamp>","item-a"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook bulk-end compareAndSet node:Item affected=1
 => ok applied
@@ -504,10 +446,8 @@ sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_sche
     ["<graph1>"]
 sql WITH "tg_set_keys" AS MATERIALIZED ( SELECT DISTINCT CAST(? AS TEXT) AS "tg_set_key_graph_id", CAST(? AS TEXT) AS "tg_set_key_kind", tg_set_candidates."update_candidate_id" COLLATE BINARY AS "tg_set_key_id" FROM ( SELECT "update_candidate_id" FROM (WITH cte_update_candidate AS ( SELECT id AS update_candidate_id, kind AS update_candidate_kind, props AS update_candidate_props, version AS update_candidate_version, valid_from AS update_candidate_valid_from, valid_to AS update_candidate_valid_to, created_at AS update_candidate_created_at, updated_at AS update_candidate_updated_at, deleted_at AS update_candidate_deleted_at FROM "typegraph_nodes" WHERE graph_id = ? AND kind = ? AND deleted_at IS NULL AND (valid_from IS NULL OR valid_from <= ?) AND (valid_to IS NULL OR valid_to > ?) AND json_extract(props, '$."name"') = ? ) SELECT cte_update_candidate.update_candidate_id AS "update_candidate_id", cte_update_candidate.update_candidate_kind AS "update_candidate_kind", cte_update_candidate.update_candidate_props AS "update_candidate_props", cte_update_candidate.update_candidate_version AS "update_candidate_version", cte_update_candidate.update_candidate_valid_from AS "update_candidate_valid_from", cte_update_candidate.update_candidate_valid_to AS "update_candidate_valid_to", cte_update_candidate.update_candidate_created_at AS "update_candidate_created_at", cte_update_candidate.update_candidate_updated_at AS "update_candidate_updated_at", cte_update_candidate.update_candidate_deleted_at AS "update_candidate_deleted_at" FROM cte_update_candidate) AS "update_branch_0" ) AS tg_set_candidates ) UPDATE "typegraph_nodes" SET "props" = json_set("props", '$."name"', json(?)), "updated_at" = ?, "version" = "version" + 1 WHERE "typegraph_nodes"."deleted_at" IS NULL AND ("typegraph_nodes"."graph_id", "typegraph_nodes"."kind", "typegraph_nodes"."id", "typegraph_nodes"."version") IN ( SELECT "tg_set_selected"."graph_id", "tg_set_selected"."kind", "tg_set_selected"."id", "tg_set_selected"."version" FROM "tg_set_keys" JOIN "typegraph_nodes" AS "tg_set_selected" ON "tg_set_selected"."graph_id" = "tg_set_keys"."tg_set_key_graph_id" AND "tg_set_selected"."kind" = "tg_set_keys"."tg_set_key_kind" AND "tg_set_selected"."id" = "tg_set_keys"."tg_set_key_id" ) RETURNING *
     ["<graph1>","Item","<graph1>","Item","<timestamp>","<timestamp>","item-a","\"set-updated\"","<timestamp>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook bulk-end updateWhere node:Item affected=1
 => ok affected=1
@@ -538,10 +478,8 @@ sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "
     ["<graph1>","Item","item-c","<graph1>","Item","item-c","Item","item-c"]
 sql UPDATE "typegraph_nodes" SET "deleted_at" = ? WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ? AND "typegraph_nodes"."deleted_at" IS NULL
     ["<timestamp>","<graph1>","Item","item-c"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end delete node:Item item-c written
 => ok
@@ -581,10 +519,8 @@ sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "
     ["<graph1>","Item","item-c","<graph1>","Item","item-c","Item","item-c"]
 sql UPDATE "typegraph_nodes" SET "deleted_at" = ? WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ? AND "typegraph_nodes"."deleted_at" IS NULL
     ["<timestamp>","<graph1>","Item","item-c"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok
 revision +1
@@ -620,10 +556,8 @@ sql DELETE FROM "typegraph_edge_claims" WHERE ( "graph_id", "axis", "key" ) IN (
     ["<graph1>","link-dead"]
 sql DELETE FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ?
     ["<graph1>","Item","item-c"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end delete node:Item item-c unknown
 => ok
@@ -651,10 +585,8 @@ sql DELETE FROM "typegraph_edge_claims" WHERE ( "graph_id", "axis", "key" ) IN (
     ["<graph1>","link-dead"]
 sql DELETE FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" IN (?) RETURNING "typegraph_nodes"."id"
     ["<graph1>","Item","item-c"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok
 revision +1
@@ -680,10 +612,8 @@ sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_sche
     ["<graph1>"]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") SELECT ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ? FROM "typegraph_nodes" AS "from_node" CROSS JOIN "typegraph_nodes" AS "to_node" WHERE "from_node"."graph_id" = ? AND "from_node"."kind" = ? AND "from_node"."id" = ? AND "from_node"."deleted_at" IS NULL AND "to_node"."graph_id" = ? AND "to_node"."kind" = ? AND "to_node"."id" = ? AND "to_node"."deleted_at" IS NULL RETURNING *
     ["<graph1>","<id1>","link","Item","item-c","Item","item-b","{\"label\":\"fresh\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","Item","item-c","<graph1>","Item","item-b"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end create edge:link <id1> written
 => ok
@@ -698,10 +628,8 @@ sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "
     ["<graph1>","link-new"]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") SELECT ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ? FROM "typegraph_nodes" AS "from_node" CROSS JOIN "typegraph_nodes" AS "to_node" WHERE "from_node"."graph_id" = ? AND "from_node"."kind" = ? AND "from_node"."id" = ? AND "from_node"."deleted_at" IS NULL AND "to_node"."graph_id" = ? AND "to_node"."kind" = ? AND "to_node"."id" = ? AND "to_node"."deleted_at" IS NULL RETURNING *
     ["<graph1>","link-new","link","Item","item-c","Item","item-b","{\"label\":\"fresh\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","Item","item-c","<graph1>","Item","item-b"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end create edge:link link-new written
 => ok
@@ -768,10 +696,8 @@ sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_sche
     ["<graph1>"]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") SELECT ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ? FROM "typegraph_nodes" AS "from_node" CROSS JOIN "typegraph_nodes" AS "to_node" WHERE "from_node"."graph_id" = ? AND "from_node"."kind" = ? AND "from_node"."id" = ? AND "from_node"."deleted_at" IS NULL AND "to_node"."graph_id" = ? AND "to_node"."kind" = ? AND "to_node"."id" = ? AND "to_node"."deleted_at" IS NULL RETURNING *
     ["<graph1>","<id1>","link","Item","item-a","Item","item-b","{\"label\":\"live\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","Item","item-a","<graph1>","Item","item-b"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end create edge:link <id1> written
 => ok
@@ -784,10 +710,8 @@ sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_sche
     ["<graph1>"]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") SELECT ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ? FROM "typegraph_nodes" AS "from_node" CROSS JOIN "typegraph_nodes" AS "to_node" WHERE "from_node"."graph_id" = ? AND "from_node"."kind" = ? AND "from_node"."id" = ? AND "from_node"."deleted_at" IS NULL AND "to_node"."graph_id" = ? AND "to_node"."kind" = ? AND "to_node"."id" = ? AND "to_node"."deleted_at" IS NULL RETURNING *
     ["<graph1>","<id1>","link","Item","item-a","Item","item-c","{\"label\":\"second\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","Item","item-a","<graph1>","Item","item-c"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end create edge:link <id1> written
 => ok
@@ -839,10 +763,8 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "
     ["<graph1>","Item","item-b","item-c"]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ?), (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ?) RETURNING *
     ["<graph1>","<id1>","link","Item","item-c","Item","item-b","{\"label\":\"bulk-1\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","<id2>","link","Item","item-b","Item","item-c","{\"label\":\"bulk-2\"}","<timestamp>","<timestamp>","<timestamp>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok
 revision +1
@@ -867,10 +789,8 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "
     ["<graph1>","Item","item-b","item-c"]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ?), (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ?)
     ["<graph1>","<id1>","link","Item","item-c","Item","item-b","{\"label\":\"bulk-1\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","<id2>","link","Item","item-b","Item","item-c","{\"label\":\"bulk-2\"}","<timestamp>","<timestamp>","<timestamp>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok
 revision +1
@@ -886,10 +806,8 @@ sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "
     ["<graph1>","link-live"]
 sql UPDATE "typegraph_edges" SET "props" = ?, "updated_at" = ? WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" = ? AND "typegraph_edges"."kind" = ? AND "typegraph_edges"."deleted_at" IS NULL RETURNING *
     ["{\"label\":\"renamed\"}","<timestamp>","<graph1>","link-live","link"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end update edge:link link-live written
 => ok
@@ -912,10 +830,8 @@ sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "
     ["<graph1>","link-live"]
 sql UPDATE "typegraph_edges" SET "props" = ?, "updated_at" = ?, "valid_to" = NULL WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" = ? AND "typegraph_edges"."kind" = ? AND "typegraph_edges"."deleted_at" IS NULL RETURNING *
     ["{\"label\":\"renamed\"}","<timestamp>","<graph1>","link-live","link"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end update edge:link link-live written
 => ok
@@ -945,12 +861,8 @@ sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "
     ["<graph1>","link-new"]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ?) RETURNING *
     ["<graph1>","link-new","link","Item","item-c","Item","item-b","{\"label\":\"new\"}","<timestamp>","<timestamp>","<timestamp>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = revision
-    ["<graph1>",0,"<timestamp>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" = ?
@@ -961,12 +873,8 @@ sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "
     ["<graph1>","link-live"]
 sql UPDATE "typegraph_edges" SET "props" = ?, "updated_at" = ? WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" = ? AND "typegraph_edges"."kind" = ? AND "typegraph_edges"."from_kind" = ? AND "typegraph_edges"."from_id" = ? AND "typegraph_edges"."to_kind" = ? AND "typegraph_edges"."to_id" = ? AND "typegraph_edges"."deleted_at" IS NULL RETURNING *
     ["{\"label\":\"second\"}","<timestamp>","<graph1>","link-live","link","Item","item-a","Item","item-b"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = revision
-    ["<graph1>",0,"<timestamp>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",3,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok
 revision +2
@@ -983,24 +891,16 @@ sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "
     ["<graph1>","link-new"]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ?) RETURNING *
     ["<graph1>","link-new","link","Item","item-c","Item","item-b","{\"label\":\"new\"}","<timestamp>","<timestamp>","<timestamp>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = revision
-    ["<graph1>",0,"<timestamp>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" IN (?)
     ["<graph1>","link-live"]
 sql UPDATE "typegraph_edges" SET "props" = ?, "updated_at" = ? WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" = ? AND "typegraph_edges"."kind" = ? AND "typegraph_edges"."from_kind" = ? AND "typegraph_edges"."from_id" = ? AND "typegraph_edges"."to_kind" = ? AND "typegraph_edges"."to_id" = ? AND "typegraph_edges"."deleted_at" IS NULL RETURNING *
     ["{\"label\":\"upserted\"}","<timestamp>","<graph1>","link-live","link","Item","item-a","Item","item-b"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = revision
-    ["<graph1>",0,"<timestamp>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",3,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok
 revision +2
@@ -1014,10 +914,8 @@ sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_sche
     ["<graph1>"]
 sql UPDATE "typegraph_edges" SET "deleted_at" = ? WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" = ? AND "typegraph_edges"."kind" = ? AND "typegraph_edges"."deleted_at" IS NULL
     ["<timestamp>","<graph1>","link-live","link"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end delete edge:link link-live unknown
 => ok
@@ -1031,10 +929,8 @@ sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "
     ["<graph1>","link-live","link-dead"]
 sql UPDATE "typegraph_edges" SET "deleted_at" = ? WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" IN (?) AND "typegraph_edges"."kind" = ? AND "typegraph_edges"."deleted_at" IS NULL
     ["<timestamp>","<graph1>","link-live","link"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok
 revision +1
@@ -1058,10 +954,8 @@ sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_sche
     ["<graph1>"]
 sql DELETE FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" = ? AND "typegraph_edges"."kind" = ? RETURNING "typegraph_edges"."id"
     ["<graph1>","link-live","link"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end delete edge:link link-live unknown
 => ok
@@ -1075,10 +969,8 @@ sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "
     ["<graph1>","link-live","link-dead","link-missing"]
 sql DELETE FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" IN (?, ?) AND "typegraph_edges"."kind" = ? RETURNING "typegraph_edges"."id"
     ["<graph1>","link-live","link-dead","link"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok
 revision +1
@@ -1104,10 +996,8 @@ sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "
     ["<graph1>","link","Item","item-c","Item","item-b"]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") SELECT ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ? FROM "typegraph_nodes" AS "from_node" CROSS JOIN "typegraph_nodes" AS "to_node" WHERE "from_node"."graph_id" = ? AND "from_node"."kind" = ? AND "from_node"."id" = ? AND "from_node"."deleted_at" IS NULL AND "to_node"."graph_id" = ? AND "to_node"."kind" = ? AND "to_node"."id" = ? AND "to_node"."deleted_at" IS NULL RETURNING *
     ["<graph1>","<id1>","link","Item","item-c","Item","item-b","{\"label\":\"fresh\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","Item","item-c","<graph1>","Item","item-b"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end create edge:link <id1> written
 => ok created
@@ -1124,10 +1014,8 @@ sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "
     ["<graph1>","link","Item","item-a","Item","item-b"]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") SELECT ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ? FROM "typegraph_nodes" AS "from_node" CROSS JOIN "typegraph_nodes" AS "to_node" WHERE "from_node"."graph_id" = ? AND "from_node"."kind" = ? AND "from_node"."id" = ? AND "from_node"."deleted_at" IS NULL AND "to_node"."graph_id" = ? AND "to_node"."kind" = ? AND "to_node"."id" = ? AND "to_node"."deleted_at" IS NULL RETURNING *
     ["<graph1>","<id1>","link","Item","item-a","Item","item-b","{\"label\":\"other\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","Item","item-a","<graph1>","Item","item-b"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end create edge:link <id1> written
 => ok created
@@ -1147,16 +1035,10 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "
     ["<graph1>","Item","item-b","item-c"]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ?) RETURNING *
     ["<graph1>","<id1>","link","Item","item-c","Item","item-b","{\"label\":\"fresh\"}","<timestamp>","<timestamp>","<timestamp>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = revision
-    ["<graph1>",0,"<timestamp>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",3,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok found,created
 revision +2
@@ -1194,10 +1076,8 @@ sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "
     ["<graph1>","link-live"]
 sql UPDATE "typegraph_edges" SET "props" = ?, "updated_at" = ? WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" = ? AND "typegraph_edges"."kind" = ? AND "typegraph_edges"."from_kind" = ? AND "typegraph_edges"."from_id" = ? AND "typegraph_edges"."to_kind" = ? AND "typegraph_edges"."to_id" = ? AND "typegraph_edges"."deleted_at" IS NULL RETURNING *
     ["{\"label\":\"renamed\"}","<timestamp>","<graph1>","link-live","link","Item","item-a","Item","item-b"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok updated
 revision +1
@@ -1216,10 +1096,8 @@ sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "
     ["<graph1>","link-live"]
 sql UPDATE "typegraph_edges" SET "props" = ?, "updated_at" = ? WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" = ? AND "typegraph_edges"."kind" = ? AND "typegraph_edges"."from_kind" = ? AND "typegraph_edges"."from_id" = ? AND "typegraph_edges"."to_kind" = ? AND "typegraph_edges"."to_id" = ? AND "typegraph_edges"."deleted_at" IS NULL RETURNING *
     ["{\"label\":\"renamed\"}","<timestamp>","<graph1>","link-live","link","Item","item-a","Item","item-b"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok updated
 revision +1
@@ -1238,10 +1116,8 @@ sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "
     ["<graph1>","link-live"]
 sql UPDATE "typegraph_edges" SET "props" = ?, "updated_at" = ? WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" = ? AND "typegraph_edges"."kind" = ? AND "typegraph_edges"."from_kind" = ? AND "typegraph_edges"."from_id" = ? AND "typegraph_edges"."to_kind" = ? AND "typegraph_edges"."to_id" = ? AND "typegraph_edges"."deleted_at" IS NULL RETURNING *
     ["{\"label\":\"live\"}","<timestamp>","<graph1>","link-live","link","Item","item-a","Item","item-b"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok updated
 revision +1
@@ -1278,10 +1154,8 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "
     ["<graph1>","Item","item-a","item-c"]
 sql UPDATE "typegraph_edges" SET "props" = ?, "updated_at" = ?, "deleted_at" = NULL WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" = ? AND "typegraph_edges"."kind" = ? AND "typegraph_edges"."from_kind" = ? AND "typegraph_edges"."from_id" = ? AND "typegraph_edges"."to_kind" = ? AND "typegraph_edges"."to_id" = ? RETURNING *
     ["{\"label\":\"dead\"}","<timestamp>","<graph1>","link-dead","link","Item","item-c","Item","item-a"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok resurrected
 revision +1
@@ -1302,10 +1176,8 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "
     ["<graph1>","Item","item-a","item-c"]
 sql UPDATE "typegraph_edges" SET "props" = ?, "updated_at" = ?, "deleted_at" = NULL WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" = ? AND "typegraph_edges"."kind" = ? AND "typegraph_edges"."from_kind" = ? AND "typegraph_edges"."from_id" = ? AND "typegraph_edges"."to_kind" = ? AND "typegraph_edges"."to_id" = ? RETURNING *
     ["{\"label\":\"dead\"}","<timestamp>","<graph1>","link-dead","link","Item","item-c","Item","item-a"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok resurrected
 revision +1
@@ -1324,12 +1196,8 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "
     ["<graph1>","Item","item-a","item-c"]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ?) RETURNING *
     ["<graph1>","<id1>","link","Item","item-c","Item","item-b","{\"label\":\"fresh\"}","<timestamp>","<timestamp>","<timestamp>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = revision
-    ["<graph1>",0,"<timestamp>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" IN (?, ?)
@@ -1340,16 +1208,10 @@ sql UPDATE "typegraph_edges" SET "props" = ?, "updated_at" = ? WHERE "typegraph_
     ["{\"label\":\"live\"}","<timestamp>","<graph1>","link-live","link","Item","item-a","Item","item-b"]
 sql UPDATE "typegraph_edges" SET "props" = ?, "updated_at" = ?, "deleted_at" = NULL WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" = ? AND "typegraph_edges"."kind" = ? AND "typegraph_edges"."from_kind" = ? AND "typegraph_edges"."from_id" = ? AND "typegraph_edges"."to_kind" = ? AND "typegraph_edges"."to_id" = ? RETURNING *
     ["{\"label\":\"dead\"}","<timestamp>","<graph1>","link-dead","link","Item","item-c","Item","item-a"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = revision
-    ["<graph1>",0,"<timestamp>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",3,"<timestamp>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",4,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok updated,resurrected,created
 revision +3
@@ -1368,12 +1230,8 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "
     ["<graph1>","Item","item-a","item-c"]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ?) RETURNING *
     ["<graph1>","<id1>","link","Item","item-c","Item","item-b","{\"label\":\"fresh\"}","<timestamp>","<timestamp>","<timestamp>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = revision
-    ["<graph1>",0,"<timestamp>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql UPDATE "typegraph_nodes" SET graph_id = graph_id WHERE 0
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = ? AND "typegraph_schema_versions"."is_active" = 1
     ["<graph1>"]
@@ -1385,16 +1243,10 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "
     ["<graph1>","Item","item-a","item-c"]
 sql UPDATE "typegraph_edges" SET "props" = ?, "updated_at" = ?, "deleted_at" = NULL WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" = ? AND "typegraph_edges"."kind" = ? AND "typegraph_edges"."from_kind" = ? AND "typegraph_edges"."from_id" = ? AND "typegraph_edges"."to_kind" = ? AND "typegraph_edges"."to_id" = ? RETURNING *
     ["{\"label\":\"dead\"}","<timestamp>","<graph1>","link-dead","link","Item","item-c","Item","item-a"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = revision
-    ["<graph1>",0,"<timestamp>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",3,"<timestamp>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",4,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 => ok found,resurrected,created
 revision +3
@@ -1439,10 +1291,8 @@ sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "
     ["<graph1>","link-imported"]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ?)
     ["<graph1>","link-imported","link","Item","item-imported","Item","item-b","{\"label\":\"imported\"}","<timestamp>","<timestamp>","<timestamp>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 sql PRAGMA analysis_limit = 1000
 sql ANALYZE "typegraph_nodes"
@@ -1497,10 +1347,8 @@ sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "
     ["<graph1>","<id1>"]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ?) RETURNING *
     ["<graph1>","<id1>","link","Item","item-c","Item","item-branched","{\"label\":\"branched\"}","<timestamp>","<timestamp>","<timestamp>"]
-sql SELECT clock.graph_id AS clock_graph_id, clock.revision, clock.recorded_at, origins.graph_id AS origin_graph_id, origins.origin FROM (SELECT 1) seed LEFT JOIN "typegraph_recorded_clock" clock ON clock.graph_id = ? LEFT JOIN "typegraph_revision_origins" origins ON origins.graph_id = ?
-    ["<graph1>","<graph1>"]
-sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) VALUES (?, ?, ?) ON CONFLICT (graph_id) DO UPDATE SET revision = excluded.revision, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision < excluded.revision
-    ["<graph1>",2,"<timestamp>"]
+sql INSERT INTO "typegraph_recorded_clock" (graph_id, revision, recorded_at) SELECT owner.graph_id, 1, ? FROM "typegraph_revision_origins" owner WHERE owner.graph_id = ? AND owner.origin <> '' ON CONFLICT (graph_id) DO UPDATE SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = excluded.recorded_at WHERE "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND "typegraph_recorded_clock".recorded_at <= excluded.recorded_at AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, ( SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ? ) AS origin
+    ["<timestamp>","<graph1>","<graph1>"]
 sql COMMIT
 hook end create node:Item item-branched written
 => ok merged nodes=1 edges=1

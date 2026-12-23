@@ -170,7 +170,8 @@ type StoreFlavor = "history" | "revisionTracking" | "schemaManaged";
  * The node create is the graph's first commit. Its clock advance finds no
  * origin, declines, and the lock, read and write sequence runs after it. Every
  * later commit advances the clock in one statement, and a history store's
- * anchor and history rows go with it.
+ * anchor and history rows go with it. The statement that takes a history
+ * store's graph lock also reports the isolation capture requires.
  *
  * The node's kind declares a unique constraint. The update's patch states no
  * field the constraint reads, so it issues no claim statement (the count is
@@ -179,11 +180,11 @@ type StoreFlavor = "history" | "revisionTracking" | "schemaManaged";
  */
 const STATEMENTS_WITHOUT_A_FENCE_ROW = {
   history: {
-    nodeCreate: 12,
-    nodeUpdate: 5,
-    unconstrainedEdgeCreate: 4,
-    cardinalityEdgeCreate: 4,
-    nodeDelete: 8,
+    nodeCreate: 11,
+    nodeUpdate: 4,
+    unconstrainedEdgeCreate: 3,
+    cardinalityEdgeCreate: 3,
+    nodeDelete: 7,
   },
   revisionTracking: {
     nodeCreate: 8,
