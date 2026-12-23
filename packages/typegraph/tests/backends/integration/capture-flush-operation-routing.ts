@@ -62,6 +62,7 @@ const RECORDED_MEMBERS = [
   "getNode",
   "getActiveSchema",
   "lockSchemaVersionForWrite",
+  "lockSchemaVersionAndGraphWrite",
 ] as const;
 
 type Routing = Readonly<{
@@ -164,14 +165,17 @@ function isGraphWriteLock(call: RoutedCall): boolean {
   return call.text.includes(RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE);
 }
 
-/** The recorded-capture isolation check: an isolation read and no lock. */
+/** A statement that only reads the isolation, which the graph lock reports. */
 function isIsolationCheck(call: RoutedCall): boolean {
   return call.text.includes("transaction_isolation") && !isGraphWriteLock(call);
 }
 
 /** The schema-version lock a schema-managed write takes. */
 function isSchemaLock(call: RoutedCall): boolean {
-  return call.member === "lockSchemaVersionForWrite";
+  return (
+    call.member === "lockSchemaVersionForWrite" ||
+    call.member === "lockSchemaVersionAndGraphWrite"
+  );
 }
 
 /** A capture flush statement: one that writes a recorded node version. */
@@ -241,8 +245,8 @@ export function registerCaptureFlushOperationRoutingIntegrationTests(
           writesOfTheSession: writes.map(
             (session) => session === routing.sessions[0],
           ),
-          // The overlay's isolation check, on PostgreSQL.
-          isolation: sessionsRouted(routing, "setup", isIsolationCheck),
+          // The overlay opens and sends nothing before the callback.
+          setup: sessionsRouted(routing, "setup"),
           callback: sessionsRouted(routing, "callback"),
           flush: sessionsRouted(routing, "after callback"),
           flushWrites: sessionsRouted(
@@ -253,7 +257,7 @@ export function registerCaptureFlushOperationRoutingIntegrationTests(
           recorded: outcome.receipt.recorded !== undefined,
         }).toEqual({
           sessions: 1,
-          isolation: store.backend.dialect === "postgres" ? [0] : [],
+          setup: [],
           writesOfTheSession: writes.map(() => true),
           // The write goes through its operation of that session, which hands
           // out the capture surface the overlay bound it over.
@@ -320,22 +324,16 @@ export function registerCaptureFlushOperationRoutingIntegrationTests(
           writesOfTheSession: writes.map(
             (session) => session === routing.sessions[0],
           ),
-          // The isolation check and the graph lock (statements on PostgreSQL,
-          // the writer slot on SQLite) and the schema lock.
+          // The schema lock and the graph lock (the writer slot on SQLite).
           before: sessionsRouted(routing, "before callback"),
-          // The isolation check, on PostgreSQL, and the schema lock.
+          // No statement of its own, on PostgreSQL, for the isolation: the
+          // one that takes both locks reports it.
           isolation: sessionsRouted(
             routing,
             "before callback",
             isIsolationCheck,
           ),
           schemaLock: sessionsRouted(routing, "before callback", isSchemaLock),
-          // The recorded graph lock's own statement, on PostgreSQL.
-          graphLock: sessionsRouted(
-            routing,
-            "before callback",
-            isGraphWriteLock,
-          ),
           callback: sessionsRouted(routing, "callback"),
           // The capture flush.
           flush: sessionsRouted(routing, "after callback"),
@@ -349,9 +347,8 @@ export function registerCaptureFlushOperationRoutingIntegrationTests(
           sessions: 1,
           writesOfTheSession: writes.map(() => true),
           before: [0],
-          isolation: backend.dialect === "postgres" ? [0] : [],
+          isolation: [],
           schemaLock: [0],
-          graphLock: backend.dialect === "postgres" ? [0] : [],
           callback: [0],
           flush: [0],
           flushWrites: [0],
@@ -417,7 +414,7 @@ export function registerCaptureFlushOperationRoutingIntegrationTests(
           sessions: 1,
           operations: 1,
           write: [0],
-          isolation: store.backend.dialect === "postgres" ? [0] : [],
+          isolation: [],
           flushWrites: [0],
           members: true,
         });

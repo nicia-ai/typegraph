@@ -129,6 +129,13 @@ export function deferNativeHandle(
   return { ...options, nativeHandle: INTERNAL_DEFERRED_NATIVE_HANDLE };
 }
 
+/** Whether `options` defers the release ({@link deferNativeHandle}). */
+export function defersNativeHandle(
+  options: InternalTransactionOptions | undefined,
+): boolean {
+  return options?.nativeHandle === INTERNAL_DEFERRED_NATIVE_HANDLE;
+}
+
 /**
  * The native handle a `transactionWithNative` callback receives: released
  * now, unless the caller deferred the release ({@link deferNativeHandle}).
@@ -137,9 +144,9 @@ export function nativeHandleForCallback<T>(
   nativeTransaction: T,
   options: InternalTransactionOptions | undefined,
 ): T {
-  return options?.nativeHandle === INTERNAL_DEFERRED_NATIVE_HANDLE ?
-      nativeTransaction
-    : releaseNativeTransaction(nativeTransaction);
+  return defersNativeHandle(options) ? nativeTransaction : (
+      releaseNativeTransaction(nativeTransaction)
+    );
 }
 
 /**

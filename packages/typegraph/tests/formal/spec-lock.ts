@@ -50,6 +50,10 @@ export const SPEC_SOURCES = {
     "src/backend/drizzle/execution/sqlite-execution.ts",
     "src/backend/drizzle/execution/statement-queue.ts",
   ],
+  MarkedCommit: [
+    "src/backend/drizzle/execution/postgres-commit-outcome.ts",
+    "src/backend/drizzle/execution/postgres-control-fusion.ts",
+  ],
   // The lock order is spread over files that mostly do other things
   // (`write-transaction.ts`, `postgres.ts`).
   // These files own the modeled lock decisions directly: the shared `(kind, id)`

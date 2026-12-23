@@ -12,7 +12,10 @@ import {
   refuseFenceSqlSessionFactUnavailable,
   resolveFenceStatements,
 } from "../../backend/capabilities/write-fence";
-import { normalizeGraphCommandIsolation } from "../../backend/command-contract";
+import {
+  type GraphCommandIsolation,
+  normalizeGraphCommandIsolation,
+} from "../../backend/command-contract";
 import {
   type GraphBackend,
   type TransactionOptions,
@@ -156,12 +159,27 @@ export async function assertRecordedCaptureTransactionIsolation(
   const rows = await target.execute<IsolationRow>(
     asCompiledRowsSql(resolveFenceStatements(target.fenceSql).isolationFact()),
   );
-  const isolationLevel = normalizeGraphCommandIsolation(
-    rows[0]?.transaction_isolation,
+  assertRecordedCaptureIsolation(
+    normalizeGraphCommandIsolation(rows[0]?.transaction_isolation),
   );
-  if (isolationLevel === "read_committed") return;
+}
 
-  throw unsupportedPostgresIsolationError(isolationLevel);
+/** Whether capture on `dialect` depends on the session's isolation. */
+export function recordedCaptureNeedsIsolationEvidence(
+  dialect: SqlDialect,
+): boolean {
+  return RECORDED_ISOLATION_REQUIRES_POSTGRES_CHECK[dialect];
+}
+
+/**
+ * THE refusal of recorded capture on a session at `isolation`, an isolation
+ * that session itself reported, whichever statement reported it.
+ */
+export function assertRecordedCaptureIsolation(
+  isolation: GraphCommandIsolation,
+): void {
+  if (isolation === "read_committed") return;
+  throw unsupportedPostgresIsolationError(isolation);
 }
 
 /**

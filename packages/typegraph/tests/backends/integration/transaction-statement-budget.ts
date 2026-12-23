@@ -280,11 +280,10 @@ const BUDGETS = {
       lockSchemaVersionForWrite: 1,
     },
     postgres: {
-      execute: 5,
-      "execute:graph-write-lock": 1,
+      execute: 4,
       executeStatement: 4,
       insertNode: 10,
-      lockSchemaVersionForWrite: 1,
+      lockSchemaVersionAndGraphWrite: 1,
     },
   },
   "owned capture on an adapter store": {
@@ -295,7 +294,7 @@ const BUDGETS = {
       lockSchemaVersionForWrite: 1,
     },
     postgres: {
-      execute: 5,
+      execute: 4,
       executeStatement: 4,
       insertNode: 10,
       lockSchemaVersionAndGraphWrite: 1,

@@ -218,6 +218,7 @@ import {
 } from "../native-transaction-handle";
 import {
   deferNativeHandle,
+  defersNativeHandle,
   guardNativeTransactionSavepoint,
   nativeHandleForCallback,
   releaseNativeTransaction,
@@ -1465,11 +1466,15 @@ function registerRootQueue(
  * a read is in flight there, and recorded as running in `db`'s native
  * transaction. `tests/root-savepoint-unit-ratchet.test.ts` holds every other
  * Drizzle transaction opener in this package to a named exemption.
+ *
+ * `openOn` is what a BEGIN is sent through: `db`, or a view of the same
+ * database that adds to it.
  */
 function openPostgresEngineTransaction<T>(
   db: AnyPgDatabase,
   body: (tx: AnyPgTransaction) => Promise<T>,
   config?: PgTransactionConfig,
+  openOn = db,
 ): Promise<T> {
   const run = (tx: AnyPgTransaction) =>
     getPinnedPgliteTransaction(tx) === undefined ?
@@ -1477,7 +1482,7 @@ function openPostgresEngineTransaction<T>(
     : body(tx);
   if (!isPostgresTransactionHandle(db)) {
     return runConnectionFrame(rootQueues.get(db)?.queue, () =>
-      openDatabaseTransaction(db, run, config),
+      openDatabaseTransaction(openOn, run, config),
     );
   }
   // A savepoint takes no transaction config: Drizzle's nested transaction
@@ -2738,9 +2743,12 @@ function buildPostgresEngineProfileInternal(
      * transaction-scoped backend declares no such evidence: its
      * `db.transaction` opens a savepoint on the enclosing transaction, whose
      * outcome is decided by whoever opened that transaction.
+     *
+     * `releasesHandle` states that `body` always hands the raw handle out.
      */
     function openCommittingTransaction<T>(
       config: PgTransactionConfig | undefined,
+      releasesHandle: boolean,
       body: (tx: AnyPgTransaction) => Promise<T>,
     ): Promise<T> {
       if (capabilities.execution.commitOutcome !== "commit-reply") {
@@ -2748,9 +2756,14 @@ function buildPostgresEngineProfileInternal(
       }
       return runMarkedPostgresTransaction(
         db,
-        (markedBody) => openPostgresEngineTransaction(db, markedBody, config),
-        (error) => isSerializationFailure(error, ctx.self()),
+        (database, markedBody) =>
+          openPostgresEngineTransaction(db, markedBody, config, database),
         body,
+        {
+          isConflict: (error) => isSerializationFailure(error, ctx.self()),
+          fusesControl: isFirstParty,
+          releasesHandle,
+        },
       );
     }
 
@@ -3005,7 +3018,7 @@ function buildPostgresEngineProfileInternal(
           SCHEMA_WRITE_ADVISORY_FENCE_TRANSACTION
         : undefined;
       const attempt = (): Promise<T> =>
-        openCommittingTransaction(transactionConfig, async (tx) => {
+        openCommittingTransaction(transactionConfig, false, async (tx) => {
           await acquireSchemaWriteFence(tx, graphId, fence, {
             kind: "read-with-lock",
           });
@@ -3144,11 +3157,7 @@ function buildPostgresEngineProfileInternal(
           },
         );
       }
-      assertAdoptedDialect(
-        externalTx,
-        isPostgresTransactionHandle,
-        "postgres",
-      );
+      assertAdoptedDialect(externalTx, isPostgresTransactionHandle, "postgres");
       assertNativeAdoptionLive(
         postgresNativeHandle(externalTx, serializedResource),
       );
@@ -3168,9 +3177,9 @@ function buildPostgresEngineProfileInternal(
       // last (`holdBindingMembers`).
       const adopted = bindTransactionBackend(externalTx, false).backend;
       const held = holdBindingMembers(adopted, forStore);
-      return held === adopted ?
-          adopted
-        : carryAtomicMutationSessionRegistration(adopted, held);
+      return held === adopted ? adopted : (
+          carryAtomicMutationSessionRegistration(adopted, held)
+        );
     }
 
     const publicAdoptTransaction = (externalTx: AnyPgTransaction) =>
@@ -3259,7 +3268,8 @@ function buildPostgresEngineProfileInternal(
               }
             : undefined;
 
-          return openCommittingTransaction(txConfig, async (tx) => {
+          const releases = !defersNativeHandle(options);
+          return openCommittingTransaction(txConfig, releases, async (tx) => {
             const { backend: txBackend, drainAndClose } =
               bindTransactionBackend(
                 tx,

@@ -13,6 +13,7 @@ import {
   graphCommandCoordinationAcquisition,
   mintGraphCommandCoordination,
   normalizeGraphCommandIsolation,
+  readConditionalGraphWriteFenceAcquisition,
   readGraphWriteFenceAcquisition,
 } from "../../backend/command-contract";
 import { isBackendDerivedFrom } from "../../backend/derive-backend";
@@ -59,10 +60,17 @@ import {
 } from "../native-transaction-state";
 import {
   isSessionStatementSurface,
+  type OperationBackend,
+  type StatementBackend,
   type TransactionSession,
 } from "../operation-scope";
 import { recordedAnchorOwner } from "../recorded-anchor-origin";
-import { executeStatement } from "./guards";
+import {
+  assertRecordedCaptureIsolation,
+  assertRecordedCaptureTransactionIsolation,
+  executeStatement,
+  recordedCaptureNeedsIsolationEvidence,
+} from "./guards";
 
 type ClockRow = Readonly<{ recorded_at: unknown; revision: unknown }>;
 type RecordedClockParts = Readonly<{ recordedAt: string; revision: number }>;
@@ -312,6 +320,9 @@ export function uncapturedGraphWriteLock(): GraphWriteLock {
 const GRAPH_LOCK_MEMO_OWNER: unique symbol = Symbol(
   "typegraph.recordedGraphLockMemoOwner",
 );
+const CAPTURE_ISOLATION_EVIDENCE: unique symbol = Symbol(
+  "typegraph.captureIsolationEvidence",
+);
 
 /**
  * Per-transaction memo of graphs whose advisory lock is already held.
@@ -355,17 +366,113 @@ export type RecordedGraphLockMemo = Map<
   Promise<GraphWriteFenceAcquisition>
 >;
 
+/** Whether the memo's session has been seen at an isolation capture admits. */
+interface CaptureIsolationEvidence {
+  observed: boolean;
+}
+
 /** A memo as {@link ownGraphLockMemo} reads its owner. */
 type OwnedGraphLockMemo = RecordedGraphLockMemo &
-  Readonly<{ [GRAPH_LOCK_MEMO_OWNER]?: TransactionSession }>;
+  Readonly<{
+    [GRAPH_LOCK_MEMO_OWNER]?: TransactionSession;
+    [CAPTURE_ISOLATION_EVIDENCE]?: CaptureIsolationEvidence;
+  }>;
 
-/** A new memo, bound to `session`, the transaction session it serves. */
+/**
+ * A new memo, bound to `session`, the transaction session it serves.
+ *
+ * It also carries that session's isolation evidence. A capture scope may only
+ * write at read committed, and the statement that takes the graph lock reports
+ * the isolation of the session it ran on, so the memo judges each acquisition
+ * before recording it: no write frame ever works under a lock whose session
+ * capture must refuse. `isolationObserved` states that the opener already
+ * judged the session with a statement of its own. The fact is the
+ * transaction's, not a savepoint's: PostgreSQL refuses to change the isolation
+ * once a statement has run, so no rollback withdraws it.
+ */
 export function createRecordedGraphLockMemo(
   session: TransactionSession,
+  isolationObserved = false,
 ): RecordedGraphLockMemo {
   const memo: RecordedGraphLockMemo = new Map();
   Object.defineProperty(memo, GRAPH_LOCK_MEMO_OWNER, { value: session });
+  Object.defineProperty(memo, CAPTURE_ISOLATION_EVIDENCE, {
+    value: { observed: isolationObserved } satisfies CaptureIsolationEvidence,
+  });
   return memo;
+}
+
+type CaptureIsolationTarget = Pick<
+  GraphBackend,
+  "dialect" | "execute" | "fenceSql"
+>;
+
+/**
+ * Whether the graph lock a capture scope takes on `target` before its first
+ * write reports the session's isolation, so its opener owes no statement of
+ * its own for it. A serialized fence takes no statement to report it in.
+ */
+export function graphLockReportsIsolation(
+  target: Pick<GraphBackend, "capabilities" | "dialect">,
+): boolean {
+  if (!recordedCaptureNeedsIsolationEvidence(target.dialect)) return true;
+  const { kind } = resolveWriteFencePlan(target);
+  return kind === "lock" || kind === "row";
+}
+
+/** Whether the scope `memo` belongs to still owes its isolation evidence. */
+export function owesCaptureIsolationEvidence(
+  target: Pick<GraphBackend, "dialect">,
+  memo: OwnedGraphLockMemo,
+): boolean {
+  return (
+    recordedCaptureNeedsIsolationEvidence(target.dialect) &&
+    memo[CAPTURE_ISOLATION_EVIDENCE]?.observed !== true
+  );
+}
+
+/**
+ * Requires the isolation evidence of the scope `memo` belongs to, reading it
+ * with a statement of its own only when no acquisition supplied it. For work
+ * of a capture scope that is not preceded by a graph lock taken into the memo.
+ */
+export function ensureCaptureIsolationEvidence(
+  target: StatementBackend,
+  memo: OwnedGraphLockMemo,
+): Promise<void> {
+  return readOwedIsolationEvidence(target, memo);
+}
+
+async function readOwedIsolationEvidence(
+  target: CaptureIsolationTarget,
+  memo: OwnedGraphLockMemo,
+): Promise<void> {
+  if (!owesCaptureIsolationEvidence(target, memo)) return;
+  await assertRecordedCaptureTransactionIsolation(target);
+  const evidence = memo[CAPTURE_ISOLATION_EVIDENCE];
+  if (evidence !== undefined) evidence.observed = true;
+}
+
+/**
+ * `acquisition`, once the session that made it is known to be at an isolation
+ * capture admits; refused otherwise. An acquisition that reports no isolation
+ * (a fence that spells none) says nothing either way and is followed by the
+ * standalone read.
+ */
+async function admitCaptureAcquisition(
+  target: CaptureIsolationTarget,
+  memo: OwnedGraphLockMemo,
+  acquisition: GraphWriteFenceAcquisition,
+): Promise<GraphWriteFenceAcquisition> {
+  if (!owesCaptureIsolationEvidence(target, memo)) return acquisition;
+  if (acquisition.isolation === "unknown") {
+    await readOwedIsolationEvidence(target, memo);
+    return acquisition;
+  }
+  assertRecordedCaptureIsolation(acquisition.isolation);
+  const evidence = memo[CAPTURE_ISOLATION_EVIDENCE];
+  if (evidence !== undefined) evidence.observed = true;
+  return acquisition;
 }
 
 /**
@@ -406,14 +513,16 @@ function ownGraphLockMemo(
  * be an in-flight acquisition whose rejection must retain the ordinary
  * eviction/error semantics.
  */
-export function memoizeAcquiredRecordedGraphWriteLock(
-  target: Pick<GraphBackend, "dialect">,
+export async function memoizeAcquiredRecordedGraphWriteLock(
+  target: StatementBackend,
   graphLocks: RecordedGraphLockMemo | undefined,
   graphId: string,
   acquisition: GraphWriteFenceAcquisition,
-): void {
+): Promise<void> {
   const memo = ownGraphLockMemo(target, graphId, graphLocks);
-  if (memo === undefined || memo.has(graphId)) return;
+  if (memo === undefined) return;
+  await admitCaptureAcquisition(target, memo, acquisition);
+  if (memo.has(graphId)) return;
   memo.set(graphId, Promise.resolve(acquisition));
 }
 
@@ -452,7 +561,7 @@ export async function acquiringGraphWriteFence<T>(
 
 type GraphWriteFenceTarget = Pick<
   GraphBackend,
-  "capabilities" | "commands" | "dialect" | "execute"
+  "capabilities" | "commands" | "dialect" | "execute" | "fenceSql"
 >;
 
 type KeyedGraphWriteFence = Extract<WriteFencePlan, { kind: "lock" | "row" }>;
@@ -528,24 +637,65 @@ export async function lockRecordedGraphWrite(
 ): Promise<GraphWriteLock> {
   const fence = keyedRecordedGraphFence(target, "recorded graph write");
   if (fence === undefined) return uncapturedGraphWriteLock();
-  const memo = ownGraphLockMemo(target, graphId, graphLocks);
-  const acquire = (): Promise<GraphWriteFenceAcquisition> =>
+  return lockRecordedGraphWriteWith(target, graphId, graphLocks, () =>
     executeGraphWriteFenceStatement(
       target,
       fence.sql.acquireKeyedWithIsolation(
         RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE,
         graphId,
       ),
+    ),
+  );
+}
+
+/**
+ * {@link lockRecordedGraphWrite} for a capture scope on a transaction its
+ * caller owns, which outlives a refusal: a session at an isolation capture
+ * refuses is refused with no lock taken on it. One statement where the fence
+ * can decline to acquire; otherwise the isolation is read first.
+ */
+export async function lockRecordedGraphWriteOfAdoption(
+  target: OperationBackend,
+  graphId: string,
+  graphLocks: RecordedGraphLockMemo,
+): Promise<GraphWriteLock> {
+  const fence = keyedRecordedGraphFence(target, "recorded graph write");
+  const conditional = fence?.sql.acquireKeyedAtReadCommitted;
+  if (conditional === undefined) {
+    await ensureCaptureIsolationEvidence(target, graphLocks);
+    return lockRecordedGraphWrite(target, graphId, graphLocks);
+  }
+  return lockRecordedGraphWriteWith(target, graphId, graphLocks, async () => {
+    const rows = await acquiringGraphWriteFence(target, () =>
+      target.execute<Readonly<Record<string, unknown>>>(
+        asCompiledRowsSql(
+          conditional(RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE, graphId),
+        ),
+      ),
     );
+    return readConditionalGraphWriteFenceAcquisition(rows[0]);
+  });
+}
+
+async function lockRecordedGraphWriteWith(
+  target: GraphWriteFenceTarget,
+  graphId: string,
+  graphLocks: RecordedGraphLockMemo | undefined,
+  acquire: () => Promise<GraphWriteFenceAcquisition>,
+): Promise<GraphWriteLock> {
+  const memo = ownGraphLockMemo(target, graphId, graphLocks);
   if (memo === undefined) {
     return acquiredGraphWriteLock(target, graphId, await acquire(), undefined);
   }
   let pending = memo.get(graphId);
   if (pending === undefined) {
-    pending = acquire().catch((error: unknown) => {
-      memo.delete(graphId);
-      throw error;
-    });
+    pending = (async () =>
+      admitCaptureAcquisition(target, memo, await acquire()))().catch(
+      (error: unknown) => {
+        memo.delete(graphId);
+        throw error;
+      },
+    );
     memo.set(graphId, pending);
   }
   const acquisition = await pending;
@@ -673,13 +823,16 @@ export async function lockRecordedGraphDecision(
   // recorded savepoint coordinator checkpoints: a rollback to a savepoint
   // taken before this statement restores the entry it replaced, so the row
   // advance that rollback undid is not remembered as done.
-  const memoizedPending = pending.catch((error: unknown) => {
-    if (memo.get(graphId) === memoizedPending) {
-      if (memoized === undefined) memo.delete(graphId);
-      else memo.set(graphId, memoized);
-    }
-    throw error;
-  });
+  const memoizedPending = (async () =>
+    admitCaptureAcquisition(target, memo, await pending))().catch(
+    (error: unknown) => {
+      if (memo.get(graphId) === memoizedPending) {
+        if (memoized === undefined) memo.delete(graphId);
+        else memo.set(graphId, memoized);
+      }
+      throw error;
+    },
+  );
   memo.set(graphId, memoizedPending);
   return acquiredGraphWriteLock(target, graphId, await memoizedPending, memo);
 }

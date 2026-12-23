@@ -55,9 +55,9 @@ const SESSION_SAVEPOINT =
 
 /** Every site, by `file#receiver.member` or `file#SQL <statement>`. */
 const SAVEPOINT_SITES: Readonly<Record<string, Site>> = {
-  "drizzle/postgres.ts#db.transaction": {
+  "drizzle/postgres.ts#openOn.transaction": {
     count: 1,
-    reason: `openPostgresEngineTransaction on a database (openDatabaseTransaction refuses a transaction handle), ${OWNER}`,
+    reason: `openPostgresEngineTransaction on a database, or the view of it whose BEGIN also plants the marker (openDatabaseTransaction refuses a transaction handle), ${OWNER}`,
     routedBy: UNIT_OWNER,
     databaseGuard: "isPostgresTransactionHandle",
   },

@@ -105,6 +105,7 @@ import {
 import { type SqlSchema } from "../../query/compiler/schema";
 import { sql } from "../../query/sql-fragment";
 import { asCompiledControlStatementSql } from "../../query/sql-intent";
+import { requireDefined } from "../../utils/presence";
 import { isSqliteStaleSnapshotError } from "../../utils/sql-errors";
 import { CONSTRAINT_FENCE_DECIDES_UNDER_LOCK_ONLY } from "../claims/backing";
 import { type ConstraintFenceReason } from "../constraints";
@@ -120,6 +121,7 @@ import {
   enterOperation,
   markOperationEffectApplied,
   openRootTransaction,
+  type Operation,
   type OperationBackend,
   type OperationEntry,
   operationEntryBackend,
@@ -130,8 +132,10 @@ import {
 } from "../operation-scope";
 import {
   advanceRevisionClock,
+  ensureRecordedCaptureIsolation,
   lockRecordedGraphDecision,
   lockRecordedGraphWrite,
+  lockRecordedGraphWriteOfAdoption,
   recordedGraphLockMemoOf,
   recordedTransactionControlTarget,
   runRecordedTransactionSavepoint,
@@ -696,6 +700,54 @@ function resolveCombinedSchemaGraphFence<T>(
       fenceRow: decidesUnderLockOnly ? "advance" : "leave",
     },
   };
+}
+
+/**
+ * Takes the fences a recorded adoption holds before its callback runs: the
+ * schema version's, then the graph's write lock, once the session is known to
+ * be at an isolation capture admits.
+ *
+ * The caller owns the transaction and it outlives a refusal, so a refused
+ * isolation must leave it holding neither lock. One statement does all three
+ * where the backend can fuse them; every other shape reads the isolation, then
+ * takes the two fences in order.
+ */
+export async function acquireAdoptedRecordedFences(
+  ctx: Pick<WriteTransactionContext, "graphId" | "schemaVersion">,
+  entry: Operation,
+): Promise<void> {
+  const target = entry.backend;
+  const graphLocks = requireDefined(recordedGraphLockMemoOf(entry));
+  const { graphId, schemaVersion } = ctx;
+  const fused = target.lockSchemaVersionAndGraphWrite;
+  markNativeTransactionLowerOrderLock(
+    operationEntrySession(entry)?.native,
+    graphId,
+  );
+  if (schemaVersion === undefined) {
+    await lockRecordedGraphWriteOfAdoption(target, graphId, graphLocks);
+    return;
+  }
+  if (fused === undefined) {
+    await ensureRecordedCaptureIsolation(entry);
+    await lockSchemaVersionForStoreWrite(ctx, entry);
+    await lockRecordedGraphWrite(target, graphId, graphLocks);
+    return;
+  }
+  const acquisition = await acquiringGraphWriteFence(target, () =>
+    fused({
+      graphId,
+      expectedVersion: schemaVersion,
+      fenceRow: "leave",
+      acquireOnlyAt: "read_committed",
+    }),
+  );
+  await memoizeAcquiredRecordedGraphWriteLock(
+    target,
+    graphLocks,
+    graphId,
+    acquisition,
+  );
 }
 
 async function ensureAdoptedWriterSlot(
@@ -1647,7 +1699,7 @@ async function runWriteFrameBody<T>(
       const fenceAcquisition = await acquiringGraphWriteFence(target, () =>
         acquireCombinedFence(fenceParams),
       );
-      memoizeAcquiredRecordedGraphWriteLock(
+      await memoizeAcquiredRecordedGraphWriteLock(
         target,
         recordedGraphLockMemoOf(frame),
         ctx.graphId,
