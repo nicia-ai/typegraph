@@ -8,11 +8,10 @@ import { ConfigurationError } from "../../errors";
 import { type IdentityAssertionStorageRow } from "../../identity/storage-types";
 import { IDENTITY_TRANSITION_COLUMN_NAMES } from "../../identity/transition-log";
 import { type SqlSchema } from "../../query/compiler/schema";
-import { sql, type SqlFragment, sqlValueTuple } from "../../query/sql-fragment";
+import { sql, type SqlFragment } from "../../query/sql-fragment";
 import { asCompiledReadRowsSql } from "../../query/sql-intent";
 import { generateId } from "../../utils/id";
 import type { OperationBackend } from "../operation-scope";
-import { executeStatement } from "./guards";
 
 export type RecordedOperation = "create" | "update" | "delete";
 
@@ -47,10 +46,15 @@ export async function graphCapturesRecordedHistory(
   return rows.length > 0;
 }
 
+/** One history row to open: its id, the live row it records, and why. */
 export type RecordedInsert<Row> = Readonly<{
+  historyId: string;
   row: Row;
   operation: RecordedOperation;
 }>;
+
+/** The after-image half of a {@link RecordedInsert}, before its `op` is known. */
+export type RecordedImage<Row> = Omit<RecordedInsert<Row>, "operation">;
 
 /**
  * `meta`, `schema_version`, and `tx_id` are reserved SQL:2011 audit columns of
@@ -59,7 +63,7 @@ export type RecordedInsert<Row> = Readonly<{
  * / `tx_id` NULL; they are carried now so the relation shape is stable when a
  * populator lands.
  */
-const RECORDED_HISTORY_META = "{}";
+const RECORDED_HISTORY_META = sql.raw("'{}'");
 
 /**
  * Recorded-relation column order. The same list builds each INSERT's column
@@ -132,12 +136,6 @@ const RECORDED_IDENTITY_ASSERTION_COLUMNS = [
   "op",
 ] as const;
 
-const RECORDED_NODE_COLUMN_LIST = sql.raw(RECORDED_NODE_COLUMNS.join(", "));
-const RECORDED_EDGE_COLUMN_LIST = sql.raw(RECORDED_EDGE_COLUMNS.join(", "));
-const RECORDED_IDENTITY_ASSERTION_COLUMN_LIST = sql.raw(
-  RECORDED_IDENTITY_ASSERTION_COLUMNS.join(", "),
-);
-
 /**
  * Conservative per-statement bound-parameter budget, used only as the fallback
  * when a backend does not advertise `capabilities.maxBindParameters`.
@@ -175,157 +173,134 @@ function recordedChunkSize(
 }
 
 /**
- * Builds one recorded column's value from an after-image row, the commit
- * instant, and the operation. Each recorded relation maps every column name to
- * one of these, so VALUES tuples are derived from the column list.
+ * Where a recorded column's value comes from. Each recorded relation maps
+ * every column to one of these, so a statement that binds the values and one
+ * that reads them from another part of itself project the same declaration.
  */
-type RecordedCellBuilder<Row> = (
-  row: Row,
-  recordedRevision: number,
-  operation: RecordedOperation,
-) => string | number | SqlFragment;
+type RecordedCell<Row> =
+  /** The after-image, or the history row's own id. Bound per row. */
+  | Readonly<{
+      source: "image";
+      read: (image: RecordedImage<Row>) => string | number | null;
+    }>
+  /** The revision the commit allocated. */
+  | Readonly<{ source: "revision" }>
+  /** The operation, which depends on the interval the commit closed. */
+  | Readonly<{ source: "operation" }>
+  /** The same SQL in every row. */
+  | Readonly<{ source: "constant"; value: SqlFragment }>;
 
-type RecordedCommonColumn =
-  | "history_id"
-  | "graph_id"
-  | "id"
-  | "kind"
-  | "props"
-  | "valid_from"
-  | "valid_to"
-  | "created_at"
-  | "updated_at"
-  | "deleted_at"
-  | "recorded_from"
-  | "recorded_to"
-  | "op"
-  | "schema_version"
-  | "tx_id"
-  | "meta";
-
-const SQL_NULL = sql.raw("NULL");
-
-function sqlNull(value: string | undefined): SqlFragment | string {
-  if (value === undefined) return SQL_NULL;
-  return value;
+function imageCell<Row>(
+  read: (row: Row) => string | number | null | undefined,
+): RecordedCell<Row> {
+  // eslint-disable-next-line unicorn/no-null -- a bound SQL NULL keeps one statement text for every row.
+  return { source: "image", read: ({ row }) => read(row) ?? null };
 }
 
-function recordedCommonCells<Row extends NodeRow | EdgeRow>(): Record<
-  RecordedCommonColumn,
-  RecordedCellBuilder<Row>
-> {
+const SQL_NULL_CELL = {
+  source: "constant",
+  value: sql.raw("NULL"),
+} as const satisfies RecordedCell<never>;
+
+export const OPEN_REVISION_SQL: SqlFragment = sql.raw(
+  String(RECORDED_MAX_REVISION),
+);
+
+const RECORDED_INTERVAL_CELLS = {
+  history_id: { source: "image", read: ({ historyId }) => historyId },
+  recorded_from: { source: "revision" },
+  recorded_to: { source: "constant", value: OPEN_REVISION_SQL },
+  op: { source: "operation" },
+} as const satisfies Record<string, RecordedCell<unknown>>;
+
+function recordedCommonCells<Row extends NodeRow | EdgeRow>() {
   return {
-    history_id: () => generateId(),
-    graph_id: (row) => row.graph_id,
-    id: (row) => row.id,
-    kind: (row) => row.kind,
-    props: (row) => rowPropsToJsonText(row.props),
-    valid_from: (row) => sqlNull(row.valid_from),
-    valid_to: (row) => sqlNull(row.valid_to),
-    created_at: (row) => row.created_at,
-    updated_at: (row) => row.updated_at,
-    deleted_at: (row) => sqlNull(row.deleted_at),
-    recorded_from: (_row, recordedRevision) => recordedRevision,
-    recorded_to: () => RECORDED_MAX_REVISION,
-    op: (_row, _recordedCommit, operation) => operation,
-    schema_version: () => SQL_NULL,
-    tx_id: () => SQL_NULL,
-    meta: () => RECORDED_HISTORY_META,
-  };
+    ...RECORDED_INTERVAL_CELLS,
+    graph_id: imageCell<Row>((row) => row.graph_id),
+    id: imageCell<Row>((row) => row.id),
+    kind: imageCell<Row>((row) => row.kind),
+    props: imageCell<Row>((row) => rowPropsToJsonText(row.props)),
+    valid_from: imageCell<Row>((row) => row.valid_from),
+    valid_to: imageCell<Row>((row) => row.valid_to),
+    created_at: imageCell<Row>((row) => row.created_at),
+    updated_at: imageCell<Row>((row) => row.updated_at),
+    deleted_at: imageCell<Row>((row) => row.deleted_at),
+    schema_version: SQL_NULL_CELL,
+    tx_id: SQL_NULL_CELL,
+    meta: { source: "constant", value: RECORDED_HISTORY_META },
+  } as const satisfies Record<string, RecordedCell<Row>>;
 }
 
-const recordedNodeCells: Record<
-  (typeof RECORDED_NODE_COLUMNS)[number],
-  RecordedCellBuilder<NodeRow>
-> = {
-  ...recordedCommonCells<NodeRow>(),
-  version: (row) => row.version,
+/**
+ * One recorded relation: its table, its columns in declaration order, and the
+ * columns that name an entity beside `graph_id`. A node id is unique within
+ * its kind; an edge or assertion id is unique within the graph.
+ */
+export type RecordedRelation<Row> = Readonly<{
+  name: "nodes" | "edges" | "identity";
+  table: (schema: SqlSchema) => SqlFragment;
+  columns: readonly (readonly [column: string, cell: RecordedCell<Row>])[];
+  keyColumns: readonly ("kind" | "id")[];
+}>;
+
+function recordedColumns<Row, Column extends string>(
+  columns: readonly Column[],
+  cells: Readonly<Record<Column, RecordedCell<Row>>>,
+): RecordedRelation<Row>["columns"] {
+  return columns.map((column) => [column, cells[column]] as const);
+}
+
+export const RECORDED_NODES: RecordedRelation<NodeRow> = {
+  name: "nodes",
+  table: (schema) => schema.recordedNodesTable,
+  columns: recordedColumns(RECORDED_NODE_COLUMNS, {
+    ...recordedCommonCells<NodeRow>(),
+    version: imageCell((row) => row.version),
+  }),
+  keyColumns: ["kind", "id"],
 };
 
-const recordedEdgeCells: Record<
-  (typeof RECORDED_EDGE_COLUMNS)[number],
-  RecordedCellBuilder<EdgeRow>
-> = {
-  ...recordedCommonCells<EdgeRow>(),
-  from_kind: (row) => row.from_kind,
-  from_id: (row) => row.from_id,
-  to_kind: (row) => row.to_kind,
-  to_id: (row) => row.to_id,
+export const RECORDED_EDGES: RecordedRelation<EdgeRow> = {
+  name: "edges",
+  table: (schema) => schema.recordedEdgesTable,
+  columns: recordedColumns(RECORDED_EDGE_COLUMNS, {
+    ...recordedCommonCells<EdgeRow>(),
+    from_kind: imageCell((row) => row.from_kind),
+    from_id: imageCell((row) => row.from_id),
+    to_kind: imageCell((row) => row.to_kind),
+    to_id: imageCell((row) => row.to_id),
+  }),
+  keyColumns: ["id"],
 };
 
 /**
- * The identity assertion after-image is a storage row rather than a `NodeRow` /
- * `EdgeRow`, so it shares no cells with {@link recordedCommonCells} — but it
- * projects through the same column list, which is what keeps its VALUES tuple
- * and its INSERT column clause in the order the relation actually declares.
- *
  * The fallback after-image read is an un-normalized row, so a nullable column
- * can arrive as SQL `null` rather than `undefined`; `??` covers both.
+ * can arrive as SQL `null` rather than `undefined`; {@link imageCell} covers
+ * both.
  */
-const recordedIdentityAssertionCells: Record<
-  (typeof RECORDED_IDENTITY_ASSERTION_COLUMNS)[number],
-  RecordedCellBuilder<IdentityAssertionStorageRow>
-> = {
-  history_id: () => generateId(),
-  graph_id: (row) => row.graph_id,
-  id: (row) => row.id,
-  rel: (row) => row.rel,
-  a_kind: (row) => row.a_kind,
-  a_id: (row) => row.a_id,
-  b_kind: (row) => row.b_kind,
-  b_id: (row) => row.b_id,
-  valid_from: (row) => row.valid_from,
-  valid_to: (row) => row.valid_to ?? SQL_NULL,
-  created_at: (row) => row.created_at,
-  updated_at: (row) => row.updated_at,
-  deleted_at: (row) => row.deleted_at ?? SQL_NULL,
-  ended_by_kind: (row) => row.ended_by_kind ?? SQL_NULL,
-  ended_by_id: (row) => row.ended_by_id ?? SQL_NULL,
-  recorded_from: (_row, recordedRevision) => recordedRevision,
-  recorded_to: () => RECORDED_MAX_REVISION,
-  op: (_row, _recordedRevision, operation) => operation,
-};
-
-function recordedValuesTuple<Row, Column extends string>(
-  columns: readonly Column[],
-  cells: Record<Column, RecordedCellBuilder<Row>>,
-  row: Row,
-  recordedRevision: number,
-  operation: RecordedOperation,
-): SqlFragment {
-  const tuple = columns.map((column) =>
-    cells[column](row, recordedRevision, operation),
-  );
-  return sqlValueTuple(tuple);
-}
-
-async function insertRecordedRows<Row, Column extends string>(
-  target: OperationBackend,
-  table: SqlFragment,
-  columnList: SqlFragment,
-  columns: readonly Column[],
-  cells: Record<Column, RecordedCellBuilder<Row>>,
-  inserts: readonly RecordedInsert<Row>[],
-  recordedRevision: number,
-): Promise<void> {
-  if (inserts.length === 0) return;
-  const values = inserts.map((insert) =>
-    recordedValuesTuple(
-      columns,
-      cells,
-      insert.row,
-      recordedRevision,
-      insert.operation,
-    ),
-  );
-  await executeStatement(
-    target,
-    sql`
-      INSERT INTO ${table} (${columnList})
-      VALUES ${sql.join(values, sql`, `)}
-    `,
-  );
-}
+export const RECORDED_IDENTITY_ASSERTIONS: RecordedRelation<IdentityAssertionStorageRow> =
+  {
+    name: "identity",
+    table: (schema) => schema.recordedIdentityAssertionsTable,
+    columns: recordedColumns(RECORDED_IDENTITY_ASSERTION_COLUMNS, {
+      ...RECORDED_INTERVAL_CELLS,
+      graph_id: imageCell((row) => row.graph_id),
+      id: imageCell((row) => row.id),
+      rel: imageCell((row) => row.rel),
+      a_kind: imageCell((row) => row.a_kind),
+      a_id: imageCell((row) => row.a_id),
+      b_kind: imageCell((row) => row.b_kind),
+      b_id: imageCell((row) => row.b_id),
+      valid_from: imageCell((row) => row.valid_from),
+      valid_to: imageCell((row) => row.valid_to),
+      created_at: imageCell((row) => row.created_at),
+      updated_at: imageCell((row) => row.updated_at),
+      deleted_at: imageCell((row) => row.deleted_at),
+      ended_by_kind: imageCell((row) => row.ended_by_kind),
+      ended_by_id: imageCell((row) => row.ended_by_id),
+    }),
+    keyColumns: ["id"],
+  };
 
 export function recordedNodeChunkSize(target: OperationBackend): number {
   return recordedChunkSize(target, RECORDED_NODE_COLUMNS.length);
@@ -347,53 +322,7 @@ export function recordedIdentityTransitionChunkSize(
   return recordedChunkSize(target, IDENTITY_TRANSITION_COLUMN_NAMES.length);
 }
 
-export function insertRecordedNodeRows(
-  target: OperationBackend,
-  table: SqlFragment,
-  inserts: readonly RecordedInsert<NodeRow>[],
-  recordedRevision: number,
-): Promise<void> {
-  return insertRecordedRows(
-    target,
-    table,
-    RECORDED_NODE_COLUMN_LIST,
-    RECORDED_NODE_COLUMNS,
-    recordedNodeCells,
-    inserts,
-    recordedRevision,
-  );
-}
-
-export function insertRecordedEdgeRows(
-  target: OperationBackend,
-  table: SqlFragment,
-  inserts: readonly RecordedInsert<EdgeRow>[],
-  recordedRevision: number,
-): Promise<void> {
-  return insertRecordedRows(
-    target,
-    table,
-    RECORDED_EDGE_COLUMN_LIST,
-    RECORDED_EDGE_COLUMNS,
-    recordedEdgeCells,
-    inserts,
-    recordedRevision,
-  );
-}
-
-export function insertRecordedIdentityAssertionRows(
-  target: OperationBackend,
-  table: SqlFragment,
-  inserts: readonly RecordedInsert<IdentityAssertionStorageRow>[],
-  recordedRevision: number,
-): Promise<void> {
-  return insertRecordedRows(
-    target,
-    table,
-    RECORDED_IDENTITY_ASSERTION_COLUMN_LIST,
-    RECORDED_IDENTITY_ASSERTION_COLUMNS,
-    recordedIdentityAssertionCells,
-    inserts,
-    recordedRevision,
-  );
+/** The history rows a commit opens, each under its own new id. */
+export function recordedImage<Row>(row: Row): RecordedImage<Row> {
+  return { historyId: generateId(), row };
 }

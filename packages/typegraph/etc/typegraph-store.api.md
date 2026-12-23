@@ -305,6 +305,7 @@ export type AssignableNodeTypes<G extends GraphDef, N extends AnyNodeType> = N e
 type BackendCapabilities = Readonly<{
     recordedAnchorLookup?: boolean;
     recordedAnchorPruning?: boolean;
+    recordedCommit?: RecordedCommitExecution;
     durableStoreOperations?: boolean;
     execution: Readonly<{
         interactiveTransactions: boolean;
@@ -6041,6 +6042,9 @@ export type RecordedAdjacencyPage<T> = Readonly<{
     nextCursor: string | undefined;
     hasNextPage: boolean;
 }>;
+
+// @public
+type RecordedCommitExecution = "per-step" | "atomic-clock" | "single-statement";
 
 // @public
 export type RecordedHeterogeneousNodeWriteBatch<G extends GraphDef> = Readonly<{

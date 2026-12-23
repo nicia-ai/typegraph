@@ -30,6 +30,7 @@ import { type SerializedSchema } from "../schema/types";
 // back-edge creates no value cycle.
 import { type EdgeCardinalityAxisRef } from "../store/claims/edge-claims";
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
+import { type RecordedCommitExecution } from "./capabilities/recorded-commit";
 
 // ============================================================
 // Vector Search Types
@@ -397,6 +398,12 @@ export type BackendCapabilities = Readonly<{
   recordedAnchorLookup?: boolean;
   /** Supports bounded allocation-log retention; requires recordedAnchorLookup and assertBaseSchemaCurrent. */
   recordedAnchorPruning?: boolean;
+  /**
+   * How much of a recorded commit (the clock advance, its anchor, the closed
+   * and the opened history rows) this engine can run in one statement. See
+   * {@link RecordedCommitExecution}. Absent is `"per-step"`.
+   */
+  recordedCommit?: RecordedCommitExecution;
   /** Atomically retains caller-key mutation outcomes in the configured Store operation relation. */
   durableStoreOperations?: boolean;
   /** How this backend executes work and establishes atomicity. */
@@ -5637,6 +5644,7 @@ export const SQLITE_CAPABILITIES: BackendCapabilities = Object.freeze({
   windowFunctions: true, // SQLite has supported window functions since 3.25.0
   clearValidTo: true,
   returning: true, // SQLite has supported RETURNING since 3.35.0
+  recordedCommit: "atomic-clock",
   // The bundled schema ships both claim relations and the shared operation
   // backend implements every claim member.
   constraintClaims: true,
@@ -5666,6 +5674,7 @@ export const POSTGRES_CAPABILITIES: BackendCapabilities = Object.freeze({
   orderedAggregates: true,
   clearValidTo: true,
   returning: true, // PostgreSQL has supported RETURNING since 8.2
+  recordedCommit: "single-statement",
   // The bundled schema ships both claim relations and the shared operation
   // backend implements every claim member.
   constraintClaims: true,

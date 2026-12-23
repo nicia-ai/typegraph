@@ -45,6 +45,7 @@ exports[`engine-profile parity: member keys, capabilities, marks > PGlite root >
   "orderedAggregates": true,
   "recordedAnchorLookup": true,
   "recordedAnchorPruning": true,
+  "recordedCommit": "single-statement",
   "recursiveTraversal": {
     "supported": true,
   },
@@ -275,6 +276,7 @@ exports[`engine-profile parity: member keys, capabilities, marks > PGlite root, 
   "orderedAggregates": true,
   "recordedAnchorLookup": true,
   "recordedAnchorPruning": true,
+  "recordedCommit": "single-statement",
   "recursiveTraversal": {
     "supported": true,
   },
@@ -508,6 +510,7 @@ exports[`engine-profile parity: member keys, capabilities, marks > better-sqlite
   "orderedAggregates": true,
   "recordedAnchorLookup": true,
   "recordedAnchorPruning": true,
+  "recordedCommit": "atomic-clock",
   "recursiveTraversal": {
     "supported": true,
   },
@@ -717,6 +720,7 @@ exports[`engine-profile parity: member keys, capabilities, marks > better-sqlite
   "orderedAggregates": true,
   "recordedAnchorLookup": true,
   "recordedAnchorPruning": true,
+  "recordedCommit": "atomic-clock",
   "recursiveTraversal": {
     "supported": true,
   },

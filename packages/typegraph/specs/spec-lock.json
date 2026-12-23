@@ -54,7 +54,7 @@
         "src/backend/transaction-gate.ts": "9fc35c31d08e716cdc68293f9c88c00c7ac193aa903e8c416bf4fa6069a87f35",
         "src/store/execution-lifetime.ts": "dc1ebbb0cbb8c10e8753ad83ed9e064613459584117ccfcf02b45cd6d9937e28",
         "src/store/operation-scope.ts": "14e5c9099777736129b9fe459de9f31b15c2a51831364eff58766b23a881e86c",
-        "src/store/recorded-capture.ts": "6a6b4a4432078f565235f7b8776b6a1972b87ac4123d5d99f57b349ee341a3ff",
+        "src/store/recorded-capture.ts": "2aa05cd302dae771f2b069fead295fa3e13e9dcbda6c476207dd108f8abdab3c",
         "src/store/recorded-capture/write-touch.ts": "c3e35388895bc0a05f7d672bd68c248300f61f42b65e8922d205d9c200646587",
         "src/utils/identity-slot.ts": "e4aa1a230ac9a4f73a709f1f03bf03aecfe3676e7fae5a85bb450d6d315fc355"
       }

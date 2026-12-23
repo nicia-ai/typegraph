@@ -44,6 +44,7 @@ export type AnyPgTransaction = PgTransaction<PgQueryResultHKT, Record<string, un
 type BackendCapabilities = Readonly<{
     recordedAnchorLookup?: boolean;
     recordedAnchorPruning?: boolean;
+    recordedCommit?: RecordedCommitExecution;
     durableStoreOperations?: boolean;
     execution: Readonly<{
         interactiveTransactions: boolean;
@@ -6391,6 +6392,9 @@ export const recordedClock: drizzle_orm_pg_core.PgTableWithColumns<{
     };
     dialect: "pg";
 }>;
+
+// @public
+type RecordedCommitExecution = "per-step" | "atomic-clock" | "single-statement";
 
 // @public (undocumented)
 export const recordedEdges: drizzle_orm_pg_core.PgTableWithColumns<{
