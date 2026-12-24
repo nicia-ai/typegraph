@@ -31,7 +31,7 @@
     "LockOrder": {
       "files": {
         "src/backend/capabilities/node-row-lock-plan.ts": "2d456f4c54df8e4434fe0bdafec675feb5bb5308a00ea39dea30a89dd373d3bd",
-        "src/backend/drizzle/operation-backend-core.ts": "d63213103248cc135327135f7a5a2dc34ed522a68e5fe214917ea3f899edfee1",
+        "src/backend/drizzle/operation-backend-core.ts": "dc4954a4e272bc43a741148a6e8aa838d7594c0ab8ddffc4082d8811849a01e8",
         "src/backend/drizzle/operations/atomic-node-claims.ts": "646c7fe8fcb1eb55876cccb2f7f8ab8635da3bdc8eaa95f9171e0204303e1ddd",
         "src/backend/drizzle/operations/edges.ts": "2d99fe24531e07bbd00b513233ef95e144bed1e3545efef704caa037b8390306",
         "src/backend/drizzle/operations/node-projections.ts": "d9a70f88282c78935fea23bcd463300eb95be66e1239ded7b74ea19d2aadadee",

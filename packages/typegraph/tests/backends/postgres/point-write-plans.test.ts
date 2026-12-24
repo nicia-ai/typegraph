@@ -1,0 +1,219 @@
+/**
+ * An operation on one row must not read its neighbours. Statement counts and
+ * results cannot show that it does: the plan is the only evidence, so the
+ * server's own `auto_explain` reports what each statement read.
+ */
+import { drizzle } from "drizzle-orm/node-postgres";
+import { Pool } from "pg";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { z } from "zod";
+
+import {
+  createStoreWithSchema,
+  defineEdge,
+  defineGraph,
+  defineNode,
+} from "../../../src";
+import { createPostgresBackend } from "../../../src/backend/drizzle/postgres";
+import { requireDefined } from "../../../src/utils/presence";
+import { provisionPostgresTestDatabase } from "../../postgres-test-database";
+
+const TEST_DATABASE_URL = await provisionPostgresTestDatabase(import.meta.url);
+
+const ROWS = 1000;
+/** Far above what any of these operations needs, far below {@link ROWS}. */
+const ROW_READ_CEILING = 100;
+
+const Person = defineNode("Person", {
+  schema: z.object({ name: z.string(), email: z.string() }),
+});
+const Account = defineNode("Account", {
+  schema: z.object({ email: z.string() }),
+});
+const knows = defineEdge("knows", {
+  schema: z.object({ weight: z.number() }),
+});
+const graph = defineGraph({
+  id: "point_write_plans",
+  nodes: {
+    Person: { type: Person },
+    Account: {
+      type: Account,
+      unique: [
+        {
+          name: "email",
+          fields: ["email"],
+          scope: "kind",
+          collation: "binary",
+        },
+      ],
+    },
+  },
+  edges: { knows: { type: knows, from: [Person], to: [Person] } },
+});
+
+type PlanNode = Readonly<{
+  "Node Type": string;
+  "Index Name"?: string;
+  "Actual Rows": number;
+  "Actual Loops": number;
+  "Rows Removed by Filter"?: number;
+  "Rows Removed by Join Filter"?: number;
+  Plans?: readonly PlanNode[];
+}>;
+
+function planNodes(node: PlanNode): readonly PlanNode[] {
+  return [node, ...(node.Plans ?? []).flatMap((child) => planNodes(child))];
+}
+
+function rowsRead(node: PlanNode): number {
+  return (
+    (node["Actual Rows"] +
+      (node["Rows Removed by Filter"] ?? 0) +
+      (node["Rows Removed by Join Filter"] ?? 0)) *
+    node["Actual Loops"]
+  );
+}
+
+async function openFixture(pool: Pool, notices: string[]) {
+  const backend = createPostgresBackend(drizzle(pool), { vector: false });
+  await backend.bootstrapTables?.();
+  // The test decides when the planner has statistics.
+  for (const table of ["nodes", "edges", "node_uniques"])
+    await pool.query(
+      `ALTER TABLE typegraph_${table} SET (autovacuum_enabled = off)`,
+    );
+  const [store] = await createStoreWithSchema(graph, backend);
+  const people = [];
+  const accounts = [];
+  const edges = [];
+  // Batches small enough not to trigger the store's own statistics refresh.
+  for (let start = 0; start < ROWS; start += 50) {
+    const indexes = Array.from({ length: 50 }, (_, index) => start + index);
+    const members = await store.nodes.Person.bulkCreate(
+      indexes.map((index) => ({
+        props: { name: `p${index}`, email: `p${index}` },
+      })),
+    );
+    people.push(...members);
+    accounts.push(
+      ...(await store.nodes.Account.bulkCreate(
+        indexes.map((index) => ({ props: { email: `a${index}` } })),
+      )),
+    );
+    edges.push(
+      ...(await store.edges.knows.bulkCreate(
+        members.map((member) => ({
+          from: member,
+          to: requireDefined(members[0]),
+          props: { weight: 1 },
+        })),
+      )),
+    );
+  }
+
+  async function widestRead(run: () => Promise<unknown>): Promise<number> {
+    await pool.query("LOAD 'auto_explain'");
+    await pool.query("SET auto_explain.log_min_duration = 0");
+    await pool.query("SET auto_explain.log_analyze = on");
+    await pool.query("SET auto_explain.log_format = json");
+    await pool.query("SET client_min_messages = log");
+    notices.length = 0;
+    await run();
+    const plans = notices.flatMap((notice) => {
+      const start = notice.indexOf("plan:");
+      if (start === -1) return [];
+      const parsed = JSON.parse(
+        notice.slice(notice.indexOf("{", start)),
+      ) as Readonly<{ Plan: PlanNode }>;
+      return [parsed.Plan];
+    });
+    await pool.query("SET client_min_messages = notice");
+    expect(plans.length).toBeGreaterThan(0);
+    return Math.max(
+      ...plans.flatMap((plan) => planNodes(plan).map((node) => rowsRead(node))),
+    );
+  }
+
+  return { store, people, accounts, edges, widestRead };
+}
+
+describe.runIf(process.env["POSTGRES_URL"])("point operation plans", () => {
+  let pool: Pool;
+  let fixture: Awaited<ReturnType<typeof openFixture>>;
+
+  beforeAll(async () => {
+    const notices: string[] = [];
+    // One connection, so the settings above cover every statement.
+    pool = new Pool({ connectionString: TEST_DATABASE_URL, max: 1 });
+    pool.on("connect", (client) => {
+      client.on("notice", (notice) => {
+        notices.push(notice.message ?? "");
+      });
+    });
+    fixture = await openFixture(pool, notices);
+  }, 60_000);
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  // First: the tables have no statistics until the next block analyzes them.
+  it("updates one node without reading its kind before the first ANALYZE", async () => {
+    const statistics = await pool.query(
+      "SELECT 1 FROM pg_stats WHERE tablename = 'typegraph_nodes'",
+    );
+    expect(statistics.rowCount).toBe(0);
+    const { store, people, widestRead } = fixture;
+    const target = requireDefined(people[500]);
+
+    const read = await widestRead(() =>
+      store.nodes.Person.update(target.id, { name: "renamed" }),
+    );
+
+    expect(read).toBeLessThan(ROW_READ_CEILING);
+  });
+
+  it("reads only the rows each operation names on analyzed tables", async () => {
+    await pool.query("ANALYZE");
+    const { store, people, accounts, edges, widestRead } = fixture;
+    const person = (index: number) => requireDefined(people[index]);
+    const account = (index: number) => requireDefined(accounts[index]);
+    const edge = (index: number) => requireDefined(edges[index]);
+    const operations = {
+      create: () => store.nodes.Person.create({ name: "n", email: "n" }),
+      getByIds: () =>
+        store.nodes.Person.getByIds([person(601).id, person(602).id]),
+      update: () => store.nodes.Person.update(person(603).id, { name: "u" }),
+      compareAndSet: () =>
+        store.nodes.Person.compareAndSet(person(604).id, {
+          expected: { name: "p604" },
+          patch: { name: "c" },
+        }),
+      upsert: () =>
+        store.nodes.Person.upsertById(person(605).id, {
+          name: "s",
+          email: "s",
+        }),
+      claimedCreate: () => store.nodes.Account.create({ email: "new" }),
+      claimedUpdate: () =>
+        store.nodes.Account.update(account(606).id, { email: "moved" }),
+      claimedDelete: () => store.nodes.Account.delete(account(607).id),
+      claimedBulkDelete: () =>
+        store.nodes.Account.bulkDelete([account(608).id, account(609).id]),
+      edgeCreate: () =>
+        store.edges.knows.create(person(610), person(611), { weight: 1 }),
+      edgeUpdate: () => store.edges.knows.update(edge(612).id, { weight: 2 }),
+      edgeDelete: () => store.edges.knows.delete(edge(613).id),
+      edgeFindFrom: () => store.edges.knows.findFrom(person(614)),
+    };
+
+    const reads: Record<string, number> = {};
+    for (const [name, run] of Object.entries(operations))
+      reads[name] = await widestRead(run);
+
+    expect(
+      Object.entries(reads).filter(([, read]) => read >= ROW_READ_CEILING),
+    ).toEqual([]);
+  });
+});

@@ -44,8 +44,6 @@ describe.runIf(process.env["POSTGRES_URL"])("prepared plan stability", () => {
   let pool: Pool;
 
   beforeAll(() => {
-    // Two connections, because a pool capped at one takes the separate
-    // statements instead of the fused batch.
     pool = new Pool({ connectionString: TEST_DATABASE_URL, max: 2 });
   });
 

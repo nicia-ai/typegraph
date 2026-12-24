@@ -4193,6 +4193,12 @@ export function createCommonOperationFamilies(
         // Claim release is widest: fence graph/version, graph, kind, and the
         // timestamp in both SET and owner-postimage predicates beside each id.
         const chunkSize = Math.max(1, maxBindParameters - 6);
+        // The delete names each id once for its row and once for each side of
+        // the connected-edge check.
+        const deleteChunkSize = Math.max(
+          1,
+          Math.floor((maxBindParameters - 6) / 3),
+        );
 
         async function executeAtomicNodeDeleteBatch(
           input: AtomicNodeDeleteBatchInput,
@@ -4256,7 +4262,7 @@ export function createCommonOperationFamilies(
               operationStrategy.atomicNodeRefusalConstraints.deleteRestricted,
             );
           }
-          const deleteSlots = chunkArray(input.ids, chunkSize).map((ids) => ({
+          const deleteSlots = chunkArray(input.ids, deleteChunkSize).map((ids) => ({
             statement: execution.compile(
               operationStrategy.buildAtomicNodeDeleteBatchWithSchemaFence(
                 { ...input, ids },

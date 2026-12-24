@@ -944,7 +944,9 @@ export function buildUpdateNode(
  *   subquery is not re-evaluated by that recheck: a writer that changed the
  *   props and kept the version would otherwise be overwritten;
  * - as one count gate over the statement's snapshot, so a member that already
- *   moved when the statement started makes it update none of them.
+ *   moved when the statement started makes it update none of them. It
+ *   looks each member up in a subquery of its own: given a join, PostgreSQL
+ *   reads every live row of the kind until the table has been analyzed.
  *
  * A member the recheck excludes leaves the statement writing fewer rows than
  * it was given. The batch stays all-or-nothing through the program's terminal
@@ -1024,14 +1026,17 @@ export function buildAtomicNodeResolvedUpdateBatch(
       )
       AND (
         SELECT COUNT(*)
-        FROM ${nodes}
+        FROM ${expected}
         CROSS JOIN "schema_fence"
-        JOIN ${expected}
-          ON ${nodes.id} = ${expected}.${id}
-         AND ${nodePreimagePredicate(rowPreimage, expectedPreimage)}
-        WHERE ${nodes.graphId} = ${first.graphId}
-          AND ${nodes.kind} = ${first.kind}
-          AND ${nodes.deletedAt} IS NULL
+        WHERE (
+          SELECT COUNT(*)
+          FROM ${nodes}
+          WHERE ${nodes.graphId} = ${first.graphId}
+            AND ${nodes.kind} = ${first.kind}
+            AND ${nodes.id} = ${expected}.${id}
+            AND ${nodes.deletedAt} IS NULL
+            AND ${nodePreimagePredicate(rowPreimage, expectedPreimage)}
+        ) = 1
       ) = ${entries.length}
     RETURNING *
   `;
@@ -1671,6 +1676,11 @@ export function buildLockNodesForAtomicDeleteWithSchemaFence(
  *
  * A connected live edge assigns NULL to the NOT NULL props column, aborting
  * the whole native program. Missing and already-tombstoned ids remain no-ops.
+ *
+ * The check counts edges instead of asking whether one EXISTS. PostgreSQL
+ * plans an EXISTS to find a match early, and scans the edge table when it
+ * expects many; a node that may be deleted has none, so that scan always runs
+ * to the end.
  */
 export function buildAtomicNodeDeleteBatchWithSchemaFence(
   tables: Tables,
@@ -1692,12 +1702,12 @@ export function buildAtomicNodeDeleteBatchWithSchemaFence(
     UPDATE ${nodes}
     SET ${quotedColumn(nodes.deletedAt)} = ${timestamp},
         ${quotedColumn(nodes.props)} = CASE
-          WHEN EXISTS (
-            SELECT 1
+          WHEN (
+            SELECT COUNT(*)
             FROM ${edges}
             WHERE ${edges.deletedAt} IS NULL
-              AND ${edgeAtEitherEndpoint(edges, { graphId: nodes.graphId, kind: nodes.kind, id: nodes.id })}
-          ) THEN NULL
+              AND ${edgeAtEitherEndpoint(edges, { graphId: nodes.graphId, kind: nodes.kind, id: nodes.id, idAmong: input.ids })}
+          ) > 0 THEN NULL
           ELSE ${nodes.props}
         END
     WHERE ${nodes.graphId} = ${input.graphId}
