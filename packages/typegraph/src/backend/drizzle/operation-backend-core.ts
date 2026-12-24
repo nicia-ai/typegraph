@@ -208,11 +208,17 @@ import {
   claimPredicateShapeKey,
 } from "./operations/edge-claims";
 import type { FencedDeleteRow } from "./operations/fused-program-statements";
+import {
+  type NodeDeleteCompletionRow,
+  TOMBSTONE_LOCKED_NODES_FIXED_PARAM_COUNT,
+  TOMBSTONE_LOCKED_NODES_PARAMS_PER_ID,
+} from "./operations/node-delete-program";
 import { SCHEMA_FENCE_REFUSED } from "./operations/node-projections";
 import {
   type BundledOperationStrategy,
   type CommonOperationStrategy,
   createCachedTableExistence,
+  type LockedNodeDeleteStatements,
   NO_NODE_ROW_LOCK_CLAUSES,
   resolveNodeInsertBuilders,
   type TableExistenceCacheOptions,
@@ -1267,6 +1273,7 @@ async function withAtomicNodeDeleteRestrictionClassification<T>(
 type AtomicDeleteSlotResult =
   | Readonly<{ kind: "lock" }>
   | Readonly<{ kind: "affected"; count: number }>
+  | Readonly<{ kind: "restriction" }>
   | Readonly<{ kind: "claim-release" }>
   | Readonly<{ kind: "fenced-delete"; count: number; matched: boolean }>
   | Readonly<{ kind: "fence"; matched: boolean }>;
@@ -1274,14 +1281,9 @@ type AtomicDeleteSlotResult =
 /** The slots a delete program's one-statement form stands in for. */
 function fencedDeleteSlots(
   statement: CompiledAtomicSqlStatement,
-  lockSlots: readonly AtomicSqlProgram<
-    AtomicDeleteSlotResult,
-    AtomicDeleteBatchResult
-  >["slots"][number][] = [],
 ): AtomicSqlProgram<AtomicDeleteSlotResult, AtomicDeleteBatchResult> {
   return {
     slots: [
-      ...lockSlots,
       {
         statement,
         cardinality: "one",
@@ -1309,7 +1311,12 @@ function assembleAtomicDeleteBatchResult(
       affectedCount += result.count;
       continue;
     }
-    if (result.kind === "lock" || result.kind === "claim-release") continue;
+    if (
+      result.kind === "lock" ||
+      result.kind === "restriction" ||
+      result.kind === "claim-release"
+    )
+      continue;
     if (result.kind === "fenced-delete") {
       return {
         affectedCount: result.count,
@@ -4179,10 +4186,18 @@ export function createCommonOperationFamilies(
         }>;
       })();
 
+  // The delete program of an engine with row locks. Its one-snapshot sibling is
+  // unsafe there: it would delete a row that another transaction created after
+  // the locks were taken.
+  const lockedNodeDelete =
+    nodeRowLocks.kind === "row-lock" ?
+      operationStrategy.lockedNodeDelete
+    : undefined;
   const atomicNodeDeleteBatchMembers =
     (
       atomicSqlProgramExecutor === undefined ||
-      schemaFenceLockClause === undefined
+      schemaFenceLockClause === undefined ||
+      (nodeRowLocks.kind === "row-lock" && lockedNodeDelete === undefined)
     ) ?
       {}
     : (() => {
@@ -4199,6 +4214,148 @@ export function createCommonOperationFamilies(
           1,
           Math.floor((maxBindParameters - 6) / 3),
         );
+        const tombstoneChunkSize = Math.max(
+          1,
+          Math.floor(
+            (maxBindParameters - TOMBSTONE_LOCKED_NODES_FIXED_PARAM_COUNT) /
+              TOMBSTONE_LOCKED_NODES_PARAMS_PER_ID,
+          ),
+        );
+
+        type NodeDeleteSlots = AtomicSqlProgram<
+          AtomicDeleteSlotResult,
+          AtomicDeleteBatchResult
+        >["slots"];
+
+        function decodeAffected(
+          rows: readonly Readonly<Record<string, unknown>>[],
+        ) {
+          return { kind: "affected", count: rows.length } as const;
+        }
+
+        /** Locks and tombstones: see `node-delete-program.ts`. */
+        function tombstoneSlots(
+          statements: LockedNodeDeleteStatements,
+          input: AtomicNodeDeleteBatchInput,
+          orderedIds: readonly string[],
+          timestamp: string,
+        ): NodeDeleteSlots {
+          return chunkArray(orderedIds, tombstoneChunkSize).map((ids) => ({
+            statement: execution.compile(
+              statements.buildTombstone(
+                { ...input, ids },
+                timestamp,
+                atomicSchemaFenceLockClause,
+                nodeRowLockClauses.delete,
+              ),
+            ),
+            cardinality: "many",
+            decode: decodeAffected,
+          }));
+        }
+
+        function restrictionSlots(
+          statements: LockedNodeDeleteStatements,
+          input: AtomicNodeDeleteBatchInput,
+          orderedIds: readonly string[],
+          timestamp: string,
+        ): NodeDeleteSlots {
+          return chunkArray(orderedIds, deleteChunkSize).map((ids) => ({
+            statement: execution.compile(
+              statements.buildRestriction({ ...input, ids }, timestamp),
+            ),
+            cardinality: "none",
+            decode: () => ({ kind: "restriction" }),
+          }));
+        }
+
+        /** The restriction, claim release and fence probe as one statement. */
+        function nodeDeleteCompletionSlots(
+          statements: LockedNodeDeleteStatements,
+          input: AtomicNodeDeleteBatchInput,
+          orderedIds: readonly string[],
+          timestamp: string,
+        ): NodeDeleteSlots | undefined {
+          if (orderedIds.length > deleteChunkSize) return undefined;
+          const statement = compileFusedStatement(
+            execution,
+            statements.buildCompletion(
+              { ...input, ids: orderedIds },
+              timestamp,
+              atomicSchemaFenceLockClause,
+            ),
+            maxBindParameters,
+          );
+          return statement === undefined ? undefined : (
+              [
+                {
+                  statement,
+                  cardinality: "one",
+                  decode: (rows) => ({
+                    kind: "fence",
+                    matched: (
+                      requireDefined(rows[0]) as NodeDeleteCompletionRow
+                    ).fence_matched,
+                  }),
+                },
+              ]
+            );
+        }
+
+        /** The one-snapshot delete of an engine without row locks. */
+        function guardedDeleteSlots(
+          input: AtomicNodeDeleteBatchInput,
+          orderedIds: readonly string[],
+          timestamp: string,
+        ): NodeDeleteSlots {
+          return chunkArray(orderedIds, deleteChunkSize).map((ids) => ({
+            statement: execution.compile(
+              operationStrategy.buildAtomicNodeDeleteBatchWithSchemaFence(
+                { ...input, ids },
+                timestamp,
+                atomicSchemaFenceLockClause,
+              ),
+            ),
+            cardinality: "many",
+            decode: decodeAffected,
+          }));
+        }
+
+        /** The claim release, then the probe that reports the schema fence. */
+        function claimReleaseSlots(
+          input: AtomicNodeDeleteBatchInput,
+          orderedIds: readonly string[],
+          timestamp: string,
+        ): NodeDeleteSlots {
+          return [
+            ...chunkArray(orderedIds, chunkSize).map((ids) => ({
+              statement: execution.compile(
+                operationStrategy.buildAtomicDeletedNodeClaimReleaseWithSchemaFence(
+                  {
+                    graphId: input.graphId,
+                    kind: input.kind,
+                    ids,
+                    timestamp,
+                  },
+                  input.schemaFence,
+                  atomicSchemaFenceLockClause,
+                ),
+              ),
+              cardinality: "none" as const,
+              decode: () => ({ kind: "claim-release" as const }),
+            })),
+            {
+              statement: execution.compile(
+                operationStrategy.buildSchemaFenceProbe(
+                  input.schemaFence,
+                  atomicSchemaFenceLockClause,
+                ),
+              ),
+              cardinality: "many",
+              decode: (rows) => ({ kind: "fence", matched: rows.length === 1 }),
+            },
+          ];
+        }
 
         async function executeAtomicNodeDeleteBatch(
           input: AtomicNodeDeleteBatchInput,
@@ -4216,105 +4373,50 @@ export function createCommonOperationFamilies(
             );
           }
           const timestamp = nowIso();
-          // The delete lock leads the program: each delete slot's
-          // connected-edge check is a later statement, so its snapshot sees
-          // every edge an endpoint-locked writer committed while this waited.
           const orderedIds = [...new Set(input.ids)].toSorted((left, right) =>
             compareCodePoints(left, right),
           );
-          const lockResult = { kind: "lock" } as const;
-          const lockSlots =
-            nodeRowLocks.kind === "row-lock" ?
-              chunkArray(orderedIds, chunkSize).map((ids) => ({
-                statement: execution.compile(
-                  operationStrategy.buildLockNodesForAtomicDeleteWithSchemaFence(
-                    { ...input, ids },
-                    atomicSchemaFenceLockClause,
-                    nodeRowLockClauses.delete,
-                  ),
-                ),
-                cardinality: "many" as const,
-                decode: () => lockResult,
-              }))
-            : fenceSlots(
-                nodeRowFences(
-                  input.graphId,
-                  orderedIds.map((id) => ({ kind: input.kind, id })),
-                ),
-                lockResult,
-              );
-          const fencedDelete =
-            input.ids.length > chunkSize ?
-              undefined
-            : compileFusedStatement(
-                execution,
-                operationStrategy.buildFencedNodeDelete?.(
-                  input,
-                  timestamp,
-                  atomicSchemaFenceLockClause,
-                ),
-                maxBindParameters,
-              );
-          if (fencedDelete !== undefined) {
-            const fencedProgram = fencedDeleteSlots(fencedDelete, lockSlots);
-            return withAtomicNodeDeleteRestrictionClassification(
-              () => atomicExecutor.execute(fencedProgram),
-              operationStrategy.atomicNodeRefusalConstraints.deleteRestricted,
-            );
-          }
-          const deleteSlots = chunkArray(input.ids, deleteChunkSize).map((ids) => ({
-            statement: execution.compile(
-              operationStrategy.buildAtomicNodeDeleteBatchWithSchemaFence(
-                { ...input, ids },
-                timestamp,
-                atomicSchemaFenceLockClause,
-              ),
-            ),
-            cardinality: "many" as const,
-            decode: (rows: readonly Readonly<Record<string, unknown>>[]) =>
-              ({ kind: "affected", count: rows.length }) as const,
-          }));
-          const claimReleaseSlots = chunkArray(input.ids, chunkSize).map(
-            (ids) => ({
-              statement: execution.compile(
-                operationStrategy.buildAtomicDeletedNodeClaimReleaseWithSchemaFence(
-                  {
-                    graphId: input.graphId,
-                    kind: input.kind,
-                    ids,
-                    timestamp,
-                  },
-                  input.schemaFence,
-                  atomicSchemaFenceLockClause,
-                ),
-              ),
-              cardinality: "none" as const,
-              decode: () => ({ kind: "claim-release" as const }),
-            }),
-          );
-          const program = {
-            slots: [
-              ...lockSlots,
-              ...deleteSlots,
-              ...claimReleaseSlots,
-              {
-                statement: execution.compile(
-                  operationStrategy.buildSchemaFenceProbe(
-                    input.schemaFence,
-                    atomicSchemaFenceLockClause,
-                  ),
-                ),
-                cardinality: "many" as const,
-                decode: (rows: readonly Readonly<Record<string, unknown>>[]) =>
-                  ({ kind: "fence", matched: rows.length === 1 }) as const,
-              },
-            ],
-            assemble: (results: readonly AtomicDeleteSlotResult[]) =>
-              assembleAtomicDeleteBatchResult(results),
-          } satisfies AtomicSqlProgram<
+          const program: AtomicSqlProgram<
             AtomicDeleteSlotResult,
             AtomicDeleteBatchResult
-          >;
+          > = {
+            slots:
+              lockedNodeDelete === undefined ?
+                [
+                  ...fenceSlots(
+                    nodeRowFences(
+                      input.graphId,
+                      orderedIds.map((id) => ({ kind: input.kind, id })),
+                    ),
+                    { kind: "lock" } as const,
+                  ),
+                  ...guardedDeleteSlots(input, orderedIds, timestamp),
+                  ...claimReleaseSlots(input, orderedIds, timestamp),
+                ]
+              : [
+                  ...tombstoneSlots(
+                    lockedNodeDelete,
+                    input,
+                    orderedIds,
+                    timestamp,
+                  ),
+                  ...(nodeDeleteCompletionSlots(
+                    lockedNodeDelete,
+                    input,
+                    orderedIds,
+                    timestamp,
+                  ) ?? [
+                    ...restrictionSlots(
+                      lockedNodeDelete,
+                      input,
+                      orderedIds,
+                      timestamp,
+                    ),
+                    ...claimReleaseSlots(input, orderedIds, timestamp),
+                  ]),
+                ],
+            assemble: (results) => assembleAtomicDeleteBatchResult(results),
+          };
 
           return withAtomicNodeDeleteRestrictionClassification(
             () => atomicExecutor.execute(program),

@@ -401,6 +401,15 @@ async function assertZeroRowContinuation(
   ).rejects.toMatchObject({ details: { endpoint: "to", nodeId: "ended" } });
 }
 
+function uniqueBy(field: "name" | "code") {
+  return {
+    name: `by_${field}`,
+    fields: [field],
+    scope: "kind",
+    collation: "binary",
+  } as const;
+}
+
 describe("schema-fenced insert budget", () => {
   it("executes eligible node and many-edge creates on a bundled noninteractive SQLite root", async () => {
     const graphDefinition = graph("schema_fused_sqlite_none");
@@ -669,6 +678,66 @@ describe("schema-fenced insert budget", () => {
         expect(db.all(sql`SELECT node_id FROM typegraph_node_uniques`)).toEqual(
           [{ node_id: item.id }],
         );
+      } finally {
+        await backend.close();
+      }
+    },
+  );
+
+  it.each([
+    ["second", "synchronous"],
+    ["second", "queued"],
+    ["replaced", "queued"],
+    ["removed", "queued"],
+  ] as const)(
+    "refuses a claimed insert when its constraints become %s during %s validation",
+    async (change, timing) => {
+      const { backend, db } = await createLocalPgliteBackend({ vector: false });
+      const unique = [uniqueBy("name")];
+      let changeConstraints: (() => void) | undefined;
+      const Item = defineNode("Item", {
+        schema: z.object({
+          code: z.string(),
+          name: z.string().refine(() => {
+            const pending = changeConstraints;
+            changeConstraints = undefined;
+            if (pending !== undefined) {
+              if (timing === "synchronous") pending();
+              else queueMicrotask(pending);
+            }
+            return true;
+          }),
+        }),
+      });
+      try {
+        const [store] = await createStoreWithSchema(
+          defineGraph({
+            id: "late_second_claim",
+            nodes: { Item: { type: Item, unique } },
+            edges: {},
+          }),
+          backend,
+        );
+        changeConstraints = () => {
+          if (change !== "second") unique.pop();
+          if (change !== "removed") unique.push(uniqueBy("code"));
+        };
+        await expect(
+          store.nodes.Item.create({ name: "Alice", code: "a" }),
+        ).rejects.toMatchObject({
+          code: "CONFIGURATION_ERROR",
+          details: { kind: "Item", graphId: "late_second_claim" },
+        });
+        const count = async (table: string): Promise<number> => {
+          const { rows } = await db.execute(sql.raw(`SELECT 1 FROM ${table}`));
+          return rows.length;
+        };
+        expect(await count("typegraph_nodes")).toBe(0);
+        expect(await count("typegraph_node_uniques")).toBe(0);
+
+        // A new call plans a claim for every constraint it now finds.
+        await store.nodes.Item.create({ name: "Alice", code: "a" });
+        expect(await count("typegraph_node_uniques")).toBe(unique.length);
       } finally {
         await backend.close();
       }

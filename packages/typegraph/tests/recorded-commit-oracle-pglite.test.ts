@@ -29,6 +29,7 @@ import {
   generatePostgresDDL,
   generateSqliteDDL,
 } from "../src/backend/drizzle/ddl";
+import { createPostgresTables } from "../src/backend/drizzle/schema/postgres";
 import { createPostgresBackend } from "../src/backend/postgres";
 import { createSqliteBackend } from "../src/backend/sqlite";
 import type { GraphBackend } from "../src/backend/types";
@@ -69,6 +70,7 @@ async function openDatabase(
   engine: Engine,
   recordedCommit: RecordedCommitExecution,
   rewrite: Rewrite = (statement) => statement,
+  limits: Readonly<{ maxBindParameters?: number }> = {},
 ): Promise<Database> {
   const seen: string[] = [];
   const observe = (statement: string): string => {
@@ -76,7 +78,7 @@ async function openDatabase(
     return rewrite(statement);
   };
   const recordedStatements = () => seen.splice(0);
-  const capabilities = { recordedCommit };
+  const capabilities = { recordedCommit, ...limits };
   if (engine === "sqlite") {
     const client = new BetterSqlite3(":memory:");
     for (const ddl of generateSqliteDDL()) client.exec(ddl);
@@ -345,6 +347,13 @@ async function compareLevels(
 
 const isFusedCommit = (statement: string) =>
   statement.includes("recorded_commit AS");
+const bindCount = (statement: string) =>
+  Math.max(
+    0,
+    ...[...statement.matchAll(/\$(\d+)/g)].map(([, position]) =>
+      Number(position),
+    ),
+  );
 const isClockAdvance = (statement: string) =>
   /INSERT INTO "typegraph_recorded_clock"[\s\S]*RETURNING revision/.test(
     statement,
@@ -374,6 +383,103 @@ const COVERING_SEQUENCE = [
   { clockStep: 1, operations: [{ op: "put", id: "b", text: "x" }] },
   { clockStep: 1, operations: [{ op: "purge", id: "b" }] },
 ] as unknown as Transactions;
+
+it("sends the separate statements when one would exceed the bind budget", async () => {
+  const sequence = [
+    { clockStep: 1, operations: [{ op: "put", id: "a", text: "x" }] },
+    {
+      clockStep: 1,
+      operations: [
+        { op: "put", id: "a", text: "y" },
+        { op: "put", id: "b", text: "y" },
+        { op: "put", id: "c", text: "y" },
+      ],
+    },
+  ] as unknown as Transactions;
+  const portable = await database("pglite", "per-step");
+  const outcomes = await runSequence(portable, sequence);
+  const seen = new Set<string>();
+  for (const maxBindParameters of [32, 40, 48, 65_535]) {
+    const limited = await database("pglite", "single-statement", undefined, {
+      maxBindParameters,
+    });
+    expect(await runSequence(limited, sequence)).toEqual(outcomes);
+    expect(await recordedState(limited.run)).toEqual(
+      await recordedState(portable.run),
+    );
+    const statements = limited.recordedStatements();
+    for (const statement of statements)
+      expect(bindCount(statement)).toBeLessThanOrEqual(maxBindParameters);
+    // Only a commit that carries three rows exceeds the smallest budget.
+    seen.add(
+      `${maxBindParameters}:${statements.filter((text) => isFusedCommit(text)).length}`,
+    );
+  }
+  expect(seen).toContain("65535:2");
+  expect(seen).toContain("32:1");
+}, 60_000);
+
+it("keeps its relation names apart from configured tables", async () => {
+  const names = {
+    nodes: "nodes_image",
+    edges: "edges_image",
+    recordedNodes: "recorded_commit",
+    recordedEdges: "nodes_closed",
+    recordedClock: "recorded_lock",
+    recordedAnchors: "recorded_anchor",
+    recordedIdentityAssertions: "identity_image",
+    revisionOrigins: "nodes_opened",
+    uniques: "tg_locked_nodes",
+    edgeClaims: "tg_written_rows",
+    identityAssertions: "tg_deleted_rows",
+    identityClosure: "tg_restriction",
+    schemaVersions: "tg_fence_probe",
+  } as const;
+  const tables = createPostgresTables(names);
+  const client = await PGlite.create();
+  try {
+    await client.exec(generatePostgresDDL(tables).join("\n\n"));
+    const backend = createPostgresBackend(drizzlePglite(client), {
+      vector: false,
+      tables,
+    });
+    vi.setSystemTime(CLOCK_START);
+    for (const history of [true, false]) {
+      const [store] = await createStoreWithSchema(
+        defineGraph({
+          id: `renamed_${history}`,
+          nodes: { Item: { type: Item } },
+          edges: { links: { type: links, from: [Item], to: [Item] } },
+        }),
+        backend,
+        { history },
+      );
+      const a = await store.nodes.Item.create({ label: "a" }, { id: "a" });
+      const b = await store.nodes.Item.create({ label: "b" }, { id: "b" });
+      const edge = await store.edges.links.create(a, b, { weight: 1 });
+      await store.nodes.Item.update(a.id, { label: "changed" });
+      await store.edges.links.update(edge.id, { weight: 2 });
+      await expect(store.nodes.Item.delete(b.id)).rejects.toThrow();
+      await store.edges.links.delete(edge.id);
+      await store.nodes.Item.delete(b.id);
+      expect(await store.nodes.Item.find()).toMatchObject([
+        { label: "changed" },
+      ]);
+      expect(await store.edges.links.find()).toEqual([]);
+    }
+    const { rows } = await client.query(
+      `SELECT id, op FROM recorded_commit ORDER BY recorded_from`,
+    );
+    expect(rows).toEqual([
+      { id: "a", op: "create" },
+      { id: "b", op: "create" },
+      { id: "a", op: "update" },
+      { id: "b", op: "delete" },
+    ]);
+  } finally {
+    await client.close();
+  }
+}, 60_000);
 
 describe.each(["sqlite", "pglite"] as const)("%s", (engine) => {
   it.each(LEVELS[engine])(

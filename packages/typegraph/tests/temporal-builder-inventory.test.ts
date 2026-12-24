@@ -104,7 +104,7 @@ const LEAK_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
     // The update builder forwards the lower bound already chosen by
     // nodeUpdateShape's stamping owner above; its null/bound branch is also
     // the shape used by the compiled-statement cache.
-    'sql`${quotedColumn(nodes.validFrom)} = ${shape.stampedLowerBound === undefined ? sql.raw("NULL") : placeholders?.lowerBound ?? shape.stampedLowerBound}`,',
+    'sql`${quotedColumn(nodes.validFrom)} = ${shape.stampedLowerBound === undefined ? sql.raw("NULL") : (placeholders?.lowerBound ?? shape.stampedLowerBound)}`,',
     // The atomic create postimage owns the stamped value; the VALUES tuple only
     // forwards it into the physical column.
     "${castBoundValueForColumn(nodes.validFrom, sqlNull(postimage.validFrom))},",

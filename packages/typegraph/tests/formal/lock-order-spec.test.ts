@@ -29,8 +29,12 @@ const SPEC_MODULES = {
 const DEADLOCK_FREE = "DeadlockFree";
 const WAITING_VARIABLE = "waiting";
 const TWO_TRANSACTIONS = "t1, t2";
-/** The widest configuration has about 100,000 states; the default is 15 s. */
-const EXHAUSTIVE_CHECK_TIMEOUT_MS = 60_000;
+/**
+ * The widest configuration has well over 100,000 states, and a mutant's
+ * violation can lie near the end of that search. A checker that shares the
+ * machine with other test workers needs far more than the default 15 s.
+ */
+const MODEL_CHECK_TIMEOUT_MS = 180_000;
 
 const SAFE_CONFIGS = [
   "LockOrderWriters.cfg",
@@ -224,7 +228,7 @@ describe("LockOrder spec", () => {
         expect(result).toMatchObject({ status: "ok", queue: 0 });
         expect(result.distinct).toBeGreaterThan(1000);
       },
-      EXHAUSTIVE_CHECK_TIMEOUT_MS,
+      MODEL_CHECK_TIMEOUT_MS,
     );
   }
 
@@ -292,14 +296,18 @@ describe("LockOrder spec", () => {
   }
 
   for (const { mutant, rule, config } of MUTANTS) {
-    it(`catches mutant ${mutant}: ${rule}`, () => {
-      const { result } = checkSpec(
-        withConstant(readConfig(config), "Mutant", `"${mutant}"`),
-      );
-      expect({ status: result.status, name: result.name }).toEqual({
-        status: "invariant",
-        name: DEADLOCK_FREE,
-      });
-    });
+    it(
+      `catches mutant ${mutant}: ${rule}`,
+      () => {
+        const { result } = checkSpec(
+          withConstant(readConfig(config), "Mutant", `"${mutant}"`),
+        );
+        expect({ status: result.status, name: result.name }).toEqual({
+          status: "invariant",
+          name: DEADLOCK_FREE,
+        });
+      },
+      MODEL_CHECK_TIMEOUT_MS,
+    );
   }
 });

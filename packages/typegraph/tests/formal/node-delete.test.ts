@@ -1,0 +1,473 @@
+/**
+ * Pins specs/NodeDelete.tla: a restricting node delete never leaves a live edge
+ * on the node it deleted, whatever a concurrent create and edge write commit
+ * between its statements.
+ *
+ * The conformance runs drive three real sessions on server PostgreSQL (when
+ * `POSTGRES_URL` names one). The delete's statements are held apart where they
+ * are handed to the `pg` client; the node, the edge and the delete's outcome
+ * are read from public calls and from another connection. The failing control
+ * removes the row lock from the text on its way to the server and must be
+ * rejected by the spec.
+ */
+import { readFileSync } from "node:fs";
+import path from "node:path";
+
+import { drizzle } from "drizzle-orm/node-postgres";
+import { check, conform, type Observation } from "everystate";
+import fc from "fast-check";
+import { Pool, type PoolClient } from "pg";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { z } from "zod";
+
+import {
+  asNodeId,
+  createStoreWithSchema,
+  defineEdge,
+  defineGraph,
+  defineNode,
+  EndpointNotFoundError,
+  RestrictedDeleteError,
+  type Store,
+} from "../../src";
+import { generatePostgresMigrationSQL } from "../../src/backend/drizzle/ddl";
+import { createPostgresBackend } from "../../src/backend/postgres";
+import { runServerSuiteSetup } from "../backends/postgres/server-suite-setup";
+import { createGate, type Gate } from "../concurrency-utils";
+import { provisionPostgresTestDatabase } from "../postgres-test-database";
+import { propertyRuns } from "../property/run-budget";
+
+const root = "NodeDelete";
+const specs = path.resolve(import.meta.dirname, "../../specs");
+const modules = {
+  NodeDelete: readFileSync(path.join(specs, "NodeDelete.tla"), "utf8"),
+};
+const config = readFileSync(path.join(specs, "NodeDelete.cfg"), "utf8");
+
+/** Each mutant with the invariant that must catch it on its own. */
+const MUTANTS = [
+  ["requested-ids", "NoDanglingEdge"],
+  ["requested-ids", "AbsentIsNoOp"],
+  ["one-snapshot", "NoDanglingEdge"],
+  ["no-row-lock", "NoDanglingEdge"],
+  ["edge-does-not-wait", "NoDanglingEdge"],
+] as const;
+
+describe("NodeDelete", () => {
+  it("holds in every reachable state", () => {
+    expect(check({ root, modules, config }).result).toMatchObject({
+      status: "ok",
+      queue: 0,
+    });
+  });
+
+  it.each(MUTANTS)("%s violates %s", (mutant, invariant) => {
+    const other =
+      invariant === "NoDanglingEdge" ? "AbsentIsNoOp" : "NoDanglingEdge";
+    const changed = config
+      .replace('"none"', JSON.stringify(mutant))
+      .replace(`INVARIANT ${other}`, "");
+    expect(check({ root, modules, config: changed }).result).toMatchObject({
+      status: "invariant",
+      name: invariant,
+    });
+  });
+});
+
+const TEST_DATABASE_URL = await provisionPostgresTestDatabase(import.meta.url);
+
+const Tag = defineNode("Tag", { schema: z.object({ label: z.string() }) });
+const Post = defineNode("Post", { schema: z.object({ title: z.string() }) });
+const tagged = defineEdge("tagged", { schema: z.object({}) });
+const graph = defineGraph({
+  id: "node_delete_spec",
+  nodes: { Tag: { type: Tag }, Post: { type: Post } },
+  edges: { tagged: { type: tagged, from: [Post], to: [Tag] } },
+});
+
+const TAG_ID = asNodeId<typeof Tag>("tag");
+const TAG = { kind: "Tag", id: TAG_ID } as const;
+const POST = { kind: "Post", id: "post" } as const;
+
+/** One move of a schedule. A move that must wait is finished when it can be. */
+type Move =
+  "create" | "edgeInsert" | "edgeCommit" | "deleteStart" | "deleteFinish";
+
+type Schedule = Readonly<{ exists: boolean; moves: readonly Move[] }>;
+
+/** A statement held before it is sent, after its predecessor was answered. */
+interface HeldDelete {
+  rowStatements: number;
+  readonly finish: Gate;
+  readonly tombstoned: Gate;
+}
+
+const LOCK_WAIT_DEADLINE_MS = 5000;
+
+let pools: Readonly<{ deletes: Pool; writes: Pool; probe: Pool }> | undefined;
+let writes: Store<typeof graph> | undefined;
+let deletes: Store<typeof graph> | undefined;
+let held: HeldDelete | undefined;
+let dropsRowLock = false;
+
+function openPool(max: number): Pool {
+  return new Pool({ connectionString: TEST_DATABASE_URL, max });
+}
+
+function live<T>(value: T | undefined): T {
+  if (value === undefined) throw new Error("PostgreSQL setup did not run.");
+  return value;
+}
+
+/** Holds the delete between its statements over the node table. */
+function tapDelete(client: PoolClient): void {
+  const query = client.query.bind(client) as (...args: unknown[]) => unknown;
+  Object.defineProperty(client, "query", {
+    configurable: true,
+    value: (statement: unknown, ...rest: unknown[]): unknown => {
+      const text: unknown =
+        typeof statement === "string" ? statement : (
+          Reflect.get(statement as object, "text")
+        );
+      const current = held;
+      if (current === undefined || !String(text).includes('"typegraph_nodes"'))
+        return query(statement, ...rest);
+      current.rowStatements += 1;
+      if (current.rowStatements === 1) {
+        const sent = dropsRowLock ? unlocked(statement) : statement;
+        const answer = query(sent, ...rest) as Promise<unknown>;
+        return answer.finally(() => {
+          current.tombstoned.open();
+        });
+      }
+      return current.finish.opened.then(() => query(statement, ...rest));
+    },
+  });
+}
+
+function unlocked(statement: unknown): unknown {
+  const text = String(Reflect.get(statement as object, "text"));
+  expect(text).toContain("FOR UPDATE");
+  // Unnamed: the session may already hold the unchanged text under its name.
+  return {
+    ...(statement as object),
+    name: undefined,
+    text: text.replace("FOR UPDATE", ""),
+  };
+}
+
+async function waitsForLock(): Promise<boolean> {
+  const { rows } = await live(pools).probe.query<{ waiters: number }>(
+    `SELECT count(*)::int AS waiters FROM pg_stat_activity
+     WHERE datname = current_database() AND wait_event_type = 'Lock'`,
+  );
+  return (rows[0]?.waiters ?? 0) > 0;
+}
+
+/** Whether `settled` resolves, or its session parks on a row lock first. */
+async function settlesOrWaits(settled: Promise<unknown>): Promise<boolean> {
+  const outcome = { done: false };
+  void settled.then(() => {
+    outcome.done = true;
+  });
+  const deadline = Date.now() + LOCK_WAIT_DEADLINE_MS;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    if (outcome.done) return true;
+    if (await waitsForLock()) return false;
+  }
+  throw new Error("A session neither settled nor waited on a lock.");
+}
+
+async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
+  const { probe } = live(pools);
+  held = undefined;
+  await probe.query(
+    "TRUNCATE typegraph_edge_claims, typegraph_node_uniques, typegraph_edges, typegraph_nodes",
+  );
+  await live(writes).nodes.Post.create({ title: "post" }, { id: POST.id });
+  const createTag = () =>
+    live(writes).nodes.Tag.create({ label: "tag" }, { id: TAG_ID });
+  if (schedule.exists) await createTag();
+
+  const trace: Observation[] = [];
+  const program: HeldDelete = {
+    rowStatements: 0,
+    finish: createGate(),
+    tombstoned: createGate(),
+  };
+  held = program;
+  let created = schedule.exists;
+  let deletion: Promise<"done" | "refused"> | undefined;
+  let edgeState = "none";
+  let edgeCommitted: Promise<unknown> | undefined;
+  const edgeInserted = createGate();
+  const edgeCommit = createGate();
+  /** Work parked on a row lock, with what to record once it is granted. */
+  const parked: Readonly<{ settled: Promise<unknown>; record: () => void }>[] =
+    [];
+
+  /** The rows as committed: the state every move leaves is observed outside. */
+  async function observe(action: string, more: object = {}): Promise<void> {
+    const { rows } = await probe.query<{ node: string }>(
+      `SELECT CASE WHEN deleted_at IS NULL THEN 'live' ELSE 'dead' END AS node
+       FROM typegraph_nodes WHERE kind = 'Tag'`,
+    );
+    trace.push({
+      action,
+      state: { node: rows[0]?.node ?? "absent", edge: edgeState, ...more },
+    });
+  }
+  async function finishParked(): Promise<void> {
+    for (const { settled, record } of parked.splice(0)) {
+      if (await settlesOrWaits(settled)) record();
+      else parked.push({ settled, record });
+      await flushRecords();
+    }
+  }
+  const records: (() => Promise<void>)[] = [];
+  async function flushRecords(): Promise<void> {
+    for (const record of records.splice(0)) await record();
+  }
+  async function step(
+    settled: Promise<unknown>,
+    record: () => Promise<void>,
+  ): Promise<void> {
+    if (await settlesOrWaits(settled)) await record();
+    else
+      parked.push({
+        settled,
+        record: () => {
+          records.push(record);
+        },
+      });
+  }
+
+  async function run(move: Move): Promise<void> {
+    switch (move) {
+      case "create": {
+        if (created) return;
+        created = true;
+        await createTag();
+        await observe("Create");
+        break;
+      }
+      case "edgeInsert": {
+        if (edgeState !== "none" || edgeCommitted !== undefined) return;
+        edgeCommitted = live(writes)
+          .transaction(async (tx) => {
+            await tx.edges.tagged.create(POST, TAG, {});
+            edgeState = "pending";
+            edgeInserted.open();
+            await edgeCommit.opened;
+          })
+          .then(
+            () => {
+              edgeState = "live";
+            },
+            (error: unknown) => {
+              if (!(error instanceof EndpointNotFoundError)) throw error;
+              edgeState = "refused";
+              edgeInserted.open();
+            },
+          );
+        await step(edgeInserted.opened, () => observe("EdgeInsert"));
+        break;
+      }
+      case "edgeCommit": {
+        if (edgeState !== "pending") return;
+        edgeCommit.open();
+        await edgeCommitted;
+        await observe("EdgeCommit");
+        break;
+      }
+      case "deleteStart": {
+        if (deletion !== undefined) return;
+        deletion = live(deletes)
+          .nodes.Tag.bulkDelete([TAG_ID])
+          .then(
+            () => "done" as const,
+            (error: unknown) => {
+              if (!(error instanceof RestrictedDeleteError)) throw error;
+              return "refused" as const;
+            },
+          );
+        const settled = settlesOrWaits(program.tombstoned.opened);
+        const granted = await settled;
+        await observe("DeleteStart", { delete: "waiting" });
+        const record = () =>
+          observe("DeleteTombstone", { delete: "tombstoned" });
+        if (granted) await record();
+        else await step(program.tombstoned.opened, record);
+        break;
+      }
+      case "deleteFinish": {
+        if (
+          deletion === undefined ||
+          trace.every(({ action }) => action !== "DeleteTombstone") ||
+          trace.some(({ action }) => action === "DeleteFinish")
+        )
+          return;
+        program.finish.open();
+        await observe("DeleteFinish", { delete: await deletion });
+        break;
+      }
+    }
+    await finishParked();
+  }
+
+  // Each round lets a move that had nothing to act on earlier run now, so
+  // every schedule ends with all three sessions settled.
+  const closing: readonly Move[] = [
+    "deleteStart",
+    "edgeInsert",
+    "edgeCommit",
+    "deleteFinish",
+    "edgeCommit",
+  ];
+  for (const move of [...schedule.moves, ...closing]) await run(move);
+  await Promise.all([deletion, edgeCommitted]);
+  return trace;
+}
+
+function verdictOf(trace: readonly Observation[]): ReturnType<typeof conform> {
+  return conform({ root, modules, config, trace: [...trace] });
+}
+
+async function expectConforms(schedule: Schedule): Promise<string> {
+  const trace = await exercise(schedule);
+  const verdict = verdictOf(trace);
+  if (verdict.status !== "conforms")
+    throw new Error(JSON.stringify({ schedule, trace, verdict }));
+  const { state } = live(trace.at(-1));
+  return JSON.stringify([state?.["node"], state?.["edge"]]);
+}
+
+/** The edge is written and unsettled when the delete's first statement runs. */
+const PENDING_EDGE: Schedule = {
+  exists: true,
+  moves: ["edgeInsert", "deleteStart"],
+};
+
+const NAMED: readonly Readonly<{
+  name: string;
+  schedule: Schedule;
+  final: readonly [node: string, edge: string];
+}>[] = [
+  {
+    name: "leaves a node created between its statements alone",
+    schedule: {
+      exists: false,
+      moves: ["deleteStart", "create", "edgeInsert", "deleteFinish"],
+    },
+    final: ["live", "live"],
+  },
+  {
+    name: "leaves that node alone when its edge committed in between",
+    schedule: {
+      exists: false,
+      moves: ["deleteStart", "create", "edgeInsert", "edgeCommit"],
+    },
+    final: ["live", "live"],
+  },
+  {
+    name: "waits for an unsettled edge and is refused",
+    schedule: PENDING_EDGE,
+    final: ["live", "live"],
+  },
+  {
+    name: "makes an edge wait and refuses it",
+    schedule: { exists: true, moves: ["deleteStart", "edgeInsert"] },
+    final: ["dead", "refused"],
+  },
+];
+
+/**
+ * A schedule the code is known to get wrong, with the defect. Remove an entry
+ * together with its fix.
+ */
+const KNOWN_NONCONFORMANCE: Readonly<Record<string, Schedule>> = {};
+
+describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
+  "NodeDelete conformance on server PostgreSQL",
+  () => {
+    beforeAll(async () => {
+      const opened = {
+        deletes: openPool(2),
+        writes: openPool(4),
+        probe: openPool(2),
+      };
+      opened.deletes.on("connect", (client) => {
+        tapDelete(client);
+      });
+      await runServerSuiteSetup(
+        "node-delete",
+        Object.values(opened),
+        async () => {
+          await opened.probe.query(generatePostgresMigrationSQL());
+          [writes] = await createStoreWithSchema(
+            graph,
+            createPostgresBackend(drizzle(opened.writes)),
+          );
+          [deletes] = await createStoreWithSchema(
+            graph,
+            createPostgresBackend(drizzle(opened.deletes)),
+          );
+          pools = opened;
+        },
+      );
+    });
+
+    afterAll(async () => {
+      for (const pool of Object.values(pools ?? {})) await pool.end();
+    });
+
+    it.each(NAMED)("$name", async ({ schedule, final }) => {
+      expect(await expectConforms(schedule)).toBe(JSON.stringify(final));
+    });
+
+    it("rejects the recording of a delete whose row lock was removed", async () => {
+      dropsRowLock = true;
+      try {
+        const trace = await exercise(PENDING_EDGE);
+        expect(verdictOf(trace).status).toBe("mismatch");
+      } finally {
+        dropsRowLock = false;
+      }
+    });
+
+    it("conforms for generated schedules", async () => {
+      const finals = new Set<string>();
+      await fc.assert(
+        fc.asyncProperty(
+          fc.record<Schedule>({
+            exists: fc.boolean(),
+            moves: fc.shuffledSubarray<Move>(
+              [
+                "create",
+                "edgeInsert",
+                "edgeCommit",
+                "deleteStart",
+                "deleteFinish",
+              ],
+              { minLength: 3 },
+            ),
+          }),
+          async (schedule) => {
+            finals.add(await expectConforms(schedule));
+          },
+        ),
+        { numRuns: propertyRuns({ ci: 60, local: 40 }) },
+      );
+      // The delete wins, loses to the edge, and finds nothing to delete.
+      expect(finals).toContain('["dead","refused"]');
+      expect(finals).toContain('["live","live"]');
+    }, 120_000);
+
+    it("records every known gap as one", async () => {
+      for (const schedule of Object.values(KNOWN_NONCONFORMANCE)) {
+        expect(verdictOf(await exercise(schedule)).status).toBe("mismatch");
+      }
+    });
+  },
+);

@@ -40,7 +40,11 @@ import {
   TransactionConflictError,
 } from "../../errors";
 import { type SqlSchema } from "../../query/compiler/schema";
-import { sql, type SqlFragment } from "../../query/sql-fragment";
+import {
+  countSqlParameters,
+  sql,
+  type SqlFragment,
+} from "../../query/sql-fragment";
 import {
   asCompiledReadRowsSql,
   asCompiledRowsSql,
@@ -80,6 +84,7 @@ import {
   executeStatement,
   recordedCaptureNeedsIsolationEvidence,
 } from "./guards";
+import { recordedBindParamBudget } from "./relations";
 
 type ClockRow = Readonly<{ recorded_at: unknown; revision: unknown }>;
 type RecordedClockParts = Readonly<{ recordedAt: string; revision: number }>;
@@ -1511,7 +1516,8 @@ export function commitsRecordedRowsWithClock(
 /**
  * Runs a recorded commit in the fewest statements the engine declares
  * (`capabilities.recordedCommit`), or declines having written nothing: the
- * engine declares none, or the clock is in a state the advance leaves to
+ * engine declares none, the one statement would bind more values than the
+ * engine accepts, or the clock is in a state the advance leaves to
  * {@link allocateRecordedCommitInSteps}, which alone initializes an origin,
  * clamps a wall clock that moved backward and names what is wrong with an
  * invalid row.
@@ -1539,21 +1545,23 @@ async function commitAtomically(
     fused && request.holdsGraphWriteLock,
   );
   const recordedAt = nowIso();
+  const statement =
+    fused ?
+      recordedCommitStatement(schema, target.dialect, {
+        graphId,
+        wallTime: recordedAt,
+        entries: request.entries,
+        retainAnchor,
+        lock: fencing.kind === "embedded" ? fencing.lock : undefined,
+      })
+    : clockAdvanceStatement(schema, target.dialect, {
+        graphId,
+        wallTime: recordedAt,
+      });
+  if (fused && countSqlParameters(statement) > recordedBindParamBudget(target))
+    return { kind: "declined", clockFenced: fencing.kind === "acquired" };
   const [row] = await target.execute<ClockRow & RevisionOriginRow>(
-    asCompiledWriteRowsSql(
-      fused ?
-        recordedCommitStatement(schema, target.dialect, {
-          graphId,
-          wallTime: recordedAt,
-          entries: request.entries,
-          retainAnchor,
-          lock: fencing.kind === "embedded" ? fencing.lock : undefined,
-        })
-      : clockAdvanceStatement(schema, target.dialect, {
-          graphId,
-          wallTime: recordedAt,
-        }),
-    ),
+    asCompiledWriteRowsSql(statement),
   );
   if (row === undefined) {
     return { kind: "declined", clockFenced: fencing.kind === "acquired" };

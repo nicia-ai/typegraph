@@ -27,6 +27,7 @@ import {
   type SqlTemplateSlot,
 } from "../../query/sql-fragment";
 import { getOrCreateLru } from "../../utils/lru";
+import { chooseRelationNames } from "../../utils/relation-names";
 import {
   OPEN_REVISION_SQL,
   RECORDED_EDGES,
@@ -389,6 +390,31 @@ function commitPart<Row>(
   };
 }
 
+/** The relations {@link recordedCommitStatement} introduces, by their plain names. */
+const COMMIT_RELATIONS = [
+  "recorded_lock",
+  "recorded_commit",
+  "recorded_anchor",
+  "nodes_image",
+  "nodes_closed",
+  "nodes_opened",
+  "edges_image",
+  "edges_closed",
+  "edges_opened",
+  "identity_image",
+  "identity_closed",
+  "identity_opened",
+] as const;
+
+type CommitRelationNames = Readonly<
+  Record<(typeof COMMIT_RELATIONS)[number], string>
+>;
+
+/** {@link COMMIT_RELATIONS}, none of them the name of a configured table. */
+function commitRelationNames(schema: SqlSchema): CommitRelationNames {
+  return chooseRelationNames(Object.values(schema.tables), COMMIT_RELATIONS);
+}
+
 type CommitInput = ClockAdvance & Readonly<{ parts: readonly CommitPart[] }>;
 
 /** What fixes the text of a {@link CommitPart}'s steps. */
@@ -401,14 +427,16 @@ type CommitPartShape = Readonly<{
 function relationSteps(
   schema: SqlSchema,
   slot: SqlTemplateSlot<CommitInput>,
+  names: CommitRelationNames,
   { relation, rowCount }: CommitPartShape,
   partIndex: number,
 ): readonly SqlFragment[] {
   const table = relation.table(schema);
   const columns = imageColumns(relation);
-  const image = sql.raw(`${relation.name}_image`);
-  const closed = sql.raw(`${relation.name}_closed`);
-  const opened = sql.raw(`${relation.name}_opened`);
+  const image = sql.raw(names[`${relation.name}_image`]);
+  const closed = sql.raw(names[`${relation.name}_closed`]);
+  const opened = sql.raw(names[`${relation.name}_opened`]);
+  const commit = sql.raw(names.recorded_commit);
   const keyMatches = (left: SqlFragment, right: SqlFragment): SqlFragment =>
     sql.join(
       relation.keyColumns.map(
@@ -434,7 +462,7 @@ function relationSteps(
         return sql`${image}.${sql.raw(column)}`;
       }
       case "revision": {
-        return sql`recorded_commit.revision`;
+        return sql`${commit}.revision`;
       }
       case "operation": {
         return sql`
@@ -463,8 +491,8 @@ function relationSteps(
     sql`
       ${closed} AS (
         UPDATE ${table} AS stored
-        SET recorded_to = recorded_commit.revision
-        FROM recorded_commit, ${image}
+        SET recorded_to = ${commit}.revision
+        FROM ${commit}, ${image}
         WHERE stored.graph_id = ${image}.graph_id
           AND ${keyMatches(sql`stored`, image)}
           AND stored.recorded_to = ${OPEN_REVISION_SQL}
@@ -480,7 +508,7 @@ function relationSteps(
       ${opened} AS (
         INSERT INTO ${table} (${columnList(relation.columns.map(([column]) => column))})
         SELECT ${sql.join(cells, COMMA)}
-        FROM recorded_commit, ${image}
+        FROM ${commit}, ${image}
         WHERE ${image}.history_id IS NOT NULL
       )
     `,
@@ -524,34 +552,37 @@ function buildRecordedCommit(
   dialect: SqlDialect,
   { parts, retainAnchor, lock }: CommitShape,
 ): SqlTemplate<CommitInput> {
+  const names = commitRelationNames(schema);
+  const lockRelation = sql.raw(names.recorded_lock);
+  const commit = sql.raw(names.recorded_commit);
   return createSqlTemplate((slot) => {
     const steps = [
       ...(lock === undefined ?
         []
-      : [sql`recorded_lock AS MATERIALIZED (SELECT ${lock} AS lock_token)`]),
-      sql`recorded_commit AS (${clockAdvanceSql(
+      : [sql`${lockRelation} AS MATERIALIZED (SELECT ${lock} AS lock_token)`]),
+      sql`${commit} AS (${clockAdvanceSql(
         schema,
         dialect,
         slot,
         (input) => input,
-        lock === undefined ? undefined : sql`recorded_lock`,
+        lock === undefined ? undefined : lockRelation,
       )})`,
       ...(retainAnchor ?
         [
           sql`
-            recorded_anchor AS (
+            ${sql.raw(names.recorded_anchor)} AS (
               INSERT INTO ${recordedAnchorsTable(schema)} (graph_id, origin, revision, recorded_at)
               SELECT ${slot((input) => input.graphId)}, origin, revision, ${slot((input) => input.wallTime)}
-              FROM recorded_commit
+              FROM ${commit}
             )
           `,
         ]
       : []),
       ...parts.flatMap((part, index) =>
-        relationSteps(schema, slot, part, index),
+        relationSteps(schema, slot, names, part, index),
       ),
     ];
-    return sql`WITH ${sql.join(steps, COMMA)} SELECT revision, origin FROM recorded_commit`;
+    return sql`WITH ${sql.join(steps, COMMA)} SELECT revision, origin FROM ${commit}`;
   });
 }
 

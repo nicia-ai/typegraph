@@ -26,10 +26,15 @@ import {
   verifiedWriteStatement,
 } from "../src/backend/drizzle/operations/fused-program-statements";
 import {
+  buildNodeDeleteCompletion,
+  buildNodeDeleteRestriction,
+  buildTombstoneLockedNodes,
+  type NodeDeleteCompletionRow,
+} from "../src/backend/drizzle/operations/node-delete-program";
+import {
   buildAssertAtomicNodeMutationPostimages,
   buildAtomicNodeDeleteBatchWithSchemaFence,
   buildAtomicNodeResolvedUpdateBatch,
-  buildFencedNodeDelete,
   buildReadAtomicNodeMutationPostimages,
   buildVerifiedNodeResolvedUpdate,
 } from "../src/backend/drizzle/operations/nodes";
@@ -286,6 +291,7 @@ describe("fused atomic programs against their separate statements", () => {
     };
     const [separate, one] = await nodeUpdate(input, (entries) =>
       verifiedWriteStatement(
+        tables,
         buildAtomicNodeResolvedUpdateBatch(
           tables,
           entries,
@@ -293,7 +299,7 @@ describe("fused atomic programs against their separate statements", () => {
           input.fence,
           LOCK,
         ),
-        sql`SELECT 1`,
+        () => sql`SELECT 1`,
       ),
     );
     expect(comparable(one)).not.toEqual(comparable(separate));
@@ -396,21 +402,47 @@ describe("fused atomic programs against their separate statements", () => {
           const probe = await send(buildSchemaFenceProbe(tables, fence, LOCK));
           return { affected: deleted.length, matched: probe.length === 1 };
         });
-        const one = await inTransaction(async (send) =>
-          fencedOutcome(
-            await send(
-              requireDefined(
-                buildFencedNodeDelete(
-                  tables,
-                  "postgres",
-                  input,
-                  TIMESTAMP,
-                  LOCK,
-                ),
+        const tombstone = buildTombstoneLockedNodes(
+          tables,
+          "postgres",
+          input,
+          TIMESTAMP,
+          LOCK,
+          () => sql`FOR UPDATE`,
+        );
+        const steps = await inTransaction(async (send) => {
+          const deleted = await send(tombstone);
+          await send(buildNodeDeleteRestriction(tables, input, TIMESTAMP));
+          await send(
+            buildAtomicDeletedNodeClaimReleaseWithSchemaFence(
+              tables,
+              { ...input, timestamp: TIMESTAMP },
+              fence,
+              LOCK,
+            ),
+          );
+          const probe = await send(buildSchemaFenceProbe(tables, fence, LOCK));
+          return { affected: deleted.length, matched: probe.length === 1 };
+        });
+        const one = await inTransaction(async (send) => {
+          const deleted = await send(tombstone);
+          const [row] = (await send(
+            requireDefined(
+              buildNodeDeleteCompletion(
+                tables,
+                "postgres",
+                input,
+                TIMESTAMP,
+                LOCK,
               ),
             ),
-          ),
-        );
+          )) as readonly NodeDeleteCompletionRow[];
+          return {
+            affected: deleted.length,
+            matched: requireDefined(row).fence_matched,
+          };
+        });
+        expect(steps).toEqual(separate);
         expect(one).toEqual(separate);
         seen.add(JSON.stringify(one.result));
       }),

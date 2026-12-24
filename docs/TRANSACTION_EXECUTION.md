@@ -192,12 +192,18 @@ Both fall when a fact is produced by the statement that already runs, never by s
   history rows in one statement when the engine declares `capabilities.recordedCommit: "single-statement"`.
   Under read committed, a statement's snapshot predates a lock it waits for, so everything decided after the
   wait must come from the conflicting row itself (`ON CONFLICT DO UPDATE`), not from a read in that statement.
+  A commit that would bind more values than `capabilities.maxBindParameters` takes the separate statements.
 
 - **An atomic program** sends its write, its postimage assertion and its read of the rows as one statement
   where the engine can place a write inside a `WITH` (`operations/fused-program-statements.ts`). A program of
   one statement needs no `BEGIN` and `COMMIT`: the engine already applies it completely or not at all. A write
-  whose predicate depends on rows another writer commits while it waits, such as the connected-edge check of a
-  node delete, still needs the lock to be a statement of its own, so that the check reads a later snapshot.
+  whose predicate depends on rows another writer commits while it waits needs a later statement for that
+  predicate. A node delete therefore locks and tombstones its rows in one statement and checks their edges in
+  the next (`operations/node-delete-program.ts`, `specs/NodeDelete.tla`). A later statement acts only on the rows
+  an earlier one locked. An id that was absent then may have been created, and named by an edge nobody can see
+  yet, since.
+- **Relation names** a statement introduces come from `chooseRelationNames`, because an application can give its
+  tables any name.
 - **A uniqueness claim** joins the autocommit insert when it is the only thing that can refuse the row. The
   claim is taken before the row, so a refused claim leaves nothing for a transaction to undo.
 

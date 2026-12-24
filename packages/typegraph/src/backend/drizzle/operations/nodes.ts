@@ -29,16 +29,11 @@ import type {
   UpdateNodeSetParams,
 } from "../../types";
 import { toDrizzleSql } from "../execution/types";
-import { buildAtomicDeletedNodeClaimReleaseWithSchemaFence } from "./atomic-node-claims";
 import type { AtomicContributionEvidence } from "./contribution-evidence";
 import {
   DIALECT_WRITES_IN_CTE,
-  FENCED_DELETE_ROWS,
-  fencedDeleteStatement,
-  VERIFIED_WRITE_ROWS,
   verifiedWriteStatement,
 } from "./fused-program-statements";
-import { buildSchemaFenceProbe } from "./schema";
 import {
   castBoundValueForColumn,
   codePointOrderKey,
@@ -667,7 +662,11 @@ export function buildGetNode(
   graphId: string,
   kind: string,
   id: string,
-  placeholders?: Readonly<{ graphId: Placeholder; kind: Placeholder; id: Placeholder }>,
+  placeholders?: Readonly<{
+    graphId: Placeholder;
+    kind: Placeholder;
+    id: Placeholder;
+  }>,
 ): SQL {
   const { nodes } = tables;
 
@@ -725,7 +724,7 @@ export function buildLockNodes(
  * A `SELECT` that locks one kind's node rows by id, in the order every
  * node-row lock statement takes them, for a CTE of a statement whose own work
  * must not start before the rows are held. Selects only the id: its caller
- * consumes the lock, not the rows.
+ * consumes the lock, not the rows. `condition` narrows the rows it locks.
  */
 export function buildLockNodeIds(
   tables: Tables,
@@ -734,6 +733,7 @@ export function buildLockNodeIds(
   kind: string,
   ids: readonly string[],
   rowLock: RowLockClause,
+  condition?: SQL,
 ): SQL {
   const { nodes } = tables;
   return sql`
@@ -745,6 +745,7 @@ export function buildLockNodeIds(
         ids.map((id) => sql`${id}`),
         sql`, `,
       )})
+      ${condition === undefined ? sql.empty() : sql`AND ${condition}`}
     ORDER BY ${nodeIdLockOrder(dialect)}
     ${rowLock()}
   `;
@@ -783,7 +784,13 @@ export function nodeUpdateShape(
       : params.validTo === undefined ? "keep"
       : "set",
     stampedLowerBound:
-      params.clearDeleted ? resolveStampedValidityLowerBound(params.validFrom, params.validTo, timestamp) : undefined,
+      params.clearDeleted ?
+        resolveStampedValidityLowerBound(
+          params.validFrom,
+          params.validTo,
+          timestamp,
+        )
+      : undefined,
     validToIsNull: params.validTo == undefined,
     expectedValidFromLeg:
       params.expectedValidFrom === undefined ? "absent"
@@ -858,8 +865,8 @@ export function buildUpdateNode(
   switch (shape.validToLeg) {
     case "resurrection": {
       setParts.push(
-        sql`${quotedColumn(nodes.validFrom)} = ${shape.stampedLowerBound === undefined ? sql.raw("NULL") : placeholders?.lowerBound ?? shape.stampedLowerBound}`,
-        sql`${quotedColumn(nodes.validTo)} = ${shape.validToIsNull ? sql.raw("NULL") : placeholders?.validTo ?? params.validTo}`,
+        sql`${quotedColumn(nodes.validFrom)} = ${shape.stampedLowerBound === undefined ? sql.raw("NULL") : (placeholders?.lowerBound ?? shape.stampedLowerBound)}`,
+        sql`${quotedColumn(nodes.validTo)} = ${shape.validToIsNull ? sql.raw("NULL") : (placeholders?.validTo ?? params.validTo)}`,
       );
       break;
     }
@@ -868,7 +875,9 @@ export function buildUpdateNode(
       break;
     }
     case "set": {
-      setParts.push(sql`${quotedColumn(nodes.validTo)} = ${placeholders?.validTo ?? params.validTo}`);
+      setParts.push(
+        sql`${quotedColumn(nodes.validTo)} = ${placeholders?.validTo ?? params.validTo}`,
+      );
       break;
     }
     case "keep": {
@@ -890,7 +899,7 @@ export function buildUpdateNode(
     nodes.validFrom,
     shape.expectedValidFromLeg === "absent" ? undefined
     : shape.expectedValidFromLeg === "null" ? params.expectedValidFrom
-    : placeholders?.expectedValidFrom ?? params.expectedValidFrom,
+    : (placeholders?.expectedValidFrom ?? params.expectedValidFrom),
   );
   // The version and stored props of the row the caller planned this write
   // from — see `UpdateNodeParams.expectedVersion` / `expectedProps`. They
@@ -904,7 +913,10 @@ export function buildUpdateNode(
         : undefined,
       props:
         shape.hasExpectedProps ?
-          castBoundValueForColumn(nodes.props, placeholders?.expectedProps ?? params.expectedProps)
+          castBoundValueForColumn(
+            nodes.props,
+            placeholders?.expectedProps ?? params.expectedProps,
+          )
         : undefined,
     }).map((comparison) => sql` AND ${comparison}`),
   );
@@ -1054,9 +1066,7 @@ export type NodePreimageOperands = Readonly<{
 }>;
 
 /** The node row's own `version` and `props` columns, as preimage operands. */
-function nodeRowPreimageOperands(
-  nodes: Tables["nodes"],
-): NodePreimageOperands {
+function nodeRowPreimageOperands(nodes: Tables["nodes"]): NodePreimageOperands {
   return { version: sql`${nodes.version}`, props: sql`${nodes.props}` };
 }
 
@@ -1395,6 +1405,7 @@ export function buildVerifiedNodeResolvedUpdate(
 ): SQL | undefined {
   if (!DIALECT_WRITES_IN_CTE[dialect]) return undefined;
   return verifiedWriteStatement(
+    tables,
     buildAtomicNodeResolvedUpdateBatch(
       tables,
       entries,
@@ -1402,14 +1413,15 @@ export function buildVerifiedNodeResolvedUpdate(
       schemaFence,
       schemaLockClause,
     ),
-    buildAssertAtomicNodeMutationPostimages(
-      tables,
-      [],
-      entries,
-      timestamp,
-      schemaFence,
-      VERIFIED_WRITE_ROWS,
-    ),
+    (writtenRows) =>
+      buildAssertAtomicNodeMutationPostimages(
+        tables,
+        [],
+        entries,
+        timestamp,
+        schemaFence,
+        writtenRows,
+      ),
   );
 }
 
@@ -1630,13 +1642,10 @@ export function buildDeleteNode(
 }
 
 /**
- * The leading statement of the closed node-delete program: locks the target
- * rows with the delete lock before the delete statement's connected-edge
- * check runs, so that check — a later statement with its own snapshot — sees
- * every edge an endpoint-locked writer committed while this one waited. The
- * schema fence is the statement's first acquisition, preserving the store's
- * lock order (schema fence, then row work). It returns the locked ids;
- * missing and tombstoned ids lock nothing the delete would write.
+ * Locks one kind's node rows by id under the schema fence, returning the locked
+ * ids: the leading statement of a program whose later statements write them.
+ * The schema fence is the statement's first acquisition, preserving the store's
+ * lock order (schema fence, then row work). An id with no row locks nothing.
  */
 export function buildLockNodesForAtomicDeleteWithSchemaFence(
   tables: Tables,
@@ -1676,6 +1685,10 @@ export function buildLockNodesForAtomicDeleteWithSchemaFence(
  *
  * A connected live edge assigns NULL to the NOT NULL props column, aborting
  * the whole native program. Missing and already-tombstoned ids remain no-ops.
+ *
+ * It checks and deletes from one snapshot, so it is for an engine whose writers
+ * run one at a time or whose node locks also cover a missing row. An engine with
+ * row locks runs `node-delete-program.ts`.
  *
  * The check counts edges instead of asking whether one EXISTS. PostgreSQL
  * plans an EXISTS to find a match early, and scans the edge table when it
@@ -1720,45 +1733,6 @@ export function buildAtomicNodeDeleteBatchWithSchemaFence(
       AND EXISTS (SELECT 1 FROM "schema_fence")
     RETURNING ${nodes.id}
   `;
-}
-
-/**
- * The guarded node delete, the release of the claims its rows owned and the
- * schema fence probe as ONE statement, for a delete of one chunk: see
- * {@link fencedDeleteStatement}. It follows the delete lock as a statement of
- * its own, because the connected-edge check needs a snapshot taken after that
- * lock was granted. `undefined` for a dialect that cannot place a write inside
- * a `WITH`.
- */
-export function buildFencedNodeDelete(
-  tables: Tables,
-  dialect: SqlDialect,
-  input: AtomicNodeDeleteBatchInput,
-  timestamp: string,
-  schemaLockClause: SQL,
-): SQL | undefined {
-  if (!DIALECT_WRITES_IN_CTE[dialect]) return undefined;
-  return fencedDeleteStatement(
-    buildAtomicNodeDeleteBatchWithSchemaFence(
-      tables,
-      input,
-      timestamp,
-      schemaLockClause,
-    ),
-    buildSchemaFenceProbe(tables, input.schemaFence, schemaLockClause),
-    buildAtomicDeletedNodeClaimReleaseWithSchemaFence(
-      tables,
-      {
-        graphId: input.graphId,
-        kind: input.kind,
-        ids: input.ids,
-        timestamp,
-      },
-      input.schemaFence,
-      schemaLockClause,
-      FENCED_DELETE_ROWS,
-    ),
-  );
 }
 
 /**

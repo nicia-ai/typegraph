@@ -40,7 +40,6 @@ import { rowPropsToJsonText } from "../../types";
 import {
   DIALECT_WRITES_IN_CTE,
   fencedDeleteStatement,
-  VERIFIED_WRITE_ROWS,
   verifiedWriteStatement,
 } from "./fused-program-statements";
 import { buildSchemaFenceProbe } from "./schema";
@@ -2078,6 +2077,7 @@ export function buildVerifiedEdgeResolvedUpdate(
 ): SQL | undefined {
   if (!DIALECT_WRITES_IN_CTE[dialect]) return undefined;
   return verifiedWriteStatement(
+    tables,
     buildAtomicEdgeResolvedUpdateBatch(
       tables,
       entries,
@@ -2085,13 +2085,13 @@ export function buildVerifiedEdgeResolvedUpdate(
       schemaFence,
       schemaLockClause,
     ),
-    buildAssertAtomicEdgeMutationPostimages(
+    (writtenRows) => buildAssertAtomicEdgeMutationPostimages(
       tables,
       [],
       entries,
       timestamp,
       schemaFence,
-      VERIFIED_WRITE_ROWS,
+      writtenRows,
     ),
   );
 }
@@ -2221,6 +2221,7 @@ export function buildFencedEdgeDelete(
 ): SQL | undefined {
   if (!DIALECT_WRITES_IN_CTE[dialect]) return undefined;
   return fencedDeleteStatement(
+    tables,
     buildAtomicEdgeDeleteBatchWithSchemaFence(
       tables,
       input,

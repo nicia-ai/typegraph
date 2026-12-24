@@ -223,6 +223,14 @@ NodeHardDeleteBatch(input) ==
     \o << TableLock("edges", RowExclusive), RowLock("claims", "c1", ForUpdate),
           TableLock("nodes", RowExclusive) >>
 
+(* A restricting soft delete of both nodes: one UPDATE that first locks its *)
+(* rows FOR UPDATE, then a statement that reads the edges and releases the  *)
+(* uniqueness claims of the rows it now owns.                               *)
+NodeSoftDeleteBatch ==
+  << TableLock("nodes", RowExclusive), SchemaShare("g1") >>
+    \o NodeRows(Ascending, ForUpdate)
+    \o << TableLock("node_uniques", RowExclusive) >>
+
 (* An atomic batch of one unconstrained edge, n2 -> n1: one INSERT that    *)
 (* locks every distinct batch endpoint in global (kind, id) order.         *)
 EdgeBatchDescending ==
@@ -311,6 +319,7 @@ Clear ==
 FamilyNames ==
   { "FusedNodeCreate", "FusedNodeCreateOther", "FusedEdgeCreate",
     "NodeUpdateBatch", "NodeHardDeleteBatch", "NodeHardDeleteBatchReversed",
+    "NodeSoftDeleteBatch",
     "EdgeBatchDescending", "EdgeBatchAscending", "EdgeBatchSplit", "RecordedNodeCreate",
     "RecordedNodeDelete", "LiveRevisionWrite", "IdentityEnablement", "ProvenanceClaim",
     "ProvenanceClaimOther", "Clear", "ClaimedNodeBatch", "ClaimedNodeBatchContender",
@@ -325,6 +334,7 @@ Program(family) ==
     [] family = "NodeUpdateBatch" -> NodeUpdateBatch
     [] family = "NodeHardDeleteBatch" -> NodeHardDeleteBatch(Ascending)
     [] family = "NodeHardDeleteBatchReversed" -> NodeHardDeleteBatch(Descending)
+    [] family = "NodeSoftDeleteBatch" -> NodeSoftDeleteBatch
     [] family = "EdgeBatchDescending" -> EdgeBatchDescending
     [] family = "EdgeBatchAscending" -> EdgeBatchAscending
     [] family = "EdgeBatchSplit" -> EdgeBatchSplit

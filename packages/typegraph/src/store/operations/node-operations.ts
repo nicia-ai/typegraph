@@ -6151,6 +6151,24 @@ async function executeNodeCreateInternal<G extends GraphDef>(
   );
 }
 
+function registeredUniqueConstraints(
+  graph: GraphDef,
+  kind: string,
+): readonly UniqueConstraint[] {
+  if (!hasOwnKey(graph.nodes, kind)) return [];
+  return getNodeRegistration(graph, kind).unique ?? [];
+}
+
+function sameConstraints(
+  left: readonly UniqueConstraint[],
+  right: readonly UniqueConstraint[],
+): boolean {
+  return (
+    left.length === right.length &&
+    left.every((constraint, index) => constraint === right[index])
+  );
+}
+
 async function executeNodeCreateRows<G extends GraphDef>(
   { session, target, lock, transactionMode, frame }: WriteAttempt<"mixed">,
   {
@@ -6193,9 +6211,9 @@ async function executeNodeCreateRows<G extends GraphDef>(
   // in the autocommit statement that takes the claim before the row
   // (`isAutocommitSingleStatementWrite`); its transactional attempt fences
   // first and claims in the insert that follows.
-  const hasUniqueConstraints =
-    hasOwnKey(ctx.graph.nodes, kind) &&
-    (getNodeRegistration(ctx.graph, kind).unique?.length ?? 0) > 0;
+  // Copied, because the registration's own array can change in place.
+  const admittedConstraints = [...registeredUniqueConstraints(ctx.graph, kind)];
+  const hasUniqueConstraints = admittedConstraints.length > 0;
   const claimsInFirstWrite =
     autocommitSingleStatement &&
     transactionMode === "none" &&
@@ -6302,15 +6320,18 @@ async function executeNodeCreateRows<G extends GraphDef>(
       };
 
   // The admission decision predates hooks, validation and any queued
-  // work they start. A fenced insert carries no claims. If the graph
-  // changed, this frame may also lack the required pre-insert lock.
+  // work they start. A fenced insert carries the claims planned for the
+  // constraints it was admitted with, or none. If the graph changed, the plan
+  // may miss a claim and this frame may lack the required pre-insert lock.
   // Refuse before either a fresh insert or a tombstone resurrection.
   if (
     fuseSchemaFenceInFirstWrite &&
-    !claimsInFirstWrite &&
-    (prepared.claimPlan.entries.length > 0 ||
-      prepared.uniqueConstraints.length > 0 ||
-      (getNodeRegistration(ctx.graph, kind).unique?.length ?? 0) > 0)
+    ((!claimsInFirstWrite && prepared.claimPlan.entries.length > 0) ||
+      !sameConstraints(prepared.uniqueConstraints, admittedConstraints) ||
+      !sameConstraints(
+        registeredUniqueConstraints(ctx.graph, kind),
+        admittedConstraints,
+      ))
   ) {
     throw new ConfigurationError(
       "Node constraints changed during schema-fenced creation.",

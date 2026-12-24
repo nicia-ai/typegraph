@@ -131,4 +131,17 @@ describe("atomic programs over custom row-lock strategies", () => {
     expect(custom.executeAtomicEdgeMutationProgram).toBeUndefined();
     expect(custom.executeAtomicNodeReplacementBatch).toBeDefined();
   });
+
+  it("withholds the node delete rather than run the one-snapshot delete under row locks", () => {
+    const bundled = createSqliteOperationStrategy(
+      createSqliteTables(),
+      undefined,
+    );
+    const { lockedNodeDelete: _delete, ...legacy } = bundled;
+    const legacyStrategy: CommonOperationStrategy = legacy;
+    expect(atomicMembers(bundled).executeAtomicNodeDeleteBatch).toBeDefined();
+    const custom = atomicMembers(legacyStrategy);
+    expect(custom.executeAtomicNodeDeleteBatch).toBeUndefined();
+    expect(custom.executeAtomicNodeReplacementBatch).toBeDefined();
+  });
 });

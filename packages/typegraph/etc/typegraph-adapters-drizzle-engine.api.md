@@ -458,7 +458,11 @@ type CommonOperationStrategy = Readonly<{
     buildResolvedNodeUpdateBatch: (params: ResolvedNodeUpdateBatchParams, timestamp: string) => SQL;
     buildDeleteNode: (params: DeleteNodeParams, timestamp: string) => SQL;
     buildAtomicNodeDeleteBatchWithSchemaFence: (input: AtomicNodeDeleteBatchInput, timestamp: string, schemaLockClause: SQL) => SQL;
-    buildFencedNodeDelete?: (input: AtomicNodeDeleteBatchInput, timestamp: string, schemaLockClause: SQL) => SQL | undefined;
+    lockedNodeDelete?: Readonly<{
+        buildTombstone: (input: AtomicNodeDeleteBatchInput, timestamp: string, schemaLockClause: SQL, rowLock: RowLockClause) => SQL;
+        buildRestriction: (input: AtomicNodeDeleteBatchInput, timestamp: string) => SQL;
+        buildCompletion: (input: AtomicNodeDeleteBatchInput, timestamp: string, schemaLockClause: SQL) => SQL | undefined;
+    }>;
     buildLockNodesForAtomicDeleteWithSchemaFence: (input: AtomicNodeDeleteBatchInput, schemaLockClause: SQL, rowLock: RowLockClause) => SQL;
     buildSchemaFenceProbe: (params: SchemaWriteFenceParams, schemaLockClause: SQL) => SQL;
     buildHardDeleteNode: (params: HardDeleteNodeParams) => SQL;

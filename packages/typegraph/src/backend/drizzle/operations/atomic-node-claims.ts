@@ -520,9 +520,7 @@ export function buildAtomicNodeClaimCleanupWithSchemaFence(
  * Owner-based cleanup deliberately avoids reconstructing uniqueness keys from
  * preimages. The timestamp predicate binds the side effect to rows changed by
  * this program; a stale fence or an already-deleted input therefore removes no
- * claim. `deletedRows` names a relation holding the ids the delete returned,
- * for a release that shares the delete's statement and so cannot see its rows
- * in the node table yet.
+ * claim.
  */
 export function buildAtomicDeletedNodeClaimReleaseWithSchemaFence(
   tables: Tables,
@@ -534,7 +532,6 @@ export function buildAtomicDeletedNodeClaimReleaseWithSchemaFence(
   }>,
   schemaFence: SchemaWriteFenceParams,
   schemaLockClause: SQL,
-  deletedRows?: SQL,
 ): SQL {
   const { nodes, uniques } = tables;
   const owner = sql.identifier("atomic_deleted_claim_owner");
@@ -552,22 +549,14 @@ export function buildAtomicDeletedNodeClaimReleaseWithSchemaFence(
         input.ids.map((id) => sql`${id}`),
         sql`, `,
       )})
-      AND EXISTS (${
-        deletedRows === undefined ?
-          sql`
-            SELECT 1
-            FROM ${nodes}
-            WHERE ${nodes.graphId} = ${ownerColumn(uniques.graphId)}
-              AND ${nodes.kind} = ${ownerColumn(uniques.concreteKind)}
-              AND ${nodes.id} = ${ownerColumn(uniques.nodeId)}
-              AND ${nodes.deletedAt} = ${input.timestamp}
-          `
-        : sql`
-          SELECT 1
-          FROM ${deletedRows}
-          WHERE ${deletedRows}.${quotedColumn(nodes.id)} = ${ownerColumn(uniques.nodeId)}
-        `
-      })
+      AND EXISTS (
+        SELECT 1
+        FROM ${nodes}
+        WHERE ${nodes.graphId} = ${ownerColumn(uniques.graphId)}
+          AND ${nodes.kind} = ${ownerColumn(uniques.concreteKind)}
+          AND ${nodes.id} = ${ownerColumn(uniques.nodeId)}
+          AND ${nodes.deletedAt} = ${input.timestamp}
+      )
   `;
 }
 

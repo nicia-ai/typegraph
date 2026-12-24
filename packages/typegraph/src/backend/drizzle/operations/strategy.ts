@@ -154,6 +154,11 @@ import {
 import { buildFulltextSearch } from "./fulltext";
 import { buildHybridSearchStatement, hybridCandidatesRef } from "./hybrid";
 import {
+  buildNodeDeleteCompletion,
+  buildNodeDeleteRestriction,
+  buildTombstoneLockedNodes,
+} from "./node-delete-program";
+import {
   buildAtomicNodeProjectionStatements,
   buildInsertNodeWithProjections,
 } from "./node-projections";
@@ -164,7 +169,6 @@ import {
   buildAtomicNodeDeleteBatchWithSchemaFence,
   buildAtomicNodeReplacementBatchWithSchemaFence,
   buildAtomicNodeResolvedUpdateBatch,
-  buildFencedNodeDelete,
   buildGetNode,
   buildGetNodes,
   buildHardDeleteNodesBatch,
@@ -481,13 +485,36 @@ export type CommonOperationStrategy = Readonly<{
     timestamp: string,
     schemaLockClause: SQL,
   ) => SQL;
-  /** The delete program as one statement, on the same terms. */
-  buildFencedNodeDelete?: (
-    input: AtomicNodeDeleteBatchInput,
-    timestamp: string,
-    schemaLockClause: SQL,
-  ) => SQL | undefined;
-  /** The closed node-delete program's leading delete-lock statement. */
+  /**
+   * The node-delete program of an engine with row locks. Without it such an
+   * engine offers no atomic node delete, and the Store deletes through its
+   * portable path. The statements of `node-delete-program.ts` are one member
+   * because none is safe without the others.
+   */
+  lockedNodeDelete?: Readonly<{
+    /** Locks the live rows its ids name and tombstones exactly those. */
+    buildTombstone: (
+      input: AtomicNodeDeleteBatchInput,
+      timestamp: string,
+      schemaLockClause: SQL,
+      rowLock: RowLockClause,
+    ) => SQL;
+    /** Refuses the program when a live edge names a row it tombstoned. */
+    buildRestriction: (
+      input: AtomicNodeDeleteBatchInput,
+      timestamp: string,
+    ) => SQL;
+    /**
+     * The restriction, claim release and fence probe as one statement, or
+     * `undefined` for a dialect that must send them separately.
+     */
+    buildCompletion: (
+      input: AtomicNodeDeleteBatchInput,
+      timestamp: string,
+      schemaLockClause: SQL,
+    ) => SQL | undefined;
+  }>;
+  /** Locks node rows ahead of the statements of a program that write them. */
   buildLockNodesForAtomicDeleteWithSchemaFence: (
     input: AtomicNodeDeleteBatchInput,
     schemaLockClause: SQL,
@@ -834,6 +861,11 @@ export type CommonOperationStrategy = Readonly<{
     options?: Readonly<{ preserveContributionMaterializations?: boolean }>,
   ) => readonly ClearGraphStatement[];
 }>;
+
+/** The node-delete statements a strategy for an engine with row locks supplies. */
+export type LockedNodeDeleteStatements = NonNullable<
+  CommonOperationStrategy["lockedNodeDelete"]
+>;
 
 /** Internal SQL builders used by the bundled atomic programs. Custom engine
  * profiles implement CommonOperationStrategy and do not acquire this contract. */
@@ -1508,14 +1540,27 @@ function createCommonOperationStrategy(
         schemaFence,
         schemaLockClause,
       ),
-    buildFencedNodeDelete: (input, timestamp, schemaLockClause) =>
-      buildFencedNodeDelete(
-        tables,
-        dialect,
-        input,
-        timestamp,
-        schemaLockClause,
-      ),
+    lockedNodeDelete: {
+      buildTombstone: (input, timestamp, schemaLockClause, rowLock) =>
+        buildTombstoneLockedNodes(
+          tables,
+          dialect,
+          input,
+          timestamp,
+          schemaLockClause,
+          rowLock,
+        ),
+      buildRestriction: (input, timestamp) =>
+        buildNodeDeleteRestriction(tables, input, timestamp),
+      buildCompletion: (input, timestamp, schemaLockClause) =>
+        buildNodeDeleteCompletion(
+          tables,
+          dialect,
+          input,
+          timestamp,
+          schemaLockClause,
+        ),
+    },
     buildAtomicEdgeResolvedUpdateBatch: (
       entries,
       timestamp,
