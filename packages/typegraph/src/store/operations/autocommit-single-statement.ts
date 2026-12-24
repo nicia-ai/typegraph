@@ -32,6 +32,11 @@ export type NodeAutocommitSingleStatementCandidate = Readonly<{
   idGenerated: boolean;
   kindRegistered: boolean;
   uniqueConstraintCount: number;
+  /**
+   * Whether every constraint of the kind claims and probes the kind's own axis
+   * only, so its claim row alone decides it.
+   */
+  uniqueClaimsAreLocal: boolean;
   disjointKindCount: number;
   schema: z.ZodType;
 }>;
@@ -134,6 +139,25 @@ export function canFuseSchemaFenceInFirstWrite(
 }
 
 /**
+ * Whether the one autocommit INSERT can also take the kind's uniqueness claim:
+ * one constraint, decided by its own claim row, on a node with no projection
+ * beside it. The claim is taken before the row, so a refused claim leaves
+ * nothing written and needs no transaction to undo. The backend's own
+ * `rephaseNonTransactionalNodeClaimPlan` holds each plan to the same shape.
+ */
+function claimsInAutocommitInsert(
+  candidate: NodeAutocommitSingleStatementCandidate,
+): boolean {
+  return (
+    candidate.uniqueConstraintCount === 1 &&
+    candidate.uniqueClaimsAreLocal &&
+    candidate.backend.capabilities.atomicNodeInsertClaims === true &&
+    !schemaHasEmbeddingFields(candidate.schema) &&
+    getSearchableFields(candidate.schema).length === 0
+  );
+}
+
+/**
  * Returns true only for a bundled root's fully fused, one-statement write.
  *
  * This deliberately does not infer an opt-in from capability names or from a
@@ -177,8 +201,9 @@ export function isAutocommitSingleStatementWrite(
         // correct statement per id.
         candidate.idGenerated &&
         candidate.kindRegistered &&
-        candidate.uniqueConstraintCount === 0 &&
         candidate.disjointKindCount === 0 &&
+        (candidate.uniqueConstraintCount === 0 ||
+          claimsInAutocommitInsert(candidate)) &&
         ((
           schemaHasEmbeddingFields(candidate.schema) ||
           getSearchableFields(candidate.schema).length > 0

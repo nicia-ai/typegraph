@@ -207,6 +207,8 @@ import {
   ATOMIC_EDGE_CLAIM_PROPOSED_COLUMN_COUNT,
   claimPredicateShapeKey,
 } from "./operations/edge-claims";
+import type { FencedDeleteRow } from "./operations/fused-program-statements";
+import { SCHEMA_FENCE_REFUSED } from "./operations/node-projections";
 import {
   type BundledOperationStrategy,
   type CommonOperationStrategy,
@@ -1266,7 +1268,36 @@ type AtomicDeleteSlotResult =
   | Readonly<{ kind: "lock" }>
   | Readonly<{ kind: "affected"; count: number }>
   | Readonly<{ kind: "claim-release" }>
+  | Readonly<{ kind: "fenced-delete"; count: number; matched: boolean }>
   | Readonly<{ kind: "fence"; matched: boolean }>;
+
+/** The slots a delete program's one-statement form stands in for. */
+function fencedDeleteSlots(
+  statement: CompiledAtomicSqlStatement,
+  lockSlots: readonly AtomicSqlProgram<
+    AtomicDeleteSlotResult,
+    AtomicDeleteBatchResult
+  >["slots"][number][] = [],
+): AtomicSqlProgram<AtomicDeleteSlotResult, AtomicDeleteBatchResult> {
+  return {
+    slots: [
+      ...lockSlots,
+      {
+        statement,
+        cardinality: "one",
+        decode: (rows) => {
+          const row = requireDefined(rows[0]) as FencedDeleteRow;
+          return {
+            kind: "fenced-delete",
+            count: row.affected_count,
+            matched: row.fence_matched,
+          };
+        },
+      },
+    ],
+    assemble: (results) => assembleAtomicDeleteBatchResult(results),
+  };
+}
 
 function assembleAtomicDeleteBatchResult(
   results: readonly AtomicDeleteSlotResult[],
@@ -1279,6 +1310,12 @@ function assembleAtomicDeleteBatchResult(
       continue;
     }
     if (result.kind === "lock" || result.kind === "claim-release") continue;
+    if (result.kind === "fenced-delete") {
+      return {
+        affectedCount: result.count,
+        schemaFenceMatched: result.matched,
+      };
+    }
     if (fenceResult !== undefined) {
       throw new CompilerInvariantError(
         "Atomic delete program returned more than one schema-fence result.",
@@ -1303,7 +1340,9 @@ type AtomicResolvedMutationSlot<TRow> =
   | Readonly<{ kind: "postimages"; rows: readonly TRow[] }>
   | Readonly<{ kind: "lock" }>
   | Readonly<{ kind: "projection" }>
-  | Readonly<{ kind: "assertion" }>;
+  | Readonly<{ kind: "assertion" }>
+  /** Postimages from a statement that asserted them before returning them. */
+  | Readonly<{ kind: "asserted-postimages"; rows: readonly TRow[] }>;
 
 // A native submission is one transport request and one rollback boundary, so
 // per-statement bind safety is necessary but not sufficient. Bound the number
@@ -1456,10 +1495,12 @@ function assembleAtomicResolvedMutationSet<TRow>(
   terminalCount: number,
 ): Readonly<{ created: readonly TRow[]; updated: readonly TRow[] }> {
   const assertionCount = results.filter(
-    (result) => result.kind === "assertion",
+    (result) =>
+      result.kind === "assertion" || result.kind === "asserted-postimages",
   ).length;
   const postimageSlots = results.filter(
-    (result) => result.kind === "postimages",
+    (result) =>
+      result.kind === "postimages" || result.kind === "asserted-postimages",
   );
   if (
     assertionCount !== terminalCount ||
@@ -1508,6 +1549,21 @@ function assembleAtomicResolvedMutationSet<TRow>(
   };
 }
 
+/**
+ * A program's one-statement form, ready to send, or `undefined` when the
+ * strategy has none or it needs more bind parameters than one statement may
+ * carry: the program's separate statements each fit on their own.
+ */
+function compileFusedStatement(
+  execution: OperationBackendExecution,
+  statement: SQL | undefined,
+  maxBindParameters: number,
+): CompiledAtomicSqlStatement | undefined {
+  if (statement === undefined) return undefined;
+  const compiled = execution.compile(statement);
+  return compiled.params.length > maxBindParameters ? undefined : compiled;
+}
+
 function buildAtomicResolvedMutationSetProgram<TRow, TCreate, TUpdate>(
   input: Readonly<{
     entity: "node" | "edge";
@@ -1517,6 +1573,13 @@ function buildAtomicResolvedMutationSetProgram<TRow, TCreate, TUpdate>(
     updateIds: readonly string[];
     compileCreate: (chunk: readonly TCreate[]) => CompiledAtomicSqlStatement;
     compileUpdate: (updates: readonly TUpdate[]) => CompiledAtomicSqlStatement;
+    /**
+     * The whole program as one statement returning the postimages, where the
+     * engine has one; asked only for a program of a single update chunk.
+     */
+    compileVerifiedUpdate?: (
+      updates: readonly TUpdate[],
+    ) => CompiledAtomicSqlStatement | undefined;
     /** Lock acquisitions that lead the program, before any row is written. */
     compiledLocks?: readonly CompiledAtomicSqlStatement[];
     compiledSidecars?: readonly CompiledAtomicSqlStatement[];
@@ -1532,6 +1595,40 @@ function buildAtomicResolvedMutationSetProgram<TRow, TCreate, TUpdate>(
   AtomicResolvedMutationSlot<TRow>,
   Readonly<{ created: readonly TRow[]; updated: readonly TRow[] }>
 > {
+  const [updates, ...laterUpdates] = input.updateChunks;
+  const verifiedUpdate =
+    (
+      updates === undefined ||
+      laterUpdates.length > 0 ||
+      input.createChunks.length > 0 ||
+      (input.compiledLocks ?? []).length > 0 ||
+      (input.compiledSidecars ?? []).length > 0
+    ) ?
+      undefined
+    : input.compileVerifiedUpdate?.(updates);
+  if (verifiedUpdate !== undefined) {
+    return {
+      slots: [
+        {
+          statement: verifiedUpdate,
+          cardinality: "many" as const,
+          decode: (rows: readonly Readonly<Record<string, unknown>>[]) => ({
+            kind: "asserted-postimages" as const,
+            rows: rows.map((row) => input.decodeRow(row)),
+          }),
+        },
+      ],
+      assemble: (results) =>
+        assembleAtomicResolvedMutationSet(
+          input.entity,
+          results,
+          input.createIds,
+          input.updateIds,
+          input.rowId,
+          1,
+        ),
+    };
+  }
   const createSlots = input.createChunks.map((chunk) => ({
     statement: input.compileCreate(chunk),
     cardinality: "many" as const,
@@ -4140,6 +4237,25 @@ export function createCommonOperationFamilies(
                 ),
                 lockResult,
               );
+          const fencedDelete =
+            input.ids.length > chunkSize ?
+              undefined
+            : compileFusedStatement(
+                execution,
+                operationStrategy.buildFencedNodeDelete?.(
+                  input,
+                  timestamp,
+                  atomicSchemaFenceLockClause,
+                ),
+                maxBindParameters,
+              );
+          if (fencedDelete !== undefined) {
+            const fencedProgram = fencedDeleteSlots(fencedDelete, lockSlots);
+            return withAtomicNodeDeleteRestrictionClassification(
+              () => atomicExecutor.execute(fencedProgram),
+              operationStrategy.atomicNodeRefusalConstraints.deleteRestricted,
+            );
+          }
           const deleteSlots = chunkArray(input.ids, chunkSize).map((ids) => ({
             statement: execution.compile(
               operationStrategy.buildAtomicNodeDeleteBatchWithSchemaFence(
@@ -4285,6 +4401,17 @@ export function createCommonOperationFamilies(
                     input.schemaFence,
                     atomicSchemaFenceLockClause,
                   ),
+                ),
+              compileVerifiedUpdate: (updates) =>
+                compileFusedStatement(
+                  execution,
+                  operationStrategy.buildVerifiedNodeResolvedUpdate?.(
+                    updates,
+                    timestamp,
+                    input.schemaFence,
+                    atomicSchemaFenceLockClause,
+                  ),
+                  maxBindParameters,
                 ),
               compiledSidecars: [
                 ...projectionSlots,
@@ -4501,6 +4628,25 @@ export function createCommonOperationFamilies(
             );
           }
           const timestamp = nowIso();
+          const fencedDelete =
+            input.ids.length > chunkSize ?
+              undefined
+            : compileFusedStatement(
+                execution,
+                operationStrategy.buildFencedEdgeDelete?.(
+                  input,
+                  timestamp,
+                  atomicSchemaFenceLockClause,
+                ),
+                maxBindParameters,
+              );
+          if (fencedDelete !== undefined) {
+            const fencedProgram = fencedDeleteSlots(fencedDelete);
+            return withAtomicEdgeDeleteIdentityRefusalClassification(
+              () => atomicExecutor.execute(fencedProgram),
+              operationStrategy.atomicEdgeRefusalConstraints.deleteIdentity,
+            );
+          }
           const chunks = chunkArray(input.ids, chunkSize);
           const deleteSlots = chunks.map((ids) => ({
             statement: execution.compile(
@@ -4601,6 +4747,17 @@ export function createCommonOperationFamilies(
                     input.schemaFence,
                     atomicSchemaFenceLockClause,
                   ),
+                ),
+              compileVerifiedUpdate: (updates) =>
+                compileFusedStatement(
+                  execution,
+                  operationStrategy.buildVerifiedEdgeResolvedUpdate?.(
+                    updates,
+                    timestamp,
+                    input.schemaFence,
+                    atomicSchemaFenceLockClause,
+                  ),
+                  maxBindParameters,
                 ),
               compileAssertion: (_creates, updates) =>
                 execution.compile(
@@ -4940,7 +5097,13 @@ export function createCommonOperationFamilies(
     if (plan.mode.kind === "schema-fenced") {
       assertMatchingNodeSchemaFence(plan.params, plan.mode.schemaFence);
     }
-    if (plan.claims.length > 0 && plan.mode.kind === "schema-fenced") {
+    // A caller's transaction takes its fence and its claims apart; only the
+    // autocommit root needs them in the one statement it sends.
+    if (
+      plan.claims.length > 0 &&
+      plan.mode.kind === "schema-fenced" &&
+      options.nodeClaimInsertFusion === true
+    ) {
       return {
         outcome: "unsupported",
         entity: "node",
@@ -5065,6 +5228,9 @@ export function createCommonOperationFamilies(
         throw error;
       }
     })();
+    if (row?.["write_discriminator"] === SCHEMA_FENCE_REFUSED) {
+      return { outcome: "rejected", entity: "node", reason: "unknown" };
+    }
     if (row?.["write_discriminator"] === "claim_conflict") {
       const constraintName = row["claim_constraint_name"];
       const holderKind = row["claim_holder_kind"];

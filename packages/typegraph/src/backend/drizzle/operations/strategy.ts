@@ -133,6 +133,7 @@ import {
   buildCountEdgesAtEndpoint,
   buildDeleteEdgesBatch,
   buildEdgeExistsBetween,
+  buildFencedEdgeDelete,
   buildFindEdgesConnectedTo,
   buildFindEdgesConnectedToNodes,
   buildGetEdge,
@@ -148,6 +149,7 @@ import {
   buildInsertEdgesDurableBatchReturning,
   buildLockEdgeBatchEndpointsWithSchemaFence,
   buildReadAtomicEdgeMutationPostimages,
+  buildVerifiedEdgeResolvedUpdate,
 } from "./edges";
 import { buildFulltextSearch } from "./fulltext";
 import { buildHybridSearchStatement, hybridCandidatesRef } from "./hybrid";
@@ -162,6 +164,7 @@ import {
   buildAtomicNodeDeleteBatchWithSchemaFence,
   buildAtomicNodeReplacementBatchWithSchemaFence,
   buildAtomicNodeResolvedUpdateBatch,
+  buildFencedNodeDelete,
   buildGetNode,
   buildGetNodes,
   buildHardDeleteNodesBatch,
@@ -180,6 +183,7 @@ import {
   buildResolvedNodeUpdateBatch,
   buildUpdateNode,
   buildUpdateNodeSet,
+  buildVerifiedNodeResolvedUpdate,
 } from "./nodes";
 import { createPrecompiledEdgeWrites } from "./precompiled-edge-write";
 import { createPrecompiledNodeWriteStatements } from "./precompiled-node-write";
@@ -436,6 +440,17 @@ export type CommonOperationStrategy = Readonly<{
     schemaFence: SchemaWriteFenceParams,
     schemaLockClause: SQL,
   ) => SQL;
+  /**
+   * The same program as one statement, for one chunk and no sidecar.
+   * `undefined` where the engine needs the separate statements; optional, so
+   * a strategy written before it existed keeps them too.
+   */
+  buildVerifiedNodeResolvedUpdate?: (
+    entries: readonly AtomicNodeResolvedUpdateEntry[],
+    timestamp: string,
+    schemaFence: SchemaWriteFenceParams,
+    schemaLockClause: SQL,
+  ) => SQL | undefined;
   buildAssertAtomicNodeMutationPostimages: (
     creates: readonly AtomicNodePostimageEntry[],
     updates: readonly AtomicNodeResolvedUpdateEntry[],
@@ -466,6 +481,12 @@ export type CommonOperationStrategy = Readonly<{
     timestamp: string,
     schemaLockClause: SQL,
   ) => SQL;
+  /** The delete program as one statement, on the same terms. */
+  buildFencedNodeDelete?: (
+    input: AtomicNodeDeleteBatchInput,
+    timestamp: string,
+    schemaLockClause: SQL,
+  ) => SQL | undefined;
   /** The closed node-delete program's leading delete-lock statement. */
   buildLockNodesForAtomicDeleteWithSchemaFence: (
     input: AtomicNodeDeleteBatchInput,
@@ -564,6 +585,23 @@ export type CommonOperationStrategy = Readonly<{
   buildGetEdge: (graphId: string, id: string) => SQL;
   buildGetEdges: (graphId: string, ids: readonly string[]) => SQL;
   buildUpdateEdge: (params: UpdateEdgeParams, timestamp: string) => SQL;
+  /**
+   * The same program as one statement, for one chunk and no sidecar.
+   * `undefined` where the engine needs the separate statements; optional, so
+   * a strategy written before it existed keeps them too.
+   */
+  buildVerifiedEdgeResolvedUpdate?: (
+    entries: readonly AtomicEdgeResolvedUpdateEntry[],
+    timestamp: string,
+    schemaFence: SchemaWriteFenceParams,
+    schemaLockClause: SQL,
+  ) => SQL | undefined;
+  /** The delete program as one statement, on the same terms. */
+  buildFencedEdgeDelete?: (
+    input: AtomicEdgeDeleteBatchInput,
+    timestamp: string,
+    schemaLockClause: SQL,
+  ) => SQL | undefined;
   buildAtomicEdgeResolvedUpdateBatch: (
     entries: readonly AtomicEdgeResolvedUpdateEntry[],
     timestamp: string,
@@ -1430,6 +1468,50 @@ function createCommonOperationStrategy(
     ) =>
       buildAtomicEdgeDeleteBatchWithSchemaFence(
         tables,
+        input,
+        timestamp,
+        schemaLockClause,
+      ),
+    buildVerifiedEdgeResolvedUpdate: (
+      entries,
+      timestamp,
+      schemaFence,
+      schemaLockClause,
+    ) =>
+      buildVerifiedEdgeResolvedUpdate(
+        tables,
+        dialect,
+        entries,
+        timestamp,
+        schemaFence,
+        schemaLockClause,
+      ),
+    buildFencedEdgeDelete: (input, timestamp, schemaLockClause) =>
+      buildFencedEdgeDelete(
+        tables,
+        dialect,
+        input,
+        timestamp,
+        schemaLockClause,
+      ),
+    buildVerifiedNodeResolvedUpdate: (
+      entries,
+      timestamp,
+      schemaFence,
+      schemaLockClause,
+    ) =>
+      buildVerifiedNodeResolvedUpdate(
+        tables,
+        dialect,
+        entries,
+        timestamp,
+        schemaFence,
+        schemaLockClause,
+      ),
+    buildFencedNodeDelete: (input, timestamp, schemaLockClause) =>
+      buildFencedNodeDelete(
+        tables,
+        dialect,
         input,
         timestamp,
         schemaLockClause,

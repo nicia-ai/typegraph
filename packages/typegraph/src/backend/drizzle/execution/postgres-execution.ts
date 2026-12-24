@@ -938,7 +938,20 @@ export function createPostgresExecutionAdapterOn(
         for (const statement of statements) {
           assertCompiledWithinBindParameterLimit(statement);
         }
-        if (statements.length === 0) return [];
+        const [onlyStatement, ...laterStatements] = statements;
+        if (onlyStatement === undefined) return [];
+        if (laterStatements.length === 0) {
+          // PostgreSQL runs a statement outside a transaction block in one of
+          // its own, so a program of one statement is all-or-nothing without
+          // a BEGIN and a COMMIT around it.
+          const result = await admitThenDispatch(
+            execution.current,
+            "effect",
+            () => pgClient.query(onlyStatement.sql, onlyStatement.params),
+            rootQueue,
+          );
+          return [result.rows as readonly TRow[]];
+        }
         // One indivisible dispatch of the adapter's execution (D1′): the
         // batch's own transaction (a savepoint over a caller's transaction)
         // applies it all-or-nothing.

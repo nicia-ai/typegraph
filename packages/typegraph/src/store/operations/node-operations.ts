@@ -6084,6 +6084,12 @@ async function executeNodeCreateInternal<G extends GraphDef>(
         idGenerated: input.id === undefined,
         kindRegistered: true,
         uniqueConstraintCount: registeredKind.unique?.length ?? 0,
+        uniqueClaimsAreLocal: (registeredKind.unique ?? []).every(
+          (constraint) =>
+            uniquenessProbeKinds(kind, constraint.scope, ctx.registry).every(
+              (probeKind) => probeKind === kind,
+            ),
+        ),
         disjointKindCount: ctx.registry.getDisjointKinds(kind).length,
         schema: registeredKind.type.schema,
       } as const)
@@ -6129,7 +6135,8 @@ async function executeNodeCreateInternal<G extends GraphDef>(
       id,
       kind,
       shouldReturnRow,
-      schemaFenceInFirstWrite,
+      schemaFenceInFirstWrite:
+        autocommitSingleStatement || schemaFenceInFirstWrite,
       autocommitSingleStatement,
       options,
       compositionWork,
@@ -6182,9 +6189,21 @@ async function executeNodeCreateRows<G extends GraphDef>(
   // function's own single-create fusions). It still takes the
   // ordinary portable schema-version lock below when the kind is
   // schema-fenced.
+  // A kind with a uniqueness constraint fuses its claim beside the fence only
+  // in the autocommit statement that takes the claim before the row
+  // (`isAutocommitSingleStatementWrite`); its transactional attempt fences
+  // first and claims in the insert that follows.
+  const hasUniqueConstraints =
+    hasOwnKey(ctx.graph.nodes, kind) &&
+    (getNodeRegistration(ctx.graph, kind).unique?.length ?? 0) > 0;
+  const claimsInFirstWrite =
+    autocommitSingleStatement &&
+    transactionMode === "none" &&
+    hasUniqueConstraints;
   const fuseSchemaFenceInFirstWrite =
     compositionWork === undefined &&
     schemaFenceInFirstWrite &&
+    (claimsInFirstWrite || !hasUniqueConstraints) &&
     isSchemaFencedInsertEligible(targetBackend) &&
     !hasLeasedSchemaFence(ctx, frame);
   if (schemaFenceInFirstWrite && !fuseSchemaFenceInFirstWrite) {
@@ -6203,8 +6222,8 @@ async function executeNodeCreateRows<G extends GraphDef>(
   );
   const preparationMode: NodeCreatePreparationMode =
     (
-      shouldReturnRow &&
-      !fuseSchemaFenceInFirstWrite &&
+      (claimsInFirstWrite ||
+        (shouldReturnRow && !fuseSchemaFenceInFirstWrite)) &&
       (claimPlan.claims.length > 0 || projections.length > 0) &&
       supportsNodeCreatePlan(target, {
         params: buildInsertNodeParams(
@@ -6288,6 +6307,7 @@ async function executeNodeCreateRows<G extends GraphDef>(
   // Refuse before either a fresh insert or a tombstone resurrection.
   if (
     fuseSchemaFenceInFirstWrite &&
+    !claimsInFirstWrite &&
     (prepared.claimPlan.entries.length > 0 ||
       prepared.uniqueConstraints.length > 0 ||
       (getNodeRegistration(ctx.graph, kind).unique?.length ?? 0) > 0)

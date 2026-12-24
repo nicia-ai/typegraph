@@ -175,6 +175,10 @@ FusedNodeCreate(graph) ==
    A standalone create in an explicit Store transaction writes its node
    before attempting the claim. An application can sequence two such
    calls and keep the first call's claim while asking for the next ID. *)
+(* A managed autocommit create of a kind with one uniqueness key is not     *)
+(* here. Its one statement takes the key before the node ID, but the ID was *)
+(* generated for it, so no other program can hold or want it: the create    *)
+(* waits for nothing after the key and closes no cycle through it.          *)
 ClaimedNodeSingleton(id, key) ==
   << SchemaShare("g1"), TableLock("nodes", RowExclusive),
      TableLock("node_uniques", RowExclusive),

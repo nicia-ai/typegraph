@@ -334,6 +334,13 @@ as a single network exchange because wire-protocol drivers execute those
 statements on the pinned session. The gain is removal of the portable
 per-family/per-member write-plan fan-out while retaining whole-call rollback.
 
+A single update, or a program that fits one statement, needs no transaction
+on PostgreSQL. A managed `update()` without history sends two messages: the
+read, then one statement that writes, checks and returns the row. A one-chunk
+`bulkCreate()` sends one. Creating a node whose kind has one `scope: "kind"`
+uniqueness constraint, with a generated ID and no search field, also sends one.
+This holds for a pool capped at one connection too.
+
 These are internal execution optimizations, not a public Store batch API.
 History/revision capture, ordinary derived or custom backends, dynamic
 get-or-create convergence, and other unsupported shapes retain their

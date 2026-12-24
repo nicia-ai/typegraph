@@ -842,6 +842,7 @@ describe("single-statement autocommit eligibility", () => {
       idGenerated: true,
       kindRegistered: true,
       uniqueConstraintCount: 0,
+      uniqueClaimsAreLocal: true,
       disjointKindCount: 0,
       schema: plainSchema,
     };
@@ -942,6 +943,7 @@ describe("single-statement autocommit eligibility", () => {
       idGenerated: true,
       kindRegistered: true,
       uniqueConstraintCount: 0,
+      uniqueClaimsAreLocal: true,
       disjointKindCount: 0,
       schema: plainSchema,
     };

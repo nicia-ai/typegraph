@@ -84,7 +84,6 @@ function supportsNonTransactionalNodeClaimPlan(
 ): boolean {
   return (
     plan.idGenerated &&
-    plan.mode.kind === "ordinary" &&
     plan.projections.length === 0 &&
     plan.claims.length === 1 &&
     plan.claims.every(

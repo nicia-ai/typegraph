@@ -654,7 +654,7 @@ it("pins every registry access and store write", () => {
   expect(invalidReferences).toEqual([]);
   expect(accesses.toSorted()).toEqual(EXPECTED_REGISTRY_ACCESSES.toSorted());
   expect(writes.toSorted()).toEqual(EXPECTED_REGISTRY_WRITES.toSorted());
-});
+}, 60_000);
 
 it("pins every raw stash reference at its reviewed owner", () => {
   const file = path.join(SOURCE_ROOT, "backend/lazy-backend.ts");

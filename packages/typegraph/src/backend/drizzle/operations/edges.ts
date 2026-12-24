@@ -1,4 +1,10 @@
-import { getTableName, type Placeholder, type SQL, sql } from "drizzle-orm";
+import {
+  type AnyColumn,
+  getTableName,
+  type Placeholder,
+  type SQL,
+  sql,
+} from "drizzle-orm";
 
 import { CompilerInvariantError } from "../../../errors";
 import { compareCodePoints } from "../../../utils/compare";
@@ -31,6 +37,13 @@ import type {
   UpdateEdgeParams,
 } from "../../types";
 import { rowPropsToJsonText } from "../../types";
+import {
+  DIALECT_WRITES_IN_CTE,
+  fencedDeleteStatement,
+  VERIFIED_WRITE_ROWS,
+  verifiedWriteStatement,
+} from "./fused-program-statements";
+import { buildSchemaFenceProbe } from "./schema";
 import {
   castBoundValueForColumn,
   edgeAtEitherEndpoint,
@@ -270,6 +283,12 @@ function resolveOrderedBatchEndpoints(
  *    order `1..K`, `"schema_fence"` yields at most 1 row (locked `FOR SHARE`
  *    first), and each lateral invocation looks up at most 1 primary-key row
  *    via `Index Scan` + `LockRows` before advancing to key `i + 1`.
+ *
+ * The `LIMIT` repeats the array length the statement already states, and drops
+ * nothing. Without it PostgreSQL estimates ten rows for an array it has not
+ * seen and the true length for one it has, so a prepared batch of fewer than
+ * ten endpoints always looks cheaper to plan afresh and is replanned on every
+ * execution. A `Limit` over the function scan keeps the subscript order.
  */
 function buildLockedBatchEndpointsCte(
   tables: Tables,
@@ -285,10 +304,14 @@ function buildLockedBatchEndpointsCte(
           "locked"."kind",
           "locked"."id"
         FROM "schema_fence"
-        CROSS JOIN unnest(
-          CAST(${endpoints.kindsArray} AS text[]),
-          CAST(${endpoints.idsArray} AS text[])
-        ) WITH ORDINALITY AS "ek"("kind", "id", "ord")
+        CROSS JOIN (
+          SELECT "listed"."kind", "listed"."id"
+          FROM unnest(
+            CAST(${endpoints.kindsArray} AS text[]),
+            CAST(${endpoints.idsArray} AS text[])
+          ) WITH ORDINALITY AS "listed"("kind", "id", "ord")
+          LIMIT ${sql.raw(String(endpoints.count))}
+        ) AS "ek"
         CROSS JOIN LATERAL (
           SELECT
             ${qualifiedColumn("endpoint", nodes.graphId)} AS "graph_id",
@@ -311,11 +334,15 @@ function buildLockedBatchEndpointsCte(
         "locked"."kind",
         "locked"."id"
       FROM "schema_fence"
-      CROSS JOIN unnest(
-        CAST(${endpoints.graphIdsArray} AS text[]),
-        CAST(${endpoints.kindsArray} AS text[]),
-        CAST(${endpoints.idsArray} AS text[])
-      ) WITH ORDINALITY AS "ek"("graph_id", "kind", "id", "ord")
+      CROSS JOIN (
+        SELECT "listed"."graph_id", "listed"."kind", "listed"."id"
+        FROM unnest(
+          CAST(${endpoints.graphIdsArray} AS text[]),
+          CAST(${endpoints.kindsArray} AS text[]),
+          CAST(${endpoints.idsArray} AS text[])
+        ) WITH ORDINALITY AS "listed"("graph_id", "kind", "id", "ord")
+        LIMIT ${sql.raw(String(endpoints.count))}
+      ) AS "ek"
       CROSS JOIN LATERAL (
         SELECT
           ${qualifiedColumn("endpoint", nodes.graphId)} AS "graph_id",
@@ -1952,7 +1979,8 @@ export function buildAtomicEdgeResolvedUpdateBatch(
  * A missing guarded postimage turns the refusal row's NOT NULL kind into the
  * rollback sentinel; its duplicate primary key independently refuses the row
  * when the first input still exists. A stale schema fence is diagnosed by the
- * Store after the same sentinel rolls the program back.
+ * Store after the same sentinel rolls the program back. `returnedRows` is the
+ * one {@link buildVerifiedEdgeResolvedUpdate} asserts over, as for nodes.
  */
 export function buildAssertAtomicEdgeMutationPostimages(
   tables: Tables,
@@ -1960,8 +1988,13 @@ export function buildAssertAtomicEdgeMutationPostimages(
   updates: readonly AtomicEdgeResolvedUpdateEntry[],
   timestamp: string,
   schemaFence: SchemaWriteFenceParams,
+  returnedRows?: SQL,
 ): SQL {
   const { edges, schemaVersions } = tables;
+  const rowColumn = (column: AnyColumn): SQL =>
+    returnedRows === undefined ?
+      sql`${column}`
+    : sql`${returnedRows}.${quotedColumn(column)}`;
   const firstCreate = creates[0];
   const firstUpdate = updates[0];
   if (firstCreate === undefined && firstUpdate === undefined) {
@@ -1978,17 +2011,31 @@ export function buildAssertAtomicEdgeMutationPostimages(
   const expectedRows = entries.map(
     (entry) => sql`
       (
-            ${edges.id} = ${entry.id}
-            AND ${edges.kind} = ${entry.kind}
-            AND ${edges.fromKind} = ${entry.fromKind}
-            AND ${edges.fromId} = ${entry.fromId}
-            AND ${edges.toKind} = ${entry.toKind}
-            AND ${edges.toId} = ${entry.toId}
-            AND ${edges.props} = ${castBoundValueForColumn(edges.props, entry.propsJson)}
-            AND ${edges.updatedAt} = ${entry.updatedAt}
+            ${rowColumn(edges.id)} = ${entry.id}
+            AND ${rowColumn(edges.kind)} = ${entry.kind}
+            AND ${rowColumn(edges.fromKind)} = ${entry.fromKind}
+            AND ${rowColumn(edges.fromId)} = ${entry.fromId}
+            AND ${rowColumn(edges.toKind)} = ${entry.toKind}
+            AND ${rowColumn(edges.toId)} = ${entry.toId}
+            AND ${rowColumn(edges.props)} = ${castBoundValueForColumn(edges.props, entry.propsJson)}
+            AND ${rowColumn(edges.updatedAt)} = ${entry.updatedAt}
           )
     `,
   );
+
+  // Rows the write itself returned carry its own fence's verdict.
+  const staleFenceRefusal =
+    returnedRows === undefined ?
+      sql`
+        NOT EXISTS (
+          SELECT 1
+          FROM ${schemaVersions}
+          WHERE ${schemaVersions.graphId} = ${schemaFence.graphId}
+            AND ${schemaVersions.version} = ${schemaFence.expectedVersion}
+            AND ${schemaVersions.isActive} = TRUE
+        ) OR
+      `
+    : sql.empty();
 
   return sql`
     INSERT INTO ${edges} (${edgeColumnList(edges)})
@@ -2007,20 +2054,46 @@ export function buildAssertAtomicEdgeMutationPostimages(
       ${castBoundValueForColumn(edges.validTo, sqlNull(first.storedUpperBound))},
       ${castBoundValueForColumn(edges.createdAt, first.createdAt)},
       ${castBoundValueForColumn(edges.updatedAt, first.updatedAt)}
-    WHERE NOT EXISTS (
-        SELECT 1
-        FROM ${schemaVersions}
-        WHERE ${schemaVersions.graphId} = ${schemaFence.graphId}
-          AND ${schemaVersions.version} = ${schemaFence.expectedVersion}
-          AND ${schemaVersions.isActive} = TRUE
-      ) OR (
+    WHERE ${staleFenceRefusal} (
         SELECT COUNT(*)
-        FROM ${edges}
-        WHERE ${edges.graphId} = ${first.graphId}
-          AND ${edges.deletedAt} IS NULL
+        FROM ${returnedRows ?? edges}
+        WHERE ${rowColumn(edges.graphId)} = ${first.graphId}
+          AND ${rowColumn(edges.deletedAt)} IS NULL
           AND (${sql.join(expectedRows, sql` OR `)})
       ) <> ${entries.length}
   `;
+}
+
+/**
+ * The guarded edge update, its postimage assertion and its read of the rows as
+ * ONE statement: the edge twin of `buildVerifiedNodeResolvedUpdate`.
+ */
+export function buildVerifiedEdgeResolvedUpdate(
+  tables: Tables,
+  dialect: SqlDialect,
+  entries: readonly AtomicEdgeResolvedUpdateEntry[],
+  timestamp: string,
+  schemaFence: SchemaWriteFenceParams,
+  schemaLockClause: SQL,
+): SQL | undefined {
+  if (!DIALECT_WRITES_IN_CTE[dialect]) return undefined;
+  return verifiedWriteStatement(
+    buildAtomicEdgeResolvedUpdateBatch(
+      tables,
+      entries,
+      timestamp,
+      schemaFence,
+      schemaLockClause,
+    ),
+    buildAssertAtomicEdgeMutationPostimages(
+      tables,
+      [],
+      entries,
+      timestamp,
+      schemaFence,
+      VERIFIED_WRITE_ROWS,
+    ),
+  );
 }
 
 /** Reads the asserted rows only while the same schema fence remains current. */
@@ -2132,6 +2205,30 @@ export function buildAtomicEdgeDeleteBatchWithSchemaFence(
       AND (${edges.deletedAt} IS NULL OR ${edges.kind} <> ${input.expectedKind})
     RETURNING ${edges.id}
   `;
+}
+
+/**
+ * The guarded edge delete and the schema fence probe as ONE statement, for a
+ * delete of one chunk: see {@link fencedDeleteStatement}. `undefined` for a
+ * dialect that cannot place a write inside a `WITH`.
+ */
+export function buildFencedEdgeDelete(
+  tables: Tables,
+  dialect: SqlDialect,
+  input: AtomicEdgeDeleteBatchInput,
+  timestamp: string,
+  schemaLockClause: SQL,
+): SQL | undefined {
+  if (!DIALECT_WRITES_IN_CTE[dialect]) return undefined;
+  return fencedDeleteStatement(
+    buildAtomicEdgeDeleteBatchWithSchemaFence(
+      tables,
+      input,
+      timestamp,
+      schemaLockClause,
+    ),
+    buildSchemaFenceProbe(tables, input.schemaFence, schemaLockClause),
+  );
 }
 
 /**

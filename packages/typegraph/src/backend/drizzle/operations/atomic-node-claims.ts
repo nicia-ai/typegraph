@@ -65,7 +65,7 @@ export function atomicNodeOwnerRowLockGroups(
 }
 
 const CLAIM_INPUT_ALIAS = "atomic_node_claim_input";
-const SCHEMA_FENCE_ALIAS = "atomic_node_claim_schema_fence";
+export const SCHEMA_FENCE_ALIAS = "atomic_node_claim_schema_fence";
 const LOCKED_OWNER_ROWS_ALIAS = "atomic_node_claim_locked_owner_rows";
 
 const CLAIM_INPUT_COLUMNS = [
@@ -284,7 +284,7 @@ function claimInputCte(
   return sql`${sql.identifier(alias)} (${columns}) AS (VALUES ${claimInputValues(tables, entries)})`;
 }
 
-function schemaFenceCte(
+export function schemaFenceCte(
   tables: Tables,
   schemaFence: SchemaWriteFenceParams,
   schemaLockClause: SQL,
@@ -520,7 +520,9 @@ export function buildAtomicNodeClaimCleanupWithSchemaFence(
  * Owner-based cleanup deliberately avoids reconstructing uniqueness keys from
  * preimages. The timestamp predicate binds the side effect to rows changed by
  * this program; a stale fence or an already-deleted input therefore removes no
- * claim.
+ * claim. `deletedRows` names a relation holding the ids the delete returned,
+ * for a release that shares the delete's statement and so cannot see its rows
+ * in the node table yet.
  */
 export function buildAtomicDeletedNodeClaimReleaseWithSchemaFence(
   tables: Tables,
@@ -532,6 +534,7 @@ export function buildAtomicDeletedNodeClaimReleaseWithSchemaFence(
   }>,
   schemaFence: SchemaWriteFenceParams,
   schemaLockClause: SQL,
+  deletedRows?: SQL,
 ): SQL {
   const { nodes, uniques } = tables;
   const owner = sql.identifier("atomic_deleted_claim_owner");
@@ -549,14 +552,22 @@ export function buildAtomicDeletedNodeClaimReleaseWithSchemaFence(
         input.ids.map((id) => sql`${id}`),
         sql`, `,
       )})
-      AND EXISTS (
-        SELECT 1
-        FROM ${nodes}
-        WHERE ${nodes.graphId} = ${ownerColumn(uniques.graphId)}
-          AND ${nodes.kind} = ${ownerColumn(uniques.concreteKind)}
-          AND ${nodes.id} = ${ownerColumn(uniques.nodeId)}
-          AND ${nodes.deletedAt} = ${input.timestamp}
-      )
+      AND EXISTS (${
+        deletedRows === undefined ?
+          sql`
+            SELECT 1
+            FROM ${nodes}
+            WHERE ${nodes.graphId} = ${ownerColumn(uniques.graphId)}
+              AND ${nodes.kind} = ${ownerColumn(uniques.concreteKind)}
+              AND ${nodes.id} = ${ownerColumn(uniques.nodeId)}
+              AND ${nodes.deletedAt} = ${input.timestamp}
+          `
+        : sql`
+          SELECT 1
+          FROM ${deletedRows}
+          WHERE ${deletedRows}.${quotedColumn(nodes.id)} = ${ownerColumn(uniques.nodeId)}
+        `
+      })
   `;
 }
 

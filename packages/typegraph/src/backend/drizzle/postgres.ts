@@ -1791,7 +1791,9 @@ function buildPostgresEngineProfileInternal(
       declaredCapabilities.maxBindParameters ?? POSTGRES_MAX_BIND_PARAMETERS,
     interactiveAtomicBatch:
       declaredCapabilities.execution.interactiveTransactions &&
-      (resourceAudit.kind === "independent" || isPgliteDatabase(db)),
+      (resourceAudit.kind === "independent" ||
+        isPgliteDatabase(db) ||
+        isSingleConnectionPool(db)),
   };
   // Over a caller's transaction, every statement this backend issues on it
   // directly is a dispatch of the caller's native transaction: the adapter
@@ -3903,6 +3905,26 @@ function getSerializedPostgresClient(db: AnyPgDatabase): object | undefined {
   if (!hasFunctionProperty(candidate, "query")) return undefined;
   if (isSingleConnectionPgPool(candidate)) return client;
   return isBarePgClient(candidate) ? client : undefined;
+}
+
+/**
+ * Whether `db` runs over a pool capped at one connection. Its statements share
+ * that connection, but a transaction checks it out: nothing else reaches it
+ * until the transaction ends, which is what an atomic batch needs. A bare
+ * client has no checkout, so another call's statement could land between a
+ * batch's `BEGIN` and `COMMIT`.
+ */
+function isSingleConnectionPool(db: AnyPgDatabase): boolean {
+  const client: unknown = (db as Readonly<{ $client?: unknown }>).$client;
+  if (typeof client === "function") {
+    return isSingleConnectionCallablePgClient(client);
+  }
+  return (
+    typeof client === "object" &&
+    client !== null &&
+    hasFunctionProperty(client, "query") &&
+    isSingleConnectionPgPool(client)
+  );
 }
 
 /** Whether a `pg`-shaped client is a pool whose only connection is shared. */

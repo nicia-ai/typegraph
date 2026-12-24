@@ -1,4 +1,4 @@
-import { type Placeholder, type SQL, sql } from "drizzle-orm";
+import { type AnyColumn, type Placeholder, type SQL, sql } from "drizzle-orm";
 
 import { CompilerInvariantError } from "../../../errors";
 import { getDialect } from "../../../query/dialect";
@@ -29,7 +29,16 @@ import type {
   UpdateNodeSetParams,
 } from "../../types";
 import { toDrizzleSql } from "../execution/types";
+import { buildAtomicDeletedNodeClaimReleaseWithSchemaFence } from "./atomic-node-claims";
 import type { AtomicContributionEvidence } from "./contribution-evidence";
+import {
+  DIALECT_WRITES_IN_CTE,
+  FENCED_DELETE_ROWS,
+  fencedDeleteStatement,
+  VERIFIED_WRITE_ROWS,
+  verifiedWriteStatement,
+} from "./fused-program-statements";
+import { buildSchemaFenceProbe } from "./schema";
 import {
   castBoundValueForColumn,
   codePointOrderKey,
@@ -1175,6 +1184,11 @@ export function buildResolvedNodeUpdateBatch(
  * expected postimage constants rather than a created database row, so the same
  * assertion protects create-only, update-only, and mixed programs even when a
  * stale fence prevented every row mutation.
+ *
+ * `returnedRows` names a relation holding what the guarded write returned,
+ * for {@link buildVerifiedNodeResolvedUpdate}, which asserts in the statement
+ * that writes. The rows are then the write's own, and it returned them only
+ * under its schema fence, so neither is read again.
  */
 export function buildAssertAtomicNodeMutationPostimages(
   tables: Tables,
@@ -1182,8 +1196,13 @@ export function buildAssertAtomicNodeMutationPostimages(
   updates: readonly AtomicNodeResolvedUpdateEntry[],
   timestamp: string,
   schemaFence: SchemaWriteFenceParams,
+  returnedRows?: SQL,
 ): SQL {
   const { nodes, schemaVersions } = tables;
+  const rowColumn = (column: AnyColumn): SQL =>
+    returnedRows === undefined ?
+      sql`${column}`
+    : sql`${returnedRows}.${quotedColumn(column)}`;
   const entries = [
     ...creates.map((entry) => atomicNodeCreatePostimage(entry, timestamp)),
     ...updates.map((entry) => atomicNodeUpdatePostimage(entry, timestamp)),
@@ -1224,19 +1243,33 @@ export function buildAssertAtomicNodeMutationPostimages(
     const expectedRows = expected.map(
       ({ kind: operation, postimage }) => sql`
         (
-          ${nodes.id} = ${postimage.id}
-          AND ${nodes.props} = ${castBoundValueForColumn(nodes.props, postimage.propsJson)}
+          ${rowColumn(nodes.id)} = ${postimage.id}
+          AND ${rowColumn(nodes.props)} = ${castBoundValueForColumn(nodes.props, postimage.propsJson)}
           ${
             operation === "update" ?
-              sql`AND ${nodes.version} = ${postimage.version}`
+              sql`AND ${rowColumn(nodes.version)} = ${postimage.version}`
             : sql.empty()
           }
-          AND ${nodes.updatedAt} = ${postimage.updatedAt}
+          AND ${rowColumn(nodes.updatedAt)} = ${postimage.updatedAt}
         )
       `,
     );
-    return sql`(${nodes.kind} = ${kind} AND (${sql.join(expectedRows, sql` OR `)}))`;
+    return sql`(${rowColumn(nodes.kind)} = ${kind} AND (${sql.join(expectedRows, sql` OR `)}))`;
   });
+
+  // Rows the write itself returned carry its own fence's verdict.
+  const staleFenceRefusal =
+    returnedRows === undefined ?
+      sql`
+        NOT EXISTS (
+          SELECT 1
+          FROM ${schemaVersions}
+          WHERE ${schemaVersions.graphId} = ${schemaFence.graphId}
+            AND ${schemaVersions.version} = ${schemaFence.expectedVersion}
+            AND ${schemaVersions.isActive} = TRUE
+        ) OR
+      `
+    : sql.empty();
 
   return sql`
     INSERT INTO ${nodes} (${nodeColumnList(nodes)})
@@ -1250,17 +1283,11 @@ export function buildAssertAtomicNodeMutationPostimages(
       NULL,
       NULL,
       ${first.updatedAt}
-    WHERE NOT EXISTS (
-        SELECT 1
-        FROM ${schemaVersions}
-        WHERE ${schemaVersions.graphId} = ${schemaFence.graphId}
-          AND ${schemaVersions.version} = ${schemaFence.expectedVersion}
-          AND ${schemaVersions.isActive} = TRUE
-      ) OR (
+    WHERE ${staleFenceRefusal} (
         SELECT COUNT(*)
-        FROM ${nodes}
-        WHERE ${nodes.graphId} = ${schemaFence.graphId}
-          AND ${nodes.deletedAt} IS NULL
+        FROM ${returnedRows ?? nodes}
+        WHERE ${rowColumn(nodes.graphId)} = ${schemaFence.graphId}
+          AND ${rowColumn(nodes.deletedAt)} IS NULL
           AND (${sql.join(expectedKinds, sql` OR `)})
       ) <> ${entries.length}
   `;
@@ -1340,6 +1367,45 @@ export function buildAssertAtomicNodeProjectionEvidence(
     ) DO UPDATE SET
       ${sql.identifier(contributionMaterializations.signature.name)} = NULL
   `;
+}
+
+/**
+ * The guarded node update, its postimage assertion and its read of the rows
+ * as ONE statement: what {@link buildAtomicNodeResolvedUpdateBatch},
+ * {@link buildAssertAtomicNodeMutationPostimages} and
+ * {@link buildReadAtomicNodeMutationPostimages} do as three, for a program
+ * that writes one chunk and nothing else. The first two are the same builders,
+ * so the guard and the refusal have one spelling.
+ *
+ * `undefined` for a dialect that cannot place a write inside a `WITH`
+ * ({@link DIALECT_WRITES_IN_CTE}); the program then keeps its statements.
+ */
+export function buildVerifiedNodeResolvedUpdate(
+  tables: Tables,
+  dialect: SqlDialect,
+  entries: readonly AtomicNodeResolvedUpdateEntry[],
+  timestamp: string,
+  schemaFence: SchemaWriteFenceParams,
+  schemaLockClause: SQL,
+): SQL | undefined {
+  if (!DIALECT_WRITES_IN_CTE[dialect]) return undefined;
+  return verifiedWriteStatement(
+    buildAtomicNodeResolvedUpdateBatch(
+      tables,
+      entries,
+      timestamp,
+      schemaFence,
+      schemaLockClause,
+    ),
+    buildAssertAtomicNodeMutationPostimages(
+      tables,
+      [],
+      entries,
+      timestamp,
+      schemaFence,
+      VERIFIED_WRITE_ROWS,
+    ),
+  );
 }
 
 /** Reads the asserted rows only while the same schema fence remains current. */
@@ -1644,6 +1710,45 @@ export function buildAtomicNodeDeleteBatchWithSchemaFence(
       AND EXISTS (SELECT 1 FROM "schema_fence")
     RETURNING ${nodes.id}
   `;
+}
+
+/**
+ * The guarded node delete, the release of the claims its rows owned and the
+ * schema fence probe as ONE statement, for a delete of one chunk: see
+ * {@link fencedDeleteStatement}. It follows the delete lock as a statement of
+ * its own, because the connected-edge check needs a snapshot taken after that
+ * lock was granted. `undefined` for a dialect that cannot place a write inside
+ * a `WITH`.
+ */
+export function buildFencedNodeDelete(
+  tables: Tables,
+  dialect: SqlDialect,
+  input: AtomicNodeDeleteBatchInput,
+  timestamp: string,
+  schemaLockClause: SQL,
+): SQL | undefined {
+  if (!DIALECT_WRITES_IN_CTE[dialect]) return undefined;
+  return fencedDeleteStatement(
+    buildAtomicNodeDeleteBatchWithSchemaFence(
+      tables,
+      input,
+      timestamp,
+      schemaLockClause,
+    ),
+    buildSchemaFenceProbe(tables, input.schemaFence, schemaLockClause),
+    buildAtomicDeletedNodeClaimReleaseWithSchemaFence(
+      tables,
+      {
+        graphId: input.graphId,
+        kind: input.kind,
+        ids: input.ids,
+        timestamp,
+      },
+      input.schemaFence,
+      schemaLockClause,
+      FENCED_DELETE_ROWS,
+    ),
+  );
 }
 
 /**

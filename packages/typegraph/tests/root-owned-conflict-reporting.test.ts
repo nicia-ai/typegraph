@@ -1,4 +1,9 @@
-import type { PGlite, QueryOptions, Transaction } from "@electric-sql/pglite";
+import type {
+  PGlite,
+  QueryOptions,
+  Results,
+  Transaction,
+} from "@electric-sql/pglite";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
@@ -48,35 +53,39 @@ function identify(text: string): Trigger | undefined {
   return undefined;
 }
 
+type Query = <Row>(
+  text: string,
+  params?: unknown[],
+  options?: QueryOptions,
+) => Promise<Results<Row>>;
+
+/** Faults statements inside a transaction and those sent without one. */
 function installFault(client: PGlite, fault: Fault) {
   const driverTransaction = client.transaction.bind(client);
   let triggerCount = 0;
   let injectCount = 0;
-  client.transaction = async function transaction<T>(
-    run: (transaction: Transaction) => Promise<T>,
-  ): Promise<T> {
+  function observe(query: Query): Query {
+    return function observed<Row>(
+      text: string,
+      params?: unknown[],
+      options?: QueryOptions,
+    ) {
+      if (identify(text) !== fault.trigger)
+        return query<Row>(text, params, options);
+      triggerCount += 1;
+      const sqlstate = fault.schedule?.(text, triggerCount) ?? fault.sqlstate;
+      if (sqlstate === undefined || injectCount >= fault.budget) {
+        return query<Row>(text, params, options);
+      }
+      injectCount += 1;
+      return query<Row>(
+        `DO $$ BEGIN RAISE EXCEPTION 'injected conflict' USING ERRCODE = '${sqlstate}'; END $$`,
+      );
+    };
+  }
+  async function losingReply<T>(run: () => Promise<T>): Promise<T> {
     const countBefore = triggerCount;
-    const result = await driverTransaction((transaction) => {
-      const query = transaction.query.bind(transaction);
-      transaction.query = function observed<Row>(
-        text: string,
-        params?: unknown[],
-        options?: QueryOptions,
-      ) {
-        if (identify(text) !== fault.trigger)
-          return query<Row>(text, params, options);
-        triggerCount += 1;
-        const sqlstate = fault.schedule?.(text, triggerCount) ?? fault.sqlstate;
-        if (sqlstate === undefined || injectCount >= fault.budget) {
-          return query<Row>(text, params, options);
-        }
-        injectCount += 1;
-        return query<Row>(
-          `DO $$ BEGIN RAISE EXCEPTION 'injected conflict' USING ERRCODE = '${sqlstate}'; END $$`,
-        );
-      };
-      return run(transaction);
-    });
+    const result = await run();
     if (
       countBefore < triggerCount &&
       fault.afterCommit !== undefined &&
@@ -86,6 +95,19 @@ function installFault(client: PGlite, fault: Fault) {
       throw fault.afterCommit;
     }
     return result;
+  }
+  const rootQuery = observe(client.query.bind(client));
+  client.query = (text, params, options) =>
+    losingReply(() => rootQuery(text, params, options));
+  client.transaction = function transaction<T>(
+    run: (transaction: Transaction) => Promise<T>,
+  ): Promise<T> {
+    return losingReply(() =>
+      driverTransaction((transaction) => {
+        transaction.query = observe(transaction.query.bind(transaction));
+        return run(transaction);
+      }),
+    );
   };
   return () => ({ triggerCount, injectCount });
 }

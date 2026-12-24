@@ -847,6 +847,9 @@ class WriteFrameSession implements WriteSession, WriteAttempt<"mixed"> {
     schemaFence: SchemaWriteFenceParams,
   ): Promise<NodeRow | undefined> {
     const target = this.#target;
+    if (work.claimPlan.claims.length > 0) {
+      return this.#createClaimedNodeWithSchemaFence(work, schemaFence);
+    }
     const projectionFusionEligible = supportsNodeInsertProjections(
       target,
       work.projections,
@@ -906,6 +909,46 @@ class WriteFrameSession implements WriteSession, WriteAttempt<"mixed"> {
         target,
       );
     return row;
+  }
+
+  /**
+   * The fence, the claim and the row in one command. A command that cannot
+   * carry all three has written nothing, so the transactional attempt, which
+   * takes them one at a time, starts clean.
+   */
+  async #createClaimedNodeWithSchemaFence(
+    work: NodeCreateWork,
+    schemaFence: SchemaWriteFenceParams,
+  ): Promise<NodeRow | undefined> {
+    const target = this.#target;
+    const plan = {
+      entity: "node",
+      params: work.params,
+      idGenerated: work.idGenerated ?? false,
+      mode: { kind: "schema-fenced", schemaFence },
+      claims: work.claimPlan.claims,
+      projections: work.projections,
+    } as const;
+    if (
+      !supportsNodeCreatePlan(target, {
+        ...plan,
+        allowNonTransactionalClaims: true,
+      })
+    ) {
+      throw new AutocommitWriteRequiresTransaction();
+    }
+    try {
+      const result = await executeAuthoritativeGraphCommand(target.commands, {
+        kind: "node.create",
+        plan,
+      });
+      if (result.outcome === "unsupported") {
+        throw new AutocommitWriteRequiresTransaction();
+      }
+      return result.outcome === "created" ? result.row : undefined;
+    } catch (error) {
+      refuseNodeCreateClaimError(error, work.claimPlan);
+    }
   }
 
   async createNodeNoReturn(work: NodeCreateWork): Promise<void> {

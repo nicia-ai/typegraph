@@ -503,7 +503,7 @@ const CASES: Record<keyof WriteSession, Case> = {
   createNodeWithSchemaFence: {
     run: () =>
       Promise.resolve((session) =>
-        session.createNodeWithSchemaFence(createWork("schema-b"), {
+        session.createNodeWithSchemaFence(claimFreeCreateWork("schema-b"), {
           expectedVersion: 1,
           graphId: GRAPH_ID,
         }),

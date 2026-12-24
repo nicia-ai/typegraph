@@ -54,7 +54,7 @@ describe("schema-fenced generated edge batch SQL", () => {
     expect(statement).toContain('"input_rows"');
     expect(statement).toContain('"locked_endpoints" as materialized');
     expect(statement).toContain("unnest(");
-    expect(statement).toContain('with ordinality as "ek"');
+    expect(statement).toContain('with ordinality as "listed"');
     expect(statement).toContain("cross join lateral");
     expect(statement).toContain('for key share of "endpoint"');
     expect(statement).not.toContain("order by");
@@ -164,7 +164,7 @@ describe("schema-fenced generated edge batch SQL", () => {
 
     expect(statement).toContain('"locked_endpoints" as materialized');
     expect(statement).toContain("unnest(");
-    expect(statement).toContain('with ordinality as "ek"');
+    expect(statement).toContain('with ordinality as "listed"');
     expect(statement).toContain("cross join lateral");
     expect(statement).toContain('for key share of "endpoint"');
     expect(statement).not.toContain("order by");

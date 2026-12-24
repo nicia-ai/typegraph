@@ -193,6 +193,18 @@ Both fall when a fact is produced by the statement that already runs, never by s
   Under read committed, a statement's snapshot predates a lock it waits for, so everything decided after the
   wait must come from the conflicting row itself (`ON CONFLICT DO UPDATE`), not from a read in that statement.
 
+- **An atomic program** sends its write, its postimage assertion and its read of the rows as one statement
+  where the engine can place a write inside a `WITH` (`operations/fused-program-statements.ts`). A program of
+  one statement needs no `BEGIN` and `COMMIT`: the engine already applies it completely or not at all. A write
+  whose predicate depends on rows another writer commits while it waits, such as the connected-edge check of a
+  node delete, still needs the lock to be a statement of its own, so that the check reads a later snapshot.
+- **A uniqueness claim** joins the autocommit insert when it is the only thing that can refuse the row. The
+  claim is taken before the row, so a refused claim leaves nothing for a transaction to undo.
+
+A savepoint is not control work of this kind. `compareAndSet` and `updateWhere` inside a caller's transaction
+validate the rows the statement returned, and a caller may catch that refusal and commit its other work, so
+`SAVEPOINT` and `RELEASE` each cost a round trip there.
+
 Each fused form has a portable sequence behind it, for engines, sizes and first commits the fused form
 declines, and a test that compares the two.
 

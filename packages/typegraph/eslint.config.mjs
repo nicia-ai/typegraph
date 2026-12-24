@@ -632,6 +632,10 @@ export const DRIZZLE_ZONE = [
     reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
   },
   {
+    file: "src/backend/drizzle/operations/fused-program-statements.ts",
+    reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
+  },
+  {
     file: "src/backend/drizzle/operations/fulltext.ts",
     reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
   },
