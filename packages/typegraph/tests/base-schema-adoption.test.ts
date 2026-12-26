@@ -1116,45 +1116,6 @@ describe("deployment-wide base-schema adoption", () => {
       }
     });
 
-    // Version 10 stopped creating the soft-delete indexes on SQLite, again
-    // without dropping them from a database that has them.
-    it("SQLite: a fresh store has no soft-delete index, and a store upgraded from v9 keeps both and works", async () => {
-      const deletedIndexNames = [
-        "typegraph_edges_deleted_idx",
-        "typegraph_nodes_deleted_idx",
-      ];
-      const { backend, db } = createLocalSqliteBackend();
-      const client = sqliteClient(db);
-      const presentDeletedIndexes = () =>
-        client
-          .prepare(
-            "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE '%_deleted_idx' ORDER BY name",
-          )
-          .all()
-          .map((row) => (row as Readonly<{ name: string }>).name);
-      try {
-        await createStoreWithSchema(graph, backend);
-        expect(presentDeletedIndexes()).toEqual([]);
-        client.exec(
-          [
-            'CREATE INDEX "typegraph_nodes_deleted_idx" ON "typegraph_nodes" ("graph_id", "deleted_at")',
-            'CREATE INDEX "typegraph_edges_deleted_idx" ON "typegraph_edges" ("graph_id", "deleted_at")',
-            'UPDATE "typegraph_base_schema_versions" SET version = 9 WHERE installation = 1',
-          ].join(";\n"),
-        );
-
-        const [, adoption] = await createStoreWithSchema(graph, backend);
-        expect(adoption.status).toBe("unchanged");
-        expect(markerVersion(client, "typegraph_base_schema_versions")).toBe(
-          CURRENT_BASE_SCHEMA_VERSION,
-        );
-        await expectStoreWorks(backend);
-        expect(presentDeletedIndexes()).toEqual(deletedIndexNames);
-      } finally {
-        await backend.close();
-      }
-    });
-
     async function presentPostgresIndexes(
       client: PGlite,
     ): Promise<readonly string[]> {

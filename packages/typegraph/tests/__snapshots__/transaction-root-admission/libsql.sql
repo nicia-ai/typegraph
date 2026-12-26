@@ -289,6 +289,7 @@ select "version" from "tra_base_schema_versions" where "tra_base_schema_versions
 select "version" from "tra_base_schema_versions" where "tra_base_schema_versions"."installation" = ?
 CREATE TABLE IF NOT EXISTS "tra_nodes" ( "graph_id" TEXT NOT NULL, "kind" TEXT NOT NULL, "id" TEXT NOT NULL, "props" TEXT NOT NULL, "version" INTEGER NOT NULL DEFAULT 1, "valid_from" TEXT, "valid_to" TEXT, "created_at" TEXT NOT NULL, "updated_at" TEXT NOT NULL, "deleted_at" TEXT, PRIMARY KEY ("graph_id", "kind", "id") );
 CREATE INDEX IF NOT EXISTS "tra_nodes_kind_created_idx" ON "tra_nodes" ("graph_id", "kind", "deleted_at", "created_at");
+CREATE INDEX IF NOT EXISTS "tra_nodes_deleted_idx" ON "tra_nodes" ("graph_id", "deleted_at");
 CREATE INDEX IF NOT EXISTS "tra_nodes_valid_idx" ON "tra_nodes" ("graph_id", "valid_from", "valid_to");
 CREATE INDEX IF NOT EXISTS "tra_nodes_id_idx" ON "tra_nodes" ("graph_id", "id");
 CREATE TABLE IF NOT EXISTS "tra_edges" ( "graph_id" TEXT NOT NULL, "id" TEXT NOT NULL, "kind" TEXT NOT NULL, "from_kind" TEXT NOT NULL, "from_id" TEXT NOT NULL, "to_kind" TEXT NOT NULL, "to_id" TEXT NOT NULL, "props" TEXT NOT NULL, "match_identity_name" TEXT, "match_identity_key" TEXT, "valid_from" TEXT, "valid_to" TEXT, "created_at" TEXT NOT NULL, "updated_at" TEXT NOT NULL, "deleted_at" TEXT, PRIMARY KEY ("graph_id", "id"), CONSTRAINT "tra_edges_match_identity_pair_check" CHECK (("match_identity_name" IS NULL) = ("match_identity_key" IS NULL)) );
@@ -296,6 +297,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS "tra_edges_match_identity_uq" ON "tra_edges" (
 CREATE INDEX IF NOT EXISTS "tra_edges_from_idx" ON "tra_edges" ("graph_id", "from_kind", "from_id", "kind", "to_kind", "deleted_at", "valid_from", "valid_to", "to_id");
 CREATE INDEX IF NOT EXISTS "tra_edges_to_idx" ON "tra_edges" ("graph_id", "to_kind", "to_id", "kind", "from_kind", "deleted_at", "valid_from", "valid_to", "from_id");
 CREATE INDEX IF NOT EXISTS "tra_edges_kind_created_idx" ON "tra_edges" ("graph_id", "kind", "deleted_at", "created_at");
+CREATE INDEX IF NOT EXISTS "tra_edges_deleted_idx" ON "tra_edges" ("graph_id", "deleted_at");
 CREATE INDEX IF NOT EXISTS "tra_edges_valid_idx" ON "tra_edges" ("graph_id", "valid_from", "valid_to");
 CREATE INDEX IF NOT EXISTS "tra_edges_cardinality_idx" ON "tra_edges" ("graph_id", "kind", "from_kind", "from_id", "valid_to");
 CREATE TABLE IF NOT EXISTS "tra_recorded_nodes" ( "history_id" TEXT NOT NULL, "graph_id" TEXT NOT NULL, "kind" TEXT NOT NULL, "id" TEXT NOT NULL, "props" TEXT NOT NULL, "version" INTEGER NOT NULL, "valid_from" TEXT, "valid_to" TEXT, "created_at" TEXT NOT NULL, "updated_at" TEXT NOT NULL, "deleted_at" TEXT, "recorded_from" INTEGER NOT NULL, "recorded_to" INTEGER NOT NULL, "op" TEXT NOT NULL, "schema_version" INTEGER, "tx_id" TEXT, "meta" TEXT, PRIMARY KEY ("history_id") );

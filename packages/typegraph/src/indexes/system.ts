@@ -131,14 +131,10 @@ export const SYSTEM_INDEX_DECLARATIONS: readonly SystemIndexDeclaration[] = [
     predicate: { isNull: "deleted_at" },
     dialects: ["postgres"],
   },
-  // PostgreSQL's alone. On SQLite no statement needs it: one that names a
-  // kind, an id or an endpoint has a narrower index, one that reads the whole
-  // live graph visits most rows either way, and every write paid for it.
   {
     table: "nodes",
     suffix: "deleted_idx",
     columns: ["graph_id", "deleted_at"],
-    dialects: ["postgres"],
   },
   {
     table: "nodes",
@@ -209,12 +205,10 @@ export const SYSTEM_INDEX_DECLARATIONS: readonly SystemIndexDeclaration[] = [
     predicate: { isNull: "deleted_at" },
     dialects: ["postgres"],
   },
-  // Same scope as nodes' deleted_idx.
   {
     table: "edges",
     suffix: "deleted_idx",
     columns: ["graph_id", "deleted_at"],
-    dialects: ["postgres"],
   },
   {
     table: "edges",

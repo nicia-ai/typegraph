@@ -1374,20 +1374,6 @@ including tombstones. Export the affected edges, hard-delete them, publish the
 new schema, and import them again so every row receives a key under the new
 declaration.
 
-### Base-schema version 10: SQLite soft-delete indexes
-
-Version 10 creates and changes nothing. It marks the release from which new SQLite databases no
-longer have `typegraph_nodes_deleted_idx` and `typegraph_edges_deleted_idx`; existing SQLite
-databases keep both indexes and work the same with or without them (see
-[Retired soft-delete indexes](/performance/indexes#retired-soft-delete-indexes-on-upgraded-sqlite-databases)).
-The PostgreSQL schema is identical to version 9.
-
-As with every base-schema bump, on both databases a privileged open or `backend.adoptBaseSchema()`
-must advance the marker before `createVerifiedStore()` or a graph-template entry point accepts the
-database, and a release that knows only version 9 or lower refuses a database stamped 10. Upgrade
-every process that shares a database before any of them adopts it. Externally managed DDL only
-advances the marker to 10, with the monotonic `INSERT ... ON CONFLICT` shown above.
-
 ### Base-schema version 9: allocation retention and the identity transition log
 
 Version 9 is one release with two parts: a nullable retention column on the recorded clock, and

@@ -1664,23 +1664,6 @@ exports[`engine-profile parity: ordered compiled-SQL capture > PGlite: efSearch 
     "sql": "select "version" from "typegraph_base_schema_versions" where "typegraph_base_schema_versions"."installation" = $1",
   },
   {
-    "params": [
-      1,
-      10,
-      "<<TIMESTAMP>>",
-      10,
-      "<<TIMESTAMP>>",
-      10,
-    ],
-    "sql": "insert into "typegraph_base_schema_versions" ("installation", "version", "updated_at") values ($1, $2, $3) on conflict ("installation") do update set "version" = $4, "updated_at" = $5 where "typegraph_base_schema_versions"."version" <= $6",
-  },
-  {
-    "params": [
-      1,
-    ],
-    "sql": "select "version" from "typegraph_base_schema_versions" where "typegraph_base_schema_versions"."installation" = $1",
-  },
-  {
     "params": [],
     "sql": "-- BEGIN (native transaction) --",
   },
@@ -3275,23 +3258,6 @@ exports[`engine-profile parity: ordered compiled-SQL capture > PGlite: graph-tem
   },
   {
     "params": [
-      1,
-      10,
-      "<<TIMESTAMP>>",
-      10,
-      "<<TIMESTAMP>>",
-      10,
-    ],
-    "sql": "insert into "typegraph_base_schema_versions" ("installation", "version", "updated_at") values ($1, $2, $3) on conflict ("installation") do update set "version" = $4, "updated_at" = $5 where "typegraph_base_schema_versions"."version" <= $6",
-  },
-  {
-    "params": [
-      1,
-    ],
-    "sql": "select "version" from "typegraph_base_schema_versions" where "typegraph_base_schema_versions"."installation" = $1",
-  },
-  {
-    "params": [
       "engine_profile_parity_template_source",
     ],
     "sql": "
@@ -3713,6 +3679,10 @@ exports[`engine-profile parity: ordered compiled-SQL capture > better-sqlite3: e
   },
   {
     "params": [],
+    "sql": "CREATE INDEX IF NOT EXISTS "typegraph_nodes_deleted_idx" ON "typegraph_nodes" ("graph_id", "deleted_at");",
+  },
+  {
+    "params": [],
     "sql": "CREATE INDEX IF NOT EXISTS "typegraph_nodes_valid_idx" ON "typegraph_nodes" ("graph_id", "valid_from", "valid_to");",
   },
   {
@@ -3756,6 +3726,10 @@ exports[`engine-profile parity: ordered compiled-SQL capture > better-sqlite3: e
   {
     "params": [],
     "sql": "CREATE INDEX IF NOT EXISTS "typegraph_edges_kind_created_idx" ON "typegraph_edges" ("graph_id", "kind", "deleted_at", "created_at");",
+  },
+  {
+    "params": [],
+    "sql": "CREATE INDEX IF NOT EXISTS "typegraph_edges_deleted_idx" ON "typegraph_edges" ("graph_id", "deleted_at");",
   },
   {
     "params": [],
@@ -4374,23 +4348,6 @@ exports[`engine-profile parity: ordered compiled-SQL capture > better-sqlite3: e
     "sql": "select "version" from "typegraph_base_schema_versions" where "typegraph_base_schema_versions"."installation" = ?",
   },
   {
-    "params": [
-      1,
-      10,
-      "<<TIMESTAMP>>",
-      10,
-      "<<TIMESTAMP>>",
-      10,
-    ],
-    "sql": "insert into "typegraph_base_schema_versions" ("installation", "version", "updated_at") values (?, ?, ?) on conflict ("typegraph_base_schema_versions"."installation") do update set "version" = ?, "updated_at" = ? where "typegraph_base_schema_versions"."version" <= ?",
-  },
-  {
-    "params": [
-      1,
-    ],
-    "sql": "select "version" from "typegraph_base_schema_versions" where "typegraph_base_schema_versions"."installation" = ?",
-  },
-  {
     "params": [],
     "sql": "BEGIN IMMEDIATE",
   },
@@ -4419,6 +4376,10 @@ exports[`engine-profile parity: ordered compiled-SQL capture > better-sqlite3: e
   },
   {
     "params": [],
+    "sql": "DROP INDEX "typegraph_edges_deleted_idx"",
+  },
+  {
+    "params": [],
     "sql": "DROP INDEX "typegraph_edges_from_idx"",
   },
   {
@@ -4436,6 +4397,10 @@ exports[`engine-profile parity: ordered compiled-SQL capture > better-sqlite3: e
   {
     "params": [],
     "sql": "DROP INDEX "typegraph_edges_valid_idx"",
+  },
+  {
+    "params": [],
+    "sql": "DROP INDEX "typegraph_nodes_deleted_idx"",
   },
   {
     "params": [],
@@ -4485,6 +4450,10 @@ exports[`engine-profile parity: ordered compiled-SQL capture > better-sqlite3: e
   },
   {
     "params": [],
+    "sql": "CREATE INDEX "typegraph_edges_deleted_idx" ON "typegraph_edges" ("graph_id", "deleted_at")",
+  },
+  {
+    "params": [],
     "sql": "CREATE INDEX "typegraph_edges_from_idx" ON "typegraph_edges" ("graph_id", "from_kind", "from_id", "kind", "to_kind", "deleted_at", "valid_from", "valid_to", "to_id")",
   },
   {
@@ -4502,6 +4471,10 @@ exports[`engine-profile parity: ordered compiled-SQL capture > better-sqlite3: e
   {
     "params": [],
     "sql": "CREATE INDEX "typegraph_edges_valid_idx" ON "typegraph_edges" ("graph_id", "valid_from", "valid_to")",
+  },
+  {
+    "params": [],
+    "sql": "CREATE INDEX "typegraph_nodes_deleted_idx" ON "typegraph_nodes" ("graph_id", "deleted_at")",
   },
   {
     "params": [],
@@ -4748,11 +4721,13 @@ exports[`engine-profile parity: ordered compiled-SQL capture > better-sqlite3: e
   {
     "params": [
       "typegraph_nodes_kind_created_idx",
+      "typegraph_nodes_deleted_idx",
       "typegraph_nodes_valid_idx",
       "typegraph_nodes_id_idx",
       "typegraph_edges_from_idx",
       "typegraph_edges_to_idx",
       "typegraph_edges_kind_created_idx",
+      "typegraph_edges_deleted_idx",
       "typegraph_edges_valid_idx",
       "typegraph_edges_cardinality_idx",
       "typegraph_recorded_nodes_entity_idx",
@@ -4769,16 +4744,18 @@ exports[`engine-profile parity: ordered compiled-SQL capture > better-sqlite3: e
       "typegraph_recorded_edges_adjacency_to_idx",
       "typegraph_recorded_edges_since_idx",
     ],
-    "sql": "select "index_name", "graph_id", "entity", "kind", "signature", "schema_version", "materialized_at", "last_attempted_at", "last_error" from "typegraph_index_materializations" where "typegraph_index_materializations"."index_name" in (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    "sql": "select "index_name", "graph_id", "entity", "kind", "signature", "schema_version", "materialized_at", "last_attempted_at", "last_error" from "typegraph_index_materializations" where "typegraph_index_materializations"."index_name" in (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
   },
   {
     "params": [
       "typegraph_nodes_kind_created_idx",
+      "typegraph_nodes_deleted_idx",
       "typegraph_nodes_valid_idx",
       "typegraph_nodes_id_idx",
       "typegraph_edges_from_idx",
       "typegraph_edges_to_idx",
       "typegraph_edges_kind_created_idx",
+      "typegraph_edges_deleted_idx",
       "typegraph_edges_valid_idx",
       "typegraph_edges_cardinality_idx",
       "typegraph_recorded_nodes_entity_idx",
@@ -4799,7 +4776,7 @@ exports[`engine-profile parity: ordered compiled-SQL capture > better-sqlite3: e
           SELECT name
           FROM sqlite_master
           WHERE type = 'index'
-            AND name IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            AND name IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ",
   },
   {
@@ -5095,6 +5072,10 @@ exports[`engine-profile parity: ordered compiled-SQL capture > better-sqlite3: g
   },
   {
     "params": [],
+    "sql": "CREATE INDEX IF NOT EXISTS "typegraph_nodes_deleted_idx" ON "typegraph_nodes" ("graph_id", "deleted_at");",
+  },
+  {
+    "params": [],
     "sql": "CREATE INDEX IF NOT EXISTS "typegraph_nodes_valid_idx" ON "typegraph_nodes" ("graph_id", "valid_from", "valid_to");",
   },
   {
@@ -5138,6 +5119,10 @@ exports[`engine-profile parity: ordered compiled-SQL capture > better-sqlite3: g
   {
     "params": [],
     "sql": "CREATE INDEX IF NOT EXISTS "typegraph_edges_kind_created_idx" ON "typegraph_edges" ("graph_id", "kind", "deleted_at", "created_at");",
+  },
+  {
+    "params": [],
+    "sql": "CREATE INDEX IF NOT EXISTS "typegraph_edges_deleted_idx" ON "typegraph_edges" ("graph_id", "deleted_at");",
   },
   {
     "params": [],
@@ -5757,23 +5742,6 @@ exports[`engine-profile parity: ordered compiled-SQL capture > better-sqlite3: g
   },
   {
     "params": [
-      1,
-      10,
-      "<<TIMESTAMP>>",
-      10,
-      "<<TIMESTAMP>>",
-      10,
-    ],
-    "sql": "insert into "typegraph_base_schema_versions" ("installation", "version", "updated_at") values (?, ?, ?) on conflict ("typegraph_base_schema_versions"."installation") do update set "version" = ?, "updated_at" = ? where "typegraph_base_schema_versions"."version" <= ?",
-  },
-  {
-    "params": [
-      1,
-    ],
-    "sql": "select "version" from "typegraph_base_schema_versions" where "typegraph_base_schema_versions"."installation" = ?",
-  },
-  {
-    "params": [
       "engine_profile_parity_template_source",
     ],
     "sql": "
@@ -5945,11 +5913,13 @@ exports[`engine-profile parity: ordered compiled-SQL capture > better-sqlite3: g
   {
     "params": [
       "typegraph_nodes_kind_created_idx",
+      "typegraph_nodes_deleted_idx",
       "typegraph_nodes_valid_idx",
       "typegraph_nodes_id_idx",
       "typegraph_edges_from_idx",
       "typegraph_edges_to_idx",
       "typegraph_edges_kind_created_idx",
+      "typegraph_edges_deleted_idx",
       "typegraph_edges_valid_idx",
       "typegraph_edges_cardinality_idx",
       "typegraph_recorded_nodes_entity_idx",
@@ -5966,16 +5936,18 @@ exports[`engine-profile parity: ordered compiled-SQL capture > better-sqlite3: g
       "typegraph_recorded_edges_adjacency_to_idx",
       "typegraph_recorded_edges_since_idx",
     ],
-    "sql": "select "index_name", "graph_id", "entity", "kind", "signature", "schema_version", "materialized_at", "last_attempted_at", "last_error" from "typegraph_index_materializations" where "typegraph_index_materializations"."index_name" in (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    "sql": "select "index_name", "graph_id", "entity", "kind", "signature", "schema_version", "materialized_at", "last_attempted_at", "last_error" from "typegraph_index_materializations" where "typegraph_index_materializations"."index_name" in (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
   },
   {
     "params": [
       "typegraph_nodes_kind_created_idx",
+      "typegraph_nodes_deleted_idx",
       "typegraph_nodes_valid_idx",
       "typegraph_nodes_id_idx",
       "typegraph_edges_from_idx",
       "typegraph_edges_to_idx",
       "typegraph_edges_kind_created_idx",
+      "typegraph_edges_deleted_idx",
       "typegraph_edges_valid_idx",
       "typegraph_edges_cardinality_idx",
       "typegraph_recorded_nodes_entity_idx",
@@ -5996,7 +5968,7 @@ exports[`engine-profile parity: ordered compiled-SQL capture > better-sqlite3: g
           SELECT name
           FROM sqlite_master
           WHERE type = 'index'
-            AND name IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            AND name IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ",
   },
   {

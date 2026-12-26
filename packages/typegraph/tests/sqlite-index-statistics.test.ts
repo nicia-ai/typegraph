@@ -303,8 +303,6 @@ describe("SQLite index statistics", () => {
     const { client, boot } = open();
     client.exec(
       `CREATE INDEX typegraph_edges_kind_idx ON typegraph_edges (graph_id, kind);
-       CREATE INDEX typegraph_edges_deleted_idx
-         ON typegraph_edges (graph_id, deleted_at);
        CREATE INDEX edge_weight ON typegraph_edges
          (graph_id, kind, json_extract(props, '$.weight'));`,
     );

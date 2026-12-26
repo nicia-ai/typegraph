@@ -676,23 +676,6 @@ indexes. On PostgreSQL those take an `ACCESS EXCLUSIVE` lock inside the migratio
 Either delete the two statements from the generated migration, which is harmless because the
 indexes are redundant, or delete them and run the concurrent form above separately.
 
-### Retired soft-delete indexes on upgraded SQLite databases
-
-New SQLite databases no longer create `typegraph_nodes_deleted_idx` and
-`typegraph_edges_deleted_idx`, both on `(graph_id, deleted_at)`. No TypeGraph query needs them on
-SQLite, and every write paid to maintain them. PostgreSQL databases keep theirs. Upgrading does not
-remove the indexes from an existing SQLite database, and keeping them is harmless. Dropping them
-makes writes cheaper:
-
-```sql
--- SQLite only
-DROP INDEX IF EXISTS "typegraph_nodes_deleted_idx";
-DROP INDEX IF EXISTS "typegraph_edges_deleted_idx";
-```
-
-Use your custom table names if you configured them. If your own SQL reads these tables directly and
-filters a whole graph by `deleted_at`, keep the indexes or create your own.
-
 ## Next Steps
 
 - [Performance Overview](/performance/overview) — Best practices, N+1 prevention, batch patterns

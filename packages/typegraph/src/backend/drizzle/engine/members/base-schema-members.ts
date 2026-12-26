@@ -339,14 +339,6 @@ export function createBaseSchemaMembers(
           },
         },
       },
-      {
-        // SQLite stopped creating the soft-delete indexes. Nothing here drops
-        // them: an application's own SQL may use them, and a database that
-        // keeps them works, so both shapes are current.
-        version: 10,
-        adopt: () => Promise.resolve(),
-        bootstrap: { phase: "covered-by-generated-ddl" },
-      },
     ],
   });
 
