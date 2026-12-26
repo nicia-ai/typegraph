@@ -30,10 +30,13 @@ export const DIALECT_WRITES_IN_CTE = {
 /**
  * `write` (which returns its rows), then an assertion over those rows (which
  * raises when they are not the complete set it expects), returning the rows.
- * `assertion` is given the relation that holds them.
+ * `assertion` is given the relation that holds them. `relations` are the
+ * definitions both may read, so what the write is given and what the assertion
+ * expects is bound once.
  */
 export function verifiedWriteStatement(
   tables: Tables,
+  relations: readonly SQL[],
   write: SQL,
   assertion: (writtenRows: SQL) => SQL,
 ): SQL {
@@ -43,8 +46,14 @@ export function verifiedWriteStatement(
   ]);
   const written = sql`${sql.identifier(names.tg_written_rows)}`;
   return sql`
-    WITH ${written} AS (${write}),
-    ${sql.identifier(names.tg_write_assertion)} AS (${assertion(written)})
+    WITH ${sql.join(
+      [
+        ...relations,
+        sql`${written} AS (${write})`,
+        sql`${sql.identifier(names.tg_write_assertion)} AS (${assertion(written)})`,
+      ],
+      sql`, `,
+    )}
     SELECT * FROM ${written}
   `;
 }

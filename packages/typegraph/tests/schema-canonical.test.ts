@@ -1,9 +1,14 @@
 /**
  * Unit tests for schema/canonical.ts (sortedReplacer + canonicalEqual).
  */
-import { describe, expect, it } from "vitest";
+import fc from "fast-check";
+import { describe, expect, it, vi } from "vitest";
 
-import { canonicalEqual, sortedReplacer } from "../src/schema/canonical";
+import {
+  canonicalEqual,
+  canonicalJson,
+  sortedReplacer,
+} from "../src/schema/canonical";
 
 describe("sortedReplacer", () => {
   it("sorts object keys lexicographically", () => {
@@ -58,4 +63,83 @@ describe("canonicalEqual", () => {
     expect(canonicalEqual(42, 42)).toBe(true);
     expect(canonicalEqual(true, true)).toBe(true);
   });
+
+  it("answers what comparing the canonical texts answers", () => {
+    // Values `JSON.stringify` keeps, converts and drops, few enough of each
+    // that two draws often agree.
+    const leaf = fc.constantFrom<unknown>(
+      "a",
+      "null",
+      0,
+      -0,
+      1,
+      Number.NaN,
+      true,
+      false,
+      undefined,
+      // eslint-disable-next-line unicorn/no-null -- a JSON value
+      null,
+      new Date(0),
+      new Date(0).toISOString(),
+      { toJSON: () => "a" },
+      Object.assign([1], { toJSON: () => "a" }),
+    );
+    const { value } = fc.letrec<{ value: unknown }>((tie) => ({
+      value: fc.oneof(
+        { maxDepth: 3, withCrossShrink: true },
+        leaf,
+        fc.array(tie("value"), { maxLength: 3 }),
+        // A hole, which serializes as `null`.
+        fc.array(tie("value"), { maxLength: 2 }).map((items) => {
+          const sparse = [...items];
+          sparse.length += 1;
+          return sparse;
+        }),
+        fc.dictionary(fc.constantFrom("a", "b", "__proto__"), tie("value")),
+      ),
+    }));
+    const outcomes = new Set<boolean>();
+    fc.assert(
+      fc.property(value, value, (left, right) => {
+        for (const other of [right, reversedCopy(left)]) {
+          const expected = canonicalJson(left) === canonicalJson(other);
+          outcomes.add(expected);
+          expect(canonicalEqual(left, other)).toBe(expected);
+        }
+      }),
+      { numRuns: 3000 },
+    );
+    expect(outcomes).toEqual(new Set([true, false]));
+  });
+
+  it("serializes nothing to find two plain values equal", () => {
+    const stringify = vi.spyOn(JSON, "stringify");
+    try {
+      expect(
+        canonicalEqual(
+          { a: [1, { b: "x" }], c: "y" },
+          { c: "y", a: [1, { b: "x" }] },
+        ),
+      ).toBe(true);
+      expect(stringify).not.toHaveBeenCalled();
+    } finally {
+      stringify.mockRestore();
+    }
+  });
 });
+
+/** `value` rebuilt with its keys in the opposite order. */
+function reversedCopy(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return Object.hasOwn(value, "toJSON") ? value : (
+        value.map((item) => reversedCopy(item))
+      );
+  }
+  if (typeof value !== "object" || value === null) return value;
+  if (value instanceof Date || Object.hasOwn(value, "toJSON")) return value;
+  return Object.fromEntries(
+    Object.entries(value)
+      .toReversed()
+      .map(([key, member]) => [key, reversedCopy(member)]),
+  );
+}

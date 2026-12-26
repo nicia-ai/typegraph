@@ -68,6 +68,7 @@ import {
   type LiveNodeRow,
   type NodeRow,
   rowPropsToJsonText,
+  rowPropsToObject,
   type TombstonedNodeRow,
   type TransactionBackend,
 } from "../src/backend/types";
@@ -82,7 +83,10 @@ import {
   edgeCardinalityAxisReferences,
   edgeCardinalityClaims,
 } from "../src/store/claims/edge-claims";
-import { planNodeCreateClaims } from "../src/store/claims/node-claims";
+import {
+  nodeClaimTransition,
+  planNodeCreateClaims,
+} from "../src/store/claims/node-claims";
 import {
   runWritePlan,
   type WritePlanContext,
@@ -562,12 +566,16 @@ const CASES: Record<keyof WriteSession, Case> = {
             schema,
             // A CHANGED unique key: the new key is reserved and the owner's
             // other claims are released by owner.
-            validatedProps: {
-              ...documentProps("g"),
-              title: "revised",
-              email: "g-revised@example.com",
-            },
-            uniqueConstraints,
+            claimTransition: nodeClaimTransition(
+              row,
+              rowPropsToObject(row.props),
+              {
+                ...documentProps("g"),
+                title: "revised",
+                email: "g-revised@example.com",
+              },
+              uniqueConstraints,
+            ),
           },
           { validityLowerBound: {} },
         );
