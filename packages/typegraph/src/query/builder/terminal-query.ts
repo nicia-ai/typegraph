@@ -2,17 +2,23 @@
 import { ConfigurationError } from "../../errors";
 import { withRecordedRelationsPrecondition } from "../../utils/sql-errors";
 import type { QueryAst } from "../ast";
-import { compileNameCheckedQuery } from "../compiler";
+import { compileNameCheckedQuery, type CompileQueryOptions } from "../compiler";
 import { executeSchemaCheckedRead } from "../execution/schema-checked-read";
 import { sql } from "../sql-fragment";
-import { asCompiledSelectSql } from "../sql-intent";
+import { asCompiledSelectSql, type CompiledSelectSql } from "../sql-intent";
 import { count } from "./aggregates";
 import { buildQueryAst } from "./ast-builder";
 import { buildCompileOptions } from "./compile-options";
 import { getQueryBuilderInternalContext } from "./internal-context";
 import { hasParameterReferences } from "./prepared-query";
 import { runQueryExecution } from "./query-operation";
+import {
+  fillStatementTemplate,
+  resolveSharedTemplate,
+} from "./statement-template";
 import type { QueryBuilderConfig, QueryBuilderState } from "./types";
+
+const TERMINAL_COLUMN = "typegraph_terminal_value";
 
 /** COUNT operates on groups when grouping is present, otherwise on match rows. */
 function buildTerminalAst(
@@ -40,6 +46,22 @@ function buildTerminalAst(
   });
 }
 
+/** The one statement a terminal sends for `ast`. */
+function compileTerminal(
+  ast: QueryAst,
+  graphId: string,
+  operation: "count" | "exists",
+  options: CompileQueryOptions,
+): CompiledSelectSql {
+  // The terminal wrapper reads no result column of the relation by name.
+  const relation = compileNameCheckedQuery(ast, graphId, options, "embedded");
+  return asCompiledSelectSql(
+    operation === "count" ?
+      sql`SELECT COUNT(*) AS ${sql.identifier(TERMINAL_COLUMN)} FROM (${relation}) AS typegraph_terminal_rows`
+    : sql`SELECT CASE WHEN EXISTS (${relation}) THEN 1 ELSE 0 END AS ${sql.identifier(TERMINAL_COLUMN)}`,
+  );
+}
+
 export async function executeQueryTerminal(
   config: QueryBuilderConfig,
   state: QueryBuilderState,
@@ -57,37 +79,50 @@ export async function executeQueryTerminal(
       "Query terminals require bound values; param() references cannot be executed directly.",
       { operation },
     );
-  const options = buildCompileOptions(config);
-  // The terminal wrapper reads no result column of the relation by name.
-  const relation = compileNameCheckedQuery(
-    ast,
-    config.graphId,
-    options,
-    "embedded",
-  );
-  const column = "typegraph_terminal_value";
-  const statement = asCompiledSelectSql(
-    operation === "count" ?
-      sql`SELECT COUNT(*) AS ${sql.identifier(column)} FROM (${relation}) AS typegraph_terminal_rows`
-    : sql`SELECT CASE WHEN EXISTS (${relation}) THEN 1 ELSE 0 END AS ${sql.identifier(column)}`,
-  );
   const checked = getQueryBuilderInternalContext(config).expectedSchemaVersion;
+  // A shared template exists only for a statement that compiles, so holding
+  // one proves this terminal cannot refuse, as compiling it does.
+  const template =
+    checked === undefined ?
+      resolveSharedTemplate({
+        config,
+        query: ast,
+        statement: `terminal-${operation}`,
+        compile: (query, options) =>
+          compileTerminal(query, config.graphId, operation, options),
+      })
+    : undefined;
+  function compileLiteral(): CompiledSelectSql {
+    return compileTerminal(
+      ast,
+      config.graphId,
+      operation,
+      buildCompileOptions(config),
+    );
+  }
+  const literal = template === undefined ? compileLiteral() : undefined;
   const { orderBy: _orderBy, ...unorderedAst } = ast;
   // Entered once the terminal can no longer refuse: its one statement runs on
   // it. `backend` is what the configuration names, defined here.
   return runQueryExecution(
     config,
     async (target) => {
+      const { executeRaw } = target;
       const rowsPromise =
         checked === undefined ?
-          target.execute<Record<string, unknown>>(statement)
+          template !== undefined && executeRaw !== undefined ?
+            executeRaw<Record<string, unknown>>(
+              template.sql,
+              fillStatementTemplate(template, config.dialect ?? "sqlite"),
+            )
+          : target.execute<Record<string, unknown>>(literal ?? compileLiteral())
         : executeSchemaCheckedRead({
             backend: target,
             ast: unorderedAst,
             graphId: config.graphId,
             expectedVersion: checked.value,
-            rowIdentityColumn: column,
-            compile: () => statement,
+            rowIdentityColumn: TERMINAL_COLUMN,
+            compile: () => literal ?? compileLiteral(),
           });
       const rows = await (state.recordedAsOf === undefined ?
         rowsPromise
@@ -95,7 +130,7 @@ export async function executeQueryTerminal(
           dialect: target.dialect,
           surface: `recorded-query-${operation}`,
         }));
-      return Number(rows[0]?.[column] ?? 0);
+      return Number(rows[0]?.[TERMINAL_COLUMN] ?? 0);
     },
     backend,
   );

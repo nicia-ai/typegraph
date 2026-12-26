@@ -56,7 +56,13 @@ TypeGraph is not designed for:
 
 ## Installation
 
+Run these commands from the root of a new npm project. The override keeps
+Drizzle's optional postgres-js peer on the supported 3.x line without installing
+the driver. If your project already has Drizzle overrides, merge the setting
+into your root `package.json`.
+
 ```bash
+npm pkg set 'overrides.drizzle-orm.postgres=^3.4.0'
 npm install @nicia-ai/typegraph zod drizzle-orm better-sqlite3
 npm install -D @types/better-sqlite3
 ```

@@ -102,14 +102,14 @@ const RAW_STATEMENT_TARGET_BASELINE = {
   "search-sync": 0,
   collections: 0,
   // Iterative algorithms hold a root or operation-scoped statement target.
-  store: 16,
+  store: 15,
 } as const satisfies Record<StoreFamily, number>;
 
 /** The forge sites `src` may contain: one assertion per mint. */
 const MINT_SITES = [
   { file: MINT_MODULE, function: "openTransactionSession", route: "assertion" },
-  // enterOperation builds the session's root or child operation at admission.
-  { file: MINT_MODULE, function: "enterOperation", route: "assertion" },
+  // enterOperation receives branded handles from the session. It no longer
+  // casts a previously counted root back into an operation to rewrite it.
   // readCallOwner recovers the already minted owner bound to a read's gate
   // handle, for both its release (exitReadCall) and its rejection
   // (failReadCall).
@@ -158,7 +158,7 @@ const BORROWED_LINT_PATH = "src/store/edge-fetch.ts";
 const FORGE_PREAMBLE = `
 import type { GraphBackend, TransactionBackend } from "../backend/types";
 import type { GraphDef } from "../core/define-graph";
-import type { EdgeCollectionConfig } from "./collections/edge-collection";
+import type { EdgeOperationPort } from "./edge-operation-port";
 import type * as scope from "./operation-scope";
 import {
   enterTargetOperation,
@@ -306,7 +306,7 @@ export function forgeRenamedImport() { return executeEdgeCreate(ctx, input, raw 
   },
   {
     route: "as, indexed access into a config type",
-    code: `export function forgeIndexedAccess() { return executeEdgeCreate(ctx, input, raw as Parameters<EdgeCollectionConfig["executeFindByEndpoints"]>[5]); }`,
+    code: `export function forgeIndexedAccess() { return executeEdgeCreate(ctx, input, raw as Parameters<EdgeOperationPort<GraphDef>["executeFindByEndpoints"]>[5]); }`,
     refusal: refusal([], [], ["assertion"]),
   },
   {

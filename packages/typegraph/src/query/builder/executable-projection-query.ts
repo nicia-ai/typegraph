@@ -9,7 +9,7 @@ import {
 } from "../../store/operation-scope";
 import { withRecordedRelationsPrecondition } from "../../utils/sql-errors";
 import type { QueryAst, SortDirection, ValueType } from "../ast";
-import { compileNameCheckedQuery } from "../compiler";
+import { compileNameCheckedQuery, type CompileQueryOptions } from "../compiler";
 import { executeSchemaCheckedRead } from "../execution/schema-checked-read";
 import type { DatabaseExpression } from "../expressions";
 import { compileOrderTerm, resolveNullOrdering } from "../order";
@@ -28,17 +28,19 @@ import {
   validateQueryBindings,
 } from "./prepared-query";
 import { runQueryExecution } from "./query-operation";
-import {
-  buildQueryTemplate,
-  buildReadInstantTemplate,
-  type CompiledTemplate,
-  fillTemplateParams,
-} from "./read-instant-template";
+import { fillTemplateParams } from "./read-instant-template";
 import {
   createProjectionRelation,
   type ExecutableRelationQuery,
 } from "./relation";
 import { renderQuerySql } from "./render-query-sql";
+import {
+  fillStatementTemplate,
+  resolveSharedTemplate,
+  resolveStatementTemplate,
+  rowsStatement,
+  type StatementTemplate,
+} from "./statement-template";
 import type { QueryBuilderConfig, QueryBuilderState } from "./types";
 import { validateQueryRange, validateSortDirection } from "./validation";
 
@@ -65,11 +67,11 @@ export class ExecutableProjectionQuery<
   readonly #fields: Fields;
   readonly #context: () => Context;
   readonly #mapper: ((row: ProjectionResult<Fields>) => Result) | undefined;
-  #rowsTemplate: CompiledTemplate | undefined | typeof NOT_COMPUTED =
+  #rowsTemplate: StatementTemplate | undefined | typeof NOT_COMPUTED =
     NOT_COMPUTED;
   readonly #scalarTemplates = new Map<
     "count" | "exists",
-    CompiledTemplate | undefined
+    StatementTemplate | undefined
   >();
 
   constructor(
@@ -332,6 +334,7 @@ export class ExecutableProjectionQuery<
       this.#config,
     ).expectedSchemaVersion;
     if (checked === undefined) {
+      const dialect = this.#config.dialect ?? "sqlite";
       const executeRaw = backend.executeRaw;
       const template =
         executeRaw === undefined ? undefined : this.#resolveRowsTemplate(ast);
@@ -339,12 +342,16 @@ export class ExecutableProjectionQuery<
         template !== undefined && executeRaw !== undefined ?
           executeRaw<Record<string, unknown>>(
             template.sql,
-            fillTemplateParams(
-              template.params,
-              bindings ?? {},
-              this.#config.dialect ?? "sqlite",
-              collectParameterMetadata(ast).listParameters,
-            ),
+            // A prepared projection names its own parameters, so its template
+            // holds no lifted values to combine them with.
+            bindings === undefined ?
+              fillStatementTemplate(template, dialect)
+            : fillTemplateParams(
+                template.params,
+                bindings,
+                dialect,
+                collectParameterMetadata(ast).listParameters,
+              ),
           )
         : backend.execute<Record<string, unknown>>(
             this.#compileRowsStatement(
@@ -427,22 +434,26 @@ export class ExecutableProjectionQuery<
   checkSqlNamesBeforeExecution?(): void {
     const ast = this.toAst();
     if (hasParameterReferences(ast)) return;
+    // A shared template exists only for a statement that passed this check.
+    if (
+      getQueryBuilderInternalContext(this.#config).expectedSchemaVersion ===
+        undefined &&
+      resolveSharedTemplate(rowsStatement(this.#config, ast)) !== undefined
+    )
+      return;
     this.#compileRowsStatement(ast);
   }
 
   /**
-   * Builds at most one reusable template for this immutable projection shape.
-   * The template belongs to the configured backend compiler, while execution
+   * Resolves at most one template for this immutable projection, shared with
+   * every projection of its shape where it can be. The template belongs to the configured backend compiler, while execution
    * may use a transaction derived from it; the fresh read instant is filled
    * only when the supplied backend can execute raw SQL text.
    */
-  #resolveRowsTemplate(ast: QueryAst): CompiledTemplate | undefined {
+  #resolveRowsTemplate(ast: QueryAst): StatementTemplate | undefined {
     if (this.#rowsTemplate !== NOT_COMPUTED) return this.#rowsTemplate;
-    this.#rowsTemplate = buildQueryTemplate(
-      ast,
-      this.#config.graphId,
-      buildCompileOptions(this.#config),
-      this.#config.backend,
+    this.#rowsTemplate = resolveStatementTemplate(
+      rowsStatement(this.#config, ast),
     );
     return this.#rowsTemplate;
   }
@@ -474,11 +485,7 @@ export class ExecutableProjectionQuery<
         template !== undefined && executeRaw !== undefined ?
           executeRaw<Record<string, unknown>>(
             template.sql,
-            fillTemplateParams(
-              template.params,
-              {},
-              this.#config.dialect ?? "sqlite",
-            ),
+            fillStatementTemplate(template, this.#config.dialect ?? "sqlite"),
           )
         : backend.execute<Record<string, unknown>>(
             this.#compileScalar(ast, operation),
@@ -497,13 +504,13 @@ export class ExecutableProjectionQuery<
   #compileScalar(
     ast: QueryAst,
     operation: "count" | "exists",
-    readInstant: "literal" | "placeholder" = "literal",
+    options: CompileQueryOptions = buildCompileOptions(this.#config),
   ) {
     // The scalar wrapper reads no result column of the relation by name.
     const relation = compileNameCheckedQuery(
       ast,
       this.#config.graphId,
-      { ...buildCompileOptions(this.#config), readInstant },
+      options,
       "embedded",
     );
     return asCompiledSelectSql(
@@ -515,14 +522,15 @@ export class ExecutableProjectionQuery<
   #resolveScalarTemplate(
     ast: QueryAst,
     operation: "count" | "exists",
-  ): CompiledTemplate | undefined {
+  ): StatementTemplate | undefined {
     if (this.#scalarTemplates.has(operation))
       return this.#scalarTemplates.get(operation);
-    const template = buildReadInstantTemplate({
-      compile: () => this.#compileScalar(ast, operation, "placeholder"),
-      backend: this.#config.backend,
-      needsReadInstant:
-        ast.temporalMode.mode === "current" && ast.recordedAsOf === undefined,
+    const template = resolveStatementTemplate({
+      config: this.#config,
+      query: ast,
+      statement: `projection-${operation}`,
+      compile: (query, options) =>
+        this.#compileScalar(query, operation, options),
     });
     this.#scalarTemplates.set(operation, template);
     return template;

@@ -109,12 +109,14 @@ describe("native transaction record", () => {
     const onSavepoint = boundBackend();
     recordNativeTransactionHandle(onTransaction, {
       kind: "pinned",
+      probe: "engine",
       handle: transaction,
       pinned,
       isOpen: () => true,
     });
     recordNativeTransactionHandle(onSavepoint, {
       kind: "pinned",
+      probe: "engine",
       handle: callerSavepoint,
       pinned,
       isOpen: () => true,
@@ -130,6 +132,7 @@ describe("native transaction record", () => {
       const bound = boundBackend();
       recordNativeTransactionHandle(bound, {
         kind: "pinned",
+        probe: "engine",
         handle: { begin: 1 },
         pinned,
         isOpen: () => state.open,
@@ -399,7 +402,8 @@ describe("native transaction record of an open detected connection (proof 5)", (
     const next = bindOnOpenHandle(handle, connection, state);
     expect(resolveNativeTransactionHandle(next)).toBeDefined();
     expect(resolveNativeTransactionHandle(next)).not.toBe(firstGeneration);
-    expect(resolveNativeTransactionHandle(first)).toBe(firstGeneration);
+    expect(resolveNativeTransactionHandle(first)).toBeUndefined();
+    expect(resolveNativeTransactionHandle(second)).toBeUndefined();
   });
 
   it("shares an observed generation between wrappers and isolates distinct connections", () => {

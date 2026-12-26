@@ -7,7 +7,7 @@
  *  - SQL statements, by a driver tap (`session-taps.ts`): better-sqlite3's
  *    `Statement` and `exec`, or a PGlite transaction handle;
  *  - each call's net effect, by hashing every table before and after the call
- *    on the transaction's own connection, when no other call overlapped it.
+ *    on the transaction's own connection, when the change is attributable to it.
  *
  * Nothing here reads TypeGraph's own doom or effect bookkeeping: that
  * bookkeeping is what the trace checks.
@@ -198,6 +198,10 @@ export class SessionTrace {
     sql: string,
     execute: (replacementSql?: string) => unknown,
   ): unknown {
+    const slot = callContext.getStore();
+    for (const [other, state] of this.#slots) {
+      if (other !== slot) state.overlapped = true;
+    }
     const kind = classifyStatement(sql);
     if (kind === "begin") {
       const result = execute();
@@ -206,10 +210,12 @@ export class SessionTrace {
     }
     if (kind === "commit" || kind === "rollback") {
       const result = execute();
+      // An external owner can end a live SQLite call during preparation.
+      // Observe that loss before a prepared statement can reach the driver.
+      if (kind === "rollback" && this.#slots.size > 0) this.#checkEngineEnded();
       this.#inTransaction = false;
       return result;
     }
-    const slot = callContext.getStore();
     const caller = slot ?? "none";
     const held = slot === undefined ? undefined : this.#slots.get(slot);
     if (held !== undefined) held.statements += 1;
@@ -305,7 +311,12 @@ export class SessionTrace {
         `SessionTrace: more than ${CONFORMANCE_CALL_SLOTS.length} concurrent calls`,
       );
     }
-    for (const state of this.#slots.values()) state.overlapped = true;
+    // A synchronous digest taken before the first call remains attributable
+    // until a sibling actually sends SQL. An asynchronous digest can race
+    // another call even while the digest itself is being read.
+    if (this.#tap.hashIsAsync) {
+      for (const state of this.#slots.values()) state.overlapped = true;
+    }
     const alone = this.#slots.size === 0;
     this.#slots.set(slot, {
       before: alone ? this.#hash() : undefined,
@@ -339,7 +350,9 @@ export class SessionTrace {
       state.overlapped ||
       (this.#tap.hashIsAsync && this.#settled)
     ) {
-      end("unknown");
+      // Overlap hides the global delta, but a tapped call with zero
+      // statements cannot have changed database state.
+      end(state?.statements === 0 ? "no" : "unknown");
       return undefined;
     }
     const after = this.#hash();

@@ -122,6 +122,13 @@ export type {
 // Factory Function
 // ============================================================
 
+/** Compiler inputs requested only by the Store's private candidate builder. */
+export interface CandidateQueryInputs {
+  config?: QueryBuilderConfig;
+  /** Underlying control of this Store's recorded adoption, scoped to this call. */
+  recordedControl?: object;
+}
+
 /**
  * Creates a new query builder for a graph.
  *
@@ -183,11 +190,13 @@ export function createInternalQueryBuilder<
   graphId: string,
   registry: KindRegistry,
   options?: InternalCreateQueryBuilderOptions,
+  candidate?: CandidateQueryInputs,
 ): InitialQueryBuilder<G, CoordinateState> {
   return createQueryBuilderWithContext<G, CoordinateState>(
     graphId,
     registry,
     options,
+    candidate,
   );
 }
 
@@ -198,6 +207,7 @@ function createQueryBuilderWithContext<
   graphId: string,
   registry: KindRegistry,
   options?: InternalCreateQueryBuilderOptions,
+  candidate?: CandidateQueryInputs,
 ): InitialQueryBuilder<G, CoordinateState> {
   const schemaIntrospector = schemaIntrospectorFor(registry);
   if (options?.identityEnabled === true && registry.identity === undefined) {
@@ -293,6 +303,13 @@ function createQueryBuilderWithContext<
     dynamicEdgeAliases: new Set(),
   };
 
+  if (
+    candidate !== undefined &&
+    options?.sealedCoordinate === undefined &&
+    options?.expectedSchemaVersion === undefined
+  ) {
+    candidate.config = config;
+  }
   return new QueryBuilder(config, initialState) as InitialQueryBuilder<
     G,
     CoordinateState

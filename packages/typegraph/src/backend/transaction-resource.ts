@@ -79,15 +79,10 @@
  *   (gating the import's claim on `capabilities.execution.interactiveTransactions` too) would stop a
  *   real snapshot export from being refused mid-import on a mixed-profile
  *   connection, which is the far likelier pairing.
- * - RESIDUAL GAP: the lease's population is INTERCHANGE STREAMS. Ordinary
- *   long-lived frames on the same serialized connection — a `store.transaction`
- *   held across awaits by application code, `schemaWriteTransaction` (the
- *   provenance claim, the identity DDL fence), `store.evolve()` — neither hold
- *   nor consult it, so one of those opening while an export snapshot is live
- *   on the same connection blocks or wedges without a typed error, exactly as
- *   any two of them always have. Representing every long-lived frame here is a
- *   different, larger contract (a connection-wide frame lease); the streams
- *   are covered because they are the pairing users actually compose.
+ * - The connection queue owns ordinary frames. It checks the lease when a
+ *   frame starts because an export may suspend while the consumer issues
+ *   another operation outside the producer's async context. Waiting there
+ *   could block the only caller able to advance or close the iterator.
  *
  * ## Inventory of serialized resources
  *
@@ -205,6 +200,7 @@
  */
 import { ConfigurationError } from "../errors";
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
+import { gateEvidenceSource } from "./native-transaction-registry";
 import { type GraphBackend } from "./types";
 
 /**
@@ -615,7 +611,7 @@ export function auditBackendResource(
   backend: GraphBackend,
   audit: BackendResourceAudit,
 ): void {
-  const recorded = BACKEND_RESOURCE_AUDITS.get(backend);
+  const recorded = resolveBackendAudit(backend);
   if (recorded !== undefined) {
     if (auditsAgree(recorded, audit)) return;
     throw new TypeError(
@@ -630,6 +626,11 @@ export function auditBackendResource(
         `that really does share a connection.`,
     );
   }
+  if (gateEvidenceSource(backend) !== backend) {
+    throw new TypeError(
+      "A transaction call view cannot declare its own resource audit.",
+    );
+  }
   BACKEND_RESOURCE_AUDITS.set(backend, audit);
 }
 
@@ -641,7 +642,7 @@ export function auditBackendResource(
  * the only module allowed to import it.
  */
 export function carryBackendResourceAudit(derived: object, base: object): void {
-  const audit = BACKEND_RESOURCE_AUDITS.get(base);
+  const audit = resolveBackendAudit(base);
   if (audit !== undefined) BACKEND_RESOURCE_AUDITS.set(derived, audit);
 }
 
@@ -656,7 +657,7 @@ export function carryBackendResourceAudit(derived: object, base: object): void {
 export function resolveBackendAudit(
   backend: object,
 ): BackendResourceAudit | undefined {
-  return BACKEND_RESOURCE_AUDITS.get(backend);
+  return BACKEND_RESOURCE_AUDITS.get(gateEvidenceSource(backend));
 }
 
 /**
@@ -776,6 +777,11 @@ function streamLeaseResource(backend: GraphBackend): object | undefined {
     return audit.identityLeaseResource;
   }
   return undefined;
+}
+
+/** A suspended export can only advance when its consumer resumes it. */
+export function hasSnapshotLease(resource: object): boolean {
+  return ACTIVE_SERIALIZED_STREAMS.get(resource) === "export-snapshot";
 }
 
 export function acquireSerializedStreamLease(

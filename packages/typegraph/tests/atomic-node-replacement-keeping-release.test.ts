@@ -49,8 +49,8 @@ const NO_PROGRAM: AtomicSqlProgramExecutor = {
   },
 };
 
-function replacementExecutor(strategy: CommonOperationStrategy) {
-  const backend = createCommonOperationFamilies({
+function atomicMembers(strategy: CommonOperationStrategy) {
+  return createCommonOperationFamilies({
     batchConfig: BATCH_CONFIG,
     commandSession: "root",
     nodeRowLocks: { kind: "row-lock" },
@@ -81,7 +81,12 @@ function replacementExecutor(strategy: CommonOperationStrategy) {
       },
     },
   }).atomic();
-  return requireDefined(backend.executeAtomicNodeReplacementBatch);
+}
+
+function replacementExecutor(strategy: CommonOperationStrategy) {
+  return requireDefined(
+    atomicMembers(strategy).executeAtomicNodeReplacementBatch,
+  );
 }
 
 describe("the atomic replacement's keeping claim release", () => {
@@ -107,5 +112,36 @@ describe("the atomic replacement's keeping claim release", () => {
     const families = requireDefined(executor.claimSupport).families;
     expect(executor.releasedClaimFamilies).toEqual(families);
     expect(families.length).toBeGreaterThan(0);
+  });
+});
+
+describe("atomic programs over custom row-lock strategies", () => {
+  it("withholds only the programs that depend on a missing endpoint lock builder", () => {
+    const bundled = createSqliteOperationStrategy(
+      createSqliteTables(),
+      undefined,
+    );
+    const { buildLockEdgeBatchEndpointsWithSchemaFence: _lock, ...legacy } =
+      bundled;
+    const original = atomicMembers(bundled);
+    const custom = atomicMembers(legacy);
+    expect(original.executeAtomicEdgeBatch).toBeDefined();
+    expect(original.executeAtomicEdgeMutationProgram).toBeDefined();
+    expect(custom.executeAtomicEdgeBatch).toBeUndefined();
+    expect(custom.executeAtomicEdgeMutationProgram).toBeUndefined();
+    expect(custom.executeAtomicNodeReplacementBatch).toBeDefined();
+  });
+
+  it("withholds the node delete rather than run the one-snapshot delete under row locks", () => {
+    const bundled = createSqliteOperationStrategy(
+      createSqliteTables(),
+      undefined,
+    );
+    const { lockedNodeDelete: _delete, ...legacy } = bundled;
+    const legacyStrategy: CommonOperationStrategy = legacy;
+    expect(atomicMembers(bundled).executeAtomicNodeDeleteBatch).toBeDefined();
+    const custom = atomicMembers(legacyStrategy);
+    expect(custom.executeAtomicNodeDeleteBatch).toBeUndefined();
+    expect(custom.executeAtomicNodeReplacementBatch).toBeDefined();
   });
 });

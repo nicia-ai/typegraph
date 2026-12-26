@@ -32,7 +32,26 @@ const counters = vi.hoisted(() => ({
   adapters: 0,
   admissions: 0,
   executions: 0,
+  probeReads: 0,
 }));
+
+// Observe the native client from construction. Replacing db.$client later
+// would leave the actual liveness probe attached to the unobserved client.
+vi.mock("better-sqlite3", async (importOriginal) => {
+  const original = await importOriginal<{ default: typeof BetterSqlite3 }>();
+  return {
+    default: new Proxy(original.default, {
+      construct(target, args: ConstructorParameters<typeof BetterSqlite3>) {
+        return new Proxy(new target(...args), {
+          get(client, property) {
+            if (property === "inTransaction") counters.probeReads += 1;
+            return Reflect.get(client, property, client) as unknown;
+          },
+        });
+      },
+    }),
+  };
+});
 
 vi.mock("../src/backend/drizzle/execution/types", async (importOriginal) => {
   const original = await importOriginal<typeof ExecutionTypes>();
@@ -528,23 +547,11 @@ it.skipIf(inject("coverageEnabled"))(
     await session.post("HeapProfiler.enable");
     try {
       const sqlite = createLocalSqliteBackend();
-      const client = (
-        sqlite.db as unknown as { $client: BetterSqlite3.Database }
-      ).$client;
-      let probeReads = 0;
-      Object.defineProperty(sqlite.db, "$client", {
-        value: new Proxy(client, {
-          get(target, property) {
-            if (property === "inTransaction") probeReads += 1;
-            return Reflect.get(target, property, target) as unknown;
-          },
-        }),
-      });
       let sqliteMeasured: Readonly<Record<string, Measured>>;
       try {
         sqliteMeasured = await measureBackend(
           sqlite.backend,
-          () => probeReads,
+          () => counters.probeReads,
           session,
         );
       } finally {
@@ -605,14 +612,25 @@ it.skipIf(inject("coverageEnabled"))(
             measured.counts.adapters,
             `${label}.adapters`,
           ).toBeLessThanOrEqual(base.counts.adapters);
-          // Admissions and driver probe reads are exactly this tree's: one
-          // admission per physical dispatch on a bound slot, and no D2′
-          // reads on a trusted-only transaction beyond those dff93bcc made.
+          // Each bound physical dispatch still pays exactly one admission.
           expect(measured.counts.admissions, `${label}.admissions`).toBe(
             head.counts.admissions,
           );
+          // The historical fixtures resolved a live owner twice per close
+          // (identity, then savepoint). canCloseNativeTransactionCalls reads
+          // both facts from one observation. The driver closes each opened
+          // transaction, and an explicit Store callback also seals its calls.
+          // Keep both original fixtures and charge exactly that difference.
+          const duplicateProbes =
+            dialect === "sqlite" ?
+              (head.counts.executions ?? 0) * (cell.includes(".tx") ? 2 : 1)
+            : 0;
+          // The old observer replaced $client after setup. That missed the
+          // root queue's one preflight on its original client, including for
+          // autocommit. Counting from construction sees it on both builds.
+          const rootPreflight = dialect === "sqlite" ? 1 : 0;
           expect(measured.counts.probeReads, `${label}.probeReads`).toBe(
-            head.counts.probeReads,
+            head.counts.probeReads - duplicateProbes + rootPreflight,
           );
           // One transaction execution record per transaction the write
           // opens, none for a write that opens none (design §C: +1 record).
@@ -622,7 +640,7 @@ it.skipIf(inject("coverageEnabled"))(
           expect(
             measured.counts.probeReads,
             `${label}.probeReads over base`,
-          ).toBeGreaterThanOrEqual(base.counts.probeReads);
+          ).toBeGreaterThanOrEqual(base.counts.probeReads - duplicateProbes);
           // Sampled allocations are reported, and guarded only against a
           // gross regression: sampling moves a cell by more than the control
           // spread between runs of one tree (a dozen gate-and-adapter samples

@@ -262,6 +262,7 @@ type AssignableNodeTypes<G extends GraphDef, N extends AnyNodeType> = N extends 
 type BackendCapabilities = Readonly<{
     recordedAnchorLookup?: boolean;
     recordedAnchorPruning?: boolean;
+    recordedCommit?: RecordedCommitExecution;
     durableStoreOperations?: boolean;
     execution: Readonly<{
         interactiveTransactions: boolean;
@@ -293,6 +294,7 @@ type BackendCatalogProbes = Readonly<{
     tablesExist: (this: void, names: readonly string[]) => Promise<readonly TableState[]>;
     indexStates: (this: void, names: readonly string[]) => Promise<readonly IndexState[]>;
     dropInvalidIndex: (this: void, name: string) => Promise<void>;
+    ensureIndexStatistics?: (this: void) => Promise<void>;
     columnTypes: (this: void, table: string) => Promise<readonly CatalogColumn[]>;
     indexBehavior: CatalogIndexBehavior;
 }>;
@@ -7850,6 +7852,9 @@ type RecordedAdjacencyPage<T> = Readonly<{
 }>;
 
 // @public
+type RecordedCommitExecution = "per-step" | "atomic-clock" | "single-statement";
+
+// @public
 export type RecordedForkPoint = Readonly<{
     recorded: RecordedInstant;
     base: BaseVersion;
@@ -8465,6 +8470,7 @@ type SchemaDiff = Readonly<{
 // @public
 type SchemaGraphWriteFenceParams = SchemaWriteFenceParams & Readonly<{
     fenceRow: "advance" | "leave";
+    acquireOnlyAt?: "read_committed";
 }>;
 
 // @public

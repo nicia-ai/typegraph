@@ -50,6 +50,11 @@ function requireRecorded(
   return instant;
 }
 
+/** The batch's one write, as opposed to the fences taken before it. */
+function isUpsertStatement(query: string): boolean {
+  return query.includes('"input_rows"');
+}
+
 describe.runIf(process.env["POSTGRES_URL"])(
   "heterogeneous recorded node upsert batch",
   () => {
@@ -100,9 +105,9 @@ describe.runIf(process.env["POSTGRES_URL"])(
       expect(
         await store.nodes.Company.getById(asNodeId<typeof Company>("company")),
       ).toMatchObject({ title: "Example Company" });
-      expect(
-        queries.filter((query) => query.includes('WITH "schema_fence"')),
-      ).toHaveLength(1);
+      expect(queries.filter((query) => isUpsertStatement(query))).toHaveLength(
+        1,
+      );
       expect(outcome.receipt.writes.nodes).toMatchObject({
         Person: 1,
         Company: 1,
@@ -244,9 +249,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
           error.details["parameterCount"] === 11,
       );
 
-      expect(
-        queries.some((query) => query.includes('WITH "schema_fence"')),
-      ).toBe(false);
+      expect(queries.some((query) => isUpsertStatement(query))).toBe(false);
       await expect(
         store.nodes.Person.getById(asNodeId<typeof Person>("over-budget")),
       ).resolves.toBeUndefined();
@@ -286,9 +289,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
         ),
       ).rejects.toBeInstanceOf(ValidationError);
 
-      expect(
-        queries.some((query) => query.includes('WITH "schema_fence"')),
-      ).toBe(false);
+      expect(queries.some((query) => isUpsertStatement(query))).toBe(false);
       await expect(
         store.nodes.Person.getById(asNodeId<typeof Person>("duplicate")),
       ).resolves.toBeUndefined();
@@ -307,9 +308,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
           ),
         ),
       ).rejects.toBeInstanceOf(ValidationError);
-      expect(
-        queries.some((query) => query.includes('WITH "schema_fence"')),
-      ).toBe(false);
+      expect(queries.some((query) => isUpsertStatement(query))).toBe(false);
     });
   },
 );

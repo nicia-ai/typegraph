@@ -120,6 +120,7 @@ export {
   type LineageSession,
   requireLineage,
 } from "./lineage";
+export { type RecordedCommitExecution } from "./recorded-commit";
 export {
   type EngineRecordedRevision,
   type EngineRecordedTimeMembers,

@@ -35,15 +35,16 @@ import type {
 import { hasParameterReferences } from "./prepared-query";
 import { runQueryExecution } from "./query-operation";
 import {
-  buildQueryTemplate,
-  type CompiledTemplate,
-  fillTemplateParams,
-} from "./read-instant-template";
-import {
   createQueryRelation,
   type ExecutableRelationQuery,
   executeRelationOn,
 } from "./relation";
+import {
+  fillStatementTemplate,
+  resolveStatementTemplate,
+  rowsStatement,
+  type StatementTemplate,
+} from "./statement-template";
 import { type QueryBuilderConfig, type QueryBuilderState } from "./types";
 import { validateQueryRange, validateSortDirection } from "./validation";
 
@@ -163,7 +164,7 @@ export class ExecutableAggregateQuery<
   // Per-instance compiled placeholder template, reused across execute() calls
   // (see #resolveTemplate). NOT_COMPUTED = not yet built; undefined = no fast
   // path.
-  #template: CompiledTemplate | typeof NOT_COMPUTED | undefined = NOT_COMPUTED;
+  #template: StatementTemplate | typeof NOT_COMPUTED | undefined = NOT_COMPUTED;
 
   constructor(config: QueryBuilderConfig, state: QueryBuilderState, fields: R) {
     this.#config = config;
@@ -456,18 +457,14 @@ export class ExecutableAggregateQuery<
   }
 
   /**
-   * The cached placeholder template for this aggregate query, or `undefined`
-   * when no fast path applies. Built once per instance; the read instant is
-   * filled fresh per execution by {@link fillTemplateParams}.
+   * The template for this aggregate query, shared with every query of its
+   * shape where it can be, or `undefined` when no fast path applies. Resolved
+   * once per instance; the read instant is filled fresh per execution by
+   * {@link fillStatementTemplate}.
    */
-  #resolveTemplate(ast: QueryAst): CompiledTemplate | undefined {
+  #resolveTemplate(ast: QueryAst): StatementTemplate | undefined {
     if (this.#template !== NOT_COMPUTED) return this.#template;
-    this.#template = buildQueryTemplate(
-      ast,
-      this.#config.graphId,
-      this.#compileOptions(),
-      this.#config.backend,
-    );
+    this.#template = resolveStatementTemplate(rowsStatement(this.#config, ast));
     return this.#template;
   }
 
@@ -514,11 +511,7 @@ export class ExecutableAggregateQuery<
           template !== undefined && executeRaw !== undefined ?
             await executeRaw<Record<string, unknown>>(
               template.sql,
-              fillTemplateParams(
-                template.params,
-                {},
-                this.#config.dialect ?? "sqlite",
-              ),
+              fillStatementTemplate(template, this.#config.dialect ?? "sqlite"),
             )
           : await target.execute<Record<string, unknown>>(
               compileNameCheckedQuery(

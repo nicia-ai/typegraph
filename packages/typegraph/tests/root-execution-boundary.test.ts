@@ -144,9 +144,9 @@ const ROOT_EXECUTION_USES: Readonly<Record<string, number>> = {
   "backend/drizzle/execution/postgres-execution.ts": 4,
   // Adapter construction: the read-only probes (sync, bind limit, ordered
   // aggregates), chosen once, after the adapter's scope is decided and only
-  // while its transaction admits dispatches; and the trusted import's
-  // statement compile (sends nothing).
-  "backend/drizzle/execution/sqlite-execution.ts": 2,
+  // while its transaction admits dispatches. Trusted import preparation
+  // must use the transaction binding because it can enter caller code.
+  "backend/drizzle/execution/sqlite-execution.ts": 1,
   // The Durable Object opener's BEGIN, on the storage itself.
   "backend/drizzle/execution/transaction-execution.ts": 1,
 };
@@ -255,7 +255,8 @@ it("runs only the marker plant and the marker read on the commit-outcome evidenc
     "settle",
   ]);
   // Every plant inlines a marker value generated and shape-checked here.
-  expect(plants).toEqual(["markerValue", "value"]);
+  // The second `value` is the one the transaction's own BEGIN carries.
+  expect(plants).toEqual(["markerValue", "value", "value"]);
   const text = source.getFullText();
   expect(text).toMatch(
     /function plantStatement\(value: string\): string \{\n\s+if \(!MARKER_VALUE_SHAPE\.test\(value\)\) \{/,

@@ -1,6 +1,6 @@
 {
   "node22": {
-    "note": "Node 22 reports the gate-and-adapter sum of every cell and bounds none of them; it bounds every cell's allocationTotal and flatten (at most one per admission), and every counter stays exact. V8 22 and Node 22 allocate far more in builtin frames (async_hooks promise tracking alone is about 250 samples of a SQLite root create), and which source frame an allocation is attributed to depends on inlining, so the per-frame sum moves between processes of one tree, on different cells from run to run: locally sqlite.h1.rootCreate is bimodal at 214/291 samples and sqlite.h0.txCreate1 measured 173 and 186; on CI, one run measured pglite.h0.txCreate1 at 461 against a computed bound of 451 and the next failed sqlite.h1.txUpdate1 instead. The SQLite root create measures 19 gate-and-adapter samples in every run against base 16, because admitStatement and readCompiledOn are separate allocating frames on V8 22 (Node 24 inlines them); root admission is by design.",
+    "note": "Node 22 reports the gate-and-adapter sum of every cell and bounds none of them; it bounds every cell's allocationTotal and flatten (at most one per admission), and every counter stays exact. V8 22 and Node 22 allocate far more in builtin frames (async_hooks promise tracking alone is about 250 samples of a SQLite root create), and which source frame an allocation is attributed to depends on inlining, so the per-frame sum moves between processes of one tree, on different cells from run to run: locally sqlite.h1.rootCreate is bimodal at 214/291 samples and sqlite.h0.txCreate1 measured 173 and 186; on CI, one run measured pglite.h0.txCreate1 at 461 against a computed bound of 451 and the next failed sqlite.h1.txUpdate1 instead. The SQLite root create measures 19 gate-and-adapter samples in every run against base 16, because admitStatement and readCompiledOn are separate allocating frames on V8 22 (Node 24 inlines them); root admission is by design. The history cells' `head.counts.admissions` were remeasured on Node 24 when a recorded commit became one statement on PostgreSQL and one clock statement on SQLite; the counter is exact on every runtime, so both sections carry the same values, and every other `head` value is unchanged.",
     "gateAndAdapter": "report-only",
     "base": {
       "pglite": {
@@ -390,7 +390,7 @@
           "allocationTotal": 14787,
           "counts": {
             "adapters": 5,
-            "admissions": 9,
+            "admissions": 3,
             "compiles": 9,
             "executions": 1,
             "probeReads": 0
@@ -403,7 +403,7 @@
           "allocationTotal": 17477,
           "counts": {
             "adapters": 5,
-            "admissions": 10,
+            "admissions": 4,
             "compiles": 10,
             "executions": 1,
             "probeReads": 0
@@ -416,7 +416,7 @@
           "allocationTotal": 15396,
           "counts": {
             "adapters": 5,
-            "admissions": 9,
+            "admissions": 3,
             "compiles": 9,
             "executions": 1,
             "probeReads": 0
@@ -429,7 +429,7 @@
           "allocationTotal": 23062,
           "counts": {
             "adapters": 5,
-            "admissions": 12,
+            "admissions": 6,
             "compiles": 12,
             "executions": 1,
             "probeReads": 0
@@ -442,7 +442,7 @@
           "allocationTotal": 17837,
           "counts": {
             "adapters": 5,
-            "admissions": 10,
+            "admissions": 4,
             "compiles": 10,
             "executions": 1,
             "probeReads": 0
@@ -455,7 +455,7 @@
           "allocationTotal": 28432,
           "counts": {
             "adapters": 5,
-            "admissions": 15,
+            "admissions": 9,
             "compiles": 15,
             "executions": 1,
             "probeReads": 0
@@ -548,7 +548,7 @@
           "allocationTotal": 4123,
           "counts": {
             "adapters": 0,
-            "admissions": 7,
+            "admissions": 6,
             "compiles": 9,
             "executions": 1,
             "probeReads": 7
@@ -561,7 +561,7 @@
           "allocationTotal": 4218,
           "counts": {
             "adapters": 0,
-            "admissions": 8,
+            "admissions": 7,
             "compiles": 10,
             "executions": 1,
             "probeReads": 7
@@ -574,7 +574,7 @@
           "allocationTotal": 4011,
           "counts": {
             "adapters": 0,
-            "admissions": 7,
+            "admissions": 6,
             "compiles": 9,
             "executions": 1,
             "probeReads": 9
@@ -587,7 +587,7 @@
           "allocationTotal": 7444,
           "counts": {
             "adapters": 0,
-            "admissions": 9,
+            "admissions": 8,
             "compiles": 11,
             "executions": 1,
             "probeReads": 9
@@ -600,7 +600,7 @@
           "allocationTotal": 4652,
           "counts": {
             "adapters": 0,
-            "admissions": 8,
+            "admissions": 7,
             "compiles": 10,
             "executions": 1,
             "probeReads": 9
@@ -613,7 +613,7 @@
           "allocationTotal": 8027,
           "counts": {
             "adapters": 0,
-            "admissions": 12,
+            "admissions": 11,
             "compiles": 14,
             "executions": 1,
             "probeReads": 9
@@ -626,6 +626,7 @@
     }
   },
   "node24": {
+    "note": "The history cells' `head.counts.admissions` were remeasured on Node 24 when a recorded commit became one statement on PostgreSQL and one clock statement on SQLite; the counter is exact on every runtime, so both sections carry the same values, and every other `head` value is unchanged.",
     "gateAndAdapter": "bounded",
     "base": {
       "pglite": {
@@ -1015,7 +1016,7 @@
           "allocationTotal": 13492,
           "counts": {
             "adapters": 5,
-            "admissions": 9,
+            "admissions": 3,
             "compiles": 9,
             "executions": 1,
             "probeReads": 0
@@ -1028,7 +1029,7 @@
           "allocationTotal": 15488,
           "counts": {
             "adapters": 5,
-            "admissions": 10,
+            "admissions": 4,
             "compiles": 10,
             "executions": 1,
             "probeReads": 0
@@ -1041,7 +1042,7 @@
           "allocationTotal": 13430,
           "counts": {
             "adapters": 5,
-            "admissions": 9,
+            "admissions": 3,
             "compiles": 9,
             "executions": 1,
             "probeReads": 0
@@ -1054,7 +1055,7 @@
           "allocationTotal": 19425,
           "counts": {
             "adapters": 5,
-            "admissions": 12,
+            "admissions": 6,
             "compiles": 12,
             "executions": 1,
             "probeReads": 0
@@ -1067,7 +1068,7 @@
           "allocationTotal": 14809,
           "counts": {
             "adapters": 5,
-            "admissions": 10,
+            "admissions": 4,
             "compiles": 10,
             "executions": 1,
             "probeReads": 0
@@ -1080,7 +1081,7 @@
           "allocationTotal": 23692,
           "counts": {
             "adapters": 5,
-            "admissions": 15,
+            "admissions": 9,
             "compiles": 15,
             "executions": 1,
             "probeReads": 0
@@ -1173,7 +1174,7 @@
           "allocationTotal": 3788,
           "counts": {
             "adapters": 0,
-            "admissions": 7,
+            "admissions": 6,
             "compiles": 9,
             "executions": 1,
             "probeReads": 7
@@ -1186,7 +1187,7 @@
           "allocationTotal": 4836,
           "counts": {
             "adapters": 0,
-            "admissions": 8,
+            "admissions": 7,
             "compiles": 10,
             "executions": 1,
             "probeReads": 7
@@ -1199,7 +1200,7 @@
           "allocationTotal": 4297,
           "counts": {
             "adapters": 0,
-            "admissions": 7,
+            "admissions": 6,
             "compiles": 9,
             "executions": 1,
             "probeReads": 9
@@ -1212,7 +1213,7 @@
           "allocationTotal": 7647,
           "counts": {
             "adapters": 0,
-            "admissions": 9,
+            "admissions": 8,
             "compiles": 11,
             "executions": 1,
             "probeReads": 9
@@ -1225,7 +1226,7 @@
           "allocationTotal": 4866,
           "counts": {
             "adapters": 0,
-            "admissions": 8,
+            "admissions": 7,
             "compiles": 10,
             "executions": 1,
             "probeReads": 9
@@ -1238,7 +1239,7 @@
           "allocationTotal": 7889,
           "counts": {
             "adapters": 0,
-            "admissions": 12,
+            "admissions": 11,
             "compiles": 14,
             "executions": 1,
             "probeReads": 9

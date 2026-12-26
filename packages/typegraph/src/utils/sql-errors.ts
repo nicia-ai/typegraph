@@ -19,6 +19,7 @@
  * `.message`, which on Postgres is just the SQL string.
  */
 
+import { gateEvidenceSource } from "../backend/native-transaction-registry";
 import { ConfigurationError } from "../errors";
 import { typeGraphGlobalSymbol } from "./global-symbol";
 
@@ -68,6 +69,25 @@ const POSTGRES_UNDEFINED_RELATION_PATTERN =
 const POSTGRES_UNDEFINED_TABLE_CODE = "42P01";
 const POSTGRES_UNIQUE_VIOLATION_CODE = "23505";
 const POSTGRES_NOT_NULL_VIOLATION_CODE = "23502";
+
+/** Private input to the PostgreSQL edge prelock assertion. */
+export const ENDPOINT_LOCK_REFUSAL = "typegraph_missing_batch_endpoint_v1";
+
+/** Match the rejected input on the same driver error as invalid_text_representation.
+ * A query wrapper may quote the entire SQL, including the sentinel, even on
+ * unrelated failures. Do not match translated prose or the SQL alone. */
+export function isEndpointLockRefusal(error: unknown): boolean {
+  for (const link of errorChain(error)) {
+    if (
+      canReadProperty(link) &&
+      Reflect.get(link, "code") === "22P02" &&
+      messageProperty(link)?.includes(ENDPOINT_LOCK_REFUSAL) === true
+    )
+      return true;
+  }
+  return false;
+}
+
 const POSTGRES_FAILED_TRANSACTION_CODE = "25P02";
 
 /** A later statement was refused because an earlier PostgreSQL statement failed. */
@@ -350,18 +370,29 @@ function isPostgresConcurrentTupleUpdate(link: unknown): boolean {
  * moment one site learned about a new race SQLSTATE — as `ALTER TABLE ... ADD
  * COLUMN IF NOT EXISTS` (42701) did (#445).
  *
+ * Pass the generated statement when retrying a relation creation. PostgreSQL
+ * can report duplicate_table (42P07) if the winner commits between the initial
+ * existence check and heap_create_with_catalog. The same code inside an
+ * extension script can denote a conflicting object that the outer statement's
+ * IF NOT EXISTS does not guard.
+ *
  * Callers MUST use it only around DDL that is a no-op when the object already
  * exists. On any other statement 23505/42701 are real defects, and retrying
  * them would hide a duplicate write.
  */
-export function isPostgresConcurrentDdlRaceError(error: unknown): boolean {
+export function isPostgresConcurrentDdlRaceError(
+  error: unknown,
+  generatedDdl?: string,
+): boolean {
   for (const link of errorChain(error)) {
     if (!canReadProperty(link)) continue;
+    const code: unknown = Reflect.get(link, "code");
+    if (isSqlStateIn(code, POSTGRES_CONCURRENT_DDL_RACE_SQL_STATES))
+      return true;
     if (
-      isSqlStateIn(
-        Reflect.get(link, "code"),
-        POSTGRES_CONCURRENT_DDL_RACE_SQL_STATES,
-      )
+      code === "42P07" &&
+      generatedDdl !== undefined &&
+      /^CREATE (?:TABLE|(?:UNIQUE )?INDEX) IF NOT EXISTS /u.test(generatedDdl)
     ) {
       return true;
     }
@@ -756,6 +787,29 @@ export function isSqliteNotAuthorizedError(error: unknown): boolean {
 }
 
 /**
+ * Whether this connection can never write planner statistics: its authorizer
+ * keeps `sqlite_stat1` to itself (Cloudflare D1, Durable Objects), the
+ * database is open read-only, or the server parses no `ANALYZE` at all, which
+ * a remote libSQL server reports as an unsupported statement. A lock held by
+ * another connection is not such a refusal, since a later attempt can succeed.
+ */
+export function isSqliteStatisticsRefusal(error: unknown): boolean {
+  if (isSqliteNotAuthorizedError(error)) return true;
+  for (const link of errorChain(error)) {
+    const code = sqliteErrorCode(link);
+    if (typeof code === "string" && code.startsWith("SQLITE_READONLY"))
+      return true;
+    const message = messageProperty(link)?.toLowerCase();
+    if (
+      message?.includes("unsupported statement") === true ||
+      message?.includes("attempt to write a readonly database") === true
+    )
+      return true;
+  }
+  return false;
+}
+
+/**
  * Whether SQLite refused a write because the enclosing DEFERRED transaction's
  * read snapshot went stale before it could take the writer slot
  * ({@link SQLITE_STALE_SNAPSHOT_CODE}).
@@ -948,7 +1002,9 @@ export function carrySerializationFailureClassifier(
   derived: object,
   base: object,
 ): void {
-  const classifier = SERIALIZATION_FAILURE_CLASSIFIERS.get(base);
+  const classifier = SERIALIZATION_FAILURE_CLASSIFIERS.get(
+    gateEvidenceSource(base),
+  );
   if (classifier !== undefined) {
     SERIALIZATION_FAILURE_CLASSIFIERS.set(derived, classifier);
   }
@@ -1072,7 +1128,9 @@ export function isSerializationFailure(
     if (isRetryableConflictError(link)) return true;
   }
   if (target !== undefined) {
-    const classifier = SERIALIZATION_FAILURE_CLASSIFIERS.get(target);
+    const classifier = SERIALIZATION_FAILURE_CLASSIFIERS.get(
+      gateEvidenceSource(target),
+    );
     if (classifier?.(error)) return true;
   }
   const uncodedLinks: unknown[] = [];

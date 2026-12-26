@@ -1,6 +1,7 @@
 import type BetterSqlite3 from "better-sqlite3";
 import { sql } from "drizzle-orm";
-import { describe, expect, it } from "vitest";
+import { drizzle } from "drizzle-orm/better-sqlite3";
+import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import {
@@ -22,6 +23,7 @@ import {
   deriveBackend,
   projectGraphBackend,
 } from "../../../src/backend/derive-backend";
+import { createSqliteBackend } from "../../../src/backend/drizzle/sqlite";
 import { registerSavepointlessSession } from "../../../src/backend/session-savepoint";
 import { createLocalSqliteBackend } from "../../../src/backend/sqlite/local";
 import type { TransactionBackend } from "../../../src/backend/types";
@@ -35,6 +37,7 @@ import {
   openTransactionSession,
 } from "../../../src/store/operation-scope";
 import { requireDefined } from "../../../src/utils/presence";
+import { sqliteTap } from "../../formal/session-taps";
 
 const SilentItem = defineNode("SilentItem", {
   schema: z.object({ name: z.string() }),
@@ -44,28 +47,48 @@ const graph = defineGraph({
   nodes: { SilentItem: { type: SilentItem } },
   edges: {},
 });
-async function trustedTransactionProbeReads(): Promise<number> {
-  const { backend, db } = createLocalSqliteBackend();
+
+/** Observe real preparation, engine reads and statement execution in order. */
+async function trustedWriteEvents(): Promise<readonly string[][]> {
+  const { backend: owner, db } = createLocalSqliteBackend();
   const client = (db as unknown as { $client: BetterSqlite3.Database }).$client;
-  let reads = 0;
+  const events: string[] = [];
+  const prepare = client.prepare.bind(client);
+  const hook = vi.spyOn(client, "prepare").mockImplementation((text) => {
+    const statement = prepare(text);
+    events.push("prepared");
+    return new Proxy(statement, {
+      get(target, property) {
+        const method: unknown = Reflect.get(target, property, target);
+        if (typeof method !== "function") return method;
+        return (...args: unknown[]) => {
+          events.push(String(property));
+          return Reflect.apply(method, target, args) as unknown;
+        };
+      },
+    });
+  });
   const countingClient = new Proxy(client, {
     get(target, property) {
-      if (property === "inTransaction") reads += 1;
+      if (property === "inTransaction") events.push("probe");
       return Reflect.get(target, property, target) as unknown;
     },
   });
-  Object.defineProperty(db, "$client", { value: countingClient });
+  // The probe and compiled adapter must both observe this client from setup.
+  const backend = createSqliteBackend(drizzle(countingClient));
   try {
     const store = createStore(graph, backend);
-    let callbackReads = -1;
-    await store.transaction(async (tx) => {
-      reads = 0;
-      await tx.nodes.SilentItem.create({ name: "trusted" });
-      callbackReads = reads;
+    return await store.transaction(async (tx) => {
+      events.length = 0;
+      await tx.nodes.SilentItem.create({ name: "cold" });
+      const cold = events.splice(0);
+      await tx.nodes.SilentItem.create({ name: "warm" });
+      return [cold, [...events]];
     });
-    return callbackReads;
   } finally {
+    hook.mockRestore();
     await backend.close();
+    await owner.close();
   }
 }
 
@@ -289,25 +312,18 @@ describe("SQLite silent transaction rollback", () => {
     const sqlite = (db as unknown as { $client: BetterSqlite3.Database })
       .$client;
     const [store] = await createAdapterStoreWithSchema(graph, backend);
-    const originalPrepare = sqlite.prepare.bind(sqlite);
-    let dispatchesAfterRollback = 0;
-    Object.defineProperty(sqlite, "prepare", {
-      configurable: true,
-      value: (sqlText: string) => {
-        if (
-          !sqlite.inTransaction &&
-          /^\s*(?:INSERT|UPDATE|DELETE)/i.test(sqlText)
-        ) {
-          dispatchesAfterRollback += 1;
-        }
-        return originalPrepare(sqlText);
-      },
+    // Observe execution itself, including warm statements that skip prepare.
+    const sent: string[] = [];
+    const detach = sqliteTap(sqlite).attach((statement, execute) => {
+      sent.push(statement);
+      return execute();
     });
     try {
       sqlite.exec("BEGIN");
       const adopted = store.withTransaction(db);
       sqlite.exec("ROLLBACK");
-      dispatchesAfterRollback = 0;
+      expect(sent.at(-1)).toBe("ROLLBACK");
+      sent.length = 0;
       const refusal = await adopted.nodes.SilentItem.create(
         { name: "later" },
         { id: "adopted-later" },
@@ -316,18 +332,22 @@ describe("SQLite silent transaction rollback", () => {
         (error: unknown) => error,
       );
       expect(refusal).toBeInstanceOf(TransactionDoomedError);
-      expect(dispatchesAfterRollback).toBe(0);
+      expect(sent).toEqual([]);
       expect(
         await store.nodes.SilentItem.getById(asNodeId("adopted-later")),
       ).toBeUndefined();
     } finally {
+      detach();
+      if (sqlite.inTransaction) sqlite.exec("ROLLBACK");
       await backend.close();
     }
   });
 
-  it("D2′ leaves trusted effect dispatches unprobed (O11c)", async () => {
-    const reads = await trustedTransactionProbeReads();
-    expect(reads).toBe(0);
+  it("D2′ probes after preparation and leaves cached trusted dispatches unprobed (O11c)", async () => {
+    expect(await trustedWriteEvents()).toEqual([
+      ["prepared", "probe", "all"],
+      ["all"],
+    ]);
   });
 
   for (const route of ["decorated read", "caller SQL"] as const) {

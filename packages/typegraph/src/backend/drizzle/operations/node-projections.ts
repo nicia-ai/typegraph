@@ -21,6 +21,7 @@ import type {
   NodeInsertClaim,
 } from "../../types";
 import { toDrizzleSql } from "../execution/types";
+import { SCHEMA_FENCE_ALIAS, schemaFenceCte } from "./atomic-node-claims";
 import { buildInsertNode, buildInsertNodeWithSchemaFence } from "./nodes";
 import {
   nodeColumnList,
@@ -33,6 +34,9 @@ import {
   buildForeignClaimHoldersFromSource,
   buildInsertUniqueFromSource,
 } from "./uniques";
+
+/** What a claim-bearing insert reports when its schema fence held no row. */
+export const SCHEMA_FENCE_REFUSED = "schema_fence_refused";
 
 /** The fixed alias shared by the node CTE and all projection strategies. */
 export const INSERTED_NODE_PROJECTION_CTE_ALIAS = "inserted_node";
@@ -659,6 +663,7 @@ function buildNodeClaimsAndProjections(
   fulltextTableName: string,
   fulltextStrategy: FulltextStrategy | undefined,
   vectorStrategy: VectorStrategy | undefined,
+  schemaLockClause: SQL | undefined,
 ): SQL | undefined {
   const claims = plan.claims;
   const preClaims = claims.filter((claim) => claim.placement === "pre-insert");
@@ -703,8 +708,21 @@ function buildNodeClaimsAndProjections(
     legacyProbe: postLegacyProbeAlias,
     disjointProbe: postDisjointProbeAlias,
   });
-  const admissionChecks = [...preReads.checks, ...postReads.checks];
+  const schemaFence =
+    plan.mode.kind === "schema-fenced" ? plan.mode.schemaFence : undefined;
+  if (schemaFence !== undefined && schemaLockClause === undefined) return;
+  // A refused fence is an admission refusal like any other, so it too leaves
+  // every write without a row to work on.
+  const fenceHeld = sql`EXISTS (SELECT 1 FROM ${sql.identifier(SCHEMA_FENCE_ALIAS)})`;
+  const admissionChecks = [
+    ...(schemaFence === undefined ? [] : [fenceHeld]),
+    ...preReads.checks,
+    ...postReads.checks,
+  ];
   ctes.push(
+    ...(schemaFence === undefined || schemaLockClause === undefined ?
+      []
+    : [schemaFenceCte(tables, schemaFence, schemaLockClause)]),
     ...preReads.ctes,
     ...postReads.ctes,
     sql`
@@ -855,7 +873,11 @@ function buildNodeClaimsAndProjections(
   ctes.push(sql`
     ${sql.identifier(outcomeAlias)} AS (
       SELECT
-        CASE WHEN ${firstConflict}.${sql.identifier("axis")} IS NULL
+        CASE ${
+          schemaFence === undefined ?
+            sql.empty()
+          : sql`WHEN NOT ${fenceHeld} THEN ${sql.raw(`'${SCHEMA_FENCE_REFUSED}'`)} `
+        }WHEN ${firstConflict}.${sql.identifier("axis")} IS NULL
           THEN 'node_inserted' ELSE 'claim_conflict' END AS write_discriminator,
         ${firstConflict}.${sql.identifier("axis")} AS claim_axis,
         ${firstConflict}.${sql.identifier("constraint_name")} AS claim_constraint_name,
@@ -972,6 +994,7 @@ export function buildInsertNodeWithProjections(
       fulltextTableName,
       fulltextStrategy,
       vectorStrategy,
+      schemaLockClause,
     );
   }
 

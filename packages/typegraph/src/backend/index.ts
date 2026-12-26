@@ -199,6 +199,7 @@ export {
   hasAtomicSqlProgramRegistration,
   registerAtomicSqlProgram,
 } from "./capabilities/atomic-sql-program";
+export type { RecordedCommitExecution } from "./capabilities/recorded-commit";
 export type { RecursiveTraversalVerdict } from "./capabilities/recursive-traversal";
 export {
   assertRecursiveTraversal,

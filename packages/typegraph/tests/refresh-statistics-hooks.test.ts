@@ -6,9 +6,9 @@
  * traversals on Postgres, 0.9ms → 23ms fulltext on SQLite), so
  * `importGraph` and `materializeIndexes` refresh statistics by default.
  *
- * On SQLite, ANALYZE creates the `sqlite_stat1` table on first run — its
- * existence is the observable "statistics were refreshed" signal, since
- * backend bootstrap never runs ANALYZE on its own.
+ * A new SQLite database starts with declared statistics, all describing
+ * relations of one nominal size, so a row of any other size is one ANALYZE
+ * measured. An index created later has a row only once a refresh gave it one.
  */
 import { sql } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
@@ -51,9 +51,16 @@ function buildIndexedGraph() {
   });
 }
 
-function hasStatisticsTable(result: LocalSqliteBackendResult): boolean {
+function hasMeasuredStatistics(result: LocalSqliteBackendResult): boolean {
   const rows = result.db.all(
-    sql`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1'`,
+    sql`SELECT idx FROM sqlite_stat1 WHERE stat NOT LIKE '1000000 %'`,
+  );
+  return rows.length > 0;
+}
+
+function hasDeclaredIndexStatistics(result: LocalSqliteBackendResult): boolean {
+  const rows = result.db.all(
+    sql`SELECT idx FROM sqlite_stat1 WHERE tbl = 'typegraph_nodes' AND idx NOT LIKE '%typegraph_nodes%'`,
   );
   return rows.length > 0;
 }
@@ -90,7 +97,7 @@ describe("importGraph statistics refresh", () => {
       );
 
       expect(result.nodes.created).toBe(2);
-      expect(hasStatisticsTable(target)).toBe(true);
+      expect(hasMeasuredStatistics(target)).toBe(true);
     } finally {
       await target.backend.close();
     }
@@ -108,7 +115,7 @@ describe("importGraph statistics refresh", () => {
       });
 
       expect(result.nodes.created).toBe(2);
-      expect(hasStatisticsTable(target)).toBe(false);
+      expect(hasMeasuredStatistics(target)).toBe(false);
     } finally {
       await target.backend.close();
     }
@@ -160,7 +167,7 @@ describe("importGraph statistics refresh", () => {
       );
 
       expect(result.nodes.created).toBe(0);
-      expect(hasStatisticsTable(target)).toBe(false);
+      expect(hasMeasuredStatistics(target)).toBe(false);
     } finally {
       await empty.backend.close();
       await target.backend.close();
@@ -182,7 +189,7 @@ describe("materializeIndexes statistics refresh", () => {
       expect(result.results.some((entry) => entry.status === "created")).toBe(
         true,
       );
-      expect(hasStatisticsTable(target)).toBe(true);
+      expect(hasDeclaredIndexStatistics(target)).toBe(true);
     } finally {
       await target.backend.close();
     }
@@ -198,7 +205,7 @@ describe("materializeIndexes statistics refresh", () => {
 
       await store.materializeIndexes({ refreshStatistics: false });
 
-      expect(hasStatisticsTable(target)).toBe(false);
+      expect(hasDeclaredIndexStatistics(target)).toBe(false);
     } finally {
       await target.backend.close();
     }
@@ -220,7 +227,7 @@ describe("materializeIndexes statistics refresh", () => {
       expect(
         second.results.every((entry) => entry.status === "alreadyMaterialized"),
       ).toBe(true);
-      expect(hasStatisticsTable(target)).toBe(false);
+      expect(hasDeclaredIndexStatistics(target)).toBe(false);
     } finally {
       await target.backend.close();
     }

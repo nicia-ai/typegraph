@@ -1,4 +1,10 @@
-import { getTableName, type SQL, sql } from "drizzle-orm";
+import {
+  type AnyColumn,
+  getTableName,
+  type Placeholder,
+  type SQL,
+  sql,
+} from "drizzle-orm";
 
 import { CompilerInvariantError } from "../../../errors";
 import { compareCodePoints } from "../../../utils/compare";
@@ -7,6 +13,7 @@ import {
   resolveStatedValidityLowerBound,
 } from "../../../utils/date";
 import { requireDefined } from "../../../utils/presence";
+import { ENDPOINT_LOCK_REFUSAL } from "../../../utils/sql-errors";
 import type {
   AtomicEdgeConvergenceEntry,
   AtomicEdgeDeleteBatchInput,
@@ -19,19 +26,23 @@ import {
 } from "../../capabilities/node-row-lock-plan";
 import type {
   CountEdgesAtEndpointParams,
-  DeleteEdgeParams,
   DeleteEdgesBatchParams,
   EdgeConvergenceMatch,
   EdgeExistsBetweenParams,
   FindEdgesConnectedToNodesParams,
   FindEdgesConnectedToParams,
-  HardDeleteEdgeParams,
   InsertEdgeParams,
   SchemaWriteFenceParams,
   SqlDialect,
   UpdateEdgeParams,
 } from "../../types";
 import { rowPropsToJsonText } from "../../types";
+import {
+  DIALECT_WRITES_IN_CTE,
+  fencedDeleteStatement,
+  verifiedWriteStatement,
+} from "./fused-program-statements";
+import { buildSchemaFenceProbe } from "./schema";
 import {
   castBoundValueForColumn,
   edgeAtEitherEndpoint,
@@ -44,6 +55,7 @@ import {
   sqlNull,
   type Tables,
 } from "./shared";
+import { type Bindable } from "./statement-templates";
 
 // EdgeRow follows the public no-null convention, while the SQL predicate's
 // three-state input uses null to mean "assert the stored column is SQL NULL."
@@ -138,13 +150,13 @@ export function liveEndpointLockOrder(
   params: Pick<InsertEdgeParams, "fromKind" | "fromId" | "toKind" | "toId">,
 ): readonly string[] {
   return (
-    compareNodeRowLockTargets(
-      { kind: params.fromKind, id: params.fromId },
-      { kind: params.toKind, id: params.toId },
-    ) <= 0 ?
+      compareNodeRowLockTargets(
+        { kind: params.fromKind, id: params.fromId },
+        { kind: params.toKind, id: params.toId },
+      ) <= 0
+    ) ?
       LIVE_ENDPOINT_ALIASES
-    : ["to_node", "from_node"]
-  );
+    : ["to_node", "from_node"];
 }
 
 /**
@@ -182,7 +194,8 @@ type OrderedBatchEndpoints =
 function formatPgTextArray(values: readonly string[]): string {
   return `{${values
     .map(
-      (value) => `"${value.replaceAll("\\", "\\\\").replaceAll('"', String.raw`\"`)}"`,
+      (value) =>
+        `"${value.replaceAll("\\", "\\\\").replaceAll('"', String.raw`\"`)}"`,
     )
     .join(",")}}`;
 }
@@ -201,9 +214,7 @@ function resolveOrderedBatchEndpoints(
   >[],
   schemaFenceGraphId: string,
 ): OrderedBatchEndpoints {
-  const singleGraphId = rows.every(
-    (row) => row.graphId === schemaFenceGraphId,
-  );
+  const singleGraphId = rows.every((row) => row.graphId === schemaFenceGraphId);
   if (singleGraphId) {
     const rawTargets: NodeRowLockTarget[] = [];
     for (const row of rows) {
@@ -271,6 +282,12 @@ function resolveOrderedBatchEndpoints(
  *    order `1..K`, `"schema_fence"` yields at most 1 row (locked `FOR SHARE`
  *    first), and each lateral invocation looks up at most 1 primary-key row
  *    via `Index Scan` + `LockRows` before advancing to key `i + 1`.
+ *
+ * The `LIMIT` repeats the array length the statement already states, and drops
+ * nothing. Without it PostgreSQL estimates ten rows for an array it has not
+ * seen and the true length for one it has, so a prepared batch of fewer than
+ * ten endpoints always looks cheaper to plan afresh and is replanned on every
+ * execution. A `Limit` over the function scan keeps the subscript order.
  */
 function buildLockedBatchEndpointsCte(
   tables: Tables,
@@ -286,10 +303,14 @@ function buildLockedBatchEndpointsCte(
           "locked"."kind",
           "locked"."id"
         FROM "schema_fence"
-        CROSS JOIN unnest(
-          CAST(${endpoints.kindsArray} AS text[]),
-          CAST(${endpoints.idsArray} AS text[])
-        ) WITH ORDINALITY AS "ek"("kind", "id", "ord")
+        CROSS JOIN (
+          SELECT "listed"."kind", "listed"."id"
+          FROM unnest(
+            CAST(${endpoints.kindsArray} AS text[]),
+            CAST(${endpoints.idsArray} AS text[])
+          ) WITH ORDINALITY AS "listed"("kind", "id", "ord")
+          LIMIT ${sql.raw(String(endpoints.count))}
+        ) AS "ek"
         CROSS JOIN LATERAL (
           SELECT
             ${qualifiedColumn("endpoint", nodes.graphId)} AS "graph_id",
@@ -312,11 +333,15 @@ function buildLockedBatchEndpointsCte(
         "locked"."kind",
         "locked"."id"
       FROM "schema_fence"
-      CROSS JOIN unnest(
-        CAST(${endpoints.graphIdsArray} AS text[]),
-        CAST(${endpoints.kindsArray} AS text[]),
-        CAST(${endpoints.idsArray} AS text[])
-      ) WITH ORDINALITY AS "ek"("graph_id", "kind", "id", "ord")
+      CROSS JOIN (
+        SELECT "listed"."graph_id", "listed"."kind", "listed"."id"
+        FROM unnest(
+          CAST(${endpoints.graphIdsArray} AS text[]),
+          CAST(${endpoints.kindsArray} AS text[]),
+          CAST(${endpoints.idsArray} AS text[])
+        ) WITH ORDINALITY AS "listed"("graph_id", "kind", "id", "ord")
+        LIMIT ${sql.raw(String(endpoints.count))}
+      ) AS "ek"
       CROSS JOIN LATERAL (
         SELECT
           ${qualifiedColumn("endpoint", nodes.graphId)} AS "graph_id",
@@ -392,9 +417,14 @@ const IDENTITY_OWNER_ALIAS = "identity_owner";
  * delete that read no edge for it fails the predicate instead of passing on
  * the stale live version.
  */
+type EdgeEndpoints = Pick<
+  InsertEdgeParams,
+  "graphId" | "fromKind" | "fromId" | "toKind" | "toId"
+>;
+
 export function buildLiveEndpointPredicate(
   nodes: Tables["nodes"],
-  params: InsertEdgeParams,
+  params: Bindable<EdgeEndpoints>,
 ): SQL {
   const from = (column: Readonly<{ name: string }>): SQL =>
     qualifiedColumn("from_node", column);
@@ -435,32 +465,76 @@ function buildMatchKeyPredicate(
   );
 }
 
+/** What a single-edge insert stores, decided before any SQL is written. */
+export type EdgeInsertValues = Readonly<{
+  graphId: string;
+  id: string;
+  kind: string;
+  fromKind: string;
+  fromId: string;
+  toKind: string;
+  toId: string;
+  props: string;
+  matchIdentityName: string | undefined;
+  matchIdentityKey: string | undefined;
+  lowerBound: string | undefined;
+  validTo: string | undefined;
+  timestamp: string;
+}>;
+
+/**
+ * As for nodes, the stored lower bound is decided by
+ * {@link resolveStampedValidityLowerBound} against the very `timestamp` the
+ * statement binds into `created_at` / `updated_at` — see `buildInsertNode` for
+ * why the decision lives beside the builder rather than above it.
+ */
+export function edgeInsertStoredValues(
+  params: InsertEdgeParams,
+  timestamp: string,
+): EdgeInsertValues {
+  return {
+    graphId: params.graphId,
+    id: params.id,
+    kind: params.kind,
+    fromKind: params.fromKind,
+    fromId: params.fromId,
+    toKind: params.toKind,
+    toId: params.toId,
+    props: JSON.stringify(params.props),
+    matchIdentityName: params.matchIdentity?.name,
+    matchIdentityKey: params.matchIdentity?.key,
+    // prettier-ignore
+    lowerBound: resolveStampedValidityLowerBound(params.validFrom, params.validTo, timestamp),
+    validTo: params.validTo,
+    timestamp,
+  };
+}
+
+/** The stored values in {@link edgeColumnList} order. */
+function edgeInsertValuesSql(values: Bindable<EdgeInsertValues>): SQL {
+  // eslint-disable-next-line unicorn/template-indent -- Match the enclosing INSERT indentation.
+  return sql`${values.graphId}, ${values.id}, ${values.kind},
+      ${values.fromKind}, ${values.fromId}, ${values.toKind}, ${values.toId},
+      ${values.props}, ${sqlNull(values.matchIdentityName)}, ${sqlNull(values.matchIdentityKey)},
+      ${sqlNull(values.lowerBound)}, ${sqlNull(values.validTo)},
+      ${values.timestamp}, ${values.timestamp}`;
+}
+
 /**
  * Builds an INSERT query for an edge.
  * Uses raw column names in the column list (required by SQL syntax).
- *
- * As for nodes, the stored lower bound is decided by
- * {@link resolveStampedValidityLowerBound} against the very `timestamp` this
- * statement binds into `created_at` / `updated_at` — see `buildInsertNode` for
- * why the decision lives in the builder rather than above it.
  */
 export function buildInsertEdge(
   tables: Tables,
-  params: InsertEdgeParams,
-  timestamp: string,
+  values: Bindable<EdgeInsertValues>,
 ): SQL {
   const { edges } = tables;
-  const propsJson = JSON.stringify(params.props);
   const columns = edgeColumnList(edges);
 
   return sql`
     INSERT INTO ${edges} (${columns})
     VALUES (
-      ${params.graphId}, ${params.id}, ${params.kind},
-      ${params.fromKind}, ${params.fromId}, ${params.toKind}, ${params.toId},
-      ${propsJson}, ${sqlNull(params.matchIdentity?.name)}, ${sqlNull(params.matchIdentity?.key)},
-      ${sqlNull(resolveStampedValidityLowerBound(params.validFrom, params.validTo, timestamp))}, ${sqlNull(params.validTo)},
-      ${timestamp}, ${timestamp}
+      ${edgeInsertValuesSql(values)}
     )
     RETURNING *
   `;
@@ -479,27 +553,21 @@ export function buildInsertEdge(
  */
 export function buildInsertEdgeIfEndpointsLive(
   tables: Tables,
-  params: InsertEdgeParams,
-  timestamp: string,
-  endpointLock: RowLockClause,
+  values: Bindable<EdgeInsertValues>,
+  endpointLockClause: SQL,
 ): SQL {
   const { edges, nodes } = tables;
-  const propsJson = JSON.stringify(params.props);
   const columns = edgeColumnList(edges);
   const nodeTable = quotedTableName(getTableName(nodes));
 
   return sql`
     INSERT INTO ${edges} (${columns})
     SELECT
-      ${params.graphId}, ${params.id}, ${params.kind},
-      ${params.fromKind}, ${params.fromId}, ${params.toKind}, ${params.toId},
-      ${propsJson}, ${sqlNull(params.matchIdentity?.name)}, ${sqlNull(params.matchIdentity?.key)},
-      ${sqlNull(resolveStampedValidityLowerBound(params.validFrom, params.validTo, timestamp))}, ${sqlNull(params.validTo)},
-      ${timestamp}, ${timestamp}
+      ${edgeInsertValuesSql(values)}
     FROM ${nodeTable} AS "from_node"
     CROSS JOIN ${nodeTable} AS "to_node"
-    WHERE ${buildLiveEndpointPredicate(nodes, params)}
-    ${endpointLock(liveEndpointLockOrder(params))}
+    WHERE ${buildLiveEndpointPredicate(nodes, values)}
+    ${endpointLockClause}
     RETURNING *
   `;
 }
@@ -911,9 +979,10 @@ export function buildAtomicConvergeEdges(
     }),
     sql`, `,
   );
-  const graphIdRef = orderedEndpoints.singleGraphId ?
-    sql.raw('"schema_fence"."graph_id"')
-  : qualifiedColumn("input_rows", edges.graphId);
+  const graphIdRef =
+    orderedEndpoints.singleGraphId ?
+      sql.raw('"schema_fence"."graph_id"')
+    : qualifiedColumn("input_rows", edges.graphId);
   const pgFence = sql`
     SELECT
       ${schemaVersions.graphId} AS "graph_id",
@@ -1070,25 +1139,19 @@ export function buildAtomicConvergeEdgesTombstoneRefusal(
  */
 export function buildInsertEdgeIfEndpointsLiveWithSchemaFence(
   tables: Tables,
-  params: InsertEdgeParams,
-  timestamp: string,
-  schemaFence: SchemaWriteFenceParams,
+  values: Bindable<EdgeInsertValues>,
+  schemaFence: Bindable<SchemaWriteFenceParams>,
   schemaLockClause: SQL,
-  endpointLock: RowLockClause,
+  endpointLockClause: SQL,
 ): SQL {
   const { edges, nodes, schemaVersions } = tables;
-  const propsJson = JSON.stringify(params.props);
   const columns = edgeColumnList(edges);
   const nodeTable = quotedTableName(getTableName(nodes));
 
   return sql`
     INSERT INTO ${edges} (${columns})
     SELECT
-      ${params.graphId}, ${params.id}, ${params.kind},
-      ${params.fromKind}, ${params.fromId}, ${params.toKind}, ${params.toId},
-      ${propsJson}, ${sqlNull(params.matchIdentity?.name)}, ${sqlNull(params.matchIdentity?.key)},
-      ${sqlNull(resolveStampedValidityLowerBound(params.validFrom, params.validTo, timestamp))}, ${sqlNull(params.validTo)},
-      ${timestamp}, ${timestamp}
+      ${edgeInsertValuesSql(values)}
     FROM ${nodeTable} AS "from_node"
     CROSS JOIN ${nodeTable} AS "to_node"
     CROSS JOIN (
@@ -1099,8 +1162,8 @@ export function buildInsertEdgeIfEndpointsLiveWithSchemaFence(
         AND ${schemaVersions.isActive} = TRUE
       ${schemaLockClause}
     ) AS "schema_fence"
-    WHERE ${buildLiveEndpointPredicate(nodes, params)}
-    ${endpointLock(liveEndpointLockOrder(params))}
+    WHERE ${buildLiveEndpointPredicate(nodes, values)}
+    ${endpointLockClause}
     RETURNING *
   `;
 }
@@ -1278,6 +1341,59 @@ function buildSqliteInsertEdgesBatchWithSchemaFenceStatement(
   `;
 }
 
+function buildBatchEdgeSchemaFencePrefix(
+  tables: Tables,
+  timestamp: string,
+  schemaFence: SchemaWriteFenceParams,
+  schemaLockClause: SQL,
+): SQL {
+  const { edges, schemaVersions } = tables;
+  return sql`
+    WITH "schema_fence" AS MATERIALIZED (
+      SELECT
+        ${schemaVersions.graphId} AS "graph_id",
+        ${schemaVersions.version},
+        ${castBoundValueForColumn(edges.createdAt, timestamp)} AS "ts"
+      FROM ${schemaVersions}
+      WHERE ${schemaVersions.graphId} = ${schemaFence.graphId}
+        AND ${schemaVersions.version} = ${schemaFence.expectedVersion}
+        AND ${schemaVersions.isActive} = TRUE
+      ${schemaLockClause}
+    ),
+  `;
+}
+
+/**
+ * Holds the entire operation's live endpoints in canonical order before its
+ * separate INSERT or claim statements. Even an empty INSERT fires statement
+ * triggers. Keep this a SELECT, with a server-side assertion that aborts the
+ * closed program before a later snapshot can introduce an absent endpoint.
+ * Cast the result of the CASE so the invalid value is evaluated only on
+ * refusal. A stale schema leaves the existing version check in charge.
+ */
+export function buildLockEdgeBatchEndpointsWithSchemaFence(
+  tables: Tables,
+  dialect: SqlDialect,
+  params: readonly InsertEdgeParams[],
+  timestamp: string,
+  schemaFence: SchemaWriteFenceParams,
+  schemaLockClause: SQL,
+  endpointLock: RowLockClause,
+): SQL | undefined {
+  if (!DIALECT_LOCKS_BATCH_ENDPOINTS[dialect]) return;
+  const ordered = resolveOrderedBatchEndpoints(params, schemaFence.graphId);
+  return sql`
+    ${buildBatchEdgeSchemaFencePrefix(tables, timestamp, schemaFence, schemaLockClause)}
+    ${buildLockedBatchEndpointsCte(tables, ordered, endpointLock)}
+    SELECT CAST(CASE
+      WHEN EXISTS (SELECT 1 FROM "schema_fence")
+        AND (SELECT COUNT(*) FROM "locked_endpoints") < ${sql.raw(String(ordered.count))}
+      THEN ${sql.raw("'" + ENDPOINT_LOCK_REFUSAL + "'")}
+      ELSE '1'
+    END AS integer) AS "locked"
+  `;
+}
+
 function buildInsertEdgesBatchWithSchemaFenceStatement(
   tables: Tables,
   dialect: SqlDialect,
@@ -1288,7 +1404,7 @@ function buildInsertEdgesBatchWithSchemaFenceStatement(
   endpointLock: RowLockClause,
   returning: boolean,
 ): SQL {
-  const { edges, schemaVersions } = tables;
+  const { edges } = tables;
   const inputColumns = edgeInputColumns(edges);
   const postimages = params.map((edgeParams) =>
     atomicEdgeCreatePostimage(edgeParams, timestamp),
@@ -1343,9 +1459,10 @@ function buildInsertEdgesBatchWithSchemaFenceStatement(
   const allNullValidTo = postimages.every(
     (postimage) => postimage.storedUpperBound === undefined,
   );
-  const graphIdRef = orderedEndpoints.singleGraphId ?
-    sql.raw('"schema_fence"."graph_id"')
-  : qualifiedColumn("input_rows", edges.graphId);
+  const graphIdRef =
+    orderedEndpoints.singleGraphId ?
+      sql.raw('"schema_fence"."graph_id"')
+    : qualifiedColumn("input_rows", edges.graphId);
   const hoistedColumnExprs = new Map<object, SQL>([
     [edges.createdAt, sql.raw('"schema_fence"."ts"')],
     [edges.updatedAt, sql.raw('"schema_fence"."ts"')],
@@ -1441,17 +1558,8 @@ function buildInsertEdgesBatchWithSchemaFenceStatement(
     sql`, `,
   );
   return sql`
-    WITH "schema_fence" AS MATERIALIZED (
-      SELECT
-        ${schemaVersions.graphId} AS "graph_id",
-        ${schemaVersions.version},
-        ${castBoundValueForColumn(edges.createdAt, timestamp)} AS "ts"
-      FROM ${schemaVersions}
-      WHERE ${schemaVersions.graphId} = ${schemaFence.graphId}
-        AND ${schemaVersions.version} = ${schemaFence.expectedVersion}
-        AND ${schemaVersions.isActive} = TRUE
-      ${schemaLockClause}
-    ), ${buildLockedBatchEndpointsCte(tables, orderedEndpoints, endpointLock)},
+    ${buildBatchEdgeSchemaFencePrefix(tables, timestamp, schemaFence, schemaLockClause)}
+    ${buildLockedBatchEndpointsCte(tables, orderedEndpoints, endpointLock)},
     "input_rows" (${pgInputColumnList}) AS (
       VALUES ${sql.join(pgValues, sql`, `)}
     )
@@ -1553,7 +1661,11 @@ export function buildInsertEdgesDurableBatchReturning(
  * Builds a SELECT query to get an edge by id.
  * Returns the edge regardless of deletion status (store layer handles filtering).
  */
-export function buildGetEdge(tables: Tables, graphId: string, id: string): SQL {
+export function buildGetEdge(
+  tables: Tables,
+  graphId: string | Placeholder,
+  id: string | Placeholder,
+): SQL {
   const { edges } = tables;
 
   return sql`
@@ -1569,8 +1681,8 @@ export function buildGetEdge(tables: Tables, graphId: string, id: string): SQL {
  */
 export function buildGetEdges(
   tables: Tables,
-  graphId: string,
-  ids: readonly string[],
+  graphId: string | Placeholder,
+  ids: readonly (string | Placeholder)[],
 ): SQL {
   const { edges } = tables;
 
@@ -1583,6 +1695,18 @@ export function buildGetEdges(
       )})
   `;
 }
+
+type ExpectedEdgeIdentity = Readonly<{
+  [Component in "kind" | "fromKind" | "fromId" | "toKind" | "toId"]?:
+    UpdateEdgeParams[Component] | Placeholder | undefined;
+}>;
+
+/** One edge by id, with the kind its caller asserted, if any. */
+type EdgeTarget = Readonly<{
+  graphId: string;
+  id: string;
+  kind: string | undefined;
+}>;
 
 /**
  * The `AND <column> = ?` conjunction an edge write carries for every immutable
@@ -1611,13 +1735,7 @@ export function buildGetEdges(
  */
 function expectedIdentityPredicate(
   tables: Tables,
-  expected: Readonly<{
-    kind?: string;
-    fromKind?: string;
-    fromId?: string;
-    toKind?: string;
-    toId?: string;
-  }>,
+  expected: ExpectedEdgeIdentity,
 ): SQL {
   const { edges } = tables;
   const parts = [
@@ -1640,21 +1758,81 @@ function expectedIdentityPredicate(
   return parts.length === 0 ? sql.empty() : sql.join(parts, sql``);
 }
 
+/** The values an edge update binds. An absent one leaves its clause out. */
+export type EdgeUpdateValues = Readonly<{
+  props: string;
+  timestamp: string;
+  graphId: string;
+  id: string;
+  kind: string | undefined;
+  fromKind: string | undefined;
+  fromId: string | undefined;
+  toKind: string | undefined;
+  toId: string | undefined;
+  statedLowerBound: string | undefined;
+  validTo: string | undefined;
+  expectedValidFrom: string | undefined;
+  expectedValidTo: string | undefined;
+}>;
+
+/** What decides an edge update's clauses beside which values are present. */
+export type EdgeUpdateShape = Readonly<{
+  clearsDeleted: boolean;
+  /** Both window columns are rewritten together. */
+  restatesWindow: boolean;
+  clearsValidTo: boolean;
+  /** The caller read SQL NULL in the column, which is not "read nothing". */
+  expectsNullValidFrom: boolean;
+  expectsNullValidTo: boolean;
+}>;
+
+export function edgeUpdateValues(
+  params: UpdateEdgeParams,
+  timestamp: string,
+): EdgeUpdateValues {
+  return {
+    props: JSON.stringify(params.props),
+    timestamp,
+    graphId: params.graphId,
+    id: params.id,
+    kind: params.kind,
+    fromKind: params.fromKind,
+    fromId: params.fromId,
+    toKind: params.toKind,
+    toId: params.toId,
+    // prettier-ignore
+    statedLowerBound: params.validFrom === undefined ? undefined : resolveStatedValidityLowerBound(params.validFrom),
+    validTo: params.validTo,
+    expectedValidFrom: params.expectedValidFrom ?? undefined,
+    expectedValidTo: params.expectedValidTo ?? undefined,
+  };
+}
+
+export function edgeUpdateShape(params: UpdateEdgeParams): EdgeUpdateShape {
+  return {
+    clearsDeleted: params.clearDeleted === true,
+    restatesWindow:
+      params.clearDeleted === true && params.validFrom !== undefined,
+    clearsValidTo: params.clearValidTo === true,
+    expectsNullValidFrom: params.expectedValidFrom === EXPECTED_SQL_NULL,
+    expectsNullValidTo: params.expectedValidTo === EXPECTED_SQL_NULL,
+  };
+}
+
 /**
  * Builds an UPDATE query for an edge.
  * Uses raw column names in SET clause.
  */
 export function buildUpdateEdge(
   tables: Tables,
-  params: UpdateEdgeParams,
-  timestamp: string,
+  values: Bindable<EdgeUpdateValues>,
+  shape: EdgeUpdateShape,
 ): SQL {
   const { edges } = tables;
-  const propsJson = JSON.stringify(params.props);
 
   const setParts: SQL[] = [
-    sql`${quotedColumn(edges.props)} = ${propsJson}`,
-    sql`${quotedColumn(edges.updatedAt)} = ${timestamp}`,
+    sql`${quotedColumn(edges.props)} = ${values.props}`,
+    sql`${quotedColumn(edges.updatedAt)} = ${values.timestamp}`,
   ];
 
   // A resurrection that names `valid_from` is asserting a COMPLETE window, so
@@ -1666,47 +1844,47 @@ export function buildUpdateEdge(
   // tombstone's own `valid_to`.
   //
   // So this is the one window-writing site in the backend that does NOT stamp:
-  // the gate above guarantees the caller named a bound, and there is no instant
-  // to judge. It therefore passes the stated value through
+  // its shape guarantees the caller named a bound, and there is no instant to
+  // judge. `edgeUpdateValues` therefore passes the stated value through
   // (`resolveStatedValidityLowerBound`) rather than routing through the stamping
   // owner, which would silently turn "the caller said this" into "the write
   // chose this" on a path where nothing was chosen.
-  if (params.clearDeleted && params.validFrom !== undefined) {
+  if (shape.restatesWindow) {
     setParts.push(
-      sql`${quotedColumn(edges.validFrom)} = ${sqlNull(resolveStatedValidityLowerBound(params.validFrom))}`,
-      sql`${quotedColumn(edges.validTo)} = ${sqlNull(params.validTo)}`,
+      sql`${quotedColumn(edges.validFrom)} = ${sqlNull(values.statedLowerBound)}`,
+      sql`${quotedColumn(edges.validTo)} = ${sqlNull(values.validTo)}`,
     );
-  } else if (params.clearValidTo === true) {
+  } else if (shape.clearsValidTo) {
     setParts.push(sql`${quotedColumn(edges.validTo)} = NULL`);
-  } else if (params.validTo !== undefined) {
-    setParts.push(sql`${quotedColumn(edges.validTo)} = ${params.validTo}`);
+  } else if (values.validTo !== undefined) {
+    setParts.push(sql`${quotedColumn(edges.validTo)} = ${values.validTo}`);
   }
 
-  if (params.clearDeleted) {
+  if (shape.clearsDeleted) {
     setParts.push(sql`${quotedColumn(edges.deletedAt)} = NULL`);
   }
 
   const setClause = sql.join(setParts, sql`, `);
-  const expectedIdentity = expectedIdentityPredicate(tables, params);
+  const expectedIdentity = expectedIdentityPredicate(tables, values);
   // The bound the CALLER read, when it read one. Not part of the immutable
   // identity above — `valid_from` is mutable — so it is built by the shared
   // NULL-safe helper both entities use; see
   // `UpdateEdgeParams.expectedValidFrom`.
   const expectedValidFrom = expectedValidFromPredicate(
     edges.validFrom,
-    params.expectedValidFrom,
+    shape.expectsNullValidFrom ? EXPECTED_SQL_NULL : values.expectedValidFrom,
   );
   const expectedValidTo = expectedValidFromPredicate(
     edges.validTo,
-    params.expectedValidTo,
+    shape.expectsNullValidTo ? EXPECTED_SQL_NULL : values.expectedValidTo,
   );
 
-  if (params.clearDeleted) {
+  if (shape.clearsDeleted) {
     return sql`
       UPDATE ${edges}
       SET ${setClause}
-      WHERE ${edges.graphId} = ${params.graphId}
-        AND ${edges.id} = ${params.id}${expectedIdentity}${expectedValidFrom}${expectedValidTo}
+      WHERE ${edges.graphId} = ${values.graphId}
+        AND ${edges.id} = ${values.id}${expectedIdentity}${expectedValidFrom}${expectedValidTo}
       RETURNING *
     `;
   }
@@ -1714,8 +1892,8 @@ export function buildUpdateEdge(
   return sql`
     UPDATE ${edges}
     SET ${setClause}
-    WHERE ${edges.graphId} = ${params.graphId}
-      AND ${edges.id} = ${params.id}${expectedIdentity}${expectedValidFrom}${expectedValidTo}
+    WHERE ${edges.graphId} = ${values.graphId}
+      AND ${edges.id} = ${values.id}${expectedIdentity}${expectedValidFrom}${expectedValidTo}
       AND ${edges.deletedAt} IS NULL
     RETURNING *
   `;
@@ -1800,7 +1978,8 @@ export function buildAtomicEdgeResolvedUpdateBatch(
  * A missing guarded postimage turns the refusal row's NOT NULL kind into the
  * rollback sentinel; its duplicate primary key independently refuses the row
  * when the first input still exists. A stale schema fence is diagnosed by the
- * Store after the same sentinel rolls the program back.
+ * Store after the same sentinel rolls the program back. `returnedRows` is the
+ * one {@link buildVerifiedEdgeResolvedUpdate} asserts over, as for nodes.
  */
 export function buildAssertAtomicEdgeMutationPostimages(
   tables: Tables,
@@ -1808,8 +1987,13 @@ export function buildAssertAtomicEdgeMutationPostimages(
   updates: readonly AtomicEdgeResolvedUpdateEntry[],
   timestamp: string,
   schemaFence: SchemaWriteFenceParams,
+  returnedRows?: SQL,
 ): SQL {
   const { edges, schemaVersions } = tables;
+  const rowColumn = (column: AnyColumn): SQL =>
+    returnedRows === undefined ?
+      sql`${column}`
+    : sql`${returnedRows}.${quotedColumn(column)}`;
   const firstCreate = creates[0];
   const firstUpdate = updates[0];
   if (firstCreate === undefined && firstUpdate === undefined) {
@@ -1826,17 +2010,31 @@ export function buildAssertAtomicEdgeMutationPostimages(
   const expectedRows = entries.map(
     (entry) => sql`
       (
-            ${edges.id} = ${entry.id}
-            AND ${edges.kind} = ${entry.kind}
-            AND ${edges.fromKind} = ${entry.fromKind}
-            AND ${edges.fromId} = ${entry.fromId}
-            AND ${edges.toKind} = ${entry.toKind}
-            AND ${edges.toId} = ${entry.toId}
-            AND ${edges.props} = ${castBoundValueForColumn(edges.props, entry.propsJson)}
-            AND ${edges.updatedAt} = ${entry.updatedAt}
+            ${rowColumn(edges.id)} = ${entry.id}
+            AND ${rowColumn(edges.kind)} = ${entry.kind}
+            AND ${rowColumn(edges.fromKind)} = ${entry.fromKind}
+            AND ${rowColumn(edges.fromId)} = ${entry.fromId}
+            AND ${rowColumn(edges.toKind)} = ${entry.toKind}
+            AND ${rowColumn(edges.toId)} = ${entry.toId}
+            AND ${rowColumn(edges.props)} = ${castBoundValueForColumn(edges.props, entry.propsJson)}
+            AND ${rowColumn(edges.updatedAt)} = ${entry.updatedAt}
           )
     `,
   );
+
+  // Rows the write itself returned carry its own fence's verdict.
+  const staleFenceRefusal =
+    returnedRows === undefined ?
+      sql`
+        NOT EXISTS (
+          SELECT 1
+          FROM ${schemaVersions}
+          WHERE ${schemaVersions.graphId} = ${schemaFence.graphId}
+            AND ${schemaVersions.version} = ${schemaFence.expectedVersion}
+            AND ${schemaVersions.isActive} = TRUE
+        ) OR
+      `
+    : sql.empty();
 
   return sql`
     INSERT INTO ${edges} (${edgeColumnList(edges)})
@@ -1855,20 +2053,47 @@ export function buildAssertAtomicEdgeMutationPostimages(
       ${castBoundValueForColumn(edges.validTo, sqlNull(first.storedUpperBound))},
       ${castBoundValueForColumn(edges.createdAt, first.createdAt)},
       ${castBoundValueForColumn(edges.updatedAt, first.updatedAt)}
-    WHERE NOT EXISTS (
-        SELECT 1
-        FROM ${schemaVersions}
-        WHERE ${schemaVersions.graphId} = ${schemaFence.graphId}
-          AND ${schemaVersions.version} = ${schemaFence.expectedVersion}
-          AND ${schemaVersions.isActive} = TRUE
-      ) OR (
+    WHERE ${staleFenceRefusal} (
         SELECT COUNT(*)
-        FROM ${edges}
-        WHERE ${edges.graphId} = ${first.graphId}
-          AND ${edges.deletedAt} IS NULL
+        FROM ${returnedRows ?? edges}
+        WHERE ${rowColumn(edges.graphId)} = ${first.graphId}
+          AND ${rowColumn(edges.deletedAt)} IS NULL
           AND (${sql.join(expectedRows, sql` OR `)})
       ) <> ${entries.length}
   `;
+}
+
+/**
+ * The guarded edge update, its postimage assertion and its read of the rows as
+ * ONE statement: the edge twin of `buildVerifiedNodeResolvedUpdate`.
+ */
+export function buildVerifiedEdgeResolvedUpdate(
+  tables: Tables,
+  dialect: SqlDialect,
+  entries: readonly AtomicEdgeResolvedUpdateEntry[],
+  timestamp: string,
+  schemaFence: SchemaWriteFenceParams,
+  schemaLockClause: SQL,
+): SQL | undefined {
+  if (!DIALECT_WRITES_IN_CTE[dialect]) return undefined;
+  return verifiedWriteStatement(
+    tables,
+    buildAtomicEdgeResolvedUpdateBatch(
+      tables,
+      entries,
+      timestamp,
+      schemaFence,
+      schemaLockClause,
+    ),
+    (writtenRows) => buildAssertAtomicEdgeMutationPostimages(
+      tables,
+      [],
+      entries,
+      timestamp,
+      schemaFence,
+      writtenRows,
+    ),
+  );
 }
 
 /** Reads the asserted rows only while the same schema fence remains current. */
@@ -1900,8 +2125,8 @@ export function buildReadAtomicEdgeMutationPostimages(
  */
 export function buildDeleteEdge(
   tables: Tables,
-  params: DeleteEdgeParams,
-  timestamp: string,
+  params: Bindable<EdgeTarget>,
+  timestamp: string | Placeholder,
 ): SQL {
   const { edges } = tables;
 
@@ -1909,7 +2134,7 @@ export function buildDeleteEdge(
     UPDATE ${edges}
     SET ${quotedColumn(edges.deletedAt)} = ${timestamp}
     WHERE ${edges.graphId} = ${params.graphId}
-      AND ${edges.id} = ${params.id}${expectedIdentityPredicate(tables, params.kind === undefined ? {} : { kind: params.kind })}
+      AND ${edges.id} = ${params.id}${expectedIdentityPredicate(tables, { kind: params.kind })}
       AND ${edges.deletedAt} IS NULL
   `;
 }
@@ -1933,7 +2158,7 @@ export function buildDeleteEdgesBatch(
       AND ${edges.id} IN (${sql.join(
         params.ids.map((id) => sql`${id}`),
         sql`, `,
-      )})${expectedIdentityPredicate(tables, params.kind === undefined ? {} : { kind: params.kind })}
+      )})${expectedIdentityPredicate(tables, { kind: params.kind })}
       AND ${edges.deletedAt} IS NULL
   `;
 }
@@ -1983,6 +2208,31 @@ export function buildAtomicEdgeDeleteBatchWithSchemaFence(
 }
 
 /**
+ * The guarded edge delete and the schema fence probe as ONE statement, for a
+ * delete of one chunk: see {@link fencedDeleteStatement}. `undefined` for a
+ * dialect that cannot place a write inside a `WITH`.
+ */
+export function buildFencedEdgeDelete(
+  tables: Tables,
+  dialect: SqlDialect,
+  input: AtomicEdgeDeleteBatchInput,
+  timestamp: string,
+  schemaLockClause: SQL,
+): SQL | undefined {
+  if (!DIALECT_WRITES_IN_CTE[dialect]) return undefined;
+  return fencedDeleteStatement(
+    tables,
+    buildAtomicEdgeDeleteBatchWithSchemaFence(
+      tables,
+      input,
+      timestamp,
+      schemaLockClause,
+    ),
+    buildSchemaFenceProbe(tables, input.schemaFence, schemaLockClause),
+  );
+}
+
+/**
  * Builds one hard DELETE covering a batch of edge ids. Matches
  * {@link buildHardDeleteEdge} semantics per row, returning the id of every
  * row it removed; the caller chunks ids to the bind budget.
@@ -1999,7 +2249,7 @@ export function buildHardDeleteEdgesBatch(
       AND ${edges.id} IN (${sql.join(
         params.ids.map((id) => sql`${id}`),
         sql`, `,
-      )})${expectedIdentityPredicate(tables, params.kind === undefined ? {} : { kind: params.kind })}
+      )})${expectedIdentityPredicate(tables, { kind: params.kind })}
     RETURNING ${edges.id}
   `;
 }
@@ -2010,14 +2260,14 @@ export function buildHardDeleteEdgesBatch(
  */
 export function buildHardDeleteEdge(
   tables: Tables,
-  params: HardDeleteEdgeParams,
+  params: Bindable<EdgeTarget>,
 ): SQL {
   const { edges } = tables;
 
   return sql`
     DELETE FROM ${edges}
     WHERE ${edges.graphId} = ${params.graphId}
-      AND ${edges.id} = ${params.id}${expectedIdentityPredicate(tables, params.kind === undefined ? {} : { kind: params.kind })}
+      AND ${edges.id} = ${params.id}${expectedIdentityPredicate(tables, { kind: params.kind })}
     RETURNING ${edges.id}
   `;
 }

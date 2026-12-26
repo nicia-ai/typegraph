@@ -5,4 +5,14 @@ export {
   type Workload,
   workloadCommands,
 } from "./commands";
-export { runWorkload } from "./run";
+export {
+  publicState,
+  publicVerdict,
+  type ReferenceResult,
+  runReferenceModel,
+} from "./reference-model";
+export {
+  readLiveWorkloadState,
+  readRecordedWorkloadState,
+  runWorkload,
+} from "./run";

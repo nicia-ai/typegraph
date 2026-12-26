@@ -520,6 +520,7 @@ export const ROOT_MEMBER_ARGUMENTS: Readonly<
   "catalog.indexStates": () => [["ra_probe_index"]],
   "catalog.dropInvalidIndex": () => ["ra_probe_index"],
   "catalog.columnTypes": () => ["ra_probe"],
+  "catalog.ensureIndexStatistics": () => [],
   "commands.execute": (f) => [
     {
       kind: "node.create",

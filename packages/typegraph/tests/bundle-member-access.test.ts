@@ -56,7 +56,8 @@ const STATICALLY_REQUIRED_COUNT = 2;
 // Lineage source selection reads the backend's own `lineage` once: 133 -> 132.
 // Node bulkHardDelete (#460) reads the optional `findEdgesConnectedToNodes`
 // once, in its connected-edge read: 132 -> 133.
-const REASONED_FLOOR = 133;
+// A recorded adoption takes its two fences through the fused lock: 133 -> 134.
+const REASONED_FLOOR = 134;
 // Cached projection/relation rows and scalar terminals use executeRaw through
 // the rawStatementReuse bundle; bulk import also adds one endpoint-set read.
 // Adopted vector evolution checks the root capability before fencing and
@@ -96,8 +97,12 @@ const REASONED_FLOOR = 133;
 // calls that exact member for refusal proof: 236 -> 232 live.
 // Recorded write overlay checks member presence via `hasDefinedBackendMember`
 // instead of reading optional members eagerly: 232 -> 218 live.
-const DEFERRED_LIVE_TOTAL = 218;
-const DEFERRED_DECLARED_TOTAL = 250;
+// Ad-hoc queries share one compiled template per shape: the template cache
+// reads `compileSql` to see that the backend renders and to key its cache by
+// renderer, and relation, set-operation and scalar reads each choose between
+// the cached template and a fresh compile: 218 -> 222 live, 250 -> 254 declared.
+const DEFERRED_LIVE_TOTAL = 222;
+const DEFERRED_DECLARED_TOTAL = 254;
 const EXCLUDED_COUNT = 5;
 // Lineage source selection reads the backend's own `lineage` once instead of
 // twice (the read-set fence binds it for its key-delta filter): 387 -> 386.
@@ -108,15 +113,17 @@ const EXCLUDED_COUNT = 5;
 // Capturing the four optional node insert members removes four duplicate reads.
 // Recorded write overlay uses `hasDefinedBackendMember` for deferred optional
 // members, removing 14 eager reads: 379 -> 365.
-const TOTAL_ROW_COUNT = 365;
+// The shared query template cache adds four reads and the fused fences of a
+// recorded adoption one: 365 -> 370.
+const TOTAL_ROW_COUNT = 370;
 const ANNOTATED_RESIDUE_KEYS = [
   "backend/migrate-recorded-time.ts:171#executeStatement",
   "backend/migrate-recorded-time.ts:178#executeStatement",
   "identity/sql-target.ts:101#executeStatement",
   "identity/sql-target.ts:155#executeStatement",
-  "store/recorded-capture/guards.ts:78#executeStatement",
-  "store/recorded-capture/guards.ts:99#executeStatement",
-  "store/recorded-capture/guards.ts:244#executeStatement",
+  "store/recorded-capture/guards.ts:81#executeStatement",
+  "store/recorded-capture/guards.ts:102#executeStatement",
+  "store/recorded-capture/guards.ts:262#executeStatement",
 ] as const;
 
 function rowKey(

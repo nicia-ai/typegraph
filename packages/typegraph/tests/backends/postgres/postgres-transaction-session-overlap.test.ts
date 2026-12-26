@@ -76,6 +76,11 @@ async function overlapThenWrite(label: string) {
           params: [],
         });
 
+      // The server can roll back even when postgres-js 3 resolves the outer
+      // promise. A write before both savepoints distinguishes that outcome
+      // from a successful commit after refusing the two late writes.
+      await write("before-overlap");
+
       let releaseSecond!: () => void;
       const secondGate = new Promise<void>((resolve) => {
         releaseSecond = resolve;
@@ -123,7 +128,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
     });
 
     it("refuses statements after the out-of-order exit and commits nothing they would write", async () => {
-      const result = await overlapThenWrite("committed-attempt");
+      const result = await overlapThenWrite("caught-attempt");
 
       for (const failure of [
         result.outerFailure,
@@ -133,9 +138,10 @@ describe.runIf(process.env["POSTGRES_URL"])(
         expect(failure).toBeInstanceOf(CompilerInvariantError);
         expect(failure).toMatchObject({ details: { code: OVERLAP_CODE } });
       }
-      // The driver's own release of the destroyed savepoint fails the inner scope.
-      expect(result.innerFailure).toBeInstanceOf(Error);
-      // The caller caught every refusal, so the transaction commits.
+      // Rolling back to the destroyed inner savepoint aborts the transaction.
+      // postgres-js 3 resolves after COMMIT even when the server replies
+      // ROLLBACK. The missing pre-savepoint row proves the actual outcome.
+      expect(result.innerFailure).toMatchObject({ code: "3B001" });
       expect(result.transactionFailure).toBeUndefined();
       expect(await labels()).toEqual([]);
     });

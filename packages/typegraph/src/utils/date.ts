@@ -106,17 +106,6 @@ export function validateIsoDate(value: string, fieldName: string): string {
   return value;
 }
 
-/**
- * Strict canonical ISO 8601 pattern: fixed-width UTC with exactly
- * millisecond precision (`YYYY-MM-DDTHH:mm:ss.sssZ`). Unlike
- * {@link ISO_DATE_PATTERN}, which tolerates a missing or variable-width
- * fractional part, this is the only shape whose lexicographic text order
- * matches chronological order — avoiding cases like `"...:00.1Z"` (= `.100`)
- * sorting *after* `"...:00.101Z"`.
- */
-const CANONICAL_ISO_DATE_PATTERN =
-  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
-
 const ZONELESS_DATETIME_PATTERN =
   /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/;
 const OFFSET_DATETIME_PATTERN =
@@ -184,24 +173,47 @@ export function canonicalizeDatabaseTimestamp(
     return value.toISOString();
   }
   if (typeof value !== "string") return undefined;
+  // Both SQLite storage and our own write outcomes usually already carry
+  // canonical UTC text. Keep the full parser for driver-specific formats
+  // and dates that the engine normalizes into a different instant.
+  if (isCanonicalIsoDate(value)) return value;
   const milliseconds = databaseTimestampMilliseconds(value);
   if (Number.isNaN(milliseconds)) return undefined;
   return new Date(milliseconds).toISOString();
 }
 
+/** Length of `YYYY-MM-DDTHH:mm:ss.sssZ`. */
+const CANONICAL_ISO_DATE_LENGTH = 24;
 const DIGIT_ZERO = 0x30;
 
+/** The value of the ASCII digit at `index`, or `NaN` for anything else. */
+function digitAt(value: string, index: number): number {
+  // eslint-disable-next-line unicorn/prefer-code-point -- a digit is one code unit, and this runs per stored timestamp
+  const digit = value.charCodeAt(index) - DIGIT_ZERO;
+  return digit >= 0 && digit <= 9 ? digit : Number.NaN;
+}
+
+/** The value of the two ASCII digits at `index`, or `NaN`, which fails every range. */
+function twoDigitsAt(value: string, index: number): number {
+  return digitAt(value, index) * 10 + digitAt(value, index + 1);
+}
+
 /**
- * The value of the ASCII decimal digits of `value` from `start` to `end`.
- * Callers pass only positions the pattern has already proved are digits.
+ * Whether the separators of `value` sit where canonical text has them. The
+ * fixed width is the only shape whose lexicographic order matches
+ * chronological order: `"...:00.1Z"` (= `.100`) sorts after `"...:00.101Z"`.
  */
-function digitsAt(value: string, start: number, end: number): number {
-  let result = 0;
-  for (let index = start; index < end; index += 1) {
-    result =
-      result * 10 + ((value.codePointAt(index) ?? DIGIT_ZERO) - DIGIT_ZERO);
-  }
-  return result;
+function hasCanonicalSeparators(value: string): boolean {
+  return (
+    value.length === CANONICAL_ISO_DATE_LENGTH &&
+    value[4] === "-" &&
+    value[7] === "-" &&
+    value[10] === "T" &&
+    value[13] === ":" &&
+    value[16] === ":" &&
+    value[19] === "." &&
+    value[23] === "Z"
+  );
 }
 
 /** Proleptic Gregorian leap year, the calendar `Date` uses for every year. */
@@ -221,34 +233,38 @@ function daysInMonth(year: number, month: number): number {
  * millisecond width (`YYYY-MM-DDTHH:mm:ss.sssZ`).
  *
  * Exactly the strings for which `new Date(value).toISOString() === value`
- * holds, decided without building a `Date`: the pattern fixes every digit's
+ * holds, decided without building a `Date`: the shape fixes every digit's
  * position (so the year is 0000–9999, inside `Date`'s range, and
  * `toISOString()` renders it back in four digits), and the fields must then
  * name a real instant — month 1–12, a day that month has in that year, hour
  * 0–23, minute and second 0–59. Any other field value is one `Date` either
- * refuses or rolls over into a different string. The round trip cost ~20× the
- * pattern test on every write that validates a timestamp;
+ * refuses or rolls over into a different string. Every read decides this three
+ * or more times per row, so it reads the characters in place rather than
+ * running a pattern first and the digits again after it;
  * `tests/property/canonical-iso-date.test.ts` keeps it as the oracle this is
  * proven equal to.
  */
 export function isCanonicalIsoDate(value: string): boolean {
   // The round trip refused every input but a primitive string: its closing
   // `===` compared the rendered text with the input itself, so a boxed
-  // `String`, or an object whose `toString()` is canonical text, failed it
-  // even though the coercing pattern test passed. Keep that boundary.
+  // `String`, or an object whose `toString()` is canonical text, failed it.
+  // Keep that boundary.
   if (typeof value !== "string") return false;
-  if (!CANONICAL_ISO_DATE_PATTERN.test(value)) return false;
-  const year = digitsAt(value, 0, 4);
-  const month = digitsAt(value, 5, 7);
-  const day = digitsAt(value, 8, 10);
+  if (!hasCanonicalSeparators(value)) return false;
+  const year = twoDigitsAt(value, 0) * 100 + twoDigitsAt(value, 2);
+  const month = twoDigitsAt(value, 5);
+  const day = twoDigitsAt(value, 8);
+  const millisecond = twoDigitsAt(value, 20) * 10 + digitAt(value, 22);
   return (
+    year >= 0 &&
     month >= 1 &&
     month <= 12 &&
     day >= 1 &&
     day <= daysInMonth(year, month) &&
-    digitsAt(value, 11, 13) <= 23 &&
-    digitsAt(value, 14, 16) <= 59 &&
-    digitsAt(value, 17, 19) <= 59
+    twoDigitsAt(value, 11) <= 23 &&
+    twoDigitsAt(value, 14) <= 59 &&
+    twoDigitsAt(value, 17) <= 59 &&
+    millisecond >= 0
   );
 }
 

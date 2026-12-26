@@ -26,6 +26,7 @@ import {
   ValidationError,
 } from "../../../src";
 import { deriveBackend } from "../../../src/backend/derive-backend";
+import type { GraphBackend } from "../../../src/backend/types";
 import {
   CompilerInvariantError,
   UnsupportedBackendCapabilityError,
@@ -676,6 +677,35 @@ async function walkMixedRanks(
     }
   }
   return outcomes;
+}
+
+/**
+ * `backend`, which answers every read with the rows of the last one it ran
+ * while `replaying` holds: through either member a read is sent by, since a
+ * plain page runs compiled text and a search its compiled statement.
+ */
+function replayingBackend(
+  backend: GraphBackend,
+  replaying: () => boolean,
+): GraphBackend {
+  let lastRows: readonly unknown[] = [];
+  async function replay<T>(
+    read: () => Promise<readonly T[]>,
+  ): Promise<readonly T[]> {
+    if (!replaying()) lastRows = await read();
+    return lastRows as readonly T[];
+  }
+  const { executeRaw } = backend;
+  return deriveBackend(backend, {
+    execute: <T>(query: CompiledRowsSql) =>
+      replay(() => backend.execute<T>(query)),
+    ...(executeRaw === undefined ?
+      {}
+    : {
+        executeRaw: <T>(text: string, params: readonly unknown[]) =>
+          replay(() => executeRaw<T>(text, params)),
+      }),
+  });
 }
 
 export function registerSearchPaginationIntegrationTests(
@@ -2226,16 +2256,10 @@ export function registerSearchPaginationIntegrationTests(
       // of the last statement it ran: the page after a cursor then reads the
       // cursor's own row again, the condition a key that does not round-trip
       // produces.
-      let lastRows: readonly unknown[] = [];
       let replaying = false;
       const store = createStore(
         integrationTestGraph,
-        deriveBackend(laneBackend, {
-          execute: async <T>(query: CompiledRowsSql): Promise<readonly T[]> => {
-            if (!replaying) lastRows = await laneBackend.execute<T>(query);
-            return lastRows as readonly T[];
-          },
-        }),
+        replayingBackend(laneBackend, () => replaying),
       );
       const kinds = SEARCH_KINDS.filter((kind) =>
         capabilitiesOf(kind).every(
@@ -2331,16 +2355,10 @@ export function registerSearchPaginationIntegrationTests(
       const laneStore = context.getStore();
       const laneBackend = laneStore.backend;
       await seedRanked(laneStore);
-      let lastRows: readonly unknown[] = [];
       let replaying = false;
       const store = createStore(
         integrationTestGraph,
-        deriveBackend(laneBackend, {
-          execute: async <T>(query: CompiledRowsSql): Promise<readonly T[]> => {
-            if (!replaying) lastRows = await laneBackend.execute<T>(query);
-            return lastRows as readonly T[];
-          },
-        }),
+        replayingBackend(laneBackend, () => replaying),
       );
       // A Boolean and a timestamp key: SQLite's batchOnce() carries the
       // Boolean as 1, PostgreSQL's the timestamp with an offset, where

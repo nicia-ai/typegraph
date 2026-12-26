@@ -1,5 +1,5 @@
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   buildBackendMembers,
@@ -352,6 +352,100 @@ describe("lazy backend", () => {
     console.log("prelude builds:", preludeLabels);
     expect(secondPrelude).toBe(firstPrelude);
     expect(preludeLabels).toEqual(["recording", "lazy"]);
+  });
+
+  it("keeps the lazy proxy and its self-referencing prelude out of weak maps", () => {
+    const prelude = memoizeForContext((context: object) => ({ context }));
+    const factory = createLazyBackendFactory([
+      {
+        name: "node",
+        build: (context: object) => ({ node: prelude(context) }),
+      },
+    ]);
+    factory({});
+    const context = {};
+    const writes = vi.spyOn(WeakMap.prototype, "set");
+    try {
+      const lazy = factory(context);
+      Reflect.get(lazy, "node");
+      const keys = writes.mock.calls.map(([key]) => key);
+      expect(keys).not.toContain(context);
+      expect(keys).not.toContain(lazy);
+    } finally {
+      writes.mockRestore();
+    }
+  });
+
+  it("builds a prelude even when a value is inherited", () => {
+    const built = { label: "local" };
+    const prelude = memoizeForContext(() => built);
+    const context = Object.freeze({});
+    expect(Object.hasOwn(Object.prototype, "value")).toBe(false);
+    let result: typeof built;
+    try {
+      Object.defineProperty(Object.prototype, "value", {
+        configurable: true,
+        value: { label: "inherited" },
+      });
+      result = prelude(context);
+    } finally {
+      Reflect.deleteProperty(Object.prototype, "value");
+    }
+    expect(result).toBe(built);
+    expect(prelude(context)).toBe(built);
+  });
+
+  it("keeps each prelude private to its memoizer and exact context", () => {
+    const context = Object.freeze({});
+    const first = memoizeForContext(() => ({}));
+    const second = memoizeForContext(() => ({}));
+    const value = first(context);
+    expect(first(context)).toBe(value);
+    expect(second(context)).not.toBe(value);
+    expect(first(new Proxy(context, {}))).not.toBe(value);
+    expect(first(Object.create(context) as object)).not.toBe(value);
+    expect(Reflect.ownKeys(context)).toEqual([]);
+  });
+
+  it.each([false, true])(
+    "keeps the last successful prelude through synchronous reentry (outer throws %s)",
+    (failOuter) => {
+      const context = {};
+      const inner = {};
+      const outer = {};
+      const failure = new Error("outer failed");
+      let builds = 0;
+      const read = memoizeForContext((current: object): object => {
+        builds++;
+        if (builds > 1) return inner;
+        expect(read(current)).toBe(inner);
+        if (failOuter) throw failure;
+        return outer;
+      });
+      let result: unknown;
+      try {
+        result = read(context);
+      } catch (error) {
+        result = error;
+      }
+      expect(result).toBe(failOuter ? failure : outer);
+      expect(read(context)).toBe(failOuter ? inner : outer);
+      expect(builds).toBe(2);
+    },
+  );
+
+  it("forwards primitive receivers to a setter without granting direct access", () => {
+    const { lazy } = freshPair();
+    const seen: unknown[] = [];
+    Object.defineProperty(lazy, "extra", {
+      set(this: unknown) {
+        seen.push(this);
+      },
+    });
+    for (const receiver of [false, 0, "", Symbol("receiver"), undefined]) {
+      expect(Reflect.set(lazy, "extra", "value", receiver)).toBe(true);
+      expect(seen.at(-1)).toBe(receiver);
+    }
   });
 
   describe("keeps a plain object's reflection and mutation semantics", () => {

@@ -47,16 +47,17 @@ const COLUMN_MENTION = /validFrom|valid_from/;
 /**
  * The writer files, with the exact number of call sites of each owner.
  *
- * `operations/nodes.ts` has ten stamping sites: `buildUpdateNode`'s
+ * `operations/nodes.ts` has nine stamping sites: `buildUpdateNode`'s
  * `clearDeleted` leg RESETS the window rather than retaining it, so it chooses a
  * bound exactly as an insert does — and it is reachable unguarded from a `create`
  * whose id names an existing tombstone. The insert-if-absent fast path is a
  * separate INSERT builder and therefore owns its stamped lower bound too. The
- * three schema-fenced INSERT builders and the atomic batch builder retain that
- * same ownership because their admission predicates do not choose the write
- * instant.
+ * ordinary INSERT and its schema-fenced counterpart now share one call in
+ * nodeInsertValues, including when the statement is precompiled. Other fenced
+ * builders and the atomic batch still choose their own write instants.
  *
- * `operations/edges.ts` has eight and ONE pass-through: the multi-row durable
+ * `operations/edges.ts` has six and ONE pass-through: the single-edge inserts
+ * share one call in edgeInsertStoredValues, and the multi-row durable
  * convergence builder is a separate writer and owns one stamped lower-bound
  * site for all of its input rows. An edge resurrection that names no
  * `validFrom` retains the stored window instead of stamping, so its
@@ -64,9 +65,9 @@ const COLUMN_MENTION = /validFrom|valid_from/;
  */
 const WRITER_INVENTORY = {
   "drizzle/postgres.ts": { stamping: 1, stated: 0 },
-  "drizzle/operations/nodes.ts": { stamping: 10, stated: 0 },
+  "drizzle/operations/nodes.ts": { stamping: 9, stated: 0 },
   "drizzle/operations/node-projections.ts": { stamping: 1, stated: 0 },
-  "drizzle/operations/edges.ts": { stamping: 8, stated: 1 },
+  "drizzle/operations/edges.ts": { stamping: 6, stated: 1 },
   "drizzle/operations/edge-claims.ts": { stamping: 1, stated: 0 },
   "drizzle/trusted-import.ts": { stamping: 4, stated: 0 },
 } as const satisfies Readonly<
@@ -103,7 +104,7 @@ const LEAK_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
     // The update builder forwards the lower bound already chosen by
     // nodeUpdateShape's stamping owner above; its null/bound branch is also
     // the shape used by the compiled-statement cache.
-    'sql`${quotedColumn(nodes.validFrom)} = ${shape.stampedLowerBound === undefined ? sql.raw("NULL") : placeholders?.lowerBound ?? shape.stampedLowerBound}`,',
+    'sql`${quotedColumn(nodes.validFrom)} = ${shape.stampedLowerBound === undefined ? sql.raw("NULL") : (placeholders?.lowerBound ?? shape.stampedLowerBound)}`,',
     // The atomic create postimage owns the stamped value; the VALUES tuple only
     // forwards it into the physical column.
     "${castBoundValueForColumn(nodes.validFrom, sqlNull(postimage.validFrom))},",
@@ -117,9 +118,11 @@ const LEAK_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
     "ELSE ${excluded(nodes.validFrom)}",
   ],
   "drizzle/operations/edges.ts": [
-    // The gate that makes the site below a pass-through: it runs only when the
-    // caller named a bound.
-    "if (params.clearDeleted && params.validFrom !== undefined) {",
+    // The gate that makes the stated bound a pass-through: the window is
+    // restated only when the caller named a bound.
+    "params.clearDeleted === true && params.validFrom !== undefined,",
+    // The update builder forwards the bound edgeUpdateValues passed through.
+    "sql`${quotedColumn(edges.validFrom)} = ${sqlNull(values.statedLowerBound)}`,",
     // The fence's column argument, as for nodes.
     "edges.validFrom,",
     // The atomic create postimage owns the stamped value; the VALUES tuple only
@@ -168,7 +171,7 @@ const BACKEND_COLUMN_FILES: Readonly<Record<string, string>> = {
   "drizzle/operations/node-projections.ts":
     "writer — one planned node insert after unified admission gating",
   "drizzle/operations/edges.ts":
-    "writer — eight stamping sites, one pass-through",
+    "writer — six stamping sites, one pass-through",
   "drizzle/trusted-import.ts":
     "writer — four stamping sites (native per-dialect INSERT)",
   "drizzle/operations/shared.ts":

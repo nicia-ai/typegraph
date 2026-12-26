@@ -117,6 +117,11 @@ CallStart(c) ==
 
 -----------------------------------------------------------------------------
 (* Statements, as the driver saw them *)
+\* A synchronous prepare can call application code before returning the
+\* statement. It does not send the statement. While the call is active the
+\* engine can end the transaction there, just as it can during an await.
+\* Read and Write occur at the invocation that runs the statement. The
+\* send-after-end mutant instead relies on admission before preparation.
 
 Sendable(c) ==
   /\ gen = "live"
@@ -128,7 +133,9 @@ Sendable(c) ==
 CanSend(c) ==
   /\ Open
   /\ call[c] = "active"
-  /\ (Sendable(c) \/ (Mutant = "ignore-engine-abort" /\ gen = "aborted"))
+  /\ (Sendable(c)
+      \/ (Mutant = "ignore-engine-abort" /\ gen = "aborted")
+      \/ (Mutant = "send-after-end" /\ gen = "ended"))
 
 SendStatement(c) ==
   /\ deadStmt' = (deadStmt \/ ~Sendable(c))
@@ -247,7 +254,11 @@ DoomChoices(c, r, n) ==
   LET late == cb # "running"
       admittedFailure == call[c] = "active" /\ r \in {"refusal", "failure"}
       mustDoom ==
-        \/ r # "ok" /\ n = "yes" /\ Mutant # "ignore-partial-write"
+        \* A sibling entering while a statement settles cannot erase its
+        \* issuing call's effect. Failure after that write still blocks commit.
+        \/ /\ r # "ok" /\ n = "yes" /\ Mutant # "ignore-partial-write"
+           /\ ~(Mutant = "lose-overlapping-effect"
+                 /\ (\E d \in Calls \ {c} : call[d] = "active"))
         \/ r # "ok" /\ gen = "aborted" /\ Mutant # "ignore-engine-abort"
         \/ admittedFailure /\ late /\ Mutant # "ignore-late-failure"
       mustNotDoom ==

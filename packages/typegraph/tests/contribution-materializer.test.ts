@@ -1094,6 +1094,29 @@ describe("vector slot contributions ride the same durable-marker machinery", () 
     });
   });
 
+  it("invalidates both caches when a pinned session deletes a vector slot", async () => {
+    const markers = new Map<string, ContributionMaterializationRow>();
+    const { materializer } = createMockMaterializer(
+      markers,
+      undefined,
+      pgvectorStrategy,
+    );
+    await materializer.ensureVectorSlot(VECTOR_SLOT);
+    await materializer.assertVectorSlot(VECTOR_SLOT);
+    const session = materializer.bindReadSession(() =>
+      Promise.resolve([...markers.values()]),
+    );
+    await session.assertVectorSlot(VECTOR_SLOT);
+    markers.clear();
+    session.evictVectorSlot(VECTOR_SLOT);
+    for (const reader of [session, materializer]) {
+      await expect(reader.assertVectorSlot(VECTOR_SLOT)).rejects.toMatchObject({
+        name: "StoreNotInitializedError",
+        details: { reason: "missing" },
+      });
+    }
+  });
+
   it("does not recache a marker snapshot read while slot deletion commits", async () => {
     const markers = new Map<string, ContributionMaterializationRow>();
     let delayMarkerRead = false;

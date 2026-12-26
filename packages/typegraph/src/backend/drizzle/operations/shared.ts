@@ -1,5 +1,7 @@
 import {
+  type AnyColumn,
   getTableName,
+  type Placeholder,
   type SQL,
   sql,
   type SQLWrapper,
@@ -110,7 +112,9 @@ export function edgePrimaryKeyConstraint(
  * Converts undefined to SQL NULL for use in template literals.
  * Drizzle doesn't handle undefined in sql`` templates correctly.
  */
-export function sqlNull(value: string | undefined): SQL | string {
+export function sqlNull<Value extends string | Placeholder>(
+  value: Value | undefined,
+): SQL | Value {
   return value ?? sql.raw("NULL");
 }
 
@@ -178,6 +182,10 @@ export function expectedValidFromPredicate(
  * History capture's `queryConnectedEdgeIds`
  * (`store/recorded-capture/flush.ts`) selects the same edges as a portable
  * fragment and spells the predicate the same way; keep the two in step.
+ *
+ * `idAmong` also states the bound ids an outer row's `id` is one of. The
+ * column alone tells a planner only how many edges an average node has, which
+ * on a graph whose edges meet at a few hubs is most of them.
  */
 export function edgeAtEitherEndpoint(
   edges: Tables["edges"],
@@ -185,12 +193,20 @@ export function edgeAtEitherEndpoint(
     graphId: SQLWrapper | string;
     kind: SQLWrapper | string;
     id: SQLWrapper | string;
+    idAmong?: readonly string[];
   }>,
 ): SQL {
+  const idAmong = (column: AnyColumn): SQL =>
+    endpoint.idAmong === undefined ?
+      sql.empty()
+    : sql` AND ${column} IN (${sql.join(
+        endpoint.idAmong.map((id) => sql`${id}`),
+        sql`, `,
+      )})`;
   return sql`
     (
-            (${edges.graphId} = ${endpoint.graphId} AND ${edges.fromKind} = ${endpoint.kind} AND ${edges.fromId} = ${endpoint.id})
-            OR (${edges.graphId} = ${endpoint.graphId} AND ${edges.toKind} = ${endpoint.kind} AND ${edges.toId} = ${endpoint.id})
+            (${edges.graphId} = ${endpoint.graphId} AND ${edges.fromKind} = ${endpoint.kind} AND ${edges.fromId} = ${endpoint.id}${idAmong(edges.fromId)})
+            OR (${edges.graphId} = ${endpoint.graphId} AND ${edges.toKind} = ${endpoint.kind} AND ${edges.toId} = ${endpoint.id}${idAmong(edges.toId)})
           )
   `;
 }

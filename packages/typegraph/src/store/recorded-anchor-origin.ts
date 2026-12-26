@@ -4,8 +4,7 @@ import {
 } from "../core/allocation-owner";
 import { type RecordedInstantParts } from "../core/temporal";
 import { ConfigurationError } from "../errors";
-import { type SqlSchema } from "../query/compiler/schema";
-import { sha256Hex } from "../utils/hash";
+export { recordedAnchorOwner } from "../query/compiler/schema";
 
 export type RecordedAnchorOwner = GraphAllocationOwner;
 
@@ -36,18 +35,4 @@ export function assertRecordedAnchorOrigin(
   const expected = requireRecordedAnchorOwner(parts, graphId);
   if (expected !== undefined)
     assertGraphAllocationOwner(expected, owner, { graphId });
-}
-
-/** Namespace distinguishes managed allocations; same-name physical forks must explicitly rotate their origin. */
-export async function recordedAnchorOwner(
-  schema: SqlSchema,
-  origin: string,
-): Promise<RecordedAnchorOwner> {
-  return {
-    origin,
-    namespace: await sha256Hex(
-      JSON.stringify([schema.tables.nodes, schema.tables.recordedClock]),
-      16,
-    ),
-  };
 }

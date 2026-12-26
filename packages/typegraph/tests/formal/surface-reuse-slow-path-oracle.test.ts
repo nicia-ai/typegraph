@@ -23,7 +23,7 @@
  * Surface reuse applies only with history on; with history off both modes
  * take the same path by construction, and the comparison pins that too.
  */
-import type { PGlite, Transaction } from "@electric-sql/pglite";
+import { PGlite, type Transaction } from "@electric-sql/pglite";
 import { createLocalSqliteBackend } from "@nicia-ai/typegraph/adapters/drizzle/sqlite/local";
 import BetterSqlite3 from "better-sqlite3";
 import fc from "fast-check";
@@ -39,9 +39,10 @@ import {
 import { createLocalPgliteBackend } from "../../src/backend/postgres/pglite";
 import type { GraphBackend } from "../../src/backend/types";
 import type * as WriteTouch from "../../src/store/recorded-capture/write-touch";
+import { requireDefined } from "../../src/utils/presence";
 
 type Mode = "reuse" | "per-write";
-type Mutant = "none" | "leak-sink";
+type Mutant = "none" | "leak-sink" | "leak-issuer-sink";
 
 const seam = vi.hoisted(
   (): {
@@ -72,10 +73,22 @@ vi.mock(
         if (surface !== undefined) seam.surfacesHandedOut += 1;
         return surface;
       },
+      issueRecordedMembers(
+        ...[surface, state]: Parameters<typeof original.issueRecordedMembers>
+      ) {
+        if (seam.mutant !== "leak-issuer-sink")
+          return original.issueRecordedMembers(surface, state);
+        const previous = seam.previousState;
+        seam.previousState = state;
+        return original.issueRecordedMembers(
+          surface,
+          previous === undefined ? state : { ...state, sink: previous.sink },
+        );
+      },
       buildRecordedWriteView(
         ...[surface, state]: Parameters<typeof original.buildRecordedWriteView>
       ) {
-        if (seam.mutant === "none") {
+        if (seam.mutant !== "leak-sink") {
           return original.buildRecordedWriteView(surface, state);
         }
         const leaked =
@@ -340,7 +353,7 @@ type OpenedEngine = Readonly<{
 
 type Engine = Readonly<{
   label: string;
-  open: () => Promise<OpenedEngine>;
+  open: (mode: Mode) => Promise<OpenedEngine>;
   numRuns: number;
 }>;
 
@@ -511,15 +524,44 @@ const PGLITE: Engine = {
   // writes than runs) holds by a wide margin: a sequence persists about two
   // writes on average, and about one in five persists none.
   numRuns: 32,
-  open: async () => {
+  open: async (mode) => {
+    const previous = pgliteFixtures.get(mode);
+    if (previous !== undefined) await resetPgliteFixture(previous);
+    // Reuse only the engine. The real factory still builds and owns all
+    // backend authority, and each observation receives a fresh backend.
+    const creation =
+      previous === undefined ? undefined : (
+        vi.spyOn(PGlite, "create").mockResolvedValueOnce(previous.client)
+      );
     const { backend, client } = await createLocalPgliteBackend({
       vector: false,
-    });
+    }).finally(() => creation?.mockRestore());
+    if (previous === undefined) {
+      try {
+        pgliteFixtures.set(mode, {
+          client,
+          pristine: await readPgliteState(client),
+        });
+      } catch (error) {
+        await backend.close();
+        throw error;
+      }
+    } else {
+      if (client !== previous.client) {
+        await backend.close();
+        throw new Error("PGlite factory did not reuse the supplied client");
+      }
+      await expectPristinePgliteFixture(previous);
+    }
     return {
       backend,
       record: (sent) => recordPglite(client, sent),
       readState: () => readPgliteState(client),
-      close: () => backend.close(),
+      close: () => {
+        // All observed work is awaited. The test closes the retained client.
+        expect(client.isInTransaction()).toBe(false);
+        return Promise.resolve();
+      },
     };
   },
 };
@@ -551,6 +593,34 @@ const GENERATED_ID = /(?<![\w-])[\w-]{21}(?![\w-])/gu;
  * sequence would still show in the compared statements.
  */
 const INSTALLATION_TABLE = "typegraph_base_schema_versions";
+
+type PgliteFixture = Readonly<{
+  client: PGlite;
+  pristine: Awaited<ReturnType<typeof readPgliteState>>;
+}>;
+
+const pgliteFixtures = new Map<Mode, PgliteFixture>();
+
+async function expectPristinePgliteFixture(
+  fixture: PgliteFixture,
+): Promise<void> {
+  expect(
+    await readPgliteState(fixture.client),
+    "PGlite fixture differs from its pristine state",
+  ).toEqual(fixture.pristine);
+}
+
+async function resetPgliteFixture(fixture: PgliteFixture): Promise<void> {
+  const { client, pristine } = fixture;
+  expect(client.isInTransaction()).toBe(false);
+  const tables = Object.keys(pristine)
+    .filter((name) => name !== INSTALLATION_TABLE)
+    .map((name) => `public."${name.replaceAll('"', '""')}"`);
+  await client.exec(
+    `TRUNCATE ${tables.join(", ")} RESTART IDENTITY CASCADE; RESET ALL`,
+  );
+  await expectPristinePgliteFixture(fixture);
+}
 
 function canonicalizeGeneratedIds(observation: Observation): Observation {
   const names = new Map<string, string>();
@@ -587,7 +657,7 @@ async function observe(
   // whose server clock follows the process's (PGlite) stamps its own
   // bookkeeping rows from it.
   vi.setSystemTime(CLOCK_ORIGIN);
-  const opened = await engine.open();
+  const opened = await engine.open(mode);
   seam.mode = mode;
   seam.surfacesHandedOut = 0;
   try {
@@ -670,11 +740,65 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] });
 });
 
-afterEach(() => {
+afterEach(async () => {
   vi.useRealTimers();
   seam.mutant = "none";
   seam.previousState = undefined;
+  const fixtures = [...pgliteFixtures.values()];
+  pgliteFixtures.clear();
+  await Promise.all(fixtures.map(({ client }) => client.close()));
 });
+
+it("detects an unreset PGlite fixture and a committed rollback marker independently", async () => {
+  const sequence: readonly Step[] = [
+    { step: "single", op: { op: "createNode", id: "n0", rank: 1 } },
+    {
+      step: "transaction",
+      ops: [{ op: "createNode", id: "n1", rank: 2 }],
+      outcome: "rollback",
+    },
+  ];
+  for (const mode of ["reuse", "per-write"] as const) {
+    const fresh = await observe(PGLITE, true, mode, sequence);
+    expect(fresh.persistedWrites).toBe(1);
+    expect(fresh.outcomes[1]).toBe("rolled back [ok]");
+    expect(await observe(PGLITE, true, mode, sequence)).toEqual(fresh);
+  }
+  vi.setSystemTime(CLOCK_ORIGIN);
+  const reused = await PGLITE.open("reuse");
+  const perWrite = await PGLITE.open("per-write");
+  const fixture = requireDefined(pgliteFixtures.get("reuse"));
+  const independent = requireDefined(pgliteFixtures.get("per-write"));
+  expect(independent.client).not.toBe(fixture.client);
+  const [store] = await createStoreWithSchema(graph, reused.backend, {
+    history: true,
+  });
+  const marker = "oracle rollback marker";
+  const assertMarkerAbsent = async () => {
+    expect(JSON.stringify(await reused.readState())).not.toContain(marker);
+  };
+  const createMarker = (writer: Writer) =>
+    writer.nodes.Page.create({ title: marker, rank: 1 }, { id: "n0" });
+  await expect(
+    store.transaction(async (tx) => {
+      await createMarker(tx);
+      throw new RolledBack("rollback");
+    }),
+  ).rejects.toBeInstanceOf(RolledBack);
+  expect(fixture.client.isInTransaction()).toBe(false);
+  await assertMarkerAbsent();
+  await store.transaction((tx) => createMarker(tx));
+  await expect(assertMarkerAbsent()).rejects.toThrow(marker);
+  await expect(expectPristinePgliteFixture(fixture)).rejects.toThrow(
+    "PGlite fixture differs from its pristine state",
+  );
+  await expectPristinePgliteFixture(independent);
+  await reused.close();
+  await perWrite.close();
+  const reset = await PGLITE.open("reuse");
+  expect(await reset.readState()).toEqual(fixture.pristine);
+  await reset.close();
+}, 60_000);
 
 describe.each(ENGINES)(
   "surface reuse against its slow path ($label)",
@@ -704,6 +828,25 @@ describe.each(ENGINES)(
       },
       300_000,
     );
+
+    it("detects a collection instruction reporting to the previous transaction", async () => {
+      seam.mutant = "leak-issuer-sink";
+      const { found } = await compare(engine, true, [
+        {
+          step: "transaction",
+          ops: [{ op: "createNode", id: "n0", rank: 1 }],
+          outcome: "commit",
+        },
+        {
+          step: "transaction",
+          ops: [{ op: "createNode", id: "n1", rank: 2 }],
+          outcome: "commit",
+        },
+      ]);
+      expect(found).toContainEqual(
+        expect.stringMatching(/^table typegraph_recorded_nodes: /u),
+      );
+    }, 60_000);
 
     it("reports a divergence when a reused view leaks the previous transaction's sink", async () => {
       seam.mutant = "leak-sink";

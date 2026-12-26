@@ -24,9 +24,11 @@ import {
 import { tables as sqliteTables } from "../src/backend/drizzle/sqlite";
 import {
   databaseRetryDisposition,
+  ENDPOINT_LOCK_REFUSAL,
   isDuplicatePrimaryKeyError,
   isDuplicateUniqueIndexError,
   isEdgeMatchIdentityStorageUnavailableError,
+  isEndpointLockRefusal,
   isMissingTableError,
   isNotNullColumnViolation,
   isPostgresConcurrentDdlRaceError,
@@ -339,7 +341,50 @@ describe("isNotNullColumnViolation", () => {
   });
 });
 
+describe("isEndpointLockRefusal", () => {
+  it("requires the invalid input and SQLSTATE on the same cause", () => {
+    const rejected = pgError(ENDPOINT_LOCK_REFUSAL, "22P02");
+    expect(isEndpointLockRefusal(new Error("query", { cause: rejected }))).toBe(
+      true,
+    );
+    expect(isEndpointLockRefusal(pgError(ENDPOINT_LOCK_REFUSAL, "40P01"))).toBe(
+      false,
+    );
+    expect(
+      isEndpointLockRefusal(
+        new Error(ENDPOINT_LOCK_REFUSAL, {
+          cause: pgError("invalid integer", "22P02"),
+        }),
+      ),
+    ).toBe(false);
+  });
+});
+
 describe("isPostgresConcurrentDdlRaceError", () => {
+  it("limits duplicate-relation recovery to guarded relation creation", () => {
+    const duplicate = pgError("relation already exists", "42P07");
+    for (const kind of ["TABLE", "INDEX", "UNIQUE INDEX"]) {
+      const guarded = `CREATE ${kind} IF NOT EXISTS "entry"`;
+      expect(isPostgresConcurrentDdlRaceError(duplicate, guarded)).toBe(true);
+      expect(
+        isPostgresConcurrentDdlRaceError(duplicate, `CREATE ${kind} "entry"`),
+      ).toBe(false);
+      expect(
+        isPostgresConcurrentDdlRaceError(
+          pgError("not permitted", "42501"),
+          guarded,
+        ),
+      ).toBe(false);
+    }
+    expect(isPostgresConcurrentDdlRaceError(duplicate)).toBe(false);
+    expect(
+      isPostgresConcurrentDdlRaceError(
+        duplicate,
+        "ALTER TABLE entries ADD COLUMN IF NOT EXISTS name text",
+      ),
+    ).toBe(false);
+  });
+
   it("detects direct and Drizzle-wrapped SQLSTATE 23505 errors", () => {
     const direct = pgError("duplicate catalog row", "23505");
     expect(isPostgresConcurrentDdlRaceError(direct)).toBe(true);

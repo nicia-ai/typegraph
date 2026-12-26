@@ -21,8 +21,11 @@
  *     `typegraph_edges` while holding `typegraph_nodes`, both complete without
  *     `40P01`.
  *
- * Each reproduction forces the modeled interleaving deterministically using a
- * third barrier session holding a row lock and waiting only on observed
+ * (c) A claimed edge batch against a delete that purges its prior claim:
+ *     the batch locks the endpoints before mutating any claim row.
+ *
+ * Each reproduction forces the modeled interleaving using a held row lock
+ * and waiting only on observed
  * `pg_locks` and `pg_stat_activity` / `pg_blocking_pids` states (no sleeps as
  * synchronization). Each writer pool sets an explicit per-connection
  * `deadlock_timeout` via connection `options` (5 s for the intended victim,
@@ -50,6 +53,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import {
+  createAdapterStoreWithSchema,
   createStoreWithSchema,
   defineEdge,
   defineGraph,
@@ -62,6 +66,7 @@ import { generatePostgresMigrationSQL } from "../../../src/backend/drizzle/ddl";
 import { createPostgresBackend } from "../../../src/backend/postgres";
 import { openProvenanceStore } from "../../../src/graph-merge/provenance-store";
 import { requireDefined } from "../../../src/utils/presence";
+import { createGate } from "../../concurrency-utils";
 import { expectObservation } from "../../helpers/known-defect";
 import { provisionPostgresTestDatabase } from "../../postgres-test-database";
 import { runServerSuiteSetup } from "./server-suite-setup";
@@ -93,6 +98,10 @@ const links = defineEdge("links", {
   schema: z.object({}),
 });
 
+const claimedLinks = defineEdge("claimedLinks", {
+  schema: z.object({}),
+});
+
 const durableLinks = defineEdge("durableLinks", {
   schema: z.object({ tag: z.string() }),
 });
@@ -107,6 +116,12 @@ const graph = defineGraph({
       type: links,
       from: [Item],
       to: [Item],
+    },
+    claimedLinks: {
+      type: claimedLinks,
+      from: [Item],
+      to: [Item],
+      cardinality: "one",
     },
     durableLinks: {
       type: durableLinks,
@@ -637,10 +652,10 @@ describe.runIf(process.env["POSTGRES_URL"])(
       },
     );
 
-    it(
-      "prevents cycle (a) with multi-edge batch against default store.transaction: both commit cleanly without 40P01",
+    it.each([29, 30])(
+      "prevents cycle (a) with a two-edge batch at bind cap %i",
       { timeout: CASE_TIMEOUT_MS },
-      async () => {
+      async (maxBindParameters) => {
         const live = requirePools();
         expect(await showDeadlockTimeout(live.survivor)).toBe(
           EXPECTED_SURVIVOR_DEADLOCK_TIMEOUT,
@@ -665,7 +680,10 @@ describe.runIf(process.env["POSTGRES_URL"])(
           { id: "n3" },
         );
 
-        const creatorBackend = createPostgresBackend(drizzle(live.survivor));
+        // The two edges split at 29 binds and fit at 30.
+        const creatorBackend = createPostgresBackend(drizzle(live.survivor), {
+          capabilities: { maxBindParameters },
+        });
         expect(creatorBackend.capabilities.execution.atomicBatch).toBe("root");
         const [creatorStore] = await createStoreWithSchema(
           graph,
@@ -694,8 +712,8 @@ describe.runIf(process.env["POSTGRES_URL"])(
           expect(locked.rowCount).toBe(1);
 
           // Step 2: Start root atomic edge batch bulkInsert([n2 -> n3, n3 -> n1]).
-          // Today it locks n2 FOR KEY SHARE, then blocks on barrier for n3 FOR KEY SHARE.
-          // With batch-wide sorted endpoints it locks n1, n2, then blocks on barrier for n3.
+          // The batch locks n1 and n2 before it blocks on n3, even when the
+          // INSERT naming n1 will run in the second statement.
           const edgeBatchPromise = creatorStore.edges.links.bulkInsert([
             {
               from: n2,
@@ -743,10 +761,8 @@ describe.runIf(process.env["POSTGRES_URL"])(
             creatorWait.kind === "matched" ? creatorWait.value : -1;
 
           // Step 3: Start default store.transaction (1 attempt) running bulkHardDelete(["n2", "n1"]).
-          // Today: locks n1 FOR UPDATE, then blocks on edge batch's FOR KEY SHARE on n2.
-          // Deleter uses the 5 s deadlock_timeout pool (vs 25 s for edge batch), so PostgreSQL
-          // structurally aborts store.transaction once the cycle closes.
-          // Fixed: deleter blocks on edge batch's FOR KEY SHARE on n1, then both commit cleanly.
+          // The deleter waits at n1. With only per-chunk ordering, it would
+          // hold n1 and wait for n2 while the creator is still in chunk one.
           const deletePromise = deleterStore.transaction(async (tx) => {
             await tx.nodes.Item.bulkHardDelete([n2.id, n1.id]);
           });
@@ -828,6 +844,115 @@ describe.runIf(process.env["POSTGRES_URL"])(
           await rollbackQuietly(barrierClient);
           barrierClient.release();
         }
+      },
+    );
+
+    it(
+      "locks claimed batch endpoints before replacing a stale claim",
+      { timeout: CASE_TIMEOUT_MS },
+      async () => {
+        const live = requirePools();
+        const [setup] = await createStoreWithSchema(
+          graph,
+          createPostgresBackend(drizzle(live.observer)),
+        );
+        const endpoint = await setup.nodes.Item.create(
+          { label: "endpoint" },
+          { id: "endpoint" },
+        );
+        const owner = await setup.nodes.Item.create(
+          { label: "owner" },
+          { id: "owner" },
+        );
+        const oldEdge = await setup.edges.claimedLinks.create(
+          owner,
+          endpoint,
+          {},
+          { id: "old-claim" },
+        );
+        await live.observer.query(
+          'UPDATE "typegraph_edges" SET "deleted_at" = now() WHERE "graph_id" = $1 AND "id" = $2',
+          [graph.id, oldEdge.id],
+        );
+        const creatorBackend = createPostgresBackend(drizzle(live.survivor));
+        expect(creatorBackend.capabilities.execution.atomicBatch).toBe("root");
+        const [creator] = await createStoreWithSchema(graph, creatorBackend);
+        const deleteBackend = createPostgresBackend(drizzle(live.victim));
+        const [deleter] = await createAdapterStoreWithSchema(
+          graph,
+          deleteBackend,
+        );
+
+        const endpointLocked = createGate();
+        const deleteReady = createGate();
+        const deletion = deleteBackend.transactionWithNative(
+          async (target, native) => {
+            const tx = deleter.withTransaction(native);
+            await target.lockNodes(graph.id, "Item", [endpoint.id], "delete");
+            endpointLocked.open();
+            await deleteReady.opened;
+            await tx.nodes.Item.bulkHardDelete([endpoint.id]);
+          },
+        );
+        const deleteOutcome = captureOutcome(deletion);
+        let creationOutcome: Promise<SettledOutcome> | undefined;
+        try {
+          const locked = await Promise.race([
+            endpointLocked.opened.then(() => true),
+            deletion.then(() => false),
+          ]);
+          expect(locked).toBe(true);
+          const creation = creator.edges.claimedLinks.bulkCreate([
+            { from: owner, to: endpoint, props: {} },
+          ]);
+          creationOutcome = captureOutcome(creation);
+          const wait = await waitUntilObservedOrSettled(
+            "claimed edge batch blocked on the endpoint delete",
+            live.observer,
+            [VICTIM_APP, SURVIVOR_APP],
+            [
+              { label: "edgeBatch", promise: creation },
+              { label: "nodeDelete", promise: deletion },
+            ],
+            async () => {
+              const deleterPids = await pidsForApplication(
+                live.observer,
+                VICTIM_APP,
+              );
+              const creatorPids = await pidsForApplication(
+                live.observer,
+                SURVIVOR_APP,
+              );
+              const activity = await snapshotActivity(
+                live.observer,
+                creatorPids,
+              );
+              const blockedRow = activity.find(
+                (row) =>
+                  row.waitEventType === "Lock" &&
+                  row.blockingPids.some((pid) => deleterPids.includes(pid)),
+              );
+              return blockedRow?.pid;
+            },
+          );
+          expect(wait.kind).toBe("matched");
+        } finally {
+          deleteReady.open();
+          await Promise.all([deleteOutcome, creationOutcome]);
+        }
+
+        expect(await deleteOutcome).toEqual({ status: "ok" });
+        expect(await requireDefined(creationOutcome)).toMatchObject({
+          status: "error",
+          chain: [{ constructorName: "EndpointNotFoundError" }],
+          sqlState: undefined,
+        });
+        const claims = await live.observer.query(
+          'SELECT "edge_id" FROM "typegraph_edge_claims" WHERE "graph_id" = $1',
+          [graph.id],
+        );
+        expect(claims.rows).toEqual([]);
+        expect(await creator.edges.claimedLinks.count()).toBe(0);
       },
     );
 

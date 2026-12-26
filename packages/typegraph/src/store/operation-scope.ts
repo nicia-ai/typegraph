@@ -77,6 +77,7 @@ import {
 import { SavepointRecoveryFailure } from "../backend/session-savepoint";
 import { mayContinueOn } from "../backend/transaction-decision";
 import {
+  assertAdoptedGateLive,
   bindOperationGateTarget,
   boundGateOwner,
   markGateSessionCallerOwned,
@@ -101,6 +102,8 @@ import {
   TransactionDoomedError,
 } from "../errors";
 import { typeGraphGlobalSymbol } from "../utils/global-symbol";
+import { BrandTarget } from "../utils/identity-slot";
+import { requireDefined } from "../utils/presence";
 import {
   assertCommitNotDoomed,
   assertNativeTransactionLive,
@@ -679,40 +682,112 @@ export function enterOperation(
     control: parent?.control ?? session[SESSION_CONTROL],
   } as unknown as MintedOperation;
   operation[OPERATION_ROOT] = parent?.[OPERATION_ROOT] ?? operation;
+  // A borrowed operation beside a running call needs independent ownership
+  // even when it never enters the counted call runner.
   if (parent === undefined && session.native.calls.inFlight > 0) {
-    // The first root started on the shared handle. Once a second root can
-    // overlap it, give that first root its own handle before either sibling
-    // invokes another member. A later outcome must never be attributed through
-    // activeRoot while two calls are running.
-    const firstRoot = session.native.calls.activeRoot;
-    if (
-      firstRoot !== undefined &&
-      OPERATION_SESSION in firstRoot &&
-      OPERATION_ROOT in firstRoot &&
-      Reflect.get(firstRoot, OPERATION_SESSION) === session
-    ) {
-      const first = firstRoot as MintedOperation;
-      const firstSession = first[OPERATION_SESSION];
-      if (first.backend === firstSession[SESSION_TRANSACTION]) {
-        first.backend = bindOperationGateTarget(first.backend, first);
-      }
-      if (first.control === firstSession[SESSION_CONTROL]) {
-        first.control =
-          firstSession[SESSION_CONTROL] === firstSession[SESSION_TRANSACTION] ?
-            first.backend
-          : bindOperationGateTarget(first.control, first);
-      }
-    }
-    operation.backend = bindOperationGateTarget(
-      session[SESSION_TRANSACTION],
-      operation,
-    );
-    operation.control =
-      session[SESSION_CONTROL] === session[SESSION_TRANSACTION] ?
-        operation.backend
-      : bindOperationGateTarget(session[SESSION_CONTROL], operation);
+    bindRootOperation(operation);
   }
   return operation;
+}
+
+// A capture or lifetime decorator closes over its input. Merely changing
+// the receiver of its public method cannot change that input. Retain the
+// projection for this exact layer so a call can apply it to its own gate.
+type OperationLayer = Readonly<{
+  base: OperationBackend;
+  surface: object;
+  project: (
+    target: OperationBackend,
+    dispatch?: "collection",
+  ) => OperationBackend;
+}>;
+
+// Frame readers may ask about the origin of any derivation. Only code
+// already holding a minted handle can get the executable projection.
+class BoundLayer extends BrandTarget {
+  readonly #layer: OperationLayer;
+
+  constructor(target: OperationBackend, layer: OperationLayer) {
+    super(target);
+    this.#layer = layer;
+  }
+
+  static get(target: OperationBackend): OperationLayer | undefined {
+    return #layer in target ? target.#layer : undefined;
+  }
+
+  static origin(target: object): object | undefined {
+    return #layer in target ? target.#layer.surface : undefined;
+  }
+}
+
+export function createOperationLayer(
+  base: OperationBackend,
+  project: OperationLayer["project"],
+): OperationBackend {
+  const surface = project(base);
+  new BoundLayer(surface, { base, surface, project });
+  return surface;
+}
+
+/**
+ * A merge defers checks on its exact statement surface until its last row.
+ * A collection call reprojects that surface over its own gate. Include the
+ * original layer when looking up a frame, never a sibling projection or
+ * another session over the same native transaction.
+ */
+export function operationSurfaceChain(target: object): readonly object[] {
+  const chain: object[] = [];
+  for (const link of backendDerivationChain(target)) {
+    chain.push(link);
+    const original = BoundLayer.origin(link);
+    if (original !== undefined && original !== link) chain.push(original);
+  }
+  return chain;
+}
+
+function bindRootOperation(
+  operation: MintedOperation,
+  dispatch?: "collection",
+): void {
+  const { backend, control } = operation;
+  if (boundGateOwner(control) === operation) return;
+  const layer = BoundLayer.get(backend);
+  if (layer === undefined) {
+    const owned = bindOperationGateTarget(control, operation);
+    operation.backend =
+      backend === control ? owned : bindOperationGateTarget(backend, operation);
+    operation.control = owned;
+    return;
+  }
+  // A nested session can use an intermediate projection as its control.
+  // Locate that exact boundary before invoking any custom layer builder.
+  const path = [layer];
+  let base = layer.base;
+  let controlIndex = control === backend ? 0 : -1;
+  for (;;) {
+    if (base === control) controlIndex = path.length;
+    const inner = BoundLayer.get(base);
+    if (inner === undefined) break;
+    path.push(inner);
+    base = inner.base;
+  }
+  if (controlIndex === -1) {
+    throw new TypeError("An operation layer must use its own session's gate.");
+  }
+  let target = bindOperationGateTarget(base, operation);
+  if (controlIndex === path.length) operation.control = target;
+  for (let index = path.length - 1; index >= 0; index--) {
+    const current = requireDefined(path[index]);
+    // A private collection body can bind just the members it invokes. A
+    // decorator or intermediate control can observe the complete projection.
+    const direct =
+      path.length === 1 && controlIndex === 1 && current.surface === backend;
+    target = current.project(target, direct ? dispatch : undefined);
+    new BoundLayer(target, current);
+    if (index === controlIndex) operation.control = target;
+  }
+  operation.backend = target;
 }
 
 /**
@@ -738,7 +813,10 @@ type MintedOperation = { -readonly [Key in keyof Operation]: Operation[Key] };
  * has settled. A child (entered with a `parent`) is not counted: it runs
  * within its root call's extent. The pooled root has no session to count on.
  */
-export function enterCall<Entry extends OperationEntry>(entry: Entry): Entry {
+export function enterCall<Entry extends OperationEntry>(
+  entry: Entry,
+  dispatch?: "collection",
+): Entry {
   if (!(OPERATION_SESSION in entry) || entry[OPERATION_PARENT] !== undefined) {
     return entry;
   }
@@ -748,6 +826,14 @@ export function enterCall<Entry extends OperationEntry>(entry: Entry): Entry {
     countRootCall(entry[OPERATION_SESSION]);
     if (entry[OPERATION_SESSION].native.calls.inFlight === 1) {
       entry[OPERATION_SESSION].native.calls.activeRoot = root;
+    }
+    // Reserve admission before touching a custom accessor. A reentrant call
+    // must see this call even while its statement target is being built.
+    try {
+      bindRootOperation(root, dispatch);
+    } catch (error) {
+      exitCall(entry);
+      throw error;
     }
   }
   return entry;
@@ -958,7 +1044,7 @@ export function enterReadCall(
     parent === undefined &&
     scope.untrustedReadMembers
   ) {
-    return ownBoundBackend(enterCall(enterOperation(scope)));
+    return enterCall(enterOperation(scope)).backend;
   }
   const admission = admitCall(scope, parent, "read");
   if (admission.root !== undefined) return admission.root;
@@ -967,7 +1053,7 @@ export function enterReadCall(
   } else if (admission.session.untrustedReadMembers) {
     // A child read is part of its parent's call: an untrusted member it
     // reaches settles on the parent's own handle (S5), which its mint bound
-    // when a sibling overlaps, never on whichever call is active.
+    // at admission, never on whichever call is active.
     return parent.backend;
   }
   return admission.session[SESSION_TRANSACTION];
@@ -1048,20 +1134,6 @@ export function exitReadCall(
     return;
   }
   releaseRootCall(scope);
-}
-
-/**
- * The handle a read call that can reach an untrusted member runs on: its
- * operation's handle bound to the operation as the owner of every member
- * outcome (S5), reused when {@link enterOperation} already bound it beside an
- * overlapping sibling.
- */
-export function ownBoundBackend<Engine extends TransactionBackend>(
-  operation: Operation<Engine>,
-): OperationScoped<Engine> {
-  return boundGateOwner(operation.backend) === operation ?
-      operation.backend
-    : bindOperationGateTarget(operation.backend, operation);
 }
 
 /**
@@ -1253,7 +1325,13 @@ export function admitAdoptedSession<Engine extends TransactionBackend>(
   // The caller retains the adopted SQL handle and may execute outside the
   // Store gate. Treat the adopted session as untrusted from admission.
   session.native.untrustedRan = true;
+  assertAdoptionLive(session);
   return session;
+}
+
+/** Recheck the same adopted session after yielding to the caller or driver. */
+export function assertAdoptionLive(session: TransactionSession): void {
+  assertAdoptedGateLive(session[SESSION_CONTROL]);
 }
 
 /**
@@ -1358,7 +1436,7 @@ export function enterTargetOperation(
  * `entry` itself when its session can reach a custom or decorated read
  * member, `undefined` when every member is trusted bundled (the read is then
  * only counted, never owned) or `entry` is the pooled root. The read runs on
- * {@link ownBoundBackend} of it (`runTargetRead`, `call-runner.ts`).
+ * its owned handle (`runTargetRead`, `call-runner.ts`).
  */
 export function untrustedTargetReadOperation(
   entry: OperationEntry,

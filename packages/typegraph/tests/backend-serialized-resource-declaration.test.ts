@@ -56,6 +56,7 @@ import {
   importGraphStream,
   ImportOptionsSchema,
 } from "../src/interchange";
+import { requireDefined } from "../src/utils/presence";
 import { createTestDatabase } from "./test-utils";
 
 const Person = defineNode("Person", {
@@ -177,6 +178,28 @@ describe("declaring a serialized resource", () => {
     // what carried the verdict here and not the driver.
     expect(backendResourceProvenance(detected)).toBe("independent");
     expect(sharesSerializedTransactionResource(declared, detected)).toBe(false);
+  });
+
+  it("refuses to redirect a live database's transaction openers to another queue", () => {
+    withUndialedPool({}, (pool) => {
+      const db = drizzlePostgres(pool);
+      const options = {
+        vector: false,
+        serializedResource: { mode: "shared", resource: {} },
+      } as const;
+      createPostgresBackend(db, options);
+      createPostgresBackend(db, options);
+      const refusal = captureThrow(() =>
+        createPostgresBackend(db, {
+          vector: false,
+          serializedResource: { mode: "shared", resource: {} },
+        }),
+      );
+      expect(refusal).toMatchObject({
+        name: "ConfigurationError",
+        details: { reason: "serialized-resource-conflict" },
+      });
+    });
   });
 
   it("marks a Postgres backend whose driver detection cannot identify", () => {
@@ -466,18 +489,42 @@ describe("declaring a backend independent", () => {
       importGraphStream(target, exportGraphStream(source), importOptions),
     );
 
-    // The pre-flight let the pair through: the export opened its snapshot,
-    // which is exactly what the refused pairing never reaches (the
-    // shared-resource refusal fires before the first transaction). Whatever
-    // the driver then did, TypeGraph did not refuse this — the settled value is
-    // either nothing or the driver's own error, never an interchange guard
-    // code.
+    // The declaration lifted pre-flight refusal. The actual connection
+    // still holds a snapshot that only this consumer can advance.
     expect(beginExport).toHaveBeenCalled();
-    expect(
-      settled instanceof ConfigurationError ?
-        settled.details["code"]
-      : undefined,
-    ).toBeUndefined();
+    expect(settled).toMatchObject({
+      name: "ConfigurationError",
+      details: { code: "SERIALIZED_SNAPSHOT_ACTIVE" },
+    });
+    expect(await target.nodes.Person.count()).toBe(0);
+  });
+
+  it("refuses a consumer waiting for its own export and releases on cancellation", async () => {
+    const db = createTestDatabase();
+    const [store] = await createStoreWithSchema(
+      sourceGraph,
+      createSqliteBackend(db),
+    );
+    const peer = createSqliteBackend(db);
+    const [other] = await createStoreWithSchema(sourceGraph, peer);
+    const stream = exportGraphStream(store)[Symbol.asyncIterator]();
+    try {
+      // The first pull has submitted the snapshot but BEGIN has not run yet.
+      const header = stream.next();
+      const pending = requireDefined(peer.catalog)
+        .tableExists("typegraph_nodes")
+        .catch((error: unknown) => error);
+      expect(await header).toMatchObject({ done: false });
+      expect(await pending).toMatchObject({
+        details: { code: "SERIALIZED_SNAPSHOT_ACTIVE" },
+      });
+      await expect(other.nodes.Person.count()).rejects.toMatchObject({
+        details: { code: "SERIALIZED_SNAPSHOT_ACTIVE" },
+      });
+    } finally {
+      await stream.return?.();
+    }
+    expect(await other.nodes.Person.count()).toBe(0);
   });
 
   it("does not lift the same-backend refusal for a SQLite self-import", async () => {

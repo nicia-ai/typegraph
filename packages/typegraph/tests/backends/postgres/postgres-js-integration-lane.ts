@@ -16,8 +16,8 @@ import { afterAll, beforeAll, beforeEach, describe } from "vitest";
 
 import { createPostgresTables } from "../../../src/backend/drizzle/schema/postgres";
 import { createPostgresBackend } from "../../../src/backend/postgres";
-import { createLocalPgliteBackend } from "../../../src/backend/postgres/pglite";
 import { requireDefined } from "../../../src/utils/presence";
+import { createPgliteFixturePool } from "../../graph-merge/pglite-fixture-pool";
 import { openReopenablePostgresJsStorage } from "../../helpers/reopenable-storage";
 import { openTracedPostgresJsConnection } from "../../helpers/traced-connection";
 import type { IntegrationSuiteSlice } from "../integration-registrations";
@@ -37,6 +37,7 @@ export function registerPostgresJsIntegrationLane(
   describe.runIf(process.env["POSTGRES_URL"])(
     "PostgreSQL (postgres-js driver) Integration Test Suite",
     () => {
+      const isolatedPool = createPgliteFixturePool();
       let sharedSql: Sql | undefined;
 
       beforeAll(async () => {
@@ -48,7 +49,7 @@ export function registerPostgresJsIntegrationLane(
       });
 
       afterAll(async () => {
-        await sharedSql?.end();
+        await Promise.all([sharedSql?.end(), isolatedPool.dispose()]);
       });
 
       beforeEach(async () => {
@@ -119,10 +120,9 @@ export function registerPostgresJsIntegrationLane(
             openTracedPostgresJsConnection(databaseUrl, tableNameSets),
           openReopenableStorage: () =>
             openReopenablePostgresJsStorage(databaseUrl),
-          createIsolatedBackend: async () => {
-            const { backend } = await createLocalPgliteBackend();
-            return { backend, cleanup: () => backend.close() };
-          },
+          // Only isolated scratch databases use PGlite. As in the PGlite lane,
+          // each live fixture has its own engine and a fresh schema.
+          createIsolatedBackend: () => isolatedPool.makeFixture(),
           // A real `postgres-js` client against a real, provisioned
           // PostgreSQL server: two `createSerializedBackend()` handles are
           // genuinely independent physical connections.

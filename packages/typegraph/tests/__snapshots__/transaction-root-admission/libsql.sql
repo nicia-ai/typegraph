@@ -91,6 +91,8 @@ SELECT name FROM sqlite_master WHERE type = 'index' AND name IN (?)
 ### catalog.columnTypes: fulfilled
 PRAGMA table_info("ra_probe")
 ### catalog.dropInvalidIndex: fulfilled
+### catalog.ensureIndexStatistics: fulfilled
+SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('tra_nodes', 'tra_edges', 'tra_recorded_nodes', 'tra_recorded_edges') AND name NOT IN (SELECT tbl FROM sqlite_stat1)
 ### execute: fulfilled
 SELECT 1 AS one
 ### executeStatement: fulfilled
@@ -233,6 +235,9 @@ ANALYZE "tra_recorded_identity_assertions"
 ANALYZE "tra_identity_assertions"
 ANALYZE "tra_identity_closure"
 ANALYZE "tra_identity_separation"
+ANALYZE sqlite_schema;
+INSERT INTO sqlite_stat1 (tbl, idx, stat) WITH selectivity(name, matches) AS (VALUES ('history_id', 1), ('id', 4), ('from_id', 20), ('to_id', 20), ('created_at', 10), ('recorded_from', 10), ('from_kind', 200000), ('to_kind', 200000), ('kind', 100000)), key_column AS ( SELECT relation.name AS tbl, list.name AS idx, info.seqno, list."unique" AND NOT list.partial AND info.seqno = max(info.seqno) OVER ( PARTITION BY relation.name, list.name ) AS completes_unique_key, min(CASE info.cid WHEN -2 THEN 100 ELSE coalesce(selectivity.matches, 1000000) END ) OVER ( PARTITION BY relation.name, list.name ORDER BY info.seqno ) AS matches FROM sqlite_schema AS relation JOIN pragma_index_list(relation.name) AS list JOIN pragma_index_info(list.name) AS info LEFT JOIN selectivity ON selectivity.name = info.name WHERE relation.type = 'table' AND relation.name IN ('tra_nodes', 'tra_edges', 'tra_recorded_nodes', 'tra_recorded_edges') AND relation.name NOT IN (SELECT tbl FROM sqlite_stat1) ) SELECT tbl, idx, '1000000 ' || group_concat( CASE WHEN completes_unique_key THEN 1 ELSE matches END, ' ' ) FROM (SELECT * FROM key_column ORDER BY tbl, idx, seqno) GROUP BY tbl, idx;
+ANALYZE sqlite_schema;
 ### commitSchemaVersion: fulfilled
 select "version" from "tra_base_schema_versions" where "tra_base_schema_versions"."installation" = ?
 savepoint sp0

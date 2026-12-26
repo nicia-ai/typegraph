@@ -26,8 +26,10 @@ import { requireDefined } from "../../utils/presence";
 import {
   fenceRowAdvanceAfter,
   type FenceSql,
+  readCommittedPredicate,
 } from "../capabilities/write-fence";
 import {
+  FENCE_ACQUIRED_COLUMN,
   FENCE_ISOLATION_COLUMN,
   FENCE_ROW_GENERATION_COLUMN,
 } from "../command-contract";
@@ -53,6 +55,10 @@ import type { PostgresTables } from "./schema/postgres";
  * session at a snapshot isolation whose snapshot predates another decider's
  * commit fails on that row instead of proceeding. With `"leave"` the
  * statement stops at the lock, writes nothing and reports no `generation`.
+ *
+ * With `params.acquireOnlyAt`, a session at another isolation takes neither
+ * lock: the condition is part of `schema_fence`, which every later CTE reads
+ * from, and the statement answers with one `fence_acquired = FALSE` row.
  *
  * `fenceSql` is the resolved fence target's OWN spelling — the bundled
  * `postgresFenceSql` for a bundled backend, or a derived profile's own
@@ -83,13 +89,19 @@ export function buildLockSchemaVersionAndGraphWrite(
     fenceSql.isolationFactExpression,
     "buildLockSchemaVersionAndGraphWrite: isolationFactExpression was validated present by the resolved advisory plan",
   );
+  const isolationFact = toDrizzleSql(isolationFactExpression(), "postgres");
+  // `undefined`: the statement acquires at whatever isolation the session has.
+  const acquireOnlyWhen =
+    params.acquireOnlyAt === undefined ?
+      undefined
+    : toDrizzleSql(readCommittedPredicate(isolationFactExpression), "postgres");
   const schemaFenceAndGraphLock = sql`
     WITH "schema_fence" AS MATERIALIZED (
       SELECT ${schemaVersions.version}
       FROM ${schemaVersions}
       WHERE ${schemaVersions.graphId} = ${params.graphId}
         AND ${schemaVersions.version} = ${params.expectedVersion}
-        AND ${schemaVersions.isActive} = TRUE
+        AND ${schemaVersions.isActive} = TRUE${acquireOnlyWhen === undefined ? sql`` : sql` AND ${acquireOnlyWhen}`}
       FOR SHARE
     ),
     "graph_write_lock" AS MATERIALIZED (
@@ -97,7 +109,6 @@ export function buildLockSchemaVersionAndGraphWrite(
       FROM "schema_fence"
     )
   `;
-  const isolationFact = toDrizzleSql(isolationFactExpression(), "postgres");
   const { fenceRowCte, generationColumn, finalRelation } = (() => {
     switch (params.fenceRow) {
       case "leave": {
@@ -134,11 +145,21 @@ export function buildLockSchemaVersionAndGraphWrite(
       }
     }
   })();
+  // A declined acquisition answers with one row of its own, so no row at all
+  // still means exactly one thing: the expected schema version is not active.
+  const declined =
+    acquireOnlyWhen === undefined ?
+      sql``
+    : sql`
+      UNION ALL
+      SELECT FALSE,${params.fenceRow === "advance" ? sql` NULL,` : sql``} ${isolationFact}
+      WHERE NOT (${acquireOnlyWhen})
+    `;
   return sql`
     ${schemaFenceAndGraphLock}${fenceRowCte}
         SELECT
-          TRUE AS "fence_acquired",${generationColumn}
+          TRUE AS ${sql.identifier(FENCE_ACQUIRED_COLUMN)},${generationColumn}
           ${isolationFact} AS ${sql.identifier(FENCE_ISOLATION_COLUMN)}
-        FROM ${finalRelation}
+        FROM ${finalRelation}${declined}
   `;
 }

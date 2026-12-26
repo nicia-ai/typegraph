@@ -1,3 +1,4 @@
+import type { PGlite, QueryOptions, Transaction } from "@electric-sql/pglite";
 import { type SQL, sql as drizzleSql } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { describe, expect, it } from "vitest";
@@ -14,10 +15,12 @@ import {
 } from "../src/backend/drizzle/operations/edges";
 import { buildInsertNodesBatchWithSchemaFence } from "../src/backend/drizzle/operations/nodes";
 import { NODE_ROW_LOCK_CLAUSES } from "../src/backend/drizzle/operations/strategy";
+import { createPostgresBackend } from "../src/backend/drizzle/postgres";
 import { tables } from "../src/backend/drizzle/schema/postgres";
 import { createLocalPgliteBackend } from "../src/backend/postgres/pglite";
-import { defineEdge, defineGraph, defineNode } from "../src/core";
-import { createStoreWithSchema } from "../src/store";
+import { asNodeId, defineEdge, defineGraph, defineNode } from "../src/core";
+import { EndpointNotFoundError } from "../src/errors";
+import { createStoreWithSchema, createVerifiedStore } from "../src/store";
 import {
   edgeCardinalityAxisReferences,
   edgeCardinalityClaims,
@@ -281,6 +284,228 @@ describe("schema-fenced edge batches on a real PostgreSQL engine", () => {
       await expect(store.edges.worksAt.count()).resolves.toBe(2);
     } finally {
       await backend.close();
+    }
+  });
+});
+
+function recordPinnedEdgeStatements(client: PGlite) {
+  const statements: { sql: string; params: readonly unknown[] }[] = [];
+  const runTransaction = client.transaction.bind(client);
+  client.transaction = function transaction<Result>(
+    run: (transaction: Transaction) => Promise<Result>,
+  ): Promise<Result> {
+    return runTransaction((transaction) => {
+      const execute = transaction.query.bind(transaction);
+      transaction.query = function query<Row>(
+        sql: string,
+        params?: unknown[],
+        options?: QueryOptions,
+      ) {
+        if (sql.includes('"locked_endpoints" AS MATERIALIZED')) {
+          statements.push({ sql, params: params ?? [] });
+        }
+        return execute<Row>(sql, params, options);
+      };
+      return run(transaction);
+    });
+  };
+  return statements;
+}
+
+async function seedOrderedBatchEndpoints(
+  local: Awaited<ReturnType<typeof createLocalPgliteBackend>>,
+  maxBindParameters?: number,
+) {
+  const backend = createPostgresBackend(local.db, {
+    vector: false,
+    ...(maxBindParameters === undefined ?
+      {}
+    : { capabilities: { maxBindParameters } }),
+  });
+  expect(backend.capabilities.execution.atomicBatch).toBe("root");
+  const [seed] = await createStoreWithSchema(graph, local.backend);
+  const highSource = await seed.nodes.Person.create(
+    { name: "source" },
+    { id: "z-source" },
+  );
+  const highTarget = await seed.nodes.Company.create(
+    { name: "target" },
+    { id: "z-target" },
+  );
+  const lowSource = await seed.nodes.Person.create(
+    { name: "source" },
+    { id: "a-source" },
+  );
+  const lowTarget = await seed.nodes.Company.create(
+    { name: "target" },
+    { id: "a-target" },
+  );
+  const [store] = await createVerifiedStore(graph, backend);
+  return { store, highSource, highTarget, lowSource, lowTarget };
+}
+
+describe("PostgreSQL operation-wide edge endpoint order", () => {
+  it.each(["count", "returning"] as const)(
+    "locks both chunks of a %s batch at the default PGlite bind limit",
+    { timeout: 20_000 },
+    async (resultMode) => {
+      const local = await createLocalPgliteBackend({ vector: false });
+      try {
+        const { store, highSource, highTarget, lowSource, lowTarget } =
+          await seedOrderedBatchEndpoints(local);
+        // A read-only prelock must never fire a statement INSERT trigger.
+        await local.client.exec(`
+          CREATE TABLE observed_inserts (rows_written integer);
+          CREATE FUNCTION observe_inserts() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN
+            INSERT INTO observed_inserts SELECT count(*) FROM inserted;
+            RETURN NULL;
+          END $$;
+          CREATE TRIGGER observe_inserts AFTER INSERT ON typegraph_edges
+            REFERENCING NEW TABLE AS inserted FOR EACH STATEMENT
+            EXECUTE FUNCTION observe_inserts();
+        `);
+        // The default PGlite budget is 32,767 binds. The planner allows
+        // floor((32,767 - 2) / 14) rows in the first INSERT.
+        const rowsPerChunk = 2340;
+        const inputs = [
+          ...Array.from({ length: rowsPerChunk }, (_, index) => ({
+            id: `edge-${rowsPerChunk - index}`,
+            from: highSource,
+            to: highTarget,
+            props: { role: "high" },
+          })),
+          {
+            id: "first-endpoints-last-input",
+            from: lowSource,
+            to: lowTarget,
+            props: { role: "low" },
+          },
+        ];
+        const statements = recordPinnedEdgeStatements(local.client);
+        let returnedIds: readonly string[] | undefined;
+        if (resultMode === "count") {
+          await store.edges.worksAt.bulkInsert(inputs);
+        } else {
+          const rows = await store.edges.worksAt.bulkCreate(inputs);
+          returnedIds = rows.map((row) => row.id);
+        }
+        expect(returnedIds).toEqual(
+          resultMode === "count" ? undefined : inputs.map((input) => input.id),
+        );
+        const triggers = await local.client.query(
+          "SELECT rows_written FROM observed_inserts ORDER BY rows_written",
+        );
+        expect(triggers.rows).toEqual([
+          { rows_written: 1 },
+          { rows_written: rowsPerChunk },
+        ]);
+        expect(statements.map((statement) => statement.params[4])).toEqual([
+          '{"a-target","z-target","a-source","z-source"}',
+          '{"z-target","z-source"}',
+          '{"a-target","a-source"}',
+        ]);
+        expect(statements[0]?.sql).not.toMatch(/\bINSERT\b/iu);
+        expect(statements.map((statement) => statement.params.length)).toEqual([
+          5, 16_385, 12,
+        ]);
+        await expect(store.edges.worksAt.count()).resolves.toBe(inputs.length);
+      } finally {
+        await local.backend.close();
+      }
+    },
+  );
+
+  it.each([39, 40])(
+    "preserves mixed edge result order with bind cap %i",
+    async (maxBindParameters) => {
+      const local = await createLocalPgliteBackend({ vector: false });
+      try {
+        const { store, highSource, highTarget, lowSource, lowTarget } =
+          await seedOrderedBatchEndpoints(local, maxBindParameters);
+        const existing = await store.edges.worksAt.create(
+          highSource,
+          highTarget,
+          { role: "before" },
+          { id: "existing" },
+        );
+        const statements = recordPinnedEdgeStatements(local.client);
+        const rows = await store.edges.worksAt.bulkUpsertById([
+          {
+            id: "high",
+            from: highSource,
+            to: highTarget,
+            props: { role: "high" },
+          },
+          {
+            id: existing.id,
+            from: highSource,
+            to: highTarget,
+            props: { role: "updated" },
+          },
+          { id: "low", from: lowSource, to: lowTarget, props: { role: "low" } },
+        ]);
+        expect(rows.map((row) => [row.id, row.role])).toEqual([
+          ["high", "high"],
+          ["existing", "updated"],
+          ["low", "low"],
+        ]);
+        const allEndpoints = '{"a-target","z-target","a-source","z-source"}';
+        expect(statements.map((statement) => statement.params[4])).toEqual(
+          maxBindParameters === 39 ?
+            [allEndpoints, '{"z-target","z-source"}', '{"a-target","a-source"}']
+          : [allEndpoints],
+        );
+      } finally {
+        await local.backend.close();
+      }
+    },
+  );
+
+  it("classifies a missing endpoint for a split mixed edge set and leaves all rows unchanged", async () => {
+    const local = await createLocalPgliteBackend({ vector: false });
+    try {
+      const { store, highSource, highTarget, lowSource } =
+        await seedOrderedBatchEndpoints(local, 39);
+      const existing = await store.edges.worksAt.create(
+        highSource,
+        highTarget,
+        { role: "before" },
+        { id: "existing" },
+      );
+      const statements = recordPinnedEdgeStatements(local.client);
+      const operation = store.edges.worksAt.bulkUpsertById([
+        {
+          id: "high",
+          from: highSource,
+          to: highTarget,
+          props: { role: "high" },
+        },
+        {
+          id: existing.id,
+          from: highSource,
+          to: highTarget,
+          props: { role: "updated" },
+        },
+        {
+          id: "low",
+          from: lowSource,
+          to: { kind: "Company", id: asNodeId<typeof Company>("missing") },
+          props: { role: "low" },
+        },
+      ]);
+      await expect(operation).rejects.toBeInstanceOf(EndpointNotFoundError);
+      await expect(operation).rejects.toMatchObject({
+        details: { endpoint: "to", nodeId: "missing" },
+      });
+      expect(statements).toHaveLength(1);
+      expect(statements[0]?.sql).not.toMatch(/\bINSERT\b/iu);
+      await expect(store.edges.worksAt.count()).resolves.toBe(1);
+      await expect(
+        store.edges.worksAt.getById(existing.id),
+      ).resolves.toMatchObject({ role: "before" });
+    } finally {
+      await local.backend.close();
     }
   });
 });

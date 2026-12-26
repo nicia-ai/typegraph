@@ -6,15 +6,19 @@ import {
 } from "../src/backend/derive-backend";
 import { TransactionClosedError } from "../src/errors";
 import { scopeBackendExecution } from "../src/store/execution-lifetime";
-import { openTransactionSession } from "../src/store/operation-scope";
+import {
+  enterOperation,
+  openTransactionSession,
+} from "../src/store/operation-scope";
 import { createTestBackend } from "./test-utils";
 
 describe("callback backend execution lifetime", () => {
   it("refuses escaped deferred reads after a successful callback", async () => {
     const sourceBackend = createTestBackend();
+    const session = openTransactionSession(sourceBackend);
     const scope = scopeBackendExecution(
-      sourceBackend,
-      openTransactionSession(sourceBackend),
+      enterOperation(session).backend,
+      session,
     );
     const deferredRead = () =>
       scope.backend.getNode("graph", "Person", "missing");
@@ -31,9 +35,10 @@ describe("callback backend execution lifetime", () => {
 
   it("refuses escaped operations after a failed callback", () => {
     const sourceBackend = createTestBackend();
+    const session = openTransactionSession(sourceBackend);
     const scope = scopeBackendExecution(
-      sourceBackend,
-      openTransactionSession(sourceBackend),
+      enterOperation(session).backend,
+      session,
     );
     const deferredWrite = () =>
       scope.backend.insertNode({

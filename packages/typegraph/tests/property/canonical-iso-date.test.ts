@@ -8,7 +8,10 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
-import { isCanonicalIsoDate } from "../../src/utils/date";
+import {
+  canonicalizeDatabaseTimestamp,
+  isCanonicalIsoDate,
+} from "../../src/utils/date";
 import { propertyRuns } from "./run-budget";
 
 /**
@@ -48,6 +51,13 @@ function shaped(fields: Fields): string {
 }
 
 function expectAgreement(value: string): void {
+  // A driver timestamp with the canonical shape may still require rollover.
+  if (ORACLE_PATTERN.test(value)) {
+    const parsed = new Date(value);
+    expect(canonicalizeDatabaseTimestamp(value)).toBe(
+      Number.isNaN(parsed.getTime()) ? undefined : parsed.toISOString(),
+    );
+  }
   expect({ value, verdict: isCanonicalIsoDate(value) }).toEqual({
     value,
     verdict: roundTripIsCanonicalIsoDate(value),

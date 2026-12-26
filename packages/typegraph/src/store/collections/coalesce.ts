@@ -26,19 +26,6 @@ export type UpsertDirtyCheck = Readonly<{
 }>;
 
 /**
- * The seam collections call to run the dirty check. Present only when the store
- * enabled coalescing; its absence is the off switch. `existingProps` is the
- * PARSED current props — the prefetched row's, or the batch-local running value
- * for a repeated id.
- */
-export type UpsertDirtyCheckFunction = (
-  kind: string,
-  id: string,
-  existingProps: Record<string, unknown>,
-  inputProps: Record<string, unknown>,
-) => UpsertDirtyCheck;
-
-/**
  * The ids that appear more than once in one bulk-upsert batch.
  *
  * A repeated id is the only case where a queued write's batch-local running

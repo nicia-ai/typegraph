@@ -35,11 +35,11 @@ import { assertCompatibleSetOperationProvenance } from "./one-statement-provenan
 import { composableQueryHasParameterReferences } from "./prepared-query";
 import { runQueryExecution } from "./query-operation";
 import {
-  buildReadInstantTemplate,
-  type CompiledTemplate,
-  composableNeedsCurrentReadInstant,
-  fillTemplateParams,
-} from "./read-instant-template";
+  fillStatementTemplate,
+  resolveSharedTemplate,
+  resolveStatementTemplate,
+  type StatementTemplate,
+} from "./statement-template";
 import {
   type AliasMap,
   type EdgeAliasMap,
@@ -117,7 +117,7 @@ export class UnionableQuery<G extends GraphDef, R> {
   // Per-instance compiled placeholder template, reused across
   // execute()/executeOn() calls; the read instant is filled fresh per call.
   // NOT_COMPUTED = not yet built; undefined = no fast path.
-  #template: CompiledTemplate | typeof NOT_COMPUTED | undefined = NOT_COMPUTED;
+  #template: StatementTemplate | typeof NOT_COMPUTED | undefined = NOT_COMPUTED;
 
   constructor(config: QueryBuilderConfig, state: UnionableQueryState) {
     this.#config = config;
@@ -303,28 +303,33 @@ export class UnionableQuery<G extends GraphDef, R> {
    * first statement.
    */
   checkSqlNamesBeforeExecution?(): void {
-    if (composableQueryHasParameterReferences(this.toAst())) return;
+    const ast = this.toAst();
+    if (composableQueryHasParameterReferences(ast)) return;
+    // A shared template exists only for a statement that passed this check.
+    if (resolveSharedTemplate(this.#statement(ast)) !== undefined) return;
     this.compile();
   }
 
   /**
-   * The cached placeholder template for this set operation, or `undefined`
-   * when no fast path applies. Built once per instance; every operand's read
-   * instant is the shared placeholder, filled fresh per execution by
-   * {@link fillTemplateParams}.
+   * The template for this set operation, shared with every one of its shape
+   * where it can be, or `undefined` when no fast path applies. Resolved once
+   * per instance; every operand's read instant is the shared placeholder,
+   * filled fresh per execution by {@link fillStatementTemplate}.
    */
-  #resolveTemplate(ast: SetOperation): CompiledTemplate | undefined {
+  #resolveTemplate(ast: SetOperation): StatementTemplate | undefined {
     if (this.#template !== NOT_COMPUTED) return this.#template;
-    this.#template = buildReadInstantTemplate({
-      compile: () =>
-        compileSetOperation(ast, this.#config.graphId, {
-          ...this.#compileOptions(),
-          readInstant: "placeholder",
-        }),
-      backend: this.#config.backend,
-      needsReadInstant: composableNeedsCurrentReadInstant(ast),
-    });
+    this.#template = resolveStatementTemplate(this.#statement(ast));
     return this.#template;
+  }
+
+  #statement(ast: SetOperation) {
+    return {
+      config: this.#config,
+      query: ast,
+      statement: "set-operation",
+      compile: (query: SetOperation, options: CompileQueryOptions) =>
+        compileSetOperation(query, this.#config.graphId, options),
+    };
   }
 
   /**
@@ -345,11 +350,7 @@ export class UnionableQuery<G extends GraphDef, R> {
       template !== undefined && executeRaw !== undefined ?
         executeRaw<Record<string, unknown>>(
           template.sql,
-          fillTemplateParams(
-            template.params,
-            {},
-            this.#config.dialect ?? "sqlite",
-          ),
+          fillStatementTemplate(template, this.#config.dialect ?? "sqlite"),
         )
       : backend.execute<Record<string, unknown>>(
           compileSetOperation(

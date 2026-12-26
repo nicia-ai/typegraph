@@ -33,7 +33,7 @@ import { PgTransaction } from "drizzle-orm/pg-core";
 import type { BaseSQLiteDatabase } from "drizzle-orm/sqlite-core";
 import { SQLiteTransaction } from "drizzle-orm/sqlite-core";
 import { createClient as createLegacyLibsqlClient } from "libsql-client-017";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import { createStoreWithSchema, defineGraph, defineNode } from "../src";
@@ -170,8 +170,10 @@ function openLibsqlFile<Client extends Readonly<{ close: () => void }>>(
 }
 
 /** A better-sqlite3 client whose every INSERT into `guarded` ends its transaction. */
-function openClientWithRollbackTrigger(): Database.Database {
-  const client = openClient();
+function openClientWithRollbackTrigger(
+  onStatement?: (statement: string) => void,
+): Database.Database {
+  const client = openClient(onStatement);
   client.exec(
     "CREATE TABLE guarded (value INTEGER); " +
       "CREATE TRIGGER refuse BEFORE INSERT ON guarded " +
@@ -192,83 +194,117 @@ describe("engine binds on better-sqlite3", () => {
     });
   });
 
-  it("never hands a live transaction's adoption the identity of another backend's BEGIN that failed on the same connection", async () => {
+  it("keeps a live transaction's adoption identity when another backend tries to open a frame on the same connection", async () => {
     const database = drizzle(openClient());
     const owner = createSqliteBackend(database);
     const rival = createSqliteBackend(database);
     await owner.transactionWithNative(async (target, native) => {
       const opener = openTransactionSession(target).native;
-      // The rival's queue is its own, so its BEGIN reaches the connection
-      // while the owner's transaction is open, and SQLite refuses it.
-      const rivalAttempt = rival
-        .transactionWithNative(() => Promise.resolve())
-        .then(
-          () => "committed",
-          () => "refused",
-        );
+      const rivalAttempt = rejectionOf(() =>
+        rival.transactionWithNative(() => Promise.resolve()),
+      );
       const adopted: NativeTransactionState[] = [];
       for (let tick = 0; tick < 20; tick += 1) {
         adopted.push(stateOfAdoption(owner, native));
         await Promise.resolve();
       }
-      expect(await rivalAttempt).toBe("refused");
+      expect(await rivalAttempt).toMatchObject({
+        details: { code: "SERIALIZED_QUEUE_REENTRANT_SUBMISSION" },
+      });
       for (const state of adopted) expect(state).toBe(opener);
     });
   });
 
-  it("never hands out a transaction's state once a trigger's RAISE(ROLLBACK) ended it, nor after another transaction on the connection", async () => {
-    const client = openClientWithRollbackTrigger();
+  it("retires the state after RAISE(ROLLBACK) but keeps the connection until the frame settles", async () => {
+    const statements: string[] = [];
+    const client = openClientWithRollbackTrigger((statement) => {
+      statements.push(statement);
+    });
     const database = drizzle(client);
     const backend = createSqliteBackend(database);
     const rival = createSqliteBackend(database);
+    let openerState: NativeTransactionState | undefined;
     // The engine's COMMIT finds no transaction: the trigger ended it.
     const attempt = backend.transactionWithNative(async (target, native) => {
       const opener = stateOf(target);
+      openerState = opener;
       expect(stateOfAdoption(backend, native)).toBe(opener);
       expect(() => client.exec("INSERT INTO guarded VALUES (1)")).toThrow(
         "refused by trigger",
       );
       expect(client.inTransaction).toBe(false);
-      expect(stateOfAdoption(backend, native)).not.toBe(opener);
+      expect(stateOfAdoption(backend, database)).not.toBe(opener);
       // The opener's own binding stops resolving it too.
       expect(stateOf(target)).not.toBe(opener);
-      // Another engine transaction runs to completion on the connection.
-      const rivalState = await rival.transactionWithNative((rivalTarget) =>
-        Promise.resolve(stateOf(rivalTarget)),
-      );
-      // The caller opens a transaction of its own on the connection.
-      client.exec("BEGIN");
-      try {
-        const adopted = stateOfAdoption(backend, native);
-        expect(adopted).not.toBe(opener);
-        expect(adopted).not.toBe(rivalState);
-      } finally {
-        client.exec("ROLLBACK");
-      }
+      const beforeRival = statements.length;
+      await expect(
+        rival.transactionWithNative(() => Promise.resolve()),
+      ).rejects.toMatchObject({
+        details: { code: "SERIALIZED_QUEUE_REENTRANT_SUBMISSION" },
+      });
+      expect(statements.slice(beforeRival)).toEqual([]);
     });
     await expect(attempt).rejects.toThrow("no transaction is active");
+
+    const opener = requireDefined(openerState);
+    const rivalState = await rival.transactionWithNative((target) => {
+      const state = stateOf(target);
+      expect(client.inTransaction).toBe(true);
+      expect(state).not.toBe(opener);
+      expect(stateOfAdoption(backend, database)).toBe(state);
+      return Promise.resolve(state);
+    });
+    client.exec("BEGIN");
+    try {
+      const adopted = stateOfAdoption(backend, database);
+      expect(adopted).not.toBe(opener);
+      expect(adopted).not.toBe(rivalState);
+    } finally {
+      client.exec("ROLLBACK");
+    }
   });
 
-  it("ends a transaction's identity when another engine transaction is published on the connection, even if the trigger's end was never observed", async () => {
+  it("keeps later transaction identities distinct when the callback makes no lookup after RAISE(ROLLBACK)", async () => {
     const client = openClientWithRollbackTrigger();
     const database = drizzle(client);
     const backend = createSqliteBackend(database);
     const rival = createSqliteBackend(database);
-    const attempt = backend.transactionWithNative(async (target, native) => {
-      const opener = stateOf(target);
+    let ownerBinding:
+      | Readonly<{
+          target: TransactionBackend;
+          state: NativeTransactionState;
+        }>
+      | undefined;
+    const attempt = backend.transactionWithNative((target) => {
+      ownerBinding = { target, state: stateOf(target) };
       expect(() => client.exec("INSERT INTO guarded VALUES (1)")).toThrow(
         "refused by trigger",
       );
-      // No lookup between the implicit rollback and the rival's BEGIN.
-      await rival.transactionWithNative(() => Promise.resolve());
-      client.exec("BEGIN");
-      try {
-        expect(stateOfAdoption(backend, native)).not.toBe(opener);
-      } finally {
-        client.exec("ROLLBACK");
-      }
+      // Let the owner frame settle without any identity lookup after rollback.
+      return Promise.resolve();
     });
     await expect(attempt).rejects.toThrow("no transaction is active");
+
+    const opener = requireDefined(ownerBinding);
+    const rivalState = await rival.transactionWithNative((target) => {
+      const state = stateOf(target);
+      expect(client.inTransaction).toBe(true);
+      expect(state).not.toBe(opener.state);
+      expect(stateOfAdoption(backend, database)).toBe(state);
+      expect(stateOf(opener.target)).not.toBe(state);
+      return Promise.resolve(state);
+    });
+    client.exec("BEGIN");
+    try {
+      const adopted = stateOfAdoption(backend, database);
+      const previousBinding = stateOf(opener.target);
+      expect(adopted).not.toBe(opener.state);
+      expect(adopted).not.toBe(rivalState);
+      expect(previousBinding).not.toBe(opener.state);
+      expect(previousBinding).not.toBe(adopted);
+    } finally {
+      client.exec("ROLLBACK");
+    }
   });
 
   it("shares one state for every SQLite binding in the observed open interval, including a caller savepoint", () => {
@@ -399,6 +435,36 @@ describe("engine binds on better-sqlite3", () => {
 });
 
 describe("engine binds on PGlite", () => {
+  it.each(["23505", "42P07"])(
+    "does not retry failed catalog DDL on the caller's aborted transaction (%s)",
+    async (code) => {
+      const local = await createLocalPgliteBackend({ vector: false });
+      cleanups.push(() => local.backend.close());
+      const error = Object.assign(new Error("catalog race"), { code });
+      let attempts = 0;
+      await expect(
+        local.db.transaction(async (transaction) => {
+          const backend = createPostgresBackend(transaction, { vector: false });
+          const execute = vi
+            .spyOn(transaction, "execute")
+            .mockImplementation(() => {
+              attempts++;
+              if (attempts === 1) throw error;
+              throw Object.assign(new Error("current transaction is aborted"), {
+                code: "25P02",
+              });
+            });
+          try {
+            await requireDefined(backend.ensureKindRemovalsTable)();
+          } finally {
+            execute.mockRestore();
+          }
+        }),
+      ).rejects.toBe(error);
+      expect(attempts).toBe(1);
+    },
+  );
+
   it("records a transaction object of another loaded copy of Drizzle as the transaction it runs on, as adoption accepts it", async () => {
     const local = await createLocalPgliteBackend({ vector: false });
     cleanups.push(() => local.backend.close());

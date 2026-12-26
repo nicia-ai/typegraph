@@ -14,6 +14,7 @@
  * the transaction gate, which reads executions, never reaches Drizzle.
  */
 import type { Column, QueryPromise, SQL as DrizzleSql } from "drizzle-orm";
+import { entityKind } from "drizzle-orm";
 import type {
   PgColumn,
   PgInsertValue,
@@ -26,8 +27,11 @@ import type {
   SQLiteTable,
   SQLiteUpdateSetSource,
 } from "drizzle-orm/sqlite-core";
+import { BaseSQLiteDatabase } from "drizzle-orm/sqlite-core";
 
+import { UnsupportedBackendCapabilityError } from "../../../errors";
 import { isSqlFragment } from "../../../query/sql-fragment";
+import type { SerializedExecutionQueue } from "../../serialized-execution-queue";
 import { rejectSyncError } from "../../sync-promise";
 import type { AnyPgDatabase, AnyPgTransaction } from "./postgres-execution";
 import type { AnySqliteDatabase } from "./sqlite-execution";
@@ -244,6 +248,109 @@ function queryStatement(
   return { query, sqlText: leadingSqlText(query) };
 }
 
+type SqliteStatementMethod = "run" | "all" | "insert" | "delete" | "select";
+
+/**
+ * A bound or replaced method can ignore the session on the receiver.
+ * Resolve the declared implementation in the handle's own Drizzle copy
+ * (which may be CJS while the adapter is ESM). Never invoke an override
+ * on a transaction if we cannot interpose on its prepared statement.
+ */
+function declaredSqliteMethod(
+  db: AnySqliteDatabase,
+  key: SqliteStatementMethod,
+): unknown {
+  for (
+    let prototype: object | null = Reflect.getPrototypeOf(db);
+    prototype !== null;
+    prototype = Reflect.getPrototypeOf(prototype)
+  ) {
+    const owner: unknown = Object.getOwnPropertyDescriptor(
+      prototype,
+      "constructor",
+    )?.value;
+    if (
+      typeof owner === "function" &&
+      Object.hasOwn(owner, entityKind) &&
+      Reflect.get(owner, entityKind) === "BaseSQLiteDatabase"
+    )
+      return Object.getOwnPropertyDescriptor(prototype, key)?.value;
+  }
+  return undefined;
+}
+
+/**
+ * Synchronous Drizzle drivers compile, prepare and run inside db.run/all.
+ * Project just this send's session so the original driver and logger still
+ * run, with a final liveness check on the resulting statement. No mutation
+ * of the caller's handle, client, statement or global prototypes.
+ */
+export function sqliteStatementHandle(
+  db: AnySqliteDatabase,
+  recheck: (() => void) | undefined,
+  key: SqliteStatementMethod,
+): AnySqliteDatabase {
+  if (recheck === undefined || returnsLazySqliteRaw(db)) return db;
+  const session = Reflect.get(db, "session") as
+    | {
+        constructor: { [entityKind]?: string };
+        prepareQuery: (...args: unknown[]) => { stmt: object };
+      }
+    | undefined;
+  const driver = session?.constructor[entityKind];
+  if (
+    session === undefined ||
+    (driver !== "BetterSQLiteSession" && driver !== "SQLiteBunSession")
+  )
+    return db;
+
+  // A forwarding handle may project a different prototype while returning
+  // the original method. Capture it once and use that exact function on the
+  // projected receiver. Other Drizzle copies have their own base prototype.
+  const method: unknown = Reflect.get(db, key);
+  if (
+    typeof method !== "function" ||
+    (method !== BaseSQLiteDatabase.prototype[key] &&
+      method !== declaredSqliteMethod(db, key))
+  ) {
+    throw new UnsupportedBackendCapabilityError(
+      `SQLite transaction ${key}`,
+      "guarded statement dispatch",
+      { driver, method: key },
+      "Pass the original Drizzle handle without binding or overriding its statement methods.",
+    );
+  }
+  const view = Object.create(session, {
+    prepareQuery: {
+      value: (...args: unknown[]) => {
+        const query = session.prepareQuery(...args);
+        const target = query.stmt;
+        // A driver decorator may expose frozen own methods. A new target
+        // keeps their property descriptors and receivers intact.
+        const statement = new Proxy(
+          {},
+          {
+            get(_view, key) {
+              const member: unknown = Reflect.get(target, key, target);
+              if (typeof member !== "function") return member;
+              return (...params: unknown[]): unknown => {
+                recheck();
+                const result: unknown = Reflect.apply(member, target, params);
+                return result === target ? statement : result;
+              };
+            },
+          },
+        );
+        return Object.create(query, { stmt: { value: statement } }) as object;
+      },
+    },
+  }) as object;
+  return Object.create(db, {
+    session: { value: view },
+    [key]: { value: method },
+  }) as AnySqliteDatabase;
+}
+
 /**
  * The dispatcher of `db`, a SQLite handle, admitting each statement on the
  * execution `execution` names when the statement is sent: an adapter's
@@ -262,10 +369,11 @@ export function createSqliteHandleDispatch(
       await admitThenDispatch(
         currentExecution(execution),
         queryStatement(query),
-        () =>
+        (recheck) =>
           returnsLazySqliteRaw(db) ?
             (db.run(drizzleQuery) as QueryPromise<unknown>).execute()
-          : db.run(drizzleQuery),
+          : sqliteStatementHandle(db, recheck, "run").run(drizzleQuery),
+        "preparable",
       );
     },
     async all<TRow>(query: ExecutableSql): Promise<readonly TRow[]> {
@@ -274,24 +382,35 @@ export function createSqliteHandleDispatch(
       return await admitThenDispatch(
         currentExecution(execution),
         queryStatement(query),
-        () =>
+        (recheck) =>
           returnsLazySqliteRaw(db) ?
             (db.all<TRow>(drizzleQuery) as QueryPromise<TRow[]>).execute()
-          : db.all<TRow>(drizzleQuery),
+          : sqliteStatementHandle(db, recheck, "all").all<TRow>(drizzleQuery),
+        "preparable",
       );
     },
     select: (async (
       description: SelectDescription<SQLiteTable> &
         Readonly<{ columns?: Record<string, SQLiteColumn> }>,
     ): Promise<readonly unknown[]> =>
-      await admitThenDispatch(currentExecution(execution), "read", () =>
-        description.columns === undefined ?
-          db.select().from(description.from).where(description.where).all()
-        : db
-            .select(description.columns)
-            .from(description.from)
-            .where(description.where)
-            .all(),
+      await admitThenDispatch(
+        currentExecution(execution),
+        "read",
+        (recheck) => {
+          const handle = sqliteStatementHandle(db, recheck, "select");
+          return description.columns === undefined ?
+              handle
+                .select()
+                .from(description.from)
+                .where(description.where)
+                .all()
+            : handle
+                .select(description.columns)
+                .from(description.from)
+                .where(description.where)
+                .all();
+        },
+        "preparable",
       )) as SqliteHandleDispatch["select"],
     insert: async (
       description: InsertDescription<
@@ -300,38 +419,51 @@ export function createSqliteHandleDispatch(
         InsertConflict<SQLiteColumn, SQLiteUpdateSetSource<SQLiteTable>>
       >,
     ): Promise<void> => {
-      await admitThenDispatch(currentExecution(execution), "effect", () => {
-        const conflict = description.onConflict;
-        // One statement per path, started here: a plain insert, or one with
-        // its conflict clause.
-        return (
-          conflict === undefined ?
-            db.insert(description.into).values(description.values).run()
-          : conflict === "doNothing" ?
-            db
-              .insert(description.into)
-              .values(description.values)
-              .onConflictDoNothing()
-              .run()
-          : db
-              .insert(description.into)
-              .values(description.values)
-              .onConflictDoUpdate({
-                target: conflictTarget(conflict.target),
-                set: conflict.set,
-                ...(conflict.setWhere === undefined ?
-                  {}
-                : { setWhere: conflict.setWhere }),
-              })
-              .run()
-        );
-      });
+      await admitThenDispatch(
+        currentExecution(execution),
+        "effect",
+        (recheck) => {
+          const handle = sqliteStatementHandle(db, recheck, "insert");
+          const conflict = description.onConflict;
+          // One statement per path, started here: a plain insert, or one with
+          // its conflict clause.
+          return (
+            conflict === undefined ?
+              handle.insert(description.into).values(description.values).run()
+            : conflict === "doNothing" ?
+              handle
+                .insert(description.into)
+                .values(description.values)
+                .onConflictDoNothing()
+                .run()
+            : handle
+                .insert(description.into)
+                .values(description.values)
+                .onConflictDoUpdate({
+                  target: conflictTarget(conflict.target),
+                  set: conflict.set,
+                  ...(conflict.setWhere === undefined ?
+                    {}
+                  : { setWhere: conflict.setWhere }),
+                })
+                .run()
+          );
+        },
+        "preparable",
+      );
     },
     async deleteFrom(
       description: DeleteDescription<SQLiteTable>,
     ): Promise<void> {
-      await admitThenDispatch(currentExecution(execution), "effect", () =>
-        db.delete(description.from).where(description.where).run(),
+      await admitThenDispatch(
+        currentExecution(execution),
+        "effect",
+        (recheck) =>
+          sqliteStatementHandle(db, recheck, "delete")
+            .delete(description.from)
+            .where(description.where)
+            .run(),
+        "preparable",
       );
     },
     openTransaction<Tx, T>(
@@ -432,4 +564,28 @@ export function transactionBackendHandleDispatch(
   db: AnySqliteDatabase,
 ): SqliteHandleDispatch {
   return createSqliteHandleDispatch(requireTransactionExecution(backend), db);
+}
+
+/**
+ * These dispatchers are plain bags of promise-returning methods, including
+ * overloaded selects. Preserve each method's argument/result pairing and
+ * start the original dispatch only after admission.
+ */
+export function queueHandleDispatch<
+  Handle extends PostgresHandleDispatch | SqliteHandleDispatch,
+>(handle: Handle, queue: SerializedExecutionQueue): Handle {
+  return Object.fromEntries(
+    Object.entries<(...args: readonly unknown[]) => Promise<unknown>>(
+      handle as Record<
+        string,
+        (...args: readonly unknown[]) => Promise<unknown>
+      >,
+    ).map(([key, member]) => [
+      key,
+      (...args: readonly unknown[]) => {
+        const send = () => Reflect.apply(member, handle, args);
+        return queue.runExclusive(send);
+      },
+    ]),
+  ) as Handle;
 }

@@ -115,7 +115,7 @@ function baseDeps(
     rowMappers: ROW_MAPPERS,
     schemaFenceLockClause: SCHEMA_FENCE_LOCK_CLAUSE,
     nodeRowLocks: { kind: "row-lock" },
-    contributionMaterializer: CONTRIBUTION_MATERIALIZER,
+    getContributionMaterializer: () => CONTRIBUTION_MATERIALIZER,
     fusion: { atomicProgramsAtTransactionScope: false },
     ...overrides,
   };
@@ -171,6 +171,24 @@ function assertSharedValuesPassedThrough(
 }
 
 describe("buildCommonOperationOptions", () => {
+  it("does not bind a contribution session for work without projection requirements", async () => {
+    const getContributionMaterializer = vi.fn(() => CONTRIBUTION_MATERIALIZER);
+    const options = buildCommonOperationOptions(
+      baseDeps({ commandSession: "transaction", getContributionMaterializer }),
+    );
+    const failure = new Error("original refusal");
+    await expect(
+      options.resolveAtomicNodeProjectionEvidence?.([], []),
+    ).resolves.toEqual([]);
+    await expect(
+      options.diagnoseAtomicNodeProjectionEvidence?.([], []),
+    ).resolves.toBeUndefined();
+    await expect(
+      options.refuseAtomicNodeProjectionError?.([], [], failure),
+    ).rejects.toBe(failure);
+    expect(getContributionMaterializer).not.toHaveBeenCalled();
+  });
+
   it("assembles SQLite's root-scope options with the atomic executor present and no PostgreSQL-only keys", () => {
     const options = buildCommonOperationOptions(
       baseDeps({ commandSession: "root", fusion: sqliteFusion() }),

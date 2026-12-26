@@ -69,6 +69,11 @@ type Allowance = Readonly<{
  */
 const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
   // --- keyed by a transaction binding -----------------------------------
+  "store/collections/compare-and-set-candidates.ts#candidates": {
+    keyedBy: "other",
+    reason:
+      "The Store’s kind registry scopes compiled SELECT templates. Each call supplies its own id and read instant. No transaction state is cached.",
+  },
   "store/claims/uniqueness-scope-conflict.ts#conflictsByGraph": {
     keyedBy: "other",
     reason:
@@ -92,11 +97,6 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
   "store/materialize-removals.ts#reclaimCache": {
     keyedBy: "root-backend",
     reason: "A per-root cache of reclaim plans; no transaction state.",
-  },
-  "store/root-savepoint-units.ts#ONE_CALL_AT_A_TIME_ROOTS": {
-    keyedBy: "root-backend",
-    reason:
-      "Marks the exact engine createSqlBackend built over a caller's transaction, whose members are admitted one call at a time; read through the derivation chain by rootAdmitsConcurrentCalls, so library fan-outs run in order there. Holds no per-transaction state; process lifetime.",
   },
   "store/recorded-capture/clock.ts#ENSURED_ORIGINS_RELATIONS": {
     keyedBy: "root-backend",
@@ -282,6 +282,16 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
   "store/claims/composition-claims.ts#compositionHoldersCache": {
     keyedBy: "other",
     reason: "KindRegistry.",
+  },
+  "store/recorded-capture/commit-statements.ts#STATEMENTS": {
+    keyedBy: "other",
+    reason:
+      "SqlSchema: the recorded-commit statement templates spelled over one Store's tables. A template holds text and value readers, no transaction state.",
+  },
+  "store/recorded-capture/commit-statements.ts#LOCK_EXPRESSION_IDS": {
+    keyedBy: "other",
+    reason:
+      "A fence dialect's lock-expression function, numbered so a statement cache key can name it.",
   },
   "store/recorded-capture/write-touch.ts#surfaces": {
     keyedBy: "other",

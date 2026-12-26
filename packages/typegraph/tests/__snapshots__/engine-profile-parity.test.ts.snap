@@ -45,6 +45,7 @@ exports[`engine-profile parity: member keys, capabilities, marks > PGlite root >
   "orderedAggregates": true,
   "recordedAnchorLookup": true,
   "recordedAnchorPruning": true,
+  "recordedCommit": "single-statement",
   "recursiveTraversal": {
     "supported": true,
   },
@@ -275,6 +276,7 @@ exports[`engine-profile parity: member keys, capabilities, marks > PGlite root, 
   "orderedAggregates": true,
   "recordedAnchorLookup": true,
   "recordedAnchorPruning": true,
+  "recordedCommit": "single-statement",
   "recursiveTraversal": {
     "supported": true,
   },
@@ -508,6 +510,7 @@ exports[`engine-profile parity: member keys, capabilities, marks > better-sqlite
   "orderedAggregates": true,
   "recordedAnchorLookup": true,
   "recordedAnchorPruning": true,
+  "recordedCommit": "atomic-clock",
   "recursiveTraversal": {
     "supported": true,
   },
@@ -717,6 +720,7 @@ exports[`engine-profile parity: member keys, capabilities, marks > better-sqlite
   "orderedAggregates": true,
   "recordedAnchorLookup": true,
   "recordedAnchorPruning": true,
+  "recordedCommit": "atomic-clock",
   "recursiveTraversal": {
     "supported": true,
   },
@@ -4791,6 +4795,48 @@ exports[`engine-profile parity: ordered compiled-SQL capture > better-sqlite3: e
   },
   {
     "params": [],
+    "sql": "SELECT name FROM sqlite_schema WHERE type = 'table'
+  AND name IN ('typegraph_nodes', 'typegraph_edges', 'typegraph_recorded_nodes', 'typegraph_recorded_edges')
+  AND name NOT IN (SELECT tbl FROM sqlite_stat1)",
+  },
+  {
+    "params": [],
+    "sql": "ANALYZE sqlite_schema;",
+  },
+  {
+    "params": [],
+    "sql": "INSERT INTO sqlite_stat1 (tbl, idx, stat)
+WITH selectivity(name, matches) AS (VALUES ('history_id', 1), ('id', 4), ('from_id', 20), ('to_id', 20), ('created_at', 10), ('recorded_from', 10), ('from_kind', 200000), ('to_kind', 200000), ('kind', 100000)),
+key_column AS (
+  SELECT relation.name AS tbl, list.name AS idx, info.seqno,
+    list."unique" AND NOT list.partial AND info.seqno = max(info.seqno) OVER (
+      PARTITION BY relation.name, list.name
+    ) AS completes_unique_key,
+    min(CASE info.cid WHEN -2 THEN 100
+      ELSE coalesce(selectivity.matches, 1000000) END
+    ) OVER (
+      PARTITION BY relation.name, list.name ORDER BY info.seqno
+    ) AS matches
+  FROM sqlite_schema AS relation
+  JOIN pragma_index_list(relation.name) AS list
+  JOIN pragma_index_info(list.name) AS info
+  LEFT JOIN selectivity ON selectivity.name = info.name
+  WHERE relation.type = 'table'
+    AND relation.name IN ('typegraph_nodes', 'typegraph_edges', 'typegraph_recorded_nodes', 'typegraph_recorded_edges')
+    AND relation.name NOT IN (SELECT tbl FROM sqlite_stat1)
+)
+SELECT tbl, idx, '1000000 ' || group_concat(
+  CASE WHEN completes_unique_key THEN 1 ELSE matches END, ' '
+)
+FROM (SELECT * FROM key_column ORDER BY tbl, idx, seqno)
+GROUP BY tbl, idx;",
+  },
+  {
+    "params": [],
+    "sql": "ANALYZE sqlite_schema;",
+  },
+  {
+    "params": [],
     "sql": "BEGIN IMMEDIATE",
   },
   {
@@ -4826,6 +4872,19 @@ exports[`engine-profile parity: ordered compiled-SQL capture > better-sqlite3: e
   },
   {
     "params": [
+      "engine_profile_parity_script",
+    ],
+    "sql": "
+          SELECT graph_id AS "graphId", logical_name AS "logicalName",
+            owner, table_name AS "tableName", signature,
+            materialized_at AS "materializedAt",
+            last_attempted_at AS "lastAttemptedAt",
+            last_error AS "lastError"
+          FROM "typegraph_contribution_materializations" WHERE graph_id IN (?)
+        ",
+  },
+  {
+    "params": [
       "doc-1",
       "engine_profile_parity_script",
     ],
@@ -4846,6 +4905,20 @@ exports[`engine-profile parity: ordered compiled-SQL capture > better-sqlite3: e
         INSERT INTO "tg_vec_engine_profile_parity_script_document_embedding_74fd603b" ("node_id", "graph_id", "created_at", "updated_at", "embedding")
         VALUES (?, ?, ?, ?, vec_f32(?))
       ",
+  },
+  {
+    "params": [
+      "engine_profile_parity_script",
+      "__typegraph_deployment__",
+    ],
+    "sql": "
+          SELECT graph_id AS "graphId", logical_name AS "logicalName",
+            owner, table_name AS "tableName", signature,
+            materialized_at AS "materializedAt",
+            last_attempted_at AS "lastAttemptedAt",
+            last_error AS "lastError"
+          FROM "typegraph_contribution_materializations" WHERE graph_id IN (?, ?)
+        ",
   },
   {
     "params": [
@@ -5911,6 +5984,42 @@ exports[`engine-profile parity: ordered compiled-SQL capture > better-sqlite3: g
           WHERE type = 'table'
             AND name IN (?, ?, ?, ?)
         ",
+  },
+  {
+    "params": [],
+    "sql": "ANALYZE sqlite_schema;",
+  },
+  {
+    "params": [],
+    "sql": "INSERT INTO sqlite_stat1 (tbl, idx, stat)
+WITH selectivity(name, matches) AS (VALUES ('history_id', 1), ('id', 4), ('from_id', 20), ('to_id', 20), ('created_at', 10), ('recorded_from', 10), ('from_kind', 200000), ('to_kind', 200000), ('kind', 100000)),
+key_column AS (
+  SELECT relation.name AS tbl, list.name AS idx, info.seqno,
+    list."unique" AND NOT list.partial AND info.seqno = max(info.seqno) OVER (
+      PARTITION BY relation.name, list.name
+    ) AS completes_unique_key,
+    min(CASE info.cid WHEN -2 THEN 100
+      ELSE coalesce(selectivity.matches, 1000000) END
+    ) OVER (
+      PARTITION BY relation.name, list.name ORDER BY info.seqno
+    ) AS matches
+  FROM sqlite_schema AS relation
+  JOIN pragma_index_list(relation.name) AS list
+  JOIN pragma_index_info(list.name) AS info
+  LEFT JOIN selectivity ON selectivity.name = info.name
+  WHERE relation.type = 'table'
+    AND relation.name IN ('typegraph_nodes', 'typegraph_edges', 'typegraph_recorded_nodes', 'typegraph_recorded_edges')
+    AND relation.name NOT IN (SELECT tbl FROM sqlite_stat1)
+)
+SELECT tbl, idx, '1000000 ' || group_concat(
+  CASE WHEN completes_unique_key THEN 1 ELSE matches END, ' '
+)
+FROM (SELECT * FROM key_column ORDER BY tbl, idx, seqno)
+GROUP BY tbl, idx;",
+  },
+  {
+    "params": [],
+    "sql": "ANALYZE sqlite_schema;",
   },
   {
     "params": [

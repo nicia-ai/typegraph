@@ -1,4 +1,4 @@
-import { type Placeholder, type SQL, sql } from "drizzle-orm";
+import { type AnyColumn, type Placeholder, type SQL, sql } from "drizzle-orm";
 
 import { CompilerInvariantError } from "../../../errors";
 import { getDialect } from "../../../query/dialect";
@@ -31,6 +31,10 @@ import type {
 import { toDrizzleSql } from "../execution/types";
 import type { AtomicContributionEvidence } from "./contribution-evidence";
 import {
+  DIALECT_WRITES_IN_CTE,
+  verifiedWriteStatement,
+} from "./fused-program-statements";
+import {
   castBoundValueForColumn,
   codePointOrderKey,
   edgeAtEitherEndpoint,
@@ -43,6 +47,7 @@ import {
   type Tables,
 } from "./shared";
 import { statementRelationNames } from "./statement-relation-names";
+import { type Bindable } from "./statement-templates";
 
 const INITIAL_NODE_VERSION = 1;
 const NODE_VERSION_INCREMENT = 1;
@@ -87,6 +92,53 @@ function isAtomicNodeBatchEntry(
   return "idSource" in entry;
 }
 
+export type NodeInsertValues = Readonly<{
+  graphId: string;
+  kind: string;
+  id: string;
+  props: string | undefined;
+  lowerBound: string | undefined;
+  validTo: string | undefined;
+  timestamp: string;
+}>;
+
+export type NodeInsertPlaceholders = Readonly<
+  Record<keyof NodeInsertValues, Placeholder>
+>;
+
+/** Resolve each value before choosing a fresh or precompiled insert. */
+export function nodeInsertValues(
+  params: InsertNodeParams,
+  timestamp: string,
+): NodeInsertValues {
+  const props = JSON.stringify(params.props);
+  return {
+    graphId: params.graphId,
+    kind: params.kind,
+    id: params.id,
+    props,
+    // prettier-ignore
+    lowerBound: resolveStampedValidityLowerBound(params.validFrom, params.validTo, timestamp),
+    validTo: params.validTo ?? undefined,
+    timestamp,
+  };
+}
+
+function nodeInsertValuesSql(
+  values: NodeInsertValues,
+  placeholders: NodeInsertPlaceholders | undefined,
+): SQL {
+  const bound = placeholders ?? values;
+  const lower =
+    values.lowerBound === undefined ? sqlNull(undefined) : bound.lowerBound;
+  const upper =
+    values.validTo === undefined ? sqlNull(undefined) : bound.validTo;
+  // eslint-disable-next-line unicorn/template-indent -- Match the enclosing INSERT indentation.
+  return sql`${bound.graphId}, ${bound.kind}, ${bound.id}, ${bound.props},
+      1, ${lower}, ${upper},
+      ${bound.timestamp}, ${bound.timestamp}`;
+}
+
 /**
  * Builds an INSERT query for a node.
  * Uses raw column names in the column list (required by SQL syntax).
@@ -104,16 +156,21 @@ export function buildInsertNode(
   params: InsertNodeParams,
   timestamp: string,
 ): SQL {
+  return buildInsertNodeFromValues(tables, nodeInsertValues(params, timestamp));
+}
+
+export function buildInsertNodeFromValues(
+  tables: Tables,
+  values: NodeInsertValues,
+  placeholders?: NodeInsertPlaceholders,
+): SQL {
   const { nodes } = tables;
-  const propsJson = JSON.stringify(params.props);
   const columns = nodeColumnList(nodes);
 
   return sql`
     INSERT INTO ${nodes} (${columns})
     VALUES (
-      ${params.graphId}, ${params.kind}, ${params.id}, ${propsJson},
-      1, ${sqlNull(resolveStampedValidityLowerBound(params.validFrom, params.validTo, timestamp))}, ${sqlNull(params.validTo)},
-      ${timestamp}, ${timestamp}
+      ${nodeInsertValuesSql(values, placeholders)}
     )
     RETURNING *
   `;
@@ -203,16 +260,31 @@ export function buildInsertNodeWithSchemaFence(
   schemaFence: SchemaWriteFenceParams,
   schemaLockClause: SQL,
 ): SQL {
+  return buildInsertNodeWithSchemaFenceFromValues(
+    tables,
+    nodeInsertValues(params, timestamp),
+    schemaFence,
+    schemaLockClause,
+  );
+}
+
+export function buildInsertNodeWithSchemaFenceFromValues(
+  tables: Tables,
+  values: NodeInsertValues,
+  schemaFence: Readonly<{
+    graphId: string | Placeholder;
+    expectedVersion: number | Placeholder;
+  }>,
+  schemaLockClause: SQL,
+  placeholders?: NodeInsertPlaceholders,
+): SQL {
   const { nodes, schemaVersions } = tables;
-  const propsJson = JSON.stringify(params.props);
   const columns = nodeColumnList(nodes);
 
   return sql`
     INSERT INTO ${nodes} (${columns})
     SELECT
-      ${params.graphId}, ${params.kind}, ${params.id}, ${propsJson},
-      1, ${sqlNull(resolveStampedValidityLowerBound(params.validFrom, params.validTo, timestamp))}, ${sqlNull(params.validTo)},
-      ${timestamp}, ${timestamp}
+      ${nodeInsertValuesSql(values, placeholders)}
     FROM (
       SELECT ${schemaVersions.version}
       FROM ${schemaVersions}
@@ -590,7 +662,11 @@ export function buildGetNode(
   graphId: string,
   kind: string,
   id: string,
-  placeholders?: Readonly<{ graphId: Placeholder; kind: Placeholder; id: Placeholder }>,
+  placeholders?: Readonly<{
+    graphId: Placeholder;
+    kind: Placeholder;
+    id: Placeholder;
+  }>,
 ): SQL {
   const { nodes } = tables;
 
@@ -608,9 +684,9 @@ export function buildGetNode(
  */
 export function buildGetNodes(
   tables: Tables,
-  graphId: string,
-  kind: string,
-  ids: readonly string[],
+  graphId: string | Placeholder,
+  kind: string | Placeholder,
+  ids: readonly (string | Placeholder)[],
 ): SQL {
   const { nodes } = tables;
 
@@ -648,7 +724,7 @@ export function buildLockNodes(
  * A `SELECT` that locks one kind's node rows by id, in the order every
  * node-row lock statement takes them, for a CTE of a statement whose own work
  * must not start before the rows are held. Selects only the id: its caller
- * consumes the lock, not the rows.
+ * consumes the lock, not the rows. `condition` narrows the rows it locks.
  */
 export function buildLockNodeIds(
   tables: Tables,
@@ -657,6 +733,7 @@ export function buildLockNodeIds(
   kind: string,
   ids: readonly string[],
   rowLock: RowLockClause,
+  condition?: SQL,
 ): SQL {
   const { nodes } = tables;
   return sql`
@@ -668,6 +745,7 @@ export function buildLockNodeIds(
         ids.map((id) => sql`${id}`),
         sql`, `,
       )})
+      ${condition === undefined ? sql.empty() : sql`AND ${condition}`}
     ORDER BY ${nodeIdLockOrder(dialect)}
     ${rowLock()}
   `;
@@ -706,7 +784,13 @@ export function nodeUpdateShape(
       : params.validTo === undefined ? "keep"
       : "set",
     stampedLowerBound:
-      params.clearDeleted ? resolveStampedValidityLowerBound(params.validFrom, params.validTo, timestamp) : undefined,
+      params.clearDeleted ?
+        resolveStampedValidityLowerBound(
+          params.validFrom,
+          params.validTo,
+          timestamp,
+        )
+      : undefined,
     validToIsNull: params.validTo == undefined,
     expectedValidFromLeg:
       params.expectedValidFrom === undefined ? "absent"
@@ -781,8 +865,8 @@ export function buildUpdateNode(
   switch (shape.validToLeg) {
     case "resurrection": {
       setParts.push(
-        sql`${quotedColumn(nodes.validFrom)} = ${shape.stampedLowerBound === undefined ? sql.raw("NULL") : placeholders?.lowerBound ?? shape.stampedLowerBound}`,
-        sql`${quotedColumn(nodes.validTo)} = ${shape.validToIsNull ? sql.raw("NULL") : placeholders?.validTo ?? params.validTo}`,
+        sql`${quotedColumn(nodes.validFrom)} = ${shape.stampedLowerBound === undefined ? sql.raw("NULL") : (placeholders?.lowerBound ?? shape.stampedLowerBound)}`,
+        sql`${quotedColumn(nodes.validTo)} = ${shape.validToIsNull ? sql.raw("NULL") : (placeholders?.validTo ?? params.validTo)}`,
       );
       break;
     }
@@ -791,7 +875,9 @@ export function buildUpdateNode(
       break;
     }
     case "set": {
-      setParts.push(sql`${quotedColumn(nodes.validTo)} = ${placeholders?.validTo ?? params.validTo}`);
+      setParts.push(
+        sql`${quotedColumn(nodes.validTo)} = ${placeholders?.validTo ?? params.validTo}`,
+      );
       break;
     }
     case "keep": {
@@ -813,7 +899,7 @@ export function buildUpdateNode(
     nodes.validFrom,
     shape.expectedValidFromLeg === "absent" ? undefined
     : shape.expectedValidFromLeg === "null" ? params.expectedValidFrom
-    : placeholders?.expectedValidFrom ?? params.expectedValidFrom,
+    : (placeholders?.expectedValidFrom ?? params.expectedValidFrom),
   );
   // The version and stored props of the row the caller planned this write
   // from — see `UpdateNodeParams.expectedVersion` / `expectedProps`. They
@@ -827,7 +913,10 @@ export function buildUpdateNode(
         : undefined,
       props:
         shape.hasExpectedProps ?
-          castBoundValueForColumn(nodes.props, placeholders?.expectedProps ?? params.expectedProps)
+          castBoundValueForColumn(
+            nodes.props,
+            placeholders?.expectedProps ?? params.expectedProps,
+          )
         : undefined,
     }).map((comparison) => sql` AND ${comparison}`),
   );
@@ -867,7 +956,9 @@ export function buildUpdateNode(
  *   subquery is not re-evaluated by that recheck: a writer that changed the
  *   props and kept the version would otherwise be overwritten;
  * - as one count gate over the statement's snapshot, so a member that already
- *   moved when the statement started makes it update none of them.
+ *   moved when the statement started makes it update none of them. It
+ *   looks each member up in a subquery of its own: given a join, PostgreSQL
+ *   reads every live row of the kind until the table has been analyzed.
  *
  * A member the recheck excludes leaves the statement writing fewer rows than
  * it was given. The batch stays all-or-nothing through the program's terminal
@@ -947,14 +1038,17 @@ export function buildAtomicNodeResolvedUpdateBatch(
       )
       AND (
         SELECT COUNT(*)
-        FROM ${nodes}
+        FROM ${expected}
         CROSS JOIN "schema_fence"
-        JOIN ${expected}
-          ON ${nodes.id} = ${expected}.${id}
-         AND ${nodePreimagePredicate(rowPreimage, expectedPreimage)}
-        WHERE ${nodes.graphId} = ${first.graphId}
-          AND ${nodes.kind} = ${first.kind}
-          AND ${nodes.deletedAt} IS NULL
+        WHERE (
+          SELECT COUNT(*)
+          FROM ${nodes}
+          WHERE ${nodes.graphId} = ${first.graphId}
+            AND ${nodes.kind} = ${first.kind}
+            AND ${nodes.id} = ${expected}.${id}
+            AND ${nodes.deletedAt} IS NULL
+            AND ${nodePreimagePredicate(rowPreimage, expectedPreimage)}
+        ) = 1
       ) = ${entries.length}
     RETURNING *
   `;
@@ -972,9 +1066,7 @@ export type NodePreimageOperands = Readonly<{
 }>;
 
 /** The node row's own `version` and `props` columns, as preimage operands. */
-function nodeRowPreimageOperands(
-  nodes: Tables["nodes"],
-): NodePreimageOperands {
+function nodeRowPreimageOperands(nodes: Tables["nodes"]): NodePreimageOperands {
   return { version: sql`${nodes.version}`, props: sql`${nodes.props}` };
 }
 
@@ -1107,6 +1199,11 @@ export function buildResolvedNodeUpdateBatch(
  * expected postimage constants rather than a created database row, so the same
  * assertion protects create-only, update-only, and mixed programs even when a
  * stale fence prevented every row mutation.
+ *
+ * `returnedRows` names a relation holding what the guarded write returned,
+ * for {@link buildVerifiedNodeResolvedUpdate}, which asserts in the statement
+ * that writes. The rows are then the write's own, and it returned them only
+ * under its schema fence, so neither is read again.
  */
 export function buildAssertAtomicNodeMutationPostimages(
   tables: Tables,
@@ -1114,8 +1211,13 @@ export function buildAssertAtomicNodeMutationPostimages(
   updates: readonly AtomicNodeResolvedUpdateEntry[],
   timestamp: string,
   schemaFence: SchemaWriteFenceParams,
+  returnedRows?: SQL,
 ): SQL {
   const { nodes, schemaVersions } = tables;
+  const rowColumn = (column: AnyColumn): SQL =>
+    returnedRows === undefined ?
+      sql`${column}`
+    : sql`${returnedRows}.${quotedColumn(column)}`;
   const entries = [
     ...creates.map((entry) => atomicNodeCreatePostimage(entry, timestamp)),
     ...updates.map((entry) => atomicNodeUpdatePostimage(entry, timestamp)),
@@ -1156,19 +1258,33 @@ export function buildAssertAtomicNodeMutationPostimages(
     const expectedRows = expected.map(
       ({ kind: operation, postimage }) => sql`
         (
-          ${nodes.id} = ${postimage.id}
-          AND ${nodes.props} = ${castBoundValueForColumn(nodes.props, postimage.propsJson)}
+          ${rowColumn(nodes.id)} = ${postimage.id}
+          AND ${rowColumn(nodes.props)} = ${castBoundValueForColumn(nodes.props, postimage.propsJson)}
           ${
             operation === "update" ?
-              sql`AND ${nodes.version} = ${postimage.version}`
+              sql`AND ${rowColumn(nodes.version)} = ${postimage.version}`
             : sql.empty()
           }
-          AND ${nodes.updatedAt} = ${postimage.updatedAt}
+          AND ${rowColumn(nodes.updatedAt)} = ${postimage.updatedAt}
         )
       `,
     );
-    return sql`(${nodes.kind} = ${kind} AND (${sql.join(expectedRows, sql` OR `)}))`;
+    return sql`(${rowColumn(nodes.kind)} = ${kind} AND (${sql.join(expectedRows, sql` OR `)}))`;
   });
+
+  // Rows the write itself returned carry its own fence's verdict.
+  const staleFenceRefusal =
+    returnedRows === undefined ?
+      sql`
+        NOT EXISTS (
+          SELECT 1
+          FROM ${schemaVersions}
+          WHERE ${schemaVersions.graphId} = ${schemaFence.graphId}
+            AND ${schemaVersions.version} = ${schemaFence.expectedVersion}
+            AND ${schemaVersions.isActive} = TRUE
+        ) OR
+      `
+    : sql.empty();
 
   return sql`
     INSERT INTO ${nodes} (${nodeColumnList(nodes)})
@@ -1182,17 +1298,11 @@ export function buildAssertAtomicNodeMutationPostimages(
       NULL,
       NULL,
       ${first.updatedAt}
-    WHERE NOT EXISTS (
-        SELECT 1
-        FROM ${schemaVersions}
-        WHERE ${schemaVersions.graphId} = ${schemaFence.graphId}
-          AND ${schemaVersions.version} = ${schemaFence.expectedVersion}
-          AND ${schemaVersions.isActive} = TRUE
-      ) OR (
+    WHERE ${staleFenceRefusal} (
         SELECT COUNT(*)
-        FROM ${nodes}
-        WHERE ${nodes.graphId} = ${schemaFence.graphId}
-          AND ${nodes.deletedAt} IS NULL
+        FROM ${returnedRows ?? nodes}
+        WHERE ${rowColumn(nodes.graphId)} = ${schemaFence.graphId}
+          AND ${rowColumn(nodes.deletedAt)} IS NULL
           AND (${sql.join(expectedKinds, sql` OR `)})
       ) <> ${entries.length}
   `;
@@ -1272,6 +1382,47 @@ export function buildAssertAtomicNodeProjectionEvidence(
     ) DO UPDATE SET
       ${sql.identifier(contributionMaterializations.signature.name)} = NULL
   `;
+}
+
+/**
+ * The guarded node update, its postimage assertion and its read of the rows
+ * as ONE statement: what {@link buildAtomicNodeResolvedUpdateBatch},
+ * {@link buildAssertAtomicNodeMutationPostimages} and
+ * {@link buildReadAtomicNodeMutationPostimages} do as three, for a program
+ * that writes one chunk and nothing else. The first two are the same builders,
+ * so the guard and the refusal have one spelling.
+ *
+ * `undefined` for a dialect that cannot place a write inside a `WITH`
+ * ({@link DIALECT_WRITES_IN_CTE}); the program then keeps its statements.
+ */
+export function buildVerifiedNodeResolvedUpdate(
+  tables: Tables,
+  dialect: SqlDialect,
+  entries: readonly AtomicNodeResolvedUpdateEntry[],
+  timestamp: string,
+  schemaFence: SchemaWriteFenceParams,
+  schemaLockClause: SQL,
+): SQL | undefined {
+  if (!DIALECT_WRITES_IN_CTE[dialect]) return undefined;
+  return verifiedWriteStatement(
+    tables,
+    buildAtomicNodeResolvedUpdateBatch(
+      tables,
+      entries,
+      timestamp,
+      schemaFence,
+      schemaLockClause,
+    ),
+    (writtenRows) =>
+      buildAssertAtomicNodeMutationPostimages(
+        tables,
+        [],
+        entries,
+        timestamp,
+        schemaFence,
+        writtenRows,
+      ),
+  );
 }
 
 /** Reads the asserted rows only while the same schema fence remains current. */
@@ -1475,8 +1626,8 @@ export function buildUpdateNodeSet(
  */
 export function buildDeleteNode(
   tables: Tables,
-  params: DeleteNodeParams,
-  timestamp: string,
+  params: Bindable<DeleteNodeParams>,
+  timestamp: string | Placeholder,
 ): SQL {
   const { nodes } = tables;
 
@@ -1491,13 +1642,10 @@ export function buildDeleteNode(
 }
 
 /**
- * The leading statement of the closed node-delete program: locks the target
- * rows with the delete lock before the delete statement's connected-edge
- * check runs, so that check — a later statement with its own snapshot — sees
- * every edge an endpoint-locked writer committed while this one waited. The
- * schema fence is the statement's first acquisition, preserving the store's
- * lock order (schema fence, then row work). It returns the locked ids;
- * missing and tombstoned ids lock nothing the delete would write.
+ * Locks one kind's node rows by id under the schema fence, returning the locked
+ * ids: the leading statement of a program whose later statements write them.
+ * The schema fence is the statement's first acquisition, preserving the store's
+ * lock order (schema fence, then row work). An id with no row locks nothing.
  */
 export function buildLockNodesForAtomicDeleteWithSchemaFence(
   tables: Tables,
@@ -1537,6 +1685,15 @@ export function buildLockNodesForAtomicDeleteWithSchemaFence(
  *
  * A connected live edge assigns NULL to the NOT NULL props column, aborting
  * the whole native program. Missing and already-tombstoned ids remain no-ops.
+ *
+ * It checks and deletes from one snapshot, so it is for an engine whose writers
+ * run one at a time or whose node locks also cover a missing row. An engine with
+ * row locks runs `node-delete-program.ts`.
+ *
+ * The check counts edges instead of asking whether one EXISTS. PostgreSQL
+ * plans an EXISTS to find a match early, and scans the edge table when it
+ * expects many; a node that may be deleted has none, so that scan always runs
+ * to the end.
  */
 export function buildAtomicNodeDeleteBatchWithSchemaFence(
   tables: Tables,
@@ -1558,12 +1715,12 @@ export function buildAtomicNodeDeleteBatchWithSchemaFence(
     UPDATE ${nodes}
     SET ${quotedColumn(nodes.deletedAt)} = ${timestamp},
         ${quotedColumn(nodes.props)} = CASE
-          WHEN EXISTS (
-            SELECT 1
+          WHEN (
+            SELECT COUNT(*)
             FROM ${edges}
             WHERE ${edges.deletedAt} IS NULL
-              AND ${edgeAtEitherEndpoint(edges, { graphId: nodes.graphId, kind: nodes.kind, id: nodes.id })}
-          ) THEN NULL
+              AND ${edgeAtEitherEndpoint(edges, { graphId: nodes.graphId, kind: nodes.kind, id: nodes.id, idAmong: input.ids })}
+          ) > 0 THEN NULL
           ELSE ${nodes.props}
         END
     WHERE ${nodes.graphId} = ${input.graphId}
@@ -1583,7 +1740,7 @@ export function buildAtomicNodeDeleteBatchWithSchemaFence(
  */
 export function buildHardDeleteNode(
   tables: Tables,
-  params: HardDeleteNodeParams,
+  params: Bindable<HardDeleteNodeParams>,
 ): SQL {
   const { nodes } = tables;
 

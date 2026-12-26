@@ -1578,6 +1578,7 @@ export async function materializeSystemIndexes(
     (candidate) => materializeEntry(candidate),
   );
   await refreshStatisticsAfterCreation(backend, results, options, concurrent);
+  await catalog.ensureIndexStatistics?.();
   return { results };
 }
 

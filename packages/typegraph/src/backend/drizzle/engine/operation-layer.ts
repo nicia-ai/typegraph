@@ -8,7 +8,7 @@
  * each building that object literal inline. Every field either comes
  * straight from a named dependency or is one of the three projection-
  * evidence callbacks below — byte-identical between dialects once
- * `contributionMaterializer` is threaded through as a dependency instead of
+ * `getContributionMaterializer` is threaded through as a dependency instead of
  * a closed-over binding.
  *
  * `createEngineInlineMembers` is the other half: the members every dialect's
@@ -108,7 +108,7 @@ type OperationFusionHooks = Readonly<{
 /**
  * What a dialect factory supplies to build its `createCommonOperationFamilies`
  * options: every shared argument by name, plus `fusion` for the PostgreSQL-
- * only knobs (see {@link OperationFusionHooks}) and `contributionMaterializer`
+ * only knobs (see {@link OperationFusionHooks}) and `getContributionMaterializer`
  * for the three projection-evidence callbacks this assembly builds itself.
  */
 export type CommonOperationOptionsDeps = Readonly<{
@@ -124,7 +124,8 @@ export type CommonOperationOptionsDeps = Readonly<{
   rowMappers: CommonOperationOptions["rowMappers"];
   schemaFenceLockClause: CommonOperationOptions["schemaFenceLockClause"];
   nodeRowLocks: CommonOperationOptions["nodeRowLocks"];
-  contributionMaterializer: ContributionMaterializer;
+  /** Use a method so a fresh accessor descriptor never retains the binding. */
+  getContributionMaterializer: () => ContributionMaterializer;
   fusion: OperationFusionHooks;
 }>;
 
@@ -180,10 +181,9 @@ export function buildCommonOperationOptions(
         updates,
       );
       if (requirements === undefined) return [];
-      return deps.contributionMaterializer.resolveNodeProjectionEvidence(
-        requirements.graphId,
-        requirements,
-      );
+      return deps
+        .getContributionMaterializer()
+        .resolveNodeProjectionEvidence(requirements.graphId, requirements);
     },
     async diagnoseAtomicNodeProjectionEvidence(
       creates,
@@ -194,10 +194,9 @@ export function buildCommonOperationOptions(
         updates,
       );
       if (requirements === undefined) return;
-      await deps.contributionMaterializer.diagnoseNodeProjectionEvidence(
-        requirements.graphId,
-        requirements,
-      );
+      await deps
+        .getContributionMaterializer()
+        .diagnoseNodeProjectionEvidence(requirements.graphId, requirements);
     },
     async refuseAtomicNodeProjectionError(
       creates,
@@ -209,11 +208,13 @@ export function buildCommonOperationOptions(
         updates,
       );
       if (requirements === undefined) throw error;
-      return deps.contributionMaterializer.refuseUnavailableNodeInsertProjections(
-        requirements.graphId,
-        requirements,
-        error,
-      );
+      return deps
+        .getContributionMaterializer()
+        .refuseUnavailableNodeInsertProjections(
+          requirements.graphId,
+          requirements,
+          error,
+        );
     },
     ...(fusion.nodeProjectionInsertFusion === undefined ?
       {}
@@ -323,9 +324,14 @@ export function createEngineInlineMembers(
 type CoreFamilyGroupName = Exclude<CommonOperationFamilyName, "hardDelete">;
 
 const CORE_FAMILY_GROUP_NAMES = [
+  // Keep the public key order. Reading commands, including a direct
+  // adoption snapshot, must not build table probes or statement methods.
+  "tableProbe",
+  "commands",
   "statements",
   "atomic",
-  "insert",
+  "nodeInsert",
+  "edgeInsert",
   "nodeMutation",
   "edgeMutation",
   "read",

@@ -21,9 +21,7 @@
  *   once the adoption's callback starts or the adoption settles;
  * - {@link holdReadMemberCall}: a transaction read member's own call,
  *   released by the member surface once its promise settles;
- * - {@link runOperationReadCall}: a read built inside a transaction, run
- *   through the query operation source's `run`;
- * - {@link runTargetRead}: the read an `executeOn` makes on a target.
+ * - {@link runTargetRead}: a transaction query or an executeOn read.
  */
 import type { TransactionBackend } from "../backend/types";
 import {
@@ -41,7 +39,6 @@ import {
   operationEntryBackend,
   operationEntrySession,
   type OperationScoped,
-  ownBoundBackend,
   type StatementBackend,
   type TransactionSession,
   untrustedTargetReadOperation,
@@ -59,22 +56,25 @@ export function runCall<Engine extends TransactionBackend, T>(
   parent: Operation | undefined,
   body: (entry: Operation<Engine>) => Promise<T>,
   onComplete?: () => void,
+  dispatch?: "collection",
 ): Promise<T>;
 export function runCall<T>(
   scope: EntryScope,
   parent: Operation | undefined,
   body: (entry: OperationEntry) => Promise<T>,
   onComplete?: () => void,
+  dispatch?: "collection",
 ): Promise<T>;
 export async function runCall<Entry extends OperationEntry, T>(
   scope: EntryScope,
   parent: Operation | undefined,
   body: (entry: Entry) => Promise<T>,
   onComplete?: () => void,
+  dispatch?: "collection",
 ): Promise<T> {
   // `enterOperation`'s own overloads: an operation of a session is an
   // `Operation<Engine>` of that session's engine, the root scope is itself.
-  const entry = enterCall(enterOperation(scope, parent)) as Entry;
+  const entry = enterCall(enterOperation(scope, parent), dispatch) as Entry;
   try {
     const result = await body(entry);
     onComplete?.();
@@ -152,11 +152,10 @@ export type ReadRunner = <T>(
 ) => Promise<T>;
 
 /**
- * Runs the read a public `executeOn` makes on the outside target it is
- * handed, as a read call of its own: `entry` is what `enterTargetOperation`
- * entered for that target (refused there, before any statement, on a doomed
- * native transaction or while another root call's savepoint unit is open on
- * it). Sessions over one native transaction share its call state, so a unit
+ * Runs a transaction query or an executeOn read as a call of its own.
+ * Both entry points refuse the call before any statement on a doomed
+ * transaction or while another call owns an open savepoint unit.
+ * Sessions over one native transaction share its call state, so a unit
  * another binding of that transaction tries to open while the read runs is
  * refused (`"siblings-in-flight"`).
  *
@@ -180,7 +179,7 @@ export async function runTargetRead<T>(
   if (owned !== undefined) {
     enterCall(owned);
     try {
-      return await read(ownBoundBackend(owned));
+      return await read(owned.backend);
     } catch (error) {
       failWriteCall(owned, error);
       throw error;
@@ -194,37 +193,6 @@ export async function runTargetRead<T>(
     return await read(operationEntryBackend(entry));
   } finally {
     if (session !== undefined) exitReadCall(session);
-  }
-}
-
-/**
- * Runs one read built inside a transaction on `session`, the read the query
- * operation source's `run` makes: `operation` is the operation of `session`
- * it entered, and `target` its statement target. A session that can reach a
- * custom or decorated read member (S5) counts the operation as a call of its
- * own, settles the read's rejection on it and releases it; otherwise the read
- * is only counted on the session and released.
- *
- * Counted once nothing left can throw: `target` is built before, so a read
- * whose handle failed to build rejects without ever being running.
- */
-export async function runOperationReadCall<Backend extends StatementBackend, T>(
-  session: TransactionSession,
-  operation: Operation,
-  target: Backend,
-  body: (backend: Backend) => Promise<T>,
-): Promise<T> {
-  if (session.untrustedReadMembers) enterCall(operation);
-  else countReadCall(operation);
-  try {
-    return await body(target);
-  } catch (error) {
-    if (session.untrustedReadMembers)
-      failReadCall(session, undefined, target, error);
-    throw error;
-  } finally {
-    if (session.untrustedReadMembers) exitReadCall(session, undefined, target);
-    else exitReadCall(session);
   }
 }
 
@@ -266,10 +234,7 @@ export function holdReadMemberCall(
 ): Readonly<{ backend: StatementBackend; release: () => void }> {
   const operation = enterCall(enterOperation(session));
   return {
-    backend:
-      session.untrustedReadMembers ?
-        ownBoundBackend(operation)
-      : operation.backend,
+    backend: operation.backend,
     release: () => {
       exitCall(operation);
     },

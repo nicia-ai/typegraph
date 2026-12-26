@@ -55,9 +55,9 @@ const SESSION_SAVEPOINT =
 
 /** Every site, by `file#receiver.member` or `file#SQL <statement>`. */
 const SAVEPOINT_SITES: Readonly<Record<string, Site>> = {
-  "drizzle/postgres.ts#db.transaction": {
+  "drizzle/postgres.ts#openOn.transaction": {
     count: 1,
-    reason: `openPostgresEngineTransaction on a database (openDatabaseTransaction refuses a transaction handle), ${OWNER}`,
+    reason: `openPostgresEngineTransaction on a database, or the view of it whose BEGIN also plants the marker (openDatabaseTransaction refuses a transaction handle), ${OWNER}`,
     routedBy: UNIT_OWNER,
     databaseGuard: "isPostgresTransactionHandle",
   },
@@ -66,7 +66,12 @@ const SAVEPOINT_SITES: Readonly<Record<string, Site>> = {
     reason: `openPostgresEngineTransaction on a transaction handle, ${OWNER}`,
     routedBy: UNIT_OWNER,
   },
-  "drizzle/sqlite.ts#handleDispatch.openTransaction": {
+  "drizzle/execution/sqlite-execution.ts#frameDispatch().openTransaction": {
+    count: 1,
+    reason:
+      "The Drizzle frame opener uses the adapter's resting execution. Both callers acquire connection ownership before opening.",
+  },
+  "drizzle/sqlite.ts#executionAdapter.openFrameTransaction": {
     count: 2,
     reason:
       "the Drizzle-framed transaction openers, each inside runSqliteEngineTransaction(db, ...), which opens it through runRootSavepointUnit on a transaction object",
@@ -242,9 +247,10 @@ function openerOf(node: ts.Node, source: ts.SourceFile): string | undefined {
   }
   if (
     ts.isPropertyAccessExpression(node.expression) &&
-    node.expression.name.text === "openTransaction"
+    (node.expression.name.text === "openTransaction" ||
+      node.expression.name.text === "openFrameTransaction")
   ) {
-    return `${node.expression.expression.getText(source)}.openTransaction`;
+    return `${node.expression.expression.getText(source)}.${node.expression.name.text}`;
   }
   if (!ts.isIdentifier(node.expression)) return undefined;
   const handleIndex = OPENER_FUNCTIONS[node.expression.text];

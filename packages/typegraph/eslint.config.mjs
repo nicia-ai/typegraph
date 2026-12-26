@@ -604,6 +604,10 @@ export const DRIZZLE_ZONE = [
       "The PostgreSQL working-copy adapter reads Drizzle table names from its schema factory to bind generated DDL and copy inventory.",
   },
   {
+    file: "src/backend/drizzle/operations/bound-statement.ts",
+    reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
+  },
+  {
     file: "src/backend/drizzle/operations/clear.ts",
     reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
   },
@@ -628,11 +632,19 @@ export const DRIZZLE_ZONE = [
     reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
   },
   {
+    file: "src/backend/drizzle/operations/fused-program-statements.ts",
+    reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
+  },
+  {
     file: "src/backend/drizzle/operations/fulltext.ts",
     reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
   },
   {
     file: "src/backend/drizzle/operations/hybrid.ts",
+    reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
+  },
+  {
+    file: "src/backend/drizzle/operations/node-delete-program.ts",
     reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
   },
   {
@@ -646,6 +658,15 @@ export const DRIZZLE_ZONE = [
   {
     file: "src/backend/drizzle/operations/precompiled-node-write.ts",
     reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
+  },
+  {
+    file: "src/backend/drizzle/operations/precompiled-read.ts",
+    reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
+  },
+  {
+    file: "src/backend/drizzle/operations/statement-templates.ts",
+    reason:
+      "the statement templates every precompiled builder binds through — renders a Drizzle SQL once per shape",
   },
   {
     file: "src/backend/drizzle/operations/schema.ts",
@@ -681,6 +702,10 @@ export const DRIZZLE_ZONE = [
   },
   {
     file: "src/backend/drizzle/sqlite.ts",
+    reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
+  },
+  {
+    file: "src/backend/drizzle/sqlite-index-statistics.ts",
     reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
   },
   {
@@ -846,16 +871,16 @@ export function dialectLiteralExemptionBlocks(blocks, exemptions) {
  * (they ARE the audited decorators), so they are their own restriction profile
  * rather than an `ignores` hole in the store profile.
  *
- * `write-executor.ts` is here because the write frame owns the ONE decoration
+ * `write-session.ts` is here because the write frame owns the ONE decoration
  * row work can ask for: a session over a read overlay of the frame's target.
- * Row work states the reads and the executor applies them, precisely so that
+ * Row work states the reads and the frame applies them, precisely so that
  * a caller holding the read-only projection never has to hold — or decorate —
  * a writable backend of its own.
  */
 const AUDITED_OVERLAY_FILES = [
   "src/store/operations/edge-batch-validation.ts",
   "src/store/operations/node-operations.ts",
-  "src/store/operations/write-executor.ts",
+  "src/store/operations/write-session.ts",
   "src/store/recorded-capture.ts",
   "src/store/recorded-capture/write-touch.ts",
   "src/store/recorded-read-service.ts",

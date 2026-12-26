@@ -143,6 +143,7 @@ import {
   recordBundledMemberFunction,
   recordBundledMemberValue,
   registerBundledSavepointControl,
+  registerStoreAdopter,
   resolveBundledExecuteStatementForOwner,
 } from "../bundled-member-trust";
 import {
@@ -217,6 +218,7 @@ import {
 } from "../native-transaction-handle";
 import {
   deferNativeHandle,
+  defersNativeHandle,
   guardNativeTransactionSavepoint,
   nativeHandleForCallback,
   releaseNativeTransaction,
@@ -242,6 +244,7 @@ import {
 import {
   type AdmittedFenceSavepointRunner,
   markClearTableDrainConflictError,
+  registerOwnedSchemaWriteOpener,
   registerSchemaClearFence,
   type SchemaClearFence,
   type SchemaClearFenceMode,
@@ -250,6 +253,12 @@ import {
   type TableDrainParams,
   type TableDrainRunner,
 } from "../schema-clear-fence";
+import {
+  type ConnectionQueue,
+  connectionQueue,
+  runConnectionFrame,
+  runWithSerializedQueue,
+} from "../serialized-execution-queue";
 import {
   registerDriverSavepointScope,
   registerSavepointGuard,
@@ -314,14 +323,13 @@ import {
 import { assertBaseSchemaVersionCurrent } from "./base-schema";
 import {
   applyFulltextGate,
+  bindContributionReadSession,
   buildContributionInsertValues,
   buildContributionOnConflictSet,
   type ContributionMaterializer,
   ensureAdoptedVectorSlots,
   type FulltextGate,
-  mapContributionMaterializationRow,
   POSTGRES_CONTRIBUTION_MAT_TIMESTAMPS,
-  type RawContributionMaterializationRow,
 } from "./contribution-materializations";
 import {
   edgeMatchIdentityPairCheckName,
@@ -390,6 +398,7 @@ import {
   type PostgresExecutionAdapter,
   type PostgresExecutionAdapterOptions,
   type PostgresHandleDispatch,
+  queueHandleDispatch,
   runMarkedPostgresTransaction,
   toDrizzleSql,
 } from "./execution";
@@ -765,11 +774,14 @@ function computePostgresBatchChunkSizes(
  * decision must be the same one whether the unit of work is one statement or a
  * locked pair.
  */
-async function withConcurrentCreateRetry<T>(run: () => Promise<T>): Promise<T> {
+async function withConcurrentCreateRetry<T>(
+  run: () => Promise<T>,
+  generatedDdl?: string,
+): Promise<T> {
   try {
     return await run();
   } catch (error) {
-    if (!isPostgresConcurrentDdlRaceError(error)) throw error;
+    if (!isPostgresConcurrentDdlRaceError(error, generatedDdl)) throw error;
     return await run();
   }
 }
@@ -1043,9 +1055,11 @@ function createPostgresCatalogProbes(
       const [state] = await indexStates([name]);
       if (!state?.invalid) return;
       const quoted = `"${name.replaceAll('"', '""')}"`;
-      await executeOutsideTransaction(
-        db,
-        sql.raw(`DROP INDEX CONCURRENTLY IF EXISTS ${quoted};`),
+      await runWithSerializedQueue(rootQueues.get(db)?.queue, () =>
+        executeOutsideTransaction(
+          db,
+          sql.raw(`DROP INDEX CONCURRENTLY IF EXISTS ${quoted};`),
+        ),
       );
     },
     async columnTypes(table: string): Promise<readonly CatalogColumn[]> {
@@ -1309,6 +1323,7 @@ function postgresNativeHandle(
       { kind: "transaction", handle: db }
     : {
         kind: "pinned",
+        probe: "client",
         handle: db,
         pinned,
         // PGlite marks its transaction client closed once the transaction
@@ -1364,6 +1379,83 @@ async function assertPostgresSavepointOptions(
   );
 }
 
+// A Drizzle database identifies which queue its openers must enter. The
+// queue itself is shared by physical resource across every database wrapper.
+type RootRegistration = Readonly<{ resource: object; queue: ConnectionQueue }>;
+const rootQueues = new WeakMap<object, RootRegistration | undefined>();
+
+function registerRootQueue(
+  db: AnyPgDatabase,
+  resource: object | undefined,
+): ConnectionQueue | undefined {
+  if (rootQueues.has(db)) {
+    const existing = rootQueues.get(db);
+    if (existing?.resource !== resource) {
+      throw new ConfigurationError(
+        "Wrappers over the same PostgreSQL database must agree on the serialized connection.",
+        { reason: "serialized-resource-conflict" },
+      );
+    }
+    return existing?.queue;
+  }
+  if (resource === undefined) {
+    rootQueues.set(db, undefined);
+    return undefined;
+  }
+  const connection = resource;
+  const waitForPglite =
+    getPgliteClient(db) === connection && "waitReady" in connection ?
+      connection.waitReady
+    : undefined;
+  let pgliteInitialized = false;
+  function assertAvailable(): void {
+    // A caller may have opened a transaction directly on the driver. Never
+    // issue SQL to discover it: even a probe would enter the caller's frame.
+    const status: unknown =
+      hasFunctionProperty(connection, "getTransactionStatus") ?
+        connection.getTransactionStatus()
+      : undefined;
+    if (
+      status === "T" ||
+      status === "E" ||
+      (hasFunctionProperty(connection, "isInTransaction") &&
+        connection.isInTransaction() === true)
+    ) {
+      throw new ConfigurationError(
+        "The PostgreSQL connection is already in a caller-owned transaction.",
+        { code: "CONNECTION_TRANSACTION_ACTIVE" },
+        {
+          suggestion:
+            "Finish the caller's transaction or use a supported transaction handle.",
+        },
+      );
+    }
+  }
+  const queue = connectionQueue(connection, "postgres", () => {
+    // PGlite's status probe needs its WASM module. Wait for its one startup
+    // promise before probing; subsequent dispatches still read live status.
+    if (waitForPglite instanceof Promise) {
+      if (!pgliteInitialized) {
+        return waitForPglite.then(() => {
+          pgliteInitialized = true;
+          assertAvailable();
+        });
+      }
+    } else if (
+      "ready" in connection &&
+      connection.ready === false &&
+      "waitReady" in connection &&
+      connection.waitReady instanceof Promise
+    ) {
+      return connection.waitReady.then(assertAvailable);
+    }
+    assertAvailable();
+    return;
+  });
+  rootQueues.set(db, { resource, queue });
+  return queue;
+}
+
 /**
  * THE one opener of a transaction this engine runs with Drizzle's own
  * `db.transaction()`. On a database it is a BEGIN of its own. On a
@@ -1374,18 +1466,24 @@ async function assertPostgresSavepointOptions(
  * a read is in flight there, and recorded as running in `db`'s native
  * transaction. `tests/root-savepoint-unit-ratchet.test.ts` holds every other
  * Drizzle transaction opener in this package to a named exemption.
+ *
+ * `openOn` is what a BEGIN is sent through: `db`, or a view of the same
+ * database that adds to it.
  */
 function openPostgresEngineTransaction<T>(
   db: AnyPgDatabase,
   body: (tx: AnyPgTransaction) => Promise<T>,
   config?: PgTransactionConfig,
+  openOn = db,
 ): Promise<T> {
   const run = (tx: AnyPgTransaction) =>
     getPinnedPgliteTransaction(tx) === undefined ?
       withWitnessedTransaction(tx, () => body(tx))
     : body(tx);
   if (!isPostgresTransactionHandle(db)) {
-    return openDatabaseTransaction(db, run, config);
+    return runConnectionFrame(rootQueues.get(db)?.queue, () =>
+      openDatabaseTransaction(openOn, run, config),
+    );
   }
   // A savepoint takes no transaction config: Drizzle's nested transaction
   // has none to apply. A transaction handle is classified by itself; only a
@@ -1693,54 +1791,60 @@ function buildPostgresEngineProfileInternal(
       declaredCapabilities.maxBindParameters ?? POSTGRES_MAX_BIND_PARAMETERS,
     interactiveAtomicBatch:
       declaredCapabilities.execution.interactiveTransactions &&
-      (resourceAudit.kind === "independent" || isPgliteDatabase(db)),
+      (resourceAudit.kind === "independent" ||
+        isPgliteDatabase(db) ||
+        isSingleConnectionPool(db)),
   };
   // Over a caller's transaction, every statement this backend issues on it
   // directly is a dispatch of the caller's native transaction: the adapter
   // adopts it once, at construction, so its DDL, statistics, fence,
   // extension and query-builder routes are admitted like any transaction
   // statement.
-  const unqueuedExecutionAdapter = createPostgresExecutionAdapter(db, {
-    ...adapterOptions,
-    ...(transactionScoped ?
-      {
-        scope: {
-          kind: "caller-transaction",
-          handle: postgresNativeHandle(db, serializedResource),
-        },
-      }
-    : {}),
-  });
-  /** The statements this backend issues on `db` itself. */
+  const rootQueue =
+    transactionScoped ? undefined : (
+      registerRootQueue(
+        db,
+        resolveConnectionIdentity(
+          getSerializedPostgresClient(db),
+          serializedResource,
+        )?.connection,
+      )
+    );
+  const unqueuedExecutionAdapter = createPostgresExecutionAdapter(
+    db,
+    {
+      ...adapterOptions,
+      ...(transactionScoped ?
+        {
+          scope: {
+            kind: "caller-transaction",
+            handle: postgresNativeHandle(db, serializedResource),
+          },
+        }
+      : {}),
+    },
+    rootQueue,
+  );
   const handleDispatch: PostgresHandleDispatch =
-    unqueuedExecutionAdapter.handle;
-  const rawClient: unknown = (db as Readonly<{ $client?: unknown }>).$client;
-  const bareClient =
-    (
-      typeof rawClient === "object" &&
-      rawClient !== null &&
-      isBarePgClient(rawClient as Readonly<Record<string, unknown>>)
-    ) ?
-      rawClient
-    : undefined;
+    rootQueue === undefined ?
+      unqueuedExecutionAdapter.handle
+    : queueHandleDispatch(unqueuedExecutionAdapter.handle, rootQueue);
+  // Root callers acquire the resource before entering any statement queue.
+  // The pinned session must never wait behind work waiting for its own END.
   const queueOwner =
     transactionScoped ?
       (getPinnedPostgresTransactionConnection(db) ?? db)
-    : bareClient;
+    : undefined;
   const executionAdapter =
     queueOwner === undefined ?
       unqueuedExecutionAdapter
     : createSerialExecutionAdapter(
         unqueuedExecutionAdapter,
         queueOwner,
-        // Over a caller's transaction, a statement this backend issues on it
-        // directly is refused while another call's savepoint is open there.
-        transactionScoped ?
-          (submit) => {
-            const refusal = rootStatementRefusalOnDb();
-            return refusal === undefined ? submit() : Promise.reject(refusal);
-          }
-        : undefined,
+        (submit) => {
+          const refusal = rootStatementRefusalOnDb();
+          return refusal === undefined ? submit() : Promise.reject(refusal);
+        },
       );
   /**
    * Over a caller's transaction, the refusal of a statement this backend
@@ -1876,7 +1980,10 @@ function buildPostgresEngineProfileInternal(
    */
   async function executeConcurrentCreateDdl(ddl: string): Promise<void> {
     const statement = sql.raw(ddl);
-    await withConcurrentCreateRetry(() => runDdlStatement(statement));
+    // An in-place retry on an aborted caller transaction can only mask the
+    // original failure. Only the owner can roll back and start a fresh attempt.
+    if (isPostgresTransactionHandle(db)) return runDdlStatement(statement);
+    await withConcurrentCreateRetry(() => runDdlStatement(statement), ddl);
   }
 
   /**
@@ -2638,9 +2745,12 @@ function buildPostgresEngineProfileInternal(
      * transaction-scoped backend declares no such evidence: its
      * `db.transaction` opens a savepoint on the enclosing transaction, whose
      * outcome is decided by whoever opened that transaction.
+     *
+     * `releasesHandle` states that `body` always hands the raw handle out.
      */
     function openCommittingTransaction<T>(
       config: PgTransactionConfig | undefined,
+      releasesHandle: boolean,
       body: (tx: AnyPgTransaction) => Promise<T>,
     ): Promise<T> {
       if (capabilities.execution.commitOutcome !== "commit-reply") {
@@ -2648,9 +2758,14 @@ function buildPostgresEngineProfileInternal(
       }
       return runMarkedPostgresTransaction(
         db,
-        (markedBody) => openPostgresEngineTransaction(db, markedBody, config),
-        (error) => isSerializationFailure(error, ctx.self()),
+        (database, markedBody) =>
+          openPostgresEngineTransaction(db, markedBody, config, database),
         body,
+        {
+          isConflict: (error) => isSerializationFailure(error, ctx.self()),
+          fusesControl: isFirstParty,
+          releasesHandle,
+        },
       );
     }
 
@@ -2905,7 +3020,7 @@ function buildPostgresEngineProfileInternal(
           SCHEMA_WRITE_ADVISORY_FENCE_TRANSACTION
         : undefined;
       const attempt = (): Promise<T> =>
-        openCommittingTransaction(transactionConfig, async (tx) => {
+        openCommittingTransaction(transactionConfig, false, async (tx) => {
           await acquireSchemaWriteFence(tx, graphId, fence, {
             kind: "read-with-lock",
           });
@@ -3021,6 +3136,73 @@ function buildPostgresEngineProfileInternal(
         .backend;
     }
 
+    function adoptTransaction(
+      externalTx: AnyPgTransaction,
+      forStore: boolean,
+    ): TransactionBackend {
+      // #134: cross-store atomicity is unsafe without real rollback —
+      // the caller's relational write on `externalTx` *would* still
+      // commit even though the graph write could not be undone. Refuse
+      // loudly rather than silently degrade.
+      if (!capabilities.execution.interactiveTransactions) {
+        throw new ConfigurationError(
+          "Cross-store atomicity is unavailable on this Postgres backend: " +
+            "its driver does not support transactions (drizzle-orm/neon-http, " +
+            "Cloudflare D1). Adopting an external transaction here would let " +
+            "the caller's relational write commit with no way to roll back " +
+            "the graph write. Use a node-postgres or neon-serverless " +
+            "(Pool/WebSocket) connection for cross-store transactions.",
+          {
+            backend: "postgres",
+            capability: "execution.interactiveTransactions",
+            supportsInteractiveTransactions: false,
+          },
+        );
+      }
+      assertAdoptedDialect(externalTx, isPostgresTransactionHandle, "postgres");
+      assertNativeAdoptionLive(
+        postgresNativeHandle(externalTx, serializedResource),
+      );
+      // The caller owns BEGIN/COMMIT/ROLLBACK via its own
+      // `db.transaction(...)`. We adopt the literal `tx` client and run
+      // pure DML on it — no transaction is opened or closed here, and no
+      // DDL is emitted inside the caller's business transaction.
+      //
+      // Statements still serialize onto the pinned connection, but the queue
+      // is never closed: only the caller knows when their transaction ends,
+      // so it is on them to await every graph write before committing.
+      // `false` regardless of this profile's own first-party standing:
+      // the caller opened this transaction, its lifetime is not one
+      // TypeGraph has audited, and it must not qualify for the
+      // dialect-derivation fallback or the lazy schema-fence lease.
+      // Each member holds its admission from its first statement to its
+      // last (`holdBindingMembers`).
+      const adopted = bindTransactionBackend(externalTx, false).backend;
+      const held = holdBindingMembers(adopted, forStore);
+      return held === adopted ? adopted : (
+          carryAtomicMutationSessionRegistration(adopted, held)
+        );
+    }
+
+    const publicAdoptTransaction = (externalTx: AnyPgTransaction) =>
+      adoptTransaction(externalTx, false);
+
+    async function schemaWriteTransaction<T>(
+      graphId: string,
+      fn: (tx: SchemaWriteTransactionBackend) => Promise<T>,
+      options?: InternalSchemaWriteTransactionOptions,
+    ): Promise<T> {
+      // The callback's `executeSchemaDdl` forwards whatever SQL it is
+      // given: it releases control of the transaction, unless the caller
+      // is TypeGraph sending only DDL it generated.
+      const ownDdl = sendsOwnSchemaDdl(options);
+      return runSchemaWriteTransaction(graphId, (target) =>
+        fn(ownDdl ? target : resolveRawSqlReleasingView(target)),
+      );
+    }
+    if (isFirstParty && !transactionScoped)
+      registerOwnedSchemaWriteOpener(schemaWriteTransaction);
+
     return {
       transactions: {
         async transaction<T>(
@@ -3088,7 +3270,8 @@ function buildPostgresEngineProfileInternal(
               }
             : undefined;
 
-          return openCommittingTransaction(txConfig, async (tx) => {
+          const releases = !defersNativeHandle(options);
+          return openCommittingTransaction(txConfig, releases, async (tx) => {
             const { backend: txBackend, drainAndClose } =
               bindTransactionBackend(
                 tx,
@@ -3132,54 +3315,12 @@ function buildPostgresEngineProfileInternal(
           });
         },
 
-        adoptTransaction(externalTx: AnyPgTransaction): TransactionBackend {
-          // #134: cross-store atomicity is unsafe without real rollback —
-          // the caller's relational write on `externalTx` *would* still
-          // commit even though the graph write could not be undone. Refuse
-          // loudly rather than silently degrade.
-          if (!capabilities.execution.interactiveTransactions) {
-            throw new ConfigurationError(
-              "Cross-store atomicity is unavailable on this Postgres backend: " +
-                "its driver does not support transactions (drizzle-orm/neon-http, " +
-                "Cloudflare D1). Adopting an external transaction here would let " +
-                "the caller's relational write commit with no way to roll back " +
-                "the graph write. Use a node-postgres or neon-serverless " +
-                "(Pool/WebSocket) connection for cross-store transactions.",
-              {
-                backend: "postgres",
-                capability: "execution.interactiveTransactions",
-                supportsInteractiveTransactions: false,
-              },
-            );
-          }
-          assertAdoptedDialect(
-            externalTx,
-            isPostgresTransactionHandle,
-            "postgres",
-          );
-          assertNativeAdoptionLive(
-            postgresNativeHandle(externalTx, serializedResource),
-          );
-          // The caller owns BEGIN/COMMIT/ROLLBACK via its own
-          // `db.transaction(...)`. We adopt the literal `tx` client and run
-          // pure DML on it — no transaction is opened or closed here, and no
-          // DDL is emitted inside the caller's business transaction.
-          //
-          // Statements still serialize onto the pinned connection, but the queue
-          // is never closed: only the caller knows when their transaction ends,
-          // so it is on them to await every graph write before committing.
-          // `false` regardless of this profile's own first-party standing:
-          // the caller opened this transaction, its lifetime is not one
-          // TypeGraph has audited, and it must not qualify for the
-          // dialect-derivation fallback or the lazy schema-fence lease.
-          // Each member holds its admission from its first statement to its
-          // last (`holdBindingMembers`).
-          const adopted = bindTransactionBackend(externalTx, false).backend;
-          return carryAtomicMutationSessionRegistration(
-            adopted,
-            holdBindingMembers(adopted),
-          );
-        },
+        adoptTransaction:
+          transactionScoped ?
+            publicAdoptTransaction
+          : registerStoreAdopter(publicAdoptTransaction, (externalTx) =>
+              adoptTransaction(externalTx, true),
+            ),
 
         ...(capabilities.execution.interactiveTransactions ?
           {
@@ -3477,19 +3618,7 @@ function buildPostgresEngineProfileInternal(
           }
         : {}),
 
-        async schemaWriteTransaction<T>(
-          graphId: string,
-          fn: (tx: SchemaWriteTransactionBackend) => Promise<T>,
-          options?: InternalSchemaWriteTransactionOptions,
-        ): Promise<T> {
-          // The callback's `executeSchemaDdl` forwards whatever SQL it is
-          // given: it releases control of the transaction, unless the caller
-          // is TypeGraph sending only DDL it generated.
-          const ownDdl = sendsOwnSchemaDdl(options);
-          return runSchemaWriteTransaction(graphId, (target) =>
-            fn(ownDdl ? target : resolveRawSqlReleasingView(target)),
-          );
-        },
+        schemaWriteTransaction,
       },
 
       fence: {
@@ -3776,6 +3905,26 @@ function getSerializedPostgresClient(db: AnyPgDatabase): object | undefined {
   if (!hasFunctionProperty(candidate, "query")) return undefined;
   if (isSingleConnectionPgPool(candidate)) return client;
   return isBarePgClient(candidate) ? client : undefined;
+}
+
+/**
+ * Whether `db` runs over a pool capped at one connection. Its statements share
+ * that connection, but a transaction checks it out: nothing else reaches it
+ * until the transaction ends, which is what an atomic batch needs. A bare
+ * client has no checkout, so another call's statement could land between a
+ * batch's `BEGIN` and `COMMIT`.
+ */
+function isSingleConnectionPool(db: AnyPgDatabase): boolean {
+  const client: unknown = (db as Readonly<{ $client?: unknown }>).$client;
+  if (typeof client === "function") {
+    return isSingleConnectionCallablePgClient(client);
+  }
+  return (
+    typeof client === "object" &&
+    client !== null &&
+    hasFunctionProperty(client, "query") &&
+    isSingleConnectionPgPool(client)
+  );
 }
 
 /** Whether a `pg`-shaped client is a pool whose only connection is shared. */
@@ -4731,9 +4880,7 @@ function createPostgresOperationHelpers(
       mode: PostgresTableDrainMode;
       useBundledNowait: boolean;
       optimisticFallbackMode:
-        | "share"
-        | "share-row-exclusive"
-        | "access-exclusive";
+        "share" | "share-row-exclusive" | "access-exclusive";
       operation: string;
       siteName: string;
       savepointName: string;
@@ -5317,7 +5464,7 @@ function createPostgresOperationGroups(constants: PostgresOperationConstants) {
           },
           schemaFenceLockClause: schemaFenceInsertLockClause,
           nodeRowLocks: resolveNodeRowLockPlan(schemaFenceFusionPlan),
-          contributionMaterializer,
+          getContributionMaterializer: () => contributionMaterializer,
           fusion: {
             atomicProgramsAtTransactionScope: true,
             nodeProjectionInsertFusion: true,
@@ -6033,33 +6180,12 @@ function createTransactionBackend(
   // A marker confirmed by the root backend can be invisible to an older
   // transaction snapshot. Resolve assertions on this exact pinned session;
   // the bound materializer owns a cache that cannot leak across transactions.
-  const markerTable = portableSql.identifier(
+  const txContributionMaterializer = bindContributionReadSession(
+    options.contributionMaterializer,
     getTableName(options.contributionMaterializationsTable),
+    (query) => txExecutionAdapter.execute(query),
+    POSTGRES_CONTRIBUTION_MAT_TIMESTAMPS.decode,
   );
-  const txContributionMaterializer =
-    options.contributionMaterializer.bindReadSession(async (graphIds) => {
-      if (graphIds.length === 0) return [];
-      const rows =
-        await txExecutionAdapter.execute<RawContributionMaterializationRow>(
-          portableSql`
-          SELECT graph_id AS "graphId", logical_name AS "logicalName",
-            owner, table_name AS "tableName", signature,
-            materialized_at AS "materializedAt",
-            last_attempted_at AS "lastAttemptedAt",
-            last_error AS "lastError"
-          FROM ${markerTable} WHERE graph_id IN (${portableSql.join(
-            graphIds.map((graphId) => portableSql`${graphId}`),
-            portableSql`, `,
-          )})
-        `,
-        );
-      return rows.map((row) =>
-        mapContributionMaterializationRow(
-          row,
-          POSTGRES_CONTRIBUTION_MAT_TIMESTAMPS.decode,
-        ),
-      );
-    });
   const txOperationBackend: InternalOperationBackend = options.factory({
     observeEdgeInsertAbort(error) {
       const native = resolveNativeTransactionState(backend);
@@ -6087,10 +6213,6 @@ function createTransactionBackend(
       : undefined,
     self: () => txOperationBackend,
   });
-  // The session's driver adapters admit every physical statement through the
-  // transaction's own execution (`transaction-execution.ts`), minted pending
-  // with the session and bound here to this backend's lazy state for the gate.
-  bindTransactionSession(session, txOperationBackend);
   const backend =
     options.isFirstParty ?
       markFirstPartyFactory(txOperationBackend)
@@ -6099,10 +6221,14 @@ function createTransactionBackend(
     registerDriverSavepointScope(backend, enterDriverScope);
   }
   registerSavepointGuard(backend, guardSavepoint);
-  recordNativeTransactionHandle(
+  // The session's driver adapters admit every physical statement through the
+  // transaction's own execution (`transaction-execution.ts`), minted pending
+  // with the session and bound here to this backend's lazy state for the gate.
+  const pinnedOpen = recordNativeTransactionHandle(
     backend,
     postgresNativeHandle(options.db, options.serializedResource),
   );
+  bindTransactionSession(session, txOperationBackend, pinnedOpen);
   registerBundledTransactionBackend(backend);
 
   if (sessionAtomicBatchAdapter !== undefined) {

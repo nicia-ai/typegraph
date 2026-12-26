@@ -17,6 +17,7 @@ import {
   isBackendDerivedFrom,
   projectGraphBackend,
 } from "../backend/derive-backend";
+import { hasFactoryCommandGroup } from "../backend/lazy-backend";
 import {
   executeOwnedSavepointCleanup,
   resolveDriverSavepointScope,
@@ -84,6 +85,7 @@ import {
 import {
   assertTransactionSessionOpen,
   closeOperationUnit,
+  createOperationLayer,
   enterOperation,
   markOperationEffectApplied,
   openAttemptUnit,
@@ -104,22 +106,19 @@ import {
   withSessionOpener,
 } from "./operation-scope";
 import {
-  allocateRecordedCommit,
   createRecordedGraphLockMemo,
+  ensureCaptureIsolationEvidence,
+  graphLockReportsIsolation,
+  holdsRecordedGraphWriteLock,
   lockRecordedGraphWrite,
+  owesCaptureIsolationEvidence,
   type RecordedGraphLockMemo,
 } from "./recorded-capture/clock";
 import {
   entityKey,
-  flushEdges,
-  flushIdentityAssertions,
-  flushIdentityTransitions,
-  flushNodes,
+  flushRecordedGraph,
   queryConnectedEdgeIds,
-  type TouchedEdge,
   type TouchedEntity,
-  type TouchedIdentityAssertion,
-  type TouchedNode,
 } from "./recorded-capture/flush";
 import {
   assertCapturableBackend,
@@ -135,6 +134,8 @@ import {
   buildRecordedWriteMembers,
   buildRecordedWriteView,
   createRecordedWriteSurfaceSlot,
+  issueRecordedMembers,
+  recordedWriteMemberKeys,
   type RecordedWriteSurfaceSlot,
   resolveRecordedWriteSurface,
   type WriteMemberHooks,
@@ -151,6 +152,7 @@ export {
   ensureRevisionOriginsRelation,
   lockRecordedGraphDecision,
   lockRecordedGraphWrite,
+  lockRecordedGraphWriteOfAdoption,
   readNextRecordedRevision,
   readRecordedClock,
   readRevisionOrigin,
@@ -244,6 +246,10 @@ type RecordedCaptureSession = Readonly<{
   clearGraph: (graphId: string) => void;
   /** Whether identity transition notes for `graphId` are buffered for the flush. */
   hasIdentityTransitionNotes: (graphId: string) => boolean;
+  /** Whether this graph has touches or a requested revision awaiting flush. */
+  hasPendingGraphWrites: (graphId: string) => boolean;
+  /** Whether the scope must record a live effect before relinquishing capture. */
+  hasPendingLiveEffects: () => boolean;
   checkpoint: () => RecordedCaptureCheckpoint;
   restore: (checkpoint: RecordedCaptureCheckpoint) => void;
   flush: (
@@ -251,6 +257,7 @@ type RecordedCaptureSession = Readonly<{
     batchPointRead: BundleVerdictOf<typeof BATCH_POINT_READ>,
     schema: SqlSchema,
     ownsWriteLock: boolean,
+    holdsGraphWriteLock: (graphId: string) => Promise<boolean>,
   ) => Promise<RecordedFlushInstants>;
 }>;
 
@@ -260,14 +267,16 @@ type RecordedCaptureCheckpoint = Readonly<{
   identityTransitionNotes: readonly IdentityTransitionNote[];
 }>;
 
-/** Whether a capture checkpoint holds nothing a flush would write. */
-function isEmptyCaptureCheckpoint(
-  checkpoint: RecordedCaptureCheckpoint,
-): boolean {
+/** Whether the live capture or its checkpoint holds nothing a flush would write. */
+function isEmptyCapture({
+  touched,
+  forcedGraphRevisions,
+  identityTransitionNotes,
+}: RecordedCaptureCheckpoint): boolean {
   return (
-    checkpoint.touched.size === 0 &&
-    checkpoint.forcedGraphRevisions.size === 0 &&
-    checkpoint.identityTransitionNotes.length === 0
+    touched.size === 0 &&
+    forcedGraphRevisions.size === 0 &&
+    identityTransitionNotes.length === 0
   );
 }
 
@@ -457,6 +466,16 @@ export function withTransactionPreCommitHook<G extends GraphDef>(
   } as RecordedFlushOptions;
 }
 
+/**
+ * Whether the opener of a capture scope has already established that the
+ * session runs at an isolation capture admits (`"established"`: by a statement
+ * of its own, by the fence of the schema write it runs under, or because the
+ * transaction is read-only), or leaves the scope to take that evidence from
+ * its first graph lock (`"owed"`). A scope that owes it takes it before its
+ * first write and, for work no graph lock precedes, before its flush.
+ */
+type CaptureIsolation = "established" | "owed";
+
 export type RecordedTransactionScope = Readonly<{
   backend: OperationBackend;
   /**
@@ -622,6 +641,21 @@ function createRecordedCaptureSession(): RecordedCaptureSession {
       return identityTransitionNotes.some((note) => note.graphId === graphId);
     },
 
+    hasPendingGraphWrites(graphId: string): boolean {
+      if (sealed) throw recordedCaptureSealedError({});
+      if (forcedGraphRevisions.has(graphId)) return true;
+      for (const entity of touched.values()) {
+        if (entity.graphId === graphId) return true;
+      }
+      return false;
+    },
+
+    hasPendingLiveEffects(): boolean {
+      if (sealed) throw recordedCaptureSealedError({});
+      // A revision request alone has no live effect to leave unrecorded.
+      return touched.size > 0 || identityTransitionNotes.length > 0;
+    },
+
     checkpoint(): RecordedCaptureCheckpoint {
       if (sealed) throw recordedCaptureSealedError({});
       return {
@@ -636,7 +670,7 @@ function createRecordedCaptureSession(): RecordedCaptureSession {
         // Nothing was pending when the checkpoint was taken, so everything
         // the flush wrote history for lies inside the rolled-back savepoint
         // and the engine discarded it with the live writes: no state is lost.
-        if (isEmptyCaptureCheckpoint(checkpoint)) return;
+        if (isEmptyCapture(checkpoint)) return;
         throw recordedCaptureSealedError({});
       }
       touched.clear();
@@ -654,6 +688,7 @@ function createRecordedCaptureSession(): RecordedCaptureSession {
       batchPointRead: BundleVerdictOf<typeof BATCH_POINT_READ>,
       schema: SqlSchema,
       ownsWriteLock: boolean,
+      holdsGraphWriteLock: (graphId: string) => Promise<boolean>,
     ): Promise<RecordedFlushInstants> {
       if (sealed) {
         throw new ConfigurationError(
@@ -671,9 +706,11 @@ function createRecordedCaptureSession(): RecordedCaptureSession {
       // does not block its own work.
       sealed = true;
       if (
-        touched.size === 0 &&
-        forcedGraphRevisions.size === 0 &&
-        identityTransitionNotes.length === 0
+        isEmptyCapture({
+          touched,
+          forcedGraphRevisions,
+          identityTransitionNotes,
+        })
       )
         return new Map();
       const recordedByGraph = new Map<string, RecordedGraphFlushResult>();
@@ -689,60 +726,23 @@ function createRecordedCaptureSession(): RecordedCaptureSession {
         if (!byGraph.has(graphId)) byGraph.set(graphId, []);
       }
       for (const [graphId, entities] of byGraph) {
-        const recordedCommit = await allocateRecordedCommit(
-          target,
-          schema,
-          graphId,
-          ownsWriteLock,
-          undefined,
-          true,
-        );
         const graphNotes = notesByGraph.get(graphId) ?? [];
+        const recordedCommit = await flushRecordedGraph(
+          target,
+          batchPointRead,
+          schema,
+          {
+            graphId,
+            entities,
+            identityTransitions: graphNotes,
+            holdsGraphWriteLock: await holdsGraphWriteLock(graphId),
+            ownsWriteLock,
+          },
+        );
         recordedByGraph.set(graphId, {
           recordedAt: recordedCommit.instant,
           identityTransitions: graphNotes.length,
         });
-        const nodes = entities.filter(
-          (entity): entity is TouchedNode => entity.entity === "node",
-        );
-        const edges = entities.filter(
-          (entity): entity is TouchedEdge => entity.entity === "edge",
-        );
-        const identityAssertions = entities.filter(
-          (entity): entity is TouchedIdentityAssertion =>
-            entity.entity === "identity",
-        );
-        await flushNodes(
-          target,
-          batchPointRead,
-          schema,
-          graphId,
-          nodes,
-          recordedCommit.revision,
-        );
-        await flushEdges(
-          target,
-          batchPointRead,
-          schema,
-          graphId,
-          edges,
-          recordedCommit.revision,
-        );
-        await flushIdentityAssertions(
-          target,
-          schema,
-          graphId,
-          identityAssertions,
-          recordedCommit.revision,
-        );
-        await flushIdentityTransitions(
-          target,
-          schema,
-          graphId,
-          graphNotes,
-          recordedCommit.revision,
-          recordedCommit.recordedAt,
-        );
       }
       touched.clear();
       forcedGraphRevisions.clear();
@@ -1246,15 +1246,7 @@ export function hasPendingRecordedGraphWrites(
   entry: OperationEntry,
   graphId: string,
 ): boolean {
-  const session = liveCaptureSession(entry);
-  if (session === undefined) return false;
-  const checkpoint = session.checkpoint();
-  return (
-    checkpoint.forcedGraphRevisions.has(graphId) ||
-    [...checkpoint.touched.values()].some(
-      (entity) => entity.graphId === graphId,
-    )
-  );
+  return liveCaptureSession(entry)?.hasPendingGraphWrites(graphId) ?? false;
 }
 
 /**
@@ -1476,32 +1468,17 @@ function createRecordedTransactionBackend(
   schema: SqlSchema,
   owner: TransactionSession,
   surfaceSlot: RecordedWriteSurfaceSlot | undefined,
+  heldBinding: object | undefined,
+  isolation: CaptureIsolation,
 ): Readonly<{ overlay: OperationBackend; binding: RecordedSessionBinding }> {
   // One advisory-lock round trip per graph per transaction: the memo is
   // the binding's, so a lock path taken through any operation of the bound
   // session dedupes against the same single-flight promises — including
   // concurrent same-transaction writers.
-  const graphLocks = createRecordedGraphLockMemo(owner);
-
-  async function lockGraph(graphId: string): Promise<void> {
-    await lockRecordedGraphWrite(target, graphId, graphLocks);
-  }
-
-  async function lockGraphs(
-    params: readonly Readonly<{ graphId: string }>[],
-  ): Promise<void> {
-    // Codepoint sort, NOT localeCompare: every process must acquire
-    // multi-graph locks in the same order, and locale-sensitive collation
-    // varies with the host's ICU configuration — two processes sorting the
-    // same ids differently would take the same lock pair in opposite
-    // orders and deadlock.
-    const graphIds = [
-      ...new Set(params.map((parameter) => parameter.graphId)),
-    ].toSorted();
-    for (const graphId of graphIds) {
-      await lockRecordedGraphWrite(target, graphId, graphLocks);
-    }
-  }
+  const graphLocks = createRecordedGraphLockMemo(
+    owner,
+    isolation === "established",
+  );
 
   // The per-member "did this write actually change a row" decision, and the
   // member enumeration it covers, live in `write-touch.ts` — shared with the
@@ -1514,43 +1491,93 @@ function createRecordedTransactionBackend(
     touchEdge: session.touchEdge,
     touchIdentity: session.touchIdentityAssertion,
   };
-  const hooks: WriteMemberHooks = {
-    beforeOne: async (graphId) => {
-      session.assertOpen();
-      await lockGraph(graphId);
-    },
-    beforeMany: async (params) => {
-      session.assertOpen();
-      await lockGraphs(params);
-    },
-    connectedEdgeIdsForHardDelete: (params) =>
-      queryConnectedEdgeIds(target, schema, params),
-  };
-
   // A Store's unmutated bundled base has a long-lived write surface: this
   // transaction gets a view of it carrying this transaction's state, and the
   // members the view hands out. Any other base builds its members for this
   // transaction, as before; both run the same member functions.
   const surface =
     surfaceSlot === undefined ? undefined : (
-      resolveRecordedWriteSurface(surfaceSlot, target)
+      resolveRecordedWriteSurface(surfaceSlot, target, heldBinding)
     );
-  const overlayMembers =
+  // A reusable held binding proved its exact gate and frozen command port
+  // in resolveRecordedWriteSurface. A direct gate needs a factory-owned
+  // port. Snapshot configurable ports before any call can run.
+  const commandBinding =
+    (
+      surface !== undefined &&
+      (heldBinding !== undefined || hasFactoryCommandGroup(target))
+    ) ?
+      "deferred"
+    : "snapshot";
+  // Discover a custom surface once when the binding opens, just as the
+  // reusable surface does for a factory. Only the delegate changes per call.
+  const bindingSurface =
     surface === undefined ?
       {
-        capabilities: target.capabilities,
-        ...rawWriteGuards(target, "tx.backend"),
-        ...buildRecordedWriteMembers(target, sink, hooks),
-        commands: buildRecordedCommandsPort(target, sink, hooks),
+        guards: rawWriteGuards(target, "tx.backend"),
+        keys: recordedWriteMemberKeys(target),
       }
-    : buildRecordedWriteView(surface, { target, sink, hooks });
-  // The surface is `owner`'s alone: an operation another copy of TypeGraph
-  // opens over it re-enters `owner` at the runtime port
-  // (`portOperationEntry`), so its recorded writes reach this binding.
-  const overlay = deriveBackend(
-    target,
-    sessionSurfaceMembers(owner, overlayMembers),
-  );
+    : undefined;
+  function bindHooks(delegate: OperationBackend): WriteMemberHooks {
+    async function lockGraph(graphId: string): Promise<void> {
+      await lockRecordedGraphWrite(delegate, graphId, graphLocks);
+    }
+
+    async function lockGraphs(
+      params: readonly Readonly<{ graphId: string }>[],
+    ): Promise<void> {
+      // Codepoint sort, NOT localeCompare: every process must acquire
+      // multi-graph locks in the same order, and locale-sensitive collation
+      // varies with the host's ICU configuration — two processes sorting the
+      // same ids differently would take the same lock pair in opposite
+      // orders and deadlock.
+      const graphIds = [
+        ...new Set(params.map((parameter) => parameter.graphId)),
+      ].toSorted();
+      for (const graphId of graphIds) {
+        await lockRecordedGraphWrite(delegate, graphId, graphLocks);
+      }
+    }
+
+    return {
+      beforeOne: async (graphId) => {
+        session.assertOpen();
+        await lockGraph(graphId);
+      },
+      beforeMany: async (params) => {
+        session.assertOpen();
+        await lockGraphs(params);
+      },
+      connectedEdgeIdsForHardDelete: (params) =>
+        queryConnectedEdgeIds(delegate, schema, params),
+    };
+  }
+
+  const overlay = createOperationLayer(target, (delegate, dispatch) => {
+    const hooks = bindHooks(delegate);
+    const state = { target: delegate, sink, hooks };
+    const overlayMembers =
+      surface === undefined ?
+        {
+          capabilities: delegate.capabilities,
+          ...requireDefined(bindingSurface).guards,
+          ...buildRecordedWriteMembers(
+            requireDefined(bindingSurface).keys,
+            delegate,
+            sink,
+            hooks,
+          ),
+          commands: buildRecordedCommandsPort(delegate, sink, hooks),
+        }
+      : dispatch === "collection" && commandBinding === "deferred" ?
+        issueRecordedMembers(surface, state)
+      : buildRecordedWriteView(surface, state, commandBinding);
+    // The surface is owner's alone, including when another copy re-enters it.
+    return deriveBackend(
+      delegate,
+      sessionSurfaceMembers(owner, overlayMembers),
+    );
+  });
   return {
     overlay,
     binding: {
@@ -1607,6 +1634,8 @@ export function createRecordedTransactionScope<
   // The Store's long-lived recorded write surfaces. Absent, every
   // transaction builds its own write members.
   surfaceSlot?: RecordedWriteSurfaceSlot,
+  heldBinding?: object,
+  isolation: CaptureIsolation = "established",
 ): RecordedTransactionScope {
   const flushTarget: OperationBackend = operation.backend;
   if (flushTarget !== target && !isBackendDerivedFrom(flushTarget, target)) {
@@ -1632,6 +1661,8 @@ export function createRecordedTransactionScope<
     resolvedSchema,
     owner,
     surfaceSlot,
+    heldBinding,
+    isolation,
   );
   bindRecordedSession(owner, binding);
   const graphLocks = requireDefined(binding.capture).graphLocks;
@@ -1677,32 +1708,35 @@ export function createRecordedTransactionScope<
     captureCheckpoint,
   );
   joining = false;
-  // Whether the scope holds captured writes a flush has not recorded yet: a
-  // touched row or an identity transition. A revision request alone wrote
-  // nothing, so a flush that never records it leaves no live row unrecorded.
-  const holdsUnflushedCapture = (): boolean => {
-    if (flushed) return false;
-    const pending = session.checkpoint();
-    return (
-      pending.touched.size > 0 || pending.identityTransitionNotes.length > 0
-    );
-  };
+  const holdsUnflushedCapture = (): boolean =>
+    !flushed && session.hasPendingLiveEffects();
   return {
     backend: overlay,
     async flush(): Promise<RecordedFlushInstants> {
       const unflushed = holdsUnflushedCapture();
+      // Work a graph lock did not precede (a revision request, an identity
+      // note) still allocates the clock: it needs the evidence too.
+      const owesIsolation =
+        !flushed &&
+        owesCaptureIsolationEvidence(flushTarget, graphLocks) &&
+        !isEmptyCapture(session.checkpoint());
       flushed = true;
       unregisterCheckpoint();
       // By flush time the live write has committed within this transaction, so a
       // missing-table error can only be a recorded relation — surface it as the
       // typed precondition the constructor gate could not check.
       try {
+        if (owesIsolation) {
+          await ensureCaptureIsolationEvidence(flushTarget, graphLocks);
+        }
         return await withRecordedRelationsPrecondition(
           session.flush(
             flushTarget,
             batchPointRead,
             resolvedSchema,
             ownsWriteLock,
+            (graphId) =>
+              holdsRecordedGraphWriteLock(owner, graphId, graphLocks),
           ),
           { dialect: flushTarget.dialect, surface: "capture-flush" },
         );
@@ -1742,6 +1776,42 @@ function doomUnflushedCapture(
   }
 }
 
+/**
+ * How a capture unit that opened its transaction learns the session's
+ * isolation. The requested isolation is no evidence: the server's default can
+ * differ from it. When the unit's writes all take the graph lock through the
+ * scope (`locksThroughScope`) and that lock reports the isolation, the lock is
+ * the evidence and nothing is sent here: a transaction that writes nothing
+ * pays nothing, and one that writes is refused at its first write, which
+ * leaves nothing behind because the unit rolls back. Any other unit is judged
+ * here, before its first statement.
+ */
+async function openingCaptureIsolation(
+  target: OperationBackend,
+  locksThroughScope: boolean,
+): Promise<CaptureIsolation> {
+  if (locksThroughScope && graphLockReportsIsolation(target)) return "owed";
+  await assertRecordedCaptureTransactionIsolation(target);
+  return "established";
+}
+
+/**
+ * Establishes, before a call that writes without taking the graph lock through
+ * its capture scope first (`tx.clear()`), that the scope's session runs at an
+ * isolation capture admits. No statement when a lock already reported it, and
+ * none for an operation no capture scope is bound to.
+ */
+export async function ensureRecordedCaptureIsolation(
+  entry: OperationEntry,
+): Promise<void> {
+  const graphLocks = recordedGraphLockMemoOf(entry);
+  if (graphLocks === undefined) return;
+  await ensureCaptureIsolationEvidence(
+    operationEntryControl(entry),
+    graphLocks,
+  );
+}
+
 async function runCapturedAutocommit<T>(
   backend: GraphBackend,
   schema: SqlSchema | undefined,
@@ -1762,7 +1832,8 @@ async function runCapturedAutocommit<T>(
         holdRecordedGraphCapture(operationSession(operation).native, graphId)
       );
     try {
-      await assertRecordedCaptureTransactionIsolation(target);
+      // Every member an autocommitted write calls takes the graph lock first.
+      const isolation = await openingCaptureIsolation(target, true);
       // The bundled transaction opened BEGIN IMMEDIATE, so it owns the writer slot.
       const scope = createRecordedTransactionScope(
         operation,
@@ -1771,6 +1842,8 @@ async function runCapturedAutocommit<T>(
         schema,
         true,
         surfaceSlot,
+        undefined,
+        isolation,
       );
       try {
         const result = await fn(scope.backend);
@@ -1790,15 +1863,14 @@ export function createRecordedBackend(
   backend: GraphBackend,
   schema?: SqlSchema,
   graphId?: string,
+  // One slot covers both ways the Store opens capture, including adoption.
+  surfaceSlot = createRecordedWriteSurfaceSlot(),
 ): GraphBackend {
   assertCapturableBackend(backend);
   // Resolved ONCE, here, into a closure local threaded to every capture path
   // this overlay opens (ruling B8 spec item 2): the autocommit-wrapped single
   // write below and the multi-statement `transaction` override further down.
   const batchPointRead = batchPointReadVerdict(backend);
-  // This Store's long-lived recorded write surfaces, one per bundled base
-  // shape, shared by every transaction this overlay opens.
-  const surfaceSlot = createRecordedWriteSurfaceSlot();
   const capture = <T>(
     fn: (target: OperationBackend) => Promise<T>,
   ): Promise<T> =>
@@ -1847,10 +1919,13 @@ export function createRecordedBackend(
                 graphId,
               );
             }
-            await assertRecordedCaptureTransactionIsolation(
-              operation.backend,
-              backendOptions,
-            );
+            const isolation =
+              readOnly ? "established" : (
+                await openingCaptureIsolation(
+                  operation.backend,
+                  body === "typegraph",
+                )
+              );
             const scope = createRecordedTransactionScope(
               operation,
               held,
@@ -1858,6 +1933,8 @@ export function createRecordedBackend(
               schema,
               !readOnly,
               surfaceSlot,
+              undefined,
+              isolation,
             );
             return { statements: scope.backend, binding: { operation, scope } };
           },

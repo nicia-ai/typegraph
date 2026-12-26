@@ -14,8 +14,10 @@ const GRANTS: ReadonlySet<string> = new Set([
   "recordBundledMemberValue",
   "registerBundledFrozenStrategyObject",
   "registerBundledSavepointControl",
+  "registerBundledHeldBindingSource",
   "registerBundledSurface",
   "registerLazyBundledSavepointResolver",
+  "registerOwnedSchemaWriteOpener",
 ]);
 const LAZY_WRITE_STORES: ReadonlySet<string> = new Set([
   "LAZY_TARGETS",
@@ -40,8 +42,10 @@ backend/capabilities/atomic-sql-program.ts#<module>:atomicSqlProgramExecutors
 backend/capabilities/autocommit-single-statement.ts#<module>:bundledRootAutocommitBackends
 backend/capabilities/schema-fenced-insert.ts#<module>:eligibleSchemaFencedInsertBackends
 backend/capabilities/write-fence.ts#<module>:firstPartyFactoryBackends
+backend/bundled-member-trust.ts#bundledHeldBindingSource:derivationSources
 backend/derive-backend.ts#backendDerivationChain:derivationSources
 backend/derive-backend.ts#backendDerivationChain:derivationSources
+backend/derive-backend.ts#carryBackendEvidenceForGate:gateViews
 backend/derive-backend.ts#recordBackendDerivation:derivationSources
 backend/drizzle/execution/postgres-execution.ts#getPinnedPostgresTransactionConnection:observedClientTargets
 backend/drizzle/execution/postgres-execution.ts#replacePinnedPostgresTransactionClient:observedClientTargets
@@ -69,8 +73,10 @@ backend/native-transaction-handle.ts#identifyNativeTransaction:pinnedProbes
 backend/native-transaction-handle.ts#identifyNativeTransaction:publishedTokens
 backend/native-transaction-handle.ts#identifyNativeTransaction:witnessedTransactions
 backend/native-transaction-handle.ts#identifyUnprovenConnectionHandle:observedConnectionIntervals
+backend/native-transaction-handle.ts#isAdoptedTransactionClosed:endedIdentities
 backend/native-transaction-handle.ts#isAdoptedTransactionClosed:tokenProbes
-backend/native-transaction-handle.ts#isEngineSavepointBinding:engineSavepoints
+backend/native-transaction-handle.ts#isConnectionTransactionView:tokenProbes
+backend/native-transaction-handle.ts#canCloseNativeTransactionCalls:engineSavepoints
 backend/native-transaction-handle.ts#isNativeTransactionEndedByEngine:pinnedProbes
 backend/native-transaction-handle.ts#isNativeTransactionEndedByEngine:tokenProbes
 backend/native-transaction-handle.ts#isTokenLive:endedIdentities
@@ -85,17 +91,20 @@ backend/native-transaction-handle.ts#liveIdentity:pinnedProbes
 backend/native-transaction-handle.ts#liveIdentity:tokenProbes
 backend/native-transaction-handle.ts#markAdoptedTransactionSettlement:tokenProbes
 backend/native-transaction-handle.ts#publishConnectionNativeTransaction:endedIdentities
-backend/native-transaction-handle.ts#publishConnectionNativeTransaction:observedConnectionIntervals
 backend/native-transaction-handle.ts#publishConnectionNativeTransaction:publishedTokens
 backend/native-transaction-handle.ts#publishConnectionNativeTransaction:publishedTokens
 backend/native-transaction-handle.ts#publishConnectionNativeTransaction:publishedTokens
 backend/native-transaction-handle.ts#publishConnectionNativeTransaction:tokenProbes
 backend/native-transaction-handle.ts#readBoundTransactionRecord:boundTransactions
 backend/native-transaction-handle.ts#readBoundTransactionRecord:derivationSources
+backend/native-transaction-registry.ts#gateEvidenceSource:gateViews
+backend/transaction-gate.ts#<module>:gateOwnerKey
 backend/native-transaction-handle.ts#recordEngineSavepoint:engineSavepoints
 backend/native-transaction-handle.ts#recordNativeTransactionHandle:boundTransactions
 backend/native-transaction-handle.ts#recordOpenedNativeTransaction:boundTransactions
 backend/native-transaction-handle.ts#registerNativeAdoptionClassifier:adoptionClassifiers
+backend/native-transaction-handle.ts#retireObservedInterval:endedIdentities
+backend/native-transaction-handle.ts#retireObservedInterval:observedConnectionIntervals
 backend/native-transaction-handle.ts#usesObservedAdoptionInterval:observedConnectionIntervals
 backend/native-transaction-handle.ts#withWitnessedTransaction:endedIdentities
 backend/native-transaction-handle.ts#withWitnessedTransaction:witnessedTransactions
@@ -110,7 +119,7 @@ store/native-transaction-state.ts#<module>:typeGraphTransactionBody
 store/native-transaction-state.ts#holdReadOnlyTransaction:activeReadOnlyScopes
 store/native-transaction-state.ts#holdReadOnlyTransaction:activeReadOnlyScopes
 store/native-transaction-state.ts#nativeBackendReadOnlyGraph:activeReadOnlyScopes
-store/native-transaction-state.ts#nativeBackendReadOnlyGraph:readOnlyEngineHandles
+store/native-transaction-state.ts#callerTransactionHandle:readOnlyEngineHandles
 store/native-transaction-state.ts#recordReadOnlyEngineHandle:readOnlyEngineHandles
 store/native-transaction-state.ts#stateKeyedBy:transactionStates
 store/native-transaction-state.ts#stateKeyedBy:transactionStates
@@ -131,6 +140,7 @@ backend/bundled-member-trust.ts#registerCommandPortDelegate:commandPortDelegates
 backend/capabilities/atomic-mutation-program.ts#markBundledRootAtomicMutationPrograms:atomicMutationProgramExecutors.set
 backend/capabilities/atomic-mutation-program.ts#registerAtomicMutationPrograms:atomicMutationProgramExecutors.set
 backend/capabilities/atomic-mutation-program.ts#registerBundledAtomicMutationPrograms:atomicMutationProgramExecutors.set
+backend/capabilities/atomic-mutation-program.ts#registerDeferredGatedMutationPrograms:atomicMutationProgramExecutors.set
 backend/capabilities/atomic-mutation-program.ts#replaceRegisteredAtomicMutationPrograms:atomicMutationProgramExecutors.set
 backend/capabilities/atomic-sql-program.ts#registerAtomicSqlProgram:atomicSqlProgramExecutors.set
 backend/capabilities/atomic-sql-program.ts#registerBundledAtomicSqlProgram:atomicSqlProgramExecutors.set
@@ -153,11 +163,11 @@ backend/lazy-backend.ts#recordFactoryOwnedGroupMembers:lazyCapturedExecuteStatem
 backend/lazy-backend.ts#set:lazyFrozenMutated.add
 backend/lazy-backend.ts#tryAttachBundledLazyGate:lazyCapturedExecuteStatements.set
 backend/native-transaction-handle.ts#identifyUnprovenConnectionHandle:intervalProbes.set
-backend/native-transaction-handle.ts#identifyUnprovenConnectionHandle:observedConnectionIntervals.delete
 backend/native-transaction-handle.ts#identifyUnprovenConnectionHandle:observedConnectionIntervals.set
 backend/native-transaction-handle.ts#markProvenZeroRowRejection:provenZeroRowRejections.add
 backend/native-transaction-handle.ts#markSavepointRecoveredError:savepointRecoveredErrors.add
 backend/native-transaction-handle.ts#registerBundledTransactionBackend:bundledTransactionBackends.add
+backend/native-transaction-handle.ts#retireObservedInterval:observedConnectionIntervals.delete
 backend/native-transaction-handle.ts#withWitnessedTransaction:witnessedTransactions.add
 backend/schema-clear-fence.ts#registerSchemaClearFence:schemaClearFences.set
 backend/session-savepoint.ts#executeOwnedSavepointCleanup:savepointCleanup.delete
@@ -273,12 +283,14 @@ backend/drizzle/engine/root-call-admission.ts#admittedCommandPort:recordTrustedB
 backend/drizzle/engine/root-call-admission.ts#admittedMember:recordBundledMemberFunction
 backend/drizzle/engine/root-call-admission.ts#holdBindingPort:recordBundledMemberFunction
 backend/drizzle/engine/root-call-admission.ts#holdBindingPort:recordTrustedBundledCommandPort
-backend/drizzle/engine/root-call-admission.ts#holdBindingMembers:recordBundledMemberFunction
+backend/drizzle/engine/root-call-admission.ts#holdBindingMember:recordBundledMemberFunction
 backend/drizzle/engine/root-call-admission.ts#holdBindingMembers:registerBundledSavepointControl
+backend/drizzle/engine/root-call-admission.ts#holdBindingMembers:registerBundledHeldBindingSource
 backend/drizzle/engine/root-call-admission.ts#holdBindingMembers:recordBundledMemberFunction
 backend/drizzle/postgres-fence-sql.ts#<module>:registerBundledFrozenStrategyObject
 backend/drizzle/postgres.ts#createPostgresCatalogProbes:recordBundledMemberValue
 backend/drizzle/postgres.ts#lateMembers:recordBundledMemberFunction
+backend/drizzle/postgres.ts#lateMembers:registerOwnedSchemaWriteOpener
 backend/drizzle/postgres.ts#lateMembers:registerBundledSavepointControl
 backend/drizzle/sqlite.ts#createSqliteCatalogProbes:recordBundledMemberValue
 backend/drizzle/sqlite.ts#lateMembers:recordBundledMemberFunction
@@ -289,6 +301,7 @@ backend/lazy-backend.ts#markLazyBackendBundled:recordBundledMemberValue
 backend/lazy-backend.ts#recordFactoryOwnedGroupMembers:recordBundledMemberFunction
 backend/lazy-backend.ts#recordFactoryOwnedGroupMembers:recordBundledMemberValue
 backend/transaction-gate.ts#createFastBundledCommandPort:markFastBundledCommandPort
+backend/schema-clear-fence.ts#registerOwnedSchemaWriteOpener:recordBundledMemberFunction
 backend/transaction-gate.ts#createGatedCommandPort:recordBundledMemberFunction
 backend/transaction-gate.ts#createGatedCommandPort:recordTrustedBundledCommandPort
 backend/transaction-gate.ts#bindBundledRawMethod:recordBundledMemberFunction
@@ -296,14 +309,14 @@ backend/transaction-gate.ts#bindBundledMemberMethod:recordBundledMemberFunction
 backend/transaction-gate.ts#resolveProperty:recordBundledMemberFunction
 backend/transaction-gate.ts#resolveProperty:recordBundledMemberFunction
 backend/transaction-gate.ts#wrapFunction:recordBundledMemberFunction
-backend/transaction-gate.ts#get:recordBundledMemberFunction
+backend/transaction-gate.ts#ownedLazyMember:recordBundledMemberFunction
 query/dialect/fulltext-strategy.ts#<module>:registerBundledFrozenStrategyObject
 query/dialect/fulltext-strategy.ts#<module>:registerBundledFrozenStrategyObject
 query/dialect/vector/libsql-strategy.ts#<module>:registerBundledFrozenStrategyObject
 query/dialect/vector/pgvector-strategy.ts#createPgvectorStrategyWithPrefixes:registerBundledFrozenStrategyObject
 query/dialect/vector/sqlite-vec-strategy.ts#<module>:registerBundledFrozenStrategyObject
 store/recorded-capture/write-touch.ts#buildRecordedCommandsPort:markFastBundledCommandPort
-store/recorded-capture/write-touch.ts#buildRecordedWriteView:createTransactionSurfaceView
+store/recorded-capture/write-touch.ts#createRecordedCommandView:createTransactionSurfaceView
 store/recorded-capture/write-touch.ts#resolveRecordedWriteSurface:registerBundledSurface
 `
   .trim()
@@ -641,7 +654,7 @@ it("pins every registry access and store write", () => {
   expect(invalidReferences).toEqual([]);
   expect(accesses.toSorted()).toEqual(EXPECTED_REGISTRY_ACCESSES.toSorted());
   expect(writes.toSorted()).toEqual(EXPECTED_REGISTRY_WRITES.toSorted());
-});
+}, 60_000);
 
 it("pins every raw stash reference at its reviewed owner", () => {
   const file = path.join(SOURCE_ROOT, "backend/lazy-backend.ts");

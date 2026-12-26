@@ -50,11 +50,11 @@ describe("schema-fenced generated edge batch SQL", () => {
     const rendered = new PgDialect().sqlToQuery(query);
     const statement = rendered.sql.toLowerCase();
 
-    expect(statement).toContain('with "schema_fence" as materialized');
+    expect(statement).toMatch(/^\s*with\s+"schema_fence" as materialized/u);
     expect(statement).toContain('"input_rows"');
     expect(statement).toContain('"locked_endpoints" as materialized');
     expect(statement).toContain("unnest(");
-    expect(statement).toContain('with ordinality as "ek"');
+    expect(statement).toContain('with ordinality as "listed"');
     expect(statement).toContain("cross join lateral");
     expect(statement).toContain('for key share of "endpoint"');
     expect(statement).not.toContain("order by");
@@ -164,7 +164,7 @@ describe("schema-fenced generated edge batch SQL", () => {
 
     expect(statement).toContain('"locked_endpoints" as materialized');
     expect(statement).toContain("unnest(");
-    expect(statement).toContain('with ordinality as "ek"');
+    expect(statement).toContain('with ordinality as "listed"');
     expect(statement).toContain("cross join lateral");
     expect(statement).toContain('for key share of "endpoint"');
     expect(statement).not.toContain("order by");

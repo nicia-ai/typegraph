@@ -44,13 +44,13 @@
  * TypeGraph calls and pass through no TypeGraph code, so they are never
  * refused: one issued while a unit is open runs inside its savepoint.
  */
-import { backendDerivationChain } from "../backend/derive-backend";
 import {
   isAdoptedTransactionClosed,
   type NativeHandle,
   resolveBoundTransactionHandle,
 } from "../backend/native-transaction-handle";
 import { takeOwnedSavepointCleanup } from "../backend/session-savepoint";
+import { isCapturedSyncFulfilledPromise } from "../backend/sync-promise";
 import {
   engineEndedRefusal,
   savepointUnitRefusal,
@@ -63,9 +63,11 @@ import {
   type SettledValues,
 } from "../utils/settle-all";
 import {
+  callerTransactionHandle,
   isNativeTransactionEnding,
   nativeReadOnlyWriteRefusal,
   type NativeTransactionState,
+  releaseNativeTransactionWork,
   resolveNativeTransactionState,
   resolveNativeTransactionStateOfHandle,
 } from "./native-transaction-state";
@@ -166,7 +168,9 @@ export function nativeTransactionStartRefusal(
     isNativeTransactionEnding(state) &&
     ((start.layer === "store" && start.root === undefined) ||
       engineKind === "adoption" ||
-      engineKind === "schema-write-adoption")
+      engineKind === "schema-write-adoption" ||
+      engineKind === "read" ||
+      engineKind === "call")
   ) {
     return new TransactionClosedError();
   }
@@ -296,22 +300,15 @@ async function inFlightAt<T>(
   inFlight: object[],
   at: object,
   run: () => Promise<T>,
+  owner?: NativeTransactionState,
 ): Promise<T> {
   inFlight.push(at);
   try {
     return await run();
   } finally {
     inFlight.splice(inFlight.lastIndexOf(at), 1);
+    if (owner !== undefined) releaseNativeTransactionWork(owner);
   }
-}
-
-/** {@link inFlightAt} at the exact handle object of `handle`. */
-function inFlightOn<T>(
-  inFlight: object[],
-  handle: NativeHandle,
-  run: () => Promise<T>,
-): Promise<T> {
-  return inFlightAt(inFlight, handle.handle, run);
 }
 
 /**
@@ -352,7 +349,7 @@ export function admitRootCall<T>(
   const refusal = engineStartRefusal(state, handle.handle, "call");
   const error = refusal ?? nativeReadOnlyWriteRefusal(state, writeOperation);
   if (error !== undefined) return Promise.reject(error);
-  return inFlightOn(state.engineCallsInFlight, handle, call);
+  return inFlightAt(state.engineCallsInFlight, handle.handle, call, state);
 }
 
 /**
@@ -377,7 +374,7 @@ export function admitRootSchemaWriteAdoption<T>(
     refusal ??
     nativeReadOnlyWriteRefusal(state, "backend.adoptSchemaWriteTransaction()");
   if (error !== undefined) return Promise.reject(error);
-  return inFlightOn(state.engineCallsInFlight, handle, adopt);
+  return inFlightAt(state.engineCallsInFlight, handle.handle, adopt, state);
 }
 
 /**
@@ -422,7 +419,7 @@ export function admitRootRead<T>(
   const refusal = engineStartRefusal(state, handle.handle, "read");
   const error = refusal ?? nativeReadOnlyWriteRefusal(state, writeOperation);
   if (error !== undefined) return Promise.reject(error);
-  return inFlightOn(state.engineReadsInFlight, handle, read);
+  return inFlightAt(state.engineReadsInFlight, handle.handle, read, state);
 }
 
 /**
@@ -459,16 +456,56 @@ export function admitBindingStatement<T>(
   statement: () => Promise<T>,
   query?: object,
 ): Promise<T> {
+  const start = bindingStatementStart(backend, query);
+  if (start === undefined) return statement();
+  if (start.refusal !== undefined) return Promise.reject(start.refusal);
+  return inFlightAt(start.inFlight, start.at, statement);
+}
+
+/**
+ * {@link admitBindingStatement} for a statement the driver finishes before
+ * `dispatch` returns: the same decision, thrown instead of rejected, and in
+ * flight for exactly the call. Preparation and logging may run caller code
+ * inside it, which is refused what it would be beside any running statement.
+ */
+export function dispatchBindingStatement<T>(
+  backend: object,
+  dispatch: () => T,
+  query?: object,
+): T {
+  const start = bindingStatementStart(backend, query);
+  if (start === undefined) return dispatch();
+  if (start.refusal !== undefined) throw start.refusal;
+  start.inFlight.push(start.at);
+  try {
+    return dispatch();
+  } finally {
+    start.inFlight.splice(start.inFlight.lastIndexOf(start.at), 1);
+  }
+}
+
+/**
+ * THE start decision of one statement of the transaction backend `backend`;
+ * `undefined` when it is bound over no caller's handle.
+ */
+function bindingStatementStart(
+  backend: object,
+  query: object | undefined,
+):
+  | Readonly<{ at: object; inFlight: object[]; refusal: Error | undefined }>
+  | undefined {
   const at = resolveBoundTransactionHandle(backend);
-  if (at === undefined) return statement();
+  if (at === undefined) return undefined;
   const state = resolveNativeTransactionState(backend);
-  const refusal = nativeTransactionStartRefusal(state, {
-    layer: "binding",
+  return {
     at,
-    cleanup: takeOwnedSavepointCleanup(query, backend, state),
-  });
-  if (refusal !== undefined) return Promise.reject(refusal);
-  return inFlightAt(state.bindingStatementsInFlight, at, statement);
+    inFlight: state.bindingStatementsInFlight,
+    refusal: nativeTransactionStartRefusal(state, {
+      layer: "binding",
+      at,
+      cleanup: takeOwnedSavepointCleanup(query, backend, state),
+    }),
+  };
 }
 
 /**
@@ -505,7 +542,12 @@ export function holdBindingCall(
     release();
     throw error;
   }
-  if (!(returned instanceof Promise)) {
+  // A synchronous member that has finished holds nothing: handing back its
+  // own promise keeps the evidence of that for the gate that called it.
+  if (
+    !(returned instanceof Promise) ||
+    isCapturedSyncFulfilledPromise(returned)
+  ) {
     release();
     return returned;
   }
@@ -534,24 +576,7 @@ export async function runRootSavepointUnit<T>(
   const state = resolveNativeTransactionStateOfHandle(handle);
   const refusal = engineStartRefusal(state, handle.handle, "unit");
   if (refusal !== undefined) throw refusal;
-  return inFlightOn(state.engineSavepointLevels, handle, open);
-}
-
-/**
- * The engines built over a caller's transaction whose every member is
- * admitted as a call of that transaction (`root-call-admission.ts`), by the
- * exact object `createSqlBackend` returns.
- */
-const ONE_CALL_AT_A_TIME_ROOTS = new WeakSet<object>();
-
-/**
- * Records `backend`, an engine whose members are admitted as calls of the
- * caller's transaction it was built over: a member other than a read
- * started beside another member is refused there. Called once, by
- * `createSqlBackend`, on the backend it returns.
- */
-export function markOneCallAtATimeRoot(backend: object): void {
-  ONE_CALL_AT_A_TIME_ROOTS.add(backend);
+  return inFlightAt(state.engineSavepointLevels, handle.handle, open);
 }
 
 /**
@@ -563,9 +588,7 @@ export function markOneCallAtATimeRoot(backend: object): void {
  * that may write runs its branches one after another where this is `false`.
  */
 export function rootAdmitsConcurrentCalls(backend: object): boolean {
-  return !backendDerivationChain(backend).some((link) =>
-    ONE_CALL_AT_A_TIME_ROOTS.has(link),
-  );
+  return callerTransactionHandle(backend) === undefined;
 }
 
 /**

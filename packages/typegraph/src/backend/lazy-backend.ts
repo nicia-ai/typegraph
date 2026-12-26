@@ -19,8 +19,10 @@
  * transaction context, before the object stops being extensible.
  */
 import { CompilerInvariantError } from "../errors";
+import { createIdentitySlot } from "../utils/identity-slot";
 import {
   type BundledExecuteStatementFunction,
+  bundledHeldBindingSource,
   recordBundledMemberFunction,
   recordBundledMemberValue,
   registerLazyBundledSavepointResolver,
@@ -91,10 +93,21 @@ export function lazyBackendExecution(backend: object): object | undefined {
   return state === undefined ? target[LAZY_EXECUTION] : state.execution;
 }
 
-const LAZY_TARGETS = nativeTransactionRegistry.lazyTargets as WeakMap<
-  object,
-  LazyTarget<unknown>
+// The target can reach its proxy through the transaction context. Keep
+// this cycle on the proxy itself. A long-lived WeakMap can promote the
+// entire binding through minor collections even after the caller drops it.
+const LAZY_TARGETS = nativeTransactionRegistry.lazyTargets as ReturnType<
+  typeof createIdentitySlot<LazyTarget<unknown>>
 >;
+
+// Reflect.set admits arbitrary receivers. A non-object cannot be a lazy
+// proxy, and testing it for a private field would throw.
+function lazyTargetOf(candidate: unknown): LazyTarget<unknown> | undefined {
+  return typeof candidate === "object" && candidate !== null ?
+      LAZY_TARGETS.get(candidate)
+    : undefined;
+}
+
 const LAZY_FROZEN_BUNDLED = nativeTransactionRegistry.lazyFrozenBundled;
 const LAZY_FROZEN_MUTATED = nativeTransactionRegistry.lazyFrozenMutated;
 const LAZY_FROZEN_EAGER_KEYS =
@@ -124,7 +137,7 @@ function isTargetMutated(target: LazyTarget<unknown>): boolean {
 function readLazyBundledExecuteStatement(
   backend: object,
 ): BundledExecuteStatementFunction | undefined {
-  const target = LAZY_TARGETS.get(backend);
+  const target = lazyTargetOf(backend);
   if (target === undefined || !isTargetBundled(target)) return undefined;
   const captured = LAZY_CAPTURED_EXECUTE_STATEMENTS.get(target);
   if (captured !== undefined) return captured;
@@ -154,7 +167,7 @@ function readLazyBundledExecuteStatement(
  * their own internal group members behind an already-gated atomic program.
  */
 export function readRawLazyMember(backend: object, key: string): unknown {
-  const target = LAZY_TARGETS.get(backend);
+  const target = lazyTargetOf(backend);
   if (target === undefined) return Reflect.get(backend, key, backend);
   const state = target[LAZY_STATE];
   if (state === undefined) return target[key];
@@ -165,7 +178,7 @@ const LAZY_RESOLVER_MODULE_TOKEN = Object.freeze({ module: "lazy-backend" });
 registerLazyBundledSavepointResolver(
   LAZY_RESOLVER_MODULE_TOKEN,
   (candidate) => {
-    const target = LAZY_TARGETS.get(candidate);
+    const target = lazyTargetOf(candidate);
     return target !== undefined && isTargetBundled(target);
   },
   readLazyBundledExecuteStatement,
@@ -234,7 +247,7 @@ export interface LazyBackendGateHandler<State extends object = object> {
  * enumerating or materializing any member group.
  */
 export function getLazyBackendShapeToken(backend: object): object | undefined {
-  const target = LAZY_TARGETS.get(backend);
+  const target = lazyTargetOf(backend);
   if (target === undefined) return undefined;
   return target[LAZY_STATE]?.meta?.resolveShapeToken(target);
 }
@@ -243,7 +256,7 @@ export function getLazyBackendShapeToken(backend: object): object | undefined {
 export function getAttachedLazyBackendGateState(
   backend: object,
 ): object | undefined {
-  const target = LAZY_TARGETS.get(backend);
+  const target = lazyTargetOf(backend);
   if (target === undefined) return undefined;
   return target[LAZY_STATE]?.gateState;
 }
@@ -258,7 +271,7 @@ export function getAttachedLazyBackendGateState(
 export function createDefinedMemberChecker(
   backend: object,
 ): (key: string) => boolean {
-  const target = LAZY_TARGETS.get(backend);
+  const target = lazyTargetOf(backend);
   if (target === undefined) {
     return (key: string) => Reflect.get(backend, key) !== undefined;
   }
@@ -315,7 +328,7 @@ export function createDefinedMemberChecker(
  * `commands.execute` at construction — never user/profile sub-objects.
  */
 export function markLazyBackendBundled(backend: object): boolean {
-  const target = LAZY_TARGETS.get(backend);
+  const target = lazyTargetOf(backend);
   const state = target?.[LAZY_STATE];
   if (target === undefined || state === undefined) return false;
   state.flags |= FLAG_BUNDLED;
@@ -342,7 +355,7 @@ export function markLazyBackendBundled(backend: object): boolean {
 
 /** Whether any own property on a lazy backend has been assigned, redefined, or deleted. */
 export function isLazyBackendMutated(backend: object): boolean {
-  const target = LAZY_TARGETS.get(backend);
+  const target = lazyTargetOf(backend);
   return target !== undefined && isTargetMutated(target);
 }
 
@@ -356,10 +369,19 @@ export function isLazyBackendMutated(backend: object): boolean {
  * the bundled hot path with zero per-write registry calls.
  */
 export function isUnmutatedBundledLazyBackend(backend: object): boolean {
-  const target = LAZY_TARGETS.get(backend);
+  const target = lazyTargetOf(backend);
   return (
     target !== undefined && isTargetBundled(target) && !isTargetMutated(target)
   );
+}
+
+/** Only the factory's own command group can wait until the gate's first read.
+ * A configurable port supplied by an adapter needs its binding-time snapshot.
+ */
+export function hasFactoryCommandGroup(backend: object): boolean {
+  const target = lazyTargetOf(backend);
+  if (target === undefined) return false;
+  return target[LAZY_STATE]?.meta?.factoryOwnedKeys.has("commands") === true;
 }
 
 /**
@@ -371,7 +393,7 @@ export function isUnmutatedBundledLazyBackend(backend: object): boolean {
 export function unmutatedBundledLazyBackendShape(
   backend: object,
 ): object | undefined {
-  const target = LAZY_TARGETS.get(backend);
+  const target = lazyTargetOf(backend);
   if (
     target === undefined ||
     !isTargetBundled(target) ||
@@ -380,6 +402,26 @@ export function unmutatedBundledLazyBackendShape(
     return undefined;
   }
   return target[LAZY_STATE]?.meta?.resolveShapeToken(target);
+}
+
+/** Verifies the gate's derivation and returns its immutable source's shape token. */
+export function bundledHeldBindingShape(
+  binding: object,
+  gate: object,
+): object | undefined {
+  const source = bundledHeldBindingSource(binding, gate);
+  return source === undefined ? undefined : (
+      unmutatedBundledLazyBackendShape(source)
+    );
+}
+
+/** Checks defined members of the exact held source without exposing its functions. */
+export function bundledHeldBindingMemberChecker(
+  binding: object,
+  gate: object,
+): ((key: string) => boolean) | undefined {
+  const source = bundledHeldBindingSource(binding, gate);
+  return source === undefined ? undefined : createDefinedMemberChecker(source);
 }
 
 /**
@@ -395,7 +437,7 @@ export function tryAttachBundledLazyGate<State extends object>(
   createState: () => State,
   handler: LazyBackendGateHandler<State>,
 ): "already-gated" | "attached" | "fallback-bundled" | "fallback-custom" {
-  const target = LAZY_TARGETS.get(backend);
+  const target = lazyTargetOf(backend);
   if (target === undefined) return "fallback-bundled";
   const lazyState = target[LAZY_STATE];
   if (lazyState === undefined) {
@@ -643,6 +685,21 @@ function createLazyHandler<Context>(
     }
   }
 
+  function matchesRecordedGroup(
+    index: number,
+    keys: readonly string[],
+  ): boolean {
+    if (keys.length !== keyMap.keysOfGroup[index]?.length) return false;
+    // Avoid allocating a callback or iterator for every materialized group.
+    let position = 0;
+    while (position < keys.length) {
+      const key = keys[position++];
+      if (key === undefined || keyMap.groupOfKey.get(key) !== index)
+        return false;
+    }
+    return true;
+  }
+
   function buildGroupMembers(
     target: LazyTarget<Context>,
     state: LazyTargetState<Context>,
@@ -670,8 +727,7 @@ function createLazyHandler<Context>(
     if (
       group.eager === true ?
         !keys.includes(key) || !Object.hasOwn(members, key)
-      : keys.length !== keyMap.keysOfGroup[index]?.length ||
-        keys.some((member) => keyMap.groupOfKey.get(member) !== index)
+      : !matchesRecordedGroup(index, keys)
     ) {
       throw new CompilerInvariantError(
         `lazy backend group ${group.name} returned a key set that differs from the one recorded`,
@@ -924,7 +980,7 @@ function createLazyHandler<Context>(
     // refused as a write to a getter without a setter: build the group first.
     set(target, key, value, receiver) {
       const isDirectTarget =
-        receiver === target || LAZY_TARGETS.get(receiver as object) === target;
+        receiver === target || lazyTargetOf(receiver) === target;
       if (isDirectTarget && isTargetBundled(target)) {
         return false;
       }
@@ -1067,18 +1123,23 @@ function createLazyHandler<Context>(
 /**
  * Runs `build` once per context and returns that result for the context from
  * then on: a prelude several groups of one object share, built by whichever of
- * them is built first. Held weakly, so it never outlives its context.
+ * them is built first. Each memoizer owns a separate private slot on the
+ * context. A value can close over that context without rooting a cycle in
+ * a long-lived factory's WeakMap.
  */
 export function memoizeForContext<Context extends object, Value extends object>(
   build: (context: Context) => Value,
 ): (context: Context) => Value {
-  const values = new WeakMap<Context, Value>();
+  const cells = createIdentitySlot<{ value: Value | undefined }>();
   return (context) => {
-    const memoized = values.get(context);
-    if (memoized !== undefined) return memoized;
-    const value = build(context);
-    values.set(context, value);
-    return value;
+    let cell = cells.get(context);
+    if (cell === undefined) {
+      cell = { value: undefined };
+      cells.set(context, cell);
+    }
+    // A synchronous reentry shares this cell. The last successful build
+    // wins, and a throw never overwrites a completed inner build.
+    return (cell.value ??= build(context));
   };
 }
 

@@ -173,6 +173,7 @@ type AtomicSqlBatchExecutor = <TRow>(statements: readonly CompiledAtomicSqlState
 type BackendCapabilities = Readonly<{
     recordedAnchorLookup?: boolean;
     recordedAnchorPruning?: boolean;
+    recordedCommit?: RecordedCommitExecution;
     durableStoreOperations?: boolean;
     execution: Readonly<{
         interactiveTransactions: boolean;
@@ -204,6 +205,7 @@ type BackendCatalogProbes = Readonly<{
     tablesExist: (this: void, names: readonly string[]) => Promise<readonly TableState[]>;
     indexStates: (this: void, names: readonly string[]) => Promise<readonly IndexState[]>;
     dropInvalidIndex: (this: void, name: string) => Promise<void>;
+    ensureIndexStatistics?: (this: void) => Promise<void>;
     columnTypes: (this: void, table: string) => Promise<readonly CatalogColumn[]>;
     indexBehavior: CatalogIndexBehavior;
 }>;
@@ -448,6 +450,7 @@ type CommonOperationStrategy = Readonly<{
     buildLockNodes: (graphId: string, kind: string, ids: readonly string[], rowLock: RowLockClause) => SQL;
     buildUpdateNode: (params: UpdateNodeParams, timestamp: string) => SQL;
     buildAtomicNodeResolvedUpdateBatch: (entries: readonly AtomicNodeResolvedUpdateEntry[], timestamp: string, schemaFence: SchemaWriteFenceParams, schemaLockClause: SQL) => SQL;
+    buildVerifiedNodeResolvedUpdate?: (entries: readonly AtomicNodeResolvedUpdateEntry[], timestamp: string, schemaFence: SchemaWriteFenceParams, schemaLockClause: SQL) => SQL | undefined;
     buildAssertAtomicNodeMutationPostimages: (creates: readonly AtomicNodePostimageEntry[], updates: readonly AtomicNodeResolvedUpdateEntry[], timestamp: string, schemaFence: SchemaWriteFenceParams) => SQL;
     buildAssertAtomicNodeProjectionEvidence: (timestamp: string, evidence: readonly AtomicContributionEvidence[]) => SQL;
     buildReadAtomicNodeMutationPostimages: (graphId: string, kind: string, ids: readonly string[], schemaFence: SchemaWriteFenceParams) => SQL;
@@ -455,6 +458,11 @@ type CommonOperationStrategy = Readonly<{
     buildResolvedNodeUpdateBatch: (params: ResolvedNodeUpdateBatchParams, timestamp: string) => SQL;
     buildDeleteNode: (params: DeleteNodeParams, timestamp: string) => SQL;
     buildAtomicNodeDeleteBatchWithSchemaFence: (input: AtomicNodeDeleteBatchInput, timestamp: string, schemaLockClause: SQL) => SQL;
+    lockedNodeDelete?: Readonly<{
+        buildTombstone: (input: AtomicNodeDeleteBatchInput, timestamp: string, schemaLockClause: SQL, rowLock: RowLockClause) => SQL;
+        buildRestriction: (input: AtomicNodeDeleteBatchInput, timestamp: string) => SQL;
+        buildCompletion: (input: AtomicNodeDeleteBatchInput, timestamp: string, schemaLockClause: SQL) => SQL | undefined;
+    }>;
     buildLockNodesForAtomicDeleteWithSchemaFence: (input: AtomicNodeDeleteBatchInput, schemaLockClause: SQL, rowLock: RowLockClause) => SQL;
     buildSchemaFenceProbe: (params: SchemaWriteFenceParams, schemaLockClause: SQL) => SQL;
     buildHardDeleteNode: (params: HardDeleteNodeParams) => SQL;
@@ -478,6 +486,8 @@ type CommonOperationStrategy = Readonly<{
     buildGetEdge: (graphId: string, id: string) => SQL;
     buildGetEdges: (graphId: string, ids: readonly string[]) => SQL;
     buildUpdateEdge: (params: UpdateEdgeParams, timestamp: string) => SQL;
+    buildVerifiedEdgeResolvedUpdate?: (entries: readonly AtomicEdgeResolvedUpdateEntry[], timestamp: string, schemaFence: SchemaWriteFenceParams, schemaLockClause: SQL) => SQL | undefined;
+    buildFencedEdgeDelete?: (input: AtomicEdgeDeleteBatchInput, timestamp: string, schemaLockClause: SQL) => SQL | undefined;
     buildAtomicEdgeResolvedUpdateBatch: (entries: readonly AtomicEdgeResolvedUpdateEntry[], timestamp: string, schemaFence: SchemaWriteFenceParams, schemaLockClause: SQL) => SQL;
     buildAssertAtomicEdgeMutationPostimages: (creates: readonly InsertEdgeParams[], updates: readonly AtomicEdgeResolvedUpdateEntry[], timestamp: string, schemaFence: SchemaWriteFenceParams) => SQL;
     buildReadAtomicEdgeMutationPostimages: (graphId: string, ids: readonly string[], schemaFence: SchemaWriteFenceParams) => SQL;
@@ -9063,6 +9073,7 @@ type FenceSql = Readonly<{
 export type FenceStatements = FenceSql & Readonly<{
     acquireKeyed: (namespace: string, key: string | number) => SqlFragment;
     acquireKeyedWithIsolation: (namespace: string, key: string | number) => SqlFragment;
+    acquireKeyedAtReadCommitted?: ((namespace: string, key: string | number) => SqlFragment) | undefined;
     acquireKeyedSnapshotFence?: ((namespace: string, key: string | number) => SqlFragment) | undefined;
     isolationFact: () => SqlFragment;
 }>;
@@ -10256,6 +10267,9 @@ type RecordContributionMaterializationParams = Readonly<{
 }>;
 
 // @public
+type RecordedCommitExecution = "per-step" | "atomic-clock" | "single-statement";
+
+// @public
 type RecordedRelationDdl = Readonly<{
     createTable: string;
     indexes: readonly string[];
@@ -10410,6 +10424,7 @@ type SchemaCommitPreflightBackend = TransactionBackend & Readonly<{
 // @public
 type SchemaGraphWriteFenceParams = SchemaWriteFenceParams & Readonly<{
     fenceRow: "advance" | "leave";
+    acquireOnlyAt?: "read_committed";
 }>;
 
 // @public (undocumented)
@@ -10632,6 +10647,7 @@ const SqlIntentBrand: unique symbol;
 
 // @public
 type SqliteBackendOptions = Readonly<{
+    adoptionStatementCache?: "stable-connection" | "per-adoption";
     schemaProvisioning?: SchemaProvisioning;
     tables?: SqliteTables;
     executionProfile?: SqliteExecutionProfileHints;

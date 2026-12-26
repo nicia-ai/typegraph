@@ -1,6 +1,7 @@
 import { RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE } from "../../backend/advisory-lock-namespaces";
 import { recordedRevisionOriginsMembers } from "../../backend/capabilities/bind";
 import { type RECORDED_REVISION_ORIGINS } from "../../backend/capabilities/bundle-registry";
+import { resolveRecordedCommitExecution } from "../../backend/capabilities/recorded-commit";
 import { type BundleVerdictOf } from "../../backend/capabilities/resolve";
 import {
   requireWriteFence,
@@ -13,6 +14,7 @@ import {
   graphCommandCoordinationAcquisition,
   mintGraphCommandCoordination,
   normalizeGraphCommandIsolation,
+  readConditionalGraphWriteFenceAcquisition,
   readGraphWriteFenceAcquisition,
 } from "../../backend/command-contract";
 import { isBackendDerivedFrom } from "../../backend/derive-backend";
@@ -37,14 +39,16 @@ import {
   ConfigurationError,
   TransactionConflictError,
 } from "../../errors";
+import { type SqlSchema } from "../../query/compiler/schema";
 import {
-  recordedAnchorsTable,
-  type SqlSchema,
-} from "../../query/compiler/schema";
-import { sql, type SqlFragment } from "../../query/sql-fragment";
+  countSqlParameters,
+  sql,
+  type SqlFragment,
+} from "../../query/sql-fragment";
 import {
   asCompiledReadRowsSql,
   asCompiledRowsSql,
+  asCompiledWriteRowsSql,
 } from "../../query/sql-intent";
 import { canonicalizeDatabaseTimestamp, nowIso } from "../../utils/date";
 import { generateId } from "../../utils/id";
@@ -59,10 +63,28 @@ import {
 } from "../native-transaction-state";
 import {
   isSessionStatementSurface,
+  type OperationBackend,
+  type StatementBackend,
   type TransactionSession,
 } from "../operation-scope";
 import { recordedAnchorOwner } from "../recorded-anchor-origin";
-import { executeStatement } from "./guards";
+import {
+  clockAdvanceStatement,
+  type EmbeddedClockLock,
+  NO_COMMIT_ENTRIES,
+  RECORDED_MIN_REVISION,
+  RECORDED_MIN_TIME,
+  type RecordedCommitEntries,
+  recordedCommitStatement,
+  retainAnchorStatement,
+} from "./commit-statements";
+import {
+  assertRecordedCaptureIsolation,
+  assertRecordedCaptureTransactionIsolation,
+  executeStatement,
+  recordedCaptureNeedsIsolationEvidence,
+} from "./guards";
+import { recordedBindParamBudget } from "./relations";
 
 type ClockRow = Readonly<{ recorded_at: unknown; revision: unknown }>;
 type RecordedClockParts = Readonly<{ recordedAt: string; revision: number }>;
@@ -116,14 +138,6 @@ type RevisionOriginBackend = Pick<
   "dialect" | "ensureRevisionOriginsTable" | "execute" | "executeStatement"
 >;
 
-/**
- * Floor sentinel used only to seed-and-lock a graph's clock row before the
- * read/advance/write sequence on SQLite-family backends. Always overwritten by
- * the real commit within the same transaction. Revision zero is reserved for
- * this internal row and is never exposed as a valid recorded instant.
- */
-const RECORDED_MIN_REVISION = 0;
-const RECORDED_MIN_TIME = "1970-01-01T00:00:00.000Z";
 const RECORDED_CLOCK_ADVISORY_LOCK_NAMESPACE = "typegraph:recorded-clock";
 
 /**
@@ -312,6 +326,9 @@ export function uncapturedGraphWriteLock(): GraphWriteLock {
 const GRAPH_LOCK_MEMO_OWNER: unique symbol = Symbol(
   "typegraph.recordedGraphLockMemoOwner",
 );
+const CAPTURE_ISOLATION_EVIDENCE: unique symbol = Symbol(
+  "typegraph.captureIsolationEvidence",
+);
 
 /**
  * Per-transaction memo of graphs whose advisory lock is already held.
@@ -355,17 +372,113 @@ export type RecordedGraphLockMemo = Map<
   Promise<GraphWriteFenceAcquisition>
 >;
 
+/** Whether the memo's session has been seen at an isolation capture admits. */
+interface CaptureIsolationEvidence {
+  observed: boolean;
+}
+
 /** A memo as {@link ownGraphLockMemo} reads its owner. */
 type OwnedGraphLockMemo = RecordedGraphLockMemo &
-  Readonly<{ [GRAPH_LOCK_MEMO_OWNER]?: TransactionSession }>;
+  Readonly<{
+    [GRAPH_LOCK_MEMO_OWNER]?: TransactionSession;
+    [CAPTURE_ISOLATION_EVIDENCE]?: CaptureIsolationEvidence;
+  }>;
 
-/** A new memo, bound to `session`, the transaction session it serves. */
+/**
+ * A new memo, bound to `session`, the transaction session it serves.
+ *
+ * It also carries that session's isolation evidence. A capture scope may only
+ * write at read committed, and the statement that takes the graph lock reports
+ * the isolation of the session it ran on, so the memo judges each acquisition
+ * before recording it: no write frame ever works under a lock whose session
+ * capture must refuse. `isolationObserved` states that the opener already
+ * judged the session with a statement of its own. The fact is the
+ * transaction's, not a savepoint's: PostgreSQL refuses to change the isolation
+ * once a statement has run, so no rollback withdraws it.
+ */
 export function createRecordedGraphLockMemo(
   session: TransactionSession,
+  isolationObserved = false,
 ): RecordedGraphLockMemo {
   const memo: RecordedGraphLockMemo = new Map();
   Object.defineProperty(memo, GRAPH_LOCK_MEMO_OWNER, { value: session });
+  Object.defineProperty(memo, CAPTURE_ISOLATION_EVIDENCE, {
+    value: { observed: isolationObserved } satisfies CaptureIsolationEvidence,
+  });
   return memo;
+}
+
+type CaptureIsolationTarget = Pick<
+  GraphBackend,
+  "dialect" | "execute" | "fenceSql"
+>;
+
+/**
+ * Whether the graph lock a capture scope takes on `target` before its first
+ * write reports the session's isolation, so its opener owes no statement of
+ * its own for it. A serialized fence takes no statement to report it in.
+ */
+export function graphLockReportsIsolation(
+  target: Pick<GraphBackend, "capabilities" | "dialect">,
+): boolean {
+  if (!recordedCaptureNeedsIsolationEvidence(target.dialect)) return true;
+  const { kind } = resolveWriteFencePlan(target);
+  return kind === "lock" || kind === "row";
+}
+
+/** Whether the scope `memo` belongs to still owes its isolation evidence. */
+export function owesCaptureIsolationEvidence(
+  target: Pick<GraphBackend, "dialect">,
+  memo: OwnedGraphLockMemo,
+): boolean {
+  return (
+    recordedCaptureNeedsIsolationEvidence(target.dialect) &&
+    memo[CAPTURE_ISOLATION_EVIDENCE]?.observed !== true
+  );
+}
+
+/**
+ * Requires the isolation evidence of the scope `memo` belongs to, reading it
+ * with a statement of its own only when no acquisition supplied it. For work
+ * of a capture scope that is not preceded by a graph lock taken into the memo.
+ */
+export function ensureCaptureIsolationEvidence(
+  target: StatementBackend,
+  memo: OwnedGraphLockMemo,
+): Promise<void> {
+  return readOwedIsolationEvidence(target, memo);
+}
+
+async function readOwedIsolationEvidence(
+  target: CaptureIsolationTarget,
+  memo: OwnedGraphLockMemo,
+): Promise<void> {
+  if (!owesCaptureIsolationEvidence(target, memo)) return;
+  await assertRecordedCaptureTransactionIsolation(target);
+  const evidence = memo[CAPTURE_ISOLATION_EVIDENCE];
+  if (evidence !== undefined) evidence.observed = true;
+}
+
+/**
+ * `acquisition`, once the session that made it is known to be at an isolation
+ * capture admits; refused otherwise. An acquisition that reports no isolation
+ * (a fence that spells none) says nothing either way and is followed by the
+ * standalone read.
+ */
+async function admitCaptureAcquisition(
+  target: CaptureIsolationTarget,
+  memo: OwnedGraphLockMemo,
+  acquisition: GraphWriteFenceAcquisition,
+): Promise<GraphWriteFenceAcquisition> {
+  if (!owesCaptureIsolationEvidence(target, memo)) return acquisition;
+  if (acquisition.isolation === "unknown") {
+    await readOwedIsolationEvidence(target, memo);
+    return acquisition;
+  }
+  assertRecordedCaptureIsolation(acquisition.isolation);
+  const evidence = memo[CAPTURE_ISOLATION_EVIDENCE];
+  if (evidence !== undefined) evidence.observed = true;
+  return acquisition;
 }
 
 /**
@@ -388,12 +501,16 @@ function ownGraphLockMemo(
   if (memo === undefined) return undefined;
   const owner = memo[GRAPH_LOCK_MEMO_OWNER];
   if (owner === undefined || !isSessionStatementSurface(owner, target)) {
-    throw new CompilerInvariantError(
-      "A graph-lock memo filled on one transaction cannot serve another.",
-      { graphId },
-    );
+    throw graphLockMemoRefusal(graphId);
   }
   return memo;
+}
+
+function graphLockMemoRefusal(graphId: string): CompilerInvariantError {
+  return new CompilerInvariantError(
+    "A graph-lock memo filled on one transaction cannot serve another.",
+    { graphId },
+  );
 }
 
 /**
@@ -406,14 +523,16 @@ function ownGraphLockMemo(
  * be an in-flight acquisition whose rejection must retain the ordinary
  * eviction/error semantics.
  */
-export function memoizeAcquiredRecordedGraphWriteLock(
-  target: Pick<GraphBackend, "dialect">,
+export async function memoizeAcquiredRecordedGraphWriteLock(
+  target: StatementBackend,
   graphLocks: RecordedGraphLockMemo | undefined,
   graphId: string,
   acquisition: GraphWriteFenceAcquisition,
-): void {
+): Promise<void> {
   const memo = ownGraphLockMemo(target, graphId, graphLocks);
-  if (memo === undefined || memo.has(graphId)) return;
+  if (memo === undefined) return;
+  await admitCaptureAcquisition(target, memo, acquisition);
+  if (memo.has(graphId)) return;
   memo.set(graphId, Promise.resolve(acquisition));
 }
 
@@ -452,7 +571,7 @@ export async function acquiringGraphWriteFence<T>(
 
 type GraphWriteFenceTarget = Pick<
   GraphBackend,
-  "capabilities" | "commands" | "dialect" | "execute"
+  "capabilities" | "commands" | "dialect" | "execute" | "fenceSql"
 >;
 
 type KeyedGraphWriteFence = Extract<WriteFencePlan, { kind: "lock" | "row" }>;
@@ -528,24 +647,65 @@ export async function lockRecordedGraphWrite(
 ): Promise<GraphWriteLock> {
   const fence = keyedRecordedGraphFence(target, "recorded graph write");
   if (fence === undefined) return uncapturedGraphWriteLock();
-  const memo = ownGraphLockMemo(target, graphId, graphLocks);
-  const acquire = (): Promise<GraphWriteFenceAcquisition> =>
+  return lockRecordedGraphWriteWith(target, graphId, graphLocks, () =>
     executeGraphWriteFenceStatement(
       target,
       fence.sql.acquireKeyedWithIsolation(
         RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE,
         graphId,
       ),
+    ),
+  );
+}
+
+/**
+ * {@link lockRecordedGraphWrite} for a capture scope on a transaction its
+ * caller owns, which outlives a refusal: a session at an isolation capture
+ * refuses is refused with no lock taken on it. One statement where the fence
+ * can decline to acquire; otherwise the isolation is read first.
+ */
+export async function lockRecordedGraphWriteOfAdoption(
+  target: OperationBackend,
+  graphId: string,
+  graphLocks: RecordedGraphLockMemo,
+): Promise<GraphWriteLock> {
+  const fence = keyedRecordedGraphFence(target, "recorded graph write");
+  const conditional = fence?.sql.acquireKeyedAtReadCommitted;
+  if (conditional === undefined) {
+    await ensureCaptureIsolationEvidence(target, graphLocks);
+    return lockRecordedGraphWrite(target, graphId, graphLocks);
+  }
+  return lockRecordedGraphWriteWith(target, graphId, graphLocks, async () => {
+    const rows = await acquiringGraphWriteFence(target, () =>
+      target.execute<Readonly<Record<string, unknown>>>(
+        asCompiledRowsSql(
+          conditional(RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE, graphId),
+        ),
+      ),
     );
+    return readConditionalGraphWriteFenceAcquisition(rows[0]);
+  });
+}
+
+async function lockRecordedGraphWriteWith(
+  target: GraphWriteFenceTarget,
+  graphId: string,
+  graphLocks: RecordedGraphLockMemo | undefined,
+  acquire: () => Promise<GraphWriteFenceAcquisition>,
+): Promise<GraphWriteLock> {
+  const memo = ownGraphLockMemo(target, graphId, graphLocks);
   if (memo === undefined) {
     return acquiredGraphWriteLock(target, graphId, await acquire(), undefined);
   }
   let pending = memo.get(graphId);
   if (pending === undefined) {
-    pending = acquire().catch((error: unknown) => {
-      memo.delete(graphId);
-      throw error;
-    });
+    pending = (async () =>
+      admitCaptureAcquisition(target, memo, await acquire()))().catch(
+      (error: unknown) => {
+        memo.delete(graphId);
+        throw error;
+      },
+    );
     memo.set(graphId, pending);
   }
   const acquisition = await pending;
@@ -673,13 +833,16 @@ export async function lockRecordedGraphDecision(
   // recorded savepoint coordinator checkpoints: a rollback to a savepoint
   // taken before this statement restores the entry it replaced, so the row
   // advance that rollback undid is not remembered as done.
-  const memoizedPending = pending.catch((error: unknown) => {
-    if (memo.get(graphId) === memoizedPending) {
-      if (memoized === undefined) memo.delete(graphId);
-      else memo.set(graphId, memoized);
-    }
-    throw error;
-  });
+  const memoizedPending = (async () =>
+    admitCaptureAcquisition(target, memo, await pending))().catch(
+    (error: unknown) => {
+      if (memo.get(graphId) === memoizedPending) {
+        if (memoized === undefined) memo.delete(graphId);
+        else memo.set(graphId, memoized);
+      }
+      throw error;
+    },
+  );
   memo.set(graphId, memoizedPending);
   return acquiredGraphWriteLock(target, graphId, await memoizedPending, memo);
 }
@@ -1108,6 +1271,26 @@ async function assertRecordedClockAdvanced(
   );
 }
 
+async function acquireClockFence(
+  target: Pick<GraphBackend, "execute">,
+  fence: KeyedGraphWriteFence,
+  graphId: string,
+): Promise<void> {
+  await target.execute(
+    asCompiledRowsSql(
+      fence.sql.acquireKeyed(RECORDED_CLOCK_ADVISORY_LOCK_NAMESPACE, graphId),
+    ),
+  );
+}
+
+/** The fence that serializes the clock's allocations on `target`. */
+function recordedClockFence(
+  target: RecordedClockBackend,
+): ReturnType<typeof requireWriteFence> {
+  const plan = resolveWriteFencePlan(target);
+  return requireWriteFence(plan, "recorded clock allocation", "keyed");
+}
+
 async function lockRecordedClock(
   target: RecordedClockBackend,
   schema: SqlSchema,
@@ -1117,19 +1300,11 @@ async function lockRecordedClock(
   // Serialize the read/advance/write sequence per graph. Without this,
   // concurrent transactions can read the same previous clock value and
   // allocate the same recorded instant.
-  const plan = resolveWriteFencePlan(target);
-  const fence = requireWriteFence(plan, "recorded clock allocation", "keyed");
+  const fence = recordedClockFence(target);
   switch (fence.kind) {
     case "lock":
     case "row": {
-      await target.execute(
-        asCompiledRowsSql(
-          fence.sql.acquireKeyed(
-            RECORDED_CLOCK_ADVISORY_LOCK_NAMESPACE,
-            graphId,
-          ),
-        ),
-      );
+      await acquireClockFence(target, fence, graphId);
       return;
     }
     case "engine-serialized": {
@@ -1183,15 +1358,23 @@ function requireTypeGraphClockParts(
   return parts;
 }
 
-async function allocateRecordedCommitInternal(
+/**
+ * The portable allocation: lock, read, advance and write, one statement each.
+ * It decides every clock state, and runs whenever {@link commitAtomically}
+ * declines.
+ */
+async function allocateRecordedCommitInSteps(
   target: RecordedClockBackend,
   schema: SqlSchema,
   graphId: string,
   ownsWriteLock: boolean,
-  previousRevision?: string,
-  retainAnchor = false,
+  previousRevision: string | undefined,
+  retainAnchor: boolean,
+  clockFenced: boolean,
 ): Promise<AllocatedRecordedCommit> {
-  await lockRecordedClock(target, schema, graphId, ownsWriteLock);
+  if (!clockFenced) {
+    await lockRecordedClock(target, schema, graphId, ownsWriteLock);
+  }
   const state = await readRecordedClockState(target, schema, graphId);
   const previous =
     previousRevision === undefined ?
@@ -1224,16 +1407,231 @@ async function allocateRecordedCommitInternal(
   if (retainAnchor && target.capabilities.recordedAnchorLookup === true) {
     await executeStatement(
       target,
-      sql`
-        INSERT INTO ${recordedAnchorsTable(schema)} (graph_id, origin, revision, recorded_at)
-        VALUES (${graphId}, ${origin}, ${revision}, ${recordedAt})
-      `,
+      retainAnchorStatement(schema, { graphId, origin, revision, recordedAt }),
     );
   }
   if (previousRevision !== undefined) {
     await assertRecordedClockAdvanced(target, schema, graphId, revision);
   }
   return { instant, revision, recordedAt };
+}
+
+/** What a fused commit writes beside the clock, and what it may rely on. */
+type AtomicCommitRequest = Readonly<{
+  entries: RecordedCommitEntries;
+  retainAnchor: boolean;
+  /**
+   * Whether this transaction has held the graph's write lock since before its
+   * first captured write ({@link holdsRecordedGraphWriteLock}).
+   */
+  holdsGraphWriteLock: boolean;
+}>;
+
+/**
+ * What {@link commitAtomically} did. A decline has written nothing. It says
+ * whether it already fenced the clock, so {@link allocateRecordedCommitInSteps}
+ * does not acquire the same fence again.
+ */
+type AtomicCommitOutcome =
+  | Readonly<{ kind: "committed"; commit: AllocatedRecordedCommit }>
+  | Readonly<{ kind: "declined"; clockFenced: boolean }>;
+
+/** How the clock's exclusion reaches a commit statement. */
+type ClockFencing =
+  /** The engine or the deployment serializes writers. */
+  | Readonly<{ kind: "none" }>
+  /** Acquired already, in a statement of its own. */
+  | Readonly<{ kind: "acquired" }>
+  /** For the commit statement to take itself. */
+  | Readonly<{ kind: "embedded"; lock: EmbeddedClockLock }>;
+
+/**
+ * Takes the clock's lock for a commit statement that cannot carry it, or
+ * returns the lock for the statement to take itself.
+ *
+ * A statement that waits for a lock keeps the snapshot it started with. While
+ * this transaction holds the graph's write lock nobody else opens an interval
+ * of the graph or replaces its origin, so that snapshot shows every interval
+ * this commit must close and the lock can be embedded. The clock can still
+ * advance and an interval still close meanwhile (a kind removal holds only the
+ * clock): the clock's upsert acts on the latest row, and the engine re-checks
+ * a waited-on interval before closing it. The lock is still taken, because a
+ * writer of an earlier release excludes the others with it alone. Without the
+ * write lock it is taken first, in its own statement, and the commit statement
+ * starts from a later snapshot.
+ */
+async function lockForAtomicCommit(
+  target: RecordedClockBackend,
+  graphId: string,
+  embeds: boolean,
+): Promise<ClockFencing> {
+  const fence = recordedClockFence(target);
+  if (fence.kind !== "lock" && fence.kind !== "row") return { kind: "none" };
+  const expression =
+    fence.kind === "lock" ? fence.sql.advisoryLockExpression : undefined;
+  if (embeds && expression !== undefined) {
+    return {
+      kind: "embedded",
+      lock: { namespace: RECORDED_CLOCK_ADVISORY_LOCK_NAMESPACE, expression },
+    };
+  }
+  await acquireClockFence(target, fence, graphId);
+  return { kind: "acquired" };
+}
+
+/**
+ * Whether `session`, the transaction session a capture flushes on, holds the
+ * graph's write lock according to its own memo. A savepoint rollback that
+ * releases the lock restores the memo with it.
+ *
+ * It takes the session itself where {@link ownGraphLockMemo} takes a statement
+ * surface: a flush runs after the callback settled, when the surfaces handed
+ * to the callback are sealed and may no longer be read.
+ */
+export async function holdsRecordedGraphWriteLock(
+  session: TransactionSession,
+  graphId: string,
+  graphLocks: OwnedGraphLockMemo,
+): Promise<boolean> {
+  if (graphLocks[GRAPH_LOCK_MEMO_OWNER] !== session) {
+    throw graphLockMemoRefusal(graphId);
+  }
+  const acquisition = graphLocks.get(graphId);
+  if (acquisition === undefined) return false;
+  await acquisition;
+  return true;
+}
+
+/**
+ * Whether {@link commitRecordedGraph} runs `entries` with the clock in one
+ * statement on `target`. Where it does not, a caller allocates alone and
+ * writes its rows itself.
+ */
+export function commitsRecordedRowsWithClock(
+  target: Pick<RecordedClockBackend, "capabilities">,
+): boolean {
+  return resolveRecordedCommitExecution(target) === "single-statement";
+}
+
+/**
+ * Runs a recorded commit in the fewest statements the engine declares
+ * (`capabilities.recordedCommit`), or declines having written nothing: the
+ * engine declares none, the one statement would bind more values than the
+ * engine accepts, or the clock is in a state the advance leaves to
+ * {@link allocateRecordedCommitInSteps}, which alone initializes an origin,
+ * clamps a wall clock that moved backward and names what is wrong with an
+ * invalid row.
+ */
+async function commitAtomically(
+  target: RecordedClockBackend,
+  schema: SqlSchema,
+  graphId: string,
+  request: AtomicCommitRequest,
+): Promise<AtomicCommitOutcome> {
+  const execution = resolveRecordedCommitExecution(target);
+  if (execution === "per-step") return { kind: "declined", clockFenced: false };
+  const fused = execution === "single-statement";
+  if (!fused && request.entries !== NO_COMMIT_ENTRIES) {
+    throw new CompilerInvariantError(
+      "Recorded rows were handed to a commit this backend cannot fuse.",
+      { graphId, execution },
+    );
+  }
+  const retainAnchor =
+    request.retainAnchor && target.capabilities.recordedAnchorLookup === true;
+  const fencing = await lockForAtomicCommit(
+    target,
+    graphId,
+    fused && request.holdsGraphWriteLock,
+  );
+  const recordedAt = nowIso();
+  const statement =
+    fused ?
+      recordedCommitStatement(schema, target.dialect, {
+        graphId,
+        wallTime: recordedAt,
+        entries: request.entries,
+        retainAnchor,
+        lock: fencing.kind === "embedded" ? fencing.lock : undefined,
+      })
+    : clockAdvanceStatement(schema, target.dialect, {
+        graphId,
+        wallTime: recordedAt,
+      });
+  if (fused && countSqlParameters(statement) > recordedBindParamBudget(target))
+    return { kind: "declined", clockFenced: fencing.kind === "acquired" };
+  const [row] = await target.execute<ClockRow & RevisionOriginRow>(
+    asCompiledWriteRowsSql(statement),
+  );
+  if (row === undefined) {
+    return { kind: "declined", clockFenced: fencing.kind === "acquired" };
+  }
+  const revision = recordedClockRevision(row.revision);
+  const origin = revisionOriginFromRow(row, graphId);
+  if (retainAnchor && !fused) {
+    await executeStatement(
+      target,
+      retainAnchorStatement(schema, { graphId, origin, revision, recordedAt }),
+    );
+  }
+  return {
+    kind: "committed",
+    commit: {
+      instant: createRecordedInstant(
+        revision,
+        recordedAt,
+        await recordedAnchorOwner(schema, origin),
+      ),
+      revision,
+      recordedAt,
+    },
+  };
+}
+
+export type RecordedGraphCommitRequest = Readonly<{
+  /** The rows to write with the clock, where {@link commitsRecordedRowsWithClock}. */
+  entries: RecordedCommitEntries;
+  /** See {@link holdsRecordedGraphWriteLock}. */
+  holdsGraphWriteLock: boolean;
+  /** Whether the transaction already owns SQLite's writer slot. */
+  ownsWriteLock: boolean;
+}>;
+
+/**
+ * Allocates a capture flush's commit and retains its anchor. `wroteEntries`
+ * says whether `entries` went with it. When it is false none did, and the
+ * caller writes them at the returned revision.
+ */
+export async function commitRecordedGraph(
+  target: OperationBackend,
+  schema: SqlSchema,
+  graphId: string,
+  request: RecordedGraphCommitRequest,
+): Promise<
+  Readonly<{ commit: AllocatedRecordedCommit; wroteEntries: boolean }>
+> {
+  const { entries, holdsGraphWriteLock, ownsWriteLock } = request;
+  const outcome = await commitAtomically(target, schema, graphId, {
+    entries,
+    retainAnchor: true,
+    holdsGraphWriteLock,
+  });
+  if (outcome.kind === "committed") {
+    return {
+      commit: outcome.commit,
+      wroteEntries: entries !== NO_COMMIT_ENTRIES,
+    };
+  }
+  const commit = await allocateRecordedCommitInSteps(
+    target,
+    schema,
+    graphId,
+    ownsWriteLock,
+    undefined,
+    true,
+    outcome.clockFenced,
+  );
+  return { commit, wroteEntries: false };
 }
 
 /**
@@ -1263,6 +1661,36 @@ export async function advanceRevisionClock(
     previousRevision,
   );
   return commit.instant;
+}
+
+async function allocateRecordedCommitInternal(
+  target: RecordedClockBackend,
+  schema: SqlSchema,
+  graphId: string,
+  ownsWriteLock: boolean,
+  previousRevision: string | undefined,
+  retainAnchor: boolean,
+): Promise<AllocatedRecordedCommit> {
+  // A stated previous revision replaces the stored one, so only the sequence
+  // that compares the two can honor it.
+  const outcome: AtomicCommitOutcome =
+    previousRevision === undefined ?
+      await commitAtomically(target, schema, graphId, {
+        entries: NO_COMMIT_ENTRIES,
+        retainAnchor,
+        holdsGraphWriteLock: false,
+      })
+    : { kind: "declined", clockFenced: false };
+  if (outcome.kind === "committed") return outcome.commit;
+  return allocateRecordedCommitInSteps(
+    target,
+    schema,
+    graphId,
+    ownsWriteLock,
+    previousRevision,
+    retainAnchor,
+    outcome.clockFenced,
+  );
 }
 
 /** All allocator entry points translate missing upgraded relations consistently. */

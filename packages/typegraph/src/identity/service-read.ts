@@ -1,10 +1,20 @@
 import { IDENTITY_ADVISORY_LOCK_NAMESPACE } from "../backend/advisory-lock-namespaces";
+import {
+  statementExecutionMembers,
+  statementExecutionMembersReachable,
+} from "../backend/capabilities/bind";
+import type { STATEMENT_EXECUTION } from "../backend/capabilities/bundle-registry";
 import { resolveRecursiveTraversal } from "../backend/capabilities/recursive-traversal";
+import type { BundleVerdictOf } from "../backend/capabilities/resolve";
 import {
   requireFenceLockTables,
   requireWriteFence,
   resolveWriteFencePlan,
 } from "../backend/capabilities/write-fence";
+import {
+  resolveTableDrain,
+  type TableDrainParams,
+} from "../backend/schema-clear-fence";
 import { type GraphDef } from "../core/define-graph";
 import { type ReadCoordinate } from "../core/temporal";
 import { KindNotFoundError } from "../errors";
@@ -287,6 +297,8 @@ export async function lockIdentityGraph(
   }
 }
 
+export const IDENTITY_ENABLEMENT_OPERATION = "identity enablement";
+
 /**
  * Drains in-flight legacy node writes before the first identity snapshot.
  * Resolves a {@link resolveWriteFencePlan}; the `lock` arm takes the relation
@@ -303,6 +315,13 @@ export async function lockIdentityGraph(
 export async function lockIdentityEnablementNodes(
   target: Backend,
   schema: SqlSchema,
+  drain?: Pick<TableDrainParams, "graphId" | "runSavepoint" | "onDrainWaiter"> &
+    Readonly<{
+      statements: Extract<
+        BundleVerdictOf<typeof STATEMENT_EXECUTION>,
+        { supported: true }
+      >;
+    }>,
 ): Promise<void> {
   const plan = resolveWriteFencePlan(target);
   const fence = requireWriteFence(plan, "identity enablement drain", "drain");
@@ -314,6 +333,27 @@ export async function lockIdentityEnablementNodes(
         // writers by some other means (`requireWriteFence` already refused
         // `drain: "none"` above), so this site takes no statement rather
         // than one the resource does not need.
+        return;
+      }
+      const runner = resolveTableDrain(target);
+      if (drain !== undefined && runner !== undefined) {
+        const { statements, ...drainParams } = drain;
+        // A projection can withhold the port while its session still provides
+        // the drain runner. In that case let the runner use its own executor.
+        const statementMembers =
+          statementExecutionMembersReachable(target, statements) ?
+            statementExecutionMembers(target, statements)
+          : undefined;
+        await runner({
+          ...drainParams,
+          plan: fence,
+          tables: [schema.tables.nodes],
+          mode: "share",
+          operation: IDENTITY_ENABLEMENT_OPERATION,
+          siteName: "lockIdentityEnablementNodes",
+          savepointName: "typegraph_identity_enablement_drain",
+          executeStatement: statementMembers?.executeStatement,
+        });
         return;
       }
       await executeIdentityStatement(

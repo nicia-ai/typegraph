@@ -2748,7 +2748,7 @@ handle the callback can end the transaction TypeGraph opened (`COMMIT`,
 `COMMIT AND CHAIN`, `ROLLBACK`) and begin another. Reading `tx.sql` sets a
 marker that lives exactly as long as the transaction, with a value TypeGraph
 generates for the attempt, and the attempt is reported as committed only when
-TypeGraph reads that marker back right before its own `COMMIT` and the `COMMIT`
+TypeGraph finds that marker right before its own `COMMIT` and the `COMMIT`
 succeeds. A missing marker, an aborted transaction, or a serialization failure or
 deadlock is this error; any other error the callback throws is rejected with as
 it is, and is never retried either. `details.reason` says which:

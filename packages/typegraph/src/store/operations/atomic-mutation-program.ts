@@ -19,7 +19,11 @@ import {
   supportsAtomicNodeClaimFamily,
   supportsAtomicNodeProjections,
 } from "../../backend/capabilities/atomic-mutation-program";
-import { supportsAtomicBatch } from "../../backend/types";
+import { reportOwnedTransactionFailure } from "../../backend/capabilities/retried-unit";
+import {
+  supportsAtomicBatch,
+  supportsRootAtomicBatch,
+} from "../../backend/types";
 import type { GraphDef } from "../../core/define-graph";
 import { DatabaseOperationError } from "../../errors";
 import type { KindRegistry } from "../../registry/kind-registry";
@@ -33,6 +37,21 @@ import type { StatementBackend } from "../operation-scope";
 import type { CreateEdgeInput, CreateNodeInput } from "../types";
 import { compositionEdgeHasRequiredExistencePart } from "./composition-create";
 import { diagnoseFusedSchemaFenceNoRow } from "./write-transaction";
+
+/** Relays session failures to their owner and reports failures of exact root programs. */
+export function reportAtomicProgramFailure(
+  backend: StatementBackend,
+  operation: string,
+  error: unknown,
+): unknown {
+  return supportsRootAtomicBatch(backend) ?
+      reportOwnedTransactionFailure(error, {
+        operation,
+        attempts: 1,
+        target: backend,
+      })
+    : error;
+}
 
 /**
  * Whether every live node of `kind` owes a composition edge — a

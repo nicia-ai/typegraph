@@ -11,7 +11,7 @@
 (* runs inside that frame.                                                 *)
 (*                                                                         *)
 (* An operation is a frame (BEGIN, statements, COMMIT or ROLLBACK) or a    *)
-(* direct statement (a root consumer that sends one statement on the root  *)
+(* direct action (a root statement or a managed physical shutdown on its  *)
 (* handle). It is issued from outside every frame, or from inside the body *)
 (* of an open frame, which may await it before carrying on.                *)
 (*                                                                         *)
@@ -39,14 +39,14 @@ CONSTANTS
 
 ASSUME Design \in {"wait", "refuse"}
 
-Kinds == {"frame", "direct"}
+Kinds == {"frame", "direct", "shutdown"}
 Phases ==
   {"new", "issued", "open", "closed", "sent",
    "committed", "rolledback", "commit-lost", "rollback-lost"}
   \* new:           not issued
   \* issued:        issued, and nothing sent
   \* open, closed:  a frame after its BEGIN, and after its body settled
-  \* sent:          a direct statement completed
+  \* sent:          a direct statement completed or the resource closed
   \* committed, rolledback:
   \*                the frame's own COMMIT or ROLLBACK ended a transaction
   \* commit-lost, rollback-lost:
@@ -71,7 +71,8 @@ VARIABLES
   gone,      \* operation -> one of its writes was rolled back
   \* History, read only by the invariants:
   foreign,   \* a statement ran in a transaction its operation does not own,
-             \* or a frame's statement ran outside the frame's transaction
+             \* a frame's statement ran outside its transaction, or a
+             \* direct statement ran after connection shutdown
   nested     \* a BEGIN reached an engine already in a transaction
 
 vars ==
@@ -118,10 +119,15 @@ Blocked(o) ==
 \* The contract holds the connection from BEGIN through COMMIT or ROLLBACK.
 \* per-statement-queue serializes statements only, so nothing is ever held.
 \* direct-bypasses-queue lets a direct root consumer skip the holder.
+\* Shutdown is linearized at physical close, never at wrapper disposal.
+\* An earlier waiter still checks the resource when its turn arrives.
+Shut == \E o \in Ops : kind[o] = "shutdown" /\ phase[o] = "sent"
+Unavailable == Shut /\ Mutant # "dispatch-after-shutdown"
 Passes(k) ==
   \/ holder = None
   \/ Mutant = "per-statement-queue"
   \/ k = "direct" /\ Mutant = "direct-bypasses-queue"
+  \/ k = "shutdown" /\ Mutant = "shutdown-bypasses-queue"
 
 \* What the first send of an admitted operation does to the connection.
 Send(o, k) ==
@@ -131,7 +137,10 @@ Send(o, k) ==
          /\ holder' = IF Mutant = "per-statement-queue" THEN holder ELSE o
          /\ phase' = [phase EXCEPT ![o] = "open"]
          /\ UNCHANGED <<pending, durable, foreign>>
-    ELSE /\ foreign' = (foreign \/ engine # None)
+    ELSE IF k = "shutdown"
+      THEN /\ phase' = [phase EXCEPT ![o] = "sent"]
+           /\ UNCHANGED <<holder, engine, nested, pending, durable, foreign>>
+    ELSE /\ foreign' = (foreign \/ engine # None \/ Shut)
          /\ pending' = [pending EXCEPT ![o] = engine # None]
          /\ durable' = [durable EXCEPT ![o] = engine = None]
          /\ phase' = [phase EXCEPT ![o] = "sent"]
@@ -147,11 +156,11 @@ Issue(o, p, k, a) ==
   /\ parent' = [parent EXCEPT ![o] = p]
   /\ awaited' = [awaited EXCEPT ![o] = a]
   /\ UNCHANGED gone
-  /\ IF Passes(k)
+  /\ IF ~Unavailable /\ Passes(k)
        THEN Send(o, k) /\ UNCHANGED reported
        ELSE /\ LET reentrant == p = holder /\ Mutant # "reentry-waits"
                IN reported' = [reported EXCEPT ![o] =
-                    IF Design = "refuse" \/ reentrant THEN "refused" ELSE "none"]
+                    IF Unavailable \/ Design = "refuse" \/ reentrant THEN "refused" ELSE "none"]
             /\ phase' = [phase EXCEPT ![o] = "issued"]
             /\ UNCHANGED <<holder, engine, pending, durable, foreign, nested>>
 
@@ -159,8 +168,11 @@ Issue(o, p, k, a) ==
 Grant(o) ==
   /\ Waiting(o)
   /\ holder = None
-  /\ Send(o, kind[o])
-  /\ UNCHANGED <<reported, kind, parent, awaited, gone>>
+  /\ IF Unavailable
+       THEN /\ reported' = [reported EXCEPT ![o] = "refused"]
+            /\ UNCHANGED <<phase, holder, engine, pending, durable, foreign, nested>>
+       ELSE Send(o, kind[o]) /\ UNCHANGED reported
+  /\ UNCHANGED <<kind, parent, awaited, gone>>
 
 -----------------------------------------------------------------------------
 (* Inside a frame *)
@@ -238,8 +250,10 @@ Spec == Init /\ [][Next]_vars
 (* The contract *)
 
 \* Every statement runs in the transaction of the frame that sent it, and a
-\* direct statement runs in none.
+\* direct statement runs on a live connection in no transaction.
 NoForeignStatement == ~foreign
+
+ShutdownOutsideFrame == Shut => holder = None /\ engine = None
 
 \* No frame begins on a connection whose transaction is already open.
 NoNestedBegin == ~nested

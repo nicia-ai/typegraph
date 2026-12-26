@@ -485,13 +485,35 @@ describe("postgres execution adapter", () => {
     }
 
     await expect(
-      executeAtomicBatch([{ params: [], sql: "SELECT 1" }]),
+      executeAtomicBatch([
+        { params: [], sql: "SELECT 1" },
+        { params: [], sql: "SELECT 2" },
+      ]),
     ).rejects.toMatchObject({
       details: { capability: "execution.atomicBatch" },
       message:
         "PostgreSQL atomic batch execution could not bind to its transaction client.",
     });
     expect(transaction).toHaveBeenCalledOnce();
+  });
+
+  it("sends a program of one statement without a transaction", async () => {
+    const transaction = vi.fn();
+    const query = vi.fn(() => Promise.resolve({ rows: [{ one: 1 }] }));
+    const db = Object.assign(new RecognizedNodePgDatabase(), {
+      $client: { query },
+      dialect: { sqlToQuery: vi.fn() },
+      transaction,
+    }) as unknown as AnyPgDatabase;
+    const { executeAtomicBatch } = createPostgresExecutionAdapter(db, {
+      interactiveAtomicBatch: true,
+    });
+
+    await expect(
+      executeAtomicBatch?.([{ params: [1], sql: "SELECT $1 AS one" }]),
+    ).resolves.toEqual([[{ one: 1 }]]);
+    expect(transaction).not.toHaveBeenCalled();
+    expect(query).toHaveBeenCalledOnce();
   });
 
   it("uses Neon HTTP transaction batches when the client exposes query", async () => {

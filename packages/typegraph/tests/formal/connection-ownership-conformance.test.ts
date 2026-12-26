@@ -147,37 +147,10 @@ type KnownGap = Readonly<{
   conformsToRefuse: boolean;
 }>;
 
-/**
- * Where the SQLite backend is known to leave the "wait" design, by what a
- * script contains. One entry per recorded gap; a script with none must
- * conform.
- *
- * A statement on the connection-shared adapter's general handle is not a
- * store write. While the frame's body runs it is sent inside the frame's
- * transaction, which neither design allows; once the body has settled it is
- * refused, which is the "refuse" design. A script that also has a store write
- * wait for the frame then conforms to neither.
- */
+const KNOWN_NONCONFORMANCE: Readonly<Record<string, KnownGap>> = {};
+
 function knownGap(script: Script): KnownGap | undefined {
-  const directWhileBodyRuns = script.steps.some(
-    (step) => step.step !== "write" && step.operation === "direct",
-  );
-  if (directWhileBodyRuns) {
-    return {
-      gap: "a direct statement on the general handle runs inside the open frame's transaction",
-      conformsToRefuse: false,
-    };
-  }
-  if (script.duringEnd === "direct") {
-    const writeWaits = script.steps.some(
-      (step) => step.step === "from-outside" && step.operation === "create",
-    );
-    return {
-      gap: "a direct statement issued from outside after the body settled is refused instead of waiting",
-      conformsToRefuse: !writeWaits,
-    };
-  }
-  return undefined;
+  return KNOWN_NONCONFORMANCE[JSON.stringify(script)];
 }
 
 async function openSession() {

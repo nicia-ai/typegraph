@@ -56,6 +56,7 @@ const SOURCE_ROOT = path.resolve(
 const SEAM_CONSTRUCTORS = [
   "carryBackendEvidenceForGate",
   "decorateBackend",
+  "deferBackendMembers",
   "deriveBackend",
   "deriveTransactionSessionBackend",
   "projectBackend",
@@ -92,7 +93,7 @@ const INVENTORY: readonly InventoryEntry[] = [
   },
   {
     file: "store/execution-lifetime.ts",
-    line: "const backend = deriveBackend(sourceBackend, guardedMembers as T);",
+    line: "return deriveBackend(",
     reason:
       "The evolved callback guards every execution member while preserving its transaction/resource provenance, and its session's recorded binding takes the same lifetime.",
   },
@@ -182,13 +183,13 @@ const INVENTORY: readonly InventoryEntry[] = [
   },
   {
     file: "backend/postgres/pglite.ts",
-    line: "const managedBackend = wrapWithManagedClose(backend, async () => {",
+    line: "const managedBackend = wrapWithManagedClose(",
     reason:
       "The batteries-included PGlite factory owns the instance it created, so closing the backend must also close it — once, however many times close is called.",
   },
   {
     file: "backend/sqlite/local.ts",
-    line: "const managedBackend = wrapWithManagedClose(backend, () => {",
+    line: "const managedBackend = wrapWithManagedClose(",
     reason:
       "The batteries-included better-sqlite3 factory owns the handle it opened, so closing the backend must also close it.",
   },
@@ -229,14 +230,14 @@ const INVENTORY: readonly InventoryEntry[] = [
       "Node constraint validation reads through the caller's write target, so the reads it issues must see that target's uncommitted rows. The same read spec is ALSO handed to the write executor, which decorates its own frame target with it; both applications are the one overlay this seam publishes.",
   },
   {
-    file: "store/operations/write-executor.ts",
-    line: "mintSessionOver(deriveBackend(target, reads)) as WriteSessionFor<K>;",
+    file: "store/operations/write-session.ts",
+    line: "deriveBackend(this.#target, reads),",
     reason:
       "The write frame owns the ONE decoration row work may ask for: a second session over a read overlay of THIS frame's target, so a fused step's uniqueness pre-check sees the pending state its own slice created while the write still lands on the real backend.",
   },
   {
     file: "store/recorded-capture.ts",
-    line: "const overlay = deriveBackend(",
+    line: "return deriveBackend(",
     reason:
       "Recorded capture intercepts the write members of a transaction target to append recorded rows in the same frame as the write they record.",
   },
@@ -254,7 +255,19 @@ const INVENTORY: readonly InventoryEntry[] = [
   },
   {
     file: "store/recorded-capture/write-touch.ts",
-    line: "return deriveBackend(",
+    line: "deferBackendMembers(",
+    reason:
+      "A typed collection call binds each requested mutation to its issuing gate and capture sink. The ordinary derivation retains that gate’s connection and carries its session evidence before exposing a command port.",
+  },
+  {
+    file: "store/recorded-capture/write-touch.ts",
+    line: "deferBackendMembers(overlayMembers, bind, commandView);",
+    reason:
+      "Reserve the registered surface’s write keys. Only verified immutable command ports can defer the command view. Each operation uses its own binder and the ordinary derivation keeps the receiver's resource audit.",
+  },
+  {
+    file: "store/recorded-capture/write-touch.ts",
+    line: "deriveBackend(",
     reason:
       "The engine-native mutation witness: the same write-member overlay recorded-time capture installs, wrapping a transaction target so every write member is observed at the point it changed a row (or did not), reported through a boolean sink instead of capture's after-image one.",
   },
@@ -266,7 +279,7 @@ const INVENTORY: readonly InventoryEntry[] = [
   },
   {
     file: "store/recorded-read-service.ts",
-    line: "const guarded = deriveBackend(",
+    line: "deriveBackend(",
     reason:
       "Recorded algorithms inherit the actual transaction resource while checking allocation ownership around every session read.",
   },
@@ -302,7 +315,7 @@ const INVENTORY: readonly InventoryEntry[] = [
   },
   {
     file: "backend/transaction-gate.ts",
-    line: "carryBackendEvidenceForGate(bound, gated);",
+    line: "carryBackendEvidenceForGate(bound, gated, attachedLazyState !== undefined);",
     reason:
       "A concurrent sibling call's operation-bound gate view preserves derivation and serialized-resource evidence from the session's gated transaction.",
   },

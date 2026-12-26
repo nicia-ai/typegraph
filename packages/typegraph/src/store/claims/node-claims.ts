@@ -750,6 +750,12 @@ function placedNodeCreateClaims(
   );
 }
 
+const NO_CREATE_CLAIMS: NodeCreateClaimPlan = Object.freeze({
+  entries: Object.freeze([]),
+  claims: Object.freeze([]),
+  verdicts: Object.freeze([]),
+});
+
 /**
  * Resolves one create's claims once for either the atomic plan or fallback
  * seam. The returned list preserves the claim-site placement decision and the
@@ -759,13 +765,15 @@ export function planNodeCreateClaims(
   ctx: Pick<NodeClaimContext, "graph" | "graphId" | "registry">,
   item: NodeClaimItem,
 ): NodeCreateClaimPlan {
-  const placed = placedNodeCreateClaims(ctx, [item]).toSorted((left, right) => {
+  const placed = placedNodeCreateClaims(ctx, [item]);
+  if (placed.length === 0) return NO_CREATE_CLAIMS;
+  const ordered = placed.toSorted((left, right) => {
     if (left.entry.placement !== right.entry.placement) {
       return left.entry.placement === "pre-insert" ? -1 : 1;
     }
     return compareClaimTargets(left.target, right.target);
   });
-  const verdicts = placed.map((claim) => {
+  const verdicts = ordered.map((claim) => {
     const baseClaim = {
       axis: claim.entry.axis,
       constraintName: claim.entry.constraintName,
@@ -806,7 +814,7 @@ export function planNodeCreateClaims(
     } satisfies NodeCreateClaimVerdict;
   });
   return {
-    entries: placed.map((claim) => claim.entry),
+    entries: ordered.map((claim) => claim.entry),
     claims: verdicts.map((verdict) => verdict.claim),
     verdicts,
   };
@@ -939,8 +947,11 @@ async function withNodeCreateClaimsIssuedBy<T>(
   issue: ClaimIssuer,
   gatedInsert: () => Promise<T>,
 ): Promise<T> {
-  const claimContext = createUniquenessContext(ctx, backend);
   const claims = placedNodeCreateClaims(ctx, items);
+  // Re-evaluate claims at dispatch, including after a command refusal. When
+  // there are none, there is no fence, compensation or post-insert group.
+  if (claims.length === 0) return gatedInsert();
+  const claimContext = createUniquenessContext(ctx, backend);
 
   const refusal = claimFenceRefusal(
     ctx,

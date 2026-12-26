@@ -35,6 +35,7 @@ import {
   TransactionClosedError,
   TransactionDoomedError,
   TypeGraphError,
+  UnsupportedBackendCapabilityError,
 } from "../errors";
 import { sql } from "../query/sql-fragment";
 import {
@@ -63,9 +64,12 @@ import {
   type SavepointFrame,
 } from "../store/native-transaction-state";
 import { createDataKeyedBag } from "../utils/object";
+import { requireDefined } from "../utils/presence";
 import { carriesEngineSqlState } from "../utils/sql-errors";
 import {
+  type AdoptionHolds,
   type BundledExecuteStatementFunction,
+  bundledHeldBindingSource,
   isBundledFrozenStrategyObject,
   isFastBundledCommandPort,
   isTrustedBundledCommandPort,
@@ -75,17 +79,21 @@ import {
   recordTrustedBundledCommandPort,
   resolveBundledBaseForSession,
   resolveBundledExecuteStatementForOwner,
+  storeAdoptionHolds,
 } from "./bundled-member-trust";
 import {
+  assertAtomicMutationProgramLimits,
   AtomicEdgeBatchCardinalityRefusalError,
   AtomicEdgeBatchEndpointRefusalError,
   AtomicEdgeConvergenceTombstoneRefusalError,
   AtomicEdgeDeleteIdentityRefusalError,
+  type AtomicMutationProgramExecutor,
   type AtomicMutationProgramRegistration,
   AtomicNodeDeleteRestrictedRefusalError,
   isBundledAtomicMutationPrograms,
   registerAtomicMutationPrograms,
   registerBundledAtomicMutationPrograms,
+  registerDeferredGatedMutationPrograms,
   replaceRegisteredAtomicMutationPrograms,
   resolveAtomicMutationPrograms,
 } from "./capabilities/atomic-mutation-program";
@@ -122,6 +130,7 @@ import {
   isProvenZeroRowRejectionError,
   isSavepointRecoveredError,
 } from "./native-transaction-handle";
+import { nativeTransactionRegistry } from "./native-transaction-registry";
 import {
   registerAdmittedNodeInsertMember,
   takeNodeInsertStatementRefusal,
@@ -169,7 +178,10 @@ export function boundGateOwner(
 
 const GATE_RAW: unique symbol = Symbol("typegraph.gateRaw");
 const GATE_STATE: unique symbol = Symbol("typegraph.gateState");
-const GATE_OWNER_OP: unique symbol = Symbol("typegraph.gateOwnerOp");
+// An in-place gate installed by another module copy must recognize the
+// receiver of a detached call made through this copy's view.
+const GATE_OWNER_OP: unique symbol =
+  nativeTransactionRegistry.gateOwnerKey as never;
 const GATE_CACHES: unique symbol = Symbol("typegraph.gateCaches");
 /** The liveness probe's statement where no synchronous engine reading exists. */
 const LIVENESS_PROBE_QUERY = asCompiledControlRowsSql(sql`SELECT 1`);
@@ -199,7 +211,8 @@ type DispatchOutcome =
       /** The uncertainty the probe was started for. */
       pending: NativeTransactionState["engine"]["failure"];
     }>
-  | Readonly<{ status: "probe-rejected"; error: unknown }>;
+  | Readonly<{ status: "probe-rejected"; error: unknown }>
+  | Readonly<{ status: "prepared" }>;
 
 const CHAR_SPACE = 32;
 const CHAR_LOWER_OFFSET = 32;
@@ -285,8 +298,9 @@ function hasRecoveredSavepointCause(error: unknown): boolean {
  * driver's turn (D3). Admission is {@link admission}'s verdict; then, once an
  * untrusted path has run on the transaction (D2′), the driver's synchronous
  * engine-open reading must confirm the transaction before ANY ordinary
- * dispatch, savepoint opening included: only an untrusted path can end a
- * SQLite transaction silently, and a statement sent after that runs in
+ * dispatch, savepoint opening included. A fresh prepare can also call back
+ * into application code on an otherwise trusted route. Check again when
+ * it returns. A statement sent after a silent SQLite rollback runs in
  * autocommit (or `SAVEPOINT` opens a new transaction). The owning unit's
  * `ROLLBACK TO` / `RELEASE` are exempt only from the doom and abort checks:
  * an ended engine refuses them too, so no restore proof can be minted.
@@ -299,7 +313,7 @@ export function admitDispatch(
   cleanup?: "rollback" | "release" | "open-guarded",
   outcome?: DispatchOutcome,
 ): void {
-  if (outcome !== undefined) {
+  if (outcome !== undefined && outcome.status !== "prepared") {
     // D3, THE termination classifier: the only writer of `engine.status` for
     // a driver-reported failure, run in the turn the driver reports it.
     if (outcome.status === "probe-live") {
@@ -334,7 +348,10 @@ export function admitDispatch(
   if (isClosed) throw new TransactionClosedError();
   const decision = admission(native, cleanup);
   if (isAdmissionRefusal(decision)) throw decision;
-  if (native.untrustedRan && isEngineOpen?.() === false) {
+  if (
+    (native.untrustedRan || outcome?.status === "prepared") &&
+    isEngineOpen?.() === false
+  ) {
     const failure = new Error("The SQLite engine ended this transaction.");
     markNativeTransactionEngineEnded(native, failure);
     throw new TransactionDoomedError({ cause: failure });
@@ -509,6 +526,8 @@ export function registerGateUnitCallbacks(callbacks: GateUnitCallbacks): void {
 }
 
 interface GateState {
+  readonly holds?: AdoptionHolds | undefined;
+  heldCommands?: GraphCommandPort;
   readonly raw: TransactionBackend;
   readonly native: NativeTransactionState;
   /**
@@ -518,6 +537,8 @@ interface GateState {
    * example, a user `new Proxy(...)` wrapper).
    */
   readonly bundledSavepointOwner: object | undefined;
+  commandExecuteCaptures?:
+    WeakMap<GraphCommandPort, CommandExecuteCapture> | undefined;
   session: object | undefined;
   callerSession: boolean;
   probePromise: Promise<void> | undefined;
@@ -525,6 +546,7 @@ interface GateState {
   rawAtomicSqlBatchBundled: boolean;
   rawAtomicMutationPrograms: AtomicMutationProgramRegistration | undefined;
   rawAtomicMutationProgramsBundled: boolean;
+  cachedProgramShape?: CachedAtomicProfile;
 }
 
 type CachedBoundMember = Readonly<{
@@ -960,6 +982,20 @@ function probeCapability(
   const owner = state.bundledSavepointOwner;
   if (owner === undefined) return undefined;
   return backendExecutionProbe(owner, state.native);
+}
+
+/**
+ * An empty Store adoption can hand out a context or a receipt without ever
+ * dispatching a statement. Use the original binding's synchronous probe at
+ * those boundaries. Never send a probe query or resolve a fresh binding on
+ * the caller's connection. The owner may still be draining admitted work.
+ */
+export function assertAdoptedGateLive(control: object): void {
+  const state = resolveGateStateInChain(control);
+  if (state === undefined) return;
+  const binding = probeCapability(state);
+  if (binding === undefined) return;
+  admitDispatch(state.native, "control", binding.closed, binding.engineOpen);
 }
 
 /**
@@ -1501,19 +1537,46 @@ function createFastBundledCommandPort(
   return gatedPort;
 }
 
+const CAPTURING_COMMAND_EXECUTE = Symbol("typegraph.capturingCommandExecute");
+type CommandExecuteCapture =
+  | Readonly<{ execute: GraphCommandPort["execute"] | undefined }>
+  | typeof CAPTURING_COMMAND_EXECUTE;
+
+function captureCommandExecute(
+  state: GateState,
+  rawPort: GraphCommandPort,
+): GraphCommandPort["execute"] | undefined {
+  // The gate captures each exact port's function once. Each call still gets
+  // its own dispatch wrapper, bound to its own effect and savepoint owner.
+  const captures = (state.commandExecuteCaptures ??= new WeakMap());
+  const captured = captures.get(rawPort);
+  if (captured === CAPTURING_COMMAND_EXECUTE) {
+    throw new TypeError(
+      "The commands.execute getter re-entered its own capture.",
+    );
+  }
+  if (captured !== undefined) return captured.execute;
+  captures.set(rawPort, CAPTURING_COMMAND_EXECUTE);
+  try {
+    const value: unknown = Reflect.get(rawPort, "execute", rawPort);
+    const execute =
+      typeof value === "function" ?
+        (value as GraphCommandPort["execute"])
+      : undefined;
+    captures.set(rawPort, { execute });
+    return execute;
+  } catch (error) {
+    captures.delete(rawPort);
+    throw error;
+  }
+}
+
 function createGatedCommandPort(
   carrier: GatedCarrier,
   rawPort: GraphCommandPort,
 ): GraphCommandPort {
   const state = carrier[GATE_STATE];
-  // Capture `execute` once when the gated port is built, then classify and
-  // invoke that captured function on every call rather than re-reading the
-  // property per command.
-  const capturedExecute: unknown = Reflect.get(rawPort, "execute", rawPort);
-  const executeFunction =
-    typeof capturedExecute === "function" ?
-      (capturedExecute as GraphCommandPort["execute"])
-    : undefined;
+  const executeFunction = captureCommandExecute(state, rawPort);
   // The gate and Store use the same exact-port trust decision.
   const trustedPort = isTrustedBundledCommandPort(rawPort);
   const trustedCall = trustedPort && executeFunction !== undefined;
@@ -1815,6 +1878,13 @@ function cachedAtomicProfile(
 ): CachedAtomicProfile | undefined {
   // An operation-bound custom Proxy may hide this otherwise required symbol.
   const state = (carrier as Partial<GatedCarrier>)[GATE_STATE];
+  if (
+    state?.cachedProgramShape !== undefined &&
+    state.raw === raw &&
+    state.rawAtomicMutationPrograms === profile &&
+    state.rawAtomicSqlBatch === sqlBatchExecutor
+  )
+    return state.cachedProgramShape;
   const base = state?.bundledSavepointOwner;
   // A derived session can replace a program while retaining the factory base
   // in its provenance chain. Only the factory's exact session gets this cache.
@@ -1859,23 +1929,30 @@ function cachedAtomicProfile(
   return result;
 }
 
-function copyCachedProgramProperties(
-  wrapped: (...args: readonly unknown[]) => unknown,
-  fn: (...args: readonly unknown[]) => unknown,
-  properties: CachedAtomicProgram["properties"],
-): void {
-  if (properties.length === 0) return;
-  const descriptors: PropertyDescriptorMap = createDataKeyedBag();
-  for (const property of properties) {
-    // Metadata objects such as maxEntries are minted per session. Preserve
-    // their current values and descriptor flags without enumerating the fn.
-    const value: unknown = Reflect.get(fn, property.key);
-    descriptors[property.key] =
-      "value" in property.descriptor ?
-        { ...property.descriptor, value }
-      : property.descriptor;
+// A program's metadata slots are mutable even on an immutable lazy backend.
+// Snapshot the same shallow values the eager wrapper would have copied and
+// reject invalid limits at admission. Only the descriptor construction and
+// executable wrappers can wait until a semantic program is requested.
+function captureProgramMetadata(
+  cached: CachedAtomicProfile,
+  profile: AtomicMutationProgramRegistration,
+): Readonly<Record<string, Record<PropertyKey, unknown>>> {
+  const byFamily = createDataKeyedBag<Record<PropertyKey, unknown>>();
+  // The layout is fixed. Visit its slots without per-family iterators.
+  let familyIndex = 0;
+  while (familyIndex < cached.programs.length) {
+    const program = requireDefined(cached.programs[familyIndex++]);
+    const fn = requireDefined(profile[program.key]);
+    const values: Record<PropertyKey, unknown> = createDataKeyedBag();
+    let slot = 0;
+    while (slot < program.properties.length) {
+      const property = requireDefined(program.properties[slot++]);
+      values[property.key] = Reflect.get(fn, property.key) as unknown;
+    }
+    assertAtomicMutationProgramLimits(program.key, values);
+    byFamily[program.key] = values;
   }
-  Object.defineProperties(wrapped, descriptors);
+  return byFamily;
 }
 
 function registerGatedAtomicPrograms(
@@ -1909,6 +1986,8 @@ function registerGatedAtomicPrograms(
     options?.rawMutationProgramsBundled,
     options?.rawSqlBatchBundled,
   );
+  if (inPlace && cached !== undefined)
+    carrier[GATE_STATE].cachedProgramShape = cached;
   if (sqlBatchExecutor !== undefined) {
     const sqlBatchTrusted =
       (options?.rawSqlBatchBundled ?? isBundledAtomicSqlProgram(raw)) ||
@@ -1951,52 +2030,70 @@ function registerGatedAtomicPrograms(
     const programsBundled =
       options?.rawMutationProgramsBundled ??
       isBundledAtomicMutationPrograms(raw);
-    const wrappedProfile = Object.create(Object.prototype) as Record<
-      string,
-      unknown
-    >;
+    const metadata =
+      cached === undefined ? undefined : (
+        captureProgramMetadata(cached, profile)
+      );
     let allTrusted = programsBundled;
-    const entries =
-      cached?.programs ??
-      Object.entries(profile).map(([key]) => ({
-        key: key as keyof AtomicMutationProgramRegistration,
-        qualified: `atomicMutationProgram.${key}`,
-        properties: [],
-      }));
-    for (const program of entries) {
-      const { key } = program;
-      const value = profile[key];
-      if (typeof value === "function") {
-        const fn = value as (...args: readonly unknown[]) => unknown;
-        const qualified = program.qualified;
-        const fnTrusted =
-          programsBundled || isTrustedBundledMember(qualified, fn);
-        if (!fnTrusted) allTrusted = false;
-        const wrapped = (...args: readonly unknown[]) => {
-          /* @testGateCall carrier[GATE_STATE], qualified, args[0], "atomic-program" */
-          return executeGatedCall(
-            carrier,
-            qualified,
-            "effect",
-            () => Reflect.apply(fn, profile, args),
-            undefined,
-            true,
-            fnTrusted,
-          );
-        };
-        if (cached === undefined) {
-          for (const property of atomicProgramProperties(fn)) {
-            Object.defineProperty(wrapped, property.key, property.descriptor);
+    const materialize = (): AtomicMutationProgramExecutor => {
+      const wrappedProfile = Object.create(Object.prototype) as Record<
+        string,
+        unknown
+      >;
+
+      const entries =
+        cached?.programs ??
+        Object.entries(profile).map(([key]) => ({
+          key: key as keyof AtomicMutationProgramRegistration,
+          qualified: `atomicMutationProgram.${key}`,
+          properties: [],
+        }));
+      for (const program of entries) {
+        const { key } = program;
+        const value = profile[key];
+        if (typeof value === "function") {
+          const fn = value as (...args: readonly unknown[]) => unknown;
+          const qualified = program.qualified;
+          const fnTrusted =
+            programsBundled || isTrustedBundledMember(qualified, fn);
+          if (!fnTrusted) allTrusted = false;
+          const wrapped = (...args: readonly unknown[]) => {
+            /* @testGateCall carrier[GATE_STATE], qualified, args[0], "atomic-program" */
+            return executeGatedCall(
+              carrier,
+              qualified,
+              "effect",
+              () => Reflect.apply(fn, profile, args),
+              undefined,
+              true,
+              fnTrusted,
+            );
+          };
+          if (cached === undefined) {
+            for (const property of atomicProgramProperties(fn)) {
+              Object.defineProperty(wrapped, property.key, property.descriptor);
+            }
+          } else {
+            const values = requireDefined(metadata?.[key]);
+            for (const property of program.properties) {
+              Object.defineProperty(wrapped, property.key, {
+                ...property.descriptor,
+                value: values[property.key],
+              });
+            }
           }
+          wrappedProfile[key] = wrapped;
         } else {
-          copyCachedProgramProperties(wrapped, fn, program.properties);
+          wrappedProfile[key] = value;
         }
-        wrappedProfile[key] = wrapped;
-      } else {
-        wrappedProfile[key] = value;
       }
+      return Object.freeze(wrappedProfile);
+    };
+    if (cached !== undefined && options?.rawMutationProgramsBundled === true) {
+      registerDeferredGatedMutationPrograms(gated, inPlace, materialize);
+      return;
     }
-    const registration = wrappedProfile as AtomicMutationProgramRegistration;
+    const registration = materialize();
     if (inPlace) {
       replaceRegisteredAtomicMutationPrograms(gated, registration, allTrusted);
     } else if (allTrusted) {
@@ -2126,6 +2223,27 @@ function bindBundledRawMethod(carrier: GatedCarrier, key: string): unknown {
   return bound;
 }
 
+// The generic trust registry is independent of the exact delegate evidence
+// used for SQL parameter budgets and statement-only insert refusals. Only
+// wrappers that forward one invocation unchanged can carry that evidence.
+function carryStatementEvidence(
+  key: PropertyKey,
+  wrapper: object,
+  delegate: object,
+  trusted: boolean,
+): void {
+  // A custom callable Proxy can reflect a bundled function's own symbol
+  // while executing a completely different statement.
+  if (
+    trusted &&
+    (key === "compareAndSetNode" || key === "updateNodeSet") &&
+    isBundledNodeSetUpdateMember(delegate)
+  ) {
+    markBundledNodeSetUpdateMember(wrapper);
+  }
+  registerAdmittedNodeInsertMember(key, wrapper, delegate);
+}
+
 function bindBundledMemberMethod(
   carrier: GatedCarrier,
   key: string,
@@ -2153,22 +2271,18 @@ function bindBundledMemberMethod(
       undefined,
       trusted,
     );
-  if (trusted) {
-    recordBundledMemberFunction(key, bound);
-    if (
-      (key === "compareAndSetNode" || key === "updateNodeSet") &&
-      isBundledNodeSetUpdateMember(fn)
-    ) {
-      markBundledNodeSetUpdateMember(bound);
-    }
-  }
-  registerAdmittedNodeInsertMember(key, bound, fn);
+  if (trusted) recordBundledMemberFunction(key, bound);
+  carryStatementEvidence(key, bound, fn, trusted);
   cache[key] = { source: rawValue, wrapped: bound };
   return bound;
 }
 
 function buildBundledGatePrototype(raw: TransactionBackend): object {
-  const shapeToken = getLazyBackendShapeToken(raw);
+  // A held binding replaces members in place without adding or omitting
+  // keys. Share only the prototype. Each getter reads its own carrier.
+  const shapeToken = getLazyBackendShapeToken(
+    bundledHeldBindingSource(raw) ?? raw,
+  );
   if (shapeToken !== undefined) {
     const cachedByToken = BUNDLED_GATE_PROTOTYPES_BY_TOKEN.get(shapeToken);
     if (cachedByToken !== undefined) return cachedByToken;
@@ -2422,11 +2536,8 @@ function wrapCustomTransactionWithProxy<Engine extends TransactionBackend>(
     };
     if (memberTrustedBundled) {
       recordBundledMemberFunction(property, wrappedFunction);
-      if (isBundledNodeSetUpdateMember(fn)) {
-        markBundledNodeSetUpdateMember(wrappedFunction);
-      }
     }
-    registerAdmittedNodeInsertMember(property, wrappedFunction, fn);
+    carryStatementEvidence(property, wrappedFunction, fn, memberTrustedBundled);
     return wrappedFunction;
   }
 
@@ -2544,6 +2655,90 @@ function runSlowInPlace(
 }
 
 /**
+ * A detached member may start on the shared handle before a sibling enters.
+ * Capture its owner once at dispatch. At settlement the sole active call
+ * could be absent or a different call entirely.
+ */
+function invokeBundledEffect(
+  state: GateState,
+  receiver: unknown,
+  key: string,
+  fn: (...fnArguments: readonly unknown[]) => unknown,
+  target: object,
+  argc: number,
+  a0: unknown,
+  a1: unknown,
+  a2: unknown,
+  rest: readonly unknown[] | undefined,
+  canResolveNoChange: boolean,
+  isInsertReceiptMember: boolean,
+): unknown {
+  const targetOwner =
+    (
+      receiver !== state.raw &&
+      typeof receiver === "object" &&
+      receiver !== null &&
+      Object.hasOwn(receiver, GATE_OWNER_OP)
+    ) ?
+      (receiver as GatedCarrier)[GATE_OWNER_OP]
+    : resolveOnlyActiveOwner(state.native);
+  try {
+    beginSyncFulfilledCapture();
+    const result = invokeDirect(fn, target, argc, a0, a1, a2, rest);
+    const syncFulfilled = endSyncFulfilledCapture(result);
+    if (
+      result === RESOLVED_VOID_PROMISE ||
+      (syncFulfilled && !canResolveNoChange)
+    ) {
+      recordResolvedOutcome(state, key, "effect", undefined, targetOwner, true);
+      return result;
+    }
+    if (result instanceof Promise) {
+      return result.then(
+        (resolved: unknown) => {
+          recordResolvedOutcome(
+            state,
+            key,
+            "effect",
+            resolved,
+            targetOwner,
+            true,
+          );
+          return resolved;
+        },
+        (error: unknown) =>
+          handleStatementRejection(
+            state,
+            key,
+            "effect",
+            false,
+            error,
+            true,
+            targetOwner,
+            isInsertReceiptMember ?
+              { member: fn, firstArgument: a0 }
+            : undefined,
+          ),
+      );
+    }
+    recordResolvedOutcome(state, key, "effect", result, targetOwner, true);
+    return result;
+  } catch (syncError) {
+    clearSyncFulfilledCapture();
+    handleStatementRejection(
+      state,
+      key,
+      "effect",
+      false,
+      syncError,
+      true,
+      targetOwner,
+      isInsertReceiptMember ? { member: fn, firstArgument: a0 } : undefined,
+    );
+  }
+}
+
+/**
  * In-place gate handler attached ONLY by `tryAttachBundledLazyGate` to an
  * unmutated, immutable bundled lazy backend.
  *
@@ -2565,15 +2760,17 @@ function runSlowInPlace(
  *   profile/user-supplied provisioning bags are never trusted.
  */
 const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
-  wrapFunction(state, key, fn, target) {
+  wrapFunction(state, key, member, target) {
+    const fn =
+      state.holds === undefined ?
+        member
+      : (state.holds.member(key, member) as typeof member);
     const memberClass = classifyMember(key);
     const native = state.native;
     if (memberClass === "identity") return fn;
     if (memberClass === "raw") {
       let onRejectRead: ((error: unknown) => never) | undefined;
       let onRejectControl: ((error: unknown) => never) | undefined;
-      let onRejectEffect: ((error: unknown) => never) | undefined;
-      let onFulfillEffect: ((resolved: unknown) => unknown) | undefined;
       const boundRaw = function gatedRaw(
         this: unknown,
         a0?: unknown,
@@ -2650,99 +2847,20 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
             );
           }
         }
-        const receiverHasOwner =
-          this !== state.raw &&
-          typeof this === "object" &&
-          this !== null &&
-          Object.hasOwn(this, GATE_OWNER_OP);
-        const ownerOp =
-          receiverHasOwner ? (this as GatedCarrier)[GATE_OWNER_OP] : undefined;
-        const targetOwner =
-          receiverHasOwner ? ownerOp : resolveOnlyActiveOwner(native);
-        try {
-          beginSyncFulfilledCapture();
-          const result = invokeDirect(fn, target, argc, a0, a1, a2, rest);
-          const syncFulfilled = endSyncFulfilledCapture(result);
-          if (result === RESOLVED_VOID_PROMISE || syncFulfilled) {
-            recordResolvedOutcome(
-              state,
-              key,
-              "effect",
-              undefined,
-              targetOwner,
-              true,
-            );
-            return result;
-          }
-          if (result instanceof Promise) {
-            return result.then(
-              receiverHasOwner ?
-                (resolved: unknown) => {
-                  recordResolvedOutcome(
-                    state,
-                    key,
-                    "effect",
-                    resolved,
-                    ownerOp,
-                    true,
-                  );
-                  return resolved;
-                }
-              : (onFulfillEffect ??= (resolved: unknown): unknown => {
-                  recordResolvedOutcome(
-                    state,
-                    key,
-                    "effect",
-                    resolved,
-                    resolveOnlyActiveOwner(native),
-                    true,
-                  );
-                  return resolved;
-                }),
-              receiverHasOwner ?
-                (error: unknown) =>
-                  handleStatementRejection(
-                    state,
-                    key,
-                    "effect",
-                    false,
-                    error,
-                    true,
-                    ownerOp,
-                  )
-              : (onRejectEffect ??= (error: unknown): never =>
-                  handleStatementRejection(
-                    state,
-                    key,
-                    "effect",
-                    false,
-                    error,
-                    true,
-                    resolveOnlyActiveOwner(native),
-                  )),
-            );
-          }
-          recordResolvedOutcome(
-            state,
-            key,
-            "effect",
-            result,
-            targetOwner,
-            true,
-          );
-          return result;
-        } catch (syncError) {
-          clearSyncFulfilledCapture();
-          handleStatementRejection(
-            state,
-            key,
-            "effect",
-            false,
-            syncError,
-            true,
-            targetOwner,
-          );
-        }
+        return invokeBundledEffect(
+          state,
+          this,
+          key,
+          fn,
+          target,
+          argc,
+          a0,
+          a1,
+          a2,
+          rest,
+          false,
+          false,
+        );
       };
       return boundRaw;
     }
@@ -2814,8 +2932,6 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
     }
     const canResolveNoChange = NO_CHANGE_RESOLUTION_MEMBERS.has(key);
     const isInsertReceiptMember = NODE_INSERT_RECEIPT_MEMBERS.has(key);
-    let onReject: ((error: unknown) => never) | undefined;
-    let onFulfill: ((resolved: unknown) => unknown) | undefined;
     const bound = function gatedEffect(
       this: unknown,
       a0?: unknown,
@@ -2846,117 +2962,48 @@ const IN_PLACE_LAZY_GATE_HANDLER: LazyBackendGateHandler<GateState> = {
           true,
         );
       }
-      const receiverHasOwner =
-        this !== state.raw &&
-        typeof this === "object" &&
-        this !== null &&
-        Object.hasOwn(this, GATE_OWNER_OP);
-      const ownerOp =
-        receiverHasOwner ? (this as GatedCarrier)[GATE_OWNER_OP] : undefined;
-      const targetOwner =
-        receiverHasOwner ? ownerOp : resolveOnlyActiveOwner(native);
-      try {
-        beginSyncFulfilledCapture();
-        const result = invokeDirect(fn, target, argc, a0, a1, a2, rest);
-        const syncFulfilled = endSyncFulfilledCapture(result);
-        if (
-          result === RESOLVED_VOID_PROMISE ||
-          (syncFulfilled && !canResolveNoChange)
-        ) {
-          recordResolvedOutcome(
-            state,
-            key,
-            "effect",
-            undefined,
-            targetOwner,
-            true,
-          );
-          return result;
-        }
-        if (result instanceof Promise) {
-          return result.then(
-            receiverHasOwner ?
-              (resolved: unknown) => {
-                recordResolvedOutcome(
-                  state,
-                  key,
-                  "effect",
-                  resolved,
-                  ownerOp,
-                  true,
-                );
-                return resolved;
-              }
-            : (onFulfill ??= (resolved: unknown): unknown => {
-                recordResolvedOutcome(
-                  state,
-                  key,
-                  "effect",
-                  resolved,
-                  resolveOnlyActiveOwner(native),
-                  true,
-                );
-                return resolved;
-              }),
-            receiverHasOwner || isInsertReceiptMember ?
-              (error: unknown) =>
-                handleStatementRejection(
-                  state,
-                  key,
-                  "effect",
-                  false,
-                  error,
-                  true,
-                  targetOwner,
-                  isInsertReceiptMember ?
-                    { member: fn, firstArgument: a0 }
-                  : undefined,
-                )
-            : (onReject ??= (error: unknown): never =>
-                handleStatementRejection(
-                  state,
-                  key,
-                  "effect",
-                  false,
-                  error,
-                  true,
-                  resolveOnlyActiveOwner(native),
-                )),
-          );
-        }
-        recordResolvedOutcome(state, key, "effect", result, targetOwner, true);
-        return result;
-      } catch (syncError) {
-        clearSyncFulfilledCapture();
-        handleStatementRejection(
-          state,
-          key,
-          "effect",
-          false,
-          syncError,
-          true,
-          targetOwner,
-          isInsertReceiptMember ? { member: fn, firstArgument: a0 } : undefined,
-        );
-      }
+      return invokeBundledEffect(
+        state,
+        this,
+        key,
+        fn,
+        target,
+        argc,
+        a0,
+        a1,
+        a2,
+        rest,
+        canResolveNoChange,
+        isInsertReceiptMember,
+      );
     };
-    if (key === "claimEdgeCardinalityGuarded") {
+    if (
+      key === "claimEdgeCardinalityGuarded" ||
+      key === "compareAndSetNode" ||
+      key === "updateNodeSet"
+    ) {
       recordBundledMemberFunction(key, bound);
     }
-    if (
-      (key === "compareAndSetNode" || key === "updateNodeSet") &&
-      isBundledNodeSetUpdateMember(fn)
-    ) {
-      markBundledNodeSetUpdateMember(bound);
-    }
-    if (isInsertReceiptMember) {
-      registerAdmittedNodeInsertMember(key, bound, fn);
-    }
+    carryStatementEvidence(key, bound, fn, true);
     return bound;
   },
-  wrapObject(state, key, value) {
+  wrapObject(state, key, original) {
+    const value =
+      state.holds === undefined ?
+        original
+      : (state.holds.member(key, original) as object);
     if (key === "commands") {
-      return createFastBundledCommandPort(state, value as GraphCommandPort);
+      const port = value as GraphCommandPort;
+      if (state.holds !== undefined) {
+        // Operation views must carry the same whole-call hold and session
+        // identity as this gate, including when the port is read detached.
+        carryGraphCommandPortSessionMetadata(
+          original as GraphCommandPort,
+          port,
+        );
+        state.heldCommands = port;
+      }
+      return createFastBundledCommandPort(state, port);
     }
     if (
       key === "fulltextStrategy" ||
@@ -2995,6 +3042,7 @@ export function wrapTransactionWithGate<Engine extends TransactionBackend>(
     () => {
       lazyState = {
         raw,
+        holds: storeAdoptionHolds(raw),
         native,
         bundledSavepointOwner: raw,
         session: undefined,
@@ -3044,6 +3092,16 @@ export function wrapTransactionWithGate<Engine extends TransactionBackend>(
     return raw;
   }
 
+  // A private binding relies on this gate for whole-member admission. The
+  // public adapter path already carries those holds on a derived binding.
+  if (storeAdoptionHolds(raw) !== undefined) {
+    throw new UnsupportedBackendCapabilityError(
+      "Store transaction adoption",
+      "whole-operation admission",
+      {},
+      "Adopt a fresh transaction binding with its original adapter.",
+    );
+  }
   const existingCarrier = raw as unknown as Partial<GatedCarrier>;
   if (existingCarrier[GATE_STATE]?.native === native) {
     if (trustTarget !== undefined) trustTarget.untrustedReadMembers = true;
@@ -3085,10 +3143,92 @@ export function wrapTransactionWithGate<Engine extends TransactionBackend>(
   return gated;
 }
 
+// Only the in-place gate has immutable factory members. Its private carrier
+// can memoize each exact member once, while every owner shares these traps.
+// A borrowed function must retain this carrier even when called detached.
+function ownedLazyMember(carrier: GatedCarrier, key: PropertyKey): unknown {
+  if (key === GATE_OWNER_OP) return carrier[GATE_OWNER_OP];
+  const gated = carrier[GATE_RAW];
+  if (typeof key !== "string") return Reflect.get(gated, key, gated);
+  if (Object.hasOwn(carrier, key)) return Reflect.get(carrier, key);
+  const value: unknown = Reflect.get(gated, key, gated);
+  const memberClass = classifyMember(key);
+  if (memberClass === "identity") return value;
+  let bound: unknown;
+  if (typeof value === "function") {
+    const fn = value as (...args: readonly unknown[]) => unknown;
+    const wrapped = fn.bind(carrier);
+    if (isTrustedBundledMember(key, fn))
+      recordBundledMemberFunction(key, wrapped);
+    carryStatementEvidence(key, wrapped, fn, true);
+    bound = wrapped;
+  } else if (typeof value === "object" && value !== null) {
+    if (memberClass === "commands") {
+      const state = carrier[GATE_STATE];
+      bound =
+        isFastBundledCommandPort(value) ?
+          createFastBundledCommandPort(
+            state,
+            (state.heldCommands ??
+              readRawLazyMember(gated, key)) as GraphCommandPort,
+            carrier[GATE_OWNER_OP],
+          )
+        : createGatedCommandPort(
+            carrier,
+            (GATED_PORT_RAW.get(value) ?? value) as GraphCommandPort,
+          );
+    } else if (memberClass === "sub-object") {
+      bound = createGatedSubObject(
+        carrier,
+        GATED_PORT_RAW.get(value) ?? value,
+        key,
+      );
+    } else return value;
+  } else return value;
+  Reflect.set(carrier, key, bound);
+  return bound;
+}
+
+const OWNED_LAZY_GATE: ProxyHandler<GatedCarrier> = {
+  get: ownedLazyMember,
+  has(carrier, key) {
+    return Reflect.has(carrier[GATE_RAW], key);
+  },
+  ownKeys(carrier) {
+    return [...backendKeys(carrier[GATE_RAW])] as (string | symbol)[];
+  },
+  getOwnPropertyDescriptor(carrier, key) {
+    const descriptor = Reflect.getOwnPropertyDescriptor(carrier[GATE_RAW], key);
+    if (descriptor === undefined) return;
+    return {
+      configurable: true,
+      enumerable: descriptor.enumerable === true,
+      get: () => ownedLazyMember(carrier, key),
+    };
+  },
+  getPrototypeOf(carrier) {
+    return Reflect.getPrototypeOf(carrier[GATE_RAW]);
+  },
+  set() {
+    return false;
+  },
+  defineProperty() {
+    return false;
+  },
+  deleteProperty() {
+    return false;
+  },
+  setPrototypeOf() {
+    return false;
+  },
+  preventExtensions() {
+    return false;
+  },
+};
+
 /**
- * Creates a lightweight per-operation view over `gated` that attributes
- * effects to `ownerOp` when concurrent sibling calls overlap on the same
- * transaction (`Promise.all`). Never called for sequential single-call work.
+ * Gives a counted call its own gate view before any member can escape.
+ * A sibling can start after extraction and before dispatch or settlement.
  */
 export function bindOperationGateTarget<Engine extends TransactionBackend>(
   gated: Engine,
@@ -3126,100 +3266,14 @@ export function bindOperationGateTarget<Engine extends TransactionBackend>(
     ) as Engine & GatedCarrier;
     bound = derived;
   } else {
-    const ownerCaches = createCarrierCaches();
-    const ownerCarrier: GatedCarrier = {
-      [GATE_RAW]: attachedLazyState.raw,
+    const carrier: GatedCarrier = {
+      [GATE_RAW]: gated,
       [GATE_STATE]: attachedLazyState,
       [GATE_OWNER_OP]: ownerOp,
-      [GATE_CACHES]: ownerCaches,
     };
-    const boundMethodCache = new Map<PropertyKey, CachedBoundMember>();
-    const shell = Object.create(Reflect.getPrototypeOf(gated)) as Engine;
-    bound = new Proxy(shell, {
-      get(_target, property) {
-        if (property === GATE_OWNER_OP) return ownerOp;
-        if (property === "commands") {
-          const gatedPort: unknown = Reflect.get(gated, property, gated);
-          if (typeof gatedPort !== "object" || gatedPort === null) {
-            return gatedPort;
-          }
-          // Only createFastBundledCommandPort marks this form. That factory
-          // never enters GATED_PORT_RAW, so a second WeakMap probe adds no
-          // evidence here.
-          const fastPort = isFastBundledCommandPort(gatedPort);
-          const rawPort = (
-            fastPort ?
-              readRawLazyMember(attachedLazyState.raw, "commands")
-            : (GATED_PORT_RAW.get(gatedPort) ?? gatedPort)) as GraphCommandPort;
-          let cachedPort = ownerCaches.commands;
-          if (
-            cachedPort === undefined ||
-            (!fastPort && GATED_PORT_RAW.get(cachedPort) !== rawPort)
-          ) {
-            cachedPort =
-              fastPort ?
-                createFastBundledCommandPort(
-                  attachedLazyState,
-                  rawPort,
-                  ownerOp,
-                )
-              : createGatedCommandPort(ownerCarrier, rawPort);
-            ownerCaches.commands = cachedPort;
-          }
-          return cachedPort;
-        }
-        if (
-          property === "catalog" ||
-          property === "lineage" ||
-          property === "recordedTime" ||
-          property === "fulltextStrategy" ||
-          property === "vectorStrategy" ||
-          property === "fenceSql"
-        ) {
-          const gatedSub: unknown = Reflect.get(gated, property, gated);
-          if (typeof gatedSub !== "object" || gatedSub === null) {
-            return gatedSub;
-          }
-          const rawSub = GATED_PORT_RAW.get(gatedSub) ?? gatedSub;
-          let map = ownerCaches.subObjects;
-          if (map === undefined) {
-            map = new Map();
-            ownerCaches.subObjects = map;
-          }
-          let wrapped = map.get(property);
-          if (wrapped === undefined || GATED_PORT_RAW.get(wrapped) !== rawSub) {
-            wrapped = createGatedSubObject(ownerCarrier, rawSub, property);
-            map.set(property, wrapped);
-          }
-          return wrapped;
-        }
-        const value: unknown = Reflect.get(gated, property, gated);
-        if (typeof value !== "function") return value;
-        const hit = boundMethodCache.get(property);
-        if (hit?.source === value) return hit.wrapped;
-        const fn = value as (...fnArguments: readonly unknown[]) => unknown;
-        const wrapped = (...args: readonly unknown[]) =>
-          Reflect.apply(fn, ownerCarrier, args);
-        if (isTrustedBundledMember(property, value)) {
-          recordBundledMemberFunction(property, wrapped);
-        }
-        boundMethodCache.set(property, { source: value, wrapped });
-        return wrapped;
-      },
-      has(_target, property) {
-        return Reflect.has(gated, property);
-      },
-      ownKeys() {
-        return [...backendKeys(gated)] as (string | symbol)[];
-      },
-      getOwnPropertyDescriptor(_target, property) {
-        const descriptor = Reflect.getOwnPropertyDescriptor(gated, property);
-        if (descriptor === undefined) return;
-        return { ...descriptor, configurable: true };
-      },
-    });
+    bound = new Proxy(carrier, OWNED_LAZY_GATE) as unknown as Engine;
   }
-  carryBackendEvidenceForGate(bound, gated);
+  carryBackendEvidenceForGate(bound, gated, attachedLazyState !== undefined);
   if (attachedLazyState === undefined) {
     const source = gated as unknown as GatedCarrier;
     registerGatedAtomicPrograms(

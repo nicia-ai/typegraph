@@ -55,6 +55,7 @@ const MUTANTS: readonly MutantExpectation[] = [
     mutant: "ignore-recovery-failure",
     violates: both("NoCommitAfterFailedRecovery"),
   },
+  { mutant: "lose-overlapping-effect", violates: both("NoPartialCommit") },
   { mutant: "ignore-partial-write", violates: both("NoPartialCommit") },
   { mutant: "ignore-late-failure", violates: both("NoCommitAfterLateFailure") },
   { mutant: "doom-refusals", violates: both("NoNeedlessDoom") },
@@ -64,6 +65,16 @@ const MUTANTS: readonly MutantExpectation[] = [
 ];
 
 describe("TransactionSession spec", () => {
+  it("refuses to send after SQLite ends a transaction during preparation", () => {
+    const result = checkSpec(
+      withMutant(readConfig("sqlite"), "send-after-end"),
+    );
+    expect(result).toMatchObject({
+      status: "invariant",
+      name: "NoStatementOnDeadGeneration",
+    });
+  });
+
   for (const engine of Object.keys(
     ENGINE_CONFIGS,
   ) as (keyof typeof ENGINE_CONFIGS)[]) {

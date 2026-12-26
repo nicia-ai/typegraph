@@ -382,10 +382,6 @@ function refusalOfAdoption(failure: unknown, adopt: () => unknown): string {
   }
 }
 
-/** The statements a SQLite backend's construction runs to read its bind limit. */
-const DRIVER_CONSTRUCTION_PROBE =
-  /^(?:PRAGMA compile_options|SELECT sqlite_version\(\) AS version)$/;
-
 class CallerRollback extends Error {}
 
 /** A transaction context a hook retained, as the hook calls it. */
@@ -528,14 +524,10 @@ export function registerDoomedTransactionIntegrationTests(
                 newAdoption: refusalOfAdoption(failure, () =>
                   store.withTransaction(native),
                 ),
-                // Adopting builds a backend over the native handle, and that
-                // construction runs the driver's own capability probes (SQLite's
-                // bind-limit PRAGMAs) before any session exists. No statement of
-                // the transaction's data runs.
+                // Even construction probes must stay outside a doomed transaction.
                 newAdoptionStatements: connection
                   .statements()
-                  .map((statement) => statement.text)
-                  .filter((text) => !DRIVER_CONSTRUCTION_PROBE.test(text)),
+                  .map((statement) => statement.text),
               };
               // The owner of this transaction rolls it back.
               throw Object.assign(new CallerRollback("roll back"), {
@@ -607,8 +599,7 @@ export function registerDoomedTransactionIntegrationTests(
                   ),
                   statements: connection
                     .statements()
-                    .map((statement) => statement.text)
-                    .filter((text) => !DRIVER_CONSTRUCTION_PROBE.test(text)),
+                    .map((statement) => statement.text),
                 };
                 throw Object.assign(new CallerRollback("roll back"), {
                   refusals,
@@ -686,8 +677,7 @@ export function registerDoomedTransactionIntegrationTests(
                 callbackRan,
                 statements: connection
                   .statements()
-                  .map((statement) => statement.text)
-                  .filter((text) => !DRIVER_CONSTRUCTION_PROBE.test(text)),
+                  .map((statement) => statement.text),
               };
               throw Object.assign(new CallerRollback("roll back"), {
                 refusals,

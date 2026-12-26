@@ -35,12 +35,20 @@ import {
   registerCommandPortDelegate,
 } from "../../backend/bundled-member-trust";
 import { assertCommandResultMatchesCommand } from "../../backend/command-contract";
-import { backendKeys, deriveBackend } from "../../backend/derive-backend";
 import {
+  backendKeys,
+  deferBackendMembers,
+  DEFERRED_BACKEND_MEMBER,
+  deriveBackend,
+} from "../../backend/derive-backend";
+import {
+  bundledHeldBindingMemberChecker,
+  bundledHeldBindingShape,
   createDefinedMemberChecker,
   isUnmutatedBundledLazyBackend,
   unmutatedBundledLazyBackendShape,
 } from "../../backend/lazy-backend";
+import { unwrapTransactionGate } from "../../backend/transaction-gate";
 import {
   type EdgeRow,
   type GraphCommand,
@@ -63,6 +71,7 @@ import {
   runInsertNoReturn,
 } from "../insert-dispatch";
 import {
+  createOperationLayer,
   type OperationBackend,
   sessionSurfaceMembers,
   type TransactionSession,
@@ -566,13 +575,17 @@ type _writeMemberKeysAreTheOverlay = Assert<
  * lacks stays absent from the overlay, so a caller reads the same absence
  * through it.
  */
-function recordedWriteMemberKeys(
+export function recordedWriteMemberKeys(
   target: OperationBackend,
+  heldSourceHasMember?: (key: string) => boolean,
 ): readonly RecordedWriteMemberKey[] {
-  const hasMember = createDefinedMemberChecker(target);
+  const hasMember = heldSourceHasMember ?? createDefinedMemberChecker(target);
   const keys: RecordedWriteMemberKey[] = [...REQUIRED_WRITE_MEMBER_KEYS];
   for (const [key, presence] of OPTIONAL_WRITE_MEMBER_PRESENCE) {
-    const present = presence === "defined" ? hasMember(key) : presence(target);
+    const present =
+      heldSourceHasMember !== undefined || presence === "defined" ?
+        hasMember(key)
+      : presence(target);
     if (present) keys.push(key);
   }
   return keys;
@@ -586,13 +599,14 @@ function recordedWriteMemberKeys(
  * responsibility between this function, `sink`, and `hooks`.
  */
 export function buildRecordedWriteMembers(
+  keys: readonly RecordedWriteMemberKey[],
   target: OperationBackend,
   sink: WriteTouchSink,
   hooks: WriteMemberHooks = {},
 ): RecordedWriteMembersOverlay {
   const state: RecordedWriteState = { target, sink, hooks };
   return Object.fromEntries(
-    recordedWriteMemberKeys(target).map((key) => {
+    keys.map((key) => {
       const member = RECORDED_WRITE_MEMBER_FUNCTIONS[key] as (
         state: RecordedWriteState,
         first: never,
@@ -704,20 +718,29 @@ export function createRecordedWriteSurfaceSlot(): RecordedWriteSurfaceSlot {
 
 /**
  * The surface for `target`'s base, built and minted on first use. Only an
- * unmutated bundled lazy base qualifies (the grant
- * {@link buildRecordedCommandsPort} makes per write); any other target
- * returns `undefined` and keeps the per-write overlay. Surfaces are keyed by
- * the base's member shape, so a surface's keys are always its target's.
+ * unmutated bundled lazy base qualifies. The Store can pass the exact held
+ * binding it opened the session with so the gate uses that base's shape.
+ * Other targets keep their per-write overlay.
  */
 export function resolveRecordedWriteSurface(
   slot: RecordedWriteSurfaceSlot,
   target: OperationBackend,
+  heldBinding?: object,
 ): RecordedWriteSurface | undefined {
-  const shape = unmutatedBundledLazyBackendShape(target);
+  const shape =
+    heldBinding === undefined ? unmutatedBundledLazyBackendShape(target)
+    : unwrapTransactionGate(target) === heldBinding ?
+      bundledHeldBindingShape(heldBinding, target)
+    : undefined;
   if (shape === undefined) return undefined;
   const existing = slot.surfaces.get(shape);
   if (existing !== undefined) return existing;
-  const keys = recordedWriteMemberKeys(target);
+  const keys = recordedWriteMemberKeys(
+    target,
+    heldBinding === undefined ? undefined : (
+      requireDefined(bundledHeldBindingMemberChecker(heldBinding, target))
+    ),
+  );
   // Built from entries, not by keyed stores: an object filled one keyed store
   // at a time past a handful of members drops to V8's dictionary mode, and
   // every transaction would then clone and read a slow object.
@@ -725,10 +748,10 @@ export function resolveRecordedWriteSurface(
     keys.map((key) => [key, RECORDED_WRITE_MEMBER_FUNCTIONS[key]] as const),
   ) as Partial<RecordedWriteMemberFunctions>;
   const guards = rawWriteGuards(target, "tx.backend");
-  const overlay = Object.fromEntries([
+  const overlay = Object.fromEntries<unknown>([
     ["capabilities", undefined],
     ...backendKeys(guards).map((key) => [key, guards[key]] as const),
-    ...keys.map((key) => [key, undefined] as const),
+    ...keys.map((key) => [key, DEFERRED_BACKEND_MEMBER] as const),
     ["commands", undefined],
   ]);
   const surface = registerBundledSurface({
@@ -739,6 +762,41 @@ export function resolveRecordedWriteSurface(
   });
   slot.surfaces.set(shape, surface);
   return surface;
+}
+
+function createRecordedCommandView(
+  surface: RecordedWriteSurface,
+  state: RecordedWriteState,
+): object {
+  return createTransactionSurfaceView(surface, state);
+}
+
+/**
+ * A collection write carries its issuer and pending effects explicitly. Issue
+ * just the requested mutation, with the same outcome logic as the public view.
+ * Only commands need a trusted command port. Its session comes from the
+ * issuing gate when the port is first requested.
+ */
+export function issueRecordedMembers(
+  surface: RecordedWriteSurface,
+  state: RecordedWriteState,
+): RecordedOverlayMembers {
+  const slots: Record<string, unknown> = {
+    ...surface.overlay,
+    ["capabilities"]: state.target.capabilities,
+  };
+  deferBackendMembers(
+    slots,
+    (key) => {
+      const execute = requireDefined(
+        surface.members[key as RecordedWriteMemberKey],
+      );
+      slots[key] = (first: never, second: never) =>
+        execute(state, first, second);
+    },
+    () => createRecordedCommandView(surface, state),
+  );
+  return slots as RecordedOverlayMembers;
 }
 
 /** The overlay members a recorded transaction backend installs. */
@@ -757,14 +815,19 @@ export type RecordedOverlayMembers = Pick<
 export function buildRecordedWriteView(
   surface: RecordedWriteSurface,
   state: RecordedWriteState,
+  commandBinding: "deferred" | "snapshot" = "snapshot",
 ): RecordedOverlayMembers {
-  const view = createTransactionSurfaceView(surface, state);
+  const view = createRecordedCommandView(surface, state);
   const overlayMembers: Record<string, unknown> = {
     ...surface.overlay,
     ["capabilities"]: state.target.capabilities,
+    ["commands"]: view,
   };
-  bindTransactionSurfaceViewMembers(view, overlayMembers);
-  overlayMembers["commands"] = view;
+  const bind = bindTransactionSurfaceViewMembers(view, overlayMembers);
+  if (bind !== undefined) {
+    const commandView = commandBinding === "deferred" ? () => view : undefined;
+    deferBackendMembers(overlayMembers, bind, commandView);
+  }
   return overlayMembers as RecordedOverlayMembers;
 }
 
@@ -847,14 +910,17 @@ export function createMutationWitness(): Readonly<{
       target: OperationBackend,
       owner: TransactionSession,
     ): OperationBackend {
+      const keys = recordedWriteMemberKeys(target);
       registerSavepointState(owner.native, checkpoint);
-      return deriveBackend(
-        target,
-        sessionSurfaceMembers(owner, {
-          capabilities: target.capabilities,
-          ...buildRecordedWriteMembers(target, sink),
-          commands: buildRecordedCommandsPort(target, sink),
-        }),
+      return createOperationLayer(target, (delegate) =>
+        deriveBackend(
+          delegate,
+          sessionSurfaceMembers(owner, {
+            capabilities: delegate.capabilities,
+            ...buildRecordedWriteMembers(keys, delegate, sink),
+            commands: buildRecordedCommandsPort(delegate, sink),
+          }),
+        ),
       );
     },
     release(owner: TransactionSession): void {

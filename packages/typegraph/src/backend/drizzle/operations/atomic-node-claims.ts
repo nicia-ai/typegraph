@@ -65,7 +65,7 @@ export function atomicNodeOwnerRowLockGroups(
 }
 
 const CLAIM_INPUT_ALIAS = "atomic_node_claim_input";
-const SCHEMA_FENCE_ALIAS = "atomic_node_claim_schema_fence";
+export const SCHEMA_FENCE_ALIAS = "atomic_node_claim_schema_fence";
 const LOCKED_OWNER_ROWS_ALIAS = "atomic_node_claim_locked_owner_rows";
 
 const CLAIM_INPUT_COLUMNS = [
@@ -284,7 +284,7 @@ function claimInputCte(
   return sql`${sql.identifier(alias)} (${columns}) AS (VALUES ${claimInputValues(tables, entries)})`;
 }
 
-function schemaFenceCte(
+export function schemaFenceCte(
   tables: Tables,
   schemaFence: SchemaWriteFenceParams,
   schemaLockClause: SQL,

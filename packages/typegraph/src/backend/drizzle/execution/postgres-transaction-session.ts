@@ -263,6 +263,7 @@ export function createPostgresTransactionSession(
 export function bindTransactionSession(
   session: PostgresTransactionSession,
   backend: object,
+  pinnedOpen: (() => boolean) | undefined,
 ): void {
   const execution = adapterExecution(session.outerOperation);
   if (!isPendingTransactionExecution(execution)) {
@@ -275,5 +276,6 @@ export function bindTransactionSession(
     backend,
     session.outerOperation,
     undefined,
+    pinnedOpen,
   );
 }

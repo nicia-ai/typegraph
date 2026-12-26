@@ -42,7 +42,9 @@ import { createSqlSchema } from "../src/query/compiler/schema";
 import { sql } from "../src/query/sql-fragment";
 import { asCompiledSelectSql } from "../src/query/sql-intent";
 import { buildKindRegistry } from "../src/registry";
+import { AutocommitWriteRequiresTransaction } from "../src/store/operations/autocommit-single-statement";
 import {
+  executeWriteProgram,
   runWritePlan,
   type WritePlanContext,
 } from "../src/store/operations/write-executor";
@@ -176,7 +178,7 @@ describe("a fence the row work's statement cannot carry", () => {
         writeContext(backend),
         nodeWritePlan(undefined, false),
         backend,
-        (session) =>
+        ({ session }) =>
           session.reviseNodeSet(work, {
             validityLowerBound: { expectedValidFrom: STATED_BOUND },
           }),
@@ -206,7 +208,8 @@ describe("a fence the row work's statement cannot carry", () => {
         writeContext(backend),
         nodeWritePlan(undefined, false),
         backend,
-        (session) => session.reviseNodeSet(work, { validityLowerBound: {} }),
+        ({ session }) =>
+          session.reviseNodeSet(work, { validityLowerBound: {} }),
       );
 
       expect(result).toEqual({ affectedCount: 1 });
@@ -215,5 +218,79 @@ describe("a fence the row work's statement cannot carry", () => {
     } finally {
       await raw.close();
     }
+  });
+});
+
+async function observeProgram(decision: "fallback" | "reject") {
+  const { backend } = createLocalSqliteBackend();
+  try {
+    await seed(backend);
+    const events: string[] = [];
+    const sessions = new Set<object>();
+    const failure = new Error("unclassified failure");
+    const result = executeWriteProgram(
+      {
+        ...writeContext(backend),
+        async withOperationHooks(_context, run) {
+          events.push("start");
+          const value = await run();
+          events.push("end");
+          return value;
+        },
+      },
+      {
+        kind: "autocommit",
+        entry: backend,
+        opContext: {
+          operationId: "recovery",
+          graphId: GRAPH_ID,
+          startedAt: new Date(),
+          entity: "node",
+          operation: "create",
+          kind: "Person",
+          id: NODE_ID,
+        },
+      },
+      nodeWritePlan(undefined, false),
+      async (attempt, input) => {
+        events.push(attempt.transactionMode);
+        sessions.add(attempt.session);
+        expect(Object.is(attempt.target, backend)).toBe(
+          attempt.transactionMode === "none",
+        );
+        if (attempt.transactionMode === "none") {
+          throw decision === "fallback" ?
+              new AutocommitWriteRequiresTransaction()
+            : failure;
+        }
+        expect(attempt.frame).not.toBe(backend);
+        return attempt.target.getNode(GRAPH_ID, "Person", input);
+      },
+      NODE_ID,
+    );
+    const outcome = await result.then(
+      (value) => ({ value }),
+      (error: unknown) => ({ error }),
+    );
+    return { outcome, events, sessions, failure };
+  } finally {
+    await backend.close();
+  }
+}
+
+describe("write program boundaries", () => {
+  it("keeps one hook pair and reissues a declined shape on a fresh attempt", async () => {
+    const { outcome, events, sessions } = await observeProgram("fallback");
+    expect(outcome).toMatchObject({ value: { id: NODE_ID } });
+    expect(events).toEqual(["start", "none", "opened", "end"]);
+    expect(sessions.size).toBe(2);
+  });
+
+  it("propagates unclassified failures without reissuing a write", async () => {
+    const { outcome, events, sessions, failure } =
+      await observeProgram("reject");
+    expect("error" in outcome && outcome.error).toBe(failure);
+    expect(events).toEqual(["start", "none"]);
+    expect(sessions.size).toBe(1);
   });
 });

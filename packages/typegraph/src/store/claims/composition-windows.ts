@@ -34,10 +34,7 @@
  * - {@link assertCompositionWindowsDisjoint} — the fenced form every store
  *   write path calls before its first statement.
  */
-import {
-  backendDerivationChain,
-  backendDerivationRoot,
-} from "../../backend/derive-backend";
+import { backendDerivationRoot } from "../../backend/derive-backend";
 import {
   type EdgeRow,
   type GraphBackend,
@@ -60,7 +57,10 @@ import {
 import { requireDefined } from "../../utils/presence";
 import { settleAll } from "../../utils/settle-all";
 import { encodeTupleKey, nodeRefKey } from "../../utils/tuple-key";
-import type { OperationBackend } from "../operation-scope";
+import {
+  type OperationBackend,
+  operationSurfaceChain,
+} from "../operation-scope";
 import {
   compositionRowEndpoints,
   readCompositionEdgesAtRole,
@@ -752,7 +752,7 @@ export async function withDecidedCompositionWindows<Output>(
 function openCompositionWindowVerdict(
   target: object,
 ): CompositionWindowVerdict | undefined {
-  for (const link of backendDerivationChain(target)) {
+  for (const link of operationSurfaceChain(target)) {
     const verdict = openCompositionWindowVerdicts.get(link);
     if (verdict !== undefined) return verdict;
   }

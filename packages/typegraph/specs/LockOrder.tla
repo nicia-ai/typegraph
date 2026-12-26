@@ -19,7 +19,8 @@
 (* code-point order) and one stale edge-claim row c1. g2 records history   *)
 (* and identity: its writers take the per-graph advisory locks, which      *)
 (* serialize them, so their row locks are left out. The `nodes` and        *)
-(* `edges` tables are shared by every graph.                               *)
+(* `edges` tables are shared by every graph, and so is `recorded_nodes`,  *)
+(* which stands for the history tables.                                    *)
 (*                                                                         *)
 (* Conflicts are PostgreSQL's (Explicit Locking, section 13.3: table 13.2  *)
 (* "Conflicting Lock Modes" for tables, table 13.3 "Conflicting Row-Level  *)
@@ -54,10 +55,16 @@
 (*     live, so both an edge write claiming its axis and a hard delete of  *)
 (*     n1 lock that row. Without such a row the two do not meet on claims. *)
 (*                                                                         *)
-(* The constants ClaimDrain, EnablementDrain, BatchEndpoints and           *)
-(* BatchClaims each choose between what the code does and a proposed       *)
-(* change; tests/formal/lock-order-spec.test.ts keeps the ledger of which  *)
-(* current choices deadlock. Mutant names a deliberately weakened rule:    *)
+(*   AbsentUniqueKeys  The focused node-claim configuration models the    *)
+(*     transaction-ID waits observed when competing INSERTs need the same *)
+(*     absent node ID or unique claim. These are abstract exclusive       *)
+(*     resources, not PostgreSQL row lock modes. SELECT FOR UPDATE on an   *)
+(*     absent owner row reserves nothing. The model leaves out committed  *)
+(*     key visibility, conflicts after the wait, and row/claim contents.  *)
+(*                                                                         *)
+(* The order constants select between safe and historical blocking orders. *)
+(* The tests/formal/lock-order-spec.test.ts ledger tracks any remaining    *)
+(* cycles. Mutant names a deliberately weakened rule.                       *)
 (* "none" is the contract; each other value must violate DeadlockFree.     *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
@@ -69,12 +76,14 @@ CONSTANTS
   EnablementDrain,  \* "blocking" | "nowait": identity enablement's LOCK TABLE
   BatchEndpoints,   \* "input" | "sorted": an edge batch's endpoint lock order
   BatchClaims,      \* "before-endpoints" | "after-endpoints": its claim rows
+  NodeBatchClaims,  \* "before-ids" | "after-ids": its post-insert uniqueness keys
   Mutant
 
 ASSUME ClaimDrain \in {"blocking", "nowait"}
 ASSUME EnablementDrain \in {"blocking", "nowait"}
 ASSUME BatchEndpoints \in {"input", "sorted"}
 ASSUME BatchClaims \in {"before-endpoints", "after-endpoints"}
+ASSUME NodeBatchClaims \in {"before-ids", "after-ids"}
 
 -----------------------------------------------------------------------------
 (* Lock modes and their conflicts.                                         *)
@@ -92,11 +101,12 @@ ForNoKeyUpdate == "FOR NO KEY UPDATE"
 ForUpdate == "FOR UPDATE"
 
 Advisory == "ADVISORY"
+UniqueInsert == "UNIQUE INSERT"
 
 TableModes == { RowShare, RowExclusive, Share, ShareRowExclusive, Exclusive,
                 AccessExclusive }
 RowModes == { ForKeyShare, ForShare, ForNoKeyUpdate, ForUpdate }
-Modes == TableModes \cup RowModes \cup {Advisory}
+Modes == TableModes \cup RowModes \cup {Advisory, UniqueInsert}
 
 (* Each conflicting pair once; a mode's class is fixed by its resource, so *)
 (* modes of different classes are never compared.                          *)
@@ -115,7 +125,7 @@ ConflictingPairs ==
     << ForShare, ForNoKeyUpdate >>, << ForShare, ForUpdate >>,
     << ForNoKeyUpdate, ForNoKeyUpdate >>, << ForNoKeyUpdate, ForUpdate >>,
     << ForUpdate, ForUpdate >>,
-    << Advisory, Advisory >> }
+    << Advisory, Advisory >>, << UniqueInsert, UniqueInsert >> }
 
 ModesConflict(left, right) ==
   \/ << left, right >> \in ConflictingPairs
@@ -131,6 +141,9 @@ RowLock(relation, key, mode) ==
 AdvisoryLock(namespace, graph) ==
   [res |-> << "advisory", namespace, graph >>, mode |-> Advisory,
    nowait |-> FALSE]
+
+UniqueKey(relation, key) ==
+  [res |-> << "unique", relation, key >>, mode |-> UniqueInsert, nowait |-> FALSE]
 
 (* A table lock taken blocking or NOWAIT, as a design constant says.       *)
 Drain(request, drain) == [request EXCEPT !.nowait = (drain = "nowait")]
@@ -158,6 +171,37 @@ Descending == << "n2", "n1" >>
 FusedNodeCreate(graph) ==
   << TableLock("nodes", RowExclusive), SchemaShare(graph) >>
 
+(* The focused crossing starts with absent IDs and only post-insert claims.
+   A standalone create in an explicit Store transaction writes its node
+   before attempting the claim. An application can sequence two such
+   calls and keep the first call's claim while asking for the next ID. *)
+(* A managed autocommit create of a kind with one uniqueness key is not     *)
+(* here. Its one statement takes the key before the node ID, but the ID was *)
+(* generated for it, so no other program can hold or want it: the create    *)
+(* waits for nothing after the key and closes no cycle through it.          *)
+ClaimedNodeSingleton(id, key) ==
+  << SchemaShare("g1"), TableLock("nodes", RowExclusive),
+     TableLock("node_uniques", RowExclusive),
+     UniqueKey("nodes", id), UniqueKey("node_uniques", key) >>
+
+ClaimedNodeCallback ==
+  ClaimedNodeSingleton("user-3", "beta")
+    \o << UniqueKey("nodes", "user-2"), UniqueKey("node_uniques", "gamma") >>
+
+(* The existing batch checks existing owners before any claim, but its
+   SELECT locks no absent ID. The proposed order reserves all the absent
+   IDs before claiming any post-insert unique key. The IDs are listed in
+   increasing order; only user-2 is shared by the crossing operations. *)
+ClaimedNodeBatch(ids, keys) ==
+  LET idsToInsert == [i \in 1..Len(ids) |-> UniqueKey("nodes", ids[i])]
+      keysToClaim == [i \in 1..Len(keys) |-> UniqueKey("node_uniques", keys[i])]
+  IN IF NodeBatchClaims = "before-ids" \/ Mutant = "node-batch-claims-before-ids"
+       THEN << TableLock("node_uniques", RowExclusive), TableLock("nodes", RowShare),
+               SchemaShare("g1") >>
+              \o keysToClaim \o << TableLock("nodes", RowExclusive) >> \o idsToInsert
+       ELSE << TableLock("nodes", RowExclusive), SchemaShare("g1") >>
+              \o idsToInsert \o << TableLock("node_uniques", RowExclusive) >> \o keysToClaim
+
 (* One INSERT of the edge n2 -> n1, its endpoints locked FOR KEY SHARE OF  *)
 (* in (kind, id) order.                                                    *)
 FusedEdgeCreate ==
@@ -179,6 +223,14 @@ NodeHardDeleteBatch(input) ==
     \o << TableLock("edges", RowExclusive), RowLock("claims", "c1", ForUpdate),
           TableLock("nodes", RowExclusive) >>
 
+(* A restricting soft delete of both nodes: one UPDATE that first locks its *)
+(* rows FOR UPDATE, then a statement that reads the edges and releases the  *)
+(* uniqueness claims of the rows it now owns.                               *)
+NodeSoftDeleteBatch ==
+  << TableLock("nodes", RowExclusive), SchemaShare("g1") >>
+    \o NodeRows(Ascending, ForUpdate)
+    \o << TableLock("node_uniques", RowExclusive) >>
+
 (* An atomic batch of one unconstrained edge, n2 -> n1: one INSERT that    *)
 (* locks every distinct batch endpoint in global (kind, id) order.         *)
 EdgeBatchDescending ==
@@ -190,36 +242,62 @@ EdgeBatchDescending ==
            ELSE Descending,
          ForKeyShare)
 
+(* Two chunks: the first input edge touches n2, the second touches n1.
+   Sorting each INSERT alone locks n2 then n1. The prefix instead locks
+   both endpoints before either INSERT, in the same order as a delete.
+   Only the later INSERT takes RowExclusive on edges. *)
+EdgeBatchSplit ==
+  << TableLock("nodes", RowShare), SchemaShare("g1") >> \o
+    NodeRows(IF Mutant = "batch-chunks-in-input-order" THEN Descending
+             ELSE Ascending,
+             ForKeyShare)
+    \o << TableLock("edges", RowExclusive) >>
+
 (* An atomic batch of one constrained edge, n1 -> n2: the claim statements *)
 (* and the INSERT, in the order BatchClaims says.                          *)
 EdgeBatchAscending ==
-  IF BatchClaims = "before-endpoints"
+  IF BatchClaims = "before-endpoints" \/ Mutant = "batch-claims-before-endpoints"
     THEN << SchemaShare("g1"), RowLock("claims", "c1", ForUpdate),
             TableLock("edges", RowExclusive), TableLock("nodes", RowShare) >>
            \o NodeRows(Ascending, ForKeyShare)
-    ELSE << SchemaShare("g1"), TableLock("nodes", RowShare) >>
+    ELSE << TableLock("nodes", RowShare), SchemaShare("g1") >>
            \o NodeRows(Ascending, ForKeyShare)
-           \o << RowLock("claims", "c1", ForUpdate),
-                 TableLock("edges", RowExclusive) >>
+           \o << RowLock("claims", "c1", ForUpdate), TableLock("edges", RowExclusive) >>
 
 (* A writer of the recording graph: positions 0, 1, 2, row work, 4.        *)
 RecordedPositions ==
   IF Mutant = "identity-before-graph-write"
     THEN << Identity("g2"), GraphWrite("g2") >>
     ELSE << GraphWrite("g2"), Identity("g2") >>
+(* One statement takes the clock lock and writes the history rows, so its  *)
+(* history table lock is held while it waits for the clock.                *)
 RecordedNodeCreate ==
   << SchemaShare("g2") >> \o RecordedPositions
-    \o << TableLock("nodes", RowExclusive), RecordedClock("g2") >>
+    \o << TableLock("nodes", RowExclusive),
+          TableLock("recorded_nodes", RowExclusive), RecordedClock("g2") >>
+(* The clock lock in its own statement, before the history rows: a commit  *)
+(* too large for one statement, and every writer of an earlier release.    *)
 RecordedNodeDelete ==
   << SchemaShare("g2"), GraphWrite("g2"), Identity("g2"),
      TableLock("nodes", RowShare), TableLock("edges", RowExclusive),
-     TableLock("nodes", RowExclusive), RecordedClock("g2") >>
+     TableLock("nodes", RowExclusive), RecordedClock("g2"),
+     TableLock("recorded_nodes", RowExclusive) >>
+(* A store of the same graph that tracks revisions without history takes   *)
+(* the clock without the graph-write lock. Holding the clock, it must not  *)
+(* lock a history table against the writers waiting for it.                *)
+LiveRevisionWrite ==
+  << SchemaShare("g2"), TableLock("nodes", RowExclusive), RecordedClock("g2") >>
+    \o IF Mutant = "clock-holder-drains-history"
+         THEN << TableLock("recorded_nodes", ShareRowExclusive) >>
+         ELSE << >>
 
 (* The schema commit that first enables identity: it drains node writers   *)
 (* with a SHARE lock while it holds the schema row.                        *)
 IdentityEnablement ==
   SchemaCommit("g1") \o << GraphWrite("g1"), Identity("g1"),
-                           Drain(TableLock("nodes", Share), EnablementDrain) >>
+                           Drain(TableLock("nodes", Share),
+                                 IF Mutant = "enablement-drain-blocks"
+                                 THEN "blocking" ELSE EnablementDrain) >>
 
 (* The provenance sidecar claim: one LOCK TABLE nodes, edges behind the    *)
 (* schema-commit fence, then its marker INSERT.                            *)
@@ -241,9 +319,11 @@ Clear ==
 FamilyNames ==
   { "FusedNodeCreate", "FusedNodeCreateOther", "FusedEdgeCreate",
     "NodeUpdateBatch", "NodeHardDeleteBatch", "NodeHardDeleteBatchReversed",
-    "EdgeBatchDescending", "EdgeBatchAscending", "RecordedNodeCreate",
-    "RecordedNodeDelete", "IdentityEnablement", "ProvenanceClaim",
-    "ProvenanceClaimOther", "Clear" }
+    "NodeSoftDeleteBatch",
+    "EdgeBatchDescending", "EdgeBatchAscending", "EdgeBatchSplit", "RecordedNodeCreate",
+    "RecordedNodeDelete", "LiveRevisionWrite", "IdentityEnablement", "ProvenanceClaim",
+    "ProvenanceClaimOther", "Clear", "ClaimedNodeBatch", "ClaimedNodeBatchContender",
+    "ClaimedNodeSingleton", "ClaimedNodeCallback", "ClaimedNodeDisjoint" }
 
 ASSUME Families \subseteq FamilyNames
 
@@ -254,14 +334,22 @@ Program(family) ==
     [] family = "NodeUpdateBatch" -> NodeUpdateBatch
     [] family = "NodeHardDeleteBatch" -> NodeHardDeleteBatch(Ascending)
     [] family = "NodeHardDeleteBatchReversed" -> NodeHardDeleteBatch(Descending)
+    [] family = "NodeSoftDeleteBatch" -> NodeSoftDeleteBatch
     [] family = "EdgeBatchDescending" -> EdgeBatchDescending
     [] family = "EdgeBatchAscending" -> EdgeBatchAscending
+    [] family = "EdgeBatchSplit" -> EdgeBatchSplit
     [] family = "RecordedNodeCreate" -> RecordedNodeCreate
     [] family = "RecordedNodeDelete" -> RecordedNodeDelete
+    [] family = "LiveRevisionWrite" -> LiveRevisionWrite
     [] family = "IdentityEnablement" -> IdentityEnablement
     [] family = "ProvenanceClaim" -> ProvenanceClaim("g2")
     [] family = "ProvenanceClaimOther" -> ProvenanceClaim("g1")
     [] family = "Clear" -> Clear
+    [] family = "ClaimedNodeBatch" -> ClaimedNodeBatch(<< "user-2", "user-3" >>, << "beta", "gamma" >>)
+    [] family = "ClaimedNodeBatchContender" -> ClaimedNodeBatch(<< "user-2" >>, << "beta" >>)
+    [] family = "ClaimedNodeSingleton" -> ClaimedNodeSingleton("user-2", "beta")
+    [] family = "ClaimedNodeCallback" -> ClaimedNodeCallback
+    [] family = "ClaimedNodeDisjoint" -> ClaimedNodeSingleton("user-4", "delta")
 
 (* No program is longer than this; TypeOK bounds `next` with it.           *)
 MaxRequests == 8
@@ -281,7 +369,7 @@ VARIABLES
 vars == << family, next, held, waiting >>
 
 IsResource(res) ==
-  /\ res[1] \in {"table", "row", "advisory"}
+  /\ res[1] \in {"table", "row", "advisory", "unique"}
   /\ Len(res) = 3
 
 TypeOK ==
@@ -357,4 +445,7 @@ Spec == Init /\ [][Next]_vars
 DeadlockFree ==
   \A waiting \in SUBSET Txs :
     waiting = {} \/ \E t \in waiting : \A u \in waiting : ~WaitsFor(t, u)
+(* The disjoint control must not even block across its two families. *)
+NoCrossFamilyWaits ==
+  \A t, u \in Txs : family[t] # family[u] => ~WaitsFor(t, u)
 =============================================================================

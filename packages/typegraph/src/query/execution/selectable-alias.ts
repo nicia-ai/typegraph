@@ -15,28 +15,27 @@ function isSelectableAliasObject(
   );
 }
 
-export function containsSelectableAliasObject(value: unknown): boolean {
-  const visited = new WeakSet<object>();
+function containsAlias(
+  value: unknown,
+  visitedBefore: WeakSet<object> | undefined,
+): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  if (isSelectableAliasObject(value)) return true;
+  if (visitedBefore?.has(value) === true) return false;
+  visitedBefore?.add(value);
 
-  function walk(current: unknown): boolean {
-    if (isSelectableAliasObject(current)) return true;
-
-    if (typeof current !== "object" || current === null) return false;
-    if (visited.has(current)) return false;
-    visited.add(current);
-
-    if (Array.isArray(current)) {
-      for (const item of current) {
-        if (walk(item)) return true;
-      }
-      return false;
-    }
-
-    for (const value of Object.values(current)) {
-      if (walk(value)) return true;
-    }
-    return false;
+  // Most selections are one flat object, which cannot form a cycle, so what
+  // has been visited is tracked only once there is a nested object to enter.
+  let visited = visitedBefore;
+  for (const nested of Object.values(value)) {
+    if (typeof nested !== "object" || nested === null) continue;
+    visited ??= new WeakSet([value]);
+    if (containsAlias(nested, visited)) return true;
   }
+  return false;
+}
 
-  return walk(value);
+/** Whether `value` is, or reaches, an alias the selective mapper built. */
+export function containsSelectableAliasObject(value: unknown): boolean {
+  return containsAlias(value, undefined);
 }

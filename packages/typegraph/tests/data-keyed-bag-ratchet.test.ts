@@ -65,6 +65,12 @@ type AllowedSite = Readonly<{
 
 const ALLOWLIST: readonly AllowedSite[] = [
   {
+    file: "store/collections/compare-and-set-candidates.ts",
+    line: "const inputs: CandidateQueryInputs = {};",
+    reason:
+      "The private Store query factory writes only the fixed config and recordedControl fields on this per-call object.",
+  },
+  {
     file: "backend/drizzle/contribution-materializations.ts",
     line: "} = {};",
     reason:
@@ -93,6 +99,30 @@ const ALLOWLIST: readonly AllowedSite[] = [
     line: "terminal = {};",
     reason:
       "A `{ error?: unknown }` discriminator marking the channel closed; its one key is written by name in this file.",
+  },
+  {
+    file: "query/execution/result-mapper.ts",
+    line: "const context: Record<string, unknown> = {};",
+    reason:
+      "Written only through `setOwnEntry`, which defines a prototype-named key instead of assigning it.",
+  },
+  {
+    file: "query/execution/selective-result-mapper.ts",
+    line: "const context: Record<string, unknown> = {};",
+    reason:
+      "Written only through `setOwnEntry`, which defines a prototype-named key instead of assigning it.",
+  },
+  {
+    file: "query/execution/selective-result-mapper.ts",
+    line: "const base: Record<string, unknown> = {};",
+    reason:
+      "Its data keys are written only through `setOwnEntry`, which defines a prototype-named key instead of assigning it.",
+  },
+  {
+    file: "query/execution/selective-result-mapper.ts",
+    line: "const meta: Record<string, unknown> = {};",
+    reason:
+      "Written only through `setOwnEntry`, which defines a prototype-named key instead of assigning it.",
   },
   {
     file: "utils/object.ts",

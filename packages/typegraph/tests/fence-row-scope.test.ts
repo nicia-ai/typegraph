@@ -167,6 +167,12 @@ type StoreFlavor = "history" | "revisionTracking" | "schemaManaged";
  * commit), and a history store also
  * retains that instant in the recorded-anchor log.
  *
+ * The node create is the graph's first commit. Its clock advance finds no
+ * origin, declines, and the lock, read and write sequence runs after it. Every
+ * later commit advances the clock in one statement, and a history store's
+ * anchor and history rows go with it. The statement that takes a history
+ * store's graph lock also reports the isolation capture requires.
+ *
  * The node's kind declares a unique constraint. The update's patch states no
  * field the constraint reads, so it issues no claim statement (the count is
  * the unconstrained update's), and a soft delete releases its claims by owner
@@ -175,24 +181,24 @@ type StoreFlavor = "history" | "revisionTracking" | "schemaManaged";
 const STATEMENTS_WITHOUT_A_FENCE_ROW = {
   history: {
     nodeCreate: 11,
-    nodeUpdate: 10,
-    unconstrainedEdgeCreate: 9,
-    cardinalityEdgeCreate: 9,
-    nodeDelete: 13,
+    nodeUpdate: 4,
+    unconstrainedEdgeCreate: 3,
+    cardinalityEdgeCreate: 3,
+    nodeDelete: 7,
   },
   revisionTracking: {
-    nodeCreate: 7,
-    nodeUpdate: 6,
-    unconstrainedEdgeCreate: 5,
-    cardinalityEdgeCreate: 5,
-    nodeDelete: 8,
+    nodeCreate: 8,
+    nodeUpdate: 5,
+    unconstrainedEdgeCreate: 4,
+    cardinalityEdgeCreate: 4,
+    nodeDelete: 7,
   },
   schemaManaged: {
-    nodeCreate: 7,
-    nodeUpdate: 6,
-    unconstrainedEdgeCreate: 5,
-    cardinalityEdgeCreate: 5,
-    nodeDelete: 8,
+    nodeCreate: 8,
+    nodeUpdate: 5,
+    unconstrainedEdgeCreate: 4,
+    cardinalityEdgeCreate: 4,
+    nodeDelete: 7,
   },
 } as const satisfies Record<StoreFlavor, Record<string, number>>;
 

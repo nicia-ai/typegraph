@@ -14,6 +14,19 @@ import { createSqliteBackend } from "../src/backend/drizzle/sqlite";
 import { D1_MAX_BIND_PARAMETERS } from "../src/backend/types";
 import { CompilerInvariantError } from "../src/errors";
 
+/** The distinct ids a node-delete statement names among its parameters. */
+function namedDeleteIds(params: readonly unknown[]): readonly string[] {
+  return [
+    ...new Set(
+      params.filter(
+        (parameter): parameter is string =>
+          typeof parameter === "string" &&
+          parameter.startsWith("delete-person-"),
+      ),
+    ),
+  ];
+}
+
 function nodeResultRow(id: string): Record<string, unknown> {
   return {
     graph_id: "graph-1",
@@ -74,18 +87,13 @@ describe("bundled root atomic node batch", () => {
   it("dispatches node-delete chunks through one Neon atomic exchange", async () => {
     const { db, query, transaction } = makeNeonDatabase((sqlText, params) => {
       if (sqlText.includes("typegraph_node_uniques")) return [];
+      if (sqlText.includes("typegraph_edges")) return [];
       return sqlText.includes("UPDATE") ?
-          params
-            .filter(
-              (parameter): parameter is string =>
-                typeof parameter === "string" &&
-                parameter.startsWith("delete-person-"),
-            )
-            .map((id) => ({ id }))
+          namedDeleteIds(params).map((id) => ({ id }))
         : [{ version: 1 }];
     });
     const backend = createPostgresBackend(db, {
-      capabilities: { maxBindParameters: 7 },
+      capabilities: { maxBindParameters: 12 },
       vector: false,
     });
     const executeAtomicNodeDelete =
@@ -98,29 +106,30 @@ describe("bundled root atomic node batch", () => {
       executeAtomicNodeDelete({
         graphId: "graph-1",
         kind: "Person",
-        ids: ["delete-person-1", "delete-person-2", "delete-person-3"],
+        ids: Array.from({ length: 7 }, (_, index) => `delete-person-${index}`),
         schemaFence: { graphId: "graph-1", expectedVersion: 1 },
       }),
-    ).resolves.toEqual({ affectedCount: 3, schemaFenceMatched: true });
+    ).resolves.toEqual({ affectedCount: 7, schemaFenceMatched: true });
 
     expect(transaction).toHaveBeenCalledOnce();
-    expect(query).toHaveBeenCalledTimes(10);
-    // The delete lock leads the program, before any delete's edge check.
-    for (const [sqlText, params] of query.mock.calls.slice(0, 3)) {
+    expect(query).toHaveBeenCalledTimes(11);
+    for (const [, params] of query.mock.calls)
+      expect(params.length).toBeLessThanOrEqual(12);
+    // Every row is locked and tombstoned before any edge is read.
+    for (const [sqlText] of query.mock.calls.slice(0, 4)) {
       expect(sqlText).toContain("FOR UPDATE");
-      expect(sqlText).not.toContain('UPDATE "');
-      expect(params.length).toBeLessThanOrEqual(7);
+      expect(sqlText).toContain('UPDATE "typegraph_nodes"');
+      expect(sqlText).not.toContain("typegraph_edges");
     }
-    for (const [sqlText, params] of query.mock.calls.slice(3, 6)) {
-      expect(sqlText).toContain("UPDATE");
-      expect(params.length).toBeLessThanOrEqual(7);
+    for (const [sqlText] of query.mock.calls.slice(4, 8)) {
+      expect(sqlText).toContain('UPDATE "typegraph_nodes"');
+      expect(sqlText).toContain("typegraph_edges");
     }
-    for (const [sqlText, params] of query.mock.calls.slice(6, 9)) {
+    for (const [sqlText] of query.mock.calls.slice(8, 10)) {
       expect(sqlText).toContain("UPDATE");
       expect(sqlText).toContain("typegraph_node_uniques");
-      expect(params.length).toBeLessThanOrEqual(7);
     }
-    expect(query.mock.calls[9]?.[0]).toContain("SELECT");
+    expect(query.mock.calls[10]?.[0]).toContain("SELECT");
   });
 
   it.each([
@@ -395,13 +404,7 @@ describe("bundled root atomic node batch", () => {
               return { results: [] };
             if (sqlText.includes("update")) {
               return {
-                results: statement.params
-                  .filter(
-                    (parameter): parameter is string =>
-                      typeof parameter === "string" &&
-                      parameter.startsWith("delete-person-"),
-                  )
-                  .map((id) => ({ id })),
+                results: namedDeleteIds(statement.params).map((id) => ({ id })),
               };
             }
             return { results: [{ version: 1 }] };

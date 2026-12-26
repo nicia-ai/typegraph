@@ -27,12 +27,12 @@ import {
   UnsupportedPredicateError,
   ValidationError,
 } from "../../errors";
-import { type QueryBuilder } from "../../query/builder";
 import type { BatchableQuery } from "../../query/builder/types";
 import { requireDefined } from "../../utils/presence";
 import { encodeTupleKey } from "../../utils/tuple-key";
 import { runCall, runReadCall, runTargetRead } from "../call-runner";
 import { getEdgeRowsByIds, groupEndpointIdsByKind } from "../edge-fetch";
+import { type EdgeOperationPort } from "../edge-operation-port";
 import {
   enterTargetOperation,
   type EntryScope,
@@ -49,11 +49,8 @@ import {
   edgeIdentityFromRow,
 } from "../operations/edge-identity";
 import { runOwnedMutationSetTransaction } from "../operations/write-transaction";
-import {
-  type ResolvedMutationSetAttempt,
-  runResolvedMutationSetConverging,
-} from "../resolved-mutation-set";
-import { type EdgeRow } from "../row-mappers";
+import { runResolvedMutationSetConverging } from "../resolved-mutation-set";
+import { type EdgeRow, rowToEdge } from "../row-mappers";
 import {
   type EdgeWriteMethodName,
   pinEdgeWriteIntent,
@@ -68,8 +65,6 @@ import {
   type EdgeFindByEndpointsOptions,
   type EdgeGetOrCreateByEndpointsOptions,
   type EdgeGetOrCreateByEndpointsResult,
-  type GetOrCreateAction,
-  type IfExistsMode,
   type NodeRef,
   type PartialPropsInput,
   type PropsInput,
@@ -84,7 +79,6 @@ import { captureBulkInput } from "./bulk-input";
 import {
   findRepeatedUpsertIds,
   type UpsertDirtyCheck,
-  type UpsertDirtyCheckFunction,
   type UpsertWindow,
   upsertWindowChanges,
   windowAfterUpsertCreate,
@@ -143,122 +137,6 @@ export type EdgeCollectionConfig = Readonly<{
   batchPointRead: BundleVerdictOf<typeof BATCH_POINT_READ>;
   /** Threaded endpoint-set read verdict, resolved against the graph backend. */
   endpointSetRead: BundleVerdictOf<typeof ENDPOINT_SET_READ>;
-  defaultTemporalMode: TemporalMode;
-  rowToEdge: (row: EdgeRow) => Edge;
-  /** See EdgeOperations.maybeRefreshStatisticsAfterBulk. */
-  maybeRefreshStatisticsAfterBulk?:
-    ((rowCount: number) => Promise<void>) | undefined;
-  executeCreate: (
-    input: CreateEdgeInput,
-    entry: OperationEntry,
-  ) => Promise<Edge>;
-  executeCreateNoReturnBatch: (
-    inputs: readonly CreateEdgeInput[],
-    entry: OperationEntry,
-  ) => Promise<void>;
-  executeCreateBatch: (
-    inputs: readonly CreateEdgeInput[],
-    entry: OperationEntry,
-    options?: EdgeCreateBatchOptions,
-  ) => Promise<readonly Edge[]>;
-  executeUpdate: (
-    input: {
-      id: string;
-      identity: EdgeIdentityExpectation;
-      props: Partial<Record<string, unknown>>;
-      validTo?: string;
-      clearValidTo?: true;
-    },
-    entry: OperationEntry,
-  ) => Promise<Edge>;
-  executeUpsertUpdateBatch: (
-    entries: readonly EdgeUpsertUpdateBatchEntry[],
-    entry: OperationEntry,
-  ) => Promise<readonly Edge[]>;
-  executeResolvedMutationSet: (
-    creates: readonly CreateEdgeInput[],
-    updates: readonly EdgeUpsertUpdateBatchEntry[],
-    entry: OperationEntry,
-  ) => Promise<
-    ResolvedMutationSetAttempt<
-      Readonly<{ created: readonly Edge[]; updated: readonly Edge[] }>
-    >
-  >;
-  /** See EdgeOperations.upsertDirtyCheck. */
-  upsertDirtyCheck?: UpsertDirtyCheckFunction;
-  executeDelete: (
-    kind: string,
-    id: string,
-    entry: OperationEntry,
-  ) => Promise<void>;
-  executeDeleteBatch: (
-    kind: string,
-    ids: readonly string[],
-    entry: OperationEntry,
-  ) => Promise<void>;
-  executeHardDelete: (
-    kind: string,
-    id: string,
-    entry: OperationEntry,
-  ) => Promise<void>;
-  executeHardDeleteBatch: (
-    kind: string,
-    ids: readonly string[],
-    entry: OperationEntry,
-  ) => Promise<void>;
-  temporalRowMatcher: (options?: QueryOptions) => (row: EdgeRow) => boolean;
-  createQuery?: () => QueryBuilder<GraphDef>;
-  executeGetOrCreateByEndpoints: (
-    kind: string,
-    fromKind: string,
-    fromId: string,
-    toKind: string,
-    toId: string,
-    props: Record<string, unknown>,
-    entry: OperationEntry,
-    options?: Readonly<{
-      matchOn?: readonly string[];
-      ifExists?: IfExistsMode;
-      validFrom?: string | null;
-      validTo?: string;
-      clearValidTo?: true;
-      onImmutableLowerBound?: "preserve" | "refuse";
-    }>,
-  ) => Promise<Readonly<{ edge: Edge; action: GetOrCreateAction }>>;
-  executeBulkGetOrCreateByEndpoints: (
-    kind: string,
-    items: readonly Readonly<{
-      fromKind: string;
-      fromId: string;
-      toKind: string;
-      toId: string;
-      props: Record<string, unknown>;
-      validFrom?: string | null;
-      validTo?: string;
-      clearValidTo?: true;
-      onImmutableLowerBound?: "preserve" | "refuse";
-    }>[],
-    entry: OperationEntry,
-    options?: Readonly<{
-      matchOn?: readonly string[];
-      ifExists?: IfExistsMode;
-    }>,
-  ) => Promise<Readonly<{ edge: Edge; action: GetOrCreateAction }>[]>;
-  executeFindByEndpoints: (
-    kind: string,
-    fromKind: string,
-    fromId: string,
-    toKind: string,
-    toId: string,
-    backend: StatementBackend,
-    options?: Readonly<{
-      matchOn?: readonly string[];
-      props?: Record<string, unknown>;
-      excludeDeleted?: boolean;
-      temporalMode?: TemporalMode;
-      asOf?: string;
-    }>,
-  ) => Promise<Edge | undefined>;
 }>;
 
 function buildCreateEdgeInput(
@@ -301,7 +179,7 @@ type EdgeEndpointPredicate =
   | Readonly<{ fromKind: string; fromId: string }>
   | Readonly<{ toKind: string; toId: string }>;
 
-type EdgeUpdateInput = Readonly<{
+export type EdgeUpdateInput = Readonly<{
   id: string;
   identity: EdgeIdentityExpectation;
   props: Partial<Record<string, unknown>>;
@@ -465,7 +343,10 @@ function mapBulkEdgeInputs(
 export function createEdgeCollection<
   G extends GraphDef,
   K extends keyof G["edges"] & string,
->(config: EdgeCollectionConfig): EdgeCollection<G["edges"][K]["type"]> {
+>(
+  config: EdgeCollectionConfig,
+  operations: EdgeOperationPort<G>,
+): EdgeCollection<G["edges"][K]["type"]> {
   type E = G["edges"][K]["type"];
 
   const {
@@ -476,20 +357,8 @@ export function createEdgeCollection<
     parent,
     receiptRecorders = [],
     batchPointRead,
-    defaultTemporalMode,
-    rowToEdge,
-    executeCreate: executeEdgeCreate,
-    executeCreateNoReturnBatch: executeEdgeCreateNoReturnBatch,
-    executeCreateBatch: executeEdgeCreateBatch,
-    executeUpdate: executeEdgeUpdate,
-    executeUpsertUpdateBatch: executeEdgeUpsertUpdateBatch,
-    executeResolvedMutationSet: executeEdgeResolvedMutationSet,
-    executeDelete: executeEdgeDelete,
-    executeDeleteBatch: executeEdgeDeleteBatch,
-    executeHardDelete: executeEdgeHardDelete,
-    executeHardDeleteBatch: executeEdgeHardDeleteBatch,
-    temporalRowMatcher,
   } = config;
+  const { defaultTemporalMode, temporalRowMatcher } = operations;
 
   /**
    * One write member's call, `method` called with `args`: entered (and
@@ -507,7 +376,7 @@ export function createEdgeCollection<
     // Every caller is an async member, so a synchronous throw here still
     // rejects that member's promise.
     const record = pinEdgeWriteIntent(receiptRecorders, kind, method, args);
-    return runCall(writes, parent, run, record);
+    return runCall(writes, parent, run, record, "collection");
   }
 
   const mapRows = (rows: readonly EdgeRow[]): Edge<E>[] =>
@@ -698,7 +567,7 @@ export function createEdgeCollection<
       }>,
     ): Promise<Edge<E>> {
       return runWrite("create", [], async (call) => {
-        const result = await executeEdgeCreate(
+        const result = await operations.executeCreate(
           buildCreateEdgeInput(kind, from, to, props ?? {}, options),
           call,
         );
@@ -752,7 +621,7 @@ export function createEdgeCollection<
       options?: ValidityEndMutation,
     ): Promise<Edge<E>> {
       return runWrite("update", [], async (call) => {
-        const result = await executeEdgeUpdate(
+        const result = await operations.executeUpdate(
           buildUpdateEdgeInput(kind, id, props, options),
           call,
         );
@@ -816,7 +685,7 @@ export function createEdgeCollection<
       return {
         executeOn: async (target: GraphBackend | StoreTransactionBackend) =>
           runTargetRead(enterTargetOperation(target), async (backend) => {
-            const result = await config.executeFindByEndpoints(
+            const result = await operations.executeFindByEndpoints(
               kind,
               from.kind,
               from.id,
@@ -832,13 +701,13 @@ export function createEdgeCollection<
 
     async delete(id: string): Promise<void> {
       return runWrite("delete", [], async (call) => {
-        await executeEdgeDelete(kind, id, call);
+        await operations.executeDelete(kind, id, call);
       });
     },
 
     async hardDelete(id: string): Promise<void> {
       return runWrite("hardDelete", [], async (call) => {
-        await executeEdgeHardDelete(kind, id, call);
+        await operations.executeHardDelete(kind, id, call);
       });
     },
 
@@ -931,8 +800,8 @@ export function createEdgeCollection<
       const items = captureBulkInput(input);
       const batchInputs = mapBulkEdgeInputs(kind, items);
       return runWrite("bulkCreate", [items], async (call) => {
-        const results = await executeEdgeCreateBatch(batchInputs, call);
-        await config.maybeRefreshStatisticsAfterBulk?.(results.length);
+        const results = await operations.executeCreateBatch(batchInputs, call);
+        await operations.maybeRefreshStatisticsAfterBulk?.(results.length);
         return narrowEdges<E>(results);
       });
     },
@@ -1011,9 +880,9 @@ export function createEdgeCollection<
         // See the node collection: only a coalescing store reads a running
         // value, so only it needs the repeated-id set.
         const repeatedIds =
-          config.upsertDirtyCheck === undefined ?
-            new Set<string>()
-          : findRepeatedUpsertIds(items);
+          operations.coalesceUnchangedUpsertsEnabled ?
+            findRepeatedUpsertIds(items)
+          : new Set<string>();
 
         /** See the node collection's runDirtyCheck. */
         function runDirtyCheck(
@@ -1022,9 +891,9 @@ export function createEdgeCollection<
           currentProps: Record<string, unknown>,
           inputProps: Record<string, unknown>,
         ): UpsertDirtyCheck | undefined {
-          if (config.upsertDirtyCheck === undefined) return undefined;
+          if (!operations.coalesceUnchangedUpsertsEnabled) return undefined;
           try {
-            return config.upsertDirtyCheck(
+            return operations.upsertDirtyCheck(
               edgeKind,
               id,
               currentProps,
@@ -1193,16 +1062,20 @@ export function createEdgeCollection<
           clearDeleted: entry.clearDeleted,
           ...(entry.existing === undefined ? {} : { existing: entry.existing }),
         }));
-        const mutationAttempt = await executeEdgeResolvedMutationSet(
+        const mutationAttempt = await operations.executeResolvedMutationSet(
           createInputs,
           updateEntries,
           frame,
         );
         if (mutationAttempt.outcome === "unsupported") {
           if (toCreate.length > 0) {
-            const created = await executeEdgeCreateBatch(createInputs, frame, {
-              pairedUpdates: updateEntries,
-            });
+            const created = await operations.executeCreateBatch(
+              createInputs,
+              frame,
+              {
+                pairedUpdates: updateEntries,
+              },
+            );
             for (const [index, entry] of toCreate.entries()) {
               results[entry.index] = narrowEdge<E>(
                 requireDefined(created[index]),
@@ -1211,7 +1084,7 @@ export function createEdgeCollection<
           }
 
           if (toUpdate.length > 0) {
-            const updated = await executeEdgeUpsertUpdateBatch(
+            const updated = await operations.executeUpsertUpdateBatch(
               updateEntries,
               frame,
             );
@@ -1268,7 +1141,7 @@ export function createEdgeCollection<
         // autocommit bulk write. Coalesced items wrote nothing, so only real
         // mutations count toward the threshold. A no-op inside a caller
         // transaction (the hook is intentionally undefined there).
-        await config.maybeRefreshStatisticsAfterBulk?.(mutations);
+        await operations.maybeRefreshStatisticsAfterBulk?.(mutations);
         return results;
       });
     },
@@ -1288,8 +1161,8 @@ export function createEdgeCollection<
       const items = captureBulkInput(input);
       const batchInputs = mapBulkEdgeInputs(kind, items);
       return runWrite("bulkInsert", [items], async (call) => {
-        await executeEdgeCreateNoReturnBatch(batchInputs, call);
-        await config.maybeRefreshStatisticsAfterBulk?.(batchInputs.length);
+        await operations.executeCreateNoReturnBatch(batchInputs, call);
+        await operations.maybeRefreshStatisticsAfterBulk?.(batchInputs.length);
       });
     },
 
@@ -1299,7 +1172,7 @@ export function createEdgeCollection<
       const ids = captureBulkInput(idList);
       if (ids.length === 0) return;
       return runWrite("bulkDelete", [ids], async (call) => {
-        await executeEdgeDeleteBatch(kind, ids, call);
+        await operations.executeDeleteBatch(kind, ids, call);
       });
     },
 
@@ -1309,7 +1182,7 @@ export function createEdgeCollection<
       const ids = captureBulkInput(idList);
       if (ids.length === 0) return;
       return runWrite("bulkHardDelete", [ids], async (call) => {
-        await executeEdgeHardDeleteBatch(kind, ids, call);
+        await operations.executeHardDeleteBatch(kind, ids, call);
       });
     },
 
@@ -1320,7 +1193,7 @@ export function createEdgeCollection<
       temporal?: QueryOptions,
     ): Promise<Edge<E> | undefined> {
       return runReadCall(writes, parent, async (readBackend) => {
-        const result = await config.executeFindByEndpoints(
+        const result = await operations.executeFindByEndpoints(
           kind,
           from.kind,
           from.id,
@@ -1361,7 +1234,7 @@ export function createEdgeCollection<
       };
 
       return runWrite("getOrCreateByEndpoints", [], async (call) => {
-        const result = await config.executeGetOrCreateByEndpoints(
+        const result = await operations.executeGetOrCreateByEndpoints(
           kind,
           from.kind,
           from.id,
@@ -1428,7 +1301,7 @@ export function createEdgeCollection<
       const getOrCreateAll = async (
         entry: OperationEntry,
       ): Promise<EdgeGetOrCreateByEndpointsResult<E>[]> => {
-        const results = await config.executeBulkGetOrCreateByEndpoints(
+        const results = await operations.executeBulkGetOrCreateByEndpoints(
           kind,
           mappedItems,
           entry,

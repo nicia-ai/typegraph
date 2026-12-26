@@ -34,7 +34,7 @@ type RecordedClaimSite = Readonly<{
 const RECORDED_CLAIM_SITES: readonly RecordedClaimSite[] = [
   {
     file: "README.md",
-    line: 123,
+    line: 129,
     text:
       "strategy authors can use the complete " +
       CLAIM_WORD +
@@ -66,14 +66,14 @@ const RECORDED_CLAIM_SITES: readonly RecordedClaimSite[] = [
   },
   {
     file: "packages/typegraph/README.md",
-    line: 63,
+    line: 69,
     text:
       CLAIM_WORD +
       "-free `@nicia-ai/typegraph/core` entrypoint. Custom backend, dialect, and",
   },
   {
     file: "packages/typegraph/README.md",
-    line: 64,
+    line: 70,
     text:
       "search-strategy authors can import the complete " +
       CLAIM_WORD +

@@ -236,6 +236,25 @@ function classifyRetriedUnitFailure(
 }
 
 /**
+ * Reports the last failure of an owned boundary that has already stopped.
+ * The caller supplies the attempts it actually spent. An enclosing retry
+ * owner still receives the original failure, and an already typed conflict
+ * retains the operation and attempt count that its owner recorded.
+ */
+export function reportOwnedTransactionFailure(
+  error: unknown,
+  options: RetriedUnitOptions,
+): unknown {
+  if (
+    error instanceof TransactionConflictError ||
+    nestedRetriedUnitContext.current()?.getStore() === true
+  ) {
+    return error;
+  }
+  return classifyRetriedUnitFailure(error, options.attempts, options).reported;
+}
+
+/**
  * Wraps {@link classifyRetriedUnitFailure} in a one-slot memo keyed by
  * reference identity, so every call this attempt makes with the SAME error
  * object — from `frame.willRetry`/`frame.reportedFailure` inside the

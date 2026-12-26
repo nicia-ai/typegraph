@@ -29,6 +29,7 @@
  * );
  * ```
  */
+import type { BetterSQLite3Database } from "drizzle-orm/better-sqlite3";
 import { afterEach, beforeEach, describe } from "vitest";
 
 import { createAdapterStoreWithSchema } from "../../src";
@@ -59,6 +60,7 @@ import {
  */
 type BackendFactoryResult<TNativeTransaction> = Readonly<{
   backend: AdapterBackend<TNativeTransaction>;
+  sqliteDatabase?: BetterSQLite3Database;
   /** Optional cleanup function called after each test (e.g., to close connection pools) */
   cleanup?: () => void | Promise<void>;
   /**
@@ -153,6 +155,7 @@ export function createIntegrationTestSuite<
   describe(`${name} Integration Tests`, () => {
     let store: IntegrationStore | undefined;
     let adapterBackend: AdapterBackend<TNativeTransaction> | undefined;
+    let sqliteDatabase: BetterSQLite3Database | undefined;
     let cleanup: (() => void | Promise<void>) | undefined;
     const isolatedCleanups: (() => void | Promise<void>)[] = [];
     let openSerializedBackend:
@@ -174,6 +177,14 @@ export function createIntegrationTestSuite<
           throw new Error("Integration backend is not initialized.");
         }
         return adapterBackend as AdapterBackend<unknown>;
+      },
+      getSqliteDatabase: () => {
+        if (sqliteDatabase === undefined) {
+          throw new Error(
+            "This integration fixture has no root better-sqlite3 database.",
+          );
+        }
+        return sqliteDatabase;
       },
       createIsolatedBackend: async () => {
         const result =
@@ -233,6 +244,7 @@ export function createIntegrationTestSuite<
     beforeEach(async () => {
       const result = await createBackend();
       adapterBackend = result.backend;
+      sqliteDatabase = result.sqliteDatabase;
       openSerializedBackend = result.createSerializedBackend;
       // #135: createStoreWithSchema is the canonical durable-marker
       // writer. The shared fulltext suite exercises fulltext ops, which

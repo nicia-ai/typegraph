@@ -33,6 +33,16 @@ export function markSyncFulfilledPromise<T>(promise: Promise<T>): Promise<T> {
   return promise;
 }
 
+/**
+ * Whether `result` is the promise a member just marked as already fulfilled,
+ * read without ending the capture the statement gate opened.
+ */
+export function isCapturedSyncFulfilledPromise(result: unknown): boolean {
+  return (
+    syncCaptureActive && result !== undefined && result === syncCapturedPromise
+  );
+}
+
 export function endSyncFulfilledCapture(result: unknown): boolean {
   const matched =
     syncCaptureActive && result !== undefined && result === syncCapturedPromise;

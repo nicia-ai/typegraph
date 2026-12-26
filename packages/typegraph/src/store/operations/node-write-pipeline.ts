@@ -600,9 +600,15 @@ export type NodeInsertSyncItem = Readonly<{
   schema: z.ZodType;
   props: Record<string, unknown>;
   uniqueConstraints: readonly UniqueConstraint[];
-  /** True only when the fused node statement wrote every requested projection. */
-  projectionsFused?: boolean;
 }>;
+
+/** A missing value can still require removing a projection. Inspect the
+ * declared fields even when the insert plan contains no upserts. */
+export function hasPortableProjection({ schema }: NodeInsertSyncItem): boolean {
+  return (
+    getSearchableFields(schema).length > 0 || schemaHasEmbeddingFields(schema)
+  );
+}
 
 /**
  * The sync fans that follow a node insert: embedding and fulltext.
@@ -619,8 +625,8 @@ export async function applyNodeInsertSyncFans(
   args: NodeInsertSyncItem,
   backend: Backend,
 ): Promise<void> {
+  if (!hasPortableProjection(args)) return;
   const syncContext = nodeSyncContext(ctx, args.kind, args.id, backend);
-  if (args.projectionsFused === true) return;
   await syncEmbeddings(syncContext, args.schema, args.props);
   await syncFulltext(syncContext, args.schema, args.props);
 }

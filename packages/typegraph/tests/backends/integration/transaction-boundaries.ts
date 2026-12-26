@@ -204,12 +204,19 @@ const FENCED_INSERT_THEN_FENCE_EACH = timeline({
 });
 const FENCE_EACH = fenceBeforeEachWrite(FENCE);
 /** One fence before the callback, leased to every write in it. */
-const PRE_ACQUIRED = timeline({
-  before: [FENCE],
-  create: [INSERT],
-  update: [UPDATE],
-  delete: [DELETE],
-});
+function preAcquired(fence: string): WriteTimeline {
+  return timeline({
+    before: [fence],
+    create: [INSERT],
+    update: [UPDATE],
+    delete: [DELETE],
+  });
+}
+/** A recorded adoption; PostgreSQL takes the graph lock in the same statement. */
+const PRE_ACQUIRED: DialectTimelines = {
+  sqlite: preAcquired(FENCE),
+  postgres: preAcquired(FENCE_AND_GRAPH_LOCK),
+};
 /**
  * An owned frame (portable or adapter store) when a write needs the graph
  * write lock. SQLite's engine-serialized fence has no fused lock to take: the
@@ -368,7 +375,10 @@ const EXPECTED: Readonly<
       sqlite: afterAdoption(ADOPTED_UNDER_GRAPH_WRITE_LOCK.sqlite),
       postgres: afterAdoption(ADOPTED_UNDER_GRAPH_WRITE_LOCK.postgres),
     }),
-    capture: applied(true, "immediate", afterAdoption(PRE_ACQUIRED)),
+    capture: applied(true, "immediate", {
+      sqlite: afterAdoption(PRE_ACQUIRED.sqlite),
+      postgres: afterAdoption(PRE_ACQUIRED.postgres),
+    }),
     "engine-native": applied(true, "immediate", afterAdoption(FENCE_EACH)),
   },
 };

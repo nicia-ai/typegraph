@@ -10,7 +10,7 @@ import {
 import { type AnyNodeType } from "../../core/types";
 import { ConfigurationError } from "../../errors";
 import { normalizePath } from "../../utils";
-import { createDataKeyedBag } from "../../utils/object";
+import { omitReservedEntries, setOwnEntry } from "../../utils/object";
 import { stripKindQualifiedPathTokens } from "../../utils/path";
 import { requireDefined } from "../../utils/presence";
 import { type Traversal } from "../ast";
@@ -195,174 +195,199 @@ const RESERVED_EDGE_KEYS: ReadonlySet<string> = new Set([
   "meta",
 ]);
 
-/**
- * The props to spread onto a selectable node/edge, with reserved keys dropped
- * so user props cannot collide with system fields (id, kind, meta, …).
- *
- * The accumulator is a {@link createDataKeyedBag} and the caller SPREADS the
- * result rather than assigning key-by-key onto the public object: `props` comes
- * straight off `JSON.parse` of the row's props column, which yields `__proto__`
- * as an ordinary own key, and `target[key] = value` would hand that key to
- * `Object.prototype`'s setter and drop the value. Spreading (a
- * `CreateDataProperty`, not a `Set`) carries it as an own key while leaving the
- * public result on `Object.prototype`, exactly as `rowToNode` already does.
- */
-function propsExcludingReserved(
-  props: Record<string, unknown>,
-  reservedKeys: ReadonlySet<string>,
-): Record<string, unknown> {
-  const kept = createDataKeyedBag<unknown>();
-  for (const [key, value] of Object.entries(props)) {
-    if (!reservedKeys.has(key)) {
-      kept[key] = value;
-    }
-  }
-  return kept;
+/** Reads one alias's node or edge out of a raw result row. */
+type AliasReader<T> = (row: Readonly<Record<string, unknown>>) => T;
+
+type MetaColumns = Readonly<{
+  validFrom: string;
+  validTo: string;
+  createdAt: string;
+  updatedAt: string;
+  deletedAt: string;
+}>;
+
+function metaColumns(alias: string): MetaColumns {
+  return {
+    validFrom: `${alias}_valid_from`,
+    validTo: `${alias}_valid_to`,
+    createdAt: `${alias}_created_at`,
+    updatedAt: `${alias}_updated_at`,
+    deletedAt: `${alias}_deleted_at`,
+  };
+}
+
+function readProps(value: unknown): Record<string, unknown> {
+  return typeof value === "string" ?
+      (JSON.parse(value) as Record<string, unknown>)
+    : ((value as Record<string, unknown> | undefined) ?? {});
 }
 
 /**
- * Builds a SelectableNode from row data for a given alias.
+ * Compiles the reader of a SelectableNode projected under `alias`.
+ *
+ * The column names belong to the statement, not to a row, so they are built
+ * once here and the returned reader only looks them up.
  *
  * Props are spread at top level, metadata goes under `meta`.
  * Reserved keys (id, kind, meta) in props are filtered out to prevent collisions.
  * Null values from database are normalized to undefined.
  */
+function createNodeReader(
+  alias: string,
+): AliasReader<SelectableNode<AnyNodeType>> {
+  const idColumn = `${alias}_id`;
+  const kindColumn = `${alias}_kind`;
+  const propsColumn = `${alias}_props`;
+  const versionColumn = `${alias}_version`;
+  const meta = metaColumns(alias);
+
+  return (row) => {
+    const rawProps = readProps(row[propsColumn]);
+    const node: Record<string, unknown> = {
+      id: row[idColumn],
+      kind: row[kindColumn],
+      meta: {
+        version: row[versionColumn],
+        validFrom: normalizeRowTimestamp(row[meta.validFrom], meta.validFrom),
+        validTo: normalizeRowTimestamp(row[meta.validTo], meta.validTo),
+        createdAt: normalizeRequiredRowTimestamp(
+          row[meta.createdAt],
+          meta.createdAt,
+        ),
+        updatedAt: normalizeRequiredRowTimestamp(
+          row[meta.updatedAt],
+          meta.updatedAt,
+        ),
+        deletedAt: normalizeRowTimestamp(row[meta.deletedAt], meta.deletedAt),
+      },
+      ...omitReservedEntries(rawProps, RESERVED_NODE_KEYS),
+    };
+    return node as SelectableNode<AnyNodeType>;
+  };
+}
+
+/** Builds the SelectableNode one row carries for `alias`. */
 export function buildSelectableNode(
   row: Record<string, unknown>,
   alias: string,
 ): SelectableNode<AnyNodeType> {
-  const id = row[`${alias}_id`] as string;
-  const kind = row[`${alias}_kind`] as string;
-  const propsRaw: unknown = row[`${alias}_props`];
-  const rawProps: Record<string, unknown> =
-    typeof propsRaw === "string" ?
-      (JSON.parse(propsRaw) as Record<string, unknown>)
-    : ((propsRaw as Record<string, unknown> | undefined) ?? {});
-
-  // Metadata columns - these are now always projected in CTEs
-  // Normalize null → undefined for optional fields
-  const version = row[`${alias}_version`] as number;
-  const validFrom = normalizeRowTimestamp(
-    row[`${alias}_valid_from`],
-    `${alias}_valid_from`,
-  );
-  const validTo = normalizeRowTimestamp(
-    row[`${alias}_valid_to`],
-    `${alias}_valid_to`,
-  );
-  const createdAt = normalizeRequiredRowTimestamp(
-    row[`${alias}_created_at`],
-    `${alias}_created_at`,
-  );
-  const updatedAt = normalizeRequiredRowTimestamp(
-    row[`${alias}_updated_at`],
-    `${alias}_updated_at`,
-  );
-  const deletedAt = normalizeRowTimestamp(
-    row[`${alias}_deleted_at`],
-    `${alias}_deleted_at`,
-  );
-
-  const result: Record<string, unknown> = {
-    id,
-    kind,
-    meta: {
-      version,
-      validFrom,
-      validTo,
-      createdAt,
-      updatedAt,
-      deletedAt,
-    },
-    ...propsExcludingReserved(rawProps, RESERVED_NODE_KEYS),
-  };
-
-  return result as SelectableNode<AnyNodeType>;
+  return createNodeReader(alias)(row);
 }
 
 /**
- * Builds a SelectableNode from row data, returning undefined when the node
- * doesn't exist (for optional traversals with LEFT JOIN).
- */
-function buildSelectableNodeOrUndefined(
-  row: Record<string, unknown>,
-  alias: string,
-): SelectableNode<AnyNodeType> | undefined {
-  const id = row[`${alias}_id`] as string | null | undefined;
-  if (id === null || id === undefined) {
-    return undefined;
-  }
-  return buildSelectableNode(row, alias);
-}
-
-/**
- * Builds a SelectableEdge from row data for a given edge alias.
+ * Compiles the reader of a SelectableEdge projected under `alias`.
  *
  * Props are spread at top level, metadata goes under `meta`.
  * Reserved keys (id, kind, fromId, toId, meta) in props are filtered out to prevent collisions.
  * Null values from database are normalized to undefined.
- * Returns undefined if the edge doesn't exist (for optional traversals with LEFT JOIN).
  */
-function buildSelectableEdge(
-  row: Record<string, unknown>,
-  alias: string,
-): SelectableEdge | undefined {
-  const id = row[`${alias}_id`] as string | null | undefined;
+function createEdgeReader(alias: string): AliasReader<SelectableEdge> {
+  const idColumn = `${alias}_id`;
+  const kindColumn = `${alias}_kind`;
+  const fromIdColumn = `${alias}_from_id`;
+  const toIdColumn = `${alias}_to_id`;
+  const propsColumn = `${alias}_props`;
+  const meta = metaColumns(alias);
 
-  // For optional traversals, edge may be null (LEFT JOIN)
-  if (id === null || id === undefined) {
-    return undefined;
+  return (row) => {
+    const rawProps = readProps(row[propsColumn]);
+    const edge: Record<string, unknown> = {
+      id: row[idColumn],
+      kind: row[kindColumn],
+      fromId: row[fromIdColumn],
+      toId: row[toIdColumn],
+      meta: {
+        validFrom: normalizeRowTimestamp(row[meta.validFrom], meta.validFrom),
+        validTo: normalizeRowTimestamp(row[meta.validTo], meta.validTo),
+        createdAt: normalizeRequiredRowTimestamp(
+          row[meta.createdAt],
+          meta.createdAt,
+        ),
+        updatedAt: normalizeRequiredRowTimestamp(
+          row[meta.updatedAt],
+          meta.updatedAt,
+        ),
+        deletedAt: normalizeRowTimestamp(row[meta.deletedAt], meta.deletedAt),
+      },
+      ...omitReservedEntries(rawProps, RESERVED_EDGE_KEYS),
+    };
+    return edge as SelectableEdge;
+  };
+}
+
+/**
+ * `read`, answering `undefined` for a row whose LEFT JOIN found nothing under
+ * `alias`.
+ */
+function whenPresent<T>(
+  alias: string,
+  read: AliasReader<T>,
+): AliasReader<T | undefined> {
+  const idColumn = `${alias}_id`;
+  return (row) => {
+    const id = row[idColumn];
+    return id === null || id === undefined ? undefined : read(row);
+  };
+}
+
+/** Reads a recursive depth/path column; an unmatched optional one is absent. */
+function createRecursiveValueReader(
+  column: string,
+  optional: boolean,
+): AliasReader<unknown> {
+  return (row) => {
+    const value = row[column];
+    return optional && value === null ? undefined : value;
+  };
+}
+
+type ContextEntry = Readonly<{ name: string; read: AliasReader<unknown> }>;
+
+/**
+ * Compiles the reader of one statement's select context: the start node, then
+ * each traversal's node, edge and recursive depth/path. Fixed by the
+ * statement's aliases, so one reader serves all of its rows.
+ */
+function createContextReader(
+  startAlias: string,
+  traversals: readonly Traversal[],
+): AliasReader<Record<string, unknown>> {
+  const entries: ContextEntry[] = [
+    { name: startAlias, read: createNodeReader(startAlias) },
+  ];
+  for (const traversal of traversals) {
+    const { nodeAlias, edgeAlias, optional, variableLength } = traversal;
+    const readNode = createNodeReader(nodeAlias);
+    entries.push(
+      {
+        name: nodeAlias,
+        read: optional ? whenPresent(nodeAlias, readNode) : readNode,
+      },
+      {
+        name: edgeAlias,
+        read: whenPresent(edgeAlias, createEdgeReader(edgeAlias)),
+      },
+    );
+    for (const name of [
+      variableLength?.depthAlias,
+      variableLength?.pathAlias,
+    ]) {
+      if (name === undefined) continue;
+      entries.push({ name, read: createRecursiveValueReader(name, optional) });
+    }
   }
 
-  const kind = row[`${alias}_kind`] as string;
-  const fromId = row[`${alias}_from_id`] as string;
-  const toId = row[`${alias}_to_id`] as string;
-
-  const propsRaw: unknown = row[`${alias}_props`];
-  const rawProps: Record<string, unknown> =
-    typeof propsRaw === "string" ?
-      (JSON.parse(propsRaw) as Record<string, unknown>)
-    : ((propsRaw as Record<string, unknown> | undefined) ?? {});
-
-  // Metadata columns - these are always projected in traversal CTEs
-  // Normalize null → undefined for optional fields
-  const validFrom = normalizeRowTimestamp(
-    row[`${alias}_valid_from`],
-    `${alias}_valid_from`,
-  );
-  const validTo = normalizeRowTimestamp(
-    row[`${alias}_valid_to`],
-    `${alias}_valid_to`,
-  );
-  const createdAt = normalizeRequiredRowTimestamp(
-    row[`${alias}_created_at`],
-    `${alias}_created_at`,
-  );
-  const updatedAt = normalizeRequiredRowTimestamp(
-    row[`${alias}_updated_at`],
-    `${alias}_updated_at`,
-  );
-  const deletedAt = normalizeRowTimestamp(
-    row[`${alias}_deleted_at`],
-    `${alias}_deleted_at`,
-  );
-
-  const result: Record<string, unknown> = {
-    id,
-    kind,
-    fromId,
-    toId,
-    meta: {
-      validFrom,
-      validTo,
-      createdAt,
-      updatedAt,
-      deletedAt,
-    },
-    ...propsExcludingReserved(rawProps, RESERVED_EDGE_KEYS),
+  // Data-keyed: alias names are chosen by the caller's query, and the
+  // kind-name pattern admits `__proto__`. The caller's `select` callback
+  // receives the context and may return it verbatim, so it is an ordinary
+  // object.
+  return (row) => {
+    const context: Record<string, unknown> = {};
+    for (const entry of entries) {
+      setOwnEntry(context, entry.name, entry.read(row));
+    }
+    return context;
   };
-
-  return result as SelectableEdge;
 }
 
 /**
@@ -379,57 +404,7 @@ export function buildSelectContext<
   startAlias: string,
   traversals: readonly Traversal[],
 ): SelectContext<Aliases, EdgeAliases, RecursiveAliases> {
-  // Data-keyed: alias names chosen by the caller's query, which the kind-name
-  // pattern admits `__proto__` for. (The computed-key literal this replaced was
-  // itself safe — a computed key is a `CreateDataProperty` — but the traversal
-  // assignments below are not, so the whole bag is built the one right way.)
-  const context = createDataKeyedBag<
-    | SelectableNode<AnyNodeType>
-    | SelectableEdge
-    | number
-    | readonly string[]
-    | undefined
-  >();
-  // Build the start node as initial context entry
-  context[startAlias] = buildSelectableNode(row, startAlias);
-
-  // Build traversal nodes and edges
-  for (const traversal of traversals) {
-    const nodeAlias = traversal.nodeAlias;
-    const edgeAlias = traversal.edgeAlias;
-
-    // Add node
-    context[nodeAlias] =
-      traversal.optional ?
-        buildSelectableNodeOrUndefined(row, nodeAlias)
-      : buildSelectableNode(row, nodeAlias);
-
-    // Add edge (may be undefined for optional traversals)
-    context[edgeAlias] = buildSelectableEdge(row, edgeAlias);
-
-    // Add recursive depth/path values
-    const vl = traversal.variableLength;
-    if (vl !== undefined) {
-      if (vl.depthAlias !== undefined) {
-        context[vl.depthAlias] =
-          traversal.optional && row[vl.depthAlias] === null ?
-            undefined
-          : (row[vl.depthAlias] as number);
-      }
-      if (vl.pathAlias !== undefined) {
-        context[vl.pathAlias] =
-          traversal.optional && row[vl.pathAlias] === null ?
-            undefined
-          : (row[vl.pathAlias] as readonly string[]);
-      }
-    }
-  }
-
-  // Spread at the boundary: the context is handed to the CALLER's `select`
-  // callback, and `select((ctx) => ctx)` returns it verbatim as the row. See
-  // `createDataKeyedBag` in ../../utils/object.ts — the spread is what keeps a
-  // `__proto__` alias an own key instead of reaching the prototype setter.
-  return { ...context } as SelectContext<
+  return createContextReader(startAlias, traversals)(row) as SelectContext<
     Aliases,
     EdgeAliases,
     RecursiveAliases
@@ -451,12 +426,9 @@ export function mapResults<
   traversals: readonly Traversal[],
   selectFunction: (context: SelectContext<Aliases, EdgeAliases, RA>) => R,
 ): readonly R[] {
-  return rows.map((row) => {
-    const context = buildSelectContext<Aliases, EdgeAliases, RA>(
-      row,
-      startAlias,
-      traversals,
-    );
-    return selectFunction(context);
-  });
+  if (rows.length === 0) return [];
+  const readContext = createContextReader(startAlias, traversals);
+  return rows.map((row) =>
+    selectFunction(readContext(row) as SelectContext<Aliases, EdgeAliases, RA>),
+  );
 }

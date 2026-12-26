@@ -43,9 +43,9 @@ type Backend = StatementBackend;
  * satisfied BEFORE any row work (see {@link GraphWriteLock}), exactly as
  * {@link NodeWriteContext} requires it: the pipeline performs no locking of its
  * own, so requiring the token here makes "row write before lock" a type error
- * at the call site instead of a lock-order inversion in review. There is no
- * registry, because an edge write resolves no schema and no constraints — the
- * caller validated the props before the transaction opened.
+ * at the call site instead of a lock-order inversion in review. The frame supplies
+ * the same context to node and edge steps. Only the node steps need the
+ * registry, so this projection keeps it out of the edge contract.
  *
  * `claimsVerdict` is the `claims` bundle's memoized, at-most-once verdict
  * thunk (ruling B7 refinement 2), called at each site below that issues or
@@ -56,15 +56,6 @@ export type EdgeWriteContext = Readonly<{
   lock: GraphWriteLock;
   claimsVerdict: ClaimsVerdictThunk;
 }>;
-
-/** Builds an {@link EdgeWriteContext} — the one constructor every call site shares. */
-export function createEdgeWriteContext(
-  graphId: string,
-  lock: GraphWriteLock,
-  claimsVerdict: ClaimsVerdictThunk,
-): EdgeWriteContext {
-  return { graphId, lock, claimsVerdict };
-}
 
 /**
  * One edge update, minus every predicate the write's verdicts read.

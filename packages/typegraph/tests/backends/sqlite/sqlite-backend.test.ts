@@ -23,6 +23,7 @@ import { z } from "zod";
 
 import { defineEdge, defineGraph, defineNode, subClassOf } from "../../../src";
 import { BackendDisposedError } from "../../../src/errors-entry";
+import { exportGraphStream } from "../../../src/interchange";
 import { sql as portableSql } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
 import { requireDefined } from "../../../src/utils/presence";
@@ -644,6 +645,85 @@ describe("SQLite Backend - close() disposes serialized queue", () => {
     await new Promise<void>((resolve) => {
       setTimeout(resolve, 50);
     });
+  });
+
+  it("drains submitted writes before closing and refuses later work on every wrapper", async () => {
+    const dbPath = temporaryDbPath();
+    const { backend, db } = createLocalSqliteBackend({ path: dbPath });
+    try {
+      const store = createStore(testGraph, backend);
+      const sibling = createStore(testGraph, createSqliteBackend(db));
+      await store.nodes.Person.create({ name: "Alice" });
+      const writes = Promise.all(
+        ["Bob", "Charlie"].map((name) => store.nodes.Person.create({ name })),
+      );
+      const closing = backend.close();
+      const late = sibling.nodes.Person.count().catch(
+        (error: unknown) => error,
+      );
+      const [created, , refused] = await Promise.all([
+        writes,
+        closing,
+        late,
+        backend.close(),
+      ]);
+      expect(refused).toBeInstanceOf(BackendDisposedError);
+      expect(created).toHaveLength(2);
+      await expect(sibling.nodes.Person.count()).rejects.toThrow(
+        BackendDisposedError,
+      );
+      const reopened = createLocalSqliteBackend({
+        path: dbPath,
+        openMode: "existing",
+      });
+      try {
+        expect(
+          await createStore(testGraph, reopened.backend).nodes.Person.count(),
+        ).toBe(3);
+      } finally {
+        await reopened.backend.close();
+      }
+    } finally {
+      await backend.close();
+      removeDbFiles(dbPath);
+    }
+  });
+
+  it("leaves a caller-owned transaction open when physical close is refused", async () => {
+    const { backend, db } = createLocalSqliteBackend();
+    db.run(sql.raw("BEGIN"));
+    try {
+      await expect(backend.close()).rejects.toMatchObject({
+        details: { code: "CONNECTION_TRANSACTION_ACTIVE" },
+      });
+    } finally {
+      db.run(sql.raw("ROLLBACK"));
+      await backend.close();
+    }
+  });
+
+  it("refuses shutdown from inside an active transaction or suspended export", async () => {
+    const { backend } = createLocalSqliteBackend();
+    const store = createStore(testGraph, backend);
+    try {
+      await backend.transaction(async () => {
+        await expect(backend.close()).rejects.toMatchObject({
+          details: { code: "SERIALIZED_QUEUE_REENTRANT_SUBMISSION" },
+        });
+      });
+      const stream = exportGraphStream(store)[Symbol.asyncIterator]();
+      try {
+        expect(await stream.next()).toMatchObject({ done: false });
+        await expect(backend.close()).rejects.toMatchObject({
+          details: { code: "SERIALIZED_SNAPSHOT_ACTIVE" },
+        });
+      } finally {
+        await stream.return?.();
+      }
+      expect(await store.nodes.Person.count()).toBe(0);
+    } finally {
+      await backend.close();
+    }
   });
 
   it("close() is idempotent", async () => {

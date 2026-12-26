@@ -1,5 +1,8 @@
 # TypeGraph benchmarks
 
+Use the [write benchmark matrix](scripts/README.md) to compare releases across SQLite, PGlite and server
+PostgreSQL, including adopted transactions, history, per-invocation latency and driver dispatch counts.
+
 Two benchmark programs live in this package:
 
 - **`src/*-bench.ts` + `src/main.ts`** — the synthetic perf-sanity suite

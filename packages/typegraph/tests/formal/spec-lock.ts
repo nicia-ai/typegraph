@@ -27,33 +27,87 @@ import { compareCodePoints } from "../../src/utils/compare";
  * protocol is a small part of, turns the lock into noise.
  */
 export const SPEC_SOURCES = {
+  AdoptionLifetime: [
+    "src/backend/drizzle/sqlite.ts",
+    "src/backend/drizzle/execution/transaction-execution.ts",
+    "src/backend/drizzle/execution/postgres-transaction-session.ts",
+    "src/backend/native-transaction-handle.ts",
+    "src/backend/transaction-gate.ts",
+    "src/store/operation-scope.ts",
+    "src/store/store.ts",
+  ],
   ConnectionOwnership: [
+    "src/backend/transaction-resource.ts",
+    "src/backend/derive-backend.ts",
+    "src/backend/sqlite/local.ts",
+    "src/backend/postgres/pglite.ts",
+    "src/backend/native-transaction-handle.ts",
+    "src/backend/serialized-execution-queue.ts",
+    "src/backend/drizzle/execution/handle-dispatch.ts",
+    "src/backend/drizzle/execution/postgres-execution.ts",
+    "src/backend/drizzle/execution/transaction-execution.ts",
     "src/backend/drizzle/execution/postgres-transaction-session.ts",
     "src/backend/drizzle/execution/sqlite-execution.ts",
     "src/backend/drizzle/execution/statement-queue.ts",
   ],
+  MarkedCommit: [
+    "src/backend/drizzle/execution/postgres-commit-outcome.ts",
+    "src/backend/drizzle/execution/postgres-control-fusion.ts",
+  ],
   // The lock order is spread over files that mostly do other things
-  // (`write-transaction.ts`, `operation-backend-core.ts`, `postgres.ts`).
-  // These six own the modeled lock decisions directly: the shared `(kind, id)`
+  // (`write-transaction.ts`, `postgres.ts`).
+  // These files own the modeled lock decisions directly: the shared `(kind, id)`
   // node-row lock order, the batched and single-edge endpoint locking SQL, the
   // table-lock modes and NOWAIT, the schema row taken before the graph-write
   // lock, the provenance claim's table-drain site, and when the schema row
-  // rides inside a write's first INSERT.
+  // rides inside a write's first INSERT, and where a recorded commit takes the
+  // clock lock among its history rows. The node-claim scenario also models
+  // when a create acquires its absent node ID and uniqueness claim.
   LockOrder: [
+    "src/backend/drizzle/operation-backend-core.ts",
     "src/backend/capabilities/node-row-lock-plan.ts",
+    "src/backend/drizzle/operations/atomic-node-claims.ts",
     "src/backend/drizzle/operations/edges.ts",
+    "src/backend/drizzle/operations/node-projections.ts",
+    "src/backend/drizzle/operations/precompiled-edge-write.ts",
     "src/backend/drizzle/postgres-fence-sql.ts",
     "src/backend/drizzle/postgres-schema-write-fence.ts",
     "src/graph-merge/provenance-store.ts",
+    "src/identity/service-read.ts",
     "src/store/operations/autocommit-single-statement.ts",
+    "src/store/recorded-capture/clock.ts",
+    "src/store/recorded-capture/commit-statements.ts",
+  ],
+  NodeDelete: [
+    "src/backend/capabilities/node-row-lock-plan.ts",
+    "src/backend/drizzle/operations/node-delete-program.ts",
   ],
   SurfaceLifetime: [
+    "src/utils/identity-slot.ts",
+    "src/store/operation-scope.ts",
+    "src/backend/capabilities/atomic-mutation-program.ts",
+    "src/backend/lazy-backend.ts",
+    "src/store/execution-lifetime.ts",
+    "src/store/recorded-capture.ts",
+    "src/backend/native-transaction-handle.ts",
+    "src/backend/derive-backend.ts",
+    "src/backend/drizzle/engine/root-call-admission.ts",
     "src/backend/bundled-member-trust.ts",
     "src/backend/native-transaction-registry.ts",
     "src/backend/transaction-gate.ts",
     "src/store/recorded-capture/write-touch.ts",
   ],
   TransactionSession: [
+    "src/backend/node-insert-refusal.ts",
+    "src/store/recorded-read-service.ts",
+    "src/store/operation-scope.ts",
+    "src/store/call-runner.ts",
+    "src/backend/drizzle/execution/handle-dispatch.ts",
+    "src/backend/drizzle/execution/sqlite-execution.ts",
+    "src/backend/drizzle/execution/transaction-execution.ts",
+    "src/backend/transaction-gate.ts",
+    "src/backend/native-transaction-handle.ts",
+    "src/store/root-savepoint-units.ts",
     "src/backend/transaction-decision.ts",
     "src/store/native-transaction-state.ts",
   ],

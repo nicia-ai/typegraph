@@ -12,11 +12,7 @@ import {
   rowPropsToObject,
 } from "../../backend/types";
 import { type GraphDef } from "../../core/define-graph";
-import {
-  type AnyNodeType,
-  type NodeId,
-  type TemporalMode,
-} from "../../core/types";
+import { type AnyNodeType, type NodeId } from "../../core/types";
 import {
   ConfigurationError,
   ENTITY_ALREADY_EXISTS_CODE,
@@ -24,7 +20,6 @@ import {
   ValidationError,
 } from "../../errors";
 import type { DynamicNodeAccessor, NodeAccessor } from "../../query/builder";
-import { type QueryBuilder } from "../../query/builder";
 import { type Predicate } from "../../query/predicates";
 import { sql, type SqlFragment } from "../../query/sql-fragment";
 import {
@@ -37,6 +32,7 @@ import { requireDefined } from "../../utils/presence";
 import { settleAll } from "../../utils/settle-all";
 import { runCall, runReadCall } from "../call-runner";
 import { getNodeRowsByIds } from "../node-fetch";
+import { type NodeOperationPort } from "../node-operation-port";
 import {
   type EntryScope,
   type Operation,
@@ -53,11 +49,8 @@ import {
   runInWriteEntryTransaction,
   runOwnedMutationSetTransaction,
 } from "../operations/write-transaction";
-import {
-  type ResolvedMutationSetAttempt,
-  runResolvedMutationSetConverging,
-} from "../resolved-mutation-set";
-import { type NodeRow } from "../row-mappers";
+import { runResolvedMutationSetConverging } from "../resolved-mutation-set";
+import { type NodeRow, rowToNode } from "../row-mappers";
 import {
   type NodeWriteMethodName,
   pinNodeWriteIntent,
@@ -66,7 +59,6 @@ import {
 } from "../transaction-receipt";
 import {
   type CreateNodeInput,
-  type GetOrCreateAction,
   type Node,
   type NodeBulkFindByIndexOptions,
   type NodeBulkGetOrCreateByConstraintItem,
@@ -94,12 +86,15 @@ import {
   findRepeatedUpsertIds,
   shouldCoalesceUpsert,
   type UpsertDirtyCheck,
-  type UpsertDirtyCheckFunction,
   type UpsertWindow,
   upsertWindowChanges,
   windowAfterUpsertCreate,
   windowAfterUpsertUpdate,
 } from "./coalesce";
+import {
+  COMPARE_AND_SET_ID,
+  compareAndSetCandidates,
+} from "./compare-and-set-candidates";
 import {
   resolveTemporalReadParams,
   type TemporalReadParams,
@@ -288,146 +283,6 @@ export type NodeCollectionConfig = Readonly<{
   receiptRecorders?: readonly TransactionReceiptRecorder[];
   /** Threaded `batchPointRead` verdict — never re-resolved here. */
   batchPointRead: BundleVerdictOf<typeof BATCH_POINT_READ>;
-  defaultTemporalMode: TemporalMode;
-  rowToNode: (row: NodeRow) => Node;
-  /** See NodeOperations.maybeRefreshStatisticsAfterBulk. */
-  maybeRefreshStatisticsAfterBulk?:
-    ((rowCount: number) => Promise<void>) | undefined;
-  executeCreate: (
-    input: CreateNodeInput,
-    entry: OperationEntry,
-  ) => Promise<Node>;
-  executeCreateNoReturnBatch: (
-    inputs: readonly CreateNodeInput[],
-    entry: OperationEntry,
-  ) => Promise<void>;
-  executeCreateBatch: (
-    inputs: readonly CreateNodeInput[],
-    entry: OperationEntry,
-    options?: NodeCreateBatchOptions,
-  ) => Promise<readonly Node[]>;
-  executeUpdate: (
-    input: UpsertUpdateNodeInput,
-    entry: OperationEntry,
-    options?: Readonly<{ clearDeleted?: boolean }>,
-  ) => Promise<Node>;
-  executeNodeSetUpdate: (
-    kind: string,
-    patch: Record<string, unknown>,
-    candidateIds: CompiledSelectSql,
-    candidateIdColumn: string,
-    entry: OperationEntry,
-    request: NodeSetUpdateRequest,
-  ) => Promise<Readonly<{ affectedCount: number }>>;
-  executeUpsertUpdateBatch: (
-    entries: readonly NodeUpsertUpdateBatchEntry[],
-    entry: OperationEntry,
-  ) => Promise<readonly Node[]>;
-  executeResolvedMutationSet: (
-    creates: readonly CreateNodeInput[],
-    updates: readonly NodeUpsertUpdateBatchEntry[],
-    entry: OperationEntry,
-  ) => Promise<
-    ResolvedMutationSetAttempt<
-      Readonly<{ created: readonly Node[]; updated: readonly Node[] }>
-    >
-  >;
-  /** See `NodeOperations.assertUpdateSupported`. */
-  assertUpdateSupported: (kind: string, backend: StatementBackend) => void;
-  /** See `NodeOperations.runReplacementPartition`. */
-  runReplacementPartition: <T>(
-    kind: string,
-    entry: OperationEntry,
-    rowWork: (frame: OperationEntry) => Promise<T>,
-  ) => Promise<T>;
-  prepareReplacement: (
-    kind: string,
-    props: Record<string, unknown>,
-  ) => Record<string, unknown>;
-  executeReplacementBatch: (
-    kind: string,
-    items: readonly Readonly<{
-      id: string;
-      props: Record<string, unknown>;
-    }>[],
-    entry: OperationEntry,
-  ) => Promise<ResolvedMutationSetAttempt<readonly Node[]>>;
-  /** See NodeOperations.upsertDirtyCheck. */
-  upsertDirtyCheck?: UpsertDirtyCheckFunction;
-  executeReparent: (
-    kind: string,
-    id: string,
-    options: NodeReparentOptions,
-    entry: OperationEntry,
-  ) => Promise<NodeReparentResult>;
-  executeReparentBatch: (
-    kind: string,
-    items: readonly Readonly<{ id: string; options: NodeReparentOptions }>[],
-    entry: OperationEntry,
-  ) => Promise<readonly NodeReparentResult[]>;
-  executeDelete: (
-    kind: string,
-    id: string,
-    entry: OperationEntry,
-    expect: NodeDeletePlan | undefined,
-  ) => Promise<void>;
-  executeDeleteBatch: (
-    kind: string,
-    ids: readonly string[],
-    entry: OperationEntry,
-  ) => Promise<void>;
-  executeHardDelete: (
-    kind: string,
-    id: string,
-    entry: OperationEntry,
-  ) => Promise<void>;
-  executeHardDeleteBatch: (
-    kind: string,
-    ids: readonly string[],
-    entry: OperationEntry,
-  ) => Promise<void>;
-  executeDeletePlan: (
-    kind: string,
-    id: string,
-    entry: OperationEntry,
-  ) => Promise<NodeDeletePlan | undefined>;
-  temporalRowMatcher: (options?: QueryOptions) => (row: NodeRow) => boolean;
-  createQuery?: () => QueryBuilder<GraphDef>;
-  executeGetOrCreateByConstraint: (
-    kind: string,
-    constraintName: string,
-    props: Record<string, unknown>,
-    entry: OperationEntry,
-    options?: NodeGetOrCreateByConstraintOptions,
-  ) => Promise<Readonly<{ node: Node; action: GetOrCreateAction }>>;
-  executeBulkGetOrCreateByConstraint: (
-    kind: string,
-    constraintName: string,
-    items: readonly NodeBulkGetOrCreateByConstraintItem<
-      Record<string, unknown>
-    >[],
-    entry: OperationEntry,
-    options?: NodeBulkGetOrCreateByConstraintOptions,
-  ) => Promise<Readonly<{ node: Node; action: GetOrCreateAction }>[]>;
-  executeFindByConstraint: (
-    kind: string,
-    constraintName: string,
-    props: Record<string, unknown>,
-    backend: StatementBackend,
-  ) => Promise<Node | undefined>;
-  executeBulkFindByConstraint: (
-    kind: string,
-    constraintName: string,
-    items: readonly Readonly<{ props: Record<string, unknown> }>[],
-    backend: StatementBackend,
-  ) => Promise<(Node | undefined)[]>;
-  executeBulkFindByIndex: (
-    kind: string,
-    indexName: string,
-    items: readonly Readonly<{ props: Record<string, unknown> }>[],
-    backend: StatementBackend,
-    options?: NodeBulkFindByIndexOptions,
-  ) => Promise<Node[][]>;
 }>;
 
 function buildCreateInput(
@@ -507,7 +362,10 @@ function mapBulkNodeInputs(
 export function createNodeCollection<
   G extends GraphDef,
   K extends keyof G["nodes"] & string,
->(config: NodeCollectionConfig): NodeCollection<G["nodes"][K]["type"]> {
+>(
+  config: NodeCollectionConfig,
+  operations: NodeOperationPort<G>,
+): NodeCollection<G["nodes"][K]["type"]> {
   type N = G["nodes"][K]["type"];
 
   const {
@@ -518,34 +376,8 @@ export function createNodeCollection<
     parent,
     receiptRecorders = [],
     batchPointRead,
-    defaultTemporalMode,
-    rowToNode,
-    executeCreate: executeNodeCreate,
-    executeCreateNoReturnBatch: executeNodeCreateNoReturnBatch,
-    executeCreateBatch: executeNodeCreateBatch,
-    executeUpdate: executeNodeUpdate,
-    executeNodeSetUpdate,
-    executeUpsertUpdateBatch: executeNodeUpsertUpdateBatch,
-    executeResolvedMutationSet: executeNodeResolvedMutationSet,
-    assertUpdateSupported,
-    runReplacementPartition,
-    prepareReplacement,
-    executeReplacementBatch: executeNodeReplacementBatch,
-    executeReparent: executeNodeReparent,
-    executeReparentBatch: executeNodeReparentBatch,
-    executeDelete: executeNodeDelete,
-    executeDeleteBatch: executeNodeDeleteBatch,
-    executeHardDelete: executeNodeHardDelete,
-    executeHardDeleteBatch: executeNodeHardDeleteBatch,
-    executeDeletePlan: executeNodeDeletePlan,
-    temporalRowMatcher,
-    createQuery,
-    executeGetOrCreateByConstraint,
-    executeBulkGetOrCreateByConstraint,
-    executeFindByConstraint,
-    executeBulkFindByConstraint,
-    executeBulkFindByIndex,
   } = config;
+  const { defaultTemporalMode, temporalRowMatcher, createQuery } = operations;
 
   /**
    * One write member's call, `method` called with `args`: entered (and
@@ -563,7 +395,7 @@ export function createNodeCollection<
     // Every caller is an async member, so a synchronous throw here still
     // rejects that member's promise.
     const record = pinNodeWriteIntent(receiptRecorders, kind, method, args);
-    return runCall(writes, parent, run, record);
+    return runCall(writes, parent, run, record, "collection");
   }
 
   return {
@@ -579,7 +411,7 @@ export function createNodeCollection<
       options?: NodeCreateOptions,
     ): Promise<Node<N>> {
       return runWrite("createFromRecord", [], async (call) => {
-        const result = await executeNodeCreate(
+        const result = await operations.executeCreate(
           buildCreateInput(kind, data, options),
           call,
         );
@@ -632,7 +464,7 @@ export function createNodeCollection<
       options?: ValidityEndMutation,
     ): Promise<Node<N>> {
       return runWrite("update", [], async (call) => {
-        const result = await executeNodeUpdate(
+        const result = await operations.executeUpdate(
           buildUpdateInput(kind, id, props, options),
           call,
         );
@@ -647,22 +479,13 @@ export function createNodeCollection<
           { kind, operation: "compareAndSet" },
         );
       }
-      const rootAlias = "compare_and_set_candidate";
-      const candidateIdColumn = `${rootAlias}_id`;
-      // Root pins to exact kind (here and in updateWhere) are redundant with
-      // `executeNodeSetUpdate`'s `WHERE nodes.kind = <kind>` filter, which
-      // re-filters whatever these candidate subqueries widen to.
-      const candidateIds = createQuery()
-        .fromDynamic(kind, rootAlias, { expansion: "exact" })
-        .whereNode(rootAlias, (accessor) => accessor.id.eq(id))
-        .select((ctx: Record<string, { id: unknown }>) => ctx[rootAlias]?.id)
-        .compile();
+      const candidateIds = compareAndSetCandidates(createQuery, kind, id);
       return runWrite("compareAndSet", [], async (call) => {
-        const result = await executeNodeSetUpdate(
+        const result = await operations.executeNodeSetUpdate(
           kind,
           params.patch,
           candidateIds,
-          candidateIdColumn,
+          COMPARE_AND_SET_ID,
           call,
           { operation: "compareAndSet", expected: params.expected },
         );
@@ -827,7 +650,7 @@ export function createNodeCollection<
       const compiledCandidates = asCompiledSelectSql(combinedCandidates);
 
       return runWrite("updateWhere", [], async (call) => {
-        const result = await executeNodeSetUpdate(
+        const result = await operations.executeNodeSetUpdate(
           kind,
           params.patch,
           compiledCandidates,
@@ -835,7 +658,9 @@ export function createNodeCollection<
           call,
           { operation: "updateWhere" },
         );
-        await config.maybeRefreshStatisticsAfterBulk?.(result.affectedCount);
+        await operations.maybeRefreshStatisticsAfterBulk?.(
+          result.affectedCount,
+        );
         return result;
       });
     },
@@ -848,7 +673,7 @@ export function createNodeCollection<
       options: NodeReparentOptions<Via>,
     ): Promise<NodeReparentResult<Via>> {
       return runWrite("reparent", [], async (call) => {
-        return (await executeNodeReparent(
+        return (await operations.executeReparent(
           kind,
           id,
           options,
@@ -870,7 +695,7 @@ export function createNodeCollection<
       // come from this capture (see `captureBulkInput`).
       const items = captureBulkInput(input);
       return runWrite("bulkReparent", [items], async (call) => {
-        return (await executeNodeReparentBatch(
+        return (await operations.executeReparentBatch(
           kind,
           items,
           call,
@@ -881,7 +706,7 @@ export function createNodeCollection<
     async delete(id: NodeId<N>, options?: NodeDeleteOptions): Promise<void> {
       const expect = readNodeDeleteOptions(options, { kind, id });
       return runWrite("delete", [], async (call) => {
-        await executeNodeDelete(kind, id, call, expect);
+        await operations.executeDelete(kind, id, call, expect);
       });
     },
 
@@ -891,13 +716,13 @@ export function createNodeCollection<
     ): Promise<void> {
       refuseNodeDeleteArguments(extraArguments, { kind, id }, "hardDelete");
       return runWrite("hardDelete", [], async (call) => {
-        await executeNodeHardDelete(kind, id, call);
+        await operations.executeHardDelete(kind, id, call);
       });
     },
 
     async planDelete(id: NodeId<N>): Promise<NodeDeletePlan | undefined> {
       return runCall(writes, parent, (call) =>
-        executeNodeDeletePlan(kind, id, call),
+        operations.executeDeletePlan(kind, id, call),
       );
     },
 
@@ -1014,14 +839,15 @@ export function createNodeCollection<
         // BaseStoreOptions.coalesceUnchangedUpserts.
         const coalesces = (row: NonNullable<typeof existing>): boolean => {
           const runDirtyCheck =
-            config.upsertDirtyCheck &&
-            (() =>
-              requireDefined(config.upsertDirtyCheck)(
-                kind,
-                id,
-                rowPropsToObject(row.props),
-                data,
-              ));
+            operations.coalesceUnchangedUpsertsEnabled ?
+              () =>
+                operations.upsertDirtyCheck(
+                  kind,
+                  id,
+                  rowPropsToObject(row.props),
+                  data,
+                )
+            : undefined;
           return shouldCoalesceUpsert(row, options, runDirtyCheck);
         };
 
@@ -1081,7 +907,7 @@ export function createNodeCollection<
         }
 
         if (decision.row !== undefined) {
-          const result = await executeNodeUpdate(
+          const result = await operations.executeUpdate(
             buildUpsertUpdateInput(kind, id, data, options),
             call,
             { clearDeleted: decision.row.deleted_at !== undefined },
@@ -1089,7 +915,7 @@ export function createNodeCollection<
           return narrowNode<N>(result);
         }
 
-        const result = await executeNodeCreate(
+        const result = await operations.executeCreate(
           buildCreateInput(kind, data, { ...options, id }),
           call,
         );
@@ -1106,8 +932,8 @@ export function createNodeCollection<
       const items = captureBulkInput(input);
       const batchInputs = mapBulkNodeInputs(kind, items);
       return runWrite("bulkCreate", [items], async (call) => {
-        const results = await executeNodeCreateBatch(batchInputs, call);
-        await config.maybeRefreshStatisticsAfterBulk?.(results.length);
+        const results = await operations.executeCreateBatch(batchInputs, call);
+        await operations.maybeRefreshStatisticsAfterBulk?.(results.length);
         return narrowNodes<N>(results);
       });
     },
@@ -1140,28 +966,30 @@ export function createNodeCollection<
       }
       const prepared = items.map((item) => ({
         id: item.id,
-        props: prepareReplacement(kind, item.props),
+        props: operations.prepareReplacement(kind, item.props),
       }));
       return runWrite("bulkReplaceById", [items], async (entry) => {
-        const attempt = await executeNodeReplacementBatch(
+        const attempt = await operations.executeReplacementBatch(
           kind,
           prepared,
           entry,
         );
         if (attempt.outcome === "applied") {
-          await config.maybeRefreshStatisticsAfterBulk?.(attempt.value.length);
+          await operations.maybeRefreshStatisticsAfterBulk?.(
+            attempt.value.length,
+          );
           return narrowNodes<N>(attempt.value);
         }
         // The portable path plans its updates from the rows its partition
         // reads: refused before any statement of it where that read cannot be
         // held for a claimed kind (`assertUpdateSupported`).
-        assertUpdateSupported(kind, operationEntryBackend(entry));
+        operations.assertUpdateSupported(kind, operationEntryBackend(entry));
         const results = await runResolvedMutationSetConverging(
           "node",
           heldBackend,
           () =>
             runOwnedMutationSetTransaction(entry, (unit) =>
-              runReplacementPartition(kind, unit, async (frame) => {
+              operations.runReplacementPartition(kind, unit, async (frame) => {
                 // The partition read decides each item's leg and the row its
                 // update is planned from, so it is the update's planning read:
                 // locked until this transaction ends (`lockNodeRowsById`), and
@@ -1200,7 +1028,7 @@ export function createNodeCollection<
                     };
                   });
                 if (creates.length > 0) {
-                  const created = await executeNodeCreateBatch(
+                  const created = await operations.executeCreateBatch(
                     creates.map((item) =>
                       buildCreateInput(kind, item.props, { id: item.id }),
                     ),
@@ -1215,7 +1043,7 @@ export function createNodeCollection<
                     results.set(row.id, narrowNode<N>(row));
                 }
                 if (updateEntries.length > 0) {
-                  const updated = await executeNodeUpsertUpdateBatch(
+                  const updated = await operations.executeUpsertUpdateBatch(
                     updateEntries,
                     frame,
                   );
@@ -1229,7 +1057,7 @@ export function createNodeCollection<
             ),
           { isMovement: isNodeReplacementPartitionMovement },
         );
-        await config.maybeRefreshStatisticsAfterBulk?.(results.length);
+        await operations.maybeRefreshStatisticsAfterBulk?.(results.length);
         return results;
       });
     },
@@ -1340,9 +1168,9 @@ export function createNodeCollection<
         // A running value exists only to be dirty-checked, so a store without
         // coalescing never needs to know which ids repeat.
         const repeatedIds =
-          config.upsertDirtyCheck === undefined ?
-            new Set<string>()
-          : findRepeatedUpsertIds(items);
+          operations.coalesceUnchangedUpsertsEnabled ?
+            findRepeatedUpsertIds(items)
+          : new Set<string>();
 
         /**
          * The dirty check for one item, or undefined when coalescing is off or
@@ -1355,9 +1183,14 @@ export function createNodeCollection<
           currentProps: Record<string, unknown>,
           inputProps: Record<string, unknown>,
         ): UpsertDirtyCheck | undefined {
-          if (config.upsertDirtyCheck === undefined) return undefined;
+          if (!operations.coalesceUnchangedUpsertsEnabled) return undefined;
           try {
-            return config.upsertDirtyCheck(kind, id, currentProps, inputProps);
+            return operations.upsertDirtyCheck(
+              kind,
+              id,
+              currentProps,
+              inputProps,
+            );
           } catch {
             return undefined;
           }
@@ -1472,18 +1305,22 @@ export function createNodeCollection<
         // cannot hold that read for a claimed kind, so a caller that catches
         // the refusal commits no half of the batch.
         if (updateEntries.length > 0) {
-          assertUpdateSupported(kind, operationEntryBackend(frame));
+          operations.assertUpdateSupported(kind, operationEntryBackend(frame));
         }
-        const mutationAttempt = await executeNodeResolvedMutationSet(
+        const mutationAttempt = await operations.executeResolvedMutationSet(
           createInputs,
           updateEntries,
           frame,
         );
         if (mutationAttempt.outcome === "unsupported") {
           if (toCreate.length > 0) {
-            const created = await executeNodeCreateBatch(createInputs, frame, {
-              pairedUpdates: updateEntries,
-            });
+            const created = await operations.executeCreateBatch(
+              createInputs,
+              frame,
+              {
+                pairedUpdates: updateEntries,
+              },
+            );
             for (const [index, entry] of toCreate.entries()) {
               results[entry.index] = narrowNode<N>(
                 requireDefined(created[index]),
@@ -1492,7 +1329,7 @@ export function createNodeCollection<
           }
 
           if (toUpdate.length > 0) {
-            const updated = await executeNodeUpsertUpdateBatch(
+            const updated = await operations.executeUpsertUpdateBatch(
               updateEntries,
               frame,
             );
@@ -1536,7 +1373,7 @@ export function createNodeCollection<
         // autocommit bulk write. Coalesced items wrote nothing, so only real
         // mutations count toward the threshold. A no-op inside a caller
         // transaction (the hook is intentionally undefined there).
-        await config.maybeRefreshStatisticsAfterBulk?.(mutations);
+        await operations.maybeRefreshStatisticsAfterBulk?.(mutations);
         return results;
       });
     },
@@ -1555,8 +1392,8 @@ export function createNodeCollection<
       const batchInputs = mapBulkNodeInputs(kind, items);
 
       return runWrite("bulkInsert", [items], async (call) => {
-        await executeNodeCreateNoReturnBatch(batchInputs, call);
-        await config.maybeRefreshStatisticsAfterBulk?.(batchInputs.length);
+        await operations.executeCreateNoReturnBatch(batchInputs, call);
+        await operations.maybeRefreshStatisticsAfterBulk?.(batchInputs.length);
       });
     },
 
@@ -1570,7 +1407,7 @@ export function createNodeCollection<
       refuseNodeDeleteArguments(extraArguments, { kind }, "bulkDelete");
       if (ids.length === 0) return;
       return runWrite("bulkDelete", [ids], async (call) => {
-        await executeNodeDeleteBatch(kind, ids, call);
+        await operations.executeDeleteBatch(kind, ids, call);
       });
     },
 
@@ -1584,7 +1421,7 @@ export function createNodeCollection<
       refuseNodeDeleteArguments(extraArguments, { kind }, "bulkHardDelete");
       if (ids.length === 0) return;
       return runWrite("bulkHardDelete", [ids], async (call) => {
-        await executeNodeHardDeleteBatch(kind, ids, call);
+        await operations.executeHardDeleteBatch(kind, ids, call);
       });
     },
 
@@ -1593,7 +1430,7 @@ export function createNodeCollection<
       props: PropsInput<N["schema"]>,
     ): Promise<Node<N> | undefined> {
       return runReadCall(writes, parent, async (readBackend) => {
-        const result = await executeFindByConstraint(
+        const result = await operations.executeFindByConstraint(
           kind,
           constraintName,
           props,
@@ -1616,7 +1453,7 @@ export function createNodeCollection<
       }));
 
       return runReadCall(writes, parent, async (readBackend) => {
-        const results = await executeBulkFindByConstraint(
+        const results = await operations.executeBulkFindByConstraint(
           kind,
           constraintName,
           mappedItems,
@@ -1642,7 +1479,7 @@ export function createNodeCollection<
       }));
 
       return runReadCall(writes, parent, async (readBackend) => {
-        const results = await executeBulkFindByIndex(
+        const results = await operations.executeBulkFindByIndex(
           kind,
           indexName,
           mappedItems,
@@ -1664,7 +1501,7 @@ export function createNodeCollection<
       // this wrapper's COMMIT. Race convergence lives in
       // executeGetOrCreateByConstraint (re-probe on a create collision).
       return runWrite("getOrCreateByConstraint", [], async (call) => {
-        const result = await executeGetOrCreateByConstraint(
+        const result = await operations.executeGetOrCreateByConstraint(
           kind,
           constraintName,
           props,
@@ -1698,7 +1535,7 @@ export function createNodeCollection<
         "bulkGetOrCreateByConstraint",
         [constraintName, items],
         async (call) => {
-          const results = await executeBulkGetOrCreateByConstraint(
+          const results = await operations.executeBulkGetOrCreateByConstraint(
             kind,
             constraintName,
             mappedItems,

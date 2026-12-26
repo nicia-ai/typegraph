@@ -50,11 +50,15 @@ import {
   quoteDdlIdentifier,
   recordedAnchorRetentionColumnAdoption,
 } from "../drizzle/ddl";
-import { type AnySqliteDatabase } from "../drizzle/execution";
+import {
+  type AnySqliteDatabase,
+  assertSqliteAdoptionCachePolicy,
+} from "../drizzle/execution";
 import {
   adoptSqliteColumnsSync,
   type SqliteColumnRow,
 } from "../drizzle/sqlite-column-adoption";
+import { generateSqliteIndexStatisticsSql } from "../drizzle/sqlite-index-statistics";
 export type { AnySqliteDatabase } from "../drizzle/execution";
 import { assertNoLegacyTransactionCapability } from "../capabilities/declarations";
 import {
@@ -153,6 +157,10 @@ function installLocalSqliteBaseSchema(
     );
     sqlite.exec(installationSql);
   }
+  // An existing database gets its statistics when a store boots on it, which
+  // looks before it writes; a new one is being written here already.
+  if (installedVersion === undefined)
+    sqlite.exec(generateSqliteIndexStatisticsSql(tables).join("\n"));
 }
 
 // ============================================================
@@ -373,6 +381,15 @@ function applyConnectionPragmas(
  * Options for creating a local SQLite backend.
  */
 export type LocalSqliteBackendOptions = Readonly<{
+  /**
+   * Direct adoptions on the original synchronous better-sqlite3 database
+   * reuse up to 256 native statements per backend by default. Keep prepare
+   * and statement settings (including defaultSafeIntegers) stable for the
+   * backend lifetime. Select "per-adoption" for fresh preparation on each
+   * adoption. Other handles always use a separate cache. Explicit
+   * "stable-connection" requires a supported database at construction.
+   */
+  adoptionStatementCache?: "stable-connection" | "per-adoption";
   schemaProvisioning?: SchemaProvisioning;
   /**
    * Path to the SQLite database file.
@@ -471,7 +488,11 @@ export function createLocalSqliteBackend(
   options: LocalSqliteBackendOptions = {},
 ): LocalSqliteBackendResult {
   assertNoLegacyTransactionCapability(options.capabilities);
-  const { openMode = "create" } = options;
+  const { adoptionStatementCache, openMode = "create" } = options;
+  assertSqliteAdoptionCachePolicy(
+    adoptionStatementCache,
+    options.capabilities?.execution?.interactiveTransactions,
+  );
   const path = options.path ?? ":memory:";
   const tables = options.tables ?? defaultTables;
 
@@ -494,6 +515,9 @@ export function createLocalSqliteBackend(
     installLocalSqliteBaseSchema(sqlite, tables, options.fulltext);
 
     const backend = createSqliteBackend(db, {
+      ...(adoptionStatementCache === undefined ?
+        {}
+      : { adoptionStatementCache }),
       ...(options.schemaProvisioning === undefined ?
         {}
       : { schemaProvisioning: options.schemaProvisioning }),
@@ -514,9 +538,13 @@ export function createLocalSqliteBackend(
         },
       },
     });
-    const managedBackend = wrapWithManagedClose(backend, () => {
-      sqlite.close();
-    });
+    const managedBackend = wrapWithManagedClose(
+      backend,
+      () => {
+        sqlite.close();
+      },
+      sqlite,
+    );
 
     return { backend: markBundledRootAutocommitEligible(managedBackend), db };
   } catch (error) {

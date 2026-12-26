@@ -24,6 +24,7 @@ import type {
 } from "../../../src/backend/types";
 import { TransactionDoomedError } from "../../../src/errors";
 import { requireDefined } from "../../../src/utils/presence";
+import { sqliteTap } from "../../formal/session-taps";
 
 const HeldItem = defineNode("HeldItem", {
   schema: z.object({ name: z.string() }),
@@ -34,33 +35,18 @@ const graph = defineGraph({
   edges: {},
 });
 
-function countWrites(sqlite: BetterSqlite3.Database) {
-  let armed = false;
-  let statements = 0;
-  const originalPrepare = sqlite.prepare.bind(sqlite);
-  Object.defineProperty(sqlite, "prepare", {
-    configurable: true,
-    value: (sqlText: string) => {
-      if (armed) statements += 1;
-      return originalPrepare(sqlText);
-    },
-  });
-  return {
-    arm: () => {
-      armed = true;
-      statements = 0;
-    },
-    count: () => statements,
-  };
-}
-
 describe("caller-held SQLite transactions engage D2′", () => {
   it("refuses a write through a root adoption of the caller's transaction after the caller's ROLLBACK", async () => {
     const { backend: root, db } = createLocalSqliteBackend();
     const sqlite = (db as unknown as { $client: BetterSqlite3.Database })
       .$client;
     await createStoreWithSchema(graph, root);
-    const counter = countWrites(sqlite);
+    // Observe actual execution, including statements prepared in earlier bindings.
+    const sent: string[] = [];
+    const detach = sqliteTap(sqlite).attach((statement, execute) => {
+      sent.push(statement);
+      return execute();
+    });
     try {
       const adoptTransaction = requireDefined(
         (
@@ -72,7 +58,8 @@ describe("caller-held SQLite transactions engage D2′", () => {
       sqlite.exec("BEGIN");
       const adopted = adoptTransaction(db);
       sqlite.exec("ROLLBACK");
-      counter.arm();
+      expect(sent.at(-1)).toBe("ROLLBACK");
+      sent.length = 0;
       const result = await adopted
         .insertNode({
           graphId: graph.id,
@@ -85,12 +72,14 @@ describe("caller-held SQLite transactions engage D2′", () => {
           (error: unknown) => error,
         );
       expect(result).toBeInstanceOf(TransactionDoomedError);
-      expect(counter.count()).toBe(0);
+      expect(sent).toEqual([]);
       const verification = createStore(graph, root);
       expect(
         await verification.nodes.HeldItem.getById(asNodeId("held-later")),
       ).toBeUndefined();
     } finally {
+      detach();
+      if (sqlite.inTransaction) sqlite.exec("ROLLBACK");
       await root.close();
     }
   });

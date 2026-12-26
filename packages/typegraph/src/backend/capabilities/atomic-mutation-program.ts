@@ -822,9 +822,9 @@ function assertNonnegativeIntegerLimit(
   );
 }
 
-function assertAtomicMutationProgramLimits(
+export function assertAtomicMutationProgramLimits(
   family: keyof AtomicMutationProgramRegistration,
-  executor: AtomicMutationProgramRegistration[typeof family],
+  executor: object | undefined,
 ): void {
   if (executor === undefined) return;
   if (family === "createNodes" || family === "replaceNodes") {
@@ -1061,6 +1061,28 @@ export function registerBundledAtomicMutationPrograms<
     bundled: true,
   });
   return target;
+}
+
+/**
+ * An immutable bundled gate reserves its exact registration immediately.
+ * The gate already validated and captured the program metadata. Resolve
+ * wrappers once, preserving the original session's dispatch observers.
+ */
+export function registerDeferredGatedMutationPrograms(
+  target: TransactionBackend,
+  inPlace: boolean,
+  materialize: () => AtomicMutationProgramExecutor,
+): void {
+  let profile: AtomicMutationProgramExecutor | undefined;
+  ATOMIC_MUTATION_PROGRAM_EXECUTORS.set(target, {
+    bundled: true,
+    get profile() {
+      return (profile ??=
+        inPlace ? materialize() : (
+          instrumentAtomicMutationProgramExecutors(target, materialize())
+        ));
+    },
+  });
 }
 
 /**

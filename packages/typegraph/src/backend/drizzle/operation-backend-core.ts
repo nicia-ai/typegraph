@@ -31,6 +31,7 @@ import {
 } from "../../store/claims/edge-claims";
 import { chunk as chunkArray } from "../../utils/array";
 import { compareCodePoints } from "../../utils/compare";
+import { decodeDate, encodeDate } from "../../utils/date";
 import { requireDefined } from "../../utils/presence";
 import { settleAll } from "../../utils/settle-all";
 import {
@@ -38,6 +39,7 @@ import {
   isDuplicatePrimaryKeyError,
   isDuplicateUniqueIndexError,
   isEdgeMatchIdentityStorageUnavailableError,
+  isEndpointLockRefusal,
   isMissingTableError,
   isNotNullColumnViolation,
   type PrimaryKeyRelation,
@@ -96,15 +98,14 @@ import {
   assertGraphCommandCoordination,
   assertGraphCommandExecutionContext,
   type GraphCommandExecutionContext,
+  readConditionalGraphWriteFenceAcquisition,
   readGraphWriteFenceAcquisition,
 } from "../command-contract";
 import {
   resolveEdgeEndpointIds,
   resolveHeterogeneousEdgeRead,
 } from "../edge-endpoint-sets";
-import {
-  markProvenZeroRowRejection,
-} from "../native-transaction-handle";
+import { markProvenZeroRowRejection } from "../native-transaction-handle";
 import {
   type NativeNodeInsertAttempt,
   recordNodeInsertStatementRefusal,
@@ -207,10 +208,20 @@ import {
   ATOMIC_EDGE_CLAIM_PROPOSED_COLUMN_COUNT,
   claimPredicateShapeKey,
 } from "./operations/edge-claims";
+import type { FencedDeleteRow } from "./operations/fused-program-statements";
 import {
+  type NodeDeleteCompletionRow,
+  TOMBSTONE_LOCKED_NODES_FIXED_PARAM_COUNT,
+  TOMBSTONE_LOCKED_NODES_PARAMS_PER_ID,
+} from "./operations/node-delete-program";
+import { SCHEMA_FENCE_REFUSED } from "./operations/node-projections";
+import {
+  type BundledOperationStrategy,
   type CommonOperationStrategy,
   createCachedTableExistence,
+  type LockedNodeDeleteStatements,
   NO_NODE_ROW_LOCK_CLAUSES,
+  resolveNodeInsertBuilders,
   type TableExistenceCacheOptions,
 } from "./operations/strategy";
 
@@ -830,12 +841,10 @@ export type CommonOperationBackend = Pick<
  * statements read; every family shares one prelude of helpers per backend.
  */
 type CommonOperationFamilyKeys = Readonly<{
+  tableProbe: "tableExists";
+  commands: "commands";
   statements:
-    | "tableExists"
-    | "commands"
-    | "executeSchemaDdl"
-    | "executeStatement"
-    | "executeTemporaryStatement";
+    "executeSchemaDdl" | "executeStatement" | "executeTemporaryStatement";
   atomic:
     | "executeAtomicNodeBatch"
     | "executeAtomicNodeReplacementBatch"
@@ -849,12 +858,13 @@ type CommonOperationFamilyKeys = Readonly<{
     | "insertNodeIfAbsentWithSchemaFence"
     | "insertNodeWithSchemaFence"
     | "lockSchemaVersionAndGraphWrite";
-  insert:
+  nodeInsert:
     | "insertNode"
     | "insertNodeIfAbsent"
     | "insertNodeNoReturn"
     | "insertNodesBatch"
-    | "insertNodesBatchReturning"
+    | "insertNodesBatchReturning";
+  edgeInsert:
     | "insertEdge"
     | "insertEdgeNoReturn"
     | "insertEdgesBatch"
@@ -1014,7 +1024,13 @@ type CreateCommonOperationBackendOptions = Readonly<{
   execution: OperationBackendExecution;
   maxBindParameters: number;
   nowIso?: (() => string) | undefined;
-  operationStrategy: CommonOperationStrategy;
+  operationStrategy: CommonOperationStrategy &
+    Partial<
+      Pick<
+        BundledOperationStrategy,
+        "buildLockEdgeBatchEndpointsWithSchemaFence"
+      >
+    >;
   rowMappers: OperationBackendRowMappers;
   /** Present only on bundled dialect backends that own the fused SQL contract. */
   schemaFenceLockClause?: SQL | undefined;
@@ -1203,7 +1219,10 @@ async function withAtomicEdgeEndpointRefusalClassification<T>(
   try {
     return await run();
   } catch (error) {
-    if (isNotNullColumnViolation(error, constraint)) {
+    if (
+      isNotNullColumnViolation(error, constraint) ||
+      isEndpointLockRefusal(error)
+    ) {
       throw new AtomicEdgeBatchEndpointRefusalError(error);
     }
     throw error;
@@ -1238,6 +1257,11 @@ async function withAtomicEdgeDeleteIdentityRefusalClassification<T>(
   }
 }
 
+/** The millisecond after `timestamp`. */
+function nextMillisecond(timestamp: string): string {
+  return encodeDate(new Date(decodeDate(timestamp).getTime() + 1));
+}
+
 async function withAtomicNodeDeleteRestrictionClassification<T>(
   run: () => Promise<T>,
   constraint: Readonly<{ table: string; column: string }>,
@@ -1255,8 +1279,33 @@ async function withAtomicNodeDeleteRestrictionClassification<T>(
 type AtomicDeleteSlotResult =
   | Readonly<{ kind: "lock" }>
   | Readonly<{ kind: "affected"; count: number }>
+  | Readonly<{ kind: "restriction" }>
   | Readonly<{ kind: "claim-release" }>
+  | Readonly<{ kind: "fenced-delete"; count: number; matched: boolean }>
   | Readonly<{ kind: "fence"; matched: boolean }>;
+
+/** The slots a delete program's one-statement form stands in for. */
+function fencedDeleteSlots(
+  statement: CompiledAtomicSqlStatement,
+): AtomicSqlProgram<AtomicDeleteSlotResult, AtomicDeleteBatchResult> {
+  return {
+    slots: [
+      {
+        statement,
+        cardinality: "one",
+        decode: (rows) => {
+          const row = requireDefined(rows[0]) as FencedDeleteRow;
+          return {
+            kind: "fenced-delete",
+            count: row.affected_count,
+            matched: row.fence_matched,
+          };
+        },
+      },
+    ],
+    assemble: (results) => assembleAtomicDeleteBatchResult(results),
+  };
+}
 
 function assembleAtomicDeleteBatchResult(
   results: readonly AtomicDeleteSlotResult[],
@@ -1268,7 +1317,18 @@ function assembleAtomicDeleteBatchResult(
       affectedCount += result.count;
       continue;
     }
-    if (result.kind === "lock" || result.kind === "claim-release") continue;
+    if (
+      result.kind === "lock" ||
+      result.kind === "restriction" ||
+      result.kind === "claim-release"
+    )
+      continue;
+    if (result.kind === "fenced-delete") {
+      return {
+        affectedCount: result.count,
+        schemaFenceMatched: result.matched,
+      };
+    }
     if (fenceResult !== undefined) {
       throw new CompilerInvariantError(
         "Atomic delete program returned more than one schema-fence result.",
@@ -1293,7 +1353,9 @@ type AtomicResolvedMutationSlot<TRow> =
   | Readonly<{ kind: "postimages"; rows: readonly TRow[] }>
   | Readonly<{ kind: "lock" }>
   | Readonly<{ kind: "projection" }>
-  | Readonly<{ kind: "assertion" }>;
+  | Readonly<{ kind: "assertion" }>
+  /** Postimages from a statement that asserted them before returning them. */
+  | Readonly<{ kind: "asserted-postimages"; rows: readonly TRow[] }>;
 
 // A native submission is one transport request and one rollback boundary, so
 // per-statement bind safety is necessary but not sufficient. Bound the number
@@ -1446,10 +1508,12 @@ function assembleAtomicResolvedMutationSet<TRow>(
   terminalCount: number,
 ): Readonly<{ created: readonly TRow[]; updated: readonly TRow[] }> {
   const assertionCount = results.filter(
-    (result) => result.kind === "assertion",
+    (result) =>
+      result.kind === "assertion" || result.kind === "asserted-postimages",
   ).length;
   const postimageSlots = results.filter(
-    (result) => result.kind === "postimages",
+    (result) =>
+      result.kind === "postimages" || result.kind === "asserted-postimages",
   );
   if (
     assertionCount !== terminalCount ||
@@ -1498,6 +1562,21 @@ function assembleAtomicResolvedMutationSet<TRow>(
   };
 }
 
+/**
+ * A program's one-statement form, ready to send, or `undefined` when the
+ * strategy has none or it needs more bind parameters than one statement may
+ * carry: the program's separate statements each fit on their own.
+ */
+function compileFusedStatement(
+  execution: OperationBackendExecution,
+  statement: SQL | undefined,
+  maxBindParameters: number,
+): CompiledAtomicSqlStatement | undefined {
+  if (statement === undefined) return undefined;
+  const compiled = execution.compile(statement);
+  return compiled.params.length > maxBindParameters ? undefined : compiled;
+}
+
 function buildAtomicResolvedMutationSetProgram<TRow, TCreate, TUpdate>(
   input: Readonly<{
     entity: "node" | "edge";
@@ -1507,6 +1586,13 @@ function buildAtomicResolvedMutationSetProgram<TRow, TCreate, TUpdate>(
     updateIds: readonly string[];
     compileCreate: (chunk: readonly TCreate[]) => CompiledAtomicSqlStatement;
     compileUpdate: (updates: readonly TUpdate[]) => CompiledAtomicSqlStatement;
+    /**
+     * The whole program as one statement returning the postimages, where the
+     * engine has one; asked only for a program of a single update chunk.
+     */
+    compileVerifiedUpdate?: (
+      updates: readonly TUpdate[],
+    ) => CompiledAtomicSqlStatement | undefined;
     /** Lock acquisitions that lead the program, before any row is written. */
     compiledLocks?: readonly CompiledAtomicSqlStatement[];
     compiledSidecars?: readonly CompiledAtomicSqlStatement[];
@@ -1522,6 +1608,40 @@ function buildAtomicResolvedMutationSetProgram<TRow, TCreate, TUpdate>(
   AtomicResolvedMutationSlot<TRow>,
   Readonly<{ created: readonly TRow[]; updated: readonly TRow[] }>
 > {
+  const [updates, ...laterUpdates] = input.updateChunks;
+  const verifiedUpdate =
+    (
+      updates === undefined ||
+      laterUpdates.length > 0 ||
+      input.createChunks.length > 0 ||
+      (input.compiledLocks ?? []).length > 0 ||
+      (input.compiledSidecars ?? []).length > 0
+    ) ?
+      undefined
+    : input.compileVerifiedUpdate?.(updates);
+  if (verifiedUpdate !== undefined) {
+    return {
+      slots: [
+        {
+          statement: verifiedUpdate,
+          cardinality: "many" as const,
+          decode: (rows: readonly Readonly<Record<string, unknown>>[]) => ({
+            kind: "asserted-postimages" as const,
+            rows: rows.map((row) => input.decodeRow(row)),
+          }),
+        },
+      ],
+      assemble: (results) =>
+        assembleAtomicResolvedMutationSet(
+          input.entity,
+          results,
+          input.createIds,
+          input.updateIds,
+          input.rowId,
+          1,
+        ),
+    };
+  }
   const createSlots = input.createChunks.map((chunk) => ({
     statement: input.compileCreate(chunk),
     cardinality: "many" as const,
@@ -2048,6 +2168,10 @@ export function createCommonOperationFamilies(
     rowMappers,
   } = options;
   const nowIso = options.nowIso ?? defaultNowIso;
+  let insertBuilders: ReturnType<typeof resolveNodeInsertBuilders> | undefined;
+  function nodeInserts() {
+    return (insertBuilders ??= resolveNodeInsertBuilders(operationStrategy));
+  }
 
   async function runAtomicNodeSidecarProgram<TResult>(
     input: Readonly<{
@@ -2117,13 +2241,16 @@ export function createCommonOperationFamilies(
   // recorded DDL is stable; Postgres disables that cache because visibility is
   // search_path-sensitive. Missing tables stay re-probable unless a caller opts
   // into negative caching.
-  const tableExists = createCachedTableExistence(
-    (tableName) =>
-      execution.execGet<Record<string, unknown>>(
-        operationStrategy.buildTableExists(tableName),
-      ),
-    options.tableExistenceCache,
-  );
+  let tableProbe: CommonOperationBackend["tableExists"] | undefined;
+  function getTableProbe() {
+    return (tableProbe ??= createCachedTableExistence(
+      (tableName) =>
+        execution.execGet<Record<string, unknown>>(
+          operationStrategy.buildTableExists(tableName),
+        ),
+      options.tableExistenceCache,
+    ));
+  }
 
   async function runIgnorableClearStatement(
     statement: Readonly<{
@@ -2139,7 +2266,7 @@ export function createCommonOperationFamilies(
     if (
       statement.ignoreMissingTable === true &&
       statement.requiredTableName !== undefined &&
-      !(await tableExists(statement.requiredTableName))
+      !(await getTableProbe()(statement.requiredTableName))
     ) {
       return;
     }
@@ -2360,7 +2487,7 @@ export function createCommonOperationFamilies(
           schemaFence: SchemaWriteFenceParams,
         ): Promise<NodeRow | undefined> {
           assertMatchingNodeSchemaFence(params, schemaFence);
-          const query = operationStrategy.buildInsertNodeWithSchemaFence(
+          const query = nodeInserts().buildInsertNodeWithSchemaFence(
             params,
             nowIso(),
             schemaFence,
@@ -2418,9 +2545,34 @@ export function createCommonOperationFamilies(
     );
   }
 
+  // A custom strategy from before operation-wide coordination still supports
+  // independent programs. Withhold the closed edge paths that would otherwise
+  // acquire row locks in chunk order. Their callers can use the portable path.
+  const missingEdgeBatchLock =
+    nodeRowLocks.kind === "row-lock" &&
+    operationStrategy.buildLockEdgeBatchEndpointsWithSchemaFence === undefined;
+
+  /** Leads a multi-statement edge program with locks for its entire endpoint set. */
+  function atomicEdgeEndpointLocks(
+    params: readonly InsertEdgeParams[],
+    timestamp: string,
+    schemaFence: SchemaWriteFenceParams,
+    schemaLockClause: SQL,
+    needsRowLockPrefix: boolean,
+  ): readonly (SQL | SqlFragment)[] {
+    if (nodeRowLocks.kind !== "row-lock") {
+      return edgeEndpointFences(schemaFence.graphId, params);
+    }
+    if (!needsRowLockPrefix) return [];
+    const prefix = requireDefined(
+      operationStrategy.buildLockEdgeBatchEndpointsWithSchemaFence,
+    )(params, timestamp, schemaFence, schemaLockClause, endpointLock);
+    return prefix === undefined ? [] : [prefix];
+  }
+
   /** Atomic program slots that acquire `fences`, each decoding to `result`. */
   function fenceSlots<TResult>(
-    fences: readonly SqlFragment[],
+    fences: readonly (SQL | SqlFragment)[],
     result: TResult,
   ): readonly AtomicSqlProgram<TResult, unknown>["slots"][number][] {
     return fences.map((fence) => ({
@@ -3601,6 +3753,7 @@ export function createCommonOperationFamilies(
 
   const atomicEdgeBatchMembers =
     (
+      missingEdgeBatchLock ||
       atomicSqlProgramExecutor === undefined ||
       schemaFenceLockClause === undefined
     ) ?
@@ -3702,9 +3855,12 @@ export function createCommonOperationFamilies(
               }
             }
           }
-          const endpointFences = edgeEndpointFences(
-            input.schemaFence.graphId,
+          const endpointFences = atomicEdgeEndpointLocks(
             input.params,
+            timestamp,
+            input.schemaFence,
+            atomicSchemaFenceLockClause,
+            chunks.length > 1 || input.claims.length > 0,
           );
           if (input.resultMode === "count") {
             const edgeSlotIndexes: number[] = [];
@@ -4036,10 +4192,18 @@ export function createCommonOperationFamilies(
         }>;
       })();
 
+  // The delete program of an engine with row locks. Its one-snapshot sibling is
+  // unsafe there: it would delete a row that another transaction created after
+  // the locks were taken.
+  const lockedNodeDelete =
+    nodeRowLocks.kind === "row-lock" ?
+      operationStrategy.lockedNodeDelete
+    : undefined;
   const atomicNodeDeleteBatchMembers =
     (
       atomicSqlProgramExecutor === undefined ||
-      schemaFenceLockClause === undefined
+      schemaFenceLockClause === undefined ||
+      (nodeRowLocks.kind === "row-lock" && lockedNodeDelete === undefined)
     ) ?
       {}
     : (() => {
@@ -4050,51 +4214,107 @@ export function createCommonOperationFamilies(
         // Claim release is widest: fence graph/version, graph, kind, and the
         // timestamp in both SET and owner-postimage predicates beside each id.
         const chunkSize = Math.max(1, maxBindParameters - 6);
+        // The delete names each id once for its row and once for each side of
+        // the connected-edge check.
+        const deleteChunkSize = Math.max(
+          1,
+          Math.floor((maxBindParameters - 6) / 3),
+        );
+        const tombstoneChunkSize = Math.max(
+          1,
+          Math.floor(
+            (maxBindParameters - TOMBSTONE_LOCKED_NODES_FIXED_PARAM_COUNT) /
+              TOMBSTONE_LOCKED_NODES_PARAMS_PER_ID,
+          ),
+        );
 
-        async function executeAtomicNodeDeleteBatch(
+        type NodeDeleteSlots = AtomicSqlProgram<
+          AtomicDeleteSlotResult,
+          AtomicDeleteBatchResult
+        >["slots"];
+
+        function decodeAffected(
+          rows: readonly Readonly<Record<string, unknown>>[],
+        ) {
+          return { kind: "affected", count: rows.length } as const;
+        }
+
+        /** Locks and tombstones: see `node-delete-program.ts`. */
+        function tombstoneSlots(
+          statements: LockedNodeDeleteStatements,
           input: AtomicNodeDeleteBatchInput,
-        ): Promise<AtomicDeleteBatchResult> {
-          if (input.ids.length === 0) {
-            return { affectedCount: 0, schemaFenceMatched: true };
-          }
-          if (input.graphId !== input.schemaFence.graphId) {
-            throw new CompilerInvariantError(
-              "Atomic node delete batch crossed its schema fence graph.",
-              {
-                graphId: input.graphId,
-                fenceGraphId: input.schemaFence.graphId,
-              },
-            );
-          }
-          const timestamp = nowIso();
-          // The delete lock leads the program: each delete slot's
-          // connected-edge check is a later statement, so its snapshot sees
-          // every edge an endpoint-locked writer committed while this waited.
-          const orderedIds = [...new Set(input.ids)].toSorted((left, right) =>
-            compareCodePoints(left, right),
+          orderedIds: readonly string[],
+          timestamp: string,
+        ): NodeDeleteSlots {
+          return chunkArray(orderedIds, tombstoneChunkSize).map((ids) => ({
+            statement: execution.compile(
+              statements.buildTombstone(
+                { ...input, ids },
+                timestamp,
+                atomicSchemaFenceLockClause,
+                nodeRowLockClauses.delete,
+              ),
+            ),
+            cardinality: "many",
+            decode: decodeAffected,
+          }));
+        }
+
+        function restrictionSlots(
+          statements: LockedNodeDeleteStatements,
+          input: AtomicNodeDeleteBatchInput,
+          orderedIds: readonly string[],
+          timestamp: string,
+        ): NodeDeleteSlots {
+          return chunkArray(orderedIds, deleteChunkSize).map((ids) => ({
+            statement: execution.compile(
+              statements.buildRestriction({ ...input, ids }, timestamp),
+            ),
+            cardinality: "none",
+            decode: () => ({ kind: "restriction" }),
+          }));
+        }
+
+        /** The restriction, claim release and fence probe as one statement. */
+        function nodeDeleteCompletionSlots(
+          statements: LockedNodeDeleteStatements,
+          input: AtomicNodeDeleteBatchInput,
+          orderedIds: readonly string[],
+          timestamp: string,
+        ): NodeDeleteSlots | undefined {
+          if (orderedIds.length > deleteChunkSize) return undefined;
+          const statement = compileFusedStatement(
+            execution,
+            statements.buildCompletion(
+              { ...input, ids: orderedIds },
+              timestamp,
+              atomicSchemaFenceLockClause,
+            ),
+            maxBindParameters,
           );
-          const lockResult = { kind: "lock" } as const;
-          const lockSlots =
-            nodeRowLocks.kind === "row-lock" ?
-              chunkArray(orderedIds, chunkSize).map((ids) => ({
-                statement: execution.compile(
-                  operationStrategy.buildLockNodesForAtomicDeleteWithSchemaFence(
-                    { ...input, ids },
-                    atomicSchemaFenceLockClause,
-                    nodeRowLockClauses.delete,
-                  ),
-                ),
-                cardinality: "many" as const,
-                decode: () => lockResult,
-              }))
-            : fenceSlots(
-                nodeRowFences(
-                  input.graphId,
-                  orderedIds.map((id) => ({ kind: input.kind, id })),
-                ),
-                lockResult,
-              );
-          const deleteSlots = chunkArray(input.ids, chunkSize).map((ids) => ({
+          return statement === undefined ? undefined : (
+              [
+                {
+                  statement,
+                  cardinality: "one",
+                  decode: (rows) => ({
+                    kind: "fence",
+                    matched: (
+                      requireDefined(rows[0]) as NodeDeleteCompletionRow
+                    ).fence_matched,
+                  }),
+                },
+              ]
+            );
+        }
+
+        /** The one-snapshot delete of an engine without row locks. */
+        function guardedDeleteSlots(
+          input: AtomicNodeDeleteBatchInput,
+          orderedIds: readonly string[],
+          timestamp: string,
+        ): NodeDeleteSlots {
+          return chunkArray(orderedIds, deleteChunkSize).map((ids) => ({
             statement: execution.compile(
               operationStrategy.buildAtomicNodeDeleteBatchWithSchemaFence(
                 { ...input, ids },
@@ -4102,12 +4322,19 @@ export function createCommonOperationFamilies(
                 atomicSchemaFenceLockClause,
               ),
             ),
-            cardinality: "many" as const,
-            decode: (rows: readonly Readonly<Record<string, unknown>>[]) =>
-              ({ kind: "affected", count: rows.length }) as const,
+            cardinality: "many",
+            decode: decodeAffected,
           }));
-          const claimReleaseSlots = chunkArray(input.ids, chunkSize).map(
-            (ids) => ({
+        }
+
+        /** The claim release, then the probe that reports the schema fence. */
+        function claimReleaseSlots(
+          input: AtomicNodeDeleteBatchInput,
+          orderedIds: readonly string[],
+          timestamp: string,
+        ): NodeDeleteSlots {
+          return [
+            ...chunkArray(orderedIds, chunkSize).map((ids) => ({
               statement: execution.compile(
                 operationStrategy.buildAtomicDeletedNodeClaimReleaseWithSchemaFence(
                   {
@@ -4122,40 +4349,133 @@ export function createCommonOperationFamilies(
               ),
               cardinality: "none" as const,
               decode: () => ({ kind: "claim-release" as const }),
-            }),
-          );
-          const program = {
-            slots: [
-              ...lockSlots,
-              ...deleteSlots,
-              ...claimReleaseSlots,
-              {
-                statement: execution.compile(
-                  operationStrategy.buildSchemaFenceProbe(
-                    input.schemaFence,
-                    atomicSchemaFenceLockClause,
-                  ),
+            })),
+            {
+              statement: execution.compile(
+                operationStrategy.buildSchemaFenceProbe(
+                  input.schemaFence,
+                  atomicSchemaFenceLockClause,
                 ),
-                cardinality: "many" as const,
-                decode: (rows: readonly Readonly<Record<string, unknown>>[]) =>
-                  ({ kind: "fence", matched: rows.length === 1 }) as const,
+              ),
+              cardinality: "many",
+              decode: (rows) => ({ kind: "fence", matched: rows.length === 1 }),
+            },
+          ];
+        }
+
+        /**
+         * Whether a named row carries a refused delete's own timestamp. The
+         * refusal rolled back every tombstone the delete wrote, so another
+         * writer closed that row at the same time, possibly keeping its edges,
+         * and the refusal may be about it.
+         */
+        async function anotherWriterUsedTimestamp(
+          input: AtomicNodeDeleteBatchInput,
+          orderedIds: readonly string[],
+          timestamp: string,
+        ): Promise<boolean> {
+          for (const ids of chunkArray(
+            orderedIds,
+            batchConfig.getNodesChunkSize,
+          )) {
+            const rows = await execution.execAll<Record<string, unknown>>(
+              operationStrategy.buildGetNodes(input.graphId, input.kind, ids),
+            );
+            if (
+              rows.some(
+                (row) => rowMappers.toNodeRow(row).deleted_at === timestamp,
+              )
+            )
+              return true;
+          }
+          return false;
+        }
+
+        async function executeAtomicNodeDeleteBatch(
+          input: AtomicNodeDeleteBatchInput,
+          timestamp: string,
+        ): Promise<AtomicDeleteBatchResult> {
+          if (input.ids.length === 0) {
+            return { affectedCount: 0, schemaFenceMatched: true };
+          }
+          if (input.graphId !== input.schemaFence.graphId) {
+            throw new CompilerInvariantError(
+              "Atomic node delete batch crossed its schema fence graph.",
+              {
+                graphId: input.graphId,
+                fenceGraphId: input.schemaFence.graphId,
               },
-            ],
-            assemble: (results: readonly AtomicDeleteSlotResult[]) =>
-              assembleAtomicDeleteBatchResult(results),
-          } satisfies AtomicSqlProgram<
+            );
+          }
+          const orderedIds = [...new Set(input.ids)].toSorted((left, right) =>
+            compareCodePoints(left, right),
+          );
+          const program: AtomicSqlProgram<
             AtomicDeleteSlotResult,
             AtomicDeleteBatchResult
-          >;
+          > = {
+            slots:
+              lockedNodeDelete === undefined ?
+                [
+                  ...fenceSlots(
+                    nodeRowFences(
+                      input.graphId,
+                      orderedIds.map((id) => ({ kind: input.kind, id })),
+                    ),
+                    { kind: "lock" } as const,
+                  ),
+                  ...guardedDeleteSlots(input, orderedIds, timestamp),
+                  ...claimReleaseSlots(input, orderedIds, timestamp),
+                ]
+              : [
+                  ...tombstoneSlots(
+                    lockedNodeDelete,
+                    input,
+                    orderedIds,
+                    timestamp,
+                  ),
+                  ...(nodeDeleteCompletionSlots(
+                    lockedNodeDelete,
+                    input,
+                    orderedIds,
+                    timestamp,
+                  ) ?? [
+                    ...restrictionSlots(
+                      lockedNodeDelete,
+                      input,
+                      orderedIds,
+                      timestamp,
+                    ),
+                    ...claimReleaseSlots(input, orderedIds, timestamp),
+                  ]),
+                ],
+            assemble: (results) => assembleAtomicDeleteBatchResult(results),
+          };
 
-          return withAtomicNodeDeleteRestrictionClassification(
-            () => atomicExecutor.execute(program),
-            operationStrategy.atomicNodeRefusalConstraints.deleteRestricted,
-          );
+          try {
+            return await withAtomicNodeDeleteRestrictionClassification(
+              () => atomicExecutor.execute(program),
+              operationStrategy.atomicNodeRefusalConstraints.deleteRestricted,
+            );
+          } catch (error) {
+            if (
+              lockedNodeDelete !== undefined &&
+              error instanceof AtomicNodeDeleteRestrictedRefusalError &&
+              (await anotherWriterUsedTimestamp(input, orderedIds, timestamp))
+            ) {
+              const now = nowIso();
+              return executeAtomicNodeDeleteBatch(
+                input,
+                now > timestamp ? now : nextMillisecond(timestamp),
+              );
+            }
+            throw error;
+          }
         }
 
         const executeAtomicNodeDeleteBatchWithClaimCleanup = Object.assign(
-          executeAtomicNodeDeleteBatch,
+          (input: AtomicNodeDeleteBatchInput) =>
+            executeAtomicNodeDeleteBatch(input, nowIso()),
           {
             releasedClaimFamilies: ["disjointness", "uniqueness"] as const,
           },
@@ -4239,6 +4559,17 @@ export function createCommonOperationFamilies(
                     input.schemaFence,
                     atomicSchemaFenceLockClause,
                   ),
+                ),
+              compileVerifiedUpdate: (updates) =>
+                compileFusedStatement(
+                  execution,
+                  operationStrategy.buildVerifiedNodeResolvedUpdate?.(
+                    updates,
+                    timestamp,
+                    input.schemaFence,
+                    atomicSchemaFenceLockClause,
+                  ),
+                  maxBindParameters,
                 ),
               compiledSidecars: [
                 ...projectionSlots,
@@ -4455,6 +4786,25 @@ export function createCommonOperationFamilies(
             );
           }
           const timestamp = nowIso();
+          const fencedDelete =
+            input.ids.length > chunkSize ?
+              undefined
+            : compileFusedStatement(
+                execution,
+                operationStrategy.buildFencedEdgeDelete?.(
+                  input,
+                  timestamp,
+                  atomicSchemaFenceLockClause,
+                ),
+                maxBindParameters,
+              );
+          if (fencedDelete !== undefined) {
+            const fencedProgram = fencedDeleteSlots(fencedDelete);
+            return withAtomicEdgeDeleteIdentityRefusalClassification(
+              () => atomicExecutor.execute(fencedProgram),
+              operationStrategy.atomicEdgeRefusalConstraints.deleteIdentity,
+            );
+          }
           const chunks = chunkArray(input.ids, chunkSize);
           const deleteSlots = chunks.map((ids) => ({
             statement: execution.compile(
@@ -4556,6 +4906,17 @@ export function createCommonOperationFamilies(
                     atomicSchemaFenceLockClause,
                   ),
                 ),
+              compileVerifiedUpdate: (updates) =>
+                compileFusedStatement(
+                  execution,
+                  operationStrategy.buildVerifiedEdgeResolvedUpdate?.(
+                    updates,
+                    timestamp,
+                    input.schemaFence,
+                    atomicSchemaFenceLockClause,
+                  ),
+                  maxBindParameters,
+                ),
               compileAssertion: (_creates, updates) =>
                 execution.compile(
                   operationStrategy.buildAssertAtomicEdgeMutationPostimages(
@@ -4603,6 +4964,7 @@ export function createCommonOperationFamilies(
     executeAtomicEdgeResolvedMutationSet?: AtomicEdgeResolvedMutationSetLowerer;
   }> =
     (
+      missingEdgeBatchLock ||
       atomicSqlProgramExecutor === undefined ||
       schemaFenceLockClause === undefined
     ) ?
@@ -4640,21 +5002,25 @@ export function createCommonOperationFamilies(
             ) {
               timestamp = new Date(Date.parse(timestamp) + 1).toISOString();
             }
+            const createChunks = chunkArray(
+              input.creates,
+              Math.min(
+                batchConfig.edgeSchemaFencedInsertBatchSize,
+                statementChunkSize,
+              ),
+            );
             const program = buildAtomicResolvedMutationSetProgram({
               entity: "edge",
-              createChunks: chunkArray(
-                input.creates,
-                Math.min(
-                  batchConfig.edgeSchemaFencedInsertBatchSize,
-                  statementChunkSize,
-                ),
-              ),
+              createChunks,
               updateChunks: chunkArray(input.updates, statementChunkSize),
               createIds: input.creates.map((entry) => entry.id),
               updateIds: input.updates.map((entry) => entry.existing.id),
-              compiledLocks: edgeEndpointFences(
-                input.schemaFence.graphId,
+              compiledLocks: atomicEdgeEndpointLocks(
                 input.creates,
+                timestamp,
+                input.schemaFence,
+                atomicSchemaFenceLockClause,
+                createChunks.length > 1,
               ).map((fence) => execution.compile(fence)),
               compileCreate: (chunk) =>
                 execution.compile(
@@ -4812,7 +5178,11 @@ export function createCommonOperationFamilies(
               schemaGraphWriteFenceSql,
             ),
           );
-          if (row !== undefined) return readGraphWriteFenceAcquisition(row);
+          if (row !== undefined) {
+            return params.acquireOnlyAt === undefined ?
+                readGraphWriteFenceAcquisition(row)
+              : readConditionalGraphWriteFenceAcquisition(row);
+          }
 
           // A blocked `FOR SHARE` can recheck the old active row out of its
           // statement snapshot without substituting the winner's new row. As
@@ -4885,7 +5255,13 @@ export function createCommonOperationFamilies(
     if (plan.mode.kind === "schema-fenced") {
       assertMatchingNodeSchemaFence(plan.params, plan.mode.schemaFence);
     }
-    if (plan.claims.length > 0 && plan.mode.kind === "schema-fenced") {
+    // A caller's transaction takes its fence and its claims apart; only the
+    // autocommit root needs them in the one statement it sends.
+    if (
+      plan.claims.length > 0 &&
+      plan.mode.kind === "schema-fenced" &&
+      options.nodeClaimInsertFusion === true
+    ) {
       return {
         outcome: "unsupported",
         entity: "node",
@@ -4945,13 +5321,13 @@ export function createCommonOperationFamilies(
     if (plannedClaims.length === 0 && executablePlan.projections.length === 0) {
       const query =
         executablePlan.mode.kind === "schema-fenced" ?
-          operationStrategy.buildInsertNodeWithSchemaFence(
+          nodeInserts().buildInsertNodeWithSchemaFence(
             params,
             nowIso(),
             executablePlan.mode.schemaFence,
             options.schemaFenceLockClause ?? drizzleSql.raw(""),
           )
-        : operationStrategy.buildInsertNode(params, nowIso());
+        : nodeInserts().buildInsertNode(params, nowIso());
       const row = await withDuplicateKeyClassification(
         () => execution.execGet<Record<string, unknown>>(query),
         {
@@ -5010,6 +5386,9 @@ export function createCommonOperationFamilies(
         throw error;
       }
     })();
+    if (row?.["write_discriminator"] === SCHEMA_FENCE_REFUSED) {
+      return { outcome: "rejected", entity: "node", reason: "unknown" };
+    }
     if (row?.["write_discriminator"] === "claim_conflict") {
       const constraintName = row["claim_constraint_name"];
       const holderKind = row["claim_holder_kind"];
@@ -5504,7 +5883,9 @@ export function createCommonOperationFamilies(
     }) as Promise<NodeRow>;
   }
 
-  async function getNodeAsync(query: ExecutableSql): Promise<NodeRow | undefined> {
+  async function getNodeAsync(
+    query: ExecutableSql,
+  ): Promise<NodeRow | undefined> {
     const row = await execution.execGet<Record<string, unknown>>(query);
     return row ? rowMappers.toNodeRow(row) : undefined;
   }
@@ -5530,10 +5911,13 @@ export function createCommonOperationFamilies(
   }
 
   return {
-    statements: (): CommonOperationFamily<"statements"> => ({
-      tableExists,
+    tableProbe: (): CommonOperationFamily<"tableProbe"> => ({
+      tableExists: getTableProbe(),
+    }),
+    commands: (): CommonOperationFamily<"commands"> => ({
       commands: getCommandsPort(),
-
+    }),
+    statements: (): CommonOperationFamily<"statements"> => ({
       async executeSchemaDdl(ddl: string): Promise<void> {
         await execution.execRun(asCompiledStatementSql(sql.raw(ddl)));
       },
@@ -5560,12 +5944,12 @@ export function createCommonOperationFamilies(
       ...atomicEdgeMutationProgramMembers,
       ...schemaGraphWriteFenceMembers,
     }),
-    insert: (): CommonOperationFamily<"insert"> => ({
+    nodeInsert: (): CommonOperationFamily<"nodeInsert"> => ({
       insertNode: function insertNode(
         params: InsertNodeParams,
       ): Promise<NodeRow> {
         const timestamp = nowIso();
-        const query = operationStrategy.buildInsertNode(params, timestamp);
+        const query = nodeInserts().buildInsertNode(params, timestamp);
         const execGetSync = execution.execGetSync;
         if (execGetSync !== undefined) {
           try {
@@ -5679,7 +6063,9 @@ export function createCommonOperationFamilies(
         }
         return allRows;
       },
+    }),
 
+    edgeInsert: (): CommonOperationFamily<"edgeInsert"> => ({
       async insertEdge(params: InsertEdgeParams): Promise<EdgeRow> {
         const timestamp = nowIso();
         const query = operationStrategy.buildInsertEdge(params, timestamp);
@@ -6768,9 +7154,7 @@ export function createCommonOperationFamilies(
       },
     }),
     schema: (): CommonOperationFamily<"schema"> => ({
-      getActiveSchema(
-        graphId: string,
-      ): Promise<SchemaVersionRow | undefined> {
+      getActiveSchema(graphId: string): Promise<SchemaVersionRow | undefined> {
         const query = operationStrategy.buildGetActiveSchema(graphId);
         const execGetSync = execution.execGetSync;
         if (execGetSync !== undefined) {

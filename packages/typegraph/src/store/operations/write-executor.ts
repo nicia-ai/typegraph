@@ -14,15 +14,9 @@
  * takes positions 1-2, this takes position 3, and `rowWork` is called after
  * both.
  */
-import { deriveBackend } from "../../backend/derive-backend";
 import { type GraphBackend } from "../../backend/types";
 import { requireDefined } from "../../utils/presence";
-import {
-  type OperationEntry,
-  type OperationScoped,
-  scopeWriteFrameTarget,
-  type StatementBackend,
-} from "../operation-scope";
+import { type OperationEntry, type StatementBackend } from "../operation-scope";
 import {
   type GraphWriteLock,
   uncapturedGraphWriteLock,
@@ -35,10 +29,8 @@ import { AutocommitWriteRequiresTransaction } from "./autocommit-single-statemen
 import { type RowWorkKind, type WritePlan } from "./write-plan";
 import {
   createWriteSession,
-  type WriteSession,
+  type WriteAttempt,
   type WriteSessionContext,
-  type WriteSessionFor,
-  type WriteTarget,
 } from "./write-session";
 import {
   type FrameRevisionAdvance,
@@ -50,6 +42,25 @@ import {
   type WriteTransactionMode,
   type WriteTransactionOptions,
 } from "./write-transaction";
+
+export type TransactionWriteHook = Readonly<{
+  before: (entry: OperationEntry) => Promise<void>;
+  after: (entry: OperationEntry) => void;
+}>;
+
+export async function runBeforeWrite<T>(
+  writeHook: TransactionWriteHook | undefined,
+  entry: OperationEntry,
+  run: () => Promise<T>,
+): Promise<T> {
+  if (writeHook === undefined) return run();
+  await writeHook.before(entry);
+  try {
+    return await run();
+  } finally {
+    writeHook.after(entry);
+  }
+}
 
 /**
  * What a plan-driven write needs beyond the transaction context: the graph's
@@ -123,53 +134,19 @@ export function atomicResolvedUpdateAttemptBudget(
 }
 
 /**
- * Mints a second session for THIS write frame over a READ OVERLAY of its
- * target: the frame's own handle, answering some reads from a pending-aware
- * cache and delegating everything else, which is what
- * `createNodeBatchValidationSeams` describes.
- *
- * It exists because a fused step reads and writes through ONE handle.
- * Interchange import's batched slice has to route the uniqueness pre-check
- * inside `reviseNode` through the overlay — so a key an unflushed create
- * earlier in the same slice already reserved degrades to a per-row error
- * instead of colliding at flush — while the write itself lands on the real
- * backend, which is precisely what that overlay does. Handing the leg the
- * frame's session over the raw target would silently drop the pending state,
- * and re-checking uniqueness outside the step would be a second spelling of a
- * decision the step owns.
- *
- * What this TAKES is the reads to answer, not a backend to write through. Row
- * work holds the read-only {@link WriteTarget}, so it cannot produce a
- * writable overlay without widening the very projection this seam exists to
- * keep narrow; the EXECUTOR owns the decoration, over the raw target it
- * already has. `Partial<WriteTarget>` is the exact bound that follows: an
- * overlay may redirect any read row work can see, and no write member at all.
- *
- * What this hands out is the CAPABILITY, not the evidence: the frame's
- * {@link GraphWriteLock} stays inside the executor, so row work still cannot
- * reach a step module directly. All it can obtain is another fused session,
- * whose methods apply the same sidecars and the same fences as the first.
- */
-type WriteTargetReadOverlay = Partial<WriteTarget>;
-
-export type OverlaidSessionMint<K extends RowWorkKind = RowWorkKind> = (
-  reads: WriteTargetReadOverlay,
-) => WriteSessionFor<K>;
-
-/**
  * Row work: the only place a plan-driven write may read or write rows.
  * `frame` is the entry the frame runs under; a whole managed write row work
  * composes is handed it (through `nestedManagedWriteTarget`), so that write
  * joins this frame's transaction session.
  */
 export type WriteRowWork<K extends RowWorkKind, T> = (
-  session: WriteSessionFor<K>,
-  target: OperationScoped<WriteTarget>,
-  overlaidSession: OverlaidSessionMint<K>,
-  lock: GraphWriteLock,
-  transactionMode: WriteTransactionMode,
-  frame: OperationEntry,
-  revisionAdvance: FrameRevisionAdvance | undefined,
+  attempt: WriteAttempt<K>,
+) => Promise<T>;
+
+/** A reusable step receives the live attempt separately from its inputs. */
+type WriteProgram<K extends RowWorkKind, Input, T> = (
+  attempt: WriteAttempt<K>,
+  input: Input,
 ) => Promise<T>;
 
 /**
@@ -181,10 +158,11 @@ export type WriteRowWork<K extends RowWorkKind, T> = (
  * wraps the transaction, so the identity decision — and the moment in the
  * frame it is taken at — must not be written twice.
  */
-function planFrame<K extends RowWorkKind, T>(
+function planFrame<K extends RowWorkKind, T, Input>(
   ctx: WritePlanContext,
   plan: WritePlan<K>,
-  rowWork: WriteRowWork<K, T>,
+  execute: WriteProgram<K, Input, T>,
+  input: Input,
 ): WriteFrame<T> {
   return async (
     target: StatementBackend,
@@ -200,35 +178,15 @@ function planFrame<K extends RowWorkKind, T>(
       );
       await acquireIdentityLock(target);
     }
-    // ONE spelling of "mint a session for this frame", used for the frame's own
-    // session and for any overlaid one, so the two cannot be built from
-    // different context or a different lock. The overlaid variant is that
-    // spelling applied to a decorated target — the decoration is the ONLY
-    // difference between them, and the frame's own session pays for no proxy.
-    const mintSessionOver = (sessionTarget: StatementBackend): WriteSession =>
-      createWriteSession(
-        ctx,
-        sessionTarget,
-        lock,
-        frame,
-        transactionMode,
-        revisionAdvance,
-      );
-    const mintOverlaidSession: OverlaidSessionMint<K> = (reads) =>
-      mintSessionOver(deriveBackend(target, reads)) as WriteSessionFor<K>;
-    // The two handles are the SAME object: the session closes over the raw
-    // target (its step modules probe optional members on it), while row work
-    // sees it through the type-only `WriteTarget` projection. One value, two
-    // static views.
-    return rowWork(
-      mintSessionOver(target) as WriteSessionFor<K>,
-      scopeWriteFrameTarget(target),
-      mintOverlaidSession,
+    const attempt = createWriteSession(
+      ctx,
+      target,
       lock,
-      transactionMode,
       frame,
+      transactionMode,
       revisionAdvance,
     );
+    return execute(attempt, input);
   };
 }
 
@@ -267,7 +225,7 @@ export function runWritePlan<K extends RowWorkKind, T>(
   return runInWriteTransaction(
     ctx,
     entry,
-    planFrame(ctx, plan, rowWork),
+    planFrame(ctx, plan, rowWork, undefined),
     planTransactionOptions(plan, options),
   );
 }
@@ -289,13 +247,13 @@ export function runHookedWritePlan<K extends RowWorkKind, T>(
   rowWork: WriteRowWork<K, T>,
   options?: WritePlanOptions<T>,
 ): Promise<T> {
-  return runHookedWriteOperation(
+  return executeWriteProgram(
     ctx,
-    opContext,
-    entry,
-    planFrame(ctx, plan, rowWork),
-    planTransactionOptions(plan, options),
-    options?.operationFacts,
+    { kind: "managed", entry, opContext },
+    plan,
+    rowWork,
+    undefined,
+    options,
   );
 }
 
@@ -316,41 +274,71 @@ export function runAtomicProgramWithHooks<T>(
   return ctx.withOperationHooks(opContext, program, didWrite);
 }
 
+type WriteBoundary =
+  | Readonly<{
+      kind: "managed";
+      entry: OperationEntry;
+      opContext: OperationHookContext | undefined;
+    }>
+  | Readonly<{
+      kind: "autocommit";
+      entry: GraphBackend;
+      opContext: OperationHookContext;
+    }>;
+
 /**
- * Runs a proven single-statement write directly on a bundled root backend.
- *
- * The eligibility classifier is deliberately outside this generic executor:
- * it owns the operation-specific proof that row work has no claim, sidecar,
- * identity, capture, revision, or recovery statement. This helper owns only
- * the resulting execution shape — no `BEGIN` / `COMMIT` and no transaction
- * target — while preserving the ordinary hook boundary. A completed SQL
- * statement is already durably committed, so `onOperationEnd` remains truthful.
+ * Bind one operation to reusable row behavior. The operation chooses whether
+ * it has proved a single durable statement. The transaction owner still
+ * acquires all fences, retries and settles a managed attempt. A refused
+ * autocommit shape re-enters that same owner inside the original hook pair.
+ * Batch callers supply no per-item hooks.
  */
-export function runAutocommitSingleStatementWritePlan<K extends RowWorkKind, T>(
+export function executeWriteProgram<K extends RowWorkKind, Input, T>(
   ctx: HookedWritePlanContext,
-  opContext: OperationHookContext,
+  boundary: WriteBoundary,
   plan: WritePlan<K>,
-  backend: GraphBackend,
-  rowWork: WriteRowWork<K, T>,
-  fallbackOptions?: WritePlanOptions<T>,
+  execute: WriteProgram<K, Input, T>,
+  input: Input,
+  options?: WritePlanOptions<T>,
 ): Promise<T> {
+  const body = planFrame(ctx, plan, execute, input);
+  if (boundary.kind === "managed") {
+    const { entry, opContext } = boundary;
+    const transactionOptions = planTransactionOptions(plan, options);
+    return opContext === undefined ?
+        runInWriteTransaction(ctx, entry, body, transactionOptions)
+      : runHookedWriteOperation(
+          ctx,
+          opContext,
+          entry,
+          body,
+          transactionOptions,
+          options?.operationFacts,
+        );
+  }
+  const { entry, opContext } = boundary;
   return ctx.withOperationHooks(
     opContext,
     async () => {
       try {
-        return await planFrame(ctx, plan, rowWork)(
-          backend,
+        return await body(
+          entry,
           uncapturedGraphWriteLock(),
           "none",
-          backend,
-          // Proven to owe no revision statement (see above).
+          entry,
           undefined,
         );
       } catch (error) {
         if (!(error instanceof AutocommitWriteRequiresTransaction)) throw error;
-        return runWritePlan(ctx, plan, backend, rowWork, fallbackOptions);
+        return runInWriteTransaction(
+          ctx,
+          entry,
+          body,
+          planTransactionOptions(plan, options),
+        );
       }
     },
-    fallbackOptions?.didWrite,
+    options?.didWrite,
+    options?.operationFacts,
   );
 }

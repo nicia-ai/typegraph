@@ -1006,8 +1006,8 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
   lockSchemaVersionAndGraphWrite: {
     kind: "reasoned",
     reason:
-      "PostgreSQL/PGlite transaction-only latency seam which preserves the existing schema-then-graph lock order in one dependent-CTE statement; SQLite and custom backends retain the two portable lock operations.",
-    accesses: 1,
+      "PostgreSQL/PGlite transaction-only latency seam which preserves the existing schema-then-graph lock order in one dependent-CTE statement; SQLite and custom backends retain the two portable lock operations. Read by the owned write frame and by the fences of a recorded adoption.",
+    accesses: 2,
   },
   schemaWriteTransaction: {
     kind: "reasoned",
@@ -1171,7 +1171,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     kind: "deferred",
     workstream: "WS5b",
     bundle: "rawStatementReuse",
-    ceiling: 9,
+    ceiling: 11,
   },
   createVectorIndex: {
     kind: "deferred",
@@ -1279,7 +1279,7 @@ export const UNBUNDLED_OPTIONAL_MEMBERS = {
     bundle: "rawStatementReuse",
     // Query projections and derived relations now share the compiled-SQL
     // template path for row and scalar terminals.
-    ceiling: 11,
+    ceiling: 13,
   },
   executeTemporaryStatement: {
     kind: "deferred",

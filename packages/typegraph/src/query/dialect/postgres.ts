@@ -218,6 +218,10 @@ export const postgresDialect: BuiltinDialectAdapter = {
     return sql`CAST(${value} AS ${sql.raw(SCALAR_SQL_TYPES.date)})`;
   },
 
+  isOrderedWallTime(column) {
+    return sql`isfinite(CAST(${column} AS timestamptz))`;
+  },
+
   safeNumericConversion(expression) {
     const trimmed = sql`btrim(${expression}, ${" \t\r\n"})`;
     const exact = sql`CAST(${trimmed} AS NUMERIC)`;

@@ -23,6 +23,7 @@
  * `Backend` denotes a whole backend object; a members fragment is named
  * `*Members`.
  */
+import { createIdentitySlot } from "../utils/identity-slot";
 import { carrySerializationFailureClassifier } from "../utils/sql-errors";
 import { downgradeAtomicBatch } from "./capabilities/execution";
 import { carrySchemaFencedInsertEligibility } from "./capabilities/schema-fenced-insert";
@@ -33,6 +34,7 @@ import {
   type ProjectedGraphBackendKey,
 } from "./graph-backend-keys";
 import { nativeTransactionRegistry } from "./native-transaction-registry";
+import { closeManagedConnection } from "./serialized-execution-queue";
 import { carryBackendResourceAudit } from "./transaction-resource";
 import {
   type AdapterBackend,
@@ -224,8 +226,22 @@ function carryDerivedCommandPortMetadata(
   overrides: object,
 ): void {
   if (!Object.hasOwn(overrides, "commands")) return;
+  // Only the exact private overlay can postpone the transfer. Its binder
+  // carries the original session before publishing the reserved data slot.
+  if (
+    deferredMembers.get(overrides) !== undefined &&
+    Reflect.getOwnPropertyDescriptor(overrides, "commands")?.value ===
+      DEFERRED_BACKEND_MEMBER
+  )
+    return;
   const baseCommands: unknown = Reflect.get(base, "commands");
-  const overrideCommands: unknown = Reflect.get(overrides, "commands");
+  carryCommandSession(baseCommands, Reflect.get(overrides, "commands"));
+}
+
+function carryCommandSession(
+  baseCommands: unknown,
+  overrideCommands: unknown,
+): void {
   if (
     isGraphCommandPort(baseCommands) &&
     isGraphCommandPort(overrideCommands) &&
@@ -233,6 +249,68 @@ function carryDerivedCommandPortMetadata(
   ) {
     carryGraphCommandPortSessionMetadata(baseCommands, overrideCommands);
   }
+}
+
+// A template can reserve data slots without allocating one function per
+// member on every operation. Only a fresh private overrides object can
+// carry a binder. Copies, prototypes and unrelated derivations cannot.
+export const DEFERRED_BACKEND_MEMBER = Symbol("deferred backend member");
+const deferredMembers =
+  createIdentitySlot<(key: string, base: object) => void>();
+
+export function deferBackendMembers(
+  overrides: Record<string, unknown>,
+  bind: (key: string) => void,
+  commandView?: () => object,
+): void {
+  if (commandView === undefined) {
+    deferredMembers.set(overrides, bind);
+    return;
+  }
+  // The same immutable session port serves every read on this projection.
+  // Resolve it on the actual base of the derivation, before a property or
+  // descriptor read can expose the view. The binder survives detachment.
+  overrides["commands"] = DEFERRED_BACKEND_MEMBER;
+  deferredMembers.set(overrides, (key, base) => {
+    if (key !== "commands") {
+      bind(key);
+      return;
+    }
+    const port = commandView();
+    carryCommandSession(Reflect.get(base, key), port);
+    overrides[key] = port;
+  });
+}
+
+function resolveOverride(
+  base: object,
+  overrides: object,
+  property: PropertyKey,
+  value: unknown,
+): unknown {
+  if (value !== DEFERRED_BACKEND_MEMBER || typeof property !== "string")
+    return value;
+  const bind = deferredMembers.get(overrides);
+  if (bind === undefined) return value;
+  bind(property, base);
+  return Reflect.get(overrides, property, overrides);
+}
+
+type MapBackendOwnMember = (key: PropertyKey, value: unknown) => unknown;
+
+function mappedOwnMemberReader(
+  base: object,
+  mapMember: MapBackendOwnMember,
+): (property: PropertyKey) => unknown {
+  const mapped = new Map<PropertyKey, unknown>();
+  return (property) => {
+    if (mapped.has(property)) return mapped.get(property);
+    const value: unknown = Reflect.get(base, property, base);
+    if (!Object.hasOwn(base, property)) return value;
+    const member = mapMember(property, value);
+    mapped.set(property, member);
+    return member;
+  };
 }
 
 /**
@@ -262,6 +340,7 @@ function deriveBackendInternal<
   overrides: ExactBackendOverlay<T, O>,
   preserveAtomicSession: boolean,
   immutable = false,
+  mapOwnMember?: MapBackendOwnMember,
 ): T {
   const derivedCapabilities = deriveExecutionCapabilities(
     base,
@@ -280,15 +359,27 @@ function deriveBackendInternal<
     return Object.hasOwn(overrides, property);
   }
 
+  const readMappedMember =
+    mapOwnMember === undefined ? undefined : (
+      mappedOwnMemberReader(base, mapOwnMember)
+    );
+
   const decoratedBackend = new Proxy(decorationShell, {
     get(_targetObject, property) {
       if (property === "capabilities" && derivedCapabilities !== undefined) {
         return derivedCapabilities;
       }
       if (hasOverlayProperty(property)) {
-        return Reflect.get(overrides, property, overrides);
+        return resolveOverride(
+          base,
+          overrides,
+          property,
+          Reflect.get(overrides, property, overrides),
+        );
       }
-      return Reflect.get(base, property, base);
+      return readMappedMember === undefined ?
+          Reflect.get(base, property, base)
+        : readMappedMember(property);
     },
 
     has(_targetObject, property) {
@@ -320,12 +411,31 @@ function deriveBackendInternal<
           property,
         );
         if (descriptor === undefined) return;
+        if ("value" in descriptor) {
+          const value = resolveOverride(
+            base,
+            overrides,
+            property,
+            descriptor.value,
+          );
+          return { ...descriptor, value, configurable: true };
+        }
         return { ...descriptor, configurable: true };
       }
       const descriptor = Reflect.getOwnPropertyDescriptor(base, property);
-      return descriptor === undefined ? undefined : (
-          { ...descriptor, configurable: true }
-        );
+      if (descriptor === undefined) return;
+      if (readMappedMember === undefined) {
+        return { ...descriptor, configurable: true };
+      }
+      // A descriptor exposes the same held value as a property read. The
+      // lazy source can describe an unbuilt property with an accessor, even
+      // though the fully materialized binding exposes a data property.
+      return {
+        configurable: true,
+        enumerable: descriptor.enumerable ?? false,
+        writable: descriptor.writable ?? true,
+        value: readMappedMember(property),
+      };
     },
 
     set(_targetObject, property, value) {
@@ -339,6 +449,14 @@ function deriveBackendInternal<
     defineProperty(_targetObject, property, attributes) {
       if (immutable) return false;
       if (hasOverlayProperty(property)) {
+        // An accessor can observe its receiver. Finish all reserved slots
+        // before exposing that object or making any slot non-writable.
+        if (deferredMembers.get(overrides) !== undefined) {
+          for (const key of Object.keys(overrides)) {
+            const descriptor = Reflect.getOwnPropertyDescriptor(overrides, key);
+            resolveOverride(base, overrides, key, descriptor?.value);
+          }
+        }
         return Reflect.defineProperty(overrides, property, attributes);
       }
       return Reflect.defineProperty(base, property, attributes);
@@ -382,11 +500,16 @@ export function deriveBackend<
 export function carryBackendEvidenceForGate<T extends object>(
   gated: T,
   base: object,
+  ownedLazyView = false,
 ): T {
-  carryBackendResourceAudit(gated, base);
-  carryFirstPartyFactoryMark(gated, base);
-  carrySchemaFencedInsertEligibility(gated, base);
-  carrySerializationFailureClassifier(gated, base);
+  if (ownedLazyView) {
+    nativeTransactionRegistry.gateViews.set(gated, { source: base });
+  } else {
+    carryBackendResourceAudit(gated, base);
+    carrySerializationFailureClassifier(gated, base);
+    carryFirstPartyFactoryMark(gated, base);
+    carrySchemaFencedInsertEligibility(gated, base);
+  }
   recordBackendDerivation(gated, base);
   return gated;
 }
@@ -399,6 +522,8 @@ export function carryBackendEvidenceForGate<T extends object>(
  * evidence from the base session; it never accepts replacement evidence.
  * Member wrappers must forward the underlying predicate and lock arguments
  * unchanged so the base node-update precondition remains valid.
+ * A mapper requires an immutable factory-owned source. It maps own members
+ * when their values are read and keeps the mapped values for this binding.
  *
  * @internal
  */
@@ -408,13 +533,17 @@ export function deriveTransactionSessionBackend<
 >(
   base: T,
   overrides: ExactBackendOverlay<T, O>,
-  options?: Readonly<{ immutable?: boolean }>,
+  options?: Readonly<
+    | { immutable?: boolean; mapOwnMember?: undefined }
+    | { immutable: true; mapOwnMember: MapBackendOwnMember }
+  >,
 ): T {
   return deriveBackendInternal(
     base,
     overrides,
     true,
     options?.immutable === true,
+    options?.mapOwnMember,
   );
 }
 
@@ -542,14 +671,17 @@ export function projectGraphBackend(base: GraphBackend): GraphBackend {
 export function wrapWithManagedClose<TNativeTransaction>(
   backend: AdapterBackend<TNativeTransaction>,
   teardown: () => void | Promise<void>,
+  ownedConnection?: object,
 ): AdapterBackend<TNativeTransaction>;
 export function wrapWithManagedClose(
   backend: GraphBackend,
   teardown: () => void | Promise<void>,
+  ownedConnection?: object,
 ): GraphBackend;
 export function wrapWithManagedClose(
   backend: GraphBackend,
   teardown: () => void | Promise<void>,
+  ownedConnection?: object,
 ): GraphBackend {
   let backendClosed = false;
   let teardownComplete = false;
@@ -586,6 +718,9 @@ export function wrapWithManagedClose(
   const closeOverlay: Pick<GraphBackend, "close"> = {
     async close(): Promise<void> {
       if (backendClosed && teardownComplete) return;
+      if (ownedConnection !== undefined) {
+        return closeManagedConnection(ownedConnection, closeManagedResources);
+      }
       closeInFlight ??= closeManagedResources().finally(() => {
         closeInFlight = undefined;
       });

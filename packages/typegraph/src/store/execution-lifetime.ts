@@ -2,21 +2,20 @@
 // eslint-disable-next-line no-restricted-syntax -- preserves session/resource derivation for a callback-owned backend
 import { backendKeys, deriveBackend } from "../backend/derive-backend";
 import { GRAPH_BACKEND_PROJECTION_KEYS } from "../backend/graph-backend-keys";
-import type { GraphBackend } from "../backend/types";
+import type { TransactionBackend } from "../backend/types";
 import { TransactionClosedError } from "../errors";
 import { createDataKeyedBag } from "../utils/object";
 import {
+  createOperationLayer,
   guardTransactionSessionLifetime,
-  type StoreTransactionBackend,
+  type OperationBackend,
   type TransactionSession,
 } from "./operation-scope";
 import { guardRecordedSessionLifetime } from "./recorded-capture";
 
 /** A callback-owned backend whose operations refuse execution after sealing. */
-export type ScopedExecutionBackend<
-  T extends GraphBackend | StoreTransactionBackend,
-> = Readonly<{
-  backend: T;
+export type ScopedExecutionBackend = Readonly<{
+  backend: OperationBackend;
   seal: () => void;
 }>;
 
@@ -37,9 +36,10 @@ const NESTED_OPERATION_PORTS = new Set<PropertyKey>([
  * or identity write one of its operations issues beneath the surface is
  * refused once the scope is sealed, as the surface's own members are.
  */
-export function scopeBackendExecution<
-  T extends GraphBackend | StoreTransactionBackend,
->(sourceBackend: T, session: TransactionSession): ScopedExecutionBackend<T> {
+export function scopeBackendExecution(
+  sourceBackend: OperationBackend,
+  session: TransactionSession,
+): ScopedExecutionBackend {
   let active = true;
 
   function assertActive(): void {
@@ -64,41 +64,63 @@ export function scopeBackendExecution<
     return members;
   }
 
-  const guardedMembers = createDataKeyedBag<unknown>() as Record<
-    PropertyKey,
-    unknown
-  >;
-  for (const key of new Set<PropertyKey>([
+  // Rebinding a call must not evaluate unrelated application accessors.
+  // The binding fixes the available keys. Resolve each guarded value once
+  // on the gate that actually owns this call, including detached methods.
+  const keys = new Set<PropertyKey>([
     ...GRAPH_BACKEND_PROJECTION_KEYS,
     ...backendKeys(sourceBackend),
-  ])) {
-    if (!Reflect.has(sourceBackend, key)) continue;
-    const value: unknown = Reflect.get(sourceBackend, key, sourceBackend);
-    if (typeof value === "function") {
-      guardedMembers[key] = (...args: readonly unknown[]) => {
-        assertActive();
-        return Reflect.apply(value, undefined, args) as unknown;
-      };
-    } else if (
-      NESTED_OPERATION_PORTS.has(key) &&
-      typeof value === "object" &&
-      value !== null
-    ) {
-      guardedMembers[key] = guardOperationPort(value);
+  ]);
+  const backend = createOperationLayer(sourceBackend, (delegate) => {
+    const guardedMembers = createDataKeyedBag<unknown>() as Record<
+      PropertyKey,
+      unknown
+    >;
+    for (const key of keys) {
+      if (key === "capabilities" || !Reflect.has(delegate, key)) continue;
+      Object.defineProperty(guardedMembers, key, {
+        configurable: true,
+        enumerable: true,
+        get() {
+          assertActive();
+          const value: unknown = Reflect.get(delegate, key, delegate);
+          const guarded =
+            typeof value === "function" ?
+              (...args: readonly unknown[]) => {
+                assertActive();
+                return Reflect.apply(value, undefined, args) as unknown;
+              }
+            : (
+              NESTED_OPERATION_PORTS.has(key) &&
+              typeof value === "object" &&
+              value !== null
+            ) ?
+              guardOperationPort(value)
+            : value;
+          Object.defineProperty(guardedMembers, key, {
+            enumerable: true,
+            value: guarded,
+          });
+          return guarded;
+        },
+      });
     }
-  }
 
-  // Restated: every guarded member forwards its arguments unchanged, so the
-  // node row writes still apply the read-row predicate the source declares
-  // (`nodeUpdatePrecondition`).
-  if (Reflect.has(sourceBackend, "capabilities")) {
-    guardedMembers["capabilities"] = Reflect.get(
-      sourceBackend,
-      "capabilities",
-      sourceBackend,
+    // Restated: every guarded member forwards its arguments unchanged, so the
+    // node row writes still apply the read-row predicate the source declares
+    // (`nodeUpdatePrecondition`).
+    if (Reflect.has(delegate, "capabilities")) {
+      guardedMembers["capabilities"] = Reflect.get(
+        delegate,
+        "capabilities",
+        delegate,
+      );
+    }
+    return deriveBackend(
+      delegate,
+      guardedMembers as Partial<TransactionBackend>,
     );
-  }
-  const backend = deriveBackend(sourceBackend, guardedMembers as T);
+  });
   guardTransactionSessionLifetime(session, assertActive);
   guardRecordedSessionLifetime(session, assertActive);
   return {

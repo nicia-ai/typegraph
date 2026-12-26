@@ -105,10 +105,13 @@ export function isSqlFragment(value: unknown): value is SqlFragment {
     value !== null &&
     SQL_FRAGMENT_BRAND in value &&
     value[SQL_FRAGMENT_BRAND] === true &&
-    "chunks" in value &&
-    Array.isArray(value.chunks) &&
-    "append" in value &&
-    typeof value.append === "function"
+    // A bound template derives its chunks on demand; asking for them here
+    // would build the list on every dispatch that never reads it.
+    (value instanceof BoundTemplateFragment ||
+      ("chunks" in value &&
+        Array.isArray(value.chunks) &&
+        "append" in value &&
+        typeof value.append === "function"))
   );
 }
 
@@ -171,6 +174,37 @@ export function countSqlParameters(fragment: SqlFragment): number {
   return count;
 }
 
+function interpolate(
+  chunks: SqlChunk[],
+  intentSources: SqlFragment[],
+  value: unknown,
+): void {
+  if (isSqlFragment(value)) {
+    appendChunks(chunks, value);
+    intentSources.push(value);
+  } else if (isSqlPlaceholder(value)) {
+    chunks.push(placeholderNode(value));
+  } else {
+    chunks.push(parameterNode(value));
+  }
+}
+
+const TUPLE_START = textNode("(");
+const TUPLE_SEPARATOR = textNode(", ");
+const TUPLE_END = textNode(")");
+
+/** A VALUES tuple with the tag's interpolation rules and one fragment per row. */
+export function sqlValueTuple(values: readonly unknown[]): SqlFragment {
+  const chunks: SqlChunk[] = [TUPLE_START];
+  const intentSources: SqlFragment[] = [];
+  for (const [index, value] of values.entries()) {
+    if (index > 0) chunks.push(TUPLE_SEPARATOR);
+    interpolate(chunks, intentSources, value);
+  }
+  chunks.push(TUPLE_END);
+  return createFragment(chunks, intentSources);
+}
+
 function templateSql(
   strings: TemplateStringsArray,
   ...values: readonly unknown[]
@@ -182,15 +216,7 @@ function templateSql(
     if (text.length > 0) chunks.push(textNode(text));
 
     if (index >= values.length) continue;
-    const value = values[index];
-    if (isSqlFragment(value)) {
-      appendChunks(chunks, value);
-      intentSources.push(value);
-    } else if (isSqlPlaceholder(value)) {
-      chunks.push(placeholderNode(value));
-    } else {
-      chunks.push(parameterNode(value));
-    }
+    interpolate(chunks, intentSources, values[index]);
   }
 
   return createFragment(chunks, intentSources);
@@ -279,6 +305,163 @@ function resolvedPlaceholder(
   return bindSqlValue(bindings[placeholder.name], dialect);
 }
 
+/** Fill scalar slots while keeping the fragment composable until execution. */
+export function bindSqlFragment(
+  template: SqlFragment,
+  bindings: Readonly<Record<string, unknown>>,
+  dialect: SqlDialect,
+): SqlFragment {
+  return createFragment(
+    template.chunks.map((chunk) =>
+      chunk.kind === "placeholder" ?
+        parameterNode(resolvedPlaceholder(chunk.value, bindings, dialect))
+      : chunk,
+    ),
+    [template],
+  );
+}
+
+/** One dialect's rendering of a template: text, and what each position binds. */
+type RenderedTemplate = Readonly<{
+  sql: string;
+  /** A slot index to fill, or the constant the template itself bound. */
+  positions: readonly Readonly<
+    { slot: number } | { slot: undefined; constant: unknown }
+  >[];
+}>;
+
+/**
+ * A fragment built once whose values are supplied per execution.
+ *
+ * Each slot names, where the template writes it, how its value is read from
+ * the input. The value order is therefore fixed by the statement text and a
+ * caller cannot spell a second, disagreeing one. The rendered text is kept per
+ * dialect, so binding an input again neither rebuilds nor re-renders the
+ * statement.
+ */
+export type SqlTemplate<Input> = Readonly<{
+  bind: (input: Input) => SqlFragment;
+}>;
+
+/** Writes one per-execution value into a template under construction. */
+export type SqlTemplateSlot<Input> = (
+  read: (input: Input) => unknown,
+) => SqlFragment;
+
+type TemplateState = Readonly<{
+  fragment: SqlFragment;
+  slots: ReadonlyMap<Placeholder, number>;
+  rendered: Map<SqlDialect, RenderedTemplate>;
+}>;
+
+function renderedTemplate(
+  template: TemplateState,
+  dialect: SqlDialect,
+): RenderedTemplate {
+  const cached = template.rendered.get(dialect);
+  if (cached !== undefined) return cached;
+  const { sql: text, params } = renderSql(template.fragment, dialect);
+  const rendered: RenderedTemplate = {
+    sql: text,
+    positions: params.map((parameter) => {
+      const slot =
+        isSqlPlaceholder(parameter) ? template.slots.get(parameter) : undefined;
+      return slot === undefined ? { slot, constant: parameter } : { slot };
+    }),
+  };
+  template.rendered.set(dialect, rendered);
+  return rendered;
+}
+
+/** What Node's `util.inspect` calls, named without importing `node:util`. */
+// eslint-disable-next-line no-restricted-syntax -- Node's symbol, not one TypeGraph registers.
+const NODE_INSPECT = Symbol.for("nodejs.util.inspect.custom");
+
+/**
+ * A template with its values. An adapter renders it from the template's kept
+ * text. Any other consumer reads `chunks`, which spell the same statement.
+ */
+class BoundTemplateFragment implements SqlFragment {
+  readonly [SQL_FRAGMENT_BRAND] = true as const;
+  readonly #template: TemplateState;
+  readonly #values: readonly unknown[];
+  #chunks: readonly SqlChunk[] | undefined;
+
+  constructor(template: TemplateState, values: readonly unknown[]) {
+    this.#template = template;
+    this.#values = values;
+    Object.freeze(this);
+  }
+
+  get chunks(): readonly SqlChunk[] {
+    this.#chunks ??= Object.freeze(
+      this.#template.fragment.chunks.map((chunk) => {
+        if (chunk.kind !== "placeholder") return chunk;
+        const slot = this.#template.slots.get(chunk.value);
+        return slot === undefined ? chunk : parameterNode(this.#values[slot]);
+      }),
+    );
+    return this.#chunks;
+  }
+
+  /** Logged or serialized, it shows its statement as any other fragment does. */
+  toJSON(): Readonly<{ chunks: readonly SqlChunk[] }> {
+    return { chunks: this.chunks };
+  }
+
+  [NODE_INSPECT](): Readonly<{ chunks: readonly SqlChunk[] }> {
+    return this.toJSON();
+  }
+
+  append(fragment: SqlFragment): SqlFragment {
+    return createFragment(
+      [...this.chunks, ...getChunks(fragment)],
+      [this, fragment],
+    );
+  }
+
+  render(
+    dialect: SqlDialect,
+    bindings: Readonly<Record<string, unknown>> | undefined,
+  ): RenderedSql {
+    const { sql: text, positions } = renderedTemplate(this.#template, dialect);
+    return Object.freeze({
+      sql: text,
+      params: Object.freeze(
+        positions.map((position) => {
+          if (position.slot !== undefined)
+            return bindSqlValue(this.#values[position.slot], dialect);
+          return isSqlPlaceholder(position.constant) ?
+              resolvedPlaceholder(position.constant, bindings, dialect)
+            : position.constant;
+        }),
+      ),
+    });
+  }
+}
+
+/** Builds a statement once, with a slot wherever an execution supplies a value. */
+export function createSqlTemplate<Input>(
+  build: (slot: SqlTemplateSlot<Input>) => SqlFragment,
+): SqlTemplate<Input> {
+  const readers: ((input: Input) => unknown)[] = [];
+  const slots = new Map<Placeholder, number>();
+  const fragment = build((read) => {
+    const placeholder = new Placeholder(`template_slot_${readers.length}`);
+    slots.set(placeholder, readers.length);
+    readers.push(read);
+    return createFragment([placeholderNode(placeholder)]);
+  });
+  const template: TemplateState = { fragment, slots, rendered: new Map() };
+  return Object.freeze({
+    bind: (input: Input) =>
+      new BoundTemplateFragment(
+        template,
+        readers.map((read) => read(input)),
+      ),
+  });
+}
+
 /**
  * Renders a fragment for a database adapter.
  *
@@ -291,6 +474,8 @@ export function renderSql(
   dialect: SqlDialect,
   bindings?: Readonly<Record<string, unknown>>,
 ): RenderedSql {
+  if (fragment instanceof BoundTemplateFragment)
+    return fragment.render(dialect, bindings);
   const parts: string[] = [];
   const params: unknown[] = [];
   const profile = getSqlDialectProfile(dialect);

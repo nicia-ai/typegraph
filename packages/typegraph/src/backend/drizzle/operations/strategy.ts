@@ -84,6 +84,7 @@ import {
   buildAtomicNodeClaimUpsertWithSchemaFence,
   buildAtomicNodeReplacementClaimReleaseWithSchemaFence,
 } from "./atomic-node-claims";
+import type { StatementCompiler } from "./bound-statement";
 import { buildClearGraph, type ClearGraphStatement } from "./clear";
 import {
   buildCountEdgesByKind,
@@ -110,7 +111,6 @@ import {
   buildAssertAtomicEdgeClaimsOwned,
   buildDeleteStaleAtomicEdgeClaims,
   buildInsertEdgeIfEndpointsLiveWithCardinalityClaim,
-  buildLockEdgeClaimGuarded,
   buildLockEdgeClaims,
   buildLockEdgeClaimTargets,
   buildPurgeEdgeClaims,
@@ -131,31 +131,33 @@ import {
   buildAtomicEdgeResolvedUpdateBatch,
   buildConvergeEdgeCreate,
   buildCountEdgesAtEndpoint,
-  buildDeleteEdge,
   buildDeleteEdgesBatch,
   buildEdgeExistsBetween,
+  buildFencedEdgeDelete,
   buildFindEdgesConnectedTo,
   buildFindEdgesConnectedToNodes,
   buildGetEdge,
   buildGetEdges,
-  buildHardDeleteEdge,
   buildHardDeleteEdgesBatch,
   buildHardDeleteEdgesByNode,
   buildHardDeleteEdgesByNodes,
-  buildInsertEdge,
-  buildInsertEdgeIfEndpointsLive,
-  buildInsertEdgeIfEndpointsLiveWithSchemaFence,
   buildInsertEdgeNoReturn,
   buildInsertEdgesBatch,
   buildInsertEdgesBatchReturning,
   buildInsertEdgesBatchReturningWithSchemaFence,
   buildInsertEdgesBatchWithSchemaFence,
   buildInsertEdgesDurableBatchReturning,
+  buildLockEdgeBatchEndpointsWithSchemaFence,
   buildReadAtomicEdgeMutationPostimages,
-  buildUpdateEdge,
+  buildVerifiedEdgeResolvedUpdate,
 } from "./edges";
 import { buildFulltextSearch } from "./fulltext";
 import { buildHybridSearchStatement, hybridCandidatesRef } from "./hybrid";
+import {
+  buildNodeDeleteCompletion,
+  buildNodeDeleteRestriction,
+  buildTombstoneLockedNodes,
+} from "./node-delete-program";
 import {
   buildAtomicNodeProjectionStatements,
   buildInsertNodeWithProjections,
@@ -167,10 +169,8 @@ import {
   buildAtomicNodeDeleteBatchWithSchemaFence,
   buildAtomicNodeReplacementBatchWithSchemaFence,
   buildAtomicNodeResolvedUpdateBatch,
-  buildDeleteNode,
   buildGetNode,
   buildGetNodes,
-  buildHardDeleteNode,
   buildHardDeleteNodesBatch,
   buildInsertNode,
   buildInsertNodeIfAbsent,
@@ -187,10 +187,14 @@ import {
   buildResolvedNodeUpdateBatch,
   buildUpdateNode,
   buildUpdateNodeSet,
+  buildVerifiedNodeResolvedUpdate,
 } from "./nodes";
+import { createPrecompiledEdgeWrites } from "./precompiled-edge-write";
 import { createPrecompiledNodeWriteStatements } from "./precompiled-node-write";
+import { createPrecompiledReads } from "./precompiled-read";
 import {
   buildGetActiveSchema,
+  buildGetActiveSchemaVersion,
   buildGetSchemaVersion,
   buildInsertSchema,
   buildSchemaFenceProbe,
@@ -440,6 +444,17 @@ export type CommonOperationStrategy = Readonly<{
     schemaFence: SchemaWriteFenceParams,
     schemaLockClause: SQL,
   ) => SQL;
+  /**
+   * The same program as one statement, for one chunk and no sidecar.
+   * `undefined` where the engine needs the separate statements; optional, so
+   * a strategy written before it existed keeps them too.
+   */
+  buildVerifiedNodeResolvedUpdate?: (
+    entries: readonly AtomicNodeResolvedUpdateEntry[],
+    timestamp: string,
+    schemaFence: SchemaWriteFenceParams,
+    schemaLockClause: SQL,
+  ) => SQL | undefined;
   buildAssertAtomicNodeMutationPostimages: (
     creates: readonly AtomicNodePostimageEntry[],
     updates: readonly AtomicNodeResolvedUpdateEntry[],
@@ -470,7 +485,36 @@ export type CommonOperationStrategy = Readonly<{
     timestamp: string,
     schemaLockClause: SQL,
   ) => SQL;
-  /** The closed node-delete program's leading delete-lock statement. */
+  /**
+   * The node-delete program of an engine with row locks. Without it such an
+   * engine offers no atomic node delete, and the Store deletes through its
+   * portable path. The statements of `node-delete-program.ts` are one member
+   * because none is safe without the others.
+   */
+  lockedNodeDelete?: Readonly<{
+    /** Locks the live rows its ids name and tombstones exactly those. */
+    buildTombstone: (
+      input: AtomicNodeDeleteBatchInput,
+      timestamp: string,
+      schemaLockClause: SQL,
+      rowLock: RowLockClause,
+    ) => SQL;
+    /** Refuses the program when a live edge names a row it tombstoned. */
+    buildRestriction: (
+      input: AtomicNodeDeleteBatchInput,
+      timestamp: string,
+    ) => SQL;
+    /**
+     * The restriction, claim release and fence probe as one statement, or
+     * `undefined` for a dialect that must send them separately.
+     */
+    buildCompletion: (
+      input: AtomicNodeDeleteBatchInput,
+      timestamp: string,
+      schemaLockClause: SQL,
+    ) => SQL | undefined;
+  }>;
+  /** Locks node rows ahead of the statements of a program that write them. */
   buildLockNodesForAtomicDeleteWithSchemaFence: (
     input: AtomicNodeDeleteBatchInput,
     schemaLockClause: SQL,
@@ -568,6 +612,23 @@ export type CommonOperationStrategy = Readonly<{
   buildGetEdge: (graphId: string, id: string) => SQL;
   buildGetEdges: (graphId: string, ids: readonly string[]) => SQL;
   buildUpdateEdge: (params: UpdateEdgeParams, timestamp: string) => SQL;
+  /**
+   * The same program as one statement, for one chunk and no sidecar.
+   * `undefined` where the engine needs the separate statements; optional, so
+   * a strategy written before it existed keeps them too.
+   */
+  buildVerifiedEdgeResolvedUpdate?: (
+    entries: readonly AtomicEdgeResolvedUpdateEntry[],
+    timestamp: string,
+    schemaFence: SchemaWriteFenceParams,
+    schemaLockClause: SQL,
+  ) => SQL | undefined;
+  /** The delete program as one statement, on the same terms. */
+  buildFencedEdgeDelete?: (
+    input: AtomicEdgeDeleteBatchInput,
+    timestamp: string,
+    schemaLockClause: SQL,
+  ) => SQL | undefined;
   buildAtomicEdgeResolvedUpdateBatch: (
     entries: readonly AtomicEdgeResolvedUpdateEntry[],
     timestamp: string,
@@ -801,15 +862,35 @@ export type CommonOperationStrategy = Readonly<{
   ) => readonly ClearGraphStatement[];
 }>;
 
+/** The node-delete statements a strategy for an engine with row locks supplies. */
+export type LockedNodeDeleteStatements = NonNullable<
+  CommonOperationStrategy["lockedNodeDelete"]
+>;
+
+/** Internal SQL builders used by the bundled atomic programs. Custom engine
+ * profiles implement CommonOperationStrategy and do not acquire this contract. */
+export type BundledOperationStrategy = CommonOperationStrategy &
+  Readonly<{
+    /** The active schema version alone, without its stored document. */
+    buildGetActiveSchemaVersion: (graphId: string) => SQL;
+    buildLockEdgeBatchEndpointsWithSchemaFence: (
+      params: readonly InsertEdgeParams[],
+      timestamp: string,
+      schemaFence: SchemaWriteFenceParams,
+      schemaLockClause: SQL,
+      endpointLock: RowLockClause,
+    ) => SQL | undefined;
+  }>;
+
 /**
  * Vector embedding operations are no longer part of the dialect operation
  * strategy: the active {@link VectorStrategy} owns all embedding storage
  * and SQL (upsert / delete / search / index lifecycle) per-`(kind, field)`,
  * so both dialects share the same operation strategy shape.
  */
-export type SqliteOperationStrategy = CommonOperationStrategy;
+export type SqliteOperationStrategy = BundledOperationStrategy;
 
-export type PostgresOperationStrategy = CommonOperationStrategy;
+export type PostgresOperationStrategy = BundledOperationStrategy;
 
 type TableOperationBuilder = (tables: Tables, ...args: never[]) => SQL;
 
@@ -860,22 +941,16 @@ const COMMON_TABLE_OPERATION_BUILDERS = {
   buildAssertAtomicNodeMutationPostimages,
   buildAssertAtomicNodeProjectionEvidence,
   buildReadAtomicNodeMutationPostimages,
-  buildDeleteNode,
-  buildHardDeleteNode,
   buildHardDeleteNodesBatch,
-  buildInsertEdge,
   buildInsertEdgeNoReturn,
   buildInsertEdgesBatch,
   buildInsertEdgesBatchReturning,
   buildGetEdge,
   buildGetEdges,
-  buildUpdateEdge,
   buildAtomicEdgeResolvedUpdateBatch,
   buildAssertAtomicEdgeMutationPostimages,
   buildReadAtomicEdgeMutationPostimages,
-  buildDeleteEdge,
   buildDeleteEdgesBatch,
-  buildHardDeleteEdge,
   buildHardDeleteEdgesBatch,
   buildHardDeleteEdgesByNode,
   buildHardDeleteEdgesByNodes,
@@ -1020,21 +1095,88 @@ type NodeWriteSqlCompiler = (query: SQL) => Readonly<{
   params: readonly unknown[];
 }>;
 
+type NodeInsertBuilders = Pick<
+  CommonOperationStrategy,
+  "buildInsertNode" | "buildInsertNodeWithSchemaFence"
+>;
+
+// The compiler and templates belong to the exact factory strategy. Its
+// methods can still be replaced after an operation family has been bound.
+const bundledNodeInsertBuilders = new WeakMap<
+  CommonOperationStrategy,
+  NodeInsertBuilders
+>();
+
+function registerNodeInsertBuilders(
+  strategy: CommonOperationStrategy,
+  precompiled: ReturnType<typeof createPrecompiledNodeWriteStatements>,
+): void {
+  const { buildInsertNode, buildInsertNodeWithSchemaFence } = strategy;
+  bundledNodeInsertBuilders.set(
+    strategy,
+    Object.freeze({
+      buildInsertNode(params, timestamp) {
+        const build = strategy.buildInsertNode;
+        return build === buildInsertNode ?
+            precompiled.insertNode(params, timestamp)
+          : build.call(strategy, params, timestamp);
+      },
+      buildInsertNodeWithSchemaFence(
+        params,
+        timestamp,
+        schemaFence,
+        schemaLockClause,
+      ) {
+        const build = strategy.buildInsertNodeWithSchemaFence;
+        return build === buildInsertNodeWithSchemaFence ?
+            precompiled.insertNodeWithSchemaFence(
+              params,
+              timestamp,
+              schemaFence,
+              schemaLockClause,
+            )
+          : build.call(
+              strategy,
+              params,
+              timestamp,
+              schemaFence,
+              schemaLockClause,
+            );
+      },
+    } satisfies NodeInsertBuilders),
+  );
+}
+
+export function resolveNodeInsertBuilders(
+  strategy: CommonOperationStrategy,
+): NodeInsertBuilders {
+  return bundledNodeInsertBuilders.get(strategy) ?? strategy;
+}
+
 function createCommonOperationStrategy(
   tables: Tables,
   dialect: SqlDialect,
   fulltextStrategy: FulltextStrategy | undefined,
   vectorStrategy: VectorStrategy | undefined,
   compileNodeWriteSql?: NodeWriteSqlCompiler,
-): CommonOperationStrategy {
+): Readonly<{
+  strategy: BundledOperationStrategy;
+  precompiledNodeWrite: ReturnType<typeof createPrecompiledNodeWriteStatements>;
+}> {
   const tableOperations = bindTableOperationBuilders(
     tables,
     COMMON_TABLE_OPERATION_BUILDERS,
   );
+  const compileStatement: StatementCompiler =
+    compileNodeWriteSql ??
+    ((query) => NODE_WRITE_DIALECT_COMPILERS[dialect].sqlToQuery(query));
   const precompiledNodeWrite = createPrecompiledNodeWriteStatements(
     tables,
-    compileNodeWriteSql ?? ((query) => NODE_WRITE_DIALECT_COMPILERS[dialect].sqlToQuery(query)),
-    (graphId, placeholder) => buildGetActiveSchema(tables, graphId, dialect, placeholder),
+    compileStatement,
+    (graphId, placeholder) =>
+      buildGetActiveSchema(tables, graphId, dialect, placeholder),
+    (graphId, placeholder) =>
+      buildGetActiveSchemaVersion(tables, graphId, dialect, placeholder),
   );
   const fulltextTable = tables.fulltextTableName;
   const contributionMaterializations = tables.contributionMaterializations;
@@ -1237,10 +1379,18 @@ function createCommonOperationStrategy(
     table: getTableName(tables.nodes),
     column: tables.nodes.props.name,
   } as const;
-  return {
+  const strategy: BundledOperationStrategy = {
     ...tableOperations,
     buildGetNode: precompiledNodeWrite.getNode,
     buildUpdateNode: precompiledNodeWrite.updateNode,
+    buildDeleteNode: precompiledNodeWrite.deleteNode,
+    buildHardDeleteNode: precompiledNodeWrite.hardDeleteNode,
+    ...createPrecompiledReads(tables, compileStatement),
+    ...createPrecompiledEdgeWrites(
+      tables,
+      compileStatement,
+      NODE_ROW_LOCK_CLAUSES[dialect].edgeEndpoint,
+    ),
     ...fulltextBuilders,
     atomicNodeProjectionFamilies: [
       ...(vectorStrategy === undefined ? [] : (["embedding"] as const)),
@@ -1251,17 +1401,16 @@ function createCommonOperationStrategy(
       buildConvergeEdgeCreate(tables, params, endpointLock),
     buildAtomicConvergeEdges: (params, endpointLock) =>
       buildAtomicConvergeEdges(tables, dialect, params, endpointLock),
-    buildInsertEdgeIfEndpointsLive: (params, timestamp, endpointLock) =>
-      buildInsertEdgeIfEndpointsLive(tables, params, timestamp, endpointLock),
-    buildInsertEdgeIfEndpointsLiveWithSchemaFence: (
+    buildLockEdgeBatchEndpointsWithSchemaFence: (
       params,
       timestamp,
       schemaFence,
       schemaLockClause,
       endpointLock,
     ) =>
-      buildInsertEdgeIfEndpointsLiveWithSchemaFence(
+      buildLockEdgeBatchEndpointsWithSchemaFence(
         tables,
+        dialect,
         params,
         timestamp,
         schemaFence,
@@ -1355,6 +1504,63 @@ function createCommonOperationStrategy(
         timestamp,
         schemaLockClause,
       ),
+    buildVerifiedEdgeResolvedUpdate: (
+      entries,
+      timestamp,
+      schemaFence,
+      schemaLockClause,
+    ) =>
+      buildVerifiedEdgeResolvedUpdate(
+        tables,
+        dialect,
+        entries,
+        timestamp,
+        schemaFence,
+        schemaLockClause,
+      ),
+    buildFencedEdgeDelete: (input, timestamp, schemaLockClause) =>
+      buildFencedEdgeDelete(
+        tables,
+        dialect,
+        input,
+        timestamp,
+        schemaLockClause,
+      ),
+    buildVerifiedNodeResolvedUpdate: (
+      entries,
+      timestamp,
+      schemaFence,
+      schemaLockClause,
+    ) =>
+      buildVerifiedNodeResolvedUpdate(
+        tables,
+        dialect,
+        entries,
+        timestamp,
+        schemaFence,
+        schemaLockClause,
+      ),
+    lockedNodeDelete: {
+      buildTombstone: (input, timestamp, schemaLockClause, rowLock) =>
+        buildTombstoneLockedNodes(
+          tables,
+          dialect,
+          input,
+          timestamp,
+          schemaLockClause,
+          rowLock,
+        ),
+      buildRestriction: (input, timestamp) =>
+        buildNodeDeleteRestriction(tables, input, timestamp),
+      buildCompletion: (input, timestamp, schemaLockClause) =>
+        buildNodeDeleteCompletion(
+          tables,
+          dialect,
+          input,
+          timestamp,
+          schemaLockClause,
+        ),
+    },
     buildAtomicEdgeResolvedUpdateBatch: (
       entries,
       timestamp,
@@ -1611,12 +1817,6 @@ function createCommonOperationStrategy(
     ): readonly SQL[] {
       return buildReadEdgeClaimIncumbents(tables, dialect, entries);
     },
-    buildLockEdgeClaimGuarded(
-      params: ClaimEdgeCardinalityParams,
-      timestamp: string,
-    ): SQL {
-      return buildLockEdgeClaimGuarded(tables, dialect, params, timestamp);
-    },
     buildTakeOverEdgeClaim(
       params: ClaimEdgeCardinalityParams,
       timestamp: string,
@@ -1704,6 +1904,9 @@ function createCommonOperationStrategy(
     buildGetActiveSchema(graphId: string): SQL {
       return precompiledNodeWrite.getActiveSchema(graphId);
     },
+    buildGetActiveSchemaVersion(graphId: string): SQL {
+      return precompiledNodeWrite.getActiveSchemaVersion(graphId);
+    },
     buildInsertSchema(params: InsertSchemaParams, timestamp: string): SQL {
       return buildInsertSchema(tables, params, timestamp, dialect);
     },
@@ -1723,6 +1926,7 @@ function createCommonOperationStrategy(
       return buildClearGraph(tables, graphId, fulltextStrategy, options);
     },
   };
+  return { strategy, precompiledNodeWrite };
 }
 
 /**
@@ -1786,13 +1990,15 @@ export function createSqliteOperationStrategy(
   vectorStrategy?: VectorStrategy,
   compileNodeWriteSql?: NodeWriteSqlCompiler,
 ): SqliteOperationStrategy {
-  return createCommonOperationStrategy(
+  const { strategy, precompiledNodeWrite } = createCommonOperationStrategy(
     tables,
     "sqlite",
     fulltextStrategy,
     vectorStrategy,
     compileNodeWriteSql,
   );
+  registerNodeInsertBuilders(strategy, precompiledNodeWrite);
+  return strategy;
 }
 
 function createPostgresNodeProjectionBuilders(
@@ -1825,14 +2031,15 @@ export function createPostgresOperationStrategy(
   vectorStrategy?: VectorStrategy,
   compileNodeWriteSql?: NodeWriteSqlCompiler,
 ): PostgresOperationStrategy {
-  return {
-    ...createCommonOperationStrategy(
-      tables,
-      "postgres",
-      fulltextStrategy,
-      vectorStrategy,
-      compileNodeWriteSql,
-    ),
+  const { strategy, precompiledNodeWrite } = createCommonOperationStrategy(
+    tables,
+    "postgres",
+    fulltextStrategy,
+    vectorStrategy,
+    compileNodeWriteSql,
+  );
+  const postgresStrategy: PostgresOperationStrategy = {
+    ...strategy,
     ...createPostgresNodeProjectionBuilders(
       tables,
       "postgres",
@@ -1864,4 +2071,6 @@ export function createPostgresOperationStrategy(
         fenceSql,
       ),
   };
+  registerNodeInsertBuilders(postgresStrategy, precompiledNodeWrite);
+  return postgresStrategy;
 }

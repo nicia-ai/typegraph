@@ -12,10 +12,12 @@
  * Drizzle-specific module to get it.
  */
 import { BackendDisposedError, ConfigurationError } from "../errors";
+import { typeGraphGlobalSymbol } from "../utils/global-symbol";
 import {
   type AsyncContextStore,
   createAsyncContextLoader,
 } from "./async-context";
+import { hasSnapshotLease } from "./transaction-resource";
 
 export type SerializedExecutionQueue = Readonly<{
   dispose: () => void;
@@ -26,11 +28,8 @@ export type SerializedExecutionQueue = Readonly<{
  * How a queue behaves when the AsyncLocalStorage-based reentrancy detection
  * below is unavailable (or has not finished loading yet):
  *
- * - `"detect"` — best-effort. If the context is unavailable, the queue runs
- *   the task WITHOUT detection, exactly as it always has. SQLite's own
- *   per-connection queue (`sqlite.ts`) uses this: undetected reentrancy there
- *   is a quality-of-life deadlock guard, not a correctness promise a caller
- *   is relying on to hold.
+ * - `"detect"` runs without context on a free resource. A submission
+ *   while a task is active must refuse if it cannot rule out self-wait.
  * - `"require"` — reentrancy detection IS part of the promise this queue
  *   makes. A `caller-serialized` write-fence declaration says every write
  *   unit this backend issues is serialized in-process; a transaction that
@@ -87,8 +86,8 @@ function pendingForever<T>(): Promise<T> {
  * AsyncLocalStorage is loaded lazily and optionally, through the shared
  * {@link createAsyncContextLoader} — it is available on Node and on
  * Cloudflare workers with the `nodejs_als` compatibility flag. Under
- * `reentrancy: "detect"`, a runtime without it simply skips the detection
- * (the queue behaves as before); under `"require"`, its absence is refused —
+ * `reentrancy: "detect"`, a runtime without it refuses busy submissions.
+ * Under `"require"`, its absence is refused for every submission —
  * see {@link ReentrancyMode}.
  */
 type QueueTaskContext = AsyncContextStore<ReadonlySet<object>>;
@@ -167,9 +166,9 @@ export function createSerializedExecutionQueue(
 ): SerializedExecutionQueue {
   let tail: Promise<unknown> = Promise.resolve();
   let disposed = false;
-  // Unique per queue: a task running on THIS queue must not submit back to it,
-  // but may freely submit to a different backend's queue.
-  const taskMarker: object = {};
+  // Async descendants can outlive their parent. Only a live acquisition
+  // can block its own descendants, even if the same queue is now held again.
+  let active: object | undefined;
 
   function isDisposed(): boolean {
     return disposed;
@@ -190,10 +189,18 @@ export function createSerializedExecutionQueue(
       // by then. Waiting here too would let two concurrent top-level
       // submissions race the promise instead of strictly ordering by call
       // time, which is what keeps the FIFO guarantee below correct.
-      if (
-        queueTaskContextLoader.current()?.getStore()?.has(taskMarker) === true
-      ) {
-        return rejectReentrantQueueSubmission(options.subject);
+      if (active !== undefined) {
+        const context = queueTaskContextLoader.current();
+        if (context === undefined) {
+          return Promise.reject(
+            new ConfigurationError(
+              "The connection is busy and this runtime cannot detect a self-wait.",
+              { code: "SERIALIZED_QUEUE_BUSY", subject: options.subject },
+            ),
+          );
+        }
+        if (context.getStore()?.has(active) === true)
+          return rejectReentrantQueueSubmission(options.subject);
       }
 
       // When disposed, runTask returns a never-settling promise so that no
@@ -212,14 +219,14 @@ export function createSerializedExecutionQueue(
       const runTask = async (): Promise<T> => {
         if (isDisposed()) return pendingForever<T>();
         try {
-          // Awaited before the context is read (on BOTH reentrancy modes),
-          // so a nested submission made from inside `task()` — whether this
-          // queue was constructed a microtask ago or a minute ago — always
-          // observes the loader's FINAL value rather than a still-loading
-          // `undefined`. See the module doc above.
-          await queueTaskContextLoader.ready();
+          // Wait for cold-start detection before running the first task.
+          // An already loaded context admits the send in this queue turn.
+          if (queueTaskContextLoader.current() === undefined)
+            await queueTaskContextLoader.ready();
           if (isDisposed()) return await pendingForever<T>();
           const context = queueTaskContextLoader.current();
+          const taskMarker: object = {};
+          active = taskMarker;
           if (context === undefined) {
             if (options.reentrancy === "require") {
               return await rejectAsyncContextUnavailable(options.subject);
@@ -230,8 +237,10 @@ export function createSerializedExecutionQueue(
           activeMarkers.add(taskMarker);
           return await context.run(activeMarkers, () => task());
         } catch (error) {
-          if (isDisposed()) return pendingForever<T>();
+          if (isDisposed()) return await pendingForever<T>();
           throw error;
+        } finally {
+          active = undefined;
         }
       };
       const result = tail.then(runTask, runTask);
@@ -272,4 +281,138 @@ export function refusingSerializedExecutionQueue(
       return queue.runExclusive(task, query);
     },
   };
+}
+
+/**
+ * Physical connection ownership outlives a backend wrapper. Keep the FIFO
+ * and its context together across ESM/CJS copies, and never dispose another
+ * wrapper's queue. Async context only identifies self-wait, never permission
+ * to enter a transaction. Without it a busy connection refuses contention.
+ */
+const CONNECTION_QUEUES: unique symbol = typeGraphGlobalSymbol(
+  "connection-queues-v1",
+);
+interface ConnectionState {
+  queue: SerializedExecutionQueue;
+  frame: boolean;
+  snapshot: boolean;
+  closed: boolean;
+  readonly beforeShutdown:
+    ((frame: boolean) => void | Promise<void>) | undefined;
+}
+const host = globalThis as typeof globalThis & {
+  [CONNECTION_QUEUES]?: WeakMap<object, ConnectionState>;
+};
+function sharedConnections(): WeakMap<object, ConnectionState> {
+  const existing = host[CONNECTION_QUEUES];
+  if (existing !== undefined) return existing;
+  const registry = new WeakMap<object, ConnectionState>();
+  Object.defineProperty(host, CONNECTION_QUEUES, { value: registry });
+  return registry;
+}
+
+const connections = sharedConnections();
+
+function refuseDuringSnapshot(subject: string): Promise<never> {
+  return Promise.reject(
+    new ConfigurationError(
+      "Close or finish the export snapshot before using the same connection.",
+      { code: "SERIALIZED_SNAPSHOT_ACTIVE", subject },
+    ),
+  );
+}
+
+/**
+ * Queue physical teardown behind accepted work, including frame settlement.
+ * Every closer meets the FIFO before it can join another close. Otherwise a
+ * transaction body could await a close already waiting for that very body.
+ * Borrowed wrappers only dispose their own submissions.
+ */
+export function closeManagedConnection(
+  resource: object,
+  close: () => Promise<void>,
+): Promise<void> {
+  const state = connections.get(resource);
+  if (state?.beforeShutdown === undefined) {
+    return Promise.reject(
+      new ConfigurationError(
+        "The managed connection has no registered ownership probe.",
+        { code: "MANAGED_CONNECTION_UNIDENTIFIED" },
+      ),
+    );
+  }
+  if (state.snapshot) return refuseDuringSnapshot("managed connection");
+  const probe = state.beforeShutdown;
+  return state.queue.runExclusive(async () => {
+    if (state.closed) return;
+    await probe(false);
+    await close();
+    state.closed = true;
+  });
+}
+
+export type ConnectionQueue = SerializedExecutionQueue &
+  Readonly<{
+    runFrame: <T>(task: () => Promise<T>) => Promise<T>;
+    frameOpen: () => boolean;
+  }>;
+
+export function connectionQueue(
+  resource: object,
+  subject: string,
+  beforeDispatch?: (frame: boolean) => void | Promise<void>,
+  leaseResource: object = resource,
+): ConnectionQueue {
+  const state = connections.get(resource) ?? {
+    queue: createSerializedExecutionQueue({ subject, reentrancy: "detect" }),
+    frame: false,
+    snapshot: false,
+    closed: false,
+    // A managed factory creates the first root on a fresh connection. Keep
+    // its driver probe independent of any later borrowing wrapper.
+    beforeShutdown: beforeDispatch,
+  };
+  connections.set(resource, state);
+  let disposed = false;
+  function submit<T>(task: () => Promise<T>, frame: boolean): Promise<T> {
+    if (disposed || state.closed)
+      return Promise.reject(new BackendDisposedError());
+    if (state.snapshot) return refuseDuringSnapshot(subject);
+    // The consumer may submit its next operation immediately after the
+    // first pull, before the FIFO starts BEGIN. Reserve the snapshot now.
+    const snapshot = frame && hasSnapshotLease(leaseResource);
+    if (snapshot) state.snapshot = true;
+    const result = state.queue.runExclusive(async () => {
+      if (disposed || state.closed) throw new BackendDisposedError();
+      const preparing = beforeDispatch?.(frame);
+      if (preparing !== undefined) await preparing;
+      state.frame = frame;
+      try {
+        return await task();
+      } finally {
+        state.frame = false;
+      }
+    });
+    // Admission can refuse before invoking the task, including when a
+    // nested export tries to reserve its own enclosing transaction.
+    if (!snapshot) return result;
+    return result.finally(() => {
+      state.snapshot = false;
+    });
+  }
+  return {
+    dispose() {
+      disposed = true;
+    },
+    runExclusive: (task) => submit(task, false),
+    runFrame: (task) => submit(task, true),
+    frameOpen: () => state.frame,
+  };
+}
+
+export function runConnectionFrame<T>(
+  queue: ConnectionQueue | undefined,
+  task: () => Promise<T>,
+): Promise<T> {
+  return queue === undefined ? task() : queue.runFrame(task);
 }

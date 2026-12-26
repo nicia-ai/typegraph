@@ -179,6 +179,19 @@ export type BackendCatalogProbes = Readonly<{
    * transaction-scoped bag regardless of engine.
    */
   dropInvalidIndex: (this: void, name: string) => Promise<void>;
+  /**
+   * Declares starting planner statistics for each entity relation that has
+   * none, so a plan does not wait for the first `refreshStatistics()`.
+   * Statistics already present are left alone, and a relation that has them
+   * costs one read. The statistics only improve plans, and callers run this
+   * after work that has already succeeded, so an implementation resolves when
+   * the database declines or fails to store them.
+   *
+   * Absent on an engine that measures its own tables as they grow
+   * (PostgreSQL's autovacuum), and on a custom backend that has nothing to
+   * declare.
+   */
+  ensureIndexStatistics?: (this: void) => Promise<void>;
   /** Every column's name and normalized type family for one physical table. */
   columnTypes: (this: void, table: string) => Promise<readonly CatalogColumn[]>;
   /** This engine's index-build facts. See {@link CatalogIndexBehavior}. */

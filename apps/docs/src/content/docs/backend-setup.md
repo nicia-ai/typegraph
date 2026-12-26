@@ -18,9 +18,12 @@ SQLite is ideal for development, testing, single-server deployments, and embedde
 ### Quick Setup
 
 For local Node.js applications that do not need the underlying connection, use
-the managed SQLite Store. Install both of its runtime peers in your application:
+the managed SQLite Store. The npm override keeps Drizzle's optional postgres-js
+peer on the supported 3.x line without installing the driver. For existing
+projects, see [npm peer resolution](/troubleshooting#npm-reports-eresolve-for-postgres).
 
 ```bash
+npm pkg set 'overrides.drizzle-orm.postgres=^3.4.0'
 npm install @nicia-ai/typegraph zod drizzle-orm better-sqlite3
 ```
 
@@ -98,6 +101,48 @@ materialize strategy-owned storage. If your graph has `searchable()` or
 bare `createStore()` — otherwise the first fulltext or embedding operation
 throws `StoreNotInitializedError`.
 :::
+
+### Reusing statements across caller transactions
+
+TypeGraph reuses up to 256 prepared statements per backend by default when you adopt the original
+Drizzle database on an eligible synchronous `better-sqlite3` connection with interactive transactions
+enabled. Construct the backend while the connection is idle so the setup probe can verify that the
+client owns its statements. If the probe cannot establish ownership, the default keeps a fresh cache
+per adoption and explicit stable mode refuses construction. Use the original `db` with `store.withTransaction(db)` or
+`store.withRecordedTransaction(db, callback)` inside your open transaction. Separate transaction
+handles, additional Drizzle wrappers and other drivers get a fresh cache per adoption by default.
+
+If you wrap a native client, pass the wrapper to Drizzle when you create the database. Replacing
+only `db.$client` can leave the Drizzle session on a different client. TypeGraph refuses a detected
+mismatch before dispatch, including in `"per-adoption"` mode.
+
+Set `adoptionStatementCache: "per-adoption"` to get a fresh cache per adoption on any supported
+interactive driver. Use it if your application changes statement settings or preparation hooks during
+the backend's lifetime, including between transactions, or needs a hook to run on the first
+preparation of each SQL statement in each adoption.
+
+```typescript
+const { backend, db } = createLocalSqliteBackend({
+  path: "./app.db",
+  adoptionStatementCache: "per-adoption",
+});
+```
+
+Both factories accept `adoptionStatementCache: "stable-connection"` to explicitly require an
+eligible connection. Reuse requires a synchronous `better-sqlite3` database with the original native
+client, observable open-transaction state and SQL transaction support. The factories raise
+`ConfigurationError` when explicit stable mode is unsupported or either explicit mode is selected
+with interactive transactions disabled. A stable-cache adoption
+raises `ConfigurationError` if the client or its `prepare` method has changed. Keep the same client,
+preparation behavior and statement settings, including `defaultSafeIntegers` and row modes, for the
+backend's lifetime. TypeGraph checks the identity of `prepare`. The caller controls changes inside a
+hook and to driver settings. On a cache miss, `prepare` must return an unbound native statement for
+the requested SQL on the original connection.
+
+Each execution still uses the adopted transaction's own admission and liveness checks. SQLite can
+report whether a transaction is open. A raw commit or rollback followed by a new `BEGIN` between
+checks can escape that observation. Await all adopted work before committing or rolling back the
+caller-owned transaction.
 
 ### Manual Setup
 
@@ -232,6 +277,7 @@ Creates a SQLite backend with automatic database and schema setup.
 ```typescript
 function createLocalSqliteBackend(options?: {
   path?: string; // Database path, defaults to ":memory:"
+  adoptionStatementCache?: "stable-connection" | "per-adoption";
   openMode?: "create" | "existing";
   tables?: SqliteTables;
   /**
@@ -255,6 +301,7 @@ Creates a SQLite backend from an existing Drizzle database instance. Pass `vecto
 function createSqliteBackend(
   db: BetterSQLite3Database,
   options?: {
+    adoptionStatementCache?: "stable-connection" | "per-adoption";
     tables?: SqliteTables;
     /**
      * Override the fulltext strategy. Defaults to `fts5Strategy` (SQLite's
@@ -389,7 +436,7 @@ default for Node serverless platforms and Bun. Fully tested against TypeGraph's 
 and integration suites.
 
 ```bash
-npm install postgres drizzle-orm
+npm install postgres@^3.4.0 drizzle-orm
 ```
 
 ```typescript
@@ -1956,7 +2003,14 @@ can inspect the same object as `backend.capabilities`. The shape is:
 | `fulltext?.{supported,languages,phraseQueries,prefixQueries,highlighting}` | Fulltext strategy capabilities                                                                      |
 | `recursiveTraversal?.{supported,reason}`                                   | Whether the engine can compute a bounded transitive closure of a relation in one round trip — a recursive CTE, or a graph-native expansion operator. **Absent means supported** |
 | `dateIndexExpressions?`                                                    | Whether a declared index may read a date-typed property in a key, covering column or partial-index predicate. The bundled PostgreSQL backends declare `false` (see the parity table below). **Absent means supported** |
+| `recordedCommit?` | How much of a history commit one statement may carry: `"per-step"`, `"atomic-clock"` (SQLite) or `"single-statement"` (PostgreSQL). Absent means `"per-step"` (see below) |
 | `writeFence?.{mechanism,drain}`                                            | How this engine excludes concurrent writers, and how far a caller can drain a table lock — see [Write fence declaration](#write-fence-declaration-writefence) |
+
+`recordedCommit` is a promise about your engine, and TypeGraph does not probe for it. `"single-statement"` needs
+`INSERT` and `UPDATE` inside `WITH`, all reading the snapshot the statement started with. A backend built from
+`createPostgresBackend()`, `buildPostgresEngineProfile()` or `POSTGRES_CAPABILITIES` inherits `"single-statement"`.
+If your PostgreSQL-compatible engine lacks those statements, declare `capabilities: { recordedCommit: "per-step" }`;
+otherwise history-enabled writes fail when they commit.
 
 `expr.collect()` requires `orderedAggregates: true`. Bundled PostgreSQL supports it. Supported preparable synchronous
 SQLite clients and the dedicated async `createLibsqlBackend()` factory are probed when the backend

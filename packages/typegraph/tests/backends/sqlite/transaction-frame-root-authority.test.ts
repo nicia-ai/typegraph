@@ -24,7 +24,7 @@ import { createStore, defineGraph, defineNode } from "../../../src";
 import type * as SqliteExecution from "../../../src/backend/drizzle/execution/sqlite-execution";
 import type { SqliteExecutionAdapter } from "../../../src/backend/drizzle/execution/sqlite-execution";
 import { createSqliteBackend } from "../../../src/backend/drizzle/sqlite";
-import { TransactionClosedError } from "../../../src/errors";
+import { ConfigurationError } from "../../../src/errors";
 import { sql } from "../../../src/query/sql-fragment";
 import { requireDefined } from "../../../src/utils/presence";
 
@@ -191,17 +191,71 @@ describe("a SQL-mode SQLite transaction frame", () => {
           body,
           frameRan: frameIndex !== -1,
           inFrame:
-            inFrame instanceof TransactionClosedError ? "refused" : inFrame,
+            inFrame instanceof ConfigurationError ? inFrame.details : inFrame,
           probeSentInFrame,
           rows: probeRows(),
         }).toEqual({
           body: frame === "ROLLBACK" ? "body failed" : "committed",
           frameRan: true,
-          inFrame: "refused",
+          inFrame: {
+            code: "SERIALIZED_QUEUE_REENTRANT_SUBMISSION",
+            subject: "sqlite",
+          },
           probeSentInFrame: false,
           rows: ["after-frame"],
         });
       });
     }
   }
+});
+
+it("keeps another Store on the same SQLite client outside the transaction", async () => {
+  const first = await openBackend();
+  const second = await openBackend();
+  await first.store.transaction(async (tx) => {
+    await tx.nodes.Person.create({ name: "holder" });
+    const before = sent.length;
+    await expect(second.store.nodes.Person.count()).rejects.toMatchObject({
+      details: { code: "SERIALIZED_QUEUE_REENTRANT_SUBMISSION" },
+    });
+    await expect(
+      second.shared.handle.run(insertProbe("foreign")),
+    ).rejects.toMatchObject({
+      details: { code: "SERIALIZED_QUEUE_REENTRANT_SUBMISSION" },
+    });
+    expect(sent).toHaveLength(before);
+  });
+  expect(await second.store.nodes.Person.count()).toBe(1);
+  expect(probeRows()).toEqual([]);
+});
+
+it("never dispatches construction probes inside another wrapper's held frame", async () => {
+  const { store } = await openBackend();
+  await store.transaction(async (tx) => {
+    await tx.nodes.Person.count();
+    sent.length = 0;
+    createSqliteBackend(drizzle(connection));
+    expect(sent).toEqual([]);
+  });
+});
+
+it("keeps root reads and writes outside a caller's raw transaction", async () => {
+  const { store, backend } = await openBackend();
+  connection.exec("BEGIN IMMEDIATE");
+  sent.length = 0;
+  try {
+    const expected = { details: { code: "CONNECTION_TRANSACTION_ACTIVE" } };
+    await expect(
+      requireDefined(backend.bootstrapTables)(),
+    ).rejects.toMatchObject(expected);
+    await expect(store.nodes.Person.count()).rejects.toMatchObject(expected);
+    await expect(
+      store.nodes.Person.create({ name: "foreign" }),
+    ).rejects.toMatchObject(expected);
+    expect(sent).toEqual([]);
+    expect(connection.inTransaction).toBe(true);
+  } finally {
+    connection.exec("ROLLBACK");
+  }
+  expect(await store.nodes.Person.count()).toBe(0);
 });

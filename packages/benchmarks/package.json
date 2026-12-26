@@ -23,6 +23,7 @@
     "bench:compile:postgres": "tsx src/compile-bench.ts --backend=postgres",
     "prebench:write": "pnpm --filter @nicia-ai/typegraph build",
     "bench:write": "tsx src/write-bench.ts",
+    "bench:write:matrix": "node scripts/write-matrix.mjs",
     "prebench:write:file": "pnpm --filter @nicia-ai/typegraph build",
     "bench:write:file": "tsx src/write-bench.ts --storage=file",
     "prebench:write:postgres": "pnpm --filter @nicia-ai/typegraph build",

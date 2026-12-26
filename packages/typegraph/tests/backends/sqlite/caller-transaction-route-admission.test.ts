@@ -99,11 +99,11 @@ function durableState(file: string) {
         "SELECT COUNT(*) AS count FROM typegraph_nodes WHERE graph_id = 'caller_tx_routes'",
       );
       const stat = await client.execute(
-        "SELECT COUNT(*) AS count FROM sqlite_master WHERE name = 'sqlite_stat1'",
+        "SELECT COUNT(*) AS count FROM sqlite_stat1 WHERE stat NOT LIKE '1000000 %'",
       );
       return {
         nodes: Number(requireDefined(nodes.rows[0])["count"]),
-        statTable: Number(requireDefined(stat.rows[0])["count"]),
+        measuredIndexes: Number(requireDefined(stat.rows[0])["count"]),
       };
     },
     close: () => {
@@ -181,7 +181,7 @@ describe("a backend over a caller's libSQL transaction after a silent end", () =
       client.close();
       const durable = durableState(file);
       try {
-        expect(await durable.read()).toEqual({ nodes: 1, statTable: 0 });
+        expect(await durable.read()).toEqual({ nodes: 1, measuredIndexes: 0 });
       } finally {
         durable.close();
       }

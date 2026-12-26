@@ -21,7 +21,8 @@
  *     import's skipped-node endpoint read, J27 a composition cascade's
  *     member locks, J28 a node update's planning read), J29 SQLite adopted
  *     read-set writer-slot witness, and the PostgreSQL exclusive schema-clear
- *     / unversioned-write fence (J30) — enumerated in both directions, keyed
+ *     / unversioned-write fence (J30), and whether a capture scope's graph
+ *     lock reports the isolation (J31) — enumerated in both directions, keyed
  *     on `(file, trimmed line)` so line drift cannot rot the pin.
  *
  *     J18 is not one of J1-J8: those eight sites are the ones that used to
@@ -112,7 +113,7 @@ type InventoryEntry = Readonly<{
   reason: string;
 }>;
 
-/** The 26 `resolveWriteFencePlan` call sites (Contract J, I8). */
+/** The 29 `resolveWriteFencePlan` call sites (Contract J, I8). */
 const CALL_SITES: readonly InventoryEntry[] = [
   {
     file: "backend/drizzle/postgres.ts",
@@ -134,6 +135,13 @@ const CALL_SITES: readonly InventoryEntry[] = [
     site: "J2",
     reason:
       "lockRecordedClock resolves the plan for TypeGraph-owned recorded-clock allocation.",
+  },
+  {
+    file: "store/recorded-capture/clock.ts",
+    line: "const { kind } = resolveWriteFencePlan(target);",
+    site: "J31",
+    reason:
+      "graphLockReportsIsolation asks whether the graph lock a capture scope takes first is a statement that reports the isolation; it takes no lock.",
   },
   {
     file: "identity/service-read.ts",
@@ -471,13 +479,13 @@ function scanSourceTree<T>(
   );
 }
 
-describe("T17 — resolveWriteFencePlan has exactly 28 call sites", () => {
+describe("T17 — resolveWriteFencePlan has exactly 29 call sites", () => {
   const found = scanSourceTree(scanForResolveCalls);
   const diff = diffAgainstInventory(found, CALL_SITES);
 
-  it("has exactly the 28 declared call sites, both directions", () => {
-    expect(found).toHaveLength(28);
-    expect(CALL_SITES).toHaveLength(28);
+  it("has exactly the 29 declared call sites, both directions", () => {
+    expect(found).toHaveLength(29);
+    expect(CALL_SITES).toHaveLength(29);
     const undeclaredReport = diff.undeclared.map(
       (site) => `${site.file}:${String(site.lineNumber)}  ${site.line}`,
     );

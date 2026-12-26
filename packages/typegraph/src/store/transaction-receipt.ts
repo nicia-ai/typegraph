@@ -127,12 +127,13 @@ export type TransactionReceiptRecorder = Readonly<{
   snapshot: (
     recorded?: TransactionReceipt["recorded"],
   ) => ResolvedTransactionReceipt;
+}> &
+  TransactionWriteGate;
+
+export type TransactionWriteGate = Readonly<{
   /**
-   * Seals the recorder: every subsequent write through a collection wrapped with
-   * it (see {@link wrapTransactionCollections}) throws. Used to fail loud when a
-   * transaction context is retained and written through *after* its callback
-   * returned — where the receipt is already snapshotted and the write would
-   * otherwise persist uncounted.
+   * Seals the gate when the callback's admitted calls have settled. Subsequent
+   * writes through the retained transaction context throw.
    */
   seal: () => void;
   /**
@@ -150,7 +151,7 @@ export type TransactionReceiptRecorder = Readonly<{
 }>;
 
 /**
- * The access a transaction was opened with, as the receipt recorder gates
+ * The access a transaction was opened with, as the transaction gate checks
  * writes on it: read-only only when the transaction was opened with
  * `accessMode: "read_only"`, for the graph the refusal names.
  */
@@ -158,6 +159,28 @@ export type TransactionWriteAccess =
   Readonly<{ readOnly: false }> | Readonly<{ readOnly: true; graphId: string }>;
 
 const READ_WRITE_ACCESS: TransactionWriteAccess = { readOnly: false };
+
+export function createTransactionWriteGate(
+  access: TransactionWriteAccess,
+): TransactionWriteGate {
+  let sealed = false;
+  return {
+    seal(): void {
+      sealed = true;
+    },
+
+    assertWritable(operation): void {
+      if (sealed) throw new TransactionClosedError();
+      if (access.readOnly) {
+        refuseReadOnlyTransactionWrite(
+          operation,
+          access.graphId,
+          'Remove accessMode: "read_only" from the store.transaction options when the transaction must write.',
+        );
+      }
+    },
+  };
+}
 
 type WrappedMethod = (...args: unknown[]) => Promise<unknown>;
 
@@ -286,9 +309,8 @@ export function createTransactionReceiptRecorder(
     total: 0,
     cascadedParts: [],
   };
-  let sealed = false;
-
   return {
+    ...createTransactionWriteGate(access),
     recordNode(kind, count): void {
       increment(counters.nodes, kind, count);
       counters.total += count;
@@ -355,21 +377,6 @@ export function createTransactionReceiptRecorder(
         cascadedParts: Object.freeze([...counters.cascadedParts]),
         ...(recorded === undefined ? {} : { recorded }),
       });
-    },
-
-    seal(): void {
-      sealed = true;
-    },
-
-    assertWritable(operation): void {
-      if (sealed) throw new TransactionClosedError();
-      if (access.readOnly) {
-        refuseReadOnlyTransactionWrite(
-          operation,
-          access.graphId,
-          'Remove accessMode: "read_only" from the store.transaction options when the transaction must write.',
-        );
-      }
     },
   };
 }

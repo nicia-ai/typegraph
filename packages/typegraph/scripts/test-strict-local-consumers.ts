@@ -51,7 +51,7 @@ import { classifyEntrypoints } from "./drizzle-reachability-scan";
 
 const TYPESCRIPT_VERSIONS = ["5.9.3", "6.0.3"] as const;
 const DRIZZLE_VERSION = "0.45.2";
-const POSTGRES_PEER_RANGE = "^3";
+const POSTGRES_PEER_RANGE = "^3.4.0";
 const FORBIDDEN_DRIVERS = ["gel", "mysql2", "pg", "postgres"] as const;
 
 /** One fixture directory, and what it expects of `node_modules/drizzle-orm`. */
@@ -302,7 +302,7 @@ async function writeFixturePackageJson(
         // declares; npm otherwise resolves it to the newest major through
         // drizzle-orm's open-ended peer range and refuses the tree. The
         // driver is still omitted from the install (--omit=optional).
-        overrides: { postgres: POSTGRES_PEER_RANGE },
+        overrides: { "drizzle-orm": { postgres: POSTGRES_PEER_RANGE } },
       },
       undefined,
       2,

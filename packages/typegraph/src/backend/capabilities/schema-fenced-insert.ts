@@ -8,7 +8,10 @@
  * neither is eligible by inference. Factory-owned root backends and the
  * transaction handles those factories open carry this out-of-band evidence.
  */
-import { nativeTransactionRegistry } from "../native-transaction-registry";
+import {
+  gateEvidenceSource,
+  nativeTransactionRegistry,
+} from "../native-transaction-registry";
 import type { WriteFencePlan } from "./write-fence";
 
 const ELIGIBLE_SCHEMA_FENCED_INSERT_BACKENDS =
@@ -55,12 +58,12 @@ export function carrySchemaFencedInsertEligibility(
   derived: object,
   base: object,
 ): void {
-  if (ELIGIBLE_SCHEMA_FENCED_INSERT_BACKENDS.has(base)) {
+  if (ELIGIBLE_SCHEMA_FENCED_INSERT_BACKENDS.has(gateEvidenceSource(base))) {
     ELIGIBLE_SCHEMA_FENCED_INSERT_BACKENDS.add(derived);
   }
 }
 
 /** Whether this backend originated in a bundled root or factory-owned transaction. */
 export function isSchemaFencedInsertEligible(target: object): boolean {
-  return ELIGIBLE_SCHEMA_FENCED_INSERT_BACKENDS.has(target);
+  return ELIGIBLE_SCHEMA_FENCED_INSERT_BACKENDS.has(gateEvidenceSource(target));
 }

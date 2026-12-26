@@ -108,6 +108,69 @@ export function createDataKeyedBag<T>(): Record<string, T> {
 }
 
 /**
+ * Creates or replaces the own entry `key` of `target`, an ordinary object
+ * whose keys are data: what a spread of a {@link createDataKeyedBag} bag
+ * yields, without the intermediate copy, for an object built once per row.
+ *
+ * Assignment consults the prototype chain, so it is used only for a name
+ * `Object.prototype` does not carry; `__proto__` and the rest are defined.
+ */
+export function setOwnEntry(
+  target: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): void {
+  if (key in Object.prototype) {
+    Object.defineProperty(target, key, {
+      value,
+      configurable: true,
+      enumerable: true,
+      writable: true,
+    });
+  } else {
+    target[key] = value;
+  }
+}
+
+/**
+ * The entries of `props`, a data-keyed bag read from storage, except those
+ * named in `excluded`. The single owner of "drop the reserved keys", which
+ * every path that spreads stored props onto an entity asks.
+ *
+ * SPREAD the result, never return or write to it: when nothing is dropped,
+ * which is every row a validated write produced, it is `props` itself. The
+ * spread copies own enumerable properties with CreateDataProperty, so an own
+ * `__proto__` key stays an own key. A bag rebuilt one key at a time costs more
+ * than parsing the row did, so that is kept for the rows that need it: those
+ * carrying an excluded key, and driver-parsed objects carrying a symbol, which
+ * a spread would copy and `Object.entries` does not.
+ *
+ * A `null` or `undefined` bag (corrupt stored props) throws a `TypeError`,
+ * as reading its entries does.
+ */
+export function omitReservedEntries(
+  props: Record<string, unknown>,
+  excluded: ReadonlySet<string>,
+): Readonly<Record<string, unknown>> {
+  if (!carriesExcludedEntry(props, excluded)) return props;
+  const kept = createDataKeyedBag<unknown>();
+  for (const [key, value] of Object.entries(props)) {
+    if (!excluded.has(key)) kept[key] = value;
+  }
+  return kept;
+}
+
+function carriesExcludedEntry(
+  props: Record<string, unknown>,
+  excluded: ReadonlySet<string>,
+): boolean {
+  for (const key of excluded) {
+    if (hasOwnKey(props, key)) return true;
+  }
+  return Object.getOwnPropertySymbols(props).length > 0;
+}
+
+/**
  * The two property names JavaScript itself probes on an arbitrary object:
  * `then` (the thenable check promise adoption performs) and `toJSON` (the hook
  * `JSON.stringify` looks for). A proxy standing in for data resolves them to

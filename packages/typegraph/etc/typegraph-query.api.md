@@ -198,6 +198,7 @@ export type AssignableNodeKinds<G extends GraphDef, K extends string> = true ext
 type BackendCapabilities = Readonly<{
     recordedAnchorLookup?: boolean;
     recordedAnchorPruning?: boolean;
+    recordedCommit?: RecordedCommitExecution;
     durableStoreOperations?: boolean;
     execution: Readonly<{
         interactiveTransactions: boolean;
@@ -229,6 +230,7 @@ type BackendCatalogProbes = Readonly<{
     tablesExist: (this: void, names: readonly string[]) => Promise<readonly TableState[]>;
     indexStates: (this: void, names: readonly string[]) => Promise<readonly IndexState[]>;
     dropInvalidIndex: (this: void, name: string) => Promise<void>;
+    ensureIndexStatistics?: (this: void) => Promise<void>;
     columnTypes: (this: void, table: string) => Promise<readonly CatalogColumn[]>;
     indexBehavior: CatalogIndexBehavior;
 }>;
@@ -3950,6 +3952,9 @@ type RecordContributionMaterializationParams = Readonly<{
 const RECORDED_INSTANT_BRAND: unique symbol;
 
 // @public
+type RecordedCommitExecution = "per-step" | "atomic-clock" | "single-statement";
+
+// @public
 type RecordedInstant = string & {
     readonly [RECORDED_INSTANT_BRAND]: "RecordedInstant";
 };
@@ -4323,6 +4328,7 @@ type SchemaCommitPreflightBackend = TransactionBackend & Readonly<{
 // @public
 type SchemaGraphWriteFenceParams = SchemaWriteFenceParams & Readonly<{
     fenceRow: "advance" | "leave";
+    acquireOnlyAt?: "read_committed";
 }>;
 
 // @public (undocumented)
