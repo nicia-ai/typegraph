@@ -31,6 +31,7 @@ import {
 } from "../../store/claims/edge-claims";
 import { chunk as chunkArray } from "../../utils/array";
 import { compareCodePoints } from "../../utils/compare";
+import { decodeDate, encodeDate } from "../../utils/date";
 import { requireDefined } from "../../utils/presence";
 import { settleAll } from "../../utils/settle-all";
 import {
@@ -1254,6 +1255,11 @@ async function withAtomicEdgeDeleteIdentityRefusalClassification<T>(
     }
     throw error;
   }
+}
+
+/** The millisecond after `timestamp`. */
+function nextMillisecond(timestamp: string): string {
+  return encodeDate(new Date(decodeDate(timestamp).getTime() + 1));
 }
 
 async function withAtomicNodeDeleteRestrictionClassification<T>(
@@ -4357,8 +4363,37 @@ export function createCommonOperationFamilies(
           ];
         }
 
+        /**
+         * Whether a named row carries a refused delete's own timestamp. The
+         * refusal rolled back every tombstone the delete wrote, so another
+         * writer closed that row at the same time, possibly keeping its edges,
+         * and the refusal may be about it.
+         */
+        async function anotherWriterUsedTimestamp(
+          input: AtomicNodeDeleteBatchInput,
+          orderedIds: readonly string[],
+          timestamp: string,
+        ): Promise<boolean> {
+          for (const ids of chunkArray(
+            orderedIds,
+            batchConfig.getNodesChunkSize,
+          )) {
+            const rows = await execution.execAll<Record<string, unknown>>(
+              operationStrategy.buildGetNodes(input.graphId, input.kind, ids),
+            );
+            if (
+              rows.some(
+                (row) => rowMappers.toNodeRow(row).deleted_at === timestamp,
+              )
+            )
+              return true;
+          }
+          return false;
+        }
+
         async function executeAtomicNodeDeleteBatch(
           input: AtomicNodeDeleteBatchInput,
+          timestamp: string,
         ): Promise<AtomicDeleteBatchResult> {
           if (input.ids.length === 0) {
             return { affectedCount: 0, schemaFenceMatched: true };
@@ -4372,7 +4407,6 @@ export function createCommonOperationFamilies(
               },
             );
           }
-          const timestamp = nowIso();
           const orderedIds = [...new Set(input.ids)].toSorted((left, right) =>
             compareCodePoints(left, right),
           );
@@ -4418,14 +4452,30 @@ export function createCommonOperationFamilies(
             assemble: (results) => assembleAtomicDeleteBatchResult(results),
           };
 
-          return withAtomicNodeDeleteRestrictionClassification(
-            () => atomicExecutor.execute(program),
-            operationStrategy.atomicNodeRefusalConstraints.deleteRestricted,
-          );
+          try {
+            return await withAtomicNodeDeleteRestrictionClassification(
+              () => atomicExecutor.execute(program),
+              operationStrategy.atomicNodeRefusalConstraints.deleteRestricted,
+            );
+          } catch (error) {
+            if (
+              lockedNodeDelete !== undefined &&
+              error instanceof AtomicNodeDeleteRestrictedRefusalError &&
+              (await anotherWriterUsedTimestamp(input, orderedIds, timestamp))
+            ) {
+              const now = nowIso();
+              return executeAtomicNodeDeleteBatch(
+                input,
+                now > timestamp ? now : nextMillisecond(timestamp),
+              );
+            }
+            throw error;
+          }
         }
 
         const executeAtomicNodeDeleteBatchWithClaimCleanup = Object.assign(
-          executeAtomicNodeDeleteBatch,
+          (input: AtomicNodeDeleteBatchInput) =>
+            executeAtomicNodeDeleteBatch(input, nowIso()),
           {
             releasedClaimFamilies: ["disjointness", "uniqueness"] as const,
           },

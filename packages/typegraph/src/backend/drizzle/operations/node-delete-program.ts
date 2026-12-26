@@ -11,6 +11,11 @@
  * stays untouched, however soon another transaction creates it: this program
  * holds no lock on such a row and cannot see an unsettled edge that names it.
  *
+ * The second statement knows the first one's rows by their deletion time. That
+ * is not unique: a provenance close tombstones a node and keeps its edges, so a
+ * node closed in the same millisecond looks like a refused delete. The executor
+ * tells the two apart after the rollback and runs again with another time.
+ *
  * `specs/NodeDelete.tla` models the protocol.
  */
 import { type SQL, sql } from "drizzle-orm";
@@ -92,7 +97,8 @@ export function buildTombstoneLockedNodes(
 /**
  * Refuses the program when a live edge names a node it tombstoned, by assigning
  * NULL to the NOT NULL props column, which aborts everything before it. The
- * timestamp binds the check to rows this program changed.
+ * timestamp binds the check to rows this program changed, or to one another
+ * writer closed at the same time (see the module comment).
  *
  * The check counts edges instead of asking whether one EXISTS. PostgreSQL plans
  * an EXISTS to find a match early, and scans the edge table when it expects

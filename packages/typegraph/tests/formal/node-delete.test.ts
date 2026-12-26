@@ -17,7 +17,7 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import { check, conform, type Observation } from "everystate";
 import fc from "fast-check";
 import { Pool, type PoolClient } from "pg";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import {
@@ -44,6 +44,8 @@ const modules = {
 };
 const config = readFileSync(path.join(specs, "NodeDelete.cfg"), "utf8");
 
+const INVARIANTS = ["NoDanglingEdge", "AbsentIsNoOp", "ClosedIsNoOp"] as const;
+
 /** Each mutant with the invariant that must catch it on its own. */
 const MUTANTS = [
   ["requested-ids", "NoDanglingEdge"],
@@ -51,6 +53,7 @@ const MUTANTS = [
   ["one-snapshot", "NoDanglingEdge"],
   ["no-row-lock", "NoDanglingEdge"],
   ["edge-does-not-wait", "NoDanglingEdge"],
+  ["trusts-the-time", "ClosedIsNoOp"],
 ] as const;
 
 describe("NodeDelete", () => {
@@ -62,11 +65,10 @@ describe("NodeDelete", () => {
   });
 
   it.each(MUTANTS)("%s violates %s", (mutant, invariant) => {
-    const other =
-      invariant === "NoDanglingEdge" ? "AbsentIsNoOp" : "NoDanglingEdge";
-    const changed = config
-      .replace('"none"', JSON.stringify(mutant))
-      .replace(`INVARIANT ${other}`, "");
+    const others = INVARIANTS.filter((name) => name !== invariant);
+    let changed = config.replace('"none"', JSON.stringify(mutant));
+    for (const other of others)
+      changed = changed.replace(`INVARIANT ${other}`, "");
     expect(check({ root, modules, config: changed }).result).toMatchObject({
       status: "invariant",
       name: invariant,
@@ -330,6 +332,80 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
   return trace;
 }
 
+/**
+ * The delete of a node that a provenance-style close tombstoned, edge kept, at
+ * the very time the delete writes. Each pair of row statements is one run.
+ */
+async function deleteClosedNode(
+  options: Readonly<{ connectedLive?: boolean }> = {},
+): Promise<
+  Readonly<{ trace: readonly Observation[]; outcome: "done" | "refused" }>
+> {
+  const { probe } = live(pools);
+  held = undefined;
+  await probe.query(
+    "TRUNCATE typegraph_edge_claims, typegraph_node_uniques, typegraph_edges, typegraph_nodes",
+  );
+  await live(writes).nodes.Post.create({ title: "post" }, { id: POST.id });
+  await live(writes).nodes.Tag.create({ label: "tag" }, { id: TAG_ID });
+  await live(writes).edges.tagged.create(POST, TAG, {});
+  const other = asNodeId<typeof Tag>("other");
+  if (options.connectedLive === true) {
+    await live(writes).nodes.Tag.create({ label: "other" }, { id: other });
+    await live(writes).edges.tagged.create(
+      POST,
+      { kind: "Tag", id: other },
+      {},
+    );
+  }
+  const closedAt = new Date();
+  await probe.query(
+    "UPDATE typegraph_nodes SET deleted_at = $1 WHERE kind = 'Tag' AND id = $2",
+    [closedAt.toISOString(), TAG_ID],
+  );
+  const program: HeldDelete = {
+    rowStatements: 0,
+    finish: createGate(),
+    tombstoned: createGate(),
+  };
+  program.finish.open();
+  held = program;
+  vi.useFakeTimers({ toFake: ["Date"], now: closedAt });
+  let outcome: "done" | "refused";
+  try {
+    outcome = await live(deletes)
+      .nodes.Tag.bulkDelete(
+        options.connectedLive === true ? [TAG_ID, other] : [TAG_ID],
+      )
+      .then(
+        () => "done" as const,
+        (error: unknown) => {
+          if (!(error instanceof RestrictedDeleteError)) throw error;
+          return "refused" as const;
+        },
+      );
+  } finally {
+    vi.useRealTimers();
+    held = undefined;
+  }
+  const { rows } = await probe.query<{ node: string; edge: string }>(
+    `SELECT CASE WHEN node.deleted_at = $1 THEN 'closed' ELSE 'other' END AS node,
+            CASE WHEN edge.deleted_at IS NULL THEN 'live' ELSE 'dead' END AS edge
+     FROM typegraph_nodes AS node, typegraph_edges AS edge
+     WHERE node.id = $2 AND edge.to_id = $2`,
+    [closedAt.toISOString(), TAG_ID],
+  );
+  const row = live(rows[0]);
+  const run = (result: string): readonly Observation[] => [
+    { action: "DeleteStart", state: { ...row, delete: "waiting" } },
+    { action: "DeleteTombstone", state: { ...row, delete: "tombstoned" } },
+    { action: "DeleteFinish", state: { ...row, delete: result } },
+  ];
+  // A second run adds the read that found the closed row, and two statements.
+  const reran = program.rowStatements > 3;
+  return { trace: [...(reran ? run("new") : []), ...run(outcome)], outcome };
+}
+
 function verdictOf(trace: readonly Observation[]): ReturnType<typeof conform> {
   return conform({ root, modules, config, trace: [...trace] });
 }
@@ -434,6 +510,17 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
       } finally {
         dropsRowLock = false;
       }
+    });
+
+    it("does nothing to a node closed at the delete's own time with its edges kept", async () => {
+      const { trace, outcome } = await deleteClosedNode();
+      expect(outcome).toBe("done");
+      expect(verdictOf(trace)).toMatchObject({ status: "conforms" });
+    });
+
+    it("still refuses for a live connected node named beside a closed one", async () => {
+      const { outcome } = await deleteClosedNode({ connectedLive: true });
+      expect(outcome).toBe("refused");
     });
 
     it("conforms for generated schedules", async () => {
