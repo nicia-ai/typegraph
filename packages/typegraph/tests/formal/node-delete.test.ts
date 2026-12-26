@@ -202,6 +202,8 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
   let created = schedule.exists;
   let deletion: Promise<"done" | "refused"> | undefined;
   let edgeState = "none";
+  /** `edgeState` as of the edge write's last recorded step. */
+  let recordedEdge = "none";
   let edgeCommitted: Promise<unknown> | undefined;
   const edgeInserted = createGate();
   const edgeCommit = createGate();
@@ -209,15 +211,22 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
   const parked: Readonly<{ settled: Promise<unknown>; record: () => void }>[] =
     [];
 
-  /** The rows as committed: the state every move leaves is observed outside. */
+  /**
+   * The rows as committed: the state every move leaves is observed outside.
+   * The edge write's own state changes only at its own steps. The commit that
+   * finishes the delete also releases an edge write waiting for it, and either
+   * session's reply can reach this process first.
+   */
   async function observe(action: string, more: object = {}): Promise<void> {
     const { rows } = await probe.query<{ node: string }>(
       `SELECT CASE WHEN deleted_at IS NULL THEN 'live' ELSE 'dead' END AS node
        FROM typegraph_nodes WHERE kind = 'Tag'`,
     );
+    if (action === "EdgeInsert" || action === "EdgeCommit")
+      recordedEdge = edgeState;
     trace.push({
       action,
-      state: { node: rows[0]?.node ?? "absent", edge: edgeState, ...more },
+      state: { node: rows[0]?.node ?? "absent", edge: recordedEdge, ...more },
     });
   }
   async function finishParked(): Promise<void> {
