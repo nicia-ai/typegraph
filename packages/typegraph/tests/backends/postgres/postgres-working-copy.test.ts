@@ -1681,18 +1681,21 @@ describe.runIf(process.env["POSTGRES_URL"])(
         } finally {
           await lockClient.query("ROLLBACK");
         }
-        const otherManager = createPostgresWorkingCopyManager<typeof graph>({
-          control,
-          connect: (names) =>
-            Promise.resolve(
-              createPostgresBackend(drizzle(pool), {
-                tables: createPostgresTables(names),
-              }),
-            ),
-        });
+        // Each upgrade may wait for the other's ALTER TABLE, so neither uses
+        // the short lock timeout the refusal above needs.
+        const upgradingManager = () =>
+          createPostgresWorkingCopyManager<typeof graph>({
+            control,
+            connect: (names) =>
+              Promise.resolve(
+                createPostgresBackend(drizzle(pool), {
+                  tables: createPostgresTables(names),
+                }),
+              ),
+          });
         const inventories = await Promise.all([
-          manager.listUnsealedAllocations(),
-          otherManager.listUnsealedAllocations(),
+          upgradingManager().listUnsealedAllocations(),
+          upgradingManager().listUnsealedAllocations(),
         ]);
         expect(inventories).toEqual([[], []]);
         const column = await pool.query<{ present: boolean }>(
