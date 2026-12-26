@@ -3,6 +3,7 @@ import { type AnyColumn, type Placeholder, type SQL, sql } from "drizzle-orm";
 import { CompilerInvariantError } from "../../../errors";
 import { getDialect } from "../../../query/dialect";
 import { sql as portableSql } from "../../../query/sql-fragment";
+import { groupBy } from "../../../utils/array";
 import { resolveStampedValidityLowerBound } from "../../../utils/date";
 import type {
   AtomicNodeBatchEntry,
@@ -944,6 +945,133 @@ export function buildUpdateNode(
   `;
 }
 
+/** The bound relation a node update reads its members from. */
+type NodeUpdateInput = Readonly<{
+  /** `name (columns) AS (VALUES …)`, for the statement's `WITH`. */
+  definition: SQL;
+  relation: SQL;
+  id: SQL;
+  /** The props the member's row is about to hold. */
+  props: SQL;
+  /** What the member's row held when the update was planned. */
+  preimage: Readonly<{ version: SQL; props: SQL }>;
+}>;
+
+/**
+ * Binds each member of a node update once: its id, the props it is about to
+ * hold, and the version and stored props it was planned from. A statement
+ * reads a member's document from here wherever it needs it, so the document is
+ * serialized, sent and converted by the database one time however many clauses
+ * name it.
+ */
+function nodeUpdateInput(
+  nodes: Tables["nodes"],
+  name: string,
+  entries: readonly Pick<
+    AtomicNodeResolvedUpdateEntry,
+    "id" | "props" | "expectedVersion" | "expectedProps"
+  >[],
+): NodeUpdateInput {
+  const relation = sql`${sql.identifier(name)}`;
+  const columns = {
+    id: sql.identifier("id"),
+    props: sql.identifier("props"),
+    expectedVersion: sql.identifier("expected_version"),
+    expectedProps: sql.identifier("expected_props"),
+  };
+  const rows = entries.map(
+    (entry) =>
+      sql`(${castBoundValueForColumn(nodes.id, entry.id)}, ${castBoundValueForColumn(nodes.props, JSON.stringify(entry.props))}, ${castBoundValueForColumn(nodes.version, entry.expectedVersion)}, ${castBoundValueForColumn(nodes.props, entry.expectedProps)})`,
+  );
+  return {
+    definition: sql`
+      ${relation} (${sql.join(Object.values(columns), sql`, `)}) AS (
+            VALUES ${sql.join(rows, sql`, `)}
+          )
+    `,
+    relation,
+    id: sql`${relation}.${columns.id}`,
+    props: sql`${relation}.${columns.props}`,
+    preimage: {
+      version: sql`${relation}.${columns.expectedVersion}`,
+      props: sql`${relation}.${columns.expectedProps}`,
+    },
+  };
+}
+
+/** The parts of one guarded node update, for a statement to assemble. */
+type GuardedNodeUpdate = Readonly<{
+  first: AtomicNodeResolvedUpdateEntry;
+  input: NodeUpdateInput;
+  /** Defines the relations `update` reads, in order. */
+  relations: readonly SQL[];
+  /** The `UPDATE … RETURNING *`. */
+  update: SQL;
+}>;
+
+function guardedNodeUpdate(
+  tables: Tables,
+  entries: readonly AtomicNodeResolvedUpdateEntry[],
+  timestamp: string,
+  schemaFence: SchemaWriteFenceParams,
+  schemaLockClause: SQL,
+): GuardedNodeUpdate | undefined {
+  const { nodes, schemaVersions } = tables;
+  const first = entries[0];
+  if (first === undefined) return undefined;
+  const input = nodeUpdateInput(nodes, "expected_preimages", entries);
+  const rowPreimage = nodeRowPreimageOperands(nodes);
+  const fence = sql`
+    "schema_fence" AS (
+          SELECT ${schemaVersions.version}
+          FROM ${schemaVersions}
+          WHERE ${schemaVersions.graphId} = ${schemaFence.graphId}
+            AND ${schemaVersions.version} = ${schemaFence.expectedVersion}
+            AND ${schemaVersions.isActive} = TRUE
+          ${schemaLockClause}
+        )
+  `;
+  const update = sql`
+    UPDATE ${nodes}
+    SET ${quotedColumn(nodes.props)} = (
+          SELECT ${input.props}
+          FROM ${input.relation}
+          WHERE ${input.id} = ${nodes.id}
+        ),
+        ${quotedColumn(nodes.updatedAt)} = ${timestamp},
+        ${quotedColumn(nodes.version)} = ${nodes.version} + ${sql.raw(String(NODE_VERSION_INCREMENT))}
+    WHERE ${nodes.graphId} = ${first.graphId}
+      AND ${nodes.kind} = ${first.kind}
+      AND ${nodes.deletedAt} IS NULL
+      AND ${nodes.id} IN (${sql.join(
+        entries.map((entry) => sql`${entry.id}`),
+        sql`, `,
+      )})
+      AND EXISTS (
+        SELECT 1
+        FROM ${input.relation}
+        WHERE ${input.id} = ${nodes.id}
+          AND ${nodePreimagePredicate(input.preimage, rowPreimage)}
+      )
+      AND (
+        SELECT COUNT(*)
+        FROM ${input.relation}
+        CROSS JOIN "schema_fence"
+        WHERE (
+          SELECT COUNT(*)
+          FROM ${nodes}
+          WHERE ${nodes.graphId} = ${first.graphId}
+            AND ${nodes.kind} = ${first.kind}
+            AND ${nodes.id} = ${input.id}
+            AND ${nodes.deletedAt} IS NULL
+            AND ${nodePreimagePredicate(rowPreimage, input.preimage)}
+        ) = 1
+      ) = ${entries.length}
+    RETURNING *
+  `;
+  return { first, input, relations: [input.definition, fence], update };
+}
+
 /**
  * Builds one guarded set update for distinct, live node after-images.
  *
@@ -974,84 +1102,15 @@ export function buildAtomicNodeResolvedUpdateBatch(
   schemaFence: SchemaWriteFenceParams,
   schemaLockClause: SQL,
 ): SQL {
-  const { nodes, schemaVersions } = tables;
-  const first = entries[0];
-  if (first === undefined) return sql`SELECT 1 WHERE FALSE`;
-  const firstPostimage = atomicNodeUpdatePostimage(first, timestamp);
-  const postimages = [
-    firstPostimage,
-    ...entries
-      .slice(1)
-      .map((entry) => atomicNodeUpdatePostimage(entry, timestamp)),
-  ];
-  const propsCases = postimages.map(
-    (postimage) =>
-      sql`WHEN ${postimage.id} THEN ${castBoundValueForColumn(nodes.props, postimage.propsJson)}`,
+  const guarded = guardedNodeUpdate(
+    tables,
+    entries,
+    timestamp,
+    schemaFence,
+    schemaLockClause,
   );
-  const expected = sql.identifier("expected_preimages");
-  const id = sql.identifier("id");
-  const expectedVersion = sql.identifier("expected_version");
-  const expectedProps = sql.identifier("expected_props");
-  // Bound once and joined by both checks below, so the target predicate
-  // costs no bind parameter the count gate did not already bind.
-  const expectedRows = entries.map(
-    (entry) =>
-      sql`(${castBoundValueForColumn(nodes.id, entry.id)}, ${castBoundValueForColumn(nodes.version, entry.expectedVersion)}, ${castBoundValueForColumn(nodes.props, entry.expectedProps)})`,
-  );
-  const rowPreimage = nodeRowPreimageOperands(nodes);
-  const expectedPreimage = {
-    version: sql`${expected}.${expectedVersion}`,
-    props: sql`${expected}.${expectedProps}`,
-  };
-
-  return sql`
-    WITH "schema_fence" AS (
-      SELECT ${schemaVersions.version}
-      FROM ${schemaVersions}
-      WHERE ${schemaVersions.graphId} = ${schemaFence.graphId}
-        AND ${schemaVersions.version} = ${schemaFence.expectedVersion}
-        AND ${schemaVersions.isActive} = TRUE
-      ${schemaLockClause}
-    ),
-    ${expected} (${sql.join([id, expectedVersion, expectedProps], sql`, `)}) AS (
-      VALUES ${sql.join(expectedRows, sql`, `)}
-    )
-    UPDATE ${nodes}
-    SET ${quotedColumn(nodes.props)} = CASE ${nodes.id}
-          ${sql.join(propsCases, sql` `)}
-          ELSE ${nodes.props}
-        END,
-        ${quotedColumn(nodes.updatedAt)} = ${firstPostimage.updatedAt},
-        ${quotedColumn(nodes.version)} = ${nodes.version} + ${sql.raw(String(NODE_VERSION_INCREMENT))}
-    WHERE ${nodes.graphId} = ${first.graphId}
-      AND ${nodes.kind} = ${first.kind}
-      AND ${nodes.deletedAt} IS NULL
-      AND ${nodes.id} IN (${sql.join(
-        entries.map((entry) => sql`${entry.id}`),
-        sql`, `,
-      )})
-      AND EXISTS (
-        SELECT 1
-        FROM ${expected}
-        WHERE ${expected}.${id} = ${nodes.id}
-          AND ${nodePreimagePredicate(expectedPreimage, rowPreimage)}
-      )
-      AND (
-        SELECT COUNT(*)
-        FROM ${expected}
-        CROSS JOIN "schema_fence"
-        WHERE (
-          SELECT COUNT(*)
-          FROM ${nodes}
-          WHERE ${nodes.graphId} = ${first.graphId}
-            AND ${nodes.kind} = ${first.kind}
-            AND ${nodes.id} = ${expected}.${id}
-            AND ${nodes.deletedAt} IS NULL
-            AND ${nodePreimagePredicate(rowPreimage, expectedPreimage)}
-        ) = 1
-      ) = ${entries.length}
-    RETURNING *
-  `;
+  if (guarded === undefined) return sql`SELECT 1 WHERE FALSE`;
+  return sql`WITH ${sql.join([...guarded.relations], sql`, `)} ${guarded.update}`;
 }
 
 /**
@@ -1127,37 +1186,18 @@ export function buildResolvedNodeUpdateBatch(
   const entries = params.entries;
   const first = entries[0];
   if (first === undefined) return sql`SELECT 1 WHERE FALSE`;
-  const expected = sql.identifier("expected_updates");
+  const input = nodeUpdateInput(tables.nodes, "expected_updates", entries);
   const eligible = sql.identifier("eligible_updates");
   const id = sql.identifier("id");
-  const props = sql.identifier("props");
-  const expectedVersion = sql.identifier("expected_version");
-  const expectedProps = sql.identifier("expected_props");
-  const expectedColumns = sql.join(
-    [id, props, expectedVersion, expectedProps],
-    sql`, `,
-  );
-  // The expected version and stored props ride as joined columns rather than
-  // as bound operands: they differ per member.
-  const expectedRows = entries.map(
-    (entry) =>
-      sql`(${castBoundValueForColumn(tables.nodes.id, entry.id)}, ${castBoundValueForColumn(tables.nodes.props, JSON.stringify(entry.props))}, ${castBoundValueForColumn(tables.nodes.version, entry.expectedVersion)}, ${castBoundValueForColumn(tables.nodes.props, entry.expectedProps)})`,
-  );
   const rowPreimage = nodeRowPreimageOperands(tables.nodes);
-  const expectedPreimage = {
-    version: sql`${expected}.${expectedVersion}`,
-    props: sql`${expected}.${expectedProps}`,
-  };
   return sql`
-    WITH ${expected} (${expectedColumns}) AS (
-      VALUES ${sql.join(expectedRows, sql`, `)}
-    ),
+    WITH ${input.definition},
     ${eligible} (${id}) AS (
-      SELECT ${expected}.${id}
+      SELECT ${input.id}
       FROM ${tables.nodes}
-      JOIN ${expected}
-        ON ${tables.nodes.id} = ${expected}.${id}
-       AND ${nodePreimagePredicate(rowPreimage, expectedPreimage)}
+      JOIN ${input.relation}
+        ON ${tables.nodes.id} = ${input.id}
+       AND ${nodePreimagePredicate(rowPreimage, input.preimage)}
       WHERE ${tables.nodes.graphId} = ${first.graphId}
         AND ${tables.nodes.kind} = ${first.kind}
         AND ${tables.nodes.deletedAt} IS NULL
@@ -1166,9 +1206,9 @@ export function buildResolvedNodeUpdateBatch(
     )
     UPDATE ${tables.nodes}
     SET ${quotedColumn(tables.nodes.props)} = (
-          SELECT ${expected}.${props}
-          FROM ${expected}
-          WHERE ${expected}.${id} = ${tables.nodes.id}
+          SELECT ${input.props}
+          FROM ${input.relation}
+          WHERE ${input.id} = ${tables.nodes.id}
         ),
         ${quotedColumn(tables.nodes.updatedAt)} = ${timestamp},
         ${quotedColumn(tables.nodes.version)} = ${tables.nodes.version} + ${sql.raw(String(NODE_VERSION_INCREMENT))}
@@ -1178,9 +1218,9 @@ export function buildResolvedNodeUpdateBatch(
       AND ${tables.nodes.id} IN (SELECT ${id} FROM ${eligible})
       AND EXISTS (
         SELECT 1
-        FROM ${expected}
-        WHERE ${expected}.${id} = ${tables.nodes.id}
-          AND ${nodePreimagePredicate(expectedPreimage, rowPreimage)}
+        FROM ${input.relation}
+        WHERE ${input.id} = ${tables.nodes.id}
+          AND ${nodePreimagePredicate(input.preimage, rowPreimage)}
       )
       AND (SELECT COUNT(*) FROM ${eligible}) = ${entries.length}
     RETURNING *
@@ -1200,10 +1240,8 @@ export function buildResolvedNodeUpdateBatch(
  * assertion protects create-only, update-only, and mixed programs even when a
  * stale fence prevented every row mutation.
  *
- * `returnedRows` names a relation holding what the guarded write returned,
- * for {@link buildVerifiedNodeResolvedUpdate}, which asserts in the statement
- * that writes. The rows are then the write's own, and it returned them only
- * under its schema fence, so neither is read again.
+ * {@link buildVerifiedNodeResolvedUpdate} makes the same assertion inside the
+ * statement that writes.
  */
 export function buildAssertAtomicNodeMutationPostimages(
   tables: Tables,
@@ -1211,16 +1249,17 @@ export function buildAssertAtomicNodeMutationPostimages(
   updates: readonly AtomicNodeResolvedUpdateEntry[],
   timestamp: string,
   schemaFence: SchemaWriteFenceParams,
-  returnedRows?: SQL,
 ): SQL {
   const { nodes, schemaVersions } = tables;
-  const rowColumn = (column: AnyColumn): SQL =>
-    returnedRows === undefined ?
-      sql`${column}`
-    : sql`${returnedRows}.${quotedColumn(column)}`;
   const entries = [
-    ...creates.map((entry) => atomicNodeCreatePostimage(entry, timestamp)),
-    ...updates.map((entry) => atomicNodeUpdatePostimage(entry, timestamp)),
+    ...creates.map((entry) => ({
+      ...atomicNodeCreatePostimage(entry, timestamp),
+      assertsVersion: false,
+    })),
+    ...updates.map((entry) => ({
+      ...atomicNodeUpdatePostimage(entry, timestamp),
+      assertsVersion: true,
+    })),
   ];
   const first = entries[0];
   if (first === undefined) return sql`SELECT 1 WHERE FALSE`;
@@ -1229,82 +1268,72 @@ export function buildAssertAtomicNodeMutationPostimages(
       "An atomic node postimage assertion cannot span graph fences.",
     );
   }
-  const expectedByKind = new Map<
-    string,
-    (
-      | Readonly<{
-          kind: "create";
-          postimage: ReturnType<typeof atomicNodeCreatePostimage>;
-        }>
-      | Readonly<{
-          kind: "update";
-          postimage: ReturnType<typeof atomicNodeUpdatePostimage>;
-        }>
-    )[]
-  >();
-  for (const entry of creates) {
-    const postimage = atomicNodeCreatePostimage(entry, timestamp);
-    const expected = expectedByKind.get(postimage.kind) ?? [];
-    expected.push({ kind: "create", postimage });
-    expectedByKind.set(postimage.kind, expected);
-  }
-  for (const entry of updates) {
-    const postimage = atomicNodeUpdatePostimage(entry, timestamp);
-    const expected = expectedByKind.get(postimage.kind) ?? [];
-    expected.push({ kind: "update", postimage });
-    expectedByKind.set(postimage.kind, expected);
-  }
-  const expectedKinds = [...expectedByKind].map(([kind, expected]) => {
-    const expectedRows = expected.map(
-      ({ kind: operation, postimage }) => sql`
+  const expectedKinds = [
+    ...groupBy(entries, (postimage) => postimage.kind),
+  ].map(([kind, postimages]) => {
+    const expectedRows = postimages.map(
+      (postimage) => sql`
         (
-          ${rowColumn(nodes.id)} = ${postimage.id}
-          AND ${rowColumn(nodes.props)} = ${castBoundValueForColumn(nodes.props, postimage.propsJson)}
+          ${nodes.id} = ${postimage.id}
+          AND ${nodes.props} = ${castBoundValueForColumn(nodes.props, postimage.propsJson)}
           ${
-            operation === "update" ?
-              sql`AND ${rowColumn(nodes.version)} = ${postimage.version}`
+            postimage.assertsVersion ?
+              sql`AND ${nodes.version} = ${postimage.version}`
             : sql.empty()
           }
-          AND ${rowColumn(nodes.updatedAt)} = ${postimage.updatedAt}
+          AND ${nodes.updatedAt} = ${postimage.updatedAt}
         )
       `,
     );
-    return sql`(${rowColumn(nodes.kind)} = ${kind} AND (${sql.join(expectedRows, sql` OR `)}))`;
+    return sql`(${nodes.kind} = ${kind} AND (${sql.join(expectedRows, sql` OR `)}))`;
   });
 
-  // Rows the write itself returned carry its own fence's verdict.
-  const staleFenceRefusal =
-    returnedRows === undefined ?
-      sql`
-        NOT EXISTS (
-          SELECT 1
-          FROM ${schemaVersions}
-          WHERE ${schemaVersions.graphId} = ${schemaFence.graphId}
-            AND ${schemaVersions.version} = ${schemaFence.expectedVersion}
-            AND ${schemaVersions.isActive} = TRUE
-        ) OR
-      `
-    : sql.empty();
+  return refuseIncompleteNodeWrite(
+    nodes,
+    first,
+    timestamp,
+    sql`
+      NOT EXISTS (
+        SELECT 1
+        FROM ${schemaVersions}
+        WHERE ${schemaVersions.graphId} = ${schemaFence.graphId}
+          AND ${schemaVersions.version} = ${schemaFence.expectedVersion}
+          AND ${schemaVersions.isActive} = TRUE
+      ) OR (
+        SELECT COUNT(*)
+        FROM ${nodes}
+        WHERE ${nodes.graphId} = ${schemaFence.graphId}
+          AND ${nodes.deletedAt} IS NULL
+          AND (${sql.join(expectedKinds, sql` OR `)})
+      ) <> ${entries.length}
+    `,
+  );
+}
 
+/**
+ * Raises, and so rolls the submission back, when `incomplete` holds: inserts a
+ * row whose `created_at` is null, which the column refuses. The row names the
+ * write's first member and carries no document.
+ */
+function refuseIncompleteNodeWrite(
+  nodes: Tables["nodes"],
+  member: Readonly<{ graphId: string; kind: string; id: string }>,
+  timestamp: string,
+  incomplete: SQL,
+): SQL {
   return sql`
     INSERT INTO ${nodes} (${nodeColumnList(nodes)})
     SELECT
-      ${first.graphId},
-      ${first.kind},
-      ${first.id},
-      ${castBoundValueForColumn(nodes.props, first.propsJson)},
-      ${first.version},
+      ${member.graphId},
+      ${member.kind},
+      ${member.id},
+      ${castBoundValueForColumn(nodes.props, "{}")},
+      ${sql.raw(String(INITIAL_NODE_VERSION))},
       NULL,
       NULL,
       NULL,
-      ${first.updatedAt}
-    WHERE ${staleFenceRefusal} (
-        SELECT COUNT(*)
-        FROM ${returnedRows ?? nodes}
-        WHERE ${rowColumn(nodes.graphId)} = ${schemaFence.graphId}
-          AND ${rowColumn(nodes.deletedAt)} IS NULL
-          AND (${sql.join(expectedKinds, sql` OR `)})
-      ) <> ${entries.length}
+      ${timestamp}
+    WHERE ${incomplete}
   `;
 }
 
@@ -1389,8 +1418,11 @@ export function buildAssertAtomicNodeProjectionEvidence(
  * as ONE statement: what {@link buildAtomicNodeResolvedUpdateBatch},
  * {@link buildAssertAtomicNodeMutationPostimages} and
  * {@link buildReadAtomicNodeMutationPostimages} do as three, for a program
- * that writes one chunk and nothing else. The first two are the same builders,
- * so the guard and the refusal have one spelling.
+ * that writes one chunk and nothing else. The guard and the refusal keep one
+ * spelling each ({@link guardedNodeUpdate}, {@link refuseIncompleteNodeWrite}).
+ * The assertion compares the rows the write returned, which it returned only
+ * under its schema fence, with the input relation it wrote them from, so each
+ * document is bound once.
  *
  * `undefined` for a dialect that cannot place a write inside a `WITH`
  * ({@link DIALECT_WRITES_IN_CTE}); the program then keeps its statements.
@@ -1404,25 +1436,38 @@ export function buildVerifiedNodeResolvedUpdate(
   schemaLockClause: SQL,
 ): SQL | undefined {
   if (!DIALECT_WRITES_IN_CTE[dialect]) return undefined;
-  return verifiedWriteStatement(
+  const { nodes } = tables;
+  const guarded = guardedNodeUpdate(
     tables,
-    buildAtomicNodeResolvedUpdateBatch(
-      tables,
-      entries,
-      timestamp,
-      schemaFence,
-      schemaLockClause,
-    ),
-    (writtenRows) =>
-      buildAssertAtomicNodeMutationPostimages(
-        tables,
-        [],
-        entries,
-        timestamp,
-        schemaFence,
-        writtenRows,
-      ),
+    entries,
+    timestamp,
+    schemaFence,
+    schemaLockClause,
   );
+  if (guarded === undefined) return undefined;
+  const { first, input, relations, update } = guarded;
+  return verifiedWriteStatement(tables, relations, update, (writtenRows) => {
+    const written = (column: AnyColumn): SQL =>
+      sql`${writtenRows}.${quotedColumn(column)}`;
+    return refuseIncompleteNodeWrite(
+      nodes,
+      first,
+      timestamp,
+      sql`
+        (
+          SELECT COUNT(*)
+          FROM ${writtenRows}
+          JOIN ${input.relation} ON ${written(nodes.id)} = ${input.id}
+          WHERE ${written(nodes.graphId)} = ${first.graphId}
+            AND ${written(nodes.kind)} = ${first.kind}
+            AND ${written(nodes.deletedAt)} IS NULL
+            AND ${written(nodes.props)} = ${input.props}
+            AND ${written(nodes.version)} = ${input.preimage.version} + ${sql.raw(String(NODE_VERSION_INCREMENT))}
+            AND ${written(nodes.updatedAt)} = ${timestamp}
+        ) <> ${entries.length}
+      `,
+    );
+  });
 }
 
 /** Reads the asserted rows only while the same schema fence remains current. */
