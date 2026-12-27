@@ -26,6 +26,7 @@ import {
   type InsertUniqueParams,
   type KeptUniqueClaim,
   type NodeInsertClaim,
+  type NodeRow,
   type UniqueConstraintBackend,
   type UniqueRow,
 } from "../../backend/types";
@@ -1189,6 +1190,28 @@ export type NodeClaimTransition = Readonly<{
     | Readonly<{ restores: true }>
     | Readonly<{ restores: false; storedProps: Record<string, unknown> }>
   );
+
+/**
+ * THE claim transition one existing row's update owes, read off the row: a
+ * tombstone being restored owes a create's claims, a live row its uniqueness
+ * claims. Stated once by the caller that read the row, and handed to the
+ * update itself and to a batch that judges several updates before writing any
+ * of them, so the two cannot read a row differently. `props` are the props the
+ * row is about to hold, which the claim keys are derived from. `storedProps`
+ * are `existing.props` parsed: a live row carries them, so the transition compares the key the row holds with the key it is
+ * about to hold, both rendered by the key owner (see
+ * {@link NodeClaimTransition}).
+ */
+export function nodeClaimTransition(
+  existing: NodeRow,
+  storedProps: Record<string, unknown>,
+  props: Record<string, unknown>,
+  constraints: readonly UniqueConstraint[],
+): NodeClaimTransition {
+  const target = { kind: existing.kind, id: existing.id, props, constraints };
+  if (existing.deleted_at !== undefined) return { ...target, restores: true };
+  return { ...target, restores: false, storedProps };
+}
 
 /**
  * The constraints whose claims a transition moves: every one for a restored

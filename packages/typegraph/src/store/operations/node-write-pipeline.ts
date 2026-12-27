@@ -58,7 +58,6 @@ import {
   type NodeClaimTransition,
   planNodeClaimTransition,
   releaseNodeClaims,
-  type UniquenessUpdatePlan,
   withNodeClaimTransition,
   withNodeCreateClaimsBatch,
 } from "../claims/node-claims";
@@ -661,10 +660,6 @@ export async function applyNodeInsertSyncFansBatch(
   }
 }
 
-function parseRowProps(row: NodeRow): Record<string, unknown> {
-  return rowPropsToObject(row.props);
-}
-
 /**
  * The claims the node's row holds once its row-bound write missed, read
  * from the frame's own transaction target rather than the handle the write
@@ -690,7 +685,7 @@ function claimsTheRowHolds(
       ctx.registry,
       kind,
       id,
-      parseRowProps(current),
+      rowPropsToObject(current.props),
       uniqueConstraints,
       "resurrect",
     );
@@ -707,55 +702,6 @@ function claimsTheRowHolds(
 export type NodeUpdateTarget =
   | Readonly<{ existing: LiveNodeRow; clearDeleted?: false }>
   | Readonly<{ existing: NodeRow; clearDeleted: true }>;
-
-/**
- * Decides a node update's uniqueness transition, writing nothing: the row's
- * own facts handed to {@link planNodeClaimTransition}, which owns the two
- * shapes (a live row's diff, a restored tombstone's re-reservation).
- */
-function planNodeUpdateUniqueness(
-  ctx: NodeWriteContext,
-  args: Readonly<{
-    existing: NodeRow;
-    validatedProps: Record<string, unknown>;
-    uniqueConstraints: readonly UniqueConstraint[];
-  }>,
-  backend: Backend,
-): Promise<UniquenessUpdatePlan> {
-  return planNodeClaimTransition(
-    uniquenessContext(ctx, backend),
-    nodeClaimTransition(
-      args.existing,
-      args.validatedProps,
-      args.uniqueConstraints,
-    ),
-  );
-}
-
-/**
- * THE claim transition one existing row's update owes, read off the row: a
- * tombstone being restored owes a create's claims, a live row its uniqueness
- * claims. Shared by the update itself and by a batch that judges several
- * updates before writing any of them, so the two cannot read a row
- * differently. `props` are the props the row is about to hold, which the
- * claim keys are derived from. A live row carries its stored props as read
- * back, so the transition compares the key the row holds with the key it is
- * about to hold, both rendered by the key owner (see
- * {@link NodeClaimTransition}).
- */
-export function nodeClaimTransition(
-  existing: NodeRow,
-  props: Record<string, unknown>,
-  constraints: readonly UniqueConstraint[],
-): NodeClaimTransition {
-  const target = { kind: existing.kind, id: existing.id, props, constraints };
-  if (existing.deleted_at !== undefined) return { ...target, restores: true };
-  return {
-    ...target,
-    restores: false,
-    storedProps: parseRowProps(existing),
-  };
-}
 
 /**
  * Applies a node update: uniqueness maintenance (diff-based for a live row;
@@ -781,8 +727,8 @@ export async function applyNodeUpdate(
   ctx: NodeWriteContext,
   args: Readonly<{
     schema: z.ZodType;
-    validatedProps: Record<string, unknown>;
-    uniqueConstraints: readonly UniqueConstraint[];
+    /** The props to write and the claims they move; {@link nodeClaimTransition}. */
+    claimTransition: NodeClaimTransition;
     validFrom?: string | null;
     validTo?: string;
     clearValidTo?: true;
@@ -793,30 +739,21 @@ export async function applyNodeUpdate(
   backend: Backend,
 ): Promise<NodeRow> {
   const { kind, id } = args.existing;
+  const { props, constraints } = args.claimTransition;
   // What the write states of the row the plan below is read off; refused here,
   // before the plan's probes, on a backend that cannot apply it, or that
   // cannot hold the read a claim-dependent update is decided from.
   const precondition = nodeRowPrecondition(
     backend,
     args.existing,
-    nodeUpdateClaimReads(
-      ctx.graphId,
-      ctx.registry,
-      kind,
-      args.uniqueConstraints,
-    ),
+    nodeUpdateClaimReads(ctx.graphId, ctx.registry, kind, constraints),
   );
 
   // Read-only phase: decide the sidecar changes, refuse a conflict, write
   // nothing.
-  const plan = await planNodeUpdateUniqueness(
-    ctx,
-    {
-      existing: args.existing,
-      validatedProps: args.validatedProps,
-      uniqueConstraints: args.uniqueConstraints,
-    },
-    backend,
+  const plan = await planNodeClaimTransition(
+    uniquenessContext(ctx, backend),
+    args.claimTransition,
   );
 
   const updateParams: {
@@ -832,7 +769,7 @@ export async function applyNodeUpdate(
     graphId: ctx.graphId,
     kind,
     id,
-    props: args.validatedProps,
+    props,
     incrementVersion: true,
   };
   if (args.validFrom !== undefined) updateParams.validFrom = args.validFrom;
@@ -859,13 +796,13 @@ export async function applyNodeUpdate(
         : { validTo: args.validTo }),
       });
     },
-    claimsTheRowHolds(ctx, kind, id, args.uniqueConstraints),
+    claimsTheRowHolds(ctx, kind, id, constraints),
   );
   assertRowVersionHonored(ctx.operation, args.existing, row);
 
   const syncContext = nodeSyncContext(ctx, kind, id, backend);
-  await syncEmbeddings(syncContext, args.schema, args.validatedProps);
-  await syncFulltext(syncContext, args.schema, args.validatedProps);
+  await syncEmbeddings(syncContext, args.schema, props);
+  await syncFulltext(syncContext, args.schema, props);
 
   return row;
 }
@@ -1072,7 +1009,7 @@ export async function applyNodeResurrect(
       args.uniqueConstraints,
     ),
   );
-  const props = parseRowProps(args.existing);
+  const props = rowPropsToObject(args.existing.props);
   // One unit, exactly as `applyNodeUpdate`, and for the same reason: the
   // resurrecting UPDATE carries `deleted_at IS NOT NULL`, so a peer that revived
   // this tombstone first makes it match zero rows — and the reservations that

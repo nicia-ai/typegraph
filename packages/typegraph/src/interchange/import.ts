@@ -141,6 +141,7 @@ import {
 import {
   checkUniquenessConstraints,
   type NodeClaimItem,
+  nodeClaimTransition,
   planNodeCreateClaims,
 } from "../store/claims/node-claims";
 import {
@@ -2820,8 +2821,12 @@ async function updateImportedNode(
             {
               existing: args.existing,
               schema: args.schema,
-              validatedProps: args.validatedProps,
-              uniqueConstraints: args.uniqueConstraints,
+              claimTransition: nodeClaimTransition(
+                args.existing,
+                rowPropsToObject(args.existing.props),
+                args.validatedProps,
+                args.uniqueConstraints,
+              ),
               ...(node.validTo !== undefined && { validTo: node.validTo }),
             },
             { validityLowerBound: args.windowFence },

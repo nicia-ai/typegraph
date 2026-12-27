@@ -292,6 +292,7 @@ describe("fused atomic programs against their separate statements", () => {
     const [separate, one] = await nodeUpdate(input, (entries) =>
       verifiedWriteStatement(
         tables,
+        [],
         buildAtomicNodeResolvedUpdateBatch(
           tables,
           entries,

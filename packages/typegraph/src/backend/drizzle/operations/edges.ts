@@ -12,7 +12,6 @@ import {
   resolveStampedValidityLowerBound,
   resolveStatedValidityLowerBound,
 } from "../../../utils/date";
-import { requireDefined } from "../../../utils/presence";
 import { ENDPOINT_LOCK_REFUSAL } from "../../../utils/sql-errors";
 import type {
   AtomicEdgeConvergenceEntry,
@@ -122,7 +121,6 @@ function atomicEdgeUpdatePostimage(
     fromId: existing.from_id,
     toKind: existing.to_kind,
     toId: existing.to_id,
-    propsJson: JSON.stringify(entry.props),
     matchIdentityName: existing.match_identity_name,
     matchIdentityKey: existing.match_identity_key,
     storedLowerBound: existing.valid_from,
@@ -1899,28 +1897,39 @@ export function buildUpdateEdge(
   `;
 }
 
-/** One guarded set update for distinct, live edge after-images. */
-export function buildAtomicEdgeResolvedUpdateBatch(
+/** The parts of one guarded edge update, for a statement to assemble. */
+type GuardedEdgeUpdate = Readonly<{
+  /** Defines the relations `update` and `propsOf` read, in order. */
+  relations: readonly SQL[];
+  /** The `UPDATE … RETURNING *`. */
+  update: SQL;
+  /** The props the member named by an edge id is about to hold. */
+  propsOf: (id: SQL) => SQL;
+}>;
+
+function guardedEdgeUpdate(
   tables: Tables,
   entries: readonly AtomicEdgeResolvedUpdateEntry[],
   timestamp: string,
   schemaFence: SchemaWriteFenceParams,
   schemaLockClause: SQL,
-): SQL {
+): GuardedEdgeUpdate | undefined {
   const { edges, schemaVersions } = tables;
   const first = entries[0];
-  if (first === undefined) return sql`SELECT 1 WHERE FALSE`;
-  const firstPostimage = atomicEdgeUpdatePostimage(first, timestamp);
-  const postimages = [
-    firstPostimage,
-    ...entries
-      .slice(1)
-      .map((entry) => atomicEdgeUpdatePostimage(entry, timestamp)),
-  ];
-  const propsCases = postimages.map(
-    (postimage) =>
-      sql`WHEN ${postimage.id} THEN ${castBoundValueForColumn(edges.props, postimage.propsJson)}`,
+  if (first === undefined) return undefined;
+  // Each document is bound here once, however many clauses read it.
+  const input = sql`${sql.identifier("edge_postimages")}`;
+  const inputRows = entries.map(
+    (entry) =>
+      sql`(${castBoundValueForColumn(edges.id, entry.existing.id)}, ${castBoundValueForColumn(edges.props, JSON.stringify(entry.props))})`,
   );
+  const inputDefinition = sql`
+    ${input} ("id", "props") AS (
+          VALUES ${sql.join(inputRows, sql`, `)}
+        )
+  `;
+  const propsOf = (id: SQL): SQL =>
+    sql`(SELECT ${input}."props" FROM ${input} WHERE ${input}."id" = ${id})`;
   const expectedRows = entries.map((entry) => {
     const existing = entry.existing;
     return sql`
@@ -1939,21 +1948,20 @@ export function buildAtomicEdgeResolvedUpdateBatch(
     `;
   });
 
-  return sql`
-    WITH "schema_fence" AS (
-      SELECT ${schemaVersions.version}
-      FROM ${schemaVersions}
-      WHERE ${schemaVersions.graphId} = ${schemaFence.graphId}
-        AND ${schemaVersions.version} = ${schemaFence.expectedVersion}
-        AND ${schemaVersions.isActive} = TRUE
-      ${schemaLockClause}
-    )
+  const fence = sql`
+    "schema_fence" AS (
+          SELECT ${schemaVersions.version}
+          FROM ${schemaVersions}
+          WHERE ${schemaVersions.graphId} = ${schemaFence.graphId}
+            AND ${schemaVersions.version} = ${schemaFence.expectedVersion}
+            AND ${schemaVersions.isActive} = TRUE
+          ${schemaLockClause}
+        )
+  `;
+  const update = sql`
     UPDATE ${edges}
-    SET ${quotedColumn(edges.props)} = CASE ${edges.id}
-          ${sql.join(propsCases, sql` `)}
-          ELSE ${edges.props}
-        END,
-        ${quotedColumn(edges.updatedAt)} = ${firstPostimage.updatedAt}
+    SET ${quotedColumn(edges.props)} = ${propsOf(sql`${edges.id}`)},
+        ${quotedColumn(edges.updatedAt)} = ${timestamp}
     WHERE ${edges.graphId} = ${first.existing.graph_id}
       AND ${edges.kind} = ${first.existing.kind}
       AND ${edges.deletedAt} IS NULL
@@ -1971,15 +1979,36 @@ export function buildAtomicEdgeResolvedUpdateBatch(
       ) = ${entries.length}
     RETURNING *
   `;
+  return { relations: [inputDefinition, fence], update, propsOf };
+}
+
+/** One guarded set update for distinct, live edge after-images. */
+export function buildAtomicEdgeResolvedUpdateBatch(
+  tables: Tables,
+  entries: readonly AtomicEdgeResolvedUpdateEntry[],
+  timestamp: string,
+  schemaFence: SchemaWriteFenceParams,
+  schemaLockClause: SQL,
+): SQL {
+  const guarded = guardedEdgeUpdate(
+    tables,
+    entries,
+    timestamp,
+    schemaFence,
+    schemaLockClause,
+  );
+  if (guarded === undefined) return sql`SELECT 1 WHERE FALSE`;
+  return sql`WITH ${sql.join([...guarded.relations], sql`, `)} ${guarded.update}`;
 }
 
 /**
  * Terminal database assertion for an atomic resolved edge mutation set.
  * A missing guarded postimage turns the refusal row's NOT NULL kind into the
  * rollback sentinel; its duplicate primary key independently refuses the row
- * when the first input still exists. A stale schema fence is diagnosed by the
- * Store after the same sentinel rolls the program back. `returnedRows` is the
- * one {@link buildVerifiedEdgeResolvedUpdate} asserts over, as for nodes.
+ * when the first input still exists, and it carries no document. A stale schema fence is diagnosed by the
+ * Store after the same sentinel rolls the program back. `returned` is what
+ * {@link buildVerifiedEdgeResolvedUpdate} asserts over: the rows its own write
+ * returned, against the documents that write was given.
  */
 export function buildAssertAtomicEdgeMutationPostimages(
   tables: Tables,
@@ -1987,26 +2016,30 @@ export function buildAssertAtomicEdgeMutationPostimages(
   updates: readonly AtomicEdgeResolvedUpdateEntry[],
   timestamp: string,
   schemaFence: SchemaWriteFenceParams,
-  returnedRows?: SQL,
+  returned?: Readonly<{ rows: SQL; propsOf: GuardedEdgeUpdate["propsOf"] }>,
 ): SQL {
   const { edges, schemaVersions } = tables;
   const rowColumn = (column: AnyColumn): SQL =>
-    returnedRows === undefined ?
+    returned === undefined ?
       sql`${column}`
-    : sql`${returnedRows}.${quotedColumn(column)}`;
-  const firstCreate = creates[0];
-  const firstUpdate = updates[0];
-  if (firstCreate === undefined && firstUpdate === undefined) {
-    return sql`SELECT 1 WHERE FALSE`;
-  }
-  const first =
-    firstCreate === undefined ?
-      atomicEdgeUpdatePostimage(requireDefined(firstUpdate), timestamp)
-    : atomicEdgeCreatePostimage(firstCreate, timestamp);
+    : sql`${returned.rows}.${quotedColumn(column)}`;
+  const boundProps = (propsJson: string): SQL =>
+    castBoundValueForColumn(edges.props, propsJson);
   const entries = [
-    ...creates.map((params) => atomicEdgeCreatePostimage(params, timestamp)),
-    ...updates.map((entry) => atomicEdgeUpdatePostimage(entry, timestamp)),
+    ...creates.map((params) => {
+      const postimage = atomicEdgeCreatePostimage(params, timestamp);
+      return { ...postimage, props: boundProps(postimage.propsJson) };
+    }),
+    ...updates.map((entry) => ({
+      ...atomicEdgeUpdatePostimage(entry, timestamp),
+      props:
+        returned === undefined ?
+          boundProps(JSON.stringify(entry.props))
+        : returned.propsOf(sql`${entry.existing.id}`),
+    })),
   ];
+  const first = entries[0];
+  if (first === undefined) return sql`SELECT 1 WHERE FALSE`;
   const expectedRows = entries.map(
     (entry) => sql`
       (
@@ -2016,7 +2049,7 @@ export function buildAssertAtomicEdgeMutationPostimages(
             AND ${rowColumn(edges.fromId)} = ${entry.fromId}
             AND ${rowColumn(edges.toKind)} = ${entry.toKind}
             AND ${rowColumn(edges.toId)} = ${entry.toId}
-            AND ${rowColumn(edges.props)} = ${castBoundValueForColumn(edges.props, entry.propsJson)}
+            AND ${rowColumn(edges.props)} = ${entry.props}
             AND ${rowColumn(edges.updatedAt)} = ${entry.updatedAt}
           )
     `,
@@ -2024,7 +2057,7 @@ export function buildAssertAtomicEdgeMutationPostimages(
 
   // Rows the write itself returned carry its own fence's verdict.
   const staleFenceRefusal =
-    returnedRows === undefined ?
+    returned === undefined ?
       sql`
         NOT EXISTS (
           SELECT 1
@@ -2046,7 +2079,7 @@ export function buildAssertAtomicEdgeMutationPostimages(
       ${first.fromId},
       ${first.toKind},
       ${first.toId},
-      ${castBoundValueForColumn(edges.props, first.propsJson)},
+      ${castBoundValueForColumn(edges.props, "{}")},
       ${sqlNull(first.matchIdentityName)},
       ${sqlNull(first.matchIdentityKey)},
       ${castBoundValueForColumn(edges.validFrom, sqlNull(first.storedLowerBound))},
@@ -2055,7 +2088,7 @@ export function buildAssertAtomicEdgeMutationPostimages(
       ${castBoundValueForColumn(edges.updatedAt, first.updatedAt)}
     WHERE ${staleFenceRefusal} (
         SELECT COUNT(*)
-        FROM ${returnedRows ?? edges}
+        FROM ${returned?.rows ?? edges}
         WHERE ${rowColumn(edges.graphId)} = ${first.graphId}
           AND ${rowColumn(edges.deletedAt)} IS NULL
           AND (${sql.join(expectedRows, sql` OR `)})
@@ -2076,22 +2109,23 @@ export function buildVerifiedEdgeResolvedUpdate(
   schemaLockClause: SQL,
 ): SQL | undefined {
   if (!DIALECT_WRITES_IN_CTE[dialect]) return undefined;
-  return verifiedWriteStatement(
+  const guarded = guardedEdgeUpdate(
     tables,
-    buildAtomicEdgeResolvedUpdateBatch(
-      tables,
-      entries,
-      timestamp,
-      schemaFence,
-      schemaLockClause,
-    ),
-    (writtenRows) => buildAssertAtomicEdgeMutationPostimages(
+    entries,
+    timestamp,
+    schemaFence,
+    schemaLockClause,
+  );
+  if (guarded === undefined) return undefined;
+  const { relations, update, propsOf } = guarded;
+  return verifiedWriteStatement(tables, relations, update, (writtenRows) =>
+    buildAssertAtomicEdgeMutationPostimages(
       tables,
       [],
       entries,
       timestamp,
       schemaFence,
-      writtenRows,
+      { rows: writtenRows, propsOf },
     ),
   );
 }

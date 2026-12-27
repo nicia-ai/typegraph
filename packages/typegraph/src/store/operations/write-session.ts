@@ -95,6 +95,7 @@ import {
 import {
   checkUniquenessConstraints,
   type NodeClaimItem,
+  type NodeClaimTransition,
   type NodeCreateClaimPlan,
   planNodeCreateClaims,
   refuseNodeCreateClaimError,
@@ -361,8 +362,8 @@ function assertClaimFreeInsertIfAbsentWork(
  */
 type NodeUpdateWork = Readonly<{
   schema: z.ZodType;
-  validatedProps: Record<string, unknown>;
-  uniqueConstraints: readonly UniqueConstraint[];
+  /** The props to write and the claims they move; `nodeClaimTransition`. */
+  claimTransition: NodeClaimTransition;
   validFrom?: string | null;
   /**
    * The window end this update states, and the flag that clears one. Declared as

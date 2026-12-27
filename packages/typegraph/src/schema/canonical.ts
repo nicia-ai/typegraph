@@ -58,5 +58,49 @@ export function canonicalJson(value: unknown): string {
  * may or may not be the desired semantics depending on context.
  */
 export function canonicalEqual(a: unknown, b: unknown): boolean {
-  return canonicalJson(a) === canonicalJson(b);
+  return isSameJson(a, b) || canonicalJson(a) === canonicalJson(b);
+}
+
+/**
+ * Whether `a` and `b` are plain JSON values that serialize alike, decided
+ * without serializing them. `false` means "not decided here": a value
+ * `JSON.stringify` converts (a `Date`, `NaN`, an absent or `undefined`
+ * member) is left to the canonical text, which stays the definition of
+ * equality.
+ */
+function isSameJson(a: unknown, b: unknown): boolean {
+  if (typeof a !== "object" || typeof b !== "object")
+    return a === b && isJsonScalar(a);
+  if (a === null || b === null) return a === b;
+  if (Array.isArray(a)) {
+    // `entries()` visits a hole, which serializes as `null`; `every` skips it.
+    return (
+      Array.isArray(b) &&
+      a.length === b.length &&
+      [...a.entries()].every(([index, item]) => isSameJson(item, b[index]))
+    );
+  }
+  if (!isPlainRecord(a) || !isPlainRecord(b)) return false;
+  const keys = Object.keys(a);
+  return (
+    keys.length === Object.keys(b).length &&
+    keys.every((key) => Object.hasOwn(b, key) && isSameJson(a[key], b[key]))
+  );
+}
+
+function isJsonScalar(value: unknown): boolean {
+  return (
+    typeof value === "string" ||
+    typeof value === "number" ||
+    typeof value === "boolean"
+  );
+}
+
+/** An object `JSON.stringify` reads by its own keys alone. */
+function isPlainRecord(value: object): value is Record<string, unknown> {
+  const prototype: unknown = Object.getPrototypeOf(value);
+  return (
+    (prototype === Object.prototype || prototype === null) &&
+    !("toJSON" in value)
+  );
 }

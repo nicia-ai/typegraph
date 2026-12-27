@@ -189,6 +189,7 @@ import {
   type NodeClaimItem,
   nodeClaimKeySchema,
   type NodeClaimTransition,
+  nodeClaimTransition,
   type NodeCreateClaimPlan,
   planNodeCreateClaims,
   probeUniqueKey,
@@ -356,7 +357,6 @@ import {
   assertNodeSetUpdateSidecars,
   decideNodeDeleteBehavior,
   judgeNodeDeleteBehavior,
-  nodeClaimTransition,
   type NodeDeleteMode,
   type NodeDeletePolicy,
   type NodeDeleteRequest,
@@ -1431,7 +1431,7 @@ export function createNodeBatchValidationSeams(
       graph_id: params.graphId,
       kind: params.kind,
       id: params.id,
-      props: JSON.stringify(params.props),
+      props: params.props,
       version: 1,
       // The simulated cached row only needs a NodeRow-shaped valid_from
       // (string | undefined, never null) for existence/uniqueness checks,
@@ -2095,10 +2095,9 @@ type NodeUpdateExecutionOptions = Readonly<{
 /**
  * One node update with every verdict its own preparation reaches and no
  * statement issued: the row's presence, the merged props, the window verdict
- * and the fence it hands the statement. The uniqueness transition is not
- * judged here — the write plans it ({@link nodeClaimTransition}, the same
- * owner `claimTransition` is read from) — so a frame preparing several
- * updates judges their transitions together.
+ * and the fence it hands the statement. The uniqueness transition is stated
+ * here (`work.claimTransition`) and judged by the write, so a frame preparing
+ * several updates judges their transitions together.
  *
  * `rowAfter` is the row as the write leaves it, which a frame preparing
  * several writes judges the next one against ({@link prepareNodeUpdateSet}).
@@ -2106,7 +2105,6 @@ type NodeUpdateExecutionOptions = Readonly<{
 type NodeUpdatePrepared = Readonly<{
   work: Parameters<NodeWriteSession["reviseNode"]>[0];
   fences: NodeUpdateFences;
-  claimTransition: NodeClaimTransition;
   rowAfter: BackendNodeRow;
 }>;
 
@@ -2156,11 +2154,12 @@ async function prepareNodeUpdate<G extends GraphDef>(
     (await lockNodeRow(target, ctx.graphId, kind, id, "update"));
   if (!existing) throw new NodeNotFoundError(kind, id);
 
-  const { registration, validatedProps } =
+  const { registration, existingProps, validatedProps } =
     options?.replacementProps === undefined ?
       resolveNodeUpdateProps(ctx, existing, input.props)
     : {
         registration: getNodeRegistration(ctx.graph, kind),
+        existingProps: rowPropsToObject(existing.props),
         validatedProps: options.replacementProps,
       };
   const nodeKind = registration.type;
@@ -2226,10 +2225,15 @@ async function prepareNodeUpdate<G extends GraphDef>(
     validTo,
   );
 
+  const claimTransition = nodeClaimTransition(
+    existing,
+    existingProps,
+    validatedProps,
+    registration.unique ?? [],
+  );
   const shared = {
     schema: nodeKind.schema,
-    validatedProps,
-    uniqueConstraints: registration.unique ?? [],
+    claimTransition,
     ...(validTo !== undefined && { validTo }),
     ...(input.clearValidTo === true && { clearValidTo: true as const }),
   };
@@ -2248,11 +2252,6 @@ async function prepareNodeUpdate<G extends GraphDef>(
   const fences: NodeUpdateFences = {
     validityLowerBound: windowVerdict.storedLowerBoundFence,
   };
-  const claimTransition = nodeClaimTransition(
-    existing,
-    validatedProps,
-    shared.uniqueConstraints,
-  );
   const validToAfter =
     resurrectionInstant === undefined ?
       validityEndAfterMutation(
@@ -2309,7 +2308,6 @@ async function prepareNodeUpdate<G extends GraphDef>(
         validFrom: resurrectionBound ?? null,
       },
       fences,
-      claimTransition,
       rowAfter,
     };
   }
@@ -2326,7 +2324,6 @@ async function prepareNodeUpdate<G extends GraphDef>(
       ...(validFrom !== undefined && { validFrom }),
     },
     fences,
-    claimTransition,
     rowAfter,
   };
 }
@@ -2618,7 +2615,7 @@ async function prepareNodeUpdateSet<G extends GraphDef>(
         );
       withdrawWindowEndNote();
     }
-    transitions.push(update.claimTransition);
+    transitions.push(update.work.claimTransition);
     projected.set(nodeRefKey(ref), update.rowAfter);
     prepared.push({
       prepared: update,
@@ -3880,8 +3877,12 @@ async function resurrectPreparedNodeOnce<G extends GraphDef>(
         existing: current,
         clearDeleted: true,
         schema: prepared.nodeKind.schema,
-        validatedProps: prepared.validatedProps,
-        uniqueConstraints: prepared.uniqueConstraints,
+        claimTransition: nodeClaimTransition(
+          current,
+          rowPropsToObject(current.props),
+          prepared.validatedProps,
+          prepared.uniqueConstraints,
+        ),
         // The decision itself, never an absence — see the same spelling on
         // `performNodeUpdate`'s resurrection leg.
         // eslint-disable-next-line unicorn/no-null -- `validFrom: null` means "store NULL"; omitting the key means "decide for me", and this path has already decided. See UpdateNodeParams.validFrom.
@@ -5531,10 +5532,15 @@ async function assertGetOrCreateBatchApplicable<G extends GraphDef>(
           });
         }
         if (leg.leg === "revise") {
-          const { registration, validatedProps: nextProps } =
+          const { registration, existingProps, validatedProps } =
             resolveNodeUpdateProps(ctx, current, updateProps);
           transitions.push(
-            nodeClaimTransition(current, nextProps, registration.unique ?? []),
+            nodeClaimTransition(
+              current,
+              existingProps,
+              validatedProps,
+              registration.unique ?? [],
+            ),
           );
         }
       }
