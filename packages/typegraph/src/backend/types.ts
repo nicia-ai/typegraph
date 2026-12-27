@@ -4056,10 +4056,18 @@ export type GraphBackend = Readonly<{
    * - SQLite runs `ANALYZE`, which populates `sqlite_stat1`
    * - PostgreSQL runs `ANALYZE` on the TypeGraph-managed tables
    *
+   * `relations` names the ones a caller knows are stale, so an
+   * implementation can leave the others alone. It is a lower bound: covering
+   * more, up to every relation, also honors it. Without it every
+   * TypeGraph-managed relation is refreshed.
+   *
    * Safe to call at any time; costs a few tens of milliseconds on the
    * sizes this library is designed for.
    */
-  refreshStatistics: (this: void) => Promise<void>;
+  refreshStatistics: (
+    this: void,
+    relations?: readonly StatisticsRelation[],
+  ) => Promise<void>;
 
   /**
    * Runs an intentionally trusted, all-or-nothing initial import.
@@ -4424,6 +4432,15 @@ export type RawStatementExecutionBackend = Pick<
   GraphBackend,
   "executeStatement" | "executeTemporaryStatement" | "executeDdl"
 >;
+
+/** A relation a write can leave with stale planner statistics. */
+export type StatisticsRelation =
+  | "nodes"
+  | "edges"
+  | "uniques"
+  | "fulltext"
+  | "recordedNodes"
+  | "recordedEdges";
 
 export type BackendMaintenance = Pick<GraphBackend, "refreshStatistics">;
 

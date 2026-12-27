@@ -341,6 +341,7 @@ import {
   type SqliteTables,
   tables as defaultTables,
 } from "./schema/sqlite";
+import { analyzedTables } from "./statistics-relations";
 import {
   analyzeImportedTables,
   assertTrustedImportDatabaseEmpty,
@@ -1998,27 +1999,6 @@ export function buildSqliteEngineProfile(
     kindRemovals: getTableName(tables.kindRemovals),
     reconciliationMarkers: getTableName(tables.reconciliationMarkers),
   } satisfies ResolvedSqlTableNames;
-  // refreshStatistics() scopes ANALYZE to these — matching the Postgres
-  // backend, which never touches unrelated tables sharing the database.
-  // The recorded and identity relations are ANALYZEd separately under a
-  // missing-table guard: a schema created before recorded-time history or
-  // Operational Identity landed (bring-your-own-connection, no DDL re-run)
-  // has no recorded_* / identity_* tables.
-  const coreAnalyzeTables = [
-    tableNames.nodes,
-    tableNames.edges,
-    tableNames.uniques,
-    ...(fulltextStrategy === undefined ? [] : [tableNames.fulltext]),
-  ];
-  const guardedAnalyzeTables = [
-    tableNames.recordedNodes,
-    tableNames.recordedEdges,
-    tableNames.recordedClock,
-    tableNames.recordedIdentityAssertions,
-    tableNames.identityAssertions,
-    tableNames.identityClosure,
-    tableNames.identitySeparation,
-  ] as const;
   const operationStrategy = createSqliteOperationStrategy(
     tables,
     fulltextStrategy,
@@ -3367,7 +3347,7 @@ export function buildSqliteEngineProfile(
       },
 
       maintenance: {
-        async refreshStatistics(): Promise<void> {
+        async refreshStatistics(relations): Promise<void> {
           // Straight through `db`: over a caller's transaction object,
           // refused while another call's savepoint unit is open on it.
           const refusal = sqliteRootStatementRefusal(db, serializedResource);
@@ -3396,7 +3376,12 @@ export function buildSqliteEngineProfile(
             // which workerd permits, but keep every unexpected failure loud.
             if (!isSqliteNotAuthorizedError(error)) throw error;
           }
-          for (const tableName of coreAnalyzeTables) {
+          const { core, optional } = analyzedTables(
+            tableNames,
+            fulltextStrategy !== undefined,
+            relations,
+          );
+          for (const tableName of core) {
             await handleDispatch.run(
               portableSql`ANALYZE ${portableSql.identifier(tableName)}`,
             );
@@ -3405,7 +3390,7 @@ export function buildSqliteEngineProfile(
           // created before recorded-time history or Operational Identity landed
           // (bring-your-own-connection, no DDL re-run); ANALYZE on a missing
           // table errors, so skip those.
-          for (const tableName of guardedAnalyzeTables) {
+          for (const tableName of optional) {
             try {
               await handleDispatch.run(
                 portableSql`ANALYZE ${portableSql.identifier(tableName)}`,

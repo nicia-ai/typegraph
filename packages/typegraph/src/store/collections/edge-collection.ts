@@ -801,7 +801,10 @@ export function createEdgeCollection<
       const batchInputs = mapBulkEdgeInputs(kind, items);
       return runWrite("bulkCreate", [items], async (call) => {
         const results = await operations.executeCreateBatch(batchInputs, call);
-        await operations.maybeRefreshStatisticsAfterBulk?.(results.length);
+        await operations.maybeRefreshStatisticsAfterBulk?.(
+          kind,
+          results.length,
+        );
         return narrowEdges<E>(results);
       });
     },
@@ -1141,7 +1144,7 @@ export function createEdgeCollection<
         // autocommit bulk write. Coalesced items wrote nothing, so only real
         // mutations count toward the threshold. A no-op inside a caller
         // transaction (the hook is intentionally undefined there).
-        await operations.maybeRefreshStatisticsAfterBulk?.(mutations);
+        await operations.maybeRefreshStatisticsAfterBulk?.(kind, mutations);
         return results;
       });
     },
@@ -1162,7 +1165,10 @@ export function createEdgeCollection<
       const batchInputs = mapBulkEdgeInputs(kind, items);
       return runWrite("bulkInsert", [items], async (call) => {
         await operations.executeCreateNoReturnBatch(batchInputs, call);
-        await operations.maybeRefreshStatisticsAfterBulk?.(batchInputs.length);
+        await operations.maybeRefreshStatisticsAfterBulk?.(
+          kind,
+          batchInputs.length,
+        );
       });
     },
 

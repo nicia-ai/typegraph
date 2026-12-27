@@ -495,14 +495,13 @@ await trustedImportGraphStream(store, interchangeChunks);
 
 For a dataset too large for a single `bulkInsert`/`bulkCreate` call (e.g., streaming rows from a
 file in a loop), the *size* of each call matters, not just the total row count. Each call is its
-own transaction, and — per the default
-[`autoRefreshStatistics`](/backend-setup#refreshing-planner-statistics-after-bulk-loads) — can
-trigger a planner-statistics refresh on its own. In a large-scale bulk-load benchmark, batches of
-~2,000 rows per call were consistently ~25-30% slower per row than batches of ~20,000+: fewer,
-larger calls amortize both the per-call transaction commit and the statistics refresh across more
-rows. Prefer batch sizes in the tens of thousands when looping over many calls for a large import,
-and consider `autoRefreshStatistics: false` plus one `store.refreshStatistics()` call after the
-loop if per-call refreshes still dominate.
+own transaction, so fewer, larger calls spread the cost of a commit over more rows. Prefer batch
+sizes in the thousands to tens of thousands when looping over many calls for a large import.
+
+The [automatic statistics refresh](/backend-setup#refreshing-planner-statistics-after-bulk-loads)
+runs only as a kind grows, so its share of the time shrinks as the load gets longer. The load can
+end with a kind up to half as large again as its last refresh saw; one `store.refreshStatistics()`
+call after the loop brings the statistics fully up to date.
 
 ### Batch reads
 

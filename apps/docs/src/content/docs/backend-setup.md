@@ -659,14 +659,17 @@ implement the index-build claim members (`claimIndexMaterialization` and
 `store.refreshStatistics()` after materializing there.
 
 `bulkCreate` and `bulkInsert` on nodes and edges also refresh
-automatically when a single autocommit call writes 1,000 rows or more. Tune or disable this
-with the `autoRefreshStatistics` store option:
+automatically when a single autocommit call writes 1,000 rows or more. That refresh covers
+only the tables the call filled. When one store keeps loading the same kind, it refreshes
+again once the rows written to that kind have grown by half since the last refresh, so a
+load split into many calls refreshes a handful of times rather than after each call.
+Tune or disable this with the `autoRefreshStatistics` store option:
 
 ```typescript
-// Refresh after any autocommit bulkCreate of 5,000+ rows
+// Consider a refresh only after an autocommit bulk write of 5,000+ rows
 const store = createStore(graph, backend, { autoRefreshStatistics: 5000 });
 
-// Never refresh automatically after bulkCreate
+// Never refresh automatically after a bulk write
 const store = createStore(graph, backend, { autoRefreshStatistics: false });
 ```
 
