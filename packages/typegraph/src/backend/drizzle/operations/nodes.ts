@@ -103,8 +103,9 @@ export type NodeInsertValues = Readonly<{
   timestamp: string;
 }>;
 
+/** What stands in for a {@link NodeInsertValues} value the shape says is present. */
 export type NodeInsertPlaceholders = Readonly<
-  Record<keyof NodeInsertValues, Placeholder>
+  Partial<Record<keyof NodeInsertValues, Placeholder | string | number>>
 >;
 
 /** Resolve each value before choosing a fresh or precompiled insert. */
@@ -279,21 +280,38 @@ export function buildInsertNodeWithSchemaFenceFromValues(
   schemaLockClause: SQL,
   placeholders?: NodeInsertPlaceholders,
 ): SQL {
-  const { nodes, schemaVersions } = tables;
-  const columns = nodeColumnList(nodes);
+  const { schemaVersions } = tables;
 
+  return buildInsertNodeFromRelation(
+    tables,
+    values,
+    sql`
+      (
+            SELECT ${schemaVersions.version}
+            FROM ${schemaVersions}
+            WHERE ${schemaVersions.graphId} = ${schemaFence.graphId}
+              AND ${schemaVersions.version} = ${schemaFence.expectedVersion}
+              AND ${schemaVersions.isActive} = TRUE
+            ${schemaLockClause}
+          ) AS "schema_fence"
+    `,
+    placeholders,
+  );
+}
+
+/** Inserts the node once per row of `relation`, which must hold at most one. */
+export function buildInsertNodeFromRelation(
+  tables: Tables,
+  values: NodeInsertValues,
+  relation: SQL,
+  placeholders?: NodeInsertPlaceholders,
+): SQL {
+  const { nodes } = tables;
   return sql`
-    INSERT INTO ${nodes} (${columns})
+    INSERT INTO ${nodes} (${nodeColumnList(nodes)})
     SELECT
       ${nodeInsertValuesSql(values, placeholders)}
-    FROM (
-      SELECT ${schemaVersions.version}
-      FROM ${schemaVersions}
-      WHERE ${schemaVersions.graphId} = ${schemaFence.graphId}
-        AND ${schemaVersions.version} = ${schemaFence.expectedVersion}
-        AND ${schemaVersions.isActive} = TRUE
-      ${schemaLockClause}
-    ) AS "schema_fence"
+    FROM ${relation}
     RETURNING *
   `;
 }

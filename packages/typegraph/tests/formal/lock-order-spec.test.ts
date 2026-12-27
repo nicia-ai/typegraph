@@ -38,6 +38,7 @@ const MODEL_CHECK_TIMEOUT_MS = 180_000;
 
 const SAFE_CONFIGS = [
   "LockOrderWriters.cfg",
+  "LockOrderRecordedWriters.cfg",
   "LockOrderClear.cfg",
   "LockOrderClaimDrainNowait.cfg",
   "LockOrderEnablementDrainNowait.cfg",
@@ -191,6 +192,11 @@ const MUTANTS: readonly MutantExpectation[] = [
     mutant: "clock-holder-drains-history",
     rule: "a clock holder takes no history table lock that conflicts with a commit waiting for the clock",
     config: "LockOrderWriters.cfg",
+  },
+  {
+    mutant: "autocommit-clock-before-graph-write",
+    rule: "a create that records its history in one statement takes the graph-write lock before the clock",
+    config: "LockOrderRecordedWriters.cfg",
   },
   {
     mutant: "clear-drain-blocks",

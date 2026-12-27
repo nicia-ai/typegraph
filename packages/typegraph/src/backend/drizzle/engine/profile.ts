@@ -18,6 +18,7 @@ import type { ResolvedSqlTableNames } from "../../../query/compiler/schema";
 import type { FulltextStrategy } from "../../../query/dialect/fulltext-strategy";
 import type { SqlDialect } from "../../../query/dialect/types";
 import type { VectorStrategy } from "../../../query/dialect/vector-strategy";
+import type { RecordedNodeCreateExecutor } from "../../capabilities/recorded-node-create";
 import type {
   FenceSql,
   WriteFencePlan,
@@ -358,6 +359,20 @@ export type KindRemovalRuntime = Omit<
  * that check has never seen, so it never carries this standing forward —
  * no field could grant it the way a spread grants every other key.
  */
+/** What an engine may commit without an explicit transaction. */
+export type EngineAutocommit = Readonly<{
+  singleStatementDurable: boolean;
+  /**
+   * Builds the executor of creates that record history in their own statement
+   * (`../../capabilities/recorded-node-create`), over the adapter of the
+   * backend being built. Honored for a bundled profile alone. Absent on an
+   * engine that cannot run one.
+   */
+  recordedNodeCreate?: (
+    execution: SqlExecutionAdapter,
+  ) => RecordedNodeCreateExecutor;
+}>;
+
 export type SqlEngineProfile<TTx> = Readonly<{
   /**
    * The dialect this profile is for. `createSqlBackend` threads it through
@@ -402,7 +417,7 @@ export type SqlEngineProfile<TTx> = Readonly<{
    * profile that gets it wrong makes callers trust a write that is not yet
    * durable.
    */
-  autocommit: Readonly<{ singleStatementDurable: boolean }>;
+  autocommit: EngineAutocommit;
   provisioning: EngineProvisioning;
   /**
    * The lock-statement spelling this engine's fence plan carries when it

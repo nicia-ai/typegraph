@@ -2,8 +2,10 @@ import { RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE } from "../../backend/advi
 import { recordedRevisionOriginsMembers } from "../../backend/capabilities/bind";
 import { type RECORDED_REVISION_ORIGINS } from "../../backend/capabilities/bundle-registry";
 import { resolveRecordedCommitExecution } from "../../backend/capabilities/recorded-commit";
+import type { RecordedNodeCreateProgram } from "../../backend/capabilities/recorded-node-create";
 import { type BundleVerdictOf } from "../../backend/capabilities/resolve";
 import {
+  readCommittedPredicate,
   requireWriteFence,
   resolveFenceStatements,
   resolveWriteFencePlan,
@@ -70,6 +72,7 @@ import {
 import { recordedAnchorOwner } from "../recorded-anchor-origin";
 import {
   clockAdvanceStatement,
+  createRecordedNodeCreateProgram,
   type EmbeddedClockLock,
   NO_COMMIT_ENTRIES,
   RECORDED_MIN_REVISION,
@@ -1454,7 +1457,7 @@ type ClockFencing =
  * of the graph or replaces its origin, so that snapshot shows every interval
  * this commit must close and the lock can be embedded. The clock can still
  * advance and an interval still close meanwhile (a kind removal holds only the
- * clock): the clock's upsert acts on the latest row, and the engine re-checks
+ * clock): the clock's update acts on the latest row, and the engine re-checks
  * a waited-on interval before closing it. The lock is still taken, because a
  * writer of an earlier release excludes the others with it alone. Without the
  * write lock it is taken first, in its own statement, and the commit statement
@@ -1518,9 +1521,8 @@ export function commitsRecordedRowsWithClock(
  * (`capabilities.recordedCommit`), or declines having written nothing: the
  * engine declares none, the one statement would bind more values than the
  * engine accepts, or the clock is in a state the advance leaves to
- * {@link allocateRecordedCommitInSteps}, which alone initializes an origin,
- * clamps a wall clock that moved backward and names what is wrong with an
- * invalid row.
+ * {@link allocateRecordedCommitInSteps}, which alone starts a clock and its
+ * origin and names what is wrong with an invalid row.
  */
 async function commitAtomically(
   target: RecordedClockBackend,
@@ -1544,19 +1546,19 @@ async function commitAtomically(
     graphId,
     fused && request.holdsGraphWriteLock,
   );
-  const recordedAt = nowIso();
+  const wallTime = nowIso();
   const statement =
     fused ?
       recordedCommitStatement(schema, target.dialect, {
         graphId,
-        wallTime: recordedAt,
+        wallTime,
         entries: request.entries,
         retainAnchor,
         lock: fencing.kind === "embedded" ? fencing.lock : undefined,
       })
     : clockAdvanceStatement(schema, target.dialect, {
         graphId,
-        wallTime: recordedAt,
+        wallTime,
       });
   if (fused && countSqlParameters(statement) > recordedBindParamBudget(target))
     return { kind: "declined", clockFenced: fencing.kind === "acquired" };
@@ -1567,6 +1569,7 @@ async function commitAtomically(
     return { kind: "declined", clockFenced: fencing.kind === "acquired" };
   }
   const revision = recordedClockRevision(row.revision);
+  const recordedAt = recordedClockWallTime(row.recorded_at);
   const origin = revisionOriginFromRow(row, graphId);
   if (retainAnchor && !fused) {
     await executeStatement(
@@ -1713,4 +1716,41 @@ export function allocateRecordedCommit(
     ),
     { dialect: target.dialect, surface: "recorded-allocation" },
   );
+}
+
+/**
+ * The program of a node create on `root` that commits itself with its history
+ * (`../../backend/capabilities/recorded-node-create`), when the engine can
+ * fuse a recorded commit and its fence is a lock an expression can take.
+ */
+export function recordedNodeCreateProgramFor(
+  root: RecordedClockBackend,
+  schema: SqlSchema,
+  graphId: string,
+): RecordedNodeCreateProgram | undefined {
+  if (!commitsRecordedRowsWithClock(root)) return undefined;
+  const plan = resolveWriteFencePlan(root);
+  if (plan.kind !== "lock") return undefined;
+  const { advisoryLockExpression, isolationFactExpression } = plan.sql;
+  if (
+    advisoryLockExpression === undefined ||
+    isolationFactExpression === undefined
+  ) {
+    return undefined;
+  }
+  return createRecordedNodeCreateProgram(schema, root.dialect, {
+    graphId,
+    locks: {
+      graph: advisoryLockExpression(
+        RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE,
+        graphId,
+      ),
+      clock: advisoryLockExpression(
+        RECORDED_CLOCK_ADVISORY_LOCK_NAMESPACE,
+        graphId,
+      ),
+      admitted: readCommittedPredicate(isolationFactExpression),
+    },
+    retainAnchor: root.capabilities.recordedAnchorLookup === true,
+  });
 }

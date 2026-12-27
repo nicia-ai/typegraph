@@ -105,6 +105,7 @@ import {
   type TransactionSession,
   withSessionOpener,
 } from "./operation-scope";
+import { bindRecordedAutocommit } from "./recorded-capture/autocommit";
 import {
   createRecordedGraphLockMemo,
   ensureCaptureIsolationEvidence,
@@ -1964,7 +1965,7 @@ export function createRecordedBackend(
   }
 
   const projectedBackend = projectGraphBackend(backend);
-  return deriveBackend(projectedBackend, {
+  const recordedBackend = deriveBackend(projectedBackend, {
     // Restated: the `updateNode` and `updateResolvedNodesBatch` below hand
     // their params unchanged to the captured target, so the read-row predicate
     // the source declares it applies (`nodeUpdatePrecondition`) still is.
@@ -2263,4 +2264,8 @@ export function createRecordedBackend(
         runRecordedTransaction((session) => fn(session), options, "typegraph"),
     ),
   });
+  if (schema !== undefined && graphId !== undefined) {
+    bindRecordedAutocommit(recordedBackend, backend, schema, graphId);
+  }
+  return recordedBackend;
 }

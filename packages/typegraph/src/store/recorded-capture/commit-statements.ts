@@ -7,11 +7,12 @@
  * runs on every commit are the same few texts, which is also what lets a
  * driver keep them prepared.
  */
+import type { RecordedNodeCreateProgram } from "../../backend/capabilities/recorded-node-create";
 import { type EdgeRow, type NodeRow } from "../../backend/types";
 import {
-  RECORDED_FIRST_REVISION,
   RECORDED_MAX_REVISION,
 } from "../../core/temporal";
+import { CompilerInvariantError } from "../../errors";
 import { type IdentityAssertionStorageRow } from "../../identity/storage-types";
 import {
   recordedAnchorsTable,
@@ -107,47 +108,64 @@ function positions(count: number): readonly number[] {
 
 export type ClockAdvance = Readonly<{ graphId: string; wallTime: string }>;
 
+/** {@link ClockAdvance}, each value as the SQL that stands for it. */
+type ClockAdvanceSlots = Readonly<{
+  graphId: () => SqlFragment;
+  wallTime: () => SqlFragment;
+}>;
+
 /**
  * Advances a graph's clock by one revision from the row it finds, and returns
- * the revision with the graph's origin.
+ * the revision and wall time it wrote with the graph's origin.
  *
- * The new values are computed from the stored row the upsert conflicts with,
- * which the engine locks and rereads, so two writers never take one revision
- * whatever either saw before. It returns no row, and has written nothing, in
- * every state it does not decide: the graph has no usable origin yet, the
- * stored revision or wall time is not one it can advance from, or the stored
- * wall time is ahead of this one. The portable allocation then runs in full
- * and initializes, clamps or refuses as it always has.
+ * It only ever updates the row. The engine re-reads a row it waited for, so
+ * two writers never take one revision whatever either saw before, and it does
+ * not find a row that was deleted meanwhile, so a statement that waited for a
+ * clear cannot restart the clock under the origin the clear removed. The wall
+ * time never falls below the stored one: a caller stamps its statement before
+ * it waits, so the statement it waited for can carry a later one.
  *
- * `after` is a relation the row is proposed from, for a lock that must be held
+ * It returns no row, and has written nothing, in every state it does not
+ * decide: the graph has no clock or no usable origin yet, or the stored
+ * revision or wall time is not one it can advance from. The portable
+ * allocation then runs in full and initializes or refuses as it always has.
+ *
+ * `after` is a relation the row is joined to, for a lock that must be held
  * before the row is touched.
  */
-function clockAdvanceSql<Input>(
+function clockAdvanceSql(
   schema: SqlSchema,
   dialect: SqlDialect,
-  slot: SqlTemplateSlot<Input>,
-  read: (input: Input) => ClockAdvance,
+  { graphId, wallTime }: ClockAdvanceSlots,
   after?: SqlFragment,
 ): SqlFragment {
   const clock = schema.recordedClockTable;
-  const graphId = () => slot((input) => read(input).graphId);
-  const source = after === undefined ? sql`` : sql`${after} CROSS JOIN `;
+  const origin = sql`(SELECT origin FROM ${schema.revisionOriginsTable} WHERE graph_id = ${graphId()})`;
   return sql`
-    INSERT INTO ${clock} (graph_id, revision, recorded_at)
-    SELECT owner.graph_id, ${sql.raw(String(RECORDED_FIRST_REVISION))}, ${slot((input) => read(input).wallTime)}
-    FROM ${source}${schema.revisionOriginsTable} owner
-    WHERE owner.graph_id = ${graphId()} AND owner.origin <> ''
-    ON CONFLICT (graph_id) DO UPDATE
-    SET revision = ${clock}.revision + 1, recorded_at = excluded.recorded_at
-    WHERE ${clock}.revision >= ${sql.raw(String(RECORDED_MIN_REVISION))}
+    UPDATE ${clock}
+    SET revision = ${clock}.revision + 1,
+      recorded_at = CASE
+        WHEN ${clock}.recorded_at > ${wallTime()} THEN ${clock}.recorded_at
+        ELSE ${wallTime()}
+      END
+    ${after === undefined ? sql`` : sql`FROM ${after}`}
+    WHERE ${clock}.graph_id = ${graphId()}
+      AND ${origin} <> ''
+      AND ${clock}.revision >= ${sql.raw(String(RECORDED_MIN_REVISION))}
       AND ${clock}.revision < ${sql.raw(String(RECORDED_MAX_REVISION - 1))}
       AND ${clock}.recorded_at >= ${sql.raw(`'${RECORDED_MIN_TIME}'`)}
-      AND ${clock}.recorded_at <= excluded.recorded_at
       AND ${getDialect(dialect).isOrderedWallTime(sql`${clock}.recorded_at`)}
-    RETURNING revision, (
-      SELECT origin FROM ${schema.revisionOriginsTable} WHERE graph_id = ${graphId()}
-    ) AS origin
+    RETURNING revision, recorded_at, ${origin} AS origin
   `;
+}
+
+function clockAdvanceSlots<Input extends ClockAdvance>(
+  slot: SqlTemplateSlot<Input>,
+): ClockAdvanceSlots {
+  return {
+    graphId: () => slot((input) => input.graphId),
+    wallTime: () => slot((input) => input.wallTime),
+  };
 }
 
 function buildClockAdvance(
@@ -155,7 +173,7 @@ function buildClockAdvance(
   dialect: SqlDialect,
 ): SqlTemplate<ClockAdvance> {
   return createSqlTemplate((slot) =>
-    clockAdvanceSql(schema, dialect, slot, (input) => input),
+    clockAdvanceSql(schema, dialect, clockAdvanceSlots(slot)),
   );
 }
 
@@ -563,8 +581,7 @@ function buildRecordedCommit(
       sql`${commit} AS (${clockAdvanceSql(
         schema,
         dialect,
-        slot,
-        (input) => input,
+        clockAdvanceSlots(slot),
         lock === undefined ? undefined : lockRelation,
       )})`,
       ...(retainAnchor ?
@@ -572,7 +589,7 @@ function buildRecordedCommit(
           sql`
             ${sql.raw(names.recorded_anchor)} AS (
               INSERT INTO ${recordedAnchorsTable(schema)} (graph_id, origin, revision, recorded_at)
-              SELECT ${slot((input) => input.graphId)}, origin, revision, ${slot((input) => input.wallTime)}
+              SELECT ${slot((input) => input.graphId)}, origin, revision, recorded_at
               FROM ${commit}
             )
           `,
@@ -582,7 +599,7 @@ function buildRecordedCommit(
         relationSteps(schema, slot, names, part, index),
       ),
     ];
-    return sql`WITH ${sql.join(steps, COMMA)} SELECT revision, origin FROM ${commit}`;
+    return sql`WITH ${sql.join(steps, COMMA)} SELECT revision, recorded_at, origin FROM ${commit}`;
   });
 }
 
@@ -637,4 +654,161 @@ export function recordedCommitStatement(
         lock: lock?.expression(lock.namespace, graphId),
       }),
   ).bind({ graphId, wallTime, parts });
+}
+
+// ---------------------------------------------------------------------------
+// A create with its commit in one statement
+// ---------------------------------------------------------------------------
+
+const RECORDED_CREATE_RELATIONS = [
+  "schema_fence",
+  "recorded_graph_lock",
+  "recorded_clock_lock",
+  "recorded_commit",
+  "inserted_node",
+  "recorded_anchor",
+  "nodes_opened",
+] as const;
+
+/** The locks a create that commits itself takes, and when it may take them. */
+export type RecordedCreateLocks = Readonly<{
+  graph: SqlFragment;
+  clock: SqlFragment;
+  /** Whether the session is at the isolation capture admits. */
+  admitted: SqlFragment;
+}>;
+
+/** Replaces each bound value of `fragment` with a named placeholder. */
+function liftConstants(
+  fragment: SqlFragment,
+  constants: Record<string, string | number>,
+): SqlFragment {
+  return sql.join(
+    fragment.chunks.map((chunk) => {
+      switch (chunk.kind) {
+        case "text": {
+          return sql.raw(chunk.value);
+        }
+        case "identifier": {
+          return sql.identifier(chunk.value);
+        }
+        case "placeholder": {
+          return sql.placeholder(chunk.value.name);
+        }
+        case "parameter": {
+          const { value } = chunk;
+          if (typeof value !== "string" && typeof value !== "number") {
+            throw new CompilerInvariantError(
+              "A recorded create program bound a value that is not a scalar.",
+            );
+          }
+          const name = `recorded_constant_${Object.keys(constants).length}`;
+          constants[name] = value;
+          return sql.placeholder(name);
+        }
+      }
+    }),
+    sql.empty(),
+  );
+}
+
+let recordedCreateProgramCount = 0;
+
+/**
+ * What a node create under a new id writes and waits for beside its row, to
+ * commit itself: the graph's write lock, then the clock's, the clock advance,
+ * the anchor, and the row's first interval.
+ *
+ * Specified by specs/RecordedAutocommit.tla. The statement keeps the snapshot
+ * it started with across both waits, so it may rely on nothing it read before
+ * them. The clock advance re-reads its row, and declines when that row is gone.
+ * The new id has no interval to close. The row is inserted from the advance's
+ * result, so a decline writes nothing at all.
+ */
+export function createRecordedNodeCreateProgram(
+  schema: SqlSchema,
+  dialect: SqlDialect,
+  graph: Readonly<{
+    graphId: string;
+    locks: RecordedCreateLocks;
+    retainAnchor: boolean;
+  }>,
+): RecordedNodeCreateProgram {
+  const { graphId, locks, retainAnchor } = graph;
+  const names = chooseRelationNames(
+    Object.values(schema.tables),
+    RECORDED_CREATE_RELATIONS,
+  );
+  const fence = sql.identifier(names.schema_fence);
+  const graphLock = sql.identifier(names.recorded_graph_lock);
+  const clockLock = sql.identifier(names.recorded_clock_lock);
+  const commit = sql.identifier(names.recorded_commit);
+  const inserted = sql.identifier(names.inserted_node);
+  const columns = RECORDED_NODES.columns.map(([column]) => column);
+  const cells = RECORDED_NODES.columns.map(([column, cell]) => {
+    switch (cell.source) {
+      case "image": {
+        return column === "history_id" ?
+            sql.placeholder("historyId")
+          : sql`${inserted}.${sql.raw(column)}`;
+      }
+      case "revision": {
+        return sql`${commit}.revision`;
+      }
+      case "operation": {
+        return sql.raw("'create'");
+      }
+      case "constant": {
+        return cell.value;
+      }
+    }
+  });
+  const advance = clockAdvanceSql(
+    schema,
+    dialect,
+    {
+      graphId: () => sql`${graphId}`,
+      wallTime: () => sql.placeholder("timestamp"),
+    },
+    clockLock,
+  );
+  const anchor = sql`
+    ${sql.identifier(names.recorded_anchor)} AS (
+      INSERT INTO ${recordedAnchorsTable(schema)} (graph_id, origin, revision, recorded_at)
+      SELECT ${graphId}, origin, revision, recorded_at FROM ${commit}
+    ),
+  `;
+  const constants: Record<string, string | number> = {};
+  const before = liftConstants(
+    sql`
+      ${graphLock} AS MATERIALIZED (
+        SELECT ${locks.graph} AS lock_token FROM ${fence} WHERE ${locks.admitted}
+      ),
+      ${clockLock} AS MATERIALIZED (
+        SELECT ${locks.clock} AS lock_token FROM ${graphLock}
+      ),
+      ${commit} AS (${advance})
+    `,
+    constants,
+  );
+  const after = liftConstants(
+    sql`
+      ${retainAnchor ? anchor : sql.empty()}
+      ${sql.identifier(names.nodes_opened)} AS (
+        INSERT INTO ${RECORDED_NODES.table(schema)} (${columnList(columns)})
+        SELECT ${sql.join(cells, COMMA)} FROM ${commit}, ${inserted}
+      )
+    `,
+    constants,
+  );
+  recordedCreateProgramCount += 1;
+  return Object.freeze({
+    key: String(recordedCreateProgramCount),
+    constants: Object.freeze(constants),
+    fence: names.schema_fence,
+    before,
+    admission: names.recorded_commit,
+    inserted: names.inserted_node,
+    after,
+  });
 }
