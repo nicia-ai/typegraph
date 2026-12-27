@@ -115,7 +115,8 @@ type ClockAdvanceSlots = Readonly<{
 
 /**
  * Advances a graph's clock by one revision from the row it finds, and returns
- * the revision and wall time it wrote with the graph's origin.
+ * the revision and wall time it wrote, the time as the text an anchor stores,
+ * with the graph's origin.
  *
  * It only ever updates the row. The engine re-reads a row it waited for, so
  * two writers never take one revision whatever either saw before, and it does
@@ -154,7 +155,7 @@ function clockAdvanceSql(
       AND ${clock}.revision < ${sql.raw(String(RECORDED_MAX_REVISION - 1))}
       AND ${clock}.recorded_at >= ${sql.raw(`'${RECORDED_MIN_TIME}'`)}
       AND ${getDialect(dialect).isOrderedWallTime(sql`${clock}.recorded_at`)}
-    RETURNING revision, recorded_at, ${origin} AS origin
+    RETURNING revision, ${getDialect(dialect).wallTimeText(sql`${clock}.recorded_at`)} AS recorded_at, ${origin} AS origin
   `;
 }
 

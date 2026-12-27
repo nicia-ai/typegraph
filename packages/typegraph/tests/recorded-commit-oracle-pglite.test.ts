@@ -355,9 +355,7 @@ const bindCount = (statement: string) =>
     ),
   );
 const isClockAdvance = (statement: string) =>
-  /INSERT INTO "typegraph_recorded_clock"[\s\S]*RETURNING revision/.test(
-    statement,
-  );
+  /UPDATE "typegraph_recorded_clock"[\s\S]*RETURNING revision/.test(statement);
 
 /** Creates, updates, deletes and revives, over every relation, in 4 commits. */
 const COVERING_SEQUENCE = [
@@ -650,7 +648,7 @@ describe("one statement on PostgreSQL", () => {
       "drops the anchor",
       (statement: string) =>
         statement.replace(
-          /(origin, revision, \$\d+\s+FROM recorded_commit)/,
+          /(origin, revision, recorded_at\s+FROM recorded_commit)/,
           "$1 WHERE FALSE",
         ),
     ],

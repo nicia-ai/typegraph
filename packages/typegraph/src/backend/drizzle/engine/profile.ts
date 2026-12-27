@@ -18,7 +18,6 @@ import type { ResolvedSqlTableNames } from "../../../query/compiler/schema";
 import type { FulltextStrategy } from "../../../query/dialect/fulltext-strategy";
 import type { SqlDialect } from "../../../query/dialect/types";
 import type { VectorStrategy } from "../../../query/dialect/vector-strategy";
-import type { RecordedNodeCreateExecutor } from "../../capabilities/recorded-node-create";
 import type {
   FenceSql,
   WriteFencePlan,
@@ -50,7 +49,9 @@ import type { CreateKindRemovalMembersDeps } from "./members/kind-removal-member
 export type EngineTableNames = ResolvedSqlTableNames;
 
 /** Resolve the adapter's physical-provisioning policy once at construction. */
-export function resolveSchemaProvisioning(value: unknown): SchemaProvisioning {
+export function resolveSchemaProvisioning(
+  value: unknown,
+): SchemaProvisioning {
   if (value === undefined) return "dml-only";
   if (value === "dml-only" || value === "transactional") return value;
   throw new ConfigurationError(
@@ -339,20 +340,6 @@ export type KindRemovalRuntime = Omit<
   "ensureTable"
 >;
 
-/** What an engine may commit without an explicit transaction. */
-export type EngineAutocommit = Readonly<{
-  singleStatementDurable: boolean;
-  /**
-   * Builds the executor of creates that record history in their own statement
-   * (`../../capabilities/recorded-node-create`), over the adapter of the
-   * backend being built. Honored for a bundled profile alone. Absent on an
-   * engine that cannot run one.
-   */
-  recordedNodeCreate?: (
-    execution: SqlExecutionAdapter,
-  ) => RecordedNodeCreateExecutor;
-}>;
-
 /**
  * Everything one SQL engine contributes to `createSqlBackend`: a HEAD of
  * data and dialect closures that exist before any backend object does,
@@ -415,7 +402,7 @@ export type SqlEngineProfile<TTx> = Readonly<{
    * profile that gets it wrong makes callers trust a write that is not yet
    * durable.
    */
-  autocommit: EngineAutocommit;
+  autocommit: Readonly<{ singleStatementDurable: boolean }>;
   provisioning: EngineProvisioning;
   /**
    * The lock-statement spelling this engine's fence plan carries when it

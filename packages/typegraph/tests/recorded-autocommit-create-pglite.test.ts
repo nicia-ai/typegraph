@@ -155,7 +155,13 @@ describe("recorded autocommit create", () => {
         if (key === "id") return ids.indexOf(String(value));
         if (key === "history_id") return typeof value;
         if (key === "origin") return value === origin;
-        if (key === "recorded_at") return typeof value;
+        if (key === "recorded_at") {
+          // The paths ran at different times. Both store the canonical form.
+          const text = String(value);
+          return value === anchor?.["recorded_at"] ?
+              text === new Date(text).toISOString()
+            : typeof value;
+        }
         return value === stamp ? "stamped" : value;
       };
       const row = (record: StoredRow) =>
@@ -233,6 +239,11 @@ describe("recorded autocommit create", () => {
   /** One change to each thing the statement writes. */
   it.each([
     ["the live row", "\n      1, $", "\n      2, $"],
+    [
+      "the form of the anchor's time",
+      'origin, revision, recorded_at FROM "recorded_commit"',
+      `origin, revision, replace(recorded_at, 'T', ' ') FROM "recorded_commit"`,
+    ],
     ["the interval's operation", "'create'", "'update'"],
     ["the interval's revision", '"recorded_commit".revision, 9', "1, 9"],
     ["the clock", ".revision + 1", ".revision + 2"],

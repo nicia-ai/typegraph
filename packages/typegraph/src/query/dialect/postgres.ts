@@ -36,6 +36,11 @@ const SCALAR_SQL_TYPES: Readonly<
   string: "text",
 };
 
+/** An instant in the form of `Date#toJSON()`: UTC, to the millisecond. */
+function canonicalInstantText(value: SqlFragment): SqlFragment {
+  return sql`to_char(CAST(${value} AS timestamptz) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
+}
+
 /** Gives expression membership a concrete PostgreSQL JSON scalar type. */
 function postgresJsonScalar(
   value: SqlFragment,
@@ -48,7 +53,7 @@ function postgresJsonScalar(
     case "date": {
       // Date arrays are serialized with Date#toJSON(), whose UTC millisecond
       // form differs from PostgreSQL's ordinary timestamptz text rendering.
-      return sql`to_char(CAST(${value} AS timestamptz) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
+      return canonicalInstantText(value);
     }
     case "number": {
       return sql`CAST(${value} AS numeric)`;
@@ -220,6 +225,10 @@ export const postgresDialect: BuiltinDialectAdapter = {
 
   isOrderedWallTime(column) {
     return sql`isfinite(CAST(${column} AS timestamptz))`;
+  },
+
+  wallTimeText(column) {
+    return canonicalInstantText(column);
   },
 
   safeNumericConversion(expression) {

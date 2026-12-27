@@ -372,6 +372,7 @@ import {
   type EngineOperationsContext,
   resolveSchemaProvisioning,
 } from "./engine/profile";
+import { bindRecordedNodeCreateFactory } from "./engine/recorded-node-create-factory";
 import { holdBindingMembers } from "./engine/root-call-admission";
 import {
   adoptedHandleDispatch,
@@ -3824,22 +3825,7 @@ function buildPostgresEngineProfileInternal(
     declaredCapabilities,
     schemaProvisioning: resolveSchemaProvisioning(options.schemaProvisioning),
     resourceAudit,
-    autocommit: {
-      singleStatementDurable: true,
-      // Over a caller's transaction the statement would commit nothing.
-      ...(transactionScoped ?
-        {}
-      : {
-          recordedNodeCreate: (execution) =>
-            createPostgresRecordedNodeCreate({
-              tables,
-              compile: compileStatement,
-              primaryKey: operationStrategy.primaryKeyConstraints.nodes,
-              execution,
-              toNodeRow,
-            }),
-        }),
-    },
+    autocommit: { singleStatementDurable: true },
     provisioning,
     contributionRuntime,
     identityRuntime,
@@ -3869,7 +3855,17 @@ function buildPostgresEngineProfileInternal(
   // The caller controls a supplied transaction's lifetime. The factory can
   // serialize its statements, but it cannot attest that the transaction was
   // opened under TypeGraph's schema-fence protocol.
-  return transactionScoped ? profile : registerFirstPartyProfile(profile);
+  if (transactionScoped) return profile;
+  bindRecordedNodeCreateFactory(profile, (execution) =>
+    createPostgresRecordedNodeCreate({
+      tables,
+      compile: compileStatement,
+      primaryKey: operationStrategy.primaryKeyConstraints.nodes,
+      execution,
+      toNodeRow,
+    }),
+  );
+  return registerFirstPartyProfile(profile);
 }
 
 /**
