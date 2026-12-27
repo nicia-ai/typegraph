@@ -43,70 +43,71 @@ export function buildCompileOptions(
         COMPILER_DEFAULT_RECURSIVE_TRAVERSAL
       : resolveRecursiveTraversal(config.backend.capabilities),
     identitySameIdAcrossKinds: config.identitySameIdAcrossKinds,
-    identityRegisteredKinds: [...identityActiveKinds(config.registry)],
+    identityRegisteredKinds: registeredKinds(config.registry),
     ...(fulltextStrategy === undefined ?
       {}
     : {
         fulltextStrategy,
         ...(fulltextStrategy === false ?
           {}
-        : { fulltextLanguages: buildFulltextLanguages(config.registry) }),
+        : { fulltextLanguages: fulltextLanguages(config.registry) }),
       }),
     ...(vectorStrategy === undefined ?
       {}
-    : { vectorStrategy, vectorSlots: buildVectorSlots(config.registry) }),
+    : { vectorStrategy, vectorSlots: vectorSlots(config.registry) }),
     ...(recordedReadBinding === undefined ? {} : { recordedReadBinding }),
   };
 }
 
 /**
- * Memoizes the {@link VectorSlotMap} per registry. A registry is immutable
- * for its lifetime, and `buildCompileOptions` runs on every query compile, so
- * caching avoids re-walking every node kind's schema (and re-allocating the
- * map) on each query — including the majority that contain no `similarTo()`.
+ * Derives a compile option from the registry once. `buildCompileOptions` runs
+ * for every query, so an option derived anew would cost each query a walk of
+ * every registered kind. A registry is immutable for its lifetime, and the one
+ * result per registry is also how the statement templates recognise an
+ * unchanged option (`SAME_OPTION`).
  */
-const vectorSlotsCache = new WeakMap<KindRegistry, VectorSlotMap>();
-
-/**
- * Memoizes each kind's DECLARED fulltext language per registry (the
- * winning-language rule the write path applies). The `$fulltext` CTE uses
- * it to parse queries with a CONSTANT regconfig when every kind in the
- * alias shares one declared language — the per-row
- * `websearch_to_tsquery("language", ...)` form makes the tsquery
- * non-constant, so PostgreSQL's GIN index on `tsv` can never serve the
- * match.
- */
-const fulltextLanguagesCache = new WeakMap<
-  KindRegistry,
-  ReadonlyMap<string, string>
->();
-
-function buildFulltextLanguages(
-  registry: KindRegistry,
-): ReadonlyMap<string, string> {
-  const cached = fulltextLanguagesCache.get(registry);
-  if (cached !== undefined) return cached;
-
-  const languages = new Map<string, string>();
-  for (const [nodeKind, nodeType] of registry.nodeKinds) {
-    const language = resolveDeclaredFulltextLanguage(nodeType.schema);
-    if (language !== undefined) languages.set(nodeKind, language);
-  }
-  fulltextLanguagesCache.set(registry, languages);
-  return languages;
+function oncePerRegistry<T extends object>(
+  derive: (registry: KindRegistry) => T,
+): (registry: KindRegistry) => T {
+  const derived = new WeakMap<KindRegistry, T>();
+  return (registry) => {
+    const known = derived.get(registry);
+    if (known !== undefined) return known;
+    const created = derive(registry);
+    derived.set(registry, created);
+    return created;
+  };
 }
 
-/**
- * Builds the compiler's {@link VectorSlotMap} from every registered node
- * kind's embedding fields. Used only when a vector strategy is present —
- * it tells the `field.similarTo(...)` CTE which `(kind, fieldPath)` pairs
- * back a per-field table, so the UNION ALL only scans kinds that declare
- * the field. Memoized per (immutable) registry.
- */
-function buildVectorSlots(registry: KindRegistry): VectorSlotMap {
-  const cached = vectorSlotsCache.get(registry);
-  if (cached !== undefined) return cached;
+const registeredKinds = oncePerRegistry<readonly string[]>((registry) => [
+  ...identityActiveKinds(registry),
+]);
 
+/**
+ * Each kind's DECLARED fulltext language (the winning-language rule the write
+ * path applies). The `$fulltext` CTE uses it to parse queries with a CONSTANT
+ * regconfig when every kind in the alias shares one declared language — the
+ * per-row `websearch_to_tsquery("language", ...)` form makes the tsquery
+ * non-constant, so PostgreSQL's GIN index on `tsv` can never serve the match.
+ */
+const fulltextLanguages = oncePerRegistry<ReadonlyMap<string, string>>(
+  (registry) => {
+    const languages = new Map<string, string>();
+    for (const [nodeKind, nodeType] of registry.nodeKinds) {
+      const language = resolveDeclaredFulltextLanguage(nodeType.schema);
+      if (language !== undefined) languages.set(nodeKind, language);
+    }
+    return languages;
+  },
+);
+
+/**
+ * The compiler's {@link VectorSlotMap}, from every registered node kind's
+ * embedding fields. Used only when a vector strategy is present — it tells the
+ * `field.similarTo(...)` CTE which `(kind, fieldPath)` pairs back a per-field
+ * table, so the UNION ALL only scans kinds that declare the field.
+ */
+const vectorSlots = oncePerRegistry<VectorSlotMap>((registry) => {
   const slots = new Map<string, VectorSlotDescriptor>();
   for (const [nodeKind, nodeType] of registry.nodeKinds) {
     for (const field of resolveEmbeddingFields(nodeType.schema)) {
@@ -117,6 +118,5 @@ function buildVectorSlots(registry: KindRegistry): VectorSlotMap {
       });
     }
   }
-  vectorSlotsCache.set(registry, slots);
   return slots;
-}
+});

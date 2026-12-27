@@ -241,9 +241,9 @@ type OptionComparator = (left: unknown, right: unknown) => boolean;
 
 /**
  * How each compile option is recognised as unchanged. Options built once per
- * registry, schema or backend compare by identity; the two `buildCompileOptions`
- * derives afresh each time compare by content. A new option does not compile
- * here until it states its rule.
+ * registry, schema or backend compare by identity; the verdict
+ * `buildCompileOptions` derives afresh each time compares by content. A new
+ * option does not compile here until it states its rule.
  */
 const SAME_OPTION = {
   dialect: Object.is,
@@ -257,7 +257,7 @@ const SAME_OPTION = {
   recordedReadBinding: Object.is,
   readInstant: Object.is,
   identitySameIdAcrossKinds: Object.is,
-  identityRegisteredKinds: sameJson,
+  identityRegisteredKinds: Object.is,
   recursiveTraversal: sameJson,
 } as const satisfies Record<keyof CompileQueryOptions, OptionComparator>;
 

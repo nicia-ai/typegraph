@@ -102,6 +102,31 @@ describe("shared statement template ownership", () => {
     expect(compiles.count).toBe(1);
   });
 
+  it("reads the registered kinds once, not once per query", () => {
+    const counted = buildKindRegistry(graph);
+    let walks = 0;
+    const count =
+      <Arguments extends readonly unknown[], Result>(
+        walk: (...args: Arguments) => Result,
+      ) =>
+      (...args: Arguments) => {
+        walks += 1;
+        return walk(...args);
+      };
+    const { nodeKinds } = counted;
+    Object.assign(nodeKinds, {
+      keys: count(() => Map.prototype.keys.call(nodeKinds)),
+      values: count(() => Map.prototype.values.call(nodeKinds)),
+      entries: count(() => Map.prototype.entries.call(nodeKinds)),
+      [Symbol.iterator]: count(() => Map.prototype.entries.call(nodeKinds)),
+    });
+    const first = templateFor("Alice", { registry: counted });
+    expect(walks).toBeGreaterThan(0);
+    walks = 0;
+    expect(templateFor("Bob", { registry: counted }).params).toBe(first.params);
+    expect(walks).toBe(0);
+  });
+
   it("never crosses registries, schemas, graphs, renderers or capabilities", () => {
     const base = templateFor("Alice");
     const others = [
