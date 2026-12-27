@@ -64,6 +64,13 @@ describe("canonicalEqual", () => {
     expect(canonicalEqual(true, true)).toBe(true);
   });
 
+  it("compares what toJSON returns, not the elements of an array that has one", () => {
+    const converted = Object.assign([1], { toJSON: () => "a" });
+    expect(canonicalEqual([1], converted)).toBe(false);
+    expect(canonicalEqual(converted, [1])).toBe(false);
+    expect(canonicalEqual({ list: converted }, { list: "a" })).toBe(true);
+  });
+
   it("answers what comparing the canonical texts answers", () => {
     // Values `JSON.stringify` keeps, converts and drops, few enough of each
     // that two draws often agree.
