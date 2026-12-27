@@ -47,6 +47,8 @@ const config: KnipConfig = {
       project: ["src/**/*.{astro,ts,tsx}"],
     },
     "packages/benchmarks": {
+      // Run by path, by hand or as child processes of run.mjs; never imported.
+      entry: ["scripts/cost-baseline/*.mjs"],
       // Neo4j head-to-head harness is a standalone package installed with
       // pnpm --ignore-workspace. Its src files are entrypoints invoked
       // from its own package.json scripts; the monorepo never imports

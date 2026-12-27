@@ -59,3 +59,9 @@ do not measure network packets or round trips. Classification covers the
 benchmark's SQL forms and only the leading command of a dispatch. The output
 contains aggregate counts without SQL text, bound parameters, or connection
 credentials.
+
+## Cost baseline
+
+`cost-baseline/` compares each operation with the least it could cost: minimal
+SQL, the Store's own SQL on the bare driver, the backend, the Store, and the
+Store with history. See [its README](cost-baseline/README.md).
