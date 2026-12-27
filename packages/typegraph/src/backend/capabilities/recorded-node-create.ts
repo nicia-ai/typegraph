@@ -15,7 +15,11 @@
  */
 import type { SqlFragment } from "../../query/sql-fragment";
 import { nativeTransactionRegistry } from "../native-transaction-registry";
-import type { InsertNodeParams, NodeRow, SchemaWriteFenceParams } from "../types";
+import type {
+  InsertNodeParams,
+  NodeRow,
+  SchemaWriteFenceParams,
+} from "../types";
 
 /** The values a program's named placeholders stand for beside its constants. */
 export type RecordedNodeCreateValues = Readonly<{

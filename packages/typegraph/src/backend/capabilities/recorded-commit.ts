@@ -12,14 +12,14 @@ import { type BackendCapabilities } from "../types";
 /**
  * - `"per-step"`: every step is a statement of its own. The portable sequence,
  *   what an absent declaration means, and what the other levels fall back to.
- * - `"atomic-clock"`: `INSERT ... SELECT ... ON CONFLICT DO UPDATE ... WHERE
- *   ... RETURNING` advances the clock from the row it conflicts with, never
- *   from an earlier snapshot, and returns nothing when the `WHERE` declines.
- *   Its `RETURNING` list accepts a subquery on another table.
+ * - `"atomic-clock"`: `UPDATE ... SET ... WHERE ... RETURNING` advances the
+ *   clock from the latest version of its row, never from an earlier snapshot,
+ *   and returns nothing when the `WHERE` declines. Its `WHERE` and `RETURNING`
+ *   accept a subquery on another table.
  * - `"single-statement"`: the above, and `WITH` accepts data-modifying
  *   statements that all run to completion whether or not they are read, that
  *   see one statement snapshot (so none sees another's writes), and that read
- *   each other through `RETURNING`. An `INSERT ... SELECT` over a `UNION ALL`
+ *   each other through `RETURNING` and `UPDATE ... FROM`. An `INSERT ... SELECT` over a `UNION ALL`
  *   types an untyped parameter from the first arm's column.
  */
 export type RecordedCommitExecution =

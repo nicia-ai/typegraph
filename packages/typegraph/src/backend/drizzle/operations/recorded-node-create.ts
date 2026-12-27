@@ -20,7 +20,10 @@ import {
   nodeInsertValues,
 } from "./nodes";
 import type { Tables } from "./shared";
-import { type BoundValue, createStatementTemplates } from "./statement-templates";
+import {
+  type BoundValue,
+  createStatementTemplates,
+} from "./statement-templates";
 
 /** Two programs and the four validity shapes of an insert, with room to spare. */
 const MAX_RECORDED_CREATE_TEMPLATES = 32;
@@ -53,7 +56,10 @@ function bindProgramSql(fragment: SqlFragment, values: NamedValues): SQL {
  */
 export function hasRevisionJournalTrigger(tables: Tables): SQL {
   const nodes = getTableName(tables.nodes);
-  const trigger = revisionChangeTriggerName(REVISION_JOURNAL_ENTITY.node, nodes);
+  const trigger = revisionChangeTriggerName(
+    REVISION_JOURNAL_ENTITY.node,
+    nodes,
+  );
   const relation = postgresIdentifierRegclassName(nodes);
   return sql.raw(
     `EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = to_regclass(${sqlText(relation)}) AND tgname = ${sqlText(trigger)})`,
@@ -65,7 +71,7 @@ function sqlText(value: string): string {
 }
 
 /** Builds the statement, over values or over the placeholders of a template. */
-export function buildRecordedNodeCreate(
+function buildRecordedNodeCreate(
   tables: Tables,
   input: RecordedNodeCreateInput,
   shape: NodeInsertValues,
@@ -86,7 +92,7 @@ export function buildRecordedNodeCreate(
     ${sql.identifier(program.inserted)} AS MATERIALIZED (${buildInsertNodeFromRelation(
       tables,
       shape,
-      sql`${sql.identifier(program.admission)}`,
+      program.admission,
       values,
     )}), ${bindProgramSql(program.after, values)}
     SELECT * FROM ${sql.identifier(program.inserted)}

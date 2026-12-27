@@ -280,30 +280,30 @@ export function buildInsertNodeWithSchemaFenceFromValues(
   schemaLockClause: SQL,
   placeholders?: NodeInsertPlaceholders,
 ): SQL {
-  const { schemaVersions } = tables;
+  const { nodes, schemaVersions } = tables;
+  const columns = nodeColumnList(nodes);
 
-  return buildInsertNodeFromRelation(
-    tables,
-    values,
-    sql`
-      (
-            SELECT ${schemaVersions.version}
-            FROM ${schemaVersions}
-            WHERE ${schemaVersions.graphId} = ${schemaFence.graphId}
-              AND ${schemaVersions.version} = ${schemaFence.expectedVersion}
-              AND ${schemaVersions.isActive} = TRUE
-            ${schemaLockClause}
-          ) AS "schema_fence"
-    `,
-    placeholders,
-  );
+  return sql`
+    INSERT INTO ${nodes} (${columns})
+    SELECT
+      ${nodeInsertValuesSql(values, placeholders)}
+    FROM (
+      SELECT ${schemaVersions.version}
+      FROM ${schemaVersions}
+      WHERE ${schemaVersions.graphId} = ${schemaFence.graphId}
+        AND ${schemaVersions.version} = ${schemaFence.expectedVersion}
+        AND ${schemaVersions.isActive} = TRUE
+      ${schemaLockClause}
+    ) AS "schema_fence"
+    RETURNING *
+  `;
 }
 
 /** Inserts the node once per row of `relation`, which must hold at most one. */
 export function buildInsertNodeFromRelation(
   tables: Tables,
   values: NodeInsertValues,
-  relation: SQL,
+  relation: string,
   placeholders?: NodeInsertPlaceholders,
 ): SQL {
   const { nodes } = tables;
@@ -311,7 +311,7 @@ export function buildInsertNodeFromRelation(
     INSERT INTO ${nodes} (${nodeColumnList(nodes)})
     SELECT
       ${nodeInsertValuesSql(values, placeholders)}
-    FROM ${relation}
+    FROM ${sql.identifier(relation)}
     RETURNING *
   `;
 }

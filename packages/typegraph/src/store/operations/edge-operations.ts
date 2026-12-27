@@ -1203,7 +1203,12 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
   return executeWriteProgram(
     ctx,
     autocommitSingleStatement ?
-      { kind: "autocommit", entry: autocommitBackend, transactional: autocommitBackend, opContext }
+      {
+        kind: "autocommit",
+        entry: autocommitBackend,
+        transactional: autocommitBackend,
+        opContext,
+      }
     : {
         kind: "managed",
         entry,

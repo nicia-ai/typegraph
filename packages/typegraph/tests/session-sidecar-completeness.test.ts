@@ -496,10 +496,7 @@ type SelfRecordingMethod = "createRecordedNode";
  * Exhaustive over the session by type: a method with no case here does not
  * compile.
  */
-const CASES: Record<
-  Exclude<keyof WriteSession, SelfRecordingMethod>,
-  Case
-> = {
+const CASES: Record<Exclude<keyof WriteSession, SelfRecordingMethod>, Case> = {
   createNode: {
     run: () =>
       Promise.resolve((session) => session.createNode(createWork("a"))),

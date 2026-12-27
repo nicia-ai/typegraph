@@ -1724,7 +1724,7 @@ export function allocateRecordedCommit(
  * fuse a recorded commit and its fence is a lock an expression can take.
  */
 export function recordedNodeCreateProgramFor(
-  root: RecordedClockBackend,
+  root: GraphBackend,
   schema: SqlSchema,
   graphId: string,
 ): RecordedNodeCreateProgram | undefined {

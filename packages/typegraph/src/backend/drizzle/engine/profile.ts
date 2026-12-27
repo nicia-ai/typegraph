@@ -50,9 +50,7 @@ import type { CreateKindRemovalMembersDeps } from "./members/kind-removal-member
 export type EngineTableNames = ResolvedSqlTableNames;
 
 /** Resolve the adapter's physical-provisioning policy once at construction. */
-export function resolveSchemaProvisioning(
-  value: unknown,
-): SchemaProvisioning {
+export function resolveSchemaProvisioning(value: unknown): SchemaProvisioning {
   if (value === undefined) return "dml-only";
   if (value === "dml-only" || value === "transactional") return value;
   throw new ConfigurationError(
@@ -341,6 +339,20 @@ export type KindRemovalRuntime = Omit<
   "ensureTable"
 >;
 
+/** What an engine may commit without an explicit transaction. */
+export type EngineAutocommit = Readonly<{
+  singleStatementDurable: boolean;
+  /**
+   * Builds the executor of creates that record history in their own statement
+   * (`../../capabilities/recorded-node-create`), over the adapter of the
+   * backend being built. Honored for a bundled profile alone. Absent on an
+   * engine that cannot run one.
+   */
+  recordedNodeCreate?: (
+    execution: SqlExecutionAdapter,
+  ) => RecordedNodeCreateExecutor;
+}>;
+
 /**
  * Everything one SQL engine contributes to `createSqlBackend`: a HEAD of
  * data and dialect closures that exist before any backend object does,
@@ -359,20 +371,6 @@ export type KindRemovalRuntime = Omit<
  * that check has never seen, so it never carries this standing forward —
  * no field could grant it the way a spread grants every other key.
  */
-/** What an engine may commit without an explicit transaction. */
-export type EngineAutocommit = Readonly<{
-  singleStatementDurable: boolean;
-  /**
-   * Builds the executor of creates that record history in their own statement
-   * (`../../capabilities/recorded-node-create`), over the adapter of the
-   * backend being built. Honored for a bundled profile alone. Absent on an
-   * engine that cannot run one.
-   */
-  recordedNodeCreate?: (
-    execution: SqlExecutionAdapter,
-  ) => RecordedNodeCreateExecutor;
-}>;
-
 export type SqlEngineProfile<TTx> = Readonly<{
   /**
    * The dialect this profile is for. `createSqlBackend` threads it through

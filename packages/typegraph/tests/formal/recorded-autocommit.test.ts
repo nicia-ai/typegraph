@@ -196,7 +196,8 @@ function tapCreates(creator: OneStatement, client: PoolClient): void {
 }
 
 function withoutGraphLock(statement: object, text: string): unknown {
-  const lock = /pg_advisory_xact_lock\(hashtext\((\$\d+)\), hashtext\((\$\d+)\)\)/;
+  const lock =
+    /pg_advisory_xact_lock\(hashtext\((\$\d+)\), hashtext\((\$\d+)\)\)/;
   expect(text).toMatch(lock);
   // Unnamed: the session may already hold the unchanged text under its name.
   return {
@@ -335,7 +336,9 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
     const { row } = (await committed()) as {
       row: Record<Creator, readonly [number, number]>;
     };
-    const ordered = names.toSorted((left, right) => row[left][1] - row[right][1]);
+    const ordered = names.toSorted(
+      (left, right) => row[left][1] - row[right][1],
+    );
     for (const name of ordered) {
       if (name !== "t") {
         record("OneLocksGraph", [name]);
@@ -380,7 +383,8 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
   }
 
   async function startCreate(creator: Creator, settled: Promise<unknown>) {
-    if (await settlesOrWaits(settled, parked.size)) await recordSettled([creator]);
+    if (await settlesOrWaits(settled, parked.size))
+      await recordSettled([creator]);
     else parked.set(creator, settled);
   }
 
@@ -407,7 +411,9 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
 
   /** The model lets a holder start only when no other one excludes it. */
   function graphIsHeld(): boolean {
-    return holders.has("transaction") || holders.has("clear") || parked.size > 0;
+    return (
+      holders.has("transaction") || holders.has("clear") || parked.size > 0
+    );
   }
 
   async function run(move: Move): Promise<void> {
@@ -593,7 +599,12 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
         clearClient = client;
       });
       const removals = openPool(1);
-      const all = [openedProbe, removals, clears, ...opened.map(([, pool]) => pool)];
+      const all = [
+        openedProbe,
+        removals,
+        clears,
+        ...opened.map(([, pool]) => pool),
+      ];
       for (const [name, pool] of opened) {
         if (name === "a" || name === "b")
           pool.on("connect", (client) => {

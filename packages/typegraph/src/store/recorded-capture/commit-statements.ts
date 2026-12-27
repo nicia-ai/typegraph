@@ -9,9 +9,7 @@
  */
 import type { RecordedNodeCreateProgram } from "../../backend/capabilities/recorded-node-create";
 import { type EdgeRow, type NodeRow } from "../../backend/types";
-import {
-  RECORDED_MAX_REVISION,
-} from "../../core/temporal";
+import { RECORDED_MAX_REVISION } from "../../core/temporal";
 import { CompilerInvariantError } from "../../errors";
 import { type IdentityAssertionStorageRow } from "../../identity/storage-types";
 import {
@@ -28,6 +26,7 @@ import {
   type SqlTemplateSlot,
 } from "../../query/sql-fragment";
 import { getOrCreateLru } from "../../utils/lru";
+import { createDataKeyedBag } from "../../utils/object";
 import { chooseRelationNames } from "../../utils/relation-names";
 import {
   OPEN_REVISION_SQL,
@@ -778,7 +777,7 @@ export function createRecordedNodeCreateProgram(
       SELECT ${graphId}, origin, revision, recorded_at FROM ${commit}
     ),
   `;
-  const constants: Record<string, string | number> = {};
+  const constants = createDataKeyedBag<string | number>();
   const before = liftConstants(
     sql`
       ${graphLock} AS MATERIALIZED (
