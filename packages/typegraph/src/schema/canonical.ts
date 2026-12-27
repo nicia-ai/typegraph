@@ -72,6 +72,8 @@ function isSameJson(a: unknown, b: unknown): boolean {
   if (typeof a !== "object" || typeof b !== "object")
     return a === b && isJsonScalar(a);
   if (a === null || b === null) return a === b;
+  // `JSON.stringify` serializes what `toJSON` returns, of an array too.
+  if ("toJSON" in a || "toJSON" in b) return false;
   if (Array.isArray(a)) {
     // `entries()` visits a hole, which serializes as `null`; `every` skips it.
     return (
@@ -99,8 +101,5 @@ function isJsonScalar(value: unknown): boolean {
 /** An object `JSON.stringify` reads by its own keys alone. */
 function isPlainRecord(value: object): value is Record<string, unknown> {
   const prototype: unknown = Object.getPrototypeOf(value);
-  return (
-    (prototype === Object.prototype || prototype === null) &&
-    !("toJSON" in value)
-  );
+  return prototype === Object.prototype || prototype === null;
 }
