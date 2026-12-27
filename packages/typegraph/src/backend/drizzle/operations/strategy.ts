@@ -181,17 +181,17 @@ import {
   buildInsertNodesBatchWithSchemaFence,
   buildInsertNodeWithSchemaFence,
   buildLockNodeIds,
-  buildLockNodes,
   buildLockNodesForAtomicDeleteWithSchemaFence,
   buildReadAtomicNodeMutationPostimages,
   buildResolvedNodeUpdateBatch,
   buildUpdateNode,
-  buildUpdateNodeSet,
   buildVerifiedNodeResolvedUpdate,
 } from "./nodes";
 import { createPrecompiledEdgeWrites } from "./precompiled-edge-write";
+import { createPrecompiledNodeSetUpdate } from "./precompiled-node-set-update";
 import { createPrecompiledNodeWriteStatements } from "./precompiled-node-write";
 import { createPrecompiledReads } from "./precompiled-read";
+import { createPrecompiledUniques } from "./precompiled-unique";
 import {
   buildGetActiveSchema,
   buildGetActiveSchemaVersion,
@@ -215,7 +215,6 @@ import {
   buildHardDeleteUniquesByConcreteKind,
   buildHardDeleteUniquesByNode,
   buildHardDeleteUniquesByNodeIds,
-  buildInsertUnique,
   buildInsertUniqueBatch,
   buildOwnerClaimKeys,
   buildReleaseUniquesByOwner,
@@ -1385,7 +1384,13 @@ function createCommonOperationStrategy(
     buildUpdateNode: precompiledNodeWrite.updateNode,
     buildDeleteNode: precompiledNodeWrite.deleteNode,
     buildHardDeleteNode: precompiledNodeWrite.hardDeleteNode,
-    ...createPrecompiledReads(tables, compileStatement),
+    ...createPrecompiledReads(
+      tables,
+      dialect,
+      compileStatement,
+      NODE_ROW_LOCK_CLAUSES[dialect],
+    ),
+    ...createPrecompiledUniques(tables, dialect, compileStatement),
     ...createPrecompiledEdgeWrites(
       tables,
       compileStatement,
@@ -1449,8 +1454,6 @@ function createCommonOperationStrategy(
         schemaLockClause,
         endpointLock,
       ),
-    buildLockNodes: (graphId, kind, ids, rowLock) =>
-      buildLockNodes(tables, dialect, graphId, kind, ids, rowLock),
     buildLockNodesForAtomicDeleteWithSchemaFence: (
       input,
       schemaLockClause,
@@ -1653,12 +1656,11 @@ function createCommonOperationStrategy(
       nodes: nodePrimaryKeyConstraint(tables.nodes),
       edges: edgePrimaryKeyConstraint(tables.edges),
     },
-    buildUpdateNodeSet(
-      params: CompareAndSetNodeParams | UpdateNodeSetParams,
-      timestamp: string,
-    ): SQL {
-      return buildUpdateNodeSet(tables, dialect, params, timestamp);
-    },
+    buildUpdateNodeSet: createPrecompiledNodeSetUpdate(
+      tables,
+      dialect,
+      compileStatement,
+    ),
     buildResolvedNodeUpdateBatch(params, timestamp): SQL {
       return buildResolvedNodeUpdateBatch(
         tables,
@@ -1669,9 +1671,6 @@ function createCommonOperationStrategy(
     },
     buildDeleteContributionMaterialization,
     buildInsertContributionMaterialization,
-    buildInsertUnique(params: InsertUniqueParams): SQL {
-      return buildInsertUnique(tables, dialect, params);
-    },
     buildInsertUniqueBatch(entries: readonly InsertUniqueParams[]): SQL {
       return buildInsertUniqueBatch(tables, dialect, entries);
     },

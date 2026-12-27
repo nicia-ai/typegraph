@@ -19,10 +19,11 @@ import {
   quotedColumn,
   type Tables,
 } from "./shared";
+import { type Bindable } from "./statement-templates";
 
 type InsertUniqueDialectBuilder = (
   tables: Tables,
-  params: InsertUniqueParams,
+  params: Bindable<InsertUniqueParams>,
 ) => SQL;
 
 /** Adapts Drizzle's generic SQL tag to the representation-neutral claim owner. */
@@ -51,7 +52,7 @@ function ownerColumnNames(uniques: Tables["uniques"]): ClaimOwnerColumnNames {
  */
 function boundOwnerColumn(
   uniques: Tables["uniques"],
-  params: InsertUniqueParams,
+  params: Bindable<InsertUniqueParams>,
 ): (columnName: string) => SQL {
   return (columnName) =>
     columnName === uniques.nodeId.name ?
@@ -85,7 +86,7 @@ function excludedColumn(column: Readonly<{ name: string }>): SQL {
  */
 function buildInsertUniqueSqlite(
   tables: Tables,
-  params: InsertUniqueParams,
+  params: Bindable<InsertUniqueParams>,
 ): SQL {
   const { uniques } = tables;
 
@@ -151,7 +152,7 @@ function buildInsertUniqueSqlite(
  */
 function buildInsertUniquePostgres(
   tables: Tables,
-  params: InsertUniqueParams,
+  params: Bindable<InsertUniqueParams>,
 ): SQL {
   const { uniques } = tables;
 
@@ -216,7 +217,7 @@ const UNIQUE_INSERT_BUILDERS: Record<SqlDialect, InsertUniqueDialectBuilder> = {
 export function buildInsertUnique(
   tables: Tables,
   dialect: SqlDialect,
-  params: InsertUniqueParams,
+  params: Bindable<InsertUniqueParams>,
 ): SQL {
   const builder = UNIQUE_INSERT_BUILDERS[dialect];
   return builder(tables, params);
@@ -564,7 +565,8 @@ export { buildHardDeleteUniquesByConcreteKind } from "../../../store/claims/remo
  */
 export function buildCheckUnique(
   tables: Tables,
-  params: CheckUniqueParams,
+  params: Bindable<Omit<CheckUniqueParams, "includeDeleted">> &
+    Pick<CheckUniqueParams, "includeDeleted">,
 ): SQL {
   const { uniques } = tables;
 

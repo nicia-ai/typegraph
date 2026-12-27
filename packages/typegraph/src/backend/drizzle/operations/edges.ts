@@ -2441,7 +2441,7 @@ export function buildEdgeExistsBetween(
  */
 export function buildFindEdgesConnectedTo(
   tables: Tables,
-  params: FindEdgesConnectedToParams,
+  params: Bindable<FindEdgesConnectedToParams>,
 ): SQL {
   const { edges } = tables;
 

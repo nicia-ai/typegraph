@@ -19,12 +19,17 @@ import {
   buildFindNodesByKind,
 } from "../../src/backend/drizzle/operations/collections";
 import {
+  buildFindEdgesConnectedTo,
   buildGetEdge,
   buildGetEdges,
 } from "../../src/backend/drizzle/operations/edges";
-import { buildGetNodes } from "../../src/backend/drizzle/operations/nodes";
+import {
+  buildGetNodes,
+  buildLockNodes,
+} from "../../src/backend/drizzle/operations/nodes";
 import { createPrecompiledReads } from "../../src/backend/drizzle/operations/precompiled-read";
 import type { Tables } from "../../src/backend/drizzle/operations/shared";
+import { NODE_ROW_LOCK_CLAUSES } from "../../src/backend/drizzle/operations/strategy";
 import { createPostgresTables } from "../../src/backend/drizzle/schema/postgres";
 import { createSqliteTables } from "../../src/backend/drizzle/schema/sqlite";
 import { classifyDispatchSql } from "../../src/backend/transaction-gate";
@@ -85,7 +90,26 @@ const paramsArb: fc.Arbitrary<FindEdgesByKindParams> = fc
     ...temporal,
   }));
 
+type Setup = (typeof SETUPS)[number];
 type Reads = ReturnType<typeof createPrecompiledReads>;
+
+function precompiledReads(
+  { dialect, tables }: Setup,
+  compile: (query: SQL) => RenderedSql,
+): Reads {
+  return createPrecompiledReads(
+    tables,
+    dialect,
+    compile,
+    NODE_ROW_LOCK_CLAUSES[dialect],
+  );
+}
+
+function callerLock(): SQL {
+  return sql.raw("FOR UPDATE NOWAIT");
+}
+
+const LOCKS = ["edgeEndpoint", "delete", "update"] as const;
 type Inputs = Readonly<{
   graphId: string;
   kind: string;
@@ -99,9 +123,23 @@ const inputsArb: fc.Arbitrary<Inputs> = fc.record({
   params: paramsArb,
 });
 
-function cachedQueries(reads: Reads, inputs: Inputs): readonly SQL[] {
+function cachedQueries(
+  { dialect }: Setup,
+  reads: Reads,
+  inputs: Inputs,
+): readonly SQL[] {
   const { graphId, kind, ids, params } = inputs;
+  const nodeId = requireDefined(ids[0]);
   return [
+    ...LOCKS.map((lock) =>
+      reads.buildLockNodes(
+        graphId,
+        kind,
+        ids,
+        NODE_ROW_LOCK_CLAUSES[dialect][lock],
+      ),
+    ),
+    reads.buildFindEdgesConnectedTo({ graphId, nodeKind: kind, nodeId }),
     reads.buildGetNodes(graphId, kind, ids),
     reads.buildGetEdge(graphId, requireDefined(ids[0])),
     reads.buildGetEdges(graphId, ids),
@@ -112,9 +150,24 @@ function cachedQueries(reads: Reads, inputs: Inputs): readonly SQL[] {
   ];
 }
 
-function portableQueries(tables: Tables, inputs: Inputs): readonly SQL[] {
+function portableQueries(
+  { dialect, tables }: Setup,
+  inputs: Inputs,
+): readonly SQL[] {
   const { graphId, kind, ids, params } = inputs;
+  const nodeId = requireDefined(ids[0]);
   return [
+    ...LOCKS.map((lock) =>
+      buildLockNodes(
+        tables,
+        dialect,
+        graphId,
+        kind,
+        ids,
+        NODE_ROW_LOCK_CLAUSES[dialect][lock],
+      ),
+    ),
+    buildFindEdgesConnectedTo(tables, { graphId, nodeKind: kind, nodeId }),
     buildGetNodes(tables, graphId, kind, ids),
     buildGetEdge(tables, graphId, requireDefined(ids[0])),
     buildGetEdges(tables, graphId, ids),
@@ -129,11 +182,15 @@ describe.each(SETUPS)("precompiled $dialect reads", (setup) => {
   const { tables, compile } = setup;
 
   it("sends what the portable builders send, for every shape and value", () => {
-    const reads = createPrecompiledReads(tables, compile);
+    const reads = precompiledReads(setup, compile);
     fc.assert(
       fc.property(inputsArb, (inputs) => {
-        const portable = portableQueries(tables, inputs);
-        for (const [index, query] of cachedQueries(reads, inputs).entries()) {
+        const portable = portableQueries(setup, inputs);
+        for (const [index, query] of cachedQueries(
+          setup,
+          reads,
+          inputs,
+        ).entries()) {
           expect(classifyDispatchSql(leadingSqlText(query))).toBe("read");
           expect(compile(query)).toEqual(
             compile(requireDefined(portable[index])),
@@ -150,7 +207,7 @@ describe.each(SETUPS)("precompiled $dialect reads", (setup) => {
 
   it("renders a repeated shape once and binds each call's own values", () => {
     let compilations = 0;
-    const reads = createPrecompiledReads(tables, (query) => {
+    const reads = precompiledReads(setup, (query) => {
       compilations += 1;
       return compile(query);
     });
@@ -163,7 +220,7 @@ describe.each(SETUPS)("precompiled $dialect reads", (setup) => {
 
   it("keeps no statement for a long id list, and long lists agree", () => {
     const rendered: string[] = [];
-    const reads = createPrecompiledReads(tables, (query) => {
+    const reads = precompiledReads(setup, (query) => {
       const statement = compile(query);
       rendered.push(statement.sql);
       return statement;
@@ -182,6 +239,14 @@ describe.each(SETUPS)("precompiled $dialect reads", (setup) => {
       expect(compile(reads.buildGetEdges("graph", ids))).toEqual(
         compile(buildGetEdges(tables, "graph", ids)),
       );
+      const lock = NODE_ROW_LOCK_CLAUSES[setup.dialect].delete;
+      expect(
+        compile(reads.buildLockNodes("graph", "Person", ids, lock)),
+      ).toEqual(
+        compile(
+          buildLockNodes(tables, setup.dialect, "graph", "Person", ids, lock),
+        ),
+      );
     }
     // Only the short lists became templates, and the by-kind read outlived them.
     const templates = rendered.length;
@@ -191,7 +256,7 @@ describe.each(SETUPS)("precompiled $dialect reads", (setup) => {
   });
 
   it("keeps the values a call was made with when its inputs change later", () => {
-    const reads = createPrecompiledReads(tables, compile);
+    const reads = precompiledReads(setup, compile);
     const ids = ["a", "b"];
     const params = { graphId: "graph", kind: "Person", limit: 5 };
     const queries = [
@@ -209,7 +274,7 @@ describe.each(SETUPS)("precompiled $dialect reads", (setup) => {
   });
 
   it("uses the portable builder for a value that is not text or a number", () => {
-    const reads = createPrecompiledReads(tables, () => {
+    const reads = precompiledReads(setup, () => {
       throw new Error("an unbindable value reached a template");
     });
     // An untyped caller's nested statement renders as SQL, not as a parameter.
@@ -223,8 +288,18 @@ describe.each(SETUPS)("precompiled $dialect reads", (setup) => {
     );
   });
 
+  it("builds a lock that is not the strategy's own for its one call", () => {
+    const reads = precompiledReads(setup, () => {
+      throw new Error("a caller's lock reached a template");
+    });
+    const args = ["graph", "Person", ["a", "b"], callerLock] as const;
+    expect(compile(reads.buildLockNodes(...args))).toEqual(
+      compile(buildLockNodes(tables, setup.dialect, ...args)),
+    );
+  });
+
   it("refuses a temporal read without its instant, as the portable builder does", () => {
-    const reads = createPrecompiledReads(tables, compile);
+    const reads = precompiledReads(setup, compile);
     const params = {
       graphId: "graph",
       kind: "Person",
@@ -254,8 +329,8 @@ describe.each(SETUPS)("precompiled $dialect reads", (setup) => {
     const agrees = (reads: Reads) =>
       fc.check(
         fc.property(inputsArb, (inputs) => {
-          const portable = portableQueries(tables, inputs);
-          return cachedQueries(reads, inputs).every((query, index) =>
+          const portable = portableQueries(setup, inputs);
+          return cachedQueries(setup, reads, inputs).every((query, index) =>
             isDeepStrictEqual(
               compile(query),
               compile(requireDefined(portable[index])),
@@ -264,11 +339,9 @@ describe.each(SETUPS)("precompiled $dialect reads", (setup) => {
         }),
         { numRuns: 100 },
       );
-    expect(agrees(createPrecompiledReads(tables, compile)).failed).toBe(false);
+    expect(agrees(precompiledReads(setup, compile)).failed).toBe(false);
     const undetected = Object.entries(mutants)
-      .filter(
-        ([, mutant]) => !agrees(createPrecompiledReads(tables, mutant)).failed,
-      )
+      .filter(([, mutant]) => !agrees(precompiledReads(setup, mutant)).failed)
       .map(([name]) => name);
     expect(undetected).toEqual([]);
   });

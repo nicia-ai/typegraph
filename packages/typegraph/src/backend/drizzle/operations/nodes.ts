@@ -2,7 +2,10 @@ import { type AnyColumn, type Placeholder, type SQL, sql } from "drizzle-orm";
 
 import { CompilerInvariantError } from "../../../errors";
 import { getDialect } from "../../../query/dialect";
-import { sql as portableSql } from "../../../query/sql-fragment";
+import {
+  sql as portableSql,
+  type SqlFragment,
+} from "../../../query/sql-fragment";
 import { groupBy } from "../../../utils/array";
 import { resolveStampedValidityLowerBound } from "../../../utils/date";
 import type {
@@ -14,8 +17,8 @@ import type {
   AtomicNodeResolvedUpdateEntry,
 } from "../../capabilities/atomic-mutation-program";
 import {
-  nodeSetUpdateExpectationPredicate,
-  nodeSetUpdatePatch,
+  type NodeSetUpdateFragments,
+  nodeSetUpdateFragments,
 } from "../../node-set-update-bindings";
 import type {
   CompareAndSetNodeParams,
@@ -709,9 +712,9 @@ export function buildGetNodes(
 export function buildLockNodes(
   tables: Tables,
   dialect: SqlDialect,
-  graphId: string,
-  kind: string,
-  ids: readonly string[],
+  graphId: string | Placeholder,
+  kind: string | Placeholder,
+  ids: readonly (string | Placeholder)[],
   rowLock: RowLockClause,
 ): SQL {
   return sql`
@@ -1542,41 +1545,50 @@ const SET_KEY_ID = "tg_set_key_id";
  */
 export function buildUpdateNodeSet(
   tables: Tables,
-  dialect: "sqlite" | "postgres",
+  dialect: SqlDialect,
   params: CompareAndSetNodeParams | UpdateNodeSetParams,
   timestamp: string,
 ): SQL {
+  return buildNodeSetUpdateStatement(
+    tables,
+    dialect,
+    params,
+    nodeSetUpdateFragmentsFor(tables, dialect, params),
+    timestamp,
+  );
+}
+
+/** The parts of a set update that vary with its request, on these tables. */
+export function nodeSetUpdateFragmentsFor(
+  tables: Tables,
+  dialect: SqlDialect,
+  params: CompareAndSetNodeParams | UpdateNodeSetParams,
+): NodeSetUpdateFragments {
+  // The fragments whose bindings `nodeSetUpdateBindParameterCount` counts.
+  return nodeSetUpdateFragments(
+    getDialect(dialect),
+    portableSql.identifier(tables.nodes.props.name),
+    params,
+  );
+}
+
+/** The set update around its request's fragments (see {@link buildUpdateNodeSet}). */
+export function buildNodeSetUpdateStatement(
+  tables: Tables,
+  dialect: SqlDialect,
+  params: Pick<UpdateNodeSetParams, "candidateIdColumn"> &
+    Pick<CompareAndSetNodeParams | UpdateNodeSetParams, "operation"> &
+    Readonly<Record<"graphId" | "kind", string | SqlFragment>>,
+  fragments: NodeSetUpdateFragments,
+  timestamp: string | Placeholder,
+): SQL {
   const { nodes } = tables;
   const adapter = getDialect(dialect);
-  // The patch and the expectations are the shared fragments whose bindings
-  // `nodeSetUpdateBindParameterCount` counts (`../../node-set-update-bindings.ts`).
-  const patchedProps = toDrizzleSql(
-    nodeSetUpdatePatch(
-      adapter,
-      portableSql.identifier(nodes.props.name),
-      params,
-    ),
-    dialect,
-  );
-  const propsColumn = portableSql.identifier(nodes.props.name);
-  const expectedPredicates =
-    params.operation === "compareAndSet" ?
-      Object.entries(params.expected).map(([property, expectation]) =>
-        toDrizzleSql(
-          nodeSetUpdateExpectationPredicate(
-            adapter,
-            propsColumn,
-            property,
-            expectation,
-          ),
-          dialect,
-        ),
-      )
-    : [];
+  const patchedProps = toDrizzleSql(fragments.patchedProps, dialect);
   const expectedPredicate =
-    expectedPredicates.length === 0 ?
+    fragments.expectations === undefined ?
       sql.empty()
-    : sql` AND ${sql.join(expectedPredicates, sql` AND `)}`;
+    : sql` AND ${toDrizzleSql(fragments.expectations, dialect)}`;
 
   const relationNames = statementRelationNames(tables, SET_RELATIONS);
   const selected = relationNames[SET_SELECTED];
@@ -1609,7 +1621,7 @@ export function buildUpdateNodeSet(
                 CAST(${params.graphId} AS TEXT) AS ${portableSql.identifier(SET_KEY_GRAPH_ID)},
                 CAST(${params.kind} AS TEXT) AS ${portableSql.identifier(SET_KEY_KIND)},
                 ${candidateKeyId} AS ${portableSql.identifier(SET_KEY_ID)}
-              FROM (${params.candidateIds}) AS ${candidates}
+              FROM (${fragments.candidateIds}) AS ${candidates}
             `,
     ),
     dialect,

@@ -4,7 +4,9 @@ import type {
   CountEdgesByKindParams,
   CountNodesByKindParams,
   FindEdgesByKindParams,
+  FindEdgesConnectedToParams,
   FindNodesByKindParams,
+  SqlDialect,
 } from "../../types";
 import { type StatementCompiler } from "./bound-statement";
 import {
@@ -13,9 +15,13 @@ import {
   buildFindEdgesByKind,
   buildFindNodesByKind,
 } from "./collections";
-import { buildGetEdge, buildGetEdges } from "./edges";
-import { buildGetNodes } from "./nodes";
-import type { Tables } from "./shared";
+import {
+  buildFindEdgesConnectedTo,
+  buildGetEdge,
+  buildGetEdges,
+} from "./edges";
+import { buildGetNodes, buildLockNodes } from "./nodes";
+import type { NodeRowLockClauses, RowLockClause, Tables } from "./shared";
 import {
   type BoundValue,
   createStatementTemplates,
@@ -28,17 +34,19 @@ const MAX_READ_TEMPLATES = 256;
  * The longest id list whose statement is kept. An id-list read has one shape
  * per list length and its template grows with that length, so lists up to the
  * backend's bind limit would retain hundreds of megabytes. Below this bound the
- * two list reads cannot fill the cache between them, so they never evict the
+ * list reads cannot fill the cache between them, so they never evict the
  * by-kind and endpoint reads. A longer list is rendered for its one call.
  */
 const MAX_TEMPLATED_IDS = 64;
 
 type ReadFamily =
   | "getNodes"
+  | "lockNodes"
   | "getEdge"
   | "getEdges"
   | "findNodes"
   | "findEdges"
+  | "connectedEdges"
   | "countNodes"
   | "countEdges";
 
@@ -48,10 +56,17 @@ type TextParams = Pick<FindEdgesByKindParams, TextField>;
 
 type PrecompiledReadBuilders = Readonly<{
   buildGetNodes: (graphId: string, kind: string, ids: readonly string[]) => SQL;
+  buildLockNodes: (
+    graphId: string,
+    kind: string,
+    ids: readonly string[],
+    rowLock: RowLockClause,
+  ) => SQL;
   buildGetEdge: (graphId: string, id: string) => SQL;
   buildGetEdges: (graphId: string, ids: readonly string[]) => SQL;
   buildFindNodesByKind: (params: FindNodesByKindParams) => SQL;
   buildFindEdgesByKind: (params: FindEdgesByKindParams) => SQL;
+  buildFindEdgesConnectedTo: (params: FindEdgesConnectedToParams) => SQL;
   buildCountNodesByKind: (params: CountNodesByKindParams) => SQL;
   buildCountEdgesByKind: (params: CountEdgesByKindParams) => SQL;
 }>;
@@ -106,10 +121,16 @@ const COUNT_EDGES_BOUND_FIELDS = Object.keys({
  * The bundled point, id-set and by-kind reads, each rendered once per
  * statement shape instead of once per call (see
  * {@link createStatementTemplates}).
+ *
+ * `rowLocks` are the strategy's own lock clauses, whose text without aliases
+ * is fixed, so the lock's purpose is its whole part of the shape. A caller
+ * that passes another lock gets the statement built for that call.
  */
 export function createPrecompiledReads(
   tables: Tables,
+  dialect: SqlDialect,
   compile: StatementCompiler,
+  rowLocks: NodeRowLockClauses,
 ): PrecompiledReadBuilders {
   const { bindValues, bindFields } = createStatementTemplates(
     compile,
@@ -151,6 +172,26 @@ export function createPrecompiledReads(
           buildGetNodes(tables, boundGraphId, boundKind, boundIds),
       );
     },
+    buildLockNodes(graphId, kind, ids, rowLock) {
+      const purpose = Object.entries(rowLocks).find(
+        ([, ownLock]) => ownLock === rowLock,
+      )?.[0];
+      if (purpose === undefined || ids.length > MAX_TEMPLATED_IDS)
+        return buildLockNodes(tables, dialect, graphId, kind, ids, rowLock);
+      return bindValues(
+        `${"lockNodes" satisfies ReadFamily}:${purpose}:${ids.length}`,
+        [graphId, kind, ...ids],
+        ([boundGraphId, boundKind, ...boundIds]) =>
+          buildLockNodes(
+            tables,
+            dialect,
+            boundGraphId,
+            boundKind,
+            boundIds,
+            rowLock,
+          ),
+      );
+    },
     buildGetEdge(graphId, id) {
       return bindValues(
         "getEdge" satisfies ReadFamily,
@@ -177,6 +218,13 @@ export function createPrecompiledReads(
     buildFindEdgesByKind(params) {
       return bindParams("findEdges", FIND_EDGES_BOUND_FIELDS, params, (bound) =>
         buildFindEdgesByKind(tables, bound),
+      );
+    },
+    buildFindEdgesConnectedTo({ graphId, nodeKind, nodeId }) {
+      return bindFields(
+        "connectedEdges" satisfies ReadFamily,
+        { graphId, nodeKind, nodeId },
+        (bound) => buildFindEdgesConnectedTo(tables, bound),
       );
     },
     buildCountNodesByKind(params) {
