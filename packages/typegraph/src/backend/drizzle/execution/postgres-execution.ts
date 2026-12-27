@@ -303,6 +303,31 @@ export function replacePinnedPostgresTransactionClient(
   };
 }
 
+/** The session members a named statement is dispatched through. */
+type NamingSession = Readonly<{
+  prepareQuery: (
+    query: CompiledSqlQuery,
+    fields: undefined,
+    name: string,
+    isResponseInArrayMode: false,
+  ) => Readonly<{ execute: () => Promise<unknown> }>;
+}>;
+
+/**
+ * Drizzle's session of the transaction `db`, when its driver takes statement
+ * names (node-postgres, neon-serverless). `db.execute()` prepares every
+ * statement unnamed on this same session, so naming one through it keeps the
+ * application's Drizzle logger, tracing and error wrapping.
+ */
+function resolveNamingSession(db: AnyPgDatabase): NamingSession | undefined {
+  const session = transactionSession(db as PgClientCarrier);
+  const isNamingDriver =
+    isPgNativeClient(session?.client) && !isPgliteTransaction(db);
+  return isNamingDriver && hasFunctionProperty(session, "prepareQuery") ?
+      (session as unknown as NamingSession)
+    : undefined;
+}
+
 function hasPgliteSession(carrier: PgClientCarrier): boolean {
   return transactionSession(carrier)?.constructor?.name === "PgliteSession";
 }
@@ -446,6 +471,21 @@ function statementNameFor(sqlText: string, cacheMax: number): string {
 }
 
 /**
+ * The prepared-statement name of `statement`, or `undefined` for one that is
+ * sent unnamed. A statement that binds nothing carries its values in its text
+ * (a savepoint name, a transaction marker), so naming it would leave a
+ * prepared statement on the connection that no later call reuses.
+ */
+function statementNameOf(
+  statement: CompiledSqlQuery,
+  cacheMax: number,
+): string | undefined {
+  return statement.params.length === 0 ?
+      undefined
+    : statementNameFor(statement.sql, cacheMax);
+}
+
+/**
  * Test-only: reset the module-scope statement-name state. Used to
  * isolate tests that assert on counter values or eviction behavior.
  */
@@ -519,11 +559,10 @@ function wrapNodePgClient(
       sqlText: string,
       params: readonly unknown[],
     ): Promise<PgQueryResult> {
-      const result = await client.query({
-        name: statementNameFor(sqlText, cacheMax),
-        text: sqlText,
-        values: params,
-      });
+      const name = statementNameOf({ sql: sqlText, params }, cacheMax);
+      const result = await (name === undefined ?
+        client.query(sqlText, params)
+      : client.query({ name, text: sqlText, values: params }));
       return { rows: normalizeRows(result.rows) };
     },
     async queryUnnamed(
@@ -660,6 +699,11 @@ function resolvePgClient(
     return adaptPostgresJsClient(client);
   }
   return undefined;
+}
+
+/** Whether `query` must be planned for its own parameters on every call. */
+function needsCustomPlan(query: ExecutableSql): boolean {
+  return isSqlFragment(query) && shouldForceCustomPlan(query);
 }
 
 /**
@@ -993,6 +1037,8 @@ export function createPostgresExecutionAdapterOn(
     executeNeonAtomicBatch ?? executeInteractiveAtomicBatch;
 
   if (pgClient === undefined) {
+    const namingSession =
+      prepareStatements ? resolveNamingSession(db) : undefined;
     adapter = {
       get handle(): PostgresHandleDispatch {
         return handleDispatch();
@@ -1001,13 +1047,26 @@ export function createPostgresExecutionAdapterOn(
       async execute<TRow>(query: ExecutableSql): Promise<readonly TRow[]> {
         const compiled = compile(query);
         assertCompiledWithinBindParameterLimit(compiled);
-        const drizzleQuery =
-          isSqlFragment(query) ? toDrizzleSql(query, "postgres") : query;
+        const name =
+          namingSession === undefined || needsCustomPlan(query) ?
+            undefined
+          : statementNameOf(compiled, cacheMax);
         return drizzleQueryRows<TRow>(
           await admitThenDispatch(
             execution.current,
             compiled,
-            () => db.execute(drizzleQuery).execute(),
+            () =>
+              namingSession === undefined || name === undefined ?
+                db
+                  .execute(
+                    isSqlFragment(query) ?
+                      toDrizzleSql(query, "postgres")
+                    : query,
+                  )
+                  .execute()
+              : namingSession
+                  .prepareQuery(compiled, undefined, name, false)
+                  .execute(),
             rootQueue,
           ),
         );
@@ -1047,7 +1106,7 @@ export function createPostgresExecutionAdapterOn(
       // client assigns each unique SQL a stable statement name.
       const compiled = compile(query);
       assertCompiledWithinBindParameterLimit(compiled);
-      if (isSqlFragment(query) && shouldForceCustomPlan(query)) {
+      if (needsCustomPlan(query)) {
         const result = await admitThenDispatch(
           execution.current,
           compiled,

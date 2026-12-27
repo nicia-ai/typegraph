@@ -17,6 +17,7 @@ import {
   DURABLE_OBJECT_MAX_BIND_PARAMETERS,
 } from "../src/backend/types";
 import { sql as portableSql } from "../src/query/sql-fragment";
+import { requireDefined } from "../src/utils/presence";
 import { createTestDatabase } from "./test-utils";
 
 class RecognizedNodePgDatabase {
@@ -358,7 +359,7 @@ function makeMockPgDb(): { db: AnyPgDatabase; query: MockPgQueryFunction } {
           sqlText = `SELECT ${counter} AS x`;
           compiled.set(query, sqlText);
         }
-        return { params: [] as readonly unknown[], sql: sqlText };
+        return { params: [1] as readonly unknown[], sql: sqlText };
       },
     },
     execute: vi.fn(() => Promise.resolve({ rows: [] as readonly unknown[] })),
@@ -945,6 +946,22 @@ describe("postgres execution adapter", () => {
       expect(namesUsed.filter((name) => name === nameA)).toHaveLength(3);
       expect(namesUsed.filter((name) => name === nameB)).toHaveLength(1);
       expect(new Set(namesUsed).size).toBe(3);
+    });
+
+    it("leaves a statement that binds nothing unnamed, so per-call text never accumulates", async () => {
+      resetStatementNameCacheForTests();
+      const { db, query } = makeMockPgDb();
+      const adapter = createPostgresExecutionAdapter(db);
+
+      await requireDefined(adapter.executeCompiled?.bind(adapter))({
+        sql: "SAVEPOINT a_per_call_name",
+        params: [],
+      });
+
+      expect(query).toHaveBeenCalledExactlyOnceWith(
+        "SAVEPOINT a_per_call_name",
+        [],
+      );
     });
 
     it("uses unnamed positional query when prepareStatements is false", async () => {
