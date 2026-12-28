@@ -159,8 +159,11 @@ function claimsInAutocommitInsert(
 
 /**
  * Whether a history store's create can commit its row and its history in the
- * one statement of `recorded-capture/autocommit`: a new id, whose row nobody
- * else can hold or have recorded, and no second relation to write beside it.
+ * one statement of `recorded-capture/autocommit`: no second relation to write
+ * beside it. The id may be the caller's own. The statement declines one that is
+ * taken, and one whose earlier row left an interval open. A caller that lost
+ * the reply cannot tell whether the create was committed, as it cannot when it
+ * loses the reply to a `COMMIT`.
  * The caller also needs the capture backend's autocommit path, which exists
  * only over a bundled root.
  */
@@ -170,7 +173,6 @@ export function isRecordedAutocommitNodeCreate(
   return (
     candidate.historyEnabled &&
     candidate.schemaVersion !== undefined &&
-    candidate.idGenerated &&
     candidate.kindRegistered &&
     !candidate.identityEnabled &&
     candidate.uniqueConstraintCount === 0 &&

@@ -199,6 +199,11 @@ const MUTANTS: readonly MutantExpectation[] = [
     config: "LockOrderRecordedWriters.cfg",
   },
   {
+    mutant: "autocommit-clock-before-its-row",
+    rule: "a create that records its history in one statement takes its row's id before the clock",
+    config: "LockOrderRecordedWriters.cfg",
+  },
+  {
     mutant: "clear-drain-blocks",
     rule: "clear() takes its table locks NOWAIT",
     config: "LockOrderClear.cfg",

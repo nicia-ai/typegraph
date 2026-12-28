@@ -194,10 +194,13 @@ Both fall when a fact is produced by the statement that already runs, never by s
   wait must come from the row an `UPDATE` follows to its latest version, not from a read in that statement.
   A commit that would bind more values than `capabilities.maxBindParameters` takes the separate statements.
 - **A plain create on a history store** commits its row and its history in one statement that takes the
-  schema fence, the graph lock and the clock lock itself (`recorded-capture/autocommit.ts`), so nobody waits
-  for a client's round trip between them. It declines, having written nothing, when the graph has no clock
-  yet, a clear removed the clock it saw, or a revision journal trigger is installed; the create then runs in a
-  transaction. `RecordedAutocommit.tla` specifies it.
+  schema fence, the graph lock, its row and the clock lock itself (`recorded-capture/autocommit.ts`), so
+  nobody waits for a client's round trip between them. It takes them in the order a transaction does: the
+  clock comes after the row, whose id another transaction can hold. It declines, having written nothing,
+  when the graph has no clock yet, the id is taken or left an interval open, or a revision journal trigger is
+  installed; the create then runs in a transaction. A statement that finds the clock gone after it inserted its
+  row must fail as a whole, which the `NOT NULL` revision of the interval it opens makes it do.
+  `RecordedAutocommit.tla` specifies it.
 - **An atomic program** sends its write, its postimage assertion and its read of the rows as one statement
   where the engine can place a write inside a `WITH` (`operations/fused-program-statements.ts`). A program of
   one statement needs no `BEGIN` and `COMMIT`: the engine already applies it completely or not at all. A write

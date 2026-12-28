@@ -15,7 +15,7 @@ import { toDrizzleSql } from "../execution/types";
 import { revisionChangeTriggerName } from "../revision-change-trigger-name";
 import type { StatementCompiler } from "./bound-statement";
 import {
-  buildInsertNodeFromRelation,
+  buildInsertNodeIfAbsentFromRelation,
   type NodeInsertValues,
   nodeInsertValues,
 } from "./nodes";
@@ -89,7 +89,7 @@ function buildRecordedNodeCreate(
         AND NOT ${hasRevisionJournalTrigger(tables)}
       FOR SHARE
     ), ${bindProgramSql(program.before, values)},
-    ${sql.identifier(program.inserted)} AS MATERIALIZED (${buildInsertNodeFromRelation(
+    ${sql.identifier(program.inserted)} AS MATERIALIZED (${buildInsertNodeIfAbsentFromRelation(
       tables,
       shape,
       program.admission,

@@ -5,7 +5,7 @@
  * backend owns the node insert. The Store hands its half over as a program:
  * the relations to compute before the insert, the one the insert draws its row
  * from, and the relations that read the inserted row. The backend places its
- * insert between them.
+ * insert between them, and inserts nothing when the id is taken.
  *
  * Only the exact root a bundled factory returned carries an executor, for the
  * reason `isBundledRootAutocommitEligible` gives: the statement commits
@@ -23,6 +23,9 @@ import type {
 
 /** The values a program's named placeholders stand for beside its constants. */
 export type RecordedNodeCreateValues = Readonly<{
+  /** The kind and id of the node to insert. */
+  kind: string;
+  id: string;
   /** The instant the insert stamps the row with. */
   timestamp: string;
   historyId: string;
