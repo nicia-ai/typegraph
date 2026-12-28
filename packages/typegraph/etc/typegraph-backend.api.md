@@ -1999,6 +1999,7 @@ export interface DialectAdapter {
     readonly textJsonArray: (this: void, values: readonly SqlFragment[]) => SqlFragment;
     readonly transactionWorkingMemory: (this: void, workingMemory: string) => DialectTransactionSetting | undefined;
     unboundedLimit(): SqlFragment;
+    readonly wallTimeText: (this: void, column: SqlFragment) => SqlFragment;
     readonly wrapSetOperationOperand: (this: void, inner: SqlFragment) => SqlFragment;
 }
 

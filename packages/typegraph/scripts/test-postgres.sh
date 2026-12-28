@@ -124,6 +124,7 @@ vitest_args+=(
   tests/edge-batch-endpoint-lock-order-collation.test.ts
   tests/formal/marked-commit.test.ts
   tests/formal/node-delete.test.ts
+  tests/formal/recorded-autocommit.test.ts
   tests/formal/surface-lifetime-conformance.test.ts
   tests/formal/surface-lifetime-mutants.test.ts
   tests/backends/l2-score-scale-parity.test.ts

@@ -21,6 +21,7 @@ import {
 } from "../../capabilities/atomic-mutation-program";
 import { registerAtomicSqlProgram } from "../../capabilities/atomic-sql-program";
 import { markBundledRootAutocommitEligible } from "../../capabilities/autocommit-single-statement";
+import { registerRecordedNodeCreate } from "../../capabilities/recorded-node-create";
 import { markSchemaFencedInsertEligibleUnderFence } from "../../capabilities/schema-fenced-insert";
 import {
   markFirstPartyFactory,
@@ -32,6 +33,7 @@ import {
   supportsRootAtomicBatch,
 } from "../../types";
 import type { SqlExecutionAdapter } from "../execution/types";
+import { recordedNodeCreateFactoryOf } from "./recorded-node-create-factory";
 
 export type ApplyEngineMarksDeps = Readonly<{
   /**
@@ -46,6 +48,8 @@ export type ApplyEngineMarksDeps = Readonly<{
   fencePlan: WriteFencePlan;
   /** The profile's own durability declaration, gating `markBundledRootAutocommitEligible`. */
   autocommit: Readonly<{ singleStatementDurable: boolean }>;
+  /** The profile itself, for what a bundled builder bound to that exact object. */
+  profile: object;
   /** The profile's root execution adapter, registered as the atomic SQL program when the backend supports root atomic batching. */
   execution: SqlExecutionAdapter;
   /** The per-mutation-family atomic programs, assembled from the profile's operation-backend layer. */
@@ -66,6 +70,10 @@ export function applyEngineMarks<TTx>(
   markSchemaFencedInsertEligibleUnderFence(backend, deps.fencePlan);
   if (deps.autocommit.singleStatementDurable) {
     markBundledRootAutocommitEligible(backend);
+    const recordedNodeCreate = recordedNodeCreateFactoryOf(deps.profile);
+    if (recordedNodeCreate !== undefined) {
+      registerRecordedNodeCreate(backend, recordedNodeCreate(deps.execution));
+    }
   }
   if (supportsRootAtomicBatch(deps.capabilities)) {
     registerAtomicSqlProgram(backend, deps.execution);

@@ -2009,7 +2009,8 @@ can inspect the same object as `backend.capabilities`. The shape is:
 | `recordedCommit?` | How much of a history commit one statement may carry: `"per-step"`, `"atomic-clock"` (SQLite) or `"single-statement"` (PostgreSQL). Absent means `"per-step"` (see below) |
 | `writeFence?.{mechanism,drain}`                                            | How this engine excludes concurrent writers, and how far a caller can drain a table lock — see [Write fence declaration](#write-fence-declaration-writefence) |
 
-`recordedCommit` is a promise about your engine, and TypeGraph does not probe for it. `"single-statement"` needs
+`recordedCommit` is a promise about your engine, and TypeGraph does not probe for it. `"atomic-clock"` needs an `UPDATE`
+that re-reads a row it waited for and supports `RETURNING`. `"single-statement"` also needs
 `INSERT` and `UPDATE` inside `WITH`, all reading the snapshot the statement started with. A backend built from
 `createPostgresBackend()`, `buildPostgresEngineProfile()` or `POSTGRES_CAPABILITIES` inherits `"single-statement"`.
 If your PostgreSQL-compatible engine lacks those statements, declare `capabilities: { recordedCommit: "per-step" }`;

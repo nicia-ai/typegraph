@@ -207,6 +207,11 @@ export interface DialectAdapter {
    * means the statement must not decide on the value, not that it is invalid.
    */
   readonly isOrderedWallTime: (this: void, column: SqlFragment) => SqlFragment;
+  /**
+   * A finite stored wall time as the canonical text TypeGraph binds, for a
+   * statement that writes it to a text column or returns it.
+   */
+  readonly wallTimeText: (this: void, column: SqlFragment) => SqlFragment;
   /** Converts strict finite decimal text to a number, returning SQL NULL otherwise. */
   readonly safeNumericConversion: (
     this: void,

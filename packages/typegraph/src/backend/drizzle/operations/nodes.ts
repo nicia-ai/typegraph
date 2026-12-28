@@ -106,8 +106,9 @@ export type NodeInsertValues = Readonly<{
   timestamp: string;
 }>;
 
+/** What stands in for a {@link NodeInsertValues} value the shape says is present. */
 export type NodeInsertPlaceholders = Readonly<
-  Record<keyof NodeInsertValues, Placeholder>
+  Partial<Record<keyof NodeInsertValues, Placeholder | string | number>>
 >;
 
 /** Resolve each value before choosing a fresh or precompiled insert. */
@@ -297,6 +298,23 @@ export function buildInsertNodeWithSchemaFenceFromValues(
         AND ${schemaVersions.isActive} = TRUE
       ${schemaLockClause}
     ) AS "schema_fence"
+    RETURNING *
+  `;
+}
+
+/** Inserts the node once per row of `relation`, which must hold at most one. */
+export function buildInsertNodeFromRelation(
+  tables: Tables,
+  values: NodeInsertValues,
+  relation: string,
+  placeholders?: NodeInsertPlaceholders,
+): SQL {
+  const { nodes } = tables;
+  return sql`
+    INSERT INTO ${nodes} (${nodeColumnList(nodes)})
+    SELECT
+      ${nodeInsertValuesSql(values, placeholders)}
+    FROM ${sql.identifier(relation)}
     RETURNING *
   `;
 }

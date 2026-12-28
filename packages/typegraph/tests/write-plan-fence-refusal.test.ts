@@ -241,6 +241,7 @@ async function observeProgram(decision: "fallback" | "reject") {
       {
         kind: "autocommit",
         entry: backend,
+        transactional: backend,
         opContext: {
           operationId: "recovery",
           graphId: GRAPH_ID,

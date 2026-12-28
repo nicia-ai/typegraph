@@ -803,6 +803,7 @@ export function createSqlBackend<TTx>(
 
   applyEngineMarks(queuedBackend, {
     isFirstParty,
+    profile,
     capabilities: queuedCapabilities,
     fencePlan,
     autocommit: profile.autocommit,

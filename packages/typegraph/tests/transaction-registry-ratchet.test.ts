@@ -103,6 +103,11 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
     keyedBy: "root-backend",
     reason: "A per-root cache of reclaim plans; no transaction state.",
   },
+  "store/recorded-capture/autocommit.ts#RECORDED_AUTOCOMMITS": {
+    keyedBy: "root-backend",
+    reason:
+      "The one-statement create path of a capture backend over a bundled root; fixed when the backend is built.",
+  },
   "store/recorded-capture/clock.ts#ENSURED_ORIGINS_RELATIONS": {
     keyedBy: "root-backend",
     reason: "Records that a root backend's DDL was ensured; process lifetime.",

@@ -88,6 +88,8 @@ import {
   planNodeCreateClaims,
 } from "../src/store/claims/node-claims";
 import {
+  executeWriteProgram,
+  type HookedWritePlanContext,
   runWritePlan,
   type WritePlanContext,
 } from "../src/store/operations/write-executor";
@@ -101,6 +103,8 @@ import {
   type NodeCreateWork,
   type WriteSession,
 } from "../src/store/operations/write-session";
+import type { RecordedAutocommit } from "../src/store/recorded-capture/autocommit";
+import type { OperationHookContext } from "../src/store/types";
 import { requireDefined } from "../src/utils/presence";
 
 const GRAPH_ID = "session_sidecar_completeness";
@@ -341,6 +345,29 @@ function claimFreeCreateWork(id: string): NodeCreateWork {
   };
 }
 
+const HOOK_CONTEXT: OperationHookContext = {
+  operationId: "recorded-create",
+  graphId: GRAPH_ID,
+  startedAt: new Date(0),
+  operation: "create",
+  entity: "node",
+  kind: "Doc",
+  id: "recorded",
+};
+
+/** Work of a kind that owes no claim, no fulltext and no embedding. */
+function bareCreateWork(id: string): NodeCreateWork {
+  const work = claimFreeCreateWork(id);
+  return {
+    ...work,
+    sideEffects: {
+      ...work.sideEffects,
+      schema: z.object({ title: z.string() }),
+      uniqueConstraints: [],
+    },
+  };
+}
+
 function edgeInsertWork(
   id: string,
   fromId: string,
@@ -460,10 +487,16 @@ const NODE_PLAN = nodeWritePlan(undefined, false);
 const EDGE_PLAN = edgeWritePlan(undefined);
 
 /**
+ * The method whose statement carries no sidecar at all: it refuses work that
+ * owes one, which its own test below checks.
+ */
+type SelfRecordingMethod = "createRecordedNode";
+
+/**
  * Exhaustive over the session by type: a method with no case here does not
  * compile.
  */
-const CASES: Record<keyof WriteSession, Case> = {
+const CASES: Record<Exclude<keyof WriteSession, SelfRecordingMethod>, Case> = {
   createNode: {
     run: () =>
       Promise.resolve((session) => session.createNode(createWork("a"))),
@@ -986,6 +1019,62 @@ describe("write session sidecar completeness", () => {
         ).rejects.toBeInstanceOf(CompilerInvariantError);
         expect(counts.insertNodeIfAbsent).toBe(0);
         expect(counts.insertNodeIfAbsentWithSchemaFence).toBe(0);
+      } finally {
+        await raw.close();
+      }
+    },
+  );
+
+  it.each([
+    ["a claim", () => createWork("recorded-claim"), "autocommit"],
+    ["a projection", () => claimFreeCreateWork("recorded-fan"), "autocommit"],
+    ["an open transaction", () => bareCreateWork("recorded-tx"), "managed"],
+  ] as const)(
+    "refuses a self-recording create given %s",
+    async (_owed, work, boundary) => {
+      const { backend: raw } = createLocalSqliteBackend();
+      try {
+        await createStoreWithSchema(graph, raw);
+        const created: string[] = [];
+        const autocommit: RecordedAutocommit = {
+          root: raw,
+          isAvailable: () => true,
+          createNode: (params) => {
+            created.push(params.id);
+            return Promise.resolve(raw.insertNode(params));
+          },
+        };
+        const context: HookedWritePlanContext = {
+          ...writeContext(raw),
+          withOperationHooks: (_hook, run) => run(),
+        };
+        const create = (
+          item: NodeCreateWork,
+          kind: "autocommit" | "managed",
+        ): Promise<unknown> =>
+          executeWriteProgram(
+            context,
+            kind === "managed" ?
+              { kind, entry: raw, opContext: undefined }
+            : { kind, entry: raw, transactional: raw, opContext: HOOK_CONTEXT },
+            NODE_PLAN,
+            ({ session }) =>
+              session.createRecordedNode(
+                item,
+                { expectedVersion: 1, graphId: GRAPH_ID },
+                autocommit,
+              ),
+            undefined,
+          );
+
+        await expect(create(work(), boundary)).rejects.toBeInstanceOf(
+          CompilerInvariantError,
+        );
+        expect(created).toEqual([]);
+
+        // The same call with nothing owed and no transaction is carried out.
+        await create(bareCreateWork("recorded-bare"), "autocommit");
+        expect(created).toEqual(["recorded-bare"]);
       } finally {
         await raw.close();
       }

@@ -117,6 +117,7 @@ import {
   type StatementBackend,
   type StoreTransactionBackend,
 } from "../operation-scope";
+import type { RecordedAutocommit } from "../recorded-capture/autocommit";
 import { type GraphWriteLock } from "../recorded-capture/clock";
 import { AutocommitWriteRequiresTransaction } from "./autocommit-single-statement";
 import {
@@ -445,6 +446,11 @@ export type NodeWriteSession = Readonly<{
   createNodeIfAbsentWithSchemaFence: (
     work: NodeCreateWork,
     schemaFence: SchemaWriteFenceParams,
+  ) => Promise<NodeRow | undefined>;
+  createRecordedNode: (
+    work: NodeCreateWork,
+    schemaFence: SchemaWriteFenceParams,
+    autocommit: RecordedAutocommit,
   ) => Promise<NodeRow | undefined>;
   createNodeWithSchemaFence: (
     work: NodeCreateWork,
@@ -910,6 +916,30 @@ class WriteFrameSession implements WriteSession, WriteAttempt<"mixed"> {
         target,
       );
     return row;
+  }
+
+  /**
+   * The fence, the row and its history in one statement that commits itself.
+   * It carries nothing else, so work that owes a claim or a projection is a
+   * wrong admission, refused before anything is written.
+   */
+  async createRecordedNode(
+    work: NodeCreateWork,
+    schemaFence: SchemaWriteFenceParams,
+    autocommit: RecordedAutocommit,
+  ): Promise<NodeRow | undefined> {
+    if (
+      this.#transactionMode !== "none" ||
+      this.#target !== autocommit.root ||
+      work.claimPlan.entries.length > 0 ||
+      hasPortableProjection(work.sideEffects)
+    ) {
+      throw new CompilerInvariantError(
+        "A create that records its own history was given work its statement does not carry.",
+        { graphId: work.params.graphId, kind: work.params.kind },
+      );
+    }
+    return autocommit.createNode(work.params, schemaFence);
   }
 
   /**

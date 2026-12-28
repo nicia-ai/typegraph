@@ -1161,7 +1161,7 @@ function duplicateKeyOperationError(
  * Any other failure — including a 23505 from a declared `unique: true` index on
  * the same relation — propagates untouched.
  */
-async function withDuplicateKeyClassification<T>(
+export async function withDuplicateKeyClassification<T>(
   run: () => Promise<T>,
   context: Readonly<{
     entity: "node" | "edge";

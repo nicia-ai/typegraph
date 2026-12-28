@@ -283,6 +283,11 @@ type WriteBoundary =
   | Readonly<{
       kind: "autocommit";
       entry: GraphBackend;
+      /**
+       * Where a refused statement runs again, in a transaction: `entry`
+       * itself, or the capture backend over it for a store with history.
+       */
+      transactional: OperationEntry;
       opContext: OperationHookContext;
     }>;
 
@@ -316,7 +321,7 @@ export function executeWriteProgram<K extends RowWorkKind, Input, T>(
           options?.operationFacts,
         );
   }
-  const { entry, opContext } = boundary;
+  const { entry, transactional, opContext } = boundary;
   return ctx.withOperationHooks(
     opContext,
     async () => {
@@ -332,7 +337,7 @@ export function executeWriteProgram<K extends RowWorkKind, Input, T>(
         if (!(error instanceof AutocommitWriteRequiresTransaction)) throw error;
         return runInWriteTransaction(
           ctx,
-          entry,
+          transactional,
           body,
           planTransactionOptions(plan, options),
         );

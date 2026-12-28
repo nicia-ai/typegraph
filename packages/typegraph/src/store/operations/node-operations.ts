@@ -235,6 +235,10 @@ import {
   runRecordedTransactionSavepoint,
 } from "../recorded-capture";
 import {
+  type RecordedAutocommit,
+  recordedAutocommitOf,
+} from "../recorded-capture/autocommit";
+import {
   type GraphWriteLock,
   uncapturedGraphWriteLock,
 } from "../recorded-capture/clock";
@@ -294,6 +298,7 @@ import {
   AutocommitWriteRequiresTransaction,
   canFuseSchemaFenceInFirstWrite,
   isAutocommitSingleStatementWrite,
+  isRecordedAutocommitNodeCreate,
 } from "./autocommit-single-statement";
 import {
   cascadedPartReferences,
@@ -6074,8 +6079,6 @@ async function executeNodeCreateInternal<G extends GraphDef>(
   );
   const opContext = ctx.createOperationContext("create", "node", kind, id);
   const shouldReturnRow = options?.returnRow ?? true;
-  const autocommitBackend =
-    isBundledRootAutocommitEligible(backend) ? backend : undefined;
   const registeredKind =
     hasOwnKey(ctx.graph.nodes, kind) ?
       getNodeRegistration(ctx.graph, kind)
@@ -6107,11 +6110,25 @@ async function executeNodeCreateInternal<G extends GraphDef>(
   // A composition create writes a second row (the edge) that must
   // land in the SAME transaction as the node — never a candidate for a
   // single-statement autocommit write, which has no transaction to share.
-  const autocommitSingleStatement =
-    compositionWork === undefined &&
-    autocommitBackend !== undefined &&
-    candidate !== undefined &&
-    isAutocommitSingleStatementWrite({ kind: "node", candidate });
+  const recordedAutocommit =
+    (
+      compositionWork === undefined &&
+      candidate !== undefined &&
+      isRecordedAutocommitNodeCreate(candidate)
+    ) ?
+      recordedAutocommitOf(backend)
+    : undefined;
+  const autocommitBackend =
+    recordedAutocommit?.root ??
+    ((
+      compositionWork === undefined &&
+      candidate !== undefined &&
+      isBundledRootAutocommitEligible(backend) &&
+      isAutocommitSingleStatementWrite({ kind: "node", candidate })
+    ) ?
+      backend
+    : undefined);
+  const autocommitSingleStatement = autocommitBackend !== undefined;
   // A mixed plan unconditionally — `entity` only widens the
   // STATIC session type `rowWork` receives (`createWriteSession` always
   // mints the full node+edge session; see `write-executor.ts`'s
@@ -6131,9 +6148,14 @@ async function executeNodeCreateInternal<G extends GraphDef>(
 
   return executeWriteProgram(
     nodeWritePlanContext(ctx),
-    autocommitSingleStatement ?
-      { kind: "autocommit", entry: autocommitBackend, opContext }
-    : { kind: "managed", entry, opContext },
+    autocommitBackend === undefined ?
+      { kind: "managed", entry, opContext }
+    : {
+        kind: "autocommit",
+        entry: autocommitBackend,
+        transactional: entry,
+        opContext,
+      },
     plan,
     executeNodeCreateRows<G>,
     {
@@ -6145,6 +6167,7 @@ async function executeNodeCreateInternal<G extends GraphDef>(
       schemaFenceInFirstWrite:
         autocommitSingleStatement || schemaFenceInFirstWrite,
       autocommitSingleStatement,
+      recordedAutocommit,
       options,
       compositionWork,
     },
@@ -6186,6 +6209,7 @@ async function executeNodeCreateRows<G extends GraphDef>(
     shouldReturnRow,
     schemaFenceInFirstWrite,
     autocommitSingleStatement,
+    recordedAutocommit,
     options,
     compositionWork,
   }: Readonly<{
@@ -6196,6 +6220,8 @@ async function executeNodeCreateRows<G extends GraphDef>(
     shouldReturnRow: boolean;
     schemaFenceInFirstWrite: boolean;
     autocommitSingleStatement: boolean;
+    /** How a history store's statement records what it creates. */
+    recordedAutocommit: RecordedAutocommit | undefined;
     options: NodeCreateInternalOptions | undefined;
     compositionWork: CompositionCreateWork | undefined;
   }>,
@@ -6348,7 +6374,9 @@ async function executeNodeCreateRows<G extends GraphDef>(
   }
 
   const existing = prepared.tombstone;
-  if (transactionMode === "none") assertCreateBoundary(ctx, [prepared], false);
+  // A recorded statement advances the revision this boundary has no frame for.
+  if (transactionMode === "none" && recordedAutocommit === undefined)
+    assertCreateBoundary(ctx, [prepared], false);
   if (existing !== undefined) {
     const resurrected = await resurrectPreparedNode(
       ctx,
@@ -6370,7 +6398,9 @@ async function executeNodeCreateRows<G extends GraphDef>(
         nodeCreateWork(prepared, projections, false)
       : nodeCreateWork(prepared, [], false);
     const inserted =
-      prepared.insertIfAbsent ?
+      transactionMode === "none" && recordedAutocommit !== undefined ?
+        await session.createRecordedNode(work, schemaFence, recordedAutocommit)
+      : prepared.insertIfAbsent ?
         await session.createNodeIfAbsentWithSchemaFence(work, schemaFence)
       : await session.createNodeWithSchemaFence(work, schemaFence);
     if (inserted !== undefined) {

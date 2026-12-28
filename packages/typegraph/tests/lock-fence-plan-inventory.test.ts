@@ -113,7 +113,7 @@ type InventoryEntry = Readonly<{
   reason: string;
 }>;
 
-/** The 29 `resolveWriteFencePlan` call sites (Contract J, I8). */
+/** The 30 `resolveWriteFencePlan` call sites (Contract J, I8). */
 const CALL_SITES: readonly InventoryEntry[] = [
   {
     file: "backend/drizzle/postgres.ts",
@@ -142,6 +142,13 @@ const CALL_SITES: readonly InventoryEntry[] = [
     site: "J31",
     reason:
       "graphLockReportsIsolation asks whether the graph lock a capture scope takes first is a statement that reports the isolation; it takes no lock.",
+  },
+  {
+    file: "store/recorded-capture/clock.ts",
+    line: "const plan = resolveWriteFencePlan(root);",
+    site: "J32",
+    reason:
+      "recordedNodeCreateProgramFor spells the graph and clock advisory locks a create that commits its own history takes in its one statement.",
   },
   {
     file: "identity/service-read.ts",
@@ -479,13 +486,13 @@ function scanSourceTree<T>(
   );
 }
 
-describe("T17 — resolveWriteFencePlan has exactly 29 call sites", () => {
+describe("T17 — resolveWriteFencePlan has exactly 30 call sites", () => {
   const found = scanSourceTree(scanForResolveCalls);
   const diff = diffAgainstInventory(found, CALL_SITES);
 
-  it("has exactly the 29 declared call sites, both directions", () => {
-    expect(found).toHaveLength(29);
-    expect(CALL_SITES).toHaveLength(29);
+  it("has exactly the 30 declared call sites, both directions", () => {
+    expect(found).toHaveLength(30);
+    expect(CALL_SITES).toHaveLength(30);
     const undeclaredReport = diff.undeclared.map(
       (site) => `${site.file}:${String(site.lineNumber)}  ${site.line}`,
     );

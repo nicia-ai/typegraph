@@ -275,6 +275,14 @@ RecordedNodeCreate ==
   << SchemaShare("g2") >> \o RecordedPositions
     \o << TableLock("nodes", RowExclusive),
           TableLock("recorded_nodes", RowExclusive), RecordedClock("g2") >>
+(* A create that commits itself and its history: one statement, so all of  *)
+(* its table locks are held before the first wait.                         *)
+RecordedAutocommitCreate(graph) ==
+  << TableLock("nodes", RowExclusive), TableLock("recorded_nodes", RowExclusive),
+     SchemaShare(graph) >>
+    \o IF Mutant = "autocommit-clock-before-graph-write"
+         THEN << RecordedClock(graph), GraphWrite(graph) >>
+         ELSE << GraphWrite(graph), RecordedClock(graph) >>
 (* The clock lock in its own statement, before the history rows: a commit  *)
 (* too large for one statement, and every writer of an earlier release.    *)
 RecordedNodeDelete ==
@@ -321,6 +329,7 @@ FamilyNames ==
     "NodeUpdateBatch", "NodeHardDeleteBatch", "NodeHardDeleteBatchReversed",
     "NodeSoftDeleteBatch",
     "EdgeBatchDescending", "EdgeBatchAscending", "EdgeBatchSplit", "RecordedNodeCreate",
+    "RecordedAutocommitCreate", "RecordedAutocommitCreateOther",
     "RecordedNodeDelete", "LiveRevisionWrite", "IdentityEnablement", "ProvenanceClaim",
     "ProvenanceClaimOther", "Clear", "ClaimedNodeBatch", "ClaimedNodeBatchContender",
     "ClaimedNodeSingleton", "ClaimedNodeCallback", "ClaimedNodeDisjoint" }
@@ -339,6 +348,8 @@ Program(family) ==
     [] family = "EdgeBatchAscending" -> EdgeBatchAscending
     [] family = "EdgeBatchSplit" -> EdgeBatchSplit
     [] family = "RecordedNodeCreate" -> RecordedNodeCreate
+    [] family = "RecordedAutocommitCreate" -> RecordedAutocommitCreate("g2")
+    [] family = "RecordedAutocommitCreateOther" -> RecordedAutocommitCreate("g1")
     [] family = "RecordedNodeDelete" -> RecordedNodeDelete
     [] family = "LiveRevisionWrite" -> LiveRevisionWrite
     [] family = "IdentityEnablement" -> IdentityEnablement

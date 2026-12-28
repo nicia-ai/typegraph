@@ -11,6 +11,7 @@ import { BrandTarget, createIdentitySlot } from "../utils/identity-slot";
 import type { BundledExecuteStatementFunction } from "./bundled-member-trust";
 import type { RegisteredAtomicMutationPrograms } from "./capabilities/atomic-mutation-program";
 import type { RegisteredAtomicSqlProgram } from "./capabilities/atomic-sql-program";
+import type { RecordedNodeCreateExecutor } from "./capabilities/recorded-node-create";
 import type {
   ConnectionTransactionProbe,
   NativeHandle,
@@ -22,7 +23,7 @@ const REGISTRY_KEY = typeGraphGlobalSymbol("native-transaction-registry");
 // Bump when the shared record or any of its payloads changes incompatibly.
 // That includes NativeTransactionState as later slices add or reinterpret
 // fields, as well as the kind and meaning of the identity evidence in each map.
-const REGISTRY_LAYOUT = 19;
+const REGISTRY_LAYOUT = 20;
 
 type BundledMemberFunction = (...args: readonly unknown[]) => unknown;
 
@@ -212,6 +213,7 @@ type NativeTransactionRegistry = Readonly<{
   intervalProbes: WeakMap<object, () => boolean>;
   firstPartyFactoryBackends: WeakSet<object>;
   bundledRootAutocommitBackends: WeakSet<object>;
+  recordedNodeCreateExecutors: WeakMap<object, RecordedNodeCreateExecutor>;
   eligibleSchemaFencedInsertBackends: WeakSet<object>;
   gateViews: ReturnType<typeof createIdentitySlot<GateView>>;
   atomicSqlProgramExecutors: ProgramRegistry<RegisteredAtomicSqlProgram>;
@@ -327,7 +329,7 @@ function createNativeTransactionRegistry(): NativeTransactionRegistry {
         into[key] = (first: never, second: never) => call(state, first, second);
       }
 
-      // A caller sharing layout 19 may still request an eager fill.
+      // A caller sharing layout 20 may still request an eager fill.
       if (lazy === true) return bind;
       for (const key of Object.keys(members)) bind(key);
       return undefined;
@@ -407,6 +409,10 @@ function createNativeTransactionRegistry(): NativeTransactionRegistry {
     intervalProbes: new WeakMap<object, () => boolean>(),
     firstPartyFactoryBackends: new WeakSet<object>(),
     bundledRootAutocommitBackends: new WeakSet<object>(),
+    recordedNodeCreateExecutors: new WeakMap<
+      object,
+      RecordedNodeCreateExecutor
+    >(),
     eligibleSchemaFencedInsertBackends: new WeakSet<object>(),
     gateViews,
     atomicSqlProgramExecutors: createProgramRegistry(gateViews, "sql"),
@@ -539,6 +545,8 @@ function isCompatibleRegistry(
     value.firstPartyFactoryBackends instanceof WeakSet &&
     "bundledRootAutocommitBackends" in value &&
     value.bundledRootAutocommitBackends instanceof WeakSet &&
+    "recordedNodeCreateExecutors" in value &&
+    value.recordedNodeCreateExecutors instanceof WeakMap &&
     "eligibleSchemaFencedInsertBackends" in value &&
     value.eligibleSchemaFencedInsertBackends instanceof WeakSet &&
     "gateViews" in value &&

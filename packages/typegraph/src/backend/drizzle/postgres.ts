@@ -372,6 +372,7 @@ import {
   type EngineOperationsContext,
   resolveSchemaProvisioning,
 } from "./engine/profile";
+import { bindRecordedNodeCreateFactory } from "./engine/recorded-node-create-factory";
 import { holdBindingMembers } from "./engine/root-call-admission";
 import {
   adoptedHandleDispatch,
@@ -419,6 +420,7 @@ import {
   createCommonOperationFamilies,
   type InternalOperationBackend,
 } from "./operation-backend-core";
+import type { StatementCompiler } from "./operations/bound-statement";
 import { mapHybridSearchRow } from "./operations/hybrid";
 import {
   createCachedTableExistence,
@@ -441,6 +443,8 @@ import {
   tryAdvisoryLockExpression,
   tryAdvisoryLockSingleExpression,
 } from "./postgres-fence-sql";
+import { createPostgresRecordedNodeCreate } from "./postgres-recorded-node-create";
+import { revisionChangeTriggerName } from "./revision-change-trigger-name";
 import {
   createPostgresTables as buildPostgresTables,
   type PostgresTableNames,
@@ -617,10 +621,6 @@ function postgresRevisionChangeTargets(names: RevisionJournalTableNames) {
       table: names.identityAssertions,
     },
   ] as const;
-}
-
-function revisionChangeTriggerName(entity: string, table: string): string {
-  return `tg_rc_${entity}_${table.slice(0, 32)}`;
 }
 
 function postgresRevisionChangeTriggers(
@@ -1920,11 +1920,13 @@ function buildPostgresEngineProfileInternal(
     kindRemovals: getTableName(tables.kindRemovals),
     reconciliationMarkers: getTableName(tables.reconciliationMarkers),
   } satisfies PostgresTableNames;
+  const compileStatement: StatementCompiler = (query) =>
+    compileQueryWithDialect(db, query, "PostgreSQL");
   const operationStrategy = createPostgresOperationStrategy(
     tables,
     fulltextStrategy,
     vectorStrategy,
-    (query) => compileQueryWithDialect(db, query, "PostgreSQL"),
+    compileStatement,
   );
 
   // Whether `tableName` currently exists, via the same catalog probe `clear()`
@@ -3834,7 +3836,17 @@ function buildPostgresEngineProfileInternal(
   // The caller controls a supplied transaction's lifetime. The factory can
   // serialize its statements, but it cannot attest that the transaction was
   // opened under TypeGraph's schema-fence protocol.
-  return transactionScoped ? profile : registerFirstPartyProfile(profile);
+  if (transactionScoped) return profile;
+  bindRecordedNodeCreateFactory(profile, (execution) =>
+    createPostgresRecordedNodeCreate({
+      tables,
+      compile: compileStatement,
+      primaryKey: operationStrategy.primaryKeyConstraints.nodes,
+      execution,
+      toNodeRow,
+    }),
+  );
+  return registerFirstPartyProfile(profile);
 }
 
 /**

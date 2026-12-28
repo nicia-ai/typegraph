@@ -158,6 +158,29 @@ function claimsInAutocommitInsert(
 }
 
 /**
+ * Whether a history store's create can commit its row and its history in the
+ * one statement of `recorded-capture/autocommit`: a new id, whose row nobody
+ * else can hold or have recorded, and no second relation to write beside it.
+ * The caller also needs the capture backend's autocommit path, which exists
+ * only over a bundled root.
+ */
+export function isRecordedAutocommitNodeCreate(
+  candidate: NodeAutocommitSingleStatementCandidate,
+): boolean {
+  return (
+    candidate.historyEnabled &&
+    candidate.schemaVersion !== undefined &&
+    candidate.idGenerated &&
+    candidate.kindRegistered &&
+    !candidate.identityEnabled &&
+    candidate.uniqueConstraintCount === 0 &&
+    candidate.disjointKindCount === 0 &&
+    !schemaHasEmbeddingFields(candidate.schema) &&
+    getSearchableFields(candidate.schema).length === 0
+  );
+}
+
+/**
  * Returns true only for a bundled root's fully fused, one-statement write.
  *
  * This deliberately does not infer an opt-in from capability names or from a

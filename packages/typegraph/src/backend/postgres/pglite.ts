@@ -43,6 +43,7 @@ import { drizzle, type PgliteDatabase } from "drizzle-orm/pglite";
 import { ConfigurationError } from "../../errors";
 import { type FulltextStrategy } from "../../query/dialect/fulltext-strategy";
 import { markBundledRootAutocommitEligible } from "../capabilities/autocommit-single-statement";
+import { carryRecordedNodeCreate } from "../capabilities/recorded-node-create";
 import { wrapWithManagedClose } from "../derive-backend";
 export type { GraphIdentityConfig } from "../../core/define-graph";
 import {
@@ -237,6 +238,7 @@ export async function createLocalPgliteBackend(
       },
       client,
     );
+    carryRecordedNodeCreate(managedBackend, backend);
 
     return {
       backend: markBundledRootAutocommitEligible(managedBackend),

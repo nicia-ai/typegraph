@@ -249,7 +249,7 @@ const INVENTORY: readonly InventoryEntry[] = [
   },
   {
     file: "store/recorded-capture.ts",
-    line: "return deriveBackend(projectedBackend, {",
+    line: "const recordedBackend = deriveBackend(projectedBackend, {",
     reason:
       "The capture backend itself: write members forward through the recorded-write path, every other member through the projection.",
   },

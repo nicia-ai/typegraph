@@ -170,6 +170,10 @@ export const sqliteDialect: BuiltinDialectAdapter = {
     return sql`strftime('%Y-%m-%dT%H:%M:%fZ', ${column}) = ${column}`;
   },
 
+  wallTimeText(column) {
+    return column;
+  },
+
   safeNumericConversion(expression) {
     const trimmed = sql`trim(${expression})`;
     const wrapped = sql`'[' || ${trimmed} || ']'`;
