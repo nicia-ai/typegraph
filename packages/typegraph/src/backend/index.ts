@@ -462,6 +462,7 @@ export type {
   SchemaWriteFenceBackend,
   SetActiveVersionParams,
   SqlCompilationBackend,
+  StatisticsRelation,
   TableState,
   TombstonedNodeRow,
   TransactionBackend,

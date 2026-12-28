@@ -12,7 +12,7 @@
  * transaction (statistics would be collected against a snapshot that
  * cannot see the uncommitted rows; callers refresh after commit).
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import {
@@ -20,10 +20,12 @@ import {
   defineEdge,
   defineGraph,
   defineNode,
+  disjointWith,
+  searchable,
 } from "../src";
 import { deriveBackend } from "../src/backend/derive-backend";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
-import type { GraphBackend } from "../src/backend/types";
+import type { GraphBackend, StatisticsRelation } from "../src/backend/types";
 
 const THRESHOLD = 1000;
 
@@ -45,15 +47,20 @@ function buildGraph(graphId: string) {
 function withRefreshSpy(backend: GraphBackend): {
   backend: GraphBackend;
   refreshCount: () => number;
+  refreshed: () => readonly (readonly StatisticsRelation[] | undefined)[];
 } {
-  let count = 0;
+  const refreshed: (readonly StatisticsRelation[] | undefined)[] = [];
   const spied: GraphBackend = deriveBackend(backend, {
-    refreshStatistics: async () => {
-      count += 1;
-      await backend.refreshStatistics();
+    refreshStatistics: async (relations) => {
+      refreshed.push(relations);
+      await backend.refreshStatistics(relations);
     },
   });
-  return { backend: spied, refreshCount: () => count };
+  return {
+    backend: spied,
+    refreshCount: () => refreshed.length,
+    refreshed: () => refreshed,
+  };
 }
 
 function nodeItems(count: number): { props: { name: string } }[] {
@@ -230,6 +237,126 @@ describe("auto-refresh statistics after bulk writes", () => {
       expect(created).toHaveLength(THRESHOLD);
     } finally {
       await rawBackend.close();
+    }
+  });
+
+  it("refreshes a growing kind again only once it has grown by half", async () => {
+    const { backend: rawBackend } = createLocalSqliteBackend();
+    try {
+      const { backend, refreshCount } = withRefreshSpy(rawBackend);
+      const [store] = await createStoreWithSchema(
+        buildGraph("stats_growth"),
+        backend,
+        { autoRefreshStatistics: 10 },
+      );
+
+      const refreshedAt: number[] = [];
+      for (let batch = 1; batch <= 20; batch += 1) {
+        const before = refreshCount();
+        await store.nodes.Item.bulkInsert(nodeItems(10));
+        if (refreshCount() > before) refreshedAt.push(batch * 10);
+      }
+      expect(refreshedAt).toEqual([10, 20, 30, 50, 80, 120, 180]);
+
+      // Another kind, first loaded after the large one, is measured at once.
+      await store.nodes.Item.create({ name: "hub" }, { id: "hub" });
+      const before = refreshCount();
+      await store.edges.relates.bulkInsert(
+        Array.from({ length: 10 }, () => ({
+          from: { kind: "Item", id: "hub" },
+          to: { kind: "Item", id: "hub" },
+          props: {},
+        })),
+      );
+      expect(refreshCount()).toBe(before + 1);
+    } finally {
+      await rawBackend.close();
+    }
+  });
+
+  it("refreshes again after a refresh that failed", async () => {
+    const { backend: rawBackend } = createLocalSqliteBackend();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {
+      // Each failed refresh warns.
+    });
+    try {
+      let attempts = 0;
+      const [store] = await createStoreWithSchema(
+        buildGraph("stats_retry"),
+        deriveBackend(rawBackend, {
+          refreshStatistics: () => {
+            attempts += 1;
+            return Promise.reject(new Error("refresh exploded"));
+          },
+        }),
+        { autoRefreshStatistics: 10 },
+      );
+      for (let batch = 0; batch < 4; batch += 1)
+        await store.nodes.Item.bulkInsert(nodeItems(10));
+      expect(attempts).toBe(4);
+    } finally {
+      warn.mockRestore();
+      await rawBackend.close();
+    }
+  });
+
+  it("names exactly the relations the write filled", async () => {
+    const Tagged = defineNode("Tagged", {
+      schema: z.object({ name: z.string(), body: searchable() }),
+    });
+    const Left = defineNode("Left", { schema: z.object({ name: z.string() }) });
+    const Right = defineNode("Right", {
+      schema: z.object({ name: z.string() }),
+    });
+    const graph = defineGraph({
+      id: "stats_scope",
+      nodes: {
+        Item: { type: Item },
+        Tagged: {
+          type: Tagged,
+          unique: [
+            {
+              name: "tagged_name",
+              fields: ["name"],
+              scope: "kind",
+              collation: "binary",
+            },
+          ],
+        },
+        // Each reserves its ids against the other in the uniques relation.
+        Left: { type: Left },
+        Right: { type: Right },
+      },
+      edges: { relates: { type: relates, from: [Item], to: [Item] } },
+      ontology: [disjointWith(Left, Right)],
+    });
+
+    for (const history of [false, true]) {
+      const { backend: rawBackend } = createLocalSqliteBackend();
+      try {
+        const { backend, refreshed } = withRefreshSpy(rawBackend);
+        const [store] = await createStoreWithSchema(graph, backend, {
+          autoRefreshStatistics: 2,
+          ...(history ? { history: true as const } : {}),
+        });
+        const items = await store.nodes.Item.bulkCreate(nodeItems(2));
+        await store.nodes.Tagged.bulkCreate(
+          nodeItems(2).map(({ props }) => ({ props: { ...props, body: "b" } })),
+        );
+        await store.nodes.Left.bulkCreate(nodeItems(2));
+        await store.edges.relates.bulkCreate(
+          items.map((item) => ({ from: item, to: item, props: {} })),
+        );
+        const recordedNodes = history ? ["recordedNodes"] : [];
+        expect(refreshed()).toEqual([
+          ["nodes", ...recordedNodes],
+          ["nodes", "uniques", "fulltext", ...recordedNodes],
+          ["nodes", "uniques", ...recordedNodes],
+          ["edges", ...(history ? ["recordedEdges"] : [])],
+        ]);
+      } finally {
+        await rawBackend.close();
+      }
     }
   });
 });
