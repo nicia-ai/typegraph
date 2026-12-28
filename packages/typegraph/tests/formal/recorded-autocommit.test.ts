@@ -57,6 +57,7 @@ const INVARIANTS = [
   "RowsAreRecorded",
   "NoCreateIsLost",
   "IdsAreUnique",
+  "KeysAreUnique",
   "IntervalsAreUnique",
   "RevisionsHaveRows",
 ] as const;
@@ -71,6 +72,9 @@ const MUTANTS = [
   ["keeps-a-row-without-a-clock", "RowsAreRecorded"],
   ["ignores-a-decline", "NoCreateIsLost"],
   ["inserts-a-taken-id", "IdsAreUnique"],
+  ["ignores-a-refused-claim", "KeysAreUnique"],
+  ["claims-from-its-snapshot", "KeysAreUnique"],
+  ["keeps-a-row-without-its-key", "RowsAreRecorded"],
   ["skips-the-interval-check", "IntervalsAreUnique"],
   ["advances-without-its-row", "RevisionsHaveRows"],
 ] as const;
@@ -81,7 +85,7 @@ describe("RecordedAutocommit", () => {
       status: "ok",
       queue: 0,
     });
-  });
+  }, 60_000);
 
   it.each(MUTANTS)("%s violates %s", (mutant, invariant) => {
     const others = INVARIANTS.filter((name) => name !== invariant);
