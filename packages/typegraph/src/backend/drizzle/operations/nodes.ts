@@ -129,6 +129,16 @@ export function nodeInsertValues(
   };
 }
 
+/** The columns of the node primary key, as a conflict target names them. */
+function nodeIdentityColumns(nodes: Tables["nodes"]): SQL {
+  return sql.join(
+    [nodes.graphId, nodes.kind, nodes.id].map((column) =>
+      sql.identifier(column.name),
+    ),
+    sql`, `,
+  );
+}
+
 function nodeInsertValuesSql(
   values: NodeInsertValues,
   placeholders: NodeInsertPlaceholders | undefined,
@@ -196,12 +206,6 @@ export function buildInsertNodeIfAbsent(
   const { nodes } = tables;
   const propsJson = JSON.stringify(params.props);
   const columns = nodeColumnList(nodes);
-  const conflictColumns = sql.join(
-    [nodes.graphId, nodes.kind, nodes.id].map((column) =>
-      sql.identifier(column.name),
-    ),
-    sql`, `,
-  );
 
   return sql`
     INSERT INTO ${nodes} (${columns})
@@ -210,7 +214,7 @@ export function buildInsertNodeIfAbsent(
       1, ${sqlNull(resolveStampedValidityLowerBound(params.validFrom, params.validTo, timestamp))}, ${sqlNull(params.validTo)},
       ${timestamp}, ${timestamp}
     )
-    ON CONFLICT (${conflictColumns}) DO NOTHING
+    ON CONFLICT (${nodeIdentityColumns(nodes)}) DO NOTHING
     RETURNING *
   `;
 }
@@ -230,12 +234,6 @@ export function buildInsertNodeIfAbsentWithSchemaFence(
   const { nodes, schemaVersions } = tables;
   const propsJson = JSON.stringify(params.props);
   const columns = nodeColumnList(nodes);
-  const conflictColumns = sql.join(
-    [nodes.graphId, nodes.kind, nodes.id].map((column) =>
-      sql.identifier(column.name),
-    ),
-    sql`, `,
-  );
 
   return sql`
     INSERT INTO ${nodes} (${columns})
@@ -252,7 +250,7 @@ export function buildInsertNodeIfAbsentWithSchemaFence(
       ${schemaLockClause}
     ) AS "schema_fence"
     WHERE TRUE
-    ON CONFLICT (${conflictColumns}) DO NOTHING
+    ON CONFLICT (${nodeIdentityColumns(nodes)}) DO NOTHING
     RETURNING *
   `;
 }
@@ -302,8 +300,11 @@ export function buildInsertNodeWithSchemaFenceFromValues(
   `;
 }
 
-/** Inserts the node once per row of `relation`, which must hold at most one. */
-export function buildInsertNodeFromRelation(
+/**
+ * Inserts the node once per row of `relation`, which must hold at most one. A
+ * node that has the identity already is left as it is, and no row comes back.
+ */
+export function buildInsertNodeIfAbsentFromRelation(
   tables: Tables,
   values: NodeInsertValues,
   relation: string,
@@ -315,6 +316,7 @@ export function buildInsertNodeFromRelation(
     SELECT
       ${nodeInsertValuesSql(values, placeholders)}
     FROM ${sql.identifier(relation)}
+    ON CONFLICT (${nodeIdentityColumns(nodes)}) DO NOTHING
     RETURNING *
   `;
 }
@@ -543,12 +545,6 @@ function buildAtomicNodeWriteBatchWithSchemaFence(
   });
   const resultClause =
     resultMode === "rows" ? sql`RETURNING *` : sql`RETURNING 1 AS "inserted"`;
-  const conflictColumns = sql.join(
-    [nodes.graphId, nodes.kind, nodes.id].map((column) =>
-      sql.identifier(column.name),
-    ),
-    sql`, `,
-  );
   const targetAlias = "atomic_node_target";
   const currentVersion = qualifiedColumn(targetAlias, nodes.version);
   const currentValidFrom = qualifiedColumn(targetAlias, nodes.validFrom);
@@ -558,7 +554,7 @@ function buildAtomicNodeWriteBatchWithSchemaFence(
   const excluded = (column: Readonly<{ name: string }>): SQL =>
     sql.raw(`"excluded"."${column.name.replaceAll('"', '""')}"`);
   const resurrection = sql`
-    ON CONFLICT (${conflictColumns}) DO UPDATE SET
+    ON CONFLICT (${nodeIdentityColumns(nodes)}) DO UPDATE SET
       ${quotedColumn(nodes.props)} = CASE
         WHEN ${currentDeletedAt} IS NULL THEN NULL
         ELSE ${excluded(nodes.props)}
@@ -585,7 +581,7 @@ function buildAtomicNodeWriteBatchWithSchemaFence(
       END
   `;
   const replacement = sql`
-    ON CONFLICT (${conflictColumns}) DO UPDATE SET
+    ON CONFLICT (${nodeIdentityColumns(nodes)}) DO UPDATE SET
       ${quotedColumn(nodes.props)} = ${excluded(nodes.props)},
       ${quotedColumn(nodes.version)} = ${currentVersion} + 1,
       ${quotedColumn(nodes.validFrom)} = CASE

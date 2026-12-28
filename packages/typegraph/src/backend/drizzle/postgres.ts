@@ -3841,7 +3841,6 @@ function buildPostgresEngineProfileInternal(
     createPostgresRecordedNodeCreate({
       tables,
       compile: compileStatement,
-      primaryKey: operationStrategy.primaryKeyConstraints.nodes,
       execution,
       toNodeRow,
     }),

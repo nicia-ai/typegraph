@@ -21,6 +21,7 @@ import type { SqlSchema } from "../../query/compiler/schema";
 import { generateId } from "../../utils/id";
 import { withRecordedRelationsPrecondition } from "../../utils/sql-errors";
 import { recordedNodeCreateProgramFor } from "./clock";
+import { isRecordedCreateWithoutClock } from "./commit-statements";
 
 export type RecordedAutocommit = Readonly<{
   /** The backend the statements run on, which captures nothing by itself. */
@@ -50,16 +51,22 @@ export function bindRecordedAutocommit(
   RECORDED_AUTOCOMMITS.set(recorded, {
     root,
     isAvailable: executor.isAvailable,
-    createNode: (params, schemaFence) =>
-      withRecordedRelationsPrecondition(
-        executor.create({
-          params,
-          schemaFence,
-          historyId: generateId(),
-          program,
-        }),
-        { dialect: root.dialect, surface: "recorded-allocation" },
-      ),
+    createNode: async (params, schemaFence) => {
+      try {
+        return await withRecordedRelationsPrecondition(
+          executor.create({
+            params,
+            schemaFence,
+            historyId: generateId(),
+            program,
+          }),
+          { dialect: root.dialect, surface: "recorded-allocation" },
+        );
+      } catch (error) {
+        if (isRecordedCreateWithoutClock(error, schema)) return;
+        throw error;
+      }
+    },
   });
 }
 

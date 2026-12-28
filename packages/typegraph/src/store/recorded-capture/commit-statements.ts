@@ -28,6 +28,7 @@ import {
 import { getOrCreateLru } from "../../utils/lru";
 import { createDataKeyedBag } from "../../utils/object";
 import { chooseRelationNames } from "../../utils/relation-names";
+import { isNotNullColumnViolation } from "../../utils/sql-errors";
 import {
   OPEN_REVISION_SQL,
   RECORDED_EDGES,
@@ -107,6 +108,33 @@ function positions(count: number): readonly number[] {
 
 export type ClockAdvance = Readonly<{ graphId: string; wallTime: string }>;
 
+/**
+ * Whether the graph's clock row is one the next revision can be taken from: it
+ * has a usable origin, and a revision and wall time to advance.
+ */
+function clockAdvances(
+  schema: SqlSchema,
+  dialect: SqlDialect,
+  graphId: () => SqlFragment,
+): SqlFragment {
+  const clock = schema.recordedClockTable;
+  return sql`
+    ${clock}.graph_id = ${graphId()}
+      AND ${graphOrigin(schema, graphId)} <> ''
+      AND ${clock}.revision >= ${sql.raw(String(RECORDED_MIN_REVISION))}
+      AND ${clock}.revision < ${sql.raw(String(RECORDED_MAX_REVISION - 1))}
+      AND ${clock}.recorded_at >= ${sql.raw(`'${RECORDED_MIN_TIME}'`)}
+      AND ${getDialect(dialect).isOrderedWallTime(sql`${clock}.recorded_at`)}
+  `;
+}
+
+function graphOrigin(
+  schema: SqlSchema,
+  graphId: () => SqlFragment,
+): SqlFragment {
+  return sql`(SELECT origin FROM ${schema.revisionOriginsTable} WHERE graph_id = ${graphId()})`;
+}
+
 /** {@link ClockAdvance}, each value as the SQL that stands for it. */
 type ClockAdvanceSlots = Readonly<{
   graphId: () => SqlFragment;
@@ -140,7 +168,6 @@ function clockAdvanceSql(
   after?: SqlFragment,
 ): SqlFragment {
   const clock = schema.recordedClockTable;
-  const origin = sql`(SELECT origin FROM ${schema.revisionOriginsTable} WHERE graph_id = ${graphId()})`;
   return sql`
     UPDATE ${clock}
     SET revision = ${clock}.revision + 1,
@@ -149,13 +176,8 @@ function clockAdvanceSql(
         ELSE ${wallTime()}
       END
     ${after === undefined ? sql`` : sql`FROM ${after}`}
-    WHERE ${clock}.graph_id = ${graphId()}
-      AND ${origin} <> ''
-      AND ${clock}.revision >= ${sql.raw(String(RECORDED_MIN_REVISION))}
-      AND ${clock}.revision < ${sql.raw(String(RECORDED_MAX_REVISION - 1))}
-      AND ${clock}.recorded_at >= ${sql.raw(`'${RECORDED_MIN_TIME}'`)}
-      AND ${getDialect(dialect).isOrderedWallTime(sql`${clock}.recorded_at`)}
-    RETURNING revision, ${getDialect(dialect).wallTimeText(sql`${clock}.recorded_at`)} AS recorded_at, ${origin} AS origin
+    WHERE ${clockAdvances(schema, dialect, graphId)}
+    RETURNING revision, ${getDialect(dialect).wallTimeText(sql`${clock}.recorded_at`)} AS recorded_at, ${graphOrigin(schema, graphId)} AS origin
   `;
 }
 
@@ -715,15 +737,62 @@ function liftConstants(
 let recordedCreateProgramCount = 0;
 
 /**
- * What a node create under a new id writes and waits for beside its row, to
- * commit itself: the graph's write lock, then the clock's, the clock advance,
- * the anchor, and the row's first interval.
+ * Where the last interval of the created node's id ends, or NULL when it has
+ * none. An open interval is always the last one.
+ *
+ * Only the relation's index over its key and both revisions gives this order.
+ * Asked for any open interval, an engine that plans the statement while the
+ * relation is small finds every index equally cheap, and can keep one that
+ * scans all the graph has recorded.
+ */
+function lastIntervalEnd(
+  history: SqlFragment,
+  graphId: () => SqlFragment,
+): SqlFragment {
+  return sql`
+    (
+        SELECT recorded_to FROM ${history}
+        WHERE graph_id = ${graphId()}
+          AND kind = ${sql.placeholder("kind")}
+          AND id = ${sql.placeholder("id")}
+        ORDER BY recorded_from DESC, recorded_to DESC
+        LIMIT 1
+      )
+  `;
+}
+
+/** The column of an opened interval that only a clock advance can fill. */
+const OPENED_REVISION_COLUMN = "recorded_from";
+
+/**
+ * Whether a recorded create failed because the clock row it saw was gone once
+ * it had inserted its node. The interval then has no revision to open at, which
+ * its column refuses, and the engine takes back the whole statement.
+ */
+export function isRecordedCreateWithoutClock(
+  error: unknown,
+  schema: SqlSchema,
+): boolean {
+  return isNotNullColumnViolation(error, {
+    table: schema.tables.recordedNodes,
+    column: OPENED_REVISION_COLUMN,
+  });
+}
+
+/**
+ * What a node create writes and waits for beside its row, to commit itself: the
+ * graph's write lock before the row, and after it the clock's lock, the clock
+ * advance, the anchor, and the row's interval. A transaction takes them in the
+ * same order.
  *
  * Specified by specs/RecordedAutocommit.tla. The statement keeps the snapshot
- * it started with across both waits, so it may rely on nothing it read before
- * them. The clock advance re-reads its row, and declines when that row is gone.
- * The new id has no interval to close. The row is inserted from the advance's
- * result, so a decline writes nothing at all.
+ * it started with across every wait. The insert meets whoever holds the id now, and everything after
+ * it reads its row, so a taken id writes nothing. The clock advance re-reads
+ * its row; when that row is gone the statement fails
+ * ({@link isRecordedCreateWithoutClock}).
+ *
+ * It closes no interval, so it declines when its snapshot has an open one of the
+ * id, which an unrecorded delete leaves behind.
  */
 export function createRecordedNodeCreateProgram(
   schema: SqlSchema,
@@ -744,6 +813,9 @@ export function createRecordedNodeCreateProgram(
   const clockLock = sql.identifier(names.recorded_clock_lock);
   const commit = sql.identifier(names.recorded_commit);
   const inserted = sql.identifier(names.inserted_node);
+  const history = RECORDED_NODES.table(schema);
+  const boundGraphId = () => sql`${graphId}`;
+  const lastEnd = lastIntervalEnd(history, boundGraphId);
   const columns = RECORDED_NODES.columns.map(([column]) => column);
   const cells = RECORDED_NODES.columns.map(([column, cell]) => {
     switch (cell.source) {
@@ -767,7 +839,7 @@ export function createRecordedNodeCreateProgram(
     schema,
     dialect,
     {
-      graphId: () => sql`${graphId}`,
+      graphId: boundGraphId,
       wallTime: () => sql.placeholder("timestamp"),
     },
     clockLock,
@@ -782,21 +854,28 @@ export function createRecordedNodeCreateProgram(
   const before = liftConstants(
     sql`
       ${graphLock} AS MATERIALIZED (
-        SELECT ${locks.graph} AS lock_token FROM ${fence} WHERE ${locks.admitted}
-      ),
-      ${clockLock} AS MATERIALIZED (
-        SELECT ${locks.clock} AS lock_token FROM ${graphLock}
-      ),
-      ${commit} AS (${advance})
+        SELECT ${locks.graph} AS lock_token FROM ${fence}
+        WHERE ${locks.admitted}
+          AND EXISTS (
+            SELECT 1 FROM ${schema.recordedClockTable}
+            WHERE ${clockAdvances(schema, dialect, boundGraphId)}
+          )
+          AND ${lastEnd} IS DISTINCT FROM ${OPEN_REVISION_SQL}
+      )
     `,
     constants,
   );
   const after = liftConstants(
     sql`
+      ${clockLock} AS MATERIALIZED (
+        SELECT ${locks.clock} AS lock_token FROM ${inserted}
+      ),
+      ${commit} AS (${advance}),
       ${retainAnchor ? anchor : sql.empty()}
       ${sql.identifier(names.nodes_opened)} AS (
-        INSERT INTO ${RECORDED_NODES.table(schema)} (${columnList(columns)})
-        SELECT ${sql.join(cells, COMMA)} FROM ${commit}, ${inserted}
+        INSERT INTO ${history} (${columnList(columns)})
+        SELECT ${sql.join(cells, COMMA)}
+        FROM ${inserted} LEFT JOIN ${commit} ON TRUE
       )
     `,
     constants,
@@ -807,7 +886,7 @@ export function createRecordedNodeCreateProgram(
     constants: Object.freeze(constants),
     fence: names.schema_fence,
     before,
-    admission: names.recorded_commit,
+    admission: names.recorded_graph_lock,
     inserted: names.inserted_node,
     after,
   });

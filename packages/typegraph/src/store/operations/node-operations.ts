@@ -234,10 +234,7 @@ import {
   collectRecordedIdentityTransitionNotes,
   runRecordedTransactionSavepoint,
 } from "../recorded-capture";
-import {
-  type RecordedAutocommit,
-  recordedAutocommitOf,
-} from "../recorded-capture/autocommit";
+import type { RecordedAutocommit } from "../recorded-capture/autocommit";
 import {
   type GraphWriteLock,
   uncapturedGraphWriteLock,
@@ -298,7 +295,7 @@ import {
   AutocommitWriteRequiresTransaction,
   canFuseSchemaFenceInFirstWrite,
   isAutocommitSingleStatementWrite,
-  isRecordedAutocommitNodeCreate,
+  recordedAutocommitForNodeCreate,
 } from "./autocommit-single-statement";
 import {
   cascadedPartReferences,
@@ -6111,12 +6108,8 @@ async function executeNodeCreateInternal<G extends GraphDef>(
   // land in the SAME transaction as the node — never a candidate for a
   // single-statement autocommit write, which has no transaction to share.
   const recordedAutocommit =
-    (
-      compositionWork === undefined &&
-      candidate !== undefined &&
-      isRecordedAutocommitNodeCreate(candidate)
-    ) ?
-      recordedAutocommitOf(backend)
+    compositionWork === undefined && candidate !== undefined ?
+      recordedAutocommitForNodeCreate(candidate)
     : undefined;
   const autocommitBackend =
     recordedAutocommit?.root ??
@@ -6207,7 +6200,7 @@ async function executeNodeCreateRows<G extends GraphDef>(
     id,
     kind,
     shouldReturnRow,
-    schemaFenceInFirstWrite,
+    schemaFenceInFirstWrite: isFenceInFirstWrite,
     autocommitSingleStatement,
     recordedAutocommit,
     options,
@@ -6232,6 +6225,10 @@ async function executeNodeCreateRows<G extends GraphDef>(
   // receiver carry the schema fence; otherwise a wrapper that dropped the
   // ordinary diagnostic fence could silently write a verified store.
   const targetBackend = unfencedTarget(target);
+  // A transaction that takes over from a recorded statement has fenced already.
+  const schemaFenceInFirstWrite =
+    isFenceInFirstWrite &&
+    (recordedAutocommit === undefined || transactionMode === "none");
   // A composition create declines EVERY fused single-statement
   // shape (schema-fence fusion, projection fusion) — none has a slot for
   // the second row this write also owes, and a fused command is an
@@ -6407,6 +6404,9 @@ async function executeNodeCreateRows<G extends GraphDef>(
       memoizeLeasedSchemaFence(ctx, frame);
       return shouldReturnRow ? rowToNode(inserted) : undefined;
     }
+    // Whatever made it decline, the transaction decides from what is current.
+    if (recordedAutocommit !== undefined && transactionMode === "none")
+      throw new AutocommitWriteRequiresTransaction();
 
     // The fused statement's empty result is intentionally ambiguous. Its
     // ordinary active-schema diagnostic preserves the settled version in

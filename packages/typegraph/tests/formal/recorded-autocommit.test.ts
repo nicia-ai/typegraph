@@ -27,10 +27,12 @@ import {
   defineGraph,
   defineNode,
   type Store,
+  ValidationError,
 } from "../../src";
 import { generatePostgresMigrationSQL } from "../../src/backend/drizzle/ddl";
 import { createPostgresBackend } from "../../src/backend/postgres";
 import type { GraphBackend } from "../../src/backend/types";
+import { RECORDED_MAX_REVISION } from "../../src/core/temporal";
 import { createSqlSchema } from "../../src/query/compiler/schema";
 import {
   enterOperation,
@@ -54,6 +56,9 @@ const INVARIANTS = [
   "TimeKeepsOrder",
   "RowsAreRecorded",
   "NoCreateIsLost",
+  "IdsAreUnique",
+  "IntervalsAreUnique",
+  "RevisionsHaveRows",
 ] as const;
 
 /** Each mutant with the invariant that must catch it on its own. */
@@ -63,8 +68,11 @@ const MUTANTS = [
   ["inserts-the-clock", "AnchorsAreUnique"],
   ["inserts-the-clock", "RowsAreRecorded"],
   ["stamps-its-own-time", "TimeKeepsOrder"],
-  ["row-before-clock", "RowsAreRecorded"],
+  ["keeps-a-row-without-a-clock", "RowsAreRecorded"],
   ["ignores-a-decline", "NoCreateIsLost"],
+  ["inserts-a-taken-id", "IdsAreUnique"],
+  ["skips-the-interval-check", "IntervalsAreUnique"],
+  ["advances-without-its-row", "RevisionsHaveRows"],
 ] as const;
 
 describe("RecordedAutocommit", () => {
@@ -122,6 +130,10 @@ const MOVES: readonly Move[] = [
 ];
 
 type Schedule = Readonly<{
+  /** The creators that name the id "x" beside creator a. */
+  sharing?: readonly Creator[];
+  /** Whether an unrecorded delete left an interval of "x" open. */
+  stray?: boolean;
   /** Whether the graph has recorded a commit before the schedule starts. */
   recorded: boolean;
   moves: readonly Move[];
@@ -133,6 +145,8 @@ interface SentStatements {
 }
 
 const LOCK_WAIT_DEADLINE_MS = 5000;
+/** A shorter wait is for the server's own work, not for a holder. */
+const HELD_LOCK_WAIT_MS = 25;
 
 let pools: readonly Pool[] = [];
 let probe: Pool | undefined;
@@ -149,7 +163,8 @@ let schemaVersions = "[]";
 const RESTORE_SCHEMA_VERSION = `
   INSERT INTO typegraph_schema_versions
   SELECT * FROM json_populate_recordset(NULL::typegraph_schema_versions, $1)`;
-let dropsGraphLock = false;
+/** What a failing control changes in a create's statement. */
+let tamper: ((text: string) => string) | undefined;
 
 function openPool(max: number, options?: string): Pool {
   return new Pool({ connectionString: TEST_DATABASE_URL, max, options });
@@ -186,8 +201,9 @@ function tapCreates(creator: OneStatement, client: PoolClient): void {
       );
       if (/^\s*begin/i.test(text)) sent[creator].began = true;
       return query(
-        dropsGraphLock && isOneStatementCreate(text) ?
-          withoutGraphLock(statement as object, text)
+        tamper !== undefined && isOneStatementCreate(text) ?
+          // Unnamed: the session may already hold the unchanged text under its name.
+          { ...(statement as object), name: undefined, text: tamper(text) }
         : statement,
         ...rest,
       );
@@ -195,16 +211,17 @@ function tapCreates(creator: OneStatement, client: PoolClient): void {
   });
 }
 
-function withoutGraphLock(statement: object, text: string): unknown {
+function withoutGraphLock(text: string): string {
   const lock =
     /pg_advisory_xact_lock\(hashtext\((\$\d+)\), hashtext\((\$\d+)\)\)/;
   expect(text).toMatch(lock);
-  // Unnamed: the session may already hold the unchanged text under its name.
-  return {
-    ...statement,
-    name: undefined,
-    text: text.replace(lock, "hashtext($1) + hashtext($2)"),
-  };
+  return text.replace(lock, "hashtext($1) + hashtext($2)");
+}
+
+function withoutIntervalCheck(text: string): string {
+  const check = /IS DISTINCT FROM 9007199254740991/;
+  expect(text).toMatch(check);
+  return text.replace(check, "IS DISTINCT FROM -1");
 }
 
 async function waitingSessions(): Promise<number> {
@@ -215,7 +232,7 @@ async function waitingSessions(): Promise<number> {
   return rows[0]?.waiters ?? 0;
 }
 
-/** Whether `settled` resolves before one more session waits for a lock. */
+/** Whether `settled` resolves before one more session stays waiting for a lock. */
 async function settlesOrWaits(
   settled: Promise<unknown>,
   alreadyWaiting: number,
@@ -227,13 +244,16 @@ async function settlesOrWaits(
   // A rejection is the caller's to see: it awaits what has settled.
   settled.then(finish, finish);
   const deadline = Date.now() + LOCK_WAIT_DEADLINE_MS;
+  let waitingSince: number | undefined;
   while (Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 2));
     if (outcome.done) {
       await settled;
       return true;
     }
-    if ((await waitingSessions()) > alreadyWaiting) return false;
+    if ((await waitingSessions()) <= alreadyWaiting) waitingSince = undefined;
+    else if (waitingSince === undefined) waitingSince = Date.now();
+    else if (Date.now() - waitingSince >= HELD_LOCK_WAIT_MS) return false;
   }
   throw new Error("A session neither settled nor waited on a lock.");
 }
@@ -251,8 +271,34 @@ async function hold(
   return { commit, settled };
 }
 
-function itemId(creator: Creator) {
-  return asNodeId<typeof Item>(creator);
+const SHARED_ID = "x";
+/** Names the shared id. Any other id is generated. */
+function idOptions(id: string) {
+  return id === SHARED_ID ? { id: asNodeId<typeof Item>(id) } : {};
+}
+
+/** The model's name for the id of a creator that shares none. */
+const OWN_ID: Readonly<Record<Creator, string>> = { a: "x", b: "y", t: "z" };
+
+function modelIds(schedule: Schedule): Readonly<Record<Creator, string>> {
+  const idOf = (creator: Creator) =>
+    schedule.sharing?.includes(creator) === true ? SHARED_ID : OWN_ID[creator];
+  return { a: idOf("a"), b: idOf("b"), t: idOf("t") };
+}
+
+/** Whether `create` was refused because its id is taken. */
+async function isRefused(create: Promise<unknown>): Promise<boolean> {
+  try {
+    await create;
+    return false;
+  } catch (error) {
+    if (
+      error instanceof ValidationError &&
+      error.message.includes("already exists")
+    )
+      return true;
+    throw error;
+  }
 }
 
 async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
@@ -264,8 +310,16 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
   sent.a = { began: false };
   sent.b = { began: false };
   // Its row belongs to no creator, so the model leaves it out.
-  if (schedule.recorded)
-    await live(stores.get("t")).nodes.Item.create({ label: "earlier" });
+  if (schedule.recorded) {
+    await live(stores.get("t")).nodes.Item.create(
+      { label: "earlier" },
+      schedule.stray === true ? idOptions(SHARED_ID) : {},
+    );
+    if (schedule.stray === true)
+      await live(probe).query("DELETE FROM typegraph_nodes");
+  }
+  const ids = modelIds(schedule);
+  const refused = new Set<Creator>();
 
   const trace: Observation[] = [];
   const origins: string[] = [];
@@ -279,14 +333,22 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
       label: Creator | null;
       row_origin: string | null;
       row_revision: string | null;
+      stray: boolean;
     }>(
       `SELECT owner.origin, clock.revision, node.props->>'label' AS label,
-         anchor.origin AS row_origin, history.recorded_from AS row_revision
+         anchor.origin AS row_origin, history.recorded_from AS row_revision,
+         (SELECT count(*) FROM typegraph_recorded_nodes
+            WHERE recorded_to = ${RECORDED_MAX_REVISION})
+           > (SELECT count(*) FROM typegraph_nodes) AS stray
        FROM (SELECT 1) AS one
        LEFT JOIN typegraph_revision_origins AS owner ON TRUE
        LEFT JOIN typegraph_recorded_clock AS clock ON TRUE
        LEFT JOIN typegraph_nodes AS node ON TRUE
-       LEFT JOIN typegraph_recorded_nodes AS history ON history.id = node.id
+       LEFT JOIN typegraph_recorded_nodes AS history
+         ON history.id = node.id AND history.recorded_from = (
+           SELECT max(recorded_from) FROM typegraph_recorded_nodes
+           WHERE id = node.id
+         )
        LEFT JOIN typegraph_recorded_anchors AS anchor
          ON anchor.revision = history.recorded_from`,
     );
@@ -311,6 +373,8 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
     return {
       origin: first.origin === null ? 0 : origins.indexOf(first.origin) + 1,
       row,
+      id: ids,
+      stray: first.stray,
     };
   }
 
@@ -336,8 +400,14 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
     const { row } = (await committed()) as {
       row: Record<Creator, readonly [number, number]>;
     };
-    const ordered = names.toSorted(
-      (left, right) => row[left][1] - row[right][1],
+    // The transaction held the graph's lock before any other of these could
+    // take it. An id stays taken while they settle, so a refusal can come last.
+    const place = (name: Creator) => {
+      if (name === "t") return 0;
+      return refused.has(name) ? Number.POSITIVE_INFINITY : row[name][1];
+    };
+    const ordered = names.toSorted((left, right) =>
+      place(left) === place(right) ? 0 : place(left) - place(right),
     );
     for (const name of ordered) {
       if (name !== "t") {
@@ -359,7 +429,7 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
     for (;;) {
       if (Date.now() > deadline)
         throw new Error("A create neither settled nor waited on a lock.");
-      // A create leaves the queue settled, or every one left waits for a lock.
+      // Every create settles, or what is left waits for a lock still held.
       let waiting = 0;
       for (const [name, settled] of parked) {
         const settledNow = await Promise.race([
@@ -377,12 +447,15 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
           waiting += 1;
         }
       }
-      if (waiting === 0 || (await waitingSessions()) >= waiting) break;
+      if (waiting === 0) break;
+      if (holders.size > 0 && (await waitingSessions()) >= waiting) break;
     }
     await recordSettled(done);
   }
 
   async function startCreate(creator: Creator, settled: Promise<unknown>) {
+    // With nobody holding a lock it settles, however long that takes.
+    if (holders.size === 0) await settled;
     if (await settlesOrWaits(settled, parked.size))
       await recordSettled([creator]);
     else parked.set(creator, settled);
@@ -426,7 +499,14 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
         record("OneStart", [creator]);
         await startCreate(
           creator,
-          live(stores.get(creator)).nodes.Item.create({ label: creator }),
+          isRefused(
+            live(stores.get(creator)).nodes.Item.create(
+              { label: creator },
+              idOptions(ids[creator]),
+            ),
+          ).then((taken) => {
+            if (taken) refused.add(creator);
+          }),
         );
         return;
       }
@@ -437,7 +517,11 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
           "transaction",
           await hold((worked, commit) =>
             live(stores.get("t")).transaction(async (tx) => {
-              await tx.nodes.Item.create({ label: "t" }, { id: itemId("t") });
+              const create = tx.nodes.Item.create(
+                { label: "t" },
+                idOptions(ids.t),
+              );
+              if (await isRefused(create)) refused.add("t");
               worked.open();
               await commit.opened;
             }),
@@ -526,6 +610,19 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
   }
   expect(parked.size).toBe(0);
   await observeState();
+  const stageOf = (creator: Creator, unused: string) => {
+    if (refused.has(creator)) return "refused";
+    const move = { a: "createA", b: "createB", t: "transaction" }[creator];
+    return used.has(move) ? "done" : unused;
+  };
+  live(trace.at(-1)).state = {
+    ...live(trace.at(-1)).state,
+    stage: {
+      a: stageOf("a", "new"),
+      b: stageOf("b", "new"),
+      t: stageOf("t", "transaction"),
+    },
+  };
   return trace;
 }
 
@@ -579,6 +676,32 @@ const NAMED: readonly Readonly<{
     rows: { a: [2, 1], b: [0, 0], t: [0, 0] },
     declined: ["a"],
   },
+  {
+    name: "refuses the second create of an id and takes no revision for it",
+    schedule: {
+      recorded: true,
+      sharing: ["b", "t"],
+      moves: ["createA", "createB", "transaction"],
+    },
+    rows: { a: [1, 2], b: [0, 0], t: [0, 0] },
+    declined: ["b"],
+  },
+  {
+    name: "refuses an id that a transaction it waited for has taken",
+    schedule: {
+      recorded: true,
+      sharing: ["t"],
+      moves: ["transaction", "createA", "createB"],
+    },
+    rows: { a: [0, 0], b: [1, 3], t: [1, 2] },
+    declined: ["a"],
+  },
+  {
+    name: "declines an id with an open interval, which a transaction closes",
+    schedule: { recorded: true, stray: true, moves: ["createA"] },
+    rows: { a: [1, 2], b: [0, 0], t: [0, 0] },
+    declined: ["a"],
+  },
 ];
 
 /**
@@ -613,6 +736,16 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
       }
       await runServerSuiteSetup("recorded-autocommit", all, async () => {
         await openedProbe.query(generatePostgresMigrationSQL());
+        // Autovacuum locks a table now and then, which a clear refuses to wait
+        // for and which no schedule accounts for.
+        await openedProbe.query(`
+          DO $$ DECLARE name regclass; BEGIN
+            FOR name IN SELECT oid FROM pg_class
+              WHERE relkind = 'r' AND starts_with(relname, 'typegraph_')
+            LOOP
+              EXECUTE format('ALTER TABLE %s SET (autovacuum_enabled = off)', name);
+            END LOOP;
+          END $$`);
         for (const [name, pool] of opened)
           stores.set(name, await openStore(pool));
         clearPool = clears;
@@ -639,18 +772,28 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
       ).toEqual(declined);
     });
 
-    it("rejects the recording of a create whose graph lock was removed", async () => {
-      dropsGraphLock = true;
-      try {
-        const trace = await exercise({
-          recorded: true,
-          moves: ["transaction", "createA"],
-        });
-        expect(verdictOf(trace).status).toBe("mismatch");
-      } finally {
-        dropsGraphLock = false;
-      }
-    });
+    it.each([
+      [
+        "whose graph lock was removed",
+        withoutGraphLock,
+        { recorded: true, moves: ["transaction", "createA"] },
+      ],
+      [
+        "that skips the interval check",
+        withoutIntervalCheck,
+        { recorded: true, stray: true, moves: ["createA"] },
+      ],
+    ] as const)(
+      "rejects the recording of a create %s",
+      async (_change, change, schedule) => {
+        tamper = change;
+        try {
+          expect(verdictOf(await exercise(schedule)).status).toBe("mismatch");
+        } finally {
+          tamper = undefined;
+        }
+      },
+    );
 
     it("conforms for generated schedules", async () => {
       const finals = new Set<string>();
@@ -658,7 +801,14 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
         fc.asyncProperty(
           fc.record<Schedule>({
             recorded: fc.boolean(),
-            moves: fc.shuffledSubarray<Move>([...MOVES], { minLength: 3 }),
+            stray: fc.boolean(),
+            sharing: fc.subarray<Creator>(["b", "t"]),
+            // Commits alone do nothing, which is no trace to check.
+            moves: fc
+              .shuffledSubarray<Move>([...MOVES], { minLength: 3 })
+              .filter((moves) =>
+                moves.some((move) => !move.endsWith("Commit")),
+              ),
           }),
           async (schedule) => {
             finals.add(await expectConforms(schedule));
