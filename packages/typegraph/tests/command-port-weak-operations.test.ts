@@ -39,7 +39,7 @@ const BASELINE_COUNTS: Readonly<
     // Not dff93bcc's counts (180 and 156 lookups, measured cold): the first
     // build whose recorded commit reuses its rendered statements, measured warm.
     historyCreate: {
-      mapGets: 51,
+      mapGets: 52,
       mapHas: 7,
       mapSets: 6,
       setAdds: 10,

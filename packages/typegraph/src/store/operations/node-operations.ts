@@ -234,10 +234,7 @@ import {
   collectRecordedIdentityTransitionNotes,
   runRecordedTransactionSavepoint,
 } from "../recorded-capture";
-import {
-  type RecordedAutocommit,
-  recordedAutocommitOf,
-} from "../recorded-capture/autocommit";
+import type { RecordedAutocommit } from "../recorded-capture/autocommit";
 import {
   type GraphWriteLock,
   uncapturedGraphWriteLock,
@@ -298,7 +295,7 @@ import {
   AutocommitWriteRequiresTransaction,
   canFuseSchemaFenceInFirstWrite,
   isAutocommitSingleStatementWrite,
-  isRecordedAutocommitNodeCreate,
+  recordedAutocommitForNodeCreate,
 } from "./autocommit-single-statement";
 import {
   cascadedPartReferences,
@@ -6111,12 +6108,8 @@ async function executeNodeCreateInternal<G extends GraphDef>(
   // land in the SAME transaction as the node — never a candidate for a
   // single-statement autocommit write, which has no transaction to share.
   const recordedAutocommit =
-    (
-      compositionWork === undefined &&
-      candidate !== undefined &&
-      isRecordedAutocommitNodeCreate(candidate)
-    ) ?
-      recordedAutocommitOf(backend)
+    compositionWork === undefined && candidate !== undefined ?
+      recordedAutocommitForNodeCreate(candidate)
     : undefined;
   const autocommitBackend =
     recordedAutocommit?.root ??

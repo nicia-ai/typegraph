@@ -14,6 +14,10 @@ import { isSchemaFencedInsertEligible } from "../../backend/capabilities/schema-
 import { schemaHasEmbeddingFields } from "../embedding-sync";
 import { getSearchableFields } from "../fulltext-sync";
 import type { StatementBackend } from "../operation-scope";
+import {
+  type RecordedAutocommit,
+  recordedAutocommitOf,
+} from "../recorded-capture/autocommit";
 
 /** Internal signal that a zero-row autocommit attempt needs transactional recovery. */
 export class AutocommitWriteRequiresTransaction extends Error {
@@ -158,28 +162,29 @@ function claimsInAutocommitInsert(
 }
 
 /**
- * Whether a history store's create can commit its row and its history in the
- * one statement of `recorded-capture/autocommit`: no second relation to write
+ * How a history store's create commits its row and its history in the one
+ * statement of `recorded-capture/autocommit`, when it can: over a capture
+ * backend with an autocommit path, which only a bundled root has, and with no second relation to write
  * beside it. The id may be the caller's own. The statement declines one that is
  * taken, and one whose earlier row left an interval open. A caller that lost
  * the reply cannot tell whether the create was committed, as it cannot when it
  * loses the reply to a `COMMIT`.
- * The caller also needs the capture backend's autocommit path, which exists
- * only over a bundled root.
  */
-export function isRecordedAutocommitNodeCreate(
+export function recordedAutocommitForNodeCreate(
   candidate: NodeAutocommitSingleStatementCandidate,
-): boolean {
-  return (
-    candidate.historyEnabled &&
+): RecordedAutocommit | undefined {
+  if (!candidate.historyEnabled) return undefined;
+  const autocommit = recordedAutocommitOf(candidate.backend);
+  if (autocommit === undefined) return undefined;
+  const isOneStatement =
     candidate.schemaVersion !== undefined &&
     candidate.kindRegistered &&
     !candidate.identityEnabled &&
     candidate.uniqueConstraintCount === 0 &&
     candidate.disjointKindCount === 0 &&
     !schemaHasEmbeddingFields(candidate.schema) &&
-    getSearchableFields(candidate.schema).length === 0
-  );
+    getSearchableFields(candidate.schema).length === 0;
+  return isOneStatement ? autocommit : undefined;
 }
 
 /**

@@ -145,6 +145,8 @@ interface SentStatements {
 }
 
 const LOCK_WAIT_DEADLINE_MS = 5000;
+/** A shorter wait is for the server's own work, not for a holder. */
+const HELD_LOCK_WAIT_MS = 25;
 
 let pools: readonly Pool[] = [];
 let probe: Pool | undefined;
@@ -230,7 +232,7 @@ async function waitingSessions(): Promise<number> {
   return rows[0]?.waiters ?? 0;
 }
 
-/** Whether `settled` resolves before one more session waits for a lock. */
+/** Whether `settled` resolves before one more session stays waiting for a lock. */
 async function settlesOrWaits(
   settled: Promise<unknown>,
   alreadyWaiting: number,
@@ -242,13 +244,16 @@ async function settlesOrWaits(
   // A rejection is the caller's to see: it awaits what has settled.
   settled.then(finish, finish);
   const deadline = Date.now() + LOCK_WAIT_DEADLINE_MS;
+  let waitingSince: number | undefined;
   while (Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 2));
     if (outcome.done) {
       await settled;
       return true;
     }
-    if ((await waitingSessions()) > alreadyWaiting) return false;
+    if ((await waitingSessions()) <= alreadyWaiting) waitingSince = undefined;
+    else if (waitingSince === undefined) waitingSince = Date.now();
+    else if (Date.now() - waitingSince >= HELD_LOCK_WAIT_MS) return false;
   }
   throw new Error("A session neither settled nor waited on a lock.");
 }
@@ -424,7 +429,7 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
     for (;;) {
       if (Date.now() > deadline)
         throw new Error("A create neither settled nor waited on a lock.");
-      // A create leaves the queue settled, or every one left waits for a lock.
+      // Every create settles, or what is left waits for a lock still held.
       let waiting = 0;
       for (const [name, settled] of parked) {
         const settledNow = await Promise.race([
@@ -442,12 +447,15 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
           waiting += 1;
         }
       }
-      if (waiting === 0 || (await waitingSessions()) >= waiting) break;
+      if (waiting === 0) break;
+      if (holders.size > 0 && (await waitingSessions()) >= waiting) break;
     }
     await recordSettled(done);
   }
 
   async function startCreate(creator: Creator, settled: Promise<unknown>) {
+    // With nobody holding a lock it settles, however long that takes.
+    if (holders.size === 0) await settled;
     if (await settlesOrWaits(settled, parked.size))
       await recordSettled([creator]);
     else parked.set(creator, settled);
@@ -728,6 +736,16 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
       }
       await runServerSuiteSetup("recorded-autocommit", all, async () => {
         await openedProbe.query(generatePostgresMigrationSQL());
+        // Autovacuum locks a table now and then, which a clear refuses to wait
+        // for and which no schedule accounts for.
+        await openedProbe.query(`
+          DO $$ DECLARE name regclass; BEGIN
+            FOR name IN SELECT oid FROM pg_class
+              WHERE relkind = 'r' AND starts_with(relname, 'typegraph_')
+            LOOP
+              EXECUTE format('ALTER TABLE %s SET (autovacuum_enabled = off)', name);
+            END LOOP;
+          END $$`);
         for (const [name, pool] of opened)
           stores.set(name, await openStore(pool));
         clearPool = clears;

@@ -20,6 +20,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import {
+  asNodeId,
   createAdapterStoreWithSchema,
   createStoreWithSchema,
   defineGraph,
@@ -27,6 +28,7 @@ import {
 } from "../../../src";
 import { generatePostgresMigrationSQL } from "../../../src/backend/drizzle/ddl";
 import { createPostgresBackend } from "../../../src/backend/postgres";
+import { requireDefined } from "../../../src/utils/presence";
 import { provisionPostgresTestDatabase } from "../../postgres-test-database";
 
 const TEST_DATABASE_URL = await provisionPostgresTestDatabase(import.meta.url);
@@ -266,14 +268,17 @@ describe("recorded graph-write advisory lock churn", () => {
     //     advisory-lock statement. This is asserted at the driver trace, not
     //     inferred from backend-member calls. ---
     statements.length = 0;
-    await store.nodes.Person.create({ name: "solo" }, { id: "solo" });
+    const [first, second, third] = ["txn-0", "txn-1", "txn-2"].map((id) =>
+      asNodeId<typeof Person>(id),
+    );
+    await store.nodes.Person.update(requireDefined(first), { name: "solo" });
     expect(graphWriteLockCount(statements)).toBe(1);
 
     // --- The memo must not leak across transactions: a second operation
     //     opens a new transaction and MUST re-acquire. ---
     statements.length = 0;
-    await store.nodes.Person.create({ name: "solo-2" }, { id: "solo-2" });
-    await store.nodes.Person.create({ name: "solo-3" }, { id: "solo-3" });
+    await store.nodes.Person.update(requireDefined(second), { name: "solo-2" });
+    await store.nodes.Person.update(requireDefined(third), { name: "solo-3" });
     expect(graphWriteLockCount(statements)).toBe(2);
 
     // --- Concurrent same-transaction writers coalesce: the memo is

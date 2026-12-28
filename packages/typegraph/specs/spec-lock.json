@@ -42,7 +42,7 @@
         "src/backend/drizzle/postgres-schema-write-fence.ts": "5c6c79162b88e99f7a9c603a65d95ee0e7651267a4a117f2b6be13e891a14aa7",
         "src/graph-merge/provenance-store.ts": "47ef1fe5a56a56d18f3bf759d400aed689c4211d7c7aef1b4d381c67afdef932",
         "src/identity/service-read.ts": "9ee630d8e193a26856f627fbb14cfc9f373ac41f75eb2329f0226728c1cfef53",
-        "src/store/operations/autocommit-single-statement.ts": "7b26f68db4562e6c87366382f2e1d6ed6617409699f6188042c0a9296a95a33a",
+        "src/store/operations/autocommit-single-statement.ts": "0cabc338d7384f8488eded9a21c4158a2fd79c1f565144e9b5279bf13c00da0b",
         "src/store/recorded-capture/clock.ts": "54d455593947a46b8faa819943a77453f0646e7bac3aeaeb1057ecf9df8fc17a",
         "src/store/recorded-capture/commit-statements.ts": "a3e8361d37cfe233603841e59231325150e7daf89254ad1dee025f948489cea8"
       }
