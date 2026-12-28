@@ -70,6 +70,11 @@ type TouchedEdge = Readonly<{
   graphId: string;
   id: string;
   afterImage?: EdgeRow | undefined;
+  /**
+   * The kind of each hard delete that may have removed this id in the
+   * transaction, `undefined` for one that did not know it.
+   */
+  removedUnder: readonly (string | undefined)[];
 }>;
 
 type TouchedIdentityAssertion = Readonly<{
@@ -82,7 +87,6 @@ type TouchedIdentityAssertion = Readonly<{
 export type TouchedEntity =
   TouchedNode | TouchedEdge | TouchedIdentityAssertion;
 
-type IdRow = Readonly<{ id: string }>;
 type ClosedRow = Readonly<{ id: string; deleted_at: unknown }>;
 
 export function entityKey(entity: TouchedEntity): string {
@@ -97,6 +101,38 @@ export function entityKey(entity: TouchedEntity): string {
       return `identity\u0000${entity.graphId}\u0000${entity.id}`;
     }
   }
+}
+
+/**
+ * `entity` as the transaction's latest touch of it, keeping what only an
+ * earlier touch knew: the kinds an edge was removed under.
+ */
+export function withEarlierTouch(
+  entity: TouchedEntity,
+  earlier: TouchedEntity | undefined,
+): TouchedEntity {
+  if (entity.entity !== "edge" || earlier?.entity !== "edge") return entity;
+  if (earlier.removedUnder.length === 0) return entity;
+  return {
+    ...entity,
+    removedUnder: [...earlier.removedUnder, ...entity.removedUnder],
+  };
+}
+
+/**
+ * The kind an edge's open interval is recorded under, or `undefined` when the
+ * transaction leaves that uncertain. The relation is indexed by kind and id,
+ * so a close that names no kind can read every open interval of the graph.
+ *
+ * `edge` carries its after-image if it has one. An edge id changes kind only
+ * when its row is removed, so the interval's kind is that of the row left
+ * behind unless a removal disagrees.
+ */
+function openIntervalKind(edge: TouchedEdge): string | undefined {
+  const { afterImage, removedUnder } = edge;
+  const kinds = new Set(removedUnder);
+  if (afterImage !== undefined) kinds.add(afterImage.kind);
+  return kinds.size === 1 ? [...kinds][0] : undefined;
 }
 
 /**
@@ -135,14 +171,16 @@ function recordedOp(
   return "update";
 }
 
-function groupNodesByKind(
-  entities: readonly TouchedNode[],
-): ReadonlyMap<string, TouchedNode[]> {
-  const byKind = new Map<string, TouchedNode[]>();
+function groupByKind<Entity, Kind extends string | undefined>(
+  entities: readonly Entity[],
+  kindOf: (entity: Entity) => Kind,
+): ReadonlyMap<Kind, readonly Entity[]> {
+  const byKind = new Map<Kind, Entity[]>();
   for (const entity of entities) {
-    const group = byKind.get(entity.kind) ?? [];
+    const kind = kindOf(entity);
+    const group = byKind.get(kind) ?? [];
     group.push(entity);
-    byKind.set(entity.kind, group);
+    byKind.set(kind, group);
   }
   return byKind;
 }
@@ -201,7 +239,7 @@ async function flushNodes(
   recordedRevision: number,
 ): Promise<void> {
   const chunkSize = recordedNodeChunkSize(target);
-  for (const [kind, group] of groupNodesByKind(entities)) {
+  for (const [kind, group] of groupByKind(entities, (node) => node.kind)) {
     for (const entityChunk of chunk(group, chunkSize)) {
       const ids = entityChunk.map((entity) => entity.id);
       const closed = await closeOpenReturning(
@@ -237,17 +275,30 @@ async function flushEdges(
 ): Promise<void> {
   const chunkSize = recordedEdgeChunkSize(target);
   for (const entityChunk of chunk(entities, chunkSize)) {
-    const ids = entityChunk.map((entity) => entity.id);
-    const closed = await closeOpenReturning(
-      target,
-      schema,
-      RECORDED_EDGES,
-      graphId,
-      ids,
-      recordedRevision,
-    );
-    const afterById = await resolveAfterImages(entityChunk, (missing) =>
+    const edges = await withAfterImages(entityChunk, (missing) =>
       getEdgeRowsByIds(target, batchPointRead, graphId, missing),
+    );
+    const closed = new Map<string, boolean>();
+    for (const [kind, group] of groupByKind(edges, (edge) =>
+      openIntervalKind(edge),
+    )) {
+      const closedOfKind = await closeOpenReturning(
+        target,
+        schema,
+        RECORDED_EDGES,
+        graphId,
+        group.map((edge) => edge.id),
+        recordedRevision,
+        kind,
+      );
+      for (const [id, wasTombstone] of closedOfKind) {
+        closed.set(id, wasTombstone);
+      }
+    }
+    const afterById = new Map(
+      edges.flatMap(({ id, afterImage }) =>
+        afterImage === undefined ? [] : [[id, afterImage] as const],
+      ),
     );
     await openIntervals(
       target,
@@ -383,7 +434,11 @@ type TouchedByRelation = Readonly<{
 }>;
 
 function commitEntry<Row>(
-  entity: Readonly<{ id: string; kind?: string; afterImage?: Row | undefined }>,
+  entity: Readonly<{
+    id: string;
+    kind?: string | undefined;
+    afterImage?: Row | undefined;
+  }>,
 ): CommitEntry<Row> {
   const { id, kind, afterImage } = entity;
   if (afterImage !== undefined) return { image: recordedImage(afterImage) };
@@ -419,7 +474,7 @@ async function resolveTouched(
   touched: TouchedByRelation,
 ): Promise<TouchedByRelation> {
   const nodes: TouchedNode[] = [];
-  for (const [kind, group] of groupNodesByKind(touched.nodes)) {
+  for (const [kind, group] of groupByKind(touched.nodes, (node) => node.kind)) {
     nodes.push(
       ...(await withAfterImages(group, (missing) =>
         getNodeRowsByIds(target, batchPointRead, graphId, kind, missing),
@@ -478,7 +533,12 @@ export async function flushRecordedGraph(
         fusesRows ?
           {
             nodes: touched.nodes.map((node) => commitEntry(node)),
-            edges: touched.edges.map((edge) => commitEntry(edge)),
+            edges: touched.edges.map((edge) =>
+              commitEntry({ ...edge, kind: openIntervalKind(edge) }),
+            ),
+            edgeKindsCertain: touched.edges.every(
+              (edge) => openIntervalKind(edge) !== undefined,
+            ),
             identity: touched.identity.map((assertion) =>
               commitEntry(assertion),
             ),
@@ -615,18 +675,17 @@ export async function closeRecordedHardDeletedKind(
  * fragment, so the two spellings stay side by side rather than share code;
  * `tests/backends/sqlite/edge-endpoint-delete-plan.test.ts` plans both.
  */
-export async function queryConnectedEdgeIds(
+export async function queryConnectedEdges(
   target: OperationBackend,
   schema: SqlSchema,
   params: HardDeleteNodeParams,
-): Promise<readonly string[]> {
-  const rows = await target.execute<IdRow>(
+): Promise<readonly Pick<EdgeRow, "id" | "kind">[]> {
+  return target.execute<Pick<EdgeRow, "id" | "kind">>(
     asCompiledReadRowsSql(sql`
-      SELECT id
+      SELECT id, kind
       FROM ${schema.edgesTable}
       WHERE (graph_id = ${params.graphId} AND from_kind = ${params.kind} AND from_id = ${params.id})
         OR (graph_id = ${params.graphId} AND to_kind = ${params.kind} AND to_id = ${params.id})
     `),
   );
-  return rows.map((row) => row.id);
 }

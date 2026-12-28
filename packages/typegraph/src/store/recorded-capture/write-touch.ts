@@ -105,6 +105,17 @@ export type WriteTouchSink = Readonly<{
     afterImage?: NodeRow,
   ) => void;
   touchEdge: (graphId: string, id: string, afterImage?: EdgeRow) => void;
+  /**
+   * Reports an edge a hard delete may have removed, with the kind it was
+   * removed under where the write knows it. The id is then free to come back
+   * under another kind, so a sink that needs the kind of the row that was there
+   * before the transaction cannot take it from the row it finds afterwards.
+   */
+  touchRemovedEdge: (
+    graphId: string,
+    id: string,
+    kind: string | undefined,
+  ) => void;
   touchIdentity: (
     graphId: string,
     id: string,
@@ -126,9 +137,9 @@ export type WriteMemberHooks = Readonly<{
   beforeMany?: (
     params: readonly Readonly<{ graphId: string }>[],
   ) => Promise<void>;
-  connectedEdgeIdsForHardDelete?: (
+  connectedEdgesForHardDelete?: (
     params: HardDeleteNodeParams,
-  ) => Promise<readonly string[]>;
+  ) => Promise<readonly Pick<EdgeRow, "id" | "kind">[]>;
 }>;
 
 declare const NODE_IDENTITY_KEY_BRAND: unique symbol;
@@ -395,12 +406,12 @@ export const RECORDED_WRITE_MEMBER_FUNCTIONS: RecordedWriteMemberFunctions =
 
     async hardDeleteNode({ target, sink, hooks }, params) {
       if (hooks.beforeOne !== undefined) await hooks.beforeOne(params.graphId);
-      const connectedEdgeIds =
-        (await hooks.connectedEdgeIdsForHardDelete?.(params)) ?? [];
+      const connectedEdges =
+        (await hooks.connectedEdgesForHardDelete?.(params)) ?? [];
       await target.hardDeleteNode(params);
       sink.touchNode(params.graphId, params.kind, params.id);
-      for (const edgeId of connectedEdgeIds) {
-        sink.touchEdge(params.graphId, edgeId);
+      for (const edge of connectedEdges) {
+        sink.touchRemovedEdge(params.graphId, edge.id, edge.kind);
       }
     },
 
@@ -414,7 +425,7 @@ export const RECORDED_WRITE_MEMBER_FUNCTIONS: RecordedWriteMemberFunctions =
         sink.touchNode(params.graphId, params.kind, id);
       }
       for (const id of removed.removedEdgeIds) {
-        sink.touchEdge(params.graphId, id);
+        sink.touchRemovedEdge(params.graphId, id, undefined);
       }
       return removed;
     },
@@ -486,7 +497,7 @@ export const RECORDED_WRITE_MEMBER_FUNCTIONS: RecordedWriteMemberFunctions =
     async hardDeleteEdge({ target, sink, hooks }, params) {
       if (hooks.beforeOne !== undefined) await hooks.beforeOne(params.graphId);
       const removed = await target.hardDeleteEdge(params);
-      sink.touchEdge(params.graphId, params.id);
+      sink.touchRemovedEdge(params.graphId, params.id, params.kind);
       return removed;
     },
 
@@ -504,7 +515,7 @@ export const RECORDED_WRITE_MEMBER_FUNCTIONS: RecordedWriteMemberFunctions =
         params,
       );
       for (const id of params.ids) {
-        sink.touchEdge(params.graphId, id);
+        sink.touchRemovedEdge(params.graphId, id, params.kind);
       }
       return removedIds;
     },
@@ -893,6 +904,9 @@ export function createMutationWitness(): Readonly<{
       mutated = true;
     },
     touchEdge: () => {
+      mutated = true;
+    },
+    touchRemovedEdge: () => {
       mutated = true;
     },
     touchIdentity: () => {

@@ -241,7 +241,7 @@ export function retainAnchorStatement(
 
 export type IntervalClose = Readonly<{
   graphId: string;
-  /** Names the kind for a relation whose ids are unique within one. */
+  /** The kind the ids are recorded under, where it is one and is certain. */
   kind: string | undefined;
   ids: readonly string[];
   revision: number;
@@ -390,12 +390,15 @@ export type CommitEntry<Row> =
 export type RecordedCommitEntries = Readonly<{
   nodes: readonly CommitEntry<NodeRow>[];
   edges: readonly CommitEntry<EdgeRow>[];
+  /** Whether each edge's open interval, if any, is under the kind its entry names. */
+  edgeKindsCertain: boolean;
   identity: readonly CommitEntry<IdentityAssertionStorageRow>[];
 }>;
 
 export const NO_COMMIT_ENTRIES: RecordedCommitEntries = Object.freeze({
   nodes: [],
   edges: [],
+  edgeKindsCertain: true,
   identity: [],
 });
 
@@ -416,6 +419,7 @@ function entryValues<Row>(
 /** A relation with this commit's rows laid out as the statement binds them. */
 type CommitPart = Readonly<{
   relation: RecordedRelation<never>;
+  close: CommitPartShape["close"];
   rows: readonly (readonly BoundScalar[])[];
 }>;
 
@@ -423,9 +427,11 @@ function commitPart<Row>(
   relation: RecordedRelation<Row>,
   graphId: string,
   entries: readonly CommitEntry<Row>[],
+  close: CommitPartShape["close"] = "last-interval",
 ): CommitPart {
   return {
     relation,
+    close,
     rows: entries.map((entry) => entryValues(relation, graphId, entry)),
   };
 }
@@ -436,12 +442,15 @@ const COMMIT_RELATIONS = [
   "recorded_commit",
   "recorded_anchor",
   "nodes_image",
+  "nodes_last",
   "nodes_closed",
   "nodes_opened",
   "edges_image",
+  "edges_last",
   "edges_closed",
   "edges_opened",
   "identity_image",
+  "identity_last",
   "identity_closed",
   "identity_opened",
 ] as const;
@@ -460,6 +469,11 @@ type CommitInput = ClockAdvance & Readonly<{ parts: readonly CommitPart[] }>;
 /** What fixes the text of a {@link CommitPart}'s steps. */
 type CommitPartShape = Readonly<{
   relation: RecordedRelation<never>;
+  /**
+   * How the open interval of an entity is found: as the last one under its
+   * indexed key, or, for a key that is not certain, as any open one of its id.
+   */
+  close: "last-interval" | "open-id";
   rowCount: number;
 }>;
 
@@ -468,23 +482,32 @@ function relationSteps(
   schema: SqlSchema,
   slot: SqlTemplateSlot<CommitInput>,
   names: CommitRelationNames,
-  { relation, rowCount }: CommitPartShape,
+  { relation, close, rowCount }: CommitPartShape,
   partIndex: number,
 ): readonly SqlFragment[] {
   const table = relation.table(schema);
   const columns = imageColumns(relation);
   const image = sql.raw(names[`${relation.name}_image`]);
+  const last = sql.raw(names[`${relation.name}_last`]);
   const closed = sql.raw(names[`${relation.name}_closed`]);
   const opened = sql.raw(names[`${relation.name}_opened`]);
   const commit = sql.raw(names.recorded_commit);
-  const keyMatches = (left: SqlFragment, right: SqlFragment): SqlFragment =>
+  const matches = (
+    keyColumns: readonly string[],
+    left: SqlFragment,
+    right: SqlFragment,
+  ): SqlFragment =>
     sql.join(
-      relation.keyColumns.map(
+      keyColumns.map(
         (column) =>
           sql`${left}.${sql.raw(column)} = ${right}.${sql.raw(column)}`,
       ),
       sql` AND `,
     );
+  const openInterval =
+    close === "last-interval" ?
+      sql`${last} WHERE stored.history_id = ${last}.history_id AND ${last}.recorded_to = ${OPEN_REVISION_SQL}`
+    : sql`${image} WHERE ${matches(["graph_id", ...relation.keyColumns], sql`stored`, image)} AND stored.recorded_to = ${OPEN_REVISION_SQL}`;
   // The empty first arm gives every bound column the relation's own type, so
   // no column type is restated here.
   const images = positions(rowCount).map(
@@ -510,7 +533,7 @@ function relationSteps(
             WHEN ${image}.deleted_at IS NOT NULL THEN 'delete'
             WHEN EXISTS (
               SELECT 1 FROM ${closed}
-              WHERE ${keyMatches(closed, image)} AND ${closed}.deleted_at IS NULL
+              WHERE ${matches(relation.keyColumns, closed, image)} AND ${closed}.deleted_at IS NULL
             ) THEN 'update'
             ELSE 'create'
           END
@@ -528,14 +551,30 @@ function relationSteps(
         UNION ALL ${sql.join(images, sql` UNION ALL `)}
       )
     `,
+    ...(close === "last-interval" ?
+      [
+        // An open interval is always the last one, and only the index over
+        // the key and both revisions gives this order, so the plan cannot
+        // turn to an index that reads all the graph has recorded
+        // (see lastIntervalEnd). Kept apart from the update, its row estimate
+        // stays at one per image, which holds the update to the primary key.
+        sql`
+          ${last} AS MATERIALIZED (
+            SELECT latest.* FROM ${image} CROSS JOIN LATERAL (
+              SELECT history_id, recorded_to FROM ${table} AS candidate
+              WHERE ${matches(["graph_id", ...relation.indexedKeyColumns], sql`candidate`, image)}
+              ORDER BY candidate.recorded_from DESC, candidate.recorded_to DESC
+              LIMIT 1
+            ) AS latest
+          )
+        `,
+      ]
+    : []),
     sql`
       ${closed} AS (
         UPDATE ${table} AS stored
         SET recorded_to = ${commit}.revision
-        FROM ${commit}, ${image}
-        WHERE stored.graph_id = ${image}.graph_id
-          AND ${keyMatches(sql`stored`, image)}
-          AND stored.recorded_to = ${OPEN_REVISION_SQL}
+        FROM ${commit}, ${openInterval}
         RETURNING ${sql.join(
           [...relation.keyColumns, "deleted_at"].map(
             (column) => sql`stored.${sql.raw(column)}`,
@@ -649,12 +688,17 @@ export function recordedCommitStatement(
   const { graphId, wallTime, entries, retainAnchor, lock } = request;
   const parts = [
     commitPart(RECORDED_NODES, graphId, entries.nodes),
-    commitPart(RECORDED_EDGES, graphId, entries.edges),
+    commitPart(
+      RECORDED_EDGES,
+      graphId,
+      entries.edges,
+      entries.edgeKindsCertain ? "last-interval" : "open-id",
+    ),
     commitPart(RECORDED_IDENTITY_ASSERTIONS, graphId, entries.identity),
   ].filter((part) => part.rows.length > 0);
   const rowCount = parts.reduce((total, part) => total + part.rows.length, 0);
   const shape = parts
-    .map((part) => `${part.relation.name}:${part.rows.length}`)
+    .map((part) => `${part.relation.name}:${part.close}:${part.rows.length}`)
     .join(",");
   // The lock's spelling may compute with its key, so a statement that embeds
   // one is kept for its graph.
@@ -670,6 +714,7 @@ export function recordedCommitStatement(
       buildRecordedCommit(schema, dialect, {
         parts: parts.map((part) => ({
           relation: part.relation,
+          close: part.close,
           rowCount: part.rows.length,
         })),
         retainAnchor,

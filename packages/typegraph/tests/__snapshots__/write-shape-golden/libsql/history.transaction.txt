@@ -688,7 +688,7 @@ sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_sche
     ["<graph1>"]
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."deleted_at" IS NULL AND "typegraph_edges"."from_kind" = ? AND "typegraph_edges"."from_id" = ? UNION ALL SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."deleted_at" IS NULL AND "typegraph_edges"."to_kind" = ? AND "typegraph_edges"."to_id" = ? AND NOT ( "typegraph_edges"."from_kind" = ? AND "typegraph_edges"."from_id" = ? )
     ["<graph1>","Item","item-c","<graph1>","Item","item-c","Item","item-c"]
-sql SELECT id FROM "typegraph_edges" WHERE (graph_id = ? AND from_kind = ? AND from_id = ?) OR (graph_id = ? AND to_kind = ? AND to_id = ?)
+sql SELECT id, kind FROM "typegraph_edges" WHERE (graph_id = ? AND from_kind = ? AND from_id = ?) OR (graph_id = ? AND to_kind = ? AND to_id = ?)
     ["<graph1>","Item","item-c","<graph1>","Item","item-c"]
 sql SELECT graph_id AS "graphId", logical_name AS "logicalName", owner, table_name AS "tableName", signature, materialized_at AS "materializedAt", last_attempted_at AS "lastAttemptedAt", last_error AS "lastError" FROM "typegraph_contribution_materializations" WHERE graph_id IN (?, ?)
     ["<graph1>","__typegraph_deployment__"]
@@ -710,10 +710,10 @@ sql UPDATE "typegraph_recorded_nodes" SET recorded_to = ? WHERE graph_id = ? AND
     [2,"<graph1>","Item","item-c"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" IN (?)
     ["<graph1>","Item","item-c"]
-sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
-    [2,"<graph1>","link-dead"]
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" IN (?)
     ["<graph1>","link-dead"]
+sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND kind = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
+    [2,"<graph1>","link","link-dead"]
 libsql commit
 hook end delete node:Item item-c unknown
 => ok
@@ -751,10 +751,10 @@ sql UPDATE "typegraph_recorded_nodes" SET recorded_to = ? WHERE graph_id = ? AND
     [2,"<graph1>","Item","item-c"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" IN (?)
     ["<graph1>","Item","item-c"]
-sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
-    [2,"<graph1>","link-dead"]
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" IN (?)
     ["<graph1>","link-dead"]
+sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
+    [2,"<graph1>","link-dead"]
 libsql commit
 => ok
 revision +1
@@ -784,8 +784,8 @@ sql UPDATE "typegraph_recorded_clock" SET revision = "typegraph_recorded_clock".
     ["<timestamp>","<timestamp>","<graph1>","<graph1>","<graph1>"]
 sql INSERT INTO "typegraph_recorded_anchors" (graph_id, origin, revision, recorded_at) VALUES (?, ?, ?, ?)
     ["<graph1>","<id2>",2,"<timestamp>"]
-sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
-    [2,"<graph1>","<id1>"]
+sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND kind = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
+    [2,"<graph1>","link","<id1>"]
 sql INSERT INTO "typegraph_recorded_edges" (history_id, graph_id, id, kind, from_kind, from_id, to_kind, to_id, props, valid_from, valid_to, created_at, updated_at, deleted_at, recorded_from, recorded_to, op, schema_version, tx_id, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 9007199254740991, ?, NULL, NULL, '{}')
     ["<id3>","<graph1>","<id1>","link","Item","item-c","Item","item-b","{\"label\":\"fresh\"}","<timestamp>",null,"<timestamp>","<timestamp>",null,2,"create"]
 libsql commit
@@ -806,8 +806,8 @@ sql UPDATE "typegraph_recorded_clock" SET revision = "typegraph_recorded_clock".
     ["<timestamp>","<timestamp>","<graph1>","<graph1>","<graph1>"]
 sql INSERT INTO "typegraph_recorded_anchors" (graph_id, origin, revision, recorded_at) VALUES (?, ?, ?, ?)
     ["<graph1>","<id1>",2,"<timestamp>"]
-sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
-    [2,"<graph1>","link-new"]
+sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND kind = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
+    [2,"<graph1>","link","link-new"]
 sql INSERT INTO "typegraph_recorded_edges" (history_id, graph_id, id, kind, from_kind, from_id, to_kind, to_id, props, valid_from, valid_to, created_at, updated_at, deleted_at, recorded_from, recorded_to, op, schema_version, tx_id, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 9007199254740991, ?, NULL, NULL, '{}')
     ["<id2>","<graph1>","link-new","link","Item","item-c","Item","item-b","{\"label\":\"fresh\"}","<timestamp>",null,"<timestamp>","<timestamp>",null,2,"create"]
 libsql commit
@@ -882,8 +882,8 @@ sql UPDATE "typegraph_recorded_clock" SET revision = "typegraph_recorded_clock".
     ["<timestamp>","<timestamp>","<graph1>","<graph1>","<graph1>"]
 sql INSERT INTO "typegraph_recorded_anchors" (graph_id, origin, revision, recorded_at) VALUES (?, ?, ?, ?)
     ["<graph1>","<id2>",2,"<timestamp>"]
-sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
-    [2,"<graph1>","<id1>"]
+sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND kind = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
+    [2,"<graph1>","link","<id1>"]
 sql INSERT INTO "typegraph_recorded_edges" (history_id, graph_id, id, kind, from_kind, from_id, to_kind, to_id, props, valid_from, valid_to, created_at, updated_at, deleted_at, recorded_from, recorded_to, op, schema_version, tx_id, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 9007199254740991, ?, NULL, NULL, '{}')
     ["<id3>","<graph1>","<id1>","link","Item","item-a","Item","item-b","{\"label\":\"live\"}","<timestamp>",null,"<timestamp>","<timestamp>",null,2,"create"]
 libsql commit
@@ -902,8 +902,8 @@ sql UPDATE "typegraph_recorded_clock" SET revision = "typegraph_recorded_clock".
     ["<timestamp>","<timestamp>","<graph1>","<graph1>","<graph1>"]
 sql INSERT INTO "typegraph_recorded_anchors" (graph_id, origin, revision, recorded_at) VALUES (?, ?, ?, ?)
     ["<graph1>","<id2>",2,"<timestamp>"]
-sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
-    [2,"<graph1>","<id1>"]
+sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND kind = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
+    [2,"<graph1>","link","<id1>"]
 sql INSERT INTO "typegraph_recorded_edges" (history_id, graph_id, id, kind, from_kind, from_id, to_kind, to_id, props, valid_from, valid_to, created_at, updated_at, deleted_at, recorded_from, recorded_to, op, schema_version, tx_id, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 9007199254740991, ?, NULL, NULL, '{}')
     ["<id3>","<graph1>","<id1>","link","Item","item-a","Item","item-c","{\"label\":\"second\"}","<timestamp>",null,"<timestamp>","<timestamp>",null,2,"create"]
 libsql commit
@@ -961,8 +961,8 @@ sql UPDATE "typegraph_recorded_clock" SET revision = "typegraph_recorded_clock".
     ["<timestamp>","<timestamp>","<graph1>","<graph1>","<graph1>"]
 sql INSERT INTO "typegraph_recorded_anchors" (graph_id, origin, revision, recorded_at) VALUES (?, ?, ?, ?)
     ["<graph1>","<id3>",2,"<timestamp>"]
-sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND recorded_to = 9007199254740991 AND id IN (?, ?) RETURNING id, deleted_at
-    [2,"<graph1>","<id1>","<id2>"]
+sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND kind = ? AND recorded_to = 9007199254740991 AND id IN (?, ?) RETURNING id, deleted_at
+    [2,"<graph1>","link","<id1>","<id2>"]
 sql INSERT INTO "typegraph_recorded_edges" (history_id, graph_id, id, kind, from_kind, from_id, to_kind, to_id, props, valid_from, valid_to, created_at, updated_at, deleted_at, recorded_from, recorded_to, op, schema_version, tx_id, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 9007199254740991, ?, NULL, NULL, '{}'), (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 9007199254740991, ?, NULL, NULL, '{}')
     ["<id4>","<graph1>","<id1>","link","Item","item-c","Item","item-b","{\"label\":\"bulk-1\"}","<timestamp>",null,"<timestamp>","<timestamp>",null,2,"create","<id5>","<graph1>","<id2>","link","Item","item-b","Item","item-c","{\"label\":\"bulk-2\"}","<timestamp>",null,"<timestamp>","<timestamp>",null,2,"create"]
 libsql commit
@@ -993,10 +993,10 @@ sql UPDATE "typegraph_recorded_clock" SET revision = "typegraph_recorded_clock".
     ["<timestamp>","<timestamp>","<graph1>","<graph1>","<graph1>"]
 sql INSERT INTO "typegraph_recorded_anchors" (graph_id, origin, revision, recorded_at) VALUES (?, ?, ?, ?)
     ["<graph1>","<id3>",2,"<timestamp>"]
-sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND recorded_to = 9007199254740991 AND id IN (?, ?) RETURNING id, deleted_at
-    [2,"<graph1>","<id1>","<id2>"]
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" IN (?, ?)
     ["<graph1>","<id1>","<id2>"]
+sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND kind = ? AND recorded_to = 9007199254740991 AND id IN (?, ?) RETURNING id, deleted_at
+    [2,"<graph1>","link","<id1>","<id2>"]
 sql INSERT INTO "typegraph_recorded_edges" (history_id, graph_id, id, kind, from_kind, from_id, to_kind, to_id, props, valid_from, valid_to, created_at, updated_at, deleted_at, recorded_from, recorded_to, op, schema_version, tx_id, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 9007199254740991, ?, NULL, NULL, '{}'), (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 9007199254740991, ?, NULL, NULL, '{}')
     ["<id4>","<graph1>","<id1>","link","Item","item-c","Item","item-b","{\"label\":\"bulk-1\"}","<timestamp>",null,"<timestamp>","<timestamp>",null,2,"create","<id5>","<graph1>","<id2>","link","Item","item-b","Item","item-c","{\"label\":\"bulk-2\"}","<timestamp>",null,"<timestamp>","<timestamp>",null,2,"create"]
 libsql commit
@@ -1018,8 +1018,8 @@ sql UPDATE "typegraph_recorded_clock" SET revision = "typegraph_recorded_clock".
     ["<timestamp>","<timestamp>","<graph1>","<graph1>","<graph1>"]
 sql INSERT INTO "typegraph_recorded_anchors" (graph_id, origin, revision, recorded_at) VALUES (?, ?, ?, ?)
     ["<graph1>","<id1>",2,"<timestamp>"]
-sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
-    [2,"<graph1>","link-live"]
+sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND kind = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
+    [2,"<graph1>","link","link-live"]
 sql INSERT INTO "typegraph_recorded_edges" (history_id, graph_id, id, kind, from_kind, from_id, to_kind, to_id, props, valid_from, valid_to, created_at, updated_at, deleted_at, recorded_from, recorded_to, op, schema_version, tx_id, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 9007199254740991, ?, NULL, NULL, '{}')
     ["<id2>","<graph1>","link-live","link","Item","item-a","Item","item-b","{\"label\":\"renamed\"}","<timestamp>",null,"<timestamp>","<timestamp>",null,2,"update"]
 libsql commit
@@ -1050,8 +1050,8 @@ sql UPDATE "typegraph_recorded_clock" SET revision = "typegraph_recorded_clock".
     ["<timestamp>","<timestamp>","<graph1>","<graph1>","<graph1>"]
 sql INSERT INTO "typegraph_recorded_anchors" (graph_id, origin, revision, recorded_at) VALUES (?, ?, ?, ?)
     ["<graph1>","<id1>",2,"<timestamp>"]
-sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
-    [2,"<graph1>","link-live"]
+sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND kind = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
+    [2,"<graph1>","link","link-live"]
 sql INSERT INTO "typegraph_recorded_edges" (history_id, graph_id, id, kind, from_kind, from_id, to_kind, to_id, props, valid_from, valid_to, created_at, updated_at, deleted_at, recorded_from, recorded_to, op, schema_version, tx_id, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 9007199254740991, ?, NULL, NULL, '{}')
     ["<id2>","<graph1>","link-live","link","Item","item-a","Item","item-b","{\"label\":\"renamed\"}","<timestamp>",null,"<timestamp>","<timestamp>",null,2,"update"]
 libsql commit
@@ -1095,8 +1095,8 @@ sql UPDATE "typegraph_recorded_clock" SET revision = "typegraph_recorded_clock".
     ["<timestamp>","<timestamp>","<graph1>","<graph1>","<graph1>"]
 sql INSERT INTO "typegraph_recorded_anchors" (graph_id, origin, revision, recorded_at) VALUES (?, ?, ?, ?)
     ["<graph1>","<id1>",2,"<timestamp>"]
-sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND recorded_to = 9007199254740991 AND id IN (?, ?) RETURNING id, deleted_at
-    [2,"<graph1>","link-new","link-live"]
+sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND kind = ? AND recorded_to = 9007199254740991 AND id IN (?, ?) RETURNING id, deleted_at
+    [2,"<graph1>","link","link-new","link-live"]
 sql INSERT INTO "typegraph_recorded_edges" (history_id, graph_id, id, kind, from_kind, from_id, to_kind, to_id, props, valid_from, valid_to, created_at, updated_at, deleted_at, recorded_from, recorded_to, op, schema_version, tx_id, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 9007199254740991, ?, NULL, NULL, '{}'), (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 9007199254740991, ?, NULL, NULL, '{}')
     ["<id2>","<graph1>","link-new","link","Item","item-c","Item","item-b","{\"label\":\"new\"}","<timestamp>",null,"<timestamp>","<timestamp>",null,2,"create","<id3>","<graph1>","link-live","link","Item","item-a","Item","item-b","{\"label\":\"second\"}","<timestamp>",null,"<timestamp>","<timestamp>",null,2,"update"]
 libsql commit
@@ -1123,8 +1123,8 @@ sql UPDATE "typegraph_recorded_clock" SET revision = "typegraph_recorded_clock".
     ["<timestamp>","<timestamp>","<graph1>","<graph1>","<graph1>"]
 sql INSERT INTO "typegraph_recorded_anchors" (graph_id, origin, revision, recorded_at) VALUES (?, ?, ?, ?)
     ["<graph1>","<id1>",2,"<timestamp>"]
-sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND recorded_to = 9007199254740991 AND id IN (?, ?) RETURNING id, deleted_at
-    [2,"<graph1>","link-new","link-live"]
+sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND kind = ? AND recorded_to = 9007199254740991 AND id IN (?, ?) RETURNING id, deleted_at
+    [2,"<graph1>","link","link-new","link-live"]
 sql INSERT INTO "typegraph_recorded_edges" (history_id, graph_id, id, kind, from_kind, from_id, to_kind, to_id, props, valid_from, valid_to, created_at, updated_at, deleted_at, recorded_from, recorded_to, op, schema_version, tx_id, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 9007199254740991, ?, NULL, NULL, '{}'), (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 9007199254740991, ?, NULL, NULL, '{}')
     ["<id2>","<graph1>","link-new","link","Item","item-c","Item","item-b","{\"label\":\"new\"}","<timestamp>",null,"<timestamp>","<timestamp>",null,2,"create","<id3>","<graph1>","link-live","link","Item","item-a","Item","item-b","{\"label\":\"upserted\"}","<timestamp>",null,"<timestamp>","<timestamp>",null,2,"update"]
 libsql commit
@@ -1144,10 +1144,10 @@ sql UPDATE "typegraph_recorded_clock" SET revision = "typegraph_recorded_clock".
     ["<timestamp>","<timestamp>","<graph1>","<graph1>","<graph1>"]
 sql INSERT INTO "typegraph_recorded_anchors" (graph_id, origin, revision, recorded_at) VALUES (?, ?, ?, ?)
     ["<graph1>","<id1>",2,"<timestamp>"]
-sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
-    [2,"<graph1>","link-live"]
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" IN (?)
     ["<graph1>","link-live"]
+sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND kind = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
+    [2,"<graph1>","link","link-live"]
 sql INSERT INTO "typegraph_recorded_edges" (history_id, graph_id, id, kind, from_kind, from_id, to_kind, to_id, props, valid_from, valid_to, created_at, updated_at, deleted_at, recorded_from, recorded_to, op, schema_version, tx_id, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 9007199254740991, ?, NULL, NULL, '{}')
     ["<id2>","<graph1>","link-live","link","Item","item-a","Item","item-b","{\"label\":\"live\"}","<timestamp>",null,"<timestamp>","<timestamp>","<timestamp>",2,"delete"]
 libsql commit
@@ -1167,10 +1167,10 @@ sql UPDATE "typegraph_recorded_clock" SET revision = "typegraph_recorded_clock".
     ["<timestamp>","<timestamp>","<graph1>","<graph1>","<graph1>"]
 sql INSERT INTO "typegraph_recorded_anchors" (graph_id, origin, revision, recorded_at) VALUES (?, ?, ?, ?)
     ["<graph1>","<id1>",2,"<timestamp>"]
-sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
-    [2,"<graph1>","link-live"]
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" IN (?)
     ["<graph1>","link-live"]
+sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND kind = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
+    [2,"<graph1>","link","link-live"]
 sql INSERT INTO "typegraph_recorded_edges" (history_id, graph_id, id, kind, from_kind, from_id, to_kind, to_id, props, valid_from, valid_to, created_at, updated_at, deleted_at, recorded_from, recorded_to, op, schema_version, tx_id, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 9007199254740991, ?, NULL, NULL, '{}')
     ["<id2>","<graph1>","link-live","link","Item","item-a","Item","item-b","{\"label\":\"live\"}","<timestamp>",null,"<timestamp>","<timestamp>","<timestamp>",2,"delete"]
 libsql commit
@@ -1200,10 +1200,10 @@ sql UPDATE "typegraph_recorded_clock" SET revision = "typegraph_recorded_clock".
     ["<timestamp>","<timestamp>","<graph1>","<graph1>","<graph1>"]
 sql INSERT INTO "typegraph_recorded_anchors" (graph_id, origin, revision, recorded_at) VALUES (?, ?, ?, ?)
     ["<graph1>","<id1>",2,"<timestamp>"]
-sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
-    [2,"<graph1>","link-live"]
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" IN (?)
     ["<graph1>","link-live"]
+sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND kind = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
+    [2,"<graph1>","link","link-live"]
 libsql commit
 hook end delete edge:link link-live unknown
 => ok
@@ -1223,10 +1223,10 @@ sql UPDATE "typegraph_recorded_clock" SET revision = "typegraph_recorded_clock".
     ["<timestamp>","<timestamp>","<graph1>","<graph1>","<graph1>"]
 sql INSERT INTO "typegraph_recorded_anchors" (graph_id, origin, revision, recorded_at) VALUES (?, ?, ?, ?)
     ["<graph1>","<id1>",2,"<timestamp>"]
-sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND recorded_to = 9007199254740991 AND id IN (?, ?) RETURNING id, deleted_at
-    [2,"<graph1>","link-live","link-dead"]
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = ? AND "typegraph_edges"."id" IN (?, ?)
     ["<graph1>","link-live","link-dead"]
+sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND kind = ? AND recorded_to = 9007199254740991 AND id IN (?, ?) RETURNING id, deleted_at
+    [2,"<graph1>","link","link-live","link-dead"]
 libsql commit
 => ok
 revision +1
@@ -1256,8 +1256,8 @@ sql UPDATE "typegraph_recorded_clock" SET revision = "typegraph_recorded_clock".
     ["<timestamp>","<timestamp>","<graph1>","<graph1>","<graph1>"]
 sql INSERT INTO "typegraph_recorded_anchors" (graph_id, origin, revision, recorded_at) VALUES (?, ?, ?, ?)
     ["<graph1>","<id2>",2,"<timestamp>"]
-sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
-    [2,"<graph1>","<id1>"]
+sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND kind = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
+    [2,"<graph1>","link","<id1>"]
 sql INSERT INTO "typegraph_recorded_edges" (history_id, graph_id, id, kind, from_kind, from_id, to_kind, to_id, props, valid_from, valid_to, created_at, updated_at, deleted_at, recorded_from, recorded_to, op, schema_version, tx_id, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 9007199254740991, ?, NULL, NULL, '{}')
     ["<id3>","<graph1>","<id1>","link","Item","item-c","Item","item-b","{\"label\":\"fresh\"}","<timestamp>",null,"<timestamp>","<timestamp>",null,2,"create"]
 libsql commit
@@ -1280,8 +1280,8 @@ sql UPDATE "typegraph_recorded_clock" SET revision = "typegraph_recorded_clock".
     ["<timestamp>","<timestamp>","<graph1>","<graph1>","<graph1>"]
 sql INSERT INTO "typegraph_recorded_anchors" (graph_id, origin, revision, recorded_at) VALUES (?, ?, ?, ?)
     ["<graph1>","<id2>",2,"<timestamp>"]
-sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
-    [2,"<graph1>","<id1>"]
+sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND kind = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
+    [2,"<graph1>","link","<id1>"]
 sql INSERT INTO "typegraph_recorded_edges" (history_id, graph_id, id, kind, from_kind, from_id, to_kind, to_id, props, valid_from, valid_to, created_at, updated_at, deleted_at, recorded_from, recorded_to, op, schema_version, tx_id, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 9007199254740991, ?, NULL, NULL, '{}')
     ["<id3>","<graph1>","<id1>","link","Item","item-a","Item","item-b","{\"label\":\"other\"}","<timestamp>",null,"<timestamp>","<timestamp>",null,2,"create"]
 libsql commit
@@ -1305,8 +1305,8 @@ sql UPDATE "typegraph_recorded_clock" SET revision = "typegraph_recorded_clock".
     ["<timestamp>","<timestamp>","<graph1>","<graph1>","<graph1>"]
 sql INSERT INTO "typegraph_recorded_anchors" (graph_id, origin, revision, recorded_at) VALUES (?, ?, ?, ?)
     ["<graph1>","<id2>",2,"<timestamp>"]
-sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
-    [2,"<graph1>","<id1>"]
+sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND kind = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
+    [2,"<graph1>","link","<id1>"]
 sql INSERT INTO "typegraph_recorded_edges" (history_id, graph_id, id, kind, from_kind, from_id, to_kind, to_id, props, valid_from, valid_to, created_at, updated_at, deleted_at, recorded_from, recorded_to, op, schema_version, tx_id, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 9007199254740991, ?, NULL, NULL, '{}')
     ["<id3>","<graph1>","<id1>","link","Item","item-c","Item","item-b","{\"label\":\"fresh\"}","<timestamp>",null,"<timestamp>","<timestamp>",null,2,"create"]
 libsql commit
@@ -1347,8 +1347,8 @@ sql UPDATE "typegraph_recorded_clock" SET revision = "typegraph_recorded_clock".
     ["<timestamp>","<timestamp>","<graph1>","<graph1>","<graph1>"]
 sql INSERT INTO "typegraph_recorded_anchors" (graph_id, origin, revision, recorded_at) VALUES (?, ?, ?, ?)
     ["<graph1>","<id1>",2,"<timestamp>"]
-sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
-    [2,"<graph1>","link-live"]
+sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND kind = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
+    [2,"<graph1>","link","link-live"]
 sql INSERT INTO "typegraph_recorded_edges" (history_id, graph_id, id, kind, from_kind, from_id, to_kind, to_id, props, valid_from, valid_to, created_at, updated_at, deleted_at, recorded_from, recorded_to, op, schema_version, tx_id, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 9007199254740991, ?, NULL, NULL, '{}')
     ["<id2>","<graph1>","link-live","link","Item","item-a","Item","item-b","{\"label\":\"renamed\"}","<timestamp>",null,"<timestamp>","<timestamp>",null,2,"update"]
 libsql commit
@@ -1371,8 +1371,8 @@ sql UPDATE "typegraph_recorded_clock" SET revision = "typegraph_recorded_clock".
     ["<timestamp>","<timestamp>","<graph1>","<graph1>","<graph1>"]
 sql INSERT INTO "typegraph_recorded_anchors" (graph_id, origin, revision, recorded_at) VALUES (?, ?, ?, ?)
     ["<graph1>","<id1>",2,"<timestamp>"]
-sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
-    [2,"<graph1>","link-live"]
+sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND kind = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
+    [2,"<graph1>","link","link-live"]
 sql INSERT INTO "typegraph_recorded_edges" (history_id, graph_id, id, kind, from_kind, from_id, to_kind, to_id, props, valid_from, valid_to, created_at, updated_at, deleted_at, recorded_from, recorded_to, op, schema_version, tx_id, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 9007199254740991, ?, NULL, NULL, '{}')
     ["<id2>","<graph1>","link-live","link","Item","item-a","Item","item-b","{\"label\":\"renamed\"}","<timestamp>",null,"<timestamp>","<timestamp>",null,2,"update"]
 libsql commit
@@ -1395,8 +1395,8 @@ sql UPDATE "typegraph_recorded_clock" SET revision = "typegraph_recorded_clock".
     ["<timestamp>","<timestamp>","<graph1>","<graph1>","<graph1>"]
 sql INSERT INTO "typegraph_recorded_anchors" (graph_id, origin, revision, recorded_at) VALUES (?, ?, ?, ?)
     ["<graph1>","<id1>",2,"<timestamp>"]
-sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
-    [2,"<graph1>","link-live"]
+sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND kind = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
+    [2,"<graph1>","link","link-live"]
 sql INSERT INTO "typegraph_recorded_edges" (history_id, graph_id, id, kind, from_kind, from_id, to_kind, to_id, props, valid_from, valid_to, created_at, updated_at, deleted_at, recorded_from, recorded_to, op, schema_version, tx_id, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 9007199254740991, ?, NULL, NULL, '{}')
     ["<id2>","<graph1>","link-live","link","Item","item-a","Item","item-b","{\"label\":\"live\"}","<timestamp>",null,"<timestamp>","<timestamp>",null,2,"update"]
 libsql commit
@@ -1435,8 +1435,8 @@ sql UPDATE "typegraph_recorded_clock" SET revision = "typegraph_recorded_clock".
     ["<timestamp>","<timestamp>","<graph1>","<graph1>","<graph1>"]
 sql INSERT INTO "typegraph_recorded_anchors" (graph_id, origin, revision, recorded_at) VALUES (?, ?, ?, ?)
     ["<graph1>","<id1>",2,"<timestamp>"]
-sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
-    [2,"<graph1>","link-dead"]
+sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND kind = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
+    [2,"<graph1>","link","link-dead"]
 sql INSERT INTO "typegraph_recorded_edges" (history_id, graph_id, id, kind, from_kind, from_id, to_kind, to_id, props, valid_from, valid_to, created_at, updated_at, deleted_at, recorded_from, recorded_to, op, schema_version, tx_id, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 9007199254740991, ?, NULL, NULL, '{}')
     ["<id2>","<graph1>","link-dead","link","Item","item-c","Item","item-a","{\"label\":\"dead\"}","<timestamp>",null,"<timestamp>","<timestamp>",null,2,"create"]
 libsql commit
@@ -1461,8 +1461,8 @@ sql UPDATE "typegraph_recorded_clock" SET revision = "typegraph_recorded_clock".
     ["<timestamp>","<timestamp>","<graph1>","<graph1>","<graph1>"]
 sql INSERT INTO "typegraph_recorded_anchors" (graph_id, origin, revision, recorded_at) VALUES (?, ?, ?, ?)
     ["<graph1>","<id1>",2,"<timestamp>"]
-sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
-    [2,"<graph1>","link-dead"]
+sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND kind = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
+    [2,"<graph1>","link","link-dead"]
 sql INSERT INTO "typegraph_recorded_edges" (history_id, graph_id, id, kind, from_kind, from_id, to_kind, to_id, props, valid_from, valid_to, created_at, updated_at, deleted_at, recorded_from, recorded_to, op, schema_version, tx_id, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 9007199254740991, ?, NULL, NULL, '{}')
     ["<id2>","<graph1>","link-dead","link","Item","item-c","Item","item-a","{\"label\":\"dead\"}","<timestamp>",null,"<timestamp>","<timestamp>",null,2,"create"]
 libsql commit
@@ -1493,8 +1493,8 @@ sql UPDATE "typegraph_recorded_clock" SET revision = "typegraph_recorded_clock".
     ["<timestamp>","<timestamp>","<graph1>","<graph1>","<graph1>"]
 sql INSERT INTO "typegraph_recorded_anchors" (graph_id, origin, revision, recorded_at) VALUES (?, ?, ?, ?)
     ["<graph1>","<id2>",2,"<timestamp>"]
-sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND recorded_to = 9007199254740991 AND id IN (?, ?, ?) RETURNING id, deleted_at
-    [2,"<graph1>","<id1>","link-live","link-dead"]
+sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND kind = ? AND recorded_to = 9007199254740991 AND id IN (?, ?, ?) RETURNING id, deleted_at
+    [2,"<graph1>","link","<id1>","link-live","link-dead"]
 sql INSERT INTO "typegraph_recorded_edges" (history_id, graph_id, id, kind, from_kind, from_id, to_kind, to_id, props, valid_from, valid_to, created_at, updated_at, deleted_at, recorded_from, recorded_to, op, schema_version, tx_id, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 9007199254740991, ?, NULL, NULL, '{}'), (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 9007199254740991, ?, NULL, NULL, '{}'), (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 9007199254740991, ?, NULL, NULL, '{}')
     ["<id3>","<graph1>","<id1>","link","Item","item-c","Item","item-b","{\"label\":\"fresh\"}","<timestamp>",null,"<timestamp>","<timestamp>",null,2,"create","<id4>","<graph1>","link-live","link","Item","item-a","Item","item-b","{\"label\":\"live\"}","<timestamp>",null,"<timestamp>","<timestamp>",null,2,"update","<id5>","<graph1>","link-dead","link","Item","item-c","Item","item-a","{\"label\":\"dead\"}","<timestamp>",null,"<timestamp>","<timestamp>",null,2,"create"]
 libsql commit
@@ -1523,8 +1523,8 @@ sql UPDATE "typegraph_recorded_clock" SET revision = "typegraph_recorded_clock".
     ["<timestamp>","<timestamp>","<graph1>","<graph1>","<graph1>"]
 sql INSERT INTO "typegraph_recorded_anchors" (graph_id, origin, revision, recorded_at) VALUES (?, ?, ?, ?)
     ["<graph1>","<id2>",2,"<timestamp>"]
-sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND recorded_to = 9007199254740991 AND id IN (?, ?) RETURNING id, deleted_at
-    [2,"<graph1>","<id1>","link-dead"]
+sql UPDATE "typegraph_recorded_edges" SET recorded_to = ? WHERE graph_id = ? AND kind = ? AND recorded_to = 9007199254740991 AND id IN (?, ?) RETURNING id, deleted_at
+    [2,"<graph1>","link","<id1>","link-dead"]
 sql INSERT INTO "typegraph_recorded_edges" (history_id, graph_id, id, kind, from_kind, from_id, to_kind, to_id, props, valid_from, valid_to, created_at, updated_at, deleted_at, recorded_from, recorded_to, op, schema_version, tx_id, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 9007199254740991, ?, NULL, NULL, '{}'), (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 9007199254740991, ?, NULL, NULL, '{}')
     ["<id3>","<graph1>","<id1>","link","Item","item-c","Item","item-b","{\"label\":\"fresh\"}","<timestamp>",null,"<timestamp>","<timestamp>",null,2,"create","<id4>","<graph1>","link-dead","link","Item","item-c","Item","item-a","{\"label\":\"dead\"}","<timestamp>",null,"<timestamp>","<timestamp>",null,2,"create"]
 libsql commit

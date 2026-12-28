@@ -44,7 +44,7 @@
         "src/identity/service-read.ts": "9ee630d8e193a26856f627fbb14cfc9f373ac41f75eb2329f0226728c1cfef53",
         "src/store/operations/autocommit-single-statement.ts": "0cabc338d7384f8488eded9a21c4158a2fd79c1f565144e9b5279bf13c00da0b",
         "src/store/recorded-capture/clock.ts": "54d455593947a46b8faa819943a77453f0646e7bac3aeaeb1057ecf9df8fc17a",
-        "src/store/recorded-capture/commit-statements.ts": "a3e8361d37cfe233603841e59231325150e7daf89254ad1dee025f948489cea8"
+        "src/store/recorded-capture/commit-statements.ts": "754f414b6ac7996de8527bc918286a538e19dfc6a3b73ef06968aa1da3d91ec0"
       }
     },
     "MarkedCommit": {
@@ -66,7 +66,7 @@
         "src/backend/drizzle/postgres-recorded-node-create.ts": "eaba0769c475efaa2abbb17acc0a04a9a843fe4c25872e50aacc6cea348873c4",
         "src/store/recorded-capture/autocommit.ts": "4dc294949e76c651859aabe2374288a0ab0e7bef9beaa0682ace6d466762b04b",
         "src/store/recorded-capture/clock.ts": "54d455593947a46b8faa819943a77453f0646e7bac3aeaeb1057ecf9df8fc17a",
-        "src/store/recorded-capture/commit-statements.ts": "a3e8361d37cfe233603841e59231325150e7daf89254ad1dee025f948489cea8"
+        "src/store/recorded-capture/commit-statements.ts": "754f414b6ac7996de8527bc918286a538e19dfc6a3b73ef06968aa1da3d91ec0"
       }
     },
     "SurfaceLifetime": {
@@ -81,8 +81,8 @@
         "src/backend/transaction-gate.ts": "9fc35c31d08e716cdc68293f9c88c00c7ac193aa903e8c416bf4fa6069a87f35",
         "src/store/execution-lifetime.ts": "dc1ebbb0cbb8c10e8753ad83ed9e064613459584117ccfcf02b45cd6d9937e28",
         "src/store/operation-scope.ts": "14e5c9099777736129b9fe459de9f31b15c2a51831364eff58766b23a881e86c",
-        "src/store/recorded-capture.ts": "ec5918c631cc4b788962ec33693395f4a66a8108948128a62c31bc1d50da77c3",
-        "src/store/recorded-capture/write-touch.ts": "c3e35388895bc0a05f7d672bd68c248300f61f42b65e8922d205d9c200646587",
+        "src/store/recorded-capture.ts": "9276b5a3075b7b3e8841f6a06c3d0914c74f1a98aee2a5ac2f526ce638c52f62",
+        "src/store/recorded-capture/write-touch.ts": "ba19bf05b9797a38a3e385faebe83bd7d9a70f01373054dbb801d2b3dc7eea94",
         "src/utils/identity-slot.ts": "e4aa1a230ac9a4f73a709f1f03bf03aecfe3676e7fae5a85bb450d6d315fc355"
       }
     },

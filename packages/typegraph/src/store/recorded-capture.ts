@@ -118,8 +118,9 @@ import {
 import {
   entityKey,
   flushRecordedGraph,
-  queryConnectedEdgeIds,
+  queryConnectedEdges,
   type TouchedEntity,
+  withEarlierTouch,
 } from "./recorded-capture/flush";
 import {
   assertCapturableBackend,
@@ -209,6 +210,11 @@ type RecordedCaptureSession = Readonly<{
     afterImage?: NodeRow,
   ) => void;
   touchEdge: (graphId: string, id: string, afterImage?: EdgeRow) => void;
+  touchRemovedEdge: (
+    graphId: string,
+    id: string,
+    kind: string | undefined,
+  ) => void;
   touchIdentityAssertion: (
     graphId: string,
     id: string,
@@ -539,7 +545,8 @@ function createRecordedCaptureSession(): RecordedCaptureSession {
         id: entity.id,
       });
     }
-    touched.set(entityKey(entity), entity);
+    const key = entityKey(entity);
+    touched.set(key, withEarlierTouch(entity, touched.get(key)));
   }
 
   return {
@@ -557,7 +564,15 @@ function createRecordedCaptureSession(): RecordedCaptureSession {
     },
 
     touchEdge(graphId: string, id: string, afterImage?: EdgeRow): void {
-      touch({ entity: "edge", graphId, id, afterImage });
+      touch({ entity: "edge", graphId, id, afterImage, removedUnder: [] });
+    },
+
+    touchRemovedEdge(
+      graphId: string,
+      id: string,
+      kind: string | undefined,
+    ): void {
+      touch({ entity: "edge", graphId, id, removedUnder: [kind] });
     },
 
     touchIdentityAssertion(
@@ -1490,6 +1505,7 @@ function createRecordedTransactionBackend(
   const sink: WriteTouchSink = {
     touchNode: session.touchNode,
     touchEdge: session.touchEdge,
+    touchRemovedEdge: session.touchRemovedEdge,
     touchIdentity: session.touchIdentityAssertion,
   };
   // A Store's unmutated bundled base has a long-lived write surface: this
@@ -1549,8 +1565,8 @@ function createRecordedTransactionBackend(
         session.assertOpen();
         await lockGraphs(params);
       },
-      connectedEdgeIdsForHardDelete: (params) =>
-        queryConnectedEdgeIds(delegate, schema, params),
+      connectedEdgesForHardDelete: (params) =>
+        queryConnectedEdges(delegate, schema, params),
     };
   }
 

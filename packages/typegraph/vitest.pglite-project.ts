@@ -93,6 +93,7 @@ export const PGLITE_TEST_FILES = [
   "tests/recorded-autocommit-create-pglite.test.ts",
   "tests/recorded-capture-write-parity.test.ts",
   "tests/recorded-commit-oracle-pglite.test.ts",
+  "tests/recorded-interval-close-plan-pglite.test.ts",
   "tests/recorded-time-transaction-threading.test.ts",
   "tests/release-uniques-by-owner-chunking.test.ts",
   "tests/root-command-port-captures-execute.test.ts",

@@ -108,8 +108,18 @@ const statement: fc.Arbitrary<Build> = fc.oneof(
       rows,
       retainAnchor: fc.boolean(),
       locks: fc.boolean(),
+      removedEdges: fc.array(fc.record({ kind: text, id: text }), {
+        maxLength: 2,
+      }),
+      edgeKindsCertain: fc.boolean(),
     })
-    .map<Build>(({ graphId, rows: touched, retainAnchor, locks }) => {
+    .map<Build>((commit) => {
+      const { graphId, rows: touched, retainAnchor, locks } = commit;
+      const { edgeKindsCertain } = commit;
+      const edges = commit.removedEdges.map((key) => ({
+        image: undefined,
+        key,
+      }));
       const nodes = touched.map((row) =>
         row.deleted_at === undefined ?
           { image: recordedImage(row) }
@@ -120,7 +130,7 @@ const statement: fc.Arbitrary<Build> = fc.oneof(
           graphId,
           wallTime: TIME,
           retainAnchor,
-          entries: { nodes, edges: [], identity: [] },
+          entries: { nodes, edges, edgeKindsCertain, identity: [] },
           lock:
             locks ?
               { namespace: "clock", expression: lockExpression }

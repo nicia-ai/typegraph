@@ -239,6 +239,7 @@ it("freezes a recorded-capture command port before marking it", async () => {
       {
         touchNode: vi.fn(),
         touchEdge: vi.fn(),
+        touchRemovedEdge: vi.fn(),
         touchIdentity: vi.fn(),
       },
     );

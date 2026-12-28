@@ -225,6 +225,7 @@ describe.runIf(process.env["POSTGRES_URL"])("fused recorded commits", () => {
               entries: {
                 nodes: [{ image: { historyId: `new-${graphId}`, row } }],
                 edges: [],
+                edgeKindsCertain: true,
                 identity: [],
               },
               holdsGraphWriteLock: claimsGraphWriteLock,
