@@ -506,7 +506,7 @@ function relationSteps(
     );
   const openInterval =
     close === "last-interval" ?
-      sql`${last} WHERE stored.history_id = ${last}.history_id AND ${last}.recorded_to = ${OPEN_REVISION_SQL}`
+      sql`${last} WHERE stored.history_id = ${last}.history_id AND ${last}.recorded_to = ${OPEN_REVISION_SQL} AND stored.recorded_to IS NOT DISTINCT FROM ${last}.recorded_to`
     : sql`${image} WHERE ${matches(["graph_id", ...relation.keyColumns], sql`stored`, image)} AND stored.recorded_to = ${OPEN_REVISION_SQL}`;
   // The empty first arm gives every bound column the relation's own type, so
   // no column type is restated here.
@@ -558,6 +558,11 @@ function relationSteps(
         // turn to an index that reads all the graph has recorded
         // (see lastIntervalEnd). Kept apart from the update, its row estimate
         // stays at one per image, which holds the update to the primary key.
+        //
+        // A kind removal holds the clock's lock alone, so it can close an
+        // interval this statement read as open before it waited. The update
+        // therefore checks the row it locks, in a form no index serves: as a
+        // plain equality the open revision would lead the plan astray again.
         sql`
           ${last} AS MATERIALIZED (
             SELECT latest.* FROM ${image} CROSS JOIN LATERAL (

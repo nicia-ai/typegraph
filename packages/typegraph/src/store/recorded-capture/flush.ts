@@ -171,16 +171,28 @@ function recordedOp(
   return "update";
 }
 
-function groupByKind<Entity, Kind extends string | undefined>(
-  entities: readonly Entity[],
-  kindOf: (entity: Entity) => Kind,
-): ReadonlyMap<Kind, readonly Entity[]> {
-  const byKind = new Map<Kind, Entity[]>();
+function groupNodesByKind(
+  entities: readonly TouchedNode[],
+): ReadonlyMap<string, TouchedNode[]> {
+  const byKind = new Map<string, TouchedNode[]>();
   for (const entity of entities) {
-    const kind = kindOf(entity);
-    const group = byKind.get(kind) ?? [];
+    const group = byKind.get(entity.kind) ?? [];
     group.push(entity);
-    byKind.set(kind, group);
+    byKind.set(entity.kind, group);
+  }
+  return byKind;
+}
+
+/** The ids of `edges` by the kind their open intervals are recorded under. */
+function edgeIdsByIntervalKind(
+  edges: readonly TouchedEdge[],
+): ReadonlyMap<string | undefined, readonly string[]> {
+  const byKind = new Map<string | undefined, string[]>();
+  for (const edge of edges) {
+    const kind = openIntervalKind(edge);
+    const ids = byKind.get(kind) ?? [];
+    ids.push(edge.id);
+    byKind.set(kind, ids);
   }
   return byKind;
 }
@@ -239,7 +251,7 @@ async function flushNodes(
   recordedRevision: number,
 ): Promise<void> {
   const chunkSize = recordedNodeChunkSize(target);
-  for (const [kind, group] of groupByKind(entities, (node) => node.kind)) {
+  for (const [kind, group] of groupNodesByKind(entities)) {
     for (const entityChunk of chunk(group, chunkSize)) {
       const ids = entityChunk.map((entity) => entity.id);
       const closed = await closeOpenReturning(
@@ -279,15 +291,13 @@ async function flushEdges(
       getEdgeRowsByIds(target, batchPointRead, graphId, missing),
     );
     const closed = new Map<string, boolean>();
-    for (const [kind, group] of groupByKind(edges, (edge) =>
-      openIntervalKind(edge),
-    )) {
+    for (const [kind, ids] of edgeIdsByIntervalKind(edges)) {
       const closedOfKind = await closeOpenReturning(
         target,
         schema,
         RECORDED_EDGES,
         graphId,
-        group.map((edge) => edge.id),
+        ids,
         recordedRevision,
         kind,
       );
@@ -474,7 +484,7 @@ async function resolveTouched(
   touched: TouchedByRelation,
 ): Promise<TouchedByRelation> {
   const nodes: TouchedNode[] = [];
-  for (const [kind, group] of groupByKind(touched.nodes, (node) => node.kind)) {
+  for (const [kind, group] of groupNodesByKind(touched.nodes)) {
     nodes.push(
       ...(await withAfterImages(group, (missing) =>
         getNodeRowsByIds(target, batchPointRead, graphId, kind, missing),

@@ -44,7 +44,7 @@
         "src/identity/service-read.ts": "9ee630d8e193a26856f627fbb14cfc9f373ac41f75eb2329f0226728c1cfef53",
         "src/store/operations/autocommit-single-statement.ts": "0cabc338d7384f8488eded9a21c4158a2fd79c1f565144e9b5279bf13c00da0b",
         "src/store/recorded-capture/clock.ts": "54d455593947a46b8faa819943a77453f0646e7bac3aeaeb1057ecf9df8fc17a",
-        "src/store/recorded-capture/commit-statements.ts": "754f414b6ac7996de8527bc918286a538e19dfc6a3b73ef06968aa1da3d91ec0"
+        "src/store/recorded-capture/commit-statements.ts": "eb4618019a7116c759598aae7b3fe939be20386525de349255e627f6203ddc24"
       }
     },
     "MarkedCommit": {
@@ -66,7 +66,7 @@
         "src/backend/drizzle/postgres-recorded-node-create.ts": "eaba0769c475efaa2abbb17acc0a04a9a843fe4c25872e50aacc6cea348873c4",
         "src/store/recorded-capture/autocommit.ts": "4dc294949e76c651859aabe2374288a0ab0e7bef9beaa0682ace6d466762b04b",
         "src/store/recorded-capture/clock.ts": "54d455593947a46b8faa819943a77453f0646e7bac3aeaeb1057ecf9df8fc17a",
-        "src/store/recorded-capture/commit-statements.ts": "754f414b6ac7996de8527bc918286a538e19dfc6a3b73ef06968aa1da3d91ec0"
+        "src/store/recorded-capture/commit-statements.ts": "eb4618019a7116c759598aae7b3fe939be20386525de349255e627f6203ddc24"
       }
     },
     "SurfaceLifetime": {
