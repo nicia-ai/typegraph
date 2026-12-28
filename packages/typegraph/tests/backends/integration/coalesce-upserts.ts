@@ -11,6 +11,7 @@ import {
   type Store,
   ValidationError,
 } from "../../../src";
+import { deriveBackend } from "../../../src/backend/derive-backend";
 import { createSqlSchema } from "../../../src/query/compiler/schema";
 import { sql } from "../../../src/query/sql-fragment";
 import { asCompiledRowsSql } from "../../../src/query/sql-intent";
@@ -946,26 +947,23 @@ export function registerCoalesceUpsertIntegrationTests(
       });
 
       it("counts only real mutations toward the statistics-refresh threshold", async () => {
+        const { backend } = context.getStore();
+        let refreshCalls = 0;
         const [store] = await createStoreWithSchema(
           integrationTestGraph,
-          context.getStore().backend,
+          deriveBackend(backend, {
+            refreshStatistics: async (relations) => {
+              refreshCalls += 1;
+              await backend.refreshStatistics(relations);
+            },
+          }),
           { coalesceUnchangedUpserts: true, autoRefreshStatistics: 2 },
         );
         await store.nodes.Person.bulkUpsertById([
           { id: "s1", props: { name: "S1" } },
           { id: "s2", props: { name: "S2" } },
         ]);
-
-        // Count refreshStatistics() calls by overriding the instance method —
-        // #maybeRefreshStatisticsAfterBulk invokes it as this.refreshStatistics().
-        let refreshCalls = 0;
-        const runRefresh = store.refreshStatistics.bind(store);
-        (
-          store as { refreshStatistics: () => Promise<void> }
-        ).refreshStatistics = async () => {
-          refreshCalls += 1;
-          await runRefresh();
-        };
+        refreshCalls = 0;
 
         // All coalesced → zero mutations → below threshold → no refresh.
         await store.nodes.Person.bulkUpsertById([

@@ -61,7 +61,10 @@ type NodeOperationPortOptions = Readonly<{
   defaultTemporalMode: TemporalMode;
   temporalRowMatcher: (options?: QueryOptions) => (row: NodeRow) => boolean;
   createQuery?: (candidate?: CandidateQueryInputs) => QueryBuilder<GraphDef>;
-  maybeRefreshStatisticsAfterBulk?: (rowCount: number) => Promise<void>;
+  maybeRefreshStatisticsAfterBulk?: (
+    kind: string,
+    rowCount: number,
+  ) => Promise<void>;
   beforeWrite?: TransactionWriteHook;
 }>;
 

@@ -5,11 +5,11 @@
       "files": {
         "src/backend/drizzle/execution/postgres-transaction-session.ts": "5a723c0f335e8ec3049bef5ff1a74296352b7c8978f088ea988d059c4955c199",
         "src/backend/drizzle/execution/transaction-execution.ts": "9105832bf977548f722544554de4a69abb265c2ccbb03bd4de0dca0038fc2d52",
-        "src/backend/drizzle/sqlite.ts": "8dddd6a8bc61678c981e1b4246bb46cb86ab8de02776f2d7bf20a942bcc96768",
+        "src/backend/drizzle/sqlite.ts": "63f4dce253ff94c202c9413e787485f0ed88a11855e571a6423484f432edddd2",
         "src/backend/native-transaction-handle.ts": "1cfbea6d438c98991fb357bc1cf129fb9ee5f5cffee496be3f7a9576ab72a840",
         "src/backend/transaction-gate.ts": "9fc35c31d08e716cdc68293f9c88c00c7ac193aa903e8c416bf4fa6069a87f35",
         "src/store/operation-scope.ts": "14e5c9099777736129b9fe459de9f31b15c2a51831364eff58766b23a881e86c",
-        "src/store/store.ts": "57861f80cde82180f65f134472b76a55b2a0f4065d36c370c3165ca8bef42b0e"
+        "src/store/store.ts": "b4afa19faee75d6e2b7c51869a4ff92f0f0b4c99083406d491e0cc09399f6a6b"
       }
     },
     "ConnectionOwnership": {
@@ -33,9 +33,10 @@
         "src/backend/capabilities/node-row-lock-plan.ts": "2d456f4c54df8e4434fe0bdafec675feb5bb5308a00ea39dea30a89dd373d3bd",
         "src/backend/drizzle/operation-backend-core.ts": "067aa8761a1793770913b2ae4dd0560ea349b17eb54484ee47bc3f80bf62c1ee",
         "src/backend/drizzle/operations/atomic-node-claims.ts": "321d31d1942d89722d82cb8cba875240dd7fada09fb74a9499eb15a7590996ff",
-        "src/backend/drizzle/operations/edges.ts": "ab7b2bdf42782c4b3a9a5a79faf1305e42446c33970a1cc6c2d63e4bb5be908f",
+        "src/backend/drizzle/operations/edges.ts": "b280d3560449ea204bf4e56d3d06b134147d005191204934a067a92ced8e91f5",
         "src/backend/drizzle/operations/node-projections.ts": "d9a70f88282c78935fea23bcd463300eb95be66e1239ded7b74ea19d2aadadee",
         "src/backend/drizzle/operations/precompiled-edge-write.ts": "be569ce46d1aba1eb75d5dea6cd1c56ed6f2e282ed68b3b83231c4230a6ddfda",
+        "src/backend/drizzle/operations/precompiled-read.ts": "66dd6bf8b57fd2f19270436ceb99fde1d34a18c834d6b34ddeb93d9fb4c9a8c0",
         "src/backend/drizzle/operations/recorded-node-create.ts": "b765de0c430d7e30896be43139ac5931bfe1edc2296ce1105e1aad82843f0b0c",
         "src/backend/drizzle/postgres-fence-sql.ts": "8d95e05a00d7934df4f83053bcc1a571c71cef14c1aaecc10c8c59340b910a15",
         "src/backend/drizzle/postgres-schema-write-fence.ts": "5c6c79162b88e99f7a9c603a65d95ee0e7651267a4a117f2b6be13e891a14aa7",

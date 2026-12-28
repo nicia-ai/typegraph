@@ -451,6 +451,7 @@ import {
   type PostgresTables,
   tables as defaultTables,
 } from "./schema/postgres";
+import { analyzedTables } from "./statistics-relations";
 import {
   analyzeImportedTables,
   assertTrustedImportDatabaseEmpty,
@@ -1533,6 +1534,21 @@ function openPostgresEngineTransaction<T>(
 }
 
 /**
+ * ONE statement per table with SKIP_LOCKED, never `ANALYZE a, b, c`:
+ * ANALYZE takes a ShareUpdateExclusive lock, the same class CREATE INDEX
+ * CONCURRENTLY holds for its whole build — and a CIC in another session
+ * waits on every regular transaction's snapshot, ANALYZE's included. An
+ * ANALYZE that queues on a CIC's table lock while that CIC waits on the
+ * ANALYZE's snapshot is a two-node deadlock (observed when two
+ * materializeIndexes callers race). SKIP_LOCKED makes ANALYZE skip a
+ * locked table instead of queuing, so it can never join a wait cycle;
+ * a skipped table is covered by the next refresh or autovacuum.
+ */
+function analyzeStatement(tableName: string): SqlFragment {
+  return portableSql`ANALYZE (SKIP_LOCKED) ${portableSql.identifier(tableName)}`;
+}
+
+/**
  * Creates a TypeGraph backend for PostgreSQL databases.
  *
  * Works with any Drizzle PostgreSQL instance regardless of the underlying driver.
@@ -1904,44 +1920,6 @@ function buildPostgresEngineProfileInternal(
     kindRemovals: getTableName(tables.kindRemovals),
     reconciliationMarkers: getTableName(tables.reconciliationMarkers),
   } satisfies PostgresTableNames;
-  // Pre-quote identifiers so refreshStatistics() doesn't rebuild the
-  // ANALYZE statements on every call. The recorded and identity relations
-  // are ANALYZEd separately under an existence guard (see refreshStatistics):
-  // a schema created before recorded-time history or Operational Identity
-  // landed (bring-your-own-pool, no DDL re-run) has no recorded_* / identity_*
-  // tables, and Postgres fails the whole ANALYZE if any named relation is
-  // missing. Per-field vector tables are created lazily and live outside this
-  // base set, so they are not ANALYZEd here.
-  //
-  // ONE statement per table with SKIP_LOCKED, never `ANALYZE a, b, c`:
-  // ANALYZE takes a ShareUpdateExclusive lock, the same class CREATE INDEX
-  // CONCURRENTLY holds for its whole build — and a CIC in another session
-  // waits on every regular transaction's snapshot, ANALYZE's included. An
-  // ANALYZE that queues on a CIC's table lock while that CIC waits on the
-  // ANALYZE's snapshot is a two-node deadlock (observed when two
-  // materializeIndexes callers race). SKIP_LOCKED makes ANALYZE skip a
-  // locked table instead of queuing, so it can never join a wait cycle;
-  // a skipped table is covered by the next refresh or autovacuum.
-  const coreAnalyzeStatements = [
-    tableNames.nodes,
-    tableNames.edges,
-    getTableName(tables.uniques),
-    ...(fulltextStrategy === undefined ? [] : [tableNames.fulltext]),
-  ].map((name) =>
-    toDrizzleSql(
-      portableSql`ANALYZE (SKIP_LOCKED) ${portableSql.identifier(name)}`,
-      "postgres",
-    ),
-  );
-  const guardedAnalyzeTables = [
-    tableNames.recordedNodes,
-    tableNames.recordedEdges,
-    tableNames.recordedClock,
-    tableNames.recordedIdentityAssertions,
-    tableNames.identityAssertions,
-    tableNames.identityClosure,
-    tableNames.identitySeparation,
-  ] as const;
   const compileStatement: StatementCompiler = (query) =>
     compileQueryWithDialect(db, query, "PostgreSQL");
   const operationStrategy = createPostgresOperationStrategy(
@@ -3635,23 +3613,28 @@ function buildPostgresEngineProfileInternal(
       },
 
       maintenance: {
-        async refreshStatistics(): Promise<void> {
+        async refreshStatistics(relations): Promise<void> {
           refuseDirectStatementOnDb();
           // Scoped to TypeGraph-managed tables only — we don't touch
           // unrelated tables in the same database. Without fresh stats
           // after a bulk load the planner can pick a reverse-index scan
           // with a filter (5ms forward traversal instead of 0.5ms) until
           // autovacuum catches up. Sequential per-table statements — see
-          // coreAnalyzeStatements for why they are never combined.
-          for (const statement of coreAnalyzeStatements) {
-            await handleDispatch.execute(statement);
+          // analyzeStatement for why they are never combined.
+          const { core, optional } = analyzedTables(
+            tableNames,
+            fulltextStrategy !== undefined,
+            relations,
+          );
+          for (const tableName of core) {
+            await handleDispatch.execute(analyzeStatement(tableName));
           }
           // The recorded and identity relations may be absent on a schema created
           // before recorded-time history or Operational Identity landed
           // (bring-your-own-pool, no DDL re-run). Postgres fails an ANALYZE naming
           // a missing relation, so ANALYZE only the guarded tables that exist.
           const tablePresence = await settleAll(
-            guardedAnalyzeTables.map((tableName) => async () => ({
+            optional.map((tableName) => async () => ({
               tableName,
               exists: await guardedTableExists(tableName),
             })),
@@ -3660,9 +3643,7 @@ function buildPostgresEngineProfileInternal(
             .filter((entry) => entry.exists)
             .map((entry) => entry.tableName);
           for (const tableName of presentGuardedTables) {
-            await handleDispatch.execute(
-              portableSql`ANALYZE (SKIP_LOCKED) ${portableSql.identifier(tableName)}`,
-            );
+            await handleDispatch.execute(analyzeStatement(tableName));
           }
         },
       },

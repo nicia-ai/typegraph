@@ -110,6 +110,7 @@ import {
   runOptionallyInTransaction,
   type SchemaCommitPreflightBackend,
   type SchemaVersionRow,
+  type StatisticsRelation,
   type TransactionOptions,
 } from "../backend/types";
 import { type GraphAllocationOwner } from "../core/allocation-owner";
@@ -334,6 +335,12 @@ import {
   readGraphAllocationOwnerSession,
   rotateGraphAllocationOwner,
 } from "./allocation-owner";
+import {
+  type BulkStatisticsSchedule,
+  createBulkStatisticsSchedule,
+  edgeStatisticsRelations,
+  nodeStatisticsRelations,
+} from "./bulk-statistics";
 import {
   handOverCall,
   holdReadMemberCall,
@@ -1777,6 +1784,7 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
   // fields would silently drop any future StoreOptions field a
   // maintainer adds without also threading it through evolve.
   readonly #options: StoreOptions | undefined;
+  readonly #bulkStatistics: BulkStatisticsSchedule | undefined;
   #nodeCollections: GraphNodeCollections<G> | undefined;
   #edgeCollections: GraphEdgeCollections<G> | undefined;
   #algorithms: ResolvedGraphAlgorithms<G> | undefined;
@@ -1980,6 +1988,12 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
       "queryDefaults",
     );
     this.#options = options;
+    const refreshThreshold =
+      options?.autoRefreshStatistics ?? AUTO_REFRESH_STATISTICS_ROW_THRESHOLD;
+    this.#bulkStatistics =
+      refreshThreshold === false ? undefined : (
+        createBulkStatisticsSchedule(refreshThreshold)
+      );
     this.#schemaMetadata = schemaMetadata ?? UNKNOWN_SCHEMA_METADATA;
     const runtime: InternalStoreRuntime<G> = {
       backend: this.#backend,
@@ -3434,23 +3448,33 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
             )
           : query.call(this);
       },
-      maybeRefreshStatisticsAfterBulk: (rowCount) =>
-        this.#maybeRefreshStatisticsAfterBulk(rowCount),
+      maybeRefreshStatisticsAfterBulk: (kind, rowCount) =>
+        this.#maybeRefreshStatisticsAfterBulk("node", kind, rowCount, () =>
+          nodeStatisticsRelations(
+            this.#registry,
+            requireNodeRegistration(this.#graph, kind),
+            this.#captureEnabled,
+          ),
+        ),
     });
   }
 
   /**
-   * Refreshes planner statistics after an autocommit bulk write that
-   * reached the configured row threshold. A refresh failure must never
+   * Refreshes the planner statistics of the relations an autocommit bulk
+   * write filled, when its kind is due (see
+   * {@link createBulkStatisticsSchedule}). A refresh failure must never
    * fail the (already committed) write — it degrades to a warning.
    */
-  async #maybeRefreshStatisticsAfterBulk(rowCount: number): Promise<void> {
-    const configured = this.#options?.autoRefreshStatistics;
-    if (configured === false) return;
-    const threshold = configured ?? AUTO_REFRESH_STATISTICS_ROW_THRESHOLD;
-    if (rowCount < threshold) return;
+  async #maybeRefreshStatisticsAfterBulk(
+    entity: KindEntity,
+    kind: string,
+    rowCount: number,
+    relations: () => readonly StatisticsRelation[],
+  ): Promise<void> {
     try {
-      await this.refreshStatistics();
+      await this.#bulkStatistics?.afterWrite(entity, kind, rowCount, () =>
+        this.#backend.refreshStatistics(relations()),
+      );
     } catch (error) {
       console.warn(
         "typegraph: statistics refresh after bulk write failed; run " +
@@ -3467,8 +3491,10 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
     return new EdgeOperationPort(this.#createEdgeOperationContext(), {
       defaultTemporalMode: this.#graph.defaults.temporalMode,
       temporalRowMatcher: (options) => this.#temporalRowMatcher(options),
-      maybeRefreshStatisticsAfterBulk: (rowCount) =>
-        this.#maybeRefreshStatisticsAfterBulk(rowCount),
+      maybeRefreshStatisticsAfterBulk: (kind, rowCount) =>
+        this.#maybeRefreshStatisticsAfterBulk("edge", kind, rowCount, () =>
+          edgeStatisticsRelations(this.#captureEnabled),
+        ),
     });
   }
 

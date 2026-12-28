@@ -656,6 +656,10 @@ export const DRIZZLE_ZONE = [
     reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
   },
   {
+    file: "src/backend/drizzle/operations/precompiled-node-set-update.ts",
+    reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
+  },
+  {
     file: "src/backend/drizzle/operations/precompiled-node-write.ts",
     reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
   },
@@ -669,6 +673,10 @@ export const DRIZZLE_ZONE = [
   },
   {
     file: "src/backend/drizzle/postgres-recorded-node-create.ts",
+    reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
+  },
+  {
+    file: "src/backend/drizzle/operations/precompiled-unique.ts",
     reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
   },
   {

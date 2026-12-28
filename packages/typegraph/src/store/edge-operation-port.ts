@@ -40,7 +40,10 @@ import {
 type EdgeOperationPortOptions = Readonly<{
   defaultTemporalMode: TemporalMode;
   temporalRowMatcher: (options?: QueryOptions) => (row: EdgeRow) => boolean;
-  maybeRefreshStatisticsAfterBulk?: (rowCount: number) => Promise<void>;
+  maybeRefreshStatisticsAfterBulk?: (
+    kind: string,
+    rowCount: number,
+  ) => Promise<void>;
   beforeWrite?: TransactionWriteHook;
 }>;
 

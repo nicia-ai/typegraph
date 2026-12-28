@@ -74,6 +74,11 @@ const OBJECT_KEYED_COLLECTIONS: Readonly<Record<string, Allowance>> = {
     reason:
       "The Store’s kind registry scopes compiled SELECT templates. Each call supplies its own id and read instant. No transaction state is cached.",
   },
+  "store/operations/node-operations.ts#propertySubsetSchemas": {
+    keyedBy: "other",
+    reason:
+      "Keyed by a kind’s Zod schema: the schemas derived from it for subsets of its properties. No transaction state is cached.",
+  },
   "store/claims/uniqueness-scope-conflict.ts#conflictsByGraph": {
     keyedBy: "other",
     reason:

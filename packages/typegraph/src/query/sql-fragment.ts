@@ -174,6 +174,27 @@ export function countSqlParameters(fragment: SqlFragment): number {
   return count;
 }
 
+/**
+ * The same statement with its parameters, in the order they render, replaced
+ * by `values`. A placeholder counts as a parameter, on either side.
+ */
+export function rebindSqlParameters(
+  fragment: SqlFragment,
+  values: readonly unknown[],
+): SqlFragment {
+  const chunks: SqlChunk[] = [];
+  let index = 0;
+  for (const chunk of getChunks(fragment)) {
+    if (chunk.kind === "parameter" || chunk.kind === "placeholder") {
+      interpolate(chunks, [], values[index]);
+      index += 1;
+    } else {
+      chunks.push(chunk);
+    }
+  }
+  return createFragment(chunks, [fragment]);
+}
+
 function interpolate(
   chunks: SqlChunk[],
   intentSources: SqlFragment[],

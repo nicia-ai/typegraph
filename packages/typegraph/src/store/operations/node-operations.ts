@@ -172,6 +172,7 @@ import {
   validateStatedValidityLowerBound,
 } from "../../utils/date";
 import { generateId } from "../../utils/id";
+import { getOrCreateLru } from "../../utils/lru";
 import { createDataKeyedBag, hasOwnKey } from "../../utils/object";
 import { requireDefined } from "../../utils/presence";
 import { settleAll } from "../../utils/settle-all";
@@ -7197,24 +7198,54 @@ async function executeNodeUpdateRows<G extends GraphDef>(
   return node;
 }
 
+/** Bounds one kind's subset schemas. An application patches a handful of subsets. */
+const MAX_PROPERTY_SUBSET_SCHEMAS = 64;
+
+const propertySubsetSchemas = new WeakMap<KindSchema, Map<string, z.ZodType>>();
+
+/**
+ * The schema of one subset of a kind's properties, all optional, derived once
+ * per kind schema and subset: deriving it and compiling its parser costs more
+ * than the parse. The subset's order is part of its identity because Zod
+ * returns the parsed properties in the order they were picked.
+ */
+function propertySubsetSchema(
+  schema: KindSchema,
+  properties: readonly string[],
+): z.ZodType {
+  let subsets = propertySubsetSchemas.get(schema);
+  if (subsets === undefined) {
+    subsets = new Map();
+    propertySubsetSchemas.set(schema, subsets);
+  }
+  return getOrCreateLru(
+    subsets,
+    JSON.stringify(properties),
+    MAX_PROPERTY_SUBSET_SCHEMAS,
+    () => {
+      // Reconstruct from the object shape so object-level refinements stay on
+      // the complete after-image. Zod 4 throws if `schema.partial()` is called
+      // on a refined object. Pick before parsing: Zod 4 applies defaults even
+      // inside optional fields, so a partial schema alone would inject values
+      // for omitted properties.
+      const shape = (objectSchemaShape(schema) ?? {}) as z.ZodRawShape;
+      const picked = Object.fromEntries(
+        properties.map((property) => [property, true as const]),
+      );
+      return z.object(shape).pick(picked).partial();
+    },
+  );
+}
+
 function validateNodePropertySubset(
   schema: KindSchema,
   properties: Record<string, unknown>,
   context: Readonly<{ kind: string; operation: "update" }>,
 ) {
-  // Reconstruct from the object shape so object-level refinements stay on the
-  // complete after-image. Zod 4 throws if `schema.partial()` is called on a
-  // refined object. Pick before parsing: Zod 4 applies defaults even inside
-  // optional fields, so a partial schema alone would inject values for omitted
-  // properties.
-  const suppliedProperties = Object.fromEntries(
-    Object.keys(properties).map((property) => [property, true as const]),
-  );
-  const shape = (objectSchemaShape(schema) ?? {}) as z.ZodRawShape;
   // Parsed only: the storability of a `Date` is decided by the encoder, from
   // the one rendering it writes (`encodeSetUpdateValue`).
   return parseNodeProps(
-    z.object(shape).pick(suppliedProperties).partial(),
+    propertySubsetSchema(schema, Object.keys(properties)),
     properties,
     context,
   );

@@ -659,6 +659,7 @@ export function createNodeCollection<
           { operation: "updateWhere" },
         );
         await operations.maybeRefreshStatisticsAfterBulk?.(
+          kind,
           result.affectedCount,
         );
         return result;
@@ -933,7 +934,10 @@ export function createNodeCollection<
       const batchInputs = mapBulkNodeInputs(kind, items);
       return runWrite("bulkCreate", [items], async (call) => {
         const results = await operations.executeCreateBatch(batchInputs, call);
-        await operations.maybeRefreshStatisticsAfterBulk?.(results.length);
+        await operations.maybeRefreshStatisticsAfterBulk?.(
+          kind,
+          results.length,
+        );
         return narrowNodes<N>(results);
       });
     },
@@ -976,6 +980,7 @@ export function createNodeCollection<
         );
         if (attempt.outcome === "applied") {
           await operations.maybeRefreshStatisticsAfterBulk?.(
+            kind,
             attempt.value.length,
           );
           return narrowNodes<N>(attempt.value);
@@ -1057,7 +1062,10 @@ export function createNodeCollection<
             ),
           { isMovement: isNodeReplacementPartitionMovement },
         );
-        await operations.maybeRefreshStatisticsAfterBulk?.(results.length);
+        await operations.maybeRefreshStatisticsAfterBulk?.(
+          kind,
+          results.length,
+        );
         return results;
       });
     },
@@ -1373,7 +1381,7 @@ export function createNodeCollection<
         // autocommit bulk write. Coalesced items wrote nothing, so only real
         // mutations count toward the threshold. A no-op inside a caller
         // transaction (the hook is intentionally undefined there).
-        await operations.maybeRefreshStatisticsAfterBulk?.(mutations);
+        await operations.maybeRefreshStatisticsAfterBulk?.(kind, mutations);
         return results;
       });
     },
@@ -1393,7 +1401,10 @@ export function createNodeCollection<
 
       return runWrite("bulkInsert", [items], async (call) => {
         await operations.executeCreateNoReturnBatch(batchInputs, call);
-        await operations.maybeRefreshStatisticsAfterBulk?.(batchInputs.length);
+        await operations.maybeRefreshStatisticsAfterBulk?.(
+          kind,
+          batchInputs.length,
+        );
       });
     },
 

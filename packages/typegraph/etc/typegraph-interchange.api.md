@@ -3404,7 +3404,7 @@ type GraphBackend = Readonly<{
     clearGraph: (this: void, graphId: string) => Promise<void>;
     clearGraphPreservingContributionMaterializations?: (this: void, graphId: string) => Promise<void>;
     bootstrapTables?: (this: void) => Promise<void>;
-    refreshStatistics: (this: void) => Promise<void>;
+    refreshStatistics: (this: void, relations?: readonly StatisticsRelation[]) => Promise<void>;
     trustedImport?: <T>(this: void, fn: (session: TrustedImportSession) => Promise<T>, options?: Readonly<{
         schemaWrite?: Readonly<{
             graphId: string;
@@ -7549,6 +7549,9 @@ type SqlTextChunk = Readonly<{
 type StatedExpansion<E extends DefaultAliasExpansionAxis> = Readonly<{
     expansion: E;
 }>;
+
+// @public
+type StatisticsRelation = "nodes" | "edges" | "uniques" | "fulltext" | "recordedNodes" | "recordedEdges";
 
 // @public
 type Store<G extends GraphDef> = ResolvedStoreCore<G> & StoreTransactions<G> & StoreEvolution<G, Store<G>>;

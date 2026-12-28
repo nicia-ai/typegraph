@@ -835,7 +835,10 @@ export type BaseStoreOptions = Readonly<{
    * pre-load row estimates until ANALYZE runs. When a single
    * autocommit bulk write reaches the threshold
    * ({@link AUTO_REFRESH_STATISTICS_ROW_THRESHOLD} rows by default),
-   * the store runs `refreshStatistics()` after the write commits.
+   * the store refreshes the statistics of the relations that write filled,
+   * after it commits. Within one store, a kind's later bulk writes refresh
+   * again only once the rows written to it have grown by half, so a load
+   * split into many calls does not pay for a refresh in each.
    * Pass a number to change the threshold, or `false` to disable.
    * Bulk writes inside a caller-provided transaction never
    * auto-refresh: `refreshStatistics()` runs on the store's own connection,

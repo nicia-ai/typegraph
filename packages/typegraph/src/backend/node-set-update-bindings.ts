@@ -23,7 +23,7 @@ import { getDialect } from "../query/dialect";
 import type { DialectAdapter } from "../query/dialect/types";
 import { jsonPointer } from "../query/json-pointer";
 import {
-  renderSql,
+  countSqlParameters,
   sql as portableSql,
   type SqlFragment,
 } from "../query/sql-fragment";
@@ -49,8 +49,43 @@ export type NodeSetUpdateBindingParams = Pick<
 > &
   Partial<Pick<CompareAndSetNodeParams, "expected">>;
 
+/**
+ * What the statement embeds of one request: its candidate query, the patched
+ * props document, and the expectations it re-checks, joined by `AND`
+ * (`undefined` when there are none).
+ */
+export type NodeSetUpdateFragments = Readonly<{
+  candidateIds: SqlFragment;
+  patchedProps: SqlFragment;
+  expectations: SqlFragment | undefined;
+}>;
+
+export function nodeSetUpdateFragments(
+  adapter: DialectAdapter,
+  propsColumn: SqlFragment,
+  params: NodeSetUpdateBindingParams,
+): NodeSetUpdateFragments {
+  const expectations = Object.entries(params.expected ?? {}).map(
+    ([property, expectation]) =>
+      nodeSetUpdateExpectationPredicate(
+        adapter,
+        propsColumn,
+        property,
+        expectation,
+      ),
+  );
+  return {
+    candidateIds: params.candidateIds,
+    patchedProps: nodeSetUpdatePatch(adapter, propsColumn, params),
+    expectations:
+      expectations.length === 0 ?
+        undefined
+      : portableSql.join(expectations, portableSql` AND `),
+  };
+}
+
 /** The patched props document the statement writes. */
-export function nodeSetUpdatePatch(
+function nodeSetUpdatePatch(
   adapter: DialectAdapter,
   propsColumn: SqlFragment,
   params: Pick<UpdateNodeSetParams, "patch" | "unsetProperties">,
@@ -63,7 +98,7 @@ export function nodeSetUpdatePatch(
 }
 
 /** One expectation of a `compareAndSet()`, as the statement re-checks it. */
-export function nodeSetUpdateExpectationPredicate(
+function nodeSetUpdateExpectationPredicate(
   adapter: DialectAdapter,
   propsColumn: SqlFragment,
   property: string,
@@ -76,10 +111,6 @@ export function nodeSetUpdateExpectationPredicate(
   return adapter.jsonScalarPathEquals(propsColumn, pointer, expectation.value);
 }
 
-function boundParameterCount(fragment: SqlFragment, dialect: SqlDialect) {
-  return renderSql(fragment, dialect).params.length;
-}
-
 /**
  * The number of parameters TypeGraph's set-update statement binds on
  * `dialect` for `params`: its candidate query's, its patch's, its
@@ -89,30 +120,16 @@ export function nodeSetUpdateBindParameterCount(
   dialect: SqlDialect,
   params: NodeSetUpdateBindingParams,
 ): number {
-  const adapter = getDialect(dialect);
   // The column name binds nothing; any identifier yields the same count.
-  const propsColumn = portableSql.identifier("props");
-  const expectations = Object.entries(params.expected ?? {}).reduce(
-    (count, [property, expectation]) =>
-      count +
-      boundParameterCount(
-        nodeSetUpdateExpectationPredicate(
-          adapter,
-          propsColumn,
-          property,
-          expectation,
-        ),
-        dialect,
-      ),
-    0,
+  const { candidateIds, patchedProps, expectations } = nodeSetUpdateFragments(
+    getDialect(dialect),
+    portableSql.identifier("props"),
+    params,
   );
   return (
-    boundParameterCount(params.candidateIds, dialect) +
-    boundParameterCount(
-      nodeSetUpdatePatch(adapter, propsColumn, params),
-      dialect,
-    ) +
-    expectations +
+    countSqlParameters(candidateIds) +
+    countSqlParameters(patchedProps) +
+    (expectations === undefined ? 0 : countSqlParameters(expectations)) +
     NODE_SET_UPDATE_FIXED_BIND_COUNT
   );
 }
