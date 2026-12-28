@@ -148,7 +148,14 @@ describe("recorded autocommit create", () => {
     const transaction = client.transaction.bind(client);
     client.transaction = (run) => {
       transactions += 1;
-      return transaction(run);
+      return transaction((tx) => {
+        const query = tx.query.bind(tx);
+        tx.query = ((text: string, ...rest: readonly unknown[]) => {
+          statements.push(text);
+          return Reflect.apply(query, tx, [text, ...rest]) as unknown;
+        }) as typeof tx.query;
+        return run(tx);
+      });
     };
     const query = client.query.bind(client);
     client.query = ((text: string, ...rest: readonly unknown[]) => {
