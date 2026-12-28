@@ -476,8 +476,11 @@ describe("recorded autocommit create", () => {
       transactions: 0,
     });
     // The transaction refuses the taken id.
-    expect(await sentBy(fused, "n1")).toMatchObject({
+    // Declining costs the statement alone. The transaction fences the schema
+    // once, tries its own insert, and reads the row that has the id.
+    expect(await sentBy(fused, "n1")).toEqual({
       fused: 1,
+      others: 3,
       transactions: 1,
     });
     await sentBy(portable);
@@ -571,12 +574,21 @@ describe("recorded autocommit create", () => {
   });
 
   it("refuses a stale schema version and writes nothing", async () => {
-    const { fused } = await openStores();
+    const { fused, portable } = await openStores();
     const first = await fused.nodes.Note.create(PLAIN.props);
+    await portable.nodes.Note.create(PLAIN.props);
     await client.exec("UPDATE typegraph_schema_versions SET version = 7");
-    await expect(fused.nodes.Note.create(PLAIN.props)).rejects.toBeInstanceOf(
-      StaleVersionError,
-    );
+    const refusals: unknown[] = [];
+    for (const store of [fused, portable]) {
+      const outcome = await outcomeOf(store.nodes.Note.create(PLAIN.props));
+      expect(outcome).toMatchObject({
+        refusal: { name: StaleVersionError.name },
+      });
+      refusals.push(
+        JSON.stringify(outcome).replaceAll(store.graphId, "<graph>"),
+      );
+    }
+    expect(refusals[0]).toEqual(refusals[1]);
     expect(await normalized(fused.graphId, [first.id])).toHaveLength(1);
   });
 

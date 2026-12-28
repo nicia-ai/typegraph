@@ -54,7 +54,7 @@ function bindProgramSql(fragment: SqlFragment, values: NamedValues): SQL {
  * is locked before the statement's snapshot is taken and installing a trigger
  * conflicts with that lock, so a trigger that will fire is one this read sees.
  */
-export function hasRevisionJournalTrigger(tables: Tables): SQL {
+function hasRevisionJournalTrigger(tables: Tables): SQL {
   const nodes = getTableName(tables.nodes);
   const trigger = revisionChangeTriggerName(
     REVISION_JOURNAL_ENTITY.node,
@@ -68,6 +68,20 @@ export function hasRevisionJournalTrigger(tables: Tables): SQL {
 
 function sqlText(value: string): string {
   return `'${value.replaceAll("'", "''")}'`;
+}
+
+/** In the reply of a create that inserted nothing: whether the trigger is on. */
+const JOURNALED_COLUMN = "declined_journaled";
+
+/** What a create's one row says: the node it inserted, or why it declined. */
+export function readRecordedNodeCreateReply(
+  reply: Record<string, unknown>,
+):
+  | Readonly<{ row: Record<string, unknown> }>
+  | Readonly<{ journaled: boolean }> {
+  return typeof reply["id"] === "string" ?
+      { row: reply }
+    : { journaled: reply[JOURNALED_COLUMN] === true };
 }
 
 /** Builds the statement, over values or over the placeholders of a template. */
@@ -95,7 +109,11 @@ function buildRecordedNodeCreate(
       program.admission,
       values,
     )}), ${bindProgramSql(program.after, values)}
-    SELECT * FROM ${sql.identifier(program.inserted)}
+    SELECT inserted.*,
+      CASE WHEN inserted.id IS NULL THEN ${hasRevisionJournalTrigger(tables)} END
+        AS ${sql.identifier(JOURNALED_COLUMN)}
+    FROM (SELECT 1) AS attempt
+    LEFT JOIN ${sql.identifier(program.inserted)} AS inserted ON TRUE
   `;
 }
 

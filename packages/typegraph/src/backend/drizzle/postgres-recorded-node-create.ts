@@ -1,5 +1,4 @@
-import { sql } from "drizzle-orm";
-
+import { requireDefined } from "../../utils/presence";
 import type { RecordedNodeCreateExecutor } from "../capabilities/recorded-node-create";
 import { nowIso } from "../row-mappers";
 import type { NodeRow } from "../types";
@@ -7,7 +6,7 @@ import type { SqlExecutionAdapter } from "./execution/types";
 import type { StatementCompiler } from "./operations/bound-statement";
 import {
   createRecordedNodeCreateStatements,
-  hasRevisionJournalTrigger,
+  readRecordedNodeCreateReply,
 } from "./operations/recorded-node-create";
 import type { Tables } from "./operations/shared";
 
@@ -26,20 +25,14 @@ export function createPostgresRecordedNodeCreate(
   // statement, and one removed later only leaves the portable path in use.
   let journaled = false;
 
-  async function isJournaled(): Promise<boolean> {
-    const [row] = await execution.execute<{ journaled: unknown }>(
-      sql`SELECT ${hasRevisionJournalTrigger(tables)} AS journaled`,
-    );
-    return row?.journaled === true;
-  }
-
   return {
     isAvailable: () => !journaled,
     async create(input) {
       const query = statement(input, nowIso());
-      const [row] = await execution.execute<Record<string, unknown>>(query);
-      if (row !== undefined) return toNodeRow(row);
-      journaled = await isJournaled();
+      const [replied] = await execution.execute<Record<string, unknown>>(query);
+      const reply = readRecordedNodeCreateReply(requireDefined(replied));
+      if ("row" in reply) return toNodeRow(reply.row);
+      journaled = reply.journaled;
       return;
     },
   };
