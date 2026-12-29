@@ -4,7 +4,7 @@
  * Three ratchets, all comment-stripped AST scans over `src/**` (modelled on
  * `tests/recursive-traversal-inventory.test.ts`):
  *
- *  1. `resolveWriteFencePlan` has exactly **26** call sites — the 8 lock
+ *  1. `resolveWriteFencePlan` has exactly **31** call sites — the 8 lock
  *     sites (J1-J8), the 2 construction gates (J9a recorded-clock
  *     ownership, J9b identity), the adopted-transaction writer-slot proof
  *     (J9c), the 3 consumers of the PostgreSQL schema fence (J14
@@ -22,7 +22,8 @@
  *     member locks, J28 a node update's planning read), J29 SQLite adopted
  *     read-set writer-slot witness, and the PostgreSQL exclusive schema-clear
  *     / unversioned-write fence (J30), and whether a capture scope's graph
- *     lock reports the isolation (J31) — enumerated in both directions, keyed
+ *     lock reports the isolation (J31), the history-carrying create programs
+ *     (J32) and a removal's vector-table lock (J33) — enumerated in both directions, keyed
  *     on `(file, trimmed line)` so line drift cannot rot the pin.
  *
  *     J18 is not one of J1-J8: those eight sites are the ones that used to
@@ -113,7 +114,7 @@ type InventoryEntry = Readonly<{
   reason: string;
 }>;
 
-/** The 30 `resolveWriteFencePlan` call sites (Contract J, I8). */
+/** The 31 `resolveWriteFencePlan` call sites (Contract J, I8). */
 const CALL_SITES: readonly InventoryEntry[] = [
   {
     file: "backend/drizzle/postgres.ts",
@@ -183,7 +184,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
     line: "const plan = resolveWriteFencePlan(deps.fenceTarget);",
     site: "J7",
     reason:
-      "lockContributionDdl resolves the plan for the database-scoped contribution DDL advisory lock.",
+      "requireContributionDdlFence resolves, for lockContributionDdl, the plan for the database-scoped contribution DDL advisory lock.",
   },
   {
     file: "backend/drizzle/contribution-materializations.ts",
@@ -324,6 +325,13 @@ const CALL_SITES: readonly InventoryEntry[] = [
     site: "J30",
     reason:
       "resolveClearFencePlan resolves the PostgreSQL clear fence plan (exclusive schema-clear fence with read_committed check, advisory lock / FOR UPDATE or nonblocking upgrade, portable fence row, and unversioned clear table drain).",
+  },
+  {
+    file: "store/materialize-removals.ts",
+    line: "const plan = resolveWriteFencePlan(target);",
+    site: "J33",
+    reason:
+      "drainVectorSlotStorage resolves the plan for the relation lock a removal takes before it drops vector tables. It degrades rather than refuses: without a table-lock drain the DROP TABLE takes its own lock, as before.",
   },
 ];
 
@@ -491,8 +499,8 @@ describe("T17 — resolveWriteFencePlan has exactly 30 call sites", () => {
   const diff = diffAgainstInventory(found, CALL_SITES);
 
   it("has exactly the 30 declared call sites, both directions", () => {
-    expect(found).toHaveLength(30);
-    expect(CALL_SITES).toHaveLength(30);
+    expect(found).toHaveLength(31);
+    expect(CALL_SITES).toHaveLength(31);
     const undeclaredReport = diff.undeclared.map(
       (site) => `${site.file}:${String(site.lineNumber)}  ${site.line}`,
     );

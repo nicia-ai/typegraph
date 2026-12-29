@@ -20,14 +20,17 @@
 (* and identity: its writers take the per-graph advisory locks, which      *)
 (* serialize them, so their row locks are left out. The `nodes` and        *)
 (* `edges` tables are shared by every graph, and so is `recorded_nodes`,  *)
-(* which stands for the history tables.                                    *)
+(* which stands for the history tables. The full-text table is shared too; *)
+(* each embedding field has a vector table of its own, and `node_vectors`  *)
+(* stands for the table of one field of g1. Dropping either is the only    *)
+(* request here that excludes readers.                                     *)
 (*                                                                         *)
 (* Conflicts are PostgreSQL's (Explicit Locking, section 13.3: table 13.2  *)
 (* "Conflicting Lock Modes" for tables, table 13.3 "Conflicting Row-Level  *)
-(* Locks" for rows; advisory locks, 13.3.5, are exclusive here). ACCESS    *)
-(* SHARE and SHARE UPDATE EXCLUSIVE are left out: no modeled request takes *)
-(* the second, and the first conflicts only with ACCESS EXCLUSIVE, which   *)
-(* no modeled family requests.                                             *)
+(* Locks" for rows; advisory locks, 13.3.5, are exclusive here). SHARE     *)
+(* UPDATE EXCLUSIVE is left out: no modeled request takes it. ACCESS SHARE *)
+(* conflicts only with ACCESS EXCLUSIVE, so it is listed for the tables    *)
+(* that a family drops and left out of the others.                         *)
 (*                                                                         *)
 (* ASSUMPTIONS. What the model takes from PostgreSQL beyond that section:  *)
 (*                                                                         *)
@@ -36,6 +39,10 @@
 (*     on any row. So an INSERT whose source SELECT locks the schema row   *)
 (*     holds ROW EXCLUSIVE on its target while it waits for that row.      *)
 (*     Section 13.3.1 documents which commands take which mode, not when.  *)
+(*   IndexDdlLocksItsTable  `CREATE INDEX IF NOT EXISTS` takes SHARE on    *)
+(*     the table before it looks for the index, so it takes the lock even  *)
+(*     when the index exists. `CREATE TABLE IF NOT EXISTS` takes no lock   *)
+(*     on a table that exists. Observed, not documented.                   *)
 (*   RowLocksInScanOrder  Row locks inside one statement are taken in the  *)
 (*     order the executor reaches the rows: `ORDER BY ... FOR UPDATE` in   *)
 (*     sort order, `FOR KEY SHARE OF a, b` as named, and a correlated      *)
@@ -88,6 +95,7 @@ ASSUME NodeBatchClaims \in {"before-ids", "after-ids"}
 -----------------------------------------------------------------------------
 (* Lock modes and their conflicts.                                         *)
 
+AccessShare == "ACCESS SHARE"
 RowShare == "ROW SHARE"
 RowExclusive == "ROW EXCLUSIVE"
 Share == "SHARE"
@@ -103,15 +111,16 @@ ForUpdate == "FOR UPDATE"
 Advisory == "ADVISORY"
 UniqueInsert == "UNIQUE INSERT"
 
-TableModes == { RowShare, RowExclusive, Share, ShareRowExclusive, Exclusive,
-                AccessExclusive }
+TableModes == { AccessShare, RowShare, RowExclusive, Share,
+                ShareRowExclusive, Exclusive, AccessExclusive }
 RowModes == { ForKeyShare, ForShare, ForNoKeyUpdate, ForUpdate }
 Modes == TableModes \cup RowModes \cup {Advisory, UniqueInsert}
 
 (* Each conflicting pair once; a mode's class is fixed by its resource, so *)
 (* modes of different classes are never compared.                          *)
 ConflictingPairs ==
-  { << RowShare, Exclusive >>, << RowShare, AccessExclusive >>,
+  { << AccessShare, AccessExclusive >>,
+    << RowShare, Exclusive >>, << RowShare, AccessExclusive >>,
     << RowExclusive, Share >>, << RowExclusive, ShareRowExclusive >>,
     << RowExclusive, Exclusive >>, << RowExclusive, AccessExclusive >>,
     << Share, ShareRowExclusive >>, << Share, Exclusive >>,
@@ -344,6 +353,61 @@ Clear ==
                            Drain(TableLock("nodes", Exclusive), ClearDrain),
                            Drain(TableLock("edges", Exclusive), ClearDrain) >>
 
+(* A create of a kind with searchable fields. Its one statement writes the *)
+(* full-text row too, so it holds that table while it waits for the schema *)
+(* row. A vector table is dropped only once the schema has moved past its  *)
+(* field, and this statement's fence names the version it was built for:   *)
+(* it finds no row and waits for none. Hence no vector table here.         *)
+SearchNodeCreate(graph) ==
+  << TableLock("nodes", RowExclusive), TableLock("node_fulltext", RowExclusive),
+     SchemaShare(graph) >>
+(* A transaction that searches and then writes. Its first write locks the  *)
+(* active schema row, whatever version its Store has, so one that searched *)
+(* a removed field waits for that row as well.                             *)
+SearchThenWrite ==
+  << TableLock("node_fulltext", AccessShare), TableLock("node_vectors", AccessShare),
+     SchemaShare("g1"), TableLock("nodes", RowExclusive),
+     TableLock("node_fulltext", RowExclusive) >>
+(* Transactions of a Store without a managed schema, which takes no schema *)
+(* row: a node with its vector and another node's row, in either order.    *)
+UnmanagedVectorFirst ==
+  << TableLock("nodes", RowExclusive), TableLock("node_vectors", RowExclusive),
+     RowLock("nodes", "n1", ForNoKeyUpdate) >>
+UnmanagedVectorLast ==
+  << TableLock("nodes", RowExclusive), RowLock("nodes", "n1", ForNoKeyUpdate),
+     TableLock("node_vectors", RowExclusive) >>
+
+StorageDrain(mutant) == IF Mutant = mutant THEN "blocking" ELSE "nowait"
+(* The lock every rebuild of the shared full-text table takes.             *)
+ContributionDdl == AdvisoryLock("contribution-ddl", "every graph")
+(* rebuildContribution() when no other graph has rows in the table: the    *)
+(* lock its drop needs, then the refill, which reads the nodes.            *)
+FulltextRebuildRecreate(graph) ==
+  SchemaCommit(graph)
+    \o << ContributionDdl,
+          Drain(TableLock("node_fulltext", AccessExclusive),
+                StorageDrain("rebuild-drain-blocks")) >>
+(* rebuildContribution() when another graph has rows: the table is kept,   *)
+(* and this graph's rows are deleted and written again. The index DDL has  *)
+(* run before this transaction, on its own (FulltextIndexEnsure).          *)
+FulltextRebuildKeep ==
+  SchemaCommit("g1")
+    \o << ContributionDdl >>
+    \o (IF Mutant = "rebuild-indexes-under-the-schema-row"
+          THEN << TableLock("node_fulltext", Share) >>
+          ELSE << >>)
+    \o << TableLock("node_fulltext", RowExclusive) >>
+FulltextIndexEnsure == << TableLock("node_fulltext", Share) >>
+(* materializeRemovals() for a kind: its rows, then its vector table. The  *)
+(* drain comes last, so what holds it waits for nobody.                    *)
+VectorStorageDrop ==
+  LET rows == << TableLock("nodes", RowExclusive), RowLock("nodes", "n1", ForUpdate),
+                 TableLock("node_fulltext", RowExclusive) >>
+      tables == << Drain(TableLock("node_vectors", AccessExclusive),
+                         StorageDrain("vector-drop-drain-blocks")) >>
+  IN SchemaCommit("g1")
+       \o IF Mutant = "vector-drop-drains-first" THEN tables \o rows ELSE rows \o tables
+
 FamilyNames ==
   { "FusedNodeCreate", "FusedNodeCreateOther", "FusedEdgeCreate",
     "NodeUpdateBatch", "NodeHardDeleteBatch", "NodeHardDeleteBatchReversed",
@@ -354,7 +418,11 @@ FamilyNames ==
     "RecordedNodeDelete", "LiveRevisionWrite", "LiveRevisionCreate",
     "IdentityEnablement", "ProvenanceClaim",
     "ProvenanceClaimOther", "Clear", "ClaimedNodeBatch", "ClaimedNodeBatchContender",
-    "ClaimedNodeSingleton", "ClaimedNodeCallback", "ClaimedNodeDisjoint" }
+    "ClaimedNodeSingleton", "ClaimedNodeCallback", "ClaimedNodeDisjoint",
+    "SearchNodeCreate", "SearchNodeCreateOther", "SearchThenWrite",
+    "UnmanagedVectorFirst", "UnmanagedVectorLast",
+    "FulltextRebuildRecreate", "FulltextRebuildRecreateOther", "FulltextRebuildKeep",
+    "FulltextIndexEnsure", "VectorStorageDrop" }
 
 ASSUME Families \subseteq FamilyNames
 
@@ -385,6 +453,16 @@ Program(family) ==
     [] family = "ClaimedNodeSingleton" -> ClaimedNodeSingleton("user-2", "beta")
     [] family = "ClaimedNodeCallback" -> ClaimedNodeCallback
     [] family = "ClaimedNodeDisjoint" -> ClaimedNodeSingleton("user-4", "delta")
+    [] family = "SearchNodeCreate" -> SearchNodeCreate("g1")
+    [] family = "SearchNodeCreateOther" -> SearchNodeCreate("g2")
+    [] family = "SearchThenWrite" -> SearchThenWrite
+    [] family = "UnmanagedVectorFirst" -> UnmanagedVectorFirst
+    [] family = "UnmanagedVectorLast" -> UnmanagedVectorLast
+    [] family = "FulltextRebuildRecreate" -> FulltextRebuildRecreate("g1")
+    [] family = "FulltextRebuildRecreateOther" -> FulltextRebuildRecreate("g2")
+    [] family = "FulltextRebuildKeep" -> FulltextRebuildKeep
+    [] family = "FulltextIndexEnsure" -> FulltextIndexEnsure
+    [] family = "VectorStorageDrop" -> VectorStorageDrop
 
 (* No program is longer than this; TypeOK bounds `next` with it.           *)
 MaxRequests == 9

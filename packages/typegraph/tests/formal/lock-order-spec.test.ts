@@ -45,6 +45,8 @@ const SAFE_CONFIGS = [
   "LockOrderEnablementDrainNowait.cfg",
   "LockOrderBatchEndpointsSorted.cfg",
   "LockOrderBatchEndpointsFirst.cfg",
+  "LockOrderFulltextRebuild.cfg",
+  "LockOrderVectorDrop.cfg",
   "LockOrderProposed.cfg",
 ] as const;
 const NODE_CLAIM_CONFIG = "LockOrderClaimedNodeCreates.cfg";
@@ -233,6 +235,26 @@ const MUTANTS: readonly MutantExpectation[] = [
     mutant: "batch-endpoints-in-input-order",
     rule: "an edge batch locks its endpoints in (kind, id) order",
     config: "LockOrderBatchEndpointsSorted.cfg",
+  },
+  {
+    mutant: "rebuild-drain-blocks",
+    rule: "a full-text rebuild that may drop the shared table never waits for its writers while it holds the schema row",
+    config: "LockOrderFulltextRebuild.cfg",
+  },
+  {
+    mutant: "rebuild-indexes-under-the-schema-row",
+    rule: "a full-text rebuild that keeps the shared table runs its index DDL before it takes the schema row",
+    config: "LockOrderFulltextRebuild.cfg",
+  },
+  {
+    mutant: "vector-drop-drain-blocks",
+    rule: "a removal that drops a vector table never waits for a session that uses it while it holds the schema row or a node row",
+    config: "LockOrderVectorDrop.cfg",
+  },
+  {
+    mutant: "vector-drop-drains-first",
+    rule: "a removal locks the vector table after its last row lock",
+    config: "LockOrderVectorDrop.cfg",
   },
 ];
 

@@ -1195,7 +1195,11 @@ const withoutPaper = await evolved.removeKinds(["Paper"], { eager: {} });
 Removing an embedding field from a surviving kind orphans its
 per-`(graphId, kind, field)` `tg_vec_*` table; `materializeRemovals()`
 reclaims it and reports the count in
-`MaterializeRemovalsResult.reclaimedVectorFields`.
+`MaterializeRemovalsResult.reclaimedVectorFields`. On the bundled PostgreSQL
+backends, a removal whose vector table another session is using rolls back,
+waits for that session, and tries again. If the table stays busy, the entry is
+reported as `failed` with a `TransactionConflictError`, and the next call
+retries it.
 
 For source-dependent edges, removing a node kind removes its source entry and
 any target references to it. A source entry whose targets are exhausted is also

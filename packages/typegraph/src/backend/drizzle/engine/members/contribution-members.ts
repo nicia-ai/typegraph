@@ -344,6 +344,7 @@ export function createContributionMembers(
     // reported as a failed materialization, when the table it wanted is in
     // fact present.
     execDdl: ensureTable,
+    execute,
     ensureMarkerTable: ensureContributionMaterializationsTableImpl,
     getMarkers: getContributionMaterializationRows,
     recordMarker: recordContributionMaterializationRow,

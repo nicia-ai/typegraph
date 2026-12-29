@@ -10,7 +10,13 @@
  */
 import { type RawBackend } from "../backend/branded";
 import { resolveBackendFulltext } from "../backend/capabilities/fulltext";
+import { resolveWriteFencePlan } from "../backend/capabilities/write-fence";
 import { ownSchemaDdl } from "../backend/native-transaction-release";
+import {
+  drainStorageForDrop,
+  runWithTableDrainRetry,
+  type TableDrainParams,
+} from "../backend/schema-clear-fence";
 import {
   type GraphBackend,
   type KindRemovalRow,
@@ -51,6 +57,10 @@ import {
 import { closeRecordedHardDeletedKind } from "./recorded-capture";
 
 const ENTITY_KINDS: readonly KindEntity[] = ["node", "edge"];
+
+const MATERIALIZE_REMOVALS_OPERATION = "store.materializeRemovals()";
+
+type OnDrainWaiter = NonNullable<TableDrainParams["onDrainWaiter"]>;
 
 /**
  * Build the "pending" `recordKindRemoval` payload shared by
@@ -494,28 +504,33 @@ async function materializeOne(
     );
   }
   try {
-    const outcome = await schemaWriteTransaction(
-      ctx.graphId,
-      async (
-        transaction: StoreTransactionBackend<SchemaWriteTransactionBackend>,
-      ): Promise<"removed" | "skipped"> => {
-        const target = enterOperation(
-          openTransactionSession(transaction),
-        ).backend;
-        const activeRow = await target.getActiveSchema(ctx.graphId);
-        const activeSchema =
-          activeRow === undefined ? undefined : (
-            parseSerializedSchema(activeRow.schema_doc)
-          );
-        if (liveKindNamesFrom(activeSchema)[row.entity].has(row.kindName)) {
-          return "skipped";
-        }
+    const outcome = await runWithTableDrainRetry(
+      MATERIALIZE_REMOVALS_OPERATION,
+      (onDrainWaiter) =>
+        schemaWriteTransaction(
+          ctx.graphId,
+          async (
+            transaction: StoreTransactionBackend<SchemaWriteTransactionBackend>,
+          ): Promise<"removed" | "skipped"> => {
+            const target = enterOperation(
+              openTransactionSession(transaction),
+            ).backend;
+            const activeRow = await target.getActiveSchema(ctx.graphId);
+            const activeSchema =
+              activeRow === undefined ? undefined : (
+                parseSerializedSchema(activeRow.schema_doc)
+              );
+            if (liveKindNamesFrom(activeSchema)[row.entity].has(row.kindName)) {
+              return "skipped";
+            }
 
-        await closeRecordedAndDeleteLiveRows(ctx, row, target);
-        await dropEmbeddingTableStorage(ctx, row, target);
-        return "removed";
-      },
-      ownSchemaDdl(),
+            await closeRecordedAndDeleteLiveRows(ctx, row, target);
+            await dropEmbeddingTableStorage(ctx, row, target, onDrainWaiter);
+            return "removed";
+          },
+          ownSchemaDdl(),
+        ),
+      ctx.backend,
     );
 
     if (outcome === "skipped") {
@@ -725,6 +740,7 @@ async function dropEmbeddingTableStorage(
   }>,
   row: KindRemovalRow,
   target: OperationScoped<SchemaWriteTransactionBackend>,
+  onDrainWaiter: OnDrainWaiter,
 ): Promise<void> {
   const vectorStrategy = ctx.backend.vectorStrategy;
   if (vectorStrategy === undefined) return;
@@ -732,10 +748,64 @@ async function dropEmbeddingTableStorage(
   const executeDdl = target.executeSchemaDdl;
   const deleteContribution = target.deleteSchemaVectorSlotContribution;
   const slots = await resolveRemovedKindEmbeddingSlots(target, row);
+  await drainVectorSlotStorage(
+    vectorStrategy,
+    target,
+    ctx.graphId,
+    slots,
+    onDrainWaiter,
+  );
   for (const slot of slots) {
     await dropVectorSlotStorage(vectorStrategy, executeDdl, slot);
     await deleteContribution(slot);
   }
+}
+
+/**
+ * Takes the lock `DROP TABLE` needs on every vector table of `slots`, without
+ * waiting for a session that uses one of them.
+ *
+ * The removal holds the graph's schema row, and a transaction that has read or
+ * written a vector table can still want that row for its next write. Waiting
+ * for its table would deadlock the two (`specs/LockOrder.tla`,
+ * `VectorStorageDrop`). On contention the whole removal rolls back, waits with
+ * no lock held, and runs again.
+ *
+ * This is the last lock a removal takes. A writer of an unmanaged store can
+ * hold a row the removal deletes and want a vector table next, so a removal
+ * holding the table while it waits for that row would be the same deadlock.
+ *
+ * An engine or profile without the bundled drain takes no lock here: its
+ * `DROP TABLE` waits as it always has.
+ */
+async function drainVectorSlotStorage(
+  strategy: VectorStrategy,
+  target: OperationScoped<SchemaWriteTransactionBackend>,
+  graphId: string,
+  slots: readonly VectorSlot[],
+  onDrainWaiter: OnDrainWaiter,
+): Promise<void> {
+  const plan = resolveWriteFencePlan(target);
+  if (plan.kind !== "lock" && plan.kind !== "row") return;
+  if (plan.drain !== "table-lock") return;
+
+  // A declared field whose table was never created has nothing to lock.
+  const tables: string[] = [];
+  for (const slot of slots) {
+    for (const { tableName } of strategy.ownedTables(slot)) {
+      if (await target.tableExists(tableName)) tables.push(tableName);
+    }
+  }
+  if (tables.length === 0) return;
+
+  await drainStorageForDrop(target, {
+    plan,
+    graphId,
+    tables,
+    operation: MATERIALIZE_REMOVALS_OPERATION,
+    siteName: "drainVectorSlotStorage",
+    onDrainWaiter,
+  });
 }
 
 /**
@@ -926,38 +996,51 @@ async function reclaimRemovedVectorFieldTables(
   }
   for (const field of orphans) {
     try {
-      const reclaimed = await requireDefined(schemaWriteTransaction)(
-        graphId,
-        async (
-          transaction: StoreTransactionBackend<SchemaWriteTransactionBackend>,
-        ): Promise<boolean> => {
-          const target = enterOperation(
-            openTransactionSession(transaction),
-          ).backend;
-          const lockedActiveRow = await target.getActiveSchema(graphId);
-          if (lockedActiveRow === undefined) return false;
-          const lockedActiveSchema = parseSerializedSchema(
-            lockedActiveRow.schema_doc,
-          );
-          const lockedVectorFields = vectorFieldKeysFrom(lockedActiveSchema);
-          if (
-            lockedVectorFields.has(
-              vectorFieldKey(field.kind, field.fieldPath),
-            ) ||
-            !Object.hasOwn(lockedActiveSchema.nodes, field.kind)
-          ) {
-            return false;
-          }
+      const reclaimed = await runWithTableDrainRetry(
+        MATERIALIZE_REMOVALS_OPERATION,
+        (onDrainWaiter) =>
+          requireDefined(schemaWriteTransaction)(
+            graphId,
+            async (
+              transaction: StoreTransactionBackend<SchemaWriteTransactionBackend>,
+            ): Promise<boolean> => {
+              const target = enterOperation(
+                openTransactionSession(transaction),
+              ).backend;
+              const lockedActiveRow = await target.getActiveSchema(graphId);
+              if (lockedActiveRow === undefined) return false;
+              const lockedActiveSchema = parseSerializedSchema(
+                lockedActiveRow.schema_doc,
+              );
+              const lockedVectorFields =
+                vectorFieldKeysFrom(lockedActiveSchema);
+              if (
+                lockedVectorFields.has(
+                  vectorFieldKey(field.kind, field.fieldPath),
+                ) ||
+                !Object.hasOwn(lockedActiveSchema.nodes, field.kind)
+              ) {
+                return false;
+              }
 
-          await dropVectorSlotStorage(
-            vectorStrategy,
-            target.executeSchemaDdl,
-            field.slot,
-          );
-          await target.deleteSchemaVectorSlotContribution(field.slot);
-          return true;
-        },
-        ownSchemaDdl(),
+              await drainVectorSlotStorage(
+                vectorStrategy,
+                target,
+                graphId,
+                [field.slot],
+                onDrainWaiter,
+              );
+              await dropVectorSlotStorage(
+                vectorStrategy,
+                target.executeSchemaDdl,
+                field.slot,
+              );
+              await target.deleteSchemaVectorSlotContribution(field.slot);
+              return true;
+            },
+            ownSchemaDdl(),
+          ),
+        backend,
       );
       if (!reclaimed) {
         skippedAfterLockedRecheck = true;

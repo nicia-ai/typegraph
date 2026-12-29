@@ -117,7 +117,7 @@ function contributionLockIndices(
   );
 }
 
-/** `LOCK TABLE typegraph_node_fulltext IN ACCESS EXCLUSIVE MODE`. */
+/** `LOCK TABLE typegraph_node_fulltext IN ACCESS EXCLUSIVE MODE NOWAIT`. */
 function tableLockIndices(
   statements: readonly LoggedStatement[],
 ): readonly number[] {
@@ -183,21 +183,22 @@ describe("the fulltext rebuild's teardown verdict is computed under the lock it 
     expect(contributionLocks).toHaveLength(1);
     expect(tableLocks).toHaveLength(1);
 
-    // Two probes: one unlocked (cheap, keeps the graph-scoped path off the
-    // relation lock) and one under ACCESS EXCLUSIVE. Only the second may
-    // authorize a drop, so the drop must sit after BOTH the lock and the
-    // probe that followed it.
-    expect(probes).toHaveLength(2);
-    const [firstProbe, lockedProbe] = probes as [number, number];
+    // The unlocked probe that comes first (cheap, keeps the graph-scoped path
+    // off the relation lock) runs on the root backend, whose reads this logger
+    // does not see. The one inside the transaction is the only one that may
+    // authorize a drop, so the drop must sit after BOTH the lock and it.
+    expect(probes).toHaveLength(1);
+    const [lockedProbe] = probes as [number];
     const [contributionLock] = contributionLocks as [number];
     const [tableLock] = tableLocks as [number];
     const [drop] = drops as [number];
 
-    expect(contributionLock).toBeLessThan(firstProbe);
     // ORDER: the constant advisory key before the relation lock, on the one
     // path that takes both.
     expect(contributionLock).toBeLessThan(tableLock);
-    expect(tableLock).toBeGreaterThan(firstProbe);
+    // The schema row is held here, so the lock must refuse rather than wait:
+    // a create can hold this table while it waits for that row.
+    expect(statements[tableLock]?.query).toContain("NOWAIT");
     expect(lockedProbe).toBeGreaterThan(tableLock);
     expect(drop).toBeGreaterThan(lockedProbe);
   });
@@ -217,11 +218,24 @@ describe("the fulltext rebuild's teardown verdict is computed under the lock it 
     // refill would be a cost with nothing to buy.
     expect(tableLockIndices(statements)).toHaveLength(0);
     expect(dropIndices(statements)).toHaveLength(0);
-    expect(foreignProbeIndices(statements)).toHaveLength(1);
+    // Its verdict came from the unlocked probe, before the transaction.
+    expect(foreignProbeIndices(statements)).toHaveLength(0);
     expect(graphDeleteIndices(statements)).toHaveLength(1);
     // The contribution lock is still taken: two rebuilds racing the shared
     // table's DDL are serialized whichever path each of them takes.
-    expect(contributionLockIndices(statements)).toHaveLength(1);
+    const contributionLocks = contributionLockIndices(statements);
+    expect(contributionLocks).toHaveLength(1);
+
+    // `CREATE INDEX IF NOT EXISTS` locks the table against writers even when
+    // the index exists, so it may only run before the fenced transaction.
+    const indexCreates = indicesMatching(
+      statements,
+      (statement) =>
+        statement.query.includes("CREATE INDEX") &&
+        statement.query.includes(FULLTEXT_TABLE),
+    );
+    expect(indexCreates.length).toBeGreaterThan(0);
+    expect(Math.max(...indexCreates)).toBeLessThan(contributionLocks[0] ?? -1);
 
     // Beta's content is intact, which is the property the ordering protects.
     const hits = await beta.search.fulltext("Note", {

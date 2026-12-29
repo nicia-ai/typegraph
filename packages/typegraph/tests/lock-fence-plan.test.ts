@@ -1500,6 +1500,10 @@ function mockContributionDeps(
     fulltextTableName: "typegraph_node_fulltext",
     vectorStrategy: undefined,
     execDdl: () => Promise.resolve(),
+    execute: (query) => {
+      record(query);
+      return Promise.resolve([]);
+    },
     ensureMarkerTable: () => Promise.resolve(),
     getMarkers: () => Promise.resolve([]),
     recordMarker: () => Promise.resolve(),

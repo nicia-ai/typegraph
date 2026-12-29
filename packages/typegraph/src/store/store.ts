@@ -8984,9 +8984,12 @@ class StoreImplementation<G extends GraphDef, TNativeTransaction = unknown> {
    * so on PostgreSQL every graph's fulltext writers wait for the whole
    * refill. That was already true of the drop itself, which holds the same
    * lock to commit; the exclusion now merely starts a few statements
-   * earlier. The graph-scoped path takes no table lock at all: its
-   * `DELETE ... WHERE graph_id` is transactional and touches only this
-   * graph's rows, so it never makes another graph's writers wait.
+   * earlier. The bundled PostgreSQL backends take that lock without waiting:
+   * while another session uses the table, the rebuild rolls back, waits with
+   * no lock held, and starts again. The graph-scoped path takes no lock that
+   * blocks another graph's writers during the refill: its
+   * `DELETE ... WHERE graph_id` touches only this graph's rows, and the index
+   * DDL runs before the transaction, one statement at a time.
    * `store.search.rebuildFulltext()` remains the incremental, resumable way
    * to refresh content when the storage shape is fine.
    *
