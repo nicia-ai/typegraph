@@ -431,9 +431,9 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
       stray: boolean;
       endpoint: boolean;
     }>(
-      `WITH live AS (
-         SELECT id, props FROM typegraph_nodes WHERE deleted_at IS NULL
-         UNION ALL SELECT id, props FROM typegraph_edges WHERE deleted_at IS NULL
+      `WITH stored AS (
+         SELECT id, props, deleted_at FROM typegraph_nodes
+         UNION ALL SELECT id, props, deleted_at FROM typegraph_edges
        ), history AS (
          SELECT id, recorded_from, recorded_to FROM typegraph_recorded_nodes
          UNION ALL
@@ -443,12 +443,15 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
          anchor.origin AS row_origin, history.recorded_from AS row_revision,
          (SELECT count(*) FROM history
             WHERE recorded_to = ${RECORDED_MAX_REVISION})
-           > (SELECT count(*) FROM live) AS stray,
-         EXISTS (SELECT 1 FROM live WHERE id = '${ENDPOINT.id}') AS endpoint
+           > (SELECT count(*) FROM stored) AS stray,
+         EXISTS (
+           SELECT 1 FROM stored
+           WHERE id = '${ENDPOINT.id}' AND deleted_at IS NULL
+         ) AS endpoint
        FROM (SELECT 1) AS one
        LEFT JOIN typegraph_revision_origins AS owner ON TRUE
        LEFT JOIN typegraph_recorded_clock AS clock ON TRUE
-       LEFT JOIN live AS node ON TRUE
+       LEFT JOIN stored AS node ON TRUE
        LEFT JOIN history
          ON history.id = node.id AND history.recorded_from = (
            SELECT max(recorded_from) FROM history
