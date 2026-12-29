@@ -5,24 +5,19 @@
  * backend's do. Both run the same steps on one database, each on a graph of
  * its own, and their outcomes and everything they store are compared.
  */
-import type { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 
-import {
-  asNodeId,
-  createStoreWithSchema,
-  defineGraph,
-  defineNode,
-  type Store,
-  TypeGraphError,
-} from "../src";
-import { deriveBackend } from "../src/backend/derive-backend";
-import { createLocalPgliteBackend } from "../src/backend/postgres/pglite";
-import type { GraphBackend } from "../src/backend/types";
+import { asNodeId, defineGraph, defineNode, type Store } from "../src";
 import { requireDefined } from "../src/utils/presence";
 import { propertyRuns } from "./property/run-budget";
+import {
+  openRecordedPaths,
+  type RecordedPaths,
+  settledOutcome,
+  withoutGeneratedValues,
+} from "./recorded-autocommit-paths";
 
 const Member = defineNode("Member", {
   schema: z.object({ email: z.string().optional() }),
@@ -84,42 +79,23 @@ function isFused(text: string): boolean {
   return text.includes('"inserted_node"');
 }
 
+/** The id a refused create had generated, which its error names. */
+function refusedNewId(outcome: unknown): string | undefined {
+  const { details } = (outcome ?? {}) as Readonly<{
+    details?: Readonly<{ newId?: string }>;
+  }>;
+  const newId = details?.newId;
+  return IDS.includes(newId as (typeof IDS)[number]) ? undefined : newId;
+}
+
 describe("recorded autocommit create with a uniqueness claim", () => {
-  let backend: GraphBackend;
-  let client: PGlite;
-  let fused: Store<typeof fusedGraph>;
-  let portable: Store<typeof portableGraph>;
-  /** What the client sent outside a transaction, and how many it opened. */
-  let statements: string[];
-  let transactions: number;
-  let rewrite: (text: string) => string;
+  let paths: RecordedPaths<typeof fusedGraph, typeof portableGraph>;
 
   beforeEach(async () => {
-    const local = await createLocalPgliteBackend({ vector: false });
-    ({ backend, client } = local);
-    statements = [];
-    transactions = 0;
-    rewrite = (text) => text;
-    const transaction = client.transaction.bind(client);
-    client.transaction = (run) => {
-      transactions += 1;
-      return transaction(run);
-    };
-    const query = client.query.bind(client);
-    client.query = ((text: string, ...rest: readonly unknown[]) => {
-      statements.push(text);
-      return Reflect.apply(query, client, [rewrite(text), ...rest]) as unknown;
-    }) as typeof client.query;
-    const history = { history: true } as const;
-    [fused] = await createStoreWithSchema(fusedGraph, backend, history);
-    [portable] = await createStoreWithSchema(
-      portableGraph,
-      deriveBackend(backend, {}),
-      history,
-    );
+    paths = await openRecordedPaths(fusedGraph, portableGraph);
   });
 
-  afterEach(() => backend.close());
+  afterEach(() => paths.backend.close());
 
   async function apply(
     store: MemberStore,
@@ -149,7 +125,7 @@ describe("recorded autocommit create with a uniqueness claim", () => {
         return members.hardDelete(nodeId);
       }
       case "forget": {
-        await client.query(
+        await paths.client.query(
           "DELETE FROM typegraph_nodes WHERE graph_id = $1 AND id = $2",
           [store.graphId, nodeId],
         );
@@ -171,36 +147,20 @@ describe("recorded autocommit create with a uniqueness claim", () => {
   ): Promise<unknown> {
     const { graphId } = store;
     const generated: string[] = [];
-    const stable = (value: unknown): unknown => {
-      let text = JSON.stringify(value).replaceAll(graphId, "graph");
-      for (const [index, id] of generated.entries())
-        text = text.replaceAll(id, `generated ${index}`);
-      return JSON.parse(text);
-    };
     const outcomes: unknown[] = [];
     // The first commit starts the clock, which is a transaction's to do.
     for (const next of [FIRST, ...steps]) {
-      try {
-        outcomes.push(await apply(store, next, generated));
-      } catch (error) {
-        if (!(error instanceof TypeGraphError)) throw error;
-        const { name, code, message, details } = error;
-        // The id of a create that failed is known to nobody but its error.
-        const { newId, ...known } = details;
-        const isSupplied = IDS.includes(newId as (typeof IDS)[number]);
-        outcomes.push({
-          name,
-          code,
-          message,
-          details: isSupplied ? details : known,
-        });
-      }
+      const outcome = await settledOutcome(() => apply(store, next, generated));
+      outcomes.push(outcome);
+      // The id of a create that was refused is known to nobody but its error.
+      const refusedId = refusedNewId(outcome);
+      if (refusedId !== undefined) generated.push(refusedId);
     }
     const read = async (text: string) => {
-      const { rows } = await client.query(text, [graphId]);
+      const { rows } = await paths.client.query(text, [graphId]);
       return rows;
     };
-    return stable({
+    const stored = {
       outcomes,
       live: await read(
         `SELECT id, props, version, deleted_at IS NULL AS live
@@ -220,19 +180,13 @@ describe("recorded autocommit create with a uniqueness claim", () => {
         `SELECT revision FROM typegraph_recorded_anchors
          WHERE graph_id = $1 ORDER BY revision`,
       ),
-    });
-  }
-
-  async function clearRows(): Promise<void> {
-    await client.exec(`
-      DELETE FROM typegraph_nodes; DELETE FROM typegraph_node_uniques;
-      DELETE FROM typegraph_recorded_nodes; DELETE FROM typegraph_recorded_anchors;
-      DELETE FROM typegraph_recorded_clock; DELETE FROM typegraph_revision_origins;`);
+    };
+    return withoutGeneratedValues(stored, graphId, generated);
   }
 
   async function bothPaths(steps: readonly Step[]) {
-    await clearRows();
-    return [await run(fused, steps), await run(portable, steps)];
+    await paths.clear();
+    return [await run(paths.fused, steps), await run(paths.portable, steps)];
   }
 
   it("leaves and reports what a create in a transaction does", async () => {
@@ -290,11 +244,11 @@ describe("recorded autocommit create with a uniqueness claim", () => {
       const [actual, oracle] = await bothPaths(steps);
       expect(actual).toEqual(oracle);
       let changed = 0;
-      rewrite = (text) => {
+      paths.rewriteWith((text) => {
         const mutated = isFused(text) ? mutate(text) : text;
         if (mutated !== text) changed += 1;
         return mutated;
-      };
+      });
       const [broken, still] = await bothPaths(steps);
       expect(changed).toBeGreaterThan(0);
       expect(broken).not.toEqual(still);
@@ -305,24 +259,29 @@ describe("recorded autocommit create with a uniqueness claim", () => {
     const [, oracle] = await bothPaths([HELD]);
     // Without the probe the statement learns of the holder from its claim, as
     // it does when that holder commits after the statement's snapshot.
-    rewrite = (text) => (isFused(text) ? text.replace(HOLDER_PROBE, "") : text);
+    paths.rewriteWith((text) =>
+      isFused(text) ? text.replace(HOLDER_PROBE, "") : text,
+    );
     const [late] = await bothPaths([HELD]);
     expect(late).toEqual(oracle);
   });
 
   it("sends one statement for a free key and a transaction for a held one", async () => {
+    const { fused, traffic } = paths;
     await run(fused, []);
+    let sentFirst: string | undefined;
     async function sent(props: z.input<typeof Member.schema>) {
-      statements = [];
-      transactions = 0;
-      await Promise.allSettled([fused.nodes.Member.create(props)]);
+      const { statements, transactions } = await traffic(() =>
+        fused.nodes.Member.create(props),
+      );
+      sentFirst = statements[0];
       return { statements: statements.length, transactions };
     }
     expect(await sent({ email: "a@x" })).toEqual({
       statements: 1,
       transactions: 0,
     });
-    expect(isFused(requireDefined(statements[0]))).toBe(true);
+    expect(isFused(requireDefined(sentFirst))).toBe(true);
     // Without an address it owes no claim.
     expect(await sent({})).toEqual({
       statements: 1,

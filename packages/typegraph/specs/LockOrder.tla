@@ -289,6 +289,16 @@ RecordedAutocommitCreate(graph, id) ==
             [] Mutant = "autocommit-clock-before-its-row" ->
                  << GraphWrite(graph), RecordedClock(graph), row >>
             [] OTHER -> << GraphWrite(graph), row, RecordedClock(graph) >>
+(* The same for an edge n2 -> n1, whose id the caller may name. It locks its *)
+(* endpoints between the graph's lock and its row, as a transaction does.   *)
+RecordedAutocommitEdgeCreate ==
+  << TableLock("edges", RowExclusive), TableLock("nodes", RowShare),
+     TableLock("recorded_edges", RowExclusive), SchemaShare("g1"),
+     GraphWrite("g1") >>
+    \o NodeRows(IF Mutant = "autocommit-endpoints-in-input-order" THEN Descending
+                ELSE Ascending,
+                ForKeyShare)
+    \o << UniqueKey("edges", "g1 e"), RecordedClock("g1") >>
 (* The clock lock in its own statement, before the history rows: a commit  *)
 (* too large for one statement, and every writer of an earlier release.    *)
 RecordedNodeDelete ==
@@ -340,6 +350,7 @@ FamilyNames ==
     "NodeSoftDeleteBatch",
     "EdgeBatchDescending", "EdgeBatchAscending", "EdgeBatchSplit", "RecordedNodeCreate",
     "RecordedAutocommitCreate", "RecordedAutocommitCreateOther",
+    "RecordedAutocommitEdgeCreate",
     "RecordedNodeDelete", "LiveRevisionWrite", "LiveRevisionCreate",
     "IdentityEnablement", "ProvenanceClaim",
     "ProvenanceClaimOther", "Clear", "ClaimedNodeBatch", "ClaimedNodeBatchContender",
@@ -361,6 +372,7 @@ Program(family) ==
     [] family = "RecordedNodeCreate" -> RecordedNodeCreate
     [] family = "RecordedAutocommitCreate" -> RecordedAutocommitCreate("g2", "g2 x")
     [] family = "RecordedAutocommitCreateOther" -> RecordedAutocommitCreate("g1", "g1 x")
+    [] family = "RecordedAutocommitEdgeCreate" -> RecordedAutocommitEdgeCreate
     [] family = "RecordedNodeDelete" -> RecordedNodeDelete
     [] family = "LiveRevisionWrite" -> LiveRevisionWrite
     [] family = "LiveRevisionCreate" -> LiveRevisionCreate
@@ -375,7 +387,7 @@ Program(family) ==
     [] family = "ClaimedNodeDisjoint" -> ClaimedNodeSingleton("user-4", "delta")
 
 (* No program is longer than this; TypeOK bounds `next` with it.           *)
-MaxRequests == 8
+MaxRequests == 9
 
 ASSUME \A name \in Families : Len(Program(name)) <= MaxRequests
 

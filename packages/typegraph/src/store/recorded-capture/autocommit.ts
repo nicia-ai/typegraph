@@ -8,11 +8,13 @@
  * capture backend.
  */
 import {
+  recordedCreateExecutor,
   type RecordedNodeCreateClaim,
-  recordedNodeCreateExecutor,
-} from "../../backend/capabilities/recorded-node-create";
+} from "../../backend/capabilities/recorded-create";
 import type {
+  EdgeRow,
   GraphBackend,
+  InsertEdgeParams,
   InsertNodeParams,
   NodeRow,
   SchemaWriteFenceParams,
@@ -20,19 +22,26 @@ import type {
 import type { SqlSchema } from "../../query/compiler/schema";
 import { generateId } from "../../utils/id";
 import { withRecordedRelationsPrecondition } from "../../utils/sql-errors";
-import { recordedNodeCreateProgramsFor } from "./clock";
-import { isRecordedCreateWithoutRevision } from "./commit-statements";
+import { recordedCreateProgramsFor } from "./clock";
+import {
+  isRecordedCreateWithoutRevision,
+  type RecordedCreateEntity,
+} from "./commit-statements";
 
 export type RecordedAutocommit = Readonly<{
   /** The backend the statements run on, which captures nothing by itself. */
   root: GraphBackend;
   isAvailable: () => boolean;
-  /** Resolves to no row when the statement declined, having written nothing. */
+  /** These resolve to no row when the statement declined, having written nothing. */
   createNode: (
     params: InsertNodeParams,
     schemaFence: SchemaWriteFenceParams,
     claim: RecordedNodeCreateClaim | undefined,
   ) => Promise<NodeRow | undefined>;
+  createEdge: (
+    params: InsertEdgeParams,
+    schemaFence: SchemaWriteFenceParams,
+  ) => Promise<EdgeRow | undefined>;
 }>;
 
 const RECORDED_AUTOCOMMITS = new WeakMap<object, RecordedAutocommit>();
@@ -44,31 +53,50 @@ export function bindRecordedAutocommit(
   schema: SqlSchema,
   graphId: string,
 ): void {
-  const executor = recordedNodeCreateExecutor(root);
+  const executor = recordedCreateExecutor(root);
   if (executor === undefined) return;
-  const programs = recordedNodeCreateProgramsFor(root, schema, graphId);
+  const programs = recordedCreateProgramsFor(root, schema, graphId);
   if (programs === undefined) return;
-  const { plain, claiming } = programs;
+  // Resolves to no row when the statement failed on a race, too: the engine has
+  // then taken back all it wrote.
+  async function settle<Row>(
+    entity: RecordedCreateEntity,
+    created: Promise<Row | undefined>,
+  ): Promise<Row | undefined> {
+    try {
+      return await withRecordedRelationsPrecondition(created, {
+        dialect: root.dialect,
+        surface: "recorded-allocation",
+      });
+    } catch (error) {
+      if (isRecordedCreateWithoutRevision(error, schema, entity)) return;
+      throw error;
+    }
+  }
   RECORDED_AUTOCOMMITS.set(recorded, {
     root,
     isAvailable: executor.isAvailable,
-    createNode: async (params, schemaFence, claim) => {
-      try {
-        return await withRecordedRelationsPrecondition(
-          executor.create({
-            params,
-            schemaFence,
-            historyId: generateId(),
-            claim,
-            program: claim === undefined ? plain : claiming,
-          }),
-          { dialect: root.dialect, surface: "recorded-allocation" },
-        );
-      } catch (error) {
-        if (isRecordedCreateWithoutRevision(error, schema)) return;
-        throw error;
-      }
-    },
+    createNode: (params, schemaFence, claim) =>
+      settle(
+        "node",
+        executor.createNode({
+          params,
+          schemaFence,
+          historyId: generateId(),
+          claim,
+          program: claim === undefined ? programs.node : programs.claimingNode,
+        }),
+      ),
+    createEdge: (params, schemaFence) =>
+      settle(
+        "edge",
+        executor.createEdge({
+          params,
+          schemaFence,
+          historyId: generateId(),
+          program: programs.edge,
+        }),
+      ),
   });
 }
 

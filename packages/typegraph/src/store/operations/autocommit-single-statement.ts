@@ -198,6 +198,23 @@ export function recordedAutocommitForNodeCreate(
 }
 
 /**
+ * {@link recordedAutocommitForNodeCreate} for an edge, whose statement locks its
+ * endpoints and declines when one is not live. An edge with a cardinality, an
+ * acyclic kind or a match key needs reads and rows it does not carry.
+ */
+export function recordedAutocommitForEdgeCreate(
+  candidate: EdgeAutocommitSingleStatementCandidate,
+): RecordedAutocommit | undefined {
+  const isOneStatement =
+    candidate.historyEnabled &&
+    candidate.schemaVersion !== undefined &&
+    candidate.kindRegistered &&
+    !candidate.convergesDynamically &&
+    !candidate.constrained;
+  return isOneStatement ? recordedAutocommitOf(candidate.backend) : undefined;
+}
+
+/**
  * Returns true only for a bundled root's fully fused, one-statement write.
  *
  * This deliberately does not infer an opt-in from capability names or from a

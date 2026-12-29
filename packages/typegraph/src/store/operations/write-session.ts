@@ -515,6 +515,11 @@ export type EdgeWriteSession = Readonly<{
   createEdgeWithPlan: (
     command: EdgeCreateCommand,
   ) => Promise<EdgeCreateCommandResult>;
+  createRecordedEdge: (
+    work: EdgeInsertWork,
+    schemaFence: SchemaWriteFenceParams,
+    autocommit: RecordedAutocommit,
+  ) => Promise<EdgeRow | undefined>;
   createEdgeNoReturn: (work: EdgeInsertWork) => Promise<void>;
   createEdges: (work: readonly EdgeInsertWork[]) => Promise<readonly EdgeRow[]>;
   createEdgesDurable?: (
@@ -1139,6 +1144,27 @@ class WriteFrameSession implements WriteSession, WriteAttempt<"mixed"> {
       work.claims,
     );
     return this.#getEdgeDispatch().one(work.params);
+  }
+
+  /** {@link createRecordedNode} for an edge, which can owe no claim. */
+  async createRecordedEdge(
+    work: EdgeInsertWork,
+    schemaFence: SchemaWriteFenceParams,
+    autocommit: RecordedAutocommit,
+  ): Promise<EdgeRow | undefined> {
+    const { params, claims } = work;
+    if (
+      this.#transactionMode !== "none" ||
+      this.#target !== autocommit.root ||
+      claims.length > 0 ||
+      params.matchIdentity !== undefined
+    ) {
+      throw new CompilerInvariantError(
+        "A create that records its own history was given work its statement does not carry.",
+        { graphId: params.graphId, kind: params.kind },
+      );
+    }
+    return autocommit.createEdge(params, schemaFence);
   }
 
   async createEdgeWithPlan(

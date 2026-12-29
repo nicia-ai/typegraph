@@ -1,0 +1,127 @@
+/**
+ * The two paths of a history store's create over one PGlite database: the
+ * statement that commits itself, and the transaction every custom backend's
+ * create opens, which is its oracle. A decorated backend takes the second.
+ */
+import type { PGlite } from "@electric-sql/pglite";
+
+import {
+  createStoreWithSchema,
+  type GraphDef,
+  type Store,
+  TypeGraphError,
+} from "../src";
+import { deriveBackend } from "../src/backend/derive-backend";
+import { createLocalPgliteBackend } from "../src/backend/postgres/pglite";
+import type { GraphBackend } from "../src/backend/types";
+
+const COMPARED_RELATIONS = [
+  "edges",
+  "node_uniques",
+  "nodes",
+  "recorded_edges",
+  "recorded_nodes",
+  "recorded_anchors",
+  "recorded_clock",
+  "revision_origins",
+] as const;
+
+export type RecordedPaths<
+  Fused extends GraphDef,
+  Portable extends GraphDef,
+> = Readonly<{
+  backend: GraphBackend;
+  client: PGlite;
+  fused: Store<Fused>;
+  portable: Store<Portable>;
+  /** Deletes every row the paths compare. */
+  clear: () => Promise<void>;
+  /** Changes what the client sends from now on. */
+  rewriteWith: (rewrite: (text: string) => string) => void;
+  /** What `run` sent outside a transaction, and how many it opened. */
+  traffic: (
+    run: () => Promise<unknown>,
+  ) => Promise<
+    Readonly<{ statements: readonly string[]; transactions: number }>
+  >;
+}>;
+
+export async function openRecordedPaths<
+  Fused extends GraphDef,
+  Portable extends GraphDef,
+>(
+  fusedGraph: Fused,
+  portableGraph: Portable,
+): Promise<RecordedPaths<Fused, Portable>> {
+  const { backend, client } = await createLocalPgliteBackend({ vector: false });
+  let statements: string[] = [];
+  let transactions = 0;
+  let rewrite: ((text: string) => string) | undefined;
+  const transaction = client.transaction.bind(client);
+  client.transaction = (run) => {
+    transactions += 1;
+    return transaction(run);
+  };
+  const query = client.query.bind(client);
+  client.query = ((text: string, ...rest: readonly unknown[]) => {
+    statements.push(text);
+    return Reflect.apply(query, client, [
+      rewrite?.(text) ?? text,
+      ...rest,
+    ]) as unknown;
+  }) as typeof client.query;
+  const history = { history: true } as const;
+  const [fused] = await createStoreWithSchema(fusedGraph, backend, history);
+  const [portable] = await createStoreWithSchema(
+    portableGraph,
+    deriveBackend(backend, {}),
+    history,
+  );
+  return {
+    backend,
+    client,
+    fused,
+    portable,
+    clear: async () => {
+      await client.exec(
+        COMPARED_RELATIONS.map((name) => `DELETE FROM typegraph_${name};`).join(
+          "\n",
+        ),
+      );
+    },
+    rewriteWith: (next) => {
+      rewrite = next;
+    },
+    traffic: async (run) => {
+      statements = [];
+      transactions = 0;
+      await Promise.allSettled([run()]);
+      return { statements, transactions };
+    },
+  };
+}
+
+/** What `run` returned, or the public error it was refused with. */
+export async function settledOutcome(
+  run: () => Promise<unknown>,
+): Promise<unknown> {
+  try {
+    return await run();
+  } catch (error) {
+    if (!(error instanceof TypeGraphError)) throw error;
+    const { name, code, message, details } = error;
+    return { name, code, message, details };
+  }
+}
+
+/** `value` with a name in place of the graph's id and each generated one. */
+export function withoutGeneratedValues(
+  value: unknown,
+  graphId: string,
+  generated: readonly string[],
+): unknown {
+  let text = JSON.stringify(value).replaceAll(graphId, "graph");
+  for (const [index, id] of generated.entries())
+    text = text.replaceAll(id, `generated ${index}`);
+  return JSON.parse(text);
+}

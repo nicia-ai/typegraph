@@ -2,7 +2,7 @@ import { RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE } from "../../backend/advi
 import { recordedRevisionOriginsMembers } from "../../backend/capabilities/bind";
 import { type RECORDED_REVISION_ORIGINS } from "../../backend/capabilities/bundle-registry";
 import { resolveRecordedCommitExecution } from "../../backend/capabilities/recorded-commit";
-import type { RecordedNodeCreateProgram } from "../../backend/capabilities/recorded-node-create";
+import type { RecordedCreateProgram } from "../../backend/capabilities/recorded-create";
 import { type BundleVerdictOf } from "../../backend/capabilities/resolve";
 import {
   readCommittedPredicate,
@@ -72,13 +72,14 @@ import {
 import { recordedAnchorOwner } from "../recorded-anchor-origin";
 import {
   clockAdvanceStatement,
-  createRecordedNodeCreateProgram,
+  createRecordedCreateProgram,
   type EmbeddedClockLock,
   NO_COMMIT_ENTRIES,
   RECORDED_MIN_REVISION,
   RECORDED_MIN_TIME,
   type RecordedCommitEntries,
   recordedCommitStatement,
+  type RecordedCreateShape,
   retainAnchorStatement,
 } from "./commit-statements";
 import {
@@ -1718,22 +1719,22 @@ export function allocateRecordedCommit(
   );
 }
 
-export type RecordedNodeCreatePrograms = Readonly<{
-  plain: RecordedNodeCreateProgram;
-  claiming: RecordedNodeCreateProgram;
+export type RecordedCreatePrograms = Readonly<{
+  node: RecordedCreateProgram;
+  claimingNode: RecordedCreateProgram;
+  edge: RecordedCreateProgram;
 }>;
 
 /**
- * The programs of a node create on `root` that commits itself with its history
- * (`../../backend/capabilities/recorded-node-create`), without a uniqueness
- * claim and with one, when the engine can fuse a recorded commit and its fence
- * is a lock an expression can take.
+ * The programs of the creates on `root` that commit themselves with their
+ * history (`../../backend/capabilities/recorded-create`), when the engine can
+ * fuse a recorded commit and its fence is a lock an expression can take.
  */
-export function recordedNodeCreateProgramsFor(
+export function recordedCreateProgramsFor(
   root: GraphBackend,
   schema: SqlSchema,
   graphId: string,
-): RecordedNodeCreatePrograms | undefined {
+): RecordedCreatePrograms | undefined {
   if (!commitsRecordedRowsWithClock(root)) return undefined;
   const plan = resolveWriteFencePlan(root);
   if (plan.kind !== "lock") return undefined;
@@ -1759,7 +1760,11 @@ export function recordedNodeCreateProgramsFor(
     },
     retainAnchor: root.capabilities.recordedAnchorLookup === true,
   };
-  const program = (claims: boolean) =>
-    createRecordedNodeCreateProgram(schema, root.dialect, { ...graph, claims });
-  return { plain: program(false), claiming: program(true) };
+  const program = (creates: RecordedCreateShape) =>
+    createRecordedCreateProgram(schema, root.dialect, { ...graph, creates });
+  return {
+    node: program({ entity: "node", claims: false }),
+    claimingNode: program({ entity: "node", claims: true }),
+    edge: program({ entity: "edge" }),
+  };
 }

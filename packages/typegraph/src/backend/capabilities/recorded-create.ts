@@ -1,11 +1,12 @@
 /**
- * A node create that commits itself and its history in one statement.
+ * A node or edge create that commits itself and its history in one statement.
  *
  * The Store owns what a recorded commit writes and which locks it takes; the
- * backend owns the node insert. The Store hands its half over as a program:
+ * backend owns the insert. The Store hands its half over as a program:
  * the relations to compute before the insert, the one the insert draws its row
  * from, and the relations that read the inserted row. The backend places its
- * insert between them, and inserts nothing when the id is taken.
+ * insert between them, and inserts nothing when the id is taken or an edge's
+ * endpoint is not live.
  *
  * Only the exact root a bundled factory returned carries an executor, for the
  * reason `isBundledRootAutocommitEligible` gives: the statement commits
@@ -16,6 +17,8 @@
 import type { SqlFragment } from "../../query/sql-fragment";
 import { nativeTransactionRegistry } from "../native-transaction-registry";
 import type {
+  EdgeRow,
+  InsertEdgeParams,
   InsertNodeParams,
   NodeInsertClaim,
   NodeRow,
@@ -23,8 +26,8 @@ import type {
 } from "../types";
 
 /** The values a program's named placeholders stand for beside its constants. */
-export type RecordedNodeCreateValues = Readonly<{
-  /** The kind and id of the node to insert. */
+export type RecordedCreateValues = Readonly<{
+  /** The kind and id of the row to insert. */
   kind: string;
   id: string;
   /** The instant the insert stamps the row with. */
@@ -33,7 +36,7 @@ export type RecordedNodeCreateValues = Readonly<{
 }>;
 
 /** What the backend names the relations of a uniqueness claim. */
-export type RecordedNodeCreateClaimRelations = Readonly<{
+export type RecordedCreateClaimRelations = Readonly<{
   /** The key the create asks for. */
   wanted: string;
   /** The same, once the row is inserted. */
@@ -50,9 +53,9 @@ export type RecordedNodeCreateClaimRelations = Readonly<{
 
 /**
  * Static SQL: every bound value is a placeholder, named in `constants` or in
- * {@link RecordedNodeCreateValues}.
+ * {@link RecordedCreateValues}.
  */
-export type RecordedNodeCreateProgram = Readonly<{
+export type RecordedCreateProgram = Readonly<{
   /** Names the program's text. Two programs share a key only if they share it. */
   key: string;
   constants: Readonly<Record<string, string | number>>;
@@ -65,7 +68,7 @@ export type RecordedNodeCreateProgram = Readonly<{
   /** What the backend names the relation holding the row it inserted. */
   inserted: string;
   /** Present in the program of a create that owes a uniqueness claim. */
-  claim: RecordedNodeCreateClaimRelations | undefined;
+  claim: RecordedCreateClaimRelations | undefined;
   /** Comma-separated `WITH` entries, which read `inserted` and `claim.claimed`. */
   after: SqlFragment;
 }>;
@@ -82,38 +85,46 @@ export type RecordedNodeCreateInput = Readonly<{
   historyId: string;
   /** Present exactly when `program.claim` is. */
   claim: RecordedNodeCreateClaim | undefined;
-  program: RecordedNodeCreateProgram;
+  program: RecordedCreateProgram;
 }>;
 
-export type RecordedNodeCreateExecutor = Readonly<{
+export type RecordedEdgeCreateInput = Readonly<{
+  params: InsertEdgeParams;
+  schemaFence: SchemaWriteFenceParams;
+  historyId: string;
+  program: RecordedCreateProgram;
+}>;
+
+export type RecordedCreateExecutor = Readonly<{
   /**
    * Whether a statement can succeed on this database, as far as earlier ones
    * showed. False spares a caller the attempt; the statement decides for itself.
    */
   isAvailable: () => boolean;
-  /** Resolves to no row exactly when the statement declined, writing nothing. */
-  create: (input: RecordedNodeCreateInput) => Promise<NodeRow | undefined>;
+  /** These resolve to no row exactly when the statement declined, writing nothing. */
+  createNode: (input: RecordedNodeCreateInput) => Promise<NodeRow | undefined>;
+  createEdge: (input: RecordedEdgeCreateInput) => Promise<EdgeRow | undefined>;
 }>;
 
-const EXECUTORS = nativeTransactionRegistry.recordedNodeCreateExecutors;
+const EXECUTORS = nativeTransactionRegistry.recordedCreateExecutors;
 
 /** @internal Called only by bundled factories, for the root they return. */
-export function registerRecordedNodeCreate(
+export function registerRecordedCreate(
   root: object,
-  executor: RecordedNodeCreateExecutor,
+  executor: RecordedCreateExecutor,
 ): void {
   EXECUTORS.set(root, executor);
 }
 
 /** @internal For a bundled factory that wraps its root to manage its client. */
-export function carryRecordedNodeCreate(managed: object, root: object): void {
+export function carryRecordedCreate(managed: object, root: object): void {
   const executor = EXECUTORS.get(root);
   if (executor !== undefined) EXECUTORS.set(managed, executor);
 }
 
 /** The executor of this exact root, when its engine has one. */
-export function recordedNodeCreateExecutor(
+export function recordedCreateExecutor(
   target: object,
-): RecordedNodeCreateExecutor | undefined {
+): RecordedCreateExecutor | undefined {
   return EXECUTORS.get(target);
 }

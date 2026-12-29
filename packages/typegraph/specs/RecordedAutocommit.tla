@@ -40,6 +40,11 @@
    refused claim ends as a clock that is gone does. Failing costs more than
    declining, so a statement whose snapshot already has a holder declines.
 
+   A create can be an edge, which needs a live endpoint. The statement finds
+   the endpoint in its snapshot, then locks its row, and by then sees whether it
+   was deleted meanwhile. A delete that records nothing takes no graph lock and
+   meets the edge on that row lock, which is NodeDelete's subject.
+
    The order in which statements lock tables and rows is LockOrder's subject. *)
 EXTENDS Naturals
 CONSTANT Mutant
@@ -62,10 +67,14 @@ VARIABLES
   clear,     \* the clear's progress
   doomed,    \* the live rows the clear's delete saw
   removal,   \* the kind removal's progress
-  read       \* the revision the removal read
+  read,      \* the revision the removal read
+  edge,      \* create "a" is an edge
+  endpoint   \* the node that edge needs is live
 vars == <<clock, origin, minted, now, issued, reissued, backward, id, key,
           stray, empty, graphLock, clockLock, stage, saw, row, clear, doomed,
-          removal, read>>
+          removal, read, edge, endpoint>>
+ends == <<edge, endpoint>>
+IsEdge(w) == edge /\ w = "a"
 
 Ones == {"a", "b"}
 Creates == Ones \union {"t"}
@@ -73,9 +82,9 @@ NoClock == [incarnation |-> 0, revision |-> 0, time |-> 0]
 NoRow == <<0, 0>>
 Unrecorded == <<0, 1>>
 
-TypeOK == /\ clock \in [incarnation: 0..3, revision: 0..5, time: 0..1]
+TypeOK == /\ clock \in [incarnation: 0..3, revision: 0..6, time: 0..1]
           /\ origin \in 0..3 /\ minted \in 0..3 /\ now \in 0..1
-          /\ issued \subseteq ((0..3) \X (1..5))
+          /\ issued \subseteq ((0..3) \X (1..6))
           /\ reissued \in BOOLEAN /\ backward \in BOOLEAN
           /\ graphLock \in Creates \union {"free", "clear"}
           /\ clockLock \in Creates \union {"free", "removal"}
@@ -85,11 +94,13 @@ TypeOK == /\ clock \in [incarnation: 0..3, revision: 0..5, time: 0..1]
           /\ key \in [Creates -> {"k", "l", "m"}]
           /\ stray \in BOOLEAN /\ empty \in BOOLEAN
           /\ saw \in [Ones -> [incarnation: 0..3, origin: 0..3, time: 0..1,
-                              stray: BOOLEAN, held: BOOLEAN]]
-          /\ row \in [Creates -> (0..3) \X (0..5)]
+                              stray: BOOLEAN, held: BOOLEAN,
+                              endpoint: BOOLEAN]]
+          /\ row \in [Creates -> (0..3) \X (0..6)]
           /\ clear \in {"new", "locked", "deleted", "done"}
           /\ doomed \subseteq Creates
-          /\ removal \in {"new", "read", "done"} /\ read \in 0..5
+          /\ removal \in {"new", "read", "done"} /\ read \in 0..6
+          /\ edge \in BOOLEAN /\ endpoint \in BOOLEAN
 
 \* A graph that has recorded nothing, and one that has.
 Init == /\ \/ /\ clock = NoClock /\ origin = 0 /\ minted = 0 /\ issued = {}
@@ -106,15 +117,21 @@ Init == /\ \/ /\ clock = NoClock /\ origin = 0 /\ minted = 0 /\ issued = {}
         \* that share both behave as two that share the id.
         /\ \A w, other \in Creates :
              w # other => id[w] # id[other] \/ key[w] # key[other]
+        \* An edge shares no id with a node and holds no uniqueness key. How the
+        \* nodes beside it meet on theirs is covered without it.
+        /\ edge \in BOOLEAN /\ endpoint = TRUE
+        /\ edge => /\ ~stray /\ id["b"] = "y" /\ id["t"] = "z"
+                   /\ key["b"] = "l" /\ key["t"] = "m"
         /\ graphLock = "free" /\ clockLock = "free"
         /\ stage = [w \in Creates |-> IF w \in Ones THEN "new" ELSE "transaction"]
         /\ saw = [w \in Ones |-> [incarnation |-> 0, origin |-> 0, time |-> 0,
-                               stray |-> FALSE, held |-> FALSE]]
+                               stray |-> FALSE, held |-> FALSE,
+                               endpoint |-> TRUE]]
         /\ row = [w \in Creates |-> NoRow]
         /\ clear = "new" /\ doomed = {} /\ removal = "new" /\ read = 0
 
 Tick == /\ now = 0 /\ now' = 1
-        /\ UNCHANGED <<clock, origin, minted, issued, reissued, backward,
+        /\ UNCHANGED <<ends, clock, origin, minted, issued, reissued, backward,
                        graphLock, clockLock, stage, saw, row, clear, doomed,
                        removal, read, id, key, stray, empty>>
 
@@ -147,8 +164,8 @@ OneStart(w) ==
   /\ saw' = [saw EXCEPT ![w] =
        [incarnation |-> IF clock.revision = 0 THEN 0 ELSE clock.incarnation,
         origin |-> origin, time |-> now, stray |-> stray /\ id[w] = "x",
-        held |-> KeyHeld(w)]]
-  /\ UNCHANGED <<clock, origin, minted, now, issued, reissued, backward,
+        held |-> KeyHeld(w), endpoint |-> endpoint]]
+  /\ UNCHANGED <<ends, clock, origin, minted, now, issued, reissued, backward,
                  graphLock, clockLock, row, clear, doomed, removal, read, id,
                  key, stray, empty>>
 
@@ -157,7 +174,7 @@ OneLocksGraph(w) ==
   /\ graphLock = "free" \/ Mutant = "no-graph-lock"
   /\ graphLock' = IF Mutant = "no-graph-lock" THEN graphLock ELSE w
   /\ stage' = [stage EXCEPT ![w] = "graph"]
-  /\ UNCHANGED <<clock, origin, minted, now, issued, reissued, backward,
+  /\ UNCHANGED <<ends, clock, origin, minted, now, issued, reissued, backward,
                  clockLock, saw, row, clear, doomed, removal, read, id, key,
                  stray, empty>>
 
@@ -170,7 +187,12 @@ Taken(w) == \E other \in Creates \ {w} : id[other] = id[w] /\ row[other] # NoRow
 Attempts(w) == /\ saw[w].incarnation > 0 \/ Mutant = "inserts-the-clock"
                /\ ~saw[w].stray \/ Mutant = "skips-the-interval-check"
                /\ ~saw[w].held
-Inserts(w) == Attempts(w) /\ (~Taken(w) \/ Mutant = "inserts-a-taken-id")
+               /\ IsEdge(w) => saw[w].endpoint
+\* The lock on the endpoint's row meets its latest version.
+Attached(w) == \/ IsEdge(w) => endpoint
+               \/ Mutant = "trusts-the-endpoint-it-saw"
+Inserts(w) == /\ Attempts(w) /\ Attached(w)
+              /\ ~Taken(w) \/ Mutant = "inserts-a-taken-id"
 \* The claim meets the key's holder now, not the one the snapshot saw.
 Claims(w) == \/ ~KeyHeld(w)
              \/ Mutant = "ignores-a-refused-claim"
@@ -203,7 +225,7 @@ OneFinishes(w) ==
         /\ stage' = [stage EXCEPT ![w] =
              IF (commits /\ Inserts(w)) \/ Mutant = "ignores-a-decline"
              THEN "done" ELSE "transaction"]
-  /\ UNCHANGED <<origin, minted, now, clockLock, saw, clear, doomed, removal,
+  /\ UNCHANGED <<ends, origin, minted, now, clockLock, saw, clear, doomed, removal,
                  read, id, key, stray>>
 
 ----------------------------------------------------------------------------
@@ -214,14 +236,15 @@ TransactionLocksGraph(w) ==
   /\ stage[w] = "transaction" /\ graphLock = "free"
   /\ graphLock' = w
   /\ stage' = [stage EXCEPT ![w] = "locked"]
-  /\ UNCHANGED <<clock, origin, minted, now, issued, reissued, backward,
+  /\ UNCHANGED <<ends, clock, origin, minted, now, issued, reissued, backward,
                  clockLock, saw, row, clear, doomed, removal, read, id, key,
                  stray, empty>>
 
+Refused(w) == Taken(w) \/ KeyHeld(w) \/ (IsEdge(w) /\ ~endpoint)
 TransactionCommits(w) ==
-  /\ stage[w] = "locked" /\ (clockLock = "free" \/ Taken(w) \/ KeyHeld(w))
+  /\ stage[w] = "locked" /\ (clockLock = "free" \/ Refused(w))
   /\ graphLock' = "free"
-  /\ IF Taken(w) \/ KeyHeld(w)
+  /\ IF Refused(w)
      THEN /\ stage' = [stage EXCEPT ![w] = "refused"]
           /\ UNCHANGED <<clock, origin, minted, issued, reissued, backward, row,
                          stray>>
@@ -229,8 +252,18 @@ TransactionCommits(w) ==
           /\ Commit(CurrentOrigin, clock.revision + 1, Later(now)) /\ Mint
           /\ row' = [row EXCEPT ![w] = <<CurrentOrigin, clock.revision + 1>>]
           /\ stray' = (stray /\ id[w] # "x")
-  /\ UNCHANGED <<now, clockLock, saw, clear, doomed, removal, read, id, key,
+  /\ UNCHANGED <<ends, now, clockLock, saw, clear, doomed, removal, read, id, key,
                  empty>>
+
+\* A transaction deletes the endpoint, when the edge is not there. It holds both locks
+\* from its first read to its commit, so it is one step.
+EndpointIsDeleted ==
+  /\ endpoint /\ edge /\ row["a"] = NoRow
+  /\ graphLock = "free" /\ clockLock = "free"
+  /\ endpoint' = FALSE
+  /\ Commit(CurrentOrigin, clock.revision + 1, Later(now)) /\ Mint
+  /\ UNCHANGED <<now, graphLock, clockLock, stage, saw, row, clear, doomed,
+                 removal, read, id, key, stray, empty, edge>>
 
 ----------------------------------------------------------------------------
 \* A clear deletes the rows, then the clock and the origin.
@@ -238,14 +271,14 @@ TransactionCommits(w) ==
 ClearLocks ==
   /\ clear = "new" /\ graphLock = "free" /\ removal # "read"
   /\ graphLock' = "clear" /\ clear' = "locked"
-  /\ UNCHANGED <<clock, origin, minted, now, issued, reissued, backward,
+  /\ UNCHANGED <<ends, clock, origin, minted, now, issued, reissued, backward,
                  clockLock, stage, saw, row, doomed, removal, read, id, key,
                  stray, empty>>
 
 ClearDeletesRows ==
   /\ clear = "locked"
   /\ clear' = "deleted" /\ doomed' = {w \in Creates : row[w] # NoRow}
-  /\ UNCHANGED <<clock, origin, minted, now, issued, reissued, backward,
+  /\ UNCHANGED <<ends, clock, origin, minted, now, issued, reissued, backward,
                  graphLock, clockLock, stage, saw, row, removal, read, id, key,
                  stray, empty>>
 
@@ -254,9 +287,9 @@ ClearCommits ==
   /\ clear' = "done" /\ graphLock' = "free"
   /\ row' = [w \in Creates |-> IF w \in doomed THEN NoRow ELSE row[w]]
   /\ clock' = [NoClock EXCEPT !.incarnation = clock.incarnation]
-  /\ origin' = 0 /\ stray' = FALSE
-  /\ UNCHANGED <<minted, now, issued, reissued, backward, clockLock, stage, saw,
-                 doomed, removal, read, id, key, empty>>
+  /\ origin' = 0 /\ stray' = FALSE /\ endpoint' = FALSE
+  /\ UNCHANGED <<edge, minted, now, issued, reissued, backward, clockLock,
+                 stage, saw, doomed, removal, read, id, key, empty>>
 
 ----------------------------------------------------------------------------
 \* A kind removal, whose writes are its revision alone here.
@@ -264,7 +297,7 @@ ClearCommits ==
 RemovalReads ==
   /\ removal = "new" /\ clockLock = "free" /\ clear \in {"new", "done"}
   /\ clockLock' = "removal" /\ removal' = "read" /\ read' = clock.revision
-  /\ UNCHANGED <<clock, origin, minted, now, issued, reissued, backward,
+  /\ UNCHANGED <<ends, clock, origin, minted, now, issued, reissued, backward,
                  graphLock, stage, saw, row, clear, doomed, id, key, stray,
                  empty>>
 
@@ -272,7 +305,7 @@ RemovalCommits ==
   /\ removal = "read"
   /\ clockLock' = "free" /\ removal' = "done"
   /\ Commit(CurrentOrigin, read + 1, Later(now)) /\ Mint
-  /\ UNCHANGED <<now, graphLock, stage, saw, row, clear, doomed, read, id, key,
+  /\ UNCHANGED <<ends, now, graphLock, stage, saw, row, clear, doomed, read, id, key,
                  stray, empty>>
 
 Done == /\ \A w \in Creates : stage[w] \in {"done", "refused"}
@@ -282,6 +315,7 @@ Done == /\ \A w \in Creates : stage[w] \in {"done", "refused"}
 Next == \/ Tick
         \/ \E w \in Ones : OneStart(w) \/ OneLocksGraph(w) \/ OneFinishes(w)
         \/ \E w \in Creates : TransactionLocksGraph(w) \/ TransactionCommits(w)
+        \/ EndpointIsDeleted
         \/ ClearLocks \/ ClearDeletesRows \/ ClearCommits
         \/ RemovalReads \/ RemovalCommits \/ Done
 Spec == Init /\ [][Next]_vars
@@ -307,6 +341,8 @@ KeysAreUnique ==
     w # other /\ key[w] = key[other] => row[w] = NoRow \/ row[other] = NoRow
 IntervalsAreUnique ==
   stray => \A w \in Creates : id[w] = "x" => row[w] = NoRow
+\* A live edge has a live endpoint.
+EdgesHaveEndpoints == edge /\ row["a"] # NoRow => endpoint
 \* A revision a create took names the row it wrote.
 RevisionsHaveRows == ~empty
 ===============================================================================

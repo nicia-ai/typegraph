@@ -40,7 +40,7 @@ backend/bundled-member-trust.ts#<module>:transactionSurfaceViews
 backend/capabilities/atomic-mutation-program.ts#<module>:atomicMutationProgramExecutors
 backend/capabilities/atomic-sql-program.ts#<module>:atomicSqlProgramExecutors
 backend/capabilities/autocommit-single-statement.ts#<module>:bundledRootAutocommitBackends
-backend/capabilities/recorded-node-create.ts#<module>:recordedNodeCreateExecutors
+backend/capabilities/recorded-create.ts#<module>:recordedCreateExecutors
 backend/capabilities/schema-fenced-insert.ts#<module>:eligibleSchemaFencedInsertBackends
 backend/capabilities/write-fence.ts#<module>:firstPartyFactoryBackends
 backend/bundled-member-trust.ts#bundledHeldBindingSource:derivationSources
@@ -147,8 +147,8 @@ backend/capabilities/atomic-sql-program.ts#registerAtomicSqlProgram:atomicSqlPro
 backend/capabilities/atomic-sql-program.ts#registerBundledAtomicSqlProgram:atomicSqlProgramExecutors.set
 backend/capabilities/atomic-sql-program.ts#replaceRegisteredAtomicSqlProgram:atomicSqlProgramExecutors.set
 backend/capabilities/autocommit-single-statement.ts#markBundledRootAutocommitEligible:bundledRootAutocommitBackends.add
-backend/capabilities/recorded-node-create.ts#carryRecordedNodeCreate:recordedNodeCreateExecutors.set
-backend/capabilities/recorded-node-create.ts#registerRecordedNodeCreate:recordedNodeCreateExecutors.set
+backend/capabilities/recorded-create.ts#carryRecordedCreate:recordedCreateExecutors.set
+backend/capabilities/recorded-create.ts#registerRecordedCreate:recordedCreateExecutors.set
 backend/capabilities/schema-fenced-insert.ts#carrySchemaFencedInsertEligibility:eligibleSchemaFencedInsertBackends.add
 backend/capabilities/schema-fenced-insert.ts#markSchemaFencedInsertEligible:eligibleSchemaFencedInsertBackends.add
 backend/capabilities/write-fence.ts#carryFirstPartyFactoryMark:firstPartyFactoryBackends.add

@@ -571,6 +571,34 @@ export function buildInsertEdgeIfEndpointsLive(
 }
 
 /**
+ * Inserts the edge once per row of `relation`, which must hold at most one, when
+ * its endpoints are live. An edge that has the id already is left as it is. No
+ * row comes back then, nor when an endpoint is missing.
+ */
+export function buildInsertEdgeIfAbsentFromRelation(
+  tables: Tables,
+  values: Bindable<EdgeInsertValues>,
+  relation: string,
+  endpointLockClause: SQL,
+): SQL {
+  const { edges, nodes } = tables;
+  const nodeTable = quotedTableName(getTableName(nodes));
+
+  return sql`
+    INSERT INTO ${edges} (${edgeColumnList(edges)})
+    SELECT
+      ${edgeInsertValuesSql(values)}
+    FROM ${sql.identifier(relation)}
+    CROSS JOIN ${nodeTable} AS "from_node"
+    CROSS JOIN ${nodeTable} AS "to_node"
+    WHERE ${buildLiveEndpointPredicate(nodes, values)}
+    ${endpointLockClause}
+    ON CONFLICT (${quotedColumn(edges.graphId)}, ${quotedColumn(edges.id)}) DO NOTHING
+    RETURNING *
+  `;
+}
+
+/**
  * Atomically converges an edge create on its endpoint/match-key identity.
  *
  * The existing-row CTE is materialized so it chooses a live row before a
