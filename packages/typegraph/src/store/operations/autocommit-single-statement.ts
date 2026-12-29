@@ -142,6 +142,15 @@ export function canFuseSchemaFenceInFirstWrite(
   }
 }
 
+/** One constraint, which its own claim row decides without another read. */
+function hasOneLocalUniqueConstraint(
+  candidate: NodeAutocommitSingleStatementCandidate,
+): boolean {
+  return (
+    candidate.uniqueConstraintCount === 1 && candidate.uniqueClaimsAreLocal
+  );
+}
+
 /**
  * Whether the one autocommit INSERT can also take the kind's uniqueness claim:
  * one constraint, decided by its own claim row, on a node with no projection
@@ -153,8 +162,7 @@ function claimsInAutocommitInsert(
   candidate: NodeAutocommitSingleStatementCandidate,
 ): boolean {
   return (
-    candidate.uniqueConstraintCount === 1 &&
-    candidate.uniqueClaimsAreLocal &&
+    hasOneLocalUniqueConstraint(candidate) &&
     candidate.backend.capabilities.atomicNodeInsertClaims === true &&
     !schemaHasEmbeddingFields(candidate.schema) &&
     getSearchableFields(candidate.schema).length === 0
@@ -164,11 +172,12 @@ function claimsInAutocommitInsert(
 /**
  * How a history store's create commits its row and its history in the one
  * statement of `recorded-capture/autocommit`, when it can: over a capture
- * backend with an autocommit path, which only a bundled root has, and with no second relation to write
- * beside it. The id may be the caller's own. The statement declines one that is
- * taken, and one whose earlier row left an interval open. A caller that lost
- * the reply cannot tell whether the create was committed, as it cannot when it
- * loses the reply to a `COMMIT`.
+ * backend with an autocommit path, which only a bundled root has, and with
+ * nothing to write beside it but one uniqueness claim. The id may be the
+ * caller's own. The statement declines one that is taken, one whose earlier row
+ * left an interval open, and a key another node holds. A caller that lost the
+ * reply cannot tell whether the create was committed, as it cannot when it loses
+ * the reply to a `COMMIT`.
  */
 export function recordedAutocommitForNodeCreate(
   candidate: NodeAutocommitSingleStatementCandidate,
@@ -180,7 +189,8 @@ export function recordedAutocommitForNodeCreate(
     candidate.schemaVersion !== undefined &&
     candidate.kindRegistered &&
     !candidate.identityEnabled &&
-    candidate.uniqueConstraintCount === 0 &&
+    (candidate.uniqueConstraintCount === 0 ||
+      hasOneLocalUniqueConstraint(candidate)) &&
     candidate.disjointKindCount === 0 &&
     !schemaHasEmbeddingFields(candidate.schema) &&
     getSearchableFields(candidate.schema).length === 0;

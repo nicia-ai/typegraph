@@ -738,6 +738,10 @@ const RECORDED_CREATE_RELATIONS = [
   "recorded_clock_lock",
   "recorded_commit",
   "inserted_node",
+  "claimed_node",
+  "recorded_claim_wanted",
+  "recorded_claim_input",
+  "recorded_claim_holder",
   "recorded_anchor",
   "nodes_opened",
 ] as const;
@@ -815,11 +819,12 @@ function lastIntervalEnd(
 const OPENED_REVISION_COLUMN = "recorded_from";
 
 /**
- * Whether a recorded create failed because the clock row it saw was gone once
- * it had inserted its node. The interval then has no revision to open at, which
- * its column refuses, and the engine takes back the whole statement.
+ * Whether a recorded create failed because it had inserted its node and then
+ * got no revision: another node holds its uniqueness key, or the clock row it
+ * saw was gone. The interval then has nothing to open at, which its column
+ * refuses, and the engine takes back the whole statement.
  */
-export function isRecordedCreateWithoutClock(
+export function isRecordedCreateWithoutRevision(
   error: unknown,
   schema: SqlSchema,
 ): boolean {
@@ -839,7 +844,9 @@ export function isRecordedCreateWithoutClock(
  * it started with across every wait. The insert meets whoever holds the id now, and everything after
  * it reads its row, so a taken id writes nothing. The clock advance re-reads
  * its row; when that row is gone the statement fails
- * ({@link isRecordedCreateWithoutClock}).
+ * ({@link isRecordedCreateWithoutRevision}). A create that owes a uniqueness
+ * claim makes it after its row, and goes on to the clock only as the key's
+ * holder, so a claim refused by then fails the statement the same way.
  *
  * It closes no interval, so it declines when its snapshot has an open one of the
  * id, which an unrecorded delete leaves behind.
@@ -851,9 +858,11 @@ export function createRecordedNodeCreateProgram(
     graphId: string;
     locks: RecordedCreateLocks;
     retainAnchor: boolean;
+    /** Whether the create owes a uniqueness claim. */
+    claims: boolean;
   }>,
 ): RecordedNodeCreateProgram {
-  const { graphId, locks, retainAnchor } = graph;
+  const { graphId, locks, retainAnchor, claims } = graph;
   const names = chooseRelationNames(
     Object.values(schema.tables),
     RECORDED_CREATE_RELATIONS,
@@ -863,6 +872,7 @@ export function createRecordedNodeCreateProgram(
   const clockLock = sql.identifier(names.recorded_clock_lock);
   const commit = sql.identifier(names.recorded_commit);
   const inserted = sql.identifier(names.inserted_node);
+  const settled = claims ? sql.identifier(names.claimed_node) : inserted;
   const history = RECORDED_NODES.table(schema);
   const boundGraphId = () => sql`${graphId}`;
   const lastEnd = lastIntervalEnd(history, boundGraphId);
@@ -918,7 +928,7 @@ export function createRecordedNodeCreateProgram(
   const after = liftConstants(
     sql`
       ${clockLock} AS MATERIALIZED (
-        SELECT ${locks.clock} AS lock_token FROM ${inserted}
+        SELECT ${locks.clock} AS lock_token FROM ${settled}
       ),
       ${commit} AS (${advance}),
       ${retainAnchor ? anchor : sql.empty()}
@@ -938,6 +948,15 @@ export function createRecordedNodeCreateProgram(
     before,
     admission: names.recorded_graph_lock,
     inserted: names.inserted_node,
+    claim:
+      claims ?
+        {
+          wanted: names.recorded_claim_wanted,
+          input: names.recorded_claim_input,
+          holder: names.recorded_claim_holder,
+          claimed: names.claimed_node,
+        }
+      : undefined,
     after,
   });
 }

@@ -6268,8 +6268,15 @@ async function executeNodeCreateRows<G extends GraphDef>(
     draft.nodeKind.schema,
     draft.validatedProps,
   );
+  // A recorded statement settles the id and the key itself, and a decline sends
+  // the create to a transaction, which probes.
+  const recordsClaim =
+    claimsInFirstWrite &&
+    recordedAutocommit !== undefined &&
+    claimPlan.claims.length > 0;
   const preparationMode: NodeCreatePreparationMode =
-    (
+    recordsClaim ? "atomic-batch"
+    : (
       (claimsInFirstWrite ||
         (shouldReturnRow && !fuseSchemaFenceInFirstWrite)) &&
       (claimPlan.claims.length > 0 || projections.length > 0) &&

@@ -70,6 +70,22 @@ function supportsNodeInsertClaims(target: NodeProjectionInsertTarget): boolean {
 }
 
 /**
+ * Whether the claim's own row settles it: a uniqueness key of the kind's own
+ * axis, with no legacy axis or other kind to consult.
+ */
+export function isDecidedByItsOwnClaimRow(
+  claim: NodeInsertClaim,
+  kind: string,
+): boolean {
+  return (
+    claim.verdict.kind === "uniqueness" &&
+    claim.axis === kind &&
+    claim.verdict.probeAxes.length === 1 &&
+    claim.verdict.probeAxes[0] === claim.axis
+  );
+}
+
+/**
  * The only claim shape that is safe to execute on a root backend without a
  * rollback boundary. A generated id cannot collide with a different node, so
  * the claim is the sole conflict source; same-kind uniqueness has no legacy
@@ -86,12 +102,8 @@ function supportsNonTransactionalNodeClaimPlan(
     plan.idGenerated &&
     plan.projections.length === 0 &&
     plan.claims.length === 1 &&
-    plan.claims.every(
-      (claim) =>
-        claim.verdict.kind === "uniqueness" &&
-        claim.axis === plan.params.kind &&
-        claim.verdict.probeAxes.length === 1 &&
-        claim.verdict.probeAxes[0] === claim.axis,
+    plan.claims.every((claim) =>
+      isDecidedByItsOwnClaimRow(claim, plan.params.kind),
     )
   );
 }

@@ -37,7 +37,8 @@
    does, and the claim meets whoever holds the key now. A refused claim must
    take the row back with it. Only a statement that holds its key advances the
    clock, and a row that finds no revision fails the statement as a whole, so a
-   refused claim ends as a clock that is gone does.
+   refused claim ends as a clock that is gone does. Failing costs more than
+   declining, so a statement whose snapshot already has a holder declines.
 
    The order in which statements lock tables and rows is LockOrder's subject. *)
 EXTENDS Naturals
@@ -168,11 +169,12 @@ Taken(w) == \E other \in Creates \ {w} : id[other] = id[w] /\ row[other] # NoRow
 \* What the snapshot alone decides, before any wait.
 Attempts(w) == /\ saw[w].incarnation > 0 \/ Mutant = "inserts-the-clock"
                /\ ~saw[w].stray \/ Mutant = "skips-the-interval-check"
+               /\ ~saw[w].held
 Inserts(w) == Attempts(w) /\ (~Taken(w) \/ Mutant = "inserts-a-taken-id")
 \* The claim meets the key's holder now, not the one the snapshot saw.
 Claims(w) == \/ ~KeyHeld(w)
              \/ Mutant = "ignores-a-refused-claim"
-             \/ Mutant = "claims-from-its-snapshot" /\ ~saw[w].held
+             \/ Mutant = "claims-from-its-snapshot"
 \* Only a statement that inserted its row and holds its key goes on to the
 \* clock.
 ReachesClock(w) ==

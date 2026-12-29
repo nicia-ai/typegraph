@@ -41,6 +41,7 @@ import { type z } from "zod";
 import { isTrustedBundledCommandPort } from "../../backend/bundled-member-trust";
 import { type UNIQUE_SIDECAR_BATCH } from "../../backend/capabilities/bundle-registry";
 import {
+  isDecidedByItsOwnClaimRow,
   supportsNodeCreatePlan,
   supportsNodeInsertProjections,
 } from "../../backend/capabilities/node-insert-projections";
@@ -920,18 +921,23 @@ class WriteFrameSession implements WriteSession, WriteAttempt<"mixed"> {
 
   /**
    * The fence, the row and its history in one statement that commits itself.
-   * It carries nothing else, so work that owes a claim or a projection is a
-   * wrong admission, refused before anything is written.
+   * It carries nothing else but one uniqueness claim its own row decides, so
+   * other work is a wrong admission, refused before anything is written.
    */
   async createRecordedNode(
     work: NodeCreateWork,
     schemaFence: SchemaWriteFenceParams,
     autocommit: RecordedAutocommit,
   ): Promise<NodeRow | undefined> {
+    const { claims, entries } = work.claimPlan;
+    const [claim] = claims;
     if (
       this.#transactionMode !== "none" ||
       this.#target !== autocommit.root ||
-      work.claimPlan.entries.length > 0 ||
+      entries.length !== claims.length ||
+      claims.length > 1 ||
+      (claim !== undefined &&
+        !isDecidedByItsOwnClaimRow(claim, work.params.kind)) ||
       hasPortableProjection(work.sideEffects)
     ) {
       throw new CompilerInvariantError(
@@ -939,7 +945,7 @@ class WriteFrameSession implements WriteSession, WriteAttempt<"mixed"> {
         { graphId: work.params.graphId, kind: work.params.kind },
       );
     }
-    return autocommit.createNode(work.params, schemaFence);
+    return autocommit.createNode(work.params, schemaFence, claim);
   }
 
   /**
