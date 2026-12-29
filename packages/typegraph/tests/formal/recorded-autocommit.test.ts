@@ -224,7 +224,7 @@ function live<T>(value: T | undefined): T {
 }
 
 function isOneStatementCreate(text: string): boolean {
-  return text.includes('"inserted_node"') || text.includes('"inserted_edge"');
+  return text.includes('"written_node"') || text.includes('"written_edge"');
 }
 
 /** Notes when a creator's client falls back to a transaction. */

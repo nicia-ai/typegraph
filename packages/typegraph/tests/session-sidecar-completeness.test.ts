@@ -346,7 +346,7 @@ function claimFreeCreateWork(id: string): NodeCreateWork {
 }
 
 const HOOK_CONTEXT: OperationHookContext = {
-  operationId: "recorded-create",
+  operationId: "recorded-write",
   graphId: GRAPH_ID,
   startedAt: new Date(0),
   operation: "create",
@@ -490,7 +490,8 @@ const EDGE_PLAN = edgeWritePlan(undefined);
  * The methods whose one statement carries the sidecars itself, so none is a
  * member call. Their own tests below check what they hand it and refuse.
  */
-type SelfRecordingMethod = "createRecordedNode" | "createRecordedEdge";
+type SelfRecordingMethod =
+  "createRecordedNode" | "createRecordedEdge" | "reviseRecordedNode";
 
 /**
  * Exhaustive over the session by type: a method with no case here does not
@@ -1043,6 +1044,7 @@ describe("write session sidecar completeness", () => {
             created.push(params.id);
             return Promise.resolve(undefined);
           },
+          updateNode: () => Promise.reject(new Error("not a node")),
         };
         const context: HookedWritePlanContext = {
           ...writeContext(raw),
@@ -1112,6 +1114,7 @@ describe("write session sidecar completeness", () => {
             return Promise.resolve(raw.insertNode(params));
           },
           createEdge: () => Promise.reject(new Error("not an edge")),
+          updateNode: () => Promise.reject(new Error("not an update")),
         };
         const context: HookedWritePlanContext = {
           ...writeContext(raw),

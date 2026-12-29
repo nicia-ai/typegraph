@@ -1,18 +1,19 @@
 /**
- * A node or edge create that commits itself and its history in one statement.
+ * A node create or update, or an edge create, that commits itself and its
+ * history in one statement.
  *
  * The Store owns what a recorded commit writes and which locks it takes; the
- * backend owns the insert. The Store hands its half over as a program:
- * the relations to compute before the insert, the one the insert draws its row
- * from, and the relations that read the inserted row. The backend places its
- * insert between them, and inserts nothing when the id is taken or an edge's
- * endpoint is not live.
+ * backend owns the write of the row. The Store hands its half over as a
+ * program: the relations to compute before that write, the one that admits it,
+ * and the relations that read the row it wrote. The backend places its write
+ * between them, and writes nothing when a create's id is taken, an edge's
+ * endpoint is not live, or an update's row is not the one it was planned from.
  *
  * Only the exact root a bundled factory returned carries an executor, for the
  * reason `isBundledRootAutocommitEligible` gives: the statement commits
  * itself, so a wrapper must not be able to add work around it unseen.
  *
- * Specified by specs/RecordedAutocommit.tla.
+ * Specified by specs/RecordedAutocommit.tla and specs/RecordedUpdate.tla.
  */
 import type { SqlFragment } from "../../query/sql-fragment";
 import { nativeTransactionRegistry } from "../native-transaction-registry";
@@ -24,20 +25,21 @@ import type {
   NodeInsertProjection,
   NodeRow,
   SchemaWriteFenceParams,
+  UpdateNodeParams,
 } from "../types";
 
 /** The values a program's named placeholders stand for beside its constants. */
-export type RecordedCreateValues = Readonly<{
-  /** The kind and id of the row to insert. */
+export type RecordedWriteValues = Readonly<{
+  /** The kind and id of the row to write. */
   kind: string;
   id: string;
-  /** The instant the insert stamps the row with. */
+  /** The instant the write stamps the row with. */
   timestamp: string;
   historyId: string;
 }>;
 
 /** What the backend names the relations of a uniqueness claim. */
-export type RecordedCreateClaimRelations = Readonly<{
+export type RecordedWriteClaimRelations = Readonly<{
   /** The key the create asks for. */
   wanted: string;
   /** The same, once the row is inserted. */
@@ -53,8 +55,8 @@ export type RecordedCreateClaimRelations = Readonly<{
 }>;
 
 /** What the backend names the relations of a node's search and embedding rows. */
-export type RecordedCreateProjectionRelations = Readonly<{
-  /** One for each projection of the create, in its order. */
+export type RecordedWriteProjectionRelations = Readonly<{
+  /** One for each projection of the write, in its order. */
   written: readonly string[];
   /**
    * The row the projections were drawn from, once all of them are written.
@@ -65,9 +67,9 @@ export type RecordedCreateProjectionRelations = Readonly<{
 
 /**
  * Static SQL: every bound value is a placeholder, named in `constants` or in
- * {@link RecordedCreateValues}.
+ * {@link RecordedWriteValues}.
  */
-export type RecordedCreateProgram = Readonly<{
+export type RecordedWriteProgram = Readonly<{
   /** Names the program's text. Two programs share a key only if they share it. */
   key: string;
   constants: Readonly<Record<string, string | number>>;
@@ -75,16 +77,16 @@ export type RecordedCreateProgram = Readonly<{
   fence: string;
   /** Comma-separated `WITH` entries, which read `fence`. */
   before: SqlFragment;
-  /** The entry of `before` with one row when the create may write, else none. */
+  /** The entry of `before` with one row when the row may be written, else none. */
   admission: string;
-  /** What the backend names the relation holding the row it inserted. */
-  inserted: string;
+  /** What the backend names the relation holding the row it wrote. */
+  written: string;
   /** Present in the program of a create that owes a uniqueness claim. */
-  claim: RecordedCreateClaimRelations | undefined;
-  /** Present in the program of a create that owes projections. */
-  projections: RecordedCreateProjectionRelations | undefined;
+  claim: RecordedWriteClaimRelations | undefined;
+  /** Present in the program of a write that owes projections. */
+  projections: RecordedWriteProjectionRelations | undefined;
   /**
-   * Comma-separated `WITH` entries, which read `inserted` and the last of it,
+   * Comma-separated `WITH` entries, which read `written` and the last of it,
    * `claim.claimed` and `projections.projected` that the program has.
    */
   after: SqlFragment;
@@ -104,17 +106,32 @@ export type RecordedNodeCreateInput = Readonly<{
   claim: RecordedNodeCreateClaim | undefined;
   /** As many as `program.projections` names. The id must be a generated one. */
   projections: readonly NodeInsertProjection[];
-  program: RecordedCreateProgram;
+  program: RecordedWriteProgram;
 }>;
 
 export type RecordedEdgeCreateInput = Readonly<{
   params: InsertEdgeParams;
   schemaFence: SchemaWriteFenceParams;
   historyId: string;
-  program: RecordedCreateProgram;
+  program: RecordedWriteProgram;
 }>;
 
-export type RecordedCreateExecutor = Readonly<{
+/** A replacement of the props of the live row the update was planned from. */
+export type RecordedNodeUpdateParams = Readonly<
+  Pick<UpdateNodeParams, "graphId" | "kind" | "id" | "props"> &
+    Required<Pick<UpdateNodeParams, "expectedVersion" | "expectedProps">>
+>;
+
+export type RecordedNodeUpdateInput = Readonly<{
+  params: RecordedNodeUpdateParams;
+  schemaFence: SchemaWriteFenceParams;
+  historyId: string;
+  /** As many as `program.projections` names. */
+  projections: readonly NodeInsertProjection[];
+  program: RecordedWriteProgram;
+}>;
+
+export type RecordedWriteExecutor = Readonly<{
   /**
    * Whether a statement can succeed on this database, as far as earlier ones
    * showed. False spares a caller the attempt; the statement decides for itself.
@@ -123,27 +140,28 @@ export type RecordedCreateExecutor = Readonly<{
   /** These resolve to no row exactly when the statement declined, writing nothing. */
   createNode: (input: RecordedNodeCreateInput) => Promise<NodeRow | undefined>;
   createEdge: (input: RecordedEdgeCreateInput) => Promise<EdgeRow | undefined>;
+  updateNode: (input: RecordedNodeUpdateInput) => Promise<NodeRow | undefined>;
 }>;
 
-const EXECUTORS = nativeTransactionRegistry.recordedCreateExecutors;
+const EXECUTORS = nativeTransactionRegistry.recordedWriteExecutors;
 
 /** @internal Called only by bundled factories, for the root they return. */
-export function registerRecordedCreate(
+export function registerRecordedWrite(
   root: object,
-  executor: RecordedCreateExecutor,
+  executor: RecordedWriteExecutor,
 ): void {
   EXECUTORS.set(root, executor);
 }
 
 /** @internal For a bundled factory that wraps its root to manage its client. */
-export function carryRecordedCreate(managed: object, root: object): void {
+export function carryRecordedWrite(managed: object, root: object): void {
   const executor = EXECUTORS.get(root);
   if (executor !== undefined) EXECUTORS.set(managed, executor);
 }
 
 /** The executor of this exact root, when its engine has one. */
-export function recordedCreateExecutor(
+export function recordedWriteExecutor(
   target: object,
-): RecordedCreateExecutor | undefined {
+): RecordedWriteExecutor | undefined {
   return EXECUTORS.get(target);
 }

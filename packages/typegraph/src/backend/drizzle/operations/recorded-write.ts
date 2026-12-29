@@ -1,6 +1,6 @@
 /**
- * The one-statement creates that record their history
- * (`../../capabilities/recorded-create`), on PostgreSQL.
+ * The one-statement writes that record their history
+ * (`../../capabilities/recorded-write`), on PostgreSQL.
  */
 import { getTableName, type Placeholder, type SQL, sql } from "drizzle-orm";
 
@@ -13,13 +13,14 @@ import {
 } from "../../../query/sql-fragment";
 import { requireDefined } from "../../../utils/presence";
 import {
-  type RecordedCreateClaimRelations,
-  type RecordedCreateProgram,
-  type RecordedCreateProjectionRelations,
-  type RecordedCreateValues,
+  type RecordedWriteClaimRelations,
+  type RecordedWriteProgram,
+  type RecordedWriteProjectionRelations,
+  type RecordedWriteValues,
   type RecordedEdgeCreateInput,
   type RecordedNodeCreateInput,
-} from "../../capabilities/recorded-create";
+  type RecordedNodeUpdateInput,
+} from "../../capabilities/recorded-write";
 import {
   REVISION_JOURNAL_ENTITY,
   type RevisionJournalEntity,
@@ -37,7 +38,12 @@ import {
   buildNodeProjections,
   type NodeProjectionWriters,
 } from "./node-projections";
-import { buildInsertNodeIfAbsentFromRelation, nodeInsertValues } from "./nodes";
+import {
+  buildInsertNodeIfAbsentFromRelation,
+  buildUpdateNode,
+  nodeInsertValues,
+  nodeUpdateShape,
+} from "./nodes";
 import type { RowLockClause, Tables } from "./shared";
 import {
   type BoundValue,
@@ -52,11 +58,11 @@ import {
  * A few programs, the four validity shapes of an insert, the two orders of an
  * edge's endpoints and a kind's own embedding tables, with room to spare.
  */
-const MAX_RECORDED_CREATE_TEMPLATES = 256;
+const MAX_RECORDED_WRITE_TEMPLATES = 256;
 
-type RecordedCreateEntity = Exclude<RevisionJournalEntity, "identity">;
+type RecordedWriteEntity = Exclude<RevisionJournalEntity, "identity">;
 
-type RecordedCreateFields = RecordedCreateValues &
+type RecordedWriteFields = RecordedWriteValues &
   Readonly<{ schemaGraphId: string; schemaVersion: number }>;
 
 type NamedValues = Readonly<
@@ -83,7 +89,7 @@ function bindProgramSql(fragment: SqlFragment, values: NamedValues): SQL {
  */
 function hasRevisionJournalTrigger(
   tables: Tables,
-  entity: RecordedCreateEntity,
+  entity: RecordedWriteEntity,
 ): SQL {
   const table = getTableName(entity === "node" ? tables.nodes : tables.edges);
   const trigger = revisionChangeTriggerName(
@@ -100,11 +106,11 @@ function sqlText(value: string): string {
   return `'${value.replaceAll("'", "''")}'`;
 }
 
-/** In the reply of a create that inserted nothing: whether the trigger is on. */
+/** In the reply of a write that wrote nothing: whether the trigger is on. */
 const JOURNALED_COLUMN = "declined_journaled";
 
-/** What a create's one row says: the row it inserted, or why it declined. */
-export function readRecordedCreateReply(
+/** What a write's one row says: the row it wrote, or why it declined. */
+export function readRecordedWriteReply(
   reply: Record<string, unknown>,
 ):
   | Readonly<{ row: Record<string, unknown> }>
@@ -116,7 +122,7 @@ export function readRecordedCreateReply(
 
 /** The claim a create owes, as the relation the claim builders read. */
 function wantedClaim(
-  relations: RecordedCreateClaimRelations,
+  relations: RecordedWriteClaimRelations,
   values: NamedValues,
 ): SQL {
   return sql`
@@ -138,7 +144,7 @@ function wantedClaim(
  */
 function wantedClaimIsFree(
   tables: Tables,
-  relations: RecordedCreateClaimRelations,
+  relations: RecordedWriteClaimRelations,
 ): SQL {
   return sql`AND NOT EXISTS (${buildForeignClaimHoldersFromSource(tables, relations.wanted)})`;
 }
@@ -152,7 +158,7 @@ function wantedClaimIsFree(
 function claimInsertedRow(
   tables: Tables,
   insertedName: string,
-  relations: RecordedCreateClaimRelations,
+  relations: RecordedWriteClaimRelations,
 ): SQL {
   const inserted = sql.identifier(insertedName);
   const wanted = sql.identifier(relations.wanted);
@@ -197,7 +203,7 @@ function liftProjection(
 /** Writes the projections of the one row of `source`, then yields it. */
 function projectRow(
   source: string,
-  relations: RecordedCreateProjectionRelations,
+  relations: RecordedWriteProjectionRelations,
   projections: readonly LiftedProjection[],
   values: NamedValues,
 ): SQL {
@@ -224,17 +230,31 @@ function projectRow(
   `;
 }
 
-/** The relation a create's projections are drawn from: its row, holding its key. */
-function projectionSource(program: RecordedCreateProgram): string {
-  return program.claim?.claimed ?? program.inserted;
+/** The relation projections are drawn from: the row, holding the key a create owes. */
+function projectionSource(program: RecordedWriteProgram): string {
+  return program.claim?.claimed ?? program.written;
+}
+
+/** What decides the text of a statement that writes `projections`. */
+function projectedShape(
+  program: RecordedWriteProgram,
+  projections: readonly LiftedProjection[],
+): string {
+  return [program.key, ...projections.map(({ text }) => text)].join("\n");
+}
+
+function projectedValues(
+  projections: readonly LiftedProjection[],
+): Readonly<Record<string, BoundValue>> {
+  return Object.fromEntries(projections.flatMap(({ bound }) => bound));
 }
 
 /** Builds the statement, over values or over the placeholders of a template. */
-function buildRecordedCreate(
+function buildRecordedWrite(
   tables: Tables,
-  entity: RecordedCreateEntity,
-  program: RecordedCreateProgram,
-  insert: SQL,
+  entity: RecordedWriteEntity,
+  program: RecordedWriteProgram,
+  write: SQL,
   values: NamedValues,
   projections: readonly LiftedProjection[] = [],
 ): SQL {
@@ -252,27 +272,29 @@ function buildRecordedCreate(
         ${claim === undefined ? sql.empty() : wantedClaimIsFree(tables, claim)}
       FOR SHARE
     ), ${bindProgramSql(program.before, values)},
-    ${sql.identifier(program.inserted)} AS MATERIALIZED (${insert}), ${claim === undefined ? sql.empty() : claimInsertedRow(tables, program.inserted, claim)}
+    ${sql.identifier(program.written)} AS MATERIALIZED (${write}), ${claim === undefined ? sql.empty() : claimInsertedRow(tables, program.written, claim)}
     ${program.projections === undefined ? sql.empty() : projectRow(projectionSource(program), program.projections, projections, values)}
     ${bindProgramSql(program.after, values)}
-    SELECT inserted.*,
-      CASE WHEN inserted.id IS NULL THEN ${hasRevisionJournalTrigger(tables, entity)} END
+    SELECT written.*,
+      CASE WHEN written.id IS NULL THEN ${hasRevisionJournalTrigger(tables, entity)} END
         AS ${sql.identifier(JOURNALED_COLUMN)}
     FROM (SELECT 1) AS attempt
-    LEFT JOIN ${sql.identifier(program.inserted)} AS inserted ON TRUE
+    LEFT JOIN ${sql.identifier(program.written)} AS written ON TRUE
   `;
 }
 
-export type RecordedCreateStatements = Readonly<{
+export type RecordedWriteStatements = Readonly<{
   node: (input: RecordedNodeCreateInput, timestamp: string) => SQL;
   edge: (input: RecordedEdgeCreateInput, timestamp: string) => SQL;
+  nodeUpdate: (input: RecordedNodeUpdateInput, timestamp: string) => SQL;
 }>;
 
 /** What the statements of both entities bind beside the row's stored values. */
 function recordedFields(
-  input: RecordedNodeCreateInput | RecordedEdgeCreateInput,
+  input:
+    RecordedNodeCreateInput | RecordedEdgeCreateInput | RecordedNodeUpdateInput,
   timestamp: string,
-): RecordedCreateFields {
+): RecordedWriteFields {
   const { params, historyId, schemaFence } = input;
   return {
     kind: params.kind,
@@ -285,41 +307,56 @@ function recordedFields(
 }
 
 /** The statements for an input, rendered once per program and shape. */
-export function createRecordedCreateStatements(
+export function createRecordedWriteStatements(
   tables: Tables,
   compile: StatementCompiler,
   endpointLock: RowLockClause,
   projectionWriters: NodeProjectionWriters,
-): RecordedCreateStatements {
+): RecordedWriteStatements {
   const { bindFields } = createStatementTemplates(
     compile,
-    MAX_RECORDED_CREATE_TEMPLATES,
+    MAX_RECORDED_WRITE_TEMPLATES,
   );
+
+  /** The projections of a node, which its program must have a place for. */
+  function carriedProjections(
+    {
+      params,
+      projections,
+      program,
+    }: RecordedNodeCreateInput | RecordedNodeUpdateInput,
+    claim: RecordedNodeCreateInput["claim"],
+    timestamp: string,
+  ): readonly LiftedProjection[] {
+    const carried = buildNodeProjections(
+      projectionWriters,
+      params,
+      projections,
+      projectionSource(program),
+      timestamp,
+    )?.map((fragment, ordinal) => liftProjection(fragment, ordinal));
+    if (
+      (claim === undefined) !== (program.claim === undefined) ||
+      carried?.length !== (program.projections?.written.length ?? 0)
+    ) {
+      throw new CompilerInvariantError(
+        "A recorded write was given a program that does not match its claim and projections.",
+        { graphId: params.graphId, kind: params.kind },
+      );
+    }
+    return carried;
+  }
+
   return {
     node(input, timestamp) {
       const { params, claim, program } = input;
-      const projections = buildNodeProjections(
-        projectionWriters,
-        params,
-        input.projections,
-        projectionSource(program),
-        timestamp,
-      )?.map((fragment, ordinal) => liftProjection(fragment, ordinal));
-      if (
-        (claim === undefined) !== (program.claim === undefined) ||
-        projections?.length !== (program.projections?.written.length ?? 0)
-      ) {
-        throw new CompilerInvariantError(
-          "A recorded create was given a program that does not match its claim and projections.",
-          { graphId: params.graphId, kind: params.kind },
-        );
-      }
+      const projections = carriedProjections(input, claim, timestamp);
       const stored = nodeInsertValues(params, timestamp);
       return bindFields(
-        [program.key, ...projections.map(({ text }) => text)].join("\n"),
+        projectedShape(program, projections),
         {
           ...program.constants,
-          ...Object.fromEntries(projections.flatMap(({ bound }) => bound)),
+          ...projectedValues(projections),
           ...stored,
           ...recordedFields(input, timestamp),
           claimAxis: claim?.axis,
@@ -327,7 +364,7 @@ export function createRecordedCreateStatements(
           claimKey: claim?.key,
         },
         (values: NamedValues) =>
-          buildRecordedCreate(
+          buildRecordedWrite(
             tables,
             "node",
             program,
@@ -353,7 +390,7 @@ export function createRecordedCreateStatements(
           ...recordedFields(input, timestamp),
         },
         (values) =>
-          buildRecordedCreate(
+          buildRecordedWrite(
             tables,
             "edge",
             program,
@@ -364,6 +401,40 @@ export function createRecordedCreateStatements(
               endpointLock(lockOrder),
             ),
             values,
+          ),
+      );
+    },
+    nodeUpdate(input, timestamp) {
+      const { program } = input;
+      const params = { ...input.params, incrementVersion: true };
+      const projections = carriedProjections(input, undefined, timestamp);
+      const shape = nodeUpdateShape(params, timestamp);
+      return bindFields(
+        projectedShape(program, projections),
+        {
+          ...program.constants,
+          ...projectedValues(projections),
+          ...recordedFields(input, timestamp),
+          graphId: params.graphId,
+          props: JSON.stringify(params.props),
+          expectedVersion: params.expectedVersion,
+          expectedProps: params.expectedProps,
+        },
+        (values: NamedValues) =>
+          buildRecordedWrite(
+            tables,
+            "node",
+            program,
+            buildUpdateNode(
+              tables,
+              params,
+              timestamp,
+              values,
+              shape,
+              program.admission,
+            ),
+            values,
+            projections,
           ),
       );
     },

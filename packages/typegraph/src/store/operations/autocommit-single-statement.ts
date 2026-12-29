@@ -145,17 +145,20 @@ export function canFuseSchemaFenceInFirstWrite(
 /** Whether nodes of the kind have search or embedding rows beside their own. */
 function ownsProjections({
   schema,
-}: NodeAutocommitSingleStatementCandidate): boolean {
+}: Pick<NodeAutocommitSingleStatementCandidate, "schema">): boolean {
   return (
     schemaHasEmbeddingFields(schema) || getSearchableFields(schema).length > 0
   );
 }
 
-/** Whether the backend can write those rows from the one it inserted. */
-function canProjectInsertedNode({
+/** Whether the backend can write those rows from the one it wrote. */
+function canProjectWrittenNode({
   backend,
   schema,
-}: NodeAutocommitSingleStatementCandidate): boolean {
+}: Pick<
+  NodeAutocommitSingleStatementCandidate,
+  "backend" | "schema"
+>): boolean {
   return supportsNodeInsertProjectionRequirements(backend, {
     embedding: schemaHasEmbeddingFields(schema),
     fulltext: getSearchableFields(schema).length > 0,
@@ -214,8 +217,38 @@ export function recordedAutocommitForNodeCreate(
       hasOneLocalUniqueConstraint(candidate)) &&
     candidate.disjointKindCount === 0 &&
     (!ownsProjections(candidate) || candidate.idGenerated) &&
-    canProjectInsertedNode(candidate);
+    canProjectWrittenNode(candidate);
   return isOneStatement ? autocommit : undefined;
+}
+
+export type NodeUpdateAutocommitCandidate = Pick<
+  NodeAutocommitSingleStatementCandidate,
+  "backend" | "schemaVersion" | "historyEnabled" | "schema"
+> &
+  Readonly<{
+    /** Whether the update replaces props alone, on a live row. */
+    replacesPropsOnly: boolean;
+  }>;
+
+/**
+ * How a history store's node update may commit its row and its history in one
+ * statement, after a read outside any transaction. Whether it does depends on
+ * the row it reads: the write session declines a change that moves a uniqueness
+ * claim or removes an embedding, and the statement one whose row is no longer
+ * the one that was read. A moved validity window needs the reads and refusals
+ * of the transactional path.
+ */
+export function recordedAutocommitForNodeUpdate(
+  candidate: NodeUpdateAutocommitCandidate,
+): RecordedAutocommit | undefined {
+  const mayBeOneStatement =
+    candidate.historyEnabled &&
+    candidate.schemaVersion !== undefined &&
+    candidate.replacesPropsOnly &&
+    canProjectWrittenNode(candidate);
+  return mayBeOneStatement ?
+      recordedAutocommitOf(candidate.backend)
+    : undefined;
 }
 
 /**
@@ -283,7 +316,7 @@ export function isAutocommitSingleStatementWrite(
         (candidate.uniqueConstraintCount === 0 ||
           claimsInAutocommitInsert(candidate)) &&
         (ownsProjections(candidate) ?
-          canProjectInsertedNode(candidate)
+          canProjectWrittenNode(candidate)
         : candidate.backend.insertNodeWithSchemaFence !== undefined)
       );
     }

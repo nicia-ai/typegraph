@@ -293,6 +293,7 @@ import {
   canFuseSchemaFenceInFirstWrite,
   isAutocommitSingleStatementWrite,
   recordedAutocommitForNodeCreate,
+  recordedAutocommitForNodeUpdate,
 } from "./autocommit-single-statement";
 import {
   cascadedPartReferences,
@@ -7048,6 +7049,18 @@ async function writeNodeRowMovingWindowEnd<G extends GraphDef, T>(
   }
 }
 
+/** Whether an update replaces a live row's props and states nothing else. */
+function replacesPropsOnly({
+  input,
+  clearDeleted,
+}: Pick<NodeUpsertUpdateBatchEntry, "input" | "clearDeleted">): boolean {
+  return (
+    !clearDeleted &&
+    input.validFrom === undefined &&
+    !nodeWriteMovesWindowEnd(input)
+  );
+}
+
 function resolveAtomicNodeUpdateExecutor<G extends GraphDef>(
   ctx: NodeOperationContext<G>,
   entries: readonly NodeUpsertUpdateBatchEntry[],
@@ -7058,13 +7071,7 @@ function resolveAtomicNodeUpdateExecutor<G extends GraphDef>(
   const distinctIds = new Set(entries.map((entry) => entry.input.id));
   if (
     distinctIds.size !== entries.length ||
-    entries.some(
-      (entry) =>
-        entry.clearDeleted ||
-        entry.input.validFrom !== undefined ||
-        entry.input.validTo !== undefined ||
-        entry.input.clearValidTo === true,
-    )
+    !entries.every((entry) => replacesPropsOnly(entry))
   ) {
     return;
   }
@@ -7133,32 +7140,89 @@ export async function executeNodeUpdate<G extends GraphDef>(
       writeResultAlwaysChanges,
     );
   }
+  const recordedAutocommit = recordedAutocommitForNodeUpdate({
+    backend,
+    schemaVersion: ctx.schemaVersion,
+    historyEnabled: ctx.historyEnabled,
+    schema: getNodeRegistration(ctx.graph, input.kind).type.schema,
+    replacesPropsOnly: replacesPropsOnly(atomicEntry),
+  });
   return executeWriteProgram(
     nodeWritePlanContext(ctx),
-    { kind: "managed", entry, opContext },
+    recordedAutocommit === undefined ?
+      { kind: "managed", entry, opContext }
+    : {
+        kind: "autocommit",
+        entry: recordedAutocommit.root,
+        transactional: entry,
+        opContext,
+      },
     nodeBatchWritePlan(
       nodeUpdateConstraintProbes(ctx, [atomicEntry]),
       nodeUpdateTouchesIdentity(input, options?.clearDeleted === true) &&
         nodeRequiresIdentityLock(ctx),
     ),
     executeNodeUpdateRows<G>,
-    { ctx, input, options },
+    { ctx, input, options, recordedAutocommit },
     { didWrite: writeResultAlwaysChanges },
   );
 }
 
+/**
+ * Reads the row outside any transaction and replaces it in the statement that
+ * records the change. A row that is not there, and whatever the statement does
+ * not carry or finds changed, is left to a transaction, which decides from what
+ * is current.
+ */
+async function recordNodeUpdate<G extends GraphDef>(
+  ctx: NodeOperationContext<G>,
+  input: UpsertUpdateNodeInput,
+  { session, target, frame }: WriteAttempt<"node">,
+  autocommit: RecordedAutocommit,
+): Promise<Node> {
+  const existing = await target.getNode(ctx.graphId, input.kind, input.id);
+  if (!isLiveNodeRowPresent(existing)) {
+    throw new AutocommitWriteRequiresTransaction();
+  }
+  const { work } = await prepareNodeUpdate(
+    ctx,
+    input,
+    target,
+    undefined,
+    existing,
+  );
+  const revised = await session.reviseRecordedNode(
+    work,
+    {
+      graphId: ctx.graphId,
+      expectedVersion: requireDefined(ctx.schemaVersion),
+    },
+    autocommit,
+  );
+  if (revised === undefined) throw new AutocommitWriteRequiresTransaction();
+  memoizeLeasedSchemaFence(ctx, frame);
+  return rowToNode(revised);
+}
+
 async function executeNodeUpdateRows<G extends GraphDef>(
-  { session, target, lock, frame }: WriteAttempt<"node">,
+  attempt: WriteAttempt<"node">,
   {
     ctx,
     input,
     options,
+    recordedAutocommit,
   }: Readonly<{
     ctx: NodeOperationContext<G>;
     input: UpsertUpdateNodeInput;
     options: Readonly<{ clearDeleted?: boolean }> | undefined;
+    /** How a history store's statement records the update. */
+    recordedAutocommit: RecordedAutocommit | undefined;
   }>,
 ): Promise<Node> {
+  const { session, target, lock, frame, transactionMode } = attempt;
+  if (recordedAutocommit !== undefined && transactionMode === "none") {
+    return recordNodeUpdate(ctx, input, attempt, recordedAutocommit);
+  }
   const restoring = options?.clearDeleted === true;
   if (restoring) {
     await assertRestoredRequiredPartsAttached(

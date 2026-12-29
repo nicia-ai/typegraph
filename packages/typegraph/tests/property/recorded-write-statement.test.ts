@@ -11,8 +11,8 @@ import { describe, expect, it } from "vitest";
 import type {
   RecordedEdgeCreateInput,
   RecordedNodeCreateInput,
-} from "../../src/backend/capabilities/recorded-create";
-import { createRecordedCreateStatements } from "../../src/backend/drizzle/operations/recorded-create";
+} from "../../src/backend/capabilities/recorded-write";
+import { createRecordedWriteStatements } from "../../src/backend/drizzle/operations/recorded-write";
 import { NODE_ROW_LOCK_CLAUSES } from "../../src/backend/drizzle/operations/strategy";
 import { createPostgresTables } from "../../src/backend/drizzle/schema/postgres";
 import type { NodeInsertProjection } from "../../src/backend/types";
@@ -22,15 +22,16 @@ import { tsvectorStrategy } from "../../src/query/dialect/fulltext-strategy";
 import { pgvectorStrategy } from "../../src/query/dialect/vector/pgvector-strategy";
 import { sql, type SqlFragment } from "../../src/query/sql-fragment";
 import {
-  createRecordedCreateProgram,
-  type RecordedCreateShape,
+  createRecordedWriteProgram,
+  type RecordedWriteShape,
 } from "../../src/store/recorded-capture/commit-statements";
 import { requireDefined } from "../../src/utils/presence";
 
 const dialect = new PgDialect();
 const tables = createPostgresTables();
 
-const PLAIN_NODE: RecordedCreateShape = {
+const PLAIN_NODE: RecordedWriteShape = {
+  action: "create",
   entity: "node",
   claims: false,
   projections: 0,
@@ -40,12 +41,12 @@ function createProgram(
   graphId: string,
   retainAnchor: boolean,
   admitted: SqlFragment,
-  creates: RecordedCreateShape = PLAIN_NODE,
+  writes: RecordedWriteShape = PLAIN_NODE,
 ) {
-  return createRecordedCreateProgram(createSqlSchema(), "postgres", {
+  return createRecordedWriteProgram(createSqlSchema(), "postgres", {
     graphId,
     retainAnchor,
-    creates,
+    writes,
     locks: {
       graph: sql`graph_lock(${graphId})`,
       clock: sql`clock_lock(${graphId})`,
@@ -71,13 +72,17 @@ const MAX_PROJECTIONS = 3;
 const PROJECTING = Array.from({ length: MAX_PROJECTIONS + 1 }, (_, count) =>
   [false, true].map((claims) =>
     createProgram("first", true, sql`TRUE`, {
+      action: "create",
       entity: "node",
       claims,
       projections: count,
     }),
   ),
 );
-const edgeProgram = createProgram("first", true, sql`TRUE`, { entity: "edge" });
+const edgeProgram = createProgram("first", true, sql`TRUE`, {
+  action: "create",
+  entity: "edge",
+});
 
 const text = fc.string({ unit: "grapheme", maxLength: 12 });
 const claim = fc.record({ axis: text, constraintName: text, key: text });
@@ -154,7 +159,7 @@ const edgeInput: fc.Arbitrary<RecordedEdgeCreateInput> = fc
   }));
 
 function createStatements() {
-  return createRecordedCreateStatements(
+  return createRecordedWriteStatements(
     tables,
     (query) => dialect.sqlToQuery(query),
     NODE_ROW_LOCK_CLAUSES.postgres.edgeEndpoint,

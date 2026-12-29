@@ -2,7 +2,7 @@ import { RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE } from "../../backend/advi
 import { recordedRevisionOriginsMembers } from "../../backend/capabilities/bind";
 import { type RECORDED_REVISION_ORIGINS } from "../../backend/capabilities/bundle-registry";
 import { resolveRecordedCommitExecution } from "../../backend/capabilities/recorded-commit";
-import type { RecordedCreateProgram } from "../../backend/capabilities/recorded-create";
+import type { RecordedWriteProgram } from "../../backend/capabilities/recorded-write";
 import { type BundleVerdictOf } from "../../backend/capabilities/resolve";
 import {
   readCommittedPredicate,
@@ -72,14 +72,14 @@ import {
 import { recordedAnchorOwner } from "../recorded-anchor-origin";
 import {
   clockAdvanceStatement,
-  createRecordedCreateProgram,
+  createRecordedWriteProgram,
   type EmbeddedClockLock,
   NO_COMMIT_ENTRIES,
   RECORDED_MIN_REVISION,
   RECORDED_MIN_TIME,
   type RecordedCommitEntries,
   recordedCommitStatement,
-  type RecordedCreateShape,
+  type RecordedWriteShape,
   retainAnchorStatement,
 } from "./commit-statements";
 import {
@@ -1719,24 +1719,29 @@ export function allocateRecordedCommit(
   );
 }
 
-export type RecordedCreatePrograms = Readonly<{
-  /** Built once for each shape a kind of the graph asks for. */
-  node: (
-    shape: Readonly<{ claims: boolean; projections: number }>,
-  ) => RecordedCreateProgram;
-  edge: RecordedCreateProgram;
-}>;
+/** Built once for each shape a kind of the graph asks for. */
+export type RecordedWritePrograms = (
+  writes: RecordedWriteShape,
+) => RecordedWriteProgram;
+
+function writeShapeKey(writes: RecordedWriteShape): string {
+  const counts =
+    writes.entity === "edge" ? []
+    : writes.action === "create" ? [writes.claims, writes.projections]
+    : [writes.projections];
+  return [writes.action, writes.entity, ...counts].join(":");
+}
 
 /**
- * The programs of the creates on `root` that commit themselves with their
- * history (`../../backend/capabilities/recorded-create`), when the engine can
+ * The programs of the writes on `root` that commit themselves with their
+ * history (`../../backend/capabilities/recorded-write`), when the engine can
  * fuse a recorded commit and its fence is a lock an expression can take.
  */
-export function recordedCreateProgramsFor(
+export function recordedWriteProgramsFor(
   root: GraphBackend,
   schema: SqlSchema,
   graphId: string,
-): RecordedCreatePrograms | undefined {
+): RecordedWritePrograms | undefined {
   if (!commitsRecordedRowsWithClock(root)) return undefined;
   const plan = resolveWriteFencePlan(root);
   if (plan.kind !== "lock") return undefined;
@@ -1762,18 +1767,16 @@ export function recordedCreateProgramsFor(
     },
     retainAnchor: root.capabilities.recordedAnchorLookup === true,
   };
-  const program = (creates: RecordedCreateShape) =>
-    createRecordedCreateProgram(schema, root.dialect, { ...graph, creates });
-  const nodePrograms = new Map<string, RecordedCreateProgram>();
-  return {
-    node: ({ claims, projections }) => {
-      const key = `${claims}:${projections}`;
-      const known = nodePrograms.get(key);
-      if (known !== undefined) return known;
-      const built = program({ entity: "node", claims, projections });
-      nodePrograms.set(key, built);
-      return built;
-    },
-    edge: program({ entity: "edge" }),
+  const programs = new Map<string, RecordedWriteProgram>();
+  return (writes) => {
+    const key = writeShapeKey(writes);
+    const known = programs.get(key);
+    if (known !== undefined) return known;
+    const built = createRecordedWriteProgram(schema, root.dialect, {
+      ...graph,
+      writes,
+    });
+    programs.set(key, built);
+    return built;
   };
 }

@@ -112,7 +112,7 @@ function create(props: DocumentProps, id?: Step["id"]): Step {
 }
 
 function isFused(text: string): boolean {
-  return text.includes('"inserted_node"');
+  return text.includes('"written_node"');
 }
 
 describe("recorded autocommit create with search and embedding rows", () => {

@@ -370,7 +370,7 @@ import {
   type EngineOperationsContext,
   resolveSchemaProvisioning,
 } from "./engine/profile";
-import { bindRecordedCreateFactory } from "./engine/recorded-create-factory";
+import { bindRecordedWriteFactory } from "./engine/recorded-write-factory";
 import { holdBindingMembers } from "./engine/root-call-admission";
 import {
   adoptedHandleDispatch,
@@ -443,7 +443,7 @@ import {
   tryAdvisoryLockExpression,
   tryAdvisoryLockSingleExpression,
 } from "./postgres-fence-sql";
-import { createPostgresRecordedCreates } from "./postgres-recorded-create";
+import { createPostgresRecordedWrites } from "./postgres-recorded-write";
 import { revisionChangeTriggerName } from "./revision-change-trigger-name";
 import {
   createPostgresTables as buildPostgresTables,
@@ -3822,8 +3822,8 @@ function buildPostgresEngineProfileInternal(
   // serialize its statements, but it cannot attest that the transaction was
   // opened under TypeGraph's schema-fence protocol.
   if (transactionScoped) return profile;
-  bindRecordedCreateFactory(profile, ({ execution, contributions }) =>
-    createPostgresRecordedCreates({
+  bindRecordedWriteFactory(profile, ({ execution, contributions }) =>
+    createPostgresRecordedWrites({
       tables,
       compile: compileStatement,
       execution,

@@ -76,7 +76,7 @@ const HOLDER_PROBE =
   /AND NOT EXISTS \(\s*SELECT\s+"recorded_claim_wanted"[\s\S]*?(?=FOR SHARE)/;
 
 function isFused(text: string): boolean {
-  return text.includes('"inserted_node"');
+  return text.includes('"written_node"');
 }
 
 /** The id a refused create had generated, which its error names. */
@@ -234,7 +234,7 @@ describe("recorded autocommit create with a uniqueness claim", () => {
         text
           .replace(HOLDER_PROBE, "")
           .replace(
-            /("nodes_opened" AS[\s\S]*FROM )"inserted_node"/,
+            /("nodes_opened" AS[\s\S]*FROM )"written_node"/,
             '$1"claimed_node"',
           ),
     ],

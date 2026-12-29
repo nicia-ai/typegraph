@@ -102,7 +102,7 @@ const CREATE: Step = {
 };
 
 function isFused(text: string): boolean {
-  return text.includes('"inserted_edge"');
+  return text.includes('"written_edge"');
 }
 
 describe("recorded autocommit create of an edge", () => {
@@ -251,10 +251,10 @@ describe("recorded autocommit create of an edge", () => {
       [CREATE],
       (text: string) =>
         text
-          .replace('"inserted_edge".from_id', '"inserted_edge".to_id')
+          .replace('"written_edge".from_id', '"written_edge".to_id')
           .replace(
-            /("inserted_edge"\.to_kind, )"inserted_edge"\.to_id/,
-            '$1"inserted_edge".from_id',
+            /("written_edge"\.to_kind, )"written_edge"\.to_id/,
+            '$1"written_edge".from_id',
           ),
     ],
   ] as const)(

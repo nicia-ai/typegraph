@@ -21,7 +21,7 @@ import {
 } from "../../capabilities/atomic-mutation-program";
 import { registerAtomicSqlProgram } from "../../capabilities/atomic-sql-program";
 import { markBundledRootAutocommitEligible } from "../../capabilities/autocommit-single-statement";
-import { registerRecordedCreate } from "../../capabilities/recorded-create";
+import { registerRecordedWrite } from "../../capabilities/recorded-write";
 import { markSchemaFencedInsertEligibleUnderFence } from "../../capabilities/schema-fenced-insert";
 import {
   markFirstPartyFactory,
@@ -34,7 +34,7 @@ import {
 } from "../../types";
 import type { ContributionMaterializer } from "../contribution-materializations";
 import type { SqlExecutionAdapter } from "../execution/types";
-import { recordedCreateFactoryOf } from "./recorded-create-factory";
+import { recordedWriteFactoryOf } from "./recorded-write-factory";
 
 export type ApplyEngineMarksDeps = Readonly<{
   /**
@@ -73,12 +73,12 @@ export function applyEngineMarks<TTx>(
   markSchemaFencedInsertEligibleUnderFence(backend, deps.fencePlan);
   if (deps.autocommit.singleStatementDurable) {
     markBundledRootAutocommitEligible(backend);
-    const recordedCreate = recordedCreateFactoryOf(deps.profile);
-    if (recordedCreate !== undefined) {
+    const recordedWrite = recordedWriteFactoryOf(deps.profile);
+    if (recordedWrite !== undefined) {
       const { execution, contributions } = deps;
-      registerRecordedCreate(
+      registerRecordedWrite(
         backend,
-        recordedCreate({ execution, contributions }),
+        recordedWrite({ execution, contributions }),
       );
     }
   }
