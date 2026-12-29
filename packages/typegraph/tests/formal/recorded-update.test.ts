@@ -615,7 +615,11 @@ async function exercise(
         await observeState();
         return;
       }
-      default: {
+      case "transaction":
+      case "recreate":
+      case "foreign":
+      case "replace":
+      case "removal": {
         return startWriter(move);
       }
     }

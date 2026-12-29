@@ -207,6 +207,11 @@ const MUTANTS: readonly MutantExpectation[] = [
     config: "LockOrderRecordedWriters.cfg",
   },
   {
+    mutant: "autocommit-clock-before-its-row",
+    rule: "an update that records its history in one statement locks its row before the clock",
+    config: "LockOrderRecordedEdges.cfg",
+  },
+  {
     mutant: "autocommit-endpoints-in-input-order",
     rule: "an edge that records its history in one statement locks its endpoints in (kind, id) order",
     config: "LockOrderRecordedEdges.cfg",

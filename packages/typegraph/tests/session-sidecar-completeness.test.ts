@@ -1044,7 +1044,7 @@ describe("write session sidecar completeness", () => {
             created.push(params.id);
             return Promise.resolve(undefined);
           },
-          updateNode: () => Promise.reject(new Error("not a node")),
+          reviseNode: () => Promise.reject(new Error("not a node")),
         };
         const context: HookedWritePlanContext = {
           ...writeContext(raw),
@@ -1114,7 +1114,7 @@ describe("write session sidecar completeness", () => {
             return Promise.resolve(raw.insertNode(params));
           },
           createEdge: () => Promise.reject(new Error("not an edge")),
-          updateNode: () => Promise.reject(new Error("not an update")),
+          reviseNode: () => Promise.reject(new Error("not an update")),
         };
         const context: HookedWritePlanContext = {
           ...writeContext(raw),
@@ -1173,7 +1173,7 @@ describe("write session sidecar completeness", () => {
         isAvailable: () => true,
         createNode: () => Promise.reject(new Error("not a create")),
         createEdge: () => Promise.reject(new Error("not an edge")),
-        updateNode: (params, _fence, projections) => {
+        reviseNode: (params, _fence, projections) => {
           expect(params).toMatchObject({
             expectedVersion: row.version,
             expectedProps: rowPropsToJsonText(row.props),

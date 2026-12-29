@@ -95,9 +95,9 @@ import {
 } from "../claims/edge-claims";
 import {
   checkUniquenessConstraints,
+  keepsEveryNodeClaim,
   type NodeClaimItem,
   type NodeClaimTransition,
-  keepsEveryNodeClaim,
   type NodeCreateClaimPlan,
   planNodeCreateClaims,
   refuseNodeCreateClaimError,
@@ -1106,7 +1106,7 @@ class WriteFrameSession implements WriteSession, WriteAttempt<"mixed"> {
     ) {
       return;
     }
-    return autocommit.updateNode(
+    return autocommit.reviseNode(
       {
         graphId,
         kind,

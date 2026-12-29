@@ -1,5 +1,5 @@
 /**
- * The executor of creates that record history in their own statement
+ * The executor of writes that record history in their own statement
  * (`../../capabilities/recorded-write`), as a bundled profile supplies
  * it. Bound to the exact profile object a bundled builder returned, not a field
  * of the public profile type: a custom or derived profile could otherwise state

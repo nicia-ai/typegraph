@@ -286,13 +286,13 @@ RecordedNodeCreate ==
   << SchemaShare("g2") >> \o RecordedPositions
     \o << TableLock("nodes", RowExclusive), UniqueKey("nodes", "g2 x"),
           TableLock("recorded_nodes", RowExclusive), RecordedClock("g2") >>
-(* A create that commits itself and its history: one statement, so all of  *)
-(* its table locks are held before the first wait, the full-text table's    *)
-(* among them (see SearchNodeCreate). Its id can be one that others name    *)
-(* too, so it takes its row before the clock, as they do.                   *)
-RecordedAutocommitCreate(graph, id) ==
-  LET row == UniqueKey("nodes", id)
-  IN << TableLock("nodes", RowExclusive), TableLock("node_fulltext", RowExclusive),
+(* A node write that commits itself and its history: one statement, so all *)
+(* of its table locks are held before the first wait, the full-text table's*)
+(* among them (see SearchNodeCreate). A create can name an id that others  *)
+(* name too, and an update waits for whoever writes its row, so both take   *)
+(* the row before the clock, as the others do.                              *)
+RecordedAutocommitNodeWrite(graph, row) ==
+     << TableLock("nodes", RowExclusive), TableLock("node_fulltext", RowExclusive),
         TableLock("recorded_nodes", RowExclusive), SchemaShare(graph) >>
        \o CASE Mutant = "autocommit-clock-before-graph-write" ->
                  << RecordedClock(graph), GraphWrite(graph), row >>
@@ -328,6 +328,10 @@ LiveRevisionWrite ==
 LiveRevisionCreate ==
   << SchemaShare("g2"), TableLock("nodes", RowExclusive),
      UniqueKey("nodes", "g2 x"), RecordedClock("g2") >>
+(* The same store in g1, updating a row that a history store wants.        *)
+LiveRevisionUpdate ==
+  << SchemaShare("g1"), TableLock("nodes", RowExclusive),
+     RowLock("nodes", "n1", ForNoKeyUpdate), RecordedClock("g1") >>
 
 (* The schema commit that first enables identity: it drains node writers   *)
 (* with a SHARE lock while it holds the schema row.                        *)
@@ -415,8 +419,9 @@ FamilyNames ==
     "NodeSoftDeleteBatch",
     "EdgeBatchDescending", "EdgeBatchAscending", "EdgeBatchSplit", "RecordedNodeCreate",
     "RecordedAutocommitCreate", "RecordedAutocommitCreateOther",
-    "RecordedAutocommitEdgeCreate",
+    "RecordedAutocommitUpdate", "RecordedAutocommitEdgeCreate",
     "RecordedNodeDelete", "LiveRevisionWrite", "LiveRevisionCreate",
+    "LiveRevisionUpdate",
     "IdentityEnablement", "ProvenanceClaim",
     "ProvenanceClaimOther", "Clear", "ClaimedNodeBatch", "ClaimedNodeBatchContender",
     "ClaimedNodeSingleton", "ClaimedNodeCallback", "ClaimedNodeDisjoint",
@@ -439,12 +444,17 @@ Program(family) ==
     [] family = "EdgeBatchAscending" -> EdgeBatchAscending
     [] family = "EdgeBatchSplit" -> EdgeBatchSplit
     [] family = "RecordedNodeCreate" -> RecordedNodeCreate
-    [] family = "RecordedAutocommitCreate" -> RecordedAutocommitCreate("g2", "g2 x")
-    [] family = "RecordedAutocommitCreateOther" -> RecordedAutocommitCreate("g1", "g1 x")
+    [] family = "RecordedAutocommitCreate" ->
+         RecordedAutocommitNodeWrite("g2", UniqueKey("nodes", "g2 x"))
+    [] family = "RecordedAutocommitCreateOther" ->
+         RecordedAutocommitNodeWrite("g1", UniqueKey("nodes", "g1 x"))
+    [] family = "RecordedAutocommitUpdate" ->
+         RecordedAutocommitNodeWrite("g1", RowLock("nodes", "n1", ForNoKeyUpdate))
     [] family = "RecordedAutocommitEdgeCreate" -> RecordedAutocommitEdgeCreate
     [] family = "RecordedNodeDelete" -> RecordedNodeDelete
     [] family = "LiveRevisionWrite" -> LiveRevisionWrite
     [] family = "LiveRevisionCreate" -> LiveRevisionCreate
+    [] family = "LiveRevisionUpdate" -> LiveRevisionUpdate
     [] family = "IdentityEnablement" -> IdentityEnablement
     [] family = "ProvenanceClaim" -> ProvenanceClaim("g2")
     [] family = "ProvenanceClaimOther" -> ProvenanceClaim("g1")

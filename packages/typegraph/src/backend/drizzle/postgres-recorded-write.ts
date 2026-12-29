@@ -1,12 +1,10 @@
-import type { SQL } from "drizzle-orm";
-
 import { StoreNotInitializedError } from "../../errors";
 import { requireDefined } from "../../utils/presence";
 import { isRefusedStatementError } from "../../utils/sql-errors";
 import type {
-  RecordedWriteExecutor,
   RecordedNodeCreateInput,
   RecordedNodeUpdateInput,
+  RecordedWriteExecutor,
 } from "../capabilities/recorded-write";
 import { nowIso } from "../row-mappers";
 import type { EdgeRow, NodeRow } from "../types";
@@ -22,6 +20,8 @@ import {
   readRecordedWriteReply,
 } from "./operations/recorded-write";
 import type { RowLockClause, Tables } from "./operations/shared";
+
+type Statement = Parameters<SqlExecutionAdapter["execute"]>[0];
 
 /** The PostgreSQL executor of writes that record history in one statement. */
 export function createPostgresRecordedWrites(
@@ -53,7 +53,7 @@ export function createPostgresRecordedWrites(
   let journaled = false;
 
   async function write<Row>(
-    query: Parameters<SqlExecutionAdapter["execute"]>[0],
+    query: Statement,
     toRow: (row: Record<string, unknown>) => Row,
   ): Promise<Row | undefined> {
     const [replied] = await execution.execute<Record<string, unknown>>(query);
@@ -70,7 +70,7 @@ export function createPostgresRecordedWrites(
    */
   async function writeProjectedNode(
     { params, projections }: RecordedNodeCreateInput | RecordedNodeUpdateInput,
-    statement: () => SQL,
+    statement: () => Statement,
   ): Promise<NodeRow | undefined> {
     if (projections.length === 0) return write(statement(), toNodeRow);
     try {
@@ -95,7 +95,7 @@ export function createPostgresRecordedWrites(
     createNode: (input) =>
       writeProjectedNode(input, () => statements.node(input, nowIso())),
     createEdge: (input) => write(statements.edge(input, nowIso()), toEdgeRow),
-    updateNode: (input) =>
+    reviseNode: (input) =>
       writeProjectedNode(input, () => statements.nodeUpdate(input, nowIso())),
   };
 }

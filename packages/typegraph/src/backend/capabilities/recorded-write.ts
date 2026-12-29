@@ -140,7 +140,7 @@ export type RecordedWriteExecutor = Readonly<{
   /** These resolve to no row exactly when the statement declined, writing nothing. */
   createNode: (input: RecordedNodeCreateInput) => Promise<NodeRow | undefined>;
   createEdge: (input: RecordedEdgeCreateInput) => Promise<EdgeRow | undefined>;
-  updateNode: (input: RecordedNodeUpdateInput) => Promise<NodeRow | undefined>;
+  reviseNode: (input: RecordedNodeUpdateInput) => Promise<NodeRow | undefined>;
 }>;
 
 const EXECUTORS = nativeTransactionRegistry.recordedWriteExecutors;

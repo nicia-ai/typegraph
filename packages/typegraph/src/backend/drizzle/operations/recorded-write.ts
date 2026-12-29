@@ -13,13 +13,13 @@ import {
 } from "../../../query/sql-fragment";
 import { requireDefined } from "../../../utils/presence";
 import {
+  type RecordedEdgeCreateInput,
+  type RecordedNodeCreateInput,
+  type RecordedNodeUpdateInput,
   type RecordedWriteClaimRelations,
   type RecordedWriteProgram,
   type RecordedWriteProjectionRelations,
   type RecordedWriteValues,
-  type RecordedEdgeCreateInput,
-  type RecordedNodeCreateInput,
-  type RecordedNodeUpdateInput,
 } from "../../capabilities/recorded-write";
 import {
   REVISION_JOURNAL_ENTITY,

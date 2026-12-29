@@ -8,9 +8,9 @@
  * capture backend.
  */
 import {
-  recordedWriteExecutor,
   type RecordedNodeCreateClaim,
   type RecordedNodeUpdateParams,
+  recordedWriteExecutor,
 } from "../../backend/capabilities/recorded-write";
 import type {
   EdgeRow,
@@ -45,7 +45,7 @@ export type RecordedAutocommit = Readonly<{
     params: InsertEdgeParams,
     schemaFence: SchemaWriteFenceParams,
   ) => Promise<EdgeRow | undefined>;
-  updateNode: (
+  reviseNode: (
     params: RecordedNodeUpdateParams,
     schemaFence: SchemaWriteFenceParams,
     projections: readonly NodeInsertProjection[],
@@ -111,10 +111,10 @@ export function bindRecordedAutocommit(
           program: programs({ action: "create", entity: "edge" }),
         }),
       ),
-    updateNode: (params, schemaFence, projections) =>
+    reviseNode: (params, schemaFence, projections) =>
       settle(
         "node",
-        executor.updateNode({
+        executor.reviseNode({
           params,
           schemaFence,
           historyId: generateId(),
