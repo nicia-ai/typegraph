@@ -61,9 +61,7 @@ const LOCK_TABLE_MODE_CLAUSE = {
 
 /** Modes supported by the PostgreSQL writer-drain table-lock helper. */
 export type PostgresTableDrainMode =
-  | "share"
-  | "share-row-exclusive"
-  | "exclusive";
+  "share" | "share-row-exclusive" | "exclusive" | "access-exclusive";
 
 /**
  * `hashtext($key)` for a string key, or the bare integer literal for the
@@ -157,7 +155,7 @@ export function postgresTableLockSql(
 
 /**
  * Relation-level writer drain for bundled PostgreSQL lifecycle operations
- * (`clear()`, provenance sidecar claim, etc.).
+ * (`clear()`, provenance sidecar claim, the drop of a search table, etc.).
  *
  * With `nowait: true` (used on bundled wait-mode PostgreSQL for multi-table
  * drains and single-table zero-lock probe steps), contention surfaces

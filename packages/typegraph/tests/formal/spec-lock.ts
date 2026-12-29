@@ -59,11 +59,14 @@ export const SPEC_SOURCES = {
   // These files own the modeled lock decisions directly: the shared `(kind, id)`
   // node-row lock order, the batched and single-edge endpoint locking SQL, the
   // table-lock modes and NOWAIT, the schema row taken before the graph-write
-  // lock, the provenance claim's table-drain site, and when the schema row
+  // lock, the provenance claim's table-drain site, the lock a fulltext rebuild
+  // and a removal's vector drop take on a search table, and when the schema row
   // rides inside a write's first INSERT, and where a recorded commit takes the
   // clock lock among its history rows. The node-claim scenario also models
   // when a create acquires its absent node ID and uniqueness claim.
   LockOrder: [
+    "src/backend/schema-clear-fence.ts",
+    "src/backend/drizzle/contribution-materializations.ts",
     "src/backend/drizzle/operation-backend-core.ts",
     "src/backend/capabilities/node-row-lock-plan.ts",
     "src/backend/drizzle/operations/atomic-node-claims.ts",
@@ -76,6 +79,7 @@ export const SPEC_SOURCES = {
     "src/backend/drizzle/postgres-schema-write-fence.ts",
     "src/graph-merge/provenance-store.ts",
     "src/identity/service-read.ts",
+    "src/store/materialize-removals.ts",
     "src/store/operations/autocommit-single-statement.ts",
     "src/store/recorded-capture/clock.ts",
     "src/store/recorded-capture/commit-statements.ts",

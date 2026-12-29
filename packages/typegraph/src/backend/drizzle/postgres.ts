@@ -968,6 +968,23 @@ async function assertCallerSessionInAllocationSchema(
 }
 
 /**
+ * Leads the search path of `transaction`, one this backend opened, with the
+ * allocation schema for the rest of that transaction, whose end ends it.
+ */
+async function pinAllocationSearchPath(
+  transaction: AnyPgTransaction,
+  schema: string,
+  adapterOptions: PostgresExecutionAdapterOptions | undefined,
+): Promise<void> {
+  const pinned = createTransactionHandleAdapter(transaction, adapterOptions);
+  await withTransactionLocalSettings(
+    { execute: (query) => pinned.execute(query) },
+    "transaction",
+    (settings) => settings.set(allocationSearchPath(schema)),
+  );
+}
+
+/**
  * Builds this dialect's `catalog` probes bound to one execution session —
  * the profile's own connection for the root backend, or a transaction's
  * pinned client for a transaction-scoped backend, via `db` and
@@ -1996,7 +2013,11 @@ function buildPostgresEngineProfileInternal(
       return;
     }
     await openPostgresEngineTransaction(db, async (transaction) => {
-      await pinAllocationSearchPath(transaction, allocationSchema);
+      await pinAllocationSearchPath(
+        transaction,
+        allocationSchema,
+        adapterOptions,
+      );
       await transactionHandleDispatch(transaction).execute(statement);
     });
   }
@@ -2019,23 +2040,7 @@ function buildPostgresEngineProfileInternal(
       );
       return;
     }
-    await pinAllocationSearchPath(tx, allocationSchema);
-  }
-
-  /**
-   * Leads the search path of `transaction`, one this backend opened, with the
-   * allocation schema for the rest of that transaction, whose end ends it.
-   */
-  async function pinAllocationSearchPath(
-    transaction: AnyPgTransaction,
-    schema: string,
-  ): Promise<void> {
-    const pinned = createTransactionHandleAdapter(transaction, adapterOptions);
-    await withTransactionLocalSettings(
-      { execute: (query) => pinned.execute(query) },
-      "transaction",
-      (settings) => settings.set(allocationSearchPath(schema)),
-    );
+    await pinAllocationSearchPath(tx, allocationSchema, adapterOptions);
   }
 
   function executeUnpinnedDdl(ddl: string): Promise<void> {
@@ -4340,6 +4345,7 @@ function createPostgresOperationHelpers(
 ): PostgresOperationHelpers {
   const {
     adapterOptions,
+    allocationSchema,
     tableNames,
     vectorStrategy,
     iterativeScanProbe,
@@ -4719,8 +4725,23 @@ function createPostgresOperationHelpers(
    * table in `mode` until the active writer commits or rolls back, then
    * immediately returns and releases the table lock so the caller can retry
    * cleanly.
+   *
+   * A table that another session drops meanwhile is no longer contended: the
+   * wait is over, and the caller's next attempt reads what exists.
    */
   async function waitForContendedTableDrain(
+    rootDatabase: AnyPgDatabase,
+    drainTables: readonly string[],
+    mode: PostgresTableDrainMode,
+  ): Promise<void> {
+    try {
+      await waitForContendedTable(rootDatabase, drainTables, mode);
+    } catch (error) {
+      if (!isMissingTableError(error)) throw error;
+    }
+  }
+
+  async function waitForContendedTable(
     rootDatabase: AnyPgDatabase,
     drainTables: readonly string[],
     mode: PostgresTableDrainMode,
@@ -4728,6 +4749,15 @@ function createPostgresOperationHelpers(
     await openPostgresEngineTransaction(
       rootDatabase,
       async (waitTx) => {
+        // The contended table is the allocation's, whatever path the pooled
+        // connection carries: a schema write pins its session the same way.
+        if (allocationSchema !== undefined) {
+          await pinAllocationSearchPath(
+            waitTx,
+            allocationSchema,
+            adapterOptions,
+          );
+        }
         const waitHandle = postgresNativeHandle(waitTx, undefined);
         const waitSession = createPostgresTransactionSession(
           waitTx,
@@ -4851,7 +4881,8 @@ function createPostgresOperationHelpers(
 
   /**
    * Shared nonblocking table-drain implementation for bundled PostgreSQL
-   * operations (`clear()` and the provenance sidecar claim).
+   * operations (`clear()`, the provenance sidecar claim, identity enablement
+   * and the drop of a search table).
    *
    * Callers uphold their own upfront capability contract before entering this
    * helper: `lockSchemaVersionForClear` runs {@link assertClearTableDrainSupported}
@@ -4861,10 +4892,11 @@ function createPostgresOperationHelpers(
    * profiles keep the portable blocking `FenceSql.lockTables` claim path).
    *
    * Runs `LOCK TABLE <tables> IN <mode> NOWAIT` behind the caller's admitted
-   * savepoint so a refusal (`55P03`) immediately rolls back any earlier table
-   * lock acquired in the multi-table statement and surfaces a retryable
-   * {@link TransactionConflictError} marked for the zero-lock waiter retry
-   * loop. Optimistic `commit-time` profiles run the blocking table lock
+   * savepoint (or directly, when a refusal ends the caller's transaction: see
+   * `drainStorageForDrop`) so a refusal (`55P03`) immediately rolls back any
+   * earlier table lock acquired in the multi-table statement and surfaces a
+   * retryable {@link TransactionConflictError} marked for the zero-lock waiter
+   * retry loop. Optimistic `commit-time` profiles run the blocking table lock
    * without `NOWAIT` (using `postgresTableDrainSql` when `useBundledNowait` is
    * true, or `FenceSql.lockTables` with `optimisticFallbackMode` otherwise).
    */

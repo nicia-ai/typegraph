@@ -132,6 +132,7 @@ function createRefusingMaterializer(
     fulltextTableName: FULLTEXT_TABLE,
     vectorStrategy: undefined,
     execDdl,
+    execute: () => Promise.resolve([]),
     ensureMarkerTable: () => Promise.resolve(),
     getMarkers: (graphId) =>
       Promise.resolve(

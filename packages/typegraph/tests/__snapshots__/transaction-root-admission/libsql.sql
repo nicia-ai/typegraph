@@ -203,8 +203,8 @@ CREATE TABLE IF NOT EXISTS "tra_contribution_materializations" ( "graph_id" TEXT
 select "graph_id", "logical_name", "owner", "table_name", "signature", "materialized_at", "last_attempted_at", "last_error" from "tra_contribution_materializations" where "tra_contribution_materializations"."graph_id" = ?
 select "graph_id", "logical_name", "owner", "table_name", "signature", "materialized_at", "last_attempted_at", "last_error" from "tra_contribution_materializations" where "tra_contribution_materializations"."graph_id" = ?
 SELECT name AS table_name FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?
-savepoint sp0
 SELECT DISTINCT "graph_id" FROM "tra_fulltext" WHERE "graph_id" <> ? LIMIT ?
+savepoint sp0
 SELECT DISTINCT "graph_id" FROM "tra_fulltext" WHERE "graph_id" <> ? LIMIT ?
 DROP TABLE IF EXISTS "tra_fulltext";
 CREATE VIRTUAL TABLE IF NOT EXISTS "tra_fulltext" USING fts5( graph_id UNINDEXED, node_kind UNINDEXED, node_id UNINDEXED, language UNINDEXED, updated_at UNINDEXED, content, tokenize='porter unicode61 remove_diacritics 2' );

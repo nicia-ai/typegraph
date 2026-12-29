@@ -38,6 +38,7 @@ import {
   asCompiledReadRowsSql,
   asCompiledRowsSql,
   asCompiledStatementSql,
+  type CompiledRowsSql,
 } from "../../query/sql-intent";
 import { sortedReplacer } from "../../schema/canonical";
 import { sha256Hex } from "../../utils/hash";
@@ -55,6 +56,11 @@ import {
   type WriteFenceTarget,
 } from "../capabilities/write-fence";
 import { formatPostgresTimestamp, nowIso } from "../row-mappers";
+import {
+  drainStorageForDrop,
+  runWithTableDrainRetry,
+  type TableDrainParams,
+} from "../schema-clear-fence";
 import {
   DEPLOYMENT_CONTRIBUTION_GRAPH_ID,
   type StrategyTableContribution,
@@ -649,6 +655,8 @@ export type ContributionMaterializerDeps = Readonly<{
   vectorStrategy: VectorStrategy | undefined;
   /** Run one raw DDL statement (dialect's `execute`/`run` of `sql.raw`). */
   execDdl: (statement: string) => Promise<void>;
+  /** Run one read outside any transaction of the materializer's own. */
+  execute: <TRow>(query: CompiledRowsSql) => Promise<readonly TRow[]>;
   /** Idempotently create the `contribution_materializations` table. */
   ensureMarkerTable: () => Promise<void>;
   /** Read every contribution marker for one graph in a single query. */
@@ -908,6 +916,8 @@ export function contributionRebuildSupported(
  * database. See `lockContributionDdl`.
  */
 const CONTRIBUTION_DDL_LOCK_KEY = "typegraph:contribution-ddl";
+
+const REBUILD_CONTRIBUTION_OPERATION = "store.rebuildContribution()";
 
 /**
  * How many other graph ids a refusal names. The probe only has to decide
@@ -2052,9 +2062,8 @@ export function createContributionMaterializer(
    */
   async function lockContributionDdl(
     tx: SchemaWriteTransactionBackend,
+    fence: ReturnType<typeof requireContributionDdlFence>,
   ): Promise<void> {
-    const plan = resolveWriteFencePlan(deps.fenceTarget);
-    const fence = requireWriteFence(plan, "contribution DDL", "keyed");
     switch (fence.kind) {
       case "lock":
       case "row": {
@@ -2093,21 +2102,29 @@ export function createContributionMaterializer(
    * decision's resource — a writer that committed first is visible to the
    * re-probe (each statement takes a fresh snapshot; the fence sets no
    * isolation level, so it runs at the session default of READ COMMITTED),
-   * and one that has not committed blocks until this rebuild does.
+   * and one that has not committed refuses the lock.
+   *
+   * It refuses rather than waits because this transaction holds the graph's
+   * schema row, and a one-statement create of this graph holds the fulltext
+   * table while it waits for that row (`specs/LockOrder.tla`,
+   * `FulltextRebuildRecreate`). `rebuildContribution` rolls back, waits for
+   * the table with no lock held, and runs the whole attempt again. A profile
+   * without the bundled drain keeps the portable blocking lock.
    *
    * Taken only on the path that may drop, and only after the contribution
    * advisory lock. The graph-scoped path needs nothing: its
    * `DELETE ... WHERE graph_id` touches only rows this graph owns and is
    * transactional, so it must not make every other graph's writers wait.
    *
-   * Same shape as `lockPostgresTrustedImportTables`. SQLite has no relation
-   * lock and needs none: `BEGIN IMMEDIATE` took the database's single writer
-   * slot when the fence opened, so probe, drop and refill already run with
-   * every other writer excluded.
+   * SQLite has no relation lock and needs none: `BEGIN IMMEDIATE` took the
+   * database's single writer slot when the fence opened, so probe, drop and
+   * refill already run with every other writer excluded.
    */
   async function lockSharedFulltextTable(
     tx: SchemaWriteTransactionBackend,
-    tableName: string,
+    graphId: string,
+    tables: readonly string[],
+    onDrainWaiter: TableDrainParams["onDrainWaiter"],
   ): Promise<void> {
     const plan = resolveWriteFencePlan(deps.fenceTarget);
     const fence = requireWriteFence(
@@ -2124,12 +2141,19 @@ export function createContributionMaterializer(
           // statement.
           return;
         }
+        const siteName = "lockSharedFulltextTable";
+        const drained = await drainStorageForDrop(tx, {
+          plan: fence,
+          graphId,
+          tables,
+          operation: REBUILD_CONTRIBUTION_OPERATION,
+          siteName,
+          onDrainWaiter,
+        });
+        if (drained) return;
         await tx.executeStatement(
           asCompiledStatementSql(
-            requireFenceLockTables(fence, "lockSharedFulltextTable")(
-              [tableName],
-              "access-exclusive",
-            ),
+            requireFenceLockTables(fence, siteName)(tables, "access-exclusive"),
           ),
         );
         return;
@@ -2150,16 +2174,16 @@ export function createContributionMaterializer(
   }
 
   /**
-   * Graph ids other than `graphId` with rows in the shared fulltext table.
-   * Read inside the rebuild's transaction so the verdict cannot change
-   * between the check and the teardown it authorizes.
+   * Graph ids other than `graphId` with rows in the shared fulltext table. A
+   * verdict that authorizes a drop must be read on the rebuild's transaction,
+   * under {@link lockSharedFulltextTable}.
    */
   async function readForeignGraphIds(
-    tx: SchemaWriteTransactionBackend,
+    reader: Pick<ContributionMaterializerDeps, "execute">,
     tableName: string,
     graphId: string,
   ): Promise<readonly string[]> {
-    const rows = await tx.execute<Readonly<{ graph_id: unknown }>>(
+    const rows = await reader.execute<Readonly<{ graph_id: unknown }>>(
       asCompiledReadRowsSql(
         buildForeignFulltextGraphProbe(
           tableName,
@@ -2169,6 +2193,15 @@ export function createContributionMaterializer(
       ),
     );
     return rows.map((row) => String(row.graph_id));
+  }
+
+  /**
+   * The fence {@link lockContributionDdl} takes. Resolved before a rebuild
+   * sends any statement, so an unfenced backend refuses with nothing done.
+   */
+  function requireContributionDdlFence() {
+    const plan = resolveWriteFencePlan(deps.fenceTarget);
+    return requireWriteFence(plan, "contribution DDL", "keyed");
   }
 
   async function rebuildContribution(
@@ -2215,14 +2248,18 @@ export function createContributionMaterializer(
       });
     }
 
-    // One attempt: resolves `stamps`, this graph's durable `markers`, and
-    // `sharedTableExisted` fresh, then runs the fenced rebuild against them.
-    // All three moved INSIDE this closure (rather than read once, above)
-    // because under the `"optimistic-retry"` tier the whole attempt below
-    // is replayed on a commit-time conflict — a stale read taken before a
-    // rolled-back attempt's retry would drive the second attempt's DDL and
-    // stamps off state a committed writer may have already changed.
-    const attempt = async (): Promise<
+    const contributionDdlFence = requireContributionDdlFence();
+
+    // One attempt: resolves `stamps`, this graph's durable `markers`, and what
+    // the shared table holds fresh, then runs the fenced rebuild against them.
+    // All of it is read INSIDE this closure (rather than once, above) because
+    // the whole attempt is replayed: on a commit-time conflict under the
+    // `"optimistic-retry"` tier, and after a refused table lock on PostgreSQL.
+    // A read taken before a rolled-back attempt would drive the next one's DDL
+    // and stamps off state a committed writer may have already changed.
+    const attempt = async (
+      onDrainWaiter: NonNullable<TableDrainParams["onDrainWaiter"]>,
+    ): Promise<
       Readonly<{
         rebuilt: ContributionRebuildResult;
         stamps: readonly ResolvedContribution[];
@@ -2246,6 +2283,39 @@ export function createContributionMaterializer(
       );
       const sharedTable = deps.fulltextTableName;
       const sharedTableExisted = await deps.tableExists(sharedTable);
+      const staleStamp = stamps.find(
+        ({ key, signature }) =>
+          diagnoseContribution(
+            markers.get(key),
+            signature,
+            sharedTableExisted,
+          ) === "stale",
+      );
+
+      // The first of two probes, unlocked and cheap: another graph's rows keep
+      // this rebuild off the relation lock. Acting on that verdict without
+      // exclusion is safe, since keeping the table destroys nothing whether or
+      // not the other graph's rows are still there.
+      const unlockedForeignGraphIds =
+        sharedTableExisted ?
+          await readForeignGraphIds(deps, sharedTable, graphId)
+        : [];
+      const mayRecreate =
+        sharedTableExisted && unlockedForeignGraphIds.length === 0;
+
+      // Storage that is kept still gets its `createDdl`, for an index somebody
+      // dropped. It runs here, one autocommit statement at a time, and not
+      // inside the fence: `CREATE INDEX IF NOT EXISTS` locks the table against
+      // writers even when the index exists. Under the fence that lock would
+      // wait for a create that waits for this graph's schema row, and would
+      // then stop every graph's fulltext writers until the refill commits.
+      if (sharedTableExisted && !mayRecreate && staleStamp === undefined) {
+        for (const { contribution } of stamps) {
+          for (const statement of contribution.createDdl) {
+            await deps.execDdl(statement);
+          }
+        }
+      }
 
       const rebuilt = await fence(graphId, async (tx) => {
         const record = tx.recordContributionMaterialization;
@@ -2264,7 +2334,7 @@ export function createContributionMaterializer(
 
         // Database-scoped, because what follows may be database-global DDL
         // that the per-graph fence does not serialize at all.
-        await lockContributionDdl(tx);
+        await lockContributionDdl(tx, contributionDdlFence);
 
         // The decision this whole path turns on: `dropDdl` is a `DROP TABLE`
         // on ONE physical table that holds every graph's fulltext rows, so
@@ -2278,63 +2348,55 @@ export function createContributionMaterializer(
         // nothing to tear down, and a table that appeared between the
         // pre-fence catalog probe and this lock would belong to whoever
         // created it. Recreating from `createDdl` and clearing this graph's
-        // rows serves that state without betting on the probe.
-        const unlockedForeignGraphIds =
-          sharedTableExisted ?
-            await readForeignGraphIds(tx, sharedTable, graphId)
-          : [];
-        // Two probes, deliberately. The first is unlocked and cheap, and its
-        // only job is to keep the common case off the relation lock: a
-        // "another graph has rows" verdict can only become MORE true while
-        // this transaction runs, since nothing here deletes another graph's
-        // rows, so acting on it without exclusion is safe. The drop verdict
-        // is the unsafe direction — a writer committing after an unlocked
-        // probe would be destroyed by the drop that probe authorized — so it
-        // is never acted on until it has been re-established while holding
-        // ACCESS EXCLUSIVE. A verdict that flips under the lock loses the
-        // drop and keeps the lock, because PostgreSQL holds locks until
-        // commit: that rebuild then serializes fulltext writers for its
+        // rows serves that state without betting on the probe. Such a table
+        // can have writers by now, so its DDL needs the lock as well.
+        //
+        // The drop verdict is the unsafe direction: a writer committing after
+        // the unlocked probe would be destroyed by the drop that probe
+        // authorized. So it is never acted on until it has been re-established
+        // while holding ACCESS EXCLUSIVE. A verdict that flips under the lock
+        // loses the drop and keeps the lock, because PostgreSQL holds locks
+        // until commit: that rebuild then serializes fulltext writers for its
         // duration, which is the rare and safe direction to be wrong in.
-        const mayRecreate =
-          sharedTableExisted && unlockedForeignGraphIds.length === 0;
-        if (mayRecreate) await lockSharedFulltextTable(tx, sharedTable);
+        const changesStorage = mayRecreate || !sharedTableExisted;
+        if (
+          mayRecreate ||
+          (!sharedTableExisted && (await tx.tableExists(sharedTable)))
+        ) {
+          await lockSharedFulltextTable(
+            tx,
+            graphId,
+            [sharedTable],
+            onDrainWaiter,
+          );
+        }
         const foreignGraphIds =
           mayRecreate ?
             await readForeignGraphIds(tx, sharedTable, graphId)
           : unlockedForeignGraphIds;
         const recreateStorage = mayRecreate && foreignGraphIds.length === 0;
 
-        if (!recreateStorage) {
-          // `stale` means the physical table is at a shape the current
-          // declaration no longer produces, and the only repair for that is
-          // the drop this rebuild just declined to run. Deleting this graph's
-          // rows and re-stamping instead would publish the current signature
-          // over a shape nothing verified — precisely the blessing the drift
-          // guard exists to prevent. Refuse, before any DDL runs.
-          const staleStamp = stamps.find(
-            ({ key, signature }) =>
-              diagnoseContribution(
-                markers.get(key),
-                signature,
-                sharedTableExisted,
-              ) === "stale",
+        // `stale` means the physical table is at a shape the current
+        // declaration no longer produces, and the only repair for that is the
+        // drop this rebuild just declined to run. Deleting this graph's rows
+        // and re-stamping instead would publish the current signature over a
+        // shape nothing verified — precisely the blessing the drift guard
+        // exists to prevent. Refuse, before any DDL runs.
+        if (!recreateStorage && staleStamp !== undefined) {
+          throw new ContributionRebuildUnsupportedError(
+            "shared-storage-in-use",
+            {
+              graphId,
+              contribution: scope,
+              owner: staleStamp.contribution.owner,
+              logicalName: staleStamp.contribution.logicalName,
+              physicalName: staleStamp.contribution.tableName,
+              otherGraphIds: foreignGraphIds,
+            },
           );
-          if (staleStamp !== undefined) {
-            throw new ContributionRebuildUnsupportedError(
-              "shared-storage-in-use",
-              {
-                graphId,
-                contribution: scope,
-                owner: staleStamp.contribution.owner,
-                logicalName: staleStamp.contribution.logicalName,
-                physicalName: staleStamp.contribution.tableName,
-                otherGraphIds: foreignGraphIds,
-              },
-            );
-          }
         }
 
-        for (const { contribution } of stamps) {
+        for (const { contribution } of changesStorage ? stamps : []) {
           if (recreateStorage) {
             // `dropDdl` is present on every entry — the refusal above
             // rejected the whole rebuild otherwise.
@@ -2399,6 +2461,13 @@ export function createContributionMaterializer(
       return { rebuilt, stamps };
     };
 
+    const drainingAttempt = () =>
+      runWithTableDrainRetry(
+        REBUILD_CONTRIBUTION_OPERATION,
+        attempt,
+        deps.fenceTarget,
+      );
+
     // Retried as one unit under `"optimistic-retry"`: `deps.fenceTarget` is
     // the only backend reference this closure holds — the real backend
     // object `write-executor.ts`'s helpers read `capabilities.execution
@@ -2418,9 +2487,9 @@ export function createContributionMaterializer(
             attempts: OPTIMISTIC_RETRY_ATTEMPTS,
             target: deps.fenceTarget,
           },
-          attempt,
+          drainingAttempt,
         )
-      : await attempt();
+      : await drainingAttempt();
 
     // Only after the fence commits: a positive cache entry written for a
     // rebuild that rolled back would bless a shape that is not on disk.
@@ -2463,6 +2532,7 @@ export function createContributionMaterializer(
         // by the source materializer, even if a transaction backend exposes
         // an administrative member.
         execDdl: () => Promise.reject(transactionGateAdministrationError()),
+        execute: () => Promise.reject(transactionGateAdministrationError()),
         ensureMarkerTable: () =>
           Promise.reject(transactionGateAdministrationError()),
         evictParentVectorSlot: evictVectorSlot,
@@ -2545,6 +2615,7 @@ export async function ensureAdoptedVectorSlots(
     fulltextStrategy: deps.fulltextStrategy,
     fulltextTableName: deps.fulltextTableName,
     execDdl: (statement) => target.executeSchemaDdl(statement),
+    execute: (query) => target.execute(query),
     ensureMarkerTable: async () => {
       if (!(await target.tableExists(deps.markerTableName))) {
         throw new ConfigurationError(

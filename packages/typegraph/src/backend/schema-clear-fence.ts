@@ -26,13 +26,14 @@ import type { GraphBackend, GraphWriteFenceAcquisition } from "./types";
 /**
  * Maximum root retry attempts when a bundled wait-mode PostgreSQL `NOWAIT`
  * table drain hits contention (`55P03`), rolls back, waits zero-lock on the
- * contended relation, and retries. Shared by `store.clear()` and the
- * provenance sidecar claim.
+ * contended relation, and retries. Shared by every operation that drains
+ * through {@link runWithTableDrainRetry}.
  */
 export const MAX_TABLE_DRAIN_ATTEMPTS = 16;
 
 /** Table lock modes supported by {@link TableDrainRunner}. */
-type TableDrainMode = "share" | "share-row-exclusive" | "exclusive";
+type TableDrainMode =
+  "share" | "share-row-exclusive" | "exclusive" | "access-exclusive";
 
 /** Parameters for a transaction-scoped nonblocking PostgreSQL table drain. */
 export type TableDrainParams = Readonly<{
@@ -316,4 +317,46 @@ export function resolveTableDrain(
   target: object,
 ): TableDrainRunner | undefined {
   return resolveSchemaClearFence(target)?.drainTables;
+}
+
+const STORAGE_DROP_DRAIN_SAVEPOINT = "typegraph_storage_drop_drain";
+
+/**
+ * Takes `ACCESS EXCLUSIVE` on search tables that a schema write is about to
+ * drop, without waiting for a session that uses them.
+ *
+ * The schema write holds the graph's schema row. A session that holds one of
+ * the tables can be waiting for that row: a one-statement create locks its
+ * tables before its fence waits. `DROP TABLE` would wait for the table and
+ * close the cycle, so contention refuses here instead, and the caller's
+ * {@link runWithTableDrainRetry} rolls the schema write back, waits for the
+ * table with no lock held, and runs it again.
+ *
+ * The caller must let the refusal end the schema write. Its transaction (or,
+ * on a transaction the caller of TypeGraph owns, the savepoint the schema
+ * write runs in) is rolled back whole, so the lock needs no savepoint of its
+ * own.
+ *
+ * Returns `false`, having sent nothing, when `target` has no bundled drain.
+ */
+export async function drainStorageForDrop(
+  target: Readonly<{
+    executeStatement?:
+      ((statement: CompiledStatementSql) => Promise<void>) | undefined;
+  }>,
+  params: Pick<
+    TableDrainParams,
+    "plan" | "graphId" | "tables" | "operation" | "siteName" | "onDrainWaiter"
+  >,
+): Promise<boolean> {
+  const drainTables = resolveTableDrain(target);
+  if (drainTables === undefined) return false;
+  await drainTables({
+    ...params,
+    mode: "access-exclusive",
+    savepointName: STORAGE_DROP_DRAIN_SAVEPOINT,
+    runSavepoint: (_savepoint, scope) => scope(),
+    executeStatement: target.executeStatement,
+  });
+  return true;
 }

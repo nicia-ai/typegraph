@@ -683,13 +683,15 @@ await adminStore.rebuildContribution("fulltext");
 projection is one physical table holding every graph's rows keyed by
 `graph_id`, so the default teardown is the same
 `DELETE ... WHERE graph_id` that `clear()` issues — this graph's index
-content and nothing else — followed by the current `createDdl`, a refill
-from this graph's node rows, and the marker stamp, all in one transaction
-under the same per-graph fence as a schema commit. That path takes **no
-table lock at all**: the delete is transactional and touches only rows this
-graph owns, so it never makes another graph's writers wait. An interrupted
-rebuild rolls back to the state it started from rather than leaving storage
-attested but empty.
+content and nothing else — followed by a refill from this graph's node rows
+and the marker stamp, all in one transaction under the same per-graph fence
+as a schema commit. That transaction takes **no lock that blocks another
+graph's writers**: the delete touches only rows this graph owns. The current
+`createDdl`, which puts back a missing index, runs just before it, one
+statement at a time. On PostgreSQL its `CREATE INDEX IF NOT EXISTS` waits for
+the table's open write transactions and blocks new writes until it finishes,
+which is brief when the index exists. An interrupted rebuild rolls back to
+the state it started from rather than leaving storage attested but empty.
 
 It escalates to dropping and recreating that shared table only when the
 table holds no other graph's rows — the case where the drop takes nothing
@@ -723,10 +725,20 @@ lock, so the contribution DDL lock excludes other *rebuilds* and nothing
 else: a neighbouring graph's `INSERT` could commit between an unlocked
 probe and the drop, and be destroyed by a rebuild that had already decided
 it was alone. The sequence is therefore probe → `ACCESS EXCLUSIVE` →
-re-probe, and only the re-probe's verdict authorizes a drop. A verdict that
-flips under the lock loses the drop and keeps the lock (PostgreSQL holds
-locks until commit), which is the rare and safe direction to be wrong in.
-The cheap unlocked probe ahead of it exists only to keep the graph-scoped
+re-probe, and only the re-probe's verdict authorizes a drop.
+
+The bundled PostgreSQL backends take that lock with `NOWAIT`. The rebuild
+holds this graph's schema row by then, and a create holds the fulltext table
+while it waits for that row, so waiting for the table could deadlock. When
+another session has the table in use, the rebuild rolls back, waits for that
+session with no lock held, and starts again with a fresh probe. After 16
+attempts it throws a retryable `TransactionConflictError`. On a backend built
+over a transaction you own, it throws at the first refusal, because only you
+can end that transaction.
+
+A verdict that flips under the lock loses the drop and keeps the lock
+(PostgreSQL holds locks until commit), which is the rare and safe direction
+to be wrong in. The cheap unlocked probe ahead of it exists only to keep the graph-scoped
 path off the relation lock, and can only err toward keeping the table.
 
 The window blocks more than searches — every write to a kind with
