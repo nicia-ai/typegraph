@@ -232,12 +232,12 @@ CREATE TABLE IF NOT EXISTS "tra_contribution_materializations" ( "graph_id" TEXT
 select "graph_id", "logical_name", "owner", "table_name", "signature", "materialized_at", "last_attempted_at", "last_error" from "tra_contribution_materializations" where "tra_contribution_materializations"."graph_id" = $1
 select "graph_id", "logical_name", "owner", "table_name", "signature", "materialized_at", "last_attempted_at", "last_error" from "tra_contribution_materializations" where "tra_contribution_materializations"."graph_id" = $1
 SELECT c.relname AS table_name FROM pg_catalog.pg_class AS c WHERE c.relname = $1 AND c.relkind IN ('r', 'p', 'v', 'm', 'f') AND pg_catalog.pg_table_is_visible(c.oid) LIMIT 1
+SELECT DISTINCT "graph_id" FROM "tra_fulltext" WHERE "graph_id" <> $1 LIMIT $2
 savepoint sp1
 SELECT pg_advisory_xact_lock(hashtext($1)), current_setting('transaction_isolation') AS transaction_isolation
 SELECT "tra_schema_versions"."version" FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = $1 AND "tra_schema_versions"."is_active" = TRUE FOR UPDATE
 SELECT pg_advisory_xact_lock(hashtext($1), 0)
-SELECT DISTINCT "graph_id" FROM "tra_fulltext" WHERE "graph_id" <> $1 LIMIT $2
-LOCK TABLE "tra_fulltext" IN ACCESS EXCLUSIVE MODE
+LOCK TABLE "tra_fulltext" IN ACCESS EXCLUSIVE MODE NOWAIT
 SELECT DISTINCT "graph_id" FROM "tra_fulltext" WHERE "graph_id" <> $1 LIMIT $2
 DROP TABLE IF EXISTS "tra_fulltext";
 CREATE TABLE IF NOT EXISTS "tra_fulltext" ( "graph_id" TEXT NOT NULL, "node_kind" TEXT NOT NULL, "node_id" TEXT NOT NULL, "content" TEXT NOT NULL, "language" regconfig NOT NULL, "tsv" tsvector NOT NULL GENERATED ALWAYS AS (to_tsvector("language", "content")) STORED, "updated_at" TIMESTAMPTZ NOT NULL, PRIMARY KEY ("graph_id", "node_kind", "node_id") );
