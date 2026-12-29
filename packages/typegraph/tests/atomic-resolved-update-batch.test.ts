@@ -918,8 +918,8 @@ describe("atomic resolved update batches", () => {
     // widest D1-sized slot (14 nodes or 6 edges), so the shared chunk formula
     // cannot silently become too wide.
     expect(parameterCounts.slice(1, 4)).toEqual([73, 65, 18]);
-    expect(parameterCounts.slice(5, 8)).toEqual([62, 62, 9]);
-    expect(parameterCounts.slice(8)).toEqual([78, 66, 85, 65]);
+    expect(parameterCounts.slice(5, 8)).toEqual([60, 62, 9]);
+    expect(parameterCounts.slice(8)).toEqual([78, 66, 83, 65]);
     for (const parameterCount of parameterCounts) {
       expect(parameterCount).toBeLessThanOrEqual(100);
     }
