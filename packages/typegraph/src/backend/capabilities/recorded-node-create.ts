@@ -32,10 +32,6 @@ export type RecordedNodeCreateValues = Readonly<{
   historyId: string;
 }>;
 
-/**
- * Static SQL: every bound value is a placeholder, named in `constants` or in
- * {@link RecordedNodeCreateValues}.
- */
 /** What the backend names the relations of a uniqueness claim. */
 export type RecordedNodeCreateClaimRelations = Readonly<{
   /** The key the create asks for. */
@@ -52,6 +48,10 @@ export type RecordedNodeCreateClaimRelations = Readonly<{
   claimed: string;
 }>;
 
+/**
+ * Static SQL: every bound value is a placeholder, named in `constants` or in
+ * {@link RecordedNodeCreateValues}.
+ */
 export type RecordedNodeCreateProgram = Readonly<{
   /** Names the program's text. Two programs share a key only if they share it. */
   key: string;
