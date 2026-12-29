@@ -235,12 +235,15 @@ function recordedCommonCells<Row extends NodeRow | EdgeRow>() {
  * One recorded relation: its table, its columns in declaration order, and the
  * columns that name an entity beside `graph_id`. A node id is unique within
  * its kind; an edge or assertion id is unique within the graph.
+ * `indexedKeyColumns` are the columns the relation's `entity_idx` holds
+ * between `graph_id` and the revisions, which reach one entity's intervals.
  */
 export type RecordedRelation<Row> = Readonly<{
   name: "nodes" | "edges" | "identity";
   table: (schema: SqlSchema) => SqlFragment;
   columns: readonly (readonly [column: string, cell: RecordedCell<Row>])[];
   keyColumns: readonly ("kind" | "id")[];
+  indexedKeyColumns: readonly ("kind" | "id")[];
 }>;
 
 function recordedColumns<Row, Column extends string>(
@@ -258,6 +261,7 @@ export const RECORDED_NODES: RecordedRelation<NodeRow> = {
     version: imageCell((row) => row.version),
   }),
   keyColumns: ["kind", "id"],
+  indexedKeyColumns: ["kind", "id"],
 };
 
 export const RECORDED_EDGES: RecordedRelation<EdgeRow> = {
@@ -271,6 +275,7 @@ export const RECORDED_EDGES: RecordedRelation<EdgeRow> = {
     to_id: imageCell((row) => row.to_id),
   }),
   keyColumns: ["id"],
+  indexedKeyColumns: ["kind", "id"],
 };
 
 /**
@@ -300,6 +305,7 @@ export const RECORDED_IDENTITY_ASSERTIONS: RecordedRelation<IdentityAssertionSto
       ended_by_id: imageCell((row) => row.ended_by_id),
     }),
     keyColumns: ["id"],
+    indexedKeyColumns: ["id"],
   };
 
 export function recordedNodeChunkSize(target: OperationBackend): number {

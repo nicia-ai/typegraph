@@ -44,10 +44,19 @@ const Other = defineNode("Other", { schema: z.object({ label: z.string() }) });
 const links = defineEdge("links", {
   schema: z.object({ weight: z.number() }),
 });
+const cites = defineEdge("cites", {
+  schema: z.object({ weight: z.number() }),
+});
 const graph = defineGraph({
   id: GRAPH_ID,
-  nodes: { Item: { type: Item }, Other: { type: Other } },
-  edges: { links: { type: links, from: [Item], to: [Item] } },
+  nodes: {
+    Item: { type: Item, onDelete: "cascade" },
+    Other: { type: Other },
+  },
+  edges: {
+    links: { type: links, from: [Item], to: [Item] },
+    cites: { type: cites, from: [Item], to: [Item] },
+  },
   identity: { sameIdAcrossKinds: "ignore" },
 });
 
@@ -185,9 +194,27 @@ async function recordedState(run: RunSql): Promise<unknown> {
   };
 }
 
+/**
+ * Exactly the live rows, tombstones included, are recorded as open, each once
+ * and under its own kind. Both paths take what a transaction touched from the
+ * same place, so comparing them does not show a mistake made there.
+ */
+async function expectLiveRowsOpen(run: RunSql): Promise<void> {
+  for (const relation of ["nodes", "edges"]) {
+    const open = await run(
+      `SELECT kind, id, deleted_at IS NULL AS live FROM typegraph_recorded_${relation} WHERE recorded_to = 9007199254740991 ORDER BY kind, id`,
+    );
+    const live = await run(
+      `SELECT kind, id, deleted_at IS NULL AS live FROM typegraph_${relation} ORDER BY kind, id`,
+    );
+    expect(open).toEqual(live);
+  }
+}
+
 const NODE_IDS = ["a", "b", "c"] as const;
 const EDGE_IDS = ["e", "f"] as const;
 const text = fc.constantFrom("x", 'it\'s "quoted"', "$1 ? 🦊", String.raw`\n`);
+const edgeKind = fc.constantFrom("links" as const, "cites" as const);
 const nodeId = fc.constantFrom(...NODE_IDS);
 const edgeId = fc.constantFrom(...EDGE_IDS);
 
@@ -201,12 +228,14 @@ const operation = fc.oneof(
   fc.record({ op: fc.constant("purge"), id: nodeId }),
   fc.record({
     op: fc.constant("link"),
+    kind: edgeKind,
     id: edgeId,
     from: nodeId,
     to: nodeId,
     weight: fc.integer({ min: 0, max: 5 }),
   }),
   fc.record({ op: fc.constant("unlink"), id: edgeId }),
+  fc.record({ op: fc.constant("cut"), kind: edgeKind, id: edgeId }),
   fc.record({ op: fc.constant("same"), from: nodeId, to: nodeId }),
   fc.record({
     op: fc.constant("many"),
@@ -266,7 +295,7 @@ async function runSequence(
               return tx.nodes.Item.hardDelete(step.id as never);
             }
             case "link": {
-              return tx.edges.links.bulkUpsertById([
+              return tx.edges[step.kind].bulkUpsertById([
                 {
                   id: step.id as string,
                   from: { kind: "Item", id: step.from as string },
@@ -277,6 +306,9 @@ async function runSequence(
             }
             case "unlink": {
               return tx.edges.links.delete(step.id as never);
+            }
+            case "cut": {
+              return tx.edges[step.kind].hardDelete(step.id as never);
             }
             case "same": {
               return tx.identity.assertSame(
@@ -328,6 +360,7 @@ async function compareLevels(
   try {
     const portableOutcomes = await runSequence(portable, sequence);
     const fusedOutcomes = await runSequence(fused, sequence);
+    await expectLiveRowsOpen(portable.run);
     return {
       portable: {
         outcomes: portableOutcomes,
@@ -365,7 +398,7 @@ const COVERING_SEQUENCE = [
       { op: "put", id: "a", text: "x" },
       { op: "put", id: "b", text: "x" },
       { op: "putOther", id: "a", text: "x" },
-      { op: "link", id: "e", from: "a", to: "b", weight: 1 },
+      { op: "link", kind: "links", id: "e", from: "a", to: "b", weight: 1 },
       { op: "same", from: "a", to: "a" },
     ],
   },
@@ -373,7 +406,7 @@ const COVERING_SEQUENCE = [
     clockStep: 1,
     operations: [
       { op: "put", id: "a", text: String.raw`\n` },
-      { op: "link", id: "e", from: "a", to: "b", weight: 2 },
+      { op: "link", kind: "links", id: "e", from: "a", to: "b", weight: 2 },
     ],
   },
   { clockStep: 1, operations: [{ op: "unlink", id: "e" }] },
@@ -381,6 +414,14 @@ const COVERING_SEQUENCE = [
   { clockStep: 1, operations: [{ op: "put", id: "b", text: "x" }] },
   { clockStep: 1, operations: [{ op: "purge", id: "b" }] },
 ] as unknown as Transactions;
+
+function putStep(id: string) {
+  return { op: "put", id, text: "x" };
+}
+
+function linkStep(kind: "links" | "cites") {
+  return { op: "link", kind, id: "e", from: "a", to: "b", weight: 1 };
+}
 
 it("sends the separate statements when one would exceed the bind budget", async () => {
   const sequence = [
@@ -525,6 +566,35 @@ describe.each(["sqlite", "pglite"] as const)("%s", (engine) => {
     }
   }, 60_000);
 
+  it("closes the interval of an edge whose id comes back under another kind", async () => {
+    const cut = { op: "cut", kind: "links", id: "e" };
+    // A node's own hard delete removes its edges without naming their kind.
+    for (const removal of [[cut], [{ op: "purge", id: "a" }, putStep("a")]]) {
+      const sequence = [
+        {
+          clockStep: 1,
+          operations: [putStep("a"), putStep("b"), linkStep("links")],
+        },
+        { clockStep: 1, operations: [...removal, linkStep("cites")] },
+      ] as unknown as Transactions;
+      for (const level of LEVELS[engine]) {
+        const { portable, fused } = await compareLevels(
+          engine,
+          level,
+          sequence,
+        );
+        expect(portable.outcomes).toEqual(["committed", "committed"]);
+        expect(fused).toEqual(portable);
+        expect(portable.state).toMatchObject({
+          edges: [
+            { kind: "links", recorded_from: 1, recorded_to: 2 },
+            { kind: "cites", recorded_from: 2 },
+          ],
+        });
+      }
+    }
+  }, 60_000);
+
   it.each([
     ["an exhausted revision", "revision = 9007199254740990"],
     ["a revision past the sentinel", "revision = 9007199254740991"],
@@ -629,10 +699,7 @@ describe("one statement on PostgreSQL", () => {
     [
       "skips the close",
       (statement: string) =>
-        statement.replaceAll(
-          "AND stored.recorded_to =",
-          "AND stored.recorded_to <>",
-        ),
+        statement.replaceAll(/(AND \w+_last\.recorded_to) =/g, "$1 <>"),
     ],
     [
       "records every change as a create",

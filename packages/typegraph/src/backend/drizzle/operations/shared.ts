@@ -179,7 +179,7 @@ export function expectedValidFromPredicate(
  * out of it, so the same statement with the graph id inlined as a literal
  * would plan the graph-wide range again.
  *
- * History capture's `queryConnectedEdgeIds`
+ * History capture's `queryConnectedEdges`
  * (`store/recorded-capture/flush.ts`) selects the same edges as a portable
  * fragment and spells the predicate the same way; keep the two in step.
  *

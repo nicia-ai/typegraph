@@ -8,7 +8,7 @@
  * (`buildHardDeleteEdgesByNode`, run by `hardDelete`), the live-edge probe
  * inside the atomic node-delete batch
  * (`buildAtomicNodeDeleteBatchWithSchemaFence`), and history capture's
- * selection of the edges that hard delete removes (`queryConnectedEdgeIds`).
+ * selection of the edges that hard delete removes (`queryConnectedEdges`).
  * All three match `(from side) OR (to side)`. With the graph equality written once, outside the OR, SQLite
  * with no `sqlite_stat1` planned `typegraph_edges_to_idx (graph_id=?)`: a walk
  * of the graph's edges for every deleted node. The three states covered are a
@@ -18,7 +18,7 @@
  *
  * Revert check: restoring the shared `graph_id = ?` conjunct in
  * `edgeAtEitherEndpoint` fails the first two cases in the never-analyzed
- * state, and restoring it in `queryConnectedEdgeIds` fails the third.
+ * state, and restoring it in `queryConnectedEdges` fails the third.
  */
 import type Database from "better-sqlite3";
 import { sql } from "drizzle-orm";
@@ -49,7 +49,7 @@ import {
   enterOperation,
   openTransactionSession,
 } from "../../../src/store/operation-scope";
-import { queryConnectedEdgeIds } from "../../../src/store/recorded-capture/flush";
+import { queryConnectedEdges } from "../../../src/store/recorded-capture/flush";
 import { requireDefined } from "../../../src/utils/presence";
 
 const Item = defineNode("Item", { schema: z.object({ name: z.string() }) });
@@ -179,7 +179,7 @@ describe("edge lookups by endpoint on the SQLite delete path", () => {
           return Promise.resolve([]);
         },
       } as unknown as TransactionBackend;
-      await queryConnectedEdgeIds(
+      await queryConnectedEdges(
         enterOperation(openTransactionSession(recordingTarget)).backend,
         createSqlSchema(),
         {
