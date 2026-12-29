@@ -45,6 +45,11 @@
    was deleted meanwhile. A delete that records nothing takes no graph lock and
    meets the edge on that row lock, which is NodeDelete's subject.
 
+   A node can have search and embedding rows, which the statement writes from the
+   row it inserted, after its claim and before the clock. They are of an id that
+   was generated for it, so nobody else can hold or want them: they add no wait,
+   and stand or fall with the row. The model leaves them out.
+
    The order in which statements lock tables and rows is LockOrder's subject. *)
 EXTENDS Naturals
 CONSTANT Mutant

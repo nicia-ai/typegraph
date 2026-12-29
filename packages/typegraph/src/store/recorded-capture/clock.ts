@@ -1720,8 +1720,10 @@ export function allocateRecordedCommit(
 }
 
 export type RecordedCreatePrograms = Readonly<{
-  node: RecordedCreateProgram;
-  claimingNode: RecordedCreateProgram;
+  /** Built once for each shape a kind of the graph asks for. */
+  node: (
+    shape: Readonly<{ claims: boolean; projections: number }>,
+  ) => RecordedCreateProgram;
   edge: RecordedCreateProgram;
 }>;
 
@@ -1762,9 +1764,16 @@ export function recordedCreateProgramsFor(
   };
   const program = (creates: RecordedCreateShape) =>
     createRecordedCreateProgram(schema, root.dialect, { ...graph, creates });
+  const nodePrograms = new Map<string, RecordedCreateProgram>();
   return {
-    node: program({ entity: "node", claims: false }),
-    claimingNode: program({ entity: "node", claims: true }),
+    node: ({ claims, projections }) => {
+      const key = `${claims}:${projections}`;
+      const known = nodePrograms.get(key);
+      if (known !== undefined) return known;
+      const built = program({ entity: "node", claims, projections });
+      nodePrograms.set(key, built);
+      return built;
+    },
     edge: program({ entity: "edge" }),
   };
 }

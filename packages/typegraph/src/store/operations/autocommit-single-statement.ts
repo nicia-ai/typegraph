@@ -142,6 +142,26 @@ export function canFuseSchemaFenceInFirstWrite(
   }
 }
 
+/** Whether nodes of the kind have search or embedding rows beside their own. */
+function ownsProjections({
+  schema,
+}: NodeAutocommitSingleStatementCandidate): boolean {
+  return (
+    schemaHasEmbeddingFields(schema) || getSearchableFields(schema).length > 0
+  );
+}
+
+/** Whether the backend can write those rows from the one it inserted. */
+function canProjectInsertedNode({
+  backend,
+  schema,
+}: NodeAutocommitSingleStatementCandidate): boolean {
+  return supportsNodeInsertProjectionRequirements(backend, {
+    embedding: schemaHasEmbeddingFields(schema),
+    fulltext: getSearchableFields(schema).length > 0,
+  });
+}
+
 /** One constraint, which its own claim row decides without another read. */
 function hasOneLocalUniqueConstraint(
   candidate: NodeAutocommitSingleStatementCandidate,
@@ -164,8 +184,7 @@ function claimsInAutocommitInsert(
   return (
     hasOneLocalUniqueConstraint(candidate) &&
     candidate.backend.capabilities.atomicNodeInsertClaims === true &&
-    !schemaHasEmbeddingFields(candidate.schema) &&
-    getSearchableFields(candidate.schema).length === 0
+    !ownsProjections(candidate)
   );
 }
 
@@ -173,11 +192,13 @@ function claimsInAutocommitInsert(
  * How a history store's create commits its row and its history in the one
  * statement of `recorded-capture/autocommit`, when it can: over a capture
  * backend with an autocommit path, which only a bundled root has, and with
- * nothing to write beside it but one uniqueness claim. The id may be the
- * caller's own. The statement declines one that is taken, one whose earlier row
- * left an interval open, and a key another node holds. A caller that lost the
- * reply cannot tell whether the create was committed, as it cannot when it loses
- * the reply to a `COMMIT`.
+ * nothing to write beside it but one uniqueness claim and the search and
+ * embedding rows of its kind. The id may be the caller's own, unless the kind
+ * has such rows: an id that was used before can have left one behind, which the
+ * statement does not look for. The statement declines an id that is taken, one
+ * whose earlier row left an interval open, and a key another node holds. A
+ * caller that lost the reply cannot tell whether the create was committed, as it
+ * cannot when it loses the reply to a `COMMIT`.
  */
 export function recordedAutocommitForNodeCreate(
   candidate: NodeAutocommitSingleStatementCandidate,
@@ -192,8 +213,8 @@ export function recordedAutocommitForNodeCreate(
     (candidate.uniqueConstraintCount === 0 ||
       hasOneLocalUniqueConstraint(candidate)) &&
     candidate.disjointKindCount === 0 &&
-    !schemaHasEmbeddingFields(candidate.schema) &&
-    getSearchableFields(candidate.schema).length === 0;
+    (!ownsProjections(candidate) || candidate.idGenerated) &&
+    canProjectInsertedNode(candidate);
   return isOneStatement ? autocommit : undefined;
 }
 
@@ -261,14 +282,8 @@ export function isAutocommitSingleStatementWrite(
         candidate.disjointKindCount === 0 &&
         (candidate.uniqueConstraintCount === 0 ||
           claimsInAutocommitInsert(candidate)) &&
-        ((
-          schemaHasEmbeddingFields(candidate.schema) ||
-          getSearchableFields(candidate.schema).length > 0
-        ) ?
-          supportsNodeInsertProjectionRequirements(candidate.backend, {
-            embedding: schemaHasEmbeddingFields(candidate.schema),
-            fulltext: getSearchableFields(candidate.schema).length > 0,
-          })
+        (ownsProjections(candidate) ?
+          canProjectInsertedNode(candidate)
         : candidate.backend.insertNodeWithSchemaFence !== undefined)
       );
     }

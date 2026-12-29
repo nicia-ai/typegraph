@@ -287,11 +287,12 @@ RecordedNodeCreate ==
     \o << TableLock("nodes", RowExclusive), UniqueKey("nodes", "g2 x"),
           TableLock("recorded_nodes", RowExclusive), RecordedClock("g2") >>
 (* A create that commits itself and its history: one statement, so all of  *)
-(* its table locks are held before the first wait. Its id can be one that   *)
-(* others name too, so it takes its row before the clock, as they do.       *)
+(* its table locks are held before the first wait, the full-text table's    *)
+(* among them (see SearchNodeCreate). Its id can be one that others name    *)
+(* too, so it takes its row before the clock, as they do.                   *)
 RecordedAutocommitCreate(graph, id) ==
   LET row == UniqueKey("nodes", id)
-  IN << TableLock("nodes", RowExclusive),
+  IN << TableLock("nodes", RowExclusive), TableLock("node_fulltext", RowExclusive),
         TableLock("recorded_nodes", RowExclusive), SchemaShare(graph) >>
        \o CASE Mutant = "autocommit-clock-before-graph-write" ->
                  << RecordedClock(graph), GraphWrite(graph), row >>

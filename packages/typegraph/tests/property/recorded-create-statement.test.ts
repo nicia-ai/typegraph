@@ -15,18 +15,26 @@ import type {
 import { createRecordedCreateStatements } from "../../src/backend/drizzle/operations/recorded-create";
 import { NODE_ROW_LOCK_CLAUSES } from "../../src/backend/drizzle/operations/strategy";
 import { createPostgresTables } from "../../src/backend/drizzle/schema/postgres";
+import type { NodeInsertProjection } from "../../src/backend/types";
 import { CompilerInvariantError } from "../../src/errors";
 import { createSqlSchema } from "../../src/query/compiler/schema";
+import { tsvectorStrategy } from "../../src/query/dialect/fulltext-strategy";
+import { pgvectorStrategy } from "../../src/query/dialect/vector/pgvector-strategy";
 import { sql, type SqlFragment } from "../../src/query/sql-fragment";
 import {
   createRecordedCreateProgram,
   type RecordedCreateShape,
 } from "../../src/store/recorded-capture/commit-statements";
+import { requireDefined } from "../../src/utils/presence";
 
 const dialect = new PgDialect();
 const tables = createPostgresTables();
 
-const PLAIN_NODE: RecordedCreateShape = { entity: "node", claims: false };
+const PLAIN_NODE: RecordedCreateShape = {
+  entity: "node",
+  claims: false,
+  projections: 0,
+};
 
 function createProgram(
   graphId: string,
@@ -55,22 +63,60 @@ const PROGRAMS = [
   createProgram("second", true, sql`TRUE`),
 ];
 const claiming = createProgram("first", true, sql`TRUE`, {
-  entity: "node",
+  ...PLAIN_NODE,
   claims: true,
 });
+const MAX_PROJECTIONS = 3;
+/** By the number of projections, then without and with a claim. */
+const PROJECTING = Array.from({ length: MAX_PROJECTIONS + 1 }, (_, count) =>
+  [false, true].map((claims) =>
+    createProgram("first", true, sql`TRUE`, {
+      entity: "node",
+      claims,
+      projections: count,
+    }),
+  ),
+);
 const edgeProgram = createProgram("first", true, sql`TRUE`, { entity: "edge" });
 
 const text = fc.string({ unit: "grapheme", maxLength: 12 });
-/** A program with the claim it carries, if it carries one. */
+const claim = fc.record({ axis: text, constraintName: text, key: text });
+const projection: fc.Arbitrary<NodeInsertProjection> = fc.oneof(
+  fc.record({
+    kind: fc.constant("fulltext" as const),
+    action: fc.constant("upsert" as const),
+    content: text,
+    language: text,
+  }),
+  fc.constant({ kind: "fulltext", action: "delete" } as const),
+  fc.record({
+    kind: fc.constant("embedding" as const),
+    fieldPath: fc.constantFrom("title", "body"),
+    embedding: fc.array(fc.double({ noNaN: true, noDefaultInfinity: true })),
+    dimensions: fc.constantFrom(2, 3),
+    metric: fc.constantFrom("cosine" as const, "l2" as const),
+    indexType: fc.constantFrom("hnsw" as const, "none" as const),
+  }),
+);
+/** A program with the claim and the projections it carries. */
 const program = fc.oneof(
   fc.record({
     program: fc.constantFrom(...PROGRAMS),
     claim: fc.constant(undefined),
+    projections: fc.constant([]),
   }),
-  fc.record({
-    program: fc.constant(claiming),
-    claim: fc.record({ axis: text, constraintName: text, key: text }),
-  }),
+  fc
+    .tuple(
+      fc.option(claim, { nil: undefined }),
+      fc.array(projection, { maxLength: MAX_PROJECTIONS }),
+    )
+    .map(([owed, projections]) => ({
+      claim: owed,
+      projections,
+      program: requireDefined(
+        PROJECTING[projections.length]?.[owed === undefined ? 0 : 1],
+      ),
+    })),
 );
 const values = fc.record({
   historyId: text,
@@ -112,6 +158,11 @@ function createStatements() {
     tables,
     (query) => dialect.sqlToQuery(query),
     NODE_ROW_LOCK_CLAUSES.postgres.edgeEndpoint,
+    {
+      fulltextTableName: "node_fulltext",
+      fulltextStrategy: tsvectorStrategy,
+      vectorStrategy: pgvectorStrategy,
+    },
   );
 }
 
@@ -145,6 +196,7 @@ describe("the one-statement history create", () => {
     const statements = createStatements();
     const call = {
       claim: undefined,
+      projections: [],
       historyId: "history",
       schemaFence: { graphId: "first", expectedVersion: 1 },
       params: { graphId: "first", kind: "Note", id: "id", props: {} },
@@ -157,17 +209,22 @@ describe("the one-statement history create", () => {
     expect(compiled(cached)).not.toEqual(compiled(drizzleSql`${cached}`));
   });
 
-  it("refuses a claim its program does not carry, and a program without its claim", () => {
+  it("refuses what its program does not carry, and a program that is owed more", () => {
     const statements = createStatements();
     const call = {
       historyId: "history",
       schemaFence: { graphId: "first", expectedVersion: 1 },
       params: { graphId: "first", kind: "Note", id: "id", props: {} },
     };
-    const claim = { axis: "Note", constraintName: "title", key: "k" };
+    const owed = { axis: "Note", constraintName: "title", key: "k" };
+    const text = { kind: "fulltext", action: "delete" } as const;
+    const projecting = requireDefined(PROJECTING[1]?.[0]);
     for (const mismatched of [
-      { claim, program: admitting },
-      { claim: undefined, program: claiming },
+      { claim: owed, projections: [], program: admitting },
+      { claim: undefined, projections: [], program: claiming },
+      { claim: undefined, projections: [text], program: admitting },
+      { claim: undefined, projections: [], program: projecting },
+      { claim: undefined, projections: [text, text], program: projecting },
     ])
       expect(() => statements.node({ ...call, ...mismatched }, "now")).toThrow(
         CompilerInvariantError,

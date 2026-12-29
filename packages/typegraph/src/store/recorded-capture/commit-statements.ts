@@ -27,6 +27,7 @@ import {
 } from "../../query/sql-fragment";
 import { getOrCreateLru } from "../../utils/lru";
 import { createDataKeyedBag } from "../../utils/object";
+import { requireDefined } from "../../utils/presence";
 import { chooseRelationNames } from "../../utils/relation-names";
 import { isNotNullColumnViolation } from "../../utils/sql-errors";
 import {
@@ -743,6 +744,7 @@ const RECORDED_CREATE_RELATIONS = [
   "recorded_claim_wanted",
   "recorded_claim_input",
   "recorded_claim_holder",
+  "projected_node",
   "recorded_anchor",
   "nodes_opened",
   "edges_opened",
@@ -750,9 +752,13 @@ const RECORDED_CREATE_RELATIONS = [
 
 export type RecordedCreateEntity = "node" | "edge";
 
-/** What a program creates, and whether a node owes a uniqueness claim. */
+/**
+ * What a program creates, and for a node whether it owes a uniqueness claim and
+ * how many search and embedding rows it writes.
+ */
 export type RecordedCreateShape =
-  Readonly<{ entity: "node"; claims: boolean }> | Readonly<{ entity: "edge" }>;
+  | Readonly<{ entity: "node"; claims: boolean; projections: number }>
+  | Readonly<{ entity: "edge" }>;
 
 /** The locks a create that commits itself takes, and when it may take them. */
 export type RecordedCreateLocks = Readonly<{
@@ -857,7 +863,9 @@ export function isRecordedCreateWithoutRevision(
  * The clock advance re-reads its row; when that row is gone the statement fails
  * ({@link isRecordedCreateWithoutRevision}). A create that owes a uniqueness
  * claim makes it after its row, and goes on to the clock only as the key's
- * holder, so a claim refused by then fails the statement the same way.
+ * holder, so a claim refused by then fails the statement the same way. Search
+ * and embedding rows come last before the clock: they wait for nobody, and an
+ * index that is slow to maintain is not maintained under the clock's lock.
  *
  * It closes no interval, so it declines when its snapshot has an open one of the
  * id, which an unrecorded delete leaves behind.
@@ -874,11 +882,16 @@ export function createRecordedCreateProgram(
 ): RecordedCreateProgram {
   const { graphId, locks, retainAnchor, creates } = graph;
   const relation = creates.entity === "node" ? RECORDED_NODES : RECORDED_EDGES;
-  const claims = creates.entity === "node" && creates.claims;
-  const names = chooseRelationNames(
-    Object.values(schema.tables),
-    RECORDED_CREATE_RELATIONS,
+  const { claims, projections } =
+    creates.entity === "node" ? creates : { claims: false, projections: 0 };
+  const projectionNames = Array.from(
+    { length: projections },
+    (_, index) => `node_projection_${index}` as const,
   );
+  const names = chooseRelationNames(Object.values(schema.tables), [
+    ...RECORDED_CREATE_RELATIONS,
+    ...projectionNames,
+  ]);
   const fence = sql.identifier(names.schema_fence);
   const graphLock = sql.identifier(names.recorded_graph_lock);
   const clockLock = sql.identifier(names.recorded_clock_lock);
@@ -886,7 +899,11 @@ export function createRecordedCreateProgram(
   const insertedName =
     creates.entity === "node" ? names.inserted_node : names.inserted_edge;
   const inserted = sql.identifier(insertedName);
-  const settled = claims ? sql.identifier(names.claimed_node) : inserted;
+  const settled = sql.identifier(
+    projections > 0 ? names.projected_node
+    : claims ? names.claimed_node
+    : insertedName,
+  );
   const history = relation.table(schema);
   const boundGraphId = () => sql`${graphId}`;
   const lastEnd = lastIntervalEnd(history, boundGraphId);
@@ -971,6 +988,13 @@ export function createRecordedCreateProgram(
           input: names.recorded_claim_input,
           holder: names.recorded_claim_holder,
           claimed: names.claimed_node,
+        }
+      : undefined,
+    projections:
+      projections > 0 ?
+        {
+          written: projectionNames.map((name) => requireDefined(names[name])),
+          projected: names.projected_node,
         }
       : undefined,
     after,

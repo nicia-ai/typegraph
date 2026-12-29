@@ -194,7 +194,8 @@ Both fall when a fact is produced by the statement that already runs, never by s
   wait must come from the row an `UPDATE` follows to its latest version, not from a read in that statement.
   A commit that would bind more values than `capabilities.maxBindParameters` takes the separate statements.
 - **A plain create on a history store** commits its row and its history in one statement that takes the
-  schema fence, the graph lock, its row, its uniqueness claim if it owes one and the clock lock itself
+  schema fence, the graph lock, its row, its uniqueness claim if it owes one, its search and embedding rows,
+  and the clock lock itself
   (`recorded-capture/autocommit.ts`), so nobody waits for a client's round trip between them. It takes them in
   the order a transaction does: the clock comes after the row and the claim, whose id and key another
   transaction can hold. It declines, having written nothing, when the graph has no clock yet, the id is taken
@@ -203,6 +204,9 @@ Both fall when a fact is produced by the statement that already runs, never by s
   A statement that finds the clock gone, or its key taken while it waited, after it inserted its row must fail
   as a whole, which the `NOT NULL` revision of the interval it opens makes it do.
   Failing is kept for those races, because `pg`'s pool drops a connection on which a query failed.
+  Search and embedding rows are written before the clock is locked, so that an index that is slow to maintain
+  does not hold it. Only a create with a generated id writes them here: an id that was used before can have left
+  a search row behind, which the transaction removes. Storage that is not ready, or refuses a value, declines.
   `RecordedAutocommit.tla` specifies it.
 - **An atomic program** sends its write, its postimage assertion and its read of the rows as one statement
   where the engine can place a write inside a `WITH` (`operations/fused-program-statements.ts`). A program of

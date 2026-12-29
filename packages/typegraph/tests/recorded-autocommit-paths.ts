@@ -17,6 +17,7 @@ import type { GraphBackend } from "../src/backend/types";
 
 const COMPARED_RELATIONS = [
   "edges",
+  "node_fulltext",
   "node_uniques",
   "nodes",
   "recorded_edges",
@@ -25,6 +26,8 @@ const COMPARED_RELATIONS = [
   "recorded_clock",
   "revision_origins",
 ] as const;
+
+const NO_EMBEDDINGS = { embeddings: false } as const;
 
 export type RecordedPaths<
   Fused extends GraphDef,
@@ -52,8 +55,11 @@ export async function openRecordedPaths<
 >(
   fusedGraph: Fused,
   portableGraph: Portable,
+  { embeddings }: Readonly<{ embeddings: boolean }> = NO_EMBEDDINGS,
 ): Promise<RecordedPaths<Fused, Portable>> {
-  const { backend, client } = await createLocalPgliteBackend({ vector: false });
+  const { backend, client } = await createLocalPgliteBackend(
+    embeddings ? {} : { vector: false },
+  );
   let statements: string[] = [];
   let transactions = 0;
   let rewrite: ((text: string) => string) | undefined;

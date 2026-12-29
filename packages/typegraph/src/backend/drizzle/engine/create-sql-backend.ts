@@ -808,6 +808,7 @@ export function createSqlBackend<TTx>(
     fencePlan,
     autocommit: profile.autocommit,
     execution: profile.execution,
+    contributions: contributionMaterializer,
     atomicMutationPrograms: {
       createNodes: operations.executeAtomicNodeBatch,
       replaceNodes: operations.executeAtomicNodeReplacementBatch,
