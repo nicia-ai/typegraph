@@ -1,5 +1,5 @@
 /**
- * The one-statement history create is rendered once per program and validity
+ * A one-statement history write is rendered once per program and validity
  * shape and bound per call. What its builder returns for the call's own values
  * is its oracle, which is also what composing it into another query compiles.
  */
@@ -11,6 +11,7 @@ import { describe, expect, it } from "vitest";
 import type {
   RecordedEdgeCreateInput,
   RecordedNodeCreateInput,
+  RecordedNodeUpdateInput,
 } from "../../src/backend/capabilities/recorded-write";
 import { createRecordedWriteStatements } from "../../src/backend/drizzle/operations/recorded-write";
 import { NODE_ROW_LOCK_CLAUSES } from "../../src/backend/drizzle/operations/strategy";
@@ -78,6 +79,14 @@ const PROJECTING = Array.from({ length: MAX_PROJECTIONS + 1 }, (_, count) =>
       projections: count,
     }),
   ),
+);
+/** By the number of projections. */
+const UPDATING = Array.from({ length: MAX_PROJECTIONS + 1 }, (_, count) =>
+  createProgram("first", true, sql`TRUE`, {
+    action: "update",
+    entity: "node",
+    projections: count,
+  }),
 );
 const edgeProgram = createProgram("first", true, sql`TRUE`, {
   action: "create",
@@ -158,6 +167,22 @@ const edgeInput: fc.Arbitrary<RecordedEdgeCreateInput> = fc
     params: { ...bound.params, ...ends },
   }));
 
+const updateInput: fc.Arbitrary<RecordedNodeUpdateInput> = fc
+  .tuple(
+    fc.array(projection, { maxLength: MAX_PROJECTIONS }),
+    values,
+    fc.record({ expectedVersion: fc.nat(), expectedProps: text }),
+  )
+  .map(([projections, bound, expected]) => {
+    const { graphId, kind, id, props } = bound.params;
+    return {
+      ...bound,
+      projections,
+      program: requireDefined(UPDATING[projections.length]),
+      params: { graphId, kind, id, props, ...expected },
+    };
+  });
+
 function createStatements() {
   return createRecordedWriteStatements(
     tables,
@@ -176,7 +201,7 @@ function compiled(query: SQL) {
   return { text, params };
 }
 
-describe("the one-statement history create", () => {
+describe("a one-statement history write", () => {
   it("binds a cached statement as a fresh build of it", () => {
     const statements = createStatements();
     fc.assert(
@@ -192,6 +217,16 @@ describe("the one-statement history create", () => {
     fc.assert(
       fc.property(edgeInput, text, (value, timestamp) => {
         const cached = statements.edge(value, timestamp);
+        expect(compiled(cached)).toEqual(compiled(drizzleSql`${cached}`));
+      }),
+    );
+  });
+
+  it("binds a cached update as a fresh build of it", () => {
+    const statements = createStatements();
+    fc.assert(
+      fc.property(updateInput, text, (value, timestamp) => {
+        const cached = statements.nodeUpdate(value, timestamp);
         expect(compiled(cached)).toEqual(compiled(drizzleSql`${cached}`));
       }),
     );

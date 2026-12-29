@@ -1,8 +1,8 @@
 /**
- * A history store's create of a kind with searchable text or embeddings commits
- * its row, its search and embedding rows and its history in one statement. The
- * oracle is the same store over a decorated backend, whose creates open a
- * transaction, as every custom backend's do. Both run the same steps on one
+ * A history store's create or update of a kind with searchable text or
+ * embeddings commits its row, its search and embedding rows and its history in
+ * one statement. The oracle is the same store over a decorated backend, whose
+ * writes open a transaction, as every custom backend's do. Both run the same steps on one
  * database, each on a graph of its own, and their outcomes and everything they
  * store are compared.
  */
@@ -72,7 +72,10 @@ type Step = Readonly<{
   /** Absent for a create whose id the store generates. */
   id: (typeof IDS)[number] | undefined;
   props: DocumentProps;
+  /** Where an update ends the node's validity, when it does. */
+  validTo?: string | undefined;
 }>;
+const VALID_TO = "2999-01-01T00:00:00.000Z";
 const words = fc.constantFrom(undefined, "", "graphs run", "it's a $1");
 const coordinate = fc.constantFrom(-1.5, 0, 1e-7, 2);
 const step: fc.Arbitrary<Step> = fc.record({
@@ -80,7 +83,8 @@ const step: fc.Arbitrary<Step> = fc.record({
     "create",
     "create",
     "create",
-    "create",
+    "update",
+    "update",
     "update",
     "delete",
     "hardDelete",
@@ -97,6 +101,7 @@ const step: fc.Arbitrary<Step> = fc.record({
       }),
     })
     .map((props) => props as DocumentProps),
+  validTo: fc.constantFrom(undefined, undefined, undefined, VALID_TO),
 });
 
 const FULL: DocumentProps = {
@@ -111,11 +116,15 @@ function create(props: DocumentProps, id?: Step["id"]): Step {
   return { action: "create", id, props };
 }
 
+function update(props: DocumentProps, validTo?: string): Step {
+  return { action: "update", id: "d0", props, validTo };
+}
+
 function isFused(text: string): boolean {
   return text.includes('"written_node"');
 }
 
-describe("recorded autocommit create with search and embedding rows", () => {
+describe("recorded autocommit writes with search and embedding rows", () => {
   let paths: RecordedPaths<typeof fusedGraph, typeof portableGraph>;
 
   beforeEach(async () => {
@@ -139,7 +148,7 @@ describe("recorded autocommit create with search and embedding rows", () => {
 
   async function apply(
     store: DocumentStore,
-    { action, id, props }: Step,
+    { action, id, props, validTo }: Step,
     generated: string[],
   ): Promise<unknown> {
     const documents = store.nodes.Document;
@@ -154,7 +163,11 @@ describe("recorded autocommit create with search and embedding rows", () => {
         return { slug: node.slug, version: node.meta.version };
       }
       case "update": {
-        const node = await documents.update(nodeId, props);
+        const node = await documents.update(
+          nodeId,
+          props,
+          validTo === undefined ? {} : { validTo },
+        );
         return { slug: node.slug, version: node.meta.version };
       }
       case "delete": {
@@ -240,7 +253,7 @@ describe("recorded autocommit create with search and embedding rows", () => {
     return [await run(paths.fused, steps), await run(paths.portable, steps)];
   }
 
-  it("leaves and reports what a create in a transaction does", async () => {
+  it("leaves and reports what a transaction does", async () => {
     await fc.assert(
       fc.asyncProperty(
         fc.array(step, { minLength: 1, maxLength: 5 }),
@@ -315,6 +328,78 @@ describe("recorded autocommit create with search and embedding rows", () => {
       fused.nodes.Document.create(unclaimed, { id: "d1" }),
     );
     expect(supplied).toEqual({ statements: [], transactions: 1 });
+  });
+
+  it.each([
+    [
+      "leaves the last interval open",
+      (text: string) =>
+        text.replace("WHERE stored.", "WHERE FALSE AND stored."),
+    ],
+    [
+      "records other props than it stored",
+      (text: string) =>
+        text.replace(
+          /("nodes_image" \([^)]*\) AS \([^)]*?)"written_node"\.props/,
+          "$1'{}'::jsonb",
+        ),
+    ],
+    [
+      "keeps the version",
+      (text: string) => text.replace('"version" + 1', '"version" + 0'),
+    ],
+    [
+      "keeps the text of before",
+      (text: string) =>
+        text.replace(
+          /(INSERT INTO "typegraph_node_fulltext"[\s\S]*?FROM "written_node")/,
+          "$1 WHERE FALSE",
+        ),
+    ],
+  ])("the comparison reports an update that %s", async (_name, mutate) => {
+    const steps = [update(FULL), update({ ...FULL, title: "it's a $1" })];
+    const [actual, oracle] = await bothPaths(steps);
+    expect(actual).toEqual(oracle);
+    let changed = 0;
+    paths.rewriteWith((text) => {
+      const mutated = isFused(text) ? mutate(text) : text;
+      if (mutated !== text) changed += 1;
+      return mutated;
+    });
+    const [broken, still] = await bothPaths(steps);
+    expect(changed).toBeGreaterThan(0);
+    expect(broken).not.toEqual(still);
+  });
+
+  it("reads the row and sends one statement for an update it can carry", async () => {
+    const { fused, traffic } = paths;
+    await run(fused, [update(FULL)]);
+    const sentBy = async (step: Step) => {
+      const { statements, transactions } = await traffic(() =>
+        apply(fused, step, []),
+      );
+      return {
+        reads: statements.filter((text) => !isFused(text)).length,
+        writes: statements.filter((text) => isFused(text)).length,
+        transactions,
+      };
+    };
+    const carried = { reads: 1, writes: 1, transactions: 0 };
+    for (const props of [{ title: "changed" }, { body: "" }, FULL])
+      expect(await sentBy(update(props))).toEqual(carried);
+
+    // Decided from the row that was read: a key that moves, an embedding to
+    // remove and a node that is not there.
+    const left = { reads: 1, writes: 0, transactions: 1 };
+    expect(await sentBy(update({ slug: "b" }))).toEqual(left);
+    expect(await sentBy(update({ image: undefined }))).toEqual(left);
+    expect(await sentBy({ ...update({}), id: "d1" })).toEqual(left);
+    // Decided from the call.
+    expect(await sentBy(update({}, VALID_TO))).toEqual({
+      reads: 0,
+      writes: 0,
+      transactions: 1,
+    });
   });
 
   it("maintains the indexes before it locks the graph's clock", async () => {

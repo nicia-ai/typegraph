@@ -18,9 +18,9 @@
    seen (OneOpenInterval), or none if none was, and a clock that was not reset.
    A row that a store without history created has none.
 
-   A statement that finds another row, or no clock in its snapshot, writes
-   nothing, and the update runs again as a transaction, which reads what is
-   current and merges into that.
+   An update that reads no row, and a statement that finds another row, or no
+   clock in its snapshot, writes nothing. The update runs again as a transaction,
+   which reads what is current and merges into that, or reports the row missing.
 
    The statement takes the graph's lock because every recorded writer holds the
    others off with it. No rule below needs it.
@@ -116,7 +116,7 @@ Updated(image, w) ==
 
 OneReads(w) ==
   /\ stage[w] = "new"
-  /\ stage' = [stage EXCEPT ![w] = IF Exists THEN "read" ELSE "missing"]
+  /\ stage' = [stage EXCEPT ![w] = IF Exists THEN "read" ELSE "transaction"]
   /\ read' = [read EXCEPT ![w] = row]
   /\ UNCHANGED <<row, open, clock, issued, reissued, empty, twice, drift, graphLock,
                  rowLock, clockLock, saw, landed, removal, revision, others,
