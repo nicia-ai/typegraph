@@ -37,14 +37,14 @@
         "src/backend/drizzle/operations/node-projections.ts": "d9a70f88282c78935fea23bcd463300eb95be66e1239ded7b74ea19d2aadadee",
         "src/backend/drizzle/operations/precompiled-edge-write.ts": "be569ce46d1aba1eb75d5dea6cd1c56ed6f2e282ed68b3b83231c4230a6ddfda",
         "src/backend/drizzle/operations/precompiled-read.ts": "66dd6bf8b57fd2f19270436ceb99fde1d34a18c834d6b34ddeb93d9fb4c9a8c0",
-        "src/backend/drizzle/operations/recorded-node-create.ts": "85b28a545746e641ee88b30445d28af41b621773bf5ccfb4fc914adff4a89647",
+        "src/backend/drizzle/operations/recorded-node-create.ts": "296e0701970c46c85a6ef58438f3ecbb802e1346376591c2b31e41521f765ac3",
         "src/backend/drizzle/postgres-fence-sql.ts": "8d95e05a00d7934df4f83053bcc1a571c71cef14c1aaecc10c8c59340b910a15",
         "src/backend/drizzle/postgres-schema-write-fence.ts": "5c6c79162b88e99f7a9c603a65d95ee0e7651267a4a117f2b6be13e891a14aa7",
         "src/graph-merge/provenance-store.ts": "47ef1fe5a56a56d18f3bf759d400aed689c4211d7c7aef1b4d381c67afdef932",
         "src/identity/service-read.ts": "9ee630d8e193a26856f627fbb14cfc9f373ac41f75eb2329f0226728c1cfef53",
-        "src/store/operations/autocommit-single-statement.ts": "0cabc338d7384f8488eded9a21c4158a2fd79c1f565144e9b5279bf13c00da0b",
-        "src/store/recorded-capture/clock.ts": "54d455593947a46b8faa819943a77453f0646e7bac3aeaeb1057ecf9df8fc17a",
-        "src/store/recorded-capture/commit-statements.ts": "eb4618019a7116c759598aae7b3fe939be20386525de349255e627f6203ddc24"
+        "src/store/operations/autocommit-single-statement.ts": "4c3e64dd820b2b54aa955ad9ecbfbf30a365a0e4e5cccc531832184c956f1fda",
+        "src/store/recorded-capture/clock.ts": "dc23606a15ca09dd79dc3a79a5194c0cb27d83d2b098bbb0e3093b237e14f67c",
+        "src/store/recorded-capture/commit-statements.ts": "8fa3184fa23d035ed11b6142918a57c4b335b79ac8ab9f63433244f45861bed4"
       }
     },
     "MarkedCommit": {
@@ -61,12 +61,12 @@
     },
     "RecordedAutocommit": {
       "files": {
-        "src/backend/capabilities/recorded-node-create.ts": "62611bf3270ceb275e38ea3f693cff2881f97e50448039375bcaa8840594bd3c",
-        "src/backend/drizzle/operations/recorded-node-create.ts": "85b28a545746e641ee88b30445d28af41b621773bf5ccfb4fc914adff4a89647",
+        "src/backend/capabilities/recorded-node-create.ts": "9213c40afd6fdb5e9e01d9869ceaebe25d117ce1a5e870725a26c666e3ff26cf",
+        "src/backend/drizzle/operations/recorded-node-create.ts": "296e0701970c46c85a6ef58438f3ecbb802e1346376591c2b31e41521f765ac3",
         "src/backend/drizzle/postgres-recorded-node-create.ts": "eaba0769c475efaa2abbb17acc0a04a9a843fe4c25872e50aacc6cea348873c4",
-        "src/store/recorded-capture/autocommit.ts": "4dc294949e76c651859aabe2374288a0ab0e7bef9beaa0682ace6d466762b04b",
-        "src/store/recorded-capture/clock.ts": "54d455593947a46b8faa819943a77453f0646e7bac3aeaeb1057ecf9df8fc17a",
-        "src/store/recorded-capture/commit-statements.ts": "eb4618019a7116c759598aae7b3fe939be20386525de349255e627f6203ddc24"
+        "src/store/recorded-capture/autocommit.ts": "a53367c331555b7ff54397878c1a2ff18134fa87f3cc7738431f4feddb69073f",
+        "src/store/recorded-capture/clock.ts": "dc23606a15ca09dd79dc3a79a5194c0cb27d83d2b098bbb0e3093b237e14f67c",
+        "src/store/recorded-capture/commit-statements.ts": "8fa3184fa23d035ed11b6142918a57c4b335b79ac8ab9f63433244f45861bed4"
       }
     },
     "SurfaceLifetime": {

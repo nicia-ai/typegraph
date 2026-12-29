@@ -4,8 +4,10 @@
  */
 import { getTableName, type Placeholder, type SQL, sql } from "drizzle-orm";
 
+import { CompilerInvariantError } from "../../../errors";
 import type { SqlFragment } from "../../../query/sql-fragment";
 import {
+  type RecordedNodeCreateClaimRelations,
   type RecordedNodeCreateInput,
   type RecordedNodeCreateValues,
 } from "../../capabilities/recorded-node-create";
@@ -24,13 +26,23 @@ import {
   type BoundValue,
   createStatementTemplates,
 } from "./statement-templates";
+import {
+  buildForeignClaimHoldersFromSource,
+  buildInsertUniqueFromSource,
+} from "./uniques";
 
-/** Two programs and the four validity shapes of an insert, with room to spare. */
+/** A few programs and the four validity shapes of an insert, with room to spare. */
 const MAX_RECORDED_CREATE_TEMPLATES = 32;
 
 type RecordedCreateFields = NodeInsertValues &
   RecordedNodeCreateValues &
-  Readonly<{ schemaGraphId: string; schemaVersion: number }>;
+  Readonly<{
+    schemaGraphId: string;
+    schemaVersion: number;
+    claimAxis?: string;
+    claimConstraint?: string;
+    claimKey?: string;
+  }>;
 
 type NamedValues = Readonly<
   Record<string, BoundValue | Placeholder | undefined>
@@ -84,6 +96,61 @@ export function readRecordedNodeCreateReply(
     : { journaled: reply[JOURNALED_COLUMN] === true };
 }
 
+/** The claim a create owes, as the relation the claim builders read. */
+function wantedClaim(
+  relations: RecordedNodeCreateClaimRelations,
+  values: NamedValues,
+): SQL {
+  return sql`
+    ${sql.identifier(relations.wanted)} AS (
+      SELECT 0 AS ordinal, ${values["graphId"]} AS graph_id,
+        ${values["claimAxis"]} AS axis,
+        ${values["claimConstraint"]} AS constraint_name,
+        ${values["claimKey"]} AS key, ${values["id"]} AS node_id,
+        ${values["kind"]} AS concrete_kind
+    ),
+  `;
+}
+
+/**
+ * Declines a create whose key another node holds already. The claim itself
+ * finds that too, but only by failing the statement, and a client's pool can
+ * drop a connection on which a statement failed. What is left to it is a key
+ * that was taken while the statement waited.
+ */
+function wantedClaimIsFree(
+  tables: Tables,
+  relations: RecordedNodeCreateClaimRelations,
+): SQL {
+  return sql`AND NOT EXISTS (${buildForeignClaimHoldersFromSource(tables, relations.wanted)})`;
+}
+
+/**
+ * Claims the inserted row's uniqueness key and yields the row, as `claimed`, if
+ * it now holds it. The claim follows the row, as it does in a transaction. Both
+ * are made by the time the holder is known, so the program fails the statement
+ * when the holder is another node.
+ */
+function claimInsertedRow(
+  tables: Tables,
+  insertedName: string,
+  relations: RecordedNodeCreateClaimRelations,
+): SQL {
+  const inserted = sql.identifier(insertedName);
+  const wanted = sql.identifier(relations.wanted);
+  const holder = sql.identifier(relations.holder);
+  return sql`
+    ${sql.identifier(relations.input)} AS (
+      SELECT ${wanted}.* FROM ${wanted} JOIN ${inserted} ON TRUE
+    ), ${holder} AS (${buildInsertUniqueFromSource(tables, "postgres", relations.input)}),
+    ${sql.identifier(relations.claimed)} AS MATERIALIZED (
+      SELECT ${inserted}.* FROM ${inserted}
+      JOIN ${holder} ON ${holder}.node_id = ${inserted}.id
+        AND ${holder}.concrete_kind = ${inserted}.kind
+    ),
+  `;
+}
+
 /** Builds the statement, over values or over the placeholders of a template. */
 function buildRecordedNodeCreate(
   tables: Tables,
@@ -92,15 +159,18 @@ function buildRecordedNodeCreate(
   values: NamedValues,
 ): SQL {
   const { program } = input;
+  const { claim } = program;
   const { schemaVersions } = tables;
   return sql`
-    WITH ${sql.identifier(program.fence)} AS MATERIALIZED (
+    WITH ${claim === undefined ? sql.empty() : wantedClaim(claim, values)}
+    ${sql.identifier(program.fence)} AS MATERIALIZED (
       SELECT ${schemaVersions.version}
       FROM ${schemaVersions}
       WHERE ${schemaVersions.graphId} = ${values["schemaGraphId"]}
         AND ${schemaVersions.version} = ${values["schemaVersion"]}
         AND ${schemaVersions.isActive} = TRUE
         AND NOT ${hasRevisionJournalTrigger(tables)}
+        ${claim === undefined ? sql.empty() : wantedClaimIsFree(tables, claim)}
       FOR SHARE
     ), ${bindProgramSql(program.before, values)},
     ${sql.identifier(program.inserted)} AS MATERIALIZED (${buildInsertNodeIfAbsentFromRelation(
@@ -108,7 +178,8 @@ function buildRecordedNodeCreate(
       shape,
       program.admission,
       values,
-    )}), ${bindProgramSql(program.after, values)}
+    )}), ${claim === undefined ? sql.empty() : claimInsertedRow(tables, program.inserted, claim)}
+    ${bindProgramSql(program.after, values)}
     SELECT inserted.*,
       CASE WHEN inserted.id IS NULL THEN ${hasRevisionJournalTrigger(tables)} END
         AS ${sql.identifier(JOURNALED_COLUMN)}
@@ -127,13 +198,26 @@ export function createRecordedNodeCreateStatements(
     MAX_RECORDED_CREATE_TEMPLATES,
   );
   return (input, timestamp) => {
-    const { params, schemaFence, historyId, program } = input;
+    const { params, schemaFence, historyId, claim, program } = input;
+    if ((claim === undefined) !== (program.claim === undefined)) {
+      throw new CompilerInvariantError(
+        "A recorded create was given a program that does not match its claim.",
+        { graphId: params.graphId, kind: params.kind },
+      );
+    }
     const shape = nodeInsertValues(params, timestamp);
     const fields: RecordedCreateFields = {
       ...shape,
       historyId,
       schemaGraphId: schemaFence.graphId,
       schemaVersion: schemaFence.expectedVersion,
+      ...(claim === undefined ?
+        {}
+      : {
+          claimAxis: claim.axis,
+          claimConstraint: claim.constraintName,
+          claimKey: claim.key,
+        }),
     };
     return bindFields(
       program.key,

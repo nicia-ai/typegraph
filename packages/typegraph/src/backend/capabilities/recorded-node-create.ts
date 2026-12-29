@@ -17,6 +17,7 @@ import type { SqlFragment } from "../../query/sql-fragment";
 import { nativeTransactionRegistry } from "../native-transaction-registry";
 import type {
   InsertNodeParams,
+  NodeInsertClaim,
   NodeRow,
   SchemaWriteFenceParams,
 } from "../types";
@@ -29,6 +30,22 @@ export type RecordedNodeCreateValues = Readonly<{
   /** The instant the insert stamps the row with. */
   timestamp: string;
   historyId: string;
+}>;
+
+/** What the backend names the relations of a uniqueness claim. */
+export type RecordedNodeCreateClaimRelations = Readonly<{
+  /** The key the create asks for. */
+  wanted: string;
+  /** The same, once the row is inserted. */
+  input: string;
+  /** The key's holder after the claim. */
+  holder: string;
+  /**
+   * The inserted row once it holds its key, and no row when another live node
+   * does. `after` must fail the statement when the insert has a row and this
+   * has none, because the insert and the claim are then already made.
+   */
+  claimed: string;
 }>;
 
 /**
@@ -47,14 +64,24 @@ export type RecordedNodeCreateProgram = Readonly<{
   admission: string;
   /** What the backend names the relation holding the row it inserted. */
   inserted: string;
-  /** Comma-separated `WITH` entries, which read `inserted`. */
+  /** Present in the program of a create that owes a uniqueness claim. */
+  claim: RecordedNodeCreateClaimRelations | undefined;
+  /** Comma-separated `WITH` entries, which read `inserted` and `claim.claimed`. */
   after: SqlFragment;
 }>;
+
+/** The uniqueness claim a create owes. */
+export type RecordedNodeCreateClaim = Pick<
+  NodeInsertClaim,
+  "axis" | "constraintName" | "key"
+>;
 
 export type RecordedNodeCreateInput = Readonly<{
   params: InsertNodeParams;
   schemaFence: SchemaWriteFenceParams;
   historyId: string;
+  /** Present exactly when `program.claim` is. */
+  claim: RecordedNodeCreateClaim | undefined;
   program: RecordedNodeCreateProgram;
 }>;
 

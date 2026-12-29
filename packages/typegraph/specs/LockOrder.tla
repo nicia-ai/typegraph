@@ -178,7 +178,9 @@ FusedNodeCreate(graph) ==
 (* A managed autocommit create of a kind with one uniqueness key is not     *)
 (* here. Its one statement takes the key before the node ID, but the ID was *)
 (* generated for it, so no other program can hold or want it: the create    *)
-(* waits for nothing after the key and closes no cycle through it.          *)
+(* waits for nothing after the key and closes no cycle through it. On a     *)
+(* history store the one statement takes the ID before the key, as below,   *)
+(* and the graph and clock locks around them, as a history commit does.     *)
 ClaimedNodeSingleton(id, key) ==
   << SchemaShare("g1"), TableLock("nodes", RowExclusive),
      TableLock("node_uniques", RowExclusive),

@@ -1718,16 +1718,22 @@ export function allocateRecordedCommit(
   );
 }
 
+export type RecordedNodeCreatePrograms = Readonly<{
+  plain: RecordedNodeCreateProgram;
+  claiming: RecordedNodeCreateProgram;
+}>;
+
 /**
- * The program of a node create on `root` that commits itself with its history
- * (`../../backend/capabilities/recorded-node-create`), when the engine can
- * fuse a recorded commit and its fence is a lock an expression can take.
+ * The programs of a node create on `root` that commits itself with its history
+ * (`../../backend/capabilities/recorded-node-create`), without a uniqueness
+ * claim and with one, when the engine can fuse a recorded commit and its fence
+ * is a lock an expression can take.
  */
-export function recordedNodeCreateProgramFor(
+export function recordedNodeCreateProgramsFor(
   root: GraphBackend,
   schema: SqlSchema,
   graphId: string,
-): RecordedNodeCreateProgram | undefined {
+): RecordedNodeCreatePrograms | undefined {
   if (!commitsRecordedRowsWithClock(root)) return undefined;
   const plan = resolveWriteFencePlan(root);
   if (plan.kind !== "lock") return undefined;
@@ -1738,7 +1744,7 @@ export function recordedNodeCreateProgramFor(
   ) {
     return undefined;
   }
-  return createRecordedNodeCreateProgram(schema, root.dialect, {
+  const graph = {
     graphId,
     locks: {
       graph: advisoryLockExpression(
@@ -1752,5 +1758,8 @@ export function recordedNodeCreateProgramFor(
       admitted: readCommittedPredicate(isolationFactExpression),
     },
     retainAnchor: root.capabilities.recordedAnchorLookup === true,
-  });
+  };
+  const program = (claims: boolean) =>
+    createRecordedNodeCreateProgram(schema, root.dialect, { ...graph, claims });
+  return { plain: program(false), claiming: program(true) };
 }

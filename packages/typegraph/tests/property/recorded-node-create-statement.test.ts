@@ -11,6 +11,7 @@ import { describe, expect, it } from "vitest";
 import type { RecordedNodeCreateInput } from "../../src/backend/capabilities/recorded-node-create";
 import { createRecordedNodeCreateStatements } from "../../src/backend/drizzle/operations/recorded-node-create";
 import { createPostgresTables } from "../../src/backend/drizzle/schema/postgres";
+import { CompilerInvariantError } from "../../src/errors";
 import { createSqlSchema } from "../../src/query/compiler/schema";
 import { sql, type SqlFragment } from "../../src/query/sql-fragment";
 import { createRecordedNodeCreateProgram } from "../../src/store/recorded-capture/commit-statements";
@@ -22,10 +23,12 @@ function createProgram(
   graphId: string,
   retainAnchor: boolean,
   admitted: SqlFragment,
+  claims = false,
 ) {
   return createRecordedNodeCreateProgram(createSqlSchema(), "postgres", {
     graphId,
     retainAnchor,
+    claims,
     locks: {
       graph: sql`graph_lock(${graphId})`,
       clock: sql`clock_lock(${graphId})`,
@@ -42,10 +45,21 @@ const PROGRAMS = [
   createProgram("first", false, sql`TRUE`),
   createProgram("second", true, sql`TRUE`),
 ];
+const claiming = createProgram("first", true, sql`TRUE`, true);
 
 const text = fc.string({ unit: "grapheme", maxLength: 12 });
-const input: fc.Arbitrary<RecordedNodeCreateInput> = fc.record({
-  program: fc.constantFrom(...PROGRAMS),
+/** A program with the claim it carries, if it carries one. */
+const program = fc.oneof(
+  fc.record({
+    program: fc.constantFrom(...PROGRAMS),
+    claim: fc.constant(undefined),
+  }),
+  fc.record({
+    program: fc.constant(claiming),
+    claim: fc.record({ axis: text, constraintName: text, key: text }),
+  }),
+);
+const values = fc.record({
   historyId: text,
   schemaFence: fc.record({ graphId: text, expectedVersion: fc.nat() }),
   params: fc.record(
@@ -60,6 +74,9 @@ const input: fc.Arbitrary<RecordedNodeCreateInput> = fc.record({
     { requiredKeys: ["graphId", "kind", "id", "props"] },
   ),
 });
+const input: fc.Arbitrary<RecordedNodeCreateInput> = fc
+  .tuple(program, values)
+  .map(([carried, bound]) => ({ ...carried, ...bound }));
 
 function createStatements() {
   return createRecordedNodeCreateStatements(tables, (query) =>
@@ -86,6 +103,7 @@ describe("the one-statement history create", () => {
   it("the comparison reports a program under another program's key", () => {
     const statement = createStatements();
     const call = {
+      claim: undefined,
       historyId: "history",
       schemaFence: { graphId: "first", expectedVersion: 1 },
       params: { graphId: "first", kind: "Note", id: "id", props: {} },
@@ -96,5 +114,22 @@ describe("the one-statement history create", () => {
       "now",
     );
     expect(compiled(cached)).not.toEqual(compiled(drizzleSql`${cached}`));
+  });
+
+  it("refuses a claim its program does not carry, and a program without its claim", () => {
+    const statement = createStatements();
+    const call = {
+      historyId: "history",
+      schemaFence: { graphId: "first", expectedVersion: 1 },
+      params: { graphId: "first", kind: "Note", id: "id", props: {} },
+    };
+    const claim = { axis: "Note", constraintName: "title", key: "k" };
+    for (const mismatched of [
+      { claim, program: admitting },
+      { claim: undefined, program: claiming },
+    ])
+      expect(() => statement({ ...call, ...mismatched }, "now")).toThrow(
+        CompilerInvariantError,
+      );
   });
 });

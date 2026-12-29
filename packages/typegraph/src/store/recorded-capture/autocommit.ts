@@ -8,8 +8,8 @@
  * capture backend.
  */
 import {
+  type RecordedNodeCreateClaim,
   recordedNodeCreateExecutor,
-  type RecordedNodeCreateProgram,
 } from "../../backend/capabilities/recorded-node-create";
 import type {
   GraphBackend,
@@ -20,8 +20,8 @@ import type {
 import type { SqlSchema } from "../../query/compiler/schema";
 import { generateId } from "../../utils/id";
 import { withRecordedRelationsPrecondition } from "../../utils/sql-errors";
-import { recordedNodeCreateProgramFor } from "./clock";
-import { isRecordedCreateWithoutClock } from "./commit-statements";
+import { recordedNodeCreateProgramsFor } from "./clock";
+import { isRecordedCreateWithoutRevision } from "./commit-statements";
 
 export type RecordedAutocommit = Readonly<{
   /** The backend the statements run on, which captures nothing by itself. */
@@ -31,6 +31,7 @@ export type RecordedAutocommit = Readonly<{
   createNode: (
     params: InsertNodeParams,
     schemaFence: SchemaWriteFenceParams,
+    claim: RecordedNodeCreateClaim | undefined,
   ) => Promise<NodeRow | undefined>;
 }>;
 
@@ -45,25 +46,26 @@ export function bindRecordedAutocommit(
 ): void {
   const executor = recordedNodeCreateExecutor(root);
   if (executor === undefined) return;
-  const nodeCreate = recordedNodeCreateProgramFor(root, schema, graphId);
-  if (nodeCreate === undefined) return;
-  const program: RecordedNodeCreateProgram = nodeCreate;
+  const programs = recordedNodeCreateProgramsFor(root, schema, graphId);
+  if (programs === undefined) return;
+  const { plain, claiming } = programs;
   RECORDED_AUTOCOMMITS.set(recorded, {
     root,
     isAvailable: executor.isAvailable,
-    createNode: async (params, schemaFence) => {
+    createNode: async (params, schemaFence, claim) => {
       try {
         return await withRecordedRelationsPrecondition(
           executor.create({
             params,
             schemaFence,
             historyId: generateId(),
-            program,
+            claim,
+            program: claim === undefined ? plain : claiming,
           }),
           { dialect: root.dialect, surface: "recorded-allocation" },
         );
       } catch (error) {
-        if (isRecordedCreateWithoutClock(error, schema)) return;
+        if (isRecordedCreateWithoutRevision(error, schema)) return;
         throw error;
       }
     },

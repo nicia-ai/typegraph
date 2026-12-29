@@ -27,6 +27,7 @@ import {
   defineGraph,
   defineNode,
   type Store,
+  UniquenessError,
   ValidationError,
 } from "../../src";
 import { generatePostgresMigrationSQL } from "../../src/backend/drizzle/ddl";
@@ -57,6 +58,7 @@ const INVARIANTS = [
   "RowsAreRecorded",
   "NoCreateIsLost",
   "IdsAreUnique",
+  "KeysAreUnique",
   "IntervalsAreUnique",
   "RevisionsHaveRows",
 ] as const;
@@ -71,6 +73,9 @@ const MUTANTS = [
   ["keeps-a-row-without-a-clock", "RowsAreRecorded"],
   ["ignores-a-decline", "NoCreateIsLost"],
   ["inserts-a-taken-id", "IdsAreUnique"],
+  ["ignores-a-refused-claim", "KeysAreUnique"],
+  ["claims-from-its-snapshot", "KeysAreUnique"],
+  ["keeps-a-row-without-its-key", "RowsAreRecorded"],
   ["skips-the-interval-check", "IntervalsAreUnique"],
   ["advances-without-its-row", "RevisionsHaveRows"],
 ] as const;
@@ -81,7 +86,7 @@ describe("RecordedAutocommit", () => {
       status: "ok",
       queue: 0,
     });
-  });
+  }, 60_000);
 
   it.each(MUTANTS)("%s violates %s", (mutant, invariant) => {
     const others = INVARIANTS.filter((name) => name !== invariant);
@@ -97,10 +102,25 @@ describe("RecordedAutocommit", () => {
 
 const TEST_DATABASE_URL = await provisionPostgresTestDatabase(import.meta.url);
 
-const Item = defineNode("Item", { schema: z.object({ label: z.string() }) });
+const Item = defineNode("Item", {
+  schema: z.object({ label: z.string(), code: z.string().optional() }),
+});
 const graph = defineGraph({
   id: "recorded_autocommit_spec",
-  nodes: { Item: { type: Item } },
+  nodes: {
+    Item: {
+      type: Item,
+      unique: [
+        {
+          name: "item_code",
+          fields: ["code"],
+          where: (props) => live(props["code"]).isNotNull(),
+          scope: "kind",
+          collation: "binary",
+        },
+      ],
+    },
+  },
   edges: {},
 });
 
@@ -132,6 +152,10 @@ const MOVES: readonly Move[] = [
 type Schedule = Readonly<{
   /** The creators that name the id "x" beside creator a. */
   sharing?: readonly Creator[];
+  /** The creators that want creator a's uniqueness key, unless they share its id. */
+  sharingKey?: readonly Creator[];
+  /** Whether the creates owe no uniqueness claim, which is another statement. */
+  claimless?: boolean;
   /** Whether an unrecorded delete left an interval of "x" open. */
   stray?: boolean;
   /** Whether the graph has recorded a commit before the schedule starts. */
@@ -224,6 +248,15 @@ function withoutIntervalCheck(text: string): string {
   return text.replace(check, "IS DISTINCT FROM -1");
 }
 
+function withoutClaimCheck(text: string): string {
+  const check = /JOIN "recorded_claim_holder" ON [^)]*/;
+  expect(text).toMatch(check);
+  const probe =
+    /AND NOT EXISTS \(\s*SELECT\s+"recorded_claim_wanted"[\s\S]*?(?=FOR SHARE)/;
+  expect(text).toMatch(probe);
+  return text.replace(check, "").replace(probe, "");
+}
+
 async function waitingSessions(): Promise<number> {
   const { rows } = await live(probe).query<{ waiters: number }>(
     `SELECT count(*)::int AS waiters FROM pg_stat_activity
@@ -286,15 +319,32 @@ function modelIds(schedule: Schedule): Readonly<Record<Creator, string>> {
   return { a: idOf("a"), b: idOf("b"), t: idOf("t") };
 }
 
-/** Whether `create` was refused because its id is taken. */
+const SHARED_KEY = "k";
+const OWN_KEY: Readonly<Record<Creator, string>> = { a: "k", b: "l", t: "m" };
+
+function modelKeys(schedule: Schedule): Readonly<Record<Creator, string>> {
+  const ids = modelIds(schedule);
+  const keyOf = (creator: Creator) =>
+    (
+      schedule.claimless !== true &&
+      ids[creator] !== SHARED_ID &&
+      schedule.sharingKey?.includes(creator) === true
+    ) ?
+      SHARED_KEY
+    : OWN_KEY[creator];
+  return { a: keyOf("a"), b: keyOf("b"), t: keyOf("t") };
+}
+
+/** Whether `create` was refused because its id or its key is taken. */
 async function isRefused(create: Promise<unknown>): Promise<boolean> {
   try {
     await create;
     return false;
   } catch (error) {
     if (
-      error instanceof ValidationError &&
-      error.message.includes("already exists")
+      error instanceof UniquenessError ||
+      (error instanceof ValidationError &&
+        error.message.includes("already exists"))
     )
       return true;
     throw error;
@@ -303,8 +353,8 @@ async function isRefused(create: Promise<unknown>): Promise<boolean> {
 
 async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
   await live(probe).query(
-    `DELETE FROM typegraph_nodes; DELETE FROM typegraph_recorded_nodes;
-     DELETE FROM typegraph_recorded_clock; DELETE FROM typegraph_recorded_anchors;
+    `DELETE FROM typegraph_nodes; DELETE FROM typegraph_node_uniques;
+     DELETE FROM typegraph_recorded_nodes; DELETE FROM typegraph_recorded_clock; DELETE FROM typegraph_recorded_anchors;
      DELETE FROM typegraph_revision_origins`,
   );
   sent.a = { began: false };
@@ -319,6 +369,11 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
       await live(probe).query("DELETE FROM typegraph_nodes");
   }
   const ids = modelIds(schedule);
+  const keys = modelKeys(schedule);
+  const propsOf = (creator: Creator) => ({
+    label: creator,
+    ...(schedule.claimless === true ? {} : { code: keys[creator] }),
+  });
   const refused = new Set<Creator>();
 
   const trace: Observation[] = [];
@@ -374,6 +429,7 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
       origin: first.origin === null ? 0 : origins.indexOf(first.origin) + 1,
       row,
       id: ids,
+      key: keys,
       stray: first.stray,
     };
   }
@@ -401,7 +457,8 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
       row: Record<Creator, readonly [number, number]>;
     };
     // The transaction held the graph's lock before any other of these could
-    // take it. An id stays taken while they settle, so a refusal can come last.
+    // take it. An id or a key stays taken while they settle, so a refusal can
+    // come last.
     const place = (name: Creator) => {
       if (name === "t") return 0;
       return refused.has(name) ? Number.POSITIVE_INFINITY : row[name][1];
@@ -501,7 +558,7 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
           creator,
           isRefused(
             live(stores.get(creator)).nodes.Item.create(
-              { label: creator },
+              propsOf(creator),
               idOptions(ids[creator]),
             ),
           ).then((taken) => {
@@ -518,7 +575,7 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
           await hold((worked, commit) =>
             live(stores.get("t")).transaction(async (tx) => {
               const create = tx.nodes.Item.create(
-                { label: "t" },
+                propsOf("t"),
                 idOptions(ids.t),
               );
               if (await isRefused(create)) refused.add("t");
@@ -697,6 +754,46 @@ const NAMED: readonly Readonly<{
     declined: ["a"],
   },
   {
+    name: "refuses the second create of a key and takes no revision for it",
+    schedule: {
+      recorded: true,
+      sharingKey: ["b", "t"],
+      moves: ["createA", "createB", "transaction"],
+    },
+    rows: { a: [1, 2], b: [0, 0], t: [0, 0] },
+    declined: ["b"],
+  },
+  {
+    name: "refuses a key that a transaction it waited for has taken",
+    schedule: {
+      recorded: true,
+      sharingKey: ["t"],
+      moves: ["transaction", "createA", "createB"],
+    },
+    rows: { a: [0, 0], b: [1, 3], t: [1, 2] },
+    declined: ["a"],
+  },
+  {
+    name: "takes a key whose holder a clear it waited for removed",
+    schedule: {
+      recorded: true,
+      sharingKey: ["b"],
+      moves: ["createA", "clear", "createB"],
+    },
+    rows: { a: [0, 0], b: [2, 1], t: [0, 0] },
+    declined: ["b"],
+  },
+  {
+    name: "commits in one statement without a claim",
+    schedule: {
+      recorded: true,
+      claimless: true,
+      moves: ["createA", "createB"],
+    },
+    rows: { a: [1, 2], b: [1, 3], t: [0, 0] },
+    declined: [],
+  },
+  {
     name: "declines an id with an open interval, which a transaction closes",
     schedule: { recorded: true, stray: true, moves: ["createA"] },
     rows: { a: [1, 2], b: [0, 0], t: [0, 0] },
@@ -783,6 +880,15 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
         withoutIntervalCheck,
         { recorded: true, stray: true, moves: ["createA"] },
       ],
+      [
+        "that ignores who holds its key",
+        withoutClaimCheck,
+        {
+          recorded: true,
+          sharingKey: ["b"],
+          moves: ["createA", "createB"],
+        },
+      ],
     ] as const)(
       "rejects the recording of a create %s",
       async (_change, change, schedule) => {
@@ -803,6 +909,8 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
             recorded: fc.boolean(),
             stray: fc.boolean(),
             sharing: fc.subarray<Creator>(["b", "t"]),
+            sharingKey: fc.subarray<Creator>(["b", "t"]),
+            claimless: fc.boolean(),
             // Commits alone do nothing, which is no trace to check.
             moves: fc
               .shuffledSubarray<Move>([...MOVES], { minLength: 3 })

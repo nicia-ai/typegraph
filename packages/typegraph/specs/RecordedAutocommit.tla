@@ -32,6 +32,14 @@
    a recorded delete closes it. Only an unrecorded delete of that new row would
    separate the two.
 
+   A row can hold a uniqueness key, which one live row holds at a time. The
+   statement claims the key after it has inserted its row, as a transaction
+   does, and the claim meets whoever holds the key now. A refused claim must
+   take the row back with it. Only a statement that holds its key advances the
+   clock, and a row that finds no revision fails the statement as a whole, so a
+   refused claim ends as a clock that is gone does. Failing costs more than
+   declining, so a statement whose snapshot already has a holder declines.
+
    The order in which statements lock tables and rows is LockOrder's subject. *)
 EXTENDS Naturals
 CONSTANT Mutant
@@ -44,6 +52,7 @@ VARIABLES
   reissued,  \* an anchor was issued twice
   backward,  \* a revision was stamped earlier than the one before it
   id,        \* the id each create names
+  key,       \* the uniqueness key each create's row holds
   stray,     \* id "x" has an open interval and no row
   empty,     \* a create's statement took a revision and wrote no row
   graphLock, clockLock,
@@ -54,9 +63,9 @@ VARIABLES
   doomed,    \* the live rows the clear's delete saw
   removal,   \* the kind removal's progress
   read       \* the revision the removal read
-vars == <<clock, origin, minted, now, issued, reissued, backward, id, stray,
-          empty, graphLock, clockLock, stage, saw, row, clear, doomed, removal,
-          read>>
+vars == <<clock, origin, minted, now, issued, reissued, backward, id, key,
+          stray, empty, graphLock, clockLock, stage, saw, row, clear, doomed,
+          removal, read>>
 
 Ones == {"a", "b"}
 Creates == Ones \union {"t"}
@@ -73,9 +82,10 @@ TypeOK == /\ clock \in [incarnation: 0..3, revision: 0..5, time: 0..1]
           /\ stage \in [Creates -> {"new", "waiting", "graph", "transaction",
                                     "locked", "done", "refused"}]
           /\ id \in [Creates -> {"x", "y", "z"}]
+          /\ key \in [Creates -> {"k", "l", "m"}]
           /\ stray \in BOOLEAN /\ empty \in BOOLEAN
           /\ saw \in [Ones -> [incarnation: 0..3, origin: 0..3, time: 0..1,
-                              stray: BOOLEAN]]
+                              stray: BOOLEAN, held: BOOLEAN]]
           /\ row \in [Creates -> (0..3) \X (0..5)]
           /\ clear \in {"new", "locked", "deleted", "done"}
           /\ doomed \subseteq Creates
@@ -90,17 +100,23 @@ Init == /\ \/ /\ clock = NoClock /\ origin = 0 /\ minted = 0 /\ issued = {}
         /\ now = 0 /\ reissued = FALSE /\ backward = FALSE /\ empty = FALSE
         /\ id \in {[a |-> "x", b |-> other, t |-> third] :
                      other \in {"x", "y"}, third \in {"x", "z"}}
+        /\ key \in {[a |-> "k", b |-> other, t |-> third] :
+                      other \in {"k", "l"}, third \in {"k", "m"}}
+        \* A create refused for its id never comes to its key, so two creates
+        \* that share both behave as two that share the id.
+        /\ \A w, other \in Creates :
+             w # other => id[w] # id[other] \/ key[w] # key[other]
         /\ graphLock = "free" /\ clockLock = "free"
         /\ stage = [w \in Creates |-> IF w \in Ones THEN "new" ELSE "transaction"]
         /\ saw = [w \in Ones |-> [incarnation |-> 0, origin |-> 0, time |-> 0,
-                               stray |-> FALSE]]
+                               stray |-> FALSE, held |-> FALSE]]
         /\ row = [w \in Creates |-> NoRow]
         /\ clear = "new" /\ doomed = {} /\ removal = "new" /\ read = 0
 
 Tick == /\ now = 0 /\ now' = 1
         /\ UNCHANGED <<clock, origin, minted, issued, reissued, backward,
                        graphLock, clockLock, stage, saw, row, clear, doomed,
-                       removal, read, id, stray, empty>>
+                       removal, read, id, key, stray, empty>>
 
 \* Commits a revision under an origin and leaves the clock at it.
 Commit(o, revision, time) ==
@@ -121,15 +137,20 @@ Mint == /\ origin' = CurrentOrigin
 ----------------------------------------------------------------------------
 \* The one-statement create.
 
+\* Another live row holds this create's key.
+KeyHeld(w) ==
+  \E other \in Creates \ {w} : key[other] = key[w] /\ row[other] # NoRow
+
 OneStart(w) ==
   /\ stage[w] = "new"
   /\ stage' = [stage EXCEPT ![w] = "waiting"]
   /\ saw' = [saw EXCEPT ![w] =
        [incarnation |-> IF clock.revision = 0 THEN 0 ELSE clock.incarnation,
-        origin |-> origin, time |-> now, stray |-> stray /\ id[w] = "x"]]
+        origin |-> origin, time |-> now, stray |-> stray /\ id[w] = "x",
+        held |-> KeyHeld(w)]]
   /\ UNCHANGED <<clock, origin, minted, now, issued, reissued, backward,
                  graphLock, clockLock, row, clear, doomed, removal, read, id,
-                 stray, empty>>
+                 key, stray, empty>>
 
 OneLocksGraph(w) ==
   /\ stage[w] = "waiting"
@@ -137,8 +158,8 @@ OneLocksGraph(w) ==
   /\ graphLock' = IF Mutant = "no-graph-lock" THEN graphLock ELSE w
   /\ stage' = [stage EXCEPT ![w] = "graph"]
   /\ UNCHANGED <<clock, origin, minted, now, issued, reissued, backward,
-                 clockLock, saw, row, clear, doomed, removal, read, id, stray,
-                 empty>>
+                 clockLock, saw, row, clear, doomed, removal, read, id, key,
+                 stray, empty>>
 
 \* The clock row this statement saw is there still, at whatever revision.
 SawThisClock(w) == clock.revision > 0 /\ saw[w].incarnation = clock.incarnation
@@ -148,10 +169,17 @@ Taken(w) == \E other \in Creates \ {w} : id[other] = id[w] /\ row[other] # NoRow
 \* What the snapshot alone decides, before any wait.
 Attempts(w) == /\ saw[w].incarnation > 0 \/ Mutant = "inserts-the-clock"
                /\ ~saw[w].stray \/ Mutant = "skips-the-interval-check"
+               /\ ~saw[w].held
 Inserts(w) == Attempts(w) /\ (~Taken(w) \/ Mutant = "inserts-a-taken-id")
-\* Only a statement that inserted its row goes on to the clock.
+\* The claim meets the key's holder now, not the one the snapshot saw.
+Claims(w) == \/ ~KeyHeld(w)
+             \/ Mutant = "ignores-a-refused-claim"
+             \/ Mutant = "claims-from-its-snapshot"
+\* Only a statement that inserted its row and holds its key goes on to the
+\* clock.
 ReachesClock(w) ==
-  Inserts(w) \/ (Attempts(w) /\ Mutant = "advances-without-its-row")
+  \/ Inserts(w) /\ Claims(w)
+  \/ Attempts(w) /\ Mutant = "advances-without-its-row"
 
 \* Everything after the last wait, and the commit: one step, because nobody
 \* else can take a lock or read a row between them.
@@ -168,13 +196,15 @@ OneFinishes(w) ==
            ELSE UNCHANGED <<clock, issued, reissued, backward, empty>>
         /\ row' = [row EXCEPT ![w] =
              IF commits /\ Inserts(w) THEN <<saw[w].origin, clock.revision + 1>>
-             ELSE IF Inserts(w) /\ Mutant = "keeps-a-row-without-a-clock"
+             ELSE IF Inserts(w) /\
+                     (\/ Mutant = "keeps-a-row-without-a-clock"
+                      \/ Mutant = "keeps-a-row-without-its-key" /\ ~Claims(w))
              THEN Unrecorded ELSE @]
         /\ stage' = [stage EXCEPT ![w] =
              IF (commits /\ Inserts(w)) \/ Mutant = "ignores-a-decline"
              THEN "done" ELSE "transaction"]
   /\ UNCHANGED <<origin, minted, now, clockLock, saw, clear, doomed, removal,
-                 read, id, stray>>
+                 read, id, key, stray>>
 
 ----------------------------------------------------------------------------
 \* A create in a transaction: its commit statement starts after it holds the
@@ -185,13 +215,13 @@ TransactionLocksGraph(w) ==
   /\ graphLock' = w
   /\ stage' = [stage EXCEPT ![w] = "locked"]
   /\ UNCHANGED <<clock, origin, minted, now, issued, reissued, backward,
-                 clockLock, saw, row, clear, doomed, removal, read, id, stray,
-                 empty>>
+                 clockLock, saw, row, clear, doomed, removal, read, id, key,
+                 stray, empty>>
 
 TransactionCommits(w) ==
-  /\ stage[w] = "locked" /\ (clockLock = "free" \/ Taken(w))
+  /\ stage[w] = "locked" /\ (clockLock = "free" \/ Taken(w) \/ KeyHeld(w))
   /\ graphLock' = "free"
-  /\ IF Taken(w)
+  /\ IF Taken(w) \/ KeyHeld(w)
      THEN /\ stage' = [stage EXCEPT ![w] = "refused"]
           /\ UNCHANGED <<clock, origin, minted, issued, reissued, backward, row,
                          stray>>
@@ -199,7 +229,8 @@ TransactionCommits(w) ==
           /\ Commit(CurrentOrigin, clock.revision + 1, Later(now)) /\ Mint
           /\ row' = [row EXCEPT ![w] = <<CurrentOrigin, clock.revision + 1>>]
           /\ stray' = (stray /\ id[w] # "x")
-  /\ UNCHANGED <<now, clockLock, saw, clear, doomed, removal, read, id, empty>>
+  /\ UNCHANGED <<now, clockLock, saw, clear, doomed, removal, read, id, key,
+                 empty>>
 
 ----------------------------------------------------------------------------
 \* A clear deletes the rows, then the clock and the origin.
@@ -208,14 +239,14 @@ ClearLocks ==
   /\ clear = "new" /\ graphLock = "free" /\ removal # "read"
   /\ graphLock' = "clear" /\ clear' = "locked"
   /\ UNCHANGED <<clock, origin, minted, now, issued, reissued, backward,
-                 clockLock, stage, saw, row, doomed, removal, read, id, stray,
-                 empty>>
+                 clockLock, stage, saw, row, doomed, removal, read, id, key,
+                 stray, empty>>
 
 ClearDeletesRows ==
   /\ clear = "locked"
   /\ clear' = "deleted" /\ doomed' = {w \in Creates : row[w] # NoRow}
   /\ UNCHANGED <<clock, origin, minted, now, issued, reissued, backward,
-                 graphLock, clockLock, stage, saw, row, removal, read, id,
+                 graphLock, clockLock, stage, saw, row, removal, read, id, key,
                  stray, empty>>
 
 ClearCommits ==
@@ -225,7 +256,7 @@ ClearCommits ==
   /\ clock' = [NoClock EXCEPT !.incarnation = clock.incarnation]
   /\ origin' = 0 /\ stray' = FALSE
   /\ UNCHANGED <<minted, now, issued, reissued, backward, clockLock, stage, saw,
-                 doomed, removal, read, id, empty>>
+                 doomed, removal, read, id, key, empty>>
 
 ----------------------------------------------------------------------------
 \* A kind removal, whose writes are its revision alone here.
@@ -234,13 +265,14 @@ RemovalReads ==
   /\ removal = "new" /\ clockLock = "free" /\ clear \in {"new", "done"}
   /\ clockLock' = "removal" /\ removal' = "read" /\ read' = clock.revision
   /\ UNCHANGED <<clock, origin, minted, now, issued, reissued, backward,
-                 graphLock, stage, saw, row, clear, doomed, id, stray, empty>>
+                 graphLock, stage, saw, row, clear, doomed, id, key, stray,
+                 empty>>
 
 RemovalCommits ==
   /\ removal = "read"
   /\ clockLock' = "free" /\ removal' = "done"
   /\ Commit(CurrentOrigin, read + 1, Later(now)) /\ Mint
-  /\ UNCHANGED <<now, graphLock, stage, saw, row, clear, doomed, read, id,
+  /\ UNCHANGED <<now, graphLock, stage, saw, row, clear, doomed, read, id, key,
                  stray, empty>>
 
 Done == /\ \A w \in Creates : stage[w] \in {"done", "refused"}
@@ -269,6 +301,10 @@ NoCreateIsLost ==
 IdsAreUnique ==
   \A w, other \in Creates :
     w # other /\ id[w] = id[other] => row[w] = NoRow \/ row[other] = NoRow
+\* A key has one live row.
+KeysAreUnique ==
+  \A w, other \in Creates :
+    w # other /\ key[w] = key[other] => row[w] = NoRow \/ row[other] = NoRow
 IntervalsAreUnique ==
   stray => \A w \in Creates : id[w] = "x" => row[w] = NoRow
 \* A revision a create took names the row it wrote.
