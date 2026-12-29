@@ -56,7 +56,7 @@ export async function openRecordedPaths<
   const { backend, client } = await createLocalPgliteBackend({ vector: false });
   let statements: string[] = [];
   let transactions = 0;
-  let rewrite = (text: string): string => text;
+  let rewrite: ((text: string) => string) | undefined;
   const transaction = client.transaction.bind(client);
   client.transaction = (run) => {
     transactions += 1;
@@ -65,7 +65,10 @@ export async function openRecordedPaths<
   const query = client.query.bind(client);
   client.query = ((text: string, ...rest: readonly unknown[]) => {
     statements.push(text);
-    return Reflect.apply(query, client, [rewrite(text), ...rest]) as unknown;
+    return Reflect.apply(query, client, [
+      rewrite?.(text) ?? text,
+      ...rest,
+    ]) as unknown;
   }) as typeof client.query;
   const history = { history: true } as const;
   const [fused] = await createStoreWithSchema(fusedGraph, backend, history);

@@ -85,7 +85,7 @@ function refusedNewId(outcome: unknown): string | undefined {
     details?: Readonly<{ newId?: string }>;
   }>;
   const newId = details?.newId;
-  return IDS.some((id) => id === newId) ? undefined : newId;
+  return IDS.includes(newId as (typeof IDS)[number]) ? undefined : newId;
 }
 
 describe("recorded autocommit create with a uniqueness claim", () => {

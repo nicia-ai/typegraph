@@ -48,10 +48,10 @@ const portableGraph = pageGraph("recorded_edge_portable");
 type PageStore = Store<typeof fusedGraph> | Store<typeof portableGraph>;
 
 const EDGE_IDS = ["e0", "e1"] as const;
-const PAGE_IDS = ["p0", "p1", "missing"] as const;
+type PageId = "p0" | "p1" | "missing";
 type Ends = Readonly<{
-  from: (typeof PAGE_IDS)[number];
-  to: (typeof PAGE_IDS)[number] | "tag";
+  from: PageId;
+  to: PageId | "tag";
 }>;
 type Step = Ends &
   Readonly<{
@@ -114,7 +114,7 @@ describe("recorded autocommit create of an edge", () => {
 
   afterEach(() => paths.backend.close());
 
-  function page(id: (typeof PAGE_IDS)[number]) {
+  function page(id: PageId) {
     return { kind: "Page", id: asNodeId<typeof Page>(id) } as const;
   }
 

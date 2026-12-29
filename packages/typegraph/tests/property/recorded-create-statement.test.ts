@@ -26,11 +26,13 @@ import {
 const dialect = new PgDialect();
 const tables = createPostgresTables();
 
+const PLAIN_NODE: RecordedCreateShape = { entity: "node", claims: false };
+
 function createProgram(
   graphId: string,
   retainAnchor: boolean,
   admitted: SqlFragment,
-  creates: RecordedCreateShape = { entity: "node", claims: false },
+  creates: RecordedCreateShape = PLAIN_NODE,
 ) {
   return createRecordedCreateProgram(createSqlSchema(), "postgres", {
     graphId,
