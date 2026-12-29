@@ -1,7 +1,7 @@
 /**
- * The two paths of a history store's create over one PGlite database: the
+ * The two paths of a history store's write over one PGlite database: the
  * statement that commits itself, and the transaction every custom backend's
- * create opens, which is its oracle. A decorated backend takes the second.
+ * write opens, which is its oracle. A decorated backend takes the second.
  */
 import type { PGlite } from "@electric-sql/pglite";
 
@@ -118,6 +118,16 @@ export async function settledOutcome(
     const { name, code, message, details } = error;
     return { name, code, message, details };
   }
+}
+
+/**
+ * An update that opens the next interval without closing the last one. It has to
+ * open it regardless, since the statement otherwise notices.
+ */
+export function withoutClosing(text: string): string {
+  return text
+    .replace("WHERE stored.", "WHERE FALSE AND stored.")
+    .replace(/ON EXISTS \(\s*SELECT 1 FROM \S+\)/, "ON TRUE");
 }
 
 /** `value` with a name in place of the graph's id and each generated one. */

@@ -173,9 +173,10 @@ type StoreFlavor = "history" | "revisionTracking" | "schemaManaged";
  * anchor and history rows go with it. The statement that takes a history
  * store's graph lock also reports the isolation capture requires.
  *
- * A history store's unconstrained edge create commits itself in one statement.
- * That goes to the client directly, past the logger these are counted with; the
- * `history` write-shape golden holds its text, which names no fence row.
+ * A history store's unconstrained edge create commits itself in one statement,
+ * and so does its node update, after a read. All of them go to the client
+ * directly, past the logger these are counted with; the `history` write-shape
+ * golden holds their text, which names no fence row.
  *
  * The node's kind declares a unique constraint. The update's patch states no
  * field the constraint reads, so it issues no claim statement (the count is
@@ -185,7 +186,7 @@ type StoreFlavor = "history" | "revisionTracking" | "schemaManaged";
 const STATEMENTS_WITHOUT_A_FENCE_ROW = {
   history: {
     nodeCreate: 11,
-    nodeUpdate: 4,
+    nodeUpdate: 0,
     unconstrainedEdgeCreate: 0,
     cardinalityEdgeCreate: 3,
     nodeDelete: 7,

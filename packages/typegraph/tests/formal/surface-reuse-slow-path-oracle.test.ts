@@ -850,8 +850,8 @@ describe.each(ENGINES)(
 
     it("reports a divergence when a reused view leaks the previous transaction's sink", async () => {
       seam.mutant = "leak-sink";
-      // Single updates build a view of their own transaction each. A single
-      // create may commit in one statement and build none.
+      // Single node deletes build a view of their own transaction each. A single
+      // create or update may commit in one statement and build none.
       const sequence: readonly Step[] = [
         {
           step: "transaction",
@@ -861,8 +861,8 @@ describe.each(ENGINES)(
           ],
           outcome: "commit",
         },
-        { step: "single", op: { op: "updateNode", id: "n0", rank: 3 } },
-        { step: "single", op: { op: "updateNode", id: "n1", rank: 4 } },
+        { step: "single", op: { op: "deleteNode", id: "n0" } },
+        { step: "single", op: { op: "deleteNode", id: "n1" } },
       ];
       const { found, reused } = await compare(engine, true, sequence);
       expect(reused.surfacesHandedOut).toBeGreaterThan(0);

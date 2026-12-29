@@ -11,7 +11,7 @@ import { BrandTarget, createIdentitySlot } from "../utils/identity-slot";
 import type { BundledExecuteStatementFunction } from "./bundled-member-trust";
 import type { RegisteredAtomicMutationPrograms } from "./capabilities/atomic-mutation-program";
 import type { RegisteredAtomicSqlProgram } from "./capabilities/atomic-sql-program";
-import type { RecordedCreateExecutor } from "./capabilities/recorded-create";
+import type { RecordedWriteExecutor } from "./capabilities/recorded-write";
 import type {
   ConnectionTransactionProbe,
   NativeHandle,
@@ -213,7 +213,7 @@ type NativeTransactionRegistry = Readonly<{
   intervalProbes: WeakMap<object, () => boolean>;
   firstPartyFactoryBackends: WeakSet<object>;
   bundledRootAutocommitBackends: WeakSet<object>;
-  recordedCreateExecutors: WeakMap<object, RecordedCreateExecutor>;
+  recordedWriteExecutors: WeakMap<object, RecordedWriteExecutor>;
   eligibleSchemaFencedInsertBackends: WeakSet<object>;
   gateViews: ReturnType<typeof createIdentitySlot<GateView>>;
   atomicSqlProgramExecutors: ProgramRegistry<RegisteredAtomicSqlProgram>;
@@ -409,7 +409,7 @@ function createNativeTransactionRegistry(): NativeTransactionRegistry {
     intervalProbes: new WeakMap<object, () => boolean>(),
     firstPartyFactoryBackends: new WeakSet<object>(),
     bundledRootAutocommitBackends: new WeakSet<object>(),
-    recordedCreateExecutors: new WeakMap<object, RecordedCreateExecutor>(),
+    recordedWriteExecutors: new WeakMap<object, RecordedWriteExecutor>(),
     eligibleSchemaFencedInsertBackends: new WeakSet<object>(),
     gateViews,
     atomicSqlProgramExecutors: createProgramRegistry(gateViews, "sql"),
@@ -542,8 +542,8 @@ function isCompatibleRegistry(
     value.firstPartyFactoryBackends instanceof WeakSet &&
     "bundledRootAutocommitBackends" in value &&
     value.bundledRootAutocommitBackends instanceof WeakSet &&
-    "recordedCreateExecutors" in value &&
-    value.recordedCreateExecutors instanceof WeakMap &&
+    "recordedWriteExecutors" in value &&
+    value.recordedWriteExecutors instanceof WeakMap &&
     "eligibleSchemaFencedInsertBackends" in value &&
     value.eligibleSchemaFencedInsertBackends instanceof WeakSet &&
     "gateViews" in value &&

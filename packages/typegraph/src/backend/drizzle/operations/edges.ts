@@ -1952,26 +1952,83 @@ export function buildUpdateEdge(
   `;
 }
 
+/** What an update states of the live edge it was planned from. */
+type PlannedEdgeRow = Readonly<{
+  id: string;
+  kind: string;
+  fromKind: string;
+  fromId: string;
+  toKind: string;
+  toId: string;
+  expectedUpdatedAt: string;
+  expectedProps: string;
+  /** Absent when the edge has no such bound. */
+  expectedValidFrom: string | undefined;
+  expectedValidTo: string | undefined;
+}>;
+
+export function plannedEdgeRow(existing: EdgeRow): PlannedEdgeRow {
+  return {
+    id: existing.id,
+    kind: existing.kind,
+    fromKind: existing.from_kind,
+    fromId: existing.from_id,
+    toKind: existing.to_kind,
+    toId: existing.to_id,
+    expectedUpdatedAt: existing.updated_at,
+    expectedProps: rowPropsToJsonText(existing.props),
+    expectedValidFrom: existing.valid_from,
+    expectedValidTo: existing.valid_to,
+  };
+}
+
 /**
- * Whether an edge is still the live row an update was planned from. An edge has
- * no version, so one that was rewritten with equal props within the millisecond
- * of its last change is, too. Nothing the update decided depends on the
- * difference.
+ * Whether an edge is the one an update was planned from. An edge has no
+ * version, so one that was rewritten with equal props within the millisecond of
+ * its last change is, too. Nothing the update decided depends on the difference.
  */
-function isPlannedEdgeRow({ edges }: Tables, existing: EdgeRow): SQL {
+function isPlannedEdgeRow(
+  { edges }: Tables,
+  planned: Bindable<PlannedEdgeRow>,
+): SQL {
   return sql`
     (
-          ${edges.id} = ${existing.id}
-          AND ${edges.kind} = ${existing.kind}
-          AND ${edges.fromKind} = ${existing.from_kind}
-          AND ${edges.fromId} = ${existing.from_id}
-          AND ${edges.toKind} = ${existing.to_kind}
-          AND ${edges.toId} = ${existing.to_id}
-          AND ${edges.updatedAt} = ${existing.updated_at}
-          AND ${edges.props} = ${castBoundValueForColumn(edges.props, rowPropsToJsonText(existing.props))}
-          ${expectedValidFromPredicate(edges.validFrom, existing.valid_from ?? EXPECTED_SQL_NULL)}
-          ${expectedValidFromPredicate(edges.validTo, existing.valid_to ?? EXPECTED_SQL_NULL)}
+          ${edges.id} = ${planned.id}
+          AND ${edges.kind} = ${planned.kind}
+          AND ${edges.fromKind} = ${planned.fromKind}
+          AND ${edges.fromId} = ${planned.fromId}
+          AND ${edges.toKind} = ${planned.toKind}
+          AND ${edges.toId} = ${planned.toId}
+          AND ${edges.updatedAt} = ${planned.expectedUpdatedAt}
+          AND ${edges.props} = ${castBoundValueForColumn(edges.props, planned.expectedProps)}
+          ${expectedValidFromPredicate(edges.validFrom, planned.expectedValidFrom ?? EXPECTED_SQL_NULL)}
+          ${expectedValidFromPredicate(edges.validTo, planned.expectedValidTo ?? EXPECTED_SQL_NULL)}
         )
+  `;
+}
+
+/**
+ * Replaces the props of one live edge if it is still the planned one and the
+ * relation `admission` of the statement around it has a row.
+ */
+export function buildReplaceEdgeProps(
+  tables: Tables,
+  values: Bindable<
+    PlannedEdgeRow &
+      Readonly<{ graphId: string; props: string; timestamp: string }>
+  >,
+  admission: string,
+): SQL {
+  const { edges } = tables;
+  return sql`
+    UPDATE ${edges}
+    SET ${quotedColumn(edges.props)} = ${values.props},
+        ${quotedColumn(edges.updatedAt)} = ${values.timestamp}
+    WHERE ${edges.graphId} = ${values.graphId}
+      AND ${edges.deletedAt} IS NULL
+      AND ${isPlannedEdgeRow(tables, values)}
+      AND EXISTS (SELECT 1 FROM ${sql.identifier(admission)})
+    RETURNING *
   `;
 }
 
@@ -2020,7 +2077,7 @@ function guardedEdgeUpdate(
         )
   `;
   const plannedRows = entries.map((entry) =>
-    isPlannedEdgeRow(tables, entry.existing),
+    isPlannedEdgeRow(tables, plannedEdgeRow(entry.existing)),
   );
   const update = sql`
     UPDATE ${edges}

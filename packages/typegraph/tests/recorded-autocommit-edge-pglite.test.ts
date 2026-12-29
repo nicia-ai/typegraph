@@ -1,7 +1,7 @@
 /**
  * A history store's edge create commits its row and its history in one
- * statement. The oracle is the same store over a decorated backend, whose
- * creates open a transaction. Both run the same steps on one database, each on a
+ * statement, and so does an edge update. The oracle is the same store over a
+ * decorated backend, whose writes open a transaction. Both run the same steps on one database, each on a
  * graph of its own, and their outcomes and everything they store are compared.
  */
 import fc from "fast-check";
@@ -22,13 +22,14 @@ import {
   openRecordedPaths,
   type RecordedPaths,
   settledOutcome,
+  withoutClosing,
   withoutGeneratedValues,
 } from "./recorded-autocommit-paths";
 
 const Page = defineNode("Page", { schema: z.object({}) });
 const Tag = defineNode("Tag", { schema: z.object({}) });
 const mentions = defineEdge("mentions", {
-  schema: z.object({ weight: z.number() }),
+  schema: z.object({ weight: z.number(), note: z.string().optional() }),
 });
 /** Owes a cardinality claim, so its creates stay in a transaction. */
 const heads = defineEdge("heads", { schema: z.object({}) });
@@ -59,14 +60,18 @@ type Step = Ends &
     action:
       | "create"
       | "update"
+      | "updateWindow"
       | "delete"
       | "hardDelete"
       | "forgetEdge"
+      | "forgetHistory"
       | "deletePage"
       | "restorePage";
     /** Absent for a create whose id the store generates. */
     id: (typeof EDGE_IDS)[number] | undefined;
     window: Readonly<{ validFrom?: string; validTo?: string }>;
+    /** What an update changes. */
+    changes: Readonly<{ weight?: number; note?: string | undefined }>;
   }>;
 const step: fc.Arbitrary<Step> = fc.record({
   action: fc.constantFrom(
@@ -74,9 +79,12 @@ const step: fc.Arbitrary<Step> = fc.record({
     "create",
     "create",
     "update",
+    "update",
+    "updateWindow",
     "delete",
     "hardDelete",
     "forgetEdge",
+    "forgetHistory",
     "deletePage",
     "restorePage",
   ),
@@ -91,6 +99,12 @@ const step: fc.Arbitrary<Step> = fc.record({
       validTo: "2030-01-01T00:00:00.000Z",
     },
   ),
+  changes: fc.constantFrom<Step["changes"]>(
+    {},
+    { weight: 2 },
+    { note: "added" },
+    { weight: 3, note: undefined },
+  ),
 });
 
 const CREATE: Step = {
@@ -99,13 +113,15 @@ const CREATE: Step = {
   from: "p0",
   to: "p1",
   window: {},
+  changes: { weight: 2 },
 };
+const UPDATE: Step = { ...CREATE, action: "update" };
 
 function isFused(text: string): boolean {
-  return text.includes('"inserted_edge"');
+  return text.includes('"written_edge"');
 }
 
-describe("recorded autocommit create of an edge", () => {
+describe("recorded autocommit writes of an edge", () => {
   let paths: RecordedPaths<typeof fusedGraph, typeof portableGraph>;
 
   beforeEach(async () => {
@@ -120,7 +136,7 @@ describe("recorded autocommit create of an edge", () => {
 
   async function apply(
     store: PageStore,
-    { action, id, from, to, window }: Step,
+    { action, id, from, to, window, changes }: Step,
     generated: string[],
   ): Promise<unknown> {
     const edges = store.edges.mentions;
@@ -146,8 +162,14 @@ describe("recorded autocommit create of an edge", () => {
         };
       }
       case "update": {
-        const edge = await edges.update(edgeId, { weight: 2 });
-        return { weight: edge.weight };
+        const { id, weight, note } = await edges.update(edgeId, changes);
+        return { id, weight, note };
+      }
+      case "updateWindow": {
+        const { meta } = await edges.update(edgeId, changes, {
+          validTo: "2040-01-01T00:00:00.000Z",
+        });
+        return { validTo: meta.validTo };
       }
       case "delete": {
         return edges.delete(edgeId);
@@ -158,6 +180,13 @@ describe("recorded autocommit create of an edge", () => {
       case "forgetEdge": {
         await paths.client.query(
           "DELETE FROM typegraph_edges WHERE graph_id = $1 AND id = $2",
+          [store.graphId, edgeId],
+        );
+        return undefined;
+      }
+      case "forgetHistory": {
+        await paths.client.query(
+          "DELETE FROM typegraph_recorded_edges WHERE graph_id = $1 AND id = $2",
           [store.graphId, edgeId],
         );
         return undefined;
@@ -217,7 +246,7 @@ describe("recorded autocommit create of an edge", () => {
     return [await run(paths.fused, steps), await run(paths.portable, steps)];
   }
 
-  it("leaves and reports what a create in a transaction does", async () => {
+  it("leaves and reports what the same writes in a transaction do", async () => {
     await fc.assert(
       fc.asyncProperty(
         fc.array(step, { minLength: 1, maxLength: 6 }),
@@ -251,11 +280,25 @@ describe("recorded autocommit create of an edge", () => {
       [CREATE],
       (text: string) =>
         text
-          .replace('"inserted_edge".from_id', '"inserted_edge".to_id')
+          .replace('"written_edge".from_id', '"written_edge".to_id')
           .replace(
-            /("inserted_edge"\.to_kind, )"inserted_edge"\.to_id/,
-            '$1"inserted_edge".from_id',
+            /("written_edge"\.to_kind, )"written_edge"\.to_id/,
+            '$1"written_edge".from_id',
           ),
+    ],
+    [
+      "leaves the last interval of an updated edge open",
+      [CREATE, UPDATE],
+      withoutClosing,
+    ],
+    [
+      "records other props than it stored",
+      [CREATE, UPDATE],
+      (text: string) =>
+        text.replace(
+          /("edges_image" \([^)]*\) AS \([^)]*?)"written_edge"\.props/,
+          "$1'{}'::jsonb",
+        ),
     ],
   ] as const)(
     "the comparison reports a statement that %s",
@@ -295,6 +338,18 @@ describe("recorded autocommit create of an edge", () => {
     expect(await sent({ ...CREATE, id: "e1", to: "missing" })).toEqual(
       declined,
     );
+
+    // An update reads the edge first, and needs an interval to close.
+    const updated = { ...alone, statements: 2 };
+    expect(await sent(UPDATE)).toEqual(updated);
+    expect(await sent({ ...UPDATE, action: "updateWindow" })).toEqual({
+      statements: 1,
+      fused: 0,
+      transactions: 1,
+    });
+    await apply(fused, { ...UPDATE, action: "forgetHistory" }, []);
+    expect(await sent(UPDATE)).toEqual({ ...updated, transactions: 1 });
+    expect(await sent(UPDATE)).toEqual(updated);
 
     const constrained = await traffic(() =>
       fused.edges.heads.create(page("p0"), page("p1"), {}),

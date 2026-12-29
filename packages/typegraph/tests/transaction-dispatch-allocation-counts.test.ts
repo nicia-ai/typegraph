@@ -601,10 +601,14 @@ it.skipIf(inject("coverageEnabled"))(
         );
         for (const [cell, measured] of Object.entries(cells)) {
           const label = `${dialect}.${cell}`;
-          // On PostgreSQL a history create commits itself in one statement,
-          // as a create without history did when the fixtures were recorded.
+          // On PostgreSQL a history create or update commits itself in one
+          // statement, as a create without history did when the fixtures were
+          // recorded.
           const recordedAs =
-            dialect === "pglite" && cell === "h1.rootCreate" ?
+            (
+              dialect === "pglite" &&
+              (cell === "h1.rootCreate" || cell === "h1.rootUpdate")
+            ) ?
               "h0.rootCreate"
             : cell;
           const base = requireDefined(baseCells[cell]);

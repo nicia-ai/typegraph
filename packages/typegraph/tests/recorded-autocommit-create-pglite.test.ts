@@ -100,7 +100,7 @@ const STORED = `
   ORDER BY history.recorded_from`;
 
 function isFused(text: string): boolean {
-  return text.includes('"inserted_node"');
+  return text.includes('"written_node"');
 }
 
 /** A stored row, or `null` where the join found none. */

@@ -1,5 +1,5 @@
 /**
- * The one-statement history create is rendered once per program and validity
+ * A one-statement history write is rendered once per program and validity
  * shape and bound per call. What its builder returns for the call's own values
  * is its oracle, which is also what composing it into another query compiles.
  */
@@ -11,8 +11,9 @@ import { describe, expect, it } from "vitest";
 import type {
   RecordedEdgeCreateInput,
   RecordedNodeCreateInput,
-} from "../../src/backend/capabilities/recorded-create";
-import { createRecordedCreateStatements } from "../../src/backend/drizzle/operations/recorded-create";
+  RecordedNodeUpdateInput,
+} from "../../src/backend/capabilities/recorded-write";
+import { createRecordedWriteStatements } from "../../src/backend/drizzle/operations/recorded-write";
 import { NODE_ROW_LOCK_CLAUSES } from "../../src/backend/drizzle/operations/strategy";
 import { createPostgresTables } from "../../src/backend/drizzle/schema/postgres";
 import type { NodeInsertProjection } from "../../src/backend/types";
@@ -22,15 +23,16 @@ import { tsvectorStrategy } from "../../src/query/dialect/fulltext-strategy";
 import { pgvectorStrategy } from "../../src/query/dialect/vector/pgvector-strategy";
 import { sql, type SqlFragment } from "../../src/query/sql-fragment";
 import {
-  createRecordedCreateProgram,
-  type RecordedCreateShape,
+  createRecordedWriteProgram,
+  type RecordedWriteShape,
 } from "../../src/store/recorded-capture/commit-statements";
 import { requireDefined } from "../../src/utils/presence";
 
 const dialect = new PgDialect();
 const tables = createPostgresTables();
 
-const PLAIN_NODE: RecordedCreateShape = {
+const PLAIN_NODE: RecordedWriteShape = {
+  action: "create",
   entity: "node",
   claims: false,
   projections: 0,
@@ -40,12 +42,12 @@ function createProgram(
   graphId: string,
   retainAnchor: boolean,
   admitted: SqlFragment,
-  creates: RecordedCreateShape = PLAIN_NODE,
+  writes: RecordedWriteShape = PLAIN_NODE,
 ) {
-  return createRecordedCreateProgram(createSqlSchema(), "postgres", {
+  return createRecordedWriteProgram(createSqlSchema(), "postgres", {
     graphId,
     retainAnchor,
-    creates,
+    writes,
     locks: {
       graph: sql`graph_lock(${graphId})`,
       clock: sql`clock_lock(${graphId})`,
@@ -71,13 +73,25 @@ const MAX_PROJECTIONS = 3;
 const PROJECTING = Array.from({ length: MAX_PROJECTIONS + 1 }, (_, count) =>
   [false, true].map((claims) =>
     createProgram("first", true, sql`TRUE`, {
+      action: "create",
       entity: "node",
       claims,
       projections: count,
     }),
   ),
 );
-const edgeProgram = createProgram("first", true, sql`TRUE`, { entity: "edge" });
+/** By the number of projections. */
+const UPDATING = Array.from({ length: MAX_PROJECTIONS + 1 }, (_, count) =>
+  createProgram("first", true, sql`TRUE`, {
+    action: "update",
+    entity: "node",
+    projections: count,
+  }),
+);
+const edgeProgram = createProgram("first", true, sql`TRUE`, {
+  action: "create",
+  entity: "edge",
+});
 
 const text = fc.string({ unit: "grapheme", maxLength: 12 });
 const claim = fc.record({ axis: text, constraintName: text, key: text });
@@ -153,8 +167,24 @@ const edgeInput: fc.Arbitrary<RecordedEdgeCreateInput> = fc
     params: { ...bound.params, ...ends },
   }));
 
+const updateInput: fc.Arbitrary<RecordedNodeUpdateInput> = fc
+  .tuple(
+    fc.array(projection, { maxLength: MAX_PROJECTIONS }),
+    values,
+    fc.record({ expectedVersion: fc.nat(), expectedProps: text }),
+  )
+  .map(([projections, bound, expected]) => {
+    const { graphId, kind, id, props } = bound.params;
+    return {
+      ...bound,
+      projections,
+      program: requireDefined(UPDATING[projections.length]),
+      params: { graphId, kind, id, props, ...expected },
+    };
+  });
+
 function createStatements() {
-  return createRecordedCreateStatements(
+  return createRecordedWriteStatements(
     tables,
     (query) => dialect.sqlToQuery(query),
     NODE_ROW_LOCK_CLAUSES.postgres.edgeEndpoint,
@@ -171,7 +201,7 @@ function compiled(query: SQL) {
   return { text, params };
 }
 
-describe("the one-statement history create", () => {
+describe("a one-statement history write", () => {
   it("binds a cached statement as a fresh build of it", () => {
     const statements = createStatements();
     fc.assert(
@@ -187,6 +217,16 @@ describe("the one-statement history create", () => {
     fc.assert(
       fc.property(edgeInput, text, (value, timestamp) => {
         const cached = statements.edge(value, timestamp);
+        expect(compiled(cached)).toEqual(compiled(drizzleSql`${cached}`));
+      }),
+    );
+  });
+
+  it("binds a cached update as a fresh build of it", () => {
+    const statements = createStatements();
+    fc.assert(
+      fc.property(updateInput, text, (value, timestamp) => {
+        const cached = statements.nodeUpdate(value, timestamp);
         expect(compiled(cached)).toEqual(compiled(drizzleSql`${cached}`));
       }),
     );

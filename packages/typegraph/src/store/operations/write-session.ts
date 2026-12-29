@@ -95,6 +95,7 @@ import {
 } from "../claims/edge-claims";
 import {
   checkUniquenessConstraints,
+  keepsEveryNodeClaim,
   type NodeClaimItem,
   type NodeClaimTransition,
   type NodeCreateClaimPlan,
@@ -103,6 +104,7 @@ import {
   withNodeCreateClaims,
   withNodeCreateClaimsBatch,
 } from "../claims/node-claims";
+import { removesNodeEmbedding } from "../embedding-sync";
 import {
   edgeInsertDispatch,
   nodeInsertDispatch,
@@ -131,6 +133,7 @@ import {
   type EdgeHardDeleteWork,
   type EdgeUpdateWork,
 } from "./edge-write-pipeline";
+import { nodeRowPrecondition } from "./node-row-precondition";
 import {
   applyNodeHardDelete,
   applyNodeHardDeleteBatch,
@@ -466,6 +469,11 @@ export type NodeWriteSession = Readonly<{
     work: NodeUpdateWork,
     fences: NodeUpdateFences,
   ) => Promise<NodeRow>;
+  reviseRecordedNode: (
+    work: NodeUpdateWork,
+    schemaFence: SchemaWriteFenceParams,
+    autocommit: RecordedAutocommit,
+  ) => Promise<NodeRow | undefined>;
   retireNode: (
     work: NodeDeleteWork,
     policy?: NodeDeletePolicy,
@@ -532,6 +540,12 @@ export type EdgeWriteSession = Readonly<{
     work: EdgeUpdateWork,
     fences: EdgeUpdateFences,
   ) => Promise<EdgeRow>;
+  reviseRecordedEdge: (
+    work: EdgeUpdateWork,
+    existing: EdgeRow,
+    schemaFence: SchemaWriteFenceParams,
+    autocommit: RecordedAutocommit,
+  ) => Promise<EdgeRow | undefined>;
   retireEdge: (work: EdgeDeleteWork) => Promise<void>;
   /** Applies one already-resolved soft-delete set through the batch port. */
   retireEdges: (work: readonly EdgeDeleteWork[]) => Promise<void>;
@@ -1065,6 +1079,53 @@ class WriteFrameSession implements WriteSession, WriteAttempt<"mixed"> {
     );
   }
 
+  /**
+   * The update in the one statement that commits it with its history, or
+   * nothing when it declined. It carries new props and the search and embedding
+   * rows they are projected to, so it declines, before anything is sent, props
+   * that move a uniqueness claim or leave an embedding to remove.
+   */
+  async reviseRecordedNode(
+    work: NodeUpdateWork,
+    schemaFence: SchemaWriteFenceParams,
+    autocommit: RecordedAutocommit,
+  ): Promise<NodeRow | undefined> {
+    const { existing, schema, claimTransition } = work;
+    const { graphId, registry } = this.#writeContext;
+    const { kind, id } = existing;
+    if (
+      this.#transactionMode !== "none" ||
+      this.#target !== autocommit.root ||
+      work.clearDeleted === true ||
+      work.validFrom !== undefined ||
+      work.validTo !== undefined ||
+      work.clearValidTo !== undefined
+    ) {
+      throw new CompilerInvariantError(
+        "An update that records its own history was given work its statement does not carry.",
+        { graphId, kind },
+      );
+    }
+    const { props } = claimTransition;
+    if (
+      !keepsEveryNodeClaim(registry, claimTransition) ||
+      removesNodeEmbedding(schema, props)
+    ) {
+      return;
+    }
+    return autocommit.reviseNode(
+      {
+        graphId,
+        kind,
+        id,
+        props,
+        ...nodeRowPrecondition(this.#target, existing),
+      },
+      schemaFence,
+      resolveNodeInsertProjections(schema, props),
+    );
+  }
+
   retireNode(work: NodeDeleteWork, policy?: NodeDeletePolicy): Promise<void> {
     return applyNodeSoftDelete(this.#writeContext, work, this.#target, policy);
   }
@@ -1175,6 +1236,30 @@ class WriteFrameSession implements WriteSession, WriteAttempt<"mixed"> {
       );
     }
     return autocommit.createEdge(params, schemaFence);
+  }
+
+  /** {@link reviseRecordedNode} for an edge, which has only its props to change. */
+  async reviseRecordedEdge(
+    work: EdgeUpdateWork,
+    existing: EdgeRow,
+    schemaFence: SchemaWriteFenceParams,
+    autocommit: RecordedAutocommit,
+  ): Promise<EdgeRow | undefined> {
+    if (
+      this.#transactionMode !== "none" ||
+      this.#target !== autocommit.root ||
+      work.clearDeleted === true ||
+      work.validFrom !== undefined ||
+      work.validTo !== undefined ||
+      work.clearValidTo !== undefined ||
+      work.claims.length > 0
+    ) {
+      throw new CompilerInvariantError(
+        "An update that records its own history was given work its statement does not carry.",
+        { graphId: existing.graph_id, kind: existing.kind },
+      );
+    }
+    return autocommit.reviseEdge({ existing, props: work.props }, schemaFence);
   }
 
   async createEdgeWithPlan(

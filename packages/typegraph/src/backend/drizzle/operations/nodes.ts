@@ -831,22 +831,31 @@ export function nodeUpdateShape(
   };
 }
 
-export type NodeUpdatePlaceholders = Readonly<{
-  props: Placeholder;
-  timestamp: Placeholder;
-  lowerBound: Placeholder;
-  validTo: Placeholder;
-  graphId: Placeholder;
-  kind: Placeholder;
-  id: Placeholder;
-  expectedValidFrom: Placeholder;
-  expectedVersion: Placeholder;
-  expectedProps: Placeholder;
-}>;
+/** What a precompiled update binds instead of the values of its params. */
+export type NodeUpdatePlaceholders = Readonly<
+  Partial<
+    Record<
+      | "props"
+      | "timestamp"
+      | "lowerBound"
+      | "validTo"
+      | "graphId"
+      | "kind"
+      | "id"
+      | "expectedValidFrom"
+      | "expectedVersion"
+      | "expectedProps",
+      Placeholder | string | number
+    >
+  >
+>;
 
 /**
  * Builds an UPDATE query for a node.
  * Uses raw column names in SET clause (required by SQL syntax).
+ *
+ * `admission` names a relation of the statement around it. The update writes
+ * nothing when that relation has no row.
  */
 export function buildUpdateNode(
   tables: Tables,
@@ -854,6 +863,7 @@ export function buildUpdateNode(
   timestamp: string,
   placeholders?: NodeUpdatePlaceholders,
   shape: NodeUpdateShape = nodeUpdateShape(params, timestamp),
+  admission?: string,
 ): SQL {
   const { nodes } = tables;
   const propsJson = placeholders?.props ?? JSON.stringify(params.props);
@@ -917,7 +927,8 @@ export function buildUpdateNode(
     nodes.validFrom,
     shape.expectedValidFromLeg === "absent" ? undefined
     : shape.expectedValidFromLeg === "null" ? params.expectedValidFrom
-    : (placeholders?.expectedValidFrom ?? params.expectedValidFrom),
+    : placeholders?.expectedValidFrom === undefined ? params.expectedValidFrom
+    : sql`${placeholders.expectedValidFrom}`,
   );
   // The version and stored props of the row the caller planned this write
   // from — see `UpdateNodeParams.expectedVersion` / `expectedProps`. They
@@ -939,6 +950,11 @@ export function buildUpdateNode(
     }).map((comparison) => sql` AND ${comparison}`),
   );
 
+  const admitted =
+    admission === undefined ?
+      sql.empty()
+    : sql` AND EXISTS (SELECT 1 FROM ${sql.identifier(admission)})`;
+
   if (shape.validToLeg === "resurrection") {
     return sql`
       UPDATE ${nodes}
@@ -946,7 +962,7 @@ export function buildUpdateNode(
       WHERE ${nodes.graphId} = ${placeholders?.graphId ?? params.graphId}
         AND ${nodes.kind} = ${placeholders?.kind ?? params.kind}
         AND ${nodes.id} = ${placeholders?.id ?? params.id}${expectedValidFrom}${expectedRow}
-        AND ${nodes.deletedAt} IS NOT NULL
+        AND ${nodes.deletedAt} IS NOT NULL${admitted}
       RETURNING *
     `;
   }
@@ -957,7 +973,7 @@ export function buildUpdateNode(
     WHERE ${nodes.graphId} = ${placeholders?.graphId ?? params.graphId}
       AND ${nodes.kind} = ${placeholders?.kind ?? params.kind}
       AND ${nodes.id} = ${placeholders?.id ?? params.id}${expectedValidFrom}${expectedRow}
-      AND ${nodes.deletedAt} IS NULL
+      AND ${nodes.deletedAt} IS NULL${admitted}
     RETURNING *
   `;
 }

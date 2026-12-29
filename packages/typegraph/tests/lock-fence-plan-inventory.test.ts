@@ -157,7 +157,7 @@ const CALL_SITES: readonly InventoryEntry[] = [
     line: "const plan = resolveWriteFencePlan(root);",
     site: "J32",
     reason:
-      "recordedCreateProgramsFor spells the graph and clock advisory locks a create that commits its own history takes in its one statement.",
+      "recordedWriteProgramsFor spells the graph and clock advisory locks a create that commits its own history takes in its one statement.",
   },
   {
     file: "identity/service-read.ts",

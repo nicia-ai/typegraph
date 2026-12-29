@@ -278,6 +278,7 @@ import {
   canFuseSchemaFenceInFirstWrite,
   isAutocommitSingleStatementWrite,
   recordedAutocommitForEdgeCreate,
+  recordedAutocommitForEdgeUpdate,
 } from "./autocommit-single-statement";
 import {
   assertCompositionExistencePreserved,
@@ -4137,6 +4138,19 @@ export async function assertCompositionEdgeWindowEndable<G extends GraphDef>(
   );
 }
 
+/** Whether an update replaces a live edge's props and states nothing else. */
+function replacesPropsOnly({
+  input,
+  clearDeleted,
+}: Pick<EdgeUpsertUpdateBatchEntry, "input" | "clearDeleted">): boolean {
+  return (
+    !clearDeleted &&
+    input.validFrom === undefined &&
+    input.validTo === undefined &&
+    input.clearValidTo !== true
+  );
+}
+
 function resolveAtomicEdgeUpdateExecutor<G extends GraphDef>(
   ctx: EdgeOperationContext<G>,
   entries: readonly EdgeUpsertUpdateBatchEntry[],
@@ -4147,13 +4161,7 @@ function resolveAtomicEdgeUpdateExecutor<G extends GraphDef>(
   const distinctIds = new Set(entries.map((entry) => entry.input.id));
   if (
     distinctIds.size !== entries.length ||
-    entries.some(
-      (entry) =>
-        entry.clearDeleted ||
-        entry.input.validFrom !== undefined ||
-        entry.input.validTo !== undefined ||
-        entry.input.clearValidTo === true,
-    )
+    !entries.every((entry) => replacesPropsOnly(entry))
   ) {
     return;
   }
@@ -4215,6 +4223,49 @@ export async function executeEdgeUpdate<G extends GraphDef>(
     [atomicEntry],
     backend,
   );
+  const recordedAutocommit = recordedAutocommitForEdgeUpdate({
+    backend,
+    schemaVersion: ctx.schemaVersion,
+    historyEnabled: ctx.historyEnabled,
+    replacesPropsOnly: replacesPropsOnly(atomicEntry),
+    composition: ctx.registry.isCompositionEdge(gate.kind),
+  });
+  // An in-place props update on a live edge re-derives no constraint verdict.
+  // Clearing an end DOES when it re-admits the row to a counted population:
+  // an active-only cardinality axis's, on either side, or an acyclic
+  // relation that counts only open rows (a composition kind's). Stating an
+  // end does when it can separate a required part from its whole.
+  const plan = edgeBatchWritePlan([
+    (
+      input.clearValidTo === true &&
+      (activeOnlyAxisReferences(edgeCardinalityDeclarations(ctx, gate.kind))
+        .length > 0 ||
+        windowReopenReentersAcyclicRelation(ctx, gate.kind))
+    ) ?
+      edgeWriteFenceReason(
+        ctx,
+        gate.kind,
+        windowReopenReentersAcyclicRelation(ctx, gate.kind),
+      )
+    : undefined,
+    edgeWindowEndFenceReason(ctx, gate.kind, input.validTo),
+  ]);
+  const work = { ctx, input, gate, recordedAutocommit };
+  if (recordedAutocommit !== undefined) {
+    return executeWriteProgram(
+      ctx,
+      {
+        kind: "autocommit",
+        entry: recordedAutocommit.root,
+        transactional: entry,
+        opContext,
+      },
+      plan,
+      executeEdgeUpdateRow<G>,
+      work,
+      { didWrite: writeResultAlwaysChanges },
+    );
+  }
   return runWritePlanPreferringProgram(
     ctx,
     { entry, opContext },
@@ -4229,38 +4280,71 @@ export async function executeEdgeUpdate<G extends GraphDef>(
         return requireDefined(edges[0]);
       }
     ),
-    // An in-place props update on a live edge re-derives no constraint verdict.
-    // Clearing an end DOES when it re-admits the row to a counted population:
-    // an active-only cardinality axis's, on either side, or an acyclic
-    // relation that counts only open rows (a composition kind's). Stating an
-    // end does when it can separate a required part from its whole.
-    edgeBatchWritePlan([
-      (
-        input.clearValidTo === true &&
-        (activeOnlyAxisReferences(edgeCardinalityDeclarations(ctx, gate.kind))
-          .length > 0 ||
-          windowReopenReentersAcyclicRelation(ctx, gate.kind))
-      ) ?
-        edgeWriteFenceReason(
-          ctx,
-          gate.kind,
-          windowReopenReentersAcyclicRelation(ctx, gate.kind),
-        )
-      : undefined,
-      edgeWindowEndFenceReason(ctx, gate.kind, input.validTo),
-    ]),
-    ({ session, target, lock, frame }) =>
-      performEdgeUpdateConverging(
-        ctx,
-        input,
-        session,
-        target,
-        undefined,
-        undefined,
-        lock,
-        frame,
-      ),
+    plan,
+    (attempt) => executeEdgeUpdateRow(attempt, work),
     { didWrite: writeResultAlwaysChanges },
+  );
+}
+
+/**
+ * Replaces the row that was read outside any transaction, in the statement that
+ * records the change. A row that has changed since is left to a transaction,
+ * which decides from what is current.
+ */
+async function recordEdgeUpdate<G extends GraphDef>(
+  ctx: EdgeOperationContext<G>,
+  input: UpsertUpdateEdgeInput,
+  existing: BackendEdgeRow,
+  { session, target, frame }: WriteAttempt<"edge">,
+  autocommit: RecordedAutocommit,
+): Promise<Edge> {
+  const { work } = await prepareEdgeUpdate(ctx, input, target, undefined, {
+    row: existing,
+    held: false,
+  });
+  const revised = await session.reviseRecordedEdge(
+    work,
+    existing,
+    {
+      graphId: ctx.graphId,
+      expectedVersion: requireDefined(ctx.schemaVersion),
+    },
+    autocommit,
+  );
+  if (revised === undefined) throw new AutocommitWriteRequiresTransaction();
+  memoizeLeasedSchemaFence(ctx, frame);
+  return rowToEdge(revised);
+}
+
+async function executeEdgeUpdateRow<G extends GraphDef>(
+  attempt: WriteAttempt<"edge">,
+  {
+    ctx,
+    input,
+    gate,
+    recordedAutocommit,
+  }: Readonly<{
+    ctx: EdgeOperationContext<G>;
+    input: UpsertUpdateEdgeInput;
+    /** The live row the operation read before it began. */
+    gate: BackendEdgeRow;
+    /** How a history store's statement records the update. */
+    recordedAutocommit: RecordedAutocommit | undefined;
+  }>,
+): Promise<Edge> {
+  const { session, target, lock, frame, transactionMode } = attempt;
+  if (recordedAutocommit !== undefined && transactionMode === "none") {
+    return recordEdgeUpdate(ctx, input, gate, attempt, recordedAutocommit);
+  }
+  return performEdgeUpdateConverging(
+    ctx,
+    input,
+    session,
+    target,
+    undefined,
+    undefined,
+    lock,
+    frame,
   );
 }
 
