@@ -7,8 +7,8 @@
  * that declines has written nothing, and the operation runs again through the
  * capture backend.
  */
-import type { AtomicEdgeResolvedUpdateEntry } from "../../backend/capabilities/atomic-mutation-program";
 import {
+  type RecordedEdgeRevision,
   type RecordedNodeCreateClaim,
   type RecordedNodeUpdateParams,
   recordedWriteExecutor,
@@ -52,7 +52,7 @@ export type RecordedAutocommit = Readonly<{
     projections: readonly NodeInsertProjection[],
   ) => Promise<NodeRow | undefined>;
   reviseEdge: (
-    update: AtomicEdgeResolvedUpdateEntry,
+    revision: RecordedEdgeRevision,
     schemaFence: SchemaWriteFenceParams,
   ) => Promise<EdgeRow | undefined>;
 }>;
@@ -131,11 +131,11 @@ export function bindRecordedAutocommit(
           }),
         }),
       ),
-    reviseEdge: (update, schemaFence) =>
+    reviseEdge: (revision, schemaFence) =>
       settle(
         "edge",
         executor.reviseEdge({
-          update,
+          revision,
           schemaFence,
           historyId: generateId(),
           program: programs({ action: "update", entity: "edge" }),

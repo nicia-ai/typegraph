@@ -1,6 +1,6 @@
 /**
- * A create or an update of a node or an edge that commits itself and its history
- * in one statement.
+ * A create or an update of a node or an edge, or an edge's soft delete, that
+ * commits itself and its history in one statement.
  *
  * The Store owns what a recorded commit writes and which locks it takes; the
  * backend owns the write of the row. The Store hands its half over as a
@@ -132,9 +132,13 @@ export type RecordedNodeUpdateInput = Readonly<{
   program: RecordedWriteProgram;
 }>;
 
+/** A change of the live edge it was planned from: its props, or its deletion. */
+export type RecordedEdgeRevision =
+  | (Readonly<{ action: "update" }> & AtomicEdgeResolvedUpdateEntry)
+  | Readonly<{ action: "delete"; existing: EdgeRow }>;
+
 export type RecordedEdgeUpdateInput = Readonly<{
-  /** The live row the update was planned from, and the props to replace its own. */
-  update: AtomicEdgeResolvedUpdateEntry;
+  revision: RecordedEdgeRevision;
   schemaFence: SchemaWriteFenceParams;
   historyId: string;
   program: RecordedWriteProgram;

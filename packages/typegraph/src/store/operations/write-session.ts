@@ -547,6 +547,11 @@ export type EdgeWriteSession = Readonly<{
     autocommit: RecordedAutocommit,
   ) => Promise<EdgeRow | undefined>;
   retireEdge: (work: EdgeDeleteWork) => Promise<void>;
+  retireRecordedEdge: (
+    existing: EdgeRow,
+    schemaFence: SchemaWriteFenceParams,
+    autocommit: RecordedAutocommit,
+  ) => Promise<EdgeRow | undefined>;
   /** Applies one already-resolved soft-delete set through the batch port. */
   retireEdges: (work: readonly EdgeDeleteWork[]) => Promise<void>;
   purgeEdge: (work: EdgeHardDeleteWork) => Promise<void>;
@@ -1259,7 +1264,10 @@ class WriteFrameSession implements WriteSession, WriteAttempt<"mixed"> {
         { graphId: existing.graph_id, kind: existing.kind },
       );
     }
-    return autocommit.reviseEdge({ existing, props: work.props }, schemaFence);
+    return autocommit.reviseEdge(
+      { action: "update", existing, props: work.props },
+      schemaFence,
+    );
   }
 
   async createEdgeWithPlan(
@@ -1390,6 +1398,21 @@ class WriteFrameSession implements WriteSession, WriteAttempt<"mixed"> {
       { ...work, ...draft },
       this.#target,
     );
+  }
+
+  /** The soft delete in the one statement that commits it with its history. */
+  async retireRecordedEdge(
+    existing: EdgeRow,
+    schemaFence: SchemaWriteFenceParams,
+    autocommit: RecordedAutocommit,
+  ): Promise<EdgeRow | undefined> {
+    if (this.#transactionMode !== "none" || this.#target !== autocommit.root) {
+      throw new CompilerInvariantError(
+        "A delete that records its own history was given a transaction.",
+        { graphId: existing.graph_id, kind: existing.kind },
+      );
+    }
+    return autocommit.reviseEdge({ action: "delete", existing }, schemaFence);
   }
 
   retireEdge(work: EdgeDeleteWork): Promise<void> {

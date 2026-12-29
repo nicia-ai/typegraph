@@ -515,7 +515,8 @@ type SelfRecordingMethod =
   | "createRecordedNode"
   | "createRecordedEdge"
   | "reviseRecordedNode"
-  | "reviseRecordedEdge";
+  | "reviseRecordedEdge"
+  | "retireRecordedEdge";
 
 /**
  * Exhaustive over the session by type: a method with no case here does not
@@ -1106,7 +1107,30 @@ describe("write session sidecar completeness", () => {
         expect(sent).toEqual([]);
 
         await update({}, "autocommit");
-        expect(sent).toEqual([{ existing: row, props }]);
+        const revised = { action: "update", existing: row, props };
+        expect(sent).toEqual([revised]);
+
+        const retire = (kind: "autocommit" | "managed"): Promise<unknown> =>
+          executeWriteProgram(
+            context,
+            kind === "managed" ?
+              { kind, entry: raw, opContext: undefined }
+            : { kind, entry: raw, transactional: raw, opContext: HOOK_CONTEXT },
+            EDGE_PLAN,
+            ({ session }) =>
+              session.retireRecordedEdge(
+                row,
+                { expectedVersion: 1, graphId: GRAPH_ID },
+                autocommit,
+              ),
+            undefined,
+          );
+        await expect(retire("managed")).rejects.toBeInstanceOf(
+          CompilerInvariantError,
+        );
+        expect(sent).toEqual([revised]);
+        await retire("autocommit");
+        expect(sent).toEqual([revised, { action: "delete", existing: row }]);
       } finally {
         await raw.close();
       }

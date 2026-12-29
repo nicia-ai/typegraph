@@ -278,6 +278,7 @@ import {
   canFuseSchemaFenceInFirstWrite,
   isAutocommitSingleStatementWrite,
   recordedAutocommitForEdgeCreate,
+  recordedAutocommitForEdgeDelete,
   recordedAutocommitForEdgeUpdate,
 } from "./autocommit-single-statement";
 import {
@@ -4894,14 +4895,63 @@ export async function executeEdgeDelete<G extends GraphDef>(
     return;
   }
 
-  return runHookedWritePlan(
+  // A soft delete decides nothing a concurrent write could invalidate —
+  // except whether it separates a live required part from its whole.
+  const detachFence = edgeDetachNeedsConstraintFence(
+    ctx.registry,
+    expectedKind,
+  );
+  const recordedAutocommit = recordedAutocommitForEdgeDelete({
+    backend,
+    schemaVersion: ctx.schemaVersion,
+    historyEnabled: ctx.historyEnabled,
+    detaches: detachFence !== undefined,
+  });
+  return executeWriteProgram(
     ctx,
-    opContext,
-    // A soft delete decides nothing a concurrent write could invalidate —
-    // except whether it separates a live required part from its whole.
-    edgeWritePlan(edgeDetachNeedsConstraintFence(ctx.registry, expectedKind)),
-    entry,
-    async ({ session, target, lock }) => {
+    recordedAutocommit === undefined ?
+      { kind: "managed", entry, opContext }
+    : {
+        kind: "autocommit",
+        entry: recordedAutocommit.root,
+        transactional: entry,
+        opContext,
+      },
+    edgeWritePlan(detachFence),
+    async ({ session, target, lock, frame, transactionMode }) => {
+      if (recordedAutocommit !== undefined && transactionMode === "none") {
+        const retired = await session.retireRecordedEdge(
+          gate,
+          {
+            graphId: ctx.graphId,
+            expectedVersion: requireDefined(ctx.schemaVersion),
+          },
+          recordedAutocommit,
+        );
+        // A row that has changed since the gate is left to a transaction.
+        if (retired === undefined) {
+          throw new AutocommitWriteRequiresTransaction();
+        }
+        memoizeLeasedSchemaFence(ctx, frame);
+        return;
+      }
+      // The statement found the edge changed. When it is gone there is nothing
+      // to delete, and deleting nothing would still record a revision. The row
+      // is held, so what is found here is what the DELETE meets.
+      if (recordedAutocommit !== undefined) {
+        const { row: current } = await readEdgePlanningRow(
+          target,
+          ctx.graphId,
+          id,
+          "hold",
+        );
+        if (
+          current?.kind !== expectedKind ||
+          current.deleted_at !== undefined
+        ) {
+          return;
+        }
+      }
       // The DELETE itself carries no in-transaction re-read: a concurrent
       // writer that tombstones this edge, or hard-deletes it and recreates
       // the id under another kind, leaves it matching zero rows. Only the
@@ -4921,6 +4971,7 @@ export async function executeEdgeDelete<G extends GraphDef>(
       }
       await session.retireEdge({ id, kind: expectedKind });
     },
+    undefined,
   );
 }
 
