@@ -53,7 +53,7 @@ describe("properties", () => {
       fc.property(fc.string(), (input) => {
         const result = transform(input);
         expect(invariant(result)).toBe(true);
-      })
+      }),
     );
   });
 });
@@ -109,13 +109,13 @@ cross-backend query, write, and merge cases registered under
 `tests/backends/integration/`. Vitest parallelizes and shards by file, so each
 backend lane registers the suite from several slice files rather than one:
 
-| Lane | Slice files | Shared setup |
-| --- | --- | --- |
-| better-sqlite3 | `sqlite/sqlite-integration-slice-{0,1}.test.ts` | `sqlite/sqlite-integration-lane.ts` |
-| libSQL | `sqlite/libsql-integration-slice-{0..3}.test.ts` | `sqlite/libsql-integration-lane.ts` |
-| PGlite | `postgres/pglite-integration-slice-{0..3}.test.ts` | `postgres/pglite-integration-lane.ts` |
-| node-postgres | `postgres/postgres-integration-slice-{0..3}.test.ts` | `postgres/postgres-integration-lane.ts` |
-| postgres-js | `postgres/postgres-js-integration-slice-{0..3}.test.ts` | `postgres/postgres-js-integration-lane.ts` |
+| Lane           | Slice files                                             | Shared setup                               |
+| -------------- | ------------------------------------------------------- | ------------------------------------------ |
+| better-sqlite3 | `sqlite/sqlite-integration-slice-{0,1}.test.ts`         | `sqlite/sqlite-integration-lane.ts`        |
+| libSQL         | `sqlite/libsql-integration-slice-{0..3}.test.ts`        | `sqlite/libsql-integration-lane.ts`        |
+| PGlite         | `postgres/pglite-integration-slice-{0..3}.test.ts`      | `postgres/pglite-integration-lane.ts`      |
+| node-postgres  | `postgres/postgres-integration-slice-{0..3}.test.ts`    | `postgres/postgres-integration-lane.ts`    |
+| postgres-js    | `postgres/postgres-js-integration-slice-{0..3}.test.ts` | `postgres/postgres-js-integration-lane.ts` |
 
 A slice file only states `slice: { index, count }`; the lane module owns the
 backend factories and lifecycle hooks, so every slice of a lane is set up
@@ -156,10 +156,10 @@ against that.
 Two exist today, both registered in the shared cross-backend suite so they run
 on every backend in the matrix:
 
-| Model | Suite | Question it re-derives |
-| --- | --- | --- |
-| `tests/backends/integration/identity-traversal-model.ts` | `identity-current-traversal.ts`, `identity-historical-traversal.ts` | Which rows an identity-expanded hop must return at an instant. |
-| `tests/backends/integration/temporal-oracle-model.ts` | `temporal-oracle.ts` | Which rows a bitemporal coordinate must return, and which validity windows a write may store. |
+| Model                                                    | Suite                                                               | Question it re-derives                                                                        |
+| -------------------------------------------------------- | ------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `tests/backends/integration/identity-traversal-model.ts` | `identity-current-traversal.ts`, `identity-historical-traversal.ts` | Which rows an identity-expanded hop must return at an instant.                                |
+| `tests/backends/integration/temporal-oracle-model.ts`    | `temporal-oracle.ts`                                                | Which rows a bitemporal coordinate must return, and which validity windows a write may store. |
 
 A model earns the name by three properties, and all three are load-bearing:
 
@@ -204,16 +204,16 @@ TLA+ under `packages/typegraph/specs/` and model-checked with `everystate`.
 the five layers each one ships with, and the rule that the spec is written
 before the change it governs.
 
-| Spec | Models | Invariants | Tests (`tests/formal/`) |
-| --- | --- | --- | --- |
-| `TransactionSession.tla` (`TransactionSession.cfg` SQLite, `TransactionSessionPg.cfg` PostgreSQL) | The calls inside one TypeGraph-owned transaction: which are admitted, what dooms the transaction, when a savepoint unit may open, what must drain before it settles. | `NoPartialCommit`, `NoCommitAfterLateFailure`, `NoCommitOnLostGeneration`, `NoCommitAfterFailedRecovery`, `NoStrayCommit`, `NoMisadmission`, `NoNeedlessDoom`, `NoStatementOnDeadGeneration`, `NoUnitBesideSibling`, `DrainBeforeSettle` | `transaction-session-spec.test.ts`, `transaction-session-conformance.test.ts`, `transaction-session-conformance-pglite.test.ts` |
-| `ConnectionOwnership.tla` (`ConnectionOwnership.cfg` wait design, `ConnectionOwnershipRefuse.cfg` refuse design) | Who may send on one physical connection while a TypeGraph-opened transaction frame is open on it. | `NoForeignStatement`, `NoNestedBegin`, `KnownOutcome`, `OwnOutcome`, `Atomic`, `NoSelfWait` | `connection-ownership-spec.test.ts`, `connection-ownership-conformance.test.ts`, `connection-ownership-conformance-pglite.test.ts` |
-| `AdoptionLifetime.tla` | A Store hands out a context and reports success only on the original live SQLite transaction. A different connection’s open flag cannot authorize it. Retained PGlite bindings refuse dispatch after the pinned client closes. | `NoIdleUse`, `NoFalseSuccess` | `adoption-lifetime.test.ts`, `pglite-private-adoption.test.ts` |
-| `MarkedCommit.tla` (`MarkedCommit.cfg` marker planted by the `BEGIN`, `MarkedCommitOnRelease.cfg` planted when the raw handle is released) | The PostgreSQL transaction TypeGraph opens, hands out as raw SQL and commits: when its marker is planted, and the check that shares the `COMMIT`'s submission. A caller can end the transaction and open another before the commit. | `NoForeignCommit`, `KnownOutcome` | `marked-commit.test.ts` (conformance runs with `POSTGRES_URL`) |
-| `SurfaceLifetime.tla` (`SurfaceLifetime.cfg` reuse design, `SurfaceLifetimePerWrite.cfg` per-write design) | Which transaction an object handed to user code may act for, and how often TypeGraph may build and mark the functions behind it. | `NoForeignDispatch`, `NoStrayDispatch`, `CustomCodeIsKnown`, `TrustOnlyByConstruction`, `SurfaceOnlyForBundled`, `MintsOncePerBase` (reuse only) | `surface-lifetime-spec.test.ts`, `surface-lifetime-conformance.test.ts` |
-| `NodeDelete.tla` | A restricting node delete at READ COMMITTED beside a create of that node and an edge write that names it: which rows the first statement tombstones, which snapshot the connected-edge check reads, and a node another writer closed at the same time. | `NoDanglingEdge`, `AbsentIsNoOp`, `ClosedIsNoOp` | `node-delete.test.ts` (conformance runs with `POSTGRES_URL`) |
-| `RecordedAutocommit.tla` | A create that commits itself and its history in one PostgreSQL statement, beside a transaction, a `clear()` and a kind removal: what the statement reads after waiting on a snapshot taken before, how it advances the clock, an id that another create has taken or that has an open interval, a uniqueness key that another create has claimed, and when it declines and runs again in a transaction. | `AnchorsAreUnique`, `TimeKeepsOrder`, `RowsAreRecorded`, `NoCreateIsLost`, `IdsAreUnique`, `KeysAreUnique`, `IntervalsAreUnique`, `RevisionsHaveRows` | `recorded-autocommit.test.ts` (conformance runs with `POSTGRES_URL`) |
-| `LockOrder.tla` (`LockOrderWriters.cfg` ordinary writers, `LockOrderRecordedWriters.cfg` writers that record history, `LockOrderClear.cfg` with `clear()`, `LockOrderClaimDrainNowait.cfg`, `LockOrderEnablementDrainNowait.cfg`, `LockOrderBatchEndpointsSorted.cfg` and `LockOrderBatchEndpointsFirst.cfg` for individual coordination rules, `LockOrderProposed.cfg` for their combined design, and `LockOrderClaimedNodeCreates.cfg` for the absent-ID crossing) | The order concurrent PostgreSQL transactions take schema-row, advisory, table and row locks in, and the effective exclusion between concurrent inserts of the same absent node ID or uniqueness claim. The spec distinguishes `NOWAIT` from blocking requests and names its assumptions. | `DeadlockFree` (no cycle in the wait-for graph) | `lock-order-spec.test.ts`, whose `KNOWN_DEADLOCKS` ledger tracks remaining cycles and whose mutants reintroduce unsafe orders |
+| Spec                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Models                                                                                                                                                                                                                                                                                                                                                                                                                                                 | Invariants                                                                                                                                                                                                                               | Tests (`tests/formal/`)                                                                                                            |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `TransactionSession.tla` (`TransactionSession.cfg` SQLite, `TransactionSessionPg.cfg` PostgreSQL)                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | The calls inside one TypeGraph-owned transaction: which are admitted, what dooms the transaction, when a savepoint unit may open, what must drain before it settles.                                                                                                                                                                                                                                                                                   | `NoPartialCommit`, `NoCommitAfterLateFailure`, `NoCommitOnLostGeneration`, `NoCommitAfterFailedRecovery`, `NoStrayCommit`, `NoMisadmission`, `NoNeedlessDoom`, `NoStatementOnDeadGeneration`, `NoUnitBesideSibling`, `DrainBeforeSettle` | `transaction-session-spec.test.ts`, `transaction-session-conformance.test.ts`, `transaction-session-conformance-pglite.test.ts`    |
+| `ConnectionOwnership.tla` (`ConnectionOwnership.cfg` wait design, `ConnectionOwnershipRefuse.cfg` refuse design)                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Who may send on one physical connection while a TypeGraph-opened transaction frame is open on it.                                                                                                                                                                                                                                                                                                                                                      | `NoForeignStatement`, `NoNestedBegin`, `KnownOutcome`, `OwnOutcome`, `Atomic`, `NoSelfWait`                                                                                                                                              | `connection-ownership-spec.test.ts`, `connection-ownership-conformance.test.ts`, `connection-ownership-conformance-pglite.test.ts` |
+| `AdoptionLifetime.tla`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | A Store hands out a context and reports success only on the original live SQLite transaction. A different connection’s open flag cannot authorize it. Retained PGlite bindings refuse dispatch after the pinned client closes.                                                                                                                                                                                                                         | `NoIdleUse`, `NoFalseSuccess`                                                                                                                                                                                                            | `adoption-lifetime.test.ts`, `pglite-private-adoption.test.ts`                                                                     |
+| `MarkedCommit.tla` (`MarkedCommit.cfg` marker planted by the `BEGIN`, `MarkedCommitOnRelease.cfg` planted when the raw handle is released)                                                                                                                                                                                                                                                                                                                                                                                                                              | The PostgreSQL transaction TypeGraph opens, hands out as raw SQL and commits: when its marker is planted, and the check that shares the `COMMIT`'s submission. A caller can end the transaction and open another before the commit.                                                                                                                                                                                                                    | `NoForeignCommit`, `KnownOutcome`                                                                                                                                                                                                        | `marked-commit.test.ts` (conformance runs with `POSTGRES_URL`)                                                                     |
+| `SurfaceLifetime.tla` (`SurfaceLifetime.cfg` reuse design, `SurfaceLifetimePerWrite.cfg` per-write design)                                                                                                                                                                                                                                                                                                                                                                                                                                                              | Which transaction an object handed to user code may act for, and how often TypeGraph may build and mark the functions behind it.                                                                                                                                                                                                                                                                                                                       | `NoForeignDispatch`, `NoStrayDispatch`, `CustomCodeIsKnown`, `TrustOnlyByConstruction`, `SurfaceOnlyForBundled`, `MintsOncePerBase` (reuse only)                                                                                         | `surface-lifetime-spec.test.ts`, `surface-lifetime-conformance.test.ts`                                                            |
+| `NodeDelete.tla`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | A restricting node delete at READ COMMITTED beside a create of that node and an edge write that names it: which rows the first statement tombstones, which snapshot the connected-edge check reads, and a node another writer closed at the same time.                                                                                                                                                                                                 | `NoDanglingEdge`, `AbsentIsNoOp`, `ClosedIsNoOp`                                                                                                                                                                                         | `node-delete.test.ts` (conformance runs with `POSTGRES_URL`)                                                                       |
+| `RecordedAutocommit.tla`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | A create that commits itself and its history in one PostgreSQL statement, beside a transaction, a `clear()` and a kind removal: what the statement reads after waiting on a snapshot taken before, how it advances the clock, an id that another create has taken or that has an open interval, a uniqueness key that another create has claimed, an edge's endpoint that a transaction deletes, and when it declines and runs again in a transaction. | `AnchorsAreUnique`, `TimeKeepsOrder`, `RowsAreRecorded`, `NoCreateIsLost`, `IdsAreUnique`, `KeysAreUnique`, `EdgesHaveEndpoints`, `IntervalsAreUnique`, `RevisionsHaveRows`                                                              | `recorded-autocommit.test.ts` (conformance runs with `POSTGRES_URL`)                                                               |
+| `LockOrder.tla` (`LockOrderWriters.cfg` ordinary writers, `LockOrderRecordedWriters.cfg` writers that record history, `LockOrderRecordedEdges.cfg` an edge that records its history beside the writers of its endpoints, `LockOrderClear.cfg` with `clear()`, `LockOrderClaimDrainNowait.cfg`, `LockOrderEnablementDrainNowait.cfg`, `LockOrderBatchEndpointsSorted.cfg` and `LockOrderBatchEndpointsFirst.cfg` for individual coordination rules, `LockOrderProposed.cfg` for their combined design, and `LockOrderClaimedNodeCreates.cfg` for the absent-ID crossing) | The order concurrent PostgreSQL transactions take schema-row, advisory, table and row locks in, and the effective exclusion between concurrent inserts of the same absent node ID or uniqueness claim. The spec distinguishes `NOWAIT` from blocking requests and names its assumptions.                                                                                                                                                               | `DeadlockFree` (no cycle in the wait-for graph)                                                                                                                                                                                          | `lock-order-spec.test.ts`, whose `KNOWN_DEADLOCKS` ledger tracks remaining cycles and whose mutants reintroduce unsafe orders      |
 
 Every configuration also checks `TypeOK`. `tests/formal/spec-lock.test.ts`
 guards every spec.
@@ -376,7 +376,7 @@ unknown selector, fails immediately instead of silently dropping test coverage.
 Every server-PostgreSQL suite owns the graph tables it operates on: `beforeEach`
 hooks `TRUNCATE` them, `beforeAll` hooks re-run the migration SQL, and a few
 suites `DROP` them outright. To make that ownership true rather than assumed,
-each test *file* runs against its own database, named after the file and
+each test _file_ runs against its own database, named after the file and
 recreated on demand from the `POSTGRES_URL` database:
 
 ```text
@@ -443,7 +443,7 @@ only when the lane actually runs multi-worker. Reproducing a single failure
 with a parallel invocation of a few files remains safe at any worker count —
 isolation comes from the per-suite databases, never from serialization. The
 one-invocation-per-`POSTGRES_URL` restriction above still applies: worker
-parallelism is *within* an invocation, and concurrent invocations still race
+parallelism is _within_ an invocation, and concurrent invocations still race
 on database names.
 
 ## Coverage
@@ -538,11 +538,11 @@ the API contract.
 
 The mutation score is the percentage of mutants killed:
 
-| Score | Interpretation |
-|-------|----------------|
-| > 80% | Good test quality |
+| Score  | Interpretation               |
+| ------ | ---------------------------- |
+| > 80%  | Good test quality            |
 | 60-80% | Acceptable, review survivors |
-| < 60% | Tests may be weak |
+| < 60%  | Tests may be weak            |
 
 Reports are generated at `reports/mutation/index.html`.
 
@@ -640,7 +640,10 @@ For algorithmic code, prefer property tests:
 ```typescript
 // Instead of example-based tests
 it("computes transitive closure", () => {
-  const input = [["A", "B"], ["B", "C"]];
+  const input = [
+    ["A", "B"],
+    ["B", "C"],
+  ];
   const closure = computeClosure(input);
   expect(closure.get("A")).toContain("C");
 });
@@ -658,7 +661,7 @@ it("closure is transitive", () => {
           }
         }
       }
-    })
+    }),
   );
 });
 ```
@@ -672,16 +675,16 @@ the parsed package manifest must otherwise be identical.
 The full gate is much broader than the local `pnpm test` default (which runs
 only SQLite unit/property tests). The jobs are:
 
-| Job | What it runs |
-|-----|--------------|
-| **Lint & Type Check** | `typecheck`, `lint` (ESLint), `prettier`, `test:docs` (markdownlint), `test:unused` (knip) |
-| **Test (SQLite)** | Five `test:unit` shards on Node 22, `test:property` on Node 24, plus a SQLite perf sanity check and example smoke tests |
-| **Test (Coverage)** | Five V8 coverage shards on Node 24; a merge job combines their blob reports and enforces the coverage thresholds |
-| **Type Tests** | `test:types` against TypeScript 5.9.3 and 6.0.3; packed-consumer checks against 7.0.2 |
-| **Test (PostgreSQL)** | `test:postgres` against `pgvector/pgvector:pg18` (PostgreSQL + pgvector), plus a PostgreSQL perf sanity check |
-| **Test (Durable Objects SQLite)** | `test:do` — the workerd / Cloudflare Durable Objects SQLite lane |
-| **Build artifacts** | `turbo run build` in parallel with the test jobs |
-| **Build** | Final required gate that succeeds only after the build and every test job above pass |
+| Job                               | What it runs                                                                                                            |
+| --------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| **Lint & Type Check**             | `typecheck`, `lint` (ESLint), `prettier`, `test:docs` (markdownlint), `test:unused` (knip)                              |
+| **Test (SQLite)**                 | Five `test:unit` shards on Node 22, `test:property` on Node 24, plus a SQLite perf sanity check and example smoke tests |
+| **Test (Coverage)**               | Five V8 coverage shards on Node 24; a merge job combines their blob reports and enforces the coverage thresholds        |
+| **Type Tests**                    | `test:types` against TypeScript 5.9.3 and 6.0.3; packed-consumer checks against 7.0.2                                   |
+| **Test (PostgreSQL)**             | `test:postgres` against `pgvector/pgvector:pg18` (PostgreSQL + pgvector), plus a PostgreSQL perf sanity check           |
+| **Test (Durable Objects SQLite)** | `test:do` — the workerd / Cloudflare Durable Objects SQLite lane                                                        |
+| **Build artifacts**               | `turbo run build` in parallel with the test jobs                                                                        |
+| **Build**                         | Final required gate that succeeds only after the build and every test job above pass                                    |
 
 CI uses standard GitHub-hosted Ubuntu runners, which are free for this public
 repository. When changing shard counts, compare queue time and time to the

@@ -22,10 +22,13 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import {
+  asEdgeId,
   asNodeId,
   createStoreWithSchema,
+  defineEdge,
   defineGraph,
   defineNode,
+  EndpointNotFoundError,
   type Store,
   UniquenessError,
   ValidationError,
@@ -59,6 +62,7 @@ const INVARIANTS = [
   "NoCreateIsLost",
   "IdsAreUnique",
   "KeysAreUnique",
+  "EdgesHaveEndpoints",
   "IntervalsAreUnique",
   "RevisionsHaveRows",
 ] as const;
@@ -76,6 +80,7 @@ const MUTANTS = [
   ["ignores-a-refused-claim", "KeysAreUnique"],
   ["claims-from-its-snapshot", "KeysAreUnique"],
   ["keeps-a-row-without-its-key", "RowsAreRecorded"],
+  ["trusts-the-endpoint-it-saw", "EdgesHaveEndpoints"],
   ["skips-the-interval-check", "IntervalsAreUnique"],
   ["advances-without-its-row", "RevisionsHaveRows"],
 ] as const;
@@ -86,7 +91,7 @@ describe("RecordedAutocommit", () => {
       status: "ok",
       queue: 0,
     });
-  }, 60_000);
+  }, 120_000);
 
   it.each(MUTANTS)("%s violates %s", (mutant, invariant) => {
     const others = INVARIANTS.filter((name) => name !== invariant);
@@ -105,6 +110,7 @@ const TEST_DATABASE_URL = await provisionPostgresTestDatabase(import.meta.url);
 const Item = defineNode("Item", {
   schema: z.object({ label: z.string(), code: z.string().optional() }),
 });
+const link = defineEdge("link", { schema: z.object({ label: z.string() }) });
 const graph = defineGraph({
   id: "recorded_autocommit_spec",
   nodes: {
@@ -121,7 +127,7 @@ const graph = defineGraph({
       ],
     },
   },
-  edges: {},
+  edges: { link: { type: link, from: [Item], to: [Item] } },
 });
 
 type OneStatement = "a" | "b";
@@ -137,7 +143,9 @@ type Move =
   | "clear"
   | "clearCommit"
   | "removal"
-  | "removalCommit";
+  | "removalCommit"
+  | "deletion"
+  | "deletionCommit";
 const MOVES: readonly Move[] = [
   "createA",
   "createB",
@@ -147,6 +155,8 @@ const MOVES: readonly Move[] = [
   "clearCommit",
   "removal",
   "removalCommit",
+  "deletion",
+  "deletionCommit",
 ];
 
 type Schedule = Readonly<{
@@ -156,6 +166,11 @@ type Schedule = Readonly<{
   sharingKey?: readonly Creator[];
   /** Whether the creates owe no uniqueness claim, which is another statement. */
   claimless?: boolean;
+  /**
+   * Whether creator a creates an edge, from and to a node that `deletion`
+   * deletes. The creators then share no id and no key.
+   */
+  edge?: boolean;
   /** Whether an unrecorded delete left an interval of "x" open. */
   stray?: boolean;
   /** Whether the graph has recorded a commit before the schedule starts. */
@@ -209,7 +224,7 @@ function live<T>(value: T | undefined): T {
 }
 
 function isOneStatementCreate(text: string): boolean {
-  return text.includes('"inserted_node"');
+  return text.includes('"inserted_node"') || text.includes('"inserted_edge"');
 }
 
 /** Notes when a creator's client falls back to a transaction. */
@@ -246,6 +261,12 @@ function withoutIntervalCheck(text: string): string {
   const check = /IS DISTINCT FROM 9007199254740991/;
   expect(text).toMatch(check);
   return text.replace(check, "IS DISTINCT FROM -1");
+}
+
+function withoutEndpointLock(text: string): string {
+  const lock = /FOR KEY SHARE OF .*/;
+  expect(text).toMatch(lock);
+  return text.replace(lock, "");
 }
 
 function withoutClaimCheck(text: string): string {
@@ -294,6 +315,14 @@ async function settlesOrWaits(
 /** A transaction kept open after its work, with the locks that work took. */
 type Holder = Readonly<{ commit: Gate; settled: Promise<unknown> }>;
 
+type HolderName = "transaction" | "clear" | "removal" | "deletion";
+/** The step that a holder's commit is, for those that are one. */
+const HOLDER_COMMITS = {
+  clear: "ClearCommits",
+  removal: "RemovalCommits",
+  deletion: "EndpointIsDeleted",
+} as const;
+
 async function hold(
   run: (worked: Gate, commit: Gate) => Promise<unknown>,
 ): Promise<Holder> {
@@ -304,6 +333,10 @@ async function hold(
   return { commit, settled };
 }
 
+const ENDPOINT = {
+  kind: "Item",
+  id: asNodeId<typeof Item>("endpoint"),
+} as const;
 const SHARED_ID = "x";
 /** Names the shared id. Any other id is generated. */
 function idOptions(id: string) {
@@ -315,7 +348,9 @@ const OWN_ID: Readonly<Record<Creator, string>> = { a: "x", b: "y", t: "z" };
 
 function modelIds(schedule: Schedule): Readonly<Record<Creator, string>> {
   const idOf = (creator: Creator) =>
-    schedule.sharing?.includes(creator) === true ? SHARED_ID : OWN_ID[creator];
+    schedule.edge !== true && schedule.sharing?.includes(creator) === true ?
+      SHARED_ID
+    : OWN_ID[creator];
   return { a: idOf("a"), b: idOf("b"), t: idOf("t") };
 }
 
@@ -327,6 +362,7 @@ function modelKeys(schedule: Schedule): Readonly<Record<Creator, string>> {
   const keyOf = (creator: Creator) =>
     (
       schedule.claimless !== true &&
+      schedule.edge !== true &&
       ids[creator] !== SHARED_ID &&
       schedule.sharingKey?.includes(creator) === true
     ) ?
@@ -335,7 +371,7 @@ function modelKeys(schedule: Schedule): Readonly<Record<Creator, string>> {
   return { a: keyOf("a"), b: keyOf("b"), t: keyOf("t") };
 }
 
-/** Whether `create` was refused because its id or its key is taken. */
+/** Whether `create` was refused for its id, its key or its endpoint. */
 async function isRefused(create: Promise<unknown>): Promise<boolean> {
   try {
     await create;
@@ -343,6 +379,7 @@ async function isRefused(create: Promise<unknown>): Promise<boolean> {
   } catch (error) {
     if (
       error instanceof UniquenessError ||
+      error instanceof EndpointNotFoundError ||
       (error instanceof ValidationError &&
         error.message.includes("already exists"))
     )
@@ -353,7 +390,8 @@ async function isRefused(create: Promise<unknown>): Promise<boolean> {
 
 async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
   await live(probe).query(
-    `DELETE FROM typegraph_nodes; DELETE FROM typegraph_node_uniques;
+    `DELETE FROM typegraph_edges; DELETE FROM typegraph_recorded_edges;
+     DELETE FROM typegraph_nodes; DELETE FROM typegraph_node_uniques;
      DELETE FROM typegraph_recorded_nodes; DELETE FROM typegraph_recorded_clock; DELETE FROM typegraph_recorded_anchors;
      DELETE FROM typegraph_revision_origins`,
   );
@@ -363,7 +401,9 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
   if (schedule.recorded) {
     await live(stores.get("t")).nodes.Item.create(
       { label: "earlier" },
-      schedule.stray === true ? idOptions(SHARED_ID) : {},
+      schedule.stray === true ? idOptions(SHARED_ID)
+      : schedule.edge === true ? { id: ENDPOINT.id }
+      : {},
     );
     if (schedule.stray === true)
       await live(probe).query("DELETE FROM typegraph_nodes");
@@ -389,19 +429,29 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
       row_origin: string | null;
       row_revision: string | null;
       stray: boolean;
+      endpoint: boolean;
     }>(
-      `SELECT owner.origin, clock.revision, node.props->>'label' AS label,
+      `WITH live AS (
+         SELECT id, props FROM typegraph_nodes WHERE deleted_at IS NULL
+         UNION ALL SELECT id, props FROM typegraph_edges WHERE deleted_at IS NULL
+       ), history AS (
+         SELECT id, recorded_from, recorded_to FROM typegraph_recorded_nodes
+         UNION ALL
+         SELECT id, recorded_from, recorded_to FROM typegraph_recorded_edges
+       )
+       SELECT owner.origin, clock.revision, node.props->>'label' AS label,
          anchor.origin AS row_origin, history.recorded_from AS row_revision,
-         (SELECT count(*) FROM typegraph_recorded_nodes
+         (SELECT count(*) FROM history
             WHERE recorded_to = ${RECORDED_MAX_REVISION})
-           > (SELECT count(*) FROM typegraph_nodes) AS stray
+           > (SELECT count(*) FROM live) AS stray,
+         EXISTS (SELECT 1 FROM live WHERE id = '${ENDPOINT.id}') AS endpoint
        FROM (SELECT 1) AS one
        LEFT JOIN typegraph_revision_origins AS owner ON TRUE
        LEFT JOIN typegraph_recorded_clock AS clock ON TRUE
-       LEFT JOIN typegraph_nodes AS node ON TRUE
-       LEFT JOIN typegraph_recorded_nodes AS history
+       LEFT JOIN live AS node ON TRUE
+       LEFT JOIN history
          ON history.id = node.id AND history.recorded_from = (
-           SELECT max(recorded_from) FROM typegraph_recorded_nodes
+           SELECT max(recorded_from) FROM history
            WHERE id = node.id
          )
        LEFT JOIN typegraph_recorded_anchors AS anchor
@@ -431,6 +481,8 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
       id: ids,
       key: keys,
       stray: first.stray,
+      edge: schedule.edge === true,
+      ...(schedule.edge === true ? { endpoint: first.endpoint } : {}),
     };
   }
 
@@ -448,7 +500,7 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
 
   /** Creates that wait for a holder. */
   const parked = new Map<Creator, Promise<unknown>>();
-  const holders = new Map<"transaction" | "clear" | "removal", Holder>();
+  const holders = new Map<HolderName, Holder>();
 
   /** The steps of settled creates, in the order of the revisions they took. */
   async function recordSettled(names: readonly Creator[]): Promise<void> {
@@ -518,9 +570,7 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
     else parked.set(creator, settled);
   }
 
-  async function release(
-    name: "transaction" | "clear" | "removal",
-  ): Promise<void> {
+  async function release(name: HolderName): Promise<void> {
     const holder = holders.get(name);
     if (holder === undefined) return;
     holders.delete(name);
@@ -534,7 +584,7 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
     }
     holder.commit.open();
     await holder.settled;
-    record(name === "clear" ? "ClearCommits" : "RemovalCommits");
+    record(HOLDER_COMMITS[name]);
     if (parked.size === 0) await observeState();
     await settleParked();
   }
@@ -542,7 +592,10 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
   /** The model lets a holder start only when no other one excludes it. */
   function graphIsHeld(): boolean {
     return (
-      holders.has("transaction") || holders.has("clear") || parked.size > 0
+      holders.has("transaction") ||
+      holders.has("clear") ||
+      holders.has("deletion") ||
+      parked.size > 0
     );
   }
 
@@ -557,10 +610,17 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
         await startCreate(
           creator,
           isRefused(
-            live(stores.get(creator)).nodes.Item.create(
-              propsOf(creator),
-              idOptions(ids[creator]),
-            ),
+            creator === "a" && schedule.edge === true ?
+              live(stores.get(creator)).edges.link.create(
+                ENDPOINT,
+                ENDPOINT,
+                { label: creator },
+                { id: asEdgeId<typeof link>(ids[creator]) },
+              )
+            : live(stores.get(creator)).nodes.Item.create(
+                propsOf(creator),
+                idOptions(ids[creator]),
+              ),
           ).then((taken) => {
             if (taken) refused.add(creator);
           }),
@@ -612,7 +672,8 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
         return;
       }
       case "removal": {
-        if (holders.has("clear") || parked.size > 0) return;
+        if (holders.has("clear") || holders.has("deletion") || parked.size > 0)
+          return;
         used.add(move);
         const backend = live(removalBackend);
         holders.set(
@@ -632,6 +693,36 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
           ),
         );
         record("RemovalReads");
+        return;
+      }
+      case "deletion": {
+        // It is one step of the model, which its commit records. It waits for
+        // the clock's lock, so it starts when nobody holds that either. An edge
+        // that exists already would restrict it.
+        const attached = used.has("createA") && !refused.has("a");
+        if (
+          schedule.edge !== true ||
+          attached ||
+          graphIsHeld() ||
+          holders.has("removal") ||
+          used.has("clear")
+        )
+          return;
+        used.add(move);
+        holders.set(
+          "deletion",
+          await hold((worked, commit) =>
+            live(stores.get("t")).transaction(async (tx) => {
+              await tx.nodes.Item.delete(ENDPOINT.id);
+              worked.open();
+              await commit.opened;
+            }),
+          ),
+        );
+        return;
+      }
+      case "deletionCommit": {
+        await release("deletion");
         return;
       }
       case "transactionCommit": {
@@ -656,6 +747,7 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
     // A transaction that waits for the removal's clock commits after it.
     await release("removal");
     await release("clear");
+    await release("deletion");
     await release("transaction");
   } finally {
     // A failed schedule must not leave its locks to the next one.
@@ -794,6 +886,24 @@ const NAMED: readonly Readonly<{
     declined: [],
   },
   {
+    name: "commits an edge in one statement",
+    schedule: { recorded: true, edge: true, moves: ["createA", "createB"] },
+    rows: { a: [1, 2], b: [1, 3], t: [0, 0] },
+    declined: [],
+  },
+  {
+    name: "refuses an edge whose endpoint was deleted while it waited",
+    schedule: { recorded: true, edge: true, moves: ["deletion", "createA"] },
+    rows: { a: [0, 0], b: [0, 0], t: [0, 0] },
+    declined: ["a"],
+  },
+  {
+    name: "refuses an edge whose endpoint a clear it waited for removed",
+    schedule: { recorded: true, edge: true, moves: ["clear", "createA"] },
+    rows: { a: [0, 0], b: [0, 0], t: [0, 0] },
+    declined: ["a"],
+  },
+  {
     name: "declines an id with an open interval, which a transaction closes",
     schedule: { recorded: true, stray: true, moves: ["createA"] },
     rows: { a: [1, 2], b: [0, 0], t: [0, 0] },
@@ -881,6 +991,11 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
         { recorded: true, stray: true, moves: ["createA"] },
       ],
       [
+        "that does not lock its endpoint",
+        withoutEndpointLock,
+        { recorded: true, edge: true, moves: ["deletion", "createA"] },
+      ],
+      [
         "that ignores who holds its key",
         withoutClaimCheck,
         {
@@ -905,19 +1020,30 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
       const finals = new Set<string>();
       await fc.assert(
         fc.asyncProperty(
-          fc.record<Schedule>({
-            recorded: fc.boolean(),
-            stray: fc.boolean(),
-            sharing: fc.subarray<Creator>(["b", "t"]),
-            sharingKey: fc.subarray<Creator>(["b", "t"]),
-            claimless: fc.boolean(),
-            // Commits alone do nothing, which is no trace to check.
-            moves: fc
-              .shuffledSubarray<Move>([...MOVES], { minLength: 3 })
-              .filter((moves) =>
-                moves.some((move) => !move.endsWith("Commit")),
-              ),
-          }),
+          fc
+            .record<Schedule>({
+              edge: fc.boolean(),
+              recorded: fc.boolean(),
+              stray: fc.boolean(),
+              sharing: fc.subarray<Creator>(["b", "t"]),
+              sharingKey: fc.subarray<Creator>(["b", "t"]),
+              claimless: fc.boolean(),
+              // Commits alone do nothing, nor does a deletion without an edge,
+              // which is no trace to check.
+              moves: fc
+                .shuffledSubarray<Move>([...MOVES], { minLength: 3 })
+                .filter((moves) =>
+                  moves.some(
+                    (move) => !move.endsWith("Commit") && move !== "deletion",
+                  ),
+                ),
+            })
+            // The edge's endpoint is a recorded node.
+            .map((schedule) =>
+              schedule.edge === true ?
+                { ...schedule, recorded: true, stray: false }
+              : schedule,
+            ),
           async (schedule) => {
             finals.add(await expectConforms(schedule));
           },

@@ -487,10 +487,10 @@ const NODE_PLAN = nodeWritePlan(undefined, false);
 const EDGE_PLAN = edgeWritePlan(undefined);
 
 /**
- * The method whose statement carries no sidecar at all: it refuses work that
- * owes one, which its own test below checks.
+ * The methods whose statement carries no sidecar at all: they refuse work that
+ * owes one, which their own tests below check.
  */
-type SelfRecordingMethod = "createRecordedNode";
+type SelfRecordingMethod = "createRecordedNode" | "createRecordedEdge";
 
 /**
  * Exhaustive over the session by type: a method with no case here does not
@@ -1026,6 +1026,68 @@ describe("write session sidecar completeness", () => {
   );
 
   it.each([
+    ["a claim", true, "autocommit"],
+    ["an open transaction", false, "managed"],
+  ] as const)(
+    "refuses a self-recording edge create given %s",
+    async (_owed, owesClaim, kind) => {
+      const { backend: raw } = createLocalSqliteBackend();
+      try {
+        await createStoreWithSchema(graph, raw);
+        const created: string[] = [];
+        const autocommit: RecordedAutocommit = {
+          root: raw,
+          isAvailable: () => true,
+          createNode: () => Promise.reject(new Error("not a node")),
+          createEdge: (params) => {
+            created.push(params.id);
+            return Promise.resolve(undefined);
+          },
+        };
+        const context: HookedWritePlanContext = {
+          ...writeContext(raw),
+          withOperationHooks: (_hook, run) => run(),
+        };
+        const create = (
+          item: EdgeInsertWork,
+          boundary: "autocommit" | "managed",
+        ): Promise<unknown> =>
+          executeWriteProgram(
+            context,
+            boundary === "managed" ?
+              { kind: boundary, entry: raw, opContext: undefined }
+            : {
+                kind: boundary,
+                entry: raw,
+                transactional: raw,
+                opContext: HOOK_CONTEXT,
+              },
+            EDGE_PLAN,
+            ({ session }) =>
+              session.createRecordedEdge(
+                item,
+                { expectedVersion: 1, graphId: GRAPH_ID },
+                autocommit,
+              ),
+            undefined,
+          );
+        const { claims, ...bare } = edgeInsertWork("recorded-edge", "a", "b");
+        expect(claims).not.toEqual([]);
+
+        await expect(
+          create({ ...bare, claims: owesClaim ? claims : [] }, kind),
+        ).rejects.toBeInstanceOf(CompilerInvariantError);
+        expect(created).toEqual([]);
+
+        await create({ ...bare, claims: [] }, "autocommit");
+        expect(created).toEqual(["recorded-edge"]);
+      } finally {
+        await raw.close();
+      }
+    },
+  );
+
+  it.each([
     ["a claim", () => createWork("recorded-claim"), "autocommit"],
     ["a projection", () => claimFreeCreateWork("recorded-fan"), "autocommit"],
     ["an open transaction", () => bareCreateWork("recorded-tx"), "managed"],
@@ -1043,6 +1105,7 @@ describe("write session sidecar completeness", () => {
             created.push(params.id);
             return Promise.resolve(raw.insertNode(params));
           },
+          createEdge: () => Promise.reject(new Error("not an edge")),
         };
         const context: HookedWritePlanContext = {
           ...writeContext(raw),

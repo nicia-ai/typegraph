@@ -1,29 +1,29 @@
 /**
  * The executor of creates that record history in their own statement
- * (`../../capabilities/recorded-node-create`), as a bundled profile supplies
+ * (`../../capabilities/recorded-create`), as a bundled profile supplies
  * it. Bound to the exact profile object a bundled builder returned, not a field
  * of the public profile type: a custom or derived profile could otherwise state
  * one that is never honored.
  */
-import type { RecordedNodeCreateExecutor } from "../../capabilities/recorded-node-create";
+import type { RecordedCreateExecutor } from "../../capabilities/recorded-create";
 import type { SqlExecutionAdapter } from "../execution/types";
 
 /** Builds the executor over the adapter of the backend being built. */
-type RecordedNodeCreateFactory = (
+type RecordedCreateFactory = (
   execution: SqlExecutionAdapter,
-) => RecordedNodeCreateExecutor;
+) => RecordedCreateExecutor;
 
-const FACTORIES = new WeakMap<object, RecordedNodeCreateFactory>();
+const FACTORIES = new WeakMap<object, RecordedCreateFactory>();
 
-export function bindRecordedNodeCreateFactory(
+export function bindRecordedCreateFactory(
   profile: object,
-  factory: RecordedNodeCreateFactory,
+  factory: RecordedCreateFactory,
 ): void {
   FACTORIES.set(profile, factory);
 }
 
-export function recordedNodeCreateFactoryOf(
+export function recordedCreateFactoryOf(
   profile: object,
-): RecordedNodeCreateFactory | undefined {
+): RecordedCreateFactory | undefined {
   return FACTORIES.get(profile);
 }

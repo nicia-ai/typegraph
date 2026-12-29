@@ -372,7 +372,7 @@ import {
   type EngineOperationsContext,
   resolveSchemaProvisioning,
 } from "./engine/profile";
-import { bindRecordedNodeCreateFactory } from "./engine/recorded-node-create-factory";
+import { bindRecordedCreateFactory } from "./engine/recorded-create-factory";
 import { holdBindingMembers } from "./engine/root-call-admission";
 import {
   adoptedHandleDispatch,
@@ -425,6 +425,7 @@ import { mapHybridSearchRow } from "./operations/hybrid";
 import {
   createCachedTableExistence,
   createPostgresOperationStrategy,
+  NODE_ROW_LOCK_CLAUSES,
   tableExistsFromRow,
 } from "./operations/strategy";
 import {
@@ -443,7 +444,7 @@ import {
   tryAdvisoryLockExpression,
   tryAdvisoryLockSingleExpression,
 } from "./postgres-fence-sql";
-import { createPostgresRecordedNodeCreate } from "./postgres-recorded-node-create";
+import { createPostgresRecordedCreates } from "./postgres-recorded-create";
 import { revisionChangeTriggerName } from "./revision-change-trigger-name";
 import {
   createPostgresTables as buildPostgresTables,
@@ -3837,12 +3838,14 @@ function buildPostgresEngineProfileInternal(
   // serialize its statements, but it cannot attest that the transaction was
   // opened under TypeGraph's schema-fence protocol.
   if (transactionScoped) return profile;
-  bindRecordedNodeCreateFactory(profile, (execution) =>
-    createPostgresRecordedNodeCreate({
+  bindRecordedCreateFactory(profile, (execution) =>
+    createPostgresRecordedCreates({
       tables,
       compile: compileStatement,
       execution,
+      endpointLock: NODE_ROW_LOCK_CLAUSES.postgres.edgeEndpoint,
       toNodeRow,
+      toEdgeRow,
     }),
   );
   return registerFirstPartyProfile(profile);

@@ -7,7 +7,7 @@
  * runs on every commit are the same few texts, which is also what lets a
  * driver keep them prepared.
  */
-import type { RecordedNodeCreateProgram } from "../../backend/capabilities/recorded-node-create";
+import type { RecordedCreateProgram } from "../../backend/capabilities/recorded-create";
 import { type EdgeRow, type NodeRow } from "../../backend/types";
 import { RECORDED_MAX_REVISION } from "../../core/temporal";
 import { CompilerInvariantError } from "../../errors";
@@ -738,13 +738,21 @@ const RECORDED_CREATE_RELATIONS = [
   "recorded_clock_lock",
   "recorded_commit",
   "inserted_node",
+  "inserted_edge",
   "claimed_node",
   "recorded_claim_wanted",
   "recorded_claim_input",
   "recorded_claim_holder",
   "recorded_anchor",
   "nodes_opened",
+  "edges_opened",
 ] as const;
+
+export type RecordedCreateEntity = "node" | "edge";
+
+/** What a program creates, and whether a node owes a uniqueness claim. */
+export type RecordedCreateShape =
+  Readonly<{ entity: "node"; claims: boolean }> | Readonly<{ entity: "edge" }>;
 
 /** The locks a create that commits itself takes, and when it may take them. */
 export type RecordedCreateLocks = Readonly<{
@@ -791,7 +799,7 @@ function liftConstants(
 let recordedCreateProgramCount = 0;
 
 /**
- * Where the last interval of the created node's id ends, or NULL when it has
+ * Where the last interval of the created row's id ends, or NULL when it has
  * none. An open interval is always the last one.
  *
  * Only the relation's index over its key and both revisions gives this order.
@@ -819,7 +827,7 @@ function lastIntervalEnd(
 const OPENED_REVISION_COLUMN = "recorded_from";
 
 /**
- * Whether a recorded create failed because it had inserted its node and then
+ * Whether a recorded create failed because it had inserted its row and then
  * got no revision: another node holds its uniqueness key, or the clock row it
  * saw was gone. The interval then has nothing to open at, which its column
  * refuses, and the engine takes back the whole statement.
@@ -827,23 +835,26 @@ const OPENED_REVISION_COLUMN = "recorded_from";
 export function isRecordedCreateWithoutRevision(
   error: unknown,
   schema: SqlSchema,
+  entity: RecordedCreateEntity,
 ): boolean {
+  const { recordedNodes, recordedEdges } = schema.tables;
   return isNotNullColumnViolation(error, {
-    table: schema.tables.recordedNodes,
+    table: entity === "node" ? recordedNodes : recordedEdges,
     column: OPENED_REVISION_COLUMN,
   });
 }
 
 /**
- * What a node create writes and waits for beside its row, to commit itself: the
+ * What a create writes and waits for beside its row, to commit itself: the
  * graph's write lock before the row, and after it the clock's lock, the clock
  * advance, the anchor, and the row's interval. A transaction takes them in the
  * same order.
  *
  * Specified by specs/RecordedAutocommit.tla. The statement keeps the snapshot
- * it started with across every wait. The insert meets whoever holds the id now, and everything after
- * it reads its row, so a taken id writes nothing. The clock advance re-reads
- * its row; when that row is gone the statement fails
+ * it started with across every wait. The insert meets whoever holds the id now,
+ * and an edge's insert locks the latest version of its endpoints. Everything
+ * after it reads its row, so a taken id or a deleted endpoint writes nothing.
+ * The clock advance re-reads its row; when that row is gone the statement fails
  * ({@link isRecordedCreateWithoutRevision}). A create that owes a uniqueness
  * claim makes it after its row, and goes on to the clock only as the key's
  * holder, so a claim refused by then fails the statement the same way.
@@ -851,18 +862,19 @@ export function isRecordedCreateWithoutRevision(
  * It closes no interval, so it declines when its snapshot has an open one of the
  * id, which an unrecorded delete leaves behind.
  */
-export function createRecordedNodeCreateProgram(
+export function createRecordedCreateProgram(
   schema: SqlSchema,
   dialect: SqlDialect,
   graph: Readonly<{
     graphId: string;
     locks: RecordedCreateLocks;
     retainAnchor: boolean;
-    /** Whether the create owes a uniqueness claim. */
-    claims: boolean;
+    creates: RecordedCreateShape;
   }>,
-): RecordedNodeCreateProgram {
-  const { graphId, locks, retainAnchor, claims } = graph;
+): RecordedCreateProgram {
+  const { graphId, locks, retainAnchor, creates } = graph;
+  const relation = creates.entity === "node" ? RECORDED_NODES : RECORDED_EDGES;
+  const claims = creates.entity === "node" && creates.claims;
   const names = chooseRelationNames(
     Object.values(schema.tables),
     RECORDED_CREATE_RELATIONS,
@@ -871,13 +883,15 @@ export function createRecordedNodeCreateProgram(
   const graphLock = sql.identifier(names.recorded_graph_lock);
   const clockLock = sql.identifier(names.recorded_clock_lock);
   const commit = sql.identifier(names.recorded_commit);
-  const inserted = sql.identifier(names.inserted_node);
+  const insertedName =
+    creates.entity === "node" ? names.inserted_node : names.inserted_edge;
+  const inserted = sql.identifier(insertedName);
   const settled = claims ? sql.identifier(names.claimed_node) : inserted;
-  const history = RECORDED_NODES.table(schema);
+  const history = relation.table(schema);
   const boundGraphId = () => sql`${graphId}`;
   const lastEnd = lastIntervalEnd(history, boundGraphId);
-  const columns = RECORDED_NODES.columns.map(([column]) => column);
-  const cells = RECORDED_NODES.columns.map(([column, cell]) => {
+  const columns = relation.columns.map(([column]) => column);
+  const cells = relation.columns.map(([column, cell]) => {
     switch (cell.source) {
       case "image": {
         return column === "history_id" ?
@@ -910,6 +924,8 @@ export function createRecordedNodeCreateProgram(
       SELECT ${graphId}, origin, revision, recorded_at FROM ${commit}
     ),
   `;
+  const opened =
+    creates.entity === "node" ? names.nodes_opened : names.edges_opened;
   const constants = createDataKeyedBag<string | number>();
   const before = liftConstants(
     sql`
@@ -932,7 +948,7 @@ export function createRecordedNodeCreateProgram(
       ),
       ${commit} AS (${advance}),
       ${retainAnchor ? anchor : sql.empty()}
-      ${sql.identifier(names.nodes_opened)} AS (
+      ${sql.identifier(opened)} AS (
         INSERT INTO ${history} (${columnList(columns)})
         SELECT ${sql.join(cells, COMMA)}
         FROM ${inserted} LEFT JOIN ${commit} ON TRUE
@@ -947,7 +963,7 @@ export function createRecordedNodeCreateProgram(
     fence: names.schema_fence,
     before,
     admission: names.recorded_graph_lock,
-    inserted: names.inserted_node,
+    inserted: insertedName,
     claim:
       claims ?
         {

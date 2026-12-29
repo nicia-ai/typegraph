@@ -226,6 +226,7 @@ import {
   type StatementBackend,
 } from "../operation-scope";
 import { runRecordedTransactionSavepoint } from "../recorded-capture";
+import type { RecordedAutocommit } from "../recorded-capture/autocommit";
 import {
   type GraphWriteLock,
   graphWriteLockCoordinationFor,
@@ -270,6 +271,7 @@ import {
   AutocommitWriteRequiresTransaction,
   canFuseSchemaFenceInFirstWrite,
   isAutocommitSingleStatementWrite,
+  recordedAutocommitForEdgeCreate,
 } from "./autocommit-single-statement";
 import {
   assertCompositionExistencePreserved,
@@ -1171,8 +1173,6 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
   const convergeOn = options?.convergeOn;
   const durableConvergence =
     convergeOn !== undefined && registration.matchIdentity !== undefined;
-  const autocommitBackend =
-    isBundledRootAutocommitEligible(backend) ? backend : undefined;
   const declarations = edgeCardinalityDeclarations(ctx, kind);
   const fenceReason = edgeCreateFenceReason(ctx, kind);
   const candidate =
@@ -1190,10 +1190,21 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
   const schemaFenceInFirstWrite =
     candidate !== undefined &&
     canFuseSchemaFenceInFirstWrite({ kind: "edge", candidate });
-  const autocommitSingleStatement =
-    autocommitBackend !== undefined &&
-    candidate !== undefined &&
-    isAutocommitSingleStatementWrite({ kind: "edge", candidate });
+  // The database key that decides a match identity has its own command.
+  const recordedAutocommit =
+    candidate !== undefined && registration.matchIdentity === undefined ?
+      recordedAutocommitForEdgeCreate(candidate)
+    : undefined;
+  const autocommitBackend =
+    recordedAutocommit?.root ??
+    ((
+      candidate !== undefined &&
+      isBundledRootAutocommitEligible(backend) &&
+      isAutocommitSingleStatementWrite({ kind: "edge", candidate })
+    ) ?
+      backend
+    : undefined);
+  const autocommitSingleStatement = autocommitBackend !== undefined;
   const plan = edgeWritePlan(
     convergeOn === undefined || durableConvergence ?
       fenceReason
@@ -1202,17 +1213,18 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
 
   return executeWriteProgram(
     ctx,
-    autocommitSingleStatement ?
+    autocommitBackend === undefined ?
       {
-        kind: "autocommit",
-        entry: autocommitBackend,
-        transactional: autocommitBackend,
-        opContext,
-      }
-    : {
         kind: "managed",
         entry,
         opContext: options?.skipHooks === true ? undefined : opContext,
+      }
+    : {
+        kind: "autocommit",
+        entry: autocommitBackend,
+        transactional:
+          recordedAutocommit === undefined ? autocommitBackend : entry,
+        opContext,
       },
     plan,
     executeEdgeCreateRows<G>,
@@ -1224,6 +1236,7 @@ async function executeEdgeCreateInternal<G extends GraphDef>(
       shouldReturnRow,
       schemaFenceInFirstWrite,
       autocommitSingleStatement,
+      recordedAutocommit,
       options,
       registration,
       convergeOn,
@@ -1243,6 +1256,7 @@ async function executeEdgeCreateRows<G extends GraphDef>(
     shouldReturnRow,
     schemaFenceInFirstWrite,
     autocommitSingleStatement,
+    recordedAutocommit,
     options,
     registration,
     convergeOn,
@@ -1255,6 +1269,8 @@ async function executeEdgeCreateRows<G extends GraphDef>(
     shouldReturnRow: boolean;
     schemaFenceInFirstWrite: boolean;
     autocommitSingleStatement: boolean;
+    /** How a history store's statement records what it creates. */
+    recordedAutocommit: RecordedAutocommit | undefined;
     options: EdgeCreateInternalOptions | undefined;
     registration: ReturnType<typeof getEdgeRegistration<G>>;
     convergeOn: EdgeConvergenceGuard | undefined;
@@ -1370,6 +1386,20 @@ async function executeEdgeCreateRows<G extends GraphDef>(
     lock,
     decidedCompositionWindows: options?.decidedCompositionWindows,
   });
+
+  if (recordedAutocommit !== undefined && transactionMode === "none") {
+    const recorded = await session.createRecordedEdge(
+      edgeInsertWork(ctx, prepared),
+      {
+        graphId: ctx.graphId,
+        expectedVersion: requireDefined(ctx.schemaVersion),
+      },
+      recordedAutocommit,
+    );
+    // Whatever made it decline, the transaction decides from what is current.
+    if (recorded === undefined) throw new AutocommitWriteRequiresTransaction();
+    return createdEdgeResult(rowToEdge(recorded));
+  }
 
   // The occupied-id read includes tombstones, which can still own a durable
   // match identity. Keep its row for the conflict check below.

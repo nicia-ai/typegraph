@@ -39,6 +39,7 @@ const MODEL_CHECK_TIMEOUT_MS = 180_000;
 const SAFE_CONFIGS = [
   "LockOrderWriters.cfg",
   "LockOrderRecordedWriters.cfg",
+  "LockOrderRecordedEdges.cfg",
   "LockOrderClear.cfg",
   "LockOrderClaimDrainNowait.cfg",
   "LockOrderEnablementDrainNowait.cfg",
@@ -202,6 +203,11 @@ const MUTANTS: readonly MutantExpectation[] = [
     mutant: "autocommit-clock-before-its-row",
     rule: "a create that records its history in one statement takes its row's id before the clock",
     config: "LockOrderRecordedWriters.cfg",
+  },
+  {
+    mutant: "autocommit-endpoints-in-input-order",
+    rule: "an edge that records its history in one statement locks its endpoints in (kind, id) order",
+    config: "LockOrderRecordedEdges.cfg",
   },
   {
     mutant: "clear-drain-blocks",

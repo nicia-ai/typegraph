@@ -1,27 +1,33 @@
 /**
- * The one-statement node create that records its history
- * (`../../capabilities/recorded-node-create`), on PostgreSQL.
+ * The one-statement creates that record their history
+ * (`../../capabilities/recorded-create`), on PostgreSQL.
  */
 import { getTableName, type Placeholder, type SQL, sql } from "drizzle-orm";
 
 import { CompilerInvariantError } from "../../../errors";
 import type { SqlFragment } from "../../../query/sql-fragment";
 import {
-  type RecordedNodeCreateClaimRelations,
+  type RecordedCreateClaimRelations,
+  type RecordedCreateProgram,
+  type RecordedCreateValues,
+  type RecordedEdgeCreateInput,
   type RecordedNodeCreateInput,
-  type RecordedNodeCreateValues,
-} from "../../capabilities/recorded-node-create";
-import { REVISION_JOURNAL_ENTITY } from "../../revision-journal";
+} from "../../capabilities/recorded-create";
+import {
+  REVISION_JOURNAL_ENTITY,
+  type RevisionJournalEntity,
+} from "../../revision-journal";
 import { postgresIdentifierRegclassName } from "../ddl";
 import { toDrizzleSql } from "../execution/types";
 import { revisionChangeTriggerName } from "../revision-change-trigger-name";
 import type { StatementCompiler } from "./bound-statement";
 import {
-  buildInsertNodeIfAbsentFromRelation,
-  type NodeInsertValues,
-  nodeInsertValues,
-} from "./nodes";
-import type { Tables } from "./shared";
+  buildInsertEdgeIfAbsentFromRelation,
+  edgeInsertStoredValues,
+  liveEndpointLockOrder,
+} from "./edges";
+import { buildInsertNodeIfAbsentFromRelation, nodeInsertValues } from "./nodes";
+import type { RowLockClause, Tables } from "./shared";
 import {
   type BoundValue,
   createStatementTemplates,
@@ -31,18 +37,16 @@ import {
   buildInsertUniqueFromSource,
 } from "./uniques";
 
-/** A few programs and the four validity shapes of an insert, with room to spare. */
-const MAX_RECORDED_CREATE_TEMPLATES = 32;
+/**
+ * A few programs, the four validity shapes of an insert and the two orders of an
+ * edge's endpoints, with room to spare.
+ */
+const MAX_RECORDED_CREATE_TEMPLATES = 64;
 
-type RecordedCreateFields = NodeInsertValues &
-  RecordedNodeCreateValues &
-  Readonly<{
-    schemaGraphId: string;
-    schemaVersion: number;
-    claimAxis?: string;
-    claimConstraint?: string;
-    claimKey?: string;
-  }>;
+type RecordedCreateEntity = Exclude<RevisionJournalEntity, "identity">;
+
+type RecordedCreateFields = RecordedCreateValues &
+  Readonly<{ schemaGraphId: string; schemaVersion: number }>;
 
 type NamedValues = Readonly<
   Record<string, BoundValue | Placeholder | undefined>
@@ -60,19 +64,22 @@ function bindProgramSql(fragment: SqlFragment, values: NamedValues): SQL {
 }
 
 /**
- * Whether the revision journal's trigger is on the node relation. It reads the
+ * Whether the revision journal's trigger is on the entity's relation. It reads the
  * graph's clock when the statement ends, where one statement has already
  * advanced it, so it would journal the change one revision late. The relation
  * is locked before the statement's snapshot is taken and installing a trigger
  * conflicts with that lock, so a trigger that will fire is one this read sees.
  */
-function hasRevisionJournalTrigger(tables: Tables): SQL {
-  const nodes = getTableName(tables.nodes);
+function hasRevisionJournalTrigger(
+  tables: Tables,
+  entity: RecordedCreateEntity,
+): SQL {
+  const table = getTableName(entity === "node" ? tables.nodes : tables.edges);
   const trigger = revisionChangeTriggerName(
-    REVISION_JOURNAL_ENTITY.node,
-    nodes,
+    REVISION_JOURNAL_ENTITY[entity],
+    table,
   );
-  const relation = postgresIdentifierRegclassName(nodes);
+  const relation = postgresIdentifierRegclassName(table);
   return sql.raw(
     `EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = to_regclass(${sqlText(relation)}) AND tgname = ${sqlText(trigger)})`,
   );
@@ -85,8 +92,8 @@ function sqlText(value: string): string {
 /** In the reply of a create that inserted nothing: whether the trigger is on. */
 const JOURNALED_COLUMN = "declined_journaled";
 
-/** What a create's one row says: the node it inserted, or why it declined. */
-export function readRecordedNodeCreateReply(
+/** What a create's one row says: the row it inserted, or why it declined. */
+export function readRecordedCreateReply(
   reply: Record<string, unknown>,
 ):
   | Readonly<{ row: Record<string, unknown> }>
@@ -98,7 +105,7 @@ export function readRecordedNodeCreateReply(
 
 /** The claim a create owes, as the relation the claim builders read. */
 function wantedClaim(
-  relations: RecordedNodeCreateClaimRelations,
+  relations: RecordedCreateClaimRelations,
   values: NamedValues,
 ): SQL {
   return sql`
@@ -120,7 +127,7 @@ function wantedClaim(
  */
 function wantedClaimIsFree(
   tables: Tables,
-  relations: RecordedNodeCreateClaimRelations,
+  relations: RecordedCreateClaimRelations,
 ): SQL {
   return sql`AND NOT EXISTS (${buildForeignClaimHoldersFromSource(tables, relations.wanted)})`;
 }
@@ -134,7 +141,7 @@ function wantedClaimIsFree(
 function claimInsertedRow(
   tables: Tables,
   insertedName: string,
-  relations: RecordedNodeCreateClaimRelations,
+  relations: RecordedCreateClaimRelations,
 ): SQL {
   const inserted = sql.identifier(insertedName);
   const wanted = sql.identifier(relations.wanted);
@@ -152,13 +159,13 @@ function claimInsertedRow(
 }
 
 /** Builds the statement, over values or over the placeholders of a template. */
-function buildRecordedNodeCreate(
+function buildRecordedCreate(
   tables: Tables,
-  input: RecordedNodeCreateInput,
-  shape: NodeInsertValues,
+  entity: RecordedCreateEntity,
+  program: RecordedCreateProgram,
+  insert: SQL,
   values: NamedValues,
 ): SQL {
-  const { program } = input;
   const { claim } = program;
   const { schemaVersions } = tables;
   return sql`
@@ -169,60 +176,110 @@ function buildRecordedNodeCreate(
       WHERE ${schemaVersions.graphId} = ${values["schemaGraphId"]}
         AND ${schemaVersions.version} = ${values["schemaVersion"]}
         AND ${schemaVersions.isActive} = TRUE
-        AND NOT ${hasRevisionJournalTrigger(tables)}
+        AND NOT ${hasRevisionJournalTrigger(tables, entity)}
         ${claim === undefined ? sql.empty() : wantedClaimIsFree(tables, claim)}
       FOR SHARE
     ), ${bindProgramSql(program.before, values)},
-    ${sql.identifier(program.inserted)} AS MATERIALIZED (${buildInsertNodeIfAbsentFromRelation(
-      tables,
-      shape,
-      program.admission,
-      values,
-    )}), ${claim === undefined ? sql.empty() : claimInsertedRow(tables, program.inserted, claim)}
+    ${sql.identifier(program.inserted)} AS MATERIALIZED (${insert}), ${claim === undefined ? sql.empty() : claimInsertedRow(tables, program.inserted, claim)}
     ${bindProgramSql(program.after, values)}
     SELECT inserted.*,
-      CASE WHEN inserted.id IS NULL THEN ${hasRevisionJournalTrigger(tables)} END
+      CASE WHEN inserted.id IS NULL THEN ${hasRevisionJournalTrigger(tables, entity)} END
         AS ${sql.identifier(JOURNALED_COLUMN)}
     FROM (SELECT 1) AS attempt
     LEFT JOIN ${sql.identifier(program.inserted)} AS inserted ON TRUE
   `;
 }
 
-/** The statement for `input`, rendered once per program and validity shape. */
-export function createRecordedNodeCreateStatements(
+export type RecordedCreateStatements = Readonly<{
+  node: (input: RecordedNodeCreateInput, timestamp: string) => SQL;
+  edge: (input: RecordedEdgeCreateInput, timestamp: string) => SQL;
+}>;
+
+/** What the statements of both entities bind beside the row's stored values. */
+function recordedFields(
+  input: RecordedNodeCreateInput | RecordedEdgeCreateInput,
+  timestamp: string,
+): RecordedCreateFields {
+  const { params, historyId, schemaFence } = input;
+  return {
+    kind: params.kind,
+    id: params.id,
+    timestamp,
+    historyId,
+    schemaGraphId: schemaFence.graphId,
+    schemaVersion: schemaFence.expectedVersion,
+  };
+}
+
+/** The statements for an input, rendered once per program and shape. */
+export function createRecordedCreateStatements(
   tables: Tables,
   compile: StatementCompiler,
-): (input: RecordedNodeCreateInput, timestamp: string) => SQL {
+  endpointLock: RowLockClause,
+): RecordedCreateStatements {
   const { bindFields } = createStatementTemplates(
     compile,
     MAX_RECORDED_CREATE_TEMPLATES,
   );
-  return (input, timestamp) => {
-    const { params, schemaFence, historyId, claim, program } = input;
-    if ((claim === undefined) !== (program.claim === undefined)) {
-      throw new CompilerInvariantError(
-        "A recorded create was given a program that does not match its claim.",
-        { graphId: params.graphId, kind: params.kind },
+  return {
+    node(input, timestamp) {
+      const { params, claim, program } = input;
+      if ((claim === undefined) !== (program.claim === undefined)) {
+        throw new CompilerInvariantError(
+          "A recorded create was given a program that does not match its claim.",
+          { graphId: params.graphId, kind: params.kind },
+        );
+      }
+      const stored = nodeInsertValues(params, timestamp);
+      return bindFields(
+        program.key,
+        {
+          ...program.constants,
+          ...stored,
+          ...recordedFields(input, timestamp),
+          claimAxis: claim?.axis,
+          claimConstraint: claim?.constraintName,
+          claimKey: claim?.key,
+        },
+        (values: NamedValues) =>
+          buildRecordedCreate(
+            tables,
+            "node",
+            program,
+            buildInsertNodeIfAbsentFromRelation(
+              tables,
+              stored,
+              program.admission,
+              values,
+            ),
+            values,
+          ),
       );
-    }
-    const shape = nodeInsertValues(params, timestamp);
-    const fields: RecordedCreateFields = {
-      ...shape,
-      historyId,
-      schemaGraphId: schemaFence.graphId,
-      schemaVersion: schemaFence.expectedVersion,
-      ...(claim === undefined ?
-        {}
-      : {
-          claimAxis: claim.axis,
-          claimConstraint: claim.constraintName,
-          claimKey: claim.key,
-        }),
-    };
-    return bindFields(
-      program.key,
-      { ...program.constants, ...fields },
-      (values) => buildRecordedNodeCreate(tables, input, shape, values),
-    );
+    },
+    edge(input, timestamp) {
+      const { params, program } = input;
+      const lockOrder = liveEndpointLockOrder(params);
+      return bindFields(
+        `${program.key}:${lockOrder.join(">")}`,
+        {
+          ...program.constants,
+          ...edgeInsertStoredValues(params, timestamp),
+          ...recordedFields(input, timestamp),
+        },
+        (values) =>
+          buildRecordedCreate(
+            tables,
+            "edge",
+            program,
+            buildInsertEdgeIfAbsentFromRelation(
+              tables,
+              values,
+              program.admission,
+              endpointLock(lockOrder),
+            ),
+            values,
+          ),
+      );
+    },
   };
 }
