@@ -1162,6 +1162,77 @@ describe("write session sidecar completeness", () => {
     },
   );
 
+  it("hands a self-recording update what it owes, and declines what it cannot carry", async () => {
+    const { backend: raw } = createLocalSqliteBackend();
+    try {
+      await createStoreWithSchema(graph, raw);
+      const { row } = await seed(raw, "recorded-update");
+      const sent: (readonly string[])[] = [];
+      const autocommit: RecordedAutocommit = {
+        root: raw,
+        isAvailable: () => true,
+        createNode: () => Promise.reject(new Error("not a create")),
+        createEdge: () => Promise.reject(new Error("not an edge")),
+        updateNode: (params, _fence, projections) => {
+          expect(params).toMatchObject({
+            expectedVersion: row.version,
+            expectedProps: rowPropsToJsonText(row.props),
+          });
+          sent.push(projections.map(({ kind }) => kind).toSorted());
+          return Promise.resolve(row);
+        },
+      };
+      const context: HookedWritePlanContext = {
+        ...writeContext(raw),
+        withOperationHooks: (_hook, run) => run(),
+      };
+      const update = (
+        changes: Record<string, unknown>,
+        kind: "autocommit" | "managed" = "autocommit",
+        stated: Readonly<{ validTo?: string }> = {},
+      ): Promise<unknown> =>
+        executeWriteProgram(
+          context,
+          kind === "managed" ?
+            { kind, entry: raw, opContext: undefined }
+          : { kind, entry: raw, transactional: raw, opContext: HOOK_CONTEXT },
+          NODE_PLAN,
+          ({ session }) =>
+            session.reviseRecordedNode(
+              {
+                existing: liveRow(row),
+                schema,
+                claimTransition: nodeClaimTransition(
+                  row,
+                  rowPropsToObject(row.props),
+                  { ...documentProps("recorded-update"), ...changes },
+                  uniqueConstraints,
+                ),
+                ...stated,
+              },
+              { expectedVersion: 1, graphId: GRAPH_ID },
+              autocommit,
+            ),
+          undefined,
+        );
+
+      await expect(update({}, "managed")).rejects.toBeInstanceOf(
+        CompilerInvariantError,
+      );
+      await expect(
+        update({}, "autocommit", { validTo: "2999-01-01T00:00:00.000Z" }),
+      ).rejects.toBeInstanceOf(CompilerInvariantError);
+      expect(await update({ email: "moved@example.com" })).toBeUndefined();
+      expect(await update({ vector: undefined })).toBeUndefined();
+      expect(sent).toEqual([]);
+
+      expect(await update({ title: "revised" })).toEqual(row);
+      expect(sent).toEqual([["embedding", "fulltext"]]);
+    } finally {
+      await raw.close();
+    }
+  });
+
   for (const [method, testCase] of Object.entries(CASES)) {
     it(`${method} applies every sidecar its row work obliges`, async () => {
       const { backend: raw } = createLocalSqliteBackend();

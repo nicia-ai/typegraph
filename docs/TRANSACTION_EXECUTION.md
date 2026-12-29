@@ -208,6 +208,14 @@ Both fall when a fact is produced by the statement that already runs, never by s
   does not hold it. Only a create with a generated id writes them here: an id that was used before can have left
   a search row behind, which the transaction removes. Storage that is not ready, or refuses a value, declines.
   `RecordedAutocommit.tla` specifies it.
+- **A plain node update on a history store** reads its row outside any transaction and then sends one such
+  statement, which replaces the row only if its version and props are still what was read. PostgreSQL applies
+  that condition to the latest version of the row once it has the row's lock. The statement closes the interval
+  its snapshot has open and opens the next: a row that did not change since has the interval that was seen. It
+  carries new props and the search and embedding rows they project to. An update that moves a uniqueness claim,
+  leaves an embedding to remove or states a validity bound runs in a transaction, and so does one whose row
+  changed or is not there. On one row that many clients update at once most statements decline, and the rate is
+  that of the transactions. `RecordedUpdate.tla` specifies it.
 - **An atomic program** sends its write, its postimage assertion and its read of the rows as one statement
   where the engine can place a write inside a `WITH` (`operations/fused-program-statements.ts`). A program of
   one statement needs no `BEGIN` and `COMMIT`: the engine already applies it completely or not at all. A write

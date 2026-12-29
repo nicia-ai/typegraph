@@ -92,6 +92,18 @@ export const SPEC_SOURCES = {
     "src/store/recorded-capture/clock.ts",
     "src/store/recorded-capture/commit-statements.ts",
   ],
+  // The files of RecordedAutocommit, which own the statement, and the two that
+  // decide what an update may leave to it and read its row.
+  RecordedUpdate: [
+    "src/backend/capabilities/recorded-write.ts",
+    "src/backend/drizzle/operations/recorded-write.ts",
+    "src/backend/drizzle/postgres-recorded-write.ts",
+    "src/store/operations/autocommit-single-statement.ts",
+    "src/store/operations/node-row-precondition.ts",
+    "src/store/recorded-capture/autocommit.ts",
+    "src/store/recorded-capture/clock.ts",
+    "src/store/recorded-capture/commit-statements.ts",
+  ],
   NodeDelete: [
     "src/backend/capabilities/node-row-lock-plan.ts",
     "src/backend/drizzle/operations/node-delete-program.ts",
