@@ -8,6 +8,10 @@ import {
   EndpointNotFoundError,
   RestrictedDeleteError,
 } from "../../../src";
+import {
+  rowPropsToJsonText,
+  rowPropsToObject,
+} from "../../../src/backend/types";
 import { RECORDED_MAX_REVISION } from "../../../src/core/temporal";
 import {
   EDGE_IDENTITY_MISMATCH_CODE,
@@ -53,6 +57,14 @@ const protoFieldMatchOnGraph = defineGraph({
     },
   },
 });
+
+async function storedEdge(context: IntegrationTestContext) {
+  const store = context.getStore();
+  const from = await store.nodes.Person.create({ name: "From", age: 1 });
+  const to = await store.nodes.Person.create({ name: "To", age: 2 });
+  const edge = await store.edges.knows.create(from, to, { since: "2020" });
+  return { backend: context.getBackend(), graphId: store.graphId, edge };
+}
 
 async function expectEdgeIdentityMismatch(
   operation: Promise<unknown>,
@@ -1534,6 +1546,63 @@ export function registerEdgeOperationIntegrationTests(
         // @ts-expect-error undeclared endpoint pair
         store.edges.dependsOn.create(t1, c1),
       ).rejects.toThrow(EndpointPairError);
+    });
+  });
+
+  describe("an edge update planned from a stored row", () => {
+    it("matches no row that holds other props than the ones stated", async () => {
+      const { backend, graphId, edge } = await storedEdge(context);
+      const update = {
+        graphId,
+        id: edge.id,
+        kind: "knows",
+        fromKind: "Person",
+        fromId: edge.fromId,
+        toKind: "Person",
+        toId: edge.toId,
+        props: { since: "2021" },
+      };
+
+      await expect(
+        backend.updateEdge({
+          ...update,
+          expectedProps: JSON.stringify({ since: "1999" }),
+        }),
+      ).rejects.toMatchObject({ details: { reason: "no_row_returned" } });
+      const kept = requireDefined(await backend.getEdge(graphId, edge.id));
+      expect(rowPropsToObject(kept.props)).toEqual({ since: "2020" });
+
+      const updated = await backend.updateEdge({
+        ...update,
+        expectedProps: rowPropsToJsonText(kept.props),
+      });
+      expect(rowPropsToObject(updated.props)).toEqual({ since: "2021" });
+    });
+
+    it("lockEdges returns live and tombstoned rows in code-point order of id", async () => {
+      const store = context.getStore();
+      const backend = context.getBackend();
+      const from = await store.nodes.Person.create({ name: "From", age: 1 });
+      const to = await store.nodes.Person.create({ name: "To", age: 2 });
+      for (const id of ["b", "a", "B"]) {
+        await store.edges.knows.create(from, to, {}, { id });
+      }
+      await store.edges.knows.delete("a" as never);
+
+      const lockedIds = await backend.transaction(async (transaction) => {
+        const rows = await transaction.lockEdges?.(store.graphId, [
+          "b",
+          "missing",
+          "a",
+          "B",
+        ]);
+        return rows?.map((row) => row.id);
+      });
+
+      // An engine whose writers serialize has no row lock to offer.
+      expect(lockedIds).toEqual(
+        backend.dialect === "postgres" ? ["B", "a", "b"] : undefined,
+      );
     });
   });
 }

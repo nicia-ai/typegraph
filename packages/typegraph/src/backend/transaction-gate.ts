@@ -446,6 +446,7 @@ const EXTRA_MEMBER_CLASS = {
 const MEMBER_REFINEMENTS = {
   commands: "commands",
   lockNodes: "control",
+  lockEdges: "control",
   lockSchemaVersionForWrite: "control",
   lockSchemaVersionAndGraphWrite: "control",
   assertBaseSchemaCurrent: "read",

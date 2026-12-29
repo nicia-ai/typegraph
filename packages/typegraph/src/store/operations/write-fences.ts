@@ -49,6 +49,7 @@ export type WriteFenceKind = "nodeUpdate" | "nodeSetUpdate" | "edgeUpdate";
 export interface WriteParamsDraft {
   expectedValidFrom?: string | null;
   expectedValidTo?: string | null;
+  expectedProps?: string;
   kind?: string;
   fromKind?: string;
   fromId?: string;
@@ -84,6 +85,13 @@ export type NodeSetUpdateFences = Readonly<{
   validityLowerBound: ValidityLowerBoundFence;
 }>;
 
+/**
+ * The stored props a write's own props were merged over, as JSON text. `{}`
+ * when the row was held from the read to the write, or when the write replaces
+ * the props without reading them.
+ */
+export type StoredPropsFence = Readonly<{ expectedProps?: string }>;
+
 /** The fences an edge UPDATE can carry. */
 export type EdgeUpdateFences = Readonly<{
   validityLowerBound: ValidityLowerBoundFence;
@@ -93,25 +101,11 @@ export type EdgeUpdateFences = Readonly<{
    * case — because that verdict is the one that consumed the stored `valid_to`.
    */
   validityUpperBound: ValidityUpperBoundFence;
+  /** The props the merge read, when nothing else keeps the row from changing. */
+  storedProps: StoredPropsFence;
   /** The identity components the caller asserted; each optional INSIDE. */
   edgeIdentity: EdgeIdentityExpectation;
 }>;
-
-/**
- * Whether an edge update asserts ANY window state — the single owner of the
- * question the unmatched-update diagnosis asks.
- *
- * The diagnosis has to know whether "no row matched" could have been the window
- * predicates rather than the identity ones, and it must reach that answer from
- * the same two predicates the appliers consult. Re-deriving it from the emitted
- * params (which the diagnosis never sees) is how the copies drift.
- */
-export function assertsStoredWindowState(fences: EdgeUpdateFences): boolean {
-  return (
-    assertsStoredLowerBound(fences.validityLowerBound) ||
-    assertsStoredUpperBound(fences.validityUpperBound)
-  );
-}
 
 /**
  * A fence the row work's statement has no field to carry.
@@ -205,9 +199,19 @@ function applyValidityUpperBound(
   draft.expectedValidTo = fence.expectedValidTo;
 }
 
+/** Carries the props the merge read into the statement's predicate. */
+function applyStoredProps(
+  fence: StoredPropsFence,
+  draft: WriteParamsDraft,
+): void {
+  if (fence.expectedProps !== undefined)
+    draft.expectedProps = fence.expectedProps;
+}
+
 export const EDGE_UPDATE_FENCE_APPLIERS = {
   validityLowerBound: applyValidityLowerBound,
   validityUpperBound: applyValidityUpperBound,
+  storedProps: applyStoredProps,
   edgeIdentity: applyEdgeIdentity,
 } as const satisfies FenceApplierMap<EdgeUpdateFences>;
 

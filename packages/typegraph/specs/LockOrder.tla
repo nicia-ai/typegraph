@@ -16,7 +16,8 @@
 (*                                                                         *)
 (* The database holds two graphs. g1 has no history: its writers take the  *)
 (* schema row and row locks, on two node rows n1 < n2 (in (kind, id)       *)
-(* code-point order) and one stale edge-claim row c1. g2 records history   *)
+(* code-point order), two edge rows e1 < e2 of n1 (in id order) and one    *)
+(* stale edge-claim row c1. g2 records history                             *)
 (* and identity: its writers take the per-graph advisory locks, which      *)
 (* serialize them, so their row locks are left out. The `nodes` and        *)
 (* `edges` tables are shared by every graph, and so is `recorded_nodes`,  *)
@@ -61,6 +62,11 @@
 (*   StaleClaimRow  c1 exists and names an edge of n1 that is no longer    *)
 (*     live, so both an edge write claiming its axis and a hard delete of  *)
 (*     n1 lock that row. Without such a row the two do not meet on claims. *)
+(*                                                                         *)
+(*   OneConnectedEdge  A node delete removes one stored edge, e1. A real    *)
+(*     delete locks several connected edges in the order its scan finds    *)
+(*     them, which can cross an update of two of the same edges. The model *)
+(*     leaves that crossing out.                                           *)
 (*                                                                         *)
 (*   AbsentUniqueKeys  The focused node-claim configuration models the    *)
 (*     transaction-ID waits observed when competing INSERTs need the same *)
@@ -169,6 +175,8 @@ RecordedClock(graph) == AdvisoryLock("recorded-clock", graph)      \* position 4
 
 NodeRows(order, mode) ==
   << RowLock("nodes", order[1], mode), RowLock("nodes", order[2], mode) >>
+EdgeRows(order, mode) ==
+  << RowLock("edges", order[1], mode), RowLock("edges", order[2], mode) >>
 Ascending == << "n1", "n2" >>
 Descending == << "n2", "n1" >>
 
@@ -231,8 +239,8 @@ NodeHardDeleteBatch(input) ==
   << SchemaShare("g1"), TableLock("nodes", RowShare) >>
     \o NodeRows(IF Mutant = "delete-in-input-order" THEN input ELSE Ascending,
                 ForUpdate)
-    \o << TableLock("edges", RowExclusive), RowLock("claims", "c1", ForUpdate),
-          TableLock("nodes", RowExclusive) >>
+    \o << TableLock("edges", RowExclusive), RowLock("edges", "e1", ForUpdate),
+          RowLock("claims", "c1", ForUpdate), TableLock("nodes", RowExclusive) >>
 
 (* A restricting soft delete of both nodes: one UPDATE that first locks its *)
 (* rows FOR UPDATE, then a statement that reads the edges and releases the  *)
@@ -241,6 +249,29 @@ NodeSoftDeleteBatch ==
   << TableLock("nodes", RowExclusive), SchemaShare("g1") >>
     \o NodeRows(Ascending, ForUpdate)
     \o << TableLock("node_uniques", RowExclusive) >>
+
+(* An update of both edges that locks no endpoint: the schema row, a       *)
+(* locking read in id order, the UPDATE.                                   *)
+EdgeUpdateBatch(input) ==
+  << SchemaShare("g1"), TableLock("edges", RowShare) >>
+    \o EdgeRows(IF Mutant = "edge-updates-in-input-order" THEN input
+                ELSE << "e1", "e2" >>,
+                ForNoKeyUpdate)
+    \o << TableLock("edges", RowExclusive) >>
+
+(* An update of e1 that may need its endpoints: a revival, or an end made  *)
+(* later. A node delete locks its node before the node's edges, so this    *)
+(* reads the edge without a lock, locks the endpoints, and meets the edge  *)
+(* row in its UPDATE, which states what was read.                          *)
+EdgeRevival ==
+  LET endpoints == << TableLock("nodes", RowShare) >>
+                     \o NodeRows(Ascending, ForKeyShare)
+      edgeRow == RowLock("edges", "e1", ForNoKeyUpdate)
+  IN << SchemaShare("g1") >> \o
+     IF Mutant = "edge-row-before-its-endpoints"
+       THEN << TableLock("edges", RowShare), edgeRow >> \o endpoints
+              \o << TableLock("edges", RowExclusive) >>
+       ELSE endpoints \o << TableLock("edges", RowExclusive), edgeRow >>
 
 (* An atomic batch of one unconstrained edge, n2 -> n1: one INSERT that    *)
 (* locks every distinct batch endpoint in global (kind, id) order.         *)
@@ -413,6 +444,7 @@ FamilyNames ==
   { "FusedNodeCreate", "FusedNodeCreateOther", "FusedEdgeCreate",
     "NodeUpdateBatch", "NodeHardDeleteBatch", "NodeHardDeleteBatchReversed",
     "NodeSoftDeleteBatch",
+    "EdgeUpdateBatch", "EdgeUpdateBatchReversed", "EdgeRevival",
     "EdgeBatchDescending", "EdgeBatchAscending", "EdgeBatchSplit", "RecordedNodeCreate",
     "RecordedAutocommitCreate", "RecordedAutocommitCreateOther",
     "RecordedAutocommitEdgeCreate",
@@ -435,6 +467,9 @@ Program(family) ==
     [] family = "NodeHardDeleteBatch" -> NodeHardDeleteBatch(Ascending)
     [] family = "NodeHardDeleteBatchReversed" -> NodeHardDeleteBatch(Descending)
     [] family = "NodeSoftDeleteBatch" -> NodeSoftDeleteBatch
+    [] family = "EdgeUpdateBatch" -> EdgeUpdateBatch(<< "e1", "e2" >>)
+    [] family = "EdgeUpdateBatchReversed" -> EdgeUpdateBatch(<< "e2", "e1" >>)
+    [] family = "EdgeRevival" -> EdgeRevival
     [] family = "EdgeBatchDescending" -> EdgeBatchDescending
     [] family = "EdgeBatchAscending" -> EdgeBatchAscending
     [] family = "EdgeBatchSplit" -> EdgeBatchSplit

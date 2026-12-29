@@ -4,7 +4,7 @@
  * Three ratchets, all comment-stripped AST scans over `src/**` (modelled on
  * `tests/recursive-traversal-inventory.test.ts`):
  *
- *  1. `resolveWriteFencePlan` has exactly **31** call sites — the 8 lock
+ *  1. `resolveWriteFencePlan` has exactly **32** call sites — the 8 lock
  *     sites (J1-J8), the 2 construction gates (J9a recorded-clock
  *     ownership, J9b identity), the adopted-transaction writer-slot proof
  *     (J9c), the 3 consumers of the PostgreSQL schema fence (J14
@@ -23,7 +23,8 @@
  *     read-set writer-slot witness, and the PostgreSQL exclusive schema-clear
  *     / unversioned-write fence (J30), and whether a capture scope's graph
  *     lock reports the isolation (J31), the history-carrying create programs
- *     (J32) and a removal's vector-table lock (J33) — enumerated in both directions, keyed
+ *     (J32), a removal's vector-table lock (J33) and whether an edge update's
+ *     planning read needs a row lock (J34) — enumerated in both directions, keyed
  *     on `(file, trimmed line)` so line drift cannot rot the pin.
  *
  *     J18 is not one of J1-J8: those eight sites are the ones that used to
@@ -114,8 +115,15 @@ type InventoryEntry = Readonly<{
   reason: string;
 }>;
 
-/** The 31 `resolveWriteFencePlan` call sites (Contract J, I8). */
+/** The 32 `resolveWriteFencePlan` call sites (Contract J, I8). */
 const CALL_SITES: readonly InventoryEntry[] = [
+  {
+    file: "store/operations/edge-operations.ts",
+    line: "serializesWriters(resolveWriteFencePlan(target))",
+    site: "J34",
+    reason:
+      "writerSlotHoldsEdgeReads skips the edge row lock, and the predicate that replaces it, where the engine already admits one writer at a time.",
+  },
   {
     file: "backend/drizzle/postgres.ts",
     line: "const schemaFencePlan = resolveWriteFencePlan(fenceTarget);",
@@ -494,13 +502,13 @@ function scanSourceTree<T>(
   );
 }
 
-describe("T17 — resolveWriteFencePlan has exactly 30 call sites", () => {
+describe("T17 — resolveWriteFencePlan has exactly 32 call sites", () => {
   const found = scanSourceTree(scanForResolveCalls);
   const diff = diffAgainstInventory(found, CALL_SITES);
 
-  it("has exactly the 30 declared call sites, both directions", () => {
-    expect(found).toHaveLength(31);
-    expect(CALL_SITES).toHaveLength(31);
+  it("has exactly the 32 declared call sites, both directions", () => {
+    expect(found).toHaveLength(32);
+    expect(CALL_SITES).toHaveLength(32);
     const undeclaredReport = diff.undeclared.map(
       (site) => `${site.file}:${String(site.lineNumber)}  ${site.line}`,
     );

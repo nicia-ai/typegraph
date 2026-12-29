@@ -3076,6 +3076,9 @@ async function updateImportedEdge(
           // and never clears an end — so it reads no stored `valid_to` and asserts
           // none. `{}` is the stated decision, not an omission.
           validityUpperBound: {},
+          // The document's props replace the stored ones whole, so nothing was
+          // merged over the props this import read.
+          storedProps: {},
           edgeIdentity: {
             kind: edge.kind,
             fromKind: edge.from.kind,

@@ -52,6 +52,9 @@ SELECT * FROM "tra_edges" WHERE "tra_edges"."graph_id" = $1 AND "tra_edges"."id"
 ### getEdges: fulfilled
 SET LOCAL typegraph.transaction_marker = '<hex>'
 SELECT * FROM "tra_edges" WHERE "tra_edges"."graph_id" = $1 AND "tra_edges"."id" IN ($2, $3)
+### lockEdges: fulfilled
+SET LOCAL typegraph.transaction_marker = '<hex>'
+SELECT * FROM "tra_edges" WHERE "tra_edges"."graph_id" = $1 AND "tra_edges"."id" IN ($2, $3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
 ### countEdgesAtEndpoint: fulfilled
 SET LOCAL typegraph.transaction_marker = '<hex>'
 SELECT COUNT(*) as count FROM "tra_edges" WHERE "tra_edges"."graph_id" = $1 AND "tra_edges"."kind" = $2 AND "tra_edges"."from_kind" = $3 AND "tra_edges"."from_id" = $4 AND "tra_edges"."deleted_at" IS NULL

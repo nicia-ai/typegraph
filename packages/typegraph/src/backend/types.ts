@@ -1299,6 +1299,14 @@ export type UpdateEdgeParams = Readonly<{
    * when present, like `expectedValidFrom`; used to fence ended-to-open edges.
    */
   expectedValidTo?: string | null;
+  /**
+   * The stored props, as JSON text, that this write's props were merged over.
+   * Stated only when the row was read without being held to the write (see
+   * {@link GraphBackend.lockEdges}). It MUST be applied when present: a row
+   * that holds other props matches nothing, and the store reads it again. A
+   * backend that ignores it can replace a concurrent update.
+   */
+  expectedProps?: string;
   clearDeleted?: boolean;
 }> &
   BackendValidityEndMutation;
@@ -2826,6 +2834,25 @@ export type GraphBackend = Readonly<{
     this: void,
     params: readonly InsertEdgeParams[],
   ) => Promise<readonly EdgeRow[]>;
+  /**
+   * Reads the rows {@link GraphBackend.getEdges} reads, live and tombstoned
+   * alike, and holds every other writer of them off until the surrounding
+   * transaction ends, acquiring them in code-point order of `id`. PostgreSQL
+   * spells it `FOR NO KEY UPDATE`, the lock its own `UPDATE` of the row takes.
+   * It is a portable edge update's planning read: a contended update waits
+   * here for its turn and merges into the row the previous writer left.
+   *
+   * Optional. The bundled PostgreSQL backends provide it. SQLite does not
+   * need it, because the write transaction holds the single writer slot before
+   * the read. Without it (and with no such slot) the update is planned from an
+   * unlocked read and states {@link UpdateEdgeParams.expectedProps} instead,
+   * so it can be refused under contention where a held read would have waited.
+   */
+  lockEdges?: (
+    this: void,
+    graphId: string,
+    ids: readonly string[],
+  ) => Promise<readonly EdgeRow[]>;
   updateEdge: (this: void, params: UpdateEdgeParams) => Promise<EdgeRow>;
   deleteEdge: (this: void, params: DeleteEdgeParams) => Promise<void>;
   /**
@@ -4314,6 +4341,8 @@ export type EdgeEntityWriteBackend = Pick<
   | "insertEdgesBatch"
   | "insertEdgesBatchReturning"
   | "insertEdgesDurableBatchReturning"
+  // Classified with the writes for the reason `lockNodes` is.
+  | "lockEdges"
   | "updateEdge"
   | "deleteEdge"
   | "deleteEdgesBatch"

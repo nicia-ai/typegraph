@@ -35,6 +35,7 @@ import {
 import {
   type FrameRevisionAdvance,
   type HookedWriteOperationContext,
+  resolveWriteTransactionMode,
   runHookedWriteOperation,
   runInWriteTransaction,
   type WriteFrame,
@@ -118,19 +119,41 @@ export function writeResultAlwaysChanges(): boolean {
 }
 
 /**
- * Selects the optimistic update budget without duplicating singleton routing.
+ * How many times an update runs its optimistic program (an unlocked read, then
+ * one guarded statement) before it gives up on it.
  *
- * A one-row update gets two more chances than a bulk partition. Eligible
- * remote roots no longer hold a write transaction across the read and write,
- * where latency makes a race more likely but another singleton retry remains
- * cheap. Bulk partitions keep their smaller budget so contention cannot
- * multiply that cost by an arbitrarily large row set.
+ * Once, where the write plan can lock the rows instead: a miss means another
+ * session is writing the same rows, and every further unlocked round trip is
+ * one more chance to lose to it. A backend without transactions has nothing to
+ * fall back to and keeps trying. There a one-row update gets more attempts
+ * than a bulk partition, whose cost per attempt grows with its row set.
  */
 export function atomicResolvedUpdateAttemptBudget(
+  backend: StatementBackend,
   entryCount: number,
   bulkAttemptBudget: number,
 ): number {
+  if (canLockContendedUpdate(backend)) return 1;
   return entryCount === 1 ? 4 : bulkAttemptBudget;
+}
+
+/** Whether an update's write plan runs in a transaction, which can hold rows. */
+function canLockContendedUpdate(backend: StatementBackend): boolean {
+  return resolveWriteTransactionMode(backend) !== "none";
+}
+
+/**
+ * Ends an optimistic program whose attempts are spent where the operation can
+ * still take its turn: the write plan's own body runs next, in a transaction,
+ * and locks the rows it reads. Returns on a backend without transactions, where
+ * the caller reports the contention instead.
+ */
+export function requireTransactionForContendedUpdate(
+  backend: StatementBackend,
+): void {
+  if (canLockContendedUpdate(backend)) {
+    throw new AutocommitWriteRequiresTransaction();
+  }
 }
 
 /**
@@ -274,6 +297,57 @@ export function runAtomicProgramWithHooks<T>(
   return ctx.withOperationHooks(opContext, program, didWrite);
 }
 
+/**
+ * Runs `first`, and `transactional` when `first` refuses with
+ * {@link AutocommitWriteRequiresTransaction}: the attempt left nothing written
+ * and needs a transaction to finish. Both run inside whatever hooks the caller
+ * wrapped around this call, so the operation is still reported once.
+ */
+async function enterTransactionWhenRequired<T>(
+  first: () => Promise<T>,
+  transactional: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await first();
+  } catch (error) {
+    if (!(error instanceof AutocommitWriteRequiresTransaction)) throw error;
+    return transactional();
+  }
+}
+
+/**
+ * Runs an operation through its closed atomic `program`, where it is eligible
+ * for one, and through its write plan where it is not or where the program asks
+ * for a transaction ({@link requireTransactionForContendedUpdate}). One hook
+ * pair covers both; a batch states no `opContext` and fires none.
+ */
+export function runWritePlanPreferringProgram<K extends RowWorkKind, T>(
+  ctx: HookedWritePlanContext,
+  boundary: Readonly<{
+    entry: OperationEntry;
+    opContext: OperationHookContext | undefined;
+  }>,
+  program: (() => Promise<T>) | undefined,
+  plan: WritePlan<K>,
+  rowWork: WriteRowWork<K, T>,
+  options?: WritePlanOptions<T>,
+): Promise<T> {
+  const { entry, opContext } = boundary;
+  const managed = () => runWritePlan(ctx, plan, entry, rowWork, options);
+  const run =
+    program === undefined ? managed : (
+      () => enterTransactionWhenRequired(program, managed)
+    );
+  return opContext === undefined ? run() : (
+      ctx.withOperationHooks(
+        opContext,
+        run,
+        options?.didWrite,
+        options?.operationFacts,
+      )
+    );
+}
+
 type WriteBoundary =
   | Readonly<{
       kind: "managed";
@@ -324,25 +398,17 @@ export function executeWriteProgram<K extends RowWorkKind, Input, T>(
   const { entry, transactional, opContext } = boundary;
   return ctx.withOperationHooks(
     opContext,
-    async () => {
-      try {
-        return await body(
-          entry,
-          uncapturedGraphWriteLock(),
-          "none",
-          entry,
-          undefined,
-        );
-      } catch (error) {
-        if (!(error instanceof AutocommitWriteRequiresTransaction)) throw error;
-        return runInWriteTransaction(
-          ctx,
-          transactional,
-          body,
-          planTransactionOptions(plan, options),
-        );
-      }
-    },
+    () =>
+      enterTransactionWhenRequired(
+        () => body(entry, uncapturedGraphWriteLock(), "none", entry, undefined),
+        () =>
+          runInWriteTransaction(
+            ctx,
+            transactional,
+            body,
+            planTransactionOptions(plan, options),
+          ),
+      ),
     options?.didWrite,
     options?.operationFacts,
   );

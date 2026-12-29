@@ -102,6 +102,8 @@ const HISTORY_STORE_BACKEND_KEYS = [
   // flush; the store's endpoint and delete reads call it unconditionally, so a
   // history store's projection must carry it.
   "lockNodes",
+  // The same, for an edge update's planning read.
+  "lockEdges",
   "getPendingKindRemovals",
   "getReconciliationMarker",
   "getSchemaVersion",

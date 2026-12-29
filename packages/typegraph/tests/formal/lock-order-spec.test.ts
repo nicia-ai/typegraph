@@ -38,6 +38,7 @@ const MODEL_CHECK_TIMEOUT_MS = 180_000;
 
 const SAFE_CONFIGS = [
   "LockOrderWriters.cfg",
+  "LockOrderEdgeUpdates.cfg",
   "LockOrderRecordedWriters.cfg",
   "LockOrderRecordedEdges.cfg",
   "LockOrderClear.cfg",
@@ -185,6 +186,16 @@ const MUTANTS: readonly MutantExpectation[] = [
     mutant: "delete-in-input-order",
     rule: "a node delete locks its rows in (kind, id) order",
     config: "LockOrderWriters.cfg",
+  },
+  {
+    mutant: "edge-updates-in-input-order",
+    rule: "an update of several edges locks their rows in id order",
+    config: "LockOrderEdgeUpdates.cfg",
+  },
+  {
+    mutant: "edge-row-before-its-endpoints",
+    rule: "an edge update that may lock its endpoints locks them before the edge row",
+    config: "LockOrderEdgeUpdates.cfg",
   },
   {
     mutant: "identity-before-graph-write",

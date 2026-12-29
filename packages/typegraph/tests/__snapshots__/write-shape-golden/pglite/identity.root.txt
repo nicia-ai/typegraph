@@ -781,7 +781,7 @@ hook start update edge:link link-live
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = $2
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" IN ($2) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
     ["<graph1>","link-live"]
 sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2 WHERE "typegraph_edges"."graph_id" = $3 AND "typegraph_edges"."id" = $4 AND "typegraph_edges"."kind" = $5 AND "typegraph_edges"."deleted_at" IS NULL RETURNING *
     ["{\"label\":\"renamed\"}","<timestamp>","<graph1>","link-live","link"]
@@ -803,8 +803,8 @@ sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_sche
     ["<graph1>"]
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = $2
     ["<graph1>","link-live"]
-sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2, "valid_to" = NULL WHERE "typegraph_edges"."graph_id" = $3 AND "typegraph_edges"."id" = $4 AND "typegraph_edges"."kind" = $5 AND "typegraph_edges"."deleted_at" IS NULL RETURNING *
-    ["{\"label\":\"renamed\"}","<timestamp>","<graph1>","link-live","link"]
+sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2, "valid_to" = NULL WHERE "typegraph_edges"."graph_id" = $3 AND "typegraph_edges"."id" = $4 AND "typegraph_edges"."kind" = $5 AND "typegraph_edges"."props" = CAST($6 AS jsonb) AND "typegraph_edges"."deleted_at" IS NULL RETURNING *
+    ["{\"label\":\"renamed\"}","<timestamp>","<graph1>","link-live","link","{\"label\":\"live\"}"]
 sql COMMIT
 hook end update edge:link link-live written
 => ok
@@ -834,11 +834,11 @@ sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_
     ["<graph1>","link-new","link","Item","item-c","Item","item-b","{\"label\":\"new\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = $2
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" IN ($2) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
     ["<graph1>","link-live"]
 sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2 WHERE "typegraph_edges"."graph_id" = $3 AND "typegraph_edges"."id" = $4 AND "typegraph_edges"."kind" = $5 AND "typegraph_edges"."from_kind" = $6 AND "typegraph_edges"."from_id" = $7 AND "typegraph_edges"."to_kind" = $8 AND "typegraph_edges"."to_id" = $9 AND "typegraph_edges"."deleted_at" IS NULL RETURNING *
     ["{\"label\":\"first\"}","<timestamp>","<graph1>","link-live","link","Item","item-a","Item","item-b"]
-sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = $2
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" IN ($2) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
     ["<graph1>","link-live"]
 sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2 WHERE "typegraph_edges"."graph_id" = $3 AND "typegraph_edges"."id" = $4 AND "typegraph_edges"."kind" = $5 AND "typegraph_edges"."from_kind" = $6 AND "typegraph_edges"."from_id" = $7 AND "typegraph_edges"."to_kind" = $8 AND "typegraph_edges"."to_id" = $9 AND "typegraph_edges"."deleted_at" IS NULL RETURNING *
     ["{\"label\":\"second\"}","<timestamp>","<graph1>","link-live","link","Item","item-a","Item","item-b"]
@@ -852,8 +852,8 @@ sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND 
 sql SAVEPOINT typegraph_atomic_program
 sql WITH "schema_fence" AS MATERIALIZED ( SELECT "typegraph_schema_versions"."graph_id" AS "graph_id", "typegraph_schema_versions"."version", CAST($1 AS timestamp with time zone) AS "ts" FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $2 AND "typegraph_schema_versions"."version" = $3 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE ), "locked_endpoints" AS MATERIALIZED ( SELECT "locked"."graph_id", "locked"."kind", "locked"."id" FROM "schema_fence" CROSS JOIN ( SELECT "listed"."kind", "listed"."id" FROM unnest( CAST($4 AS text[]), CAST($5 AS text[]) ) WITH ORDINALITY AS "listed"("kind", "id", "ord") LIMIT 2 ) AS "ek" CROSS JOIN LATERAL ( SELECT "endpoint"."graph_id" AS "graph_id", "endpoint"."kind" AS "kind", "endpoint"."id" AS "id" FROM "typegraph_nodes" AS "endpoint" WHERE "endpoint"."graph_id" = "schema_fence"."graph_id" AND "endpoint"."kind" = "ek"."kind" AND "endpoint"."id" = "ek"."id" AND "endpoint"."deleted_at" IS NULL FOR KEY SHARE OF "endpoint" ) AS "locked" ) , "input_rows" ("id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props") AS ( VALUES (CAST($6 AS text), CAST($7 AS text), CAST($8 AS text), CAST($9 AS text), CAST($10 AS text), CAST($11 AS text), CAST($12 AS jsonb)) ) INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") SELECT "schema_fence"."graph_id", "input_rows"."id", "input_rows"."kind", "input_rows"."from_kind", "input_rows"."from_id", "input_rows"."to_kind", "input_rows"."to_id", "input_rows"."props", CAST(NULL AS text), CAST(NULL AS text), "schema_fence"."ts", CAST(NULL AS timestamp with time zone), "schema_fence"."ts", "schema_fence"."ts" FROM "input_rows" CROSS JOIN "schema_fence" WHERE ( (SELECT COUNT(*) FROM "locked_endpoints") = 2 OR ( EXISTS ( SELECT 1 FROM "locked_endpoints" AS "from_node" WHERE "from_node"."graph_id" = "schema_fence"."graph_id" AND "from_node"."kind" = "input_rows"."from_kind" AND "from_node"."id" = "input_rows"."from_id" ) AND EXISTS ( SELECT 1 FROM "locked_endpoints" AS "to_node" WHERE "to_node"."graph_id" = "schema_fence"."graph_id" AND "to_node"."kind" = "input_rows"."to_kind" AND "to_node"."id" = "input_rows"."to_id" ) ) ) UNION ALL ( SELECT "schema_fence"."graph_id", CAST(NULL AS text), "input_rows"."kind", "input_rows"."from_kind", "input_rows"."from_id", "input_rows"."to_kind", "input_rows"."to_id", "input_rows"."props", CAST(NULL AS text), CAST(NULL AS text), "schema_fence"."ts", CAST(NULL AS timestamp with time zone), "schema_fence"."ts", "schema_fence"."ts" FROM "input_rows" CROSS JOIN "schema_fence" WHERE (SELECT COUNT(*) FROM "locked_endpoints") < 2 LIMIT 1 ) RETURNING *
     ["<timestamp>","<graph1>",1,"{\"Item\",\"Item\"}","{\"item-b\",\"item-c\"}","link-new","link","Item","item-c","Item","item-b","{\"label\":\"new\"}"]
-sql WITH "edge_postimages" ("id", "props") AS ( VALUES (CAST($1 AS text), CAST($2 AS jsonb)) ) , "schema_fence" AS ( SELECT "typegraph_schema_versions"."version" FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $3 AND "typegraph_schema_versions"."version" = $4 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE ) UPDATE "typegraph_edges" SET "props" = (SELECT "edge_postimages"."props" FROM "edge_postimages" WHERE "edge_postimages"."id" = "typegraph_edges"."id"), "updated_at" = $5 WHERE "typegraph_edges"."graph_id" = $6 AND "typegraph_edges"."kind" = $7 AND "typegraph_edges"."deleted_at" IS NULL AND "typegraph_edges"."id" IN ($8) AND ( SELECT COUNT(*) FROM "typegraph_edges" CROSS JOIN "schema_fence" WHERE "typegraph_edges"."graph_id" = $9 AND "typegraph_edges"."deleted_at" IS NULL AND ( ( "typegraph_edges"."id" = $10 AND "typegraph_edges"."kind" = $11 AND "typegraph_edges"."from_kind" = $12 AND "typegraph_edges"."from_id" = $13 AND "typegraph_edges"."to_kind" = $14 AND "typegraph_edges"."to_id" = $15 AND "typegraph_edges"."updated_at" = $16 AND "typegraph_edges"."props" = CAST($17 AS jsonb) AND "typegraph_edges"."valid_from" = $18 AND "typegraph_edges"."valid_to" IS NULL ) ) ) = $19 RETURNING *
-    ["link-live","{\"label\":\"upserted\"}","<graph1>",1,"<timestamp>","<graph1>","link","link-live","<graph1>","link-live","link","Item","item-a","Item","item-b","<timestamp>","{\"label\":\"live\"}","<timestamp>",1]
+sql WITH "edge_postimages" ("id", "props", "expected_props", "expected_updated_at") AS ( VALUES (CAST($1 AS text), CAST($2 AS jsonb), CAST($3 AS jsonb), CAST($4 AS timestamp with time zone)) ) , "schema_fence" AS ( SELECT "typegraph_schema_versions"."version" FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $5 AND "typegraph_schema_versions"."version" = $6 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE ) UPDATE "typegraph_edges" SET "props" = (SELECT "edge_postimages"."props" FROM "edge_postimages" WHERE "edge_postimages"."id" = "typegraph_edges"."id"), "updated_at" = $7 WHERE "typegraph_edges"."graph_id" = $8 AND "typegraph_edges"."kind" = $9 AND "typegraph_edges"."deleted_at" IS NULL AND "typegraph_edges"."id" IN ($10) AND "typegraph_edges"."props" = (SELECT "edge_postimages"."expected_props" FROM "edge_postimages" WHERE "edge_postimages"."id" = "typegraph_edges"."id") AND "typegraph_edges"."updated_at" = (SELECT "edge_postimages"."expected_updated_at" FROM "edge_postimages" WHERE "edge_postimages"."id" = "typegraph_edges"."id") AND ( SELECT COUNT(*) FROM "typegraph_edges" CROSS JOIN "schema_fence" WHERE "typegraph_edges"."graph_id" = $11 AND "typegraph_edges"."deleted_at" IS NULL AND ( ( "typegraph_edges"."id" = $12 AND "typegraph_edges"."kind" = $13 AND "typegraph_edges"."from_kind" = $14 AND "typegraph_edges"."from_id" = $15 AND "typegraph_edges"."to_kind" = $16 AND "typegraph_edges"."to_id" = $17 AND "typegraph_edges"."props" = (SELECT "edge_postimages"."expected_props" FROM "edge_postimages" WHERE "edge_postimages"."id" = "typegraph_edges"."id") AND "typegraph_edges"."updated_at" = (SELECT "edge_postimages"."expected_updated_at" FROM "edge_postimages" WHERE "edge_postimages"."id" = "typegraph_edges"."id") AND "typegraph_edges"."valid_from" = $18 AND "typegraph_edges"."valid_to" IS NULL ) ) ) = $19 RETURNING *
+    ["link-live","{\"label\":\"upserted\"}","{\"label\":\"live\"}","<timestamp>","<graph1>",1,"<timestamp>","<graph1>","link","link-live","<graph1>","link-live","link","Item","item-a","Item","item-b","<timestamp>",1]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") SELECT $1, $2, NULL, $3, $4, $5, $6, CAST($7 AS jsonb), NULL, NULL, CAST($8 AS timestamp with time zone), CAST(NULL AS timestamp with time zone), CAST($9 AS timestamp with time zone), CAST($10 AS timestamp with time zone) WHERE NOT EXISTS ( SELECT 1 FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $11 AND "typegraph_schema_versions"."version" = $12 AND "typegraph_schema_versions"."is_active" = TRUE ) OR ( SELECT COUNT(*) FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $13 AND "typegraph_edges"."deleted_at" IS NULL AND ( ( "typegraph_edges"."id" = $14 AND "typegraph_edges"."kind" = $15 AND "typegraph_edges"."from_kind" = $16 AND "typegraph_edges"."from_id" = $17 AND "typegraph_edges"."to_kind" = $18 AND "typegraph_edges"."to_id" = $19 AND "typegraph_edges"."props" = CAST($20 AS jsonb) AND "typegraph_edges"."updated_at" = $21 ) ) ) <> $22
     ["<graph1>","link-new","Item","item-c","Item","item-b","{}","<timestamp>","<timestamp>","<timestamp>","<graph1>",1,"<graph1>","link-new","link","Item","item-c","Item","item-b","{\"label\":\"new\"}","<timestamp>",1]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") SELECT $1, $2, NULL, $3, $4, $5, $6, CAST($7 AS jsonb), NULL, NULL, CAST($8 AS timestamp with time zone), CAST(NULL AS timestamp with time zone), CAST($9 AS timestamp with time zone), CAST($10 AS timestamp with time zone) WHERE NOT EXISTS ( SELECT 1 FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $11 AND "typegraph_schema_versions"."version" = $12 AND "typegraph_schema_versions"."is_active" = TRUE ) OR ( SELECT COUNT(*) FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $13 AND "typegraph_edges"."deleted_at" IS NULL AND ( ( "typegraph_edges"."id" = $14 AND "typegraph_edges"."kind" = $15 AND "typegraph_edges"."from_kind" = $16 AND "typegraph_edges"."from_id" = $17 AND "typegraph_edges"."to_kind" = $18 AND "typegraph_edges"."to_id" = $19 AND "typegraph_edges"."props" = CAST($20 AS jsonb) AND "typegraph_edges"."updated_at" = $21 ) ) ) <> $22
@@ -1003,7 +1003,7 @@ sql COMMIT
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = $2
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" IN ($2) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
     ["<graph1>","link-live"]
 sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2 WHERE "typegraph_edges"."graph_id" = $3 AND "typegraph_edges"."id" = $4 AND "typegraph_edges"."kind" = $5 AND "typegraph_edges"."from_kind" = $6 AND "typegraph_edges"."from_id" = $7 AND "typegraph_edges"."to_kind" = $8 AND "typegraph_edges"."to_id" = $9 AND "typegraph_edges"."deleted_at" IS NULL RETURNING *
     ["{\"label\":\"renamed\"}","<timestamp>","<graph1>","link-live","link","Item","item-a","Item","item-b"]
@@ -1021,7 +1021,7 @@ sql COMMIT
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = $2
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" IN ($2) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
     ["<graph1>","link-live"]
 sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2 WHERE "typegraph_edges"."graph_id" = $3 AND "typegraph_edges"."id" = $4 AND "typegraph_edges"."kind" = $5 AND "typegraph_edges"."from_kind" = $6 AND "typegraph_edges"."from_id" = $7 AND "typegraph_edges"."to_kind" = $8 AND "typegraph_edges"."to_id" = $9 AND "typegraph_edges"."deleted_at" IS NULL RETURNING *
     ["{\"label\":\"renamed\"}","<timestamp>","<graph1>","link-live","link","Item","item-a","Item","item-b"]
@@ -1039,7 +1039,7 @@ sql COMMIT
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = $2
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" IN ($2) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
     ["<graph1>","link-live"]
 sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2 WHERE "typegraph_edges"."graph_id" = $3 AND "typegraph_edges"."id" = $4 AND "typegraph_edges"."kind" = $5 AND "typegraph_edges"."from_kind" = $6 AND "typegraph_edges"."from_id" = $7 AND "typegraph_edges"."to_kind" = $8 AND "typegraph_edges"."to_id" = $9 AND "typegraph_edges"."deleted_at" IS NULL RETURNING *
     ["{\"label\":\"live\"}","<timestamp>","<graph1>","link-live","link","Item","item-a","Item","item-b"]
@@ -1077,8 +1077,8 @@ sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND 
     ["<graph1>","link-dead"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
     ["<graph1>","Item","item-a","item-c"]
-sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2, "deleted_at" = NULL WHERE "typegraph_edges"."graph_id" = $3 AND "typegraph_edges"."id" = $4 AND "typegraph_edges"."kind" = $5 AND "typegraph_edges"."from_kind" = $6 AND "typegraph_edges"."from_id" = $7 AND "typegraph_edges"."to_kind" = $8 AND "typegraph_edges"."to_id" = $9 RETURNING *
-    ["{\"label\":\"dead\"}","<timestamp>","<graph1>","link-dead","link","Item","item-c","Item","item-a"]
+sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2, "deleted_at" = NULL WHERE "typegraph_edges"."graph_id" = $3 AND "typegraph_edges"."id" = $4 AND "typegraph_edges"."kind" = $5 AND "typegraph_edges"."from_kind" = $6 AND "typegraph_edges"."from_id" = $7 AND "typegraph_edges"."to_kind" = $8 AND "typegraph_edges"."to_id" = $9 AND "typegraph_edges"."props" = CAST($10 AS jsonb) RETURNING *
+    ["{\"label\":\"dead\"}","<timestamp>","<graph1>","link-dead","link","Item","item-c","Item","item-a","{\"label\":\"dead\"}"]
 sql COMMIT
 => ok resurrected
 
@@ -1097,8 +1097,8 @@ sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND 
     ["<graph1>","link-dead"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
     ["<graph1>","Item","item-a","item-c"]
-sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2, "deleted_at" = NULL WHERE "typegraph_edges"."graph_id" = $3 AND "typegraph_edges"."id" = $4 AND "typegraph_edges"."kind" = $5 AND "typegraph_edges"."from_kind" = $6 AND "typegraph_edges"."from_id" = $7 AND "typegraph_edges"."to_kind" = $8 AND "typegraph_edges"."to_id" = $9 RETURNING *
-    ["{\"label\":\"dead\"}","<timestamp>","<graph1>","link-dead","link","Item","item-c","Item","item-a"]
+sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2, "deleted_at" = NULL WHERE "typegraph_edges"."graph_id" = $3 AND "typegraph_edges"."id" = $4 AND "typegraph_edges"."kind" = $5 AND "typegraph_edges"."from_kind" = $6 AND "typegraph_edges"."from_id" = $7 AND "typegraph_edges"."to_kind" = $8 AND "typegraph_edges"."to_id" = $9 AND "typegraph_edges"."props" = CAST($10 AS jsonb) RETURNING *
+    ["{\"label\":\"dead\"}","<timestamp>","<graph1>","link-dead","link","Item","item-c","Item","item-a","{\"label\":\"dead\"}"]
 sql COMMIT
 => ok resurrected
 
@@ -1122,10 +1122,10 @@ sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND 
     ["<graph1>","link-live","link-dead"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
     ["<graph1>","Item","item-a","item-c"]
-sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2 WHERE "typegraph_edges"."graph_id" = $3 AND "typegraph_edges"."id" = $4 AND "typegraph_edges"."kind" = $5 AND "typegraph_edges"."from_kind" = $6 AND "typegraph_edges"."from_id" = $7 AND "typegraph_edges"."to_kind" = $8 AND "typegraph_edges"."to_id" = $9 AND "typegraph_edges"."deleted_at" IS NULL RETURNING *
-    ["{\"label\":\"live\"}","<timestamp>","<graph1>","link-live","link","Item","item-a","Item","item-b"]
-sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2, "deleted_at" = NULL WHERE "typegraph_edges"."graph_id" = $3 AND "typegraph_edges"."id" = $4 AND "typegraph_edges"."kind" = $5 AND "typegraph_edges"."from_kind" = $6 AND "typegraph_edges"."from_id" = $7 AND "typegraph_edges"."to_kind" = $8 AND "typegraph_edges"."to_id" = $9 RETURNING *
-    ["{\"label\":\"dead\"}","<timestamp>","<graph1>","link-dead","link","Item","item-c","Item","item-a"]
+sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2 WHERE "typegraph_edges"."graph_id" = $3 AND "typegraph_edges"."id" = $4 AND "typegraph_edges"."kind" = $5 AND "typegraph_edges"."from_kind" = $6 AND "typegraph_edges"."from_id" = $7 AND "typegraph_edges"."to_kind" = $8 AND "typegraph_edges"."to_id" = $9 AND "typegraph_edges"."props" = CAST($10 AS jsonb) AND "typegraph_edges"."deleted_at" IS NULL RETURNING *
+    ["{\"label\":\"live\"}","<timestamp>","<graph1>","link-live","link","Item","item-a","Item","item-b","{\"label\":\"live\"}"]
+sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2, "deleted_at" = NULL WHERE "typegraph_edges"."graph_id" = $3 AND "typegraph_edges"."id" = $4 AND "typegraph_edges"."kind" = $5 AND "typegraph_edges"."from_kind" = $6 AND "typegraph_edges"."from_id" = $7 AND "typegraph_edges"."to_kind" = $8 AND "typegraph_edges"."to_id" = $9 AND "typegraph_edges"."props" = CAST($10 AS jsonb) RETURNING *
+    ["{\"label\":\"dead\"}","<timestamp>","<graph1>","link-dead","link","Item","item-c","Item","item-a","{\"label\":\"dead\"}"]
 sql COMMIT
 => ok updated,resurrected,created
 
@@ -1151,8 +1151,8 @@ sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND 
     ["<graph1>","link-dead"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
     ["<graph1>","Item","item-a","item-c"]
-sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2, "deleted_at" = NULL WHERE "typegraph_edges"."graph_id" = $3 AND "typegraph_edges"."id" = $4 AND "typegraph_edges"."kind" = $5 AND "typegraph_edges"."from_kind" = $6 AND "typegraph_edges"."from_id" = $7 AND "typegraph_edges"."to_kind" = $8 AND "typegraph_edges"."to_id" = $9 RETURNING *
-    ["{\"label\":\"dead\"}","<timestamp>","<graph1>","link-dead","link","Item","item-c","Item","item-a"]
+sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2, "deleted_at" = NULL WHERE "typegraph_edges"."graph_id" = $3 AND "typegraph_edges"."id" = $4 AND "typegraph_edges"."kind" = $5 AND "typegraph_edges"."from_kind" = $6 AND "typegraph_edges"."from_id" = $7 AND "typegraph_edges"."to_kind" = $8 AND "typegraph_edges"."to_id" = $9 AND "typegraph_edges"."props" = CAST($10 AS jsonb) RETURNING *
+    ["{\"label\":\"dead\"}","<timestamp>","<graph1>","link-dead","link","Item","item-c","Item","item-a","{\"label\":\"dead\"}"]
 sql COMMIT
 => ok found,resurrected,created
 

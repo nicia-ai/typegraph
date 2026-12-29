@@ -44,6 +44,7 @@ const EXTRA_ACCESS = {
 
 const MEMBER_ACCESS_REFINEMENTS = {
   lockNodes: "write",
+  lockEdges: "write",
   assertBaseSchemaCurrent: "read",
   assertRuntimeContributionsInitialized: "read",
   assertVectorSlotInitialized: "read",

@@ -140,6 +140,7 @@ export const ROOT_MEMBER_ARGUMENTS: Readonly<
   countNodesByKind: (f) => [{ graphId: f.graphId, kind: "RaPerson" }],
   getEdge: (f) => [f.graphId, "k1"],
   getEdges: (f) => [f.graphId, ["k1", "m1"]],
+  lockEdges: (f) => [f.graphId, ["k1", "m1"]],
   countEdgesAtEndpoint: (f) => [
     {
       graphId: f.graphId,

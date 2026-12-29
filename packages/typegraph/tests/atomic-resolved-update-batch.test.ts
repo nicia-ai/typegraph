@@ -101,9 +101,19 @@ describe("atomic resolved update batches", () => {
     return { backend, client, db, profile, store };
   }
 
-  it("gives singleton convergence two additional attempts", () => {
-    expect(atomicResolvedUpdateAttemptBudget(1, 2)).toBe(4);
-    expect(atomicResolvedUpdateAttemptBudget(2, 2)).toBe(2);
+  it("gives a transactionless singleton two additional attempts", async () => {
+    const { db } = await fixture();
+    const transactionless = createSqliteBackend(db, {
+      executionProfile: { isSync: false, transactionMode: "none" },
+    });
+    expect(atomicResolvedUpdateAttemptBudget(transactionless, 1, 2)).toBe(4);
+    expect(atomicResolvedUpdateAttemptBudget(transactionless, 2, 2)).toBe(2);
+  });
+
+  it("tries the program once where a transaction can lock the rows", async () => {
+    const { backend } = await fixture();
+    expect(atomicResolvedUpdateAttemptBudget(backend, 1, 2)).toBe(1);
+    expect(atomicResolvedUpdateAttemptBudget(backend, 2, 2)).toBe(1);
   });
 
   it("updates distinct nodes as one guarded set", async () => {

@@ -877,6 +877,12 @@ export type UnbundledOptionalMember =
 
 /** Optional members without a bundle owner and their measured access ceiling. */
 export const UNBUNDLED_OPTIONAL_MEMBERS = {
+  lockEdges: {
+    kind: "reasoned",
+    reason:
+      "Optional row-locking read an edge update is planned from. Without it the update states the props it read (UpdateEdgeParams.expectedProps).",
+    accesses: 1,
+  },
   findActiveEdgesBySourceV1: {
     kind: "reasoned",
     reason:

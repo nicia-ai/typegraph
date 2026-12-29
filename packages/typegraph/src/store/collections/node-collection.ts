@@ -45,11 +45,12 @@ import {
   refuseNodeDeleteArguments,
 } from "../operations/node-delete-expectation";
 import { lockNodeRowsById } from "../operations/node-row-locks";
+import { runInWriteEntryTransaction } from "../operations/write-transaction";
 import {
-  runInWriteEntryTransaction,
-  runOwnedMutationSetTransaction,
-} from "../operations/write-transaction";
-import { runResolvedMutationSetConverging } from "../resolved-mutation-set";
+  type ResolvedMutationSetRoute,
+  runResolvedMutationSetConverging,
+  unsupportedResolvedMutationSet,
+} from "../resolved-mutation-set";
 import { type NodeRow, rowToNode } from "../row-mappers";
 import {
   type NodeWriteMethodName,
@@ -991,75 +992,67 @@ export function createNodeCollection<
         operations.assertUpdateSupported(kind, operationEntryBackend(entry));
         const results = await runResolvedMutationSetConverging(
           "node",
-          heldBackend,
-          () =>
-            runOwnedMutationSetTransaction(entry, (unit) =>
-              operations.runReplacementPartition(kind, unit, async (frame) => {
-                // The partition read decides each item's leg and the row its
-                // update is planned from, so it is the update's planning read:
-                // locked until this transaction ends (`lockNodeRowsById`), and
-                // taken only after this frame's schema and graph write fences,
-                // in the one lock order every write takes
-                // (`runNodeReplacementPartitionFrame`).
-                const target = operationEntryBackend(frame);
-                const ids = prepared.map((item) => item.id);
-                const rows = await lockNodeRowsById(
-                  target,
-                  graphId,
-                  kind,
-                  ids,
-                  "update",
-                  () =>
-                    getNodeRowsByIds(
-                      target,
-                      batchPointRead,
-                      graphId,
-                      kind,
-                      ids,
-                    ),
-                  batchPointRead,
+          entry,
+          (unit) =>
+            operations.runReplacementPartition(kind, unit, async (frame) => {
+              // The partition read decides each item's leg and the row its
+              // update is planned from, so it is the update's planning read:
+              // locked until this transaction ends (`lockNodeRowsById`), and
+              // taken only after this frame's schema and graph write fences,
+              // in the one lock order every write takes
+              // (`runNodeReplacementPartitionFrame`).
+              const target = operationEntryBackend(frame);
+              const ids = prepared.map((item) => item.id);
+              const rows = await lockNodeRowsById(
+                target,
+                graphId,
+                kind,
+                ids,
+                "update",
+                () =>
+                  getNodeRowsByIds(target, batchPointRead, graphId, kind, ids),
+                batchPointRead,
+              );
+              const results = new Map<string, Node<N>>();
+              const creates = prepared.filter((item) => !rows.has(item.id));
+              const updateEntries = prepared
+                .filter((item) => rows.has(item.id))
+                .map((item) => {
+                  const existing = requireDefined(rows.get(item.id));
+                  return {
+                    input: buildUpsertUpdateInput(kind, item.id, item.props),
+                    clearDeleted: existing.deleted_at !== undefined,
+                    existing,
+                    replacementProps: item.props,
+                  };
+                });
+              if (creates.length > 0) {
+                const created = await operations.executeCreateBatch(
+                  creates.map((item) =>
+                    buildCreateInput(kind, item.props, { id: item.id }),
+                  ),
+                  frame,
+                  {
+                    propsPreValidated: true,
+                    pairedUpdates: updateEntries,
+                    pairedUpdatesHeld: true,
+                  },
                 );
-                const results = new Map<string, Node<N>>();
-                const creates = prepared.filter((item) => !rows.has(item.id));
-                const updateEntries = prepared
-                  .filter((item) => rows.has(item.id))
-                  .map((item) => {
-                    const existing = requireDefined(rows.get(item.id));
-                    return {
-                      input: buildUpsertUpdateInput(kind, item.id, item.props),
-                      clearDeleted: existing.deleted_at !== undefined,
-                      existing,
-                      replacementProps: item.props,
-                    };
-                  });
-                if (creates.length > 0) {
-                  const created = await operations.executeCreateBatch(
-                    creates.map((item) =>
-                      buildCreateInput(kind, item.props, { id: item.id }),
-                    ),
-                    frame,
-                    {
-                      propsPreValidated: true,
-                      pairedUpdates: updateEntries,
-                      pairedUpdatesHeld: true,
-                    },
-                  );
-                  for (const row of created)
-                    results.set(row.id, narrowNode<N>(row));
-                }
-                if (updateEntries.length > 0) {
-                  const updated = await operations.executeUpsertUpdateBatch(
-                    updateEntries,
-                    frame,
-                  );
-                  for (const row of updated)
-                    results.set(row.id, narrowNode<N>(row));
-                }
-                return prepared.map((item) =>
-                  requireDefined(results.get(item.id)),
+                for (const row of created)
+                  results.set(row.id, narrowNode<N>(row));
+              }
+              if (updateEntries.length > 0) {
+                const updated = await operations.executeUpsertUpdateBatch(
+                  updateEntries,
+                  frame,
                 );
-              }),
-            ),
+                for (const row of updated)
+                  results.set(row.id, narrowNode<N>(row));
+              }
+              return prepared.map((item) =>
+                requireDefined(results.get(item.id)),
+              );
+            }),
           { isMovement: isNodeReplacementPartitionMovement },
         );
         await operations.maybeRefreshStatisticsAfterBulk?.(
@@ -1098,6 +1091,7 @@ export function createNodeCollection<
 
       const upsertAll = async (
         frame: OperationEntry,
+        route: ResolvedMutationSetRoute,
       ): Promise<{ results: Node<N>[]; mutations: number }> => {
         const target = operationEntryBackend(frame);
         const ids = items.map((item) => item.id);
@@ -1315,11 +1309,14 @@ export function createNodeCollection<
         if (updateEntries.length > 0) {
           operations.assertUpdateSupported(kind, operationEntryBackend(frame));
         }
-        const mutationAttempt = await operations.executeResolvedMutationSet(
-          createInputs,
-          updateEntries,
-          frame,
-        );
+        const mutationAttempt =
+          route === "portable" ?
+            unsupportedResolvedMutationSet<never>()
+          : await operations.executeResolvedMutationSet(
+              createInputs,
+              updateEntries,
+              frame,
+            );
         if (mutationAttempt.outcome === "unsupported") {
           if (toCreate.length > 0) {
             const created = await operations.executeCreateBatch(
@@ -1373,9 +1370,8 @@ export function createNodeCollection<
       return runWrite("bulkUpsertById", [items], async (call) => {
         const { results, mutations } = await runResolvedMutationSetConverging(
           "node",
-          heldBackend,
-          () =>
-            runOwnedMutationSetTransaction(call, (frame) => upsertAll(frame)),
+          call,
+          (frame, route) => upsertAll(frame, route),
         );
         // Match bulkCreate/bulkInsert: refresh planner statistics after a large
         // autocommit bulk write. Coalesced items wrote nothing, so only real

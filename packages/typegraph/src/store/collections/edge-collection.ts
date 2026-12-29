@@ -48,8 +48,11 @@ import {
   type EdgeIdentityExpectation,
   edgeIdentityFromRow,
 } from "../operations/edge-identity";
-import { runOwnedMutationSetTransaction } from "../operations/write-transaction";
-import { runResolvedMutationSetConverging } from "../resolved-mutation-set";
+import {
+  type ResolvedMutationSetRoute,
+  runResolvedMutationSetConverging,
+  unsupportedResolvedMutationSet,
+} from "../resolved-mutation-set";
 import { type EdgeRow, rowToEdge } from "../row-mappers";
 import {
   type EdgeWriteMethodName,
@@ -838,6 +841,7 @@ export function createEdgeCollection<
 
       const upsertAll = async (
         frame: OperationEntry,
+        route: ResolvedMutationSetRoute,
       ): Promise<{ results: Edge<E>[]; mutations: number }> => {
         const target = operationEntryBackend(frame);
         const ids = items.map((item) => item.id);
@@ -1065,11 +1069,14 @@ export function createEdgeCollection<
           clearDeleted: entry.clearDeleted,
           ...(entry.existing === undefined ? {} : { existing: entry.existing }),
         }));
-        const mutationAttempt = await operations.executeResolvedMutationSet(
-          createInputs,
-          updateEntries,
-          frame,
-        );
+        const mutationAttempt =
+          route === "portable" ?
+            unsupportedResolvedMutationSet<never>()
+          : await operations.executeResolvedMutationSet(
+              createInputs,
+              updateEntries,
+              frame,
+            );
         if (mutationAttempt.outcome === "unsupported") {
           if (toCreate.length > 0) {
             const created = await operations.executeCreateBatch(
@@ -1136,9 +1143,8 @@ export function createEdgeCollection<
       return runWrite("bulkUpsertById", [items], async (call) => {
         const { results, mutations } = await runResolvedMutationSetConverging(
           "edge",
-          heldBackend,
-          () =>
-            runOwnedMutationSetTransaction(call, (frame) => upsertAll(frame)),
+          call,
+          (frame, route) => upsertAll(frame, route),
         );
         // Match bulkCreate/bulkInsert: refresh planner statistics after a large
         // autocommit bulk write. Coalesced items wrote nothing, so only real

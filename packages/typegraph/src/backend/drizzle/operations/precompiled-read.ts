@@ -19,6 +19,7 @@ import {
   buildFindEdgesConnectedTo,
   buildGetEdge,
   buildGetEdges,
+  buildLockEdges,
 } from "./edges";
 import { buildGetNodes, buildLockNodes } from "./nodes";
 import type { NodeRowLockClauses, RowLockClause, Tables } from "./shared";
@@ -44,6 +45,7 @@ type ReadFamily =
   | "lockNodes"
   | "getEdge"
   | "getEdges"
+  | "lockEdges"
   | "findNodes"
   | "findEdges"
   | "connectedEdges"
@@ -64,6 +66,7 @@ type PrecompiledReadBuilders = Readonly<{
   ) => SQL;
   buildGetEdge: (graphId: string, id: string) => SQL;
   buildGetEdges: (graphId: string, ids: readonly string[]) => SQL;
+  buildLockEdges: (graphId: string, ids: readonly string[]) => SQL;
   buildFindNodesByKind: (params: FindNodesByKindParams) => SQL;
   buildFindEdgesByKind: (params: FindEdgesByKindParams) => SQL;
   buildFindEdgesConnectedTo: (params: FindEdgesConnectedToParams) => SQL;
@@ -208,6 +211,22 @@ export function createPrecompiledReads(
         [graphId, ...ids],
         ([boundGraphId, ...boundIds]) =>
           buildGetEdges(tables, boundGraphId, boundIds),
+      );
+    },
+    buildLockEdges(graphId, ids) {
+      if (ids.length > MAX_TEMPLATED_IDS)
+        return buildLockEdges(tables, dialect, graphId, ids, rowLocks.update);
+      return bindValues(
+        `${"lockEdges" satisfies ReadFamily}:${ids.length}`,
+        [graphId, ...ids],
+        ([boundGraphId, ...boundIds]) =>
+          buildLockEdges(
+            tables,
+            dialect,
+            boundGraphId,
+            boundIds,
+            rowLocks.update,
+          ),
       );
     },
     buildFindNodesByKind(params) {
