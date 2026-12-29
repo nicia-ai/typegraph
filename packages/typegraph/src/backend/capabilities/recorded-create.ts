@@ -21,6 +21,7 @@ import type {
   InsertEdgeParams,
   InsertNodeParams,
   NodeInsertClaim,
+  NodeInsertProjection,
   NodeRow,
   SchemaWriteFenceParams,
 } from "../types";
@@ -51,6 +52,17 @@ export type RecordedCreateClaimRelations = Readonly<{
   claimed: string;
 }>;
 
+/** What the backend names the relations of a node's search and embedding rows. */
+export type RecordedCreateProjectionRelations = Readonly<{
+  /** One for each projection of the create, in its order. */
+  written: readonly string[];
+  /**
+   * The row the projections were drawn from, once all of them are written.
+   * `after` reads it, so an index is maintained before the clock is locked.
+   */
+  projected: string;
+}>;
+
 /**
  * Static SQL: every bound value is a placeholder, named in `constants` or in
  * {@link RecordedCreateValues}.
@@ -69,7 +81,12 @@ export type RecordedCreateProgram = Readonly<{
   inserted: string;
   /** Present in the program of a create that owes a uniqueness claim. */
   claim: RecordedCreateClaimRelations | undefined;
-  /** Comma-separated `WITH` entries, which read `inserted` and `claim.claimed`. */
+  /** Present in the program of a create that owes projections. */
+  projections: RecordedCreateProjectionRelations | undefined;
+  /**
+   * Comma-separated `WITH` entries, which read `inserted` and the last of it,
+   * `claim.claimed` and `projections.projected` that the program has.
+   */
   after: SqlFragment;
 }>;
 
@@ -85,6 +102,8 @@ export type RecordedNodeCreateInput = Readonly<{
   historyId: string;
   /** Present exactly when `program.claim` is. */
   claim: RecordedNodeCreateClaim | undefined;
+  /** As many as `program.projections` names. The id must be a generated one. */
+  projections: readonly NodeInsertProjection[];
   program: RecordedCreateProgram;
 }>;
 

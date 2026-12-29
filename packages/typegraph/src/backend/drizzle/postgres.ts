@@ -298,13 +298,11 @@ import {
   type HybridSearchParams,
   type HybridSearchRow,
   type IndexState,
-  type InsertNodeParams,
   INTERNAL_TEMPORARY_WRITES,
   type InternalSchemaWriteTransactionOptions,
   type InternalTransactionOptions,
   type LineageMembers,
   type LockSchemaVersionForWriteParams,
-  type ManagedNodeCreatePlan,
   type NormalizedColumnKind,
   normalizeGraphAnalyticsCapabilities,
   POSTGRES_CAPABILITIES,
@@ -422,6 +420,7 @@ import {
 } from "./operation-backend-core";
 import type { StatementCompiler } from "./operations/bound-statement";
 import { mapHybridSearchRow } from "./operations/hybrid";
+import { nodeProjectionRequirements } from "./operations/node-projections";
 import {
   createCachedTableExistence,
   createPostgresOperationStrategy,
@@ -674,26 +673,6 @@ END; $install$`;
     },
   );
   return [installFunctionDdl, ...triggerDdl];
-}
-
-function vectorSlotsFromManagedNodeCreatePlan(
-  params: InsertNodeParams,
-  plan: ManagedNodeCreatePlan,
-): readonly VectorSlot[] {
-  return plan.projections.flatMap((projection) =>
-    projection.kind === "embedding" ?
-      [
-        {
-          graphId: params.graphId,
-          nodeKind: params.kind,
-          fieldPath: projection.fieldPath,
-          dimensions: projection.dimensions,
-          metric: projection.metric,
-          indexType: projection.indexType,
-        },
-      ]
-    : [],
-  );
 }
 
 function computePostgresBatchChunkSizes(
@@ -3843,11 +3822,17 @@ function buildPostgresEngineProfileInternal(
   // serialize its statements, but it cannot attest that the transaction was
   // opened under TypeGraph's schema-fence protocol.
   if (transactionScoped) return profile;
-  bindRecordedCreateFactory(profile, (execution) =>
+  bindRecordedCreateFactory(profile, ({ execution, contributions }) =>
     createPostgresRecordedCreates({
       tables,
       compile: compileStatement,
       execution,
+      contributions,
+      projections: {
+        fulltextTableName: tables.fulltextTableName,
+        fulltextStrategy,
+        vectorStrategy,
+      },
       endpointLock: NODE_ROW_LOCK_CLAUSES.postgres.edgeEndpoint,
       toNodeRow,
       toEdgeRow,
@@ -5503,18 +5488,9 @@ function createPostgresOperationGroups(constants: PostgresOperationConstants) {
               { fenceSql: fenceTarget.fenceSql }
             : {}),
             async beforeNodeProjectionInsert(params, plan): Promise<void> {
-              const vectorSlots = vectorSlotsFromManagedNodeCreatePlan(
-                params,
-                plan,
-              );
               await contributionMaterializer.assertNodeInsertProjections(
                 params.graphId,
-                {
-                  fulltext: plan.projections.some(
-                    (projection) => projection.kind === "fulltext",
-                  ),
-                  vectorSlots,
-                },
+                nodeProjectionRequirements(params, plan.projections),
               );
             },
             async refuseNodeProjectionError(
@@ -5542,15 +5518,7 @@ function createPostgresOperationGroups(constants: PostgresOperationConstants) {
               }
               return contributionMaterializer.refuseUnavailableNodeInsertProjections(
                 params.graphId,
-                {
-                  fulltext: plan.projections.some(
-                    (projection) => projection.kind === "fulltext",
-                  ),
-                  vectorSlots: vectorSlotsFromManagedNodeCreatePlan(
-                    params,
-                    plan,
-                  ),
-                },
+                nodeProjectionRequirements(params, plan.projections),
                 error,
               );
             },

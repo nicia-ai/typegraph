@@ -16,6 +16,7 @@ import type {
   GraphBackend,
   InsertEdgeParams,
   InsertNodeParams,
+  NodeInsertProjection,
   NodeRow,
   SchemaWriteFenceParams,
 } from "../../backend/types";
@@ -37,6 +38,7 @@ export type RecordedAutocommit = Readonly<{
     params: InsertNodeParams,
     schemaFence: SchemaWriteFenceParams,
     claim: RecordedNodeCreateClaim | undefined,
+    projections: readonly NodeInsertProjection[],
   ) => Promise<NodeRow | undefined>;
   createEdge: (
     params: InsertEdgeParams,
@@ -76,7 +78,7 @@ export function bindRecordedAutocommit(
   RECORDED_AUTOCOMMITS.set(recorded, {
     root,
     isAvailable: executor.isAvailable,
-    createNode: (params, schemaFence, claim) =>
+    createNode: (params, schemaFence, claim, projections) =>
       settle(
         "node",
         executor.createNode({
@@ -84,7 +86,11 @@ export function bindRecordedAutocommit(
           schemaFence,
           historyId: generateId(),
           claim,
-          program: claim === undefined ? programs.node : programs.claimingNode,
+          projections,
+          program: programs.node({
+            claims: claim !== undefined,
+            projections: projections.length,
+          }),
         }),
       ),
     createEdge: (params, schemaFence) =>

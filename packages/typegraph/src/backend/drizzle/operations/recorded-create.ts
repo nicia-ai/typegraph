@@ -5,10 +5,17 @@
 import { getTableName, type Placeholder, type SQL, sql } from "drizzle-orm";
 
 import { CompilerInvariantError } from "../../../errors";
-import type { SqlFragment } from "../../../query/sql-fragment";
+import {
+  rebindSqlParameters,
+  renderSql,
+  sql as portableSql,
+  type SqlFragment,
+} from "../../../query/sql-fragment";
+import { requireDefined } from "../../../utils/presence";
 import {
   type RecordedCreateClaimRelations,
   type RecordedCreateProgram,
+  type RecordedCreateProjectionRelations,
   type RecordedCreateValues,
   type RecordedEdgeCreateInput,
   type RecordedNodeCreateInput,
@@ -26,6 +33,10 @@ import {
   edgeInsertStoredValues,
   liveEndpointLockOrder,
 } from "./edges";
+import {
+  buildNodeProjections,
+  type NodeProjectionWriters,
+} from "./node-projections";
 import { buildInsertNodeIfAbsentFromRelation, nodeInsertValues } from "./nodes";
 import type { RowLockClause, Tables } from "./shared";
 import {
@@ -38,10 +49,10 @@ import {
 } from "./uniques";
 
 /**
- * A few programs, the four validity shapes of an insert and the two orders of an
- * edge's endpoints, with room to spare.
+ * A few programs, the four validity shapes of an insert, the two orders of an
+ * edge's endpoints and a kind's own embedding tables, with room to spare.
  */
-const MAX_RECORDED_CREATE_TEMPLATES = 64;
+const MAX_RECORDED_CREATE_TEMPLATES = 256;
 
 type RecordedCreateEntity = Exclude<RevisionJournalEntity, "identity">;
 
@@ -158,6 +169,66 @@ function claimInsertedRow(
   `;
 }
 
+/** A projection's statement, with a name for each value it binds. */
+type LiftedProjection = Readonly<{
+  fragment: SqlFragment;
+  /** What decides the statement's text, which is the text. */
+  text: string;
+  bound: readonly (readonly [name: string, value: BoundValue])[];
+}>;
+
+function liftProjection(
+  fragment: SqlFragment,
+  ordinal: number,
+): LiftedProjection {
+  const { sql: text, params } = renderSql(fragment, "postgres");
+  return {
+    fragment,
+    text,
+    // A strategy may bind a value that is not a scalar. `bindFields` then builds
+    // the statement for the call instead of reusing one.
+    bound: params.map((value, index) => [
+      `projection_${ordinal}_${index}`,
+      value as BoundValue,
+    ]),
+  };
+}
+
+/** Writes the projections of the one row of `source`, then yields it. */
+function projectRow(
+  source: string,
+  relations: RecordedCreateProjectionRelations,
+  projections: readonly LiftedProjection[],
+  values: NamedValues,
+): SQL {
+  const row = sql.identifier(source);
+  const written = projections.map(({ fragment, bound }, index) => {
+    const statement = bindProgramSql(
+      rebindSqlParameters(
+        fragment,
+        bound.map(([name]) => portableSql.placeholder(name)),
+      ),
+      values,
+    );
+    return sql`${sql.identifier(requireDefined(relations.written[index]))} AS (${statement})`;
+  });
+  // A projection that deletes returns no row, so each is joined, not required.
+  const joins = relations.written.map(
+    (name) => sql`LEFT JOIN ${sql.identifier(name)} ON TRUE`,
+  );
+  return sql`
+    ${sql.join(written, sql`, `)},
+    ${sql.identifier(relations.projected)} AS MATERIALIZED (
+      SELECT ${row}.* FROM ${row} ${sql.join(joins, sql` `)}
+    ),
+  `;
+}
+
+/** The relation a create's projections are drawn from: its row, holding its key. */
+function projectionSource(program: RecordedCreateProgram): string {
+  return program.claim?.claimed ?? program.inserted;
+}
+
 /** Builds the statement, over values or over the placeholders of a template. */
 function buildRecordedCreate(
   tables: Tables,
@@ -165,6 +236,7 @@ function buildRecordedCreate(
   program: RecordedCreateProgram,
   insert: SQL,
   values: NamedValues,
+  projections: readonly LiftedProjection[] = [],
 ): SQL {
   const { claim } = program;
   const { schemaVersions } = tables;
@@ -181,6 +253,7 @@ function buildRecordedCreate(
       FOR SHARE
     ), ${bindProgramSql(program.before, values)},
     ${sql.identifier(program.inserted)} AS MATERIALIZED (${insert}), ${claim === undefined ? sql.empty() : claimInsertedRow(tables, program.inserted, claim)}
+    ${program.projections === undefined ? sql.empty() : projectRow(projectionSource(program), program.projections, projections, values)}
     ${bindProgramSql(program.after, values)}
     SELECT inserted.*,
       CASE WHEN inserted.id IS NULL THEN ${hasRevisionJournalTrigger(tables, entity)} END
@@ -216,6 +289,7 @@ export function createRecordedCreateStatements(
   tables: Tables,
   compile: StatementCompiler,
   endpointLock: RowLockClause,
+  projectionWriters: NodeProjectionWriters,
 ): RecordedCreateStatements {
   const { bindFields } = createStatementTemplates(
     compile,
@@ -224,17 +298,28 @@ export function createRecordedCreateStatements(
   return {
     node(input, timestamp) {
       const { params, claim, program } = input;
-      if ((claim === undefined) !== (program.claim === undefined)) {
+      const projections = buildNodeProjections(
+        projectionWriters,
+        params,
+        input.projections,
+        projectionSource(program),
+        timestamp,
+      )?.map((fragment, ordinal) => liftProjection(fragment, ordinal));
+      if (
+        (claim === undefined) !== (program.claim === undefined) ||
+        projections?.length !== (program.projections?.written.length ?? 0)
+      ) {
         throw new CompilerInvariantError(
-          "A recorded create was given a program that does not match its claim.",
+          "A recorded create was given a program that does not match its claim and projections.",
           { graphId: params.graphId, kind: params.kind },
         );
       }
       const stored = nodeInsertValues(params, timestamp);
       return bindFields(
-        program.key,
+        [program.key, ...projections.map(({ text }) => text)].join("\n"),
         {
           ...program.constants,
+          ...Object.fromEntries(projections.flatMap(({ bound }) => bound)),
           ...stored,
           ...recordedFields(input, timestamp),
           claimAxis: claim?.axis,
@@ -253,6 +338,7 @@ export function createRecordedCreateStatements(
               values,
             ),
             values,
+            projections,
           ),
       );
     },

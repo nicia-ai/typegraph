@@ -937,6 +937,28 @@ export function carriesEngineSqlState(error: unknown): boolean {
 }
 
 /**
+ * SQLSTATE classes of a statement PostgreSQL refuses for what it says or was
+ * given, whenever it runs: data exception, syntax error or access rule
+ * violation, and program limit exceeded.
+ */
+const REFUSED_STATEMENT_SQL_STATE = /^(?:22|42|54)[0-9A-Z]{3}$/;
+
+/**
+ * Whether the engine refused the statement for its text or its values, which
+ * leaves nothing written. A conflict, a lost connection and a full disk are not
+ * this: they depend on when it ran.
+ */
+export function isRefusedStatementError(error: unknown): boolean {
+  for (const link of errorChain(error)) {
+    if (!canReadProperty(link)) continue;
+    const code: unknown = Reflect.get(link, "code");
+    if (typeof code === "string" && REFUSED_STATEMENT_SQL_STATE.test(code))
+      return true;
+  }
+  return false;
+}
+
+/**
  * Driver-message fallback for a serialization failure whose SQLSTATE was
  * dropped by a wrapper. Matches the fixed PostgreSQL texts for the two
  * SQLSTATEs above.

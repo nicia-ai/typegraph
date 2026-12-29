@@ -487,8 +487,8 @@ const NODE_PLAN = nodeWritePlan(undefined, false);
 const EDGE_PLAN = edgeWritePlan(undefined);
 
 /**
- * The methods whose statement carries no sidecar at all: they refuse work that
- * owes one, which their own tests below check.
+ * The methods whose one statement carries the sidecars itself, so none is a
+ * member call. Their own tests below check what they hand it and refuse.
  */
 type SelfRecordingMethod = "createRecordedNode" | "createRecordedEdge";
 
@@ -1089,7 +1089,11 @@ describe("write session sidecar completeness", () => {
 
   it.each([
     ["a claim", () => createWork("recorded-claim"), "autocommit"],
-    ["a projection", () => claimFreeCreateWork("recorded-fan"), "autocommit"],
+    [
+      "projections of an id its caller chose",
+      () => claimFreeCreateWork("recorded-fan"),
+      "autocommit",
+    ],
     ["an open transaction", () => bareCreateWork("recorded-tx"), "managed"],
   ] as const)(
     "refuses a self-recording create given %s",
@@ -1098,11 +1102,13 @@ describe("write session sidecar completeness", () => {
       try {
         await createStoreWithSchema(graph, raw);
         const created: string[] = [];
+        const projected: string[] = [];
         const autocommit: RecordedAutocommit = {
           root: raw,
           isAvailable: () => true,
-          createNode: (params) => {
+          createNode: (params, _fence, _claim, projections) => {
             created.push(params.id);
+            projected.push(...projections.map(({ kind }) => kind));
             return Promise.resolve(raw.insertNode(params));
           },
           createEdge: () => Promise.reject(new Error("not an edge")),
@@ -1138,6 +1144,15 @@ describe("write session sidecar completeness", () => {
         // The same call with nothing owed and no transaction is carried out.
         await create(bareCreateWork("recorded-bare"), "autocommit");
         expect(created).toEqual(["recorded-bare"]);
+        expect(projected).toEqual([]);
+
+        // The fixture's `projections` is empty: what the row owes is resolved
+        // from its schema, not taken from the caller.
+        await create(
+          { ...claimFreeCreateWork("recorded-own"), idGenerated: true },
+          "autocommit",
+        );
+        expect(projected.toSorted()).toEqual(["embedding", "fulltext"]);
       } finally {
         await raw.close();
       }

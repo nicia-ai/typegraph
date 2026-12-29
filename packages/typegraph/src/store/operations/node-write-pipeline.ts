@@ -25,6 +25,7 @@ import {
 import {
   type EdgeRow,
   type LiveNodeRow,
+  type NodeInsertProjection,
   type NodePropertyExpectation,
   type NodeRow,
   type ResolvedNodeUpdateBatchEntry,
@@ -70,6 +71,7 @@ import { checkDisjointnessConstraint } from "../constraints";
 import {
   deleteNodeEmbeddings,
   deleteNodeEmbeddingsBatch,
+  resolveNodeEmbeddingProjections,
   schemaHasEmbeddingFields,
   syncEmbeddings,
   syncEmbeddingsBatchForKind,
@@ -79,6 +81,7 @@ import {
   deleteNodeFulltext,
   getSearchableFields,
   refuseFulltextUnavailable,
+  resolveNodeFulltextProjection,
   syncFulltext,
   syncFulltextBatchForKind,
 } from "../fulltext-sync";
@@ -600,6 +603,18 @@ export type NodeInsertSyncItem = Readonly<{
   props: Record<string, unknown>;
   uniqueConstraints: readonly UniqueConstraint[];
 }>;
+
+/** Resolves every projection owed by a fresh generated-id node in one place. */
+export function resolveNodeInsertProjections(
+  schema: z.ZodType,
+  props: Record<string, unknown>,
+): readonly NodeInsertProjection[] {
+  const fulltext = resolveNodeFulltextProjection(schema, props);
+  return [
+    ...(fulltext === undefined ? [] : [fulltext]),
+    ...resolveNodeEmbeddingProjections(schema, props),
+  ];
+}
 
 /** A missing value can still require removing a projection. Inspect the
  * declared fields even when the insert plan contains no upserts. */

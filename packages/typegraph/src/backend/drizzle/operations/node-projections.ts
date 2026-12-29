@@ -7,6 +7,7 @@ import type {
   VectorSlot,
   VectorStrategy,
 } from "../../../query/dialect/vector-strategy";
+import type { SqlFragment } from "../../../query/sql-fragment";
 import { chunk as chunkArray } from "../../../utils/array";
 import { resolveStampedValidityLowerBound } from "../../../utils/date";
 import { encodeTupleKey } from "../../../utils/tuple-key";
@@ -19,6 +20,7 @@ import type {
   InsertNodeParams,
   ManagedNodeCreatePlan,
   NodeInsertClaim,
+  NodeInsertProjection,
 } from "../../types";
 import { toDrizzleSql } from "../execution/types";
 import { SCHEMA_FENCE_ALIAS, schemaFenceCte } from "./atomic-node-claims";
@@ -908,54 +910,79 @@ function buildNodeClaimsAndProjections(
   `;
 }
 
-function buildProjectionSql(
-  params: InsertNodeParams,
-  plan: ManagedNodeCreatePlan,
-  timestamp: string,
-  dialect: SqlDialect,
-  fulltextTableName: string,
-  fulltextStrategy: FulltextStrategy | undefined,
-  vectorStrategy: VectorStrategy | undefined,
-): readonly SQL[] | undefined {
-  const projectionSql: SQL[] = [];
-  const fulltextBuilder = fulltextStrategy?.buildSyncFromInsertedNode;
-  const vectorBuilder = vectorStrategy?.buildUpsertFromInsertedNode;
+/** The storage a node's projections are written to. */
+export function nodeProjectionRequirements(
+  node: Pick<InsertNodeParams, "graphId" | "kind">,
+  projections: readonly NodeInsertProjection[],
+): AtomicNodeProjectionRequirements {
+  return {
+    graphId: node.graphId,
+    fulltext: projections.some((projection) => projection.kind === "fulltext"),
+    vectorSlots: projections.flatMap((projection) =>
+      projection.kind === "embedding" ?
+        [embeddingProjectionSlot(node, projection)]
+      : [],
+    ),
+  };
+}
 
-  for (const projection of plan.projections) {
+function embeddingProjectionSlot(
+  node: Pick<InsertNodeParams, "graphId" | "kind">,
+  projection: Extract<NodeInsertProjection, { kind: "embedding" }>,
+): VectorSlot {
+  return {
+    graphId: node.graphId,
+    nodeKind: node.kind,
+    fieldPath: projection.fieldPath,
+    dimensions: projection.dimensions,
+    metric: projection.metric,
+    indexType: projection.indexType,
+  };
+}
+
+/** Where an engine keeps the projections of a node, and how it writes them. */
+export type NodeProjectionWriters = Readonly<{
+  fulltextTableName: string;
+  fulltextStrategy: FulltextStrategy | undefined;
+  vectorStrategy: VectorStrategy | undefined;
+}>;
+
+/**
+ * One statement per projection of `node`, each drawing its row from the
+ * relation `source`. Undefined when a strategy cannot write one this way.
+ */
+export function buildNodeProjections(
+  writers: NodeProjectionWriters,
+  node: Pick<InsertNodeParams, "graphId" | "kind">,
+  projections: readonly NodeInsertProjection[],
+  source: string,
+  timestamp: string,
+): readonly SqlFragment[] | undefined {
+  const fulltextBuilder = writers.fulltextStrategy?.buildSyncFromInsertedNode;
+  const vectorBuilder = writers.vectorStrategy?.buildUpsertFromInsertedNode;
+  const fragments: SqlFragment[] = [];
+  for (const projection of projections) {
     switch (projection.kind) {
       case "fulltext": {
         if (fulltextBuilder === undefined) return;
-        projectionSql.push(
-          toDrizzleSql(
-            fulltextBuilder(
-              fulltextTableName,
-              INSERTED_NODE_PROJECTION_CTE_ALIAS,
-              projection,
-              timestamp,
-            ),
-            dialect,
+        fragments.push(
+          fulltextBuilder(
+            writers.fulltextTableName,
+            source,
+            projection,
+            timestamp,
           ),
         );
         break;
       }
       case "embedding": {
-        if (vectorStrategy === undefined || vectorBuilder === undefined) return;
-        projectionSql.push(
-          toDrizzleSql(
-            vectorBuilder(
-              {
-                graphId: params.graphId,
-                nodeKind: params.kind,
-                fieldPath: projection.fieldPath,
-                dimensions: projection.dimensions,
-                metric: projection.metric,
-                indexType: projection.indexType,
-              },
-              INSERTED_NODE_PROJECTION_CTE_ALIAS,
-              projection.embedding,
-              timestamp,
-            ),
-            dialect,
+        if (vectorBuilder === undefined) return;
+        fragments.push(
+          vectorBuilder(
+            embeddingProjectionSlot(node, projection),
+            source,
+            projection.embedding,
+            timestamp,
           ),
         );
         break;
@@ -965,7 +992,25 @@ function buildProjectionSql(
       }
     }
   }
-  return projectionSql;
+  return fragments;
+}
+
+function buildProjectionSql(
+  params: InsertNodeParams,
+  plan: ManagedNodeCreatePlan,
+  timestamp: string,
+  dialect: SqlDialect,
+  fulltextTableName: string,
+  fulltextStrategy: FulltextStrategy | undefined,
+  vectorStrategy: VectorStrategy | undefined,
+): readonly SQL[] | undefined {
+  return buildNodeProjections(
+    { fulltextTableName, fulltextStrategy, vectorStrategy },
+    params,
+    plan.projections,
+    INSERTED_NODE_PROJECTION_CTE_ALIAS,
+    timestamp,
+  )?.map((fragment) => toDrizzleSql(fragment, dialect));
 }
 
 /**
