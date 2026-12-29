@@ -610,8 +610,12 @@ export type CommonOperationStrategy = Readonly<{
   ) => SQL;
   buildGetEdge: (graphId: string, id: string) => SQL;
   buildGetEdges: (graphId: string, ids: readonly string[]) => SQL;
-  /** The `getEdges` read, ordered by id and locked as an update locks. */
-  buildLockEdges: (graphId: string, ids: readonly string[]) => SQL;
+  /**
+   * The `getEdges` read, ordered by id and locked as an update locks. Without
+   * it the backend has no `lockEdges`, and an edge update states the props it
+   * read instead.
+   */
+  buildLockEdges?: (graphId: string, ids: readonly string[]) => SQL;
   buildUpdateEdge: (params: UpdateEdgeParams, timestamp: string) => SQL;
   /**
    * The same program as one statement, for one chunk and no sidecar.
