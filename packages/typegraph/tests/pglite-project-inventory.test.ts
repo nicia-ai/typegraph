@@ -7,6 +7,7 @@ import { PGLITE_TEST_FILES } from "../vitest.pglite-project";
 const PGLITE_BOOT_MARKERS = [
   /\bPGlite\.create\(/u,
   /\bcreateLocalPgliteBackend\(/u,
+  /\bopenRecordedPaths\(/u,
   /\bcreateLoggedPostgresBackend\(/u,
   /\bcreateRecordedPostgresStore\(/u,
   /\bcreateTransactionFaultInjector\(/u,
