@@ -6,11 +6,15 @@
  * one that is never honored.
  */
 import type { RecordedCreateExecutor } from "../../capabilities/recorded-create";
+import type { ContributionMaterializer } from "../contribution-materializations";
 import type { SqlExecutionAdapter } from "../execution/types";
 
-/** Builds the executor over the adapter of the backend being built. */
+/** Builds the executor from what belongs to the backend being built. */
 type RecordedCreateFactory = (
-  execution: SqlExecutionAdapter,
+  backend: Readonly<{
+    execution: SqlExecutionAdapter;
+    contributions: ContributionMaterializer;
+  }>,
 ) => RecordedCreateExecutor;
 
 const FACTORIES = new WeakMap<object, RecordedCreateFactory>();

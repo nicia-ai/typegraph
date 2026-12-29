@@ -216,10 +216,7 @@ import {
   nodeRestoreNeedsConstraintFence,
   nodeWriteNeedsConstraintFence,
 } from "../constraints";
-import {
-  resolveNodeEmbeddingProjections,
-  resolveNodeEmbeddingProjectionTransitions,
-} from "../embedding-sync";
+import { resolveNodeEmbeddingProjectionTransitions } from "../embedding-sync";
 import { resolveNodeFulltextProjection } from "../fulltext-sync";
 import { getNodeRowsByIds } from "../node-fetch";
 import {
@@ -369,6 +366,7 @@ import {
   readEdgesConnectedToNodes,
   refuseNodeSetUpdateTarget,
   refuseNodeSetUpdateUnit,
+  resolveNodeInsertProjections,
 } from "./node-write-pipeline";
 import {
   atomicResolvedUpdateAttemptBudget,
@@ -1896,18 +1894,6 @@ function nodeCreateClaimItem(prepared: NodeCreatePrepared): NodeClaimItem {
     props: prepared.validatedProps,
     constraints: prepared.uniqueConstraints,
   };
-}
-
-/** Resolves every projection owed by a fresh generated-id node in one place. */
-function resolveNodeInsertProjections(
-  schema: z.ZodType,
-  props: Record<string, unknown>,
-): readonly NodeInsertProjection[] {
-  const fulltext = resolveNodeFulltextProjection(schema, props);
-  return [
-    ...(fulltext === undefined ? [] : [fulltext]),
-    ...resolveNodeEmbeddingProjections(schema, props),
-  ];
 }
 
 /** Complete projection transitions for an atomic node postimage. */
@@ -6397,12 +6383,14 @@ async function executeNodeCreateRows<G extends GraphDef>(
       graphId: ctx.graphId,
       expectedVersion: requireDefined(ctx.schemaVersion),
     };
+    const recordsItself =
+      transactionMode === "none" && recordedAutocommit !== undefined;
     const work =
       fuseSchemaFenceProjections ?
         nodeCreateWork(prepared, projections, false)
       : nodeCreateWork(prepared, [], false);
     const inserted =
-      transactionMode === "none" && recordedAutocommit !== undefined ?
+      recordsItself ?
         await session.createRecordedNode(work, schemaFence, recordedAutocommit)
       : prepared.insertIfAbsent ?
         await session.createNodeIfAbsentWithSchemaFence(work, schemaFence)
@@ -6412,8 +6400,7 @@ async function executeNodeCreateRows<G extends GraphDef>(
       return shouldReturnRow ? rowToNode(inserted) : undefined;
     }
     // Whatever made it decline, the transaction decides from what is current.
-    if (recordedAutocommit !== undefined && transactionMode === "none")
-      throw new AutocommitWriteRequiresTransaction();
+    if (recordsItself) throw new AutocommitWriteRequiresTransaction();
 
     // The fused statement's empty result is intentionally ambiguous. Its
     // ordinary active-schema diagnostic preserves the settled version in

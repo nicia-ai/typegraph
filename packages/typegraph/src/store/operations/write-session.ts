@@ -153,6 +153,7 @@ import {
   type NodeUpdateTarget,
   refuseNodeSetUpdateTarget,
   refuseNodeSetUpdateUnit,
+  resolveNodeInsertProjections,
 } from "./node-write-pipeline";
 import {
   applyWriteFences,
@@ -926,8 +927,10 @@ class WriteFrameSession implements WriteSession, WriteAttempt<"mixed"> {
 
   /**
    * The fence, the row and its history in one statement that commits itself.
-   * It carries nothing else but one uniqueness claim its own row decides, so
-   * other work is a wrong admission, refused before anything is written.
+   * It carries nothing else but one uniqueness claim its own row decides, and
+   * the search and embedding rows of a generated id, so other work is a wrong
+   * admission, refused before anything is written. Those rows are resolved here,
+   * so a caller cannot leave one out.
    */
   async createRecordedNode(
     work: NodeCreateWork,
@@ -935,6 +938,7 @@ class WriteFrameSession implements WriteSession, WriteAttempt<"mixed"> {
     autocommit: RecordedAutocommit,
   ): Promise<NodeRow | undefined> {
     const { claims, entries } = work.claimPlan;
+    const { schema, props } = work.sideEffects;
     const [claim] = claims;
     if (
       this.#transactionMode !== "none" ||
@@ -943,14 +947,19 @@ class WriteFrameSession implements WriteSession, WriteAttempt<"mixed"> {
       claims.length > 1 ||
       (claim !== undefined &&
         !isDecidedByItsOwnClaimRow(claim, work.params.kind)) ||
-      hasPortableProjection(work.sideEffects)
+      (work.idGenerated !== true && hasPortableProjection(work.sideEffects))
     ) {
       throw new CompilerInvariantError(
         "A create that records its own history was given work its statement does not carry.",
         { graphId: work.params.graphId, kind: work.params.kind },
       );
     }
-    return autocommit.createNode(work.params, schemaFence, claim);
+    return autocommit.createNode(
+      work.params,
+      schemaFence,
+      claim,
+      resolveNodeInsertProjections(schema, props),
+    );
   }
 
   /**

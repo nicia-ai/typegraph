@@ -32,6 +32,7 @@ import {
   type BackendCapabilities,
   supportsRootAtomicBatch,
 } from "../../types";
+import type { ContributionMaterializer } from "../contribution-materializations";
 import type { SqlExecutionAdapter } from "../execution/types";
 import { recordedCreateFactoryOf } from "./recorded-create-factory";
 
@@ -52,6 +53,8 @@ export type ApplyEngineMarksDeps = Readonly<{
   profile: object;
   /** The profile's root execution adapter, registered as the atomic SQL program when the backend supports root atomic batching. */
   execution: SqlExecutionAdapter;
+  /** What the backend's search and embedding storage is known to be. */
+  contributions: ContributionMaterializer;
   /** The per-mutation-family atomic programs, assembled from the profile's operation-backend layer. */
   atomicMutationPrograms: AtomicMutationProgramRegistration;
 }>;
@@ -72,7 +75,11 @@ export function applyEngineMarks<TTx>(
     markBundledRootAutocommitEligible(backend);
     const recordedCreate = recordedCreateFactoryOf(deps.profile);
     if (recordedCreate !== undefined) {
-      registerRecordedCreate(backend, recordedCreate(deps.execution));
+      const { execution, contributions } = deps;
+      registerRecordedCreate(
+        backend,
+        recordedCreate({ execution, contributions }),
+      );
     }
   }
   if (supportsRootAtomicBatch(deps.capabilities)) {
