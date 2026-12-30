@@ -1395,14 +1395,9 @@ export function registerTransactionCallAdmissionTests(
           : outcome === "committed",
         ).toBe(true);
       }
-      // The reads known to run two statements at once are among them, so the
+      // The read known to run two statements at once is among them, so the
       // case cannot pass by finding none.
-      expect(Object.keys(observed)).toEqual(
-        expect.arrayContaining([
-          "tx.subgraph (composition)",
-          "tx.identity.areDifferent",
-        ]),
-      );
+      expect(Object.keys(observed)).toContain("tx.identity.areDifferent");
       expect(observed).toEqual(
         Object.fromEntries(
           Object.keys(observed).map((name) => [

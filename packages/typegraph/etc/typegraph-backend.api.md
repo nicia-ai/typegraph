@@ -2013,7 +2013,6 @@ export type DialectCapabilities = Readonly<{
     vectorPredicateStrategy: DialectVectorPredicateStrategy;
     vectorMetrics: readonly VectorMetric[];
     supportsFulltext: boolean;
-    subgraphMembershipStrategy: DialectSubgraphMembershipStrategy;
     maxRecursiveBatchPlans?: number;
     textIndexOrderIsBinary: boolean;
     textAdmitsNul: boolean;
@@ -2026,9 +2025,6 @@ export type DialectRecursiveQueryStrategy = "recursive_cte";
 
 // @public
 export type DialectStandardQueryStrategy = "cte_project";
-
-// @public
-export type DialectSubgraphMembershipStrategy = "materialized-ids" | "inline-cte";
 
 // @public
 export type DialectTransactionSetting = Readonly<{
