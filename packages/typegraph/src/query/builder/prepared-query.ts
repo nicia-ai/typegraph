@@ -721,6 +721,7 @@ export class PreparedQuery<R> {
       this.#graphId,
       this.#compileOptions,
       "decoded",
+      "executed",
     );
     const rawRows = await backend.execute<Record<string, unknown>>(compiled);
     return transformPathColumns(rawRows, this.#state, this.#dialect);

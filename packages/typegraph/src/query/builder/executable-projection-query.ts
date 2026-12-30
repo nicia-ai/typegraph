@@ -10,6 +10,10 @@ import {
 import { withRecordedRelationsPrecondition } from "../../utils/sql-errors";
 import type { QueryAst, SortDirection, ValueType } from "../ast";
 import { compileNameCheckedQuery, type CompileQueryOptions } from "../compiler";
+import {
+  recordedOriginColumn,
+  withOriginColumn,
+} from "../compiler/recorded-origin";
 import { executeSchemaCheckedRead } from "../execution/schema-checked-read";
 import type { DatabaseExpression } from "../expressions";
 import { compileOrderTerm, resolveNullOrdering } from "../order";
@@ -411,7 +415,13 @@ export class ExecutableProjectionQuery<
       undefined
     )
       return {
-        query: compileNameCheckedQuery(ast, graphId, options, "decoded"),
+        query: compileNameCheckedQuery(
+          ast,
+          graphId,
+          options,
+          "decoded",
+          "executed",
+        ),
         orderBy: [],
       };
     const { ast: envelope, orderBy } = buildProjectionEnvelope(ast);
@@ -513,10 +523,14 @@ export class ExecutableProjectionQuery<
       options,
       "embedded",
     );
+    const originColumn =
+      ast.recordedAsOf === undefined ?
+        undefined
+      : recordedOriginColumn(options.recordedReadBinding, this.#config.graphId);
     return asCompiledSelectSql(
       operation === "count" ?
-        sql`SELECT COUNT(*) AS __tg_scalar FROM (${relation}) AS projected`
-      : sql`SELECT CASE WHEN EXISTS (${relation}) THEN 1 ELSE 0 END AS __tg_scalar`,
+        sql`SELECT ${withOriginColumn(sql`COUNT(*) AS __tg_scalar`, originColumn)} FROM (${relation}) AS projected`
+      : sql`SELECT ${withOriginColumn(sql`CASE WHEN EXISTS (${relation}) THEN 1 ELSE 0 END AS __tg_scalar`, originColumn)}`,
     );
   }
   #resolveScalarTemplate(

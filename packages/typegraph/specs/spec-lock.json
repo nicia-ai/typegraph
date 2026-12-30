@@ -72,6 +72,13 @@
         "src/store/recorded-capture/commit-statements.ts": "5d36c8069c238b6b668e07d91092e5181994b00f46a10ee9b91a0878a4bbca26"
       }
     },
+    "RecordedRead": {
+      "files": {
+        "src/query/compiler/recorded-origin.ts": "707edd93d6f253381ce17d4fdb003331c24c371df9134a1e207f234e5d4edf00",
+        "src/store/recorded-adjacency.ts": "860600d878860a827663e40c395500d91cb0bbec4c8ee1657bc548db93bf1c0d",
+        "src/store/recorded-read-service.ts": "aca76181b55d9097c672b5c4c29416477a022de268e60c692eb8df68c89106c8"
+      }
+    },
     "RecordedUpdate": {
       "files": {
         "src/backend/capabilities/recorded-write.ts": "6ce391519bd3ba413312ffb7191ef95008d014a6622431802630bd4589145a1d",
@@ -113,7 +120,7 @@
         "src/store/call-runner.ts": "086e4b59d14e1aa93bba4de31bc1e6744514de3b3bc60aba59ef6cde7f5b8479",
         "src/store/native-transaction-state.ts": "8b59398e632d9f69df7e15d13014be35a1a2e2f07539b429f67a9170da8840bc",
         "src/store/operation-scope.ts": "14e5c9099777736129b9fe459de9f31b15c2a51831364eff58766b23a881e86c",
-        "src/store/recorded-read-service.ts": "c7da729d1f1dff7045a3143ff06a4cbe30768843326dd94099282bbb3c5849e8",
+        "src/store/recorded-read-service.ts": "aca76181b55d9097c672b5c4c29416477a022de268e60c692eb8df68c89106c8",
         "src/store/root-savepoint-units.ts": "ee8d96b0992eb0511b37d31936eb12b1c1f9eb30acdb2264507635fbaba122a9"
       }
     }

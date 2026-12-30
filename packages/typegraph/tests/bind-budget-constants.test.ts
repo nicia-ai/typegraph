@@ -199,20 +199,21 @@ describe("RECORDED_POINT_READ_FIXED_BIND_PARAMS (src/store/recorded-read-service
   // Measured, not the source constant (8): `recordedGetByIds`'s rendered
   // statement — graph_id, kind, and the temporal filter's two instant
   // binds, plus the recorded-read binding's own two recorded_from/
-  // recorded_to binds — is 6, for both the TypeGraph-owned and external
-  // binding kinds, in both current and asOf valid-time mode (the
+  // recorded_to binds and the graph_id of the origin its rows carry — is 7
+  // for the TypeGraph-owned binding kind, and one less for an external one,
+  // whose rows carry no origin, in both current and asOf valid-time mode (the
   // engine-native binding's `predicate()` returns undefined, so its own
   // fixed cost is only 4, and is not pinned here — no engine-native
   // recorded read source is constructible without a live engine backend).
-  // The source constant reserves 2 more binds than any binding kind
+  // The source constant reserves 1 more bind than any binding kind
   // needs: safe to chunk against (an over-reservation only shrinks the id
   // chunk size, never widens a statement past the real ceiling), but
   // stale. Whichever step derives this constant from its statement should
-  // land on the real number (6) rather than re-deriving the doc
+  // land on the real number (7) rather than re-deriving the doc
   // comment's 8.
-  const MEASURED_RECORDED_POINT_READ_FIXED_BIND_PARAMS = 6;
+  const MEASURED_RECORDED_POINT_READ_FIXED_BIND_PARAMS = 7;
 
-  it("solves to 6 fixed binds from a 1-id and a 2-id nodeGetByIds call", async () => {
+  it("solves to 7 fixed binds from a 1-id and a 2-id nodeGetByIds call", async () => {
     const schema = createSqlSchema();
     const recordedReadBinding = createRecordedReadBinding(schema);
     const captured: number[] = [];

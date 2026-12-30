@@ -25433,16 +25433,6 @@ exports[`compile-golden: store statement builders > algorithm expansion, default
     ",
   },
   {
-    "params": [
-      "compile_golden_algorithms_working_table",
-    ],
-    "sql": "
-      SELECT origin
-      FROM "typegraph_revision_origins"
-      WHERE graph_id = ?
-    ",
-  },
-  {
     "params": [],
     "sql": "
     CREATE TEMP TABLE "typegraph_iterative_<id>" (
@@ -25698,16 +25688,6 @@ exports[`compile-golden: store statement builders > algorithm expansion, default
 
 exports[`compile-golden: store statement builders > algorithm expansion, default working-table path (interactive transactions) > current+recorded, direction "out" / sqlite 1`] = `
 [
-  {
-    "params": [
-      "compile_golden_algorithms_working_table",
-    ],
-    "sql": "
-      SELECT origin
-      FROM "typegraph_revision_origins"
-      WHERE graph_id = ?
-    ",
-  },
   {
     "params": [
       "compile_golden_algorithms_working_table",
@@ -25985,16 +25965,6 @@ exports[`compile-golden: store statement builders > algorithm expansion, default
     ",
   },
   {
-    "params": [
-      "compile_golden_algorithms_working_table",
-    ],
-    "sql": "
-      SELECT origin
-      FROM "typegraph_revision_origins"
-      WHERE graph_id = ?
-    ",
-  },
-  {
     "params": [],
     "sql": "
     CREATE TEMP TABLE "typegraph_iterative_<id>" (
@@ -26238,16 +26208,6 @@ exports[`compile-golden: store statement builders > algorithm expansion, default
 
 exports[`compile-golden: store statement builders > algorithm expansion, default working-table path (interactive transactions) > includeTombstones+recorded, direction "out" / sqlite 1`] = `
 [
-  {
-    "params": [
-      "compile_golden_algorithms_working_table",
-    ],
-    "sql": "
-      SELECT origin
-      FROM "typegraph_revision_origins"
-      WHERE graph_id = ?
-    ",
-  },
   {
     "params": [
       "compile_golden_algorithms_working_table",

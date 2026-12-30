@@ -20,6 +20,11 @@ import {
 import { ConfigurationError, ValidationError } from "../errors";
 import { sqlValueList } from "../query/compiler/predicate-utils";
 import {
+  carriedRecordedOrigin,
+  recordedOriginColumn,
+  withOriginColumn,
+} from "../query/compiler/recorded-origin";
+import {
   type RecordedReadBinding,
   recordedReadSqlSchema,
   requireRecordedReadBinding,
@@ -54,6 +59,7 @@ import { readRecordedAdjacency } from "./recorded-adjacency";
 import {
   assertRecordedAnchorOrigin,
   type RecordedAnchorOwner,
+  recordedAnchorOwner,
   requireRecordedAnchorOwner,
 } from "./recorded-anchor-origin";
 import { recordedBindParamBudget } from "./recorded-capture/relations";
@@ -80,6 +86,13 @@ type RecordedReadServiceParams = Readonly<{
   ) => Promise<GraphAllocationOwnerRead>;
   mapRecordedNodeRow: (row: Record<string, unknown>) => NodeRow;
   mapRecordedEdgeRow: (row: Record<string, unknown>) => EdgeRow;
+}>;
+
+/** The check that a read's rows were written under its anchor's origin. */
+type OriginCheck = Readonly<{
+  before: (target: StatementBackend) => Promise<void>;
+  /** `rows` is what the read returned, which may carry the origin itself. */
+  after: (target: StatementBackend, rows: readonly unknown[]) => Promise<void>;
 }>;
 
 type RecordedGetByIdsParams<T extends Readonly<{ id: string }>> = Readonly<{
@@ -186,18 +199,18 @@ function supportsRawExecution(backend: StatementBackend): boolean {
 function recordedReadExecutionMembers(
   backend: StatementBackend,
   surface: string,
-  assertOrigin?: (target: StatementBackend) => Promise<void>,
+  origin?: OriginCheck,
   hasRaw = supportsRawExecution(backend),
 ): Pick<StatementBackend, "execute" | "executeRaw"> {
   return {
     execute: async <T>(query: CompiledRowsSql): Promise<readonly T[]> => {
-      await assertOrigin?.(backend);
+      await origin?.before(backend);
       const rows = await withRelationsPrecondition(
         backend,
         backend.execute<T>(query),
         surface,
       );
-      await assertOrigin?.(backend);
+      await origin?.after(backend, rows);
       return rows;
     },
     ...(hasRaw ?
@@ -206,13 +219,13 @@ function recordedReadExecutionMembers(
           text: string,
           params: readonly unknown[],
         ): Promise<readonly T[]> => {
-          await assertOrigin?.(backend);
+          await origin?.before(backend);
           const rows = await withRelationsPrecondition(
             backend,
             requireDefined(backend.executeRaw)<T>(text, params),
             surface,
           );
-          await assertOrigin?.(backend);
+          await origin?.after(backend, rows);
           return rows;
         },
       }
@@ -223,7 +236,7 @@ function recordedReadExecutionMembers(
 function createRecordedReadBackend(
   backend: GraphBackend,
   surface: string,
-  assertOrigin: (target: StatementBackend) => Promise<void>,
+  origin: OriginCheck,
   assertSnapshotOrigin: (target: StatementBackend) => Promise<boolean>,
 ): GraphBackend {
   /**
@@ -238,7 +251,7 @@ function createRecordedReadBackend(
     fn: (session: TransactionSession, guarded: OperationBackend) => Promise<T>,
     options: TransactionOptions | undefined,
   ): Promise<T> {
-    await assertOrigin(backend);
+    await origin.before(backend);
     const result = await openRootTransaction(
       backend,
       async (session) => {
@@ -254,7 +267,7 @@ function createRecordedReadBackend(
             recordedReadExecutionMembers(
               delegate,
               surface,
-              pinned ? undefined : assertOrigin,
+              pinned ? undefined : origin,
               hasRaw,
             ),
           ),
@@ -263,13 +276,13 @@ function createRecordedReadBackend(
       },
       options,
     );
-    await assertOrigin(backend);
+    await origin.after(backend, []);
     return result;
   }
 
   const projectedBackend = projectGraphBackend(backend);
   return deriveBackend(projectedBackend, {
-    ...recordedReadExecutionMembers(backend, surface, assertOrigin),
+    ...recordedReadExecutionMembers(backend, surface, origin),
     transaction: withSessionOpener(
       (fn, options) =>
         runRecordedReadTransaction((_session, guarded) => fn(guarded), options),
@@ -314,6 +327,18 @@ function recordedTemporalFilter(
     currentTimestamp: currentReadInstant(),
     recordedReadBinding,
   });
+}
+
+/** The columns of a recorded row, and the origin it was read under. */
+function recordedRowColumns(
+  binding: RecordedReadBinding,
+  aliasSql: SqlFragment,
+  graphId: string,
+): SqlFragment {
+  return withOriginColumn(
+    sql`${aliasSql}.*`,
+    recordedOriginColumn(binding, graphId),
+  );
 }
 
 /**
@@ -471,13 +496,53 @@ export function createRecordedReadService(
     return read.owner;
   }
 
-  async function assertOrigin(
-    coordinate: ReadCoordinate,
-    target?: StatementBackend,
-  ): Promise<void> {
-    const parts = requireRecordedRevision(coordinate);
-    if (requireRecordedAnchorOwner(parts, graphId) === undefined) return;
-    assertRecordedAnchorOrigin(parts, await revisionOrigin(target), graphId);
+  /** The owner `rows` were read under, asked for when they do not carry it. */
+  async function ownerOfRows(
+    target: StatementBackend,
+    rows: readonly unknown[],
+  ): Promise<RecordedAnchorOwner | undefined> {
+    const evidence = carriedRecordedOrigin(rows);
+    if (!evidence.carried || recordedReadBinding?.kind !== "typegraph-capture")
+      return revisionOrigin(target);
+    return evidence.origin === undefined ?
+        undefined
+      : recordedAnchorOwner(recordedReadBinding.schema, evidence.origin);
+  }
+
+  /**
+   * The origin check of the reads at `coordinate` (`specs/RecordedRead.tla`).
+   * TypeGraph's own origin is a random value that never returns once it was
+   * retired, so one that is current after a read was current during it: such a
+   * read is checked once, against the origin its rows carry or else by asking.
+   * An external owner is whatever its adapter says, so it is asked on both
+   * sides of the read.
+   */
+  function originCheck(coordinate: ReadCoordinate): OriginCheck {
+    // Refuses an anchor that names no owner when the read runs.
+    function ownedRevision(): RecordedInstantParts | undefined {
+      const parts = requireRecordedRevision(coordinate);
+      return requireRecordedAnchorOwner(parts, graphId) === undefined ?
+          undefined
+        : parts;
+    }
+    return {
+      async before(target) {
+        const parts = ownedRevision();
+        if (
+          parts === undefined ||
+          recordedReadBinding?.kind === "typegraph-capture"
+        )
+          return;
+        const owner = await revisionOrigin(target);
+        assertRecordedAnchorOrigin(parts, owner, graphId);
+      },
+      async after(target, rows) {
+        const parts = ownedRevision();
+        if (parts === undefined) return;
+        const owner = await ownerOfRows(target, rows);
+        assertRecordedAnchorOrigin(parts, owner, graphId);
+      },
+    };
   }
 
   /**
@@ -501,8 +566,12 @@ export function createRecordedReadService(
     read: RecordedGetByIdsParams<T>,
   ): Promise<readonly (T | undefined)[]> {
     const { table, alias, kind, ids, coordinate, toEntity, entity } = read;
-    await assertOrigin(coordinate);
-    if (ids.length === 0) return [];
+    const origin = originCheck(coordinate);
+    await origin.before(backend);
+    if (ids.length === 0) {
+      await origin.after(backend, []);
+      return [];
+    }
 
     const uniqueIds = [...new Set(ids)];
     const aliasSql = sql.raw(alias);
@@ -512,6 +581,7 @@ export function createRecordedReadService(
     );
     const temporalFilter = recordedTemporalFilter(coordinate, alias, binding);
     const orderBy = recordedPointReadOrderBy(binding, aliasSql);
+    const columns = recordedRowColumns(binding, aliasSql, graphId);
     const chunkResults = await withRelationsPrecondition(
       backend,
       settleAll(
@@ -519,7 +589,7 @@ export function createRecordedReadService(
           (idChunk) => () =>
             backend.execute<Record<string, unknown>>(
               asCompiledReadRowsSql(sql`
-                SELECT * FROM ${table} ${aliasSql}
+                SELECT ${columns} FROM ${table} ${aliasSql}
                 WHERE ${aliasSql}.graph_id = ${graphId}
                   AND ${aliasSql}.kind = ${kind}
                   AND ${aliasSql}.id IN (${sqlValueList(idChunk)})
@@ -532,7 +602,12 @@ export function createRecordedReadService(
       "recorded-point-read",
     );
 
-    await assertOrigin(coordinate);
+    // Asking once after every chunk was read answers for all of them.
+    const unproven = chunkResults.find(
+      (rows) => !carriedRecordedOrigin(rows).carried,
+    );
+    for (const rows of unproven === undefined ? chunkResults : [unproven])
+      await origin.after(backend, rows);
     const byId = new Map<string, T>();
     for (const rows of chunkResults) {
       for (const row of rows) {
@@ -556,7 +631,8 @@ export function createRecordedReadService(
     scan: RecordedScanParams<T>,
   ): Promise<RecordedScanPage<T>> {
     const { table, alias, kind, coordinate, options, toEntity, entity } = scan;
-    await assertOrigin(coordinate);
+    const origin = originCheck(coordinate);
+    await origin.before(backend);
     const limit = validateRecordedScanLimit(options?.limit);
     const scope = recordedScanCursorScope(graphId, entity, kind, coordinate);
     const after =
@@ -570,11 +646,12 @@ export function createRecordedReadService(
     );
     const temporalFilter = recordedTemporalFilter(coordinate, alias, binding);
     const orderBy = recordedScanOrderBy(binding, aliasSql);
+    const columns = recordedRowColumns(binding, aliasSql, graphId);
     const rows = await withRelationsPrecondition(
       backend,
       backend.execute<Record<string, unknown>>(
         asCompiledReadRowsSql(sql`
-          SELECT * FROM ${table} ${aliasSql}
+          SELECT ${columns} FROM ${table} ${aliasSql}
           WHERE ${aliasSql}.graph_id = ${graphId}
             AND ${aliasSql}.kind = ${kind}
             ${after === undefined ? sql.raw("") : sql`AND ${aliasSql}.id > ${after}`}
@@ -585,7 +662,7 @@ export function createRecordedReadService(
       ),
       "recorded-scan",
     );
-    await assertOrigin(coordinate);
+    await origin.after(backend, rows);
     const entities = rows.map((row) => toEntity(row));
     for (let index = 1; index < entities.length; index += 1) {
       const previous = requireDefined(entities[index - 1]);
@@ -714,7 +791,7 @@ export function createRecordedReadService(
       return createRecordedReadBackend(
         backend,
         surface,
-        (target) => assertOrigin(coordinate, target),
+        originCheck(coordinate),
         async (target) => {
           const parts = requireRecordedRevision(coordinate);
           if (requireRecordedAnchorOwner(parts, graphId) === undefined)
