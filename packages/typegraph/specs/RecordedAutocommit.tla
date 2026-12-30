@@ -106,7 +106,7 @@ TypeOK == /\ clock \in [incarnation: 0..3, revision: 0..6, time: 0..1]
           /\ clockLock \in Creates \union {"free", "removal"}
           /\ stage \in [Creates -> {"new", "waiting", "graph", "transaction",
                                     "locked", "done", "refused"}]
-          /\ id \in [Rows -> {"x", "y", "z"}]
+          /\ id \in [Rows -> {"x", "y", "z", "w"}]
           /\ key \in [Creates -> {"k", "l", "m"}]
           /\ stray \in BOOLEAN /\ empty \in BOOLEAN
           /\ saw \in [Ones -> [incarnation: 0..3, origin: 0..3, time: 0..1,
@@ -125,8 +125,9 @@ Init == /\ \/ /\ clock = NoClock /\ origin = 0 /\ minted = 0 /\ issued = {}
               /\ clock = [incarnation |-> 1, revision |-> 1, time |-> 0]
               /\ origin = 1 /\ minted = 1 /\ issued = {<<1, 1>>}
         /\ now = 0 /\ reissued = FALSE /\ backward = FALSE /\ empty = FALSE
-        /\ id \in {[a |-> "x", b |-> other, t |-> third, p |-> "y"] :
-                     other \in {"x", "y"}, third \in {"x", "z"}}
+        /\ id \in {[a |-> "x", b |-> other, t |-> third, p |-> partner] :
+                     other \in {"x", "y"}, third \in {"x", "z"},
+                     partner \in {"y", "w"}}
         /\ key \in {[a |-> "k", b |-> other, t |-> third] :
                       other \in {"k", "l"}, third \in {"k", "m"}}
         \* A create refused for its id never comes to its key, so two creates
@@ -138,9 +139,11 @@ Init == /\ \/ /\ clock = NoClock /\ origin = 0 /\ minted = 0 /\ issued = {}
         /\ edge \in BOOLEAN /\ endpoint = TRUE
         /\ edge => /\ ~stray /\ id["b"] = "y" /\ id["t"] = "z"
                    /\ key["b"] = "l" /\ key["t"] = "m"
-        \* A batch owes no claim here: its keys are nobody else's.
+        \* A batch holds no uniqueness key, and meets a stray interval as a
+        \* single create does.
         /\ batch \in BOOLEAN
-        /\ batch => ~edge /\ key["b"] = "l" /\ key["t"] = "m"
+        /\ batch => ~edge /\ ~stray /\ key["b"] = "l" /\ key["t"] = "m"
+        /\ ~batch => id["p"] = "w"
         /\ graphLock = "free" /\ clockLock = "free"
         /\ stage = [w \in Creates |-> IF w \in Ones THEN "new" ELSE "transaction"]
         /\ saw = [w \in Ones |-> [incarnation |-> 0, origin |-> 0, time |-> 0,

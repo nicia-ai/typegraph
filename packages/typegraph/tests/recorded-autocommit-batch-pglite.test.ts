@@ -155,6 +155,18 @@ function isFused(text: string): boolean {
   return text.includes('"whole_batch"');
 }
 
+function inputs(batch: readonly Row[]) {
+  return batch.map(({ id, title, validFrom, validTo }) => ({
+    props: {
+      title: title === INVALID ? (1 as unknown as string) : title,
+      nested: { deep: [title, 1.5] },
+    },
+    ...(id === undefined ? {} : { id: asNodeId<typeof Note>(id) }),
+    ...(validFrom === undefined ? {} : { validFrom }),
+    ...(validTo === undefined ? {} : { validTo }),
+  }));
+}
+
 describe("recorded autocommit batch of creates", () => {
   let paths: RecordedPaths<typeof fusedGraph, typeof portableGraph>;
 
@@ -166,18 +178,6 @@ describe("recorded autocommit batch of creates", () => {
     limit.isExceeded = false;
     await paths.backend.close();
   });
-
-  function inputs(batch: readonly Row[]) {
-    return batch.map(({ id, title, validFrom, validTo }) => ({
-      props: {
-        title: title === INVALID ? (1 as unknown as string) : title,
-        nested: { deep: [title, 1.5] },
-      },
-      ...(id === undefined ? {} : { id: asNodeId<typeof Note>(id) }),
-      ...(validFrom === undefined ? {} : { validFrom }),
-      ...(validTo === undefined ? {} : { validTo }),
-    }));
-  }
 
   async function apply(store: NoteStore, step: Step): Promise<unknown> {
     const notes = store.nodes.Note;
@@ -378,9 +378,12 @@ describe("recorded autocommit batch of creates", () => {
     );
     expect(sent.transactions).toBe(1);
     expect(sent.statements.filter((text) => isFused(text))).toEqual([]);
-    expect(
-      (await fused.nodes.Note.find()).map(({ title }) => title).toSorted(),
-    ).toEqual(["a", "first", "large"]);
+    const notes = await fused.nodes.Note.find();
+    expect(notes.map(({ title }) => title).toSorted()).toEqual([
+      "a",
+      "first",
+      "large",
+    ]);
   });
 
   it("finds each id's last interval by its key when planned on empty relations", async () => {
