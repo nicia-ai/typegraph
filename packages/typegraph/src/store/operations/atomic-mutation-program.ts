@@ -34,6 +34,10 @@ import { edgeKindFenceReason } from "../constraints";
 import { schemaHasEmbeddingFields } from "../embedding-sync";
 import { getSearchableFields } from "../fulltext-sync";
 import type { StatementBackend } from "../operation-scope";
+import {
+  type RecordedAutocommit,
+  recordedAutocommitOf,
+} from "../recorded-capture/autocommit";
 import type { CreateEdgeInput, CreateNodeInput } from "../types";
 import { compositionEdgeHasRequiredExistencePart } from "./composition-create";
 import { diagnoseFusedSchemaFenceNoRow } from "./write-transaction";
@@ -426,14 +430,22 @@ export type AtomicNodeDeleteBatchEligibilityInput =
       registry: KindRegistry;
     }>;
 
-/** The one owner of the read-free atomic node-delete shape. */
-export function resolveAtomicNodeDeleteBatchExecutor(
-  input: AtomicNodeDeleteBatchEligibilityInput,
-): AtomicNodeDeleteBatchExecutor | undefined {
-  if (input.ids.length === 0 || input.identityEnabled) return;
-  if (!hasOwnKey(input.graph.nodes, input.kind)) return;
+/**
+ * The one owner of the read-free node-delete shape. Whether the kind's soft delete is the closed two-step a delete program
+ * carries: lock and tombstone, then refuse on any live edge, and release the
+ * claims. `releasedClaimFamilies` are those the program releases.
+ */
+function isProgrammableNodeDelete(
+  input: Pick<
+    AtomicNodeDeleteBatchEligibilityInput,
+    "graph" | "kind" | "identityEnabled" | "registry"
+  >,
+  releasedClaimFamilies: ReadonlySet<string>,
+): boolean {
+  if (input.identityEnabled) return false;
+  if (!hasOwnKey(input.graph.nodes, input.kind)) return false;
   const registration = input.graph.nodes[input.kind];
-  if (registration === undefined) return;
+  if (registration === undefined) return false;
   // A composition whole's delete cascades to its parts through the portable
   // pipeline (`planCompositionCascade`, `node-operations.ts`) — a decision
   // that reads rows and recurses, which the fused command's single read-free
@@ -457,31 +469,58 @@ export function resolveAtomicNodeDeleteBatchExecutor(
     input.registry.isCompositionWhole(input.kind) ||
     input.registry.isCompositionPart(input.kind)
   ) {
-    return;
+    return false;
   }
-  const executor = resolveAtomicMutationProfile(input)?.deleteNodes;
-  if (executor === undefined) return;
-  const releasedClaimFamilies = new Set(executor.releasedClaimFamilies);
   if (
     input.registry.getDisjointKinds(input.kind).length > 0 &&
     !releasedClaimFamilies.has("disjointness")
   ) {
-    return;
+    return false;
   }
   if (
     (registration.unique ?? []).length > 0 &&
     !releasedClaimFamilies.has("uniqueness")
   ) {
-    return;
+    return false;
   }
   if (
     registration.onDelete !== undefined &&
     registration.onDelete !== "restrict"
   ) {
-    return;
+    return false;
   }
-  if (nodeProjectionFamilies(registration).length > 0) return;
-  return executor;
+  return nodeProjectionFamilies(registration).length === 0;
+}
+
+export function resolveAtomicNodeDeleteBatchExecutor(
+  input: AtomicNodeDeleteBatchEligibilityInput,
+): AtomicNodeDeleteBatchExecutor | undefined {
+  if (input.ids.length === 0) return;
+  const executor = resolveAtomicMutationProfile(input)?.deleteNodes;
+  if (executor === undefined) return;
+  return (
+      isProgrammableNodeDelete(input, new Set(executor.releasedClaimFamilies))
+    ) ?
+      executor
+    : undefined;
+}
+
+const RECORDED_DELETE_CLAIM_FAMILIES: ReadonlySet<string> = new Set([
+  "disjointness",
+  "uniqueness",
+] satisfies AtomicNodeDeleteBatchExecutor["releasedClaimFamilies"]);
+
+/**
+ * {@link resolveAtomicNodeDeleteBatchExecutor} for a history store: its delete
+ * program records what it deletes. The program declines where it cannot decide,
+ * having written nothing.
+ */
+export function recordedAutocommitForNodeDelete(
+  input: AtomicNodeDeleteBatchEligibilityInput,
+): RecordedAutocommit | undefined {
+  if (!input.historyEnabled || input.schemaVersion === undefined) return;
+  if (!isProgrammableNodeDelete(input, RECORDED_DELETE_CLAIM_FAMILIES)) return;
+  return recordedAutocommitOf(input.backend);
 }
 
 export type AtomicNodeResolvedUpdateEligibilityInput =

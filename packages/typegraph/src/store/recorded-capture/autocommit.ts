@@ -8,6 +8,7 @@
  * capture backend.
  */
 import {
+  RECORDED_NODE_DELETE_MAX,
   type RecordedEdgeRevision,
   type RecordedNodeCreateClaim,
   type RecordedNodeUpdateParams,
@@ -23,6 +24,7 @@ import type {
   SchemaWriteFenceParams,
 } from "../../backend/types";
 import type { SqlSchema } from "../../query/compiler/schema";
+import { compareCodePoints } from "../../utils/compare";
 import { generateId } from "../../utils/id";
 import { withRecordedRelationsPrecondition } from "../../utils/sql-errors";
 import { recordedWriteProgramsFor } from "./clock";
@@ -47,6 +49,15 @@ export type RecordedAutocommit = Readonly<{
     params: readonly InsertNodeParams[],
     schemaFence: SchemaWriteFenceParams,
   ) => Promise<readonly NodeRow[] | undefined>;
+  /**
+   * Resolves to how many of the nodes were live and are deleted now, and to
+   * nothing also when a live edge names one of them.
+   */
+  deleteNodes: (
+    kind: string,
+    ids: readonly string[],
+    schemaFence: SchemaWriteFenceParams,
+  ) => Promise<number | undefined>;
   createEdge: (
     params: InsertEdgeParams,
     schemaFence: SchemaWriteFenceParams,
@@ -77,10 +88,10 @@ export function bindRecordedAutocommit(
   if (programs === undefined) return;
   // Resolves to no row when the statement failed on a race, too: the engine has
   // then taken back all it wrote.
-  async function settle<Row>(
+  async function settle<Written>(
     entity: RecordedWriteEntity,
-    written: Promise<Row | undefined>,
-  ): Promise<Row | undefined> {
+    written: Promise<Written | undefined>,
+  ): Promise<Written | undefined> {
     try {
       return await withRecordedRelationsPrecondition(written, {
         dialect: root.dialect,
@@ -103,7 +114,7 @@ export function bindRecordedAutocommit(
           historyId: generateId(),
           claim,
           projections,
-          program: programs({
+          program: programs.write({
             action: "create",
             entity: "node",
             claims: claim !== undefined,
@@ -120,9 +131,26 @@ export function bindRecordedAutocommit(
             historyId: generateId(),
           })),
           schemaFence,
-          program: programs({ action: "createBatch", entity: "node" }),
+          program: programs.write({ action: "createBatch", entity: "node" }),
         }),
       ),
+    async deleteNodes(kind, ids, schemaFence) {
+      const orderedIds = [...new Set(ids)].toSorted((left, right) =>
+        compareCodePoints(left, right),
+      );
+      if (orderedIds.length === 0) return 0;
+      if (orderedIds.length > RECORDED_NODE_DELETE_MAX) return;
+      return settle(
+        "node",
+        executor.deleteNodes({
+          graphId,
+          kind,
+          deletes: orderedIds.map((id) => ({ id, historyId: generateId() })),
+          schemaFence,
+          program: programs.nodeDelete(),
+        }),
+      );
+    },
     createEdge: (params, schemaFence) =>
       settle(
         "edge",
@@ -130,7 +158,7 @@ export function bindRecordedAutocommit(
           params,
           schemaFence,
           historyId: generateId(),
-          program: programs({ action: "create", entity: "edge" }),
+          program: programs.write({ action: "create", entity: "edge" }),
         }),
       ),
     reviseNode: (params, schemaFence, projections) =>
@@ -141,7 +169,7 @@ export function bindRecordedAutocommit(
           schemaFence,
           historyId: generateId(),
           projections,
-          program: programs({
+          program: programs.write({
             action: "update",
             entity: "node",
             projections: projections.length,
@@ -155,7 +183,7 @@ export function bindRecordedAutocommit(
           revision,
           schemaFence,
           historyId: generateId(),
-          program: programs({ action: "update", entity: "edge" }),
+          program: programs.write({ action: "update", entity: "edge" }),
         }),
       ),
   });

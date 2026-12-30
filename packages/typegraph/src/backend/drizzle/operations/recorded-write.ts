@@ -18,6 +18,7 @@ import {
   type RecordedEdgeUpdateInput,
   type RecordedNodeBatchCreateInput,
   type RecordedNodeCreateInput,
+  type RecordedNodeDeleteInput,
   type RecordedNodeUpdateInput,
   type RecordedWriteClaimRelations,
   type RecordedWriteProgram,
@@ -32,6 +33,7 @@ import type { SchemaWriteFenceParams } from "../../types";
 import { postgresIdentifierRegclassName } from "../ddl";
 import { toDrizzleSql } from "../execution/types";
 import { revisionChangeTriggerName } from "../revision-change-trigger-name";
+import { buildAtomicDeletedNodeClaimReleaseWithSchemaFence } from "./atomic-node-claims";
 import type { StatementCompiler } from "./bound-statement";
 import {
   buildInsertEdgeIfAbsentFromRelation,
@@ -41,18 +43,24 @@ import {
   plannedEdgeRow,
 } from "./edges";
 import {
+  buildNodeDeleteRestriction,
+  buildTombstoneOf,
+} from "./node-delete-program";
+import {
   buildNodeProjections,
   type NodeProjectionWriters,
 } from "./node-projections";
 import {
   buildInsertNodeIfAbsentFromRelation,
   buildInsertNodesIfAbsentFromRelation,
+  buildLockNodeIds,
   buildUpdateNode,
   nodeInsertRow,
   nodeInsertValues,
   nodeUpdateShape,
 } from "./nodes";
 import type { RowLockClause, Tables } from "./shared";
+import { statementRelationNames } from "./statement-relation-names";
 import {
   type BoundValue,
   createStatementTemplates,
@@ -257,6 +265,26 @@ function projectedValues(
   return Object.fromEntries(projections.flatMap(({ bound }) => bound));
 }
 
+/** The schema fence of a write, which holds while no journal trigger is on. */
+function unjournaledSchemaFence(
+  tables: Tables,
+  entity: RecordedWriteEntity,
+  values: NamedValues,
+  condition: SQL = sql.empty(),
+): SQL {
+  const { schemaVersions } = tables;
+  return sql`
+    SELECT ${schemaVersions.version}
+      FROM ${schemaVersions}
+      WHERE ${schemaVersions.graphId} = ${values["schemaGraphId"]}
+        AND ${schemaVersions.version} = ${values["schemaVersion"]}
+        AND ${schemaVersions.isActive} = TRUE
+        AND NOT ${hasRevisionJournalTrigger(tables, entity)}
+        ${condition}
+      FOR SHARE
+  `;
+}
+
 /** Builds the statement, over values or over the placeholders of a template. */
 function buildRecordedWrite(
   tables: Tables,
@@ -267,18 +295,10 @@ function buildRecordedWrite(
   projections: readonly LiftedProjection[] = [],
 ): SQL {
   const { claim } = program;
-  const { schemaVersions } = tables;
   return sql`
     WITH ${claim === undefined ? sql.empty() : wantedClaim(claim, values)}
     ${sql.identifier(program.fence)} AS MATERIALIZED (
-      SELECT ${schemaVersions.version}
-      FROM ${schemaVersions}
-      WHERE ${schemaVersions.graphId} = ${values["schemaGraphId"]}
-        AND ${schemaVersions.version} = ${values["schemaVersion"]}
-        AND ${schemaVersions.isActive} = TRUE
-        AND NOT ${hasRevisionJournalTrigger(tables, entity)}
-        ${claim === undefined ? sql.empty() : wantedClaimIsFree(tables, claim)}
-      FOR SHARE
+      ${unjournaledSchemaFence(tables, entity, values, claim === undefined ? undefined : wantedClaimIsFree(tables, claim))}
     ), ${bindProgramSql(program.before, values)},
     ${sql.identifier(program.written)} AS MATERIALIZED (${write}), ${claim === undefined ? sql.empty() : claimInsertedRow(tables, program.written, claim)}
     ${program.projections === undefined ? sql.empty() : projectRow(projectionSource(program), program.projections, projections, values)}
@@ -510,5 +530,99 @@ export function createRecordedWriteStatements(
           ),
       );
     },
+  };
+}
+
+/** The reply of the first statement of a recorded node delete. */
+export type RecordedNodeTombstoneReply = Readonly<{
+  admitted: boolean;
+  journaled: boolean;
+  tombstoned: number;
+}>;
+
+/**
+ * The two statements of a delete of nodes that records its history: the locks
+ * and the tombstones, then, from a snapshot taken once the locks are held, the
+ * restriction, the claims and the history. They are the statements of
+ * `node-delete-program.ts` with the Store's half around them.
+ */
+export function buildRecordedNodeDelete(
+  tables: Tables,
+  rowLock: RowLockClause,
+  { graphId, kind, deletes, schemaFence, program }: RecordedNodeDeleteInput,
+  timestamp: string,
+): Readonly<{ tombstone: SQL; completion: SQL }> {
+  const { nodes } = tables;
+  const ids = deletes.map(({ id }) => id);
+  const input = { graphId, kind, ids, schemaFence };
+  const values: NamedValues = {
+    ...program.constants,
+    timestamp,
+    schemaGraphId: schemaFence.graphId,
+    schemaVersion: schemaFence.expectedVersion,
+  };
+  const names = statementRelationNames(tables, [
+    "tg_locked_nodes",
+    "tg_tombstoned_nodes",
+    "tg_restriction",
+    "tg_claim_release",
+    "tg_planned_deletes",
+  ]);
+  const locked = sql.identifier(names.tg_locked_nodes);
+  const tombstoned = sql.identifier(names.tg_tombstoned_nodes);
+  const released = sql.identifier(names.tg_claim_release);
+  const planned = sql.identifier(names.tg_planned_deletes);
+  const admission = sql.identifier(program.admission);
+  const planRows = jsonRows(
+    deletes.map(({ id, historyId }) =>
+      jsonRow([
+        ["id", id],
+        ["history_id", historyId],
+      ]),
+    ),
+  );
+  return {
+    tombstone: sql`
+      WITH ${sql.identifier(program.fence)} AS MATERIALIZED (
+        ${unjournaledSchemaFence(tables, "node", values)}
+      ), ${bindProgramSql(program.before, values)},
+      ${locked} AS (${buildLockNodeIds(
+        tables,
+        "postgres",
+        graphId,
+        kind,
+        ids,
+        rowLock,
+        sql`${nodes.deletedAt} IS NULL AND EXISTS (SELECT 1 FROM ${admission})`,
+      )}),
+      ${tombstoned} AS (${buildTombstoneOf(tables, input, timestamp, locked)})
+      SELECT EXISTS (SELECT 1 FROM ${admission}) AS "admitted",
+        ${hasRevisionJournalTrigger(tables, "node")} AS "journaled",
+        (SELECT count(*)::int FROM ${tombstoned}) AS "tombstoned"
+    `,
+    // The claims are released before the clock is locked, as in a transaction.
+    completion: sql`
+      WITH ${sql.identifier(names.tg_restriction)} AS (${buildNodeDeleteRestriction(tables, input, timestamp)}),
+      ${released} AS (
+        ${buildAtomicDeletedNodeClaimReleaseWithSchemaFence(tables, { graphId, kind, ids, timestamp }, schemaFence, sql`FOR SHARE`)}
+        RETURNING 1
+      ),
+      ${sql.identifier(program.deleted)} AS MATERIALIZED (
+        SELECT ${nodes}.*, ${planned}.history_id
+        FROM ${nodes}
+        JOIN json_to_recordset(${planRows}::json) AS ${planned}(id text, history_id text)
+          ON ${planned}.id = ${nodes.id}
+        WHERE ${nodes.graphId} = ${graphId}
+          AND ${nodes.kind} = ${kind}
+          AND ${nodes.id} IN (${sql.join(
+            ids.map((id) => sql`${id}`),
+            sql`, `,
+          )})
+          AND ${nodes.deletedAt} = ${timestamp}
+          AND (SELECT count(*) FROM ${released}) >= 0
+      ),
+      ${bindProgramSql(program.after, values)}
+      SELECT 1 AS "completed"
+    `,
   };
 }

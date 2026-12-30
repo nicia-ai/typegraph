@@ -18,7 +18,7 @@
  *
  * `specs/NodeDelete.tla` models the protocol.
  */
-import { type SQL, sql } from "drizzle-orm";
+import { type SQL, sql, type SQLWrapper } from "drizzle-orm";
 
 import { type AtomicNodeDeleteBatchInput } from "../../capabilities/atomic-mutation-program";
 import type { SqlDialect } from "../../types";
@@ -83,6 +83,19 @@ export function buildTombstoneLockedNodes(
       rowLock,
       sql`${nodes.deletedAt} IS NULL AND EXISTS (SELECT 1 FROM ${sql.identifier(SCHEMA_FENCE_ALIAS)})`,
     )})
+    ${buildTombstoneOf(tables, input, timestamp, locked)}
+  `;
+}
+
+/** Tombstones the nodes of the relation `locked`, and returns their ids. */
+export function buildTombstoneOf(
+  tables: Tables,
+  input: AtomicNodeDeleteBatchInput,
+  timestamp: string,
+  locked: SQLWrapper,
+): SQL {
+  const { nodes } = tables;
+  return sql`
     UPDATE ${nodes}
     SET ${quotedColumn(nodes.deletedAt)} = ${timestamp}
     WHERE ${nodes.graphId} = ${input.graphId}

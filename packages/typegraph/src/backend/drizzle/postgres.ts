@@ -3834,6 +3834,9 @@ function buildPostgresEngineProfileInternal(
         vectorStrategy,
       },
       endpointLock: NODE_ROW_LOCK_CLAUSES.postgres.edgeEndpoint,
+      deleteLock: NODE_ROW_LOCK_CLAUSES.postgres.delete,
+      restrictedDelete:
+        operationStrategy.atomicNodeRefusalConstraints.deleteRestricted,
       toNodeRow,
       toEdgeRow,
     }),

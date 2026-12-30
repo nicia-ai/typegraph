@@ -41,11 +41,13 @@ export type RecordedPaths<
   clear: () => Promise<void>;
   /** Changes what the client sends from now on. */
   rewriteWith: (rewrite: (text: string) => string) => void;
-  /** What `run` sent outside a transaction, and how many it opened. */
-  traffic: (
-    run: () => Promise<unknown>,
-  ) => Promise<
-    Readonly<{ statements: readonly string[]; transactions: number }>
+  /** What `run` sent outside and inside transactions, and how many it opened. */
+  traffic: (run: () => Promise<unknown>) => Promise<
+    Readonly<{
+      statements: readonly string[];
+      inTransactions: readonly string[];
+      transactions: number;
+    }>
   >;
 }>;
 
@@ -61,12 +63,23 @@ export async function openRecordedPaths<
     embeddings ? {} : { vector: false },
   );
   let statements: string[] = [];
+  let inTransactions: string[] = [];
   let transactions = 0;
   let rewrite: ((text: string) => string) | undefined;
   const transaction = client.transaction.bind(client);
   client.transaction = (run) => {
     transactions += 1;
-    return transaction(run);
+    return transaction((session) => {
+      const send = session.query.bind(session);
+      session.query = ((text: string, ...rest: readonly unknown[]) => {
+        inTransactions.push(text);
+        return Reflect.apply(send, session, [
+          rewrite?.(text) ?? text,
+          ...rest,
+        ]) as unknown;
+      }) as typeof session.query;
+      return run(session);
+    });
   };
   const query = client.query.bind(client);
   client.query = ((text: string, ...rest: readonly unknown[]) => {
@@ -100,9 +113,10 @@ export async function openRecordedPaths<
     },
     traffic: async (run) => {
       statements = [];
+      inTransactions = [];
       transactions = 0;
       await Promise.allSettled([run()]);
-      return { statements, transactions };
+      return { statements, inTransactions, transactions };
     },
   };
 }
