@@ -476,10 +476,11 @@ function createTraceCanonicalizer(
           /\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}(?::?\d{2})?)?/gu,
           "<timestamp>",
         )
-        .replaceAll(/(?<=")[\w-]{21}(?=")/gu, (token) =>
+        // A parameter that is itself JSON has its quotes escaped here.
+        .replaceAll(/(?<=")[\w-]{21}(?=\\?")/gu, (token) =>
           renumber("random", token),
         )
-        .replaceAll(/(?<=")[\da-f]{32}(?=")/gu, (token) =>
+        .replaceAll(/(?<=")[\da-f]{32}(?=\\?")/gu, (token) =>
           renumber("hash", token),
         )
         // A random per-transaction marker set and read back in SQL text.
