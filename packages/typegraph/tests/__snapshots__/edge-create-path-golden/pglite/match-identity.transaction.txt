@@ -42,8 +42,8 @@ sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions".
     ["<graph1>"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
-    ["<graph1>","Item","item-b","item-missing"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+    ["<graph1>","Item","{\"item-b\",\"item-missing\"}"]
 hook error create edge EndpointNotFoundError[ENDPOINT_NOT_FOUND]
 sql ROLLBACK
 => EndpointNotFoundError[ENDPOINT_NOT_FOUND]
@@ -61,8 +61,8 @@ sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions".
     ["<graph1>"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
-    ["<graph1>","Item","item-b","item-dead"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+    ["<graph1>","Item","{\"item-b\",\"item-dead\"}"]
 hook error create edge EndpointNotFoundError[ENDPOINT_NOT_FOUND]
 sql ROLLBACK
 => EndpointNotFoundError[ENDPOINT_NOT_FOUND]
@@ -80,8 +80,8 @@ sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions".
     ["<graph1>"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
-    ["<graph1>","Item","item-c","item-dead"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+    ["<graph1>","Item","{\"item-c\",\"item-dead\"}"]
 hook error create edge EndpointNotFoundError[ENDPOINT_NOT_FOUND]
 sql ROLLBACK
 => EndpointNotFoundError[ENDPOINT_NOT_FOUND]
@@ -126,8 +126,8 @@ sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions".
     ["<graph1>"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
-    ["<graph1>","Item","item-a","item-dead"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+    ["<graph1>","Item","{\"item-a\",\"item-dead\"}"]
 hook error create edge EndpointNotFoundError[ENDPOINT_NOT_FOUND]
 sql ROLLBACK
 => EndpointNotFoundError[ENDPOINT_NOT_FOUND]
@@ -145,8 +145,8 @@ sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions".
     ["<graph1>"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
-    ["<graph1>","Item","item-b","item-dead"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+    ["<graph1>","Item","{\"item-b\",\"item-dead\"}"]
 hook error create edge EndpointNotFoundError[ENDPOINT_NOT_FOUND]
 sql ROLLBACK
 => EndpointNotFoundError[ENDPOINT_NOT_FOUND]
@@ -156,8 +156,8 @@ sql BEGIN
 hook start create edge:link link-live
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = $2
     ["<graph1>","link-live"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
-    ["<graph1>","Item","item-b","item-c"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+    ["<graph1>","Item","{\"item-b\",\"item-c\"}"]
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."kind" = $2 AND "typegraph_edges"."deleted_at" IS NULL AND "typegraph_edges"."from_kind" = $3 AND "typegraph_edges"."from_id" = $4 AND "typegraph_edges"."to_kind" = $5 AND "typegraph_edges"."to_id" = $6 ORDER BY "typegraph_edges"."created_at" DESC, "typegraph_edges"."id" DESC
     ["<graph1>","link","Item","item-b","Item","item-c"]
 hook error create edge ValidationError[VALIDATION_ERROR]
@@ -202,8 +202,8 @@ sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions".
     ["<graph1>"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
-    ["<graph1>","Item","item-a","item-dead"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+    ["<graph1>","Item","{\"item-a\",\"item-dead\"}"]
 hook error create edge EndpointNotFoundError[ENDPOINT_NOT_FOUND]
 sql ROLLBACK
 => EndpointNotFoundError[ENDPOINT_NOT_FOUND]

@@ -28,7 +28,10 @@ import {
   buildLockNodes,
 } from "../../src/backend/drizzle/operations/nodes";
 import { createPrecompiledReads } from "../../src/backend/drizzle/operations/precompiled-read";
-import type { Tables } from "../../src/backend/drizzle/operations/shared";
+import {
+  bindIds,
+  type Tables,
+} from "../../src/backend/drizzle/operations/shared";
 import { NODE_ROW_LOCK_CLAUSES } from "../../src/backend/drizzle/operations/strategy";
 import { createPostgresTables } from "../../src/backend/drizzle/schema/postgres";
 import { createSqliteTables } from "../../src/backend/drizzle/schema/sqlite";
@@ -163,14 +166,14 @@ function portableQueries(
         dialect,
         graphId,
         kind,
-        ids,
+        bindIds(ids, dialect),
         NODE_ROW_LOCK_CLAUSES[dialect][lock],
       ),
     ),
     buildFindEdgesConnectedTo(tables, { graphId, nodeKind: kind, nodeId }),
-    buildGetNodes(tables, graphId, kind, ids),
+    buildGetNodes(tables, graphId, kind, bindIds(ids, dialect)),
     buildGetEdge(tables, graphId, requireDefined(ids[0])),
-    buildGetEdges(tables, graphId, ids),
+    buildGetEdges(tables, graphId, bindIds(ids, dialect)),
     buildFindNodesByKind(tables, params),
     buildFindEdgesByKind(tables, params),
     buildCountNodesByKind(tables, params),
@@ -213,9 +216,24 @@ describe.each(SETUPS)("precompiled $dialect reads", (setup) => {
     });
     const first = reads.buildGetEdges("graph", ["a", "b"]);
     const second = reads.buildGetEdges("graph", ["c", "d"]);
-    expect(compile(second).params).toEqual(["graph", "c", "d"]);
-    expect(compile(first).params).toEqual(["graph", "a", "b"]);
+    const packed = setup.dialect === "postgres";
+    expect(compile(second).params).toEqual(
+      packed ? ["graph", '{"c","d"}'] : ["graph", "c", "d"],
+    );
+    expect(compile(first).params).toEqual(
+      packed ? ["graph", '{"a","b"}'] : ["graph", "a", "b"],
+    );
     expect(compilations).toBe(1);
+    // One text for any number of ids where they are one parameter.
+    reads.buildGetEdges("graph", ["a", "b", "c"]);
+    expect(compilations).toBe(packed ? 1 : 2);
+  });
+
+  it("binds one id as a value, which plans as an equality without statistics", () => {
+    const reads = precompiledReads(setup, compile);
+    const one = compile(reads.buildGetNodes("graph", "Person", ["a"]));
+    expect(one.params).toEqual(["graph", "Person", "a"]);
+    expect(one.sql).not.toContain("ANY(");
   });
 
   it("keeps no statement for a long id list, and long lists agree", () => {
@@ -234,17 +252,26 @@ describe.each(SETUPS)("precompiled $dialect reads", (setup) => {
     for (let length = 1; length <= 300; length += 1) {
       const ids = Array.from({ length }, (_, index) => `id-${index}`);
       expect(compile(reads.buildGetNodes("graph", "Person", ids))).toEqual(
-        compile(buildGetNodes(tables, "graph", "Person", ids)),
+        compile(
+          buildGetNodes(tables, "graph", "Person", bindIds(ids, setup.dialect)),
+        ),
       );
       expect(compile(reads.buildGetEdges("graph", ids))).toEqual(
-        compile(buildGetEdges(tables, "graph", ids)),
+        compile(buildGetEdges(tables, "graph", bindIds(ids, setup.dialect))),
       );
       const lock = NODE_ROW_LOCK_CLAUSES[setup.dialect].delete;
       expect(
         compile(reads.buildLockNodes("graph", "Person", ids, lock)),
       ).toEqual(
         compile(
-          buildLockNodes(tables, setup.dialect, "graph", "Person", ids, lock),
+          buildLockNodes(
+            tables,
+            setup.dialect,
+            "graph",
+            "Person",
+            bindIds(ids, setup.dialect),
+            lock,
+          ),
         ),
       );
     }
@@ -264,7 +291,14 @@ describe.each(SETUPS)("precompiled $dialect reads", (setup) => {
       reads.buildFindNodesByKind(params),
     ];
     const expected = [
-      compile(buildGetNodes(tables, "graph", "Person", ["a", "b"])),
+      compile(
+        buildGetNodes(
+          tables,
+          "graph",
+          "Person",
+          bindIds(["a", "b"], setup.dialect),
+        ),
+      ),
       compile(buildFindNodesByKind(tables, { ...params })),
     ];
     ids[0] = "changed";
@@ -294,7 +328,16 @@ describe.each(SETUPS)("precompiled $dialect reads", (setup) => {
     });
     const args = ["graph", "Person", ["a", "b"], callerLock] as const;
     expect(compile(reads.buildLockNodes(...args))).toEqual(
-      compile(buildLockNodes(tables, setup.dialect, ...args)),
+      compile(
+        buildLockNodes(
+          tables,
+          setup.dialect,
+          "graph",
+          "Person",
+          bindIds(["a", "b"], setup.dialect),
+          callerLock,
+        ),
+      ),
     );
   });
 
