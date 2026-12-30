@@ -1560,7 +1560,10 @@ export type NodeCollection<
    * caller-supplied exact property values. The identity and values participate in
    * the same set-based statement as the update, so a preceding read cannot
    * open a compare-and-set race. Returns `false` on a missing row or predicate
-   * mismatch; neither case writes history or advances the row version.
+   * mismatch; neither case writes history or advances the row version. On
+   * PostgreSQL it can also return `false` when another transaction hard-deletes
+   * the node and creates it again under the same id while this call waits for it:
+   * the node it was asked about is gone.
    *
    * This is the narrow escape hatch for exceptional state recovery. It does
    * not widen schema-declared transition rules: callers state the exceptional

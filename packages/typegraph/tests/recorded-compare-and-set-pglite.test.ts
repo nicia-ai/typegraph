@@ -175,6 +175,21 @@ async function apply(store: TaskStore, step: Step): Promise<unknown> {
   }
 }
 
+/** Changes the task, finds it changed, and is refused by the schema. */
+const EACH_ANSWER: readonly Step[] = [
+  {
+    action: "compareAndSet",
+    expected: { step: compareAndSetAbsent },
+    patch: { step: 1 },
+  },
+  {
+    action: "compareAndSet",
+    expected: { step: compareAndSetAbsent },
+    patch: { step: 2 },
+  },
+  { action: "compareAndSet", expected: { step: 1 }, patch: { step: 3 } },
+];
+
 describe("recorded compare-and-set", () => {
   let paths: RecordedPaths<typeof fusedGraph, typeof portableGraph>;
 
@@ -240,7 +255,10 @@ describe("recorded compare-and-set", () => {
           }
         },
       ),
-      { numRuns: propertyRuns({ ci: 60, local: 40 }) },
+      {
+        numRuns: propertyRuns({ ci: 60, local: 40 }),
+        examples: [[[...EACH_ANSWER]]],
+      },
     );
     expect(answers).toEqual(new Set([true, false, "refused"]));
   });
