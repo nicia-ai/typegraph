@@ -9,7 +9,16 @@
  */
 import { describe, expect, it } from "vitest";
 
-import { avg, count, max, min, sum, ValidationError } from "../../../src";
+import {
+  asEdgeId,
+  asNodeId,
+  avg,
+  count,
+  max,
+  min,
+  sum,
+  ValidationError,
+} from "../../../src";
 import { ENTITY_ALREADY_EXISTS_CODE } from "../../../src/errors-entry";
 import { requireDefined } from "../../../src/utils/presence";
 import type { IntegrationTestContext } from "./test-context";
@@ -444,6 +453,65 @@ function registerDuplicateIdentityTests(context: IntegrationTestContext): void {
 }
 
 // ============================================================
+// Id List Tests
+// ============================================================
+
+/**
+ * Ids holding everything that means something inside a PostgreSQL array
+ * literal, which is how that backend sends a list of ids. `a` and `b` beside
+ * `a,b` and `a","b` show an id read as two.
+ */
+const ARRAY_SYNTAX_IDS = [
+  "a",
+  "b",
+  "a,b",
+  'a","b',
+  "{a}",
+  '"quoted"',
+  String.raw`back\slash`,
+  String.raw`trailing\\`,
+  String.raw`\"`,
+  "NULL",
+  "null",
+  " spaced ",
+  "line\nbreak",
+  "it's",
+  "$1",
+  "naïve-数-🙂",
+] as const;
+
+function registerIdListTests(context: IntegrationTestContext): void {
+  describe("Lists of ids", () => {
+    it("reads nodes and edges whose ids hold array syntax", async () => {
+      const store = context.getStore();
+      const requested = [...ARRAY_SYNTAX_IDS, "absent", 'a"', "a"];
+      const expected = [...ARRAY_SYNTAX_IDS, undefined, undefined, "a"];
+
+      for (const id of ARRAY_SYNTAX_IDS)
+        await store.nodes.Person.create({ name: id }, { id: asNodeId(id) });
+      const nodes = await store.nodes.Person.getByIds(
+        requested.map((id) => asNodeId(id)),
+      );
+      const source = requireDefined(nodes[0]);
+      for (const id of ARRAY_SYNTAX_IDS)
+        await store.edges.knows.create(
+          source,
+          source,
+          {},
+          { id: asEdgeId(id) },
+        );
+      const edges = await store.edges.knows.getByIds(
+        requested.map((id) => asEdgeId(id)),
+      );
+
+      expect(nodes.map((node) => node?.id)).toEqual(expected);
+      expect(nodes.map((node) => node?.name)).toEqual(expected);
+      expect(edges.map((edge) => edge?.id)).toEqual(expected);
+    });
+  });
+}
+
+// ============================================================
 // Combined Registration
 // ============================================================
 
@@ -455,4 +523,5 @@ export function registerEdgeCaseIntegrationTests(
   registerBoundaryTests(context);
   registerConcurrencyTests(context);
   registerDuplicateIdentityTests(context);
+  registerIdListTests(context);
 }
