@@ -105,10 +105,10 @@ function acquisitions(
           // The ids travel as the text of one array.
           ids: ids.filter((id) =>
             recorded.params.some(
-              (param) =>
-                typeof param === "string" &&
-                param.startsWith("{") &&
-                param.includes(`"${id}"`),
+              (parameter) =>
+                typeof parameter === "string" &&
+                parameter.startsWith("{") &&
+                parameter.includes(`"${id}"`),
             ),
           ),
         },
