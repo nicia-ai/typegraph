@@ -229,6 +229,13 @@ describe.each(SETUPS)("precompiled $dialect reads", (setup) => {
     expect(compilations).toBe(packed ? 1 : 2);
   });
 
+  it("binds one id as a value, which plans as an equality without statistics", () => {
+    const reads = precompiledReads(setup, compile);
+    const one = compile(reads.buildGetNodes("graph", "Person", ["a"]));
+    expect(one.params).toEqual(["graph", "Person", "a"]);
+    expect(one.sql).not.toContain("ANY(");
+  });
+
   it("keeps no statement for a long id list, and long lists agree", () => {
     const rendered: string[] = [];
     const reads = precompiledReads(setup, (query) => {

@@ -33,10 +33,10 @@ SET LOCAL typegraph.transaction_marker = '<hex>'
 SELECT * FROM "tra_nodes" WHERE "tra_nodes"."graph_id" = $1 AND "tra_nodes"."kind" = $2 AND "tra_nodes"."id" = $3
 ### getNodes: fulfilled
 SET LOCAL typegraph.transaction_marker = '<hex>'
-SELECT * FROM "tra_nodes" WHERE "tra_nodes"."graph_id" = $1 AND "tra_nodes"."kind" = $2 AND "tra_nodes"."id" = ANY($3::text[])
+SELECT * FROM "tra_nodes" WHERE "tra_nodes"."graph_id" = $1 AND "tra_nodes"."kind" = $2 AND "tra_nodes"."id" IN ($3, $4)
 ### lockNodes: fulfilled
 SET LOCAL typegraph.transaction_marker = '<hex>'
-SELECT * FROM "tra_nodes" WHERE "tra_nodes"."graph_id" = $1 AND "tra_nodes"."kind" = $2 AND "tra_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+SELECT * FROM "tra_nodes" WHERE "tra_nodes"."graph_id" = $1 AND "tra_nodes"."kind" = $2 AND "tra_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR KEY SHARE
 ### findNodesByKind: fulfilled
 SET LOCAL typegraph.transaction_marker = '<hex>'
 SELECT * FROM "tra_nodes" WHERE "tra_nodes"."graph_id" = $1 AND "tra_nodes"."kind" = $2 AND "tra_nodes"."deleted_at" IS NULL ORDER BY "tra_nodes"."created_at" DESC, "tra_nodes"."id" DESC
@@ -51,10 +51,10 @@ SET LOCAL typegraph.transaction_marker = '<hex>'
 SELECT * FROM "tra_edges" WHERE "tra_edges"."graph_id" = $1 AND "tra_edges"."id" = $2
 ### getEdges: fulfilled
 SET LOCAL typegraph.transaction_marker = '<hex>'
-SELECT * FROM "tra_edges" WHERE "tra_edges"."graph_id" = $1 AND "tra_edges"."id" = ANY($2::text[])
+SELECT * FROM "tra_edges" WHERE "tra_edges"."graph_id" = $1 AND "tra_edges"."id" IN ($2, $3)
 ### lockEdges: fulfilled
 SET LOCAL typegraph.transaction_marker = '<hex>'
-SELECT * FROM "tra_edges" WHERE "tra_edges"."graph_id" = $1 AND "tra_edges"."id" = ANY($2::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+SELECT * FROM "tra_edges" WHERE "tra_edges"."graph_id" = $1 AND "tra_edges"."id" IN ($2, $3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
 ### countEdgesAtEndpoint: fulfilled
 SET LOCAL typegraph.transaction_marker = '<hex>'
 SELECT COUNT(*) as count FROM "tra_edges" WHERE "tra_edges"."graph_id" = $1 AND "tra_edges"."kind" = $2 AND "tra_edges"."from_kind" = $3 AND "tra_edges"."from_id" = $4 AND "tra_edges"."deleted_at" IS NULL

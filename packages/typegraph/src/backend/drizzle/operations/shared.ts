@@ -55,17 +55,21 @@ const BINDS_TEXT_ARRAYS = {
 } as const satisfies Record<SqlDialect, boolean>;
 
 /**
- * How `dialect` binds `ids`. PostgreSQL takes one parameter, so that a
- * statement has one text and one plan for any number of ids; it plans the
- * same index scan for either form. An untyped caller's nested statement is
- * not text and cannot go into an array.
+ * How `dialect` binds `ids`. PostgreSQL takes one array, so that a statement
+ * has one text for any number of ids; it plans the same index scan for either
+ * form. One id is bound apart: PostgreSQL plans `IN` of one value as an
+ * equality, which finds the id index even on a table without statistics, where
+ * an array of one reads the whole kind. An untyped caller's nested statement
+ * is not text and cannot go into an array.
  */
 export function bindIds(
   ids: readonly string[],
   dialect: SqlDialect,
 ): BoundIds<string> {
   return (
-      BINDS_TEXT_ARRAYS[dialect] && ids.every((id) => typeof id === "string")
+      BINDS_TEXT_ARRAYS[dialect] &&
+        ids.length > 1 &&
+        ids.every((id) => typeof id === "string")
     ) ?
       { textArray: postgresTextArray(ids) }
     : { separate: ids };
