@@ -302,6 +302,7 @@ function recordingOnly(
     createNodes: refuse,
     deleteNodes: refuse,
     createEdge: refuse,
+    readCompareAndSet: refuse,
     reviseNode: refuse,
     reviseEdge: refuse,
     ...expected,
