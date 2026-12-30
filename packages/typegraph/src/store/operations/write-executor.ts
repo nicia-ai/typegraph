@@ -362,7 +362,7 @@ type WriteBoundary =
        * itself, or the capture backend over it for a store with history.
        */
       transactional: OperationEntry;
-      opContext: OperationHookContext;
+      opContext: OperationHookContext | undefined;
     }>;
 
 /**
@@ -370,7 +370,8 @@ type WriteBoundary =
  * it has proved a single durable statement. The transaction owner still
  * acquires all fences, retries and settles a managed attempt. A refused
  * autocommit shape re-enters that same owner inside the original hook pair.
- * Batch callers supply no per-item hooks.
+ * Batch callers supply no per-item hooks, and a set update supplies its own
+ * around the call.
  */
 export function executeWriteProgram<K extends RowWorkKind, Input, T>(
   ctx: HookedWritePlanContext,
@@ -396,20 +397,23 @@ export function executeWriteProgram<K extends RowWorkKind, Input, T>(
         );
   }
   const { entry, transactional, opContext } = boundary;
-  return ctx.withOperationHooks(
-    opContext,
-    () =>
-      enterTransactionWhenRequired(
-        () => body(entry, uncapturedGraphWriteLock(), "none", entry, undefined),
-        () =>
-          runInWriteTransaction(
-            ctx,
-            transactional,
-            body,
-            planTransactionOptions(plan, options),
-          ),
-      ),
-    options?.didWrite,
-    options?.operationFacts,
-  );
+  const run = () =>
+    enterTransactionWhenRequired(
+      () => body(entry, uncapturedGraphWriteLock(), "none", entry, undefined),
+      () =>
+        runInWriteTransaction(
+          ctx,
+          transactional,
+          body,
+          planTransactionOptions(plan, options),
+        ),
+    );
+  return opContext === undefined ? run() : (
+      ctx.withOperationHooks(
+        opContext,
+        run,
+        options?.didWrite,
+        options?.operationFacts,
+      )
+    );
 }

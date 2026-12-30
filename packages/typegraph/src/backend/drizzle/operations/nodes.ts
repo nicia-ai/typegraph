@@ -335,10 +335,7 @@ export function nodeInsertRow(
     ["graph_id", stored.graphId],
     ["kind", stored.kind],
     ["id", stored.id],
-    [
-      "props",
-      stored.props === undefined ? undefined : { json: stored.props },
-    ],
+    ["props", stored.props === undefined ? undefined : { json: stored.props }],
     ["valid_from", stored.lowerBound],
     ["valid_to", stored.validTo],
     ["created_at", stored.timestamp],
@@ -1648,19 +1645,22 @@ export function nodeSetUpdateFragmentsFor(
   );
 }
 
-/** The set update around its request's fragments (see {@link buildUpdateNodeSet}). */
-export function buildNodeSetUpdateStatement(
+type NodeSetSelection = Pick<UpdateNodeSetParams, "candidateIdColumn"> &
+  Pick<CompareAndSetNodeParams | UpdateNodeSetParams, "operation"> &
+  Readonly<Record<"graphId" | "kind", string | SqlFragment>>;
+
+/**
+ * The rows a set update writes: the `WITH` clause its predicate reads, and that
+ * predicate on the nodes table (see {@link buildUpdateNodeSet}).
+ */
+function nodeSetSelection(
   tables: Tables,
   dialect: SqlDialect,
-  params: Pick<UpdateNodeSetParams, "candidateIdColumn"> &
-    Pick<CompareAndSetNodeParams | UpdateNodeSetParams, "operation"> &
-    Readonly<Record<"graphId" | "kind", string | SqlFragment>>,
+  params: NodeSetSelection,
   fragments: NodeSetUpdateFragments,
-  timestamp: string | Placeholder,
-): SQL {
+): Readonly<{ keysCte: SQL; selects: SQL }> {
   const { nodes } = tables;
   const adapter = getDialect(dialect);
-  const patchedProps = toDrizzleSql(fragments.patchedProps, dialect);
   const expectedPredicate =
     fragments.expectations === undefined ?
       sql.empty()
@@ -1740,16 +1740,86 @@ export function buildNodeSetUpdateStatement(
                AND ${qualifiedColumn(selected, nodes.id)} = ${keyId}
             )
     `;
+  return {
+    keysCte,
+    selects: sql`
+      ${nodes.deletedAt} IS NULL
+            ${expectedPredicate}
+            AND ${candidateMatch}
+    `,
+  };
+}
+
+/** The set update around its request's fragments (see {@link buildUpdateNodeSet}). */
+export function buildNodeSetUpdateStatement(
+  tables: Tables,
+  dialect: SqlDialect,
+  params: NodeSetSelection,
+  fragments: NodeSetUpdateFragments,
+  timestamp: string | Placeholder,
+): SQL {
+  const { nodes } = tables;
+  const { keysCte, selects } = nodeSetSelection(
+    tables,
+    dialect,
+    params,
+    fragments,
+  );
   return sql`
     ${keysCte}
     UPDATE ${nodes}
-    SET ${quotedColumn(nodes.props)} = ${patchedProps},
+    SET ${quotedColumn(nodes.props)} = ${toDrizzleSql(fragments.patchedProps, dialect)},
         ${quotedColumn(nodes.updatedAt)} = ${timestamp},
         ${quotedColumn(nodes.version)} = ${quotedColumn(nodes.version)} + 1
-    WHERE ${nodes.deletedAt} IS NULL
-      ${expectedPredicate}
-      AND ${candidateMatch}
+    WHERE ${selects}
     RETURNING *
+  `;
+}
+
+/** The columns a {@link buildCompareAndSetRead} adds to the row it finds. */
+export const COMPARE_AND_SET_FENCE_MATCHED = "tg_fence_matched";
+export const COMPARE_AND_SET_PATCHED_PROPS = "tg_patched_props";
+
+/**
+ * Reads the row a compare-and-set would write and the props it would give it,
+ * locking nothing. The statement always returns one row, whose node columns are
+ * NULL when no row meets the expectations, and which says whether the schema
+ * fence holds.
+ */
+export function buildCompareAndSetRead(
+  tables: Tables,
+  dialect: SqlDialect,
+  params: NodeSetSelection,
+  fragments: NodeSetUpdateFragments,
+  schemaFence: Readonly<
+    Record<keyof SchemaWriteFenceParams, number | string | Placeholder>
+  >,
+): SQL {
+  const { nodes, schemaVersions } = tables;
+  const { keysCte, selects } = nodeSetSelection(
+    tables,
+    dialect,
+    params,
+    fragments,
+  );
+  const found = sql.identifier(
+    statementRelationNames(tables, ["tg_found_node"]).tg_found_node,
+  );
+  return sql`
+    ${keysCte}
+    SELECT ${found}.*, EXISTS (
+      SELECT 1 FROM ${schemaVersions}
+      WHERE ${schemaVersions.graphId} = ${schemaFence.graphId}
+        AND ${schemaVersions.version} = ${schemaFence.expectedVersion}
+        AND ${schemaVersions.isActive} = TRUE
+    ) AS ${sql.identifier(COMPARE_AND_SET_FENCE_MATCHED)}
+    FROM (SELECT 1) AS attempt
+    LEFT JOIN (
+      SELECT ${nodes}.*, ${toDrizzleSql(fragments.patchedProps, dialect)}
+        AS ${sql.identifier(COMPARE_AND_SET_PATCHED_PROPS)}
+      FROM ${nodes}
+      WHERE ${selects}
+    ) AS ${found} ON TRUE
   `;
 }
 
