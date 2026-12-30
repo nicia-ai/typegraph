@@ -46,8 +46,8 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND 
     ["<graph1>","Other","item-dead"]
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" = $4 AND "typegraph_node_uniques"."deleted_at" IS NULL
     ["<graph1>","Item","item_name","item-dead"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
-    ["<graph1>","Item","item-dead"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+    ["<graph1>","Item","{\"item-dead\"}"]
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" = $4 AND "typegraph_node_uniques"."deleted_at" IS NULL
     ["<graph1>","Item","item_name","item-dead"]
 sql INSERT INTO "typegraph_node_uniques" ("graph_id", "node_kind", "constraint_name", "key", "node_id", "concrete_kind", "deleted_at") VALUES ( $1, $2, $3, $4, $5, $6, NULL ) ON CONFLICT ("graph_id", "node_kind", "constraint_name", "key") DO UPDATE SET "node_id" = CASE WHEN "typegraph_node_uniques"."node_id" = $7 AND "typegraph_node_uniques"."concrete_kind" = $8 THEN $9 WHEN "typegraph_node_uniques"."deleted_at" IS NOT NULL THEN $10 ELSE "typegraph_node_uniques"."node_id" END, "concrete_kind" = CASE WHEN "typegraph_node_uniques"."node_id" = $11 AND "typegraph_node_uniques"."concrete_kind" = $12 THEN $13 WHEN "typegraph_node_uniques"."deleted_at" IS NOT NULL THEN $14 ELSE "typegraph_node_uniques"."concrete_kind" END, "deleted_at" = CASE WHEN "typegraph_node_uniques"."node_id" = $15 AND "typegraph_node_uniques"."concrete_kind" = $16 THEN NULL WHEN "typegraph_node_uniques"."deleted_at" IS NOT NULL THEN NULL ELSE "typegraph_node_uniques"."deleted_at" END RETURNING "node_id" as node_id, "concrete_kind" as concrete_kind
@@ -166,8 +166,8 @@ sql ROLLBACK
 sql BEGIN
 sql WITH "schema_fence" AS MATERIALIZED ( SELECT "typegraph_schema_versions"."version" FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."version" = $2 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE ), "graph_write_lock" AS MATERIALIZED ( SELECT pg_advisory_xact_lock(hashtext($3), hashtext($4)) AS "lock_token" FROM "schema_fence" ) SELECT TRUE AS "fence_acquired", current_setting('transaction_isolation') AS "transaction_isolation" FROM "graph_write_lock"
     ["<graph1>",1,"typegraph:recorded-graph-write","<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4)
-    ["<graph1>","Item","bulk-1","bulk-2"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[])
+    ["<graph1>","Item","{\"bulk-1\",\"bulk-2\"}"]
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" IN ($4, $5) AND "typegraph_node_uniques"."deleted_at" IS NULL
     ["<graph1>","Item","item_name","bulk-1","bulk-2"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
@@ -215,8 +215,8 @@ sql ROLLBACK
 sql BEGIN
 sql WITH "schema_fence" AS MATERIALIZED ( SELECT "typegraph_schema_versions"."version" FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."version" = $2 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE ), "graph_write_lock" AS MATERIALIZED ( SELECT pg_advisory_xact_lock(hashtext($3), hashtext($4)) AS "lock_token" FROM "schema_fence" ) SELECT TRUE AS "fence_acquired", current_setting('transaction_isolation') AS "transaction_isolation" FROM "graph_write_lock"
     ["<graph1>",1,"typegraph:recorded-graph-write","<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4)
-    ["<graph1>","Item","bulk-1","bulk-2"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[])
+    ["<graph1>","Item","{\"bulk-1\",\"bulk-2\"}"]
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" IN ($4, $5) AND "typegraph_node_uniques"."deleted_at" IS NULL
     ["<graph1>","Item","item_name","bulk-1","bulk-2"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
@@ -237,8 +237,8 @@ hook start update node:Item item-a
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
-    ["<graph1>","Item","item-a"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+    ["<graph1>","Item","{\"item-a\"}"]
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" = $4 AND "typegraph_node_uniques"."deleted_at" IS NULL
     ["<graph1>","Item","item_name","renamed"]
 sql INSERT INTO "typegraph_node_uniques" ("graph_id", "node_kind", "constraint_name", "key", "node_id", "concrete_kind", "deleted_at") VALUES ( $1, $2, $3, $4, $5, $6, NULL ) ON CONFLICT ("graph_id", "node_kind", "constraint_name", "key") DO UPDATE SET "node_id" = CASE WHEN "typegraph_node_uniques"."node_id" = $7 AND "typegraph_node_uniques"."concrete_kind" = $8 THEN $9 WHEN "typegraph_node_uniques"."deleted_at" IS NOT NULL THEN $10 ELSE "typegraph_node_uniques"."node_id" END, "concrete_kind" = CASE WHEN "typegraph_node_uniques"."node_id" = $11 AND "typegraph_node_uniques"."concrete_kind" = $12 THEN $13 WHEN "typegraph_node_uniques"."deleted_at" IS NOT NULL THEN $14 ELSE "typegraph_node_uniques"."concrete_kind" END, "deleted_at" = CASE WHEN "typegraph_node_uniques"."node_id" = $15 AND "typegraph_node_uniques"."concrete_kind" = $16 THEN NULL WHEN "typegraph_node_uniques"."deleted_at" IS NOT NULL THEN NULL ELSE "typegraph_node_uniques"."deleted_at" END RETURNING "node_id" as node_id, "concrete_kind" as concrete_kind
@@ -256,10 +256,10 @@ hook start update node:Item item-missing
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
-    ["<graph1>","Item","item-missing"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
-    ["<graph1>","Item","item-missing"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+    ["<graph1>","Item","{\"item-missing\"}"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+    ["<graph1>","Item","{\"item-missing\"}"]
 sql ROLLBACK
 hook error update node NodeNotFoundError[NODE_NOT_FOUND]
 => NodeNotFoundError[NODE_NOT_FOUND]
@@ -269,8 +269,8 @@ hook start update node:Item item-a
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
-    ["<graph1>","Item","item-a"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+    ["<graph1>","Item","{\"item-a\"}"]
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" = $4 AND "typegraph_node_uniques"."deleted_at" IS NULL
     ["<graph1>","Item","item_name","renamed"]
 sql INSERT INTO "typegraph_node_uniques" ("graph_id", "node_kind", "constraint_name", "key", "node_id", "concrete_kind", "deleted_at") VALUES ( $1, $2, $3, $4, $5, $6, NULL ) ON CONFLICT ("graph_id", "node_kind", "constraint_name", "key") DO UPDATE SET "node_id" = CASE WHEN "typegraph_node_uniques"."node_id" = $7 AND "typegraph_node_uniques"."concrete_kind" = $8 THEN $9 WHEN "typegraph_node_uniques"."deleted_at" IS NOT NULL THEN $10 ELSE "typegraph_node_uniques"."node_id" END, "concrete_kind" = CASE WHEN "typegraph_node_uniques"."node_id" = $11 AND "typegraph_node_uniques"."concrete_kind" = $12 THEN $13 WHEN "typegraph_node_uniques"."deleted_at" IS NOT NULL THEN $14 ELSE "typegraph_node_uniques"."concrete_kind" END, "deleted_at" = CASE WHEN "typegraph_node_uniques"."node_id" = $15 AND "typegraph_node_uniques"."concrete_kind" = $16 THEN NULL WHEN "typegraph_node_uniques"."deleted_at" IS NOT NULL THEN NULL ELSE "typegraph_node_uniques"."deleted_at" END RETURNING "node_id" as node_id, "concrete_kind" as concrete_kind
@@ -299,8 +299,8 @@ hook start update node:Item item-a
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
-    ["<graph1>","Item","item-a"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+    ["<graph1>","Item","{\"item-a\"}"]
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" = $4 AND "typegraph_node_uniques"."deleted_at" IS NULL
     ["<graph1>","Item","item_name","upserted"]
 sql INSERT INTO "typegraph_node_uniques" ("graph_id", "node_kind", "constraint_name", "key", "node_id", "concrete_kind", "deleted_at") VALUES ( $1, $2, $3, $4, $5, $6, NULL ) ON CONFLICT ("graph_id", "node_kind", "constraint_name", "key") DO UPDATE SET "node_id" = CASE WHEN "typegraph_node_uniques"."node_id" = $7 AND "typegraph_node_uniques"."concrete_kind" = $8 THEN $9 WHEN "typegraph_node_uniques"."deleted_at" IS NOT NULL THEN $10 ELSE "typegraph_node_uniques"."node_id" END, "concrete_kind" = CASE WHEN "typegraph_node_uniques"."node_id" = $11 AND "typegraph_node_uniques"."concrete_kind" = $12 THEN $13 WHEN "typegraph_node_uniques"."deleted_at" IS NOT NULL THEN $14 ELSE "typegraph_node_uniques"."concrete_kind" END, "deleted_at" = CASE WHEN "typegraph_node_uniques"."node_id" = $15 AND "typegraph_node_uniques"."concrete_kind" = $16 THEN NULL WHEN "typegraph_node_uniques"."deleted_at" IS NOT NULL THEN NULL ELSE "typegraph_node_uniques"."deleted_at" END RETURNING "node_id" as node_id, "concrete_kind" as concrete_kind
@@ -335,8 +335,8 @@ hook start update node:Item item-dead
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
-    ["<graph1>","Item","item-dead"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+    ["<graph1>","Item","{\"item-dead\"}"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
     ["<graph1>","Other","item-dead"]
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" = $4 AND "typegraph_node_uniques"."deleted_at" IS NULL
@@ -369,8 +369,8 @@ hook start update node:Item item-a
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
-    ["<graph1>","Item","item-a"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+    ["<graph1>","Item","{\"item-a\"}"]
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" = $4 AND "typegraph_node_uniques"."deleted_at" IS NULL
     ["<graph1>","Item","item_name","upserted"]
 sql INSERT INTO "typegraph_node_uniques" ("graph_id", "node_kind", "constraint_name", "key", "node_id", "concrete_kind", "deleted_at") VALUES ( $1, $2, $3, $4, $5, $6, NULL ) ON CONFLICT ("graph_id", "node_kind", "constraint_name", "key") DO UPDATE SET "node_id" = CASE WHEN "typegraph_node_uniques"."node_id" = $7 AND "typegraph_node_uniques"."concrete_kind" = $8 THEN $9 WHEN "typegraph_node_uniques"."deleted_at" IS NOT NULL THEN $10 ELSE "typegraph_node_uniques"."node_id" END, "concrete_kind" = CASE WHEN "typegraph_node_uniques"."node_id" = $11 AND "typegraph_node_uniques"."concrete_kind" = $12 THEN $13 WHEN "typegraph_node_uniques"."deleted_at" IS NOT NULL THEN $14 ELSE "typegraph_node_uniques"."concrete_kind" END, "deleted_at" = CASE WHEN "typegraph_node_uniques"."node_id" = $15 AND "typegraph_node_uniques"."concrete_kind" = $16 THEN NULL WHEN "typegraph_node_uniques"."deleted_at" IS NOT NULL THEN NULL ELSE "typegraph_node_uniques"."deleted_at" END RETURNING "node_id" as node_id, "concrete_kind" as concrete_kind
@@ -385,18 +385,18 @@ hook end update node:Item item-a written
 
 ### node.bulkUpsertById with a repeated id
 sql BEGIN
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4, $5)
-    ["<graph1>","Item","item-a","item-new","item-a"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[])
+    ["<graph1>","Item","{\"item-a\",\"item-new\",\"item-a\"}"]
 sql WITH "schema_fence" AS MATERIALIZED ( SELECT "typegraph_schema_versions"."version" FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."version" = $2 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE ), "graph_write_lock" AS MATERIALIZED ( SELECT pg_advisory_xact_lock(hashtext($3), hashtext($4)) AS "lock_token" FROM "schema_fence" ) SELECT TRUE AS "fence_acquired", current_setting('transaction_isolation') AS "transaction_isolation" FROM "graph_write_lock"
     ["<graph1>",1,"typegraph:recorded-graph-write","<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3)
-    ["<graph1>","Item","item-new"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[])
+    ["<graph1>","Item","{\"item-new\"}"]
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" IN ($4) AND "typegraph_node_uniques"."deleted_at" IS NULL
     ["<graph1>","Item","item_name","item-new"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
     ["<graph1>","Other","item-new"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
-    ["<graph1>","Item","item-a"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+    ["<graph1>","Item","{\"item-a\"}"]
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" = $4 AND "typegraph_node_uniques"."deleted_at" IS NULL
     ["<graph1>","Item","item_name","item-new"]
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" = $4 AND "typegraph_node_uniques"."deleted_at" IS NULL
@@ -411,8 +411,8 @@ sql INSERT INTO "typegraph_node_uniques" ("graph_id", "node_kind", "constraint_n
     ["<graph1>","Item","item_name","item-new","item-new","Item"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
-    ["<graph1>","Item","item-a"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+    ["<graph1>","Item","{\"item-a\"}"]
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" = $4 AND "typegraph_node_uniques"."deleted_at" IS NULL
     ["<graph1>","Item","item_name","first"]
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" = $4 AND "typegraph_node_uniques"."deleted_at" IS NULL
@@ -425,8 +425,8 @@ sql UPDATE "typegraph_nodes" SET "props" = $1, "updated_at" = $2, "version" = "v
     ["{\"name\":\"first\"}","<timestamp>","<graph1>","Item","item-a",1,"{\"name\":\"item-a\"}"]
 sql UPDATE "typegraph_node_uniques" SET "deleted_at" = $1 WHERE "typegraph_node_uniques"."graph_id" = $2 AND "typegraph_node_uniques"."concrete_kind" = $3 AND "typegraph_node_uniques"."node_id" = $4 AND "typegraph_node_uniques"."deleted_at" IS NULL AND "typegraph_node_uniques"."constraint_name" IN ($5) AND ("typegraph_node_uniques"."constraint_name", "typegraph_node_uniques"."key") NOT IN (VALUES ($6, $7))
     ["<timestamp>","<graph1>","Item","item-a","item_name","item_name","first"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
-    ["<graph1>","Item","item-a"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+    ["<graph1>","Item","{\"item-a\"}"]
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" = $4 AND "typegraph_node_uniques"."deleted_at" IS NULL
     ["<graph1>","Item","item_name","second"]
 sql INSERT INTO "typegraph_node_uniques" ("graph_id", "node_kind", "constraint_name", "key", "node_id", "concrete_kind", "deleted_at") VALUES ( $1, $2, $3, $4, $5, $6, NULL ) ON CONFLICT ("graph_id", "node_kind", "constraint_name", "key") DO UPDATE SET "node_id" = CASE WHEN "typegraph_node_uniques"."node_id" = $7 AND "typegraph_node_uniques"."concrete_kind" = $8 THEN $9 WHEN "typegraph_node_uniques"."deleted_at" IS NOT NULL THEN $10 ELSE "typegraph_node_uniques"."node_id" END, "concrete_kind" = CASE WHEN "typegraph_node_uniques"."node_id" = $11 AND "typegraph_node_uniques"."concrete_kind" = $12 THEN $13 WHEN "typegraph_node_uniques"."deleted_at" IS NOT NULL THEN $14 ELSE "typegraph_node_uniques"."concrete_kind" END, "deleted_at" = CASE WHEN "typegraph_node_uniques"."node_id" = $15 AND "typegraph_node_uniques"."concrete_kind" = $16 THEN NULL WHEN "typegraph_node_uniques"."deleted_at" IS NOT NULL THEN NULL ELSE "typegraph_node_uniques"."deleted_at" END RETURNING "node_id" as node_id, "concrete_kind" as concrete_kind
@@ -440,18 +440,18 @@ sql COMMIT
 
 ### node.bulkUpsertById live and absent ids
 sql BEGIN
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4)
-    ["<graph1>","Item","item-a","item-new"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[])
+    ["<graph1>","Item","{\"item-a\",\"item-new\"}"]
 sql WITH "schema_fence" AS MATERIALIZED ( SELECT "typegraph_schema_versions"."version" FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."version" = $2 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE ), "graph_write_lock" AS MATERIALIZED ( SELECT pg_advisory_xact_lock(hashtext($3), hashtext($4)) AS "lock_token" FROM "schema_fence" ) SELECT TRUE AS "fence_acquired", current_setting('transaction_isolation') AS "transaction_isolation" FROM "graph_write_lock"
     ["<graph1>",1,"typegraph:recorded-graph-write","<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3)
-    ["<graph1>","Item","item-new"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[])
+    ["<graph1>","Item","{\"item-new\"}"]
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" IN ($4) AND "typegraph_node_uniques"."deleted_at" IS NULL
     ["<graph1>","Item","item_name","item-new"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
     ["<graph1>","Other","item-new"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
-    ["<graph1>","Item","item-a"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+    ["<graph1>","Item","{\"item-a\"}"]
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" = $4 AND "typegraph_node_uniques"."deleted_at" IS NULL
     ["<graph1>","Item","item_name","item-new"]
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" = $4 AND "typegraph_node_uniques"."deleted_at" IS NULL
@@ -464,8 +464,8 @@ sql INSERT INTO "typegraph_node_uniques" ("graph_id", "node_kind", "constraint_n
     ["<graph1>","Item","item_name","item-new","item-new","Item"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
-    ["<graph1>","Item","item-a"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+    ["<graph1>","Item","{\"item-a\"}"]
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" = $4 AND "typegraph_node_uniques"."deleted_at" IS NULL
     ["<graph1>","Item","item_name","upserted"]
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" = $4 AND "typegraph_node_uniques"."deleted_at" IS NULL
@@ -483,14 +483,14 @@ sql COMMIT
 sql BEGIN
 sql WITH "schema_fence" AS MATERIALIZED ( SELECT "typegraph_schema_versions"."version" FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."version" = $2 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE ), "graph_write_lock" AS MATERIALIZED ( SELECT pg_advisory_xact_lock(hashtext($3), hashtext($4)) AS "lock_token" FROM "schema_fence" ) SELECT TRUE AS "fence_acquired", current_setting('transaction_isolation') AS "transaction_isolation" FROM "graph_write_lock"
     ["<graph1>",1,"typegraph:recorded-graph-write","<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
-    ["<graph1>","Item","item-a","item-new"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
-    ["<graph1>","Item","item-new"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+    ["<graph1>","Item","{\"item-a\",\"item-new\"}"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+    ["<graph1>","Item","{\"item-new\"}"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3)
-    ["<graph1>","Item","item-new"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[])
+    ["<graph1>","Item","{\"item-new\"}"]
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" IN ($4) AND "typegraph_node_uniques"."deleted_at" IS NULL
     ["<graph1>","Item","item_name","item-new"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
@@ -507,8 +507,8 @@ sql INSERT INTO "typegraph_node_uniques" ("graph_id", "node_kind", "constraint_n
     ["<graph1>","Item","item_name","item-new","item-new","Item"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
-    ["<graph1>","Item","item-a"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+    ["<graph1>","Item","{\"item-a\"}"]
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" = $4 AND "typegraph_node_uniques"."deleted_at" IS NULL
     ["<graph1>","Item","item_name","replaced"]
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" = $4 AND "typegraph_node_uniques"."deleted_at" IS NULL
@@ -589,8 +589,8 @@ hook start delete node:Item item-c
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR UPDATE
-    ["<graph1>","Item","item-c"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR UPDATE
+    ["<graph1>","Item","{\"item-c\"}"]
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."deleted_at" IS NULL AND "typegraph_edges"."from_kind" = $2 AND "typegraph_edges"."from_id" = $3 UNION ALL SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $4 AND "typegraph_edges"."deleted_at" IS NULL AND "typegraph_edges"."to_kind" = $5 AND "typegraph_edges"."to_id" = $6 AND NOT ( "typegraph_edges"."from_kind" = $7 AND "typegraph_edges"."from_id" = $8 )
     ["<graph1>","Item","item-c","<graph1>","Item","item-c","Item","item-c"]
 sql UPDATE "typegraph_nodes" SET "deleted_at" = $1 WHERE "typegraph_nodes"."graph_id" = $2 AND "typegraph_nodes"."kind" = $3 AND "typegraph_nodes"."id" = $4 AND "typegraph_nodes"."deleted_at" IS NULL
@@ -613,8 +613,8 @@ hook start delete node:Item item-a
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR UPDATE
-    ["<graph1>","Item","item-a"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR UPDATE
+    ["<graph1>","Item","{\"item-a\"}"]
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."deleted_at" IS NULL AND "typegraph_edges"."from_kind" = $2 AND "typegraph_edges"."from_id" = $3 UNION ALL SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $4 AND "typegraph_edges"."deleted_at" IS NULL AND "typegraph_edges"."to_kind" = $5 AND "typegraph_edges"."to_id" = $6 AND NOT ( "typegraph_edges"."from_kind" = $7 AND "typegraph_edges"."from_id" = $8 )
     ["<graph1>","Item","item-a","<graph1>","Item","item-a","Item","item-a"]
 sql ROLLBACK
@@ -625,8 +625,8 @@ hook error delete node RestrictedDeleteError[RESTRICTED_DELETE]
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR UPDATE
-    ["<graph1>","Item","item-c","item-missing"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR UPDATE
+    ["<graph1>","Item","{\"item-c\",\"item-missing\"}"]
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."deleted_at" IS NULL AND "typegraph_edges"."from_kind" = $2 AND "typegraph_edges"."from_id" = $3 UNION ALL SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $4 AND "typegraph_edges"."deleted_at" IS NULL AND "typegraph_edges"."to_kind" = $5 AND "typegraph_edges"."to_id" = $6 AND NOT ( "typegraph_edges"."from_kind" = $7 AND "typegraph_edges"."from_id" = $8 )
     ["<graph1>","Item","item-c","<graph1>","Item","item-c","Item","item-c"]
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."deleted_at" IS NULL AND "typegraph_edges"."from_kind" = $2 AND "typegraph_edges"."from_id" = $3 UNION ALL SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $4 AND "typegraph_edges"."deleted_at" IS NULL AND "typegraph_edges"."to_kind" = $5 AND "typegraph_edges"."to_id" = $6 AND NOT ( "typegraph_edges"."from_kind" = $7 AND "typegraph_edges"."from_id" = $8 )
@@ -642,8 +642,8 @@ sql COMMIT
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR UPDATE
-    ["<graph1>","Item","item-dead","item-missing"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR UPDATE
+    ["<graph1>","Item","{\"item-dead\",\"item-missing\"}"]
 sql COMMIT
 => ok
 
@@ -654,8 +654,8 @@ hook start delete node:Item item-c
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR UPDATE
-    ["<graph1>","Item","item-c"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR UPDATE
+    ["<graph1>","Item","{\"item-c\"}"]
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."deleted_at" IS NULL AND "typegraph_edges"."from_kind" = $2 AND "typegraph_edges"."from_id" = $3 UNION ALL SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $4 AND "typegraph_edges"."deleted_at" IS NULL AND "typegraph_edges"."to_kind" = $5 AND "typegraph_edges"."to_id" = $6 AND NOT ( "typegraph_edges"."from_kind" = $7 AND "typegraph_edges"."from_id" = $8 )
     ["<graph1>","Item","item-c","<graph1>","Item","item-c","Item","item-c"]
 sql SELECT graph_id AS "graphId", logical_name AS "logicalName", owner, table_name AS "tableName", signature, materialized_at AS "materializedAt", last_attempted_at AS "lastAttemptedAt", last_error AS "lastError" FROM "typegraph_contribution_materializations" WHERE graph_id IN ($1, $2)
@@ -675,13 +675,13 @@ hook end delete node:Item item-c unknown
 => ok
 
 ### node.bulkHardDelete
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4)
-    ["<graph1>","Item","item-c","item-missing"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[])
+    ["<graph1>","Item","{\"item-c\",\"item-missing\"}"]
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR UPDATE
-    ["<graph1>","Item","item-c","item-missing"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR UPDATE
+    ["<graph1>","Item","{\"item-c\",\"item-missing\"}"]
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND ( ("typegraph_edges"."from_kind" = $2 AND "typegraph_edges"."from_id" IN ($3)) OR ("typegraph_edges"."to_kind" = $4 AND "typegraph_edges"."to_id" IN ($5)) ) AND "typegraph_edges"."deleted_at" IS NULL
     ["<graph1>","Item","item-c","Item","item-c"]
 sql SELECT graph_id AS "graphId", logical_name AS "logicalName", owner, table_name AS "tableName", signature, materialized_at AS "materializedAt", last_attempted_at AS "lastAttemptedAt", last_error AS "lastError" FROM "typegraph_contribution_materializations" WHERE graph_id IN ($1, $2)
@@ -700,13 +700,13 @@ sql COMMIT
 => ok
 
 ### node.bulkHardDelete with a live edge and a tombstone
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4)
-    ["<graph1>","Item","item-a","item-dead"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[])
+    ["<graph1>","Item","{\"item-a\",\"item-dead\"}"]
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR UPDATE
-    ["<graph1>","Item","item-a","item-dead"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR UPDATE
+    ["<graph1>","Item","{\"item-a\",\"item-dead\"}"]
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND ( ("typegraph_edges"."from_kind" = $2 AND "typegraph_edges"."from_id" IN ($3, $4)) OR ("typegraph_edges"."to_kind" = $5 AND "typegraph_edges"."to_id" IN ($6, $7)) ) AND "typegraph_edges"."deleted_at" IS NULL
     ["<graph1>","Item","item-a","item-dead","Item","item-a","item-dead"]
 sql ROLLBACK
@@ -768,8 +768,8 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND 
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
-    ["<graph1>","Item","item-a"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+    ["<graph1>","Item","{\"item-a\"}"]
 sql UPDATE "typegraph_nodes" SET "props" = $1, "updated_at" = $2, "version" = "version" + 1 WHERE "typegraph_nodes"."graph_id" = $3 AND "typegraph_nodes"."kind" = $4 AND "typegraph_nodes"."id" = $5 AND "typegraph_nodes"."version" = $6 AND "typegraph_nodes"."props" = CAST($7 AS jsonb) AND "typegraph_nodes"."deleted_at" IS NULL RETURNING *
     ["{\"name\":\"item-a\"}","<timestamp>","<graph1>","Item","item-a",1,"{\"name\":\"item-a\"}"]
 sql COMMIT
@@ -783,8 +783,8 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND 
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
-    ["<graph1>","Item","item-a"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+    ["<graph1>","Item","{\"item-a\"}"]
 sql UPDATE "typegraph_nodes" SET "props" = $1, "updated_at" = $2, "version" = "version" + 1 WHERE "typegraph_nodes"."graph_id" = $3 AND "typegraph_nodes"."kind" = $4 AND "typegraph_nodes"."id" = $5 AND "typegraph_nodes"."version" = $6 AND "typegraph_nodes"."props" = CAST($7 AS jsonb) AND "typegraph_nodes"."deleted_at" IS NULL RETURNING *
     ["{\"name\":\"item-a\"}","<timestamp>","<graph1>","Item","item-a",1,"{\"name\":\"item-a\"}"]
 sql COMMIT
@@ -800,8 +800,8 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND 
     ["<graph1>","Item","item-dead"]
 sql WITH "schema_fence" AS MATERIALIZED ( SELECT "typegraph_schema_versions"."version" FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."version" = $2 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE ), "graph_write_lock" AS MATERIALIZED ( SELECT pg_advisory_xact_lock(hashtext($3), hashtext($4)) AS "lock_token" FROM "schema_fence" ) SELECT TRUE AS "fence_acquired", current_setting('transaction_isolation') AS "transaction_isolation" FROM "graph_write_lock"
     ["<graph1>",1,"typegraph:recorded-graph-write","<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
-    ["<graph1>","Item","item-a","item-dead"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+    ["<graph1>","Item","{\"item-a\",\"item-dead\"}"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
     ["<graph1>","Item","item-a"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
@@ -814,14 +814,14 @@ sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph
     ["<graph1>","Item","item_name","fresh"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
-    ["<graph1>","Item","item-a"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+    ["<graph1>","Item","{\"item-a\"}"]
 sql UPDATE "typegraph_nodes" SET "props" = $1, "updated_at" = $2, "version" = "version" + 1 WHERE "typegraph_nodes"."graph_id" = $3 AND "typegraph_nodes"."kind" = $4 AND "typegraph_nodes"."id" = $5 AND "typegraph_nodes"."version" = $6 AND "typegraph_nodes"."props" = CAST($7 AS jsonb) AND "typegraph_nodes"."deleted_at" IS NULL RETURNING *
     ["{\"name\":\"item-a\"}","<timestamp>","<graph1>","Item","item-a",1,"{\"name\":\"item-a\"}"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
-    ["<graph1>","Item","item-dead"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+    ["<graph1>","Item","{\"item-dead\"}"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
     ["<graph1>","Other","item-dead"]
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" = $4 AND "typegraph_node_uniques"."deleted_at" IS NULL
@@ -857,8 +857,8 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND 
     ["<graph1>","Item","item-dead"]
 sql WITH "schema_fence" AS MATERIALIZED ( SELECT "typegraph_schema_versions"."version" FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."version" = $2 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE ), "graph_write_lock" AS MATERIALIZED ( SELECT pg_advisory_xact_lock(hashtext($3), hashtext($4)) AS "lock_token" FROM "schema_fence" ) SELECT TRUE AS "fence_acquired", current_setting('transaction_isolation') AS "transaction_isolation" FROM "graph_write_lock"
     ["<graph1>",1,"typegraph:recorded-graph-write","<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
-    ["<graph1>","Item","item-a","item-dead"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+    ["<graph1>","Item","{\"item-a\",\"item-dead\"}"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
     ["<graph1>","Item","item-a"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
@@ -871,14 +871,14 @@ sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph
     ["<graph1>","Item","item_name","fresh"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
-    ["<graph1>","Item","item-a"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+    ["<graph1>","Item","{\"item-a\"}"]
 sql UPDATE "typegraph_nodes" SET "props" = $1, "updated_at" = $2, "version" = "version" + 1 WHERE "typegraph_nodes"."graph_id" = $3 AND "typegraph_nodes"."kind" = $4 AND "typegraph_nodes"."id" = $5 AND "typegraph_nodes"."version" = $6 AND "typegraph_nodes"."props" = CAST($7 AS jsonb) AND "typegraph_nodes"."deleted_at" IS NULL RETURNING *
     ["{\"name\":\"item-a\"}","<timestamp>","<graph1>","Item","item-a",1,"{\"name\":\"item-a\"}"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
-    ["<graph1>","Item","item-dead"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+    ["<graph1>","Item","{\"item-dead\"}"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
     ["<graph1>","Other","item-dead"]
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" = $4 AND "typegraph_node_uniques"."deleted_at" IS NULL
@@ -929,8 +929,8 @@ hook start create edge:link link-dead
 sql BEGIN
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = $2
     ["<graph1>","link-dead"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
-    ["<graph1>","Item","item-a","item-c"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+    ["<graph1>","Item","{\"item-a\",\"item-c\"}"]
 sql ROLLBACK
 hook error create edge ValidationError[VALIDATION_ERROR]
 => ValidationError[VALIDATION_ERROR]
@@ -940,8 +940,8 @@ hook start create edge:link link-live
 sql BEGIN
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = $2
     ["<graph1>","link-live"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
-    ["<graph1>","Item","item-b","item-c"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+    ["<graph1>","Item","{\"item-b\",\"item-c\"}"]
 sql ROLLBACK
 hook error create edge ValidationError[VALIDATION_ERROR]
 => ValidationError[VALIDATION_ERROR]
@@ -992,8 +992,8 @@ sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions".
     ["<graph1>"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
-    ["<graph1>","Item","item-c","item-missing"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+    ["<graph1>","Item","{\"item-c\",\"item-missing\"}"]
 sql ROLLBACK
 hook error create edge EndpointNotFoundError[ENDPOINT_NOT_FOUND]
 => EndpointNotFoundError[ENDPOINT_NOT_FOUND]
@@ -1007,8 +1007,8 @@ sql SELECT * FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions".
     ["<graph1>"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
-    ["<graph1>","Item","item-c","item-dead"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+    ["<graph1>","Item","{\"item-c\",\"item-dead\"}"]
 sql ROLLBACK
 hook error create edge EndpointNotFoundError[ENDPOINT_NOT_FOUND]
 => EndpointNotFoundError[ENDPOINT_NOT_FOUND]
@@ -1030,8 +1030,8 @@ hook error create edge StaleVersionError[STALE_SCHEMA_VERSION]
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
-    ["<graph1>","Item","item-b","item-c"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+    ["<graph1>","Item","{\"item-b\",\"item-c\"}"]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, $9, NULL, $10, $11), ($12, $13, $14, $15, $16, $17, $18, $19, NULL, NULL, $20, NULL, $21, $22) RETURNING *
     ["<graph1>","<id1>","link","Item","item-c","Item","item-b","{\"label\":\"bulk-1\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","<id2>","link","Item","item-b","Item","item-c","{\"label\":\"bulk-2\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql COMMIT
@@ -1041,8 +1041,8 @@ sql COMMIT
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
-    ["<graph1>","Item","item-b","item-c"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+    ["<graph1>","Item","{\"item-b\",\"item-c\"}"]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, $9, NULL, $10, $11), ($12, $13, $14, $15, $16, $17, $18, $19, NULL, NULL, $20, NULL, $21, $22) RETURNING *
     ["<graph1>","link-live","link","Item","item-c","Item","item-b","{\"label\":\"bulk-1\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","<id1>","link","Item","item-b","Item","item-c","{\"label\":\"bulk-2\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql ROLLBACK
@@ -1052,8 +1052,8 @@ sql ROLLBACK
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
-    ["<graph1>","Item","item-b","item-c"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+    ["<graph1>","Item","{\"item-b\",\"item-c\"}"]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, $9, NULL, $10, $11), ($12, $13, $14, $15, $16, $17, $18, $19, NULL, NULL, $20, NULL, $21, $22)
     ["<graph1>","<id1>","link","Item","item-c","Item","item-b","{\"label\":\"bulk-1\"}","<timestamp>","<timestamp>","<timestamp>","<graph1>","<id2>","link","Item","item-b","Item","item-c","{\"label\":\"bulk-2\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql COMMIT
@@ -1066,8 +1066,8 @@ hook start update edge:link link-live
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" IN ($2) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
-    ["<graph1>","link-live"]
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = ANY($2::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+    ["<graph1>","{\"link-live\"}"]
 sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2 WHERE "typegraph_edges"."graph_id" = $3 AND "typegraph_edges"."id" = $4 AND "typegraph_edges"."kind" = $5 AND "typegraph_edges"."deleted_at" IS NULL RETURNING *
     ["{\"label\":\"renamed\"}","<timestamp>","<graph1>","link-live","link"]
 sql COMMIT
@@ -1107,24 +1107,24 @@ hook error update edge StaleVersionError[STALE_SCHEMA_VERSION]
 
 ### edge.bulkUpsertById with a repeated id
 sql BEGIN
-sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" IN ($2, $3, $4)
-    ["<graph1>","link-live","link-new","link-live"]
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = ANY($2::text[])
+    ["<graph1>","{\"link-live\",\"link-new\",\"link-live\"}"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
-    ["<graph1>","Item","item-b","item-c"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+    ["<graph1>","Item","{\"item-b\",\"item-c\"}"]
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = $2
     ["<graph1>","link-new"]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, $9, NULL, $10, $11) RETURNING *
     ["<graph1>","link-new","link","Item","item-c","Item","item-b","{\"label\":\"new\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" IN ($2) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
-    ["<graph1>","link-live"]
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = ANY($2::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+    ["<graph1>","{\"link-live\"}"]
 sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2 WHERE "typegraph_edges"."graph_id" = $3 AND "typegraph_edges"."id" = $4 AND "typegraph_edges"."kind" = $5 AND "typegraph_edges"."from_kind" = $6 AND "typegraph_edges"."from_id" = $7 AND "typegraph_edges"."to_kind" = $8 AND "typegraph_edges"."to_id" = $9 AND "typegraph_edges"."deleted_at" IS NULL RETURNING *
     ["{\"label\":\"first\"}","<timestamp>","<graph1>","link-live","link","Item","item-a","Item","item-b"]
-sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" IN ($2) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
-    ["<graph1>","link-live"]
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = ANY($2::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+    ["<graph1>","{\"link-live\"}"]
 sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2 WHERE "typegraph_edges"."graph_id" = $3 AND "typegraph_edges"."id" = $4 AND "typegraph_edges"."kind" = $5 AND "typegraph_edges"."from_kind" = $6 AND "typegraph_edges"."from_id" = $7 AND "typegraph_edges"."to_kind" = $8 AND "typegraph_edges"."to_id" = $9 AND "typegraph_edges"."deleted_at" IS NULL RETURNING *
     ["{\"label\":\"second\"}","<timestamp>","<graph1>","link-live","link","Item","item-a","Item","item-b"]
 sql COMMIT
@@ -1132,8 +1132,8 @@ sql COMMIT
 
 ### edge.bulkUpsertById live and absent ids
 sql BEGIN
-sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" IN ($2, $3)
-    ["<graph1>","link-live","link-new"]
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = ANY($2::text[])
+    ["<graph1>","{\"link-live\",\"link-new\"}"]
 sql SAVEPOINT typegraph_atomic_program
 sql WITH "schema_fence" AS MATERIALIZED ( SELECT "typegraph_schema_versions"."graph_id" AS "graph_id", "typegraph_schema_versions"."version", CAST($1 AS timestamp with time zone) AS "ts" FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $2 AND "typegraph_schema_versions"."version" = $3 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE ), "locked_endpoints" AS MATERIALIZED ( SELECT "locked"."graph_id", "locked"."kind", "locked"."id" FROM "schema_fence" CROSS JOIN ( SELECT "listed"."kind", "listed"."id" FROM unnest( CAST($4 AS text[]), CAST($5 AS text[]) ) WITH ORDINALITY AS "listed"("kind", "id", "ord") LIMIT 2 ) AS "ek" CROSS JOIN LATERAL ( SELECT "endpoint"."graph_id" AS "graph_id", "endpoint"."kind" AS "kind", "endpoint"."id" AS "id" FROM "typegraph_nodes" AS "endpoint" WHERE "endpoint"."graph_id" = "schema_fence"."graph_id" AND "endpoint"."kind" = "ek"."kind" AND "endpoint"."id" = "ek"."id" AND "endpoint"."deleted_at" IS NULL FOR KEY SHARE OF "endpoint" ) AS "locked" ) , "input_rows" ("id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props") AS ( VALUES (CAST($6 AS text), CAST($7 AS text), CAST($8 AS text), CAST($9 AS text), CAST($10 AS text), CAST($11 AS text), CAST($12 AS jsonb)) ) INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") SELECT "schema_fence"."graph_id", "input_rows"."id", "input_rows"."kind", "input_rows"."from_kind", "input_rows"."from_id", "input_rows"."to_kind", "input_rows"."to_id", "input_rows"."props", CAST(NULL AS text), CAST(NULL AS text), "schema_fence"."ts", CAST(NULL AS timestamp with time zone), "schema_fence"."ts", "schema_fence"."ts" FROM "input_rows" CROSS JOIN "schema_fence" WHERE ( (SELECT COUNT(*) FROM "locked_endpoints") = 2 OR ( EXISTS ( SELECT 1 FROM "locked_endpoints" AS "from_node" WHERE "from_node"."graph_id" = "schema_fence"."graph_id" AND "from_node"."kind" = "input_rows"."from_kind" AND "from_node"."id" = "input_rows"."from_id" ) AND EXISTS ( SELECT 1 FROM "locked_endpoints" AS "to_node" WHERE "to_node"."graph_id" = "schema_fence"."graph_id" AND "to_node"."kind" = "input_rows"."to_kind" AND "to_node"."id" = "input_rows"."to_id" ) ) ) UNION ALL ( SELECT "schema_fence"."graph_id", CAST(NULL AS text), "input_rows"."kind", "input_rows"."from_kind", "input_rows"."from_id", "input_rows"."to_kind", "input_rows"."to_id", "input_rows"."props", CAST(NULL AS text), CAST(NULL AS text), "schema_fence"."ts", CAST(NULL AS timestamp with time zone), "schema_fence"."ts", "schema_fence"."ts" FROM "input_rows" CROSS JOIN "schema_fence" WHERE (SELECT COUNT(*) FROM "locked_endpoints") < 2 LIMIT 1 ) RETURNING *
     ["<timestamp>","<graph1>",1,"{\"Item\",\"Item\"}","{\"item-b\",\"item-c\"}","link-new","link","Item","item-c","Item","item-b","{\"label\":\"new\"}"]
@@ -1168,8 +1168,8 @@ hook end delete edge:link link-live unknown
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" IN ($2, $3)
-    ["<graph1>","link-live","link-dead"]
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = ANY($2::text[])
+    ["<graph1>","{\"link-live\",\"link-dead\"}"]
 sql UPDATE "typegraph_edges" SET "deleted_at" = $1 WHERE "typegraph_edges"."graph_id" = $2 AND "typegraph_edges"."id" IN ($3) AND "typegraph_edges"."kind" = $4 AND "typegraph_edges"."deleted_at" IS NULL
     ["<timestamp>","<graph1>","link-live","link"]
 sql COMMIT
@@ -1179,8 +1179,8 @@ sql COMMIT
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" IN ($2, $3)
-    ["<graph1>","link-dead","link-missing"]
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = ANY($2::text[])
+    ["<graph1>","{\"link-dead\",\"link-missing\"}"]
 sql COMMIT
 => ok
 
@@ -1201,8 +1201,8 @@ hook end delete edge:link link-live unknown
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" IN ($2, $3, $4)
-    ["<graph1>","link-live","link-dead","link-missing"]
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = ANY($2::text[])
+    ["<graph1>","{\"link-live\",\"link-dead\",\"link-missing\"}"]
 sql DELETE FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" IN ($2, $3) AND "typegraph_edges"."kind" = $4 RETURNING "typegraph_edges"."id"
     ["<graph1>","link-live","link-dead","link"]
 sql COMMIT
@@ -1254,8 +1254,8 @@ sql WITH requested_endpoints(endpoint_kind, endpoint_id, opposite_kind, opposite
     ["Item","item-a","Item","item-b","Item","item-c","Item","item-b","<graph1>","link"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
-    ["<graph1>","Item","item-b","item-c"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+    ["<graph1>","Item","{\"item-b\",\"item-c\"}"]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, $9, NULL, $10, $11) RETURNING *
     ["<graph1>","<id1>","link","Item","item-c","Item","item-b","{\"label\":\"fresh\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql COMMIT
@@ -1288,8 +1288,8 @@ sql COMMIT
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" IN ($2) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
-    ["<graph1>","link-live"]
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = ANY($2::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+    ["<graph1>","{\"link-live\"}"]
 sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2 WHERE "typegraph_edges"."graph_id" = $3 AND "typegraph_edges"."id" = $4 AND "typegraph_edges"."kind" = $5 AND "typegraph_edges"."from_kind" = $6 AND "typegraph_edges"."from_id" = $7 AND "typegraph_edges"."to_kind" = $8 AND "typegraph_edges"."to_id" = $9 AND "typegraph_edges"."deleted_at" IS NULL RETURNING *
     ["{\"label\":\"renamed\"}","<timestamp>","<graph1>","link-live","link","Item","item-a","Item","item-b"]
 sql COMMIT
@@ -1306,8 +1306,8 @@ sql COMMIT
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" IN ($2) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
-    ["<graph1>","link-live"]
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = ANY($2::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+    ["<graph1>","{\"link-live\"}"]
 sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2 WHERE "typegraph_edges"."graph_id" = $3 AND "typegraph_edges"."id" = $4 AND "typegraph_edges"."kind" = $5 AND "typegraph_edges"."from_kind" = $6 AND "typegraph_edges"."from_id" = $7 AND "typegraph_edges"."to_kind" = $8 AND "typegraph_edges"."to_id" = $9 AND "typegraph_edges"."deleted_at" IS NULL RETURNING *
     ["{\"label\":\"renamed\"}","<timestamp>","<graph1>","link-live","link","Item","item-a","Item","item-b"]
 sql COMMIT
@@ -1324,8 +1324,8 @@ sql COMMIT
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" IN ($2) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
-    ["<graph1>","link-live"]
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = ANY($2::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+    ["<graph1>","{\"link-live\"}"]
 sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2 WHERE "typegraph_edges"."graph_id" = $3 AND "typegraph_edges"."id" = $4 AND "typegraph_edges"."kind" = $5 AND "typegraph_edges"."from_kind" = $6 AND "typegraph_edges"."from_id" = $7 AND "typegraph_edges"."to_kind" = $8 AND "typegraph_edges"."to_id" = $9 AND "typegraph_edges"."deleted_at" IS NULL RETURNING *
     ["{\"label\":\"live\"}","<timestamp>","<graph1>","link-live","link","Item","item-a","Item","item-b"]
 sql COMMIT
@@ -1360,8 +1360,8 @@ sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_sche
     ["<graph1>"]
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = $2
     ["<graph1>","link-dead"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
-    ["<graph1>","Item","item-a","item-c"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+    ["<graph1>","Item","{\"item-a\",\"item-c\"}"]
 sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2, "deleted_at" = NULL WHERE "typegraph_edges"."graph_id" = $3 AND "typegraph_edges"."id" = $4 AND "typegraph_edges"."kind" = $5 AND "typegraph_edges"."from_kind" = $6 AND "typegraph_edges"."from_id" = $7 AND "typegraph_edges"."to_kind" = $8 AND "typegraph_edges"."to_id" = $9 AND "typegraph_edges"."props" = CAST($10 AS jsonb) RETURNING *
     ["{\"label\":\"dead\"}","<timestamp>","<graph1>","link-dead","link","Item","item-c","Item","item-a","{\"label\":\"dead\"}"]
 sql COMMIT
@@ -1380,8 +1380,8 @@ sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_sche
     ["<graph1>"]
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = $2
     ["<graph1>","link-dead"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
-    ["<graph1>","Item","item-a","item-c"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+    ["<graph1>","Item","{\"item-a\",\"item-c\"}"]
 sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2, "deleted_at" = NULL WHERE "typegraph_edges"."graph_id" = $3 AND "typegraph_edges"."id" = $4 AND "typegraph_edges"."kind" = $5 AND "typegraph_edges"."from_kind" = $6 AND "typegraph_edges"."from_id" = $7 AND "typegraph_edges"."to_kind" = $8 AND "typegraph_edges"."to_id" = $9 AND "typegraph_edges"."props" = CAST($10 AS jsonb) RETURNING *
     ["{\"label\":\"dead\"}","<timestamp>","<graph1>","link-dead","link","Item","item-c","Item","item-a","{\"label\":\"dead\"}"]
 sql COMMIT
@@ -1395,18 +1395,18 @@ sql WITH requested_endpoints(endpoint_kind, endpoint_id, opposite_kind, opposite
     ["Item","item-a","Item","item-b","Item","item-c","Item","item-a","Item","item-c","Item","item-b","<graph1>","link"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
-    ["<graph1>","Item","item-b","item-c"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
-    ["<graph1>","Item","item-a","item-c"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+    ["<graph1>","Item","{\"item-b\",\"item-c\"}"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+    ["<graph1>","Item","{\"item-a\",\"item-c\"}"]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, $9, NULL, $10, $11) RETURNING *
     ["<graph1>","<id1>","link","Item","item-c","Item","item-b","{\"label\":\"fresh\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" IN ($2, $3)
-    ["<graph1>","link-live","link-dead"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
-    ["<graph1>","Item","item-a","item-c"]
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = ANY($2::text[])
+    ["<graph1>","{\"link-live\",\"link-dead\"}"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+    ["<graph1>","Item","{\"item-a\",\"item-c\"}"]
 sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2 WHERE "typegraph_edges"."graph_id" = $3 AND "typegraph_edges"."id" = $4 AND "typegraph_edges"."kind" = $5 AND "typegraph_edges"."from_kind" = $6 AND "typegraph_edges"."from_id" = $7 AND "typegraph_edges"."to_kind" = $8 AND "typegraph_edges"."to_id" = $9 AND "typegraph_edges"."props" = CAST($10 AS jsonb) AND "typegraph_edges"."deleted_at" IS NULL RETURNING *
     ["{\"label\":\"live\"}","<timestamp>","<graph1>","link-live","link","Item","item-a","Item","item-b","{\"label\":\"live\"}"]
 sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2, "deleted_at" = NULL WHERE "typegraph_edges"."graph_id" = $3 AND "typegraph_edges"."id" = $4 AND "typegraph_edges"."kind" = $5 AND "typegraph_edges"."from_kind" = $6 AND "typegraph_edges"."from_id" = $7 AND "typegraph_edges"."to_kind" = $8 AND "typegraph_edges"."to_id" = $9 AND "typegraph_edges"."props" = CAST($10 AS jsonb) RETURNING *
@@ -1422,10 +1422,10 @@ sql WITH requested_endpoints(endpoint_kind, endpoint_id, opposite_kind, opposite
     ["Item","item-a","Item","item-b","Item","item-c","Item","item-a","Item","item-c","Item","item-b","<graph1>","link"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
-    ["<graph1>","Item","item-b","item-c"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
-    ["<graph1>","Item","item-a","item-c"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+    ["<graph1>","Item","{\"item-b\",\"item-c\"}"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+    ["<graph1>","Item","{\"item-a\",\"item-c\"}"]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, $9, NULL, $10, $11) RETURNING *
     ["<graph1>","<id1>","link","Item","item-c","Item","item-b","{\"label\":\"fresh\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
@@ -1434,8 +1434,8 @@ sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_sche
     ["<graph1>"]
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = $2
     ["<graph1>","link-dead"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
-    ["<graph1>","Item","item-a","item-c"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+    ["<graph1>","Item","{\"item-a\",\"item-c\"}"]
 sql UPDATE "typegraph_edges" SET "props" = $1, "updated_at" = $2, "deleted_at" = NULL WHERE "typegraph_edges"."graph_id" = $3 AND "typegraph_edges"."id" = $4 AND "typegraph_edges"."kind" = $5 AND "typegraph_edges"."from_kind" = $6 AND "typegraph_edges"."from_id" = $7 AND "typegraph_edges"."to_kind" = $8 AND "typegraph_edges"."to_id" = $9 AND "typegraph_edges"."props" = CAST($10 AS jsonb) RETURNING *
     ["{\"label\":\"dead\"}","<timestamp>","<graph1>","link-dead","link","Item","item-c","Item","item-a","{\"label\":\"dead\"}"]
 sql COMMIT
@@ -1445,8 +1445,8 @@ sql COMMIT
 sql BEGIN
 sql SELECT "typegraph_schema_versions"."version" AS version FROM "typegraph_schema_versions" WHERE "typegraph_schema_versions"."graph_id" = $1 AND "typegraph_schema_versions"."is_active" = TRUE FOR SHARE
     ["<graph1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4)
-    ["<graph1>","Item","item-imported","item-a"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[])
+    ["<graph1>","Item","{\"item-imported\",\"item-a\"}"]
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" IN ($4, $5) AND "typegraph_node_uniques"."deleted_at" IS NULL
     ["<graph1>","Item","item_name","imported","item-a"]
 sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = $3
@@ -1457,10 +1457,10 @@ sql INSERT INTO "typegraph_nodes" ("graph_id", "kind", "id", "props", "version",
     ["<graph1>","Item","item-imported","{\"name\":\"imported\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql INSERT INTO "typegraph_node_uniques" ("graph_id", "node_kind", "constraint_name", "key", "node_id", "concrete_kind", "deleted_at") VALUES ($1, $2, $3, $4, $5, $6, NULL) ON CONFLICT ("graph_id", "node_kind", "constraint_name", "key") DO UPDATE SET "node_id" = CASE WHEN "typegraph_node_uniques"."node_id" = excluded."node_id" AND "typegraph_node_uniques"."concrete_kind" = excluded."concrete_kind" THEN excluded."node_id" WHEN "typegraph_node_uniques"."deleted_at" IS NOT NULL THEN excluded."node_id" ELSE "typegraph_node_uniques"."node_id" END, "concrete_kind" = CASE WHEN "typegraph_node_uniques"."node_id" = excluded."node_id" AND "typegraph_node_uniques"."concrete_kind" = excluded."concrete_kind" THEN excluded."concrete_kind" WHEN "typegraph_node_uniques"."deleted_at" IS NOT NULL THEN excluded."concrete_kind" ELSE "typegraph_node_uniques"."concrete_kind" END, "deleted_at" = CASE WHEN "typegraph_node_uniques"."node_id" = excluded."node_id" AND "typegraph_node_uniques"."concrete_kind" = excluded."concrete_kind" THEN NULL WHEN "typegraph_node_uniques"."deleted_at" IS NOT NULL THEN NULL ELSE "typegraph_node_uniques"."deleted_at" END RETURNING "node_kind" as node_kind, "constraint_name" as constraint_name, "key" as key, "node_id" as node_id, "concrete_kind" as concrete_kind
     ["<graph1>","Item","item_name","imported","item-imported","Item"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR KEY SHARE
-    ["<graph1>","Item","item-b"]
-sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" IN ($2)
-    ["<graph1>","link-imported"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+    ["<graph1>","Item","{\"item-b\"}"]
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = ANY($2::text[])
+    ["<graph1>","{\"link-imported\"}"]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, $9, NULL, $10, $11)
     ["<graph1>","link-imported","link","Item","item-imported","Item","item-b","{\"label\":\"imported\"}","<timestamp>","<timestamp>","<timestamp>"]
 sql COMMIT
@@ -1512,8 +1512,8 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND 
     ["<graph1>","Item","Other",1000]
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."kind" IN ($2) ORDER BY "typegraph_edges"."kind" ASC, "typegraph_edges"."id" ASC LIMIT $3
     ["<graph1>","link",1000]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3)
-    ["<graph1>","Item","item-branched"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[])
+    ["<graph1>","Item","{\"item-branched\"}"]
 sql SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2)), current_setting('transaction_isolation') AS transaction_isolation
     ["typegraph:recorded-graph-write","<graph1>"]
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = $1 AND "typegraph_node_uniques"."node_kind" = $2 AND "typegraph_node_uniques"."constraint_name" = $3 AND "typegraph_node_uniques"."key" IN ($4) AND "typegraph_node_uniques"."deleted_at" IS NULL
@@ -1533,10 +1533,10 @@ sql INSERT INTO "typegraph_node_uniques" ("graph_id", "node_kind", "constraint_n
     ["<graph1>","\u001edisjoint\u001eItem|Other","\u001edisjointWith","item-branched","item-branched","Item"]
 sql INSERT INTO "typegraph_node_uniques" ("graph_id", "node_kind", "constraint_name", "key", "node_id", "concrete_kind", "deleted_at") VALUES ($1, $2, $3, $4, $5, $6, NULL) ON CONFLICT ("graph_id", "node_kind", "constraint_name", "key") DO UPDATE SET "node_id" = CASE WHEN "typegraph_node_uniques"."node_id" = excluded."node_id" AND "typegraph_node_uniques"."concrete_kind" = excluded."concrete_kind" THEN excluded."node_id" WHEN "typegraph_node_uniques"."deleted_at" IS NOT NULL THEN excluded."node_id" ELSE "typegraph_node_uniques"."node_id" END, "concrete_kind" = CASE WHEN "typegraph_node_uniques"."node_id" = excluded."node_id" AND "typegraph_node_uniques"."concrete_kind" = excluded."concrete_kind" THEN excluded."concrete_kind" WHEN "typegraph_node_uniques"."deleted_at" IS NOT NULL THEN excluded."concrete_kind" ELSE "typegraph_node_uniques"."concrete_kind" END, "deleted_at" = CASE WHEN "typegraph_node_uniques"."node_id" = excluded."node_id" AND "typegraph_node_uniques"."concrete_kind" = excluded."concrete_kind" THEN NULL WHEN "typegraph_node_uniques"."deleted_at" IS NOT NULL THEN NULL ELSE "typegraph_node_uniques"."deleted_at" END RETURNING "node_kind" as node_kind, "constraint_name" as constraint_name, "key" as key, "node_id" as node_id, "concrete_kind" as concrete_kind
     ["<graph1>","Item","item_name","branched","item-branched","Item"]
-sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" IN ($2)
-    ["<graph1>","<id1>"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3, $4) ORDER BY "id" COLLATE "C" FOR KEY SHARE
-    ["<graph1>","Item","item-branched","item-c"]
+sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = ANY($2::text[])
+    ["<graph1>","{\"<id1>\"}"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+    ["<graph1>","Item","{\"item-branched\",\"item-c\"}"]
 sql SELECT * FROM "typegraph_edges" WHERE "typegraph_edges"."graph_id" = $1 AND "typegraph_edges"."id" = $2
     ["<graph1>","<id1>"]
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, $9, NULL, $10, $11) RETURNING *

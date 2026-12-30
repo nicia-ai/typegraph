@@ -93,10 +93,10 @@ sql INSERT INTO "typegraph_edge_claims" ( "graph_id", "axis", "key", "edge_id", 
 sql INSERT INTO "typegraph_edges" ("graph_id", "id", "kind", "from_kind", "from_id", "to_kind", "to_id", "props", "match_identity_name", "match_identity_key", "valid_from", "valid_to", "created_at", "updated_at") SELECT $1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, $9, NULL, $10, $11 FROM "typegraph_nodes" AS "from_node" CROSS JOIN "typegraph_nodes" AS "to_node" WHERE "from_node"."graph_id" = $12 AND "from_node"."kind" = $13 AND "from_node"."id" = $14 AND "from_node"."deleted_at" IS NULL AND "to_node"."graph_id" = $15 AND "to_node"."kind" = $16 AND "to_node"."id" = $17 AND "to_node"."deleted_at" IS NULL FOR KEY SHARE OF "from_node", "to_node" RETURNING *
     ["<graph1>","<id1>","memberOf","Item","item-b","Other","other-missing","{}","<timestamp>","<timestamp>","<timestamp>","<graph1>","Item","item-b","<graph1>","Other","other-missing"]
 port transaction edge.create claims=0 -> rejected
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR KEY SHARE
-    ["<graph1>","Item","item-b"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR KEY SHARE
-    ["<graph1>","Other","other-missing"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+    ["<graph1>","Item","{\"item-b\"}"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = $1 AND "typegraph_nodes"."kind" = $2 AND "typegraph_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+    ["<graph1>","Other","{\"other-missing\"}"]
 sql ROLLBACK
 hook error create edge EndpointNotFoundError[ENDPOINT_NOT_FOUND]
 => EndpointNotFoundError[ENDPOINT_NOT_FOUND]

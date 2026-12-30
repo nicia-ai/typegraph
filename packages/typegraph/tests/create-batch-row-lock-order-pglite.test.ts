@@ -102,7 +102,15 @@ function acquisitions(
       return [
         {
           kind: "node row lock",
-          ids: ids.filter((id) => recorded.params.includes(id)),
+          // The ids travel as the text of one array.
+          ids: ids.filter((id) =>
+            recorded.params.some(
+              (param) =>
+                typeof param === "string" &&
+                param.startsWith("{") &&
+                param.includes(`"${id}"`),
+            ),
+          ),
         },
       ];
     }

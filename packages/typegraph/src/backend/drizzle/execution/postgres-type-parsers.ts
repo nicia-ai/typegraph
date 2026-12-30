@@ -22,33 +22,38 @@ type PoolEvents = Readonly<{
   once: (event: "acquire", listener: (client: unknown) => void) => unknown;
 }>;
 
-/**
- * The parsers of each client, and of each pool once it lent out a client.
- * `undefined` is a pool that has not yet.
- */
-const parsersByClient = new WeakMap<object, PostgresTypeParsers | undefined>();
+/** Reads the parsers for the next query; `undefined` while none are known. */
+type TypeParserReader = () => PostgresTypeParsers | undefined;
+
+/** One reader per pool, so its many wrappers share one listener. */
+const readersByPool = new WeakMap<object, TypeParserReader>();
 
 /**
- * The parsers for one query on `client`: its own, except that `timestamptz`
- * text in UTC becomes canonical text. Text of any other form goes to the
- * client's own parser, so the instant read is the one it reads.
+ * Reads the parsers for each query on `client`: its own, except that
+ * `timestamptz` text in UTC becomes canonical text. Text of any other form
+ * goes to the client's own parser, so the instant read is the one it reads.
+ * `undefined` for a client that has no type parsers.
  *
  * A pool does not say which parsers its clients use, so its first query runs
  * without these and the client it borrowed answers for the pool.
  */
 export function timestampTextParsers(
   client: object,
-): PostgresTypeParsers | undefined {
-  if (parsersByClient.has(client)) return parsersByClient.get(client);
-  const parsers =
-    isTypeParserSource(client) ? withTimestampText(client) : undefined;
-  parsersByClient.set(client, parsers);
-  if (parsers === undefined && isPoolWithEvents(client))
-    client.once("acquire", (acquired) => {
-      if (isTypeParserSource(acquired))
-        parsersByClient.set(client, withTimestampText(acquired));
-    });
-  return parsers;
+): TypeParserReader | undefined {
+  if (isTypeParserSource(client)) {
+    const parsers = withTimestampText(client);
+    return () => parsers;
+  }
+  if (!isPoolWithEvents(client)) return undefined;
+  const known = readersByPool.get(client);
+  if (known !== undefined) return known;
+  let parsers: PostgresTypeParsers | undefined;
+  client.once("acquire", (acquired) => {
+    if (isTypeParserSource(acquired)) parsers = withTimestampText(acquired);
+  });
+  const reader = () => parsers;
+  readersByPool.set(client, reader);
+  return reader;
 }
 
 function withTimestampText(client: PostgresTypeParsers): PostgresTypeParsers {

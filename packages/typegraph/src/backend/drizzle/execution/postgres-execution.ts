@@ -542,26 +542,22 @@ function normalizeRows(rows: readonly unknown[]): readonly unknown[] {
 }
 
 /**
- * Runs one statement on a node-postgres style client. PGlite, which has no
- * type parsers of that kind and misreads the configuration form (see
- * {@link isPgliteClient}), always takes the positional one.
+ * The configuration form of one statement, or `undefined` when the positional
+ * form says as much: no name to prepare it under and no parsers of its own.
  */
-async function queryNodePgRows(
-  client: NodePgClient,
-  sqlText: string,
-  params: readonly unknown[],
+function nodePgQueryConfig(
+  text: string,
+  values: readonly unknown[],
   name: string | undefined,
-): Promise<PgQueryResult> {
-  const types = timestampTextParsers(client);
-  const result = await (name === undefined && types === undefined ?
-    client.query(sqlText, params)
-  : client.query({
-      text: sqlText,
-      values: params,
-      ...(name === undefined ? {} : { name }),
-      ...(types === undefined ? {} : { types }),
-    }));
-  return { rows: normalizeRows(result.rows) };
+  types: PostgresTypeParsers | undefined,
+): NodePgQueryConfig | undefined {
+  if (name === undefined && types === undefined) return undefined;
+  return {
+    text,
+    values,
+    ...(name === undefined ? {} : { name }),
+    ...(types === undefined ? {} : { types }),
+  };
 }
 
 /**
@@ -583,16 +579,21 @@ function wrapNodePgClient(
   client: NodePgClient,
   cacheMax: number,
 ): PgQueryClient {
+  const { query: queryUnnamed } = wrapNodePgClientUnnamed(client);
+  const readTypes = timestampTextParsers(client);
   return {
     async query(
       sqlText: string,
       params: readonly unknown[],
     ): Promise<PgQueryResult> {
       const name = statementNameOf({ sql: sqlText, params }, cacheMax);
-      return queryNodePgRows(client, sqlText, params, name);
+      const config = nodePgQueryConfig(sqlText, params, name, readTypes?.());
+      const result = await (config === undefined ?
+        client.query(sqlText, params)
+      : client.query(config));
+      return { rows: normalizeRows(result.rows) };
     },
-    queryUnnamed: (sqlText, params) =>
-      queryNodePgRows(client, sqlText, params, undefined),
+    queryUnnamed,
   };
 }
 
@@ -607,9 +608,33 @@ function wrapNodePgClient(
  * downstream stays identical.
  */
 function wrapNodePgClientUnnamed(client: NodePgClient): PgQueryClient {
-  const queryUnnamed: PgQueryClient["queryUnnamed"] = (sqlText, params) =>
-    queryNodePgRows(client, sqlText, params, undefined);
+  const readTypes = timestampTextParsers(client);
+  async function queryUnnamed(
+    sqlText: string,
+    params: readonly unknown[],
+  ): Promise<PgQueryResult> {
+    const config = nodePgQueryConfig(sqlText, params, undefined, readTypes?.());
+    const result = await (config === undefined ?
+      client.query(sqlText, params)
+    : client.query(config));
+    return { rows: normalizeRows(result.rows) };
+  }
   return { query: queryUnnamed, queryUnnamed };
+}
+
+/**
+ * PGlite's clients, which have no type parsers of node-postgres's kind and
+ * misread the configuration form (see {@link isPgliteClient}).
+ */
+function wrapPgliteClient(client: NodePgClient): PgQueryClient {
+  async function query(
+    sqlText: string,
+    params: readonly unknown[],
+  ): Promise<PgQueryResult> {
+    const result = await client.query(sqlText, params);
+    return { rows: normalizeRows(result.rows) };
+  }
+  return { query, queryUnnamed: query };
 }
 
 function adaptPostgresJsClient(sql: PostgresJsClient): PgQueryClient {
@@ -690,14 +715,14 @@ function resolvePgClient(
     carrier.$client ??
     (useTransactionClient ? getPinnedPostgresTransactionClient(db) : undefined);
   // Must precede `isPgNativeClient`: PGlite matches it too (object with
-  // `.query`), but only the unnamed wrapper is safe for it (see
+  // `.query`), but only the positional form is safe for it (see
   // `isPgliteClient`).
   if (
     isPgliteClient(client) ||
     (useTransactionClient && hasPgliteSession(carrier))
   ) {
     if (!isPgNativeClient(client)) return undefined;
-    return wrapNodePgClientUnnamed(client);
+    return wrapPgliteClient(client);
   }
   if (isPgNativeClient(client)) {
     return prepareStatements ?

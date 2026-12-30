@@ -26,9 +26,9 @@ SELECT * FROM "tra_schema_versions" WHERE "tra_schema_versions"."graph_id" = $1 
 ### getNode: fulfilled
 SELECT * FROM "tra_nodes" WHERE "tra_nodes"."graph_id" = $1 AND "tra_nodes"."kind" = $2 AND "tra_nodes"."id" = $3
 ### getNodes: fulfilled
-SELECT * FROM "tra_nodes" WHERE "tra_nodes"."graph_id" = $1 AND "tra_nodes"."kind" = $2 AND "tra_nodes"."id" IN ($3, $4)
+SELECT * FROM "tra_nodes" WHERE "tra_nodes"."graph_id" = $1 AND "tra_nodes"."kind" = $2 AND "tra_nodes"."id" = ANY($3::text[])
 ### lockNodes: fulfilled
-SELECT * FROM "tra_nodes" WHERE "tra_nodes"."graph_id" = $1 AND "tra_nodes"."kind" = $2 AND "tra_nodes"."id" IN ($3) ORDER BY "id" COLLATE "C" FOR KEY SHARE
+SELECT * FROM "tra_nodes" WHERE "tra_nodes"."graph_id" = $1 AND "tra_nodes"."kind" = $2 AND "tra_nodes"."id" = ANY($3::text[]) ORDER BY "id" COLLATE "C" FOR KEY SHARE
 ### findNodesByKind: fulfilled
 SELECT * FROM "tra_nodes" WHERE "tra_nodes"."graph_id" = $1 AND "tra_nodes"."kind" = $2 AND "tra_nodes"."deleted_at" IS NULL ORDER BY "tra_nodes"."created_at" DESC, "tra_nodes"."id" DESC
 ### findNodesAcrossKinds: fulfilled
@@ -38,9 +38,9 @@ SELECT COUNT(*) as count FROM "tra_nodes" WHERE "tra_nodes"."graph_id" = $1 AND 
 ### getEdge: fulfilled
 SELECT * FROM "tra_edges" WHERE "tra_edges"."graph_id" = $1 AND "tra_edges"."id" = $2
 ### getEdges: fulfilled
-SELECT * FROM "tra_edges" WHERE "tra_edges"."graph_id" = $1 AND "tra_edges"."id" IN ($2, $3)
+SELECT * FROM "tra_edges" WHERE "tra_edges"."graph_id" = $1 AND "tra_edges"."id" = ANY($2::text[])
 ### lockEdges: fulfilled
-SELECT * FROM "tra_edges" WHERE "tra_edges"."graph_id" = $1 AND "tra_edges"."id" IN ($2, $3) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
+SELECT * FROM "tra_edges" WHERE "tra_edges"."graph_id" = $1 AND "tra_edges"."id" = ANY($2::text[]) ORDER BY "id" COLLATE "C" FOR NO KEY UPDATE
 ### countEdgesAtEndpoint: fulfilled
 SELECT COUNT(*) as count FROM "tra_edges" WHERE "tra_edges"."graph_id" = $1 AND "tra_edges"."kind" = $2 AND "tra_edges"."from_kind" = $3 AND "tra_edges"."from_id" = $4 AND "tra_edges"."deleted_at" IS NULL
 ### countEdgesByKind: fulfilled

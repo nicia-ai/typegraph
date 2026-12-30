@@ -2330,13 +2330,13 @@ exports[`engine-profile parity: ordered compiled-SQL capture > PGlite: efSearch 
     "params": [
       "engine_profile_parity_script",
       "Document",
-      "doc-1",
+      "{"doc-1"}",
     ],
     "sql": "
     SELECT * FROM "typegraph_nodes"
     WHERE "typegraph_nodes"."graph_id" = $1
       AND "typegraph_nodes"."kind" = $2
-      AND "typegraph_nodes"."id" IN ($3)
+      AND "typegraph_nodes"."id" = ANY($3::text[])
   ",
   },
   {
@@ -2404,13 +2404,13 @@ exports[`engine-profile parity: ordered compiled-SQL capture > PGlite: efSearch 
     "params": [
       "engine_profile_parity_script",
       "Document",
-      "doc-1",
+      "{"doc-1"}",
     ],
     "sql": "
     SELECT * FROM "typegraph_nodes"
     WHERE "typegraph_nodes"."graph_id" = $1
       AND "typegraph_nodes"."kind" = $2
-      AND "typegraph_nodes"."id" IN ($3)
+      AND "typegraph_nodes"."id" = ANY($3::text[])
   ",
   },
   {
