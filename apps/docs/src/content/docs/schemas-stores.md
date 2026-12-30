@@ -1178,6 +1178,11 @@ Expected predicates are re-checked directly on the target row by the outer
 `UPDATE`, so a concurrent writer cannot satisfy the guard and then change the
 row before the patch lands.
 
+On PostgreSQL, `false` can also mean that another transaction hard-deleted the
+node and created it again under the same id while this call waited for it. The
+node the call asked about is gone, whatever the new one holds; read again to
+decide about the new one.
+
 The complete after-image still goes through ordinary schema validation,
 uniqueness, history/version bookkeeping, fulltext, and vector maintenance. This
 makes `compareAndSet()` suitable for narrowly authorized exceptional recovery
