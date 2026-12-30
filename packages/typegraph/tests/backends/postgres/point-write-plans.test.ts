@@ -174,6 +174,19 @@ describe.runIf(process.env["POSTGRES_URL"])("point operation plans", () => {
     expect(read).toBeLessThan(ROW_READ_CEILING);
   });
 
+  it("finds a node by its constraint without reading its kind before the first ANALYZE", async () => {
+    const { store, accounts, widestRead } = fixture;
+
+    const read = await widestRead(async () => {
+      const found = await store.nodes.Account.findByConstraint("email", {
+        email: "a500",
+      });
+      expect(found?.id).toBe(requireDefined(accounts[500]).id);
+    });
+
+    expect(read).toBeLessThan(ROW_READ_CEILING);
+  });
+
   it("reads only the rows each operation names on analyzed tables", async () => {
     await pool.query("ANALYZE");
     const { store, people, accounts, edges, widestRead } = fixture;
@@ -185,6 +198,13 @@ describe.runIf(process.env["POSTGRES_URL"])("point operation plans", () => {
       getByIds: () =>
         store.nodes.Person.getByIds([person(601).id, person(602).id]),
       update: () => store.nodes.Person.update(person(603).id, { name: "u" }),
+      findByConstraint: () =>
+        store.nodes.Account.findByConstraint("email", { email: "a501" }),
+      bulkFindByConstraint: () =>
+        store.nodes.Account.bulkFindByConstraint("email", [
+          { props: { email: "a502" } },
+          { props: { email: "a503" } },
+        ]),
       compareAndSet: () =>
         store.nodes.Person.compareAndSet(person(604).id, {
           expected: { name: "p604" },

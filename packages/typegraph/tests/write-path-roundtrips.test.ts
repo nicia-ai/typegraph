@@ -36,10 +36,12 @@ import {
 import {
   deriveBackend,
   type ExactBackendOverlay,
+  projectBackendWithout,
 } from "../src/backend/derive-backend";
 import { createLocalSqliteBackend } from "../src/backend/sqlite/local";
 import type { GraphBackend, TransactionBackend } from "../src/backend/types";
 import { type GraphData, importGraph } from "../src/interchange";
+import { requireDefined } from "../src/utils/presence";
 
 // ============================================================
 // Call-counting overlay (follows the write transaction)
@@ -57,6 +59,9 @@ const COUNTED_METHODS = [
   "lockNodes",
   "hardDeleteEdge",
   "hardDeleteEdgesBatch",
+  "findUniqueHolders",
+  "checkUniqueBatch",
+  "checkUnique",
 ] as const;
 
 function withCallCounts(backend: GraphBackend): {
@@ -539,46 +544,115 @@ describe("getOrCreate validates props once", () => {
   });
 });
 
-describe("bulk constraint lookups", () => {
+describe("constraint lookups", () => {
+  const LOOKUP_READS = [
+    "findUniqueHolders",
+    "checkUniqueBatch",
+    "checkUnique",
+    "getNodes",
+    "getNode",
+  ] as const;
+
+  /** The rows, behind a backend that keeps or lacks the joined read. */
+  async function seedAccounts(
+    graphId: string,
+    size: number,
+    without: readonly "findUniqueHolders"[] = [],
+  ) {
+    const { backend: rawBackend } = createLocalSqliteBackend();
+    const { backend, counts } = withCallCounts(
+      projectBackendWithout(rawBackend, without),
+    );
+    const { graph } = buildCountingGraph(graphId);
+    const [store] = await createStoreWithSchema(graph, backend);
+    const items = Array.from({ length: size }, (_, index) => ({
+      props: { email: `${index}@example.com`, name: `n${index}` },
+    }));
+    const created = await store.nodes.Account.bulkCreate(items);
+    async function readsOf<Result>(
+      run: () => Promise<Result>,
+    ): Promise<Readonly<{ result: Result; reads: Record<string, number> }>> {
+      for (const read of LOOKUP_READS) counts[read] = 0;
+      const result = await run();
+      const reads = LOOKUP_READS.flatMap((read) => {
+        const count = counts[read] ?? 0;
+        return count === 0 ? [] : [[read, count] as const];
+      });
+      return { result, reads: Object.fromEntries(reads) };
+    }
+    return {
+      accounts: store.nodes.Account,
+      items,
+      ids: created.map((node) => node.id),
+      readsOf,
+      close: () => rawBackend.close(),
+    };
+  }
+
+  it("reads one key's claim and its node together", async () => {
+    const { accounts, items, ids, readsOf, close } = await seedAccounts(
+      "constraint_rt",
+      1,
+    );
+    try {
+      const { props } = requireDefined(items[0]);
+      const found = await readsOf(() =>
+        accounts.findByConstraint("account_email", props),
+      );
+      expect(found.result?.id).toBe(ids[0]);
+      expect(found.reads).toEqual({ findUniqueHolders: 1 });
+
+      const matched = await readsOf(() =>
+        accounts.getOrCreateByConstraint("account_email", props),
+      );
+      expect(matched.result.node.id).toBe(ids[0]);
+      expect(matched.reads).toEqual({ findUniqueHolders: 1 });
+    } finally {
+      await close();
+    }
+  });
+
   it.each([1, 25])(
-    "resolves %i keys with one node read and in input order",
+    "resolves %i keys with one read and in input order",
     async (size) => {
-      const { backend: rawBackend } = createLocalSqliteBackend();
+      const { accounts, items, ids, readsOf, close } = await seedAccounts(
+        "bulk_constraint_rt",
+        size,
+      );
       try {
-        const { backend, counts } = withCallCounts(rawBackend);
-        const { graph } = buildCountingGraph("bulk_constraint_rt");
-        const [store] = await createStoreWithSchema(graph, backend);
-        const items = Array.from({ length: size }, (_, index) => ({
-          props: { email: `${index}@example.com`, name: `n${index}` },
-        }));
-        const created = await store.nodes.Account.bulkCreate(items);
-        const ids = created.map((node) => node.id);
-        const reads = () => ({
-          getNode: counts["getNode"],
-          getNodes: counts["getNodes"],
-        });
-
-        counts["getNode"] = 0;
-        counts["getNodes"] = 0;
-        const found = await store.nodes.Account.bulkFindByConstraint(
-          "account_email",
-          items,
+        const found = await readsOf(() =>
+          accounts.bulkFindByConstraint("account_email", items),
         );
-        expect(found.map((node) => node?.id)).toEqual(ids);
-        expect(reads()).toEqual({ getNode: 0, getNodes: 1 });
+        expect(found.result.map((node) => node?.id)).toEqual(ids);
+        expect(found.reads).toEqual({ findUniqueHolders: 1 });
 
-        counts["getNodes"] = 0;
-        const matched = await store.nodes.Account.bulkGetOrCreateByConstraint(
-          "account_email",
-          items,
+        const matched = await readsOf(() =>
+          accounts.bulkGetOrCreateByConstraint("account_email", items),
         );
-        expect(matched.map(({ node }) => node.id)).toEqual(ids);
-        expect(reads()).toEqual({ getNode: 0, getNodes: 1 });
+        expect(matched.result.map(({ node }) => node.id)).toEqual(ids);
+        expect(matched.reads).toEqual({ findUniqueHolders: 1 });
       } finally {
-        await rawBackend.close();
+        await close();
       }
     },
   );
+
+  it("reads the claims, then their nodes, on a backend without the joined read", async () => {
+    const { accounts, items, ids, readsOf, close } = await seedAccounts(
+      "constraint_fallback_rt",
+      25,
+      ["findUniqueHolders"],
+    );
+    try {
+      const found = await readsOf(() =>
+        accounts.bulkFindByConstraint("account_email", items),
+      );
+      expect(found.result.map((node) => node?.id)).toEqual(ids);
+      expect(found.reads).toEqual({ checkUniqueBatch: 1, getNodes: 1 });
+    } finally {
+      await close();
+    }
+  });
 });
 
 /** An import payload of `edgeCount` Person `a` -> `b` edges. */

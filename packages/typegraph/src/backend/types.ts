@@ -879,6 +879,12 @@ export type UniqueRow = Readonly<{
   deleted_at: string | undefined;
 }>;
 
+/** A uniqueness entry and its owner's node row, `undefined` when it is gone. */
+export type UniqueHolder = Readonly<{
+  claim: UniqueRow;
+  node: NodeRow | undefined;
+}>;
+
 /**
  * A row from the typegraph_schema_versions table.
  */
@@ -3063,6 +3069,14 @@ export type GraphBackend = Readonly<{
     this: void,
     params: CheckUniqueBatchParams,
   ) => Promise<readonly UniqueRow[]>;
+  /**
+   * The entries `checkUniqueBatch` finds for the keys at each of the kinds, each
+   * with the node its owner names as the same snapshot holds it.
+   */
+  findUniqueHolders?: (
+    this: void,
+    params: FindUniqueHoldersParams,
+  ) => Promise<readonly UniqueHolder[]>;
 
   // === Edge Cardinality Claim Operations ===
   /**
@@ -4366,6 +4380,7 @@ export type UniqueConstraintBackend = Pick<
   | "hardDeleteUniquesByConcreteKind"
   | "checkUnique"
   | "checkUniqueBatch"
+  | "findUniqueHolders"
 >;
 
 export type SchemaReadBackend = Pick<
@@ -5247,6 +5262,17 @@ export type CheckUniqueParams = Readonly<{
 export type CheckUniqueBatchParams = Readonly<{
   graphId: string;
   nodeKind: string;
+  constraintName: string;
+  keys: readonly string[];
+  /** If true, also returns soft-deleted entries. Used by get-or-create operations. */
+  includeDeleted?: boolean;
+}>;
+
+/** Parameters for finding the nodes that hold uniqueness keys. */
+export type FindUniqueHoldersParams = Readonly<{
+  graphId: string;
+  /** The kinds whose entries are read, each a `nodeKind` of `checkUnique`. */
+  nodeKinds: readonly string[];
   constraintName: string;
   keys: readonly string[];
   /** If true, also returns soft-deleted entries. Used by get-or-create operations. */

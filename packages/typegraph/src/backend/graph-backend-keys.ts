@@ -77,6 +77,7 @@ export const GRAPH_BACKEND_PROJECTION_KEYS = [
   "hardDeleteUniquesByConcreteKind",
   "checkUnique",
   "checkUniqueBatch",
+  "findUniqueHolders",
   "claimEdgeCardinality",
   "claimEdgeCardinalityGuarded",
   "claimEdgeCardinalityBatch",

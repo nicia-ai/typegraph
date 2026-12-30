@@ -218,6 +218,15 @@ export const ROOT_MEMBER_ARGUMENTS: Readonly<
       keys: ["p1@example.test"],
     },
   ],
+  findUniqueHolders: (f) => [
+    {
+      graphId: f.graphId,
+      nodeKinds: ["RaPerson"],
+      constraintName: "ra_person_email",
+      keys: ["p1@example.test"],
+      includeDeleted: false,
+    },
+  ],
   vectorSearch: (f) => [{ ...slot(f), queryEmbedding: [0.1, 0.2], limit: 1 }],
   fulltextSearch: (f) => [
     { graphId: f.graphId, nodeKind: "RaPerson", query: "p1", limit: 1 },

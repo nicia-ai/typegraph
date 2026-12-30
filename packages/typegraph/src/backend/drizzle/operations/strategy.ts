@@ -45,6 +45,7 @@ import type {
   FindEdgesConnectedToParams,
   FindNodesByKindParams,
   FindRowsAcrossKindsParams,
+  FindUniqueHoldersParams,
   FulltextSearchParams,
   HardDeleteEdgeParams,
   HardDeleteNodeParams,
@@ -745,6 +746,8 @@ export type CommonOperationStrategy = Readonly<{
   ) => SqlFragment;
   buildCheckUnique: (params: CheckUniqueParams) => SQL;
   buildCheckUniqueBatch: (params: CheckUniqueBatchParams) => SQL;
+  /** Optional, so a strategy written without it still builds a backend. */
+  buildFindUniqueHolders?: (params: FindUniqueHoldersParams) => SQL;
   /**
    * The edge-claim statements, in the order the driver issues them: the
    * decision-free lock that reports the committed holder, the incumbent read

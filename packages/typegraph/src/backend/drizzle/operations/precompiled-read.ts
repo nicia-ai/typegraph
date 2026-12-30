@@ -1,11 +1,13 @@
 import { type Placeholder, type SQL } from "drizzle-orm";
 
+import { requireDefined } from "../../../utils/presence";
 import type {
   CountEdgesByKindParams,
   CountNodesByKindParams,
   FindEdgesByKindParams,
   FindEdgesConnectedToParams,
   FindNodesByKindParams,
+  FindUniqueHoldersParams,
   SqlDialect,
 } from "../../types";
 import { type StatementCompiler } from "./bound-statement";
@@ -34,6 +36,7 @@ import {
   type BoundValue,
   createStatementTemplates,
 } from "./statement-templates";
+import { buildFindUniqueHolders } from "./uniques";
 
 /** Bounds each strategy's templates. */
 const MAX_READ_TEMPLATES = 256;
@@ -48,8 +51,18 @@ const MAX_READ_TEMPLATES = 256;
  */
 const MAX_TEMPLATED_IDS = 64;
 
+/**
+ * The same bound for a uniqueness lookup, which names kinds as well as keys: a
+ * lookup of one key under a handful of kinds is kept, a batch is not.
+ */
+const MAX_TEMPLATED_HOLDER_IDS = 8;
+
 type IdReadFamily =
-  "getNodes" | "getEdges" | "lockEdges" | `lockNodes:${string}`;
+  | "getNodes"
+  | "getEdges"
+  | "lockEdges"
+  | `lockNodes:${string}`
+  | `uniqueHolders:${boolean}`;
 
 type ReadFamily =
   | "getEdge"
@@ -74,6 +87,7 @@ type PrecompiledReadBuilders = Readonly<{
   buildGetEdge: (graphId: string, id: string) => SQL;
   buildGetEdges: (graphId: string, ids: readonly string[]) => SQL;
   buildLockEdges: (graphId: string, ids: readonly string[]) => SQL;
+  buildFindUniqueHolders: (params: FindUniqueHoldersParams) => SQL;
   buildFindNodesByKind: (params: FindNodesByKindParams) => SQL;
   buildFindEdgesByKind: (params: FindEdgesByKindParams) => SQL;
   buildFindEdgesConnectedTo: (params: FindEdgesConnectedToParams) => SQL;
@@ -171,40 +185,69 @@ export function createPrecompiledReads(
     );
   }
 
-  /** An id-set read, whose text depends on how many ids are bound apart. */
-  function bindIdRead<Scope extends Readonly<Record<string, string>>>(
+  /**
+   * A read by sets of ids, whose text depends on how many ids of each set are
+   * bound apart.
+   */
+  function bindIdRead<
+    Scope extends Readonly<Record<string, string>>,
+    Sets extends Readonly<Record<string, readonly string[]>>,
+  >(
     family: IdReadFamily,
     scope: Scope,
-    ids: readonly string[],
-    build: (scope: Bindable<Scope>, ids: BoundIds) => SQL,
+    sets: Sets,
+    build: (
+      scope: Bindable<Scope>,
+      sets: Readonly<Record<keyof Sets, BoundIds>>,
+    ) => SQL,
+    maxTemplatedIds = MAX_TEMPLATED_IDS,
   ): SQL {
-    const bound = bindIds(ids, dialect);
-    if ("textArray" in bound)
-      return bindFields(
-        family,
-        { ...scope, textArray: bound.textArray },
-        ({ textArray, ...boundScope }) =>
-          build(boundScope as unknown as Bindable<Scope>, { textArray }),
+    const scopeNames = Object.keys(scope);
+    const values: string[] = Object.values(scope);
+    const slots: (readonly [name: string, bound: BoundIds<string>])[] = [];
+    let shape: string = family;
+    let separateIds = 0;
+    for (const [name, ids] of Object.entries(sets)) {
+      const bound = bindIds(ids, dialect);
+      slots.push([name, bound]);
+      if ("textArray" in bound) {
+        values.push(bound.textArray);
+        shape += ":array";
+      } else {
+        values.push(...bound.separate);
+        shape += `:${ids.length}`;
+        separateIds += ids.length;
+      }
+    }
+    function buildFor(bound: readonly (string | Placeholder)[]): SQL {
+      let next = scopeNames.length;
+      const boundSets = slots.map(([name, ids]) => {
+        const count = "textArray" in ids ? 1 : ids.separate.length;
+        const own = bound.slice(next, next + count);
+        next += count;
+        return [
+          name,
+          "textArray" in ids ?
+            { textArray: requireDefined(own[0]) }
+          : { separate: own },
+        ] as const;
+      });
+      return build(
+        Object.fromEntries(
+          scopeNames.map((name, index) => [name, bound[index]]),
+        ) as Bindable<Scope>,
+        Object.fromEntries(boundSets) as Readonly<Record<keyof Sets, BoundIds>>,
       );
-    if (ids.length > MAX_TEMPLATED_IDS) return build(scope, bound);
-    const names = Object.keys(scope);
-    return bindValues(
-      `${family}:${ids.length}`,
-      [...Object.values(scope), ...ids],
-      (values: readonly (string | Placeholder)[]) =>
-        build(
-          Object.fromEntries(
-            names.map((name, index) => [name, values[index]]),
-          ) as Bindable<Scope>,
-          { separate: values.slice(names.length) },
-        ),
-    );
+    }
+    return separateIds > maxTemplatedIds ?
+        buildFor(values)
+      : bindValues(shape, values, buildFor);
   }
 
   return {
     buildGetNodes(graphId, kind, ids) {
-      return bindIdRead("getNodes", { graphId, kind }, ids, (bound, boundIds) =>
-        buildGetNodes(tables, bound.graphId, bound.kind, boundIds),
+      return bindIdRead("getNodes", { graphId, kind }, { ids }, (bound, sets) =>
+        buildGetNodes(tables, bound.graphId, bound.kind, sets.ids),
       );
     },
     buildLockNodes(graphId, kind, ids, rowLock) {
@@ -223,14 +266,14 @@ export function createPrecompiledReads(
       return bindIdRead(
         `lockNodes:${purpose}`,
         { graphId, kind },
-        ids,
-        (bound, boundIds) =>
+        { ids },
+        (bound, sets) =>
           buildLockNodes(
             tables,
             dialect,
             bound.graphId,
             bound.kind,
-            boundIds,
+            sets.ids,
             rowLock,
           ),
       );
@@ -244,19 +287,31 @@ export function createPrecompiledReads(
       );
     },
     buildGetEdges(graphId, ids) {
-      return bindIdRead("getEdges", { graphId }, ids, (bound, boundIds) =>
-        buildGetEdges(tables, bound.graphId, boundIds),
+      return bindIdRead("getEdges", { graphId }, { ids }, (bound, sets) =>
+        buildGetEdges(tables, bound.graphId, sets.ids),
       );
     },
     buildLockEdges(graphId, ids) {
-      return bindIdRead("lockEdges", { graphId }, ids, (bound, boundIds) =>
+      return bindIdRead("lockEdges", { graphId }, { ids }, (bound, sets) =>
         buildLockEdges(
           tables,
           dialect,
           bound.graphId,
-          boundIds,
+          sets.ids,
           rowLocks.update,
         ),
+      );
+    },
+    buildFindUniqueHolders(params) {
+      const { graphId, constraintName, nodeKinds, keys } = params;
+      const includeDeleted = params.includeDeleted === true;
+      return bindIdRead(
+        `uniqueHolders:${includeDeleted}`,
+        { graphId, constraintName },
+        { nodeKinds, keys },
+        (bound, sets) =>
+          buildFindUniqueHolders(tables, { ...bound, ...sets, includeDeleted }),
+        MAX_TEMPLATED_HOLDER_IDS,
       );
     },
     buildFindNodesByKind(params) {
