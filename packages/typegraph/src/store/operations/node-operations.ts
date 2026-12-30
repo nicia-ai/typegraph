@@ -360,18 +360,22 @@ import {
 } from "./node-row-precondition";
 import {
   assertNodeSetUpdateSidecars,
+  compareAndSetParams,
   decideNodeDeleteBehavior,
   judgeNodeDeleteBehavior,
+  type NodeCompareAndSetWork,
   type NodeDeleteMode,
   type NodeDeletePolicy,
   type NodeDeleteRequest,
   nodeDeleteRequiresPortablePath,
   type NodeInsertSyncItem,
+  type NodeSetUpdateResult,
   type NodeSetUpdateWork,
   readEdgesConnectedToNodes,
   refuseNodeSetUpdateTarget,
   refuseNodeSetUpdateUnit,
   resolveNodeInsertProjections,
+  validateReturnedSetRows,
 } from "./node-write-pipeline";
 import {
   atomicResolvedUpdateAttemptBudget,
@@ -7589,6 +7593,61 @@ function normalizeCompareAndSetExpectations(
  * every after-image so the Store can validate the complete rows before
  * rebuilding all derived sidecars inside the same transaction.
  */
+/**
+ * Reads the row that meets the expectations, with its patched props, outside any
+ * transaction, and replaces it in the statement that records the change. No such
+ * row is the answer, and costs no lock.
+ *
+ * The statement declines when the row changed meanwhile. Another writer has then
+ * usually taken what this one expected, so the expectations are read once more. A
+ * row that still meets them is left to a transaction, which locks it.
+ *
+ * Specified by specs/RecordedUpdate.tla.
+ */
+async function recordNodeCompareAndSet<G extends GraphDef>(
+  ctx: NodeOperationContext<G>,
+  work: NodeCompareAndSetWork,
+  { session, frame }: WriteAttempt<"node">,
+  autocommit: RecordedAutocommit,
+): Promise<NodeSetUpdateResult> {
+  const { kind, schema, uniqueConstraints } = work;
+  const params = compareAndSetParams(ctx.graphId, work);
+  const schemaFence = {
+    graphId: ctx.graphId,
+    expectedVersion: requireDefined(ctx.schemaVersion),
+  };
+  const read = await autocommit.readCompareAndSet(params, schemaFence);
+  if (read.kind === "unmatched") return { affectedCount: 0 };
+  if (read.kind === "undecided" || !isLiveNodeRowPresent(read.existing))
+    throw new AutocommitWriteRequiresTransaction();
+
+  const { existing } = read;
+  const [patched] = validateReturnedSetRows(kind, schema, uniqueConstraints, [
+    { id: existing.id, props: read.props },
+  ]);
+  const revised = await session.reviseRecordedNode(
+    {
+      existing,
+      schema,
+      claimTransition: nodeClaimTransition(
+        existing,
+        rowPropsToObject(existing.props),
+        requireDefined(patched).props,
+        uniqueConstraints,
+      ),
+    },
+    schemaFence,
+    autocommit,
+  );
+  if (revised !== undefined) {
+    memoizeLeasedSchemaFence(ctx, frame);
+    return { affectedCount: 1 };
+  }
+  const current = await autocommit.readCompareAndSet(params, schemaFence);
+  if (current.kind === "unmatched") return { affectedCount: 0 };
+  throw new AutocommitWriteRequiresTransaction();
+}
+
 export async function executeNodeSetUpdate<G extends GraphDef>(
   ctx: NodeOperationContext<G>,
   kind: string,
@@ -7721,19 +7780,43 @@ export async function executeNodeSetUpdate<G extends GraphDef>(
     : { operation }),
   };
   const hookContext = ctx.createBulkOperationContext(operation, kind);
+  const recordedAutocommit =
+    work.operation === "compareAndSet" ?
+      recordedAutocommitForNodeUpdate({
+        backend,
+        schemaVersion: ctx.schemaVersion,
+        historyEnabled: ctx.historyEnabled,
+        schema,
+        replacesPropsOnly: true,
+      })
+    : undefined;
   let execute: ReturnType<typeof refuseNodeSetUpdateTarget> | undefined;
   return runOperationUnit(entry, () =>
     ctx.withBulkOperationHooks(hookContext, () =>
-      runWritePlan(
+      executeWriteProgram(
         nodeWritePlanContext(ctx),
+        recordedAutocommit === undefined ?
+          { kind: "managed", entry, opContext: undefined }
+        : {
+            kind: "autocommit",
+            entry: recordedAutocommit.root,
+            transactional: entry,
+            opContext: undefined,
+          },
         nodeWritePlan(nodeFencesConstraintProbe(ctx, kind, "update"), false),
-        entry,
-        ({ session }) =>
-          session.reviseNodeSet(
-            work,
-            { validityLowerBound: {} },
-            requireDefined(execute, "set update target was not checked"),
-          ),
+        (attempt, setUpdate: NodeSetUpdateWork) =>
+          (
+            setUpdate.operation === "compareAndSet" &&
+            recordedAutocommit !== undefined &&
+            attempt.transactionMode === "none"
+          ) ?
+            recordNodeCompareAndSet(ctx, setUpdate, attempt, recordedAutocommit)
+          : attempt.session.reviseNodeSet(
+              setUpdate,
+              { validityLowerBound: {} },
+              requireDefined(execute, "set update target was not checked"),
+            ),
+        work,
         {
           preflight: (target, mode) => {
             const refusal = resolveWriteUnitRefusal(ctx, target);

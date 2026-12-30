@@ -8,6 +8,7 @@
  * capture backend.
  */
 import {
+  type CompareAndSetRead,
   RECORDED_NODE_DELETE_MAX,
   type RecordedEdgeRevision,
   type RecordedNodeCreateClaim,
@@ -15,6 +16,7 @@ import {
   recordedWriteExecutor,
 } from "../../backend/capabilities/recorded-write";
 import type {
+  CompareAndSetNodeParams,
   EdgeRow,
   GraphBackend,
   InsertEdgeParams,
@@ -62,6 +64,11 @@ export type RecordedAutocommit = Readonly<{
     params: InsertEdgeParams,
     schemaFence: SchemaWriteFenceParams,
   ) => Promise<EdgeRow | undefined>;
+  /** Reads what {@link RecordedAutocommit.reviseNode} is to write. */
+  readCompareAndSet: (
+    params: CompareAndSetNodeParams,
+    schemaFence: SchemaWriteFenceParams,
+  ) => Promise<CompareAndSetRead>;
   reviseNode: (
     params: RecordedNodeUpdateParams,
     schemaFence: SchemaWriteFenceParams,
@@ -161,6 +168,7 @@ export function bindRecordedAutocommit(
           program: programs.write({ action: "create", entity: "edge" }),
         }),
       ),
+    readCompareAndSet: executor.readCompareAndSet,
     reviseNode: (params, schemaFence, projections) =>
       settle(
         "node",
