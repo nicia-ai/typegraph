@@ -535,6 +535,7 @@ type CommonOperationStrategy = Readonly<{
     buildHardDeleteUniquesByConcreteKind: (params: HardDeleteUniquesByConcreteKindParams) => SqlFragment;
     buildCheckUnique: (params: CheckUniqueParams) => SQL;
     buildCheckUniqueBatch: (params: CheckUniqueBatchParams) => SQL;
+    buildFindUniqueHolders?: (params: FindUniqueHoldersParams) => SQL;
     buildLockEdgeClaims: (entries: readonly ClaimEdgeCardinalityParams[], timestamp: string) => SQL;
     buildReadEdgeClaimIncumbents: (entries: readonly ClaimEdgeCardinalityParams[]) => readonly SQL[];
     buildLockEdgeClaimGuarded: (params: ClaimEdgeCardinalityParams, timestamp: string) => SQL;
@@ -9177,6 +9178,15 @@ type FindRowsAcrossKindsParams = Readonly<{
 }>;
 
 // @public
+type FindUniqueHoldersParams = Readonly<{
+    graphId: string;
+    nodeKinds: readonly string[];
+    constraintName: string;
+    keys: readonly string[];
+    includeDeleted?: boolean;
+}>;
+
+// @public
 type FulltextBatchRow = Readonly<{
     nodeId: string;
     content: string;
@@ -9326,6 +9336,7 @@ type GraphBackend = Readonly<{
     hardDeleteUniquesByConcreteKind?: (this: void, params: HardDeleteUniquesByConcreteKindParams) => Promise<void>;
     checkUnique: (this: void, params: CheckUniqueParams) => Promise<UniqueRow | undefined>;
     checkUniqueBatch?: (this: void, params: CheckUniqueBatchParams) => Promise<readonly UniqueRow[]>;
+    findUniqueHolders?: (this: void, params: FindUniqueHoldersParams) => Promise<readonly UniqueHolder[]>;
     claimEdgeCardinality?: (this: void, params: ClaimEdgeCardinalityParams) => Promise<EdgeClaimOutcome>;
     claimEdgeCardinalityGuarded?: (this: void, params: ClaimEdgeCardinalityParams) => Promise<EdgeClaimOutcome>;
     claimEdgeCardinalityBatch?: (this: void, entries: readonly ClaimEdgeCardinalityParams[]) => Promise<readonly EdgeClaimOutcome[]>;
@@ -10810,7 +10821,13 @@ type TrustedImportSession = Readonly<{
 }>;
 
 // @public (undocumented)
-type UniqueConstraintBackend = Pick<GraphBackend, "insertUnique" | "insertUniqueBatch" | "deleteUnique" | "releaseUniquesByOwner" | "hardDeleteUniquesByNodeIds" | "hardDeleteUniquesByConcreteKind" | "checkUnique" | "checkUniqueBatch">;
+type UniqueConstraintBackend = Pick<GraphBackend, "insertUnique" | "insertUniqueBatch" | "deleteUnique" | "releaseUniquesByOwner" | "hardDeleteUniquesByNodeIds" | "hardDeleteUniquesByConcreteKind" | "checkUnique" | "checkUniqueBatch" | "findUniqueHolders">;
+
+// @public
+type UniqueHolder = Readonly<{
+    claim: UniqueRow;
+    node: NodeRow | undefined;
+}>;
 
 // @public
 type UniquenessScope = "kind" | "kindWithSubClasses";

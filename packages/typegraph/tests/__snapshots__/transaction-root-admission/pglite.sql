@@ -94,6 +94,9 @@ SELECT * FROM "tra_uniques" WHERE "tra_uniques"."graph_id" = $1 AND "tra_uniques
 ### checkUniqueBatch: fulfilled
 SET LOCAL typegraph.transaction_marker = '<hex>'
 SELECT * FROM "tra_uniques" WHERE "tra_uniques"."graph_id" = $1 AND "tra_uniques"."node_kind" = $2 AND "tra_uniques"."constraint_name" = $3 AND "tra_uniques"."key" IN ($4) AND "tra_uniques"."deleted_at" IS NULL
+### findUniqueHolders: fulfilled
+SET LOCAL typegraph.transaction_marker = '<hex>'
+SELECT "tra_uniques"."node_kind" AS "claim_node_kind", "tra_uniques"."key" AS "claim_key", "tra_uniques"."node_id" AS "claim_node_id", "tra_uniques"."concrete_kind" AS "claim_concrete_kind", "tra_uniques"."deleted_at" AS "claim_deleted_at", "tra_nodes".* FROM "tra_uniques" LEFT JOIN "tra_nodes" ON "tra_nodes"."graph_id" = "tra_uniques"."graph_id" AND "tra_nodes"."kind" = "tra_uniques"."concrete_kind" AND "tra_nodes"."id" = "tra_uniques"."node_id" WHERE "tra_uniques"."graph_id" = $1 AND "tra_uniques"."node_kind" IN ($2) AND "tra_uniques"."constraint_name" = $3 AND "tra_uniques"."key" IN ($4) AND "tra_uniques"."deleted_at" IS NULL
 ### vectorSearch: rejected Error
 SET LOCAL typegraph.transaction_marker = '<hex>'
 SELECT "tg_vec_<graph>_raperson_embe_5a44675c"."node_id" AS node_id, (1 - (("tg_vec_<graph>_raperson_embe_5a44675c"."embedding" <=> $1::vector))) AS score FROM "tg_vec_<graph>_raperson_embe_5a44675c" WHERE "tg_vec_<graph>_raperson_embe_5a44675c"."graph_id" = $2 AND "tg_vec_<graph>_raperson_embe_5a44675c"."node_id" IN ( SELECT "id" AS node_id FROM "tra_nodes" WHERE "graph_id" = $3 AND "kind" = $4 AND "deleted_at" IS NULL AND ("valid_from" IS NULL OR "valid_from" <= $5) AND ("valid_to" IS NULL OR "valid_to" > $6) ) AND ("tg_vec_<graph>_raperson_embe_5a44675c"."embedding" <=> $7::vector) < 3 ORDER BY ("tg_vec_<graph>_raperson_embe_5a44675c"."embedding" <=> $8::vector) ASC NULLS LAST, "tg_vec_<graph>_raperson_embe_5a44675c"."node_id" COLLATE "C" ASC LIMIT $9
