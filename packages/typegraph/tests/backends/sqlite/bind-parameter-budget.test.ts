@@ -91,10 +91,10 @@ describe("SQLite bind-parameter budget detection", () => {
     const sqlite = new Database(":memory:");
     const bound: number[] = [];
     const prepare = sqlite.prepare.bind(sqlite);
-    sqlite.prepare = ((text: string) => {
+    sqlite.prepare = (text: string) => {
       if (text.includes('"claim_key"')) bound.push(text.split("?").length - 1);
       return prepare(text);
-    });
+    };
     const backend = createSqliteBackend(drizzle(sqlite), {
       capabilities: { maxBindParameters: budget },
     });
