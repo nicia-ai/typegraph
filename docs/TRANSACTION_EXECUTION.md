@@ -225,6 +225,15 @@ Both fall when a fact is produced by the statement that already runs, never by s
   remove, states a validity bound or changes a composition edge runs in a transaction, and so do an edge delete that
   can separate a required part from its whole and a write whose row changed. On one row that many clients update at
   once most statements decline, and the rate is that of the transactions. `RecordedUpdate.tla` specifies it.
+- **A soft delete of nodes on a history store** is a transaction of two statements, for any number of nodes. The first
+  takes the schema fence, the graph lock and the rows, and tombstones them. The second starts from a snapshot taken
+  once those locks are held: it refuses when a live edge names one of the nodes, releases their uniqueness claims, and
+  then takes the clock lock and writes the history. One statement could not do this, because it would miss an edge
+  that was committed while it waited. The second statement finds the nodes by their deletion time, which a node closed
+  by another writer in the same millisecond shares, so it leaves out a node whose open interval says already that it
+  is deleted. It carries the kinds a delete program carries without history: `restrict`, without search fields,
+  embeddings or composition, on a graph without Operational Identity. A refusal runs again in a transaction, which
+  names the edges. `NodeDelete.tla` specifies it.
 - **An atomic program** sends its write, its postimage assertion and its read of the rows as one statement
   where the engine can place a write inside a `WITH` (`operations/fused-program-statements.ts`). A program of
   one statement needs no `BEGIN` and `COMMIT`: the engine already applies it completely or not at all. A write
