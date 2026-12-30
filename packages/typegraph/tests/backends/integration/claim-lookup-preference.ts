@@ -44,10 +44,14 @@ import {
 } from "../../../src";
 import { type OptionalGraphBackendMember } from "../../../src/backend/capabilities/bundle-registry";
 import { projectBackendWithout } from "../../../src/backend/derive-backend";
-import { type GraphBackend } from "../../../src/backend/types";
+import {
+  type GraphBackend,
+  type UniqueHolder,
+} from "../../../src/backend/types";
 import { computeUniqueKey } from "../../../src/constraints";
 import { buildKindRegistry } from "../../../src/registry";
 import { uniquenessClaimAxis } from "../../../src/store/claims/axis";
+import { compareCodePoints } from "../../../src/utils/compare";
 import { requireDefined } from "../../../src/utils/presence";
 import {
   type InspectableStore,
@@ -428,6 +432,15 @@ async function isStillDeleted(
   return row?.deleted_at !== undefined;
 }
 
+/** In one order, whatever order the read answered in. */
+function byClaim(holders: readonly UniqueHolder[]): readonly UniqueHolder[] {
+  const place = ({ claim }: UniqueHolder) =>
+    JSON.stringify([claim.key, claim.node_kind]);
+  return holders.toSorted((left, right) =>
+    compareCodePoints(place(left), place(right)),
+  );
+}
+
 function createLookupStore(context: IntegrationTestContext) {
   return context.createStore(lookupGraph);
 }
@@ -554,6 +567,59 @@ export function registerClaimLookupPreferenceIntegrationTests(
     });
   });
 
+  describe("claims read with their nodes", () => {
+    it.each([true, false])(
+      "are the ones the batch probe finds, each with its owner's node (released claims: %s)",
+      async (includeDeleted) => {
+        const store = await context.createStore(ghostGraph);
+        const { backend } = store;
+        const graphId = ghostGraph.id;
+        const nodeKinds = ["GhostAxis", "GhostCat", "GhostZebra"];
+        const values = ["ghost", "held", "nobody"].map(
+          (name) => `holders-${includeDeleted}-${name}`,
+        );
+        const [ghost, held] = values.map((value) => requireDefined(value));
+        // A live claim without a node, a released one, and a live legacy one.
+        await seedGhostOverTombstone(store, requireDefined(ghost));
+        await seedLegacyHolderBehindGhost(store, requireDefined(ghost));
+        await store.nodes.GhostAxis.create({ key: requireDefined(held) });
+        const keys = values.map((value) =>
+          computeUniqueKey({ key: value }, ["key"], "binary"),
+        );
+        const lookup = {
+          graphId,
+          constraintName: GHOST_KEY_CONSTRAINT,
+          keys,
+          includeDeleted,
+        };
+
+        const expected: UniqueHolder[] = [];
+        for (const nodeKind of nodeKinds) {
+          const claims = await requireDefined(backend.checkUniqueBatch)({
+            ...lookup,
+            nodeKind,
+          });
+          for (const claim of claims)
+            expected.push({
+              claim,
+              node: await backend.getNode(
+                graphId,
+                claim.concrete_kind,
+                claim.node_id,
+              ),
+            });
+        }
+        const holders = await requireDefined(backend.findUniqueHolders)({
+          ...lookup,
+          nodeKinds,
+        });
+
+        expect(expected).toHaveLength(includeDeleted ? 4 : 3);
+        expect(byClaim(holders)).toEqual(byClaim(expected));
+      },
+    );
+  });
+
   describe("a live claim outranks every released claim", () => {
     for (const route of GHOST_ROUTES) {
       const name = ghostRouteName(route);
@@ -576,6 +642,19 @@ export function registerClaimLookupPreferenceIntegrationTests(
         const holderId = await seedLegacyHolderBehindGhost(store, value);
 
         expect(await ghostFind(store, route, value)).toBe(holderId);
+      });
+
+      it(`takes the holder at the axis when a legacy row is live too (${name})`, async () => {
+        const store = await context.createStore(ghostGraph);
+        const value = `two-live-${name.replaceAll(" ", "-")}`;
+        const holder = await store.nodes.GhostAxis.create({ key: value });
+        await seedLegacyHolder(store, "GhostCat", value);
+
+        expect(await ghostFind(store, route, value)).toBe(holder.id);
+        expect(await ghostGetOrCreate(store, route, value)).toEqual({
+          action: "found",
+          id: holder.id,
+        });
       });
 
       it(`revives no tombstone over a live row naming a missing node (${name})`, async () => {

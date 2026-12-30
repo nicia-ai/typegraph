@@ -9,6 +9,8 @@
  * too low wastes ~33× round trips on bulk inserts; too high breaks D1.
  */
 import { createClient } from "@libsql/client";
+import Database from "better-sqlite3";
+import { drizzle } from "drizzle-orm/better-sqlite3";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
@@ -81,6 +83,55 @@ describe("SQLite bind-parameter budget detection", () => {
       expect(created).toHaveLength(30);
     } finally {
       await backend.close();
+    }
+  });
+
+  it("splits kinds and keys of a joined claim read within the budget", async () => {
+    const budget = 12;
+    const sqlite = new Database(":memory:");
+    const bound: number[] = [];
+    const prepare = sqlite.prepare.bind(sqlite);
+    sqlite.prepare = ((text: string) => {
+      if (text.includes('"claim_key"')) bound.push(text.split("?").length - 1);
+      return prepare(text);
+    });
+    const backend = createSqliteBackend(drizzle(sqlite), {
+      capabilities: { maxBindParameters: budget },
+    });
+    try {
+      await backend.bootstrapTables?.();
+      const nodeKinds = Array.from({ length: 7 }, (_, index) => `Kind${index}`);
+      const keys = Array.from({ length: 23 }, (_, index) => `key-${index}`);
+      const expected = [];
+      for (const nodeKind of nodeKinds)
+        for (const key of keys) {
+          const nodeId = `${nodeKind}/${key}`;
+          expected.push(nodeId);
+          await backend.insertUnique({
+            graphId: graph.id,
+            nodeKind,
+            constraintName: "email",
+            key,
+            nodeId,
+            concreteKind: nodeKind,
+          });
+        }
+
+      const holders = await requireDefined(backend.findUniqueHolders)({
+        graphId: graph.id,
+        nodeKinds,
+        constraintName: "email",
+        keys,
+      });
+
+      expect(holders.map(({ claim }) => claim.node_id).toSorted()).toEqual(
+        expected.toSorted(),
+      );
+      expect(bound.length).toBeGreaterThan(1);
+      expect(Math.max(...bound)).toBeLessThanOrEqual(budget);
+    } finally {
+      await backend.close();
+      sqlite.close();
     }
   });
 
