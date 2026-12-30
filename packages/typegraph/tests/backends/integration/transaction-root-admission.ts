@@ -219,6 +219,7 @@ const ROOT_MEMBERS: Readonly<Record<string, Disposition>> = {
   countNodesByKind: READ,
   getEdge: READ,
   getEdges: READ,
+  lockEdges: READ,
   countEdgesAtEndpoint: READ,
   countEdgesByKind: READ,
   edgeExistsBetween: READ,
@@ -658,7 +659,7 @@ export function registerTransactionRootAdmissionTests(
             withoutArguments: [],
           });
           // SQLite offers no PostgreSQL extension, vector, schema-write adoption,
-          // index-claim or heterogeneous-upsert member. PostgreSQL gathers its
+          // index-claim, edge-row-lock or heterogeneous-upsert member. PostgreSQL gathers its
           // own statistics, and offers every other member the table names.
           expect(absent.toSorted()).toEqual(
             context.driver === "libsql" ?
@@ -676,6 +677,7 @@ export function registerTransactionRootAdmissionTests(
                 "ensureVectorSlotContributions",
                 "fenceSql",
                 "hybridSearch",
+                "lockEdges",
                 "lockSchemaVersionAndGraphWrite",
                 "releaseIndexMaterializationClaim",
                 "upsertEmbedding",

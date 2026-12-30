@@ -773,6 +773,7 @@ export type CommonOperationBackend = Pick<
   | "getActiveSchema"
   | "getEdge"
   | "getEdges"
+  | "lockEdges"
   | "getNode"
   | "getNodes"
   | "lockNodes"
@@ -885,6 +886,7 @@ type CommonOperationFamilyKeys = Readonly<{
   edgeMutation:
     | "getEdge"
     | "getEdges"
+    | "lockEdges"
     | "updateEdge"
     | "deleteEdge"
     | "hardDeleteEdge"
@@ -2167,6 +2169,7 @@ export function createCommonOperationFamilies(
     operationStrategy,
     rowMappers,
   } = options;
+  const { buildLockEdges } = operationStrategy;
   const nowIso = options.nowIso ?? defaultNowIso;
   let insertBuilders: ReturnType<typeof resolveNodeInsertBuilders> | undefined;
   function nodeInserts() {
@@ -6582,6 +6585,34 @@ export function createCommonOperationFamilies(
         }
         return allRows;
       },
+
+      // Only an engine with row locks: under any other plan the store states
+      // the props it read in the UPDATE, or already holds the writer slot.
+      ...(nodeRowLocks.kind === "row-lock" &&
+        buildLockEdges !== undefined && {
+          async lockEdges(
+            graphId: string,
+            ids: readonly string[],
+          ): Promise<readonly EdgeRow[]> {
+            if (ids.length === 0) return [];
+            // Sorted before chunking, in the order each statement's `ORDER BY`
+            // uses, so overlapping sets lock in one order (see `lockNodes`).
+            const orderedIds = [...new Set(ids)].toSorted((left, right) =>
+              compareCodePoints(left, right),
+            );
+            const allRows: EdgeRow[] = [];
+            for (const chunk of chunkArray(
+              orderedIds,
+              batchConfig.getEdgesChunkSize,
+            )) {
+              const rows = await execution.execAll<Record<string, unknown>>(
+                buildLockEdges(graphId, chunk),
+              );
+              allRows.push(...rows.map((row) => rowMappers.toEdgeRow(row)));
+            }
+            return allRows;
+          },
+        }),
 
       async updateEdge(params: UpdateEdgeParams): Promise<EdgeRow> {
         const timestamp = nowIso();

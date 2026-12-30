@@ -230,6 +230,6 @@ it("records trusted write SQL at the driver", async () => {
       ),
   ).toBe(true);
   expect(createHash("sha256").update(log).digest("hex")).toBe(
-    "42d35f03331ad28d0d2f6075d67b4dbf0b07ae5e7e1d40b634dbb08ab1fb9eb3",
+    "b11bceda16951c55e319aa17c25c335da18f2f1b42261da5e44731282d811465",
   );
 });

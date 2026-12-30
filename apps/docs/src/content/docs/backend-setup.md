@@ -2309,6 +2309,27 @@ unique constraint: the store refuses it before any statement
 (`NODE_UPDATE_CLAIMS_REQUIRE_HELD_READ`), because only a held read closes a
 claim decision. See [Backend authoring](/backend-authoring).
 
+A resolved program whose guard misses runs again through the portable path when
+the backend has transactions: the update takes the row lock, waits for the
+writers before it, and merges its patch into the row they left. Any number of
+concurrent updates of one row therefore all succeed. A transactionless backend
+has no lock to wait for. It repeats the program a few times and then throws a
+`DatabaseOperationError`.
+
+### Edge updates and concurrent writers
+
+An edge update merges its patch over the row it read, so it needs that row to
+be the one it writes. On PostgreSQL its portable path reads with
+`lockEdges(graphId, ids)`, `SELECT … FOR NO KEY UPDATE` in id order, inside the
+update's transaction. SQLite holds its writer slot before the read. Where the
+read is not held, the UPDATE states the props it read (`expectedProps`), and a
+miss makes the store read the row and merge again. That applies to a backend
+without `lockEdges`, and to an update that revives an edge or clears its
+`validTo`: those may lock the edge's endpoints, and a node delete locks a node
+before its edges, so they do not lock the edge row first. The atomic resolved
+program states the whole row it read on the UPDATE's own target row, as the
+node program does.
+
 ### Validity-end clearing capability
 
 Custom backends must advertise `capabilities.clearValidTo: true` only when both

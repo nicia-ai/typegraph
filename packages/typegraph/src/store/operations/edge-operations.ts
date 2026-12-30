@@ -63,11 +63,11 @@
  *    `validFrom` to compare or a lone `validTo` to invert against the row's
  *    bound. A caller that states no window reads no bound and is fenced by
  *    nothing extra, on the same "only what it asserted" principle as endpoints.
- *  - `props` — read as the merge base for the caller's partial update, and NOT
- *    assertable: an edge props blob is TEXT on SQLite and `jsonb` on
- *    PostgreSQL, and neither comparison is stable under key reordering. Bounded
- *    instead by {@link performEdgeUpdateConverging}, which re-reads and
- *    re-merges whenever the bound assertion catches a replaced row.
+ *  - `props`: the merge base for the caller's partial update. The row is held
+ *    from the read to the write where the backend can hold it, so a concurrent
+ *    update waits; otherwise the props that were read are asserted. Both are
+ *    decided by {@link readEdgePlanningRow}, and {@link performEdgeUpdateConverging}
+ *    re-reads and re-merges when an assertion catches a moved row.
  *  - `valid_to` when deciding whether an ended/deleted edge re-enters the active
  *    `oneActive` population — asserted only for that decision; other
  *    cardinalities do not turn an unconditional clear into a stale-value CAS.
@@ -94,6 +94,11 @@ import {
 } from "../../backend/capabilities/resolve";
 import { isSchemaFencedInsertEligible } from "../../backend/capabilities/schema-fenced-insert";
 import {
+  resolveWriteFencePlan,
+  serializesWriters,
+  type WriteFenceTarget,
+} from "../../backend/capabilities/write-fence";
+import {
   assertGraphCommandConvergenceIsolation,
   executeAuthoritativeGraphCommand,
 } from "../../backend/command-contract";
@@ -109,6 +114,7 @@ import {
   type InsertEdgeParams,
   type NodeRow,
   readOptionsForTransactionOpen,
+  rowPropsToJsonText,
   rowPropsToObject,
 } from "../../backend/types";
 import { validateEdgeEndpoints } from "../../constraints";
@@ -302,15 +308,14 @@ import { lockNodeRows, lockNodeRowsById } from "./node-row-locks";
 import {
   atomicResolvedUpdateAttemptBudget,
   executeWriteProgram,
+  requireTransactionForContendedUpdate,
   runAtomicProgramWithHooks,
   runHookedWritePlan,
   runWritePlan,
+  runWritePlanPreferringProgram,
   writeResultAlwaysChanges,
 } from "./write-executor";
-import {
-  assertsStoredWindowState,
-  type EdgeUpdateFences,
-} from "./write-fences";
+import { type EdgeUpdateFences, type StoredPropsFence } from "./write-fences";
 import { edgeBatchWritePlan, edgeWritePlan } from "./write-plan";
 import {
   type EdgeInsertWork,
@@ -3024,6 +3029,154 @@ type EdgeUpdatePrepared = Readonly<{
 }>;
 
 /**
+ * # Edge planning reads
+ *
+ * The one owner of an edge update's planning read: the row its merged
+ * props, its window verdict and its re-entry claims are all derived from.
+ *
+ * Under PostgreSQL READ COMMITTED another session can commit a write to the
+ * row between that read and the UPDATE. An UPDATE that states only the edge's
+ * identity then replaces that session's props with a merge over props the row
+ * no longer holds. So a planning read is either
+ *
+ * - **held**: no other session can write the row until this write's
+ *   transaction ends. The bundled PostgreSQL backends hold it with
+ *   {@link GraphBackend.lockEdges}; an engine whose declared write fence admits
+ *   one writer at a time (SQLite) holds the writer slot before the read. A
+ *   contended update waits its turn here.
+ * - or **not held**, and the UPDATE states the props it read
+ *   ({@link edgePropsFence}): if the row holds others by then it matches
+ *   nothing, and the caller reads the row again.
+ *
+ * ## Lock order
+ *
+ * A node delete locks its node row and then writes the node's edges. An edge
+ * write that will lock an endpoint must therefore not already hold the edge
+ * row, so it reads without holding first ({@link EdgePlanningReadMode}). Its
+ * endpoints are locked by the time a moved row makes it read again, and that
+ * second read is held.
+ */
+type EdgeRowReadMembers = Pick<
+  GraphBackend,
+  "getEdge" | "getEdges" | "lockEdges" | "capabilities"
+> &
+  WriteFenceTarget;
+
+/** Whether a planning read may take the row lock (see the lock order above). */
+type EdgePlanningReadMode = "hold" | "without-row-lock";
+
+/** One edge row an update is planned from, and whether it can still change. */
+type EdgePlanningRow = Readonly<{
+  row: BackendEdgeRow | undefined;
+  held: boolean;
+}>;
+
+/** {@link EdgePlanningRow} for a set read together, keyed by id. */
+type EdgePlanningRows = Readonly<{
+  rows: ReadonlyMap<string, BackendEdgeRow>;
+  held: boolean;
+}>;
+
+/**
+ * Whether this write's transaction already excludes every other writer, so any
+ * row it read inside the transaction is held.
+ */
+function writerSlotHoldsEdgeReads(target: EdgeRowReadMembers): boolean {
+  return (
+    target.capabilities.execution.interactiveTransactions &&
+    serializesWriters(resolveWriteFencePlan(target))
+  );
+}
+
+/** The row-locking read, where `target` has one and a transaction to hold it. */
+function rowLockingRead(
+  target: EdgeRowReadMembers,
+  mode: EdgePlanningReadMode,
+): NonNullable<GraphBackend["lockEdges"]> | undefined {
+  if (
+    mode !== "hold" ||
+    !target.capabilities.execution.interactiveTransactions ||
+    writerSlotHoldsEdgeReads(target)
+  ) {
+    return undefined;
+  }
+  return target.lockEdges;
+}
+
+/**
+ * Reads one edge row, live or tombstoned, to plan an update from.
+ *
+ * A locking read that waited on a row another transaction hard-deleted returns
+ * nothing even when that transaction created the id again, because the new row
+ * is outside the waiting statement's snapshot. Such a miss is read once more
+ * before the edge is reported absent.
+ */
+async function readEdgePlanningRow(
+  target: EdgeRowReadMembers,
+  graphId: string,
+  id: string,
+  mode: EdgePlanningReadMode,
+): Promise<EdgePlanningRow> {
+  const lockEdges = rowLockingRead(target, mode);
+  if (lockEdges === undefined) {
+    return {
+      row: await target.getEdge(graphId, id),
+      held: writerSlotHoldsEdgeReads(target),
+    };
+  }
+  const [row] = await lockEdges(graphId, [id]);
+  if (row !== undefined) return { row, held: true };
+  const [recreated] = await lockEdges(graphId, [id]);
+  return { row: recreated, held: true };
+}
+
+/**
+ * {@link readEdgePlanningRow} for a set, locked in code-point order of `id` so
+ * two writers of overlapping sets cannot each hold a row the other waits for.
+ * An id missing from the result was not found by this read.
+ */
+async function readEdgePlanningRows(
+  target: EdgeRowReadMembers,
+  batchPointRead: BundleVerdictOf<typeof BATCH_POINT_READ>,
+  graphId: string,
+  ids: readonly string[],
+  mode: EdgePlanningReadMode,
+): Promise<EdgePlanningRows> {
+  const lockEdges = rowLockingRead(target, mode);
+  if (lockEdges === undefined) {
+    return {
+      rows: await getEdgeRowsByIds(target, batchPointRead, graphId, ids),
+      held: writerSlotHoldsEdgeReads(target),
+    };
+  }
+  const rows = await lockEdges(graphId, ids);
+  return { rows: new Map(rows.map((row) => [row.id, row])), held: true };
+}
+
+/** What an UPDATE planned from `existing` states of the props it read. */
+function edgePropsFence(
+  existing: BackendEdgeRow,
+  held: boolean,
+): StoredPropsFence {
+  return held ? {} : { expectedProps: rowPropsToJsonText(existing.props) };
+}
+
+/**
+ * How an update's FIRST planning read may read its row. An update that
+ * revives the edge locks its endpoints, and one that reopens its window may
+ * lock them to diagnose a refusal, so neither holds the edge row before
+ * them (see the lock order above).
+ */
+function edgePlanningReadMode(
+  input: Pick<UpsertUpdateEdgeInput, "clearValidTo">,
+  options: Pick<EdgeUpdateOptions, "clearDeleted"> | undefined,
+): EdgePlanningReadMode {
+  return options?.clearDeleted === true || input.clearValidTo === true ?
+      "without-row-lock"
+    : "hold";
+}
+
+/**
  * The READ half of {@link performEdgeUpdate}: every refusal the update can
  * reach before its statement — the row's presence and identity, the merged
  * props, the validity window, re-entry cardinality and acyclicity, and the
@@ -3036,7 +3189,7 @@ async function prepareEdgeUpdate<G extends GraphDef>(
   input: UpsertUpdateEdgeInput,
   target: WriteTarget,
   options?: EdgeUpdateOptions,
-  resolvedExisting?: BackendEdgeRow,
+  planned?: EdgePlanningRow,
   lock?: GraphWriteLock,
 ): Promise<EdgeUpdatePrepared> {
   const id = input.id;
@@ -3047,7 +3200,15 @@ async function prepareEdgeUpdate<G extends GraphDef>(
     id,
   });
 
-  const existing = resolvedExisting ?? (await target.getEdge(ctx.graphId, id));
+  const { row: existing, held } =
+    planned?.row === undefined ?
+      await readEdgePlanningRow(
+        target,
+        ctx.graphId,
+        id,
+        edgePlanningReadMode(input, options),
+      )
+    : planned;
   if (!existing || (!options?.clearDeleted && existing.deleted_at)) {
     throw new EdgeNotFoundError(input.identity.kind, id);
   }
@@ -3299,6 +3460,7 @@ async function prepareEdgeUpdate<G extends GraphDef>(
       ) ?
         { expectedValidTo: existing.valid_to }
       : {},
+    storedProps: edgePropsFence(existing, held),
     edgeIdentity: input.identity,
   };
 
@@ -3358,7 +3520,7 @@ async function performEdgeUpdate<G extends GraphDef>(
   session: EdgeWriteSession,
   target: WriteTarget,
   options?: EdgeUpdateOptions,
-  resolvedExisting?: BackendEdgeRow,
+  planned?: EdgePlanningRow,
   lock?: GraphWriteLock,
 ): Promise<Edge> {
   const prepared = await prepareEdgeUpdate(
@@ -3366,7 +3528,7 @@ async function performEdgeUpdate<G extends GraphDef>(
     input,
     target,
     options,
-    resolvedExisting,
+    planned,
     lock,
   );
   if (ctx.registry.isCompositionEdge(prepared.rowAfter.kind)) {
@@ -3397,10 +3559,7 @@ async function writePreparedEdgeUpdate<G extends GraphDef>(
     target,
     input.id,
     input.identity,
-    // "Did this write assert any window state?" is one predicate with one
-    // owner, consulted here and by the fence appliers that carry it, rather
-    // than re-derived from the params the diagnosis never sees.
-    assertsStoredWindowState(fences),
+    work.clearDeleted === true,
     () => session.reviseEdge(work, fences),
   );
 
@@ -3430,7 +3589,7 @@ async function performProtectedEdgeUpdateAttempt<G extends GraphDef>(
   statementExecution: Parameters<typeof runRecordedTransactionSavepoint>[2],
   attempt: number,
   options: EdgeUpdateOptions | undefined,
-  resolvedExisting: BackendEdgeRow | undefined,
+  planned: EdgePlanningRow | undefined,
   lock: GraphWriteLock | undefined,
 ): Promise<Edge> {
   let preparedForDiagnosis: EdgeUpdatePrepared | undefined;
@@ -3446,7 +3605,7 @@ async function performProtectedEdgeUpdateAttempt<G extends GraphDef>(
           input,
           target,
           options,
-          resolvedExisting,
+          planned,
           lock,
         );
         preparedForDiagnosis = prepared;
@@ -3472,7 +3631,7 @@ async function performProtectedEdgeUpdateAttempt<G extends GraphDef>(
       target,
       input.id,
       input.identity,
-      assertsStoredWindowState(prepared.fences),
+      prepared.work.clearDeleted === true,
       () => {
         throw error;
       },
@@ -3483,7 +3642,7 @@ async function performProtectedEdgeUpdateAttempt<G extends GraphDef>(
 
 /**
  * Runs {@link performEdgeUpdate} and CONVERGES on the row that is actually
- * there when the asserted validity bound stopped matching.
+ * there when the state it asserted stopped matching.
  *
  * The retry re-reads, re-merges the caller's partial props over the CURRENT
  * props, and re-judges the window against the CURRENT bound — so a stated
@@ -3492,7 +3651,10 @@ async function performProtectedEdgeUpdateAttempt<G extends GraphDef>(
  * the row that really exists. Refusing instead would make the fence a behavior
  * regression for every writer that loses a benign race.
  *
- * Only the bound-mismatch case retries. A vanished row, a tombstoned row, and
+ * The second read holds the row wherever the backend can, so it is the last one
+ * a peer can invalidate.
+ *
+ * Only a moved row retries. A vanished row, a tombstoned row, and
  * an id that now resolves to a different edge are all terminal verdicts that
  * {@link withUnmatchedEdgeUpdateRefusal} has already turned into the typed
  * errors this operation has always thrown.
@@ -3507,12 +3669,29 @@ async function performEdgeUpdateConverging<G extends GraphDef>(
   lock?: GraphWriteLock,
   frame?: OperationEntry,
 ): Promise<Edge> {
+  // A rolled-back savepoint gives back the endpoint locks its attempt took, so
+  // an attempt protected by one keeps reading in its first read's mode.
   const protectUntrustedAttempt =
     frame !== undefined &&
     operationMayReachUntrustedMember(frame) &&
     !isSavepointlessSession(target) &&
     ctx.statementExecution.supported;
   for (let attempt = 1; attempt <= EDGE_UPDATE_ATTEMPTS; attempt += 1) {
+    const planned =
+      attempt > 1 ?
+        await readEdgePlanningRow(
+          target,
+          ctx.graphId,
+          input.id,
+          protectUntrustedAttempt ?
+            edgePlanningReadMode(input, options)
+          : "hold",
+        )
+      : resolvedExisting === undefined ? undefined
+      : {
+          row: resolvedExisting,
+          held: writerSlotHoldsEdgeReads(target),
+        };
     try {
       if (!protectUntrustedAttempt) {
         return await performEdgeUpdate(
@@ -3521,7 +3700,7 @@ async function performEdgeUpdateConverging<G extends GraphDef>(
           session,
           target,
           options,
-          attempt === 1 ? resolvedExisting : undefined,
+          planned,
           lock,
         );
       }
@@ -3534,7 +3713,7 @@ async function performEdgeUpdateConverging<G extends GraphDef>(
         ctx.statementExecution,
         attempt,
         options,
-        attempt === 1 ? resolvedExisting : undefined,
+        planned,
         lock,
       );
     } catch (error) {
@@ -3587,12 +3766,15 @@ type EdgeUpdateSetEntry = Readonly<{
  */
 function storedRowsOfUpdateEntries(
   entries: readonly EdgeUpsertUpdateBatchEntry[],
-): ReadonlyMap<string, BackendEdgeRow> {
-  return new Map(
-    entries.flatMap((entry) =>
-      entry.existing === undefined ? [] : [[entry.input.id, entry.existing]],
+): EdgePlanningRows {
+  return {
+    rows: new Map(
+      entries.flatMap((entry) =>
+        entry.existing === undefined ? [] : [[entry.input.id, entry.existing]],
+      ),
     ),
-  );
+    held: false,
+  };
 }
 
 /**
@@ -3648,7 +3830,8 @@ function edgeRowOfPendingInsert(params: InsertEdgeParams): BackendEdgeRow {
  * state only.
  *
  * `storedRows` are rows read inside this frame's transaction; an entry whose
- * id has none is read from `target`.
+ * id has none is read from `target`, without holding it, because its id may
+ * sort before a row the set already holds.
  */
 async function prepareEdgeUpdateSet<G extends GraphDef>(
   ctx: EdgeOperationContext<G>,
@@ -3656,7 +3839,7 @@ async function prepareEdgeUpdateSet<G extends GraphDef>(
   target: WriteTarget,
   lock: GraphWriteLock,
   sources: Readonly<{
-    storedRows?: ReadonlyMap<string, BackendEdgeRow>;
+    storedRows?: EdgePlanningRows;
     pendingCreates?: readonly InsertEdgeParams[];
   }> = {},
 ): Promise<readonly EdgeUpdateSetEntry[]> {
@@ -3673,19 +3856,25 @@ async function prepareEdgeUpdateSet<G extends GraphDef>(
   for (const entry of entries) {
     const id = entry.input.id;
     const projection = projected.get(id);
-    const stored =
+    const read = sources.storedRows?.rows.get(id);
+    const planned =
       projection === undefined ?
-        (sources.storedRows?.get(id) ?? (await target.getEdge(ctx.graphId, id)))
-      : undefined;
+        read === undefined ?
+          await readEdgePlanningRow(target, ctx.graphId, id, "without-row-lock")
+        : { row: read, held: sources.storedRows?.held === true }
+      : { row: projection, held: true };
     const update = await prepareEdgeUpdate(
       ctx,
       entry.input,
       validationTarget,
       edgeUpdateBatchEntryOptions(entry),
-      projection ?? stored,
+      planned,
       lock,
     );
-    registerEdgeTransition(stored, update.rowAfter);
+    registerEdgeTransition(
+      projection === undefined ? planned.row : undefined,
+      update.rowAfter,
+    );
     projected.set(id, update.rowAfter);
     prepared.push({
       prepared: update,
@@ -3765,7 +3954,7 @@ async function performProtectedEdgeUpdateSetAttempt<G extends GraphDef>(
       target,
       entry.input.id,
       entry.input.identity,
-      assertsStoredWindowState(attemptPrepared.fences),
+      attemptPrepared.work.clearDeleted === true,
       () => {
         throw error;
       },
@@ -3789,7 +3978,7 @@ async function writeEdgeUpdateSet<G extends GraphDef>(
   session: EdgeWriteSession,
   target: WriteTarget,
   lock: GraphWriteLock,
-  storedRows: ReadonlyMap<string, BackendEdgeRow> | undefined,
+  storedRows: EdgePlanningRows | undefined,
   frame: OperationEntry,
 ): Promise<readonly Edge[]> {
   const edges: Edge[] = [];
@@ -3865,7 +4054,15 @@ async function writeEdgeUpdateSet<G extends GraphDef>(
         );
       }
       movedEntries.add(movedIndex);
-      rows = undefined;
+      // The preparation above locked the endpoints of every entry that revives
+      // its edge, so the rows still to be written can be held now.
+      rows = await readEdgePlanningRows(
+        target,
+        ctx.batchPointRead,
+        ctx.graphId,
+        [...new Set(entries.slice(movedIndex).map((moved) => moved.input.id))],
+        "hold",
+      );
     }
   }
   return edges;
@@ -3935,7 +4132,7 @@ export async function assertCompositionEdgeWindowEndable<G extends GraphDef>(
     compositionEdgeWindowEndInput(edge, moveInstant),
     target,
     { reattachedPart, moveInstant },
-    edge,
+    { row: edge, held: false },
     lock,
   );
 }
@@ -4018,10 +4215,10 @@ export async function executeEdgeUpdate<G extends GraphDef>(
     [atomicEntry],
     backend,
   );
-  if (atomicExecutor !== undefined) {
-    return runAtomicProgramWithHooks(
-      ctx,
-      opContext,
+  return runWritePlanPreferringProgram(
+    ctx,
+    { entry, opContext },
+    atomicExecutor === undefined ? undefined : (
       async () => {
         const edges = await executeAtomicEdgeResolvedUpdates(
           ctx,
@@ -4030,13 +4227,8 @@ export async function executeEdgeUpdate<G extends GraphDef>(
           atomicExecutor,
         );
         return requireDefined(edges[0]);
-      },
-      writeResultAlwaysChanges,
-    );
-  }
-  return runHookedWritePlan(
-    ctx,
-    opContext,
+      }
+    ),
     // An in-place props update on a live edge re-derives no constraint verdict.
     // Clearing an end DOES when it re-admits the row to a counted population:
     // an active-only cardinality axis's, on either side, or an acyclic
@@ -4057,7 +4249,6 @@ export async function executeEdgeUpdate<G extends GraphDef>(
       : undefined,
       edgeWindowEndFenceReason(ctx, gate.kind, input.validTo),
     ]),
-    entry,
     ({ session, target, lock, frame }) =>
       performEdgeUpdateConverging(
         ctx,
@@ -4369,15 +4560,6 @@ export async function executeEdgeUpsertUpdateBatch<G extends GraphDef>(
   const first = requireDefined(entries[0]);
   const distinctIds = new Set(entries.map((entry) => entry.input.id));
   const atomicExecutor = resolveAtomicEdgeUpdateExecutor(ctx, entries, backend);
-  if (atomicExecutor !== undefined) {
-    return executeAtomicEdgeResolvedUpdates(
-      ctx,
-      entries,
-      entry,
-      atomicExecutor,
-    );
-  }
-
   const needsConstraintFence = entries.some(
     (entry) => entry.clearDeleted || entry.input.clearValidTo === true,
   );
@@ -4387,8 +4569,13 @@ export async function executeEdgeUpsertUpdateBatch<G extends GraphDef>(
     : entry.input.clearValidTo === true &&
       windowReopenReentersAcyclicRelation(ctx, entry.input.identity.kind),
   );
-  return runWritePlan(
+  return runWritePlanPreferringProgram(
     ctx,
+    { entry, opContext: undefined },
+    atomicExecutor === undefined ? undefined : (
+      () =>
+        executeAtomicEdgeResolvedUpdates(ctx, entries, entry, atomicExecutor)
+    ),
     edgeBatchWritePlan([
       needsConstraintFence ?
         edgeWriteFenceReason(
@@ -4405,16 +4592,24 @@ export async function executeEdgeUpsertUpdateBatch<G extends GraphDef>(
         ),
       ),
     ]),
-    entry,
     async ({ session, target, lock, frame }) => {
+      // The set's planning read. One entry that may lock an endpoint keeps the
+      // whole set from holding edge rows first (`edgePlanningReadMode`).
       const resolvedRows =
-        (
-          target.capabilities.execution.interactiveTransactions &&
-          distinctIds.size === entries.length
-        ) ?
-          await getEdgeRowsByIds(target, ctx.batchPointRead, ctx.graphId, [
-            ...distinctIds,
-          ])
+        target.capabilities.execution.interactiveTransactions ?
+          await readEdgePlanningRows(
+            target,
+            ctx.batchPointRead,
+            ctx.graphId,
+            [...distinctIds],
+            (
+              entries.every(
+                (entry) => edgePlanningReadMode(entry.input, entry) === "hold",
+              )
+            ) ?
+              "hold"
+            : "without-row-lock",
+          )
         : undefined;
       await assertResurrectionsAcyclic(ctx, target, lock, entries);
       return writeEdgeUpdateSet(
@@ -4439,6 +4634,7 @@ async function executeAtomicEdgeResolvedUpdates<G extends GraphDef>(
 ): Promise<readonly Edge[]> {
   const backend = operationEntryBackend(entry);
   const maxAttempts = atomicResolvedUpdateAttemptBudget(
+    backend,
     entries.length,
     EDGE_UPDATE_ATTEMPTS,
   );
@@ -4502,6 +4698,9 @@ async function executeAtomicEdgeResolvedUpdates<G extends GraphDef>(
         { expected: entries.length, actual: rows.length },
       );
     }
+    // The write plan takes the schema fence itself, so a stale schema is
+    // diagnosed there when the operation goes on in a transaction.
+    if (attempt === maxAttempts) requireTransactionForContendedUpdate(backend);
     await diagnoseFusedSchemaFenceNoRow(ctx, backend);
     if (attempt === maxAttempts) {
       throw new DatabaseOperationError(

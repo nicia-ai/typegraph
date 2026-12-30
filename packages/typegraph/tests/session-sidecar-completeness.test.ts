@@ -894,6 +894,7 @@ const CASES: Record<Exclude<keyof WriteSession, SelfRecordingMethod>, Case> = {
           // An in-place props update re-admits the row to no counted population,
           // so it reads no stored end and asserts none.
           validityUpperBound: {},
+          storedProps: {},
           // The kind the seeded row carries: an edge update always asserts the
           // identity it resolved the row under, and the applier carries it
           // into the statement's own `WHERE`.

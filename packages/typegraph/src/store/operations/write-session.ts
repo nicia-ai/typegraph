@@ -206,6 +206,7 @@ export type WriteTarget = Readonly<
       | "insertNodeWithSchemaFence"
       | "commands"
       | "lockNodes"
+      | "lockEdges"
     > &
     Pick<UniqueConstraintBackend, "checkUnique" | "checkUniqueBatch"> &
     Pick<

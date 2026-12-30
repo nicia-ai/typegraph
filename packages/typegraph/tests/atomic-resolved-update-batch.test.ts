@@ -101,9 +101,19 @@ describe("atomic resolved update batches", () => {
     return { backend, client, db, profile, store };
   }
 
-  it("gives singleton convergence two additional attempts", () => {
-    expect(atomicResolvedUpdateAttemptBudget(1, 2)).toBe(4);
-    expect(atomicResolvedUpdateAttemptBudget(2, 2)).toBe(2);
+  it("gives a transactionless singleton two additional attempts", async () => {
+    const { db } = await fixture();
+    const transactionless = createSqliteBackend(db, {
+      executionProfile: { isSync: false, transactionMode: "none" },
+    });
+    expect(atomicResolvedUpdateAttemptBudget(transactionless, 1, 2)).toBe(4);
+    expect(atomicResolvedUpdateAttemptBudget(transactionless, 2, 2)).toBe(2);
+  });
+
+  it("tries the program once where a transaction can lock the rows", async () => {
+    const { backend } = await fixture();
+    expect(atomicResolvedUpdateAttemptBudget(backend, 1, 2)).toBe(1);
+    expect(atomicResolvedUpdateAttemptBudget(backend, 2, 2)).toBe(1);
   });
 
   it("updates distinct nodes as one guarded set", async () => {
@@ -908,8 +918,8 @@ describe("atomic resolved update batches", () => {
     // widest D1-sized slot (14 nodes or 6 edges), so the shared chunk formula
     // cannot silently become too wide.
     expect(parameterCounts.slice(1, 4)).toEqual([73, 65, 18]);
-    expect(parameterCounts.slice(5, 8)).toEqual([62, 62, 9]);
-    expect(parameterCounts.slice(8)).toEqual([78, 66, 85, 65]);
+    expect(parameterCounts.slice(5, 8)).toEqual([60, 62, 9]);
+    expect(parameterCounts.slice(8)).toEqual([78, 66, 83, 65]);
     for (const parameterCount of parameterCounts) {
       expect(parameterCount).toBeLessThanOrEqual(100);
     }

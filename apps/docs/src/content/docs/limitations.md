@@ -702,15 +702,14 @@ transaction transport from the eligible shape; it does not turn claims, edge
 sidecars, temporal, captured, derived-backend, or caller-transaction writes into
 autocommit operations.
 
-That singleton update path uses optimistic convergence: the mutation asserts
-the row preimage it read and retries a moved preimage up to four times. Under
-sustained same-row contention it can throw `DatabaseOperationError` where an
-interactive transaction would have waited to serialize the writers. This
-applies to eligible `update()` calls and the live-row leg of `upsertById()` on
-registered exact-root atomic transports. Caller transactions and other
-ineligible shapes continue to use the serialized transaction path. Applications
-using an atomic root should retry the operation when sustained contention can
-move the row throughout all four attempts.
+That singleton update path asserts the row preimage it read. A backend with
+transactions that misses once runs the update again in a transaction, which
+locks the row and waits for the writers before it. A transactionless backend
+retries a moved preimage up to four times. Under sustained same-row contention
+it can then throw `DatabaseOperationError`, and the application should retry the
+operation. This applies to eligible `update()` calls and the live-row leg of
+`upsertById()`. Caller transactions and other ineligible shapes always use the
+serialized transaction path.
 
 ### One `bulkUpsertById` batch cannot hand a constrained value between rows
 

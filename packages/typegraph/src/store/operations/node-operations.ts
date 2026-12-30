@@ -372,9 +372,11 @@ import {
   atomicResolvedUpdateAttemptBudget,
   executeWriteProgram,
   type HookedWritePlanContext,
+  requireTransactionForContendedUpdate,
   runAtomicProgramWithHooks,
   runHookedWritePlan,
   runWritePlan,
+  runWritePlanPreferringProgram,
   writeResultAlwaysChanges,
   type WriteRowWork,
 } from "./write-executor";
@@ -7117,10 +7119,10 @@ export async function executeNodeUpdate<G extends GraphDef>(
     input.kind,
     input.id,
   );
-  if (atomicExecutor !== undefined) {
-    return runAtomicProgramWithHooks(
-      ctx,
-      opContext,
+  return runWritePlanPreferringProgram(
+    nodeWritePlanContext(ctx),
+    { entry, opContext },
+    atomicExecutor === undefined ? undefined : (
       async () => {
         const nodes = await executeAtomicNodeResolvedUpdates(
           ctx,
@@ -7129,20 +7131,14 @@ export async function executeNodeUpdate<G extends GraphDef>(
           atomicExecutor,
         );
         return requireDefined(nodes[0]);
-      },
-      writeResultAlwaysChanges,
-    );
-  }
-  return executeWriteProgram(
-    nodeWritePlanContext(ctx),
-    { kind: "managed", entry, opContext },
+      }
+    ),
     nodeBatchWritePlan(
       nodeUpdateConstraintProbes(ctx, [atomicEntry]),
       nodeUpdateTouchesIdentity(input, options?.clearDeleted === true) &&
         nodeRequiresIdentityLock(ctx),
     ),
-    executeNodeUpdateRows<G>,
-    { ctx, input, options },
+    (attempt) => executeNodeUpdateRows(attempt, { ctx, input, options }),
     { didWrite: writeResultAlwaysChanges },
   );
 }
@@ -7867,24 +7863,19 @@ export async function executeNodeUpsertUpdateBatch<G extends GraphDef>(
   const first = requireDefined(entries[0]);
   const distinctIds = new Set(entries.map((entry) => entry.input.id));
   const atomicExecutor = resolveAtomicNodeUpdateExecutor(ctx, entries, backend);
-  if (atomicExecutor !== undefined) {
-    return executeAtomicNodeResolvedUpdates(
-      ctx,
-      entries,
-      entry,
-      atomicExecutor,
-    );
-  }
-
-  return runWritePlan(
+  return runWritePlanPreferringProgram(
     nodeWritePlanContext(ctx),
+    { entry, opContext: undefined },
+    atomicExecutor === undefined ? undefined : (
+      () =>
+        executeAtomicNodeResolvedUpdates(ctx, entries, entry, atomicExecutor)
+    ),
     nodeBatchWritePlan(
       nodeUpdateConstraintProbes(ctx, entries),
       entries.some((entry) =>
         nodeUpdateTouchesIdentity(entry.input, entry.clearDeleted),
       ) && nodeRequiresIdentityLock(ctx),
     ),
-    entry,
     async ({ session, target, lock, frame }) => {
       // A restoring entry never takes the resolved batch statement below; the
       // row-by-row writer judges it, with every other entry, before its
@@ -8009,6 +8000,7 @@ async function executeAtomicNodeResolvedUpdates<G extends GraphDef>(
 ): Promise<readonly Node[]> {
   const backend = operationEntryBackend(entry);
   const maxAttempts = atomicResolvedUpdateAttemptBudget(
+    backend,
     entries.length,
     NODE_UPDATE_ATTEMPTS,
   );
@@ -8082,6 +8074,9 @@ async function executeAtomicNodeResolvedUpdates<G extends GraphDef>(
         { expected: entries.length, actual: rows.length },
       );
     }
+    // The write plan takes the schema fence itself, so a stale schema is
+    // diagnosed there when the operation goes on in a transaction.
+    if (attempt === maxAttempts) requireTransactionForContendedUpdate(backend);
     await diagnoseFusedSchemaFenceNoRow(ctx, backend);
     if (attempt === maxAttempts) {
       throw new DatabaseOperationError(

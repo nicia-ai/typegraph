@@ -65,6 +65,8 @@ const READ_MEMBERS = [
   "countNodesByKind",
   "getEdge",
   "getEdges",
+  // Row-locks the edges it returns, for an edge update's planning read.
+  "lockEdges",
   "countEdgesAtEndpoint",
   "countEdgesByKind",
   "edgeExistsBetween",

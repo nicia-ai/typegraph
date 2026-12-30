@@ -312,6 +312,7 @@ describe("fence appliers", () => {
       {
         validityLowerBound: {},
         validityUpperBound: {},
+        storedProps: {},
         edgeIdentity: { kind: "knows", fromKind: "Person", fromId: NODE_ID },
       },
       draft,
@@ -336,6 +337,7 @@ describe("fence appliers", () => {
       {
         validityLowerBound: {},
         validityUpperBound: { expectedValidTo: LATE_BOUND },
+        storedProps: {},
         edgeIdentity: { kind: "knows" },
       },
       stated,
@@ -348,6 +350,7 @@ describe("fence appliers", () => {
       {
         validityLowerBound: {},
         validityUpperBound: {},
+        storedProps: {},
         edgeIdentity: { kind: "knows" },
       },
       empty,
@@ -363,12 +366,31 @@ describe("fence appliers", () => {
         validityLowerBound: {},
         // eslint-disable-next-line unicorn/no-null -- `null` asserts `valid_to IS NULL`; an absent key asserts nothing.
         validityUpperBound: { expectedValidTo: null },
+        storedProps: {},
         edgeIdentity: { kind: "knows" },
       },
       draft,
     );
     // eslint-disable-next-line unicorn/no-null -- see above
     expect(draft).toEqual({ kind: "knows", expectedValidTo: null });
+  });
+
+  it("carries the props an update merged over, when the row was not held", () => {
+    const draft = createWriteParamsDraft();
+    applyWriteFences(
+      EDGE_UPDATE_FENCE_APPLIERS,
+      {
+        validityLowerBound: {},
+        validityUpperBound: {},
+        storedProps: { expectedProps: '{"since":"2020"}' },
+        edgeIdentity: { kind: "knows" },
+      },
+      draft,
+    );
+    expect(draft).toEqual({
+      kind: "knows",
+      expectedProps: '{"since":"2020"}',
+    });
   });
 
   it("refuses a lower-bound fence the set UPDATE has no field to carry", () => {

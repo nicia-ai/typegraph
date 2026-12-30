@@ -52,6 +52,7 @@ export const GRAPH_BACKEND_PROJECTION_KEYS = [
   "hardDeleteEdgesBatch",
   "getEdge",
   "getEdges",
+  "lockEdges",
   "countEdgesAtEndpoint",
   "edgeExistsBetween",
   "findEdgesConnectedTo",

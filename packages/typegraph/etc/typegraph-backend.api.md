@@ -2159,7 +2159,7 @@ type EdgeEndpointSide = "from" | "to";
 export type EdgeEntityReadBackend = Pick<GraphBackend, "getEdge" | "getEdges" | "countEdgesAtEndpoint" | "edgeExistsBetween" | "findEdgesConnectedTo" | "findEdgesConnectedToNodes" | "findEdgesByKind" | "findActiveEdgesBySourceV1" | "findEdgesByMatchIdentity" | "findEdgesAcrossKinds" | "findEdgesByEndpointSet" | "findEdgesByHeterogeneousEndpointSet" | "countEdgesByKind">;
 
 // @public (undocumented)
-export type EdgeEntityWriteBackend = Pick<GraphBackend, "insertEdge" | "commands" | "insertEdgeNoReturn" | "insertEdgesBatch" | "insertEdgesBatchReturning" | "insertEdgesDurableBatchReturning" | "updateEdge" | "deleteEdge" | "deleteEdgesBatch" | "hardDeleteEdge" | "hardDeleteEdgesBatch">;
+export type EdgeEntityWriteBackend = Pick<GraphBackend, "insertEdge" | "commands" | "insertEdgeNoReturn" | "insertEdgesBatch" | "insertEdgesBatchReturning" | "insertEdgesDurableBatchReturning" | "lockEdges" | "updateEdge" | "deleteEdge" | "deleteEdgesBatch" | "hardDeleteEdge" | "hardDeleteEdgesBatch">;
 
 // @public
 export type EdgeExistsBetweenParams = Readonly<{
@@ -2771,6 +2771,7 @@ export type GraphBackend = Readonly<{
     insertEdgeNoReturn?: (this: void, params: InsertEdgeParams) => Promise<void>;
     insertEdgesBatch?: (this: void, params: readonly InsertEdgeParams[]) => Promise<void>;
     insertEdgesBatchReturning?: (this: void, params: readonly InsertEdgeParams[]) => Promise<readonly EdgeRow[]>;
+    lockEdges?: (this: void, graphId: string, ids: readonly string[]) => Promise<readonly EdgeRow[]>;
     updateEdge: (this: void, params: UpdateEdgeParams) => Promise<EdgeRow>;
     deleteEdge: (this: void, params: DeleteEdgeParams) => Promise<void>;
     hardDeleteEdge: (this: void, params: HardDeleteEdgeParams) => Promise<boolean>;
@@ -4513,6 +4514,11 @@ type TypeGraphErrorOptions = Readonly<{
 
 // @public
 export const UNBUNDLED_OPTIONAL_MEMBERS: {
+    readonly lockEdges: {
+        readonly kind: "reasoned";
+        readonly reason: "Optional row-locking read an edge update is planned from. Without it the update states the props it read (UpdateEdgeParams.expectedProps).";
+        readonly accesses: 1;
+    };
     readonly findActiveEdgesBySourceV1: {
         readonly kind: "reasoned";
         readonly reason: "Versioned active-only source read for bounded oneActive candidate planning. Custom backends without it keep the complete-clone path.";
@@ -5196,6 +5202,7 @@ export type UpdateEdgeParams = Readonly<{
     validFrom?: string | null;
     expectedValidFrom?: string | null;
     expectedValidTo?: string | null;
+    expectedProps?: string;
     clearDeleted?: boolean;
 }> & BackendValidityEndMutation;
 

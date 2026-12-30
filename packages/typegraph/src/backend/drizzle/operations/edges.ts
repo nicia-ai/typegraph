@@ -7,6 +7,7 @@ import {
 } from "drizzle-orm";
 
 import { CompilerInvariantError } from "../../../errors";
+import { sql as portableSql } from "../../../query/sql-fragment";
 import { compareCodePoints } from "../../../utils/compare";
 import {
   resolveStampedValidityLowerBound,
@@ -28,6 +29,7 @@ import type {
   DeleteEdgesBatchParams,
   EdgeConvergenceMatch,
   EdgeExistsBetweenParams,
+  EdgeRow,
   FindEdgesConnectedToNodesParams,
   FindEdgesConnectedToParams,
   InsertEdgeParams,
@@ -44,6 +46,7 @@ import {
 import { buildSchemaFenceProbe } from "./schema";
 import {
   castBoundValueForColumn,
+  codePointOrderKey,
   edgeAtEitherEndpoint,
   edgeColumnList,
   expectedValidFromPredicate,
@@ -1722,6 +1725,24 @@ export function buildGetEdges(
   `;
 }
 
+/**
+ * {@link buildGetEdges}, locking the rows in code-point order of `id` with the
+ * lock a node update's planning read takes.
+ */
+export function buildLockEdges(
+  tables: Tables,
+  dialect: SqlDialect,
+  graphId: string | Placeholder,
+  ids: readonly (string | Placeholder)[],
+  rowLock: RowLockClause,
+): SQL {
+  return sql`
+    ${buildGetEdges(tables, graphId, ids)}
+    ORDER BY ${codePointOrderKey(portableSql.identifier(tables.edges.id.name), dialect)}
+    ${rowLock()}
+  `;
+}
+
 type ExpectedEdgeIdentity = Readonly<{
   [Component in "kind" | "fromKind" | "fromId" | "toKind" | "toId"]?:
     UpdateEdgeParams[Component] | Placeholder | undefined;
@@ -1799,6 +1820,7 @@ export type EdgeUpdateValues = Readonly<{
   validTo: string | undefined;
   expectedValidFrom: string | undefined;
   expectedValidTo: string | undefined;
+  expectedProps: string | undefined;
 }>;
 
 /** What decides an edge update's clauses beside which values are present. */
@@ -1831,6 +1853,7 @@ export function edgeUpdateValues(
     validTo: params.validTo,
     expectedValidFrom: params.expectedValidFrom ?? undefined,
     expectedValidTo: params.expectedValidTo ?? undefined,
+    expectedProps: params.expectedProps,
   };
 }
 
@@ -1904,13 +1927,17 @@ export function buildUpdateEdge(
     edges.validTo,
     shape.expectsNullValidTo ? EXPECTED_SQL_NULL : values.expectedValidTo,
   );
+  const expectedProps =
+    values.expectedProps === undefined ?
+      sql.empty()
+    : sql` AND ${edges.props} = ${castBoundValueForColumn(edges.props, values.expectedProps)}`;
 
   if (shape.clearsDeleted) {
     return sql`
       UPDATE ${edges}
       SET ${setClause}
       WHERE ${edges.graphId} = ${values.graphId}
-        AND ${edges.id} = ${values.id}${expectedIdentity}${expectedValidFrom}${expectedValidTo}
+        AND ${edges.id} = ${values.id}${expectedIdentity}${expectedValidFrom}${expectedValidTo}${expectedProps}
       RETURNING *
     `;
   }
@@ -1919,9 +1946,32 @@ export function buildUpdateEdge(
     UPDATE ${edges}
     SET ${setClause}
     WHERE ${edges.graphId} = ${values.graphId}
-      AND ${edges.id} = ${values.id}${expectedIdentity}${expectedValidFrom}${expectedValidTo}
+      AND ${edges.id} = ${values.id}${expectedIdentity}${expectedValidFrom}${expectedValidTo}${expectedProps}
       AND ${edges.deletedAt} IS NULL
     RETURNING *
+  `;
+}
+
+/**
+ * Whether an edge is still the live row an update was planned from. An edge has
+ * no version, so one that was rewritten with equal props within the millisecond
+ * of its last change is, too. Nothing the update decided depends on the
+ * difference.
+ */
+function isPlannedEdgeRow({ edges }: Tables, existing: EdgeRow): SQL {
+  return sql`
+    (
+          ${edges.id} = ${existing.id}
+          AND ${edges.kind} = ${existing.kind}
+          AND ${edges.fromKind} = ${existing.from_kind}
+          AND ${edges.fromId} = ${existing.from_id}
+          AND ${edges.toKind} = ${existing.to_kind}
+          AND ${edges.toId} = ${existing.to_id}
+          AND ${edges.updatedAt} = ${existing.updated_at}
+          AND ${edges.props} = ${castBoundValueForColumn(edges.props, rowPropsToJsonText(existing.props))}
+          ${expectedValidFromPredicate(edges.validFrom, existing.valid_from ?? EXPECTED_SQL_NULL)}
+          ${expectedValidFromPredicate(edges.validTo, existing.valid_to ?? EXPECTED_SQL_NULL)}
+        )
   `;
 }
 
@@ -1945,7 +1995,7 @@ function guardedEdgeUpdate(
   const { edges, schemaVersions } = tables;
   const first = entries[0];
   if (first === undefined) return undefined;
-  // Each document is bound here once, however many clauses read it.
+  // Each new document is bound here once, however many clauses read it.
   const input = sql`${sql.identifier("edge_postimages")}`;
   const inputRows = entries.map(
     (entry) =>
@@ -1958,23 +2008,6 @@ function guardedEdgeUpdate(
   `;
   const propsOf = (id: SQL): SQL =>
     sql`(SELECT ${input}."props" FROM ${input} WHERE ${input}."id" = ${id})`;
-  const expectedRows = entries.map((entry) => {
-    const existing = entry.existing;
-    return sql`
-      (
-            ${edges.id} = ${existing.id}
-            AND ${edges.kind} = ${existing.kind}
-            AND ${edges.fromKind} = ${existing.from_kind}
-            AND ${edges.fromId} = ${existing.from_id}
-            AND ${edges.toKind} = ${existing.to_kind}
-            AND ${edges.toId} = ${existing.to_id}
-            AND ${edges.updatedAt} = ${existing.updated_at}
-            AND ${edges.props} = ${castBoundValueForColumn(edges.props, rowPropsToJsonText(existing.props))}
-            ${expectedValidFromPredicate(edges.validFrom, existing.valid_from ?? EXPECTED_SQL_NULL)}
-            ${expectedValidFromPredicate(edges.validTo, existing.valid_to ?? EXPECTED_SQL_NULL)}
-          )
-    `;
-  });
 
   const fence = sql`
     "schema_fence" AS (
@@ -1986,6 +2019,9 @@ function guardedEdgeUpdate(
           ${schemaLockClause}
         )
   `;
+  const plannedRows = entries.map((entry) =>
+    isPlannedEdgeRow(tables, entry.existing),
+  );
   const update = sql`
     UPDATE ${edges}
     SET ${quotedColumn(edges.props)} = ${propsOf(sql`${edges.id}`)},
@@ -1997,20 +2033,23 @@ function guardedEdgeUpdate(
         entries.map((entry) => sql`${entry.existing.id}`),
         sql`, `,
       )})
-      AND (
-        SELECT COUNT(*)
-        FROM ${edges}
-        CROSS JOIN "schema_fence"
-        WHERE ${edges.graphId} = ${first.existing.graph_id}
-          AND ${edges.deletedAt} IS NULL
-          AND (${sql.join(expectedRows, sql` OR `)})
-      ) = ${entries.length}
+      AND (${sql.join(plannedRows, sql` OR `)})
+      AND EXISTS (SELECT 1 FROM "schema_fence")
     RETURNING *
   `;
   return { relations: [inputDefinition, fence], update, propsOf };
 }
 
-/** One guarded set update for distinct, live edge after-images. */
+/**
+ * One guarded set update for distinct, live edge after-images. It updates the
+ * members that are still the rows they were planned from, and is only ever run
+ * with {@link buildAssertAtomicEdgeMutationPostimages}, which fails the
+ * submission when it left one out. So a set is updated whole or not at all.
+ *
+ * What was read is stated of the UPDATE's own target row and not in a subquery:
+ * PostgreSQL READ COMMITTED checks the target again after it waited for another
+ * session's write, and would not evaluate an uncorrelated subquery again.
+ */
 export function buildAtomicEdgeResolvedUpdateBatch(
   tables: Tables,
   entries: readonly AtomicEdgeResolvedUpdateEntry[],

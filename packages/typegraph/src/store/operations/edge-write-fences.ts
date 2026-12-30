@@ -33,8 +33,8 @@ import {
 } from "./edge-identity";
 
 /**
- * Internal signal: the edge is still there and still this edge, but the
- * validity bound the update asserted no longer holds.
+ * Internal signal: the edge is still there and still this edge, but not the row
+ * the update was planned from.
  *
  * Never returned to a caller. The store's converge-and-retry loop is the only
  * code that catches it, and it does so to re-read and re-judge rather than to
@@ -73,16 +73,19 @@ function isEdgeUpdateNoRowError(
  * owner ({@link assertEdgeIdentityMatches}), so the caller cannot tell which of
  * the two raised it.
  *
- * `assertedValidFrom` is the write's own fence, read through
- * `assertsStoredLowerBound` by the caller that stated it — never re-derived
- * here from the params, which this wrapper deliberately never sees.
+ * A row that is present, live and still this edge is never "not found",
+ * whatever the write asserted: a peer changed the props or window it was
+ * planned from, or hard-deleted the row and created the same edge again, which
+ * an UPDATE that waited on the old row cannot see. `revives` says the write
+ * clears `deleted_at`, so a row that is still tombstoned was also a target it
+ * could have matched.
  */
 export async function withUnmatchedEdgeUpdateRefusal(
   graphId: string,
   target: Pick<GraphReadBackend, "getEdge">,
   id: string,
   expected: EdgeIdentityExpectation,
-  assertedValidFrom: boolean,
+  revives: boolean,
   write: () => Promise<EdgeRow>,
 ): Promise<EdgeRow> {
   try {
@@ -97,13 +100,10 @@ export async function withUnmatchedEdgeUpdateRefusal(
         edgeIdentityFromRow(current),
         "update",
       );
-      // Identity still matches, so the predicate that stopped matching was the
-      // validity bound this update asserted — the row was replaced by an
-      // incarnation whose window the verdict never saw. That is not "no such
-      // edge", and reporting it as one would be a lie about a row that is
-      // sitting right there; it is a stale target, and the caller above
-      // converges on the row that is actually present.
-      if (assertedValidFrom && current.deleted_at === undefined) {
+      // It is this edge and the update could have matched it, so the update was
+      // planned from a row that is no longer there. The caller above converges
+      // on the row that is.
+      if (current.deleted_at === undefined || revives) {
         throw new EdgeUpdateTargetMoved(expected.kind, id);
       }
     }

@@ -29,7 +29,7 @@ function bundledMembers(): readonly string[] {
 }
 
 describe("capability bundle totality (T9)", () => {
-  it("16 pilot + 94 unbundled = 110, with no member counted twice", () => {
+  it("16 pilot + 95 unbundled = 111, with no member counted twice", () => {
     const bundled = bundledMembers();
     const bundledSet = new Set(bundled);
     expect(bundled.length).toBe(bundledSet.size);
@@ -37,13 +37,14 @@ describe("capability bundle totality (T9)", () => {
 
     const unbundledNames = Object.keys(UNBUNDLED_OPTIONAL_MEMBERS);
     // Node bulkHardDelete (#460) adds `hardDeleteNodesBatch` (deferred) and
-    // `findEdgesConnectedToNodes` (reasoned): 92 -> 94.
-    expect(unbundledNames.length).toBe(94);
+    // `findEdgesConnectedToNodes` (reasoned): 92 -> 94. An edge update's
+    // held planning read adds `lockEdges` (reasoned): 94 -> 95.
+    expect(unbundledNames.length).toBe(95);
 
     const overlap = unbundledNames.filter((name) => bundledSet.has(name));
     expect(overlap).toEqual([]);
 
-    expect(bundledSet.size + unbundledNames.length).toBe(110);
+    expect(bundledSet.size + unbundledNames.length).toBe(111);
   });
 
   it("pairwise bundle member sets are disjoint", () => {
@@ -110,11 +111,11 @@ describe("capability bundle totality (T9)", () => {
     }
   });
 
-  it("43 reasoned entries sum to 134 accesses; 51 deferred entries sum to 254", () => {
+  it("44 reasoned entries sum to 135 accesses; 51 deferred entries sum to 254", () => {
     const entries = Object.values(UNBUNDLED_OPTIONAL_MEMBERS);
     const reasoned = entries.filter((entry) => entry.kind === "reasoned");
     const deferred = entries.filter((entry) => entry.kind === "deferred");
-    expect(reasoned.length).toBe(43);
+    expect(reasoned.length).toBe(44);
     expect(deferred.length).toBe(51);
     // B9's scanner corrected two grep-tier undercounts with type-aware
     // evidence: `tableNames` 22->23 (store/store.ts:1001 holds two accesses
@@ -181,7 +182,8 @@ describe("capability bundle totality (T9)", () => {
     // Lineage source selection reads the backend's own `lineage` once: 133 -> 132.
     // Node bulkHardDelete reads `findEdgesConnectedToNodes` once: 132 -> 133.
     // A recorded adoption takes its two fences through the fused lock: 133 -> 134.
-    expect(reasoned.reduce((sum, entry) => sum + entry.accesses, 0)).toBe(134);
+    // An edge update's planning read selects `lockEdges` once: 134 -> 135.
+    expect(reasoned.reduce((sum, entry) => sum + entry.accesses, 0)).toBe(135);
     // Compiled projection/relation templates add four raw-statement reuse
     // sites (row and scalar terminals), while import adds one heterogeneous
     // endpoint-set prefetch: 218 -> 223.
