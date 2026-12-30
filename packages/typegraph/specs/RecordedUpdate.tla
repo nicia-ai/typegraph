@@ -40,7 +40,11 @@
    and takes no lock. Its statement needs no condition, because the row it
    replaces is the one that was read. When the statement declines, the condition
    may hold still, so it is read again before the answer is no, and one that
-   holds is left to the transaction, which decides it under the row's lock.
+   holds is left to the transaction, which decides it under the row's lock. The
+   transaction's statement may have waited for that lock on a snapshot in which
+   the id still named a row that is now deleted. PostgreSQL then finds nothing,
+   though another row has the id, and the answer is no: the row it was asked
+   about is gone. Only a store without history can put a row there meanwhile.
 
    The statement takes the graph's lock because every recorded writer holds the
    others off with it. No rule below needs it.
@@ -244,24 +248,29 @@ OneFinishes(w) ==
 TransactionLocksGraph(w) ==
   /\ stage[w] = "transaction" /\ graphLock = "free"
   /\ graphLock' = w /\ stage' = [stage EXCEPT ![w] = "locked"]
+  /\ saw' = IF w \in claims THEN [saw EXCEPT ![w] = [Nothing EXCEPT !.id = row.id]]
+            ELSE saw
   /\ UNCHANGED <<row, open, clock, issued, reissued, empty, twice, drift, rowLock,
-                 clockLock, read, saw, landed, removal, revision, others,
+                 clockLock, read, landed, removal, revision, others,
                  lastId, deletes, claims, refused>>
 
+\* The row in a compare-and-set's snapshot was replaced while it waited.
+WasReplaced(w) == w \in claims /\ saw[w].id > 0 /\ saw[w].id # row.id
 TransactionCommits(w) ==
   /\ stage[w] = "locked" /\ rowLock = "free"
-  /\ clockLock = "free" \/ ~Holds(w)
-  /\ graphLock' = "free"
-  /\ IF Holds(w) \/ (Live /\ Mutant = "transaction-ignores-the-condition")
-     THEN /\ Commit(clock.revision)
-          /\ row' = Updated(row, w) /\ drift' = FALSE
-          /\ open' = Interval(clock.revision + 1, Updated(row, w))
-          /\ landed' = [landed EXCEPT ![w] = row.id]
-          /\ stage' = [stage EXCEPT ![w] = "done"]
-     ELSE /\ stage' = [stage EXCEPT ![w] = NotLive(w)]
-          /\ UNCHANGED <<clock, issued, reissued, row, drift, open, landed>>
-  /\ UNCHANGED <<empty, twice, rowLock, clockLock, read, saw, removal, revision,
-                 others, lastId, deletes, claims, refused>>
+  /\ \E finds \in {TRUE} \union (IF WasReplaced(w) THEN {FALSE} ELSE {}) :
+     /\ clockLock = "free" \/ ~finds \/ ~Holds(w)
+     /\ graphLock' = "free"
+     /\ IF finds /\ (Holds(w) \/ (Live /\ Mutant = "transaction-ignores-the-condition"))
+        THEN /\ Commit(clock.revision)
+             /\ row' = Updated(row, w) /\ drift' = FALSE
+             /\ open' = Interval(clock.revision + 1, Updated(row, w))
+             /\ landed' = [landed EXCEPT ![w] = row.id]
+             /\ stage' = [stage EXCEPT ![w] = "done"]
+        ELSE /\ stage' = [stage EXCEPT ![w] = NotLive(w)]
+             /\ UNCHANGED <<clock, issued, reissued, row, drift, open, landed>>
+     /\ UNCHANGED <<empty, twice, rowLock, clockLock, read, saw, removal, revision,
+                    others, lastId, deletes, claims, refused>>
 
 \* A compare-and-set whose statement declined reads its condition again.
 ReadsAgain(w) ==
@@ -371,6 +380,7 @@ NoUpdateIsLost == \A w \in Writers : landed[w] = row.id /\ Exists => w \in row.h
 RevisionsHaveRows == ~empty
 \* Of the compare-and-sets that expect one state, one changes the row.
 OneClaimWins == Cardinality(row.has \cap claims) <= 1
-\* The answer no was true when it was given.
+\* The answer no was true when it was read. One that a transaction gives
+\* where the row WasReplaced is about a row that is gone.
 RefusalsAreTrue == ~refused
 ===============================================================================
