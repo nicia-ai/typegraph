@@ -8454,5 +8454,13 @@
     "kind": "member-removed",
     "reason": "The internal `[TRANSACTION_RUNTIME]` handle is now opaque so callers cannot obtain a transaction backend, session, or native handle that bypasses Store transaction guarantees.",
     "issue": "#0"
+  },
+  {
+    "entrypoint": "typegraph-backend.api.md",
+    "declaration": "DialectCapabilities",
+    "member": "subgraphMembershipStrategy",
+    "kind": "member-removed",
+    "reason": "`subgraph()` runs one statement on every dialect, so nothing chooses between two forms any more. Dialect adapters are TypeGraph's own; a custom backend does not supply one.",
+    "issue": "#1099"
   }
 ]
