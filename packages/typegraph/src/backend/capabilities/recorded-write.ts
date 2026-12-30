@@ -158,6 +158,41 @@ export type RecordedEdgeUpdateInput = Readonly<{
   program: RecordedWriteProgram;
 }>;
 
+/**
+ * The history half of a delete of nodes, which is two statements in one
+ * transaction. Static SQL, whose placeholders are `constants` and, in `after`,
+ * the delete's `timestamp`. See specs/NodeDelete.tla.
+ */
+export type RecordedNodeDeleteProgram = Readonly<{
+  constants: Readonly<Record<string, string | number>>;
+  /** As in {@link RecordedWriteProgram}, for the first statement. */
+  fence: string;
+  before: SqlFragment;
+  admission: string;
+  /**
+   * What the backend names a relation of the second statement: the rows with
+   * the delete's time among those it was asked for, with a `history_id` each.
+   */
+  deleted: string;
+  /** Comma-separated `WITH` entries of the second statement, which read `deleted`. */
+  after: SqlFragment;
+}>;
+
+/**
+ * The most nodes one delete may name. The statements bind an id several times,
+ * and an engine takes a limited number of values.
+ */
+export const RECORDED_NODE_DELETE_MAX = 5000;
+
+export type RecordedNodeDeleteInput = Readonly<{
+  graphId: string;
+  kind: string;
+  /** One to {@link RECORDED_NODE_DELETE_MAX} distinct ids, in code-point order. */
+  deletes: readonly Readonly<{ id: string; historyId: string }>[];
+  schemaFence: SchemaWriteFenceParams;
+  program: RecordedNodeDeleteProgram;
+}>;
+
 export type RecordedWriteExecutor = Readonly<{
   /**
    * Whether a statement can succeed on this database, as far as earlier ones
@@ -170,6 +205,12 @@ export type RecordedWriteExecutor = Readonly<{
   createNodes: (
     input: RecordedNodeBatchCreateInput,
   ) => Promise<readonly NodeRow[] | undefined>;
+  /**
+   * Soft-deletes the live nodes among those named, with their uniqueness
+   * claims, and resolves to their number. It declines, too, when a live edge
+   * names one of them.
+   */
+  deleteNodes: (input: RecordedNodeDeleteInput) => Promise<number | undefined>;
   createEdge: (input: RecordedEdgeCreateInput) => Promise<EdgeRow | undefined>;
   reviseNode: (input: RecordedNodeUpdateInput) => Promise<NodeRow | undefined>;
   reviseEdge: (input: RecordedEdgeUpdateInput) => Promise<EdgeRow | undefined>;

@@ -1,8 +1,13 @@
 import { StoreNotInitializedError } from "../../errors";
 import { requireDefined } from "../../utils/presence";
-import { isRefusedStatementError } from "../../utils/sql-errors";
+import {
+  isNotNullColumnViolation,
+  isRefusedStatementError,
+} from "../../utils/sql-errors";
+import { createAtomicSqlProgramExecutor } from "../capabilities/atomic-sql-program";
 import type {
   RecordedNodeCreateInput,
+  RecordedNodeDeleteInput,
   RecordedNodeUpdateInput,
   RecordedWriteExecutor,
 } from "../capabilities/recorded-write";
@@ -16,8 +21,10 @@ import {
   type NodeProjectionWriters,
 } from "./operations/node-projections";
 import {
+  buildRecordedNodeDelete,
   createRecordedWriteStatements,
   readRecordedWriteReply,
+  type RecordedNodeTombstoneReply,
 } from "./operations/recorded-write";
 import type { RowLockClause, Tables } from "./operations/shared";
 
@@ -29,8 +36,14 @@ export function createPostgresRecordedWrites(
     tables: Tables;
     compile: StatementCompiler;
     execution: SqlExecutionAdapter;
+    /** The most bind parameters one statement may carry. */
+    maxBindParameters: number;
     /** The lock an edge takes on its endpoints. */
     endpointLock: RowLockClause;
+    /** The lock a delete takes on its nodes. */
+    deleteLock: RowLockClause;
+    /** The constraint a delete violates when a live edge names its node. */
+    restrictedDelete: Readonly<{ table: string; column: string }>;
     projections: NodeProjectionWriters;
     contributions: Pick<
       ContributionMaterializer,
@@ -40,8 +53,15 @@ export function createPostgresRecordedWrites(
     toEdgeRow: (row: Record<string, unknown>) => EdgeRow;
   }>,
 ): RecordedWriteExecutor {
-  const { tables, compile, execution, endpointLock, toNodeRow, toEdgeRow } =
-    deps;
+  const {
+    tables,
+    compile,
+    execution,
+    endpointLock,
+    deleteLock,
+    toNodeRow,
+    toEdgeRow,
+  } = deps;
   const statements = createRecordedWriteStatements(
     tables,
     compile,
@@ -98,8 +118,59 @@ export function createPostgresRecordedWrites(
     }
   }
 
+  const programs = createAtomicSqlProgramExecutor(execution);
+
+  /**
+   * A delete of more ids than one statement may bind declines, and is split in
+   * the transaction. A refused restriction declines as well. The transaction then finds the edge
+   * and names it, or finds that the time was another writer's.
+   */
+  async function deleteNodes(
+    input: RecordedNodeDeleteInput,
+  ): Promise<number | undefined> {
+    if (programs === undefined) return undefined;
+    const built = buildRecordedNodeDelete(tables, deleteLock, input, nowIso());
+    const tombstone = execution.compile(built.tombstone);
+    const completion = execution.compile(built.completion);
+    if (
+      [tombstone, completion].some(
+        ({ params }) => params.length > deps.maxBindParameters,
+      )
+    )
+      return undefined;
+    try {
+      const reply = await programs.execute<
+        RecordedNodeTombstoneReply | "completed",
+        RecordedNodeTombstoneReply
+      >({
+        slots: [
+          {
+            statement: tombstone,
+            cardinality: "one",
+            decode: ([row]) =>
+              requireDefined(row) as RecordedNodeTombstoneReply,
+          },
+          {
+            statement: completion,
+            cardinality: "one",
+            decode: () => "completed" as const,
+          },
+        ],
+        assemble: ([first]) => first as RecordedNodeTombstoneReply,
+      });
+      if (reply.admitted) return reply.tombstoned;
+      journaled = reply.journaled;
+      return undefined;
+    } catch (error) {
+      if (isNotNullColumnViolation(error, deps.restrictedDelete))
+        return undefined;
+      throw error;
+    }
+  }
+
   return {
     isAvailable: () => !journaled,
+    deleteNodes,
     createNode: (input) =>
       writeProjectedNode(input, () => statements.node(input, nowIso())),
     async createNodes(input) {

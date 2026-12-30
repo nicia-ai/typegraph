@@ -7,7 +7,10 @@
  * runs on every commit are the same few texts, which is also what lets a
  * driver keep them prepared.
  */
-import type { RecordedWriteProgram } from "../../backend/capabilities/recorded-write";
+import type {
+  RecordedNodeDeleteProgram,
+  RecordedWriteProgram,
+} from "../../backend/capabilities/recorded-write";
 import { type EdgeRow, type NodeRow } from "../../backend/types";
 import { RECORDED_MAX_REVISION } from "../../core/temporal";
 import { CompilerInvariantError } from "../../errors";
@@ -833,6 +836,7 @@ const RECORDED_WRITE_RELATIONS = [
   "written_edge",
   "claimed_node",
   "whole_batch",
+  "recorded_deletion",
   "recorded_claim_wanted",
   "recorded_claim_input",
   "recorded_claim_holder",
@@ -875,6 +879,13 @@ export type RecordedWriteLocks = Readonly<{
   admitted: SqlFragment;
 }>;
 
+/** What the programs of one graph have in common. */
+export type RecordedWriteGraph = Readonly<{
+  graphId: string;
+  locks: RecordedWriteLocks;
+  retainAnchor: boolean;
+}>;
+
 /** Replaces each bound value of `fragment` with a named placeholder. */
 function liftConstants(
   fragment: SqlFragment,
@@ -910,6 +921,77 @@ function liftConstants(
 }
 
 let recordedWriteProgramCount = 0;
+
+type RecordedWriteNames = ReturnType<
+  typeof chooseRelationNames<(typeof RECORDED_WRITE_RELATIONS)[number]>
+>;
+
+function boundGraph(graphId: string): () => SqlFragment {
+  return () => sql`${graphId}`;
+}
+
+/**
+ * Takes the graph's write lock while the schema fence holds, unless the write
+ * could not be recorded: for want of a clock, or because `condition` fails.
+ */
+function lockGraph(
+  schema: SqlSchema,
+  dialect: SqlDialect,
+  names: RecordedWriteNames,
+  { graphId, locks }: RecordedWriteGraph,
+  condition?: SqlFragment,
+): SqlFragment {
+  return sql`
+    ${sql.identifier(names.recorded_graph_lock)} AS MATERIALIZED (
+        SELECT ${locks.graph} AS lock_token FROM ${sql.identifier(names.schema_fence)}
+        WHERE ${locks.admitted}
+          AND EXISTS (
+            SELECT 1 FROM ${schema.recordedClockTable}
+            WHERE ${clockAdvances(schema, dialect, boundGraph(graphId))}
+          )
+          ${condition === undefined ? sql.empty() : sql`AND ${condition}`}
+      )
+  `;
+}
+
+/** Locks and advances the clock if `settled` has a row, and keeps the anchor. */
+function advanceClock(
+  schema: SqlSchema,
+  dialect: SqlDialect,
+  names: RecordedWriteNames,
+  { graphId, locks, retainAnchor }: RecordedWriteGraph,
+  settled: SqlFragment,
+): readonly SqlFragment[] {
+  const clockLock = sql.identifier(names.recorded_clock_lock);
+  const commit = sql.identifier(names.recorded_commit);
+  const advance = clockAdvanceSql(
+    schema,
+    dialect,
+    {
+      graphId: boundGraph(graphId),
+      wallTime: () => sql.placeholder("timestamp"),
+    },
+    clockLock,
+  );
+  return [
+    sql`
+      ${clockLock} AS MATERIALIZED (
+        SELECT ${locks.clock} AS lock_token FROM ${settled}
+      )
+    `,
+    sql`${commit} AS (${advance})`,
+    ...(retainAnchor ?
+      [
+        sql`
+          ${sql.identifier(names.recorded_anchor)} AS (
+            INSERT INTO ${recordedAnchorsTable(schema)} (graph_id, origin, revision, recorded_at)
+            SELECT ${graphId}, origin, revision, recorded_at FROM ${commit}
+          )
+        `,
+      ]
+    : []),
+  ];
+}
 
 /**
  * Where the last interval of the created row's id ends, or NULL when it has
@@ -995,14 +1077,9 @@ export function isRecordedWriteWithoutRevision(
 export function createRecordedWriteProgram(
   schema: SqlSchema,
   dialect: SqlDialect,
-  graph: Readonly<{
-    graphId: string;
-    locks: RecordedWriteLocks;
-    retainAnchor: boolean;
-    writes: RecordedWriteShape;
-  }>,
+  graph: RecordedWriteGraph & Readonly<{ writes: RecordedWriteShape }>,
 ): RecordedWriteProgram {
-  const { graphId, locks, retainAnchor, writes } = graph;
+  const { graphId, writes } = graph;
   const isBatch = writes.action === "createBatch";
   const isCreate = isBatch || writes.action === "create";
   const relation: RecordedRelation<never> =
@@ -1021,9 +1098,6 @@ export function createRecordedWriteProgram(
     ...RECORDED_WRITE_RELATIONS,
     ...projectionNames,
   ]);
-  const fence = sql.identifier(names.schema_fence);
-  const graphLock = sql.identifier(names.recorded_graph_lock);
-  const clockLock = sql.identifier(names.recorded_clock_lock);
   const commit = sql.identifier(names.recorded_commit);
   const writtenName =
     writes.entity === "node" ? names.written_node : names.written_edge;
@@ -1036,7 +1110,7 @@ export function createRecordedWriteProgram(
   );
   const history = relation.table(schema);
   const batch = sql.identifier(names.nodes_image);
-  const boundGraphId = () => sql`${graphId}`;
+  const boundGraphId = boundGraph(graphId);
   const imageCell = (column: string) =>
     column === "history_id" ?
       isBatch ? sql`${batch}.history_id`
@@ -1106,21 +1180,6 @@ export function createRecordedWriteProgram(
     ];
   }
 
-  const advance = clockAdvanceSql(
-    schema,
-    dialect,
-    {
-      graphId: boundGraphId,
-      wallTime: () => sql.placeholder("timestamp"),
-    },
-    clockLock,
-  );
-  const anchor = sql`
-    ${sql.identifier(names.recorded_anchor)} AS (
-      INSERT INTO ${recordedAnchorsTable(schema)} (graph_id, origin, revision, recorded_at)
-      SELECT ${graphId}, origin, revision, recorded_at FROM ${commit}
-    )
-  `;
   const lastEnd = lastIntervalEnd(history, boundGraphId);
   const intervalAdmits =
     isBatch ?
@@ -1136,15 +1195,7 @@ export function createRecordedWriteProgram(
   const before = liftConstants(
     sql`
       ${isBatch ? sql`${imageRelation(schema, relation, names.nodes_image, sql.placeholder("rows"))},` : sql.empty()}
-      ${graphLock} AS MATERIALIZED (
-        SELECT ${locks.graph} AS lock_token FROM ${fence}
-        WHERE ${locks.admitted}
-          AND EXISTS (
-            SELECT 1 FROM ${schema.recordedClockTable}
-            WHERE ${clockAdvances(schema, dialect, boundGraphId)}
-          )
-          AND ${intervalAdmits}
-      )
+      ${lockGraph(schema, dialect, names, graph, intervalAdmits)}
     `,
     constants,
   );
@@ -1161,13 +1212,7 @@ export function createRecordedWriteProgram(
             `,
           ]
         : []),
-        sql`
-          ${clockLock} AS MATERIALIZED (
-            SELECT ${locks.clock} AS lock_token FROM ${settled}
-          )
-        `,
-        sql`${commit} AS (${advance})`,
-        ...(retainAnchor ? [anchor] : []),
+        ...advanceClock(schema, dialect, names, graph, settled),
         ...(isCreate ? firstInterval() : nextInterval()),
       ],
       COMMA,
@@ -1199,6 +1244,93 @@ export function createRecordedWriteProgram(
           projected: names.projected_node,
         }
       : undefined,
+    after,
+  });
+}
+
+/**
+ * What a restricting delete of nodes takes and writes beside its rows, in its
+ * two statements. See specs/NodeDelete.tla.
+ *
+ * The first statement holds the graph's lock from before it tombstones a row, so
+ * every interval the second reads is current. The second finds the rows by their
+ * deletion time, which a node closed in the same millisecond shares. That node's
+ * open interval says already that it is deleted, and it is not recorded again. A
+ * node without an open interval has none that a history store wrote, and gets its
+ * first.
+ *
+ * Without a revision the second statement fails
+ * ({@link isRecordedWriteWithoutRevision}), and with it the tombstones.
+ */
+export function createRecordedNodeDeleteProgram(
+  schema: SqlSchema,
+  dialect: SqlDialect,
+  graph: RecordedWriteGraph,
+): RecordedNodeDeleteProgram {
+  const relation: RecordedRelation<never> = RECORDED_NODES;
+  const names = chooseRelationNames(
+    Object.values(schema.tables),
+    RECORDED_WRITE_RELATIONS,
+  );
+  const deleted = sql.identifier(names.written_node);
+  const image = sql.identifier(names.nodes_image);
+  const columns = imageColumns(relation);
+  const constants = createDataKeyedBag<string | number>();
+  const before = liftConstants(
+    lockGraph(schema, dialect, names, graph),
+    constants,
+  );
+  const after = liftConstants(
+    sql.join(
+      [
+        sql`
+          ${image} (${columnList(columns)}) AS MATERIALIZED (
+            SELECT ${sql.join(
+              columns.map((column) => sql`${deleted}.${sql.raw(column)}`),
+              COMMA,
+            )} FROM ${deleted}
+            WHERE NOT EXISTS (
+              SELECT 1 FROM (
+                SELECT recorded_to, deleted_at FROM ${relation.table(schema)} AS candidate
+                WHERE ${keysMatch(["graph_id", ...relation.indexedKeyColumns], sql`candidate`, deleted)}
+                ORDER BY candidate.recorded_from DESC, candidate.recorded_to DESC
+                LIMIT 1
+              ) AS latest
+              WHERE latest.recorded_to = ${OPEN_REVISION_SQL} AND latest.deleted_at IS NOT NULL
+            )
+          )
+        `,
+        sql`${sql.identifier(names.recorded_deletion)} AS MATERIALIZED (SELECT 1 FROM ${image} LIMIT 1)`,
+        ...advanceClock(
+          schema,
+          dialect,
+          names,
+          graph,
+          sql.identifier(names.recorded_deletion),
+        ),
+        ...intervalSteps(
+          schema,
+          {
+            image: names.nodes_image,
+            last: names.nodes_last,
+            closed: names.nodes_closed,
+            opened: names.nodes_opened,
+            commit: names.recorded_commit,
+          },
+          { relation, close: "last-interval" },
+          (images, commit) => sql`${images} LEFT JOIN ${commit} ON TRUE`,
+        ),
+      ],
+      COMMA,
+    ),
+    constants,
+  );
+  return Object.freeze({
+    constants: Object.freeze(constants),
+    fence: names.schema_fence,
+    before,
+    admission: names.recorded_graph_lock,
+    deleted: names.written_node,
     after,
   });
 }

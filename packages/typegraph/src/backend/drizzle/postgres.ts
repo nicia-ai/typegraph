@@ -3827,6 +3827,8 @@ function buildPostgresEngineProfileInternal(
       tables,
       compile: compileStatement,
       execution,
+      maxBindParameters:
+        declaredCapabilities.maxBindParameters ?? POSTGRES_MAX_BIND_PARAMETERS,
       contributions,
       projections: {
         fulltextTableName: tables.fulltextTableName,
@@ -3834,6 +3836,9 @@ function buildPostgresEngineProfileInternal(
         vectorStrategy,
       },
       endpointLock: NODE_ROW_LOCK_CLAUSES.postgres.edgeEndpoint,
+      deleteLock: NODE_ROW_LOCK_CLAUSES.postgres.delete,
+      restrictedDelete:
+        operationStrategy.atomicNodeRefusalConstraints.deleteRestricted,
       toNodeRow,
       toEdgeRow,
     }),

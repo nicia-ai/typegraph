@@ -112,7 +112,7 @@ describe("bundled root atomic node batch", () => {
     ).resolves.toEqual({ affectedCount: 7, schemaFenceMatched: true });
 
     expect(transaction).toHaveBeenCalledOnce();
-    expect(query).toHaveBeenCalledTimes(11);
+    expect(query).toHaveBeenCalledTimes(14);
     for (const [, params] of query.mock.calls)
       expect(params.length).toBeLessThanOrEqual(12);
     // Every row is locked and tombstoned before any edge is read.
@@ -121,15 +121,15 @@ describe("bundled root atomic node batch", () => {
       expect(sqlText).toContain('UPDATE "typegraph_nodes"');
       expect(sqlText).not.toContain("typegraph_edges");
     }
-    for (const [sqlText] of query.mock.calls.slice(4, 8)) {
+    for (const [sqlText] of query.mock.calls.slice(4, 11)) {
       expect(sqlText).toContain('UPDATE "typegraph_nodes"');
       expect(sqlText).toContain("typegraph_edges");
     }
-    for (const [sqlText] of query.mock.calls.slice(8, 10)) {
+    for (const [sqlText] of query.mock.calls.slice(11, 13)) {
       expect(sqlText).toContain("UPDATE");
       expect(sqlText).toContain("typegraph_node_uniques");
     }
-    expect(query.mock.calls[10]?.[0]).toContain("SELECT");
+    expect(query.mock.calls[13]?.[0]).toContain("SELECT");
   });
 
   it.each([

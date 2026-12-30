@@ -210,6 +210,8 @@ import {
 } from "./operations/edge-claims";
 import type { FencedDeleteRow } from "./operations/fused-program-statements";
 import {
+  NODE_DELETE_RESTRICTION_FIXED_PARAM_COUNT,
+  NODE_DELETE_RESTRICTION_PARAMS_PER_ID,
   type NodeDeleteCompletionRow,
   TOMBSTONE_LOCKED_NODES_FIXED_PARAM_COUNT,
   TOMBSTONE_LOCKED_NODES_PARAMS_PER_ID,
@@ -4217,11 +4219,18 @@ export function createCommonOperationFamilies(
         // Claim release is widest: fence graph/version, graph, kind, and the
         // timestamp in both SET and owner-postimage predicates beside each id.
         const chunkSize = Math.max(1, maxBindParameters - 6);
-        // The delete names each id once for its row and once for each side of
-        // the connected-edge check.
-        const deleteChunkSize = Math.max(
+        // The guarded delete names each id once for its row and once for each
+        // side of the connected-edge check.
+        const guardedDeleteChunkSize = Math.max(
           1,
           Math.floor((maxBindParameters - 6) / 3),
+        );
+        const restrictionChunkSize = Math.max(
+          1,
+          Math.floor(
+            (maxBindParameters - NODE_DELETE_RESTRICTION_FIXED_PARAM_COUNT) /
+              NODE_DELETE_RESTRICTION_PARAMS_PER_ID,
+          ),
         );
         const tombstoneChunkSize = Math.max(
           1,
@@ -4269,7 +4278,7 @@ export function createCommonOperationFamilies(
           orderedIds: readonly string[],
           timestamp: string,
         ): NodeDeleteSlots {
-          return chunkArray(orderedIds, deleteChunkSize).map((ids) => ({
+          return chunkArray(orderedIds, restrictionChunkSize).map((ids) => ({
             statement: execution.compile(
               statements.buildRestriction({ ...input, ids }, timestamp),
             ),
@@ -4285,7 +4294,7 @@ export function createCommonOperationFamilies(
           orderedIds: readonly string[],
           timestamp: string,
         ): NodeDeleteSlots | undefined {
-          if (orderedIds.length > deleteChunkSize) return undefined;
+          if (orderedIds.length > restrictionChunkSize) return undefined;
           const statement = compileFusedStatement(
             execution,
             statements.buildCompletion(
@@ -4317,7 +4326,7 @@ export function createCommonOperationFamilies(
           orderedIds: readonly string[],
           timestamp: string,
         ): NodeDeleteSlots {
-          return chunkArray(orderedIds, deleteChunkSize).map((ids) => ({
+          return chunkArray(orderedIds, guardedDeleteChunkSize).map((ids) => ({
             statement: execution.compile(
               operationStrategy.buildAtomicNodeDeleteBatchWithSchemaFence(
                 { ...input, ids },

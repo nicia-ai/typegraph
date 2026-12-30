@@ -2,7 +2,10 @@ import { RECORDED_GRAPH_WRITE_ADVISORY_LOCK_NAMESPACE } from "../../backend/advi
 import { recordedRevisionOriginsMembers } from "../../backend/capabilities/bind";
 import { type RECORDED_REVISION_ORIGINS } from "../../backend/capabilities/bundle-registry";
 import { resolveRecordedCommitExecution } from "../../backend/capabilities/recorded-commit";
-import type { RecordedWriteProgram } from "../../backend/capabilities/recorded-write";
+import type {
+  RecordedNodeDeleteProgram,
+  RecordedWriteProgram,
+} from "../../backend/capabilities/recorded-write";
 import { type BundleVerdictOf } from "../../backend/capabilities/resolve";
 import {
   readCommittedPredicate,
@@ -68,6 +71,7 @@ import {
 import { recordedAnchorOwner } from "../recorded-anchor-origin";
 import {
   clockAdvanceStatement,
+  createRecordedNodeDeleteProgram,
   createRecordedWriteProgram,
   type EmbeddedClockLock,
   NO_COMMIT_ENTRIES,
@@ -1715,9 +1719,10 @@ export function allocateRecordedCommit(
 }
 
 /** Built once for each shape a kind of the graph asks for. */
-export type RecordedWritePrograms = (
-  writes: RecordedWriteShape,
-) => RecordedWriteProgram;
+export type RecordedWritePrograms = Readonly<{
+  write: (writes: RecordedWriteShape) => RecordedWriteProgram;
+  nodeDelete: () => RecordedNodeDeleteProgram;
+}>;
 
 function writeShapeKey(writes: RecordedWriteShape): string {
   const counts =
@@ -1763,15 +1768,26 @@ export function recordedWriteProgramsFor(
     retainAnchor: root.capabilities.recordedAnchorLookup === true,
   };
   const programs = new Map<string, RecordedWriteProgram>();
-  return (writes) => {
-    const key = writeShapeKey(writes);
-    const known = programs.get(key);
-    if (known !== undefined) return known;
-    const built = createRecordedWriteProgram(schema, root.dialect, {
-      ...graph,
-      writes,
-    });
-    programs.set(key, built);
-    return built;
+  let nodeDelete: RecordedNodeDeleteProgram | undefined;
+  return {
+    write(writes) {
+      const key = writeShapeKey(writes);
+      const known = programs.get(key);
+      if (known !== undefined) return known;
+      const built = createRecordedWriteProgram(schema, root.dialect, {
+        ...graph,
+        writes,
+      });
+      programs.set(key, built);
+      return built;
+    },
+    nodeDelete() {
+      nodeDelete ??= createRecordedNodeDeleteProgram(
+        schema,
+        root.dialect,
+        graph,
+      );
+      return nodeDelete;
+    },
   };
 }

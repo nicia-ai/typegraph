@@ -280,7 +280,9 @@ import {
 } from "./already-exists";
 import {
   assertAtomicDeleteSchemaFenceMatched,
+  type AtomicNodeDeleteBatchEligibilityInput,
   nodeProjectionFamilies,
+  recordedAutocommitForNodeDelete,
   reportAtomicProgramFailure,
   resolveAtomicNodeBatchExecutor,
   resolveAtomicNodeDeleteBatchExecutor,
@@ -8348,6 +8350,52 @@ function assertAtomicNodeMutation<G extends GraphDef>(
   );
 }
 
+function nodeDeleteProgramCandidate<G extends GraphDef>(
+  ctx: NodeOperationContext<G>,
+  kind: string,
+  ids: readonly string[],
+  backend: StatementBackend,
+): AtomicNodeDeleteBatchEligibilityInput {
+  return {
+    backend,
+    graph: ctx.graph,
+    kind,
+    ids,
+    schemaVersion: ctx.schemaVersion,
+    identityEnabled: ctx.identity !== undefined,
+    registry: ctx.registry,
+    historyEnabled: ctx.historyEnabled,
+    revisionTrackingEnabled: ctx.revisionTrackingEnabled,
+  };
+}
+
+/**
+ * The delete of a history store as a program that commits itself, resolving to
+ * the number of nodes it deleted. Where the program declines it asks for the
+ * transaction, which also finds the edge that restricts a delete.
+ */
+function recordedNodeDeleteProgram<G extends GraphDef>(
+  ctx: NodeOperationContext<G>,
+  candidate: AtomicNodeDeleteBatchEligibilityInput,
+  entry: OperationEntry,
+): (() => Promise<number>) | undefined {
+  const autocommit = recordedAutocommitForNodeDelete(candidate);
+  if (autocommit === undefined) return undefined;
+  return async () => {
+    const deleted = await autocommit.deleteNodes(
+      candidate.kind,
+      candidate.ids,
+      {
+        graphId: ctx.graphId,
+        expectedVersion: requireDefined(ctx.schemaVersion),
+      },
+    );
+    if (deleted === undefined) throw new AutocommitWriteRequiresTransaction();
+    memoizeLeasedSchemaFence(ctx, entry);
+    return deleted;
+  };
+}
+
 /**
  * Soft-deletes one node, cascading through its composition parts.
  *
@@ -8391,19 +8439,13 @@ export async function executeNodeDelete<G extends GraphDef>(
   // dimensions ran, and must not be reached when a dimension it cannot honor
   // is in play. `nodeDeleteRequiresPortablePath` is the one owner of that
   // decision across every request dimension.
-  const atomicExecutor =
+  const candidate =
     nodeDeleteRequiresPortablePath(request) ? undefined : (
-      resolveAtomicNodeDeleteBatchExecutor({
-        backend,
-        graph: ctx.graph,
-        kind,
-        ids: [id],
-        schemaVersion: ctx.schemaVersion,
-        identityEnabled: ctx.identity !== undefined,
-        registry: ctx.registry,
-        historyEnabled: ctx.historyEnabled,
-        revisionTrackingEnabled: ctx.revisionTrackingEnabled,
-      })
+      nodeDeleteProgramCandidate(ctx, kind, [id], backend)
+    );
+  const atomicExecutor =
+    candidate === undefined ? undefined : (
+      resolveAtomicNodeDeleteBatchExecutor(candidate)
     );
   if (atomicExecutor !== undefined) {
     await runAtomicProgramWithHooks(
@@ -8415,14 +8457,23 @@ export async function executeNodeDelete<G extends GraphDef>(
     return;
   }
 
-  const outcome = await runHookedWritePlan(
+  const recordedDelete =
+    candidate === undefined ? undefined : (
+      recordedNodeDeleteProgram(ctx, candidate, entry)
+    );
+  const outcome = await runWritePlanPreferringProgram(
     nodeWritePlanContext(ctx),
-    opContext,
+    { entry, opContext },
+    recordedDelete === undefined ? undefined : (
+      async (): Promise<NodeDeleteOutcome> => ({
+        wrote: (await recordedDelete()) > 0,
+        cascadedParts: [],
+      })
+    ),
     nodeWritePlan(
       nodeDeleteConstraintProbe(ctx, kind),
       nodeRequiresIdentityLock(ctx),
     ),
-    entry,
     async ({
       session,
       target,
@@ -8751,29 +8802,27 @@ export async function executeNodeDeleteBatch<G extends GraphDef>(
   entry: OperationEntry,
 ): Promise<void> {
   const backend = operationEntryBackend(entry);
-  const atomicExecutor = resolveAtomicNodeDeleteBatchExecutor({
-    backend,
-    graph: ctx.graph,
-    kind,
-    ids,
-    schemaVersion: ctx.schemaVersion,
-    identityEnabled: ctx.identity !== undefined,
-    registry: ctx.registry,
-    historyEnabled: ctx.historyEnabled,
-    revisionTrackingEnabled: ctx.revisionTrackingEnabled,
-  });
+  const candidate = nodeDeleteProgramCandidate(ctx, kind, ids, backend);
+  const atomicExecutor = resolveAtomicNodeDeleteBatchExecutor(candidate);
   if (atomicExecutor !== undefined) {
     await executeAtomicNodeDeletes(ctx, kind, ids, backend, atomicExecutor);
     return;
   }
 
-  const outcome = await runWritePlan(
+  const recordedDelete = recordedNodeDeleteProgram(ctx, candidate, entry);
+  const outcome = await runWritePlanPreferringProgram(
     nodeWritePlanContext(ctx),
+    { entry, opContext: undefined },
+    recordedDelete === undefined ? undefined : (
+      async (): Promise<NodeDeleteBatchOutcome> => ({
+        affectedCount: await recordedDelete(),
+        cascadedParts: [],
+      })
+    ),
     nodeWritePlan(
       nodeDeleteConstraintProbe(ctx, kind),
       nodeRequiresIdentityLock(ctx),
     ),
-    entry,
     async ({
       session,
       target,

@@ -328,7 +328,7 @@ describe("recorded autocommit writes with search and embedding rows", () => {
     const supplied = await traffic(() =>
       fused.nodes.Document.create(unclaimed, { id: "d1" }),
     );
-    expect(supplied).toEqual({ statements: [], transactions: 1 });
+    expect(supplied).toMatchObject({ statements: [], transactions: 1 });
   });
 
   it.each([

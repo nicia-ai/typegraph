@@ -44,7 +44,13 @@ const modules = {
 };
 const config = readFileSync(path.join(specs, "NodeDelete.cfg"), "utf8");
 
-const INVARIANTS = ["NoDanglingEdge", "AbsentIsNoOp", "ClosedIsNoOp"] as const;
+const INVARIANTS = [
+  "NoDanglingEdge",
+  "AbsentIsNoOp",
+  "ClosedIsNoOp",
+  "HistoryIsCurrent",
+  "DeletionIsRecordedOnce",
+] as const;
 
 /** Each mutant with the invariant that must catch it on its own. */
 const MUTANTS = [
@@ -54,6 +60,9 @@ const MUTANTS = [
   ["no-row-lock", "NoDanglingEdge"],
   ["edge-does-not-wait", "NoDanglingEdge"],
   ["trusts-the-time", "ClosedIsNoOp"],
+  ["records-nothing", "HistoryIsCurrent"],
+  ["records-a-refusal", "HistoryIsCurrent"],
+  ["records-by-the-time", "DeletionIsRecordedOnce"],
 ] as const;
 
 describe("NodeDelete", () => {
@@ -81,11 +90,14 @@ const TEST_DATABASE_URL = await provisionPostgresTestDatabase(import.meta.url);
 const Tag = defineNode("Tag", { schema: z.object({ label: z.string() }) });
 const Post = defineNode("Post", { schema: z.object({ title: z.string() }) });
 const tagged = defineEdge("tagged", { schema: z.object({}) });
-const graph = defineGraph({
-  id: "node_delete_spec",
-  nodes: { Tag: { type: Tag }, Post: { type: Post } },
-  edges: { tagged: { type: tagged, from: [Post], to: [Tag] } },
-});
+function specGraph(id: string) {
+  return defineGraph({
+    id,
+    nodes: { Tag: { type: Tag }, Post: { type: Post } },
+    edges: { tagged: { type: tagged, from: [Post], to: [Tag] } },
+  });
+}
+type SpecStore = Store<ReturnType<typeof specGraph>>;
 
 const TAG_ID = asNodeId<typeof Tag>("tag");
 const TAG = { kind: "Tag", id: TAG_ID } as const;
@@ -106,11 +118,18 @@ interface HeldDelete {
 
 const LOCK_WAIT_DEADLINE_MS = 5000;
 
+/** Which of the two stores record history. */
+type Mode = Readonly<{ writes: boolean; deletes: boolean }>;
+
 let pools: Readonly<{ deletes: Pool; writes: Pool; probe: Pool }> | undefined;
-let writes: Store<typeof graph> | undefined;
-let deletes: Store<typeof graph> | undefined;
+let writes: SpecStore | undefined;
+let deletes: SpecStore | undefined;
+let mode: Mode = { writes: false, deletes: false };
 let held: HeldDelete | undefined;
+let lastProgram: HeldDelete | undefined;
 let dropsRowLock = false;
+/** Lets the recorded delete forget to record. */
+let dropsRecording = false;
 
 function openPool(max: number): Pool {
   return new Pool({ connectionString: TEST_DATABASE_URL, max });
@@ -142,21 +161,39 @@ function tapDelete(client: PoolClient): void {
           current.tombstoned.open();
         });
       }
-      return current.finish.opened.then(() => query(statement, ...rest));
+      return current.finish.opened.then(() =>
+        query(dropsRecording ? unrecorded(statement) : statement, ...rest),
+      );
     },
   });
 }
 
-function unlocked(statement: unknown): unknown {
+function rewritten(statement: unknown, from: string, to: string): unknown {
   const text = String(Reflect.get(statement as object, "text"));
-  expect(text).toContain("FOR UPDATE");
+  expect(text).toContain(from);
   // Unnamed: the session may already hold the unchanged text under its name.
   return {
     ...(statement as object),
     name: undefined,
-    text: text.replace("FOR UPDATE", ""),
+    text: text.replace(from, to),
   };
 }
+
+function unlocked(statement: unknown): unknown {
+  return rewritten(statement, "FOR UPDATE", "");
+}
+
+function unrecorded(statement: unknown): unknown {
+  return rewritten(
+    statement,
+    "WHERE NOT EXISTS (",
+    "WHERE FALSE AND NOT EXISTS (",
+  );
+}
+
+/** The clock stays, without which no program records anything. */
+const CLEAR =
+  "TRUNCATE typegraph_edge_claims, typegraph_node_uniques, typegraph_edges, typegraph_nodes, typegraph_recorded_edges, typegraph_recorded_nodes";
 
 async function waitsForLock(): Promise<boolean> {
   const { rows } = await live(pools).probe.query<{ waiters: number }>(
@@ -184,9 +221,7 @@ async function settlesOrWaits(settled: Promise<unknown>): Promise<boolean> {
 async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
   const { probe } = live(pools);
   held = undefined;
-  await probe.query(
-    "TRUNCATE typegraph_edge_claims, typegraph_node_uniques, typegraph_edges, typegraph_nodes",
-  );
+  await probe.query(CLEAR);
   await live(writes).nodes.Post.create({ title: "post" }, { id: POST.id });
   const createTag = () =>
     live(writes).nodes.Tag.create({ label: "tag" }, { id: TAG_ID });
@@ -199,6 +234,7 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
     tombstoned: createGate(),
   };
   held = program;
+  lastProgram = program;
   let created = schedule.exists;
   let deletion: Promise<"done" | "refused"> | undefined;
   let edgeState = "none";
@@ -218,15 +254,23 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
    * session's reply can reach this process first.
    */
   async function observe(action: string, more: object = {}): Promise<void> {
-    const { rows } = await probe.query<{ node: string }>(
-      `SELECT CASE WHEN deleted_at IS NULL THEN 'live' ELSE 'dead' END AS node
+    const { rows } = await probe.query<{ node: string; interval: string }>(
+      `SELECT CASE WHEN deleted_at IS NULL THEN 'live' ELSE 'dead' END AS node,
+         (SELECT CASE WHEN deleted_at IS NULL THEN 'live' ELSE 'dead' END
+          FROM typegraph_recorded_nodes AS history
+          WHERE history.kind = 'Tag' AND recorded_to = 9007199254740991) AS interval
        FROM typegraph_nodes WHERE kind = 'Tag'`,
     );
     if (action === "EdgeInsert" || action === "EdgeCommit")
       recordedEdge = edgeState;
     trace.push({
       action,
-      state: { node: rows[0]?.node ?? "absent", edge: recordedEdge, ...more },
+      state: {
+        node: rows[0]?.node ?? "absent",
+        edge: recordedEdge,
+        ...(mode.writes ? { interval: rows[0]?.interval ?? "none" } : {}),
+        ...more,
+      },
     });
   }
   async function finishParked(): Promise<void> {
@@ -254,10 +298,16 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
       });
   }
 
+  function deleteFinished(): boolean {
+    return trace.some(({ action }) => action === "DeleteFinish");
+  }
+
   async function run(move: Move): Promise<void> {
     switch (move) {
       case "create": {
         if (created) return;
+        // A store with history waits for a delete that holds the graph's lock.
+        if (mode.writes && deletion !== undefined && !deleteFinished()) return;
         created = true;
         await createTag();
         await observe("Create");
@@ -316,7 +366,7 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
         if (
           deletion === undefined ||
           trace.every(({ action }) => action !== "DeleteTombstone") ||
-          trace.some(({ action }) => action === "DeleteFinish")
+          deleteFinished()
         )
           return;
         program.finish.open();
@@ -352,9 +402,7 @@ async function deleteClosedNode(
 > {
   const { probe } = live(pools);
   held = undefined;
-  await probe.query(
-    "TRUNCATE typegraph_edge_claims, typegraph_node_uniques, typegraph_edges, typegraph_nodes",
-  );
+  await probe.query(CLEAR);
   await live(writes).nodes.Post.create({ title: "post" }, { id: POST.id });
   await live(writes).nodes.Tag.create({ label: "tag" }, { id: TAG_ID });
   await live(writes).edges.tagged.create(POST, TAG, {});
@@ -410,8 +458,8 @@ async function deleteClosedNode(
     { action: "DeleteTombstone", state: { ...row, delete: "tombstoned" } },
     { action: "DeleteFinish", state: { ...row, delete: result } },
   ];
-  // A second run adds the read that found the closed row, and two statements.
-  const reran = program.rowStatements > 3;
+  // Whatever runs again, the program or a transaction, reads the node first.
+  const reran = program.rowStatements > 2;
   return { trace: [...(reran ? run("new") : []), ...run(outcome)], outcome };
 }
 
@@ -473,10 +521,20 @@ const NAMED: readonly Readonly<{
  */
 const KNOWN_NONCONFORMANCE: Readonly<Record<string, Schedule>> = {};
 
-describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
-  "NodeDelete conformance on server PostgreSQL",
-  () => {
+const MODES: readonly (readonly [name: string, mode: Mode])[] = [
+  ["without history", { writes: false, deletes: false }],
+  ["with history", { writes: true, deletes: true }],
+  // The graph's lock keeps nobody out here, only the row's does.
+  ["with history beside writers without it", { writes: false, deletes: true }],
+];
+
+const SERVER_MODES = process.env["POSTGRES_URL"] === undefined ? [] : MODES;
+
+describe.runIf(process.env["POSTGRES_URL"] !== undefined).each(SERVER_MODES)(
+  "NodeDelete conformance on server PostgreSQL %s",
+  (_name, stores) => {
     beforeAll(async () => {
+      mode = stores;
       const opened = {
         deletes: openPool(2),
         writes: openPool(4),
@@ -490,14 +548,22 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
         Object.values(opened),
         async () => {
           await opened.probe.query(generatePostgresMigrationSQL());
+          const graph = specGraph(
+            `node_delete_spec_${stores.writes}_${stores.deletes}`,
+          );
           [writes] = await createStoreWithSchema(
             graph,
             createPostgresBackend(drizzle(opened.writes)),
+            { history: stores.writes },
           );
           [deletes] = await createStoreWithSchema(
             graph,
             createPostgresBackend(drizzle(opened.deletes)),
+            { history: stores.deletes },
           );
+          // The first recorded write starts the graph's clock.
+          if (stores.deletes)
+            await deletes.nodes.Post.create({ title: "first" });
           pools = opened;
         },
       );
@@ -507,19 +573,48 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
       for (const pool of Object.values(pools ?? {})) await pool.end();
     });
 
-    it.each(NAMED)("$name", async ({ schedule, final }) => {
+    // The graph's lock of a store with history lets nobody in between.
+    const named = NAMED.filter(
+      ({ schedule }) => schedule.exists || !stores.writes,
+    );
+    it.each(named)("$name", async ({ schedule, final }) => {
       expect(await expectConforms(schedule)).toBe(JSON.stringify(final));
     });
 
-    it("rejects the recording of a delete whose row lock was removed", async () => {
-      dropsRowLock = true;
-      try {
-        const trace = await exercise(PENDING_EDGE);
-        expect(verdictOf(trace).status).toBe("mismatch");
-      } finally {
-        dropsRowLock = false;
-      }
+    it.runIf(stores.writes)(
+      "rejects the recording of a delete that was not recorded",
+      async () => {
+        dropsRecording = true;
+        try {
+          const trace = await exercise({
+            exists: true,
+            moves: ["deleteStart", "deleteFinish"],
+          });
+          expect(verdictOf(trace).status).toBe("mismatch");
+        } finally {
+          dropsRecording = false;
+        }
+      },
+    );
+
+    it.runIf(stores.deletes)("commits in its two statements", async () => {
+      await exercise({ exists: true, moves: ["deleteStart", "deleteFinish"] });
+      expect(live(lastProgram).rowStatements).toBe(2);
     });
+
+    // A store with history excludes the edge write by the graph's lock as well.
+    it.runIf(!stores.writes)(
+      "rejects the recording of a delete whose row lock was removed",
+      async () => {
+        dropsRowLock = true;
+        try {
+          const trace = await exercise(PENDING_EDGE);
+          expect(verdictOf(trace).status).toBe("mismatch");
+        } finally {
+          dropsRowLock = false;
+        }
+      },
+    );
 
     it("does nothing to a node closed at the delete's own time with its edges kept", async () => {
       const { trace, outcome } = await deleteClosedNode();
