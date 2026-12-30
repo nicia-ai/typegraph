@@ -192,7 +192,8 @@ Both fall when a fact is produced by the statement that already runs, never by s
   history rows in one statement when the engine declares `capabilities.recordedCommit: "single-statement"`.
   Under read committed, a statement's snapshot predates a lock it waits for, so everything decided after the
   wait must come from the row an `UPDATE` follows to its latest version, not from a read in that statement.
-  A commit that would bind more values than `capabilities.maxBindParameters` takes the separate statements.
+  The rows arrive as one JSON parameter, so the statement has the same text and the same plan however many
+  there are. A commit whose rows come to more than 64 MiB of text takes the separate statements.
 - **A plain create on a history store** commits its row and its history in one statement that takes the
   schema fence, the graph lock, its row, its uniqueness claim if it owes one, its search and embedding rows,
   and the clock lock itself

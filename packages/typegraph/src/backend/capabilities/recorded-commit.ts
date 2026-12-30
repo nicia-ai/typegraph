@@ -19,8 +19,9 @@ import { type BackendCapabilities } from "../types";
  * - `"single-statement"`: the above, and `WITH` accepts data-modifying
  *   statements that all run to completion whether or not they are read, that
  *   see one statement snapshot (so none sees another's writes), and that read
- *   each other through `RETURNING` and `UPDATE ... FROM`. An `INSERT ... SELECT` over a `UNION ALL`
- *   types an untyped parameter from the first arm's column.
+ *   each other through `RETURNING` and `UPDATE ... FROM`, and
+ *   `json_populate_recordset` over a relation's row type reads rows from a
+ *   JSON parameter.
  */
 export type RecordedCommitExecution =
   "per-step" | "atomic-clock" | "single-statement";

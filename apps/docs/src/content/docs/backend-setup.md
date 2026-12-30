@@ -2011,7 +2011,8 @@ can inspect the same object as `backend.capabilities`. The shape is:
 
 `recordedCommit` is a promise about your engine, and TypeGraph does not probe for it. `"atomic-clock"` needs an `UPDATE`
 that re-reads a row it waited for and supports `RETURNING`. `"single-statement"` also needs
-`INSERT` and `UPDATE` inside `WITH`, all reading the snapshot the statement started with. A backend built from
+`INSERT` and `UPDATE` inside `WITH`, all reading the snapshot the statement started with, and
+`json_populate_recordset` over a table's row type. A backend built from
 `createPostgresBackend()`, `buildPostgresEngineProfile()` or `POSTGRES_CAPABILITIES` inherits `"single-statement"`.
 If your PostgreSQL-compatible engine lacks those statements, declare `capabilities: { recordedCommit: "per-step" }`;
 otherwise history-enabled writes fail when they commit.

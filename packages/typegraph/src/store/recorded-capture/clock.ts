@@ -42,11 +42,7 @@ import {
   TransactionConflictError,
 } from "../../errors";
 import { type SqlSchema } from "../../query/compiler/schema";
-import {
-  countSqlParameters,
-  sql,
-  type SqlFragment,
-} from "../../query/sql-fragment";
+import { sql, type SqlFragment } from "../../query/sql-fragment";
 import {
   asCompiledReadRowsSql,
   asCompiledRowsSql,
@@ -88,7 +84,6 @@ import {
   executeStatement,
   recordedCaptureNeedsIsolationEvidence,
 } from "./guards";
-import { recordedBindParamBudget } from "./relations";
 
 type ClockRow = Readonly<{ recorded_at: unknown; revision: unknown }>;
 type RecordedClockParts = Readonly<{ recordedAt: string; revision: number }>;
@@ -1520,8 +1515,8 @@ export function commitsRecordedRowsWithClock(
 /**
  * Runs a recorded commit in the fewest statements the engine declares
  * (`capabilities.recordedCommit`), or declines having written nothing: the
- * engine declares none, the one statement would bind more values than the
- * engine accepts, or the clock is in a state the advance leaves to
+ * engine declares none, the rows are too much text for one statement
+ * ({@link recordedCommitStatement}), or the clock is in a state the advance leaves to
  * {@link allocateRecordedCommitInSteps}, which alone starts a clock and its
  * origin and names what is wrong with an invalid row.
  */
@@ -1561,7 +1556,7 @@ async function commitAtomically(
         graphId,
         wallTime,
       });
-  if (fused && countSqlParameters(statement) > recordedBindParamBudget(target))
+  if (statement === undefined)
     return { kind: "declined", clockFenced: fencing.kind === "acquired" };
   const [row] = await target.execute<ClockRow & RevisionOriginRow>(
     asCompiledWriteRowsSql(statement),

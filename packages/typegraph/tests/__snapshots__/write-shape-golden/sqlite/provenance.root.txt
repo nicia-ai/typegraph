@@ -62,14 +62,14 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "
     ["<graph1>","Source","source-a"]
 sql UPDATE "typegraph_nodes" SET "props" = ?, "updated_at" = ?, "version" = "version" + 1 WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ? AND "typegraph_nodes"."version" = ? AND "typegraph_nodes"."props" = CAST(? AS text) AND "typegraph_nodes"."deleted_at" IS NULL RETURNING *
     ["{\"name\":\"source-a\",\"retracted\":true}","<timestamp>","<graph1>","Source","source-a",1,"{\"name\":\"source-a\",\"retracted\":false}"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" IN (?)
+    ["<graph1>","Fact","fact-a"]
 sql UPDATE "typegraph_recorded_clock" SET revision = "typegraph_recorded_clock".revision + 1, recorded_at = CASE WHEN "typegraph_recorded_clock".recorded_at > ? THEN "typegraph_recorded_clock".recorded_at ELSE ? END WHERE "typegraph_recorded_clock".graph_id = ? AND (SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ?) <> '' AND "typegraph_recorded_clock".revision >= 0 AND "typegraph_recorded_clock".revision < 9007199254740990 AND "typegraph_recorded_clock".recorded_at >= '<timestamp>' AND strftime('%Y-%m-%dT%H:%M:%fZ', "typegraph_recorded_clock".recorded_at) = "typegraph_recorded_clock".recorded_at RETURNING revision, "typegraph_recorded_clock".recorded_at AS recorded_at, (SELECT origin FROM "typegraph_revision_origins" WHERE graph_id = ?) AS origin
     ["<timestamp>","<timestamp>","<graph1>","<graph1>","<graph1>"]
 sql INSERT INTO "typegraph_recorded_anchors" (graph_id, origin, revision, recorded_at) VALUES (?, ?, ?, ?)
     ["<graph1>","<id1>",3,"<timestamp>"]
 sql UPDATE "typegraph_recorded_nodes" SET recorded_to = ? WHERE graph_id = ? AND kind = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at
     [3,"<graph1>","Fact","fact-a"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" IN (?)
-    ["<graph1>","Fact","fact-a"]
 sql INSERT INTO "typegraph_recorded_nodes" (history_id, graph_id, kind, id, props, version, valid_from, valid_to, created_at, updated_at, deleted_at, recorded_from, recorded_to, op, schema_version, tx_id, meta) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 9007199254740991, ?, NULL, NULL, '{}')
     ["<id2>","<graph1>","Fact","fact-a","{\"name\":\"fact-a\"}",1,"<timestamp>",null,"<timestamp>","<timestamp>","<timestamp>",3,"delete"]
 sql UPDATE "typegraph_recorded_nodes" SET recorded_to = ? WHERE graph_id = ? AND kind = ? AND recorded_to = 9007199254740991 AND id IN (?) RETURNING id, deleted_at

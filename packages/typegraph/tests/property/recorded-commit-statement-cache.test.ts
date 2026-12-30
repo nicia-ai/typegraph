@@ -20,6 +20,7 @@ import { renderSql, sql, type SqlFragment } from "../../src/query/sql-fragment";
 import {
   clockAdvanceStatement,
   closeIntervalsStatement,
+  COMMIT_ROWS_TEXT_MAX,
   openIntervalsStatement,
   recordedCommitStatement,
   retainAnchorStatement,
@@ -29,6 +30,7 @@ import {
   recordedImage,
 } from "../../src/store/recorded-capture/relations";
 import type * as LruModule from "../../src/utils/lru";
+import { requireDefined } from "../../src/utils/presence";
 
 const mutation = vi.hoisted(() => ({ dropsRowCounts: false }));
 
@@ -126,16 +128,18 @@ const statement: fc.Arbitrary<Build> = fc.oneof(
         : { image: undefined, key: { kind: row.kind, id: row.id } },
       );
       return (schema, dialect) =>
-        recordedCommitStatement(schema, dialect, {
-          graphId,
-          wallTime: TIME,
-          retainAnchor,
-          entries: { nodes, edges, edgeKindsCertain, identity: [] },
-          lock:
-            locks ?
-              { namespace: "clock", expression: lockExpression }
-            : undefined,
-        });
+        requireDefined(
+          recordedCommitStatement(schema, dialect, {
+            graphId,
+            wallTime: TIME,
+            retainAnchor,
+            entries: { nodes, edges, edgeKindsCertain, identity: [] },
+            lock:
+              locks ?
+                { namespace: "clock", expression: lockExpression }
+              : undefined,
+          }),
+        );
     }),
 );
 
@@ -162,6 +166,63 @@ function checkCachedEqualsFresh(): void {
     { numRuns: 200, seed: 77 },
   );
 }
+
+function image(row: Partial<NodeRow>) {
+  return {
+    image: recordedImage<NodeRow>({
+      graph_id: "g",
+      kind: "Item",
+      id: "a",
+      props: "{}",
+      version: 1,
+      valid_from: undefined,
+      valid_to: undefined,
+      created_at: TIME,
+      updated_at: TIME,
+      deleted_at: undefined,
+      ...row,
+    }),
+  };
+}
+
+function commitOf(nodes: readonly ReturnType<typeof image>[]) {
+  return recordedCommitStatement(createSqlSchema(), "postgres", {
+    graphId: "g",
+    wallTime: TIME,
+    retainAnchor: true,
+    entries: { nodes, edges: [], edgeKindsCertain: true, identity: [] },
+    lock: undefined,
+  });
+}
+
+function renderCommit(nodes: readonly ReturnType<typeof image>[]) {
+  return renderSql(requireDefined(commitOf(nodes)), "postgres");
+}
+
+describe("recorded commit statement", () => {
+  it("has one text and one set of parameters for any number of rows", () => {
+    const one = renderCommit([image({})]);
+    const many = renderCommit(
+      Array.from({ length: 5000 }, (_, id) => image({ id: `${id}` })),
+    );
+    expect(many.sql).toBe(one.sql);
+    expect(many.params).toHaveLength(one.params.length);
+  });
+
+  it("carries the digits of a number JavaScript cannot hold", () => {
+    const props = '{"big":12345678901234567890.123}';
+    const { params } = renderCommit([image({ props })]);
+    expect(params.at(-1)).toContain(`"props":${props}`);
+  });
+
+  it("declines rows of more text than it may carry", () => {
+    const half = `"${"x".repeat(COMMIT_ROWS_TEXT_MAX / 2)}"`;
+    expect(commitOf([image({ props: half })])).toBeDefined();
+    expect(commitOf([image({ props: half }), image({ props: half })])).toBe(
+      undefined,
+    );
+  });
+});
 
 describe("recorded commit statement cache", () => {
   it("renders what an uncached build renders", () => {

@@ -33,6 +33,25 @@ import { createPostgresTables } from "../src/backend/drizzle/schema/postgres";
 import { createPostgresBackend } from "../src/backend/postgres";
 import { createSqliteBackend } from "../src/backend/sqlite";
 import type { GraphBackend } from "../src/backend/types";
+import type * as CommitStatements from "../src/store/recorded-capture/commit-statements";
+import { requireDefined } from "../src/utils/presence";
+
+const rowText = vi.hoisted(() => ({ isTooMuch: false, declined: 0 }));
+
+vi.mock(
+  "../src/store/recorded-capture/commit-statements",
+  async (importOriginal) => {
+    const actual = await importOriginal<typeof CommitStatements>();
+    return {
+      ...actual,
+      recordedCommitStatement: ((...args) => {
+        if (!rowText.isTooMuch) return actual.recordedCommitStatement(...args);
+        rowText.declined += 1;
+        return;
+      }) satisfies typeof actual.recordedCommitStatement,
+    };
+  },
+);
 
 const GRAPH_ID = "recorded_commit_oracle";
 const CLOCK_START = new Date("2026-06-01T12:00:00.000Z");
@@ -159,6 +178,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   vi.useRealTimers();
+  rowText.isTooMuch = false;
   for (const opened of databases.splice(0)) await opened.close();
 });
 
@@ -423,39 +443,103 @@ function linkStep(kind: "links" | "cites") {
   return { op: "link", kind, id: "e", from: "a", to: "b", weight: 1 };
 }
 
-it("sends the separate statements when one would exceed the bind budget", async () => {
+it("commits any number of rows in one statement of few parameters", async () => {
   const sequence = [
-    { clockStep: 1, operations: [{ op: "put", id: "a", text: "x" }] },
-    {
-      clockStep: 1,
-      operations: [
-        { op: "put", id: "a", text: "y" },
-        { op: "put", id: "b", text: "y" },
-        { op: "put", id: "c", text: "y" },
-      ],
-    },
+    { clockStep: 1, operations: [{ op: "many", count: 5, text: "x" }] },
+    { clockStep: 1, operations: [{ op: "many", count: 40, text: "y" }] },
   ] as unknown as Transactions;
   const portable = await database("pglite", "per-step");
   const outcomes = await runSequence(portable, sequence);
-  const seen = new Set<string>();
-  for (const maxBindParameters of [32, 40, 48, 65_535]) {
-    const limited = await database("pglite", "single-statement", undefined, {
-      maxBindParameters,
-    });
-    expect(await runSequence(limited, sequence)).toEqual(outcomes);
-    expect(await recordedState(limited.run)).toEqual(
-      await recordedState(portable.run),
-    );
-    const statements = limited.recordedStatements();
-    for (const statement of statements)
-      expect(bindCount(statement)).toBeLessThanOrEqual(maxBindParameters);
-    // Only a commit that carries three rows exceeds the smallest budget.
-    seen.add(
-      `${maxBindParameters}:${statements.filter((text) => isFusedCommit(text)).length}`,
-    );
+  // Too few for the 40 rows of the second commit, at one value or more each.
+  const maxBindParameters = 32;
+  const limited = await database("pglite", "single-statement", undefined, {
+    maxBindParameters,
+  });
+  expect(await runSequence(limited, sequence)).toEqual(outcomes);
+  expect(await recordedState(limited.run)).toEqual(
+    await recordedState(portable.run),
+  );
+  const commits = limited
+    .recordedStatements()
+    .filter((statement) => isFusedCommit(statement));
+  expect(commits.length).toBeGreaterThanOrEqual(sequence.length);
+  for (const statement of commits)
+    expect(bindCount(statement)).toBeLessThanOrEqual(maxBindParameters);
+}, 60_000);
+
+it("commits in separate statements when the rows are too much for one", async () => {
+  rowText.isTooMuch = true;
+  const sequence = COVERING_SEQUENCE;
+  const { portable, fused, statements } = await compareLevels(
+    "pglite",
+    "single-statement",
+    sequence,
+  );
+  expect(rowText.declined).toBeGreaterThan(0);
+  expect(fused).toEqual(portable);
+  expect(statements.filter((statement) => isFusedCommit(statement))).toEqual(
+    [],
+  );
+}, 60_000);
+
+it("closes many edges of unknown kinds in a statement that reads the graph once", async () => {
+  // By id alone each edge's lookup can read all the graph has open, so one
+  // statement does it for a few edges and not for many.
+  const states: unknown[] = [];
+  for (const level of ["per-step", "single-statement"] as const) {
+    for (const edgeCount of [3, 12]) {
+      const opened = await database("pglite", level);
+      vi.setSystemTime(CLOCK_START);
+      const [store] = await createStoreWithSchema(graph, opened.backend, {
+        history: true,
+      });
+      const from = await store.nodes.Item.create({ label: "a" }, { id: "a" });
+      const to = await store.nodes.Item.create({ label: "b" }, { id: "b" });
+      await store.edges.links.bulkInsert(
+        Array.from({ length: edgeCount }, (_, weight) => ({
+          id: `e${weight}`,
+          from,
+          to,
+          props: { weight },
+        })),
+      );
+      opened.recordedStatements();
+      await store.nodes.Item.hardDelete(from.id);
+      const closes = opened
+        .recordedStatements()
+        .filter((statement) =>
+          statement.includes('UPDATE "typegraph_recorded_edges"'),
+        );
+      expect(closes).toHaveLength(1);
+      expect(isFusedCommit(requireDefined(closes[0]))).toBe(
+        level === "single-statement" && edgeCount === 3,
+      );
+      await expectLiveRowsOpen(opened.run);
+      states.push(await recordedState(opened.run));
+    }
   }
-  expect(seen).toContain("65535:2");
-  expect(seen).toContain("32:1");
+  expect(states.slice(2)).toEqual(states.slice(0, 2));
+}, 60_000);
+
+it("records a key a database cannot store as the portable sequence does", async () => {
+  // A driver binds a lone surrogate as the replacement character. JSON escapes
+  // it, which PostgreSQL refuses.
+  const id = "\uD800";
+  const outcomes: unknown[] = [];
+  for (const level of ["per-step", "single-statement"] as const) {
+    const opened = await database("pglite", level);
+    vi.setSystemTime(CLOCK_START);
+    const [store] = await createStoreWithSchema(graph, opened.backend, {
+      history: true,
+    });
+    await store.nodes.Item.create({ label: "kept" }, { id: "\uFFFD" });
+    await store.transaction(async (tx) => {
+      await tx.nodes.Item.hardDelete(id as never);
+    });
+    outcomes.push(await recordedState(opened.run));
+  }
+  expect(outcomes[1]).toEqual(outcomes[0]);
+  expect(outcomes[0]).toMatchObject({ nodes: [{ recorded_to: 2 }] });
 }, 60_000);
 
 it("keeps its relation names apart from configured tables", async () => {

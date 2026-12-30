@@ -15,6 +15,7 @@ import {
 } from "../errors";
 import { canonicalDatabaseTimestampText } from "../utils/date";
 import { sha256HexSync } from "../utils/hash";
+import { LONE_SURROGATE } from "../utils/well-formed-text";
 import {
   type FieldRef,
   type NumericRelevanceSortSource,
@@ -532,10 +533,6 @@ export type CursorFieldBinding = CursorTextBinding &
  * without exhausting the stack.
  */
 const CURSOR_VALUE_MAX_NESTING = 1000;
-
-/** A UTF-16 surrogate without its pair: text no database stores or returns. */
-const LONE_SURROGATE =
-  /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
 /**
  * Whether every string in `value` (itself, or one inside an array or object

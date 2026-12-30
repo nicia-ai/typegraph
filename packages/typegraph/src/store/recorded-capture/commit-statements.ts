@@ -2,7 +2,7 @@
  * The statements of a recorded commit, each built once per schema and shape.
  *
  * A shape is everything that changes a statement's text: the dialect, the
- * fused steps, and how many rows of each relation it carries. Values never
+ * steps, and for a statement of one step how many rows it carries. Values never
  * change the text (a missing timestamp binds NULL), so the statements a store
  * runs on every commit are the same few texts, which is also what lets a
  * driver keep them prepared.
@@ -30,6 +30,7 @@ import { createDataKeyedBag } from "../../utils/object";
 import { requireDefined } from "../../utils/presence";
 import { chooseRelationNames } from "../../utils/relation-names";
 import { isNotNullColumnViolation } from "../../utils/sql-errors";
+import { toWellFormedText } from "../../utils/well-formed-text";
 import {
   OPEN_REVISION_SQL,
   RECORDED_EDGES,
@@ -403,26 +404,59 @@ export const NO_COMMIT_ENTRIES: RecordedCommitEntries = Object.freeze({
   identity: [],
 });
 
-function entryValues<Row>(
+/**
+ * `entry` as a JSON object over the relation's columns. A member left out reads
+ * as NULL, so an entry that is only a key has no history id, which marks a row
+ * that only closes.
+ */
+function entryJson<Row>(
   relation: RecordedRelation<Row>,
   graphId: string,
   entry: CommitEntry<Row>,
-): readonly BoundScalar[] {
-  if (entry.image !== undefined) return imageValues(relation, entry.image);
-  const key: Readonly<Record<string, string | undefined>> = {
-    graph_id: graphId,
-    ...entry.key,
-  };
-  // eslint-disable-next-line unicorn/no-null -- a NULL history id marks a row that only closes.
-  return imageColumns(relation).map((column) => key[column] ?? null);
+): string {
+  const { image } = entry;
+  if (image === undefined) {
+    return jsonObject([
+      ["graph_id", jsonScalar(graphId)],
+      ...Object.entries(entry.key).map(
+        ([column, value]) => [column, jsonScalar(value)] as const,
+      ),
+    ]);
+  }
+  return jsonObject(
+    relation.columns.flatMap(([column, cell]) => {
+      if (cell.source !== "image") return [];
+      const value = cell.read(image);
+      if (value === null) return [];
+      return [
+        [column, cell.json === true ? String(value) : jsonScalar(value)],
+      ] as const;
+    }),
+  );
 }
 
-/** A relation with this commit's rows laid out as the statement binds them. */
-type CommitPart = Readonly<{
-  relation: RecordedRelation<never>;
-  close: CommitPartShape["close"];
-  rows: readonly (readonly BoundScalar[])[];
-}>;
+function jsonScalar(value: string | number): string {
+  return JSON.stringify(
+    typeof value === "string" ? toWellFormedText(value) : value,
+  );
+}
+
+/** An object over column names, which need no escaping. */
+function jsonObject(
+  members: readonly (readonly [column: string, json: string])[],
+): string {
+  return `{${members.map(([column, json]) => `"${column}":${json}`).join(",")}}`;
+}
+
+/**
+ * The most text the rows of one commit statement may come to. An engine and a
+ * JavaScript string both stop at several hundred megabytes, and a commit of
+ * this size gains nothing from one statement.
+ */
+export const COMMIT_ROWS_TEXT_MAX = 64 * 1024 * 1024;
+
+/** A relation with this commit's rows. */
+type CommitPart = CommitPartShape & Readonly<{ rows: readonly string[] }>;
 
 function commitPart<Row>(
   relation: RecordedRelation<Row>,
@@ -433,7 +467,7 @@ function commitPart<Row>(
   return {
     relation,
     close,
-    rows: entries.map((entry) => entryValues(relation, graphId, entry)),
+    rows: entries.map((entry) => entryJson(relation, graphId, entry)),
   };
 }
 
@@ -465,7 +499,11 @@ function commitRelationNames(schema: SqlSchema): CommitRelationNames {
   return chooseRelationNames(Object.values(schema.tables), COMMIT_RELATIONS);
 }
 
-type CommitInput = ClockAdvance & Readonly<{ parts: readonly CommitPart[] }>;
+type CommitInput = ClockAdvance &
+  Readonly<{
+    /** The rows of each part, as the text of one JSON array. */
+    rows: readonly string[];
+  }>;
 
 /** What fixes the text of a {@link CommitPart}'s steps. */
 type CommitPartShape = Readonly<{
@@ -475,7 +513,6 @@ type CommitPartShape = Readonly<{
    * indexed key, or, for a key that is not certain, as any open one of its id.
    */
   close: "last-interval" | "open-id";
-  rowCount: number;
 }>;
 
 /** What the steps that close and open one relation's intervals are called. */
@@ -599,7 +636,13 @@ function intervalSteps(
   ];
 }
 
-/** The steps of one relation: its images, the intervals closed, those opened. */
+/**
+ * The steps of one relation: its images, the intervals closed, those opened.
+ *
+ * The images arrive as one parameter, so the statement's text, and with it the
+ * plan an engine keeps, is the same however many rows a commit has. The
+ * relation's own row type names and types the columns.
+ */
 function relationSteps(
   schema: SqlSchema,
   slot: SqlTemplateSlot<CommitInput>,
@@ -607,25 +650,14 @@ function relationSteps(
   part: CommitPartShape,
   partIndex: number,
 ): readonly SqlFragment[] {
-  const { relation, rowCount } = part;
+  const { relation } = part;
   const columns = imageColumns(relation);
   const image = names[`${relation.name}_image`];
-  // The empty first arm gives every bound column the relation's own type, so
-  // no column type is restated here.
-  const images = positions(rowCount).map(
-    (rowIndex) =>
-      sql`SELECT ${sql.join(
-        columns.map((_column, valueIndex) =>
-          slot((input) => input.parts[partIndex]?.rows[rowIndex]?.[valueIndex]),
-        ),
-        COMMA,
-      )}`,
-  );
   return [
     sql`
       ${sql.raw(image)} (${columnList(columns)}) AS (
-        SELECT ${columnList(columns)} FROM ${relation.table(schema)} WHERE FALSE
-        UNION ALL ${sql.join(images, sql` UNION ALL `)}
+        SELECT ${columnList(columns)}
+        FROM json_populate_recordset(NULL::${relation.table(schema)}, ${slot((input) => input.rows[partIndex])}::json)
       )
     `,
     ...intervalSteps(
@@ -728,12 +760,14 @@ function buildRecordedCommit(
  * cannot happen, because this transaction already excludes everyone else who
  * opens an interval of the graph, and otherwise takes it in an earlier statement. The
  * closes and opens cannot see each other's rows, so their order is free.
+ *
+ * Returns `undefined` for rows of more than {@link COMMIT_ROWS_TEXT_MAX}.
  */
 export function recordedCommitStatement(
   schema: SqlSchema,
   dialect: SqlDialect,
   request: RecordedCommitRequest,
-): SqlFragment {
+): SqlFragment | undefined {
   const { graphId, wallTime, entries, retainAnchor, lock } = request;
   const parts = [
     commitPart(RECORDED_NODES, graphId, entries.nodes),
@@ -745,9 +779,12 @@ export function recordedCommitStatement(
     ),
     commitPart(RECORDED_IDENTITY_ASSERTIONS, graphId, entries.identity),
   ].filter((part) => part.rows.length > 0);
-  const rowCount = parts.reduce((total, part) => total + part.rows.length, 0);
+  const textLength = parts
+    .flatMap((part) => part.rows)
+    .reduce((total, row) => total + row.length, 0);
+  if (textLength > COMMIT_ROWS_TEXT_MAX) return undefined;
   const shape = parts
-    .map((part) => `${part.relation.name}:${part.close}:${part.rows.length}`)
+    .map((part) => `${part.relation.name}:${part.close}`)
     .join(",");
   // The lock's spelling may compute with its key, so a statement that embeds
   // one is kept for its graph.
@@ -758,18 +795,18 @@ export function recordedCommitStatement(
   return cachedStatement(
     schema,
     `commit:${dialect}:${shape}:${retainAnchor}:${lockKey}`,
-    rowCount,
+    0,
     () =>
       buildRecordedCommit(schema, dialect, {
-        parts: parts.map((part) => ({
-          relation: part.relation,
-          close: part.close,
-          rowCount: part.rows.length,
-        })),
+        parts: parts.map(({ relation, close }) => ({ relation, close })),
         retainAnchor,
         lock: lock?.expression(lock.namespace, graphId),
       }),
-  ).bind({ graphId, wallTime, parts });
+  ).bind({
+    graphId,
+    wallTime,
+    rows: parts.map((part) => `[${part.rows.join(",")}]`),
+  });
 }
 
 // ---------------------------------------------------------------------------

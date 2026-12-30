@@ -82,6 +82,19 @@ it("closes intervals by key on PostgreSQL when planned on empty relations", asyn
     const commit = requireDefined(
       sent.find((text) => text.includes("recorded_commit AS")),
     );
+    // A commit of many rows is the same statement, and so has the same plan.
+    sent.length = 0;
+    for (const count of [1, 40]) {
+      await store.nodes.Item.bulkUpsertById(
+        Array.from({ length: count }, (_, index) => ({
+          id: `bulk${index}`,
+          props: { label: `${count}` },
+        })),
+      );
+    }
+    const bulk = sent.filter((text) => text.includes("recorded_commit AS"));
+    expect(bulk).toHaveLength(2);
+    expect(new Set(bulk).size).toBe(1);
     await client.exec(`
       TRUNCATE typegraph_recorded_nodes, typegraph_recorded_edges,
         typegraph_recorded_identity_assertions
