@@ -790,6 +790,8 @@ async function exercise(
       ...[...running.values()].map((update) => update.settled),
     ]);
   }
+  // A schedule can name only writers that find nothing to do.
+  if (trace.length === 0) return { trace, began: [] };
   await observeState();
   const stageOf = (name: "a" | "b" | "t", unused: string) => {
     if (missing.has(name)) return "missing";
@@ -832,6 +834,7 @@ async function expectConforms(
   schedule: Schedule,
 ): Promise<Readonly<{ began: readonly OneStatement[]; final: string }>> {
   const { trace, began } = await exercise(entity, schedule);
+  if (trace.length === 0) return { began, final: "" };
   const verdict = verdictOf(entity, trace);
   if (verdict.status !== "conforms")
     throw new Error(JSON.stringify({ entity, schedule, trace, verdict }));
@@ -1109,6 +1112,20 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
         );
       },
     );
+
+    it("a compare-and-set's transaction answers no when the row it waited for was replaced", async () => {
+      const { final } = await expectConforms("node", {
+        ...schedule(["readA", "replace", "writeA"], {
+          start: "unrecorded",
+          kept: ["replace"],
+        }),
+        claims: true,
+      });
+      expect(JSON.parse(final)).toMatchObject({
+        row: { id: 2, has: [] },
+        stage: { a: "missing" },
+      });
+    });
 
     it.each([
       [
