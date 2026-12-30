@@ -178,9 +178,13 @@ function recordedChunkSize(
  * that reads them from another part of itself project the same declaration.
  */
 type RecordedCell<Row> =
-  /** The after-image, or the history row's own id. Bound per row. */
+  /**
+   * The after-image, or the history row's own id. Bound per row. `json` marks
+   * a value that is already the text of a JSON document.
+   */
   | Readonly<{
       source: "image";
+      json?: true;
       read: (image: RecordedImage<Row>) => string | number | null;
     }>
   /** The revision the commit allocated. */
@@ -192,7 +196,7 @@ type RecordedCell<Row> =
 
 function imageCell<Row>(
   read: (row: Row) => string | number | null | undefined,
-): RecordedCell<Row> {
+): Extract<RecordedCell<Row>, { source: "image" }> {
   // eslint-disable-next-line unicorn/no-null -- a bound SQL NULL keeps one statement text for every row.
   return { source: "image", read: ({ row }) => read(row) ?? null };
 }
@@ -219,7 +223,10 @@ function recordedCommonCells<Row extends NodeRow | EdgeRow>() {
     graph_id: imageCell<Row>((row) => row.graph_id),
     id: imageCell<Row>((row) => row.id),
     kind: imageCell<Row>((row) => row.kind),
-    props: imageCell<Row>((row) => rowPropsToJsonText(row.props)),
+    props: {
+      ...imageCell<Row>((row) => rowPropsToJsonText(row.props)),
+      json: true,
+    },
     valid_from: imageCell<Row>((row) => row.valid_from),
     valid_to: imageCell<Row>((row) => row.valid_to),
     created_at: imageCell<Row>((row) => row.created_at),
