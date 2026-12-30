@@ -197,14 +197,14 @@ hook error create node ConfigurationError[CONFIGURATION_ERROR:CONSTRAINT_WRITE_F
 ### node.bulkGetOrCreateByConstraint
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = ? AND "typegraph_node_uniques"."node_kind" = ? AND "typegraph_node_uniques"."constraint_name" = ? AND "typegraph_node_uniques"."key" IN (?, ?)
     ["<graph1>","Item","item_name","item-a","fresh"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ?
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" IN (?)
     ["<graph1>","Item","item-a"]
 => ConfigurationError[CONFIGURATION_ERROR:CONSTRAINT_WRITE_FENCE_UNSUPPORTED]
 
 ### node.bulkGetOrCreateByConstraint found only
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = ? AND "typegraph_node_uniques"."node_kind" = ? AND "typegraph_node_uniques"."constraint_name" = ? AND "typegraph_node_uniques"."key" IN (?)
     ["<graph1>","Item","item_name","item-a"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ?
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" IN (?)
     ["<graph1>","Item","item-a"]
 => ok found
 
@@ -225,19 +225,15 @@ sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "
 ### node.bulkGetOrCreateByConstraint ifExists update live, retired and fresh
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = ? AND "typegraph_node_uniques"."node_kind" = ? AND "typegraph_node_uniques"."constraint_name" = ? AND "typegraph_node_uniques"."key" IN (?, ?, ?)
     ["<graph1>","Item","item_name","item-a","item-dead","fresh"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ?
-    ["<graph1>","Item","item-a"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ?
-    ["<graph1>","Item","item-dead"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" IN (?, ?)
+    ["<graph1>","Item","item-a","item-dead"]
 => ConfigurationError[CONFIGURATION_ERROR:CONSTRAINT_WRITE_FENCE_UNSUPPORTED]
 
 ### node.bulkGetOrCreateByConstraint ifExists update live, retired and fresh coalescing
 sql SELECT * FROM "typegraph_node_uniques" WHERE "typegraph_node_uniques"."graph_id" = ? AND "typegraph_node_uniques"."node_kind" = ? AND "typegraph_node_uniques"."constraint_name" = ? AND "typegraph_node_uniques"."key" IN (?, ?, ?)
     ["<graph1>","Item","item_name","item-a","item-dead","fresh"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ?
-    ["<graph1>","Item","item-a"]
-sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" = ?
-    ["<graph1>","Item","item-dead"]
+sql SELECT * FROM "typegraph_nodes" WHERE "typegraph_nodes"."graph_id" = ? AND "typegraph_nodes"."kind" = ? AND "typegraph_nodes"."id" IN (?, ?)
+    ["<graph1>","Item","item-a","item-dead"]
 => ConfigurationError[CONFIGURATION_ERROR:CONSTRAINT_WRITE_FENCE_UNSUPPORTED]
 
 ### edge.create generated id

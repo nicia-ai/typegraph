@@ -18,6 +18,9 @@
  *    refuses the source first. An import reads each endpoint once per
  *    attempt, and none it skipped as already live on a writer-serializing
  *    engine.
+ *
+ * 4. CONSTRAINT LOOKUPS — a bulk find or getOrCreate by constraint reads the
+ *    nodes its keys resolve to together, not one statement per key.
  */
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
@@ -50,6 +53,7 @@ const COUNTED_METHODS = [
   "getEdge",
   "getEdges",
   "getNode",
+  "getNodes",
   "lockNodes",
   "hardDeleteEdge",
   "hardDeleteEdgesBatch",
@@ -533,6 +537,48 @@ describe("getOrCreate validates props once", () => {
       await backend.close();
     }
   });
+});
+
+describe("bulk constraint lookups", () => {
+  it.each([1, 25])(
+    "resolves %i keys with one node read and in input order",
+    async (size) => {
+      const { backend: rawBackend } = createLocalSqliteBackend();
+      try {
+        const { backend, counts } = withCallCounts(rawBackend);
+        const { graph } = buildCountingGraph("bulk_constraint_rt");
+        const [store] = await createStoreWithSchema(graph, backend);
+        const items = Array.from({ length: size }, (_, index) => ({
+          props: { email: `${index}@example.com`, name: `n${index}` },
+        }));
+        const created = await store.nodes.Account.bulkCreate(items);
+        const ids = created.map((node) => node.id);
+        const reads = () => ({
+          getNode: counts["getNode"],
+          getNodes: counts["getNodes"],
+        });
+
+        counts["getNode"] = 0;
+        counts["getNodes"] = 0;
+        const found = await store.nodes.Account.bulkFindByConstraint(
+          "account_email",
+          items,
+        );
+        expect(found.map((node) => node?.id)).toEqual(ids);
+        expect(reads()).toEqual({ getNode: 0, getNodes: 1 });
+
+        counts["getNodes"] = 0;
+        const matched = await store.nodes.Account.bulkGetOrCreateByConstraint(
+          "account_email",
+          items,
+        );
+        expect(matched.map(({ node }) => node.id)).toEqual(ids);
+        expect(reads()).toEqual({ getNode: 0, getNodes: 1 });
+      } finally {
+        await rawBackend.close();
+      }
+    },
+  );
 });
 
 /** An import payload of `edgeCount` Person `a` -> `b` edges. */
