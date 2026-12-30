@@ -174,7 +174,8 @@ type StoreFlavor = "history" | "revisionTracking" | "schemaManaged";
  * store's graph lock also reports the isolation capture requires.
  *
  * A history store's unconstrained edge create commits itself in one statement,
- * and so does its node update, after a read. All of them go to the client
+ * and so does its node update, after a read. Its node delete is a program of two
+ * statements that opens its own transaction. All of them go to the client
  * directly, past the logger these are counted with; the `history` write-shape
  * golden holds their text, which names no fence row.
  *
@@ -189,7 +190,7 @@ const STATEMENTS_WITHOUT_A_FENCE_ROW = {
     nodeUpdate: 0,
     unconstrainedEdgeCreate: 0,
     cardinalityEdgeCreate: 3,
-    nodeDelete: 7,
+    nodeDelete: 0,
   },
   revisionTracking: {
     nodeCreate: 8,
