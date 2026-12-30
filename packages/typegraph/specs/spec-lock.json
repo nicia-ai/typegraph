@@ -59,7 +59,7 @@
     "NodeDelete": {
       "files": {
         "src/backend/capabilities/node-row-lock-plan.ts": "2d456f4c54df8e4434fe0bdafec675feb5bb5308a00ea39dea30a89dd373d3bd",
-        "src/backend/drizzle/operations/node-delete-program.ts": "8594b3101769c1b31e2f8d867928e7bfaa20b43f1cc21ddd0cc484a039af9e8d"
+        "src/backend/drizzle/operations/node-delete-program.ts": "c66cdc62db3a24817a986c0437537f5863bd7f1fb02343c623c83db85fbd06dc"
       }
     },
     "RecordedAutocommit": {

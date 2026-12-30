@@ -125,6 +125,19 @@ const STORED_TABLES = [
 
 const COMPLETION = '"recorded_deletion"';
 
+type PlanNode = Readonly<{
+  "Relation Name"?: string;
+  "Actual Loops": number;
+  Plans?: readonly PlanNode[];
+}>;
+
+function loopsOver(relation: string, plan: PlanNode): readonly number[] {
+  return [
+    ...(plan["Relation Name"] === relation ? [plan["Actual Loops"]] : []),
+    ...(plan.Plans ?? []).flatMap((child) => loopsOver(relation, child)),
+  ];
+}
+
 describe("recorded node delete", () => {
   let paths: RecordedPaths<typeof fusedGraph, typeof portableGraph>;
 
@@ -256,8 +269,8 @@ describe("recorded node delete", () => {
     ],
     [
       "does not see an edge",
-      /\) > 0/,
-      ") > 99",
+      '"typegraph_edges"."to_kind" =',
+      '"typegraph_edges"."to_kind" <>',
       [
         { action: "create", id: "t0" },
         { action: "connect", id: "t0" },
@@ -312,6 +325,59 @@ describe("recorded node delete", () => {
       expect(sent.inTransactions).toHaveLength(2);
       expect(await tags.count()).toBe(0);
     }
+  });
+
+  /** How often the completion of one delete of `size` nodes read the edges. */
+  async function edgeReads(size: number): Promise<readonly number[]> {
+    const { client, fused } = paths;
+    const posts = await fused.nodes.Post.bulkCreate(
+      Array.from({ length: size }, () => ({ props: { title: "post" } })),
+    );
+    const plans: PlanNode[] = [];
+    const transaction = client.transaction.bind(client);
+    client.transaction = (run) =>
+      transaction((session) => {
+        const send = session.query.bind(session);
+        session.query = (async (text: string, ...rest: readonly unknown[]) => {
+          if (!text.includes(COMPLETION))
+            return Reflect.apply(send, session, [text, ...rest]) as unknown;
+          const explained = (await Reflect.apply(send, session, [
+            `EXPLAIN (ANALYZE, FORMAT JSON) ${text}`,
+            ...rest,
+          ])) as { rows: { "QUERY PLAN": { Plan: PlanNode }[] }[] };
+          for (const row of explained.rows)
+            plans.push(...row["QUERY PLAN"].map(({ Plan }) => Plan));
+          return explained;
+        }) as typeof session.query;
+        return run(session);
+      });
+    try {
+      await fused.nodes.Post.bulkDelete(posts.map(({ id }) => id));
+    } finally {
+      client.transaction = transaction;
+    }
+    return plans.flatMap((plan) => loopsOver("typegraph_edges", plan));
+  }
+
+  it("looks for the edges of a batch once", async () => {
+    const { fused, client } = paths;
+    const [from, to] = [
+      await fused.nodes.Post.create({ title: "from" }),
+      await fused.nodes.Tag.create({ label: "to" }),
+    ];
+    await fused.edges.tagged.bulkCreate(
+      Array.from({ length: 500 }, () => ({ from, to, props: {} })),
+    );
+    await client.exec("ANALYZE");
+    expect(new Set(await edgeReads(100))).toEqual(new Set([1]));
+
+    paths.rewriteWith((text) =>
+      text.replace(
+        /("tg_connected_ids"\(id\) AS) MATERIALIZED/,
+        "$1 NOT MATERIALIZED",
+      ),
+    );
+    expect(Math.max(...(await edgeReads(100)))).toBeGreaterThan(1);
   });
 
   it("does not record again a node closed at the delete's time", async () => {

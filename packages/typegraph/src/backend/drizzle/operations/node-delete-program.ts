@@ -18,7 +18,7 @@
  *
  * `specs/NodeDelete.tla` models the protocol.
  */
-import { type SQL, sql, type SQLWrapper } from "drizzle-orm";
+import { type AnyColumn, type SQL, sql, type SQLWrapper } from "drizzle-orm";
 
 import { type AtomicNodeDeleteBatchInput } from "../../capabilities/atomic-mutation-program";
 import type { SqlDialect } from "../../types";
@@ -30,12 +30,7 @@ import {
 import { DIALECT_WRITES_IN_CTE } from "./fused-program-statements";
 import { buildLockNodeIds } from "./nodes";
 import { buildSchemaFenceProbe } from "./schema";
-import {
-  edgeAtEitherEndpoint,
-  quotedColumn,
-  type RowLockClause,
-  type Tables,
-} from "./shared";
+import { quotedColumn, type RowLockClause, type Tables } from "./shared";
 import { statementRelationNames } from "./statement-relation-names";
 
 function idList(ids: readonly string[]): SQL {
@@ -113,10 +108,10 @@ export function buildTombstoneOf(
  * timestamp binds the check to rows this program changed, or to one another
  * writer closed at the same time (see the module comment).
  *
- * The check counts edges instead of asking whether one EXISTS. PostgreSQL plans
- * an EXISTS to find a match early, and scans the edge table when it expects
- * many; a node that may be deleted has none, so that scan always runs to the
- * end.
+ * The connected ids are found once for the whole batch, not for each node, so
+ * the check costs in proportion to the ids. PostgreSQL expects few nodes with
+ * this deletion time, and would look for every id's edges again for each node if
+ * the relation were not materialized.
  */
 export function buildNodeDeleteRestriction(
   tables: Tables,
@@ -124,19 +119,30 @@ export function buildNodeDeleteRestriction(
   timestamp: string,
 ): SQL {
   const { edges, nodes } = tables;
+  const ids = idList(input.ids);
+  const connected = (kind: AnyColumn, id: AnyColumn): SQL => sql`
+    SELECT ${id} FROM ${edges}
+        WHERE ${edges.graphId} = ${input.graphId}
+          AND ${edges.deletedAt} IS NULL
+          AND ${kind} = ${input.kind}
+          AND ${id} IN (${ids})
+  `;
+  const connectedIds = sql.identifier(
+    statementRelationNames(tables, ["tg_connected_ids"]).tg_connected_ids,
+  );
   return sql`
+    WITH ${connectedIds}(id) AS MATERIALIZED (
+      ${connected(edges.fromKind, edges.fromId)}
+      UNION ALL
+      ${connected(edges.toKind, edges.toId)}
+    )
     UPDATE ${nodes}
     SET ${quotedColumn(nodes.props)} = NULL
     WHERE ${nodes.graphId} = ${input.graphId}
       AND ${nodes.kind} = ${input.kind}
-      AND ${nodes.id} IN (${idList(input.ids)})
+      AND ${nodes.id} IN (${ids})
       AND ${nodes.deletedAt} = ${timestamp}
-      AND (
-        SELECT COUNT(*)
-        FROM ${edges}
-        WHERE ${edges.deletedAt} IS NULL
-          AND ${edgeAtEitherEndpoint(edges, { graphId: nodes.graphId, kind: nodes.kind, id: nodes.id, idAmong: input.ids })}
-      ) > 0
+      AND ${nodes.id} IN (SELECT ${connectedIds}.id FROM ${connectedIds})
   `;
 }
 
