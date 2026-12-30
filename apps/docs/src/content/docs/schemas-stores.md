@@ -49,11 +49,11 @@ function defineNode<K extends string, S extends z.ZodObject<any>>(
 
 **Parameters:**
 
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| `name` | `string` | Unique name for this node type |
-| `options.schema` | `z.ZodObject` | Zod object schema for node properties |
-| `options.description` | `string` | Optional description |
+| Parameter             | Type              | Description                                                                                      |
+| --------------------- | ----------------- | ------------------------------------------------------------------------------------------------ |
+| `name`                | `string`          | Unique name for this node type                                                                   |
+| `options.schema`      | `z.ZodObject`     | Zod object schema for node properties                                                            |
+| `options.description` | `string`          | Optional description                                                                             |
 | `options.annotations` | `KindAnnotations` | Optional consumer-owned per-kind annotations. See [Per-kind annotations](#per-kind-annotations). |
 
 **Example:**
@@ -112,14 +112,14 @@ function defineEdge<K extends string, S extends z.ZodObject<any>>(
 
 **Parameters:**
 
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| `name` | `string` | Unique name for this edge type |
-| `options.schema` | `z.ZodObject` | Optional Zod object schema (defaults to empty object) |
-| `options.description` | `string` | Optional description |
+| Parameter             | Type              | Description                                                                                      |
+| --------------------- | ----------------- | ------------------------------------------------------------------------------------------------ |
+| `name`                | `string`          | Unique name for this edge type                                                                   |
+| `options.schema`      | `z.ZodObject`     | Optional Zod object schema (defaults to empty object)                                            |
+| `options.description` | `string`          | Optional description                                                                             |
 | `options.annotations` | `KindAnnotations` | Optional consumer-owned per-kind annotations. See [Per-kind annotations](#per-kind-annotations). |
-| `options.from` | `NodeType[]` | Optional domain constraint (valid source node types) |
-| `options.to` | `NodeType[]` | Optional range constraint (valid target node types) |
+| `options.from`        | `NodeType[]`      | Optional domain constraint (valid source node types)                                             |
+| `options.to`          | `NodeType[]`      | Optional range constraint (valid target node types)                                              |
 
 **Example:**
 
@@ -157,8 +157,8 @@ const worksAt = defineEdge("worksAt", {
     role: z.string(),
     startDate: z.string().optional(),
   }),
-  from: [Person],      // Domain: only Person can be the source
-  to: [Company],       // Range: only Company can be the target
+  from: [Person], // Domain: only Person can be the source
+  to: [Company], // Range: only Company can be the target
 });
 ```
 
@@ -182,8 +182,8 @@ const graph = defineGraph({
   id: "my_graph",
   nodes: { Person: { type: Person }, Company: { type: Company } },
   edges: {
-    worksAt,  // Constrained — uses built-in from/to
-    sameAs,   // Unconstrained — connects any node to any node
+    worksAt, // Constrained — uses built-in from/to
+    sameAs, // Unconstrained — connects any node to any node
   },
 });
 ```
@@ -266,10 +266,7 @@ materialization flow.
 ```typescript
 import { embedding } from "@nicia-ai/typegraph";
 
-function embedding<D extends number>(
-  dimensions: D,
-  options?: EmbeddingIndexOptions,
-): EmbeddingSchema<D>;
+function embedding<D extends number>(dimensions: D, options?: EmbeddingIndexOptions): EmbeddingSchema<D>;
 
 type EmbeddingIndexOptions = Readonly<{
   /** Distance metric. Default `"cosine"`. */
@@ -287,10 +284,10 @@ type EmbeddingIndexOptions = Readonly<{
 
 **Parameters:**
 
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| `dimensions` | `number` | Number of dimensions (e.g., 384, 512, 768, 1536, 3072) |
-| `options` | `EmbeddingIndexOptions?` | Optional index configuration. Defaults match pgvector recommendations. Pass `{ indexType: "none" }` to opt out of automatic materialization while keeping the embedding column. |
+| Parameter    | Type                     | Description                                                                                                                                                                     |
+| ------------ | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `dimensions` | `number`                 | Number of dimensions (e.g., 384, 512, 768, 1536, 3072)                                                                                                                          |
+| `options`    | `EmbeddingIndexOptions?` | Optional index configuration. Defaults match pgvector recommendations. Pass `{ indexType: "none" }` to opt out of automatic materialization while keeping the embedding column. |
 
 **Example:**
 
@@ -348,9 +345,9 @@ function externalRef<T extends string>(table: T): ExternalRefSchema<T>;
 
 **Parameters:**
 
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| `table` | `string` | Identifier for the external table (e.g., "users", "documents") |
+| Parameter | Type     | Description                                                    |
+| --------- | -------- | -------------------------------------------------------------- |
+| `table`   | `string` | Identifier for the external table (e.g., "users", "documents") |
 
 **Example:**
 
@@ -383,9 +380,7 @@ Factory helper to create external reference values without repeating the table n
 ```typescript
 import { createExternalRef } from "@nicia-ai/typegraph";
 
-function createExternalRef<T extends string>(
-  table: T
-): (id: string) => ExternalRefValue<T>;
+function createExternalRef<T extends string>(table: T): (id: string) => ExternalRefValue<T>;
 ```
 
 **Example:**
@@ -422,16 +417,16 @@ function defineGraph<G extends GraphDef>(config: {
 
 **Parameters:**
 
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| `id` | `string` | Unique identifier for this graph |
-| `annotations` | `GraphAnnotations` | Optional consumer-owned JSON metadata; see [`defineGraph(config)` annotations](#definegraphconfig-annotations) |
-| `nodes` | `Record<string, NodeRegistration>` | Node type registrations |
-| `edges` | `Record<string, EdgeRegistration \| EdgeType>` | Edge registrations or edge types directly |
-| `ontology` | `OntologyRelation[]` | Optional semantic relationships |
-| `identity` | `GraphIdentityConfig` | Optional identity profile (`sameIdAcrossKinds`, ...); see [Identity](/identity) |
-| `indexes` | `IndexDeclaration[]` | Optional explicit index declarations from `defineNodeIndex` / `defineEdgeIndex`. Vector indexes are auto-derived from `embedding()` brands; explicit declarations win on `(kind, fieldPath)` collisions. |
-| `defaults` | `{ onNodeDelete?, temporalMode? }` | Optional graph-wide defaults. `onNodeDelete` defaults to `"restrict"`; `temporalMode` defaults to `"current"`. |
+| Parameter     | Type                                           | Description                                                                                                                                                                                              |
+| ------------- | ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `id`          | `string`                                       | Unique identifier for this graph                                                                                                                                                                         |
+| `annotations` | `GraphAnnotations`                             | Optional consumer-owned JSON metadata; see [`defineGraph(config)` annotations](#definegraphconfig-annotations)                                                                                           |
+| `nodes`       | `Record<string, NodeRegistration>`             | Node type registrations                                                                                                                                                                                  |
+| `edges`       | `Record<string, EdgeRegistration \| EdgeType>` | Edge registrations or edge types directly                                                                                                                                                                |
+| `ontology`    | `OntologyRelation[]`                           | Optional semantic relationships                                                                                                                                                                          |
+| `identity`    | `GraphIdentityConfig`                          | Optional identity profile (`sameIdAcrossKinds`, ...); see [Identity](/identity)                                                                                                                          |
+| `indexes`     | `IndexDeclaration[]`                           | Optional explicit index declarations from `defineNodeIndex` / `defineEdgeIndex`. Vector indexes are auto-derived from `embedding()` brands; explicit declarations win on `(kind, fieldPath)` collisions. |
+| `defaults`    | `{ onNodeDelete?, temporalMode? }`             | Optional graph-wide defaults. `onNodeDelete` defaults to `"restrict"`; `temporalMode` defaults to `"current"`.                                                                                           |
 
 Edge entries can be:
 
@@ -464,7 +459,7 @@ const graph = defineGraph({
       to: [Company],
       cardinality: "many",
     },
-    sameAs,  // Unconstrained — any→any
+    sameAs, // Unconstrained — any→any
   },
   ontology: [disjointWith(Person, Company)],
 });
@@ -480,7 +475,7 @@ Everything committed under one `id` shares a single schema document and a single
 set of physical collections:
 
 - Two graphs with the **same `id`** share one kind namespace. Committing a graph
-  that declares `Invoice` makes `Invoice` part of *that graph's* schema for every
+  that declares `Invoice` makes `Invoice` part of _that graph's_ schema for every
   process that opens it — including ones whose compile-time graph never mentioned
   it. Re-committing a different graph under the same `id` is a **schema change**,
   diffed against what is already committed; it is not a separate scope.
@@ -488,7 +483,7 @@ set of physical collections:
   namespaces, separate data, separate schema versions. They can hold divergent
   schemas in the same database.
 
-The practical consequence: a namespace *is* a `graph_id`. If you want two units
+The practical consequence: a namespace _is_ a `graph_id`. If you want two units
 (tenants, test suites, per-customer graphs) to declare kinds without colliding,
 give them different `id`s — do not rely on separate declaration sites, module
 boundaries, or naming conventions to isolate them. A shared test database where
@@ -501,7 +496,7 @@ running many `graph_id`s in a single database.
 
 Committing a schema is a privileged, migration-gated operation — in a
 least-privilege deployment the runtime role cannot run DDL at all. Both of these
-are **SELECT-only**: they report what a commit *would* do without attempting it.
+are **SELECT-only**: they report what a commit _would_ do without attempting it.
 
 ```typescript
 import { classifySchemaChanges } from "@nicia-ai/typegraph/schema";
@@ -513,8 +508,7 @@ if (await store.requiresMigration()) {
 
 // Or decide additive-vs-incompatible before committing:
 const diff = await store.schemaChanges();
-const classification =
-  diff === undefined ? "uninitialized" : classifySchemaChanges(diff);
+const classification = diff === undefined ? "uninitialized" : classifySchemaChanges(diff);
 // "identical" | "additive" | "incompatible"
 ```
 
@@ -542,25 +536,21 @@ are not fenced against concurrent schema changes.
 ```typescript
 import { createStore } from "@nicia-ai/typegraph";
 
-function createStore<G extends GraphDef>(
-  graph: G,
-  backend: GraphBackend,
-  options?: StoreOptions
-): Store<G>;
+function createStore<G extends GraphDef>(graph: G, backend: GraphBackend, options?: StoreOptions): Store<G>;
 ```
 
 **Options:**
 
-| Option | Type | Description |
-|--------|------|-------------|
-| `hooks` | `StoreHooks` | Observability hooks for monitoring operations |
-| `history` | `boolean` | Enable built-in recorded / system-time capture: every committed TypeGraph node/edge write is captured into the recorded-time relations read by [`store.asOfRecorded(T)`](/queries/temporal#recorded-time-bitemporal) (default: `false`) |
-| `recordedRead` | `ExternalRecordedReadSource` | Bind an already-populated recorded relation for `store.asOfRecorded(T)` reads without enabling TypeGraph-managed capture. Must be created with `recordedRelation({ schema })` using a `createSqlSchema(...)` schema; the store validates those factory descriptors at runtime. Use `history: true` when TypeGraph should capture writes and advance `store.recordedNow()`. |
-| `schema` | `SqlSchema` | Custom table name configuration created with `createSqlSchema(...)` |
-| `queryDefaults.traversalExpansion` | `TraversalExpansion` | Default ontology expansion mode for traversals (default: `"inverse"`) |
-| `queryDefaults.expansion` | `"exact" \| "subclasses"` | Default expansion axis for `from`/`to`/`fromDynamic`/`toDynamic` when an alias states no `expansion` (default: `"subclasses"` — a supertype query is polymorphic by default; see [Ontology](/ontology#subsumption-type-inheritance) and [Scope at a glance](/queries/source#scope-at-a-glance)). It applies to list sources, `from([...])`, too. `"narrower"` is not a store-wide default. `search()` takes its own `expansion` option (default `"exact"`) and the collection APIs stay exact-kind; neither follows this default. Any other value, `"narrower"` included, is refused at store construction (`QUERY_ALIAS_EXPANSION_INVALID`) |
-| `autoRefreshStatistics` | `false \| number` | Row threshold at which a single autocommit `bulkCreate`/`bulkInsert` can trigger an automatic planner-statistics refresh (default: `1000`); later calls for the same kind refresh again once it has grown by half. `false` disables. See [Refreshing planner statistics](/backend-setup#refreshing-planner-statistics-after-bulk-loads). |
-| `coalesceUnchangedUpserts` | `boolean` | Skip the write for an `upsertById` or endpoint get-or-create update whose validated props and requested window already equal the existing live row; bulk forms behave identically (default: `false`). Node `getOrCreateByConstraint` updates are not coalesced; use `upsertById` for replay projectors that must avoid unchanged node history churn. For at-least-once / replay materializers: a byte-identical re-delivery performs no write, no history row, and no revision advance. See [`upsertById`](#upsertbyidid-props-options), [`getOrCreateByEndpoints`](#getorcreatebyendpointsfrom-to-props-options), and [Materializing external event logs](/materializing-event-logs). |
+| Option                             | Type                         | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| ---------------------------------- | ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `hooks`                            | `StoreHooks`                 | Observability hooks for monitoring operations                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `history`                          | `boolean`                    | Enable built-in recorded / system-time capture: every committed TypeGraph node/edge write is captured into the recorded-time relations read by [`store.asOfRecorded(T)`](/queries/temporal#recorded-time-bitemporal) (default: `false`)                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `recordedRead`                     | `ExternalRecordedReadSource` | Bind an already-populated recorded relation for `store.asOfRecorded(T)` reads without enabling TypeGraph-managed capture. Must be created with `recordedRelation({ schema })` using a `createSqlSchema(...)` schema; the store validates those factory descriptors at runtime. Use `history: true` when TypeGraph should capture writes and advance `store.recordedNow()`.                                                                                                                                                                                                                                                                                                             |
+| `schema`                           | `SqlSchema`                  | Custom table name configuration created with `createSqlSchema(...)`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `queryDefaults.traversalExpansion` | `TraversalExpansion`         | Default ontology expansion mode for traversals (default: `"inverse"`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `queryDefaults.expansion`          | `"exact" \| "subclasses"`    | Default expansion axis for `from`/`to`/`fromDynamic`/`toDynamic` when an alias states no `expansion` (default: `"subclasses"` — a supertype query is polymorphic by default; see [Ontology](/ontology#subsumption-type-inheritance) and [Scope at a glance](/queries/source#scope-at-a-glance)). It applies to list sources, `from([...])`, too. `"narrower"` is not a store-wide default. `search()` takes its own `expansion` option (default `"exact"`) and the collection APIs stay exact-kind; neither follows this default. Any other value, `"narrower"` included, is refused at store construction (`QUERY_ALIAS_EXPANSION_INVALID`)                                           |
+| `autoRefreshStatistics`            | `false \| number`            | Row threshold at which a single autocommit `bulkCreate`/`bulkInsert` can trigger an automatic planner-statistics refresh (default: `1000`); later calls for the same kind refresh again once it has grown by half. `false` disables. See [Refreshing planner statistics](/backend-setup#refreshing-planner-statistics-after-bulk-loads).                                                                                                                                                                                                                                                                                                                                               |
+| `coalesceUnchangedUpserts`         | `boolean`                    | Skip the write for an `upsertById` or endpoint get-or-create update whose validated props and requested window already equal the existing live row; bulk forms behave identically (default: `false`). Node `getOrCreateByConstraint` updates are not coalesced; use `upsertById` for replay projectors that must avoid unchanged node history churn. For at-least-once / replay materializers: a byte-identical re-delivery performs no write, no history row, and no revision advance. See [`upsertById`](#upsertbyidid-props-options), [`getOrCreateByEndpoints`](#getorcreatebyendpointsfrom-to-props-options), and [Materializing external event logs](/materializing-event-logs). |
 
 **Example:**
 
@@ -644,11 +634,7 @@ columns in an existing relation continue to report
 ```typescript
 import { createStoreWithSchema } from "@nicia-ai/typegraph";
 
-function createStoreWithSchema<G extends GraphDef>(
-  graph: G,
-  backend: GraphBackend,
-  options?: StoreOptions & SchemaManagerOptions
-): Promise<[Store<G>, SchemaValidationResult]>;
+function createStoreWithSchema<G extends GraphDef>(graph: G, backend: GraphBackend, options?: StoreOptions & SchemaManagerOptions): Promise<[Store<G>, SchemaValidationResult]>;
 ```
 
 **Returns:** A tuple of `[store, validationResult]`
@@ -857,11 +843,7 @@ subgraph.
 import type { Node } from "@nicia-ai/typegraph";
 import type { StoreProjection } from "@nicia-ai/typegraph/store";
 
-type CoreStore = StoreProjection<
-  typeof myGraph,
-  "Document" | "Chunk",
-  "hasChunk"
->;
+type CoreStore = StoreProjection<typeof myGraph, "Document" | "Chunk", "hasChunk">;
 
 async function ingestChunk(store: CoreStore, document: Node<typeof Document>, text: string) {
   const chunk = await store.nodes.Chunk.create({ text });
@@ -887,17 +869,14 @@ On creation, every method that accepts `validFrom` (`create`,
 `bulkInsert`, `bulkUpsertById`, and their edge equivalents) distinguishes three
 inputs:
 
-| Input | Stored lower bound |
-| --- | --- |
-| Omitted | The operation's creation timestamp, except for the born-ended case below |
-| Canonical UTC timestamp | That timestamp |
-| `null` | No lower bound: an explicitly **open-left** window |
+| Input                   | Stored lower bound                                                       |
+| ----------------------- | ------------------------------------------------------------------------ |
+| Omitted                 | The operation's creation timestamp, except for the born-ended case below |
+| Canonical UTC timestamp | That timestamp                                                           |
+| `null`                  | No lower bound: an explicitly **open-left** window                       |
 
 ```typescript
-const person = await store.nodes.Person.create(
-  { name: "Alice" },
-  { validFrom: null },
-);
+const person = await store.nodes.Person.create({ name: "Alice" }, { validFrom: null });
 // person.meta.validFrom === undefined
 ```
 
@@ -996,12 +975,12 @@ Each node type has a collection with these methods:
 
 Method names follow what identifier is used to match an existing record:
 
-| If you have... | Read-only | Get-or-create |
-|----------------|-----------|---------------|
-| ID | `getById` | `upsertById` |
-| Unique constraint name + props | `findByConstraint` | `getOrCreateByConstraint` |
-| Declared index name + records (candidates) | `bulkFindByIndex` | — |
-| Edge endpoints (`from`, `to`) + optional `matchOn` | `findByEndpoints` | `getOrCreateByEndpoints` |
+| If you have...                                     | Read-only          | Get-or-create             |
+| -------------------------------------------------- | ------------------ | ------------------------- |
+| ID                                                 | `getById`          | `upsertById`              |
+| Unique constraint name + props                     | `findByConstraint` | `getOrCreateByConstraint` |
+| Declared index name + records (candidates)         | `bulkFindByIndex`  | —                         |
+| Edge endpoints (`from`, `to`) + optional `matchOn` | `findByEndpoints`  | `getOrCreateByEndpoints`  |
 
 #### `create(props, options?)`
 
@@ -1053,11 +1032,7 @@ id counts under the limit. Otherwise it falls back to one lookup per distinct id
 issued concurrently rather than sequentially.
 
 ```typescript
-const [alice, bob, unknown] = await store.nodes.Person.getByIds([
-  aliceId,
-  bobId,
-  asNodeId<typeof Person>("nonexistent"),
-]);
+const [alice, bob, unknown] = await store.nodes.Person.getByIds([aliceId, bobId, asNodeId<typeof Person>("nonexistent")]);
 // alice: Node<Person>
 // bob: Node<Person>
 // unknown: undefined
@@ -1178,6 +1153,11 @@ Expected predicates are re-checked directly on the target row by the outer
 `UPDATE`, so a concurrent writer cannot satisfy the guard and then change the
 row before the patch lands.
 
+On PostgreSQL, `false` can also mean that another transaction hard-deleted the
+node and created it again under the same id while this call waited for it. The
+node the call asked about is gone, whatever the new one holds; read again to
+decide about the new one.
+
 The complete after-image still goes through ordinary schema validation,
 uniqueness, history/version bookkeeping, fulltext, and vector maintenance. This
 makes `compareAndSet()` suitable for narrowly authorized exceptional recovery
@@ -1214,8 +1194,7 @@ const result = await store.nodes.Person.updateWhere({
       edgeKind: "worksAt",
       direction: "out",
       relatedKind: "Company",
-      whereRelated: (company) =>
-        company.field("status").string().eq("closed"),
+      whereRelated: (company) => company.field("status").string().eq("closed"),
     },
   ],
 });
@@ -1354,10 +1333,7 @@ const activeUsers = await store.nodes.Person.find({
 });
 
 // Pass the temporal coordinate as the second argument.
-const asOfLastYear = await store.nodes.Person.find(
-  { where: (p) => p.status.eq("active") },
-  { temporalMode: "asOf", asOf: "2024-01-01T00:00:00.000Z" },
-);
+const asOfLastYear = await store.nodes.Person.find({ where: (p) => p.status.eq("active") }, { temporalMode: "asOf", asOf: "2024-01-01T00:00:00.000Z" });
 ```
 
 #### `count(temporal?)`
@@ -1466,10 +1442,7 @@ store.nodes.Person.upsertByIdFromRecord(
 
 ```typescript
 // Pre-seeded ID with dynamic data from a changeset
-const run = await store.nodes.Run.upsertByIdFromRecord(
-  prepared.runId,
-  { status: "running", ...dynamicConfig },
-);
+const run = await store.nodes.Run.upsertByIdFromRecord(prepared.runId, { status: "running", ...dynamicConfig });
 ```
 
 #### Batch methods and failures
@@ -1748,11 +1721,7 @@ store.nodes.Person.bulkFindByConstraint(
 ```
 
 ```typescript
-const results = await store.nodes.Person.bulkFindByConstraint("email", [
-  { props: { email: "alice@example.com", name: "Alice" } },
-  { props: { email: "nobody@example.com", name: "Nobody" } },
-  { props: { email: "bob@example.com", name: "Bob" } },
-]);
+const results = await store.nodes.Person.bulkFindByConstraint("email", [{ props: { email: "alice@example.com", name: "Alice" } }, { props: { email: "nobody@example.com", name: "Nobody" } }, { props: { email: "bob@example.com", name: "Bob" } }]);
 // results[0]: Node<Person> (Alice)
 // results[1]: undefined
 // results[2]: Node<Person> (Bob)
@@ -1778,10 +1747,7 @@ store.nodes.Person.bulkFindByIndex(
 
 ```typescript
 // Index: defineNodeIndex(Person, { name: "by_tenant", fields: ["tenantId"] })
-const candidates = await store.nodes.Person.bulkFindByIndex("by_tenant", [
-  { props: { tenantId: "t1" } },
-  { props: { tenantId: "t2" } },
-]);
+const candidates = await store.nodes.Person.bulkFindByIndex("by_tenant", [{ props: { tenantId: "t1" } }, { props: { tenantId: "t2" } }]);
 // candidates[0]: Node<Person>[]  (everyone in t1)
 // candidates[1]: Node<Person>[]  (everyone in t2)
 ```
@@ -1840,11 +1806,7 @@ Both forms are **exactly equivalent**—TypeGraph extracts `kind` and `id` from 
 await store.edges.worksAt.create(alice, acme, { role: "Engineer" });
 
 // Explicit reference (useful when you only have IDs)
-await store.edges.worksAt.create(
-  { kind: "Person", id: aliceId },
-  { kind: "Company", id: acmeId },
-  { role: "Engineer" }
-);
+await store.edges.worksAt.create({ kind: "Person", id: aliceId }, { kind: "Company", id: acmeId }, { role: "Engineer" });
 ```
 
 Use the explicit `{ kind, id }` form when you have IDs but not the full node objects (e.g., from a
@@ -2039,10 +2001,7 @@ store.edges.worksAt.batchFindByEndpoints(
 
 ```typescript
 // Execute multiple edge lookups in sequence — one statement each
-const [skills, employer] = await store.batch(
-  store.edges.hasSkill.batchFindFrom(alice),
-  store.edges.worksAt.batchFindFrom(alice),
-);
+const [skills, employer] = await store.batch(store.edges.hasSkill.batchFindFrom(alice), store.edges.worksAt.batchFindFrom(alice));
 ```
 
 `batchFindByEndpoints` returns a 0-or-1 element array (matching the at-most-one semantics of `findByEndpoints`).
@@ -2608,10 +2567,7 @@ Await each of these calls before starting other work on the same transaction:
 ```typescript
 // Refused: one of the two calls rejects with TransactionCallRefusedError.
 await store.transaction(async (tx) => {
-  await Promise.all([
-    tx.nodes.Person.bulkHardDelete(staleIds),
-    tx.nodes.Person.bulkCreate(newPeople),
-  ]);
+  await Promise.all([tx.nodes.Person.bulkHardDelete(staleIds), tx.nodes.Person.bulkCreate(newPeople)]);
 });
 
 // One call at a time.
@@ -2854,13 +2810,7 @@ rather than left in the order the cascade's reads returned them — which is wha
 lets you compare `cascadedParts` for equality across runs and backends.
 
 ```typescript
-import {
-  createStore,
-  defineEdge,
-  defineGraph,
-  defineNode,
-  partOf,
-} from "@nicia-ai/typegraph";
+import { createStore, defineEdge, defineGraph, defineNode, partOf } from "@nicia-ai/typegraph";
 import { z } from "zod";
 
 const Album = defineNode("Album", { schema: z.object({ title: z.string() }) });
@@ -2890,20 +2840,11 @@ const store = createStore(graph, backend, {
 });
 
 const album = await store.nodes.Album.create({ title: "Origins" });
-const trackOne = await store.nodes.Track.create(
-  { title: "Intro" },
-  { partOf: { whole: album } },
-);
-const trackTwo = await store.nodes.Track.create(
-  { title: "Outro" },
-  { partOf: { whole: album } },
-);
+const trackOne = await store.nodes.Track.create({ title: "Intro" }, { partOf: { whole: album } });
+const trackTwo = await store.nodes.Track.create({ title: "Outro" }, { partOf: { whole: album } });
 
 const albumTwo = await store.nodes.Album.create({ title: "Reissue" });
-const trackThree = await store.nodes.Track.create(
-  { title: "Bonus" },
-  { partOf: { whole: albumTwo } },
-);
+const trackThree = await store.nodes.Track.create({ title: "Bonus" }, { partOf: { whole: albumTwo } });
 
 const { receipt, result } = await store.transactionWithReceipt(async (tx) => {
   const scope = await tx.measure(async (scoped) => {
@@ -3072,10 +3013,7 @@ async function transferWithRawSql(attempts: number): Promise<void> {
     } catch (error) {
       // Safe only because this callback never sends COMMIT, ROLLBACK or BEGIN through tx.sql.
       // 40001: serialization failure. 40P01: deadlock.
-      const conflict =
-        error instanceof TransactionOutcomeUnknownError &&
-        error.details.reason === "native-handle-released" &&
-        ["40001", "40P01"].includes(sqlStateOf(error.cause) ?? "");
+      const conflict = error instanceof TransactionOutcomeUnknownError && error.details.reason === "native-handle-released" && ["40001", "40P01"].includes(sqlStateOf(error.cause) ?? "");
       if (!conflict || attempt === attempts) throw error;
     }
   }
@@ -3133,7 +3071,9 @@ fencing, branch on the capability:
 
 ```typescript
 if (store.capabilities.execution.interactiveTransactions) {
-  await store.transaction(async (tx) => { /* atomic */ });
+  await store.transaction(async (tx) => {
+    /* atomic */
+  });
 } else {
   // Use individual operations or an eligible certified atomic operation.
 }
@@ -3291,11 +3231,7 @@ loop when one request needs several independent bounded neighborhoods, especiall
 database:
 
 ```typescript
-const subgraphs = await store.batchOnce((read) =>
-  roots.map((root) =>
-    read.subgraph(root, { edges: ["knows"], maxDepth: 2 }),
-  ),
-);
+const subgraphs = await store.batchOnce((read) => roots.map((root) => read.subgraph(root, { edges: ["knows"], maxDepth: 2 })));
 ```
 
 Repeated roots remain separate results. Missing roots produce their ordinary empty subgraph result.
@@ -3333,10 +3269,7 @@ entity payloads per request. For compatible, overlapping, payload-heavy subgraph
 with request memberships:
 
 ```typescript
-const details = await store.batchOnce(
-  (read) => roots.map((root) => read.subgraph(root, options)),
-  { shareSubgraphs: true },
-);
+const details = await store.batchOnce((read) => roots.map((root) => read.subgraph(root, options)), { shareSubgraphs: true });
 ```
 
 Default batches aggregate JSON per request, so compatible reads do not share one JSON value's size
@@ -3356,7 +3289,10 @@ projection is small. Keep the independent default unless the request shape benef
 
 ```typescript
 const [people, neighbors] = await store.batchOnce((read) => [
-  store.query().from("Person", "p").select((ctx) => ctx.p),
+  store
+    .query()
+    .from("Person", "p")
+    .select((ctx) => ctx.p),
   read.neighbors(person, {
     edges: ["knows"],
     orderBy: { by: "node", field: "name", direction: "asc" },
@@ -3374,7 +3310,10 @@ await store.transaction(async (tx) => {
   const alice = await tx.nodes.Person.create({ name: "Alice" });
 
   const [people, neighborCount] = await tx.batchOnce((read) => [
-    tx.query().from("Person", "p").select((ctx) => ctx.p),
+    tx
+      .query()
+      .from("Person", "p")
+      .select((ctx) => ctx.p),
     read.countNeighbors(alice, { edges: ["knows"] }),
   ]);
 });
@@ -3525,24 +3464,20 @@ const [combined, separate] = await store.batch(
 
 ```typescript
 // Edge batchFind* methods return BatchableQuery — mix freely with fluent queries
-const [skills, employer, colleague] = await store.batch(
-  store.edges.hasSkill.batchFindFrom(alice),
-  store.edges.worksAt.batchFindFrom(alice),
-  store.edges.knows.batchFindByEndpoints(alice, bob),
-);
+const [skills, employer, colleague] = await store.batch(store.edges.hasSkill.batchFindFrom(alice), store.edges.worksAt.batchFindFrom(alice), store.edges.knows.batchFindByEndpoints(alice, bob));
 ```
 
 #### When to use batch() vs alternatives
 
-| Pattern | Use |
-|---------|-----|
-| Independent embeddable reads that must use one statement | `store.batchOnce()` / `tx.batchOnce()` |
-| Mixed fluent and queued collection queries | `store.batch()` |
-| Load entity with all relationships (uniform) | `store.subgraph()` |
-| Fixing an N+1 / reducing round trips | `.traverse()` or `store.batchOnce()` (one statement), `store.subgraph()` (2–3), `getByIds()` (chunked) |
-| Single query | `.execute()` directly |
-| Writes interleaved with fluent or set-oriented reads | `store.transaction()` |
-| Same-shape queries merged into one result | `.union()` / `.intersect()` / `.except()` |
+| Pattern                                                  | Use                                                                                                    |
+| -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| Independent embeddable reads that must use one statement | `store.batchOnce()` / `tx.batchOnce()`                                                                 |
+| Mixed fluent and queued collection queries               | `store.batch()`                                                                                        |
+| Load entity with all relationships (uniform)             | `store.subgraph()`                                                                                     |
+| Fixing an N+1 / reducing round trips                     | `.traverse()` or `store.batchOnce()` (one statement), `store.subgraph()` (2–3), `getByIds()` (chunked) |
+| Single query                                             | `.execute()` directly                                                                                  |
+| Writes interleaved with fluent or set-oriented reads     | `store.transaction()`                                                                                  |
+| Same-shape queries merged into one result                | `.union()` / `.intersect()` / `.except()`                                                              |
 
 :::note
 `batch()` is read-only. For bulk writes, use `bulkCreate`, `bulkInsert`, or wrap
@@ -3593,8 +3528,16 @@ uses the same statement-level schema check as `.executeChecked(expectedVersion)`
 
 ```typescript
 const page = await store.withCheckedReads(schemaVersion, async (reads) => {
-  const people = await reads.query().from("Person", "p").select((ctx) => ctx.p).execute();
-  const teams = await reads.query().from("Team", "t").select((ctx) => ctx.t).execute();
+  const people = await reads
+    .query()
+    .from("Person", "p")
+    .select((ctx) => ctx.p)
+    .execute();
+  const teams = await reads
+    .query()
+    .from("Team", "t")
+    .select((ctx) => ctx.t)
+    .execute();
   return { people, teams };
 });
 ```
@@ -3678,18 +3621,18 @@ store.subgraph<EK, NK>(
 
 **Options:**
 
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `edges` | `readonly EK[]` | *(required)* | Edge kinds to follow during traversal |
-| `maxDepth` | `number` | `10` | Integer traversal depth from root for the `edges` walk, from 0 through `MAX_EXPLICIT_RECURSIVE_DEPTH` (1000); larger values are rejected. It does not bound the `composition` closure |
-| `includeKinds` | `readonly NK[]` | all kinds | Node kinds to include in the result. Other kinds are traversed through but omitted from output. Kinds are exact: a subclass or `equivalentTo` kind is included only when listed |
-| `excludeRoot` | `boolean` | `false` | Exclude the root node from the result |
-| `direction` | `"out" \| "both"` | `"out"` | `"out"` follows edges in their defined direction; `"both"` treats edges as undirected |
-| `cyclePolicy` | `"prevent" \| "allow"` | `"prevent"` | Whether to detect and skip cycles during the `edges` walk. The `composition` closure needs no policy: it stops at the nodes it has already visited |
-| `temporalMode` | `TemporalMode` | `graph.defaults.temporalMode` | Filter applied to nodes, and to the edges of the `edges` walk — same semantics as `store.query()` and collection reads. Composition edges follow ownership at the read's instant instead — see [Composition export](#composition-export) |
-| `asOf` | `string` (ISO-8601) | *(none)* | Snapshot timestamp, required when `temporalMode: "asOf"` |
-| `project` | `{ nodes?, edges? }` | *(none)* | Per-kind field projection — see [Projection](#subgraph-projection) below |
-| `composition` | `boolean \| { via? }` | `false` | Close the root over its declared composition parts (`true`), or over one realizing edge (`{ via }`) — see [Composition export](#composition-export) below |
+| Option         | Type                   | Default                       | Description                                                                                                                                                                                                                              |
+| -------------- | ---------------------- | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `edges`        | `readonly EK[]`        | _(required)_                  | Edge kinds to follow during traversal                                                                                                                                                                                                    |
+| `maxDepth`     | `number`               | `10`                          | Integer traversal depth from root for the `edges` walk, from 0 through `MAX_EXPLICIT_RECURSIVE_DEPTH` (1000); larger values are rejected. It does not bound the `composition` closure                                                    |
+| `includeKinds` | `readonly NK[]`        | all kinds                     | Node kinds to include in the result. Other kinds are traversed through but omitted from output. Kinds are exact: a subclass or `equivalentTo` kind is included only when listed                                                          |
+| `excludeRoot`  | `boolean`              | `false`                       | Exclude the root node from the result                                                                                                                                                                                                    |
+| `direction`    | `"out" \| "both"`      | `"out"`                       | `"out"` follows edges in their defined direction; `"both"` treats edges as undirected                                                                                                                                                    |
+| `cyclePolicy`  | `"prevent" \| "allow"` | `"prevent"`                   | Whether to detect and skip cycles during the `edges` walk. The `composition` closure needs no policy: it stops at the nodes it has already visited                                                                                       |
+| `temporalMode` | `TemporalMode`         | `graph.defaults.temporalMode` | Filter applied to nodes, and to the edges of the `edges` walk — same semantics as `store.query()` and collection reads. Composition edges follow ownership at the read's instant instead — see [Composition export](#composition-export) |
+| `asOf`         | `string` (ISO-8601)    | _(none)_                      | Snapshot timestamp, required when `temporalMode: "asOf"`                                                                                                                                                                                 |
+| `project`      | `{ nodes?, edges? }`   | _(none)_                      | Per-kind field projection — see [Projection](#subgraph-projection) below                                                                                                                                                                 |
+| `composition`  | `boolean \| { via? }`  | `false`                       | Close the root over its declared composition parts (`true`), or over one realizing edge (`{ via }`) — see [Composition export](#composition-export) below                                                                                |
 
 **Result:**
 
@@ -3701,11 +3644,11 @@ type SubgraphResult<G, NK, EK> = Readonly<{
 }>;
 ```
 
-| Field | Description |
-|-------|-------------|
-| `root` | The root node, or `undefined` if it was not found, `excludeRoot` is set, or `includeKinds` omits its kind |
-| `nodes` | Every returned node once, ordered by kind then id (code points) |
-| `edges` | Every returned edge once, ordered by id (code points) |
+| Field   | Description                                                                                               |
+| ------- | --------------------------------------------------------------------------------------------------------- |
+| `root`  | The root node, or `undefined` if it was not found, `excludeRoot` is set, or `includeKinds` omits its kind |
+| `nodes` | Every returned node once, ordered by kind then id (code points)                                           |
+| `edges` | Every returned edge once, ordered by id (code points)                                                     |
 
 The result is plain data, so it survives `structuredClone`, `postMessage`, React Server Component
 props, and JSON serialization. For lookups, index it once with `indexSubgraph()`:
@@ -3716,11 +3659,11 @@ import { indexSubgraph } from "@nicia-ai/typegraph/store";
 const { node, outgoing, incoming } = indexSubgraph(sg);
 ```
 
-| Lookup | Description |
-|--------|-------------|
-| `node(key)` | The returned node with that kind and id. A literal `kind` narrows the result type and must be a kind the result can hold; a `string` kind such as an edge's `toKind` returns any returned kind |
-| `outgoing(key, edgeKind?)` | Returned edges whose source is that node, optionally of one edge kind, in id order |
-| `incoming(key, edgeKind?)` | Returned edges whose target is that node, optionally of one edge kind, in id order |
+| Lookup                     | Description                                                                                                                                                                                    |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `node(key)`                | The returned node with that kind and id. A literal `kind` narrows the result type and must be a kind the result can hold; a `string` kind such as an edge's `toKind` returns any returned kind |
+| `outgoing(key, edgeKind?)` | Returned edges whose source is that node, optionally of one edge kind, in id order                                                                                                             |
+| `incoming(key, edgeKind?)` | Returned edges whose target is that node, optionally of one edge kind, in id order                                                                                                             |
 
 Every lookup takes a `{ kind, id }` key: a node, a `GraphNodeReference`, or an edge's endpoint
 (`{ kind: edge.toKind, id: edge.toId }`) all fit, so following an edge needs no cast. Per-kind
@@ -3923,7 +3866,7 @@ compile-time error:
 ```typescript
 for (const node of result.nodes) {
   if (node.kind === "Task") {
-    console.log(node.title);  // OK
+    console.log(node.title); // OK
     console.log(node.status); // TypeScript error — status was not projected
   }
 }
@@ -3958,16 +3901,16 @@ const result = await store.subgraph(root, {
 
 TypeGraph offers several ways to load related data. The right choice depends on your access pattern:
 
-| Pattern | Best strategy | Why |
-|---------|--------------|-----|
-| Load entity with all relationships | `subgraph(maxDepth: 1)` | Fixed 2 SQLite / 3 PostgreSQL statements — recursive traversal cost does not grow with edge count |
-| Load entity with deep chain | `subgraph(maxDepth: N)` | Recursive CTE handles multi-hop without extra round trips per hop |
-| Filter/sort within a relationship | `.query().traverse()` | Fluent query supports WHERE/ORDER/LIMIT on target nodes, in one statement |
-| Several independent bounded reads in one round trip | `store.batchOnce()` | Embeds fluent queries, relations, neighbors, counts, or subgraphs in exactly one statement |
-| Multiple independent queries with per-query control | `store.batch()` | Typed tuple results, at most one query in flight — still at least a statement per query, and not a snapshot |
-| Check if an edge exists | `edges.X.findFrom()` | Lightweight — no node resolution needed; honors the graph's temporal mode by default |
-| Traverse + resolve one edge type | `edges.X.findFrom()` + `nodes.X.getByIds()` | Two queries, simple and explicit; pass `temporalMode` / `asOf` when reading history |
-| Shortest path, reachability, neighborhoods, degree | `store.algorithms.*` | Set-based BFS frontier or a single `COUNT` — see [Graph Algorithms](/graph-algorithms) |
+| Pattern                                             | Best strategy                               | Why                                                                                                         |
+| --------------------------------------------------- | ------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| Load entity with all relationships                  | `subgraph(maxDepth: 1)`                     | Fixed 2 SQLite / 3 PostgreSQL statements — recursive traversal cost does not grow with edge count           |
+| Load entity with deep chain                         | `subgraph(maxDepth: N)`                     | Recursive CTE handles multi-hop without extra round trips per hop                                           |
+| Filter/sort within a relationship                   | `.query().traverse()`                       | Fluent query supports WHERE/ORDER/LIMIT on target nodes, in one statement                                   |
+| Several independent bounded reads in one round trip | `store.batchOnce()`                         | Embeds fluent queries, relations, neighbors, counts, or subgraphs in exactly one statement                  |
+| Multiple independent queries with per-query control | `store.batch()`                             | Typed tuple results, at most one query in flight — still at least a statement per query, and not a snapshot |
+| Check if an edge exists                             | `edges.X.findFrom()`                        | Lightweight — no node resolution needed; honors the graph's temporal mode by default                        |
+| Traverse + resolve one edge type                    | `edges.X.findFrom()` + `nodes.X.getByIds()` | Two queries, simple and explicit; pass `temporalMode` / `asOf` when reading history                         |
+| Shortest path, reachability, neighborhoods, degree  | `store.algorithms.*`                        | Set-based BFS frontier or a single `COUNT` — see [Graph Algorithms](/graph-algorithms)                      |
 
 **Key insight:** `subgraph()` costs a fixed number of statements — 2 on SQLite (nodes, edges) and 3
 on PostgreSQL (the closure's (kind, id) pairs, then nodes and edges) — regardless of how many edge types it traverses
@@ -4044,16 +3987,16 @@ const results = await store
 
 **Execution methods** (see [Execute](/queries/execute) for details):
 
-| Method | Returns | Description |
-|--------|---------|-------------|
-| `execute()` | `Promise<readonly T[]>` | Run query, return all results |
-| `first()` | `Promise<T \| undefined>` | Return first result or undefined |
-| `count()` | `Promise<number>` | Count matching results |
-| `exists()` | `Promise<boolean>` | Check if any results exist |
-| `paginate(options)` | `Promise<PaginatedResult<T>>` | Cursor-based pagination |
-| `page(options)` | `CompiledOneStatementRead<PaginatedResult<T>>` with `execute()` | Cold cursor page; executes alone or in `batchOnce()` |
-| `stream(options?)` | `AsyncIterable<T>` | Stream results in batches |
-| `prepare()` | `PreparedQuery<T>` | Validate query AST once for repeated execution with different parameters |
+| Method              | Returns                                                         | Description                                                              |
+| ------------------- | --------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| `execute()`         | `Promise<readonly T[]>`                                         | Run query, return all results                                            |
+| `first()`           | `Promise<T \| undefined>`                                       | Return first result or undefined                                         |
+| `count()`           | `Promise<number>`                                               | Count matching results                                                   |
+| `exists()`          | `Promise<boolean>`                                              | Check if any results exist                                               |
+| `paginate(options)` | `Promise<PaginatedResult<T>>`                                   | Cursor-based pagination                                                  |
+| `page(options)`     | `CompiledOneStatementRead<PaginatedResult<T>>` with `execute()` | Cold cursor page; executes alone or in `batchOnce()`                     |
+| `stream(options?)`  | `AsyncIterable<T>`                                              | Stream results in batches                                                |
+| `prepare()`         | `PreparedQuery<T>`                                              | Validate query AST once for repeated execution with different parameters |
 
 #### `store.batchOnce(buildReads, options?)` and `store.batch(...queries)`
 
@@ -4243,15 +4186,15 @@ which case `hit.node` keeps the kind's properties but its `kind` and `NodeId`
 brand widen, exactly as a `from()` alias over that kind does. The same holds
 for `store.search.vector` and `store.search.hybrid`.
 
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `query` | `string` | — *(required)* | Query string. Parsed according to `mode`. |
-| `limit` | `number` | — *(required)* | Max rows. Positive integer. |
-| `mode` | `"websearch" \| "phrase" \| "plain" \| "raw"` | `"websearch"` | Parser for `query`. |
-| `language` | `string` | per-row | Language override (Postgres only; throws on FTS5). |
-| `minScore` | `number` | — | Drop hits below this backend-native score. |
-| `includeSnippets` | `boolean` | `false` | Return a `<mark>…</mark>` snippet per hit. |
-| `expansion` | `"exact" \| "subclasses"` | `"exact"` | `"subclasses"` also searches `subClassOf` descendant and `equivalentTo` kinds and widens the hit's `kind` and `NodeId` brand. |
+| Option            | Type                                          | Default        | Description                                                                                                                   |
+| ----------------- | --------------------------------------------- | -------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `query`           | `string`                                      | — _(required)_ | Query string. Parsed according to `mode`.                                                                                     |
+| `limit`           | `number`                                      | — _(required)_ | Max rows. Positive integer.                                                                                                   |
+| `mode`            | `"websearch" \| "phrase" \| "plain" \| "raw"` | `"websearch"`  | Parser for `query`.                                                                                                           |
+| `language`        | `string`                                      | per-row        | Language override (Postgres only; throws on FTS5).                                                                            |
+| `minScore`        | `number`                                      | —              | Drop hits below this backend-native score.                                                                                    |
+| `includeSnippets` | `boolean`                                     | `false`        | Return a `<mark>…</mark>` snippet per hit.                                                                                    |
+| `expansion`       | `"exact" \| "subclasses"`                     | `"exact"`      | `"subclasses"` also searches `subClassOf` descendant and `equivalentTo` kinds and widens the hit's `kind` and `NodeId` brand. |
 
 #### `store.search.hybrid(nodeKind, options)`
 
@@ -4259,25 +4202,25 @@ Runs a vector + fulltext hybrid query and fuses the two ranked lists
 with Reciprocal Rank Fusion. Requires both `vectorSearch` and
 `fulltextSearch` capabilities on the backend.
 
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `limit` | `number` | — *(required)* | Final fused result count. |
-| `vector.fieldPath` | `string` | — *(required)* | Embedding field on the node. |
-| `vector.queryEmbedding` | `readonly number[]` | — *(required)* | Query vector. |
-| `vector.metric` | `"cosine" \| "l2" \| "inner_product"` | `"cosine"` | Distance metric. |
-| `vector.k` | `number` | `4 × limit` | Vector-side candidates to fuse. |
-| `vector.minScore` | `number` | — | Vector-side score floor. |
-| `fulltext.query` | `string` | — *(required)* | Fulltext query string. |
-| `fulltext.k` | `number` | `4 × limit` | Fulltext-side candidates to fuse. |
-| `fulltext.mode` | `FulltextQueryMode` | `"websearch"` | Parser mode. |
-| `fulltext.language` | `string` | per-row | Language override. |
-| `fulltext.minScore` | `number` | — | Fulltext-side score floor. |
-| `fulltext.includeSnippets` | `boolean` | `false` | Return snippets per fulltext sub-hit. |
-| `fusion.method` | `"rrf"` | `"rrf"` | Fusion method. |
-| `fusion.k` | `number` | `60` | RRF constant. |
-| `expansion` | `"exact" \| "subclasses"` | `"exact"` | Applies to both legs; `"subclasses"` widens the hit's `kind` and `NodeId` brand as for `fulltext`. |
-| `fusion.weights.vector` | `number` | `1` | Bias toward the vector retriever. |
-| `fusion.weights.fulltext` | `number` | `1` | Bias toward the fulltext retriever. |
+| Option                     | Type                                  | Default        | Description                                                                                        |
+| -------------------------- | ------------------------------------- | -------------- | -------------------------------------------------------------------------------------------------- |
+| `limit`                    | `number`                              | — _(required)_ | Final fused result count.                                                                          |
+| `vector.fieldPath`         | `string`                              | — _(required)_ | Embedding field on the node.                                                                       |
+| `vector.queryEmbedding`    | `readonly number[]`                   | — _(required)_ | Query vector.                                                                                      |
+| `vector.metric`            | `"cosine" \| "l2" \| "inner_product"` | `"cosine"`     | Distance metric.                                                                                   |
+| `vector.k`                 | `number`                              | `4 × limit`    | Vector-side candidates to fuse.                                                                    |
+| `vector.minScore`          | `number`                              | —              | Vector-side score floor.                                                                           |
+| `fulltext.query`           | `string`                              | — _(required)_ | Fulltext query string.                                                                             |
+| `fulltext.k`               | `number`                              | `4 × limit`    | Fulltext-side candidates to fuse.                                                                  |
+| `fulltext.mode`            | `FulltextQueryMode`                   | `"websearch"`  | Parser mode.                                                                                       |
+| `fulltext.language`        | `string`                              | per-row        | Language override.                                                                                 |
+| `fulltext.minScore`        | `number`                              | —              | Fulltext-side score floor.                                                                         |
+| `fulltext.includeSnippets` | `boolean`                             | `false`        | Return snippets per fulltext sub-hit.                                                              |
+| `fusion.method`            | `"rrf"`                               | `"rrf"`        | Fusion method.                                                                                     |
+| `fusion.k`                 | `number`                              | `60`           | RRF constant.                                                                                      |
+| `expansion`                | `"exact" \| "subclasses"`             | `"exact"`      | Applies to both legs; `"subclasses"` widens the hit's `kind` and `NodeId` brand as for `fulltext`. |
+| `fusion.weights.vector`    | `number`                              | `1`            | Bias toward the vector retriever.                                                                  |
+| `fusion.weights.fulltext`  | `number`                              | `1`            | Bias toward the fulltext retriever.                                                                |
 
 Each `HybridSearchHit` exposes `vector` and `fulltext` sub-results
 (each with its own `rank` and `score`) for ranking debugging.
@@ -4290,11 +4233,11 @@ bulk inserts that bypassed the store. Run during a maintenance
 window for full consistency — concurrent hard-deletes between page
 fetches can be missed by a single pass.
 
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `nodeKind` | `string \| undefined` | all kinds | Scope to a single kind. |
-| `options.pageSize` | `number` | `500` | Keyset page size. Positive integer. |
-| `options.maxSkippedIds` | `number` | `10_000` | Cap on returned `skippedIds`. Raise for forensic runs. |
+| Option                  | Type                  | Default   | Description                                            |
+| ----------------------- | --------------------- | --------- | ------------------------------------------------------ |
+| `nodeKind`              | `string \| undefined` | all kinds | Scope to a single kind.                                |
+| `options.pageSize`      | `number`              | `500`     | Keyset page size. Positive integer.                    |
+| `options.maxSkippedIds` | `number`              | `10_000`  | Cap on returned `skippedIds`. Raise for forensic runs. |
 
 Returns `{ kinds, processed, upserted, cleared, skipped, skippedIds,
 skippedTruncated }`.
@@ -4353,19 +4296,19 @@ const sg = await past.subgraph({ kind: "Person", id: aliceId }, { edges: ["knows
 The view exposes the read surface of the `Store`, each pinned to its
 coordinate:
 
-| Surface | Behavior |
-| --- | --- |
-| `view.nodes` / `view.edges`: `getById`, `getByIds`, `find`, `count` | pinned |
-| `view.edges`: `findFrom`, `findTo`, `bulkFindFrom`, `bulkFindTo`, `findByEndpoints` | pinned |
-| `view.bulkFindEdgesFrom(params, options?)` | pinned |
-| `view.bulkFindEdgesTo(params, options?)` | pinned |
-| `view.query()` | a pinned query builder with a **sealed** temporal axis — `.temporal(...)` throws |
-| `view.subgraph(root, options)` | pinned |
-| `view.reachable` / `canReach` / `shortestPath` / `neighbors` / `degree`, and `view.algorithms.*` (also includes `weightedShortestPath`, `widestPathScores`, `labelPropagation`, `weaklyConnectedComponents`, `stronglyConnectedComponents`, `findCycles`, `pageRank`, `personalizedPageRank`) | pinned |
-| `view.nodes`: `findByConstraint` / `bulkFindByConstraint` / `bulkFindByIndex` / `planDelete` | current-only reads: delegate on a `"current"` view; reject on any temporal pin |
-| `view.search` reads (`fulltext` / `vector` / `hybrid`) | delegate to the live search on a `"current"` view; reject on any other pin |
-| `view.search.rebuildFulltext()` | rejected on every view (maintenance write) |
-| `view.mode` / `view.asOf` | the pinned coordinate |
+| Surface                                                                                                                                                                                                                                                                                       | Behavior                                                                         |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| `view.nodes` / `view.edges`: `getById`, `getByIds`, `find`, `count`                                                                                                                                                                                                                           | pinned                                                                           |
+| `view.edges`: `findFrom`, `findTo`, `bulkFindFrom`, `bulkFindTo`, `findByEndpoints`                                                                                                                                                                                                           | pinned                                                                           |
+| `view.bulkFindEdgesFrom(params, options?)`                                                                                                                                                                                                                                                    | pinned                                                                           |
+| `view.bulkFindEdgesTo(params, options?)`                                                                                                                                                                                                                                                      | pinned                                                                           |
+| `view.query()`                                                                                                                                                                                                                                                                                | a pinned query builder with a **sealed** temporal axis — `.temporal(...)` throws |
+| `view.subgraph(root, options)`                                                                                                                                                                                                                                                                | pinned                                                                           |
+| `view.reachable` / `canReach` / `shortestPath` / `neighbors` / `degree`, and `view.algorithms.*` (also includes `weightedShortestPath`, `widestPathScores`, `labelPropagation`, `weaklyConnectedComponents`, `stronglyConnectedComponents`, `findCycles`, `pageRank`, `personalizedPageRank`) | pinned                                                                           |
+| `view.nodes`: `findByConstraint` / `bulkFindByConstraint` / `bulkFindByIndex` / `planDelete`                                                                                                                                                                                                  | current-only reads: delegate on a `"current"` view; reject on any temporal pin   |
+| `view.search` reads (`fulltext` / `vector` / `hybrid`)                                                                                                                                                                                                                                        | delegate to the live search on a `"current"` view; reject on any other pin       |
+| `view.search.rebuildFulltext()`                                                                                                                                                                                                                                                               | rejected on every view (maintenance write)                                       |
+| `view.mode` / `view.asOf`                                                                                                                                                                                                                                                                     | the pinned coordinate                                                            |
 
 The algorithm and `subgraph` option objects are the same as on the live `Store`
 **minus** `temporalMode` / `asOf`, which the pin supplies. Stating one anyway (possible from untyped code) is refused with
@@ -4394,7 +4337,7 @@ view **delegates** them on a `"current"` view and **rejects** them on any
 temporal pin (rather than silently returning current data while every sibling
 read is pinned). `search` is refused on a non-`"current"` view for the same
 reason: the fulltext / vector index reflects current state only. (Edge
-`findByEndpoints` *does* have a temporal axis and is pinned like `findFrom`.)
+`findByEndpoints` _does_ have a temporal axis and is pinned like `findFrom`.)
 
 See [Temporal queries](/queries/temporal#shared-coordinate-views-storeasof) for
 worked examples.
@@ -4418,7 +4361,7 @@ recordedInstantWallTime(value: RecordedInstant): string;
 compareRecordedInstants(a: RecordedInstant, b: RecordedInstant): -1 | 0 | 1;
 ```
 
-- **`store.asOfRecorded(T)`** is diagonal sugar — the recorded *and* valid axes
+- **`store.asOfRecorded(T)`** is diagonal sugar — the recorded _and_ valid axes
   both at `T`. Chain from `store.asOf(validT)` / `store.view({ mode })` to pin
   the two axes independently.
 - **`T` is a `RecordedInstant`**, a branded canonical string encoded as
@@ -4518,14 +4461,7 @@ query that retries with a different projection likewise fires a pair for each st
 Configuration for observability callbacks:
 
 ```typescript
-import type {
-  BulkOperationHookContext,
-  CompositionNodeRef,
-  HookContext,
-  QueryHookContext,
-  OperationHookContext,
-  StoreHooks,
-} from "@nicia-ai/typegraph/store";
+import type { BulkOperationHookContext, CompositionNodeRef, HookContext, QueryHookContext, OperationHookContext, StoreHooks } from "@nicia-ai/typegraph/store";
 ```
 
 ```typescript
@@ -4534,14 +4470,8 @@ type StoreHooks = Readonly<{
   onQueryEnd?: (ctx: QueryHookContext, result: { rowCount: number; durationMs: number }) => void;
   onOperationStart?: (ctx: OperationHookContext) => void;
   onBulkOperationStart?: (ctx: BulkOperationHookContext) => void;
-  onOperationEnd?: (
-    ctx: OperationHookContext,
-    result: { durationMs: number; outcome: "written" | "unchanged" | "unknown" },
-  ) => void;
-  onBulkOperationEnd?: (
-    ctx: BulkOperationHookContext,
-    result: { affectedCount: number; durationMs: number },
-  ) => void;
+  onOperationEnd?: (ctx: OperationHookContext, result: { durationMs: number; outcome: "written" | "unchanged" | "unknown" }) => void;
+  onBulkOperationEnd?: (ctx: BulkOperationHookContext, result: { affectedCount: number; durationMs: number }) => void;
   onError?: (ctx: HookContext, error: Error) => void;
 }>;
 
@@ -4585,11 +4515,11 @@ type OperationHookContext = HookContext &
 ```
 
 > **Note:** Batch operations (`bulkCreate`, `bulkInsert`, `bulkUpsertById`, `bulkDelete`, `bulkHardDelete`,
-`bulkReparent`) skip per-item operation hooks for throughput, and the set-based bulk hooks (`onBulkOperationStart` /
-`onBulkOperationEnd`) do not stand in for them — those fire only for node `updateWhere` and `compareAndSet`, so a
-batch method emits no hook events at all, neither
-per-item nor bulk. Call the single-item method to observe each write. Query hooks still fire normally. For what a
-failed batch leaves behind inside a transaction, see [Batch methods and failures](#batch-methods-and-failures).
+> `bulkReparent`) skip per-item operation hooks for throughput, and the set-based bulk hooks (`onBulkOperationStart` /
+> `onBulkOperationEnd`) do not stand in for them — those fire only for node `updateWhere` and `compareAndSet`, so a
+> batch method emits no hook events at all, neither
+> per-item nor bulk. Call the single-item method to observe each write. Query hooks still fire normally. For what a
+> failed batch leaves behind inside a transaction, see [Batch methods and failures](#batch-methods-and-failures).
 
 `onOperationEnd.result.outcome` is `"written"` when durable graph state
 changed. It is `"unchanged"` when an authoritative write attempt completed
@@ -4621,9 +4551,7 @@ const hooks: StoreHooks = {
     console.log(`[${ctx.operationId}] ${ctx.operation} ${ctx.entity}:${ctx.kind}`);
   },
   onOperationEnd: (ctx, result) => {
-    console.log(
-      `[${ctx.operationId}] ${result.outcome} in ${result.durationMs}ms`,
-    );
+    console.log(`[${ctx.operationId}] ${result.outcome} in ${result.durationMs}ms`);
   },
   onError: (ctx, error) => {
     console.error(`[${ctx.operationId}] Error:`, error.message);
@@ -4635,7 +4563,11 @@ const store = createStore(graph, backend, { hooks });
 // CRUD operations trigger operation hooks; observed Store read statements
 // trigger query hooks.
 await store.nodes.Person.create({ name: "Alice" });
-await store.query().from("Person", "p").select((ctx) => ctx.p).execute();
+await store
+  .query()
+  .from("Person", "p")
+  .select((ctx) => ctx.p)
+  .execute();
 // Logs include:
 // [op-abc123] create node:Person
 // [op-abc123] Completed in 5ms
