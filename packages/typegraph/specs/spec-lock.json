@@ -64,22 +64,22 @@
     },
     "RecordedAutocommit": {
       "files": {
-        "src/backend/capabilities/recorded-write.ts": "6ce391519bd3ba413312ffb7191ef95008d014a6622431802630bd4589145a1d",
+        "src/backend/capabilities/recorded-write.ts": "1a982445531d37efaff54eb45b862c6d63bb14fcb66fa4382236d6822301774b",
         "src/backend/drizzle/operations/recorded-write.ts": "31259993c2e67bebb6166de7253fd6085dfd522e0a5b355a5227e6d82b4f7deb",
-        "src/backend/drizzle/postgres-recorded-write.ts": "c9eac636658533631aaf131662ab5e3c79bcc000055d7e4bb3ffae299fa3483d",
-        "src/store/recorded-capture/autocommit.ts": "8fcb6b2ce8a9377d2b5fc091227de10d6ee2233d61497a8486d7c521156bd4e3",
+        "src/backend/drizzle/postgres-recorded-write.ts": "5b9519c01b75709974a208c89ebb57304066dc6d9f3122f6826daf7c4297a711",
+        "src/store/recorded-capture/autocommit.ts": "447505efaf26b32d0418198c1d7b482266149057767f50ab139c4f3fcb325007",
         "src/store/recorded-capture/clock.ts": "29ab390163f547c00549c374dfe586be419c3a87b7c5c35c54559f503ed8e3dd",
         "src/store/recorded-capture/commit-statements.ts": "5d36c8069c238b6b668e07d91092e5181994b00f46a10ee9b91a0878a4bbca26"
       }
     },
     "RecordedUpdate": {
       "files": {
-        "src/backend/capabilities/recorded-write.ts": "6ce391519bd3ba413312ffb7191ef95008d014a6622431802630bd4589145a1d",
+        "src/backend/capabilities/recorded-write.ts": "1a982445531d37efaff54eb45b862c6d63bb14fcb66fa4382236d6822301774b",
         "src/backend/drizzle/operations/recorded-write.ts": "31259993c2e67bebb6166de7253fd6085dfd522e0a5b355a5227e6d82b4f7deb",
-        "src/backend/drizzle/postgres-recorded-write.ts": "c9eac636658533631aaf131662ab5e3c79bcc000055d7e4bb3ffae299fa3483d",
+        "src/backend/drizzle/postgres-recorded-write.ts": "5b9519c01b75709974a208c89ebb57304066dc6d9f3122f6826daf7c4297a711",
         "src/store/operations/autocommit-single-statement.ts": "d54f688626434e843c3b17ee0462f11f7f05f05e3405255e2c552fbcb95b91af",
         "src/store/operations/node-row-precondition.ts": "8038b26f8723f160a31d69fd5d00e3026921c5fbf9d96e5dfd2cd0cde05c6cce",
-        "src/store/recorded-capture/autocommit.ts": "8fcb6b2ce8a9377d2b5fc091227de10d6ee2233d61497a8486d7c521156bd4e3",
+        "src/store/recorded-capture/autocommit.ts": "447505efaf26b32d0418198c1d7b482266149057767f50ab139c4f3fcb325007",
         "src/store/recorded-capture/clock.ts": "29ab390163f547c00549c374dfe586be419c3a87b7c5c35c54559f503ed8e3dd",
         "src/store/recorded-capture/commit-statements.ts": "5d36c8069c238b6b668e07d91092e5181994b00f46a10ee9b91a0878a4bbca26"
       }
