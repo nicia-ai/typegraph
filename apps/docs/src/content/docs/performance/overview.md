@@ -582,7 +582,7 @@ const neighborhoods = await store.batchOnce((read) =>
 
 This changes several database round trips into one. Each subgraph still has its own recursive CTE and
 hydration work: By default, `batchOnce()` does not merge roots, share traversal, or guarantee less database CPU.
-For one large closure, the direct backend-tuned `store.subgraph()` path can be faster. Use
+Use
 `batchOnce()` when round-trip latency across several independent, bounded subgraphs is the cost to
 remove, and measure both forms when database work dominates.
 
@@ -612,15 +612,11 @@ The same read family is available on `TransactionContext`. Use `tx.neighbors()`,
 `tx.countNeighbors()`, or `tx.subgraph()` for a direct read that must see earlier writes in the
 callback. Use `tx.batchOnce()` to combine independent transaction-bound reads into exactly one
 statement on the held connection; fluent items in that batch start from `tx.query()`. Direct
-`tx.subgraph()` also uses its one-statement plan so it never submits concurrent statements to the
-held transaction connection.
+`tx.subgraph()` is one statement as well.
 
-Direct `store.subgraph()` and batch-scoped `read.subgraph()` share one semantic planner and produce the
-same result, but intentionally use different physical plans. The direct form uses 2 statements
-on SQLite and 3 on PostgreSQL so each backend can hydrate a closure efficiently. The scoped form
-uses 1 statement everywhere to make cross-shape composition possible. On PostgreSQL, prefer the
-direct form for a standalone large closure; use the batch-scoped form when eliminating network round
-trips across several independent reads matters more than optimizing that closure in isolation.
+Direct `store.subgraph()` and batch-scoped `read.subgraph()` use the same one-statement plan and
+produce the same result. Use the batch-scoped form to share a round trip, and one walk, with other
+independent reads.
 
 To read the edges of a *set* of endpoints, prefer `bulkFindFrom` / `bulkFindTo` (see
 [Edge Collections](/schemas-stores#edge-collections)).
@@ -1035,9 +1031,9 @@ See [Prepared Queries](/queries/execute#prepared-queries) for usage details.
 ### Subgraph extraction
 
 For the "load entity with all relationships" pattern, [`store.subgraph()`](/schemas-stores#subgraph-extraction)
-is a backend-tuned option for a single bounded neighborhood. It compiles to a recursive CTE
+reads a single bounded neighborhood. It compiles to a recursive CTE
 that fans out across all specified edge
-types in a fixed 2 statements on SQLite and 3 on PostgreSQL — no matter how many relationship kinds
+types in one statement — no matter how many relationship kinds
 are involved, or how much it returns. See
 [Choosing a query strategy](/schemas-stores#choosing-a-query-strategy) for guidance on when to use
 `subgraph()` vs the fluent query builder vs manual `findFrom` calls.

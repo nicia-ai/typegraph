@@ -1415,7 +1415,7 @@ Tier 1 is enforced, in full, at write time:
   `statement_timeout`, a cancelled query) REFUSES with a `ConfigurationError`
   (`COMPOSITION_UNIT_INDETERMINATE`) naming the root, rather than handing back
   the rows it managed to reach — the same treatment the acyclicity probe gives
-  a cut-short search. `maxDepth` and `cyclePolicy` continue to bound the
+  a cut-short search. `maxDepth` continues to bound the
   `edges` traversal a caller lists alongside it, and the engine's 1000-hop
   ceiling on an explicit traversal applies to that list alone.
 

@@ -4,9 +4,7 @@ import {
 } from "../backend/capabilities/recursive-traversal";
 import { type RecordedInstant } from "../core/temporal";
 import { type TemporalMode } from "../core/types";
-import { type RecursiveCyclePolicy } from "../query/ast";
 import { compileKindFilter } from "../query/compiler/predicate-utils";
-import { compileKindQualifiedPathToken } from "../query/compiler/recursive";
 import {
   type RecordedReadBinding,
   recordedReadSchemaFor,
@@ -63,19 +61,14 @@ type ReachableCteFiltersCore = Readonly<{
 }>;
 
 /**
- * {@link ReachableCteFiltersCore} plus the three members only a HOP-BOUNDED
+ * {@link ReachableCteFiltersCore} plus the depth ceiling only a HOP-BOUNDED
  * walk can state, and its one-or-many source set. An exhaustive walk has no
- * depth ceiling to cap, no path to emit, and no cycle policy to apply (its
- * visited set subsumes all three), so it does not take this type: stating the
- * absence structurally keeps an exhaustive caller from being asked for a
- * `maxHops` that would be silently ignored.
+ * ceiling to cap, so it does not take this type: stating the absence
+ * structurally keeps an exhaustive caller from being asked for a `maxHops`
+ * that would be silently ignored.
  */
 type ReachableCteCore = ReachableCteFiltersCore &
-  Readonly<{
-    maxHops: number;
-    cyclePolicy: RecursiveCyclePolicy;
-    includePath: boolean;
-  }> &
+  Readonly<{ maxHops: number }> &
   (
     | Readonly<{ source: ReachableSeed; sources?: never }>
     | Readonly<{ source?: never; sources: readonly ReachableSeed[] }>
@@ -197,11 +190,12 @@ function prepareReachableFilters(
 }
 
 /**
- * The HOP-BOUNDED preparation: a `depth` column capped at `maxHops`, plus the
- * path tracking `cyclePolicy: "prevent"` / `includePath` ask for. Termination
- * is numeric, which is what lets the recursive term be `UNION ALL` (one row
- * per distinct path) and what makes `includePath`/cycle prevention
- * expressible at all.
+ * The HOP-BOUNDED preparation: `(id, kind, depth)` rows, `depth` capped at
+ * `maxHops`, one per node and depth it is reached at. The walk answers which
+ * nodes lie within `maxHops` steps, and a shortest walk to a node repeats
+ * none, so neither a path nor a cycle check could change the answer. Carrying
+ * one would make every distinct path its own row, and their number grows
+ * exponentially with depth.
  */
 function prepareReachableCte(
   options: ReachableCteCore,
@@ -213,24 +207,7 @@ function prepareReachableCte(
     schema,
     forceWorktableOuterJoinOrder,
   } = prepareReachableFilters(options, edgeKindsForFilter);
-  const trackPath = options.cyclePolicy === "prevent" || options.includePath;
-  const pathToken = compileKindQualifiedPathToken("n");
-  const initialPath =
-    trackPath ? options.dialect.initializePath(pathToken) : undefined;
-  const pathExtension =
-    trackPath ?
-      options.dialect.extendPath(sql.raw("r.path"), pathToken)
-    : undefined;
-  const cycleCheck =
-    options.cyclePolicy === "prevent" ?
-      options.dialect.cycleCheck(pathToken, sql.raw("r.path"))
-    : undefined;
-
   const baseColumns: SqlFragment[] = [sql`n.id`, sql`n.kind`, sql`0 AS depth`];
-  if (initialPath !== undefined) {
-    baseColumns.push(sql`${initialPath} AS path`);
-  }
-
   if (options.sources !== undefined)
     baseColumns.push(sql`n.kind AS origin_kind`, sql`n.id AS origin_id`);
   const sourceFilter =
@@ -247,10 +224,6 @@ function prepareReachableCte(
     sql`n.kind`,
     sql`r.depth + 1 AS depth`,
   ];
-  if (pathExtension !== undefined) {
-    recursiveColumns.push(sql`${pathExtension} AS path`);
-  }
-
   if (options.sources !== undefined)
     recursiveColumns.push(sql`r.origin_kind`, sql`r.origin_id`);
 
@@ -259,7 +232,6 @@ function prepareReachableCte(
     nodeTemporalFilter,
     sql`r.depth < ${options.maxHops}`,
   ];
-  if (cycleCheck !== undefined) recursiveWhere.push(cycleCheck);
 
   return {
     baseCase,
@@ -314,6 +286,13 @@ function prepareExhaustiveReachableCte(
  */
 const WINDOWED_EDGES_CTE = "typegraph_windowed_edges";
 
+/** The relation {@link buildReachableCte} declares its walk under. */
+const REACHABLE_CTE = "reachable";
+
+/**
+ * `WITH RECURSIVE reachable AS (...)`: the nodes within `maxHops` steps of the
+ * sources, with set semantics ({@link prepareReachableCte}).
+ */
 export function buildReachableCte(
   options: BuildReachableCteOptions,
 ): SqlFragment {
@@ -339,7 +318,7 @@ export function buildReachableCte(
   });
 
   if (!windowed) {
-    return sql`WITH RECURSIVE reachable AS (${prepared.baseCase} UNION ALL ${recursiveCase})`;
+    return sql`WITH RECURSIVE reachable AS (${prepared.baseCase} UNION ${recursiveCase})`;
   }
   const windowedEdges = buildWindowedEdgesCte(
     prepared.schema.edgesTable,
@@ -347,11 +326,13 @@ export function buildReachableCte(
     options.edgeKinds.map((kind) => [kind, options.edgeWindows?.[kind]]),
     sql.join([...prepared.edgeWhere], sql` AND `),
   );
-  return sql`WITH RECURSIVE ${sql.raw(WINDOWED_EDGES_CTE)} AS (${windowedEdges}), reachable AS (${prepared.baseCase} UNION ALL ${recursiveCase})`;
+  return sql`WITH RECURSIVE ${sql.raw(WINDOWED_EDGES_CTE)} AS (${windowedEdges}), reachable AS (${prepared.baseCase} UNION ${recursiveCase})`;
 }
 
 type BuildExhaustiveDirectedReachableCteOptions = ReachableCteFiltersCore &
   Readonly<{
+    /** The name the walk is declared under. */
+    relation: string;
     /**
      * The node the walk starts from. The walk is keyed by `(kind, id)` end to
      * end — seeded from this node, and each hop following an edge from the
@@ -374,7 +355,7 @@ type BuildExhaustiveDirectedReachableCteOptions = ReachableCteFiltersCore &
   }>;
 
 /**
- * A reachable CTE whose recursive term walks two edge-kind groups in two
+ * One entry of a `WITH RECURSIVE` list, whose recursive term walks two edge-kind groups in two
  * different, FIXED directions, bounded by its visited set rather than by a hop
  * ceiling. Every hop tries both groups against the current frontier row,
  * unioned within the SAME recursive term via an OR on the join condition,
@@ -395,7 +376,7 @@ type BuildExhaustiveDirectedReachableCteOptions = ReachableCteFiltersCore &
  * column list makes the recursion reach a fixpoint on any finite graph, so
  * there is no depth ceiling to exceed and no cycle check to carry. A cyclic
  * relation terminates too (a revisited node adds no new row), which is what
- * lets the caller drop `cyclePolicy` rather than choose one.
+ * lets the caller drop `maxHops` rather than choose one.
  *
  * Exists for the one reader whose correctness IS completeness:
  * `subgraph({ composition: true })` returns a whole plus its owned unit, and
@@ -414,6 +395,7 @@ export function buildExhaustiveDirectedReachableCte(
   ]);
 
   const recursiveCase = buildDirectedGroupsBranch({
+    relation: options.relation,
     recursiveColumns: prepared.recursiveColumns,
     whereClauses: prepared.recursiveWhere,
     outEdgeKinds: options.outEdgeKinds,
@@ -422,10 +404,10 @@ export function buildExhaustiveDirectedReachableCte(
     schema: prepared.schema,
   });
 
-  // The explicit `(id, kind)` column list is what the `UNION` dedupes on, and
-  // it names the columns `included_ids` reads back (the same device
-  // `ancestry(origin_key, node_kind, node_id)` uses in the acyclicity probe).
-  return sql`WITH RECURSIVE reachable(id, kind) AS (${prepared.baseCase} UNION ${recursiveCase})`;
+  // The explicit `(id, kind)` column list is what the `UNION` dedupes on (the
+  // same device `ancestry(origin_key, node_kind, node_id)` uses in the
+  // acyclicity probe).
+  return sql`${sql.raw(options.relation)}(id, kind) AS (${prepared.baseCase} UNION ${recursiveCase})`;
 }
 
 type CompileRecursiveBranchOptions = Readonly<{
@@ -486,6 +468,8 @@ function compileRecursiveBranch(
 }
 
 type RecursiveFrontierBranchOptions = Readonly<{
+  /** The recursive relation the term reads its frontier rows from. */
+  relation: string;
   selectClause: SqlFragment;
   /** How an edge row matches the frontier row `r`. */
   joinCondition: SqlFragment;
@@ -512,9 +496,9 @@ function recursiveFrontierBranch(
 ): SqlFragment {
   if (options.forceWorktableOuterJoinOrder) {
     const allWhere = [...options.whereClauses, options.joinCondition];
-    return sql`${options.selectClause} FROM reachable r CROSS JOIN ${options.edgesTable} e ${options.nodeJoin} WHERE ${sql.join(allWhere, sql` AND `)}`;
+    return sql`${options.selectClause} FROM ${sql.raw(options.relation)} r CROSS JOIN ${options.edgesTable} e ${options.nodeJoin} WHERE ${sql.join(allWhere, sql` AND `)}`;
   }
-  return sql`${options.selectClause} FROM reachable r JOIN ${options.edgesTable} e ON ${options.joinCondition} ${options.nodeJoin} WHERE ${sql.join([...options.whereClauses], sql` AND `)}`;
+  return sql`${options.selectClause} FROM ${sql.raw(options.relation)} r JOIN ${options.edgesTable} e ON ${options.joinCondition} ${options.nodeJoin} WHERE ${sql.join([...options.whereClauses], sql` AND `)}`;
 }
 
 type DirectionalBranchOptions = Readonly<{
@@ -535,6 +519,7 @@ function buildDirectionalBranch(
   const nodeJoin = sql`JOIN ${options.schema.nodesTable} n ON n.graph_id = e.graph_id AND n.id = e.${sql.raw(options.targetField)} AND n.kind = e.${sql.raw(options.targetKindField)}`;
 
   return recursiveFrontierBranch({
+    relation: REACHABLE_CTE,
     selectClause: options.selectClause,
     joinCondition: sql`e.${sql.raw(options.joinKindField)} = r.kind AND e.${sql.raw(options.joinField)} = r.id`,
     nodeJoin,
@@ -542,6 +527,24 @@ function buildDirectionalBranch(
     forceWorktableOuterJoinOrder: options.forceWorktableOuterJoinOrder,
     edgesTable: options.edgesTable,
   });
+}
+
+/**
+ * Joins the node at the other end of an edge that the frontier row matched at
+ * either end. `leavesFrontier` says the edge starts at the frontier row; an
+ * edge that matched and does not start there ends there, and a self-loop's two
+ * ends are one node, so the far end is always one endpoint.
+ *
+ * Stated as an equality rather than as an OR of both orientations. PostgreSQL
+ * cannot estimate that OR, plans two index scans per edge for it, and prices
+ * a walk of a few rows high enough to compile it first, which took over ten
+ * times as long as running it.
+ */
+function farEndpointJoin(
+  schema: SqlSchema,
+  leavesFrontier: SqlFragment,
+): SqlFragment {
+  return sql`JOIN ${schema.nodesTable} n ON n.graph_id = e.graph_id AND n.id = CASE WHEN ${leavesFrontier} THEN e.to_id ELSE e.from_id END AND n.kind = CASE WHEN ${leavesFrontier} THEN e.to_kind ELSE e.from_kind END`;
 }
 
 type BidirectionalBranchOptions = Readonly<{
@@ -556,10 +559,14 @@ function buildBidirectionalBranch(
   options: BidirectionalBranchOptions,
 ): SqlFragment {
   // PostgreSQL rejects multiple non-recursive terms, so both directions are
-  // folded into a single UNION ALL branch via an OR on the join condition.
-  const nodeJoin = sql`JOIN ${options.schema.nodesTable} n ON n.graph_id = e.graph_id AND ((e.to_kind = r.kind AND e.to_id = r.id AND n.id = e.from_id AND n.kind = e.from_kind) OR (e.from_kind = r.kind AND e.from_id = r.id AND n.id = e.to_id AND n.kind = e.to_kind))`;
+  // folded into a single recursive branch via an OR on the join condition.
+  const nodeJoin = farEndpointJoin(
+    options.schema,
+    sql`e.from_kind = r.kind AND e.from_id = r.id`,
+  );
 
   return recursiveFrontierBranch({
+    relation: REACHABLE_CTE,
     selectClause: options.selectClause,
     joinCondition: sql`((e.from_kind = r.kind AND e.from_id = r.id) OR (e.to_kind = r.kind AND e.to_id = r.id))`,
     nodeJoin,
@@ -603,6 +610,7 @@ export function buildWindowedEdgesCte(
 }
 
 type DirectedGroupsBranchOptions = Readonly<{
+  relation: string;
   recursiveColumns: readonly SqlFragment[];
   whereClauses: readonly SqlFragment[];
   outEdgeKinds: readonly string[];
@@ -638,9 +646,13 @@ function buildDirectedGroupsBranch(
     options.inEdgeKinds,
   );
   const joinCondition = sql`((e.from_id = r.id AND e.from_kind = r.kind AND (${outKindFilter})) OR (e.to_id = r.id AND e.to_kind = r.kind AND (${inKindFilter})))`;
-  const nodeJoin = sql`JOIN ${options.schema.nodesTable} n ON n.graph_id = e.graph_id AND ((e.from_id = r.id AND e.from_kind = r.kind AND (${outKindFilter}) AND n.id = e.to_id AND n.kind = e.to_kind) OR (e.to_id = r.id AND e.to_kind = r.kind AND (${inKindFilter}) AND n.id = e.from_id AND n.kind = e.from_kind))`;
+  const nodeJoin = farEndpointJoin(
+    options.schema,
+    sql`e.from_id = r.id AND e.from_kind = r.kind AND (${outKindFilter})`,
+  );
 
   return recursiveFrontierBranch({
+    relation: options.relation,
     selectClause,
     joinCondition,
     nodeJoin,

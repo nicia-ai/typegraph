@@ -118,8 +118,8 @@ describe("subgraph({ composition: true }) completeness", () => {
 
     const root = asNodeId<typeof SdFolder>(requireDefined(ids[0]));
     // MUTATION CHECK: bound the closure by hops again — pass
-    // `maxHops: MAX_EXPLICIT_RECURSIVE_DEPTH` (with `cyclePolicy: "prevent"`)
-    // through a hop-bounded builder in `buildSubgraphCompositionReachableCte`
+    // `maxHops: MAX_EXPLICIT_RECURSIVE_DEPTH`
+    // through a hop-bounded builder in `buildCompositionClosureCte`
     // (src/store/subgraph.ts) instead of
     // `buildExhaustiveDirectedReachableCte`. The unit then comes back
     // truncated at the ceiling — 1001 nodes instead of 1002 — which is the
@@ -142,12 +142,8 @@ describe("subgraph({ composition: true }) completeness", () => {
 
   it("refuses with a typed error when the engine cuts the closure statement short", async () => {
     const base = createTestBackend();
-    // Only the composition closure's own statement is interrupted. Its
-    // frontier is exactly `(id, kind)` — the set-semantics shape that makes it
-    // exhaustive — where the caller's `edges` traversal carries `depth` and
-    // `path` columns, so the column list tells the two apart.
     const backend = interruptingBackend(base, (text) =>
-      text.includes("RECURSIVE reachable(id, kind)"),
+      text.includes("typegraph_composition_closure"),
     );
     const [store] = await createStoreWithSchema(
       buildGraph("sd_cut_short"),

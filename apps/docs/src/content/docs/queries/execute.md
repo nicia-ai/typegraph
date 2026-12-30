@@ -666,13 +666,10 @@ the start. A selector branch that depends on actual row values can still trigger
 It will not merge arbitrary promises or collection calls. Use fluent queries or the callback's
 `read.neighbors()`, `read.countNeighbors()`, and `read.subgraph()` methods when independent result
 shapes must share its one statement. Other alternatives are a `.traverse()` chain,
-`store.neighbors()` or `store.countNeighbors()` (one statement each), `store.subgraph()` (2
-statements on SQLite, 3 on PostgreSQL), or `getByIds()` /
+`store.neighbors()`, `store.countNeighbors()` or `store.subgraph()` (one statement each), or `getByIds()` /
 `bulkFindByIndex()`, which are chunked rather than fixed-cost.
 Direct `store.subgraph()` and batch-scoped `read.subgraph()` share validation, traversal,
-projection, and result semantics. The call context selects the physical execution contract: the
-direct read uses backend-tuned hydration, while the batch-scoped read is embedded into the batch's
-single statement.
+projection, result semantics and the statement itself; a batch embeds it beside its other reads.
 
 It is also **not** a snapshot: PostgreSQL defaults to read-committed isolation, so a later query can
 observe a commit the earlier ones did not. When several reads need one stable snapshot, run

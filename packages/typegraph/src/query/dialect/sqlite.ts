@@ -212,7 +212,6 @@ export const sqliteDialect: BuiltinDialectAdapter = {
     vectorPredicateStrategy: "native",
     vectorMetrics: ["cosine", "l2"] as const,
     supportsFulltext: true,
-    subgraphMembershipStrategy: "inline-cte",
     textIndexOrderIsBinary: true,
     textAdmitsNul: true,
     jsonIntegersReadAsInt64: true,

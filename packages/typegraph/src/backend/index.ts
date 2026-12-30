@@ -22,7 +22,6 @@ export type {
   DialectCapabilities,
   DialectRecursiveQueryStrategy,
   DialectStandardQueryStrategy,
-  DialectSubgraphMembershipStrategy,
   DialectTransactionSetting,
   DialectVectorPredicateStrategy,
   InListParameterOptions,

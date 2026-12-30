@@ -1783,21 +1783,6 @@ profile that leaves `catalog` unset builds a backend with no `catalog`
 member at all; those paths then refuse with a `ConfigurationError` naming
 `catalog` rather than guessing at engine-specific SQL.
 
-A dialect also declares `subgraphMembershipStrategy`, naming a decision the
-dialect adapter makes, not one a profile supplies directly — the dialect
-adapters are a fixed record keyed by `SqlDialect`, and each adapter's
-capabilities (`DialectCapabilities`) declares `subgraphMembershipStrategy`, so a
-profile inherits whichever of the two dialects its own `dialect` field names. It
-is the plan-shape choice behind `store.subgraph()`'s reachable-node filter:
-`"materialized-ids"` fetches the traversal closure once and filters both the
-node and edge queries against that fixed list of (kind, id) pairs (the shape PostgreSQL uses,
-trading one extra round trip for a parameter-driven plan), while `"inline-cte"`
-embeds the recursive closure in each fetch instead (the shape SQLite uses, where
-an in-process traversal is cheap and a growing parameter list would pressure the
-bind budget). This is a control-flow and prepared-plan decision, not SQL text a
-shared token could express identically on both shapes, so it lives on
-`DialectCapabilities` rather than in the query compiler.
-
 `instantiateStatement` — a member of the profile's `graphTemplateRuntime` bag, and so one of the
 fields `deriveEngineProfile` can override — is a required builder cloning a durable schema template
 into a fresh graph. Given the template and target graph's ids and schema hashes
