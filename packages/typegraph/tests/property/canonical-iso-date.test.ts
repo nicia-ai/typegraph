@@ -11,6 +11,7 @@ import { describe, expect, it } from "vitest";
 import {
   canonicalizeDatabaseTimestamp,
   isCanonicalIsoDate,
+  utcDatabaseTimestampText,
 } from "../../src/utils/date";
 import { propertyRuns } from "./run-budget";
 
@@ -256,5 +257,59 @@ describe("isCanonicalIsoDate input boundary", () => {
       ),
       { numRuns: propertyRuns({ ci: 1000, local: 1000 }) },
     );
+  });
+});
+
+/** The instant the text names, read by `Date`, which it stands in for. */
+function viaDate(text: string): string {
+  return new Date(`${text.replace(" ", "T")}:00`).toISOString();
+}
+
+/** `date` as PostgreSQL writes it: without the fraction's closing zeros. */
+function postgresText(date: Date, closingZeros: string): string {
+  const [seconds = "", fraction = ""] = date
+    .toISOString()
+    .slice(0, -1)
+    .split(".");
+  const digits = fraction.replace(/0+$/u, "");
+  const shown = digits === "" ? "" : `.${digits}`;
+  return `${seconds.replace("T", " ")}${shown}${shown === "" ? "" : closingZeros.slice(0, 3 - digits.length)}+00`;
+}
+
+describe("utcDatabaseTimestampText", () => {
+  it("reads every instant PostgreSQL writes in UTC as Date reads it", () => {
+    fc.assert(
+      fc.property(
+        fc.date({
+          min: new Date("0001-01-01T00:00:00.000Z"),
+          max: new Date("9999-12-31T23:59:59.999Z"),
+          noInvalidDate: true,
+        }),
+        fc.constantFrom("", "0", "00"),
+        (date, closingZeros) => {
+          const text = postgresText(date, closingZeros);
+          expect(utcDatabaseTimestampText(text)).toBe(viaDate(text));
+          expect(canonicalizeDatabaseTimestamp(text)).toBe(date.toISOString());
+        },
+      ),
+      { numRuns: propertyRuns({ ci: 2000, local: 1000 }) },
+    );
+  });
+
+  it.each([
+    "2026-12-30 09:51:00.123456+00",
+    "2026-12-30 09:51:00.+00",
+    "2026-12-30 09:51:00,1+00",
+    "2026-12-30 09:51:00+01",
+    "2026-12-30 09:51:00+00:30",
+    "2026-12-30 09:51:00",
+    "2026-02-30 09:51:00+00",
+    "2026-12-30 24:00:00+00",
+    "10000-01-01 00:00:00+00",
+    "0044-03-15 12:00:00+00 BC",
+    "infinity",
+    "",
+  ])("leaves %j to the full parser", (text) => {
+    expect(utcDatabaseTimestampText(text)).toBeUndefined();
   });
 });

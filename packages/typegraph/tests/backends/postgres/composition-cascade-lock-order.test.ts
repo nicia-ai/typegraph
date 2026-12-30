@@ -31,6 +31,7 @@ import {
 } from "../../../src";
 import { generatePostgresMigrationSQL } from "../../../src/backend/drizzle/ddl";
 import { createPostgresBackend } from "../../../src/backend/postgres";
+import { postgresTextArray } from "../../../src/utils/postgres-text-array";
 import { provisionPostgresTestDatabase } from "../../postgres-test-database";
 import { runServerSuiteSetup } from "./server-suite-setup";
 
@@ -127,9 +128,10 @@ describe.runIf(process.env["POSTGRES_URL"])(
         )
         .map(({ query, params }) => ({
           kinds: MEMBER_KINDS.filter((kind) => params.includes(kind)),
+          // The ids are one array parameter, in the order they are locked.
           zedIds: params.filter(
             (parameter) =>
-              parameter === ZED_FULLWIDTH || parameter === ZED_EMOJI,
+              parameter === postgresTextArray([ZED_FULLWIDTH, ZED_EMOJI]),
           ),
           ordersRows: query.includes("ORDER BY"),
         }))
@@ -138,7 +140,7 @@ describe.runIf(process.env["POSTGRES_URL"])(
         ["Zed"],
         ["alpha"],
       ]);
-      expect(memberLocks[0]?.zedIds).toEqual([ZED_FULLWIDTH, ZED_EMOJI]);
+      expect(memberLocks[0]?.zedIds).toHaveLength(1);
       expect(memberLocks.every((lock) => lock.ordersRows)).toBe(true);
       expect(await store.nodes.Zed.count()).toBe(0);
       expect(await store.nodes.alpha.count()).toBe(0);

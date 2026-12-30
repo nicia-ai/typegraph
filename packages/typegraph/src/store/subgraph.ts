@@ -77,6 +77,7 @@ import { fnv1aBase36 } from "../utils/hash";
 import { truncateToBytes } from "../utils/identifier";
 import { hasOwnKey, isPlainObject } from "../utils/object";
 import { kindQualifiedToken } from "../utils/path";
+import { postgresTextArray } from "../utils/postgres-text-array";
 import { requireDefined } from "../utils/presence";
 import { settleAll } from "../utils/settle-all";
 import { isStatementCutShortError } from "../utils/sql-errors";
@@ -1733,11 +1734,7 @@ type SubgraphMembership = Readonly<{
  * param as JSON text.)
  */
 function textArrayParam(values: readonly string[]): SqlFragment {
-  const elements = values.map(
-    (value) =>
-      `"${value.replaceAll("\\", "\\\\").replaceAll('"', String.raw`\"`)}"`,
-  );
-  return sql`${`{${elements.join(",")}}`}::text[]`;
+  return sql`${postgresTextArray(values)}::text[]`;
 }
 
 /**

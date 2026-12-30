@@ -40,10 +40,12 @@ import {
   verifiedWriteStatement,
 } from "./fused-program-statements";
 import {
+  type BoundIds,
   castBoundValueForColumn,
   codePointOrderKey,
   edgeAtEitherEndpoint,
   expectedValidFromPredicate,
+  isOneOfIds,
   nodeColumnList,
   qualifiedColumn,
   quotedColumn,
@@ -747,7 +749,7 @@ export function buildGetNodes(
   tables: Tables,
   graphId: string | Placeholder,
   kind: string | Placeholder,
-  ids: readonly (string | Placeholder)[],
+  ids: BoundIds,
 ): SQL {
   const { nodes } = tables;
 
@@ -755,10 +757,7 @@ export function buildGetNodes(
     SELECT * FROM ${nodes}
     WHERE ${nodes.graphId} = ${graphId}
       AND ${nodes.kind} = ${kind}
-      AND ${nodes.id} IN (${sql.join(
-        ids.map((id) => sql`${id}`),
-        sql`, `,
-      )})
+      AND ${isOneOfIds(nodes.id, ids)}
   `;
 }
 
@@ -771,7 +770,7 @@ export function buildLockNodes(
   dialect: SqlDialect,
   graphId: string | Placeholder,
   kind: string | Placeholder,
-  ids: readonly (string | Placeholder)[],
+  ids: BoundIds,
   rowLock: RowLockClause,
 ): SQL {
   return sql`
