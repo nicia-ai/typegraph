@@ -1232,6 +1232,14 @@ function transitionConstraints(
   );
 }
 
+/** Whether a write leaves every claim of its row as it is. */
+export function keepsEveryNodeClaim(
+  registry: KindRegistry,
+  transition: NodeClaimTransition,
+): boolean {
+  return transitionConstraints(registry, transition).length === 0;
+}
+
 /**
  * Decides one row's claim transition, writing nothing.
  *

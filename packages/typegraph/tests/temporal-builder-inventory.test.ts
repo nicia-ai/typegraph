@@ -140,9 +140,10 @@ const LEAK_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
     // The terminal assertion duplicates the already-written row solely to
     // trigger its dedicated kind refusal sentinel.
     "${edges.validFrom},",
-    // The resolved-set update compares the caller's already-read temporal
-    // preimage; the caller remains the owner of the new stamped bound.
-    "${expectedValidFromPredicate(edges.validFrom, existing.valid_from ?? EXPECTED_SQL_NULL)}",
+    // The guarded updates compare the caller's already-read temporal preimage,
+    // which plannedEdgeRow states; neither chooses a bound.
+    "expectedValidFrom: existing.valid_from,",
+    "${expectedValidFromPredicate(edges.validFrom, planned.expectedValidFrom ?? EXPECTED_SQL_NULL)}",
   ],
   "drizzle/trusted-import.ts": [
     // Column lists and projections in the two dialects' INSERT text. They name

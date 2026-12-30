@@ -668,7 +668,7 @@ export const DRIZZLE_ZONE = [
     reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
   },
   {
-    file: "src/backend/drizzle/operations/recorded-create.ts",
+    file: "src/backend/drizzle/operations/recorded-write.ts",
     reason: DRIZZLE_ADAPTER_IMPLEMENTATION_REASON,
   },
   {

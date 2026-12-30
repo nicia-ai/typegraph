@@ -7,7 +7,7 @@
  * runs on every commit are the same few texts, which is also what lets a
  * driver keep them prepared.
  */
-import type { RecordedCreateProgram } from "../../backend/capabilities/recorded-create";
+import type { RecordedWriteProgram } from "../../backend/capabilities/recorded-write";
 import { type EdgeRow, type NodeRow } from "../../backend/types";
 import { RECORDED_MAX_REVISION } from "../../core/temporal";
 import { CompilerInvariantError } from "../../errors";
@@ -478,48 +478,53 @@ type CommitPartShape = Readonly<{
   rowCount: number;
 }>;
 
-/** The steps of one relation: its images, the intervals closed, those opened. */
-function relationSteps(
+/** What the steps that close and open one relation's intervals are called. */
+type IntervalStepNames = Readonly<
+  Record<"image" | "last" | "closed" | "opened" | "commit", string>
+>;
+
+function keysMatch(
+  keyColumns: readonly string[],
+  left: SqlFragment,
+  right: SqlFragment,
+): SqlFragment {
+  return sql.join(
+    keyColumns.map(
+      (column) => sql`${left}.${sql.raw(column)} = ${right}.${sql.raw(column)}`,
+    ),
+    sql` AND `,
+  );
+}
+
+/**
+ * Closes the open interval of each row of the image relation at the commit's
+ * revision and opens the next one with the image. An image without a history id
+ * only closes.
+ *
+ * `openedFrom` joins the images with the commit and the intervals closed at it,
+ * and so decides what an image without either does: it opens nothing, or it
+ * fails the statement on the column a revision fills.
+ */
+function intervalSteps(
   schema: SqlSchema,
-  slot: SqlTemplateSlot<CommitInput>,
-  names: CommitRelationNames,
-  { relation, close, rowCount }: CommitPartShape,
-  partIndex: number,
+  names: IntervalStepNames,
+  { relation, close }: Pick<CommitPartShape, "relation" | "close">,
+  openedFrom: (
+    image: SqlFragment,
+    commit: SqlFragment,
+    closed: SqlFragment,
+  ) => SqlFragment,
 ): readonly SqlFragment[] {
   const table = relation.table(schema);
-  const columns = imageColumns(relation);
-  const image = sql.raw(names[`${relation.name}_image`]);
-  const last = sql.raw(names[`${relation.name}_last`]);
-  const closed = sql.raw(names[`${relation.name}_closed`]);
-  const opened = sql.raw(names[`${relation.name}_opened`]);
-  const commit = sql.raw(names.recorded_commit);
-  const matches = (
-    keyColumns: readonly string[],
-    left: SqlFragment,
-    right: SqlFragment,
-  ): SqlFragment =>
-    sql.join(
-      keyColumns.map(
-        (column) =>
-          sql`${left}.${sql.raw(column)} = ${right}.${sql.raw(column)}`,
-      ),
-      sql` AND `,
-    );
+  const image = sql.raw(names.image);
+  const last = sql.raw(names.last);
+  const closed = sql.raw(names.closed);
+  const opened = sql.raw(names.opened);
+  const commit = sql.raw(names.commit);
   const openInterval =
     close === "last-interval" ?
       sql`${last} WHERE stored.history_id = ${last}.history_id AND ${last}.recorded_to = ${OPEN_REVISION_SQL} AND stored.recorded_to IS NOT DISTINCT FROM ${last}.recorded_to`
-    : sql`${image} WHERE ${matches(["graph_id", ...relation.keyColumns], sql`stored`, image)} AND stored.recorded_to = ${OPEN_REVISION_SQL}`;
-  // The empty first arm gives every bound column the relation's own type, so
-  // no column type is restated here.
-  const images = positions(rowCount).map(
-    (rowIndex) =>
-      sql`SELECT ${sql.join(
-        columns.map((_column, valueIndex) =>
-          slot((input) => input.parts[partIndex]?.rows[rowIndex]?.[valueIndex]),
-        ),
-        COMMA,
-      )}`,
-  );
+    : sql`${image} WHERE ${keysMatch(["graph_id", ...relation.keyColumns], sql`stored`, image)} AND stored.recorded_to = ${OPEN_REVISION_SQL}`;
   const cells = relation.columns.map(([column, cell]) => {
     switch (cell.source) {
       case "image": {
@@ -534,7 +539,7 @@ function relationSteps(
             WHEN ${image}.deleted_at IS NOT NULL THEN 'delete'
             WHEN EXISTS (
               SELECT 1 FROM ${closed}
-              WHERE ${matches(relation.keyColumns, closed, image)} AND ${closed}.deleted_at IS NULL
+              WHERE ${keysMatch(relation.keyColumns, closed, image)} AND ${closed}.deleted_at IS NULL
             ) THEN 'update'
             ELSE 'create'
           END
@@ -546,12 +551,6 @@ function relationSteps(
     }
   });
   return [
-    sql`
-      ${image} (${columnList(columns)}) AS (
-        SELECT ${columnList(columns)} FROM ${table} WHERE FALSE
-        UNION ALL ${sql.join(images, sql` UNION ALL `)}
-      )
-    `,
     ...(close === "last-interval" ?
       [
         // An open interval is always the last one, and only the index over
@@ -568,7 +567,7 @@ function relationSteps(
           ${last} AS MATERIALIZED (
             SELECT latest.* FROM ${image} CROSS JOIN LATERAL (
               SELECT history_id, recorded_to FROM ${table} AS candidate
-              WHERE ${matches(["graph_id", ...relation.indexedKeyColumns], sql`candidate`, image)}
+              WHERE ${keysMatch(["graph_id", ...relation.indexedKeyColumns], sql`candidate`, image)}
               ORDER BY candidate.recorded_from DESC, candidate.recorded_to DESC
               LIMIT 1
             ) AS latest
@@ -593,10 +592,54 @@ function relationSteps(
       ${opened} AS (
         INSERT INTO ${table} (${columnList(relation.columns.map(([column]) => column))})
         SELECT ${sql.join(cells, COMMA)}
-        FROM ${commit}, ${image}
+        FROM ${openedFrom(image, commit, closed)}
         WHERE ${image}.history_id IS NOT NULL
       )
     `,
+  ];
+}
+
+/** The steps of one relation: its images, the intervals closed, those opened. */
+function relationSteps(
+  schema: SqlSchema,
+  slot: SqlTemplateSlot<CommitInput>,
+  names: CommitRelationNames,
+  part: CommitPartShape,
+  partIndex: number,
+): readonly SqlFragment[] {
+  const { relation, rowCount } = part;
+  const columns = imageColumns(relation);
+  const image = names[`${relation.name}_image`];
+  // The empty first arm gives every bound column the relation's own type, so
+  // no column type is restated here.
+  const images = positions(rowCount).map(
+    (rowIndex) =>
+      sql`SELECT ${sql.join(
+        columns.map((_column, valueIndex) =>
+          slot((input) => input.parts[partIndex]?.rows[rowIndex]?.[valueIndex]),
+        ),
+        COMMA,
+      )}`,
+  );
+  return [
+    sql`
+      ${sql.raw(image)} (${columnList(columns)}) AS (
+        SELECT ${columnList(columns)} FROM ${relation.table(schema)} WHERE FALSE
+        UNION ALL ${sql.join(images, sql` UNION ALL `)}
+      )
+    `,
+    ...intervalSteps(
+      schema,
+      {
+        image,
+        last: names[`${relation.name}_last`],
+        closed: names[`${relation.name}_closed`],
+        opened: names[`${relation.name}_opened`],
+        commit: names.recorded_commit,
+      },
+      part,
+      (images, commit) => sql`${commit}, ${images}`,
+    ),
   ];
 }
 
@@ -730,38 +773,51 @@ export function recordedCommitStatement(
 }
 
 // ---------------------------------------------------------------------------
-// A create with its commit in one statement
+// A write with its commit in one statement
 // ---------------------------------------------------------------------------
 
-const RECORDED_CREATE_RELATIONS = [
+const RECORDED_WRITE_RELATIONS = [
   "schema_fence",
   "recorded_graph_lock",
   "recorded_clock_lock",
   "recorded_commit",
-  "inserted_node",
-  "inserted_edge",
+  "written_node",
+  "written_edge",
   "claimed_node",
   "recorded_claim_wanted",
   "recorded_claim_input",
   "recorded_claim_holder",
   "projected_node",
   "recorded_anchor",
+  "nodes_image",
+  "nodes_last",
+  "nodes_closed",
   "nodes_opened",
+  "edges_image",
+  "edges_last",
+  "edges_closed",
   "edges_opened",
 ] as const;
 
-export type RecordedCreateEntity = "node" | "edge";
+export type RecordedWriteEntity = "node" | "edge";
 
 /**
- * What a program creates, and for a node whether it owes a uniqueness claim and
- * how many search and embedding rows it writes.
+ * What a program writes, and for a node how many search and embedding rows it
+ * writes beside it and whether a create owes a uniqueness claim.
  */
-export type RecordedCreateShape =
-  | Readonly<{ entity: "node"; claims: boolean; projections: number }>
-  | Readonly<{ entity: "edge" }>;
+export type RecordedWriteShape =
+  | Readonly<{
+      action: "create";
+      entity: "node";
+      claims: boolean;
+      projections: number;
+    }>
+  | Readonly<{ action: "create"; entity: "edge" }>
+  | Readonly<{ action: "update"; entity: "node"; projections: number }>
+  | Readonly<{ action: "update"; entity: "edge" }>;
 
-/** The locks a create that commits itself takes, and when it may take them. */
-export type RecordedCreateLocks = Readonly<{
+/** The locks a write that commits itself takes, and when it may take them. */
+export type RecordedWriteLocks = Readonly<{
   graph: SqlFragment;
   clock: SqlFragment;
   /** Whether the session is at the isolation capture admits. */
@@ -789,7 +845,7 @@ function liftConstants(
           const { value } = chunk;
           if (typeof value !== "string" && typeof value !== "number") {
             throw new CompilerInvariantError(
-              "A recorded create program bound a value that is not a scalar.",
+              "A recorded write program bound a value that is not a scalar.",
             );
           }
           const name = `recorded_constant_${Object.keys(constants).length}`;
@@ -802,7 +858,7 @@ function liftConstants(
   );
 }
 
-let recordedCreateProgramCount = 0;
+let recordedWriteProgramCount = 0;
 
 /**
  * Where the last interval of the created row's id ends, or NULL when it has
@@ -833,15 +889,16 @@ function lastIntervalEnd(
 const OPENED_REVISION_COLUMN = "recorded_from";
 
 /**
- * Whether a recorded create failed because it had inserted its row and then
- * got no revision: another node holds its uniqueness key, or the clock row it
- * saw was gone. The interval then has nothing to open at, which its column
- * refuses, and the engine takes back the whole statement.
+ * Whether a recorded write failed because it had written its row and then had
+ * no revision to open its interval at: another node holds a create's uniqueness
+ * key, the clock row it saw was gone, or an update's row no longer had the
+ * interval it saw. The interval's column refuses that, and the engine takes back
+ * the whole statement.
  */
-export function isRecordedCreateWithoutRevision(
+export function isRecordedWriteWithoutRevision(
   error: unknown,
   schema: SqlSchema,
-  entity: RecordedCreateEntity,
+  entity: RecordedWriteEntity,
 ): boolean {
   const { recordedNodes, recordedEdges } = schema.tables;
   return isNotNullColumnViolation(error, {
@@ -851,81 +908,136 @@ export function isRecordedCreateWithoutRevision(
 }
 
 /**
- * What a create writes and waits for beside its row, to commit itself: the
- * graph's write lock before the row, and after it the clock's lock, the clock
- * advance, the anchor, and the row's interval. A transaction takes them in the
- * same order.
+ * What a create or an update writes and waits for beside its row, to commit
+ * itself: the graph's write lock before the row, and after it the clock's lock,
+ * the clock advance, the anchor, and the row's interval. A transaction takes
+ * them in the same order.
  *
- * Specified by specs/RecordedAutocommit.tla. The statement keeps the snapshot
- * it started with across every wait. The insert meets whoever holds the id now,
- * and an edge's insert locks the latest version of its endpoints. Everything
- * after it reads its row, so a taken id or a deleted endpoint writes nothing.
- * The clock advance re-reads its row; when that row is gone the statement fails
- * ({@link isRecordedCreateWithoutRevision}). A create that owes a uniqueness
+ * Specified by specs/RecordedAutocommit.tla and specs/RecordedUpdate.tla. The
+ * statement keeps the snapshot it started with across every wait. An insert
+ * meets whoever holds the id now, and an edge's insert locks the latest version
+ * of its endpoints; an update holds the latest version of its row to what it was
+ * planned from. Everything after the row reads it, so a taken id, a deleted
+ * endpoint or a row that changed writes nothing. The clock advance re-reads its
+ * row; when that row is gone the statement fails
+ * ({@link isRecordedWriteWithoutRevision}). A create that owes a uniqueness
  * claim makes it after its row, and goes on to the clock only as the key's
  * holder, so a claim refused by then fails the statement the same way. Search
  * and embedding rows come last before the clock: they wait for nobody, and an
  * index that is slow to maintain is not maintained under the clock's lock.
  *
- * It closes no interval, so it declines when its snapshot has an open one of the
- * id, which an unrecorded delete leaves behind.
+ * A create closes no interval, so it declines when its snapshot has an open one
+ * of the id, which an unrecorded delete leaves behind. An update closes the one
+ * in its snapshot, and declines when there is none, which a row has that no
+ * history store has written yet. It opens the next interval only if it closed
+ * that one: an edge has no version, so one that was rewritten with equal props
+ * while the statement waited can pass for the row the update was planned from,
+ * and its open interval is then another.
  */
-export function createRecordedCreateProgram(
+export function createRecordedWriteProgram(
   schema: SqlSchema,
   dialect: SqlDialect,
   graph: Readonly<{
     graphId: string;
-    locks: RecordedCreateLocks;
+    locks: RecordedWriteLocks;
     retainAnchor: boolean;
-    creates: RecordedCreateShape;
+    writes: RecordedWriteShape;
   }>,
-): RecordedCreateProgram {
-  const { graphId, locks, retainAnchor, creates } = graph;
-  const relation = creates.entity === "node" ? RECORDED_NODES : RECORDED_EDGES;
-  const { claims, projections } =
-    creates.entity === "node" ? creates : { claims: false, projections: 0 };
+): RecordedWriteProgram {
+  const { graphId, locks, retainAnchor, writes } = graph;
+  const isCreate = writes.action === "create";
+  const relation: RecordedRelation<never> =
+    writes.entity === "node" ? RECORDED_NODES : RECORDED_EDGES;
+  const projections = writes.entity === "node" ? writes.projections : 0;
+  const claims = isCreate && writes.entity === "node" && writes.claims;
   const projectionNames = Array.from(
     { length: projections },
     (_, index) => `node_projection_${index}` as const,
   );
   const names = chooseRelationNames(Object.values(schema.tables), [
-    ...RECORDED_CREATE_RELATIONS,
+    ...RECORDED_WRITE_RELATIONS,
     ...projectionNames,
   ]);
   const fence = sql.identifier(names.schema_fence);
   const graphLock = sql.identifier(names.recorded_graph_lock);
   const clockLock = sql.identifier(names.recorded_clock_lock);
   const commit = sql.identifier(names.recorded_commit);
-  const insertedName =
-    creates.entity === "node" ? names.inserted_node : names.inserted_edge;
-  const inserted = sql.identifier(insertedName);
+  const writtenName =
+    writes.entity === "node" ? names.written_node : names.written_edge;
+  const written = sql.identifier(writtenName);
   const settled = sql.identifier(
     projections > 0 ? names.projected_node
     : claims ? names.claimed_node
-    : insertedName,
+    : writtenName,
   );
   const history = relation.table(schema);
   const boundGraphId = () => sql`${graphId}`;
-  const lastEnd = lastIntervalEnd(history, boundGraphId);
-  const columns = relation.columns.map(([column]) => column);
-  const cells = relation.columns.map(([column, cell]) => {
-    switch (cell.source) {
-      case "image": {
-        return column === "history_id" ?
-            sql.placeholder("historyId")
-          : sql`${inserted}.${sql.raw(column)}`;
+  const imageCell = (column: string) =>
+    column === "history_id" ?
+      sql.placeholder("historyId")
+    : sql`${written}.${sql.raw(column)}`;
+
+  /** Opens the first interval of a row that has none open. */
+  function firstInterval(): readonly SqlFragment[] {
+    const opened =
+      writes.entity === "node" ? names.nodes_opened : names.edges_opened;
+    const cells = relation.columns.map(([column, cell]) => {
+      switch (cell.source) {
+        case "image": {
+          return imageCell(column);
+        }
+        case "revision": {
+          return sql`${commit}.revision`;
+        }
+        case "operation": {
+          return sql.raw("'create'");
+        }
+        case "constant": {
+          return cell.value;
+        }
       }
-      case "revision": {
-        return sql`${commit}.revision`;
-      }
-      case "operation": {
-        return sql.raw("'create'");
-      }
-      case "constant": {
-        return cell.value;
-      }
-    }
-  });
+    });
+    return [
+      sql`
+        ${sql.identifier(opened)} AS (
+          INSERT INTO ${history} (${columnList(relation.columns.map(([column]) => column))})
+          SELECT ${sql.join(cells, COMMA)}
+          FROM ${written} LEFT JOIN ${commit} ON TRUE
+        )
+      `,
+    ];
+  }
+
+  /** Ends the row's open interval and opens the next. */
+  function nextInterval(): readonly SqlFragment[] {
+    const columns = imageColumns(relation);
+    const prefix = writes.entity === "node" ? "nodes" : "edges";
+    const image = names[`${prefix}_image`];
+    return [
+      sql`
+        ${sql.identifier(image)} (${columnList(columns)}) AS (
+          SELECT ${sql.join(
+            columns.map((column) => imageCell(column)),
+            COMMA,
+          )} FROM ${written}
+        )
+      `,
+      ...intervalSteps(
+        schema,
+        {
+          image,
+          last: names[`${prefix}_last`],
+          closed: names[`${prefix}_closed`],
+          opened: names[`${prefix}_opened`],
+          commit: names.recorded_commit,
+        },
+        { relation, close: "last-interval" },
+        (images, opensAt, closed) =>
+          sql`${images} LEFT JOIN ${opensAt} ON EXISTS (SELECT 1 FROM ${closed})`,
+      ),
+    ];
+  }
+
   const advance = clockAdvanceSql(
     schema,
     dialect,
@@ -939,10 +1051,9 @@ export function createRecordedCreateProgram(
     ${sql.identifier(names.recorded_anchor)} AS (
       INSERT INTO ${recordedAnchorsTable(schema)} (graph_id, origin, revision, recorded_at)
       SELECT ${graphId}, origin, revision, recorded_at FROM ${commit}
-    ),
+    )
   `;
-  const opened =
-    creates.entity === "node" ? names.nodes_opened : names.edges_opened;
+  const lastEnd = lastIntervalEnd(history, boundGraphId);
   const constants = createDataKeyedBag<string | number>();
   const before = liftConstants(
     sql`
@@ -953,34 +1064,35 @@ export function createRecordedCreateProgram(
             SELECT 1 FROM ${schema.recordedClockTable}
             WHERE ${clockAdvances(schema, dialect, boundGraphId)}
           )
-          AND ${lastEnd} IS DISTINCT FROM ${OPEN_REVISION_SQL}
+          AND ${lastEnd} ${isCreate ? sql`IS DISTINCT FROM` : sql`=`} ${OPEN_REVISION_SQL}
       )
     `,
     constants,
   );
   const after = liftConstants(
-    sql`
-      ${clockLock} AS MATERIALIZED (
-        SELECT ${locks.clock} AS lock_token FROM ${settled}
-      ),
-      ${commit} AS (${advance}),
-      ${retainAnchor ? anchor : sql.empty()}
-      ${sql.identifier(opened)} AS (
-        INSERT INTO ${history} (${columnList(columns)})
-        SELECT ${sql.join(cells, COMMA)}
-        FROM ${inserted} LEFT JOIN ${commit} ON TRUE
-      )
-    `,
+    sql.join(
+      [
+        sql`
+          ${clockLock} AS MATERIALIZED (
+            SELECT ${locks.clock} AS lock_token FROM ${settled}
+          )
+        `,
+        sql`${commit} AS (${advance})`,
+        ...(retainAnchor ? [anchor] : []),
+        ...(isCreate ? firstInterval() : nextInterval()),
+      ],
+      COMMA,
+    ),
     constants,
   );
-  recordedCreateProgramCount += 1;
+  recordedWriteProgramCount += 1;
   return Object.freeze({
-    key: String(recordedCreateProgramCount),
+    key: String(recordedWriteProgramCount),
     constants: Object.freeze(constants),
     fence: names.schema_fence,
     before,
     admission: names.recorded_graph_lock,
-    inserted: insertedName,
+    written: writtenName,
     claim:
       claims ?
         {

@@ -45,8 +45,10 @@ const BASELINE_COUNTS: Readonly<
       setAdds: 10,
       setHas: 17,
     },
+    // One lookup more than that build: whether this root can commit the update
+    // and its history in one statement.
     historyUpdate: {
-      mapGets: 39,
+      mapGets: 40,
       mapHas: 7,
       mapSets: 6,
       setAdds: 10,

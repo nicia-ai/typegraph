@@ -2,9 +2,10 @@ import { StoreNotInitializedError } from "../../errors";
 import { requireDefined } from "../../utils/presence";
 import { isRefusedStatementError } from "../../utils/sql-errors";
 import type {
-  RecordedCreateExecutor,
   RecordedNodeCreateInput,
-} from "../capabilities/recorded-create";
+  RecordedNodeUpdateInput,
+  RecordedWriteExecutor,
+} from "../capabilities/recorded-write";
 import { nowIso } from "../row-mappers";
 import type { EdgeRow, NodeRow } from "../types";
 import type { ContributionMaterializer } from "./contribution-materializations";
@@ -15,13 +16,15 @@ import {
   type NodeProjectionWriters,
 } from "./operations/node-projections";
 import {
-  createRecordedCreateStatements,
-  readRecordedCreateReply,
-} from "./operations/recorded-create";
+  createRecordedWriteStatements,
+  readRecordedWriteReply,
+} from "./operations/recorded-write";
 import type { RowLockClause, Tables } from "./operations/shared";
 
-/** The PostgreSQL executor of creates that record history in one statement. */
-export function createPostgresRecordedCreates(
+type Statement = Parameters<SqlExecutionAdapter["execute"]>[0];
+
+/** The PostgreSQL executor of writes that record history in one statement. */
+export function createPostgresRecordedWrites(
   deps: Readonly<{
     tables: Tables;
     compile: StatementCompiler;
@@ -36,10 +39,10 @@ export function createPostgresRecordedCreates(
     toNodeRow: (row: Record<string, unknown>) => NodeRow;
     toEdgeRow: (row: Record<string, unknown>) => EdgeRow;
   }>,
-): RecordedCreateExecutor {
+): RecordedWriteExecutor {
   const { tables, compile, execution, endpointLock, toNodeRow, toEdgeRow } =
     deps;
-  const statements = createRecordedCreateStatements(
+  const statements = createRecordedWriteStatements(
     tables,
     compile,
     endpointLock,
@@ -49,26 +52,27 @@ export function createPostgresRecordedCreates(
   // statement, and one removed later only leaves the portable path in use.
   let journaled = false;
 
-  async function create<Row>(
-    query: Parameters<SqlExecutionAdapter["execute"]>[0],
+  async function write<Row>(
+    query: Statement,
     toRow: (row: Record<string, unknown>) => Row,
   ): Promise<Row | undefined> {
     const [replied] = await execution.execute<Record<string, unknown>>(query);
-    const reply = readRecordedCreateReply(requireDefined(replied));
+    const reply = readRecordedWriteReply(requireDefined(replied));
     if ("row" in reply) return toRow(reply.row);
     journaled = reply.journaled;
     return;
   }
 
   /**
-   * A create whose search or embedding storage is not ready, or refuses a
+   * A write whose search or embedding storage is not ready, or refuses a
    * value, declines: the transaction it then runs in reports that as it reports
    * everything else.
    */
-  async function createProjectedNode(
-    input: RecordedNodeCreateInput,
+  async function writeProjectedNode(
+    { params, projections }: RecordedNodeCreateInput | RecordedNodeUpdateInput,
+    statement: () => Statement,
   ): Promise<NodeRow | undefined> {
-    const { params, projections } = input;
+    if (projections.length === 0) return write(statement(), toNodeRow);
     try {
       await deps.contributions.assertNodeInsertProjections(
         params.graphId,
@@ -79,7 +83,7 @@ export function createPostgresRecordedCreates(
       throw error;
     }
     try {
-      return await create(statements.node(input, nowIso()), toNodeRow);
+      return await write(statement(), toNodeRow);
     } catch (error) {
       if (isRefusedStatementError(error)) return;
       throw error;
@@ -89,9 +93,11 @@ export function createPostgresRecordedCreates(
   return {
     isAvailable: () => !journaled,
     createNode: (input) =>
-      input.projections.length > 0 ?
-        createProjectedNode(input)
-      : create(statements.node(input, nowIso()), toNodeRow),
-    createEdge: (input) => create(statements.edge(input, nowIso()), toEdgeRow),
+      writeProjectedNode(input, () => statements.node(input, nowIso())),
+    createEdge: (input) => write(statements.edge(input, nowIso()), toEdgeRow),
+    reviseNode: (input) =>
+      writeProjectedNode(input, () => statements.nodeUpdate(input, nowIso())),
+    reviseEdge: (input) =>
+      write(statements.edgeUpdate(input, nowIso()), toEdgeRow),
   };
 }

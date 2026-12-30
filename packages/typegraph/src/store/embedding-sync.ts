@@ -166,6 +166,16 @@ export function resolveNodeEmbeddingProjectionTransitions(
   );
 }
 
+/** Whether a replacement of a node's props owes the removal of an embedding. */
+export function removesNodeEmbedding(
+  schema: z.ZodType,
+  props: Record<string, unknown>,
+): boolean {
+  return resolveNodeEmbeddingProjectionTransitions(schema, props).some(
+    (transition) => transition.action === "delete",
+  );
+}
+
 /**
  * Syncs embeddings after a node create or update operation.
  *

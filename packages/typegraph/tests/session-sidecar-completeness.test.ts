@@ -87,6 +87,7 @@ import {
   nodeClaimTransition,
   planNodeCreateClaims,
 } from "../src/store/claims/node-claims";
+import type { EdgeUpdateWork } from "../src/store/operations/edge-write-pipeline";
 import {
   executeWriteProgram,
   type HookedWritePlanContext,
@@ -285,6 +286,26 @@ function withCallCounts(backend: GraphBackend): Readonly<{
   };
 }
 
+function refuse(): Promise<never> {
+  return Promise.reject(new Error("not the write under test"));
+}
+
+/** A recorded autocommit that expects none but the given calls. */
+function recordingOnly(
+  root: GraphBackend,
+  expected: Partial<RecordedAutocommit>,
+): RecordedAutocommit {
+  return {
+    root,
+    isAvailable: () => true,
+    createNode: refuse,
+    createEdge: refuse,
+    reviseNode: refuse,
+    reviseEdge: refuse,
+    ...expected,
+  };
+}
+
 function writeContext(backend: GraphBackend): WritePlanContext {
   return {
     graph,
@@ -346,7 +367,7 @@ function claimFreeCreateWork(id: string): NodeCreateWork {
 }
 
 const HOOK_CONTEXT: OperationHookContext = {
-  operationId: "recorded-create",
+  operationId: "recorded-write",
   graphId: GRAPH_ID,
   startedAt: new Date(0),
   operation: "create",
@@ -490,7 +511,11 @@ const EDGE_PLAN = edgeWritePlan(undefined);
  * The methods whose one statement carries the sidecars itself, so none is a
  * member call. Their own tests below check what they hand it and refuse.
  */
-type SelfRecordingMethod = "createRecordedNode" | "createRecordedEdge";
+type SelfRecordingMethod =
+  | "createRecordedNode"
+  | "createRecordedEdge"
+  | "reviseRecordedNode"
+  | "reviseRecordedEdge";
 
 /**
  * Exhaustive over the session by type: a method with no case here does not
@@ -1027,6 +1052,68 @@ describe("write session sidecar completeness", () => {
   );
 
   it.each([
+    ["an open transaction", {}, "managed"],
+    ["a window", { validTo: "2999-01-01T00:00:00.000Z" }, "autocommit"],
+    [
+      "a claim",
+      { claims: edgeInsertWork("recorded-edge", "a", "b").claims },
+      "autocommit",
+    ],
+  ] as const)(
+    "refuses a self-recording edge update given %s",
+    async (_owed, owed, boundary) => {
+      const { backend: raw } = createLocalSqliteBackend();
+      try {
+        await createStoreWithSchema(graph, raw);
+        for (const id of ["a", "b"]) await seed(raw, id);
+        const { params } = edgeInsertWork("recorded-edge", "a", "b");
+        const row = await raw.insertEdge(params);
+        const sent: unknown[] = [];
+        const autocommit = recordingOnly(raw, {
+          reviseEdge: (update) => {
+            sent.push(update);
+            return Promise.resolve(undefined);
+          },
+        });
+        const context: HookedWritePlanContext = {
+          ...writeContext(raw),
+          withOperationHooks: (_hook, run) => run(),
+        };
+        const props = { note: "revised" };
+        const update = (
+          stated: Partial<EdgeUpdateWork>,
+          kind: "autocommit" | "managed",
+        ): Promise<unknown> =>
+          executeWriteProgram(
+            context,
+            kind === "managed" ?
+              { kind, entry: raw, opContext: undefined }
+            : { kind, entry: raw, transactional: raw, opContext: HOOK_CONTEXT },
+            EDGE_PLAN,
+            ({ session }) =>
+              session.reviseRecordedEdge(
+                { id: row.id, props, claims: [], ...stated },
+                row,
+                { expectedVersion: 1, graphId: GRAPH_ID },
+                autocommit,
+              ),
+            undefined,
+          );
+
+        await expect(update(owed, boundary)).rejects.toBeInstanceOf(
+          CompilerInvariantError,
+        );
+        expect(sent).toEqual([]);
+
+        await update({}, "autocommit");
+        expect(sent).toEqual([{ existing: row, props }]);
+      } finally {
+        await raw.close();
+      }
+    },
+  );
+
+  it.each([
     ["a claim", true, "autocommit"],
     ["an open transaction", false, "managed"],
   ] as const)(
@@ -1036,15 +1123,12 @@ describe("write session sidecar completeness", () => {
       try {
         await createStoreWithSchema(graph, raw);
         const created: string[] = [];
-        const autocommit: RecordedAutocommit = {
-          root: raw,
-          isAvailable: () => true,
-          createNode: () => Promise.reject(new Error("not a node")),
+        const autocommit = recordingOnly(raw, {
           createEdge: (params) => {
             created.push(params.id);
             return Promise.resolve(undefined);
           },
-        };
+        });
         const context: HookedWritePlanContext = {
           ...writeContext(raw),
           withOperationHooks: (_hook, run) => run(),
@@ -1104,16 +1188,13 @@ describe("write session sidecar completeness", () => {
         await createStoreWithSchema(graph, raw);
         const created: string[] = [];
         const projected: string[] = [];
-        const autocommit: RecordedAutocommit = {
-          root: raw,
-          isAvailable: () => true,
+        const autocommit = recordingOnly(raw, {
           createNode: (params, _fence, _claim, projections) => {
             created.push(params.id);
             projected.push(...projections.map(({ kind }) => kind));
             return Promise.resolve(raw.insertNode(params));
           },
-          createEdge: () => Promise.reject(new Error("not an edge")),
-        };
+        });
         const context: HookedWritePlanContext = {
           ...writeContext(raw),
           withOperationHooks: (_hook, run) => run(),
@@ -1159,6 +1240,73 @@ describe("write session sidecar completeness", () => {
       }
     },
   );
+
+  it("hands a self-recording update what it owes, and declines what it cannot carry", async () => {
+    const { backend: raw } = createLocalSqliteBackend();
+    try {
+      await createStoreWithSchema(graph, raw);
+      const { row } = await seed(raw, "recorded-update");
+      const sent: (readonly string[])[] = [];
+      const autocommit = recordingOnly(raw, {
+        reviseNode: (params, _fence, projections) => {
+          expect(params).toMatchObject({
+            expectedVersion: row.version,
+            expectedProps: rowPropsToJsonText(row.props),
+          });
+          sent.push(projections.map(({ kind }) => kind).toSorted());
+          return Promise.resolve(row);
+        },
+      });
+      const context: HookedWritePlanContext = {
+        ...writeContext(raw),
+        withOperationHooks: (_hook, run) => run(),
+      };
+      const update = (
+        changes: Record<string, unknown>,
+        kind: "autocommit" | "managed" = "autocommit",
+        stated: Readonly<{ validTo?: string }> = {},
+      ): Promise<unknown> =>
+        executeWriteProgram(
+          context,
+          kind === "managed" ?
+            { kind, entry: raw, opContext: undefined }
+          : { kind, entry: raw, transactional: raw, opContext: HOOK_CONTEXT },
+          NODE_PLAN,
+          ({ session }) =>
+            session.reviseRecordedNode(
+              {
+                existing: liveRow(row),
+                schema,
+                claimTransition: nodeClaimTransition(
+                  row,
+                  rowPropsToObject(row.props),
+                  { ...documentProps("recorded-update"), ...changes },
+                  uniqueConstraints,
+                ),
+                ...stated,
+              },
+              { expectedVersion: 1, graphId: GRAPH_ID },
+              autocommit,
+            ),
+          undefined,
+        );
+
+      await expect(update({}, "managed")).rejects.toBeInstanceOf(
+        CompilerInvariantError,
+      );
+      await expect(
+        update({}, "autocommit", { validTo: "2999-01-01T00:00:00.000Z" }),
+      ).rejects.toBeInstanceOf(CompilerInvariantError);
+      expect(await update({ email: "moved@example.com" })).toBeUndefined();
+      expect(await update({ vector: undefined })).toBeUndefined();
+      expect(sent).toEqual([]);
+
+      expect(await update({ title: "revised" })).toEqual(row);
+      expect(sent).toEqual([["embedding", "fulltext"]]);
+    } finally {
+      await raw.close();
+    }
+  });
 
   for (const [method, testCase] of Object.entries(CASES)) {
     it(`${method} applies every sidecar its row work obliges`, async () => {

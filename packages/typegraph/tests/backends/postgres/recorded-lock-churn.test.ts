@@ -28,7 +28,6 @@ import {
 } from "../../../src";
 import { generatePostgresMigrationSQL } from "../../../src/backend/drizzle/ddl";
 import { createPostgresBackend } from "../../../src/backend/postgres";
-import { requireDefined } from "../../../src/utils/presence";
 import { provisionPostgresTestDatabase } from "../../postgres-test-database";
 
 const TEST_DATABASE_URL = await provisionPostgresTestDatabase(import.meta.url);
@@ -263,22 +262,28 @@ describe("recorded graph-write advisory lock churn", () => {
     });
     expect(graphWriteLockCount(statements)).toBe(1);
 
+    // An update that states a bound: one of props alone needs no transaction.
+    const validTo = "2999-01-01T00:00:00.000Z";
+    const updateInTransaction = (id: string, name: string) =>
+      store.nodes.Person.update(
+        asNodeId<typeof Person>(id),
+        { name },
+        { validTo },
+      );
+
     // --- Single managed write: the combined schema/graph fence seeds the
     //     capture delegate's memo, so the row wrapper does not issue a second
     //     advisory-lock statement. This is asserted at the driver trace, not
     //     inferred from backend-member calls. ---
     statements.length = 0;
-    const [first, second, third] = ["txn-0", "txn-1", "txn-2"].map((id) =>
-      asNodeId<typeof Person>(id),
-    );
-    await store.nodes.Person.update(requireDefined(first), { name: "solo" });
+    await updateInTransaction("txn-0", "solo");
     expect(graphWriteLockCount(statements)).toBe(1);
 
     // --- The memo must not leak across transactions: a second operation
     //     opens a new transaction and MUST re-acquire. ---
     statements.length = 0;
-    await store.nodes.Person.update(requireDefined(second), { name: "solo-2" });
-    await store.nodes.Person.update(requireDefined(third), { name: "solo-3" });
+    await updateInTransaction("txn-1", "solo-2");
+    await updateInTransaction("txn-2", "solo-3");
     expect(graphWriteLockCount(statements)).toBe(2);
 
     // --- Concurrent same-transaction writers coalesce: the memo is
