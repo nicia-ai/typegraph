@@ -44,7 +44,13 @@ const modules = {
 };
 const config = readFileSync(path.join(specs, "NodeDelete.cfg"), "utf8");
 
-const INVARIANTS = ["NoDanglingEdge", "AbsentIsNoOp", "ClosedIsNoOp"] as const;
+const INVARIANTS = [
+  "NoDanglingEdge",
+  "AbsentIsNoOp",
+  "ClosedIsNoOp",
+  "HistoryIsCurrent",
+  "DeletionIsRecordedOnce",
+] as const;
 
 /** Each mutant with the invariant that must catch it on its own. */
 const MUTANTS = [
@@ -54,6 +60,9 @@ const MUTANTS = [
   ["no-row-lock", "NoDanglingEdge"],
   ["edge-does-not-wait", "NoDanglingEdge"],
   ["trusts-the-time", "ClosedIsNoOp"],
+  ["records-nothing", "HistoryIsCurrent"],
+  ["records-a-refusal", "HistoryIsCurrent"],
+  ["records-by-the-time", "DeletionIsRecordedOnce"],
 ] as const;
 
 describe("NodeDelete", () => {
