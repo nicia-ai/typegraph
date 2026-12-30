@@ -292,6 +292,8 @@ import {
   AutocommitWriteRequiresTransaction,
   canFuseSchemaFenceInFirstWrite,
   isAutocommitSingleStatementWrite,
+  type NodeAutocommitSingleStatementCandidate,
+  recordedAutocommitForNodeBatchCreate,
   recordedAutocommitForNodeCreate,
   recordedAutocommitForNodeUpdate,
 } from "./autocommit-single-statement";
@@ -6045,6 +6047,34 @@ function assertCreateBoundary<G extends GraphDef>(
     assertAtomicNodeMutation(ctx, "reopen", first.kind, false);
 }
 
+/** What decides whether a create of `kind` may commit itself, if it is declared. */
+function nodeAutocommitCandidate<G extends GraphDef>(
+  ctx: NodeOperationContext<G>,
+  backend: StatementBackend,
+  kind: string,
+  idGenerated: boolean,
+): NodeAutocommitSingleStatementCandidate | undefined {
+  if (!hasOwnKey(ctx.graph.nodes, kind)) return undefined;
+  const registration = getNodeRegistration(ctx.graph, kind);
+  return {
+    backend,
+    schemaVersion: ctx.schemaVersion,
+    historyEnabled: ctx.historyEnabled,
+    revisionTrackingEnabled: ctx.revisionTrackingEnabled,
+    identityEnabled: ctx.identity !== undefined,
+    idGenerated,
+    kindRegistered: true,
+    uniqueConstraintCount: registration.unique?.length ?? 0,
+    uniqueClaimsAreLocal: (registration.unique ?? []).every((constraint) =>
+      uniquenessProbeKinds(kind, constraint.scope, ctx.registry).every(
+        (probeKind) => probeKind === kind,
+      ),
+    ),
+    disjointKindCount: ctx.registry.getDisjointKinds(kind).length,
+    schema: registration.type.schema,
+  };
+}
+
 async function executeNodeCreateInternal<G extends GraphDef>(
   ctx: NodeOperationContext<G>,
   input: CreateNodeInput,
@@ -6065,31 +6095,12 @@ async function executeNodeCreateInternal<G extends GraphDef>(
   );
   const opContext = ctx.createOperationContext("create", "node", kind, id);
   const shouldReturnRow = options?.returnRow ?? true;
-  const registeredKind =
-    hasOwnKey(ctx.graph.nodes, kind) ?
-      getNodeRegistration(ctx.graph, kind)
-    : undefined;
-  const candidate =
-    registeredKind === undefined ? undefined : (
-      ({
-        backend,
-        schemaVersion: ctx.schemaVersion,
-        historyEnabled: ctx.historyEnabled,
-        revisionTrackingEnabled: ctx.revisionTrackingEnabled,
-        identityEnabled: ctx.identity !== undefined,
-        idGenerated: input.id === undefined,
-        kindRegistered: true,
-        uniqueConstraintCount: registeredKind.unique?.length ?? 0,
-        uniqueClaimsAreLocal: (registeredKind.unique ?? []).every(
-          (constraint) =>
-            uniquenessProbeKinds(kind, constraint.scope, ctx.registry).every(
-              (probeKind) => probeKind === kind,
-            ),
-        ),
-        disjointKindCount: ctx.registry.getDisjointKinds(kind).length,
-        schema: registeredKind.type.schema,
-      } as const)
-    );
+  const candidate = nodeAutocommitCandidate(
+    ctx,
+    backend,
+    kind,
+    input.id === undefined,
+  );
   const schemaFenceInFirstWrite =
     candidate !== undefined &&
     canFuseSchemaFenceInFirstWrite({ kind: "node", candidate });
@@ -6573,6 +6584,67 @@ export async function executeNodeCreateNoReturn<G extends GraphDef>(
   await executeNodeCreateInternal(ctx, input, entry, { returnRow: false });
 }
 
+function repeatsNodeReference(inputs: readonly CreateNodeInput[]): boolean {
+  const seen = new Set<string>();
+  for (const { kind, id } of inputs) {
+    if (id === undefined) continue;
+    const key = nodeRefKey({ kind, id });
+    if (seen.has(key)) return true;
+    seen.add(key);
+  }
+  return false;
+}
+
+/**
+ * Creates a history store's batch and its history in one statement that commits
+ * itself, and returns the rows in the order of `inputs`. It returns nothing,
+ * having written nothing, where the statement does not carry the batch or
+ * declined it. The batch then runs in a transaction, which decides from what is
+ * current.
+ */
+async function createRecordedNodeBatch<G extends GraphDef>(
+  ctx: NodeOperationContext<G>,
+  inputs: readonly CreateNodeInput[],
+  compositionWorks: readonly (CompositionCreateWork | undefined)[],
+  entry: OperationEntry,
+  options?: NodeCreateInternalOptions,
+): Promise<readonly BackendNodeRow[] | undefined> {
+  if (
+    !ctx.historyEnabled ||
+    compositionWorks.some((work) => work !== undefined) ||
+    // The transaction reports a repeated id, or an earlier one that is taken.
+    repeatsNodeReference(inputs)
+  )
+    return undefined;
+  const backend = operationEntryBackend(entry);
+  const candidates: NodeAutocommitSingleStatementCandidate[] = [];
+  for (const kind of new Set(inputs.map((input) => input.kind))) {
+    // Whether an id is generated matters only to a kind with search or
+    // embedding rows, which no batch carries.
+    const candidate = nodeAutocommitCandidate(ctx, backend, kind, false);
+    if (candidate === undefined) return undefined;
+    candidates.push(candidate);
+  }
+  const autocommit = recordedAutocommitForNodeBatchCreate(candidates);
+  if (autocommit === undefined) return undefined;
+  const preparedCreates = await prepareAtomicBatchCreates(
+    ctx,
+    inputs,
+    backend,
+    options,
+  );
+  const rows = await autocommit.createNodes(
+    preparedCreates.map((prepared) => prepared.insertParams),
+    {
+      graphId: ctx.graphId,
+      expectedVersion: requireDefined(ctx.schemaVersion),
+    },
+  );
+  if (rows === undefined) return undefined;
+  memoizeLeasedSchemaFence(ctx, entry);
+  return restoreAtomicNodeBatchRows(ctx.graphId, preparedCreates, rows);
+}
+
 /**
  * Executes batched node creates without returning inserted node payloads.
  *
@@ -6650,6 +6722,14 @@ export async function executeNodeCreateNoReturnBatch<G extends GraphDef>(
       return;
     }
   }
+
+  const recorded = await createRecordedNodeBatch(
+    ctx,
+    inputs,
+    compositionWorks,
+    entry,
+  );
+  if (recorded !== undefined) return;
 
   await runWritePlan(
     nodeWritePlanContext(ctx),
@@ -6830,6 +6910,18 @@ export async function executeNodeCreateBatch<G extends GraphDef>(
       ).map((row) => rowToNode(row));
     }
   }
+
+  const recorded =
+    pairedUpdates.length > 0 ?
+      undefined
+    : await createRecordedNodeBatch(
+        ctx,
+        inputs,
+        compositionWorks,
+        entry,
+        options,
+      );
+  if (recorded !== undefined) return recorded.map((row) => rowToNode(row));
 
   return runWritePlan(
     nodeWritePlanContext(ctx),

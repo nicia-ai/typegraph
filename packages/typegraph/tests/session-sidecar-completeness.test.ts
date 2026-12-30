@@ -299,6 +299,7 @@ function recordingOnly(
     root,
     isAvailable: () => true,
     createNode: refuse,
+    createNodes: refuse,
     createEdge: refuse,
     reviseNode: refuse,
     reviseEdge: refuse,

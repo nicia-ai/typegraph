@@ -1721,7 +1721,7 @@ export type RecordedWritePrograms = (
 
 function writeShapeKey(writes: RecordedWriteShape): string {
   const counts =
-    writes.entity === "edge" ? []
+    writes.entity === "edge" || writes.action === "createBatch" ? []
     : writes.action === "create" ? [writes.claims, writes.projections]
     : [writes.projections];
   return [writes.action, writes.entity, ...counts].join(":");

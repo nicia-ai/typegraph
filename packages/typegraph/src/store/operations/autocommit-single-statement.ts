@@ -221,6 +221,24 @@ export function recordedAutocommitForNodeCreate(
   return isOneStatement ? autocommit : undefined;
 }
 
+/**
+ * {@link recordedAutocommitForNodeCreate} for a batch, one candidate for each
+ * kind in it. Its statement carries neither a uniqueness claim nor search and
+ * embedding rows.
+ */
+export function recordedAutocommitForNodeBatchCreate(
+  candidates: readonly NodeAutocommitSingleStatementCandidate[],
+): RecordedAutocommit | undefined {
+  let autocommit: RecordedAutocommit | undefined;
+  for (const candidate of candidates) {
+    if (candidate.uniqueConstraintCount > 0 || ownsProjections(candidate))
+      return undefined;
+    autocommit = recordedAutocommitForNodeCreate(candidate);
+    if (autocommit === undefined) return undefined;
+  }
+  return autocommit;
+}
+
 export type NodeUpdateAutocommitCandidate = Pick<
   NodeAutocommitSingleStatementCandidate,
   "backend" | "schemaVersion" | "historyEnabled" | "schema"

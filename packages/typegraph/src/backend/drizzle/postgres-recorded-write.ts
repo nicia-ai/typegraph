@@ -56,9 +56,17 @@ export function createPostgresRecordedWrites(
     query: Statement,
     toRow: (row: Record<string, unknown>) => Row,
   ): Promise<Row | undefined> {
-    const [replied] = await execution.execute<Record<string, unknown>>(query);
-    const reply = readRecordedWriteReply(requireDefined(replied));
-    if ("row" in reply) return toRow(reply.row);
+    const rows = await writeAll(query, toRow);
+    return rows?.[0];
+  }
+
+  async function writeAll<Row>(
+    query: Statement,
+    toRow: (row: Record<string, unknown>) => Row,
+  ): Promise<readonly Row[] | undefined> {
+    const replied = await execution.execute<Record<string, unknown>>(query);
+    const reply = readRecordedWriteReply(requireDefined(replied[0]));
+    if ("row" in reply) return replied.map((row) => toRow(row));
     journaled = reply.journaled;
     return;
   }
@@ -94,6 +102,12 @@ export function createPostgresRecordedWrites(
     isAvailable: () => !journaled,
     createNode: (input) =>
       writeProjectedNode(input, () => statements.node(input, nowIso())),
+    async createNodes(input) {
+      const statement = statements.nodes(input, nowIso());
+      return statement === undefined ? undefined : (
+          writeAll(statement, toNodeRow)
+        );
+    },
     createEdge: (input) => write(statements.edge(input, nowIso()), toEdgeRow),
     reviseNode: (input) =>
       writeProjectedNode(input, () => statements.nodeUpdate(input, nowIso())),

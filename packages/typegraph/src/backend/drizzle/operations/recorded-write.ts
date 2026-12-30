@@ -11,10 +11,12 @@ import {
   sql as portableSql,
   type SqlFragment,
 } from "../../../query/sql-fragment";
+import { fitsOneStatement, jsonRow, jsonRows } from "../../../utils/json-rows";
 import { requireDefined } from "../../../utils/presence";
 import {
   type RecordedEdgeCreateInput,
   type RecordedEdgeUpdateInput,
+  type RecordedNodeBatchCreateInput,
   type RecordedNodeCreateInput,
   type RecordedNodeUpdateInput,
   type RecordedWriteClaimRelations,
@@ -44,7 +46,9 @@ import {
 } from "./node-projections";
 import {
   buildInsertNodeIfAbsentFromRelation,
+  buildInsertNodesIfAbsentFromRelation,
   buildUpdateNode,
+  nodeInsertRow,
   nodeInsertValues,
   nodeUpdateShape,
 } from "./nodes";
@@ -113,7 +117,7 @@ function sqlText(value: string): string {
 /** In the reply of a write that wrote nothing: whether the trigger is on. */
 const JOURNALED_COLUMN = "declined_journaled";
 
-/** What a write's one row says: the row it wrote, or why it declined. */
+/** What a row of a write's reply says: a row it wrote, or why it declined. */
 export function readRecordedWriteReply(
   reply: Record<string, unknown>,
 ):
@@ -289,6 +293,11 @@ function buildRecordedWrite(
 
 export type RecordedWriteStatements = Readonly<{
   node: (input: RecordedNodeCreateInput, timestamp: string) => SQL;
+  /** `undefined` for rows of too much text ({@link fitsOneStatement}). */
+  nodes: (
+    input: RecordedNodeBatchCreateInput,
+    timestamp: string,
+  ) => SQL | undefined;
   edge: (input: RecordedEdgeCreateInput, timestamp: string) => SQL;
   nodeUpdate: (input: RecordedNodeUpdateInput, timestamp: string) => SQL;
   edgeUpdate: (input: RecordedEdgeUpdateInput, timestamp: string) => SQL;
@@ -383,6 +392,38 @@ export function createRecordedWriteStatements(
             ),
             values,
             projections,
+          ),
+      );
+    },
+    nodes({ creates, schemaFence, program }, timestamp) {
+      const rows = creates.map(({ params, historyId }) =>
+        jsonRow([
+          ["history_id", historyId],
+          ...nodeInsertRow(params, timestamp),
+        ]),
+      );
+      if (!fitsOneStatement(rows)) return;
+      const batch = requireDefined(program.batch);
+      return bindFields(
+        program.key,
+        {
+          ...program.constants,
+          rows: jsonRows(rows),
+          timestamp,
+          schemaGraphId: schemaFence.graphId,
+          schemaVersion: schemaFence.expectedVersion,
+        },
+        (values: NamedValues) =>
+          buildRecordedWrite(
+            tables,
+            "node",
+            program,
+            buildInsertNodesIfAbsentFromRelation(
+              tables,
+              batch,
+              program.admission,
+            ),
+            values,
           ),
       );
     },

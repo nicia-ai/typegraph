@@ -1,6 +1,6 @@
 /**
- * A create or an update of a node or an edge, or an edge's soft delete, that
- * commits itself and its history in one statement.
+ * A create or an update of a node or an edge, a batch of node creates, or an
+ * edge's soft delete, that commits itself and its history in one statement.
  *
  * The Store owns what a recorded commit writes and which locks it takes; the
  * backend owns the write of the row. The Store hands its half over as a
@@ -82,6 +82,12 @@ export type RecordedWriteProgram = Readonly<{
   admission: string;
   /** What the backend names the relation holding the row it wrote. */
   written: string;
+  /**
+   * The relation of `before` with the rows of a batch of creates, over the
+   * columns of a history row, `history_id` among them. It reads them from the
+   * placeholder `rows`, the text of a JSON array.
+   */
+  batch: string | undefined;
   /** Present in the program of a create that owes a uniqueness claim. */
   claim: RecordedWriteClaimRelations | undefined;
   /** Present in the program of a write that owes projections. */
@@ -107,6 +113,14 @@ export type RecordedNodeCreateInput = Readonly<{
   claim: RecordedNodeCreateClaim | undefined;
   /** As many as `program.projections` names. The id must be a generated one. */
   projections: readonly NodeInsertProjection[];
+  program: RecordedWriteProgram;
+}>;
+
+/** Creates under one revision, all of which are written or none. */
+export type RecordedNodeBatchCreateInput = Readonly<{
+  /** One or more, no two with one kind and id. */
+  creates: readonly Readonly<{ params: InsertNodeParams; historyId: string }>[];
+  schemaFence: SchemaWriteFenceParams;
   program: RecordedWriteProgram;
 }>;
 
@@ -152,6 +166,10 @@ export type RecordedWriteExecutor = Readonly<{
   isAvailable: () => boolean;
   /** These resolve to no row exactly when the statement declined, writing nothing. */
   createNode: (input: RecordedNodeCreateInput) => Promise<NodeRow | undefined>;
+  /** The rows in any order. */
+  createNodes: (
+    input: RecordedNodeBatchCreateInput,
+  ) => Promise<readonly NodeRow[] | undefined>;
   createEdge: (input: RecordedEdgeCreateInput) => Promise<EdgeRow | undefined>;
   reviseNode: (input: RecordedNodeUpdateInput) => Promise<NodeRow | undefined>;
   reviseEdge: (input: RecordedEdgeUpdateInput) => Promise<EdgeRow | undefined>;

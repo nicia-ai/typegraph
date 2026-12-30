@@ -20,7 +20,6 @@ import { renderSql, sql, type SqlFragment } from "../../src/query/sql-fragment";
 import {
   clockAdvanceStatement,
   closeIntervalsStatement,
-  COMMIT_ROWS_TEXT_MAX,
   openIntervalsStatement,
   recordedCommitStatement,
   retainAnchorStatement,
@@ -29,6 +28,7 @@ import {
   RECORDED_NODES,
   recordedImage,
 } from "../../src/store/recorded-capture/relations";
+import { JSON_ROWS_TEXT_MAX } from "../../src/utils/json-rows";
 import type * as LruModule from "../../src/utils/lru";
 import { requireDefined } from "../../src/utils/presence";
 
@@ -216,7 +216,7 @@ describe("recorded commit statement", () => {
   });
 
   it("declines rows of more text than it may carry", () => {
-    const half = `"${"x".repeat(COMMIT_ROWS_TEXT_MAX / 2)}"`;
+    const half = `"${"x".repeat(JSON_ROWS_TEXT_MAX / 2)}"`;
     expect(commitOf([image({ props: half })])).toBeDefined();
     expect(commitOf([image({ props: half }), image({ props: half })])).toBe(
       undefined,
