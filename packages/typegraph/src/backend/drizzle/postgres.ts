@@ -3827,6 +3827,8 @@ function buildPostgresEngineProfileInternal(
       tables,
       compile: compileStatement,
       execution,
+      maxBindParameters:
+        declaredCapabilities.maxBindParameters ?? POSTGRES_MAX_BIND_PARAMETERS,
       contributions,
       projections: {
         fulltextTableName: tables.fulltextTableName,

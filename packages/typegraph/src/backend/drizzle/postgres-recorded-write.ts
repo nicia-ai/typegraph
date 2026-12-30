@@ -36,6 +36,8 @@ export function createPostgresRecordedWrites(
     tables: Tables;
     compile: StatementCompiler;
     execution: SqlExecutionAdapter;
+    /** The most bind parameters one statement may carry. */
+    maxBindParameters: number;
     /** The lock an edge takes on its endpoints. */
     endpointLock: RowLockClause;
     /** The lock a delete takes on its nodes. */
@@ -119,19 +121,23 @@ export function createPostgresRecordedWrites(
   const programs = createAtomicSqlProgramExecutor(execution);
 
   /**
-   * A refused restriction declines as well. The transaction then finds the edge
+   * A delete of more ids than one statement may bind declines, and is split in
+   * the transaction. A refused restriction declines as well. The transaction then finds the edge
    * and names it, or finds that the time was another writer's.
    */
   async function deleteNodes(
     input: RecordedNodeDeleteInput,
   ): Promise<number | undefined> {
     if (programs === undefined) return undefined;
-    const { tombstone, completion } = buildRecordedNodeDelete(
-      tables,
-      deleteLock,
-      input,
-      nowIso(),
-    );
+    const built = buildRecordedNodeDelete(tables, deleteLock, input, nowIso());
+    const tombstone = execution.compile(built.tombstone);
+    const completion = execution.compile(built.completion);
+    if (
+      [tombstone, completion].some(
+        ({ params }) => params.length > deps.maxBindParameters,
+      )
+    )
+      return undefined;
     try {
       const reply = await programs.execute<
         RecordedNodeTombstoneReply | "completed",
@@ -139,13 +145,13 @@ export function createPostgresRecordedWrites(
       >({
         slots: [
           {
-            statement: execution.compile(tombstone),
+            statement: tombstone,
             cardinality: "one",
             decode: ([row]) =>
               requireDefined(row) as RecordedNodeTombstoneReply,
           },
           {
-            statement: execution.compile(completion),
+            statement: completion,
             cardinality: "one",
             decode: () => "completed" as const,
           },

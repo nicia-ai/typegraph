@@ -32,7 +32,7 @@
       "files": {
         "src/backend/capabilities/node-row-lock-plan.ts": "2d456f4c54df8e4434fe0bdafec675feb5bb5308a00ea39dea30a89dd373d3bd",
         "src/backend/drizzle/contribution-materializations.ts": "b992e6c78e1378ec46822f0f8912825dabe61c33a273210bb05e8f8d7b6769b1",
-        "src/backend/drizzle/operation-backend-core.ts": "011065d3d6182de022ea33f7f0eb5f79a5b814ba1ff2ce8637ad9c9df8c7c9fc",
+        "src/backend/drizzle/operation-backend-core.ts": "f1d46918aba9c79a527dca199f815bc729d733253f3c4e961d53cda37e8e809c",
         "src/backend/drizzle/operations/atomic-node-claims.ts": "321d31d1942d89722d82cb8cba875240dd7fada09fb74a9499eb15a7590996ff",
         "src/backend/drizzle/operations/edges.ts": "7ac89a3946c6fd731440f7c404a57d78dbf34a363f7667adf5f6c0170bcb955a",
         "src/backend/drizzle/operations/node-projections.ts": "1fa31701778e1d4bb4c24b0b41c80f00a22e33fc4f827fe732ca6fc41faac429",
@@ -59,14 +59,14 @@
     "NodeDelete": {
       "files": {
         "src/backend/capabilities/node-row-lock-plan.ts": "2d456f4c54df8e4434fe0bdafec675feb5bb5308a00ea39dea30a89dd373d3bd",
-        "src/backend/drizzle/operations/node-delete-program.ts": "c66cdc62db3a24817a986c0437537f5863bd7f1fb02343c623c83db85fbd06dc"
+        "src/backend/drizzle/operations/node-delete-program.ts": "542b38730da6397f50ab25f7b24d432e171fcb72d0126b2b153ab87a77918c89"
       }
     },
     "RecordedAutocommit": {
       "files": {
         "src/backend/capabilities/recorded-write.ts": "6ce391519bd3ba413312ffb7191ef95008d014a6622431802630bd4589145a1d",
         "src/backend/drizzle/operations/recorded-write.ts": "31259993c2e67bebb6166de7253fd6085dfd522e0a5b355a5227e6d82b4f7deb",
-        "src/backend/drizzle/postgres-recorded-write.ts": "ea63af636361c792edfaa4efde9613a3fae25be576937eca688910f0143ec202",
+        "src/backend/drizzle/postgres-recorded-write.ts": "c9eac636658533631aaf131662ab5e3c79bcc000055d7e4bb3ffae299fa3483d",
         "src/store/recorded-capture/autocommit.ts": "8fcb6b2ce8a9377d2b5fc091227de10d6ee2233d61497a8486d7c521156bd4e3",
         "src/store/recorded-capture/clock.ts": "29ab390163f547c00549c374dfe586be419c3a87b7c5c35c54559f503ed8e3dd",
         "src/store/recorded-capture/commit-statements.ts": "5d36c8069c238b6b668e07d91092e5181994b00f46a10ee9b91a0878a4bbca26"
@@ -76,7 +76,7 @@
       "files": {
         "src/backend/capabilities/recorded-write.ts": "6ce391519bd3ba413312ffb7191ef95008d014a6622431802630bd4589145a1d",
         "src/backend/drizzle/operations/recorded-write.ts": "31259993c2e67bebb6166de7253fd6085dfd522e0a5b355a5227e6d82b4f7deb",
-        "src/backend/drizzle/postgres-recorded-write.ts": "ea63af636361c792edfaa4efde9613a3fae25be576937eca688910f0143ec202",
+        "src/backend/drizzle/postgres-recorded-write.ts": "c9eac636658533631aaf131662ab5e3c79bcc000055d7e4bb3ffae299fa3483d",
         "src/store/operations/autocommit-single-statement.ts": "d54f688626434e843c3b17ee0462f11f7f05f05e3405255e2c552fbcb95b91af",
         "src/store/operations/node-row-precondition.ts": "8038b26f8723f160a31d69fd5d00e3026921c5fbf9d96e5dfd2cd0cde05c6cce",
         "src/store/recorded-capture/autocommit.ts": "8fcb6b2ce8a9377d2b5fc091227de10d6ee2233d61497a8486d7c521156bd4e3",

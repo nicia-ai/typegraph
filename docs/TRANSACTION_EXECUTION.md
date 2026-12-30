@@ -232,8 +232,9 @@ Both fall when a fact is produced by the statement that already runs, never by s
   that was committed while it waited. The second statement finds the nodes by their deletion time, which a node closed
   by another writer in the same millisecond shares, so it leaves out a node whose open interval says already that it
   is deleted. It carries the kinds a delete program carries without history: `restrict`, without search fields,
-  embeddings or composition, on a graph without Operational Identity. A refusal runs again in a transaction, which
-  names the edges. `NodeDelete.tla` specifies it.
+  embeddings or composition, on a graph without Operational Identity. A delete that needs more bind parameters than
+  the backend allows is split in the ordinary transaction instead. A refusal runs again in a transaction, which names
+  the edges. `NodeDelete.tla` specifies it.
 - **An atomic program** sends its write, its postimage assertion and its read of the rows as one statement
   where the engine can place a write inside a `WITH` (`operations/fused-program-statements.ts`). A program of
   one statement needs no `BEGIN` and `COMMIT`: the engine already applies it completely or not at all. A write

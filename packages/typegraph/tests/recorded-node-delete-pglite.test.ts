@@ -5,18 +5,21 @@
  * one database, each on a graph of its own, and their outcomes and everything
  * they store are compared.
  */
+import { drizzle } from "drizzle-orm/pglite";
 import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 
 import {
   asNodeId,
+  createStoreWithSchema,
   defineEdge,
   defineGraph,
   defineNode,
   searchable,
   type Store,
 } from "../src";
+import { createPostgresBackend } from "../src/backend/drizzle/postgres";
 import { requireDefined } from "../src/utils/presence";
 import { propertyRuns } from "./property/run-budget";
 import {
@@ -324,6 +327,33 @@ describe("recorded node delete", () => {
       expect(sent.transactions).toBe(1);
       expect(sent.inTransactions).toHaveLength(2);
       expect(await tags.count()).toBe(0);
+    }
+  });
+
+  it("splits a delete that needs more bind parameters than are allowed", async () => {
+    const { client, traffic } = paths;
+    const backend = createPostgresBackend(drizzle(client), {
+      capabilities: { maxBindParameters: 100 },
+      vector: false,
+    });
+    const [store] = await createStoreWithSchema(fusedGraph, backend, {
+      history: true,
+    });
+    const posts = store.nodes.Post;
+    for (const [size, fits] of [
+      [2, true],
+      [60, false],
+    ] as const) {
+      const created = await posts.bulkCreate(
+        Array.from({ length: size }, () => ({ props: { title: "post" } })),
+      );
+      const sent = await traffic(() =>
+        posts.bulkDelete(created.map(({ id }) => id)),
+      );
+      expect(
+        sent.inTransactions.some((text) => text.includes(COMPLETION)),
+      ).toBe(fits);
+      expect(await posts.count()).toBe(0);
     }
   });
 

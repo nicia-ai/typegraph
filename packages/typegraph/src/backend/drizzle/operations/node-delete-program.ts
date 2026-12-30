@@ -102,6 +102,11 @@ export function buildTombstoneOf(
   `;
 }
 
+/** Bind parameters {@link buildNodeDeleteRestriction} uses beside its ids. */
+export const NODE_DELETE_RESTRICTION_FIXED_PARAM_COUNT = 7;
+/** Times {@link buildNodeDeleteRestriction} binds each id. */
+export const NODE_DELETE_RESTRICTION_PARAMS_PER_ID = 3;
+
 /**
  * Refuses the program when a live edge names a node it tombstoned, by assigning
  * NULL to the NOT NULL props column, which aborts everything before it. The
