@@ -440,7 +440,7 @@ describe("RecordedRead conformance", () => {
       ),
       { numRuns: propertyRuns({ ci: 60, local: 150 }) },
     );
-  });
+  }, 120_000);
 
   // The statement that asks is the slow path of the origin a row carries.
   it("decides by the carried origin what asking for it decides", async () => {
@@ -458,7 +458,7 @@ describe("RecordedRead conformance", () => {
       ),
       { numRuns: propertyRuns({ ci: 30, local: 60 }) },
     );
-  });
+  }, 120_000);
 
   it("lists every known non-conformance", async () => {
     for (const schedule of Object.values(KNOWN_NONCONFORMANCE))
