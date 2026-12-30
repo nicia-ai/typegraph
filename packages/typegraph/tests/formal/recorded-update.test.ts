@@ -46,6 +46,7 @@ import {
   openTransactionSession,
 } from "../../src/store/operation-scope";
 import { closeRecordedHardDeletedKind } from "../../src/store/recorded-capture/flush";
+import { compareAndSetAbsent } from "../../src/store-entry";
 import { runServerSuiteSetup } from "../backends/postgres/server-suite-setup";
 import { createGate, type Gate } from "../concurrency-utils";
 import { provisionPostgresTestDatabase } from "../postgres-test-database";
@@ -69,6 +70,8 @@ const INVARIANTS = [
   "OneOpenInterval",
   "NoUpdateIsLost",
   "RevisionsHaveRows",
+  "OneClaimWins",
+  "RefusalsAreTrue",
 ] as const;
 
 /** Each mutant with the invariant that must catch it on its own. */
@@ -80,6 +83,8 @@ const MUTANTS = [
   ["opens-beside-another", "edge", "OneOpenInterval"],
   ["trusts-the-row-it-read", "node", "NoUpdateIsLost"],
   ["advances-without-its-row", "node", "RevisionsHaveRows"],
+  ["transaction-ignores-the-condition", "node", "OneClaimWins"],
+  ["takes-a-decline-for-no", "node", "RefusalsAreTrue"],
 ] as const;
 
 describe("RecordedUpdate", () => {
@@ -194,6 +199,8 @@ type Schedule = Readonly<{
   start: "recorded" | "unrecorded" | "no-clock";
   /** Update b is a soft delete, of an edge. */
   deletes?: boolean;
+  /** Updates a and b are compare-and-sets, of a node neither has changed. */
+  claims?: boolean;
   /** The writers kept open until the next "commit", or the next writer. */
   kept: readonly HolderName[];
   moves: readonly Move[];
@@ -350,11 +357,20 @@ async function settlesOrWaits(settled: Promise<unknown>): Promise<boolean> {
   throw new Error("An update neither settled nor waited on a lock.");
 }
 
-/** Whether `update` found no row. */
+const UNCLAIMED = { a: compareAndSetAbsent, b: compareAndSetAbsent } as const;
+
+/** Changes the row if no compare-and-set has. */
+function claim(target: Target, name: OneStatement): Promise<boolean> {
+  return target.nodes.Item.compareAndSet(asNodeId<typeof Item>(ID), {
+    expected: UNCLAIMED,
+    patch: { [name]: true },
+  });
+}
+
+/** Whether `update` found no row, or was a compare-and-set answered no. */
 async function isMissing(update: Promise<unknown>): Promise<boolean> {
   try {
-    await update;
-    return false;
+    return (await update) === false;
   } catch (error) {
     if (error instanceof NodeNotFoundError) return true;
     if (error instanceof EdgeNotFoundError) return true;
@@ -443,8 +459,13 @@ async function exercise(
   const used = new Set<Move>();
   const missing = new Set<Writer>();
   const deletes = schedule.deletes === true;
+  const claims = schedule.claims === true;
   const isLive = ({ id, has }: Committed["row"]): boolean =>
     id > 0 && !(deletes && has.includes("b"));
+  /** Whether update a or b would change `row`, as far as its request goes. */
+  const isWanted = (row: Committed["row"]): boolean =>
+    isLive(row) &&
+    !(claims && (row.has.includes("a") || row.has.includes("b")));
 
   /** What is committed now, in the model's terms, where a list is a set. */
   async function committed(): Promise<Committed> {
@@ -539,6 +560,12 @@ async function exercise(
     rewritten = false,
   ): readonly string[] {
     const transaction = ["TransactionLocksGraph", "TransactionCommits"];
+    // A compare-and-set whose second read is its answer opens none.
+    if (!clients[name].began && missing.has(name)) {
+      return attempts ?
+          ["OneLocksGraph", "OneLocksRow", "ReadsAgain"]
+        : ["OneLocksGraph", "ReadsAgain"];
+    }
     if (!attempts) return ["OneLocksGraph", ...transaction];
     return [
       "OneLocksGraph",
@@ -580,8 +607,8 @@ async function exercise(
     clients[name] = { running: { stopped, go }, began: false };
     const before = await committed();
     const settled = isMissing(
-      deletes && name === "b" ?
-        subject.delete(live(stores.get(name)))
+      claims ? claim(live(stores.get(name)), name)
+      : deletes && name === "b" ? subject.delete(live(stores.get(name)))
       : subject.update(live(stores.get(name)), { [name]: true }),
     ).then((gone) => {
       if (gone) missing.add(name);
@@ -589,11 +616,12 @@ async function exercise(
     running.set(name, { stopped, go, settled });
     await Promise.race([stopped.opened, settled]);
     record("OneReads", [name]);
-    if (isLive(before.row)) {
+    if (isWanted(before.row)) {
       read.set(name, before.row);
       return;
     }
     await settled;
+    if (claims) return;
     // An edge that is not there is reported without a transaction.
     if (entity === "edge") return;
     record("TransactionLocksGraph", [name]);
@@ -780,6 +808,8 @@ async function exercise(
   live(trace.at(-1)).state = {
     ...live(trace.at(-1)).state,
     deletes: deletes ? ["b"] : [],
+    claims: claims ? ["a", "b"] : [],
+    refused: false,
   };
   return { trace, began: ONES.filter((name) => clients[name].began) };
 }
@@ -946,6 +976,55 @@ const DELETED: typeof NAMED = [
   },
 ];
 
+/** Updates a and b are compare-and-sets that expect the same. */
+const CLAIMED: typeof NAMED = [
+  {
+    name: "answers no from its read, with no transaction",
+    schedule: { ...schedule(["readA", "writeA", "readB"]), claims: true },
+    declined: [],
+  },
+  {
+    name: "answers no from a second read when another came first",
+    schedule: {
+      ...schedule(["readA", "readB", "writeB", "writeA"]),
+      claims: true,
+    },
+    declined: [],
+  },
+  {
+    name: "changes in a transaction a row that changed otherwise",
+    schedule: {
+      ...schedule(["readA", "foreign", "writeA"], { kept: ["foreign"] }),
+      claims: true,
+    },
+    declined: ["a"],
+  },
+  {
+    name: "changes the equal row that replaced the one it waited for",
+    schedule: {
+      ...schedule(["readA", "recreate", "writeA"], { kept: ["recreate"] }),
+      claims: true,
+    },
+    declined: ["a"],
+  },
+  {
+    name: "answers no when a clear removed the row",
+    schedule: {
+      ...schedule(["readA", "clear", "writeA", "readB"]),
+      claims: true,
+    },
+    declined: [],
+  },
+  {
+    name: "changes in a transaction a row with no interval to close",
+    schedule: {
+      ...schedule(["readA", "writeA", "readB"], { start: "unrecorded" }),
+      claims: true,
+    },
+    declined: ["a"],
+  },
+];
+
 /**
  * A schedule the code is known to get wrong, with the defect. Remove an entry
  * together with its fix.
@@ -1020,6 +1099,7 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
         entity: "edge" as const,
         ...scenario,
       })),
+      ...CLAIMED.map((scenario) => ({ entity: "node" as const, ...scenario })),
     ])(
       "$entity: $name",
       async ({ entity, schedule: named, declined, declinedOfEdge }) => {
@@ -1042,6 +1122,12 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
         "that does not hold the row to what it read",
         withoutRowCheck,
         schedule(["readA", "foreign", "writeA"]),
+      ],
+      [
+        "node",
+        "that takes a row another compare-and-set has changed",
+        withoutRowCheck,
+        { ...schedule(["readA", "readB", "writeB", "writeA"]), claims: true },
       ],
       [
         "node",
@@ -1088,6 +1174,7 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
                 "no-clock",
               ),
               deletes: entity === "edge" ? fc.boolean() : fc.constant(false),
+              claims: entity === "node" ? fc.boolean() : fc.constant(false),
               kept: fc.subarray(
                 Object.keys(
                   HOLDER_COMMITS,

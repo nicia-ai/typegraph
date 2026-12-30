@@ -225,6 +225,11 @@ Both fall when a fact is produced by the statement that already runs, never by s
   remove, states a validity bound or changes a composition edge runs in a transaction, and so do an edge delete that
   can separate a required part from its whole and a write whose row changed. On one row that many clients update at
   once most statements decline, and the rate is that of the transactions. `RecordedUpdate.tla` specifies it.
+- **`compareAndSet()` on a history store** reads its row outside any transaction, by the predicates of its write, with
+  the props its patch gives the row, and then replaces the row as an update does. A row that does not meet the
+  expectations is the answer, at the cost of one read and no lock. When the statement declines, the expectations are
+  read once more, because another writer has usually taken what this one expected. A row that still meets them is left
+  to a transaction. `RecordedUpdate.tla` specifies it.
 - **A soft delete of nodes on a history store** is a transaction of two statements, for any number of nodes. The first
   takes the schema fence, the graph lock and the rows, and tombstones them. The second starts from a snapshot taken
   once those locks are held: it refuses when a live edge names one of the nodes, releases their uniqueness claims, and
