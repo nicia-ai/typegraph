@@ -37,6 +37,7 @@ import { generatePostgresMigrationSQL } from "../../src/backend/drizzle/ddl";
 import { createPostgresBackend } from "../../src/backend/postgres";
 import type { GraphBackend } from "../../src/backend/types";
 import { RECORDED_MAX_REVISION } from "../../src/core/temporal";
+import { CompilerInvariantError } from "../../src/errors";
 import { createSqlSchema } from "../../src/query/compiler/schema";
 import {
   enterOperation,
@@ -60,6 +61,7 @@ const INVARIANTS = [
   "TimeKeepsOrder",
   "RowsAreRecorded",
   "NoCreateIsLost",
+  "BatchIsWhole",
   "IdsAreUnique",
   "KeysAreUnique",
   "EdgesHaveEndpoints",
@@ -83,6 +85,8 @@ const MUTANTS = [
   ["trusts-the-endpoint-it-saw", "EdgesHaveEndpoints"],
   ["skips-the-interval-check", "IntervalsAreUnique"],
   ["advances-without-its-row", "RevisionsHaveRows"],
+  ["commits-part-of-a-batch", "BatchIsWhole"],
+  ["keeps-part-of-a-batch", "RowsAreRecorded"],
 ] as const;
 
 describe("RecordedAutocommit", () => {
@@ -91,7 +95,7 @@ describe("RecordedAutocommit", () => {
       status: "ok",
       queue: 0,
     });
-  }, 120_000);
+  }, 240_000);
 
   it.each(MUTANTS)("%s violates %s", (mutant, invariant) => {
     const others = INVARIANTS.filter((name) => name !== invariant);
@@ -110,10 +114,13 @@ const TEST_DATABASE_URL = await provisionPostgresTestDatabase(import.meta.url);
 const Item = defineNode("Item", {
   schema: z.object({ label: z.string(), code: z.string().optional() }),
 });
+/** Owes no uniqueness claim, so a batch of it commits itself. */
+const Plain = defineNode("Plain", { schema: z.object({ label: z.string() }) });
 const link = defineEdge("link", { schema: z.object({ label: z.string() }) });
 const graph = defineGraph({
   id: "recorded_autocommit_spec",
   nodes: {
+    Plain: { type: Plain },
     Item: {
       type: Item,
       unique: [
@@ -133,6 +140,9 @@ const graph = defineGraph({
 type OneStatement = "a" | "b";
 type Creator = OneStatement | "t";
 const CREATORS: readonly Creator[] = ["a", "b", "t"];
+/** The rows creates insert, by their labels: one each, and a batch's second. */
+type RowName = Creator | "p";
+const ROWS: readonly RowName[] = [...CREATORS, "p"];
 
 /** One move of a schedule. A move that must wait is finished when it can be. */
 type Move =
@@ -171,6 +181,13 @@ type Schedule = Readonly<{
    * deletes. The creators then share no id and no key.
    */
   edge?: boolean;
+  /**
+   * Whether creator a creates a batch of two rows, the second under creator b's
+   * own id or, when `sharesPartner` is false, one nobody else names. The kind it
+   * creates, as every creator then does, owes no uniqueness claim.
+   */
+  batch?: boolean;
+  sharesPartner?: boolean;
   /** Whether an unrecorded delete left an interval of "x" open. */
   stray?: boolean;
   /** Whether the graph has recorded a commit before the schedule starts. */
@@ -269,6 +286,13 @@ function withoutEndpointLock(text: string): string {
   return text.replace(lock, "");
 }
 
+function withoutWholeBatchCheck(text: string): string {
+  const check =
+    /HAVING count\(\*\) = \(SELECT count\(\*\) FROM "nodes_image"\)/;
+  expect(text).toMatch(check);
+  return text.replace(check, "");
+}
+
 function withoutClaimCheck(text: string): string {
   const check = /JOIN "recorded_claim_holder" ON [^)]*/;
   expect(text).toMatch(check);
@@ -346,12 +370,14 @@ function idOptions(id: string) {
 /** The model's name for the id of a creator that shares none. */
 const OWN_ID: Readonly<Record<Creator, string>> = { a: "x", b: "y", t: "z" };
 
-function modelIds(schedule: Schedule): Readonly<Record<Creator, string>> {
+function modelIds(schedule: Schedule): Readonly<Record<RowName, string>> {
   const idOf = (creator: Creator) =>
     schedule.edge !== true && schedule.sharing?.includes(creator) === true ?
       SHARED_ID
     : OWN_ID[creator];
-  return { a: idOf("a"), b: idOf("b"), t: idOf("t") };
+  const partner =
+    schedule.batch === true && schedule.sharesPartner === true ? OWN_ID.b : "w";
+  return { a: idOf("a"), b: idOf("b"), t: idOf("t"), p: partner };
 }
 
 const SHARED_KEY = "k";
@@ -363,6 +389,7 @@ function modelKeys(schedule: Schedule): Readonly<Record<Creator, string>> {
     (
       schedule.claimless !== true &&
       schedule.edge !== true &&
+      schedule.batch !== true &&
       ids[creator] !== SHARED_ID &&
       schedule.sharingKey?.includes(creator) === true
     ) ?
@@ -425,7 +452,7 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
     const { rows } = await live(probe).query<{
       origin: string | null;
       revision: string | null;
-      label: Creator | null;
+      label: RowName | null;
       row_origin: string | null;
       row_revision: string | null;
       stray: boolean;
@@ -464,13 +491,13 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
     if (first.origin !== null && !origins.includes(first.origin))
       origins.push(first.origin);
     const row = Object.fromEntries(
-      CREATORS.map((creator) => {
-        const found = rows.filter((entry) => entry.label === creator);
+      ROWS.map((name) => {
+        const found = rows.filter((entry) => entry.label === name);
         expect(found.length).toBeLessThanOrEqual(1);
         const anchor = found[0];
-        if (anchor === undefined) return [creator, [0, 0]];
+        if (anchor === undefined) return [name, [0, 0]];
         return [
-          creator,
+          name,
           [
             origins.indexOf(anchor.row_origin ?? "") + 1,
             Number(anchor.row_revision),
@@ -484,6 +511,7 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
       id: ids,
       key: keys,
       stray: first.stray,
+      batch: schedule.batch === true,
       edge: schedule.edge === true,
       ...(schedule.edge === true ? { endpoint: first.endpoint } : {}),
     };
@@ -499,6 +527,37 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
   async function observeState(): Promise<void> {
     const last = live(trace.at(-1));
     last.state = await committed();
+  }
+
+  /** Creates `creator`'s node, or for a batch both of its nodes. */
+  function createNodes(
+    creator: Creator,
+    target: Pick<Store<typeof graph>, "nodes">,
+  ): Promise<unknown> {
+    if (schedule.batch !== true)
+      return target.nodes.Item.create(
+        propsOf(creator),
+        idOptions(ids[creator]),
+      );
+    // Every id is named: which of them are shared varies by row.
+    const input = (name: RowName) => ({
+      props: { label: name },
+      id: asNodeId<typeof Plain>(ids[name]),
+    });
+    const { Plain: plains } = target.nodes;
+    if (creator === "a")
+      return plains
+        .bulkCreate([input("a"), input("p")])
+        .catch((error: unknown) => {
+          // The store notices a row a failing control lost. The trace is to show it.
+          if (
+            tamper === undefined ||
+            !(error instanceof CompilerInvariantError)
+          )
+            throw error;
+        });
+    const { props, id } = input(creator);
+    return plains.create(props, { id });
   }
 
   /** Creates that wait for a holder. */
@@ -620,10 +679,7 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
                 { label: creator },
                 { id: asEdgeId<typeof link>(ids[creator]) },
               )
-            : live(stores.get(creator)).nodes.Item.create(
-                propsOf(creator),
-                idOptions(ids[creator]),
-              ),
+            : createNodes(creator, live(stores.get(creator))),
           ).then((taken) => {
             if (taken) refused.add(creator);
           }),
@@ -637,11 +693,7 @@ async function exercise(schedule: Schedule): Promise<readonly Observation[]> {
           "transaction",
           await hold((worked, commit) =>
             live(stores.get("t")).transaction(async (tx) => {
-              const create = tx.nodes.Item.create(
-                propsOf("t"),
-                idOptions(ids.t),
-              );
-              if (await isRefused(create)) refused.add("t");
+              if (await isRefused(createNodes("t", tx))) refused.add("t");
               worked.open();
               await commit.opened;
             }),
@@ -793,8 +845,9 @@ async function expectConforms(schedule: Schedule): Promise<string> {
 const NAMED: readonly Readonly<{
   name: string;
   schedule: Schedule;
-  /** Each creator's row, as `[origin, revision]`; `[0, 0]` is no row. */
-  rows: Readonly<Record<Creator, readonly [number, number]>>;
+  /** Each row as `[origin, revision]`; `[0, 0]`, or no `p`, is no row. */
+  rows: Readonly<Record<Creator, readonly [number, number]>> &
+    Readonly<{ p?: readonly [number, number] }>;
   /** Creates whose statement declined. */
   declined: readonly OneStatement[];
 }>[] = [
@@ -912,6 +965,40 @@ const NAMED: readonly Readonly<{
     rows: { a: [1, 2], b: [0, 0], t: [0, 0] },
     declined: ["a"],
   },
+  {
+    name: "commits a batch in one statement under one revision",
+    schedule: { recorded: true, batch: true, moves: ["createA", "createB"] },
+    rows: { a: [1, 2], b: [1, 3], t: [0, 0], p: [1, 2] },
+    declined: [],
+  },
+  {
+    name: "declines a batch with an id that is taken and refuses all of it",
+    schedule: {
+      recorded: true,
+      batch: true,
+      sharesPartner: true,
+      moves: ["createB", "createA"],
+    },
+    rows: { a: [0, 0], b: [1, 2], t: [0, 0] },
+    declined: ["a"],
+  },
+  {
+    name: "takes back a batch when an id was taken while it waited",
+    schedule: {
+      recorded: true,
+      batch: true,
+      sharing: ["t"],
+      moves: ["transaction", "createA", "createB"],
+    },
+    rows: { a: [0, 0], b: [1, 3], t: [1, 2] },
+    declined: ["a"],
+  },
+  {
+    name: "takes back a batch whose clock a clear it waited for removed",
+    schedule: { recorded: true, batch: true, moves: ["clear", "createA"] },
+    rows: { a: [2, 1], b: [0, 0], t: [0, 0], p: [2, 1] },
+    declined: ["a"],
+  },
 ];
 
 /**
@@ -976,7 +1063,9 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
     });
 
     it.each(NAMED)("$name", async ({ schedule, rows, declined }) => {
-      expect(await expectConforms(schedule)).toBe(JSON.stringify(rows));
+      expect(await expectConforms(schedule)).toBe(
+        JSON.stringify({ ...rows, p: rows.p ?? [0, 0] }),
+      );
       expect(
         (["a", "b"] as const).filter((creator) => sent[creator].began),
       ).toEqual(declined);
@@ -1007,6 +1096,16 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
           moves: ["createA", "createB"],
         },
       ],
+      [
+        "that commits part of a batch",
+        withoutWholeBatchCheck,
+        {
+          recorded: true,
+          batch: true,
+          sharing: ["t"],
+          moves: ["transaction", "createA"],
+        },
+      ],
     ] as const)(
       "rejects the recording of a create %s",
       async (_change, change, schedule) => {
@@ -1026,6 +1125,8 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
           fc
             .record<Schedule>({
               edge: fc.boolean(),
+              batch: fc.boolean(),
+              sharesPartner: fc.boolean(),
               recorded: fc.boolean(),
               stray: fc.boolean(),
               sharing: fc.subarray<Creator>(["b", "t"]),
@@ -1044,7 +1145,8 @@ describe.runIf(process.env["POSTGRES_URL"] !== undefined)(
             // The edge's endpoint is a recorded node.
             .map((schedule) =>
               schedule.edge === true ?
-                { ...schedule, recorded: true, stray: false }
+                { ...schedule, batch: false, recorded: true, stray: false }
+              : schedule.batch === true ? { ...schedule, stray: false }
               : schedule,
             ),
           async (schedule) => {

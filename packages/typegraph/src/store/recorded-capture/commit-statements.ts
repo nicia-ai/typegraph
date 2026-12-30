@@ -25,12 +25,17 @@ import {
   type SqlTemplate,
   type SqlTemplateSlot,
 } from "../../query/sql-fragment";
+import {
+  fitsOneStatement,
+  jsonRow,
+  type JsonRowColumn,
+  jsonRows,
+} from "../../utils/json-rows";
 import { getOrCreateLru } from "../../utils/lru";
 import { createDataKeyedBag } from "../../utils/object";
 import { requireDefined } from "../../utils/presence";
 import { chooseRelationNames } from "../../utils/relation-names";
 import { isNotNullColumnViolation } from "../../utils/sql-errors";
-import { toWellFormedText } from "../../utils/well-formed-text";
 import {
   OPEN_REVISION_SQL,
   RECORDED_EDGES,
@@ -416,44 +421,21 @@ function entryJson<Row>(
 ): string {
   const { image } = entry;
   if (image === undefined) {
-    return jsonObject([
-      ["graph_id", jsonScalar(graphId)],
-      ...Object.entries(entry.key).map(
-        ([column, value]) => [column, jsonScalar(value)] as const,
-      ),
-    ]);
+    return jsonRow([["graph_id", graphId], ...Object.entries(entry.key)]);
   }
-  return jsonObject(
-    relation.columns.flatMap(([column, cell]) => {
+  return jsonRow(
+    relation.columns.flatMap(([column, cell]): readonly JsonRowColumn[] => {
       if (cell.source !== "image") return [];
       const value = cell.read(image);
-      if (value === null) return [];
       return [
-        [column, cell.json === true ? String(value) : jsonScalar(value)],
-      ] as const;
+        [
+          column,
+          cell.json === true && value !== null ? { json: `${value}` } : value,
+        ],
+      ];
     }),
   );
 }
-
-function jsonScalar(value: string | number): string {
-  return JSON.stringify(
-    typeof value === "string" ? toWellFormedText(value) : value,
-  );
-}
-
-/** An object over column names, which need no escaping. */
-function jsonObject(
-  members: readonly (readonly [column: string, json: string])[],
-): string {
-  return `{${members.map(([column, json]) => `"${column}":${json}`).join(",")}}`;
-}
-
-/**
- * The most text the rows of one commit statement may come to. An engine and a
- * JavaScript string both stop at several hundred megabytes, and a commit of
- * this size gains nothing from one statement.
- */
-export const COMMIT_ROWS_TEXT_MAX = 64 * 1024 * 1024;
 
 /** A relation with this commit's rows. */
 type CommitPart = CommitPartShape & Readonly<{ rows: readonly string[] }>;
@@ -534,6 +516,48 @@ function keysMatch(
 }
 
 /**
+ * The images in `rows`, the text of {@link jsonRows}, as relation `name`. The
+ * recorded relation's own row type names and types the columns. It is taken from
+ * a query that reads no row, not from a cast, so that a relation that is missing
+ * is reported as one, and not as an unknown type.
+ */
+function imageRelation(
+  schema: SqlSchema,
+  relation: RecordedRelation<never>,
+  name: string,
+  rows: SqlFragment,
+): SqlFragment {
+  const columns = columnList(imageColumns(relation));
+  return sql`
+    ${sql.raw(name)} (${columns}) AS (
+      SELECT ${columns}
+      FROM json_populate_recordset((SELECT stored FROM ${relation.table(schema)} AS stored WHERE FALSE), ${rows}::json)
+    )
+  `;
+}
+
+/**
+ * The last interval of each row of `image` that has one. An open interval is
+ * always the last, and only the index over the key and both revisions gives
+ * this order, so the plan cannot turn to an index that reads all the graph has
+ * recorded (see {@link lastIntervalEnd}).
+ */
+function lastIntervals(
+  schema: SqlSchema,
+  relation: RecordedRelation<never>,
+  image: SqlFragment,
+): SqlFragment {
+  return sql`
+    SELECT latest.* FROM ${image} CROSS JOIN LATERAL (
+              SELECT history_id, recorded_to FROM ${relation.table(schema)} AS candidate
+              WHERE ${keysMatch(["graph_id", ...relation.indexedKeyColumns], sql`candidate`, image)}
+              ORDER BY candidate.recorded_from DESC, candidate.recorded_to DESC
+              LIMIT 1
+            ) AS latest
+  `;
+}
+
+/**
  * Closes the open interval of each row of the image relation at the commit's
  * revision and opens the next one with the image. An image without a history id
  * only closes.
@@ -590,11 +614,8 @@ function intervalSteps(
   return [
     ...(close === "last-interval" ?
       [
-        // An open interval is always the last one, and only the index over
-        // the key and both revisions gives this order, so the plan cannot
-        // turn to an index that reads all the graph has recorded
-        // (see lastIntervalEnd). Kept apart from the update, its row estimate
-        // stays at one per image, which holds the update to the primary key.
+        // Kept apart from the update, its row estimate stays at one per image,
+        // which holds the update to the primary key.
         //
         // A kind removal holds the clock's lock alone, so it can close an
         // interval this statement read as open before it waited. The update
@@ -602,12 +623,7 @@ function intervalSteps(
         // plain equality the open revision would lead the plan astray again.
         sql`
           ${last} AS MATERIALIZED (
-            SELECT latest.* FROM ${image} CROSS JOIN LATERAL (
-              SELECT history_id, recorded_to FROM ${table} AS candidate
-              WHERE ${keysMatch(["graph_id", ...relation.indexedKeyColumns], sql`candidate`, image)}
-              ORDER BY candidate.recorded_from DESC, candidate.recorded_to DESC
-              LIMIT 1
-            ) AS latest
+            ${lastIntervals(schema, relation, image)}
           )
         `,
       ]
@@ -640,10 +656,7 @@ function intervalSteps(
  * The steps of one relation: its images, the intervals closed, those opened.
  *
  * The images arrive as one parameter, so the statement's text, and with it the
- * plan an engine keeps, is the same however many rows a commit has. The
- * relation's own row type names and types the columns. It is taken from a query
- * that reads no row, not from a cast, so that a relation that is missing is
- * reported as one, and not as an unknown type.
+ * plan an engine keeps, is the same however many rows a commit has.
  */
 function relationSteps(
   schema: SqlSchema,
@@ -653,15 +666,14 @@ function relationSteps(
   partIndex: number,
 ): readonly SqlFragment[] {
   const { relation } = part;
-  const columns = imageColumns(relation);
   const image = names[`${relation.name}_image`];
   return [
-    sql`
-      ${sql.raw(image)} (${columnList(columns)}) AS (
-        SELECT ${columnList(columns)}
-        FROM json_populate_recordset((SELECT stored FROM ${relation.table(schema)} AS stored WHERE FALSE), ${slot((input) => input.rows[partIndex])}::json)
-      )
-    `,
+    imageRelation(
+      schema,
+      relation,
+      image,
+      slot((input) => input.rows[partIndex]),
+    ),
     ...intervalSteps(
       schema,
       {
@@ -763,7 +775,7 @@ function buildRecordedCommit(
  * opens an interval of the graph, and otherwise takes it in an earlier statement. The
  * closes and opens cannot see each other's rows, so their order is free.
  *
- * Returns `undefined` for rows of more than {@link COMMIT_ROWS_TEXT_MAX}.
+ * Returns `undefined` for rows of too much text ({@link fitsOneStatement}).
  */
 export function recordedCommitStatement(
   schema: SqlSchema,
@@ -781,10 +793,7 @@ export function recordedCommitStatement(
     ),
     commitPart(RECORDED_IDENTITY_ASSERTIONS, graphId, entries.identity),
   ].filter((part) => part.rows.length > 0);
-  const textLength = parts
-    .flatMap((part) => part.rows)
-    .reduce((total, row) => total + row.length, 0);
-  if (textLength > COMMIT_ROWS_TEXT_MAX) return undefined;
+  if (!fitsOneStatement(parts.flatMap((part) => part.rows))) return undefined;
   const shape = parts
     .map((part) => `${part.relation.name}:${part.close}`)
     .join(",");
@@ -807,7 +816,7 @@ export function recordedCommitStatement(
   ).bind({
     graphId,
     wallTime,
-    rows: parts.map((part) => `[${part.rows.join(",")}]`),
+    rows: parts.map((part) => jsonRows(part.rows)),
   });
 }
 
@@ -823,6 +832,7 @@ const RECORDED_WRITE_RELATIONS = [
   "written_node",
   "written_edge",
   "claimed_node",
+  "whole_batch",
   "recorded_claim_wanted",
   "recorded_claim_input",
   "recorded_claim_holder",
@@ -842,9 +852,11 @@ export type RecordedWriteEntity = "node" | "edge";
 
 /**
  * What a program writes, and for a node how many search and embedding rows it
- * writes beside it and whether a create owes a uniqueness claim.
+ * writes beside it and whether a create owes a uniqueness claim. A batch of
+ * creates has neither.
  */
 export type RecordedWriteShape =
+  | Readonly<{ action: "createBatch"; entity: "node" }>
   | Readonly<{
       action: "create";
       entity: "node";
@@ -965,6 +977,13 @@ export function isRecordedWriteWithoutRevision(
  * and embedding rows come last before the clock: they wait for nobody, and an
  * index that is slow to maintain is not maintained under the clock's lock.
  *
+ * A batch of creates is one relation of rows, sent as one value. An insert
+ * leaves out a row whose id is taken and writes the others, so only a batch it
+ * wrote whole goes on to the clock, and the rows of any other fail the statement
+ * for want of a revision. That costs more than a decline and is left to an id
+ * taken while the statement waited, or by a row no history store has written:
+ * any other row has an open interval, deleted or not.
+ *
  * A create closes no interval, so it declines when its snapshot has an open one
  * of the id, which an unrecorded delete leaves behind. An update closes the one
  * in its snapshot, and declines when there is none, which a row has that no
@@ -984,11 +1003,16 @@ export function createRecordedWriteProgram(
   }>,
 ): RecordedWriteProgram {
   const { graphId, locks, retainAnchor, writes } = graph;
-  const isCreate = writes.action === "create";
+  const isBatch = writes.action === "createBatch";
+  const isCreate = isBatch || writes.action === "create";
   const relation: RecordedRelation<never> =
     writes.entity === "node" ? RECORDED_NODES : RECORDED_EDGES;
-  const projections = writes.entity === "node" ? writes.projections : 0;
-  const claims = isCreate && writes.entity === "node" && writes.claims;
+  const projections =
+    writes.entity === "node" && writes.action !== "createBatch" ?
+      writes.projections
+    : 0;
+  const claims =
+    writes.action === "create" && writes.entity === "node" && writes.claims;
   const projectionNames = Array.from(
     { length: projections },
     (_, index) => `node_projection_${index}` as const,
@@ -1005,15 +1029,18 @@ export function createRecordedWriteProgram(
     writes.entity === "node" ? names.written_node : names.written_edge;
   const written = sql.identifier(writtenName);
   const settled = sql.identifier(
-    projections > 0 ? names.projected_node
+    isBatch ? names.whole_batch
+    : projections > 0 ? names.projected_node
     : claims ? names.claimed_node
     : writtenName,
   );
   const history = relation.table(schema);
+  const batch = sql.identifier(names.nodes_image);
   const boundGraphId = () => sql`${graphId}`;
   const imageCell = (column: string) =>
     column === "history_id" ?
-      sql.placeholder("historyId")
+      isBatch ? sql`${batch}.history_id`
+      : sql.placeholder("historyId")
     : sql`${written}.${sql.raw(column)}`;
 
   /** Opens the first interval of a row that has none open. */
@@ -1041,7 +1068,9 @@ export function createRecordedWriteProgram(
         ${sql.identifier(opened)} AS (
           INSERT INTO ${history} (${columnList(relation.columns.map(([column]) => column))})
           SELECT ${sql.join(cells, COMMA)}
-          FROM ${written} LEFT JOIN ${commit} ON TRUE
+          FROM ${written}
+          ${isBatch ? sql`JOIN ${batch} ON ${keysMatch(relation.keyColumns, written, batch)}` : sql.empty()}
+          LEFT JOIN ${commit} ON TRUE
         )
       `,
     ];
@@ -1093,9 +1122,20 @@ export function createRecordedWriteProgram(
     )
   `;
   const lastEnd = lastIntervalEnd(history, boundGraphId);
+  const intervalAdmits =
+    isBatch ?
+      sql`
+        NOT EXISTS (
+            SELECT 1 FROM (${lastIntervals(schema, relation, batch)}) AS last
+            WHERE last.recorded_to = ${OPEN_REVISION_SQL}
+          )
+      `
+    : isCreate ? sql`${lastEnd} IS DISTINCT FROM ${OPEN_REVISION_SQL}`
+    : sql`${lastEnd} = ${OPEN_REVISION_SQL}`;
   const constants = createDataKeyedBag<string | number>();
   const before = liftConstants(
     sql`
+      ${isBatch ? sql`${imageRelation(schema, relation, names.nodes_image, sql.placeholder("rows"))},` : sql.empty()}
       ${graphLock} AS MATERIALIZED (
         SELECT ${locks.graph} AS lock_token FROM ${fence}
         WHERE ${locks.admitted}
@@ -1103,7 +1143,7 @@ export function createRecordedWriteProgram(
             SELECT 1 FROM ${schema.recordedClockTable}
             WHERE ${clockAdvances(schema, dialect, boundGraphId)}
           )
-          AND ${lastEnd} ${isCreate ? sql`IS DISTINCT FROM` : sql`=`} ${OPEN_REVISION_SQL}
+          AND ${intervalAdmits}
       )
     `,
     constants,
@@ -1111,6 +1151,16 @@ export function createRecordedWriteProgram(
   const after = liftConstants(
     sql.join(
       [
+        ...(isBatch ?
+          [
+            sql`
+              ${settled} AS MATERIALIZED (
+                SELECT count(*) AS rows FROM ${written}
+                HAVING count(*) = (SELECT count(*) FROM ${batch})
+              )
+            `,
+          ]
+        : []),
         sql`
           ${clockLock} AS MATERIALIZED (
             SELECT ${locks.clock} AS lock_token FROM ${settled}
@@ -1132,6 +1182,7 @@ export function createRecordedWriteProgram(
     before,
     admission: names.recorded_graph_lock,
     written: writtenName,
+    batch: isBatch ? names.nodes_image : undefined,
     claim:
       claims ?
         {

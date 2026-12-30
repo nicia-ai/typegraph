@@ -116,6 +116,10 @@ const LEAK_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {
     "const currentValidFrom = qualifiedColumn(targetAlias, nodes.validFrom);",
     "${quotedColumn(nodes.validFrom)} = CASE",
     "ELSE ${excluded(nodes.validFrom)}",
+    // A batch's rows carry the bound nodeInsertValues stamped, and its insert
+    // selects it from them.
+    '["valid_from", stored.lowerBound],',
+    "node.valid_from, node.valid_to, node.created_at, node.updated_at",
   ],
   "drizzle/operations/edges.ts": [
     // The gate that makes the stated bound a pass-through: the window is

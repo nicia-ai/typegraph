@@ -42,6 +42,11 @@ export type RecordedAutocommit = Readonly<{
     claim: RecordedNodeCreateClaim | undefined,
     projections: readonly NodeInsertProjection[],
   ) => Promise<NodeRow | undefined>;
+  /** One or more rows, no two with one kind and id. They return in any order. */
+  createNodes: (
+    params: readonly InsertNodeParams[],
+    schemaFence: SchemaWriteFenceParams,
+  ) => Promise<readonly NodeRow[] | undefined>;
   createEdge: (
     params: InsertEdgeParams,
     schemaFence: SchemaWriteFenceParams,
@@ -104,6 +109,18 @@ export function bindRecordedAutocommit(
             claims: claim !== undefined,
             projections: projections.length,
           }),
+        }),
+      ),
+    createNodes: (creates, schemaFence) =>
+      settle(
+        "node",
+        executor.createNodes({
+          creates: creates.map((params) => ({
+            params,
+            historyId: generateId(),
+          })),
+          schemaFence,
+          program: programs({ action: "createBatch", entity: "node" }),
         }),
       ),
     createEdge: (params, schemaFence) =>

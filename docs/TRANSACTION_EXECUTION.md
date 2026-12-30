@@ -208,6 +208,11 @@ Both fall when a fact is produced by the statement that already runs, never by s
   Search and embedding rows are written before the clock is locked, so that an index that is slow to maintain
   does not hold it. Only a create with a generated id writes them here: an id that was used before can have left
   a search row behind, which the transaction removes. Storage that is not ready, or refuses a value, declines.
+  `bulkCreate` and `bulkInsert` of nodes send one such statement for the whole batch, under one revision, with the
+  rows as one JSON parameter. It declines when any id has an interval open. An id that turns out to be taken after
+  that fails the statement, because an insert that skips a taken id would leave the rest of the batch. A batch
+  runs in a transaction when a kind in it has a uniqueness constraint, a search field or an embedding, or when it
+  repeats an id, writes a composition edge or comes to more than 64 MiB of text.
   `RecordedAutocommit.tla` specifies it.
 - **A plain node or edge update on a history store**, and the soft delete of an edge, reads its row outside any
   transaction and then sends one such statement, which replaces the row only if it is still what was read. PostgreSQL

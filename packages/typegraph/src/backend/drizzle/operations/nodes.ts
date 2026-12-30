@@ -8,6 +8,7 @@ import {
 } from "../../../query/sql-fragment";
 import { groupBy } from "../../../utils/array";
 import { resolveStampedValidityLowerBound } from "../../../utils/date";
+import type { JsonRowColumn } from "../../../utils/json-rows";
 import type {
   AtomicNodeBatchEntry,
   AtomicNodeBatchResultMode,
@@ -316,6 +317,51 @@ export function buildInsertNodeIfAbsentFromRelation(
     SELECT
       ${nodeInsertValuesSql(values, placeholders)}
     FROM ${sql.identifier(relation)}
+    ON CONFLICT (${nodeIdentityColumns(nodes)}) DO NOTHING
+    RETURNING *
+  `;
+}
+
+/**
+ * A node for {@link buildInsertNodesIfAbsentFromRelation}, as a row of its
+ * `rows` relation.
+ */
+export function nodeInsertRow(
+  params: InsertNodeParams,
+  timestamp: string,
+): readonly JsonRowColumn[] {
+  const stored = nodeInsertValues(params, timestamp);
+  return [
+    ["graph_id", stored.graphId],
+    ["kind", stored.kind],
+    ["id", stored.id],
+    [
+      "props",
+      stored.props === undefined ? undefined : { json: stored.props },
+    ],
+    ["valid_from", stored.lowerBound],
+    ["valid_to", stored.validTo],
+    ["created_at", stored.timestamp],
+    ["updated_at", stored.timestamp],
+  ];
+}
+
+/**
+ * {@link buildInsertNodeIfAbsentFromRelation} for each node of the relation
+ * `rows`, in the order every writer of several node rows takes them in.
+ */
+export function buildInsertNodesIfAbsentFromRelation(
+  tables: Tables,
+  rows: string,
+  relation: string,
+): SQL {
+  const { nodes } = tables;
+  return sql`
+    INSERT INTO ${nodes} (${nodeColumnList(nodes)})
+    SELECT node.graph_id, node.kind, node.id, node.props, 1,
+      node.valid_from, node.valid_to, node.created_at, node.updated_at
+    FROM ${sql.identifier(rows)} AS node CROSS JOIN ${sql.identifier(relation)}
+    ORDER BY node.kind COLLATE "C", node.id COLLATE "C"
     ON CONFLICT (${nodeIdentityColumns(nodes)}) DO NOTHING
     RETURNING *
   `;
