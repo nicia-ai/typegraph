@@ -1,4 +1,4 @@
-import { type SQL } from "drizzle-orm";
+import { type Placeholder, type SQL } from "drizzle-orm";
 
 import type {
   CountEdgesByKindParams,
@@ -22,8 +22,15 @@ import {
   buildLockEdges,
 } from "./edges";
 import { buildGetNodes, buildLockNodes } from "./nodes";
-import type { NodeRowLockClauses, RowLockClause, Tables } from "./shared";
 import {
+  bindIds,
+  type BoundIds,
+  type NodeRowLockClauses,
+  type RowLockClause,
+  type Tables,
+} from "./shared";
+import {
+  type Bindable,
   type BoundValue,
   createStatementTemplates,
 } from "./statement-templates";
@@ -32,20 +39,20 @@ import {
 const MAX_READ_TEMPLATES = 256;
 
 /**
- * The longest id list whose statement is kept. An id-list read has one shape
- * per list length and its template grows with that length, so lists up to the
- * backend's bind limit would retain hundreds of megabytes. Below this bound the
- * list reads cannot fill the cache between them, so they never evict the
- * by-kind and endpoint reads. A longer list is rendered for its one call.
+ * The longest list of separately bound ids whose statement is kept. Such a
+ * read has one shape per list length and its template grows with that length,
+ * so lists up to the backend's bind limit would retain hundreds of megabytes.
+ * Below this bound the list reads cannot fill the cache between them, so they
+ * never evict the by-kind and endpoint reads. A longer list is rendered for its
+ * one call.
  */
 const MAX_TEMPLATED_IDS = 64;
 
+type IdReadFamily =
+  "getNodes" | "getEdges" | "lockEdges" | `lockNodes:${string}`;
+
 type ReadFamily =
-  | "getNodes"
-  | "lockNodes"
   | "getEdge"
-  | "getEdges"
-  | "lockEdges"
   | "findNodes"
   | "findEdges"
   | "connectedEdges"
@@ -164,32 +171,65 @@ export function createPrecompiledReads(
     );
   }
 
+  /** An id-set read, whose text depends on how many ids are bound apart. */
+  function bindIdRead<Scope extends Readonly<Record<string, string>>>(
+    family: IdReadFamily,
+    scope: Scope,
+    ids: readonly string[],
+    build: (scope: Bindable<Scope>, ids: BoundIds) => SQL,
+  ): SQL {
+    const bound = bindIds(ids, dialect);
+    if ("textArray" in bound)
+      return bindFields(
+        family,
+        { ...scope, textArray: bound.textArray },
+        ({ textArray, ...boundScope }) =>
+          build(boundScope as unknown as Bindable<Scope>, { textArray }),
+      );
+    if (ids.length > MAX_TEMPLATED_IDS) return build(scope, bound);
+    const names = Object.keys(scope);
+    return bindValues(
+      `${family}:${ids.length}`,
+      [...Object.values(scope), ...ids],
+      (values: readonly (string | Placeholder)[]) =>
+        build(
+          Object.fromEntries(
+            names.map((name, index) => [name, values[index]]),
+          ) as Bindable<Scope>,
+          { separate: values.slice(names.length) },
+        ),
+    );
+  }
+
   return {
     buildGetNodes(graphId, kind, ids) {
-      if (ids.length > MAX_TEMPLATED_IDS)
-        return buildGetNodes(tables, graphId, kind, ids);
-      return bindValues(
-        `${"getNodes" satisfies ReadFamily}:${ids.length}`,
-        [graphId, kind, ...ids],
-        ([boundGraphId, boundKind, ...boundIds]) =>
-          buildGetNodes(tables, boundGraphId, boundKind, boundIds),
+      return bindIdRead("getNodes", { graphId, kind }, ids, (bound, boundIds) =>
+        buildGetNodes(tables, bound.graphId, bound.kind, boundIds),
       );
     },
     buildLockNodes(graphId, kind, ids, rowLock) {
       const purpose = Object.entries(rowLocks).find(
         ([, ownLock]) => ownLock === rowLock,
       )?.[0];
-      if (purpose === undefined || ids.length > MAX_TEMPLATED_IDS)
-        return buildLockNodes(tables, dialect, graphId, kind, ids, rowLock);
-      return bindValues(
-        `${"lockNodes" satisfies ReadFamily}:${purpose}:${ids.length}`,
-        [graphId, kind, ...ids],
-        ([boundGraphId, boundKind, ...boundIds]) =>
+      if (purpose === undefined)
+        return buildLockNodes(
+          tables,
+          dialect,
+          graphId,
+          kind,
+          bindIds(ids, dialect),
+          rowLock,
+        );
+      return bindIdRead(
+        `lockNodes:${purpose}`,
+        { graphId, kind },
+        ids,
+        (bound, boundIds) =>
           buildLockNodes(
             tables,
             dialect,
-            boundGraphId,
-            boundKind,
+            bound.graphId,
+            bound.kind,
             boundIds,
             rowLock,
           ),
@@ -204,29 +244,19 @@ export function createPrecompiledReads(
       );
     },
     buildGetEdges(graphId, ids) {
-      if (ids.length > MAX_TEMPLATED_IDS)
-        return buildGetEdges(tables, graphId, ids);
-      return bindValues(
-        `${"getEdges" satisfies ReadFamily}:${ids.length}`,
-        [graphId, ...ids],
-        ([boundGraphId, ...boundIds]) =>
-          buildGetEdges(tables, boundGraphId, boundIds),
+      return bindIdRead("getEdges", { graphId }, ids, (bound, boundIds) =>
+        buildGetEdges(tables, bound.graphId, boundIds),
       );
     },
     buildLockEdges(graphId, ids) {
-      if (ids.length > MAX_TEMPLATED_IDS)
-        return buildLockEdges(tables, dialect, graphId, ids, rowLocks.update);
-      return bindValues(
-        `${"lockEdges" satisfies ReadFamily}:${ids.length}`,
-        [graphId, ...ids],
-        ([boundGraphId, ...boundIds]) =>
-          buildLockEdges(
-            tables,
-            dialect,
-            boundGraphId,
-            boundIds,
-            rowLocks.update,
-          ),
+      return bindIdRead("lockEdges", { graphId }, ids, (bound, boundIds) =>
+        buildLockEdges(
+          tables,
+          dialect,
+          bound.graphId,
+          boundIds,
+          rowLocks.update,
+        ),
       );
     },
     buildFindNodesByKind(params) {

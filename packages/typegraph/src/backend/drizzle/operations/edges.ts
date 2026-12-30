@@ -45,11 +45,13 @@ import {
 } from "./fused-program-statements";
 import { buildSchemaFenceProbe } from "./schema";
 import {
+  type BoundIds,
   castBoundValueForColumn,
   codePointOrderKey,
   edgeAtEitherEndpoint,
   edgeColumnList,
   expectedValidFromPredicate,
+  isOneOfIds,
   qualifiedColumn,
   quotedColumn,
   quotedTableName,
@@ -1711,17 +1713,14 @@ export function buildGetEdge(
 export function buildGetEdges(
   tables: Tables,
   graphId: string | Placeholder,
-  ids: readonly (string | Placeholder)[],
+  ids: BoundIds,
 ): SQL {
   const { edges } = tables;
 
   return sql`
     SELECT * FROM ${edges}
     WHERE ${edges.graphId} = ${graphId}
-      AND ${edges.id} IN (${sql.join(
-        ids.map((id) => sql`${id}`),
-        sql`, `,
-      )})
+      AND ${isOneOfIds(edges.id, ids)}
   `;
 }
 
@@ -1733,7 +1732,7 @@ export function buildLockEdges(
   tables: Tables,
   dialect: SqlDialect,
   graphId: string | Placeholder,
-  ids: readonly (string | Placeholder)[],
+  ids: BoundIds,
   rowLock: RowLockClause,
 ): SQL {
   return sql`

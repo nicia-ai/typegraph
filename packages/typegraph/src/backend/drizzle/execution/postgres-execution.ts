@@ -21,6 +21,10 @@ import {
 } from "./handle-dispatch";
 import { getOrCreateLru } from "./lru";
 import {
+  type PostgresTypeParsers,
+  timestampTextParsers,
+} from "./postgres-type-parsers";
+import {
   admitThenDispatch,
   adoptCallerTransaction,
   type Execution,
@@ -75,12 +79,14 @@ type PgQueryClient = Readonly<{
  * Minimal shape of the node-postgres / @neondatabase/serverless client
  * we rely on. Both accept either positional `query(text, values)`
  * (unnamed) or the configuration-object form `query({name, text, values})`
- * which uses a server-side prepared statement keyed by `name`.
+ * which uses a server-side prepared statement keyed by `name` and reads the
+ * result with `types`.
  */
 type NodePgQueryConfig = Readonly<{
-  name: string;
+  name?: string;
   text: string;
   values: readonly unknown[];
+  types?: PostgresTypeParsers;
 }>;
 
 type NodePgClient = Readonly<{
@@ -536,6 +542,29 @@ function normalizeRows(rows: readonly unknown[]): readonly unknown[] {
 }
 
 /**
+ * Runs one statement on a node-postgres style client. PGlite, which has no
+ * type parsers of that kind and misreads the configuration form (see
+ * {@link isPgliteClient}), always takes the positional one.
+ */
+async function queryNodePgRows(
+  client: NodePgClient,
+  sqlText: string,
+  params: readonly unknown[],
+  name: string | undefined,
+): Promise<PgQueryResult> {
+  const types = timestampTextParsers(client);
+  const result = await (name === undefined && types === undefined ?
+    client.query(sqlText, params)
+  : client.query({
+      text: sqlText,
+      values: params,
+      ...(name === undefined ? {} : { name }),
+      ...(types === undefined ? {} : { types }),
+    }));
+  return { rows: normalizeRows(result.rows) };
+}
+
+/**
  * Wraps a node-postgres / neon-serverless client so every call goes
  * through a server-side prepared statement keyed by a stable name. The
  * first call on each connection parses + plans + executes; subsequent
@@ -560,18 +589,10 @@ function wrapNodePgClient(
       params: readonly unknown[],
     ): Promise<PgQueryResult> {
       const name = statementNameOf({ sql: sqlText, params }, cacheMax);
-      const result = await (name === undefined ?
-        client.query(sqlText, params)
-      : client.query({ name, text: sqlText, values: params }));
-      return { rows: normalizeRows(result.rows) };
+      return queryNodePgRows(client, sqlText, params, name);
     },
-    async queryUnnamed(
-      sqlText: string,
-      params: readonly unknown[],
-    ): Promise<PgQueryResult> {
-      const result = await client.query(sqlText, params);
-      return { rows: normalizeRows(result.rows) };
-    },
+    queryUnnamed: (sqlText, params) =>
+      queryNodePgRows(client, sqlText, params, undefined),
   };
 }
 
@@ -586,17 +607,9 @@ function wrapNodePgClient(
  * downstream stays identical.
  */
 function wrapNodePgClientUnnamed(client: NodePgClient): PgQueryClient {
-  async function queryUnnamed(
-    sqlText: string,
-    params: readonly unknown[],
-  ): Promise<PgQueryResult> {
-    const result = await client.query(sqlText, params);
-    return { rows: normalizeRows(result.rows) };
-  }
-  return {
-    query: queryUnnamed,
-    queryUnnamed,
-  };
+  const queryUnnamed: PgQueryClient["queryUnnamed"] = (sqlText, params) =>
+    queryNodePgRows(client, sqlText, params, undefined);
+  return { query: queryUnnamed, queryUnnamed };
 }
 
 function adaptPostgresJsClient(sql: PostgresJsClient): PgQueryClient {
